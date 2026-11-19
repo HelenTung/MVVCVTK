@@ -115,6 +115,22 @@ add_test(
     COMMAND mvvcvtk_host_method_tests
 )
 SetTestRuntime(QtHost.Methods mvvcvtk_host_method_tests)
+add_test(NAME QtHost.VtkObjectErrorGate COMMAND "${CMAKE_COMMAND}"
+    "-DprobeExecutable=$<TARGET_FILE:mvvcvtk_host_method_tests>"
+    "-DprobeArgument=--vtk-object-error-probe"
+    "-DprobeCounts=VTK_ERROR_COUNT=2 VTK_WARNING_COUNT=0"
+    "-DprobePayloads=Object error probe payload;Expected wrapped error with unexpected suffix"
+    -P "${PROJECT_SOURCE_DIR}/test/VerifyVtkDiagnostics.cmake")
+SetTestRuntime(QtHost.VtkObjectErrorGate mvvcvtk_host_method_tests)
+if(WIN32)
+    foreach(mode IN ITEMS default custom)
+        add_test(NAME QtHost.VtkWin32Output.${mode} COMMAND "${CMAKE_COMMAND}"
+            "-DprobeExecutable=$<TARGET_FILE:mvvcvtk_host_method_tests>"
+            "-DprobeMode=${mode}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/VerifyWin32OutputWindow.cmake")
+        SetTestRuntime(QtHost.VtkWin32Output.${mode} mvvcvtk_host_method_tests)
+    endforeach()
+endif()
 add_test(NAME Host.HistogramExport COMMAND mvvcvtk_host_method_tests --case histogram-export)
 SetTestRuntime(Host.HistogramExport mvvcvtk_host_method_tests)
 add_test(NAME Host.ConsumerContract COMMAND mvvcvtk_host_method_tests --case consumer-contract)

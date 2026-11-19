@@ -1,4 +1,5 @@
 // 测试用途：验证 Qt 与 VTK OpenGL 窗口的创建、会话接入和基础渲染。
+#include "../VtkTestDiagnostics.h"
 #include "App/Services/FeatureViewService.h"
 #include "Host/HostFeature.h"
 #include "Host/VtkAppHostSession.h"
@@ -140,7 +141,7 @@ private:
 
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     static_assert(
         QT_VERSION == QT_VERSION_CHECK(5, 14, 2),
@@ -408,4 +409,9 @@ int main(int argc, char* argv[])
     widget.setRenderWindow(
         static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

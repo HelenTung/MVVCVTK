@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "AlignmentDeviationOverlay.h"
 #include "AlignmentDeviationColors.h"
 #include "AlignmentReportDisplay.h"
@@ -253,11 +254,16 @@ void Display(const char *imagePath) {
     display.range={-.01,.01}; Check(AlignmentDeviationOverlay::GetDisplayValid(display,result),"a narrow numeric axis does not restrict the full tolerance mapping");
 }
 } // namespace
-int main(int argc,char **argv) {
+static int Run(int argc,char **argv) {
     try {
         if(argc>1 && std::string(argv[1])=="--colors-only") { Colors();EffectiveRange(); }
         else Display(argc>1 ? argv[1] : nullptr);
     }
     catch (const std::exception &e) { ++failures; std::cerr<<e.what()<<'\n'; }
     return failures ? 1 : 0;
+}
+
+int main(int argc,char **argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

@@ -48,7 +48,9 @@ InteractionInternal::RouterInteractionResult TimeUpdateHandler::Send(
         const bool isQtWindowReady =
             genericWindow
             && genericWindow->GetReadyForRendering();
-        if (isNativeWindowReady || isQtWindowReady)
+        if ((genericWindow ? isQtWindowReady : isNativeWindowReady)
+            && m_renderWindow->GetSize()[0] > 0
+            && m_renderWindow->GetSize()[1] > 0)
         {
             try {
                 const auto renderStart = std::chrono::steady_clock::now();

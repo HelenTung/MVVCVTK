@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "ThicknessInputFingerprint.h"
 #include "Host/WallThicknessHostFeature.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
@@ -737,7 +738,7 @@ void TestSession(Acceptance c, bool useRoi = false)
               << " public Host/Part/Surface/Wall/4-view/cursor pipeline passed.\n";
 }
 } // namespace
-int main(int argc, char **argv)
+static int Run(int argc, char **argv)
 {
     try
     {
@@ -761,4 +762,9 @@ int main(int argc, char **argv)
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;
     }
+}
+
+int main(int argc, char **argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

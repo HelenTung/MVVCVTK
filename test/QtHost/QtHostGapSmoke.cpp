@@ -1,4 +1,5 @@
 // 测试用途：验证 Qt、VTK 和孔隙分析在图形会话中的基础集成。
+#include "../VtkTestDiagnostics.h"
 #include "Host/GapHostFeature.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
@@ -89,7 +90,7 @@ GapHostConfig BuildGapConfig(const GapHostStartParams& start)
 
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     static_assert(
         QT_VERSION == QT_VERSION_CHECK(5, 14, 2),
@@ -404,4 +405,9 @@ int main(int argc, char* argv[])
         return 1;
     }
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

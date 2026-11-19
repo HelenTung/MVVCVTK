@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "AlignmentSceneDisplay.h"
 #include <vtkActor.h>
 #include <vtkActorCollection.h>
@@ -51,4 +52,9 @@ void Run(const char *file) {
     other->DetachRenderer(otherRenderer);CHECK(otherRenderer->GetViewProps()->GetNumberOfItems()==0);
 }
 void TestInspectionSceneGeometry(const char *path);
-int main(int argc,char **argv){try{Run(argc>1 ? argv[1] : nullptr);TestInspectionSceneGeometry(argc>2 ? argv[2] : nullptr);return 0;}catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}
+static int Run(int argc,char **argv){try{Run(argc>1 ? argv[1] : nullptr);TestInspectionSceneGeometry(argc>2 ? argv[2] : nullptr);return 0;}catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}
+
+int main(int argc,char **argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
+}

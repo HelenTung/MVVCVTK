@@ -272,6 +272,9 @@ StdViewContext::StdViewContext(
 
 StdViewContext::~StdViewContext()
 {
+    if (GetIsOwnerThread() && m_axesWidget && m_axesWidget->GetEnabled()) {
+        m_axesWidget->SetEnabled(0);
+    }
     if (m_eventCallback) {
         m_eventCallback->SetClientData(nullptr);
     }
@@ -318,6 +321,7 @@ bool StdViewContext::AttachInteractor(
         m_interactor->SetDesiredUpdateRate(m_oldDesiredRate);
         m_interactor->SetStillUpdateRate(m_oldStillRate);
     }
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     m_interactor = std::move(interactor);
     m_oldEnableRender = m_interactor->GetEnableRender();
     m_oldDesiredRate = m_interactor->GetDesiredUpdateRate();
@@ -333,14 +337,7 @@ bool StdViewContext::AttachInteractor(
     }
     if (!SetInputStyle()) return false;
 
-    if (m_axesWidget) {
-        m_axesWidget->SetEnabled(0);
-        m_axesWidget->SetInteractor(m_interactor);
-        if (m_isAxesVisible) {
-            m_axesWidget->SetEnabled(1);
-            m_axesWidget->InteractiveOff();
-        }
-    }
+    if (m_isAxesVisible && !SetOrientationAxesVisible(true)) return false;
 
     // 3. router 和 observer 只引用当前端口与当前 VTK 对象。
     if (wasReady) return SetInteractorReady();
@@ -630,8 +627,13 @@ bool StdViewContext::SetRenderWindow(
         interactor = renderWindow->GetInteractor();
     }
 
+    // VTK removes the widget's overlay renderer through CurrentRenderer's
+    // window. Unbind while that renderer still belongs to the old window.
+    const bool axesWereEnabled = m_axesWidget && m_axesWidget->GetEnabled();
+    if (axesWereEnabled) m_axesWidget->SetEnabled(0);
     if (!AbstractViewContext::SetRenderWindow(
             std::move(renderWindow))) {
+        if (axesWereEnabled) (void)SetOrientationAxesVisible(true);
         return false;
     }
 
@@ -641,6 +643,7 @@ bool StdViewContext::SetRenderWindow(
 
     // Context 自己保证换绑失败不遗留半绑定；Host 仍负责 Render port
     // 失败时的跨端口事务回滚。
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     (void)AbstractViewContext::SetRenderWindow(oldWindow);
     const bool isRolledBack = AttachInteractor(oldInteractor)
         && (!wasReady || SetInteractorReady());
@@ -731,7 +734,7 @@ bool StdViewContext::SetOrientationAxesVisible(
 
     m_isAxesVisible = isVisible;
     if (!isVisible) {
-        if (m_axesWidget) m_axesWidget->SetEnabled(0);
+        if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
         return true;
     }
 
@@ -743,6 +746,7 @@ bool StdViewContext::SetOrientationAxesVisible(
         m_axesWidget->SetViewport(0.0, 0.0, 0.2, 0.2);
     }
     m_axesWidget->SetInteractor(m_interactor);
+    m_axesWidget->SetCurrentRenderer(m_renderer);
     m_axesWidget->SetEnabled(1);
     m_axesWidget->InteractiveOff();
     return true;

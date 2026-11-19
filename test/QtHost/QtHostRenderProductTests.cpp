@@ -22,6 +22,8 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkRendererCollection.h>
+#include "../VtkTestDiagnostics.h"
 #include <vtkRenderWindowInteractor.h>
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
@@ -215,16 +217,23 @@ int GetGpuHeadroomFailCount()
         const auto tag=window->AddObserver(vtkCommand::ErrorEvent,observer);
         candidate.AttachRenderer(renderer);renderer->ResetCamera();
         mark("attached");
-        window->Render();window->WaitForCompletion();
+        auto* volume = vtkVolume::SafeDownCast(candidate.GetMainProp());
+        auto* mapper = volume ? vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()) : nullptr;
+        const bool hasHeadroom = free && *free != 0;
+        unsigned expectedErrors = 0;
+        {
+            TestSupport::ExpectedVtkError denial(hasHeadroom ? nullptr : mapper,
+                "The volume GPU admission failed; render deferred.");
+            window->Render();
+            window->WaitForCompletion();
+            expectedErrors = denial.GetCount();
+        }
         mark("render-done");
         const auto state=resources->GetGpuResourceState(window);
-        auto* volume=vtkVolume::SafeDownCast(candidate.GetMainProp());
-        auto* mapper=volume?vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()):nullptr;
         auto* input=mapper?vtkImageData::SafeDownCast(mapper->GetInput()):nullptr;
-        const bool hasHeadroom=free&&*free!=0;
         valid=valid&&candidate.GetGpuQueryCount()>0&&input&&input->GetDimensions()[0]==32
             &&(hasHeadroom?(errors==0&&state.reservationCount==2&&state.reservedBytes==96*MiB+32*32*32*sizeof(float))
-                :(errors>0&&state.reservationCount==1&&state.reservedBytes==96*MiB));
+                :(errors==1&&expectedErrors==1&&state.reservationCount==1&&state.reservedBytes==96*MiB));
         failures+=GetCaseResult(valid,hasHeadroom?
             "GPU driver headroom admits a Root candidate alongside another strategy's resident result":
             "Unknown or zero GPU headroom keeps conservative admission and the displayed reservation")?0:1;
@@ -329,6 +338,9 @@ int GetLatestTransitionFailCount()
         const bool isWindowSet = context && context->SetRenderWindow(probeWindow);
         const bool isDeferred = isWindowSet && !context->SendRender() && probeWindow->renderCount == 0;
         probeWindow->SetReadyForRendering(true);
+        probeWindow->SetSize(0, 32);
+        const bool isZeroSizeDeferred = !context->SendRender() && probeWindow->renderCount == 0;
+        probeWindow->SetSize(32, 32);
         probeWindow->isSkipped = true;
         const bool isSkipped = !context->SendRender();
         probeWindow->isSkipped = false;
@@ -339,8 +351,19 @@ int GetLatestTransitionFailCount()
         bool isCaught = false;
         try { (void)context->SendRender(); } catch (...) { isCaught = true; }
         probeWindow->isThrowing = false;
-        failureCount += GetCaseResult(isDeferred && isSkipped && isError && isCaught && context->SendRender(),
+        failureCount += GetCaseResult(isDeferred && isZeroSizeDeferred && isSkipped && isError && isCaught && context->SendRender(),
             "Render completion requires readiness and EndEvent; error/exception observers are cleaned") ? 0 : 1;
+        auto replacementWindow = vtkSmartPointer<RenderWindowProbe>::New();
+        const bool axesEnabled = context->SetOrientationAxesVisible(true)
+            && probeWindow->GetRenderers()->GetNumberOfItems() == 2;
+        const bool moved = context->SetRenderWindow(replacementWindow)
+            && probeWindow->GetRenderers()->GetNumberOfItems() == 0
+            && replacementWindow->GetRenderers()->GetNumberOfItems() == 2;
+        const bool returned = context->SetRenderWindow(probeWindow)
+            && replacementWindow->GetRenderers()->GetNumberOfItems() == 0
+            && probeWindow->GetRenderers()->GetNumberOfItems() == 2;
+        failureCount += GetCaseResult(axesEnabled && moved && returned,
+            "Orientation axes release the old window before binding to the new one") ? 0 : 1;
     }
     return failureCount;
 }
@@ -1185,6 +1208,18 @@ int GetIsoBuilderFailCount()
             && std::equal(translated.begin(), translated.end(), bounds),
             "Iso cell bounds preserve analytic grid intersections and invalidate after private geometry changes") ? 0 : 1;
     }
+
+    auto flat = vtkSmartPointer<vtkImageData>::New();
+    flat->SetDimensions(4, 4, 1);
+    flat->AllocateScalars(VTK_FLOAT, 1);
+    flat->GetPointData()->GetScalars()->FillComponent(0, 0.0);
+    auto flatRequest = GetIsoRequest(flat, 2, VolumeQuality::Ultra, 0.0);
+    flatRequest.key.outputDimensions = {4, 4, 1};
+    const auto flatResult = IsoSurfaceProductBuilder().BuildProduct(flatRequest, RenderTaskToken{});
+    failureCount += GetCaseResult(flatResult.product && flatResult.product->surface
+        && flatResult.product->surface->GetNumberOfCells() == 0
+        && flatResult.product->inputDimensions == std::array<int, 3>{4, 4, 1},
+        "A singleton ISO axis materializes an empty surface without running a 3D filter") ? 0 : 1;
 
     auto invalidMask = vtkSmartPointer<vtkImageData>::New();
     invalidMask->SetDimensions(3, 3, 3);
@@ -3417,6 +3452,44 @@ int GetSliceTextFailCount()
     return failures;
 }
 
+int GetDegenerateReferencePlaneFailCount()
+{
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    auto image = vtkSmartPointer<vtkImageData>::New();
+    image->SetDimensions(8, 6, 1);
+    auto main = std::make_shared<CompositeMainProbe>();
+    CompositeStrategy strategy(main);
+    strategy.AttachRenderer(renderer);
+    strategy.SetInputData(image);
+
+    const auto getPlaneCounts = [&] {
+        std::array<vtkIdType, 3> counts{};
+        auto* props = renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            auto* actor = vtkActor::SafeDownCast(prop);
+            const int axis = actor ? strategy.GetPlaneAxis(actor) : -1;
+            if (axis < 0) continue;
+            auto* mapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            mapper->Update();
+            counts[axis] = mapper->GetInput()->GetNumberOfCells();
+        }
+        return counts;
+    };
+    const auto flat = getPlaneCounts();
+    image->SetDimensions(8, 6, 4);
+    RenderParams params;
+    const bool rebuilt = strategy.SetVisualState(params, UpdateFlags::Transform | UpdateFlags::Cursor);
+    const auto volume = getPlaneCounts();
+    strategy.SetInputData(vtkSmartPointer<vtkImageData>::New());
+    const auto empty = getPlaneCounts();
+    strategy.DetachRenderer(renderer);
+    return GetCaseResult(flat == std::array<vtkIdType, 3>{0, 0, 1}
+        && rebuilt && volume == std::array<vtkIdType, 3>{1, 1, 1}
+        && empty == std::array<vtkIdType, 3>{0, 0, 0},
+        "Reference planes omit collapsed geometry and recover after an in-place input change") ? 0 : 1;
+}
+
 int GetSliceAndPlaneCacheFailCount()
 {
     int failureCount = 0;
@@ -4072,7 +4145,8 @@ int GetRenderProductFailCount()
             + GetSharedCacheAndGpuFailCount()
             + GetCompositeAtomicFailCount()
             + GetSliceTextFailCount()
-            + GetSliceAndPlaneCacheFailCount();
+            + GetSliceAndPlaneCacheFailCount()
+            + GetDegenerateReferencePlaneFailCount();
     }
     std::cerr << "[RenderSubset] SUBSET=" << subset << '\n';
     int failures = 0;
@@ -4091,7 +4165,10 @@ int GetRenderProductFailCount()
         if (!token.empty()) {
             ++tokenCount;
             std::cerr << "[RenderSubset] RUN=" << token << '\n';
-            if (token == "gpu-headroom") {
+            if (token == "degenerate-planes") {
+                failures += GetDegenerateReferencePlaneFailCount();
+            }
+            else if (token == "gpu-headroom") {
                 failures += GetGpuHeadroomFailCount();
             }
             else if (token == "latest-transition") {

@@ -377,6 +377,15 @@ void PartSliceOverlayStrategy::SetInputData(
 void PartSliceOverlayStrategy::SetOverlayState(
     const FeatureOverlayState& state)
 {
+    vtkNew<vtkMatrix4x4> model;
+    model->DeepCopy(state.modelToWorld.data());
+    const double determinant = model->Determinant();
+    if (!std::isfinite(determinant) || determinant == 0.0) return;
+    vtkNew<vtkMatrix4x4> inverse;
+    vtkMatrix4x4::Invert(model, inverse);
+    for (int index = 0; index < 16; ++index) {
+        if (!std::isfinite(inverse->GetData()[index])) return;
+    }
     Set3DPropsTransform(state.modelToWorld);
 
     constexpr double sliceOffset = 0.001;
@@ -391,8 +400,7 @@ void PartSliceOverlayStrategy::SetOverlayState(
     axes->SetElement((axis + 2) % 3, 1, 1);
     axes->SetElement(axis, 2, 1);
     for (int i = 0; i < 3; ++i) axes->SetElement(i, 3, plane.worldOrigin[i]);
-    vtkNew<vtkMatrix4x4> model; model->DeepCopy(state.modelToWorld.data());
-    vtkNew<vtkMatrix4x4> inverse; vtkMatrix4x4::Invert(model, inverse);
+
     vtkNew<vtkMatrix4x4> dataAxes; vtkMatrix4x4::Multiply4x4(inverse, axes, dataAxes);
     m_reslice->SetResliceAxes(dataAxes);
     if (m_previousReslice) {

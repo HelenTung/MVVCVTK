@@ -1,4 +1,5 @@
 // 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
+#include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
 #include "App/UiStallSampler.h"
 #include "App/RenderBench.h"
@@ -817,6 +818,8 @@ std::uint64_t GetRecordBoundary(Manual::TestWindow& window)
     return boundary;
 }
 
+static int RunWorkbench(int argc, char* argv[]);
+
 int main(int argc, char* argv[])
 {
 #ifdef Q_OS_WIN
@@ -837,6 +840,11 @@ int main(int argc, char* argv[])
         std::cerr<<"Background Qt tests require Windows desktop isolation."<<'\n';return 2;
 #endif
     }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<'\n';return 2;}
+    return TestSupport::RunWithVtkDiagnostics([&] { return RunWorkbench(argc, argv); });
+}
+
+static int RunWorkbench(int argc, char* argv[])
+{
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
@@ -967,11 +975,12 @@ int main(int argc, char* argv[])
                   << '\n';
         return 2;
     }
-    // C2 硬门禁：独立渲染窗口绑定的首帧/体纹理不重传探针；不进入主工作台流程。
-    if (parser.isSet("window-rebind-probe")) {
-        bool roundsValid = false;
-        const int rounds = std::max(1, parser.value("window-rebind-probe-rounds").toInt(&roundsValid));
-        return Manual::RunRenderWindowRebindProbe(parser.value("window-rebind-probe"), rounds);
+    // Keep the standalone first-frame gate, then verify the real workbench lifecycle.
+    const bool isWindowRebindProbe = parser.isSet("window-rebind-probe");
+    const int rebindRounds = std::max(1, parser.value("window-rebind-probe-rounds").toInt());
+    if (isWindowRebindProbe) {
+        const int gate = Manual::RunRenderWindowRebindProbe(parser.value("window-rebind-probe"), rebindRounds);
+        if (gate != 0) return gate;
     }
     // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。
     if (parser.isSet("perf-sweep")) app.setProperty("measureUiResponsiveness", true);
@@ -990,6 +999,24 @@ int main(int argc, char* argv[])
             }
         }
         window.show();
+        if (isWindowRebindProbe) {
+            app.setProperty("mvvcvtk.automation-chain", true);
+            QElapsedTimer startup;
+            startup.start();
+            QTimer probe;
+            bool passed = false;
+            QObject::connect(&probe, &QTimer::timeout, &window, [&] {
+                if (!window.GetIsReady() && window.GetFailure().isEmpty() && startup.elapsed() < 120000) return;
+                probe.stop();
+                passed = window.GetIsReady() && window.RunWorkbenchWindowRebind(rebindRounds);
+                window.close();
+            });
+            probe.start(100);
+            const int code = app.exec();
+            const int stopCode = window.GetShutdownExitCode();
+            std::cout << "WINDOW_REBIND_SHUTDOWN code=" << stopCode << std::endl;
+            return code != 0 ? code : (passed ? stopCode : 1);
+        }
         // UI 卡顿栈采样（测试钩子）：阈值来自 --ui-stall-ms，0 关闭。
         std::shared_ptr<Manual::UiStallSampler> uiStallWatch;
         {
@@ -1357,7 +1384,13 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         }
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
                         else if (!roiSourceMatrix.isEmpty()) window.RunRoiSourceMatrix(roiSourceMatrix);
-                        else if (!cropCheckMatrix.isEmpty()) window.RunCropCheckMatrix(cropCheckMatrix);
+                        else if (!cropCheckMatrix.isEmpty()) {
+                            window.RunCropCheckMatrix(cropCheckMatrix);
+                            // Keep Qt and the render windows alive while Host
+                            // finishes queued render work during shutdown.
+                            window.close();
+                            return;
+                        }
                         else if (!roiColorStates.isEmpty()) window.RunRoiColorStates(roiColorStates);
                         else if (!roiLayout.isEmpty()) window.RunRoiLayoutSweep(roiLayout);
                         else if (!roiTiersShots.isEmpty()) window.RunRoiTierModeShots(roiTiersShots);
@@ -1365,7 +1398,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!roiShapeResolution.isEmpty()) window.RunRoiShapeResolution(roiShapeResolution);
                         else if (!syncProbe.isEmpty()) window.RunSyncProbe(syncProbe);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
-                        else if (!roiControl3D.isEmpty()) window.RunRoiControl3D(roiControl3D, roiControl3DCancelOnly);
+                        else if (!roiControl3D.isEmpty()) {
+                            window.RunRoiControl3D(roiControl3D, roiControl3DCancelOnly);
+                            window.close();
+                            return;
+                        }
                         else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
@@ -1907,6 +1944,12 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         if (window.property("benchFailures").toInt() > 0) return 1;
         // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
         if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
+        if (parser.isSet("crop-check-matrix") || parser.isSet("roi-control3d")) {
+            const int stopCode = window.GetShutdownExitCode();
+            const auto* marker = parser.isSet("crop-check-matrix") ? "CROP_SHUTDOWN" : "ROI_CANCEL_SHUTDOWN";
+            std::cout << marker << " code=" << stopCode << std::endl;
+            if (stopCode != 0) return stopCode;
+        }
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }

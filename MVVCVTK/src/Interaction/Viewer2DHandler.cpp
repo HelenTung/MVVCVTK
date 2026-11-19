@@ -1,4 +1,5 @@
 #include "Interaction/Viewer2DHandler.h"
+#include "PickViewport.h"
 #include <vtkPropPicker.h>
 #include <vtkRenderer.h>
 #include <cstdint>
@@ -27,7 +28,8 @@ InteractionInternal::RouterInteractionResult Viewer2DHandler::Send(
         return result(m_isDragCrosshair);
     }
     if(m_isDragCrosshair&&e.eventKind==InteractionEventKind::PointerMove) {
-        if(!m_picker||!m_renderer||!m_picker->Pick(e.x,e.y,0,m_renderer))return result(false);
+        if (!m_picker || !InteractionInternal::IsPickViewportReady(m_renderer)
+            || !m_picker->Pick(e.x,e.y,0,m_renderer)) return result(false);
         const auto* p=m_picker->GetPickPosition();if(!p||!m_modelPort->GetPointVisible({p[0],p[1],p[2]}))return result(false);
         const int axis=e.vizMode==VizMode::SliceTop_down?2:e.vizMode==VizMode::SliceFront_back?1:0;
         return result(m_slicePort->SetCursorWorld({p[0],p[1],p[2]},axis)&&m_updatePort->SetRenderNeeded());

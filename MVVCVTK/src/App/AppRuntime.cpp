@@ -1,3 +1,5 @@
+#include "../Render/Internal/VtkErrorEvent.h"
+#include "../Render/Internal/VtkRuntimeOutputWindow.h"
 #include "AppRuntime.h"
 #include "Data/DataPayloads.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
@@ -185,6 +187,7 @@ AppRuntime::AppRuntime(AppServiceArgs args)
     , m_setLoadCancelled(std::move(args.setLoadCancelled))
     , m_onWorkAvailable(std::move(args.onWorkAvailable))
 {
+    RenderInternal::InstallVtkStderrForWin32Default();
     m_taskExecutor = args.taskExecutor
         ? std::move(args.taskExecutor)
         : CreateAppTaskExecutor(std::move(args.workerStart), m_onWorkAvailable);
@@ -3640,7 +3643,8 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 auto window=m_renderWindow;
                 auto* generic=vtkGenericOpenGLRenderWindow::SafeDownCast(window);
                 if (!window || window->CheckInRenderStatus() || (!window->GetDoubleBuffer() && !window->GetOffScreenRendering())
-                    || (generic && !generic->GetReadyForRendering()))
+                    || (generic && (!generic->GetReadyForRendering()
+                        || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0)))
                     throw std::runtime_error("Candidate render context is unavailable.");
                 struct RenderWatch final {
                     vtkSmartPointer<vtkRenderWindow> window;
@@ -3658,10 +3662,13 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 watch.window=window;watch.swapBuffers=window->GetSwapBuffers();
                 watch.callback=vtkSmartPointer<vtkCallbackCommand>::New();
                 watch.callback->SetClientData(&watch);
-                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void*) {
+                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void* message) {
                     auto& value=*static_cast<RenderWatch*>(data);
                     if(event==vtkCommand::EndEvent)value.ended=true;
-                    if(event==vtkCommand::ErrorEvent)value.failed=true;
+                    if (event == vtkCommand::ErrorEvent) {
+                        value.failed = true;
+                        RenderInternal::ForwardVtkErrorEvent(message);
+                    }
                 });
                 watch.endTag=window->AddObserver(vtkCommand::EndEvent,watch.callback);
                 watch.errorTag=window->AddObserver(vtkCommand::ErrorEvent,watch.callback);

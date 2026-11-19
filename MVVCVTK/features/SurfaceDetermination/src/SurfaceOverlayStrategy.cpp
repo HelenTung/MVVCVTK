@@ -149,6 +149,7 @@ SurfaceContourOverlayStrategy::SurfaceContourOverlayStrategy()
     : m_actor(vtkSmartPointer<vtkActor>::New())
     , m_mapper(vtkSmartPointer<vtkPolyDataMapper>::New())
 {
+    m_mapper->SetInputData(vtkSmartPointer<vtkPolyData>::New());
     m_mapper->ScalarVisibilityOff();
     // 与切片图像共面：线偏移拉向相机，避免深度竞争造成闪烁或断续。
     m_mapper->SetResolveCoincidentTopologyToPolygonOffset();
@@ -196,6 +197,7 @@ SurfaceSliceOverlayStrategy::SurfaceSliceOverlayStrategy(
     }
     m_plane->SetNormal(m_normalModel.data());
     m_cutter->SetCutFunction(m_plane);
+    m_cutter->SetInputData(vtkSmartPointer<vtkPolyData>::New());
     m_cutter->GenerateTrianglesOff();
     m_mapper->SetInputConnection(m_cutter->GetOutputPort());
     m_mapper->ScalarVisibilityOff();
@@ -213,8 +215,11 @@ void SurfaceSliceOverlayStrategy::SetInputData(
     vtkSmartPointer<vtkDataObject> data)
 {
     auto* surface = vtkPolyData::SafeDownCast(data);
-    if (!surface) return;
-    m_cutter->SetInputData(surface);
+    if (surface) {
+        m_cutter->SetInputData(surface);
+    } else {
+        m_cutter->SetInputData(vtkSmartPointer<vtkPolyData>::New());
+    }
 }
 void SurfaceSliceOverlayStrategy::SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,
     std::size_t capacity,std::function<void()> requestFrame)
@@ -239,7 +244,7 @@ void SurfaceSliceOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> re
 void SurfaceSliceOverlayStrategy::SetOverlayState(
     const FeatureOverlayState& state)
 {
-    (void)SliceContourPlane::SetPlane(*m_plane,state.cursor,m_normalModel,state.modelToWorld);
+    if (!SliceContourPlane::SetPlane(*m_plane, state.cursor, m_normalModel, state.modelToWorld)) return;
     Set3DPropsTransform(state.modelToWorld);
     m_stream.SetState(state);
 }

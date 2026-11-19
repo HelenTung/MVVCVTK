@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "Render/Support/SpatialMeshView.h"
 #include <vtkRenderWindow.h>
 #include <vtkProperty.h>
@@ -94,7 +95,7 @@ void CheckPendingNotificationReentry()
         "reentry neither resubmits nor loses the prepared page");
 }
 }
-int main(int argc,char** argv)
+static int Run(int argc, char** argv)
 {
     try {
         if(argc==2&&std::string(argv[1])=="pending-reentry") {CheckPendingNotificationReentry();return 0;}
@@ -184,4 +185,9 @@ int main(int argc,char** argv)
         view.DetachRenderer();renderer->RemoveActor(view.GetActor());
         std::cout<<"Spatial view: camera reuse, viewport resize, exact capacity, scoped picking, slice worker and replacement passed\n";return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
+}
+
+int main(int argc, char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

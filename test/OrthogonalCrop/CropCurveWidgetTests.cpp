@@ -1,4 +1,8 @@
+#include "../TestDataPort.h"
+#include "Interaction/CropBoxWidget.h"
+#include "Interaction/CropBridge.h"
 #include "Interaction/CropCurveWidget.h"
+#include "Interaction/CropPlaneWidget.h"
 #include "Algorithms/CropGeometry.h"
 #include "Render/CropCylinderVisual.h"
 #include <vtkCellArray.h>
@@ -10,6 +14,7 @@
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
 #include <vtkProperty.h>
+#include <vtkPropCollection.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkPointData.h>
@@ -17,6 +22,7 @@
 #include <vtkNew.h>
 #include <vtkHandleRepresentation.h>
 #include <vtkHandleWidget.h>
+#include <vtkImageData.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
@@ -25,13 +31,215 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <utility>
 #include <vector>
+
+
+namespace {
+
+struct WidgetHost {
+    vtkNew<vtkRenderWindow> window;
+    vtkNew<vtkRenderer> renderer;
+    vtkNew<vtkRenderWindowInteractor> interactor;
+
+    explicit WidgetHost(bool hasRenderer = true)
+    {
+        window->SetOffScreenRendering(true);
+        window->SetSize(128, 128);
+        interactor->SetRenderWindow(window);
+        interactor->SetInteractorStyle(nullptr);
+        interactor->EnableRenderOff();
+        interactor->SetEventPosition(64, 64);
+        if (hasRenderer) window->AddRenderer(renderer);
+    }
+
+    bool IsClean() const
+    {
+        constexpr unsigned long events[] = {
+            vtkCommand::MouseMoveEvent, vtkCommand::LeftButtonPressEvent,
+            vtkCommand::LeftButtonReleaseEvent, vtkCommand::MiddleButtonPressEvent,
+            vtkCommand::MiddleButtonReleaseEvent, vtkCommand::RightButtonPressEvent,
+            vtkCommand::RightButtonReleaseEvent, vtkCommand::CharEvent,
+            vtkCommand::DeleteEvent, vtkCommand::KeyPressEvent, vtkCommand::KeyReleaseEvent
+        };
+        return renderer->GetViewProps()->GetNumberOfItems() == 0
+            && std::none_of(std::begin(events), std::end(events),
+                [&](unsigned long event) { return interactor->HasObserver(event) != 0; });
+    }
+
+    std::size_t ObserverCount() const
+    {
+        vtkNew<vtkCallbackCommand> marker;
+        const auto last = interactor->AddObserver(vtkCommand::UserEvent, marker);
+        std::size_t count = 0;
+        for (unsigned long tag = 1; tag < last; ++tag) if (interactor->GetCommand(tag)) ++count;
+        interactor->RemoveObserver(last);
+        return count;
+    }
+
+    bool HasWidget(int propCount) const
+    {
+        return renderer->GetViewProps()->GetNumberOfItems() == propCount
+            && interactor->HasObserver(vtkCommand::MouseMoveEvent);
+    }
+};
+
+constexpr std::array<double, 6> widgetBounds{-1, 1, -1, 1, -1, 1};
+
+template <typename Widget, typename Check>
+void CheckWidgetRebind(int propCount, const Check& check)
+{
+    WidgetHost first;
+    WidgetHost second;
+    WidgetHost replacement(false);
+    {
+        Widget widget;
+        widget.SetReferenceWorldBounds(widgetBounds);
+        check(widget.SetInteractor(first.interactor, first.renderer) && widget.SetEnabled(true)
+            && first.HasWidget(propCount), "box/plane installs its representation, X-ray actors and observers");
+        check(widget.SetEnabled(false) && first.IsClean(), "disable removes all hosted props and observers");
+        check(widget.SetInteractor(second.interactor, second.renderer) && widget.SetEnabled(true)
+            && first.IsClean() && second.HasWidget(propCount), "rebind moves props and observers to the new host");
+        check(!widget.SetInteractor(replacement.interactor, replacement.renderer) && !widget.GetEnabled()
+            && first.IsClean() && second.IsClean() && replacement.IsClean(),
+            "missing replacement renderer leaves both hosts clean and reports failure");
+        replacement.window->AddRenderer(replacement.renderer);
+        check(widget.SetInteractor(replacement.interactor, replacement.renderer) && widget.GetEnabled()
+            && second.IsClean() && replacement.HasWidget(propCount),
+            "retry of the same interactor enables once its renderer exists");
+        check(widget.SetInteractor(replacement.interactor, replacement.renderer) && replacement.HasWidget(propCount),
+            "same-host rebind does not duplicate props or observers");
+    }
+    check(first.IsClean() && second.IsClean() && replacement.IsClean(),
+        "destruction unbinds the active box/plane and leaves no hosted props or observers");
+}
+
+template <typename Check>
+void CheckWidgetSwitch(const Check& check)
+{
+    WidgetHost host;
+    {
+        CropBoxWidget box;
+        CropPlaneWidget plane;
+        box.SetReferenceWorldBounds(widgetBounds);
+        plane.SetReferenceWorldBounds(widgetBounds);
+        check(box.SetInteractor(host.interactor, host.renderer) && plane.SetInteractor(host.interactor, host.renderer)
+            && box.SetEnabled(true) && host.HasWidget(8), "same-host box starts with its own actors");
+        check(box.SetEnabled(false) && host.IsClean()
+            && plane.SetEnabled(true) && host.HasWidget(7), "switch from box to plane retires the box");
+        check(plane.SetEnabled(false) && host.IsClean()
+            && box.SetEnabled(true) && host.HasWidget(8), "switch from plane to box retires the plane");
+    }
+    check(host.IsClean(), "same-host switch leaves no props or observers after destruction");
+}
+
+class WidgetViewPort final : public FeatureViewService {
+public:
+    explicit WidgetViewPort(DataRevisionRef revision) : m_stamp{revision} {}
+
+    bool SetInteracting(const InteractionSource&, bool) override { return true; }
+    std::optional<std::array<double, 16>> GetModelToWorld() const override
+    {
+        return CropAlgorithm::GetIdentityMatrix();
+    }
+    std::optional<std::array<double, 3>> GetWorldPosition(
+        const std::array<double, 3>& point) const override { return point; }
+    std::optional<RenderInputStamp> GetRenderInputStamp() const override { return m_stamp; }
+    bool AttachRenderEffect(std::shared_ptr<RenderEffect> effect) override
+    {
+        if (!effect || m_effect) return false;
+        m_effect = std::move(effect);
+        return true;
+    }
+    bool DetachRenderEffect(const RenderEffect* effect) override
+    {
+        if (m_effect.get() != effect) return false;
+        m_effect.reset();
+        return true;
+    }
+    bool SetRenderNeeded() override { return true; }
+
+private:
+    RenderInputStamp m_stamp;
+    std::shared_ptr<RenderEffect> m_effect;
+};
+
+template <typename Check>
+void CheckBridgeRebindRollback(const Check& check)
+{
+    for (const auto selectShape : { &CropBridge::SwitchCropBox,
+             &CropBridge::SwitchCropPlane, &CropBridge::SwitchCropSphere }) {
+        WidgetHost oldHost;
+        WidgetHost replacement(false);
+        TestDataPort data;
+        vtkNew<vtkImageData> image;
+        image->SetDimensions(4, 4, 4);
+        image->AllocateScalars(VTK_FLOAT, 1);
+        image->GetPointData()->GetScalars()->FillComponent(0, 1.0);
+        const auto view = data.SetPrimaryImage(image);
+        check(bool(view), "crop bridge has a valid image for the rebind test");
+        if (!view) continue;
+
+        CropInputSnapshot input;
+        input.graph = view->graph;
+        input.binding = view->binding;
+        input.data = view->data;
+        input.inputModelBounds = {0, 3, 0, 3, 0, 3};
+        input.image = view;
+        const auto service = std::make_shared<WidgetViewPort>(input.data->self);
+        CropViewRequest initial{oldHost.interactor, oldHost.renderer, service, {service}};
+        CropViewRequest next{replacement.interactor, replacement.renderer, service, {service}};
+        CropBridge bridge;
+        const bool started = bridge.StartView(initial, std::move(input)) && (bridge.*selectShape)();
+        const auto propCount = oldHost.renderer->GetViewProps()->GetNumberOfItems();
+        const auto effect = bridge.GetViewEffect(service.get());
+        check(started && effect && propCount > 0 && oldHost.HasWidget(propCount),
+            "crop bridge starts with an active widget in the original host");
+        check(!bridge.StartView(next) && bridge.GetCropActive() && bridge.GetCropBound()
+            && bridge.GetViewEffect(service.get()) == effect && oldHost.HasWidget(propCount)
+            && replacement.IsClean(), "failed bridge rebind restores the original widget and effect binding");
+
+        replacement.window->AddRenderer(replacement.renderer);
+        check(bridge.StartView(next) && oldHost.IsClean() && replacement.HasWidget(propCount),
+            "bridge rebind can retry after the replacement renderer is installed");
+        const auto observerCount = replacement.ObserverCount();
+        vtkNew<vtkRenderer> sibling;
+        replacement.window->AddRenderer(sibling);
+        replacement.renderer->SetViewport(0, 0, 0.5, 1);
+        sibling->SetViewport(0.5, 0, 1, 1);
+        replacement.interactor->SetEventPosition(16, 16); // The pointer stays over the original renderer.
+        auto sameWindow = next;
+        sameWindow.renderer = sibling;
+        InteractionEvent press;
+        press.eventKind = InteractionEventKind::PrimaryPress;
+        bridge.SendWidgetInput(press);
+        check(bridge.StartView(sameWindow) && !bridge.GetInputGestureActive()
+            && replacement.renderer->GetViewProps()->GetNumberOfItems() == 0
+            && sibling->GetViewProps()->GetNumberOfItems() == propCount
+            && replacement.interactor->HasObserver(vtkCommand::MouseMoveEvent)
+            && replacement.ObserverCount() == observerCount,
+            "same-window switch installs the active representation and X-ray props on the requested renderer");
+        check(bridge.StartView(next) && replacement.HasWidget(propCount)
+            && sibling->GetViewProps()->GetNumberOfItems() == 0
+            && replacement.ObserverCount() == observerCount,
+            "same-window switch back retires the sibling renderer props");
+        check(bridge.ClearBindings() && oldHost.IsClean() && replacement.IsClean(),
+            "bridge cleanup releases both widget hosts after a rollback and retry");
+    }
+}
+
+} // namespace
 
 int GetCropCurveWidgetFailures()
 {
     using P=CropVectorDouble3Array;
     int failures=0;const auto check=[&](bool value,const char* message){if(!value){++failures;std::cerr<<"Curve widget: "<<message<<'\n';}};
+    CheckWidgetRebind<CropBoxWidget>(8, check);
+    CheckWidgetRebind<CropPlaneWidget>(7, check);
+    CheckWidgetSwitch(check);
+    CheckBridgeRebindRollback(check);
     const CropMatrixDouble16Array matrix{-2,.3,0,5, 0,3,.2,-2, 0,0,.5,1, 0,0,0,1};
     const auto world=[&](const P& p){P result{};for(int i=0;i<3;++i)result[i]=matrix[i*4]*p[0]+matrix[i*4+1]*p[1]+matrix[i*4+2]*p[2]+matrix[i*4+3];return result;};
     const auto near=[](const P& a,const P& b){for(int i=0;i<3;++i)if(std::abs(a[i]-b[i])>1e-11)return false;return true;};

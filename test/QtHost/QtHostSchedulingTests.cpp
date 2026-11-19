@@ -1,4 +1,5 @@
 // 测试用途：验证宿主驱动的更新与渲染调度、隐藏视图恢复和延迟绘制。
+#include "../VtkTestDiagnostics.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/HostFeature.h"
 #include "Manual/Support/QtOwnerTaskQueue.h"
@@ -636,11 +637,16 @@ bool TestScheduling()
 }
 } // namespace
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
     QApplication app(argc, argv);
     const bool valid = TestScheduling();
     std::cout << (valid ? "PASS" : "FAIL") << ": Qt HostDriven scheduling\n";
     return valid ? 0 : 1;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

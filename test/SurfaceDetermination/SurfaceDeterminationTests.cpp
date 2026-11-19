@@ -1,4 +1,5 @@
 // 测试用途：调度表面确定的算法、几何、显示与生命周期回归。
+#include "../VtkTestDiagnostics.h"
 #include "SurfaceDeterminationTestCases.h"
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceDeterminationTestSupport.h"
@@ -38,7 +39,7 @@ int GetSuiteFailCount(const std::string_view suite)
 
 } // namespace
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     if (argc == 2 && std::string_view(argv[1]) == "shared-histogram")
         return GetSharedHistogramFailCount();
@@ -97,4 +98,9 @@ int main(int argc, char* argv[])
     std::cout << "SurfaceDetermination suite=" << suite
         << " failures=" << failureCount << '\n';
     return failureCount == 0 ? 0 : 1;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

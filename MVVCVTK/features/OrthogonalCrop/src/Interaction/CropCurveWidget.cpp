@@ -1,4 +1,5 @@
 #include "Interaction/CropCurveWidget.h"
+#include "Interaction/CropWidgetTarget.h"
 #include "Data/RoiTypes.h"
 #include "FeatureSupport/WidgetBindings.h"
 #include "FeatureSupport/RoutedWidgets.h"
@@ -72,7 +73,7 @@ public:
         });
         mouseObserver=vtkSmartPointer<vtkCallbackCommand>::New();mouseObserver->SetClientData(this);
         mouseObserver->SetCallback([](vtkObject*,unsigned long event,void* data,void*) {
-            auto& self=*static_cast<Impl*>(data);self.OnMouse(event);
+            auto& self=*static_cast<Impl*>(data);if (!self.preparing) self.OnMouse(event);
         });
         for(std::size_t i=0;i<handles.size();++i) {
             auto& handle=handles[i];handle.owner=this;handle.index=i;
@@ -88,7 +89,7 @@ public:
             handle.observer->SetCallback([](vtkObject*,unsigned long event,void* data,void*) {
                 if(!data)return;
                 auto& handle=*static_cast<Handle*>(data);
-                if(handle.owner)handle.owner->OnEvent(handle.index,event);
+                if(handle.owner && !handle.owner->preparing)handle.owner->OnEvent(handle.index,event);
             });
             const std::array<unsigned long,3> events{vtkCommand::StartInteractionEvent,vtkCommand::InteractionEvent,vtkCommand::EndInteractionEvent};
             for(int event=0;event<3;++event)handle.tags[event]=handle.widget->AddObserver(events[event],handle.observer);
@@ -142,7 +143,7 @@ public:
         Sync();return true;
     }
     bool SetEnabled(bool value) {
-        if(value&&(!ready||!interactor||!renderer))return false;
+        if(value&&(!ready||!IsCropWidgetTarget(interactor,renderer)))return false;
         enabled=false;active=-1;hovered=-1;hover=false;
         for(auto& handle:handles)handle.widget->Off();
         sphereVisual.DetachRenderer();sphereVisual.SetVisible(false);cylinderVisual.DetachRenderer();cylinderVisual.SetVisible(false);
@@ -158,6 +159,18 @@ public:
         leaveTag=interactor->AddObserver(vtkCommand::LeaveEvent,mouseObserver,.6f);
         const auto count=operation.geometryType==CropShape::Sphere?2:5;
         for(int i=0;i<count;++i)handles[i].widget->On();
+        if (!IsCropWidgetTarget(interactor, renderer) || !renderer->HasViewProp(text)) {
+            (void)SetEnabled(false);
+            return false;
+        }
+        for (int i = 0; i < count; ++i) {
+            const auto& handle = handles[i];
+            if (!handle.widget->GetEnabled() || handle.representation->GetRenderer() != renderer.GetPointer()
+                || !renderer->HasViewProp(handle.representation)) {
+                (void)SetEnabled(false);
+                return false;
+            }
+        }
         SyncView();
         return true;
     }
@@ -181,6 +194,11 @@ public:
 
         }
     }
+    void SetHandleEvents(std::size_t index, bool enabledForHandle)
+    {
+        handleEvents[index] = enabledForHandle;
+        handles[index].widget->SetProcessEvents(enabledForHandle && !preparing);
+    }
     void SyncView() {
         if(!enabled)return;
         if(operation.geometryType==CropShape::Cylinder){
@@ -199,11 +217,11 @@ public:
                     P world{};handles[i].representation->GetWorldPosition(world.data());
                     renderer->SetWorldPoint(world[0],world[1],world[2],1);renderer->WorldToDisplay();const auto* d=renderer->GetDisplayPoint();
                     const bool separate=i<2||std::all_of(display.begin(),display.end(),[&](const P& p){return std::hypot(d[0]-p[0],d[1]-p[1])>=16;});
-                    handles[i].representation->SetVisibility(separate);handles[i].widget->SetProcessEvents(separate);
+                    handles[i].representation->SetVisibility(separate);SetHandleEvents(i, separate);
                     if(separate)display.push_back({d[0],d[1],d[2]});
                 }
                 const bool rotationAvailable=UpdateRotationHandle();
-                handles[4].representation->SetVisibility(rotationAvailable);handles[4].widget->SetProcessEvents(rotationAvailable);
+                handles[4].representation->SetVisibility(rotationAvailable);SetHandleEvents(4, rotationAvailable);
             }
             return;
         }
@@ -391,6 +409,8 @@ public:
     vtkSmartPointer<vtkCallbackCommand> viewObserver,mouseObserver;
     vtkSmartPointer<vtkTextActor> text;
     std::array<Handle,5> handles;
+    std::array<bool,5> handleEvents{true, true, true, true, true};
+    bool preparing = false;
     std::function<void(CropInteractionPhase)> callback;
     std::function<bool()> gate;
     std::function<void()> renderCallback;
@@ -399,6 +419,52 @@ public:
 CropCurveWidget::CropCurveWidget():m_impl(std::make_unique<Impl>()){}
 CropCurveWidget::~CropCurveWidget()=default;
 void CropCurveWidget::SetContext(vtkRenderWindowInteractor* interactor,vtkRenderer* renderer){m_impl->SetContext(interactor,renderer);}
+bool CropCurveWidget::PrepareContext(CropCurveWidget& staged, vtkRenderWindowInteractor* interactor, vtkRenderer* renderer) const
+{
+    if (!IsCropWidgetTarget(interactor, renderer)) return false;
+    auto& next = *staged.m_impl;
+    next.preparing = true;
+    for (auto& handle : next.handles) {
+        handle.widget->ManagesCursorOff();
+        handle.widget->ProcessEventsOff();
+    }
+    next.operation = m_impl->operation;
+    next.ready = m_impl->ready;
+    next.modelToWorld->DeepCopy(m_impl->modelToWorld);
+    next.worldToModel->DeepCopy(m_impl->worldToModel);
+    next.radial = m_impl->radial;
+    next.rotationOffset = m_impl->rotationOffset;
+    next.rotationLength = m_impl->rotationLength;
+    next.hasRadial = m_impl->hasRadial;
+    if (next.ready && next.operation.geometryType == CropShape::Sphere) {
+        next.sphereVisual.SetRadiusHandleDirection(
+            Add(m_impl->sphereVisual.GetRadiusHandle(), next.operation.centerInInputModel, -1));
+    }
+    staged.SetContext(interactor, renderer);
+    if (GetEnabled() && !staged.SetEnabled(true)) return false;
+    next.callback = m_impl->callback;
+    next.gate = m_impl->gate;
+    next.renderCallback = m_impl->renderCallback;
+    return true;
+}
+
+void CropCurveWidget::CommitContext(CropCurveWidget& staged) noexcept
+{
+    m_impl.swap(staged.m_impl);
+    if (staged.m_impl->enabled && staged.m_impl->handles[0].widget->GetInteractor()) {
+        static_cast<FeatureSupport::RoutedHandleWidget*>(
+            staged.m_impl->handles[0].widget.GetPointer())->ReleaseInputFocus();
+    }
+    staged.m_impl->callback = nullptr;
+    staged.m_impl->renderCallback = nullptr;
+    staged.m_impl->gate = nullptr;
+    m_impl->preparing = false;
+    for (std::size_t i = 0; i < m_impl->handles.size(); ++i) {
+        m_impl->handles[i].widget->SetManagesCursor(staged.m_impl->handles[i].widget->GetManagesCursor());
+        m_impl->handles[i].widget->SetProcessEvents(m_impl->handleEvents[i]);
+    }
+}
+
 bool CropCurveWidget::SetGeometry(CropOpItem operation,const CropMatrixDouble16Array& matrix){return m_impl->SetGeometry(std::move(operation),matrix);}
 CropOpItem CropCurveWidget::GetGeometry() const{return m_impl->operation;}
 void CropCurveWidget::SetCallback(std::function<void(CropInteractionPhase)> callback){m_impl->callback=std::move(callback);}

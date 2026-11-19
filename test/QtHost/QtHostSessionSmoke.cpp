@@ -1,4 +1,5 @@
 // 测试用途：验证完整 Qt 宿主会话的数据、交互、渲染和停止基础流程。
+#include "../VtkTestDiagnostics.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostCommandRouter.h"
@@ -2274,6 +2275,8 @@ bool BuildSceneCameraTest()
         && getCameraEqual(*peerBefore->camera, *peerAfterCamera->camera);
 
     auto replacementWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    // The ready probe represents a laid-out Qt viewport after the rebind.
+    replacementWindow->SetSize(renderWindow->GetSize());
     auto replacementInteractor =
         vtkSmartPointer<RenderProbeInteractor>::New();
     replacementWindow->SetInteractor(replacementInteractor);
@@ -5098,7 +5101,7 @@ private:
 
 } // namespace
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     // QVTK surface 格式必须早于 QApplication，和接入指南的构建链保持一致。
     QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
@@ -5240,4 +5243,9 @@ int main(int argc, char* argv[])
     const int appResult = app.exec();
     smoke.StopHost();
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

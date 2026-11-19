@@ -2820,10 +2820,23 @@ public:
             CancelDrawing(true);(void)SetProjection();return {true,true,true};
         }
         if(event.phase!=InputPhase::Begin && event.phase!=InputPhase::Update && event.phase!=InputPhase::End)return {};
-        const auto input=m_views->GetInputView({event.viewId});if(!input || !input->renderer)return {};
+        const auto input = m_views->GetInputView({event.viewId});
+        auto* renderer = input ? input->renderer : nullptr;
+        const auto* size = renderer && renderer->GetRenderWindow() ? renderer->GetSize() : nullptr;
+        if (!size || size[0] <= 0 || size[1] <= 0) {
+            if (event.phase == InputPhase::End && m_drawView == event.viewId) {
+                CancelDrawing(true);
+                return {true, true, true};
+            }
+            return {};
+        }
         if(!GetLeaseReady(event.viewId))return {};
         const auto port=m_views->GetFeaturePort(event.viewId);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
         if(!stamp || stamp->dataRevision!=m_request.definition.source)return {};
+        if (event.phase == InputPhase::Begin) {
+            const auto matrix = port->GetModelToWorld();
+            if (!matrix || !GetMatrixValid(*matrix)) return {};
+        }
         const bool slice=input->view.role==HostRenderViewRole::TopDownSlice || input->view.role==HostRenderViewRole::FrontBackSlice || input->view.role==HostRenderViewRole::LeftRightSlice;
         const bool planarShape=*m_drawing==RoiDrawingMode::SliceRectangle || *m_drawing==RoiDrawingMode::SliceEllipse || *m_drawing==RoiDrawingMode::SliceCircle;
         const bool edits=*m_drawing==RoiDrawingMode::EditControlPoint;

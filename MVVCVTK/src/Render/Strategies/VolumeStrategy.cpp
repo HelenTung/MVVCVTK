@@ -1,5 +1,6 @@
 #include "VolumeStrategy.h"
 #include "Render/Internal/VolumeLodController.h"
+#include "../Internal/VtkRuntimeOutputWindow.h"
 #include <vtkAbstractMapper.h>
 #include <vtkCommand.h>
 #include <vtkDataArray.h>
@@ -182,8 +183,9 @@ protected:
         if (!isGpuReady) {
             constexpr char message[] = "The volume GPU admission failed; render deferred.";
             if (renderer && renderer->GetRenderWindow()) {
-                renderer->GetRenderWindow()->InvokeEvent(
-                    vtkCommand::ErrorEvent, const_cast<char*>(message));
+                // Report the frame outcome to the window and the diagnostic
+                // exactly once from the mapper.
+                renderer->GetRenderWindow()->InvokeEvent(vtkCommand::ErrorEvent);
             }
             vtkErrorMacro(<< message);
             return;
@@ -378,6 +380,7 @@ VolumeStrategy::VolumeStrategy(
     std::shared_ptr<RenderStrategyServices> services)
     : m_asyncState(std::make_shared<AsyncState>())
 {
+    RenderInternal::InstallVtkStderrForWin32Default();
     m_isHostDriven = services && services->isHostDriven;
     if (services && services->resources) {
         m_resources = services->resources;

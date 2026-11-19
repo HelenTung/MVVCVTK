@@ -12,6 +12,10 @@
 #include "Render/Contracts/OverlayService.h"
 
 #include <vtkCubeSource.h>
+#include <vtkBoxRepresentation.h>
+#include <vtkMatrix4x4.h>
+#include <vtkPropCollection.h>
+#include <vtkTransform.h>
 #include <vtkImageData.h>
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
@@ -249,12 +253,25 @@ bool SendShaderCommit(
 }
 
 namespace {
+class FocusInteractor final : public vtkRenderWindowInteractor {
+public:
+    static FocusInteractor* New()
+    {
+        auto* interactor = new FocusInteractor;
+        interactor->InitializeObjectBase();
+        return interactor;
+    }
+    vtkTypeMacro(FocusInteractor, vtkRenderWindowInteractor);
+    using vtkRenderWindowInteractor::GrabFocus;
+    using vtkRenderWindowInteractor::ReleaseFocus;
+};
+
 struct Fixture final {
     TestDataPort data;
     vtkSmartPointer<vtkImageData> image=vtkSmartPointer<vtkImageData>::New();
     vtkSmartPointer<vtkRenderer> renderer=vtkSmartPointer<vtkRenderer>::New();
     vtkSmartPointer<vtkRenderWindow> window=vtkSmartPointer<vtkRenderWindow>::New();
-    vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
+    vtkSmartPointer<FocusInteractor> interactor=vtkSmartPointer<FocusInteractor>::New();
     enum class LeaseMode { None, Internal, RequiredEmpty, RequiredExpired };
     CropInputSnapshot input;
     std::shared_ptr<CropServiceStub> service;
@@ -513,6 +530,132 @@ bool GetExitAndRebind() {
     if(!Check(f.bridge.GetHistory().appliedHead==history.appliedHead&&f.bridge.GetHistory().totalNodeCount==history.totalNodeCount,
         "view detach destroyed the document"))return false;
     return Check(f.bridge.StartView(blockedView)&&Flush(f.bridge,f.window),"detached document did not replay history");
+}
+
+bool GetWidgetRebindTransaction(bool shaderRebind)
+{
+    Fixture f;
+    if (!f.ready || !f.bridge.SwitchCropBox() || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)) return false;
+    if (shaderRebind) {
+        const auto initial = Append(f.bridge, f.bridge.GetHistory().rootNodeId);
+        if (!initial || !Flush(f.bridge, f.window)) return false;
+    }
+    const auto effect = f.bridge.GetViewEffect(f.service.get());
+    const auto revision = f.service->GetEffectStateInternal().activeRevision;
+    const auto applied = f.bridge.GetHistory().appliedHead;
+
+    vtkNew<vtkRenderer> nextRenderer;
+    const auto service = shaderRebind
+        ? std::make_shared<CropServiceStub>(RenderInputStamp{f.input.data->self}, nextRenderer)
+        : f.service;
+    auto next = f.view;
+    next.renderer = nextRenderer;
+    next.referenceService = service;
+    next.targetServices = {service};
+
+    InteractionEvent press;
+    press.eventKind = InteractionEventKind::PrimaryPress;
+    f.bridge.SendWidgetInput(press);
+    if (!SendWidgetInput(f.renderer, f.interactor, 12, false)
+        || !f.bridge.GetInputGestureActive() || !f.service->GetIsInteracting()) return false;
+
+    std::vector<vtkProp*> originalProps;
+    vtkSmartPointer<vtkBoxRepresentation> box;
+    auto* props = f.renderer->GetViewProps();
+    props->InitTraversal();
+    while (auto* prop = props->GetNextProp()) {
+        originalProps.push_back(prop);
+        if (auto* candidate = vtkBoxRepresentation::SafeDownCast(prop)) box = candidate;
+    }
+    if (!box) return false;
+    vtkNew<vtkTransform> pose;
+    box->GetTransform(pose);
+    std::array<double, 16> oldPose;
+    vtkMatrix4x4::DeepCopy(oldPose.data(), pose->GetMatrix());
+
+    int focused = 0, ordinary = 0;
+    vtkNew<vtkCallbackCommand> focus, observer;
+    focus->SetClientData(&focused);
+    observer->SetClientData(&ordinary);
+    const auto count = [](vtkObject*, unsigned long, void* data, void*) { ++*static_cast<int*>(data); };
+    focus->SetCallback(count);
+    observer->SetCallback(count);
+    const auto focusTag = f.interactor->AddObserver(vtkCommand::UserEvent, focus);
+    const auto ordinaryTag = f.interactor->AddObserver(vtkCommand::UserEvent, observer);
+    f.interactor->GrabFocus(focus);
+    const auto checkOld = [&] {
+        f.interactor->InvokeEvent(vtkCommand::UserEvent);
+        vtkNew<vtkTransform> current;
+        box->GetTransform(current);
+        return ordinary == 0 && focused > 0 && f.bridge.GetInputGestureActive()
+            && f.service->GetIsInteracting() && f.bridge.GetHistory().appliedHead == applied
+            && f.bridge.GetViewEffect(f.service.get()) == effect
+            && f.service->GetEffectStateInternal().activeRevision == revision
+            && props->GetNumberOfItems() == static_cast<int>(originalProps.size())
+            && std::all_of(originalProps.begin(), originalProps.end(),
+                [&](vtkProp* prop) {return f.renderer->HasViewProp(prop);})
+            && std::equal(oldPose.begin(), oldPose.end(), current->GetMatrix()->GetData());
+    };
+
+    const bool preflight = !f.bridge.StartView(next) && checkOld();
+    f.window->AddRenderer(nextRenderer);
+    f.renderer->SetViewport(0, 0, 0.5, 1);
+    nextRenderer->SetViewport(0.5, 0, 1, 1);
+    bool accepted = !shaderRebind || f.bridge.StartView(next);
+    if (shaderRebind && accepted) {
+        for (int frame = 0; frame < 40 && service->GetEffectStateInternal().status != RenderInternal::EffectStatus::Ready; ++frame)
+            f.window->Render();
+        accepted = service->GetEffectStateInternal().status == RenderInternal::EffectStatus::Ready;
+    }
+
+    // Fail after the renderer has accepted at least one candidate prop. The
+    // candidate used a valid explicit renderer when preparation began.
+    struct Injection {
+        vtkRenderer* renderer;
+        int baseline;
+        bool fired = false;
+    } injection{nextRenderer, nextRenderer->GetViewProps()->GetNumberOfItems()};
+    vtkNew<vtkCallbackCommand> reject;
+    reject->SetClientData(&injection);
+    reject->SetCallback([](vtkObject* caller, unsigned long, void* data, void*) {
+        auto& state = *static_cast<Injection*>(data);
+        auto* props = vtkPropCollection::SafeDownCast(caller);
+        const int count = props->GetNumberOfItems();
+        if (!state.fired && count > state.baseline
+            && vtkBoxRepresentation::SafeDownCast(props->GetItemAsObject(count - 1))) {
+            state.fired = true;
+            state.renderer->InteractiveOff();
+        }
+    });
+    const auto rejectTag = nextRenderer->GetViewProps()->AddObserver(vtkCommand::ModifiedEvent, reject);
+    const bool rejected = accepted && !(shaderRebind ? f.bridge.SendShaderCommit() : f.bridge.StartView(next));
+    nextRenderer->GetViewProps()->RemoveObserver(rejectTag);
+    const bool rolledBack = rejected && injection.fired && checkOld()
+        && nextRenderer->GetViewProps()->GetNumberOfItems() == injection.baseline
+        && !f.bridge.GetShaderTickNeeded() && (!shaderRebind || !f.bridge.GetViewEffect(service.get()));
+
+    f.interactor->ReleaseFocus();
+    nextRenderer->InteractiveOn();
+    // The original native gesture must still complete through the same observers.
+    f.interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+    const bool continued = f.bridge.GetShaderTickNeeded() && Flush(f.bridge, f.window)
+        && f.bridge.GetHistory().appliedHead != applied && !f.bridge.GetInputGestureActive();
+    f.bridge.SendWidgetInput(press);
+    ordinary = 0;
+    f.interactor->GrabFocus(focus);
+    const bool retried = f.bridge.StartView(next) && (!shaderRebind || Flush(f.bridge, f.window))
+        && f.renderer->GetViewProps()->GetNumberOfItems() < static_cast<int>(originalProps.size())
+        && nextRenderer->GetViewProps()->GetNumberOfItems() > injection.baseline;
+    f.interactor->InvokeEvent(vtkCommand::UserEvent);
+    const bool releasedFocus = ordinary == 1 && !f.bridge.GetInputGestureActive();
+    f.interactor->ReleaseFocus();
+    f.interactor->RemoveObserver(focusTag);
+    f.interactor->RemoveObserver(ordinaryTag);
+    return Check(preflight, "preflight rejection changed active gesture or focus")
+        && Check(releasedFocus, "successful handoff retained old gesture capture")
+        && Check(rolledBack, "partially mounted candidate changed the live renderer, pose, focus, gesture or effect")
+        && Check(continued, "old gesture could not finish after rollback")
+        && Check(retried, "candidate did not move to the explicitly requested renderer on retry");
 }
 
 bool GetQueuedModesAndLag() {
@@ -966,6 +1109,8 @@ int CropBridgeSuite::GetFailCount() const
     run(GetCurvedWidgetHistory(),"curved widgets and immutable history");
     run(GetBranchesAndFrozenBuilds(),"branches and fixed Root materialization");
     run(GetExitAndRebind(),"Exit, reentry and transactional target replacement");
+    run(GetWidgetRebindTransaction(false), "direct renderer rebind preserves the live handoff on partial failure");
+    run(GetWidgetRebindTransaction(true), "shader renderer rebind preserves the live handoff on partial failure");
     run(GetQueuedModesAndLag(),"pending release and every queued mode");
     run(GetShapeSequenceAndRoot(),"mixed shape sequence and Root redo preservation");
     run(GetPruneAndMultiviewFailure(),"protected prune and required View failure");

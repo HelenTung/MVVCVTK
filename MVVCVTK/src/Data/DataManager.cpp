@@ -2355,6 +2355,10 @@ bool BaseDataManager::Impl::ExportMesh(
         return false;
     }
 
+    const int* dimensions = imageSnapshot->image->GetDimensions();
+    if (std::any_of(dimensions, dimensions + 3, [](int size) { return size <= 1; })
+        || !imageSnapshot->image->GetPointData()->GetScalars()) return false;
+
     // 1. 全分辨率 image 与 mask 来自同一个 DataRevision typed view，不读取显示 mapper。
     auto imageCopy =
         vtkSmartPointer<vtkImageData>::New();

@@ -44,6 +44,7 @@ public:
         m_blocks(vtkSmartPointer<vtkMultiBlockDataSet>::New()),
         m_observer(vtkSmartPointer<vtkCallbackCommand>::New())
     {
+        m_mapper->SetInputDataObject(m_blocks);
         m_actor->SetMapper(m_mapper);m_actor->PickableOff();m_mapper->ScalarVisibilityOff();
         m_mapper->SetResolveCoincidentTopologyToPolygonOffset();
         m_observer->SetClientData(this);
@@ -76,6 +77,9 @@ public:
     std::optional<std::uint64_t> GetPickedFace(int x,int y,vtkRenderer* renderer)
     {
         if(!renderer||renderer!=m_renderer.GetPointer()||!m_actor->GetVisibility())return {};
+        if (!renderer->GetRenderWindow()) return {};
+        const auto* size = renderer->GetSize();
+        if (size[0] <= 0 || size[1] <= 0) return {};
         vtkNew<vtkActor> candidate;candidate->ShallowCopy(m_actor);candidate->PickableOn();
         vtkNew<vtkCellPicker> picker;picker->PickFromListOn();picker->AddPickList(candidate);
         if(!picker->Pick(x,y,0,renderer))return {};

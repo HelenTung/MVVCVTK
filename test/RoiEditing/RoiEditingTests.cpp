@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "../DataGraph/RoiArchiveTestReader.h"
 #include "../ControlledTaskGate.h"
 #include "Host/RoiEditingHostFeature.h"
@@ -1219,7 +1220,16 @@ void TestDrawingAndLatestOperation()
     slice->renderer->GetActiveCamera()->SetPosition(2,2,10);slice->renderer->GetActiveCamera()->SetFocalPoint(2,2,2);slice->renderer->GetActiveCamera()->ParallelProjectionOn();slice->renderer->GetActiveCamera()->SetParallelScale(3);
     const auto display=[&](double x,double y){slice->renderer->SetWorldPoint(x,y,2,1);slice->renderer->WorldToDisplay();const auto* p=slice->renderer->GetDisplayPoint();return std::array<int,2>{int(std::lround(p[0])),int(std::lround(p[1]))};};
     RoiEditingRequest drawing;drawing.action=RoiEditingAction::BeginDrawing;drawing.drawing=RoiDrawingMode::SliceRectangle;Require(editor->SendRequest(drawing).error==RoiError::None,"rectangle tool failed");
-    const auto first=display(1.2,1.2),last=display(2.8,2.8);InteractionEvent event;event.viewId="slice";event.x=first[0];event.y=first[1];event.eventKind=InteractionEventKind::PrimaryPress;Require(host->binding.onAction("roi.draw",event,{}).isHandled,"rectangle press not captured");
+    const auto first=display(1.2,1.2),last=display(2.8,2.8);InteractionEvent event;event.viewId="slice";event.x=first[0];event.y=first[1];event.eventKind=InteractionEventKind::PrimaryPress;
+    slice->window->SetSize(0, 128);
+    Require(!host->binding.onAction("roi.draw",event,{}).isHandled && !editor->GetState().isDragging,
+        "zero viewport must reject a new rectangle gesture");
+    slice->window->SetSize(128, 128);
+    slice->matrix[0] = 0.0;
+    Require(!host->binding.onAction("roi.draw",event,{}).isHandled && !editor->GetState().isDragging,
+        "singular source transform must reject a new rectangle gesture");
+    slice->matrix = roiIdentityMatrix;
+    Require(host->binding.onAction("roi.draw",event,{}).isHandled,"rectangle press not captured");
     event.x=last[0];event.y=last[1];event.eventKind=InteractionEventKind::PointerMove;Require(host->binding.onAction("roi.draw",event,{}).isSucceeded,"rectangle update failed");event.eventKind=InteractionEventKind::PrimaryRelease;Require(host->binding.onAction("roi.draw",event,{}).isSucceeded,"rectangle release failed");
     Require(editor->GetState().preview->GetContains({2,2,2}) && !editor->GetState().preview->GetContains({3,3,2}) && editor->GetState().undoCount==1,"slice rectangle ignored its plane or applied baseline");
     Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None && editor->GetState().preview->GetContains({2.9,2.9,2}),"gesture undo did not restore the prior region");
@@ -3214,7 +3224,7 @@ void TestAsyncCompletionContract()
     }
 }
 
-int main(int argc,char** argv)
+static int Run(int argc,char** argv)
 {
 #ifdef _MSC_VER
     // 生命周期负例失败时向 CTest 返回错误，不弹出阻塞自动化的 CRT 对话框。
@@ -3257,4 +3267,9 @@ int main(int argc,char** argv)
         TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}
+
+int main(int argc,char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }
