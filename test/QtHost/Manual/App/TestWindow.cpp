@@ -16479,11 +16479,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             if(auto* task=findChild<QAbstractButton*>("roi-task-create"))task->click();
             selectTier(tier);
             auto* button=findChild<QAbstractButton*>("roi-mode-tool-"+tool);
-            if(!button || !button->isEnabled()){
+            if(!button || !clickWidget(button)){
                 fail("drawing-scenario-tool-"+tool);
                 return false;
             }
-            button->click();
             pump(350);
             if(!editor->GetState().hasDraft){fail("drawing-scenario-open-"+tool);return false;}
             return true;
@@ -16697,7 +16696,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                     || state.selection!=RoiSelectionMode::Intersect)fail("brush-shift-did-not-temporarily-erase");
             }
         }
-        if(createTool("DrawBrush3D","expert"))checkBrushWheel(spatialView,"DrawBrush3D");
+        if(createTool("DrawBrush3D","intermediate"))checkBrushWheel(spatialView,"DrawBrush3D");
         for(const auto& tool:{QStringLiteral("DrawCircle2D"),QStringLiteral("DrawEllipse2D"),
                QStringLiteral("DrawBrush2D"),QStringLiteral("DrawContour2D"),QStringLiteral("DrawContour3D")}){
             const bool contour=tool.startsWith("DrawContour");
