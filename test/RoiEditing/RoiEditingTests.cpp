@@ -1857,7 +1857,11 @@ void TestSliceHandlesAndDrawingGestures()
     const auto begin=[&](std::vector<RoiNode> nodes){
         if(editor->GetState().hasDraft)Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"gesture fixture cancel failed");
         RoiRequest draft;draft.metadata.name="gestures";draft.definition={source,std::move(nodes)};
-        Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"gesture fixture begin failed");
+        const auto result=editor->SendRequest({RoiEditingAction::Begin,draft});
+        if(result.error!=RoiError::None)
+            throw std::runtime_error("gesture fixture begin failed for shape "
+                +std::to_string(static_cast<int>(draft.definition.nodes.front().primitive.shape))
+                +" with error "+std::to_string(static_cast<int>(result.error)));
     };
     const auto activate=[&](RoiDrawingMode mode,RoiSelectionMode selection=RoiSelectionMode::Replace,
                             std::optional<RoiDrawingOptions> options=std::nullopt){
@@ -2018,7 +2022,9 @@ void TestSliceHandlesAndDrawingGestures()
     for(const auto shape:{RoiShape::Sphere,RoiShape::Cylinder,RoiShape::Cone,RoiShape::EllipticCylinder}){
         RoiPrimitive p;p.shape=shape;p.origin={4.,4.,4.};p.radius=2.;p.height=shape==RoiShape::Sphere?0.:4.;
         if(shape==RoiShape::EllipticCylinder){
-            p.height=0.;p.localToSource={2,0,0,4, 0,1.5,0,4, 0,0,1,4, 0,0,0,1};
+            p={};
+            p.shape=shape;
+            p.localToSource={2,0,0,4, 0,1.5,0,4, 0,0,1,4, 0,0,0,1};
             p.depth={-2.,2.};
         }
         begin({{RoiNodeKind::Primitive,p}});

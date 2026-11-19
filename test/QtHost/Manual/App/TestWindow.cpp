@@ -113,6 +113,8 @@
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
 #include <vtkBoxRepresentation.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkPropCollection.h>
 #include <vtkActor.h>
 #include <vtkCamera.h>
