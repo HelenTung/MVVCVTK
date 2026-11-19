@@ -8695,7 +8695,8 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
 }
 void PrototypePage::LeaveRoiSession()
 {
-    if(m_spec.id!="roi" || !m_panel || m_roiSessionDeparted)return;
+    if(m_spec.id!="roi" || !m_panel || m_roiSessionDeparted
+        || m_panel->GetContext().workflow.GetIsClosing())return;
     m_roiSessionDeparted=true;
     ++m_roiOperationSerial;
     m_roiOperationPending=false;
