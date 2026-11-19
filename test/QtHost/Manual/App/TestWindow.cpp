@@ -16697,8 +16697,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             }
         }
         if(createTool("DrawBrush3D","intermediate"))checkBrushWheel(spatialView,"DrawBrush3D");
-        for(const auto& tool:{QStringLiteral("DrawCircle2D"),QStringLiteral("DrawEllipse2D"),
-               QStringLiteral("DrawBrush2D"),QStringLiteral("DrawContour2D"),QStringLiteral("DrawContour3D")}){
+        const QStringList departingTools{"DrawCircle2D","DrawEllipse2D","DrawBrush2D","DrawContour2D","DrawContour3D"};
+        for(const auto& tool:departingTools){
             const bool contour=tool.startsWith("DrawContour");
             const bool spatial=tool=="DrawContour3D";
             const auto tier=spatial?"expert":(contour || tool=="DrawBrush2D")?"intermediate":"basic";
