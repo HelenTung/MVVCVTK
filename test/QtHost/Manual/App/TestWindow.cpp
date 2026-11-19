@@ -17324,18 +17324,26 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             && !debounce->isActive() && countCropProps() == 0, label + "-start-cancelled-once");
         QElapsedTimer elapsed;
         elapsed.start();
-        bool quiet = true;
+        bool pageVisible = true, documentAbsent = true, timersIdle = true, toolsGone = true;
         while (elapsed.elapsed() < 2200) {
             pump(25);
-            quiet = quiet && page->isVisible() && !state()["isActive"].toBool()
-                && !debounce->isActive() && countCropProps() == 0;
+            const auto value = state();
+            pageVisible = pageVisible && page->isVisible();
+            documentAbsent = documentAbsent && value["documentId"].toString() == "0";
+            timersIdle = timersIdle && !debounce->isActive();
+            toolsGone = toolsGone && !value["isActive"].toBool() && countCropProps() == 0;
         }
+        bool quiet = true;
         for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
             const auto event = entry.toObject();
             if (event["module"].toString() == "Crop" && event["operationId"].toString().toULongLong() > exit
                 && (event["action"].toString() == "Start" || event["action"].toString() == "AppendExact")) quiet = false;
         }
-        check(quiet && completedOnce(start, "Cancelled") && !GetRuntime().workflow.GetBusyOperation(),
+        const bool terminalOnce = completedOnce(start, "Cancelled");
+        const bool workflowIdle = !GetRuntime().workflow.GetBusyOperation();
+        note(QString("CROP FIRST EXIT page=%1 noDocument=%2 timerIdle=%3 noTools=%4 noLateRequests=%5 terminalOnce=%6 workflowIdle=%7")
+            .arg(pageVisible).arg(documentAbsent).arg(timersIdle).arg(toolsGone).arg(quiet).arg(terminalOnce).arg(workflowIdle));
+        check(pageVisible && documentAbsent && timersIdle && toolsGone && quiet && terminalOnce && workflowIdle,
             label + "-no-stale-start-append-or-tools");
         check(editWidth(0.8) && waitUntil([&] {
             return state()["isActive"].toBool() && countCropProps() > 0 && previewSettled("Box", 1);
