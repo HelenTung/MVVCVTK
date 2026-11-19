@@ -1347,7 +1347,13 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
                         else if (!surfaceDeleteProbeNegative.isEmpty()) window.RunSurfaceDeleteProbeNegative(surfaceDeleteProbe, surfaceDeleteProbeNegative);
                         else if (!surfaceDeleteProbe.isEmpty()) window.RunSurfaceDeleteProbe(surfaceDeleteProbe);
-                        else if (!surfaceHistoryProbe.isEmpty()) { if (!window.RunSurfaceHistoryProbe(surfaceHistoryProbe)) *chainExitCode = 1; }
+                        else if (!surfaceHistoryProbe.isEmpty()) {
+                            const bool passed = window.RunSurfaceHistoryProbe(surfaceHistoryProbe);
+                            if (!passed) window.setProperty("benchFailures", 1);
+                            // Keep the event loop alive for both runtimes' phased shutdown.
+                            window.close();
+                            return;
+                        }
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
                         else if (!roiSourceMatrix.isEmpty()) window.RunRoiSourceMatrix(roiSourceMatrix);
                         else if (!cropCheckMatrix.isEmpty()) {
@@ -1364,7 +1370,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!roiShapeResolution.isEmpty()) window.RunRoiShapeResolution(roiShapeResolution);
                         else if (!syncProbe.isEmpty()) window.RunSyncProbe(syncProbe);
                         else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
-                        else if (!roiControl3D.isEmpty()) window.RunRoiControl3D(roiControl3D, roiControl3DCancelOnly);
+                        else if (!roiControl3D.isEmpty()) {
+                            window.RunRoiControl3D(roiControl3D, roiControl3DCancelOnly);
+                            window.close();
+                            return;
+                        }
                         else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
@@ -1897,14 +1907,20 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
             poll->start();
         }
         const int exitCode = app.exec();
+        if (parser.isSet("surface-history-probe") && window.IsShutdownRequested()) {
+            const int stopCode = window.GetShutdownExitCode();
+            std::cout << "SURFACE_HISTORY_SHUTDOWN code=" << stopCode << '\n';
+            if (stopCode != 0) return stopCode;
+        }
         std::cout.flush();
         if (window.property("benchFailures").toInt() > 0) return 1;
         // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
         if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
-        if (parser.isSet("crop-check-matrix")) {
-            const int cropShutdown = window.GetShutdownExitCode();
-            std::cout << "CROP_SHUTDOWN code=" << cropShutdown << std::endl;
-            if (cropShutdown != 0) return cropShutdown;
+        if (parser.isSet("crop-check-matrix") || parser.isSet("roi-control3d")) {
+            const int stopCode = window.GetShutdownExitCode();
+            const auto* marker = parser.isSet("crop-check-matrix") ? "CROP_SHUTDOWN" : "ROI_CANCEL_SHUTDOWN";
+            std::cout << marker << " code=" << stopCode << std::endl;
+            if (stopCode != 0) return stopCode;
         }
         return exitCode;
     }
