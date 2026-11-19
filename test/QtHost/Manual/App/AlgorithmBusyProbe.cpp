@@ -65,8 +65,9 @@ bool TestWindow::RunAlgorithmBusyProbe()
     auto* surface = GetModule("Surface");
     auto* roi = GetModule("Roi");
     auto* crop = GetModule("Crop");
+    auto* view = GetModule("View");
     const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-    if (!check("setup", surface && roi && crop && input.has_value())) return false;
+    if (!check("setup", surface && roi && crop && view && input.has_value())) return false;
     QString switchError;
     if (!check("create-idle-session", CreateRuntime("algorithm-probe-idle", &switchError) != nullptr)) {
         std::cout << switchError.toStdString() << std::endl;
@@ -116,6 +117,9 @@ bool TestWindow::RunAlgorithmBusyProbe()
     QTest::mouseClick(footer, Qt::LeftButton, Qt::NoModifier, {}, 0);
     if (!terminal(roi, dilateId, "Cancelled") || !check("roi-hidden-after-footer-cancel", hidden())) return false;
 
+    // 正式表面完成后工作台默认隐藏灰度等值面；裁切预览要求恢复三维输入内容。
+    const auto showContent = view->SendAction("SetContentVisible", {{"isVisible", true}});
+    if (!terminal(view, showContent, "Succeeded")) return false;
     const int beforeCrop = shows.count;
     NavigateTo("Crop");
     // 切页会自动 Start；等待真实预热完成，避免第二次 Start 抢占裁切文档。
