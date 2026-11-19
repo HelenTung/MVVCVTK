@@ -329,11 +329,10 @@ private:
     bool ClearDragSources();
     bool ClearInteractions();
     bool SetWidgetActive(bool isActive);
-    bool SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer, bool clearCommit);
+    bool SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer, bool clearCommit,
+        CropInputSnapshot* initialInput = nullptr);
     std::array<const InteractionSource*, 4> InteractionSources() const noexcept;
     bool RetireReboundInteractions(bool clearCommit);
-    static bool PrepareCropInput(const CropInputSnapshot& input, CropHistory& history,
-        std::shared_ptr<const DataResourceLease>& lease);
     void ClearShaderStage();
     void ClearShader();
     void ClearTargets();
@@ -488,12 +487,7 @@ bool CropBridge::Impl::StartViewInput(
     if(request.isCandidateOnly&&!m_targets.empty())return false;
     const bool isInputChanged = input && !m_input.data;
     if (input && m_input.data && input->data->self != m_input.data->self) return false;
-    std::optional<CropHistory> nextHistory;
-    std::shared_ptr<const DataResourceLease> nextSourceLease;
-    if (isInputChanged) {
-        nextHistory.emplace();
-        if (!PrepareCropInput(*input, *nextHistory, nextSourceLease)) return false;
-    }
+
     std::vector<std::shared_ptr<FeatureViewService>> targetServices;
     for (const auto& service : request.targetServices) {
         if (!service) {
@@ -629,16 +623,11 @@ bool CropBridge::Impl::StartViewInput(
 
     // 所有会失败的 target/effect 准备已经完成；从这里开始连续提交输入和 binding。
     // 输入换代必须同时退休旧 history，不能让旧 predicate table 作用到新数据。
-    if (!SetWidgetContext(request.interactor, request.renderer, true)) {
+    if (!SetWidgetContext(request.interactor, request.renderer, true, isInputChanged ? &*input : nullptr)) {
         discardCreatedTargets();
         return false;
     }
     ClearShader();
-    if (nextHistory) {
-        m_tree = std::move(*nextHistory);
-        m_input = std::move(*input);
-        m_sourceLease = std::move(nextSourceLease);
-    }
 
     for (const auto& current : m_targets) {
         const bool isRetained = std::any_of(
@@ -715,25 +704,19 @@ bool CropBridge::Impl::GetLeaseReady() const
         && internal->GetIsOwnerThread();
 }
 
-bool CropBridge::Impl::PrepareCropInput(const CropInputSnapshot& input, CropHistory& history,
-    std::shared_ptr<const DataResourceLease>& lease)
-{
-    history = CropHistory::Create(input.data->self);
-    if (!history.GetDocumentId()) return false;
-    if (!GetDataEntityIdValid(input.data->lifetimeScope)) return true;
-    const auto access = input.data->lifetime.lock();
-    lease = access ? access->StartResourceUse(input.data->self, "crop-document") : nullptr;
-    return static_cast<bool>(lease);
-}
-
 bool CropBridge::Impl::SetCropInput(CropInputSnapshot input)
 {
     if (!m_isAccepting || !GetOwnerReady() || !CropAlgorithm::GetInputValid(input)) return false;
     if (m_input.data) return input.data->self == m_input.data->self
         && input.data->payload == m_input.data->payload && input.inputModelBounds == m_input.inputModelBounds;
-    CropHistory history;
+    auto history = CropHistory::Create(input.data->self);
+    if (!history.GetDocumentId()) return false;
     std::shared_ptr<const DataResourceLease> sourceLease;
-    if (!PrepareCropInput(input, history, sourceLease)) return false;
+    if (GetDataEntityIdValid(input.data->lifetimeScope)) {
+        const auto access = input.data->lifetime.lock();
+        sourceLease = access ? access->StartResourceUse(input.data->self,"crop-document") : nullptr;
+        if (!sourceLease) return false;
+    }
     m_tree = std::move(history);m_input = std::move(input);m_sourceLease = std::move(sourceLease);
     const auto bounds=GetWidgetWorldBounds();
     if (GetBoundsValid(bounds)) {
@@ -1691,7 +1674,8 @@ bool CropBridge::Impl::GetTargetsReady() const
 
 
 
-bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer, bool clearCommit)
+bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer, bool clearCommit,
+    CropInputSnapshot* initialInput)
 {
     vtkSmartPointer<vtkRenderWindowInteractor> targetInteractor = interactor;
     vtkSmartPointer<vtkRenderer> targetRenderer = renderer;
@@ -1719,6 +1703,9 @@ bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, v
     }
 
     if (!RetireReboundInteractions(clearCommit)) return false;
+    // Initial input is only possible before any document or widget gesture
+    // exists. Acquire it after the replacement widgets have been validated.
+    if (initialInput && !SetCropInput(std::move(*initialInput))) return false;
     const bool hadGesture = hasInputGesture || m_hasDrag || needsInputCleanup;
     hasInputGesture = false;
     needsInputCleanup = false;
