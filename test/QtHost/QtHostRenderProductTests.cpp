@@ -23,7 +23,7 @@
 #include "Host/HostViewRuntimeRegistry.h"
 #include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkRendererCollection.h>
-#include <vtkOutputWindow.h>
+#include "../VtkTestDiagnostics.h"
 #include <vtkRenderWindowInteractor.h>
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
@@ -220,27 +220,14 @@ int GetGpuHeadroomFailCount()
         auto* volume = vtkVolume::SafeDownCast(candidate.GetMainProp());
         auto* mapper = volume ? vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()) : nullptr;
         const bool hasHeadroom = free && *free != 0;
-        int expectedErrors = 0;
-        unsigned long expectedErrorTag = 0;
-        if (!hasHeadroom && mapper) {
-            // This branch deliberately denies GPU admission. Keep other VTK
-            // errors on the suite's normal diagnostics path.
-            vtkNew<vtkCallbackCommand> expectDenial;
-            expectDenial->SetClientData(&expectedErrors);
-            expectDenial->SetCallback([](vtkObject*, unsigned long, void* count, void* callData) {
-                const auto* message = static_cast<const char*>(callData);
-                constexpr std::string_view expected = "The volume GPU admission failed; render deferred.";
-                if (message && std::string_view(message).find(expected) != std::string_view::npos) {
-                    ++*static_cast<int*>(count);
-                    std::cerr << "VTK_EXPECTED_ERROR " << message;
-                } else {
-                    vtkOutputWindow::GetInstance()->DisplayErrorText(message);
-                }
-            });
-            expectedErrorTag = mapper->AddObserver(vtkCommand::ErrorEvent, expectDenial);
+        unsigned expectedErrors = 0;
+        {
+            TestSupport::ExpectedVtkError denial(hasHeadroom ? nullptr : mapper,
+                "The volume GPU admission failed; render deferred.");
+            window->Render();
+            window->WaitForCompletion();
+            expectedErrors = denial.GetCount();
         }
-        window->Render();window->WaitForCompletion();
-        if (expectedErrorTag) mapper->RemoveObserver(expectedErrorTag);
         mark("render-done");
         const auto state=resources->GetGpuResourceState(window);
         auto* input=mapper?vtkImageData::SafeDownCast(mapper->GetInput()):nullptr;

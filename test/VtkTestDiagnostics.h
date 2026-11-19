@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vtkCallbackCommand.h>
+#include <vtkCommand.h>
 #include <vtkOutputWindow.h>
 #include <vtkSmartPointer.h>
 
@@ -7,6 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <mutex>
+#include <string_view>
 
 #ifdef _MSC_VER
 #include <cstdlib>
@@ -82,6 +85,45 @@ private:
     std::atomic<unsigned> m_warnings{0};
     Samples m_errorSamples{};
     Samples m_warningSamples{};
+};
+
+// Deliberate failure tests still require the exact VTK error on its source.
+// Unrelated events are sent to the same failure gate as normal test runs.
+class ExpectedVtkError final {
+public:
+    ExpectedVtkError(vtkObject* source, std::string_view expected)
+        : m_source(source), m_expected(expected)
+    {
+        if (!source) return;
+        auto observer = vtkSmartPointer<vtkCallbackCommand>::New();
+        observer->SetClientData(this);
+        observer->SetCallback([](vtkObject*, unsigned long, void* data, void* callData) {
+            auto& self = *static_cast<ExpectedVtkError*>(data);
+            const auto* message = static_cast<const char*>(callData);
+            if (message && std::string_view(message).find(self.m_expected) != std::string_view::npos) {
+                ++self.m_count;
+                std::fprintf(stderr, "VTK_EXPECTED_ERROR %s", message);
+            } else {
+                vtkOutputWindow::GetInstance()->DisplayErrorText(message);
+            }
+        });
+        m_tag = source->AddObserver(vtkCommand::ErrorEvent, observer);
+    }
+
+    ~ExpectedVtkError()
+    {
+        if (m_source) m_source->RemoveObserver(m_tag);
+    }
+    ExpectedVtkError(const ExpectedVtkError&) = delete;
+    ExpectedVtkError& operator=(const ExpectedVtkError&) = delete;
+
+    unsigned GetCount() const { return m_count; }
+
+private:
+    vtkSmartPointer<vtkObject> m_source;
+    std::string_view m_expected;
+    unsigned long m_tag = 0;
+    unsigned m_count = 0;
 };
 
 // Run the entry point inside the capture lifetime, including destruction of

@@ -27,6 +27,7 @@
 #include <vtkDoubleArray.h>
 #include <vtkFlyingEdges3D.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include "../VtkTestDiagnostics.h"
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
 #include <vtkVolumeInputHelper.h>
@@ -807,8 +808,14 @@ int GetColdVolumeGpuFailCount()
                 ++*static_cast<int*>(data);
             });
             const auto errorTag = window->AddObserver(vtkCommand::ErrorEvent, errorCallback);
-            window->Render();
-            valid = renderErrors == 1 && strategy.GetGpuQueryCount() == 3
+            unsigned expectedErrors = 0;
+            {
+                TestSupport::ExpectedVtkError denial(mapper,
+                    "The volume GPU admission failed; render deferred.");
+                window->Render();
+                expectedErrors = denial.GetCount();
+            }
+            valid = renderErrors == 1 && expectedErrors == 1 && strategy.GetGpuQueryCount() == 3
                 && mapper->GetInput() == targetInput
                 && strategy.GetGpuPartitions() == singleBlock
                 && strategy.GetTransitionState().stats.activeRevision
