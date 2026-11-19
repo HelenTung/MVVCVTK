@@ -16212,7 +16212,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         fail("create-failed-"+shape);
         return {};
     };
-    const auto selectRoiInTree=[&](const QString& ref)->bool{
+    const auto selectRoiInTree=[&](const QString& ref,bool editFromMenu=false)->bool{
         auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
         if(!tree || !m_objects)return false;
         QTreeWidgetItem* item=nullptr;
@@ -16229,7 +16229,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         const auto rect=tree->visualItemRect(item);
         if(rect.isEmpty())return false;
         QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
-        return F1F8Wait([&]{return m_objects->GetSelectionContext().selectedRefs.contains(ref);},2500);
+        if(!F1F8Wait([&]{return m_objects->GetSelectionContext().selectedRefs.contains(ref);},2500))return false;
+        return !editFromMenu || F1F8TriggerMenu(this,tree,item,QStringLiteral("编辑"),{});
     };
     const auto editAndDrag=[&](const QString& shape,const RoiDescriptor& created)->bool{
         const auto primitive=created.definition.nodes.empty()?RoiPrimitive{}:created.definition.nodes.front().primitive;
@@ -16239,12 +16240,13 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         auto* panel=GetModule("Roi");
         if(!panel || !ActivePage()){fail("edit-missing-page-"+shape);return false;}
         const auto ref=GetRefText(created.revision);
-        if(!selectRoiInTree(ref)){fail("edit-target-not-in-tree-"+shape+" ref="+ref);return false;}
-        auto* editTarget=findChild<QAbstractButton*>("roi-target-edit");
-        if(!editTarget || !editTarget->isEnabled()){fail("edit-target-not-selected-"+shape);return false;}
-        if(shape=="Brush"){
-            if(!clickWidget(editTarget)){fail("brush-fixture-edit-click-not-delivered");return false;}
-        }else editTarget->click();
+        const bool brush=shape=="Brush";
+        if(!selectRoiInTree(ref,brush)){fail("edit-target-not-in-tree-"+shape+" ref="+ref);return false;}
+        if(!brush){
+            auto* editTarget=findChild<QAbstractButton*>("roi-target-edit");
+            if(!editTarget || !editTarget->isEnabled()){fail("edit-target-not-selected-"+shape);return false;}
+            editTarget->click();
+        }
         pump(200);
         bool targetReady=false;
         for(int wait=0;wait<100;++wait){
@@ -16476,8 +16478,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 fail("brush-ctrl-delete-published-path");
                 return false;
             }
-            if(!selectRoiInTree(GetRefText(updated->revision))
-                || !clickWidget(findChild<QAbstractButton*>("roi-target-edit"))
+            if(!selectRoiInTree(GetRefText(updated->revision),true)
                 || !F1F8Wait([&]{const auto state=editor->GetState();return state.hasDraft && state.tool
                     && state.tool->shape==RoiShape::Brush;},5000)){
                 fail("brush-ctrl-delete-reopen");
