@@ -4066,6 +4066,128 @@ int CheckVolumeModePixels(TestWindow& window)
     return result;
 }
 
+int CheckPartOpacityIntent(TestWindow& window)
+{
+    constexpr int timeoutMs = 20000;
+    constexpr double originalOpacity = 0.625;
+    constexpr double explicitOpacity = 0.375;
+    int result = 0;
+    try {
+        Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
+            && window.GetIsReady(), "part opacity workbench is ready");
+        auto* part = window.GetModule("Part");
+        auto* view = window.GetModule("View");
+        Check(part && view, "part and view modules are available");
+
+        QTemporaryDir fixture;
+        Check(fixture.isValid(), "part opacity fixture directory exists");
+        constexpr int side = 32;
+        std::vector<float> voxels(side * side * side);
+        for (int z = 8; z < 24; ++z)
+            for (int y = 8; y < 24; ++y)
+                for (int x = 8; x < 24; ++x)
+                    voxels[x + side * (y + side * z)] = 100.0f;
+        QFile raw(fixture.filePath("part-opacity.raw"));
+        const auto bytes = static_cast<qint64>(voxels.size() * sizeof(voxels.front()));
+        Check(raw.open(QIODevice::WriteOnly) && raw.write(reinterpret_cast<const char*>(voxels.data()), bytes) == bytes,
+            "part opacity fixture is written");
+        raw.close();
+        window.OpenRaw(raw.fileName(), QJsonArray{side, side, side}, QJsonArray{1, 1, 1}, {}, {}, "Float32");
+        Check(Wait([&] { return window.GetIsDataEvidenceReady(); }, timeoutMs), "part opacity source is loaded");
+
+        auto& workflow = window.GetWorkflow();
+        const auto opacityIs = [&](double expected) {
+            const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
+            return state && state->material.opacity == expected;
+        };
+        const auto previewIsReady = [&] {
+            part->Observe(false);
+            const auto state = part->GetObservedState();
+            return state["hasCurrentParts"].toBool() && state["isOverlayVisible"].toBool()
+                && state["isDisplayReady"].toBool() && state["sourcePreviewReady"].toBool();
+        };
+        const auto setVisibility = [&](bool visible) {
+            GetComplete(window, part->SendAction("Visibility", {{"isVisible", visible}}), "Accepted", timeoutMs);
+        };
+        const auto startPart = [&] {
+            return part->SendAction("Start", {{"threshold", 50.0}, {"minPartVoxels", "1"}});
+        };
+        const auto original = view->SendAction("Set",
+            {{"viewId", "primary-3d"}, {"mode", "CompositeIsoSurface"}, {"opacity", originalOpacity}});
+        GetComplete(window, original, "Succeeded", timeoutMs);
+        const auto source = window.GetSession()->GetImageDescriptor()->dataRevision;
+        const auto intentIs = [&](std::uint64_t operation) {
+            return workflow.primaryOpacityIntent.operation == operation && workflow.primaryOpacityIntent.source == source;
+        };
+        Check(intentIs(original) && opacityIs(originalOpacity), "successful opacity becomes the source's explicit intent");
+        const auto segmentation = startPart();
+        Check(!window.GetRecords().GetRecord(segmentation)["isTerminal"].toBool(),
+            "segmentation is still in flight before the explicit show");
+        const auto show = view->SendAction("SetContentVisible", {{"isVisible", true}});
+        GetComplete(window, show, "Succeeded", timeoutMs);
+        Check(intentIs(show) && workflow.pendingOpacityIntents.empty(),
+            "successful same-source show commits the newer intent");
+        GetComplete(window, segmentation, "Succeeded", timeoutMs);
+        Check(Wait(previewIsReady, timeoutMs) && opacityIs(originalOpacity),
+            "delayed segmentation preview respects the later explicit show");
+
+        setVisibility(false);
+        setVisibility(true);
+        Check(Wait([&] { return previewIsReady() && opacityIs(0.0); }, timeoutMs),
+            "a newer preview request hides the source and saves its previous opacity");
+
+        const QJsonObject invalidOpacity{{"viewId", "primary-3d"}, {"opacity", 2.0}};
+        const auto invalid = view->SendAction("Set", invalidOpacity);
+        const auto admission = window.GetRecords().GetRecord(invalid);
+        const auto queued = workflow.pendingOpacityIntents.find(invalid);
+        Check(admission["status"] == "AcceptedPending" && queued != workflow.pendingOpacityIntents.end()
+            && queued->second.source == source && intentIs(show),
+            "the accepted invalid Host opacity stages the source without changing the committed intent");
+        setVisibility(false);
+        part->Observe(false);
+        Check(!window.GetRecords().GetRecord(invalid)["isTerminal"].toBool() && opacityIs(0.0),
+            "preview exit leaves saved opacity untouched while the view request is pending");
+        const auto failed = GetComplete(window, invalid, "Failed", timeoutMs);
+        Check(failed["admission"].toObject()["isAccepted"].toBool()
+            && workflow.pendingOpacityIntents.empty() && intentIs(show),
+            "asynchronous Host failure clears pending state and preserves the previous intent");
+        Check(Wait([&] { return opacityIs(originalOpacity); }, timeoutMs),
+            "completion refresh restores the saved source opacity after failed view changes");
+
+        Check(Wait([&] {
+            part->Observe(false);
+            return part->GetObservedState()["sourcePreviewReady"].toBool();
+        }, timeoutMs), "restored source presentation completes before the next preview");
+
+        setVisibility(true);
+        Check(Wait([&] { return previewIsReady() && opacityIs(0.0); }, timeoutMs),
+            "a new preview can save and hide the restored source");
+        const auto change = view->SendAction("Set", {{"viewId", "primary-3d"}, {"opacity", explicitOpacity}});
+        GetComplete(window, change, "Succeeded", timeoutMs);
+        Check(intentIs(change) && workflow.pendingOpacityIntents.empty() && opacityIs(explicitOpacity),
+            "successful explicit opacity replaces the older preview intent");
+        setVisibility(false);
+        part->Observe(false);
+        Check(opacityIs(explicitOpacity), "preview exit keeps the new explicit opacity instead of restoring the saved value");
+
+        // 固定同步完成先于接纳的顺序；此操作仍指向已应用该值的同源视图。
+        const auto synchronous = window.GetRecords().StartRecord("View", "Set",
+            {{"viewId", "primary-3d"}, {"opacity", explicitOpacity}}, {});
+        view->SetComplete(synchronous, "Succeeded");
+        view->SetAdmission(synchronous, true);
+        Check(intentIs(synchronous) && workflow.pendingOpacityIntents.empty(),
+            "completion before admission commits the live source without leaving a stale pending intent");
+    } catch (const std::exception& error) {
+        std::cerr << "PART_OPACITY_INTENT " << error.what() << std::endl;
+        result = 1;
+    }
+    window.close();
+    if (!Wait([&] { return window.IsShutdownSettled(); }, timeoutMs) || window.GetShutdownExitCode() != 0)
+        result = 1;
+    std::cout << "PART_OPACITY_INTENT_SHUTDOWN code=" << result << std::endl;
+    return result;
+}
+
 int CheckUiDatasetSessions(TestWindow& window)
 {
     constexpr int timeoutMs = 20000;

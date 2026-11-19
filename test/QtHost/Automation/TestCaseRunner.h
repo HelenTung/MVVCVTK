@@ -19,4 +19,5 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
 void CheckImportFooterGate();
 int CheckUiDatasetSessions(TestWindow& window);
 int CheckVolumeModePixels(TestWindow& window);
+int CheckPartOpacityIntent(TestWindow& window);
 }

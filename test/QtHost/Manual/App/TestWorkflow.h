@@ -41,6 +41,7 @@ public:
         DataRevisionRef source;
     };
     OpacityIntent primaryOpacityIntent;
+    std::map<std::uint64_t, OpacityIntent> pendingOpacityIntents;
     bool StartOperation(std::uint64_t id, TestPolicy policy, bool exitTools, const QString& module = {});
     void SetComplete(std::uint64_t id);
     void Stop() { m_isClosing = true; }

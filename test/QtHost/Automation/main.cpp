@@ -178,6 +178,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"report-csv", "复用已保存的完整 CSV 验证生产配对", "path"});
     parser.addOption({"volume-mode-pixels", "验证显示页切换体渲染后的实际三维像素"});
     parser.addOption({"ui-dataset-sessions", "验证正式 UI 导入、切换与关闭独立数据集"});
+    parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
     parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
     parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
@@ -230,6 +231,11 @@ static int RunWorkbench(int argc, char* argv[])
         if (parser.isSet("volume-mode-pixels")) {
             app.setQuitOnLastWindowClosed(false);
             app.exit(Manual::CheckVolumeModePixels(window));
+            return;
+        }
+        if (parser.isSet("part-opacity-intent")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckPartOpacityIntent(window));
             return;
         }
         if (parser.isSet("ui-dataset-sessions")) {

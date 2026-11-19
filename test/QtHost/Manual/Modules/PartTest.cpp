@@ -30,15 +30,21 @@ struct PartPreviewDisplay : std::enable_shared_from_this<PartPreviewDisplay> {
     void Observe(ModulePanel* panel, bool previewEnabled)
     {
         // 计算/输入事务包含临时视图准备与恢复，自动材质更新须等该事务完成。
-        if (panel->GetContext().workflow.GetIsClosing()
-            || panel->GetContext().workflow.GetBusyOperation()!=0) return;
+        const auto& workflow = panel->GetContext().workflow;
+        if (workflow.GetIsClosing() || workflow.GetBusyOperation() != 0) return;
         for (const auto* id : {"primary-3d"}) {
             auto& view = views[id];
             if (view.pending) continue;
             const auto current = panel->GetSession()->GetRenderViewState({id});
             if (!current) continue;
-            const auto& explicitIntent = panel->GetContext().workflow.primaryOpacityIntent;
+            const auto& explicitIntent = workflow.primaryOpacityIntent;
             const auto opacityIntent = explicitIntent.source == current->dataRevision ? explicitIntent.operation : 0;
+            // 在途显隐可能失败；保持恢复值和预览请求，等视图终态后的观察再处理。
+            if (std::any_of(workflow.pendingOpacityIntents.begin(), workflow.pendingOpacityIntents.end(),
+                    [&](const auto& pending) {
+                        return pending.first > opacityIntent && pending.second.source == current->dataRevision;
+                    }))
+                continue;
             // 用户改过显隐后，退出自动预览也不能恢复此前保存的材质。
             if (view.savedOpacity && opacityIntent > view.savedOpacityIntent) view.savedOpacity.reset();
             const bool enabled = previewEnabled && (current->viewMode == HostRenderMode::IsoSurface || current->viewMode == HostRenderMode::CompositeIsoSurface);

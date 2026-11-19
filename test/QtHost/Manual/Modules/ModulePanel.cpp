@@ -51,7 +51,19 @@
 #include <future>
 #include <algorithm>
 namespace Manual {
-namespace { struct ReadTaskCancelled {}; struct ReadTaskExpired {}; }
+namespace {
+struct ReadTaskCancelled {};
+struct ReadTaskExpired {};
+
+bool SetsPrimaryOpacity(const QJsonObject& record)
+{
+    if (record["module"] != "View") return false;
+    const auto action = record["action"].toString();
+    const auto params = record["parameters"].toObject();
+    return action == "SetVolumeVisible" || action == "SetContentVisible"
+        || (action == "Set" && params["viewId"] == "primary-3d" && params["opacity"].isDouble());
+}
+}
 class ModulePanel::ReadTask final {
 public:
     using Clock=std::chrono::steady_clock;
@@ -1248,6 +1260,23 @@ bool ModulePanel::ExportParameters(const QString& action, const QString& path, c
     return true;
 }
 void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){
+    if (m_name == "View") {
+        auto& workflow = m_context.workflow;
+        const auto pending = workflow.pendingOpacityIntents.extract(id);
+        auto& intent = workflow.primaryOpacityIntent;
+        if (status == "Succeeded" && id > intent.operation) {
+            if (!pending.empty()) intent = pending.mapped();
+            else {
+                // SendRequest 可以在返回接纳前同步完成，此时尚无在途记录。
+                const auto record = m_context.records.GetRecord(id);
+                const auto session = GetSession();
+                if (session && !record["isTerminal"].toBool() && SetsPrimaryOpacity(record)) {
+                    if (const auto view = session->GetRenderViewState({"primary-3d"}))
+                        intent = {id, view->dataRevision};
+                }
+            }
+        }
+    }
     m_pending.erase(id);
     if (m_algorithmId == id) {
         m_algorithmId = 0;
@@ -1297,16 +1326,10 @@ void ModulePanel::SetAdmission(std::uint64_t id, bool accepted, QJsonObject raw)
     m_context.records.SetAdmission(id, raw);
     const auto record = m_context.records.GetRecord(id);
     if (!accepted && !record["isTerminal"].toBool()) SetComplete(id, "Rejected", raw);
-    if (accepted && m_name == "View") {
-        const auto action = record.value("action").toString();
-        const auto params = record.value("parameters").toObject();
-        const bool setsPrimaryOpacity = action == "SetVolumeVisible" || action == "SetContentVisible"
-            || (action == "Set" && params.value("viewId").toString() == "primary-3d"
-                && params.value("opacity").isDouble());
-        auto& intent = m_context.workflow.primaryOpacityIntent;
-        if (setsPrimaryOpacity && id > intent.operation) {
-            if (const auto view = GetSession()->GetRenderViewState({"primary-3d"}))
-                intent = {id, view->dataRevision};
+    if (accepted && !record["isTerminal"].toBool() && SetsPrimaryOpacity(record)) {
+        if (const auto session = GetSession()) {
+            if (const auto view = session->GetRenderViewState({"primary-3d"}))
+                m_context.workflow.pendingOpacityIntents.insert_or_assign(id, TestWorkflow::OpacityIntent{id, view->dataRevision});
         }
     }
     if (accepted && m_pending.count(id) && FindAlgorithm(m_name, record["action"].toString())) {
