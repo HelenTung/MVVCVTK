@@ -1661,6 +1661,17 @@ void TestWindow::BuildSceneDock()
             return;
         }
         if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
+        if(module=="Roi" && action=="Edit"){
+            navigateIfActive("Roi");
+            if(auto* roiPage=GetPageForRuntime(targetRuntime,"roi")){
+                const auto ref=values.value("roi").toString();
+                std::cout<<"ROI_TREE_EDIT ref="<<ref.toStdString()<<'\n';
+                roiPage->OpenRoiTargetForEdit(ref);
+            }
+            m_parameterDock->show();
+            m_parameterDock->raise();
+            return;
+        }
         if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){
             page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
             // 对象树把 surface-preview:<id> 改写为 published:<id>；按修订值区分预览与正式网格。

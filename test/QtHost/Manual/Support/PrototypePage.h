@@ -209,6 +209,7 @@ public:
     void LeaveRoiSession();
     // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。
     void SetRoiSelection(const QString& name, const QString& ref, int count);
+    void OpenRoiTargetForEdit(QString ref);
     // 裁切页同源投影入口：72 从统一 SelectionContext/树胶水调用，参数栏不内嵌场景树。
     void SetCropSelection(const QString& name, const QString& ref, int count);
     // 零件分割页：优先用 HostRenderViewState.autoIsoThreshold 填 part-threshold；
