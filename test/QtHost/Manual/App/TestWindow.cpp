@@ -16716,6 +16716,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         return true;
     };
     int failures = 0;
+    const auto check = [&](bool ok, const QString& label) {
+        if (!ok) ++failures;
+        note(QString("CROP CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
+    };
     // 预览就绪：必须读到本次期望的形状/保留方式（避免 prune 后的过期状态提前放行），
     // 且历史与画面头一致、无进行中请求。
     const auto previewSettled = [&](const QString& shape, int removal) {
@@ -16757,6 +16761,30 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     dumpState();
     shot("enter-cylinder");
     DumpParamsGeometry(QStringLiteral("crop_enter_cylinder"));
+    // 在发布前验证取消当前草稿并回到根节点，避免触发已发布结果的回源限制。
+    for (int index = 0; index < 3; ++index) {
+        const auto shape = checkedShape();
+        const auto preview = state();
+        const auto previewNode = preview["appliedHead"].toString();
+        mark(QString("cancel-%1").arg(index + 1), "cancel");
+        const bool cancelled = InvokePageAction("crop", "crop-cancel");
+        check(cancelled && preview["isActive"].toBool() && !previewNode.isEmpty() && waitUntil([&] {
+            const auto value = state();
+            if (value["isActive"].toBool() || value["isBusy"].toBool()
+                || GetRuntime().workflow.GetBusyOperation()) return false;
+            const auto nodes = value["nodes"].toArray();
+            return std::none_of(nodes.cbegin(), nodes.cend(), [&](const auto& node) {
+                return node.toObject()["nodeId"].toString() == previewNode;
+            });
+        }, 120000), QString("cancel-%1-clears-preview").arg(index + 1));
+        pump(300);
+        dumpState();
+        shot(QString("cancel-%1").arg(index + 1));
+        mark(QString("repeat-%1").arg(index + 1), "repeat");
+        click("crop-shape-" + shape);
+        waitPreview(QString("repeat-%1").arg(index + 1), shape, 1);
+        dumpState();
+    }
     // 圆柱两方向：RemoveInside / KeepInside；预览后确认，形成确认节点。
     mark("remove", "remove");
     click("crop-keep-RemoveInside");
@@ -16830,11 +16858,6 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, position));
         return *triggered;
     };
-    const auto check = [&](bool ok, const QString& label) {
-        if (!ok) ++failures;
-        note(QString("CROP CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
-    };
-
     mark("increment", "increment");
     if (auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"))) {
         if (auto* radius = findChild<QLineEdit*>("crop-radius")) {
@@ -16946,23 +16969,6 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     click("crop-shape-Sphere");
     waitPreview("switch-sphere", "Sphere", 1);
     dumpState();
-    // 取消勾选与重复进出 3 次；取消后必须无预览节点/pending。
-    for (int index = 0; index < 3; ++index) {
-        const auto shape = checkedShape();
-        mark(QString("cancel-%1").arg(index + 1), "cancel");
-        click("crop-shape-" + shape);
-        if (!waitUntil([&]() { const auto value = state(); return !value["isActive"].toBool(); }, 120000)) {
-            ++failures;
-            note(QString("CROP WAIT name=cancel-%1 result=timeout").arg(index + 1));
-        }
-        pump(300);
-        dumpState();
-        shot(QString("cancel-%1").arg(index + 1));
-        mark(QString("repeat-%1").arg(index + 1), "repeat");
-        click("crop-shape-" + shape);
-        waitPreview(QString("repeat-%1").arg(index + 1), shape, 1);
-        dumpState();
-    }
     // 切页再回：离开裁切页应结束工具并清理未确认预览。
     mark("page-roi", "page");
     navigate("mode-Roi", "nav-Roi");
@@ -17061,17 +17067,20 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         if (checked("crop-shape-Box")) click("crop-shape-Box");
         click("crop-shape-Box");
         if (!waitPreview("close-visible-page-with-debounce", "Box", 1)) return;
-        auto* size = page->findChild<QLineEdit*>("crop-size-0");
+        auto* size = page->findChild<QLineEdit*>("crop-grid-size-0");
         auto* debounce = page->findChild<QTimer*>("crop-auto-preview-timer");
-        if (!size || !debounce) {
+        bool sizeValid = false;
+        const double oldSize = size ? size->text().toDouble(&sizeValid) : 0.0;
+        if (!size || !size->isVisible() || !sizeValid || oldSize <= 0.0 || !debounce) {
             check(false, "close-visible-page-with-debounce-controls");
             return;
         }
-        page->SetGroupExpanded("精确参数", true);
         const bool toolsAttached = countCropProps() > 0;
-        size->setText(QString::number(size->text().toDouble() * 0.9, 'g', 10));
-        QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
-        check(toolsAttached && debounce->isActive(), "close-visible-page-debounce-armed");
+        const bool debounceWasIdle = !debounce->isActive();
+        size->setText(QString::number(oldSize * 0.9, 'g', 10));
+        const bool edited = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
+        check(toolsAttached && debounceWasIdle && edited && debounce->isActive(),
+            "close-visible-page-debounce-armed");
         const auto closing = panel->SendAction("CloseDocument", {});
         check(!debounce->isActive() && countCropProps() == 0, "close-visible-page-debounce-cancelled");
         const bool closed = waitUntil([&] { return GetRecords().GetRecord(closing)["isTerminal"].toBool(); }, 120000)
