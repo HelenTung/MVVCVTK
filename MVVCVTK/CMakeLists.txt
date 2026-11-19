@@ -427,7 +427,6 @@ set(MVVCVTK_HOST_SOURCES
     include/Host/Internal/FeatureRuntimePort.h
     include/Host/Internal/FeatureViewLease.h
     include/Host/Internal/FeatureViewLeaseAccess.h
-    include/Host/Internal/HostDiagnostics.h
     include/Host/Internal/HostFrameControl.h
     include/Host/Internal/HostFrameTracking.h
     include/Host/Internal/HostSessionAccess.h
@@ -440,7 +439,6 @@ set(MVVCVTK_HOST_SOURCES
     include/Host/Internal/PartCaptureGuard.h
     include/Host/Internal/SharedUploadContext.h
     src/Host/Internal/B1InternalHeaders.cpp
-    include/Data/Internal/DataArrayStorageAccess.h
     include/Data/Internal/DataLifetimeAccess.h
     include/Data/Internal/DataLoadState.h
     include/Data/Internal/DataTransactionResources.h
@@ -522,7 +520,6 @@ set(MVVCVTK_HOST_SOURCES
     src/Data/Support/MeshVtkStorage.h
     src/Data/Support/MappedArrayStorage.h
     src/Data/Support/BackedVtkArray.h
-    src/Data/Support/MeshPayloadBuilder.h
     src/Data/Support/VtkDataResourceLease.h
     include/Geometry/RoiEvaluator.h
     src/Geometry/RoiVoxelSet.cpp

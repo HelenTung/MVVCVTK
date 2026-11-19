@@ -1,5 +1,5 @@
 #include "FeatureSupport/SpatialMeshCache.h"
-#include "MeshPayloadBuilder.h"
+#include "PagedArray.h"
 #include <iostream>
 #include <exception>
 #include <atomic>

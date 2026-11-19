@@ -4,7 +4,7 @@
 #include "ThicknessGrayField.h"
 #include "ThicknessProfile.h"
 #include "ThicknessDisplaySampling.h"
-#include "MeshPayloadBuilder.h"
+#include "PagedArray.h"
 #include "ThicknessCudaPath.h"
 #include "ThicknessCpuPath.h"
 #include "ThicknessCudaBackendLoader.h"

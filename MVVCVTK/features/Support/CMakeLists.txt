@@ -27,7 +27,6 @@ target_sources(
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MeshVtkStorage.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MappedArrayStorage.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/BackedVtkArray.h"
-        "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MeshPayloadBuilder.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/VtkDataResourceLease.h"
 )
 target_include_directories(
