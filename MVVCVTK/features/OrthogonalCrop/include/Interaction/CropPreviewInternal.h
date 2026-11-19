@@ -9,6 +9,9 @@
 #include <vector>
 
 class CropHostFeature;
+struct CropDocumentAdmission;
+struct CropDocumentOutcome;
+struct CropDocumentRequest;
 
 // Source-only preview state used by in-tree tests/Manual. This header is not
 // part of the installed/SDK header closure; CropBridge.h may include it for
