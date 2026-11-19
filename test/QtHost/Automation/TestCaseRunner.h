@@ -18,4 +18,5 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
 // 不补填体素数量/间距等其它字段，也不走 textEdited/统一提交链的捷径。
 void CheckImportFooterGate();
 int CheckUiDatasetSessions(TestWindow& window);
+int CheckVolumeModePixels(TestWindow& window);
 }

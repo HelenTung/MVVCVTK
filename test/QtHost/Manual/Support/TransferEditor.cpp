@@ -221,7 +221,7 @@ void TransferEditor::BuildUi()
     overallLayout->addWidget(m_overallSlider, 1);
     overallLayout->addWidget(m_overall);
     rightLayout->addWidget(overall);
-    // 梯度不透明度：沿用既有 Set.gradient* 两阈值契约，留空表示按数据自动取值。
+    // 自定义梯度节点独立于灰度不透明度曲线。
     auto* gradient = new QGroupBox("梯度不透明度", right);
     auto* gradientLayout = new QVBoxLayout(gradient);
     gradientLayout->setContentsMargins(8, 16, 8, 8);
@@ -229,6 +229,7 @@ void TransferEditor::BuildUi()
     m_gradientOn = new QCheckBox("启用", gradient);
     m_gradientOn->setObjectName("tf-gradient-on");
     m_gradientOn->setChecked(true);
+    m_gradientOn->setToolTip(QStringLiteral("添加梯度节点后应用梯度不透明度。"));
     m_gradientList = new QListWidget(gradient);
     m_gradientList->setObjectName("tf-gradient-list");
     m_gradientList->setMaximumHeight(96);

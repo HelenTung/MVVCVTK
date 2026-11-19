@@ -1516,7 +1516,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!cameraBench.isEmpty()) RunCameraBench(window, cameraBench, cameraBenchMoves);
                         else if (!longBench.isEmpty()) RunLongBench(window, longBench, longBenchSeconds, longWheelSeconds);
                         else if (!sliceWheelBench.isEmpty()) window.RunSliceWheelBench(sliceWheelBench);
-                        else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
+                        else if (!volumeShot.isEmpty()) {
+                            RunVolumeShot(window, volumeShot);
+                            window.close();
+                            return;
+                        }
                         else if (!upgradeTeardownTiming.isEmpty()) RunUpgradeTeardownTiming(window, upgradeTeardownTiming, upgradeTeardownMode, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
                         else if (!viewShot.isEmpty()) RunViewShot(window, viewShot);
                         else if (!treeSources.isEmpty() || !datasetSessionMatrix.isEmpty()) {
@@ -2030,6 +2034,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         else if (parser.isSet("crop-check-matrix")) shutdownMarker = "CROP_SHUTDOWN";
         else if (parser.isSet("roi-control3d")) shutdownMarker = roiControl3DCancelOnly
             ? "ROI_CANCEL_SHUTDOWN" : "ROI_CONTROL3D_SHUTDOWN";
+        else if (parser.isSet("volume-shot")) shutdownMarker = "VOLUME_SHOT_SHUTDOWN";
         else if (parser.isSet("dataset-session-matrix")) shutdownMarker = "DATASET_SESSION_SHUTDOWN";
         else if (parser.isSet("tree-sources")) shutdownMarker = "TREE_SOURCES_SHUTDOWN";
         else if (algorithmBusyProbe) shutdownMarker = "ALGO_BUSY_DIALOG_SHUTDOWN";

@@ -118,9 +118,8 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         }
         panel->SetAdmission(id,accepted);
     },TestPolicy::View);
-    auto gradientChosen = std::make_shared<bool>(false);
     panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"isoAuto":null,"opacity":null,"quality":null,"qualityIso":null,"qualityVolume":null,"axes":null,"windowLevel":null,"windowLevelAuto":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
-        [panel, gradientChosen](auto id, const auto& params) {
+        [panel](auto id, const auto& params) {
             HostViewSetRequest request;
             request.targetView.viewId = GetText(params, "viewId").toStdString();
             const auto current = panel->GetSession()->GetRenderViewState(request.targetView);
@@ -183,9 +182,8 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                 if (request.targetView.viewId != "primary-3d" || sliceMode)
                     throw std::invalid_argument("渲染模式仅作用于三维视窗；三个切片窗口保持各自方向");
             }
-            // 梯度不透明度：体渲染的两点斜坡 [{下限,0},{上限,1}]。开关关闭时显式
-            // 下发空数组回到 VTK 默认；两项都未填写且用户从未设置过时，按数据值域
-            // 生成默认斜坡并回填到输入框，之后以用户输入为准。
+            // 仅显式请求修改梯度不透明度。标量灰度的值域不能确定梯度幅值，
+            // 模式/质量切换等普通请求沿用当前的梯度设置。
             const bool isVolumeMode = effectiveMode == HostRenderMode::Volume
                 || effectiveMode == HostRenderMode::CompositeVolume;
             if (isVolumeMode) {
@@ -203,11 +201,9 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                         nodes.push_back({point[0], point[1]});
                     }
                     request.gradientOpacity = std::move(nodes);
-                    *gradientChosen = true;
                 }
                 else if (params.contains("gradientEnabled") && !isGradientOn) {
                     request.gradientOpacity = std::vector<HostGradientOpacityNode>{};
-                    *gradientChosen = true;
                 }
                 else if (!lowText.isEmpty() && !highText.isEmpty()) {
                     bool isLowValid = false, isHighValid = false;
@@ -217,31 +213,6 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                         || low < 0.0 || high <= low)
                         throw std::invalid_argument("梯度不透明度的上限必须大于下限，且两者都不小于 0");
                     request.gradientOpacity = std::vector<HostGradientOpacityNode>{{low, 0.0}, {high, 1.0}};
-                    *gradientChosen = true;
-                }
-                else if (!*gradientChosen) {
-                    // 默认斜坡沿用当前已应用的传递函数值域（材料区间），避免直接
-                    // 用原始 min/max 被离群体素拉偏；无传递函数时退回数据值域。
-                    double rangeLow = 0.0;
-                    double rangeHigh = 0.0;
-                    const auto& nodes = current->volumeTransferFunction.opacityNodes;
-                    if (nodes.size() >= 2) {
-                        rangeLow = nodes.front().scalar;
-                        rangeHigh = nodes.back().scalar;
-                    }
-                    else if (const auto input = panel->GetSession()->GetImageDescriptor()) {
-                        rangeLow = input->scalarRange[0];
-                        rangeHigh = input->scalarRange[1];
-                    }
-                    const double span = rangeHigh - rangeLow;
-                    if (std::isfinite(span) && span > 0.0) {
-                        const double low = rangeLow + 0.01 * span;
-                        const double high = rangeLow + 0.05 * span;
-                        request.gradientOpacity = std::vector<HostGradientOpacityNode>{{low, 0.0}, {high, 1.0}};
-                        panel->SetParameterPatch("Set", QJsonObject{
-                            {"gradientLower", QString::number(low, 'g', 6)},
-                            {"gradientUpper", QString::number(high, 'g', 6)}});
-                    }
                 }
             }
             panel->SendHost(id, std::move(request));
@@ -291,11 +262,9 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         request.cursor = HostCursorParams{GetArray<double, 3>(params["world"]), static_cast<int>(axis)};
         panel->SendHost(id, std::move(request));
     }, TestPolicy::View);
-    panel->AttachAction("Reset", {{"viewId", "primary-3d"}}, [panel, gradientChosen](auto id, const auto& params) {
+    panel->AttachAction("Reset", {{"viewId", "primary-3d"}}, [panel](auto id, const auto& params) {
         HostViewResetRequest request;
         request.targetView.viewId = GetText(params, "viewId").toStdString();
-        // 视图重置后梯度不透明度回到默认，允许下次 Set 重新生成按数据的默认斜坡。
-        *gradientChosen = false;
         panel->SendHost(id, std::move(request));
     }, TestPolicy::View);
     panel->AttachAction("State", {}, [panel](auto id, const auto&) {
@@ -307,16 +276,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
     }, TestPolicy::Read);
     struct DisplayContext { QString viewId; std::optional<HostRenderMode> mode; };
     auto displayContext = std::make_shared<DisplayContext>();
-    auto observedDataRef = std::make_shared<QString>();
-    panel->onObserve = [panel, displayContext, gradientChosen, observedDataRef] {
-        // 换源后允许按新数据重新生成默认梯度斜坡；同源刷新不改。
-        if (const auto input = panel->GetSession()->GetImageDescriptor()) {
-            const auto dataRef = GetRefText(input->dataRevision);
-            if (!dataRef.isEmpty() && *observedDataRef != dataRef) {
-                *observedDataRef = dataRef;
-                *gradientChosen = false;
-            }
-        }
+    panel->onObserve = [panel, displayContext] {
         QJsonArray views;
         const auto labels = GetParameterChoices("View", "viewId");
         for (const auto& scene : panel->GetSession()->GetSceneViewStates()) {

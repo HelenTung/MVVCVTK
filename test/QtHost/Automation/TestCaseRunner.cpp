@@ -124,6 +124,9 @@
 #include <vtkImplicitPlaneRepresentation.h>
 #include <vtkPropPicker.h>
 #include <vtkVolume.h>
+#include <vtkVolumeCollection.h>
+#include <vtkVolumeProperty.h>
+#include <vtkPiecewiseFunction.h>
 #include <QVTKOpenGLNativeWidget.h>
 #include <QDockWidget>
 #include <QToolBar>
@@ -3953,6 +3956,114 @@ QFileDialog* FindVisibleFileDialog()
             if(dialog->isVisible())return dialog;
     return nullptr;
 }
+}
+
+int CheckVolumeModePixels(TestWindow& window)
+{
+    constexpr int timeoutMs = 20000;
+    int result = 0;
+    try {
+        auto* view = window.findChild<QVTKOpenGLNativeWidget*>("primary3D");
+        Check(view && Wait([&] { return window.GetIsReady() && view->isValid(); }, timeoutMs),
+            "the Qt primary 3D viewport is ready");
+        const auto capture = [view] { return view->grabFramebuffer().convertToFormat(QImage::Format_RGB32); };
+        const auto empty = capture();
+        Check(!empty.isNull(), "the empty primary viewport provides a framebuffer");
+
+        QTemporaryDir dir;
+        Check(dir.isValid(), "volume pixel fixture directory exists");
+        const auto raw = dir.filePath("volume-gradient-domain.raw");
+        constexpr int side = 64;
+        std::vector<std::uint16_t> values(side * side * side);
+        // The DC offset is much larger than each intensity change across this smooth edge.
+        // A gradient threshold derived from the absolute intensity domain erases the sphere.
+        for (int z = 0; z < side; ++z) {
+            for (int y = 0; y < side; ++y) {
+                for (int x = 0; x < side; ++x) {
+                    const double r = std::hypot(x - 31.5, y - 31.5, z - 31.5);
+                    const double material = std::clamp((21.0 - r) / 10.0, 0.0, 1.0);
+                    values[x + side * (y + side * z)] = static_cast<std::uint16_t>(12000 + 34000 * material);
+                }
+            }
+        }
+        QFile file(raw);
+        const auto bytes = static_cast<qint64>(values.size() * sizeof(values.front()));
+        Check(file.open(QIODevice::WriteOnly) && file.write(reinterpret_cast<const char*>(values.data()), bytes) == bytes,
+            "the smooth UInt16 sphere is written");
+        file.close();
+        window.OpenRaw(raw, QJsonArray{side, side, side}, QJsonArray{1, 1, 1}, {}, {}, "UInt16");
+        Check(Wait([&] { return window.GetIsDataEvidenceReady(); }, timeoutMs), "the sphere is loaded and presented");
+        window.ShowPage("display");
+        auto* page = window.GetPageWidgetForTest("display");
+        auto* iso = page ? page->findChild<QAbstractButton*>("display-mode-IsoSurface") : nullptr;
+        auto* volume = page ? page->findChild<QAbstractButton*>("display-mode-Volume") : nullptr;
+        Check(iso && volume && iso->isVisible() && volume->isVisible() && iso->isChecked(),
+            "the visible display page starts with isosurface selected");
+
+        const auto visiblePixels = [&](const QString& mode) {
+            const auto frame = capture();
+            Check(frame.size() == empty.size(), "the compared primary framebuffers have equal dimensions");
+            const auto region = frame.rect().adjusted(frame.width() / 8, frame.height() / 8,
+                -frame.width() / 8, -frame.height() / 8);
+            int changed = 0;
+            for (int y = region.top(); y <= region.bottom(); ++y) {
+                for (int x = region.left(); x <= region.right(); ++x) {
+                    const auto actual = frame.pixel(x, y);
+                    const auto before = empty.pixel(x, y);
+                    const int delta = std::max({std::abs(qRed(actual) - qRed(before)),
+                        std::abs(qGreen(actual) - qGreen(before)), std::abs(qBlue(actual) - qBlue(before))});
+                    changed += delta > 12;
+                }
+            }
+            std::cout << "VOLUME_MODE_PIXELS mode=" << mode.toStdString()
+                      << " changed=" << changed << " sampled=" << region.width() * region.height() << std::endl;
+            return changed > region.width() * region.height() / 500;
+        };
+        Check(visiblePixels("isosurface"), "isosurface draws object pixels before the mode switch");
+        const auto selectMode = [&](QAbstractButton* button, bool isVolume) {
+            const auto before = window.GetRecords().GetRecords()["records"].toArray().size();
+            button->click();
+            Check(Wait([&] {
+                const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
+                const auto records = window.GetRecords().GetRecords()["records"].toArray();
+                if (!state || !button->isChecked()) return false;
+                const bool appliedVolume = state->viewMode == HostRenderMode::Volume
+                    || state->viewMode == HostRenderMode::CompositeVolume;
+                if (appliedVolume != isVolume || window.GetWorkflow().getViewRenderPending("primary-3d")) return false;
+                for (int index = before; index < records.size(); ++index) {
+                    const auto record = records[index].toObject();
+                    if (record["module"] == "View" && record["action"] == "Set" && record["status"] == "Succeeded")
+                        return true;
+                }
+                return false;
+            }, timeoutMs), "the display button commits a View.Set and its frame settles");
+        };
+        selectMode(volume, true);
+        Check(visiblePixels("volume"), "automatic volume mode draws object pixels after the real UI click");
+
+        const QJsonArray customGradient{QJsonArray{0., .5}, QJsonArray{1000., 1.}};
+        auto* panel = window.GetModule("View");
+        const auto id = panel->SendAction("Set", {{"viewId", "primary-3d"}, {"gradientOpacity", customGradient}});
+        GetComplete(window, id, "Succeeded", timeoutMs);
+        selectMode(iso, false);
+        selectMode(volume, true);
+        auto* renderer = window.GetSession()->GetPrimaryEndpoint()->renderer;
+        auto* shownVolume = vtkVolume::SafeDownCast(renderer->GetVolumes()->GetItemAsObject(0));
+        Check(shownVolume && shownVolume->GetProperty()->HasGradientOpacity(),
+            "a deliberately submitted gradient is still active after a mode round trip");
+        auto* gradient = shownVolume->GetProperty()->GetGradientOpacity();
+        Check(gradient->GetSize() == 2 && gradient->GetRange()[0] == 0. && gradient->GetRange()[1] == 1000.
+                && gradient->GetValue(0.) == .5,
+            "mode switches preserve the explicit gradient nodes");
+    } catch (const std::exception& error) {
+        std::cerr << "VOLUME_MODE_PIXELS " << error.what() << std::endl;
+        result = 1;
+    }
+    window.close();
+    const bool stopped = Wait([&] { return window.IsShutdownSettled(); }, timeoutMs);
+    if (!stopped || window.GetShutdownExitCode() != 0) result = 1;
+    std::cout << "VOLUME_MODE_PIXELS_SHUTDOWN code=" << result << std::endl;
+    return result;
 }
 
 int CheckUiDatasetSessions(TestWindow& window)
