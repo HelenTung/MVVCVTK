@@ -7,6 +7,7 @@
 #include "Interaction/CropBoxWidget.h"
 #include "Interaction/CropCurveWidget.h"
 #include "Interaction/CropPlaneWidget.h"
+#include "Interaction/CropWidgetTarget.h"
 #include "Render/CropShaderController.h"
 #include "Render/CropGeometryOverlay.h"
 #include "Render/Contracts/OverlayService.h"
@@ -153,9 +154,9 @@ public:
         std::vector<TargetBinding> targets;
         std::vector<TargetBinding> retiredTargets;
         std::shared_ptr<FeatureViewService> nextReferenceService;
-        vtkRenderWindowInteractor* nextInteractor = nullptr;
+        vtkWeakPointer<vtkRenderWindowInteractor> nextInteractor;
         bool isTargetRebind = false;
-        vtkRenderer* nextRenderer = nullptr;
+        vtkWeakPointer<vtkRenderer> nextRenderer;
         std::vector<bool> renderRequested;
         std::vector<CropOverlayTarget> geometryTargets;
     };
@@ -328,7 +329,11 @@ private:
     bool ClearDragSources();
     bool ClearInteractions();
     bool SetWidgetActive(bool isActive);
-    bool SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer);
+    bool SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer, bool clearCommit);
+    std::array<const InteractionSource*, 4> InteractionSources() const noexcept;
+    bool RetireReboundInteractions(bool clearCommit);
+    static bool PrepareCropInput(const CropInputSnapshot& input, CropHistory& history,
+        std::shared_ptr<const DataResourceLease>& lease);
     void ClearShaderStage();
     void ClearShader();
     void ClearTargets();
@@ -375,6 +380,7 @@ private:
     InteractionSource m_planeSource{ "OrthogonalCrop", "" };
     InteractionSource m_curveSource{ "OrthogonalCrop", "" };
     InteractionSource m_commitSource{ "OrthogonalCrop", "" };
+    std::array<bool, 4> m_liveInteractions{};
     bool m_hasDrag = false;
     std::uint64_t m_nextRevision = 1;
     bool m_isActive = false;
@@ -424,8 +430,8 @@ CropBridge::Impl::~Impl()
         m_planeWidget.SetEnabled(false);
         m_curveWidget.SetEnabled(false);
         m_curveWidget.SetContext(nullptr,nullptr);
-        (void)m_boxWidget.SetInteractor(nullptr);
-        (void)m_planeWidget.SetInteractor(nullptr);
+        (void)m_boxWidget.SetInteractor(nullptr, nullptr);
+        (void)m_planeWidget.SetInteractor(nullptr, nullptr);
         ClearShader();
         ClearTargets();
     }
@@ -463,9 +469,9 @@ bool CropBridge::Impl::StartViewInput(
     if (!m_isAccepting
         || m_sourceGate->isPending
         || m_buildTask
+        || !GetOwnerReady()
         || !isLeaseReady
-        || !request.interactor
-        || !request.renderer
+        || !IsCropWidgetTarget(request.interactor, request.renderer)
         || !request.referenceService
         || (input && !CropAlgorithm::GetInputValid(*input))) {
         return false;
@@ -475,14 +481,19 @@ bool CropBridge::Impl::StartViewInput(
         if (m_hasInternalLease != static_cast<bool>(internalLease)) return false;
         if (currentInternal && currentInternal.get() != internalLease.get()) return false;
     }
-    m_internalLease = request.internalLease;
-    // The port requirement survives an empty/expired lease so GetLeaseReady
-    // stays fail-closed for Host-owned requests.
-    m_hasInternalLease = request.requiresInternalLease || static_cast<bool>(internalLease);
+    const auto publishLease = [&] {
+        m_internalLease = request.internalLease;
+        m_hasInternalLease = request.requiresInternalLease || static_cast<bool>(internalLease);
+    };
     if(request.isCandidateOnly&&!m_targets.empty())return false;
     const bool isInputChanged = input && !m_input.data;
     if (input && m_input.data && input->data->self != m_input.data->self) return false;
-    if (isInputChanged && !SetCropInput(*input)) return false;
+    std::optional<CropHistory> nextHistory;
+    std::shared_ptr<const DataResourceLease> nextSourceLease;
+    if (isInputChanged) {
+        nextHistory.emplace();
+        if (!PrepareCropInput(*input, *nextHistory, nextSourceLease)) return false;
+    }
     std::vector<std::shared_ptr<FeatureViewService>> targetServices;
     for (const auto& service : request.targetServices) {
         if (!service) {
@@ -526,20 +537,23 @@ bool CropBridge::Impl::StartViewInput(
             && !m_pendingShader->isTargetRebind
             && (m_isActive || GetShaderCommitted())
             && isSameReference && isSameTargets) {
-            (void)ClearDragSources();
-            m_hasDrag = false;
-            m_dragStart.reset();
-            if (!SetWidgetContext(request.interactor, request.renderer)) return false;
+            if (!SetWidgetContext(request.interactor, request.renderer, false)) return false;
+            publishLease();
             m_isActive = true;
             return true;
         }
         return false;
     }
-    m_hasDrag = false;
-    m_dragStart.reset();
 
     std::vector<TargetBinding> targets;
     std::vector<TargetBinding> createdTargets;
+    const auto discardCreatedTargets = [&] {
+        if (!request.isCandidateOnly) {
+            for (const auto& created : createdTargets) {
+                (void)created.service->DetachRenderEffect(created.effect.get());
+            }
+        }
+    };
     for (const auto& service : targetServices) {
         const auto existing = std::find_if(
             m_targets.begin(),
@@ -555,10 +569,7 @@ bool CropBridge::Impl::StartViewInput(
         target.service = service;
         target.effect = std::make_shared<CropShaderEffect>();
         if (!request.isCandidateOnly&&!target.service->AttachRenderEffect(target.effect)) {
-            for (const auto& created : createdTargets) {
-                (void)created.service->DetachRenderEffect(
-                    created.effect.get());
-            }
+            discardCreatedTargets();
             return false;
         }
         createdTargets.push_back(target);
@@ -569,8 +580,8 @@ bool CropBridge::Impl::StartViewInput(
     if (!isInputChanged
         && (m_isActive || isShaderCommitted)
         && isSameReference && isSameTargets) {
-        (void)ClearInteractions();
-        if (!SetWidgetContext(request.interactor, request.renderer)) return false;
+        if (!SetWidgetContext(request.interactor, request.renderer, true)) return false;
+        publishLease();
         SetGeometryTargets(request.geometryTargets);
         m_isActive = true;
         try { if (onWorkAvailable) onWorkAvailable(); } catch (...) {}
@@ -581,11 +592,12 @@ bool CropBridge::Impl::StartViewInput(
     // 只有整体成功后才清退旧目标，避免重绑定中出现部分窗口先失去裁切。
     if (!request.isCandidateOnly && !isInputChanged && isShaderCommitted) {
         const std::uint64_t revision = CreateShaderRevision();
-        if (!revision) return false;
+        if (!revision) { discardCreatedTargets(); return false; }
         CropShaderPayload payload = m_activePayload;
         payload.revision = revision;
         payload.nodeCount = m_activePath.size();
         if (!payload.predicateTable) {
+            discardCreatedTargets();
             return false;
         }
         std::vector<TargetBinding> accepted;
@@ -595,15 +607,11 @@ bool CropBridge::Impl::StartViewInput(
                 for (const auto& current : accepted) {
                     (void)current.effect->ClearCropStage(revision);
                 }
-                for (const auto& created : createdTargets) {
-                    (void)created.service->DetachRenderEffect(
-                        created.effect.get());
-                }
+                discardCreatedTargets();
                 return false;
             }
             accepted.push_back(target);
         }
-        (void)ClearInteractions();
         m_pendingShader = PendingShader{
             std::nullopt,
             std::move(payload),
@@ -615,23 +623,22 @@ bool CropBridge::Impl::StartViewInput(
             request.renderer
         };
         m_pendingShader->geometryTargets=request.geometryTargets;
-        m_isActive = true;
         try { if (onWorkAvailable) onWorkAvailable(); } catch (...) {}
         return true;
     }
 
     // 所有会失败的 target/effect 准备已经完成；从这里开始连续提交输入和 binding。
     // 输入换代必须同时退休旧 history，不能让旧 predicate table 作用到新数据。
-    (void)ClearInteractions();
-    if (!SetWidgetContext(request.interactor, request.renderer)) {
-        if (!request.isCandidateOnly) {
-            for (const auto& created : createdTargets) {
-                (void)created.service->DetachRenderEffect(created.effect.get());
-            }
-        }
+    if (!SetWidgetContext(request.interactor, request.renderer, true)) {
+        discardCreatedTargets();
         return false;
     }
     ClearShader();
+    if (nextHistory) {
+        m_tree = std::move(*nextHistory);
+        m_input = std::move(*input);
+        m_sourceLease = std::move(nextSourceLease);
+    }
 
     for (const auto& current : m_targets) {
         const bool isRetained = std::any_of(
@@ -646,6 +653,7 @@ bool CropBridge::Impl::StartViewInput(
                 current.effect.get());
         }
     }
+    publishLease();
     m_referenceService = request.referenceService;
     m_targets = std::move(targets);
     SetGeometryTargets(request.geometryTargets);
@@ -684,13 +692,14 @@ bool CropBridge::Impl::ClearBindings()
     m_planeWidget.SetEnabled(false);
     m_curveWidget.SetEnabled(false);
     m_curveWidget.SetContext(nullptr,nullptr);
-    (void)m_boxWidget.SetInteractor(nullptr);
-    (void)m_planeWidget.SetInteractor(nullptr);
+    (void)m_boxWidget.SetInteractor(nullptr, nullptr);
+    (void)m_planeWidget.SetInteractor(nullptr, nullptr);
     m_widgetInteractor = nullptr;
     m_widgetRenderer = nullptr;
     ClearShader();
     m_commands.SetCancelled(m_tree);
     m_referenceService.reset();
+    m_liveInteractions.fill(false);
     ClearTargets();
     m_internalLease.reset();
     m_hasInternalLease = false;
@@ -706,19 +715,25 @@ bool CropBridge::Impl::GetLeaseReady() const
         && internal->GetIsOwnerThread();
 }
 
+bool CropBridge::Impl::PrepareCropInput(const CropInputSnapshot& input, CropHistory& history,
+    std::shared_ptr<const DataResourceLease>& lease)
+{
+    history = CropHistory::Create(input.data->self);
+    if (!history.GetDocumentId()) return false;
+    if (!GetDataEntityIdValid(input.data->lifetimeScope)) return true;
+    const auto access = input.data->lifetime.lock();
+    lease = access ? access->StartResourceUse(input.data->self, "crop-document") : nullptr;
+    return static_cast<bool>(lease);
+}
+
 bool CropBridge::Impl::SetCropInput(CropInputSnapshot input)
 {
     if (!m_isAccepting || !GetOwnerReady() || !CropAlgorithm::GetInputValid(input)) return false;
     if (m_input.data) return input.data->self == m_input.data->self
         && input.data->payload == m_input.data->payload && input.inputModelBounds == m_input.inputModelBounds;
-    auto history = CropHistory::Create(input.data->self);
-    if (!history.GetDocumentId()) return false;
+    CropHistory history;
     std::shared_ptr<const DataResourceLease> sourceLease;
-    if (GetDataEntityIdValid(input.data->lifetimeScope)) {
-        const auto access = input.data->lifetime.lock();
-        sourceLease = access ? access->StartResourceUse(input.data->self,"crop-document") : nullptr;
-        if (!sourceLease) return false;
-    }
+    if (!PrepareCropInput(input, history, sourceLease)) return false;
     m_tree = std::move(history);m_input = std::move(input);m_sourceLease = std::move(sourceLease);
     const auto bounds=GetWidgetWorldBounds();
     if (GetBoundsValid(bounds)) {
@@ -1236,9 +1251,10 @@ bool CropBridge::Impl::GetShaderTickNeeded() const
 void CropBridge::Impl::FailPending(CropFailure failure)
 {
     const bool hadCommand=m_pendingShader && m_pendingShader->stage.has_value();
+    const bool wasRebind = m_pendingShader && m_pendingShader->isTargetRebind;
     ClearShaderStage();
     if(hadCommand)m_commands.SetFailed(m_tree,failure);
-    if(!m_commands.GetIsEmpty())(void)SetInteraction(m_commitSource,true);
+    if(!wasRebind&&!m_commands.GetIsEmpty())(void)SetInteraction(m_commitSource,true);
 }
 
 
@@ -1277,7 +1293,11 @@ bool CropBridge::Impl::SendShaderCommit()
     if(!ready) {
         // 等待异步帧期间不持有“交互中”：交互只表示用户手势，帧就绪/确认
         // 不能被一趟未完成的提交永久压住（否则等待帧本身会阻止帧就绪）。
-        (void)SetInteraction(m_commitSource,false);
+        if (!pending.isTargetRebind) (void)SetInteraction(m_commitSource,false);
+        return false;
+    }
+    if (pending.isTargetRebind && !IsCropWidgetTarget(pending.nextInteractor, pending.nextRenderer)) {
+        FailPending(CropFailure::PreviewNotReady);
         return false;
     }
     std::size_t committed=0;
@@ -1290,7 +1310,7 @@ bool CropBridge::Impl::SendShaderCommit()
             return target.effect->GetCropCommitReady(pending.payload.revision);
         });
     const bool widgetsBound = !canCommit || !pending.isTargetRebind
-        || SetWidgetContext(pending.nextInteractor, pending.nextRenderer);
+        || SetWidgetContext(pending.nextInteractor, pending.nextRenderer, true);
     if (!canCommit || !widgetsBound) {
         for(std::size_t index=committed;index>0;--index)(void)pending.targets[index-1].effect->ClearCropCommit(pending.payload.revision);
         FailPending(CropFailure::PreviewNotReady);return false;
@@ -1310,10 +1330,10 @@ bool CropBridge::Impl::SendShaderCommit()
                 (void)retired.effect->ClearCropParams();(void)retired.service->DetachRenderEffect(retired.effect.get());
             }
         }
-        (void)ClearInteractions();
         m_targets=std::move(pending.targets);
         SetGeometryTargets(pending.geometryTargets);
         m_referenceService=std::move(pending.nextReferenceService);
+        m_isActive = true;
 
     }
     m_pendingShader.reset();
@@ -1671,56 +1691,54 @@ bool CropBridge::Impl::GetTargetsReady() const
 
 
 
-bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer)
+bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer, bool clearCommit)
 {
-    vtkSmartPointer<vtkRenderWindowInteractor> oldInteractor = m_widgetInteractor.GetPointer();
-    vtkSmartPointer<vtkRenderer> oldRenderer = m_widgetRenderer.GetPointer();
-    const bool boxWasEnabled = m_boxWidget.GetEnabled();
-    const bool planeWasEnabled = m_planeWidget.GetEnabled();
-    const bool curveWasEnabled = m_curveWidget.GetEnabled();
-    const auto hasContext = [](vtkRenderWindowInteractor* source, vtkRenderer* target) {
-        auto* window = source ? source->GetRenderWindow() : nullptr;
-        return window && target && target->GetRenderWindow() == window;
-    };
-    const bool canRestore = (oldInteractor.GetPointer() != interactor
-        || oldRenderer.GetPointer() != renderer) && hasContext(oldInteractor, oldRenderer);
-    const bool nextIsUsable = hasContext(interactor, renderer);
-    if (canRestore && !nextIsUsable && (boxWasEnabled || planeWasEnabled || curveWasEnabled)) {
-        return false;
-    }
-    const auto bindCurve = [&](vtkRenderWindowInteractor* source, vtkRenderer* target) {
-        m_curveWidget.SetContext(source, target);
-        return !curveWasEnabled || m_curveWidget.GetEnabled() || m_curveWidget.SetEnabled(true);
-    };
+    vtkSmartPointer<vtkRenderWindowInteractor> targetInteractor = interactor;
+    vtkSmartPointer<vtkRenderer> targetRenderer = renderer;
+    if (!IsCropWidgetTarget(targetInteractor, targetRenderer)) return false;
 
-    const bool boxBound = m_boxWidget.SetInteractor(interactor);
-    const bool planeBound = m_planeWidget.SetInteractor(interactor);
-    const bool needsRenderer = m_boxWidget.GetEnabled() || m_planeWidget.GetEnabled() || curveWasEnabled;
-    if (boxBound && planeBound && (!needsRenderer || nextIsUsable) && bindCurve(interactor, renderer)) {
+    struct Replacement {
+        CropBoxWidget box;
+        CropPlaneWidget plane;
+        CropCurveWidget curve;
+    };
+    std::optional<Replacement> replacement;
+    if (m_widgetInteractor.GetPointer() != interactor || m_widgetRenderer.GetPointer() != renderer) {
+        replacement.emplace();
+        // Stage independent VTK widgets. The live widgets still own their props,
+        // observers and gesture snapshots until all of the replacements are ready.
+        if (!m_boxWidget.PrepareContext(replacement->box, interactor, renderer)
+            || !m_planeWidget.PrepareContext(replacement->plane, interactor, renderer)
+            || !m_curveWidget.PrepareContext(replacement->curve, interactor, renderer)
+            || !IsCropWidgetTarget(targetInteractor, targetRenderer)) return false;
+        if (!inputBindings.empty()) {
+            replacement->box.SetInputBindings(inputBindings);
+            replacement->plane.SetInputBindings(inputBindings);
+            replacement->curve.SetInputBindings(inputBindings);
+        }
+    }
+
+    if (!RetireReboundInteractions(clearCommit)) return false;
+    const bool hadGesture = hasInputGesture || m_hasDrag || needsInputCleanup;
+    hasInputGesture = false;
+    needsInputCleanup = false;
+    m_hasDrag = false;
+    m_dragStart.reset();
+    m_dragParent = 0;
+    if (replacement) {
+        if (hadGesture && m_widgetInteractor) m_widgetInteractor->ReleaseFocus();
+        m_boxWidget.CommitContext(replacement->box);
+        m_planeWidget.CommitContext(replacement->plane);
+        m_curveWidget.CommitContext(replacement->curve);
         m_widgetInteractor = interactor;
         m_widgetRenderer = renderer;
-        return true;
+    } else if (hadGesture) {
+        if (m_geometryType == CropShape::Box) m_boxWidget.CancelGesture();
+        else if (m_geometryType == CropShape::Plane) m_planeWidget.CancelGesture();
+        else m_curveWidget.CancelGesture();
+        ApplyInputBindings();
     }
-
-    // Keep the old renderer/interactor alive throughout rollback. The curve
-    // never adopts an invalid replacement while the box/plane is rebinding.
-    if (canRestore) {
-        const bool boxRestored = m_boxWidget.SetInteractor(oldInteractor)
-            && m_boxWidget.GetEnabled() == boxWasEnabled;
-        const bool planeRestored = m_planeWidget.SetInteractor(oldInteractor)
-            && m_planeWidget.GetEnabled() == planeWasEnabled;
-        const bool curveRestored = bindCurve(oldInteractor, oldRenderer);
-        if (boxRestored && planeRestored && curveRestored) return false;
-    }
-
-    // Leave failed box/plane re-enable intent available for a retry, but
-    // remove any live widgets when there is no complete context to restore.
-    if (m_boxWidget.GetEnabled()) (void)m_boxWidget.SetEnabled(false);
-    if (m_planeWidget.GetEnabled()) (void)m_planeWidget.SetEnabled(false);
-    m_curveWidget.SetContext(nullptr, nullptr);
-    m_widgetInteractor = nullptr;
-    m_widgetRenderer = nullptr;
-    return false;
+    return true;
 }
 
 bool CropBridge::Impl::SetWidgetActive(const bool isActive)
@@ -1819,11 +1837,44 @@ bool CropBridge::Impl::ExitCrop()
     return true;
 }
 
+std::array<const InteractionSource*, 4> CropBridge::Impl::InteractionSources() const noexcept
+{
+    return {&m_boxSource, &m_planeSource, &m_curveSource, &m_commitSource};
+}
+
+bool CropBridge::Impl::RetireReboundInteractions(bool clearCommit)
+{
+    if (!m_referenceService) return true;
+    const auto sources = InteractionSources();
+    const auto count = clearCommit ? sources.size() : sources.size() - 1;
+    const auto wasLive = m_liveInteractions;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!wasLive[i]) continue;
+        if (!m_referenceService->SetInteracting(*sources[i], false)) {
+            while (i > 0) {
+                --i;
+                if (wasLive[i] && !m_referenceService->SetInteracting(*sources[i], true)) {
+                    m_liveInteractions[i] = false;
+                    needsInputCleanup = true;
+                }
+            }
+            return false;
+        }
+    }
+    std::fill_n(m_liveInteractions.begin(), count, false);
+    return true;
+}
+
 bool CropBridge::Impl::SetInteraction(
     const InteractionSource& source,
     const bool isInteracting)
 {
     const bool ok=m_referenceService && m_referenceService->SetInteracting(source, isInteracting);
+    if (ok) {
+        const auto sources = InteractionSources();
+        const auto found = std::find(sources.begin(), sources.end(), &source);
+        if (found != sources.end()) m_liveInteractions[std::distance(sources.begin(), found)] = isInteracting;
+    }
     if(!ok&&!isInteracting&&hasInputGesture&&!(source==m_commitSource))needsInputCleanup=true;
     return ok;
 }
@@ -1835,7 +1886,7 @@ bool CropBridge::Impl::ClearInteractions()
         return isDragCleared;
     }
     const bool isCommitCleared =
-        m_referenceService->SetInteracting(m_commitSource, false);
+        SetInteraction(m_commitSource, false);
     return isDragCleared && isCommitCleared;
 }
 
@@ -1845,10 +1896,10 @@ bool CropBridge::Impl::ClearDragSources()
         return true;
     }
     const bool isBoxCleared =
-        m_referenceService->SetInteracting(m_boxSource, false);
+        SetInteraction(m_boxSource, false);
     const bool isPlaneCleared =
-        m_referenceService->SetInteracting(m_planeSource, false);
-    const bool isCurveCleared=m_referenceService->SetInteracting(m_curveSource,false);
+        SetInteraction(m_planeSource, false);
+    const bool isCurveCleared=SetInteraction(m_curveSource,false);
     return isBoxCleared && isPlaneCleared && isCurveCleared;
 }
 

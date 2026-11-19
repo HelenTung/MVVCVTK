@@ -69,6 +69,16 @@ struct WidgetHost {
                 [&](unsigned long event) { return interactor->HasObserver(event) != 0; });
     }
 
+    std::size_t ObserverCount() const
+    {
+        vtkNew<vtkCallbackCommand> marker;
+        const auto last = interactor->AddObserver(vtkCommand::UserEvent, marker);
+        std::size_t count = 0;
+        for (unsigned long tag = 1; tag < last; ++tag) if (interactor->GetCommand(tag)) ++count;
+        interactor->RemoveObserver(last);
+        return count;
+    }
+
     bool HasWidget(int propCount) const
     {
         return renderer->GetViewProps()->GetNumberOfItems() == propCount
@@ -87,19 +97,19 @@ void CheckWidgetRebind(int propCount, const Check& check)
     {
         Widget widget;
         widget.SetReferenceWorldBounds(widgetBounds);
-        check(widget.SetInteractor(first.interactor) && widget.SetEnabled(true)
+        check(widget.SetInteractor(first.interactor, first.renderer) && widget.SetEnabled(true)
             && first.HasWidget(propCount), "box/plane installs its representation, X-ray actors and observers");
         check(widget.SetEnabled(false) && first.IsClean(), "disable removes all hosted props and observers");
-        check(widget.SetInteractor(second.interactor) && widget.SetEnabled(true)
+        check(widget.SetInteractor(second.interactor, second.renderer) && widget.SetEnabled(true)
             && first.IsClean() && second.HasWidget(propCount), "rebind moves props and observers to the new host");
-        check(!widget.SetInteractor(replacement.interactor) && !widget.GetEnabled()
+        check(!widget.SetInteractor(replacement.interactor, replacement.renderer) && !widget.GetEnabled()
             && first.IsClean() && second.IsClean() && replacement.IsClean(),
             "missing replacement renderer leaves both hosts clean and reports failure");
         replacement.window->AddRenderer(replacement.renderer);
-        check(widget.SetInteractor(replacement.interactor) && widget.GetEnabled()
+        check(widget.SetInteractor(replacement.interactor, replacement.renderer) && widget.GetEnabled()
             && second.IsClean() && replacement.HasWidget(propCount),
             "retry of the same interactor enables once its renderer exists");
-        check(widget.SetInteractor(replacement.interactor) && replacement.HasWidget(propCount),
+        check(widget.SetInteractor(replacement.interactor, replacement.renderer) && replacement.HasWidget(propCount),
             "same-host rebind does not duplicate props or observers");
     }
     check(first.IsClean() && second.IsClean() && replacement.IsClean(),
@@ -115,7 +125,7 @@ void CheckWidgetSwitch(const Check& check)
         CropPlaneWidget plane;
         box.SetReferenceWorldBounds(widgetBounds);
         plane.SetReferenceWorldBounds(widgetBounds);
-        check(box.SetInteractor(host.interactor) && plane.SetInteractor(host.interactor)
+        check(box.SetInteractor(host.interactor, host.renderer) && plane.SetInteractor(host.interactor, host.renderer)
             && box.SetEnabled(true) && host.HasWidget(8), "same-host box starts with its own actors");
         check(box.SetEnabled(false) && host.IsClean()
             && plane.SetEnabled(true) && host.HasWidget(7), "switch from box to plane retires the box");
@@ -194,6 +204,27 @@ void CheckBridgeRebindRollback(const Check& check)
         replacement.window->AddRenderer(replacement.renderer);
         check(bridge.StartView(next) && oldHost.IsClean() && replacement.HasWidget(propCount),
             "bridge rebind can retry after the replacement renderer is installed");
+        const auto observerCount = replacement.ObserverCount();
+        vtkNew<vtkRenderer> sibling;
+        replacement.window->AddRenderer(sibling);
+        replacement.renderer->SetViewport(0, 0, 0.5, 1);
+        sibling->SetViewport(0.5, 0, 1, 1);
+        replacement.interactor->SetEventPosition(16, 16); // The pointer stays over the original renderer.
+        auto sameWindow = next;
+        sameWindow.renderer = sibling;
+        InteractionEvent press;
+        press.eventKind = InteractionEventKind::PrimaryPress;
+        bridge.SendWidgetInput(press);
+        check(bridge.StartView(sameWindow) && !bridge.GetInputGestureActive()
+            && replacement.renderer->GetViewProps()->GetNumberOfItems() == 0
+            && sibling->GetViewProps()->GetNumberOfItems() == propCount
+            && replacement.interactor->HasObserver(vtkCommand::MouseMoveEvent)
+            && replacement.ObserverCount() == observerCount,
+            "same-window switch installs the active representation and X-ray props on the requested renderer");
+        check(bridge.StartView(next) && replacement.HasWidget(propCount)
+            && sibling->GetViewProps()->GetNumberOfItems() == 0
+            && replacement.ObserverCount() == observerCount,
+            "same-window switch back retires the sibling renderer props");
         check(bridge.ClearBindings() && oldHost.IsClean() && replacement.IsClean(),
             "bridge cleanup releases both widget hosts after a rollback and retry");
     }

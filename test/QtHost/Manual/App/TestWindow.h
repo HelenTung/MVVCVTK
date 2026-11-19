@@ -60,6 +60,7 @@ public:
     // C2-3b：创建/激活第二个数据集运行时；失败返回 nullptr/false 并保留现有结果。
     SessionRuntime* CreateRuntime(const QString& key, QString* error = nullptr);
     bool ActivateRuntime(const QString& key, QString* error = nullptr);
+    bool RunWorkbenchWindowRebind(int rounds);
     // 测试钩子：A/B 真实数据切换、姿态隔离与切换耗时矩阵。
     void RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
         const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);

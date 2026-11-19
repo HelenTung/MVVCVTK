@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 
+class vtkRenderer;
 class vtkRenderWindowInteractor;
 
 // 只管理 widget 生命周期、bounds 与交互事件，不关心裁切算法与结果投递。
@@ -33,7 +34,9 @@ public:
 
     // 绑定非拥有的 interactor；调用方须保证它在 widget 启用期间有效。
     // Keep the new binding disabled on failure and allow a retry once its renderer exists.
-    bool SetInteractor(vtkRenderWindowInteractor* interactor);
+    bool SetInteractor(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer);
+    bool PrepareContext(CropBoxWidget& staged, vtkRenderWindowInteractor* interactor, vtkRenderer* renderer) const;
+    void CommitContext(CropBoxWidget& staged) noexcept;
 
     // 设置参考 world bounds；当前 world bounds 无效时会回退到它。
     void SetReferenceWorldBounds(const std::array<double, 6>& worldBounds);

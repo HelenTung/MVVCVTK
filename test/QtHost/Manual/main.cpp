@@ -974,11 +974,12 @@ static int RunWorkbench(int argc, char* argv[])
                   << '\n';
         return 2;
     }
-    // C2 硬门禁：独立渲染窗口绑定的首帧/体纹理不重传探针；不进入主工作台流程。
-    if (parser.isSet("window-rebind-probe")) {
-        bool roundsValid = false;
-        const int rounds = std::max(1, parser.value("window-rebind-probe-rounds").toInt(&roundsValid));
-        return Manual::RunRenderWindowRebindProbe(parser.value("window-rebind-probe"), rounds);
+    // Keep the standalone first-frame gate, then verify the real workbench lifecycle.
+    const bool isWindowRebindProbe = parser.isSet("window-rebind-probe");
+    const int rebindRounds = std::max(1, parser.value("window-rebind-probe-rounds").toInt());
+    if (isWindowRebindProbe) {
+        const int gate = Manual::RunRenderWindowRebindProbe(parser.value("window-rebind-probe"), rebindRounds);
+        if (gate != 0) return gate;
     }
     // 性能普查需要现有 UI 响应探针记录超过 1 s 的事件循环停顿。
     if (parser.isSet("perf-sweep")) app.setProperty("measureUiResponsiveness", true);
@@ -997,6 +998,24 @@ static int RunWorkbench(int argc, char* argv[])
             }
         }
         window.show();
+        if (isWindowRebindProbe) {
+            app.setProperty("mvvcvtk.automation-chain", true);
+            QElapsedTimer startup;
+            startup.start();
+            QTimer probe;
+            bool passed = false;
+            QObject::connect(&probe, &QTimer::timeout, &window, [&] {
+                if (!window.GetIsReady() && window.GetFailure().isEmpty() && startup.elapsed() < 120000) return;
+                probe.stop();
+                passed = window.GetIsReady() && window.RunWorkbenchWindowRebind(rebindRounds);
+                window.close();
+            });
+            probe.start(100);
+            const int code = app.exec();
+            const int stopCode = window.GetShutdownExitCode();
+            std::cout << "WINDOW_REBIND_SHUTDOWN code=" << stopCode << std::endl;
+            return code != 0 ? code : (passed ? stopCode : 1);
+        }
         // UI 卡顿栈采样（测试钩子）：阈值来自 --ui-stall-ms，0 关闭。
         std::shared_ptr<Manual::UiStallSampler> uiStallWatch;
         {

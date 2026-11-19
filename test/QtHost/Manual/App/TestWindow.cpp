@@ -17651,6 +17651,59 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     return true;
 }
 
+bool TestWindow::RunWorkbenchWindowRebind(int rounds)
+{
+    auto* original = m_activeRuntime;
+    const auto originalKey = QString::fromStdString(m_sessionManager.GetActiveKey());
+    QString error;
+    const QString alternateKey = QStringLiteral("window-rebind");
+    auto* alternate = CreateRuntime(alternateKey, &error);
+    if (!original || originalKey.isEmpty() || !alternate) {
+        std::cerr << "WINDOW_REBIND_WORKBENCH setup=0 " << error.toStdString() << '\n';
+        return false;
+    }
+    const auto checkBinding = [&](SessionRuntime& current, const SessionRuntime& other) {
+        const auto session = current.runtime.GetSession();
+        if (!session || m_activeRuntime != &current || current.views.empty()
+            || current.views.size() != other.views.size()) return false;
+        for (std::size_t index = 0; index < current.views.size(); ++index) {
+            const auto& view = current.views[index];
+            const auto& old = other.views[index];
+            const auto* endpoint = session->GetRenderViewEndpoint(view.id.toStdString());
+            if (!view.widget || view.widget != old.widget || !view.window
+                || view.window == old.window || view.widget->renderWindow() != view.window.GetPointer()
+                || !endpoint || endpoint->renderWindow != view.window.GetPointer()) return false;
+        }
+        return true;
+    };
+
+    bool rebound = checkBinding(*original, *alternate);
+    for (int round = 0; round < rounds && rebound; ++round) {
+        rebound = ActivateRuntime(alternateKey, &error) && checkBinding(*alternate, *original)
+            && ActivateRuntime(originalKey, &error) && checkBinding(*original, *alternate);
+        std::cout << "WINDOW_REBIND_WORKBENCH round=" << round + 1
+                  << " views=" << original->views.size() << " rebound=" << rebound << '\n';
+    }
+
+    const bool restored = ActivateRuntime(originalKey, &error);
+    // The workbench close controller owns the visible runtime. Stop the parked
+    // test runtime while the event loop and Qt view slots are still alive.
+    auto* parked = m_activeRuntime == original ? alternate : original;
+    parked->pump.Stop();
+    QElapsedTimer deadline;
+    deadline.start();
+    bool stopped = parked->runtime.Stop();
+    while (!stopped && deadline.elapsed() < 30000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(10);
+        stopped = parked->runtime.Stop();
+    }
+    const bool passed = rebound && restored && stopped;
+    std::cout << "WINDOW_REBIND_WORKBENCH gate=" << passed
+              << " restored=" << restored << " parkedStopped=" << stopped << '\n';
+    return passed;
+}
+
 void TestWindow::LogPoseProps(const QString& tag)
 {
     int renderers=0,actors=0,volumes=0,withMatrix=0;
