@@ -533,12 +533,10 @@ private:
     bool m_cropWarmed = false;
     // 勾选即进入：用户勾选形状/保留方式后自动预览；取消勾选退出并清理本次未确认预览。
     bool m_cropEntered = false;
-    bool m_cropHasPublishedBase = false;
-    // 本次未确认预览节点与追加父节点（Root/Applied）。
     QString m_cropPreviewNode;
-    QString m_cropParentNode;
+    QString m_cropInputSourceOutput;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
-    bool m_cropCancelRequested = false;
+    int m_cropDiscardThrough = -1;
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。
     QLabel* m_cropInputChip = nullptr;
     QLabel* m_cropPreviewCount = nullptr;

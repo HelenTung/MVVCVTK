@@ -102,6 +102,11 @@ public:
         const FeatureViewService* service) const;
     CropPreviewPrecision GetPreviewPrecision(const FeatureViewService* service,const std::vector<CropVectorDouble3Array>& points) const;
     void ForgetOutcome(CropRequestId requestId);
+    // Owner thread. An empty output restores Root. A nonempty output must be
+    // a published result of this document's crop path.
+    bool SetInputSource(std::optional<DataRevisionRef> output);
+    std::optional<CropResultRecord> GetInputSourceResult() const;
+    CropNodeId GetInputSourceNode() const;
     bool GetResultsValid(const std::vector<CropResultRecord>& results) const;
     void SetResults(std::vector<CropResultRecord>&& results) noexcept;
     CropDocumentArchive GetArchive() const;

@@ -150,6 +150,8 @@ public:
     void RollbackFreshAttach() noexcept;
     bool OnHostTick();
     bool SendRequest(CropHostRequest request,CropBuildCallback callback);
+    bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
+    std::optional<CropResultRecord> GetInputSource() const;
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
     CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback callback);
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback callback);
@@ -301,6 +303,7 @@ private:
     void ClearBuildingResult();
     bool SendSourcePreview();
     bool CancelSourcePreview();
+    bool ExitCropMode();
     std::optional<CropInputSnapshot> GetCropInput(
         const CropHostTarget& target) const;
     bool GetTargetsValid(
@@ -1434,6 +1437,11 @@ bool CropHostFeature::Impl::Document::SendRequest(
     CropHostRequest request,
     CropBuildCallback onComplete)
 {
+    if (request.action == CropHostAction::Exit) {
+        return !onComplete && !request.target && !request.removalMode && !request.polyData
+            && !request.inputRoi && !request.roiMetadata && !request.expectedCatalogRevision
+            && ExitCropMode();
+    }
     if (!GetOwnerReady()
         || !m_isAttached
         || m_isPublishing || m_pendingDocumentRequest
@@ -1505,17 +1513,23 @@ bool CropHostFeature::Impl::Document::SendRequest(
     case CropHostAction::ClearPolyData:
         return ClearPolyData();
     case CropHostAction::Exit:
-        {
-            const PublishGuard guard(m_isPublishing);
-            const bool isExited=m_bridge->ExitCrop();
-            const bool isQualityRestored=!isExited || m_bridge->GetShaderTickNeeded() || SetActiveViews({});
-            if(isExited&&isQualityRestored&&m_host)(void)m_host->SetInputOwner(kFeatureId,false,m_activeViewIds);
-            return isExited && isQualityRestored;
-        }
     case CropHostAction::None:
         return false;
     }
     return false;
+}
+
+bool CropHostFeature::Impl::Document::ExitCropMode()
+{
+    if (!GetOwnerReady() || !m_isAttached || !m_bridge || !m_bridge->ExitCrop()) return false;
+    if (m_host && !m_activeViewIds.empty()) (void)m_host->SetInputOwner(kFeatureId, false, m_activeViewIds);
+    // Leave any accepted data transaction intact. The owner tick restores
+    // view quality after the transaction or shader work finishes.
+    if (!m_isPublishing && !m_sourceTransition && !m_bridge->GetShaderTickNeeded()) {
+        const PublishGuard guard(m_isPublishing);
+        (void)SetActiveViews({});
+    }
+    return true;
 }
 
 CropHostState CropHostFeature::Impl::Document::GetState() const
@@ -1871,8 +1885,8 @@ CropDocumentAdmission CropHostFeature::Impl::Document::SendRequest(CropDocumentR
     m_pendingDocumentRequest=request.requestId;m_documentSourceCommitted=false;
     m_dataState.documentStatus=request.action==CropDocumentAction::CloseDocument?CropDocumentStatus::Closing:CropDocumentStatus::Returning;
     m_dataState.failureReason=CropFailure::None;m_dataState.blockers.clear();
+    (void)ExitCropMode();
     if (!CancelSourcePreview() || !m_bridge->CancelPending()) SetDocumentComplete(CropFailure::Busy);
-    else (void)m_bridge->ExitCrop();
     admission.isAccepted=true;
     (void)m_host->SendWorkAvailable();
     return admission;
@@ -2122,6 +2136,31 @@ bool CropHostFeature::SendRequest(
     return m_impl
         && m_impl->SendRequest(
             std::move(request), std::move(onComplete));
+}
+
+bool CropHostTestAccess::SetInputSource(CropHostFeature& feature, CropDocumentId id, std::optional<DataRevisionRef> output)
+{
+    return feature.m_impl->SetInputSource(id, output);
+}
+
+std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHostFeature& feature)
+{
+    return feature.m_impl->GetInputSource();
+}
+
+bool CropHostFeature::Impl::SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output)
+{
+    const auto document = GetDocument(id);
+    return id && document && document == m_current && !m_isStopping
+        && !m_open && !m_isPublishing && !document->m_isPublishing
+        && !document->m_pendingDocumentRequest && !document->m_sourceTransition
+        && document->m_bridge->SetInputSource(output);
+}
+
+std::optional<CropResultRecord> CropHostFeature::Impl::GetInputSource() const
+{
+    const auto document = GetDocument(0);
+    return document ? document->m_bridge->GetInputSourceResult() : std::nullopt;
 }
 
 CropHostState CropHostFeature::GetState() const
@@ -2474,7 +2513,6 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         else if(id=="interaction.redo")request.action=CropHostAction::Next;
         else if(id=="interaction.cancel")request.action=CropHostAction::Exit;else return {};
         const bool ok=d->SendRequest(std::move(request),{});
-        if(ok&&id=="interaction.cancel")(void)f->m_impl->m_context.host->SetInputOwner(kFeatureId,false,d->m_activeViewIds);
         if(!ok) {
             writeDisposition(context,InteractionInternal::ActionTriggerDisposition::Failed,isBoundary);
             return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
@@ -2566,7 +2604,10 @@ bool CropHostFeature::Impl::OnHostTick() {
     return worked;
 }
 bool CropHostFeature::Impl::SendRequest(CropHostRequest request,CropBuildCallback callback) {
-    const auto document=GetDocument(0);return !m_isStopping&&!m_open&&!m_isPublishing&&document&&document->SendRequest(std::move(request),std::move(callback));
+    const auto document = GetDocument(0);
+    if (!document) return false;
+    if (request.action != CropHostAction::Exit && (m_isStopping || m_open || m_isPublishing)) return false;
+    return document->SendRequest(std::move(request), std::move(callback));
 }
 CropBuildAdmission CropHostFeature::Impl::SendRequest(CropBuildRequest request,CropBuildCallback callback) {
     const auto document=GetDocument(request.documentId);

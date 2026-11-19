@@ -3,6 +3,7 @@
 #include "OrthogonalCropTypes.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,12 @@ struct CropViewPreviewInternal final {
 
 class CropHostTestAccess final {
 public:
+    // In-tree workbench controls. Selection leaves navigation and the
+    // published SDK request schema intact. On the owner thread, an empty
+    // output restores the original document source.
+    static bool SetInputSource(CropHostFeature& feature, CropDocumentId document,
+        std::optional<DataRevisionRef> output);
+    static std::optional<CropResultRecord> GetInputSource(const CropHostFeature& feature);
     static std::vector<CropViewPreviewInternal> GetViewPreviews(
         const CropHostFeature& feature);
     // Source-only test seam: reactivate two non-current documents on the same

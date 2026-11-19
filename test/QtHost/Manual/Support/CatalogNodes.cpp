@@ -204,7 +204,26 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         }
         if(!history.isEmpty())children.append(Node("crop-history","裁剪历史",s["nextPageAfter"].toString()!="0"?"部分历史，后续可翻页":"当前页",
             {"Previous","Next","ResetPreview","FinishEditing","BuildResult","SaveRoi","FirstHistoryPage","NextHistoryPage"},{},history));
-        for(const auto value:s["results"].toArray()) {const auto result=value.toObject();const auto ref=result["output"].toString();children.append(Node("crop-output:"+ref,"裁剪结果 · 节点 "+result["node"].toString(),s["viewedOutput"]==ref?"正在读取此记录与统计":"历史已发布",{"ViewOutput","SelectOutput","RestoreSource"},{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}}}));}
+        for (const auto value : s["catalogResults"].toArray()) {
+            const auto result = value.toObject();
+            const auto ref = result["output"].toString();
+            const bool selected = result["isInputSource"].toBool();
+            QStringList actions{"ViewOutput","SelectOutput"};
+            QJsonObject patches{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}}};
+            if (result["canSetInputSource"].toBool()) {
+                const auto action = selected ? QStringLiteral("ResetInputSource") : QStringLiteral("SetInputSource");
+                actions.append(action);
+                QJsonObject patch{{"documentId",result["documentId"]}};
+                if (!selected) patch["revision"] = ref;
+                patches[action] = patch;
+            }
+            if (result["documentId"] == s["documentId"]) actions.append("RestoreSource");
+            auto title = QStringLiteral("裁剪结果 · 节点 ") + result["node"].toString();
+            if (selected) title += QStringLiteral(" · 裁切输入源");
+            auto node = Node("crop-output:"+ref,title,selected?"裁切输入源":s["viewedOutput"]==ref?"正在读取此记录与统计":"历史已发布",actions,patches);
+            node["parentOutput"] = result["parentOutput"];
+            children.append(node);
+        }
     }
     if (module == "Part") {
         const bool current = s["hasCurrentParts"].toBool();

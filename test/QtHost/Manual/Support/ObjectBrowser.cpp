@@ -214,22 +214,15 @@ int CountGroupLeaves(const QJsonArray& children)
     for (const auto value : children) {
         const auto node = value.toObject();
         const auto kind = node["kind"].toString();
-        if (kind == "group") count += CountGroupLeaves(node["children"].toArray());
-        else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) ++count;
+        // 批次仍以批次为计数单位；裁切父结果和各子结果都属于正式产出。
+        if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft") ++count;
+        if (kind == "group" || kind == "crop-result") count += CountGroupLeaves(node["children"].toArray());
     }
     return count;
 }
 int CountCategoryItems(const QJsonObject& category)
 {
-    int count = 0;
-    for (const auto value : category["children"].toArray()) {
-        const auto node = value.toObject();
-        const auto kind = node["kind"].toString();
-        // 用户口径：草稿不是正式产出，不计入算法目录计数；分组只计真实成员。
-        if (kind == "group") count += CountGroupLeaves(node["children"].toArray());
-        else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) ++count;
-    }
-    return count;
+    return CountGroupLeaves(category["children"].toArray());
 }
 QJsonArray GroupsFirst(const QJsonArray& children)
 {
@@ -968,6 +961,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
         std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
+        QJsonArray cropResults;
+        QSet<QString> cropResultKeys;
         for(const auto value:moduleNodes) {
             auto node=value.toObject(); const auto id=node["id"].toString(); const auto module=node["module"].toString();
             if(nested.contains(NodeTreeKey(node))) continue;
@@ -986,7 +981,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 represented.insert(ref);
                 node["ref"]=ref;node["id"]="crop:"+ref;
                 node["kind"]="crop-result";node["parentKey"]="crop";
-                AppendToCategory(root,"裁切",node);
+                cropResultKeys.insert(NodeTreeKey(node));
+                cropResults.append(node);
                 continue;
             }
             if(partGroup){
@@ -1104,6 +1100,27 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 :QStringLiteral("表面网格");
             AppendToCategory(root,"表面测定",node);
         }
+        // Crop history supplies the output of the parent operation. Qualify
+        // each link by runtime source so equal revisions from different hosts
+        // cannot be attached to one another.
+        QHash<QString,QJsonArray> cropChildren;
+        for (const auto& value : cropResults) {
+            const auto node = value.toObject();
+            const auto ref = node["parentOutput"].toString();
+            auto parent = node;
+            parent["id"] = "crop:" + ref;
+            const auto parentKey = NodeTreeKey(parent);
+            cropChildren[!ref.isEmpty() && cropResultKeys.contains(parentKey) ? parentKey : QString()].append(node);
+        }
+        const std::function<QJsonObject(QJsonObject)> attachCropChildren = [&](QJsonObject node) {
+            QJsonArray children;
+            for (const auto& child : cropChildren.value(NodeTreeKey(node)))
+                children.append(attachCropChildren(child.toObject()));
+            node["children"] = children;
+            return node;
+        };
+        for (const auto& top : cropChildren.value(QString()))
+            AppendToCategory(root, "裁切", attachCropChildren(top.toObject()));
         // 分类顺序按原型固定，空分类不显示；数据分类只在存在其他体数据时出现。
         QJsonArray ordered;
         const QStringList order{"数据","ROI","裁切","表面测定","表面与参考","标签结果","零件目录","分析结果"};
@@ -1370,16 +1387,26 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             if (key.isEmpty()) { ++m_unattributedCount; continue; }
             child["sourceDatasetId"] = sourceId;
             child["parentKey"] = key;
-            if (child["kind"].toString() == "part-batch") {
-                // 批内成员随批次继承来源，动作路由不落回 active。
+            const bool cropResult = child["kind"].toString() == "crop-result";
+            if (cropResult || child["kind"].toString() == "part-batch") {
+                // 子结果沿所属源/分类路由，同一修订文本可在多个运行时出现。
                 const std::function<void(QJsonObject&)> inheritSource = [&](QJsonObject& node) {
-                    if (node["sourceDatasetId"].toString().isEmpty())
-                        node["sourceDatasetId"] = sourceId;
-                    auto children = node["children"].toArray();
-                    for (int index = 0; index < children.size(); ++index) {
-                        auto nested = children[index].toObject();
+                    QJsonArray children;
+                    for (const auto& value : node["children"].toArray()) {
+                        auto nested = value.toObject();
+                        const auto source = nested["sourceDatasetId"].toString();
+                        if (cropResult && !source.isEmpty() && source != sourceId) {
+                            ++m_unattributedCount;
+                            continue;
+                        }
+                        if (source.isEmpty()) nested["sourceDatasetId"] = sourceId;
+                        if (cropResult) {
+                            nested["parentKey"] = key;
+                            if (!nested["baseTitle"].toString().isEmpty() && !nested["order"].toString().isEmpty())
+                                nested["title"] = nested["baseTitle"].toString() + " " + nested["order"].toString();
+                        }
                         inheritSource(nested);
-                        children[index] = nested;
+                        children.append(nested);
                     }
                     node["children"] = children;
                 };

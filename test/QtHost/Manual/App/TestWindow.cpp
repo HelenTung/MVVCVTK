@@ -1911,6 +1911,13 @@ void TestWindow::BuildSceneDock()
                          <<" deviation="<<result["deviation"].toString().toStdString()
                          <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()
                          <<" message="<<result["message"].toString().toStdString()<<'\n';});
+        }else if(module=="Crop" && (action=="SetInputSource" || action=="ResetInputSource")){
+            page->SendAction(action,values,[this,owner=QPointer<ModulePanel>(page)](const QString& status,const QJsonObject&) {
+                if (status != "Succeeded" || m_isClosing || !owner) return;
+                owner->Observe(false);
+                RefreshObjects();
+                if (auto* active = ActivePage(); active && active->GetPanel() == owner) active->Refresh();
+            });
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
             // 只填参数不发送会让分组在下次刷新时原样回来。
@@ -3201,10 +3208,7 @@ void TestWindow::LeaveModeSession(const QString& pageId)
     // 只结束页面控件/候选会话；正式结果仍由数据图持有。
     if (pageId == QStringLiteral("crop")) {
         auto* crop = GetModule(QStringLiteral("Crop"));
-        if (!crop) return;
-        crop->Observe(false);
-        if (!crop->GetObservedState().value(QStringLiteral("isActive")).toBool()) return;
-        if (!crop->GetActions().contains(QStringLiteral("Exit"))) return;
+        if (!crop || !crop->GetActions().contains(QStringLiteral("Exit"))) return;
         crop->SendAction(QStringLiteral("Exit"), {},
             [](const QString& status, const QJsonObject& result) {
                 std::cout << "PAGELEAVE Crop Exit status=" << status.toStdString()
@@ -8572,7 +8576,11 @@ bool TestWindow::StopSession()
     if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
     // 关闭期保持窗口可见：Host 停止是异步重试（StopPending 期间资源保留），
     // 成功后由 closeEvent 统一 hide；不再在首停就隐藏，避免重试期间无可见反馈。
-    if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }m_layoutTimer.stop();
+    if(!m_isClosing){
+        { StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }
+        LeaveModeSession(QStringLiteral("crop"));
+    }
+    m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     InvalidateSurfaceDisplayTracking(QStringLiteral("session-stop"));
     { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
@@ -8637,7 +8645,10 @@ bool TestWindow::StopSessionPhased()
         StopStageTiming totalTiming("StopSessionPhased.Init");
         m_responseStep = "Session.Stop";
         if (!m_isClosing) AppendLog("正在关闭测试会话，停止计算并释放视图资源。");
-        if (!m_isClosing) { StopStageTiming timing("StopSessionPhased.SaveLayout"); SaveLayout(); }
+        if (!m_isClosing) {
+            { StopStageTiming timing("StopSessionPhased.SaveLayout"); SaveLayout(); }
+            LeaveModeSession(QStringLiteral("crop"));
+        }
         m_layoutTimer.stop();
         m_isClosing = true;
         m_openVolume->setEnabled(false);
@@ -16620,7 +16631,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         return predicate();
     };
     auto* panel = GetModule("Crop");
-    if (!panel) { note("CROP CASE name=setup phase=none"); note("CROP EXIT code=2"); return; }
+    if (!panel) { note("CROP CASE name=setup phase=none"); note("CROP EXIT code=2"); m_automationExitCode=2; return; }
     // 原型 batch-09/73 逻辑画布与 Dock 比例；截图按同一 client geometry 取证。
     ApplyPrototypeGeometry();
     pump(500);
@@ -16723,21 +16734,6 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         note(QString("CROP WAIT name=%1 result=timeout").arg(label));
         return false;
     };
-    // 回到 Root：Keep/Remove 两方向分别从源路径验证，避免累计历史互相抵消。
-    const auto resetToRoot = [&]() {
-        if (panel) panel->SendAction("ResetPreview", QJsonObject{});
-        waitUntil([&]() {
-            const auto value = state();
-            QString root;
-            for (const auto& node : value["nodes"].toArray()) {
-                const auto object = node.toObject();
-                if (object["parentNodeId"].toString() == "0") root = object["nodeId"].toString();
-            }
-            return !root.isEmpty() && value["appliedHead"].toString() == root
-                && value["renderedHead"].toString() == root;
-        }, 120000);
-        pump(300);
-    };
     // 默认勾选 Box + KeepInside；进页不自动预览。
     if (!checked("crop-shape-Box")) click("crop-shape-Box");
     if (!checked("crop-keep-KeepInside")) click("crop-keep-KeepInside");
@@ -16778,7 +16774,6 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     pump(1200);
     dumpState();
     shot("remove-confirmed");
-    resetToRoot();
     mark("keep", "keep");
     click("crop-keep-KeepInside");
     waitPreview("keep", "Cylinder", 1);
@@ -16793,29 +16788,154 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     pump(1200);
     dumpState();
     shot("keep-confirmed");
-    // 增量：确认后换形状继续，必须在上一次已应用节点上追加，不能清空已有结果。
+    const auto confirmed = state();
+    const auto confirmedHead = confirmed["appliedHead"].toString();
+    const auto confirmedOutput = confirmed["output"].toString();
+    const auto parentOfHead = [&](const QJsonObject& value) {
+        for (const auto& node : value["nodes"].toArray()) {
+            const auto object = node.toObject();
+            if (object["nodeId"] == value["appliedHead"]) return object["parentNodeId"].toString();
+        }
+        return QString();
+    };
+    auto* objects = findChild<QTreeWidget*>("workbenchObjects");
+    const auto findCropResult = [objects](const QString& ref) -> QTreeWidgetItem* {
+        if (!objects || ref.isEmpty()) return nullptr;
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString() == "crop:" + ref)
+                return *it;
+        }
+        return nullptr;
+    };
+    const auto reveal = [](QTreeWidget* tree, QTreeWidgetItem* item) {
+        for (auto* parent = item->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+        tree->scrollToItem(item);
+        return tree->visualItemRect(item).center();
+    };
+    const auto useCropMenu = [&](QTreeWidget* tree, QTreeWidgetItem* item, const QString& label) {
+        if (!tree || !item) return false;
+        const auto position = reveal(tree, item);
+        auto triggered = std::make_shared<bool>(false);
+        QTimer::singleShot(0, this, [triggered,label] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto* action : menu->actions()) {
+                if (action->text() != label) continue;
+                *triggered = true;
+                action->trigger();
+                break;
+            }
+            menu->close();
+        });
+        QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, position));
+        return *triggered;
+    };
+    const auto check = [&](bool ok, const QString& label) {
+        if (!ok) ++failures;
+        note(QString("CROP CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
+    };
+
     mark("increment", "increment");
-    const auto confirmedHead = state()["appliedHead"].toString();
     if (auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"))) {
         if (auto* radius = findChild<QLineEdit*>("crop-radius")) {
             page->SetFieldText("crop-radius", QString::number(radius->text().toDouble() * 0.8, 'g', 8));
         }
     }
     click("crop-shape-Sphere");
-    waitPreview("increment", "Sphere", 1);
-    dumpState();
-    {
+    waitPreview("after-confirm-default", "Sphere", 1);
+    const auto defaultPreview = state();
+    check(!confirmedOutput.isEmpty() && defaultPreview["inputSourceOutput"].toString().isEmpty()
+        && !parentOfHead(defaultPreview).isEmpty()
+        && parentOfHead(defaultPreview) == defaultPreview["inputSourceNode"].toString(),
+        "confirm-does-not-select-input");
+    RefreshObjects();
+    check(useCropMenu(objects, findCropResult(confirmedOutput), QStringLiteral("设置作为裁切输入源")), "select-input-menu");
+    check(waitUntil([&] {
         const auto value = state();
-        const auto head = value["appliedHead"].toString();
-        QString parent;
-        for (const auto& node : value["nodes"].toArray()) {
-            const auto object = node.toObject();
-            if (object["nodeId"].toString() == head) parent = object["parentNodeId"].toString();
+        return value["inputSourceOutput"].toString() == confirmedOutput
+            && parentOfHead(value) == confirmedHead && previewSettled("Sphere", 1);
+    }, 120000), "increment-uses-selected-parent");
+    InvokePageAction("crop", "crop-build");
+    check(waitUntil([&] {
+        const auto output = state()["output"].toString();
+        RefreshObjects();
+        return !output.isEmpty() && output != confirmedOutput && findCropResult(output);
+    }, 900000), "increment-result-published");
+    const auto childRef = state()["output"].toString();
+    auto* child = findCropResult(childRef);
+    const auto* parent = findCropResult(confirmedOutput);
+    check(child && parent && child->parent() == parent && parent->text(0).contains(QStringLiteral("裁切输入源")),
+        "workbench-crop-result-hierarchy");
+    if (child) {
+        const auto position = reveal(objects, child);
+        const auto global = objects->viewport()->mapToGlobal(position);
+        QMouseEvent press(QEvent::MouseButtonPress, position, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(objects->viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, position, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(objects->viewport(), &release);
+    }
+    const auto picked = m_objects->GetSelectionContext();
+    check(picked.count == 1 && picked.primaryRef == childRef && picked.type == "crop-result"
+        && picked.source == SourceIdForRuntime(m_activeRuntime), "workbench-child-click");
+    check(useCropMenu(objects, findCropResult(childRef), QStringLiteral("设置作为裁切输入源")), "select-nested-input-menu");
+    check(waitUntil([&] { return state()["inputSourceOutput"].toString() == childRef; }, 120000), "select-nested-input-state");
+    RefreshObjects();
+    check(useCropMenu(objects, findCropResult(childRef), QStringLiteral("恢复默认原始体输入源")), "reset-nested-input-menu");
+    check(waitUntil([&] { return state()["inputSourceOutput"].toString().isEmpty(); }, 120000), "reset-input-state");
+
+    {
+        // 两个运行时故意使用相同的输出修订文本；父子、计数、选择和菜单都必须按源限定。
+        ObjectBrowser browser;
+        const QJsonArray sources{QJsonObject{{"datasetId","A"},{"volumeRef","input-a"},{"isCurrent",true}},
+            QJsonObject{{"datasetId","B"},{"volumeRef","input-b"}}};
+        QJsonArray nodes;
+        for (const auto& source : {QStringLiteral("A"), QStringLiteral("B")}) {
+            for (const auto* ref : {"parent", "child", "grandchild"}) {
+                const QString output = QString::fromLatin1(ref);
+                const auto parentOutput = output == "grandchild" ? QStringLiteral("child")
+                    : output == "child" ? QStringLiteral("parent") : QString();
+                const auto action = output == "grandchild" ? QStringLiteral("ResetInputSource") : QStringLiteral("SetInputSource");
+                const QJsonObject parameters{{"documentId",source == QStringLiteral("A") ? "11" : "22"},{"revision",output}};
+                nodes.append(QJsonObject{{"id","crop-output:"+output},{"module","Crop"},{"title",output},
+                    {"sourceDatasetId",source},{"parentOutput",parentOutput},{"actions",QJsonArray{action}},
+                    {"patches",QJsonObject{{action,parameters}}}});
+            }
         }
-        const bool ok = parent == confirmedHead;
-        if (!ok) ++failures;
-        note(QString("CROP CHECK name=increment previousHead=%1 head=%2 parentOfHead=%3 ok=%4")
-            .arg(confirmedHead, head, parent).arg(ok ? 1 : 0));
+        browser.SetObjects(QJsonObject{{"sources",sources}}, {}, nodes, "input-a", {});
+        browser.resize(640,480);
+        browser.show();
+        auto* tree = browser.findChild<QTreeWidget*>("workbenchObjects");
+        QTreeWidgetItem* childB = nullptr;
+        QTreeWidgetItem* grandchildB = nullptr;
+        int matchingCategories = 0;
+        if (tree) for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+            if (node["parentKey"] != "crop") continue;
+            if (node["kind"] == "category" && (*it)->text(1) == "3" && (*it)->childCount() == 1)
+                ++matchingCategories;
+            if (node["sourceDatasetId"] != "B") continue;
+            if (node["id"] == "crop:child") childB = *it;
+            if (node["id"] == "crop:grandchild") grandchildB = *it;
+        }
+        check(matchingCategories == 2 && childB && grandchildB && grandchildB->parent() == childB
+            && childB->parent() && childB->parent()->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"] == "B",
+            "multi-source-crop-tree-and-category-count");
+        QJsonArray selection;
+        browser.onCropSelection = [&](const QJsonArray& nodes) { selection = nodes; };
+        browser.ApplyExternalSelection(QJsonArray{"crop:child"},"crop:child","B");
+        check(selection.size() == 1 && selection.at(0).toObject()["sourceDatasetId"] == "B"
+            && browser.GetSelectionContext().primaryRef == "child", "multi-source-crop-selection");
+        QJsonObject routed;
+        QString routedAction;
+        browser.onAction = [&](const QString& module, const QString& action, const QJsonObject& parameters) {
+            if (module == "Crop") { routedAction = action; routed = parameters; }
+        };
+        check(useCropMenu(tree, childB, QStringLiteral("设置作为裁切输入源"))
+            && routedAction == "SetInputSource" && routed["$sourceDatasetId"] == "B"
+            && routed["revision"] == "child" && routed["documentId"] == "22", "multi-source-crop-set-menu");
+        check(useCropMenu(tree, grandchildB, QStringLiteral("恢复默认原始体输入源"))
+            && routedAction == "ResetInputSource" && routed["$sourceDatasetId"] == "B"
+            && routed["$objectId"] == "crop:grandchild", "multi-source-crop-reset-menu");
     }
     // A→B 切换：增量用例已切到 Sphere，先切 Cylinder 再切回 Sphere。
     mark("switch-cylinder", "switch");
@@ -16852,8 +16972,40 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     navigate("mode-Roi", "nav-Crop");
     pump(700);
     dumpState();
+    const auto countCropProps = [&] {
+        const auto session = GetSession();
+        if (!session) return -1;
+        const auto endpoint = session->GetRenderViewEndpoint("primary-3d");
+        if (!endpoint || !endpoint->renderer) return -1;
+        auto* props = endpoint->renderer->GetViewProps();
+        int count = 0;
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            if (prop->IsA("CropXrayActor") || prop->IsA("vtkBoxRepresentation")
+                || prop->IsA("vtkImplicitPlaneRepresentation")) ++count;
+        }
+        return count;
+    };
+    const auto busyExit = [&](const QString& label, const QString& action, const std::function<void()>& leave) {
+        panel->SendAction("Start", {{"shape","Box"},{"removalMode","KeepInside"}});
+        const bool attached = countCropProps() > 0;
+        auto parameters = panel->GetActionParameters(action);
+        if (action == "AppendExact") parameters["parentNodeId"] = "Input";
+        else parameters["nodeId"] = state()["appliedHead"];
+        const auto preview = panel->SendAction(action, parameters);
+        const bool pending = preview != 0 && GetRuntime().workflow.GetBusyOperation() == preview;
+        leave();
+        check(attached && pending && !state()["isActive"].toBool() && countCropProps() == 0, label);
+        check(waitUntil([&] { return !GetRuntime().workflow.GetBusyOperation(); }, 120000)
+            && !state()["isActive"].toBool() && countCropProps() == 0, label + "-after-preview");
+    };
+    busyExit("cancel-with-queued-preview", "AppendExact", [this] { InvokePageAction("crop", "crop-cancel"); });
+    busyExit("switch-page-with-pending-node", "Node", [this] { ShowPage("roi"); });
+    ShowPage("crop");
+    busyExit("close-document-with-queued-preview", "AppendExact", [panel] { panel->SendAction("CloseDocument", {}); });
     note(QString("CROP FAILURES n=%1").arg(failures));
-    note(QString("CROP EXIT code=%1").arg(failures ? 1 : 0));
+    m_automationExitCode = failures ? 1 : 0;
+    note(QString("CROP EXIT code=%1").arg(m_automationExitCode));
 }
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
