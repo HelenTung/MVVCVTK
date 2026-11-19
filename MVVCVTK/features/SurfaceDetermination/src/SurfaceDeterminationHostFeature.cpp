@@ -257,12 +257,6 @@ private:
         std::vector<OverlayBinding> bindings;
     };
 
-    struct FormalViewIntent final {
-        DataRevisionRef source;
-        // Empty is a valid, explicitly headless target.
-        std::vector<HostFeatureView> views;
-    };
-
     struct ContourJob final {
         std::uint64_t generation = 0;
         DataRevisionRef sourceRevision;
@@ -469,9 +463,9 @@ private:
     std::vector<std::string> m_retiredDisplayViews;
     std::vector<OverlayBinding> m_bindings,m_objectBindings;
     std::map<DataRevisionRef, FormalDisplay> m_formalDisplays;
-    // View intent follows the generation, even when its actors or active binding go away.
-    std::map<DataRevisionRef, FormalViewIntent> m_formalViewIntents;
-    DataRevisionRef m_viewIntentPrimary;
+    // View intent follows the generation across source switches and display teardown.
+    // A stored empty vector is explicitly headless; an absent entry uses defaults.
+    std::map<DataRevisionRef, std::vector<HostFeatureView>> m_formalViewIntents;
     // 预览轮廓按轴 0/1/2（LeftRight/FrontBack/TopDown）独立挂接，互不取消。
     std::array<ContourPlane,3> m_contourPlanes;
     std::vector<std::unique_ptr<ContourJob>> m_retiredContourJobs;
@@ -607,7 +601,6 @@ bool SurfaceDeterminationHostFeature::Impl::AttachHost(
 void SurfaceDeterminationHostFeature::Impl::RollbackFreshAttach() noexcept
 {
     m_formalViewIntents.clear();
-    m_viewIntentPrimary = {};
     SetDisplayPending(false);
     m_isAttached = false;
     m_isInputAttached = false;
@@ -771,7 +764,6 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     m_requests.clear();
     m_latestRequestId = 0;
     m_formalViewIntents.clear();
-    m_viewIntentPrimary = {};
     SetDisplayPending(false);
     m_activeSource.reset(); m_retiredDisplayViews.clear();
     m_sourceScopes.clear();
@@ -1943,7 +1935,7 @@ SurfaceDeterminationHostFeature::Impl::GetOrCreateFormalDisplay(
 std::vector<HostFeatureView> SurfaceDeterminationHostFeature::Impl::GetFormalViews(DataRevisionRef revision) const
 {
     if (const auto recorded = m_formalViewIntents.find(revision); recorded != m_formalViewIntents.end())
-        return recorded->second.views;
+        return recorded->second;
     auto targets = m_config.defaultStart.targetViews;
     if (!GetTargetsUsed(targets)) targets.viewRoles = { HostRenderViewRole::Primary3D };
     return GetTargetViews(targets);
@@ -2030,17 +2022,13 @@ bool SurfaceDeterminationHostFeature::Impl::PreserveFocusedDisplay(const bool cl
 void SurfaceDeterminationHostFeature::Impl::PruneFormalDisplays()
 {
     const auto primary = m_data->GetPrimaryImage();
-    const auto primaryRevision = primary && primary->data ? primary->data->self : DataRevisionRef{};
-    const bool primaryChanged = GetDataRevisionRefValid(m_viewIntentPrimary)
-        && primaryRevision != m_viewIntentPrimary;
     const auto graph = m_data->GetDataGraph();
     if (!graph.view) return;
     for (auto it = m_formalViewIntents.begin(); it != m_formalViewIntents.end();) {
-        if ((primaryChanged && it->second.source == m_viewIntentPrimary) || !m_data->GetData(graph, it->first))
+        if (!m_data->GetData(graph, it->first))
             it = m_formalViewIntents.erase(it);
         else ++it;
     }
-    m_viewIntentPrimary = primaryRevision;
     if (m_formalDisplays.empty()) return;
     const auto focused = GetDisplayGeneration();
     const auto source = m_activeSource ? m_activeSource : primary;
@@ -3860,8 +3848,8 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
         expected.revision, true, expected.target, generationRef });
 
     const auto previousVisibility = GetState();
-    std::map<DataRevisionRef, FormalViewIntent> publishedViews;
-    publishedViews.emplace(generationRef, FormalViewIntent{stagedGeneration->sourceRevision, request.views});
+    decltype(m_formalViewIntents) publishedViews;
+    publishedViews.emplace(generationRef, request.views);
     const auto data = m_data;
     publicationStorage.Finish();
     auto committed = m_resultScopes.Commit(*data,std::move(transaction));

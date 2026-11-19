@@ -1302,7 +1302,9 @@ void TestSiblingViewOwnership(Checks& checks, bool headlessActive)
     checks.Get(feature.DetachHost(), "view ownership fixture detaches");
 }
 
-void TestHistoricalPublicationKeepsEmptyViews(Checks& checks, bool clearActiveBinding)
+enum class HistoricalViewTransition { KeepActive, ClearActive, RestorePrimary };
+
+void TestHistoricalPublicationKeepsEmptyViews(Checks& checks, HistoricalViewTransition transition)
 {
     TestHost host(BuildSphere());
     SurfaceDeterminationHostFeature feature(GetConfig());
@@ -1325,6 +1327,7 @@ void TestHistoricalPublicationKeepsEmptyViews(Checks& checks, bool clearActiveBi
     checks.Get(historical && historical->dataRevision != active->dataRevision && feature.GetSurfaceSnapshot() == active,
         "same-source H publishes without replacing the active A binding");
     if (!historical) { (void)feature.DetachHost(); return; }
+    const bool clearActiveBinding = transition != HistoricalViewTransition::KeepActive;
     if (clearActiveBinding) {
         const bool kept = SetBinding(*host.data, "test.keep.headless-history", historical->dataRevision);
         const bool cleared = SetBinding(*host.data, surfaceResultBinding, {});
@@ -1333,17 +1336,37 @@ void TestHistoricalPublicationKeepsEmptyViews(Checks& checks, bool clearActiveBi
             && host.views->overlay->overlays.empty() && host.views->sliceOverlay->overlays.empty(),
             "external active-binding clear leaves retained H readable and removes A's display");
     }
+    if (transition == HistoricalViewTransition::RestorePrimary) {
+        const bool unbound = SetBinding(*host.data, primaryVolumeBinding, {});
+        const bool unboundTick = feature.OnHostTick();
+        checks.Get(unbound && unboundTick && !host.data->GetPrimaryImage()
+            && feature.GetSurfaceSnapshot(historical->dataRevision) == historical
+            && host.views->overlay->overlays.empty() && host.views->sliceOverlay->overlays.empty(),
+            "retained H stays readable and headless through a tick without a primary input");
+
+        const bool restored = SetBinding(*host.data, primaryVolumeBinding, active->sourceRevision);
+        const bool restoredTick = feature.OnHostTick();
+        const auto primary = host.data->GetPrimaryImage();
+        checks.Get(restored && restoredTick && primary && primary->data
+            && primary->data->self == active->sourceRevision
+            && feature.GetSurfaceSnapshot(historical->dataRevision) == historical
+            && host.views->overlay->overlays.empty() && host.views->sliceOverlay->overlays.empty(),
+            "restoring exactly the original input leaves retained H readable and headless");
+    }
     const auto keepsOnlyA = [&] {
         const auto h = feature.GetGenerationVisibility(historical->dataRevision);
+        const auto& displays = host.host->lastDelta.displays;
+        const bool hHasNoSceneRole = std::none_of(displays.begin(), displays.end(), [&](const auto& display) {
+            return display.data == historical->meshRevision;
+        });
         if (clearActiveBinding)
-            return h && !h->isVisible && !feature.GetSurfaceSnapshot()
+            return h && !h->isVisible && hHasNoSceneRole && !feature.GetSurfaceSnapshot()
                 && feature.GetSurfaceSnapshot(historical->dataRevision) == historical
                 && host.views->overlay->overlays.empty() && host.views->sliceOverlay->overlays.empty();
-        return h && !h->isVisible && feature.GetSurfaceSnapshot() == active
+        return h && !h->isVisible && hHasNoSceneRole && feature.GetSurfaceSnapshot() == active
             && host.views->overlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{meshActor}
             && host.views->sliceOverlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{sliceActor}
-            && HasFormalView(host, *active, "primary") && HasFormalView(host, *active, "slice-top-down")
-            && !HasFormalView(host, *historical, "primary") && !HasFormalView(host, *historical, "slice-top-down");
+            && HasFormalView(host, *active, "primary") && HasFormalView(host, *active, "slice-top-down");
     };
     checks.Get(feature.SetDisplayedGeneration(historical->dataRevision) && keepsOnlyA(),
         "focusing explicitly headless H attaches no actor");
@@ -2500,8 +2523,9 @@ int GetSurfaceLifecycleFailCount()
     TestIndependentFormalDisplays(checks);
     TestSiblingViewOwnership(checks, true);
     TestSiblingViewOwnership(checks, false);
-    TestHistoricalPublicationKeepsEmptyViews(checks, false);
-    TestHistoricalPublicationKeepsEmptyViews(checks, true);
+    TestHistoricalPublicationKeepsEmptyViews(checks, HistoricalViewTransition::KeepActive);
+    TestHistoricalPublicationKeepsEmptyViews(checks, HistoricalViewTransition::ClearActive);
+    TestHistoricalPublicationKeepsEmptyViews(checks, HistoricalViewTransition::RestorePrimary);
     TestFocusedVisibilityRollback(checks);
     TestRetireFocusedGenerationKeepsSibling(checks);
     TestRetireDerivedGenerationKeepsBorrowedMesh(checks);
