@@ -1897,15 +1897,17 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
             poll->start();
         }
         const int exitCode = app.exec();
-        const int cropShutdown = parser.isSet("crop-check-matrix") ? window.GetShutdownExitCode() : 0;
-        if (parser.isSet("crop-check-matrix")) {
-            std::cout << "CROP_SHUTDOWN code=" << cropShutdown << '\n';
-        }
+
         std::cout.flush();
         if (window.property("benchFailures").toInt() > 0) return 1;
         // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
         if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
-        return cropShutdown != 0 ? cropShutdown : exitCode;
+        if (parser.isSet("crop-check-matrix")) {
+            const int cropShutdown = window.GetShutdownExitCode();
+            std::cout << "CROP_SHUTDOWN code=" << cropShutdown << std::endl;
+            if (cropShutdown != 0) return cropShutdown;
+        }
+        return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
 }

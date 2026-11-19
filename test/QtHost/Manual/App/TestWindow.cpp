@@ -16620,12 +16620,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         return predicate();
     };
     auto* panel = GetModule("Crop");
-    if (!panel) {
-        m_automationExitCode = 2;
-        note("CROP CASE name=setup phase=none");
-        note("CROP EXIT code=2");
-        return;
-    }
+    if (!panel) { note("CROP CASE name=setup phase=none"); note("CROP EXIT code=2"); m_automationExitCode=2; return; }
     // 原型 batch-09/73 逻辑画布与 Dock 比例；截图按同一 client geometry 取证。
     ApplyPrototypeGeometry();
     pump(500);
