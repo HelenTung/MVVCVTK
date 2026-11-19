@@ -1350,7 +1350,13 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!surfaceHistoryProbe.isEmpty()) { if (!window.RunSurfaceHistoryProbe(surfaceHistoryProbe)) *chainExitCode = 1; }
                         else if (!roiShapes.isEmpty()) window.RunRoiShapes(roiShapes);
                         else if (!roiSourceMatrix.isEmpty()) window.RunRoiSourceMatrix(roiSourceMatrix);
-                        else if (!cropCheckMatrix.isEmpty()) window.RunCropCheckMatrix(cropCheckMatrix);
+                        else if (!cropCheckMatrix.isEmpty()) {
+                            window.RunCropCheckMatrix(cropCheckMatrix);
+                            // Keep Qt and the render windows alive while Host
+                            // finishes queued render work during shutdown.
+                            window.close();
+                            return;
+                        }
                         else if (!roiColorStates.isEmpty()) window.RunRoiColorStates(roiColorStates);
                         else if (!roiLayout.isEmpty()) window.RunRoiLayoutSweep(roiLayout);
                         else if (!roiTiersShots.isEmpty()) window.RunRoiTierModeShots(roiTiersShots);
@@ -1891,11 +1897,15 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
             poll->start();
         }
         const int exitCode = app.exec();
+        const int cropShutdown = parser.isSet("crop-check-matrix") ? window.GetShutdownExitCode() : 0;
+        if (parser.isSet("crop-check-matrix")) {
+            std::cout << "CROP_SHUTDOWN code=" << cropShutdown << '\n';
+        }
         std::cout.flush();
         if (window.property("benchFailures").toInt() > 0) return 1;
         // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
         if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
-        return exitCode;
+        return cropShutdown != 0 ? cropShutdown : exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
 }

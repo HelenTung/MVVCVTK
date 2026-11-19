@@ -1802,7 +1802,8 @@ void TestObjectHistoryAndSelection(Checks& checks)
     host.data->SetCurrent(BuildPlane());
     checks.Get(feature.SendRequest(SurfaceObjectSelectionRequest{first->dataRevision,object.objectIndex,false,GetParams().targetViews}).status==SurfaceAdmissionStatus::Unavailable
         && feature.GetSurfaceSnapshot(first->dataRevision)==first,"different primary input rejects display but preserves history reading");
-    checks.Get(feature.DetachHost(),"object fixture detaches");
+    // A cancelled selection can still hold a read ticket on the first Stop.
+    checks.Get(WaitUntil(feature, [&] { return feature.DetachHost(); }), "object fixture detaches");
 }
 
 void TestHeadlessObjectClearAndReentry(Checks& checks)
