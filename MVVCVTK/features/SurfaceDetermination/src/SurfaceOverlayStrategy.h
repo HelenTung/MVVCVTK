@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include "Render/Support/FeatureOverlayBase.h"
 #include "Render/Support/SpatialMeshView.h"
 
@@ -44,6 +45,8 @@ private:
     bool m_isLayerVisible = true;
 };
 
+class SurfaceFxaaLease;
+
 class SurfaceContourOverlayStrategy final : public FeatureOverlayBase {
 public:
     SurfaceContourOverlayStrategy();
@@ -55,8 +58,7 @@ public:
 private:
     vtkSmartPointer<vtkActor> m_actor;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper;
-    vtkWeakPointer<vtkRenderer> m_fxaaRenderer;
-    bool m_previousFxaa = false;
+    std::shared_ptr<SurfaceFxaaLease> m_fxaaLease;
 };
 
 class SurfaceSliceOverlayStrategy final : public FeatureOverlayBase {
@@ -88,7 +90,6 @@ private:
     vtkSmartPointer<vtkPolyDataMapper> m_mapper;
     std::array<double, 3> m_normalModel{ 0.0, 0.0, 1.0 };
     // 表面截线显示期间临时开启 FXAA；卸载时恢复渲染器原状态。
-    vtkWeakPointer<vtkRenderer> m_fxaaRenderer;
-    bool m_previousFxaa = false;
+    std::shared_ptr<SurfaceFxaaLease> m_fxaaLease;
     bool m_isLayerVisible = true;
 };

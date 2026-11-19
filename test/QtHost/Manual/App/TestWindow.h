@@ -287,7 +287,8 @@ private:
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();
-    void StopSurfacePreview(std::function<void()> onStopped = {});
+    bool IsCurrentSurfacePreview(const SessionRuntime* runtime, std::uint64_t epoch) const;
+    void PollSurfaceContour(SessionRuntime* runtime, std::uint64_t epoch, int expected);
     void ClearSurfacePreviewDisplay();
     // 正式表面计算在途时不得补发自动预览，否则正式结果落地后会被排队预览覆盖。
     bool SurfaceFormalBusy() const;
@@ -321,7 +322,8 @@ private:
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
     void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
     // SEC-214：历史表面按唯一 generation 整代删除；只解除目标 A 自身显示/保留，外部依赖阻止。
-    void DeleteSurfaceGeneration(ModulePanel* page,const QJsonObject& values,const QString& objectId);
+    bool DeleteSurfaceGeneration(ModulePanel* page, const QJsonObject& values,
+        const QString& objectId, bool isConfirmed = false);
     // 所有测试侧 SetDisplayedGeneration 调用共用：成功记录实际显示代/source，失败或不可读清 known。
     bool ApplySurfaceDisplayedGeneration(const QString& generation,const QString& active,
         const QString& purpose,QString* error);
@@ -530,6 +532,7 @@ private:
     QString m_surfaceDisplayedGeneration;
     QString m_surfaceDisplayedSource;
     QString m_surfaceTrackingActive;
+    std::uint64_t m_surfacePreviewEpoch = 0;
     bool m_surfaceDisplayedKnown = false;
     QLabel* m_startupFeedback = nullptr;
     bool m_settingsFailureReported = false;

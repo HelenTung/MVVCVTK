@@ -3,7 +3,8 @@
 #include "UiText.h"
 #include <QJsonArray>
 namespace Manual {
-QString GetActionRequirement(const QString& module, const QString& action, const QJsonObject& s, bool hasInput)
+QString GetActionRequirement(const QString& module, const QString& action, const QJsonObject& s, bool hasInput,
+    const QJsonObject& parameters)
 {
     if (module == "Data" && action == "ActivateAccepted") return s["acceptedRevision"].toString().isEmpty() ? "没有已接纳的数据可激活。" : QString();
     if (action == "GraphInfo") return {};
@@ -37,14 +38,26 @@ QString GetActionRequirement(const QString& module, const QString& action, const
         if (action != "Commit" && action != "Discard" && s["hasPreview"].toBool()) return "先确认或丢弃已有候选，再开始下一次编辑。";
     }
     if (module == "Surface") {
-        if (action.startsWith("CopyIsoTo") && !s["hasIso"].toBool()) return "当前输入还没有有效阈值估计。";
+        const bool copiesIso = action.startsWith("CopyIsoTo");
+        const auto generation = parameters["generation"].toString();
+        QJsonObject target = s;
+        if ((copiesIso || action == "OpenAlignment") && !generation.isEmpty()) {
+            target = {};
+            for (const auto& item : s["surfaceResults"].toArray()) {
+                const auto candidate = item.toObject();
+                if (candidate["generation"].toString() == generation) { target = candidate; break; }
+            }
+            if (target.isEmpty()) return "所选正式表面已不可用。";
+            if (target["isStale"].toBool()) return "所选表面与当前输入不匹配。";
+        }
+        if (copiesIso && !target["hasIso"].toBool()) return "所选表面没有有效阈值估计。";
         if (action == "CopyIsoToDisplay" && !s["canApplyIsoToDisplay"].toBool()) return "主三维当前不是等值面模式，请先切换显示模式。";
         if (action == "Visibility" && !s["hasMesh"].toBool() && s["surfaceResults"].toArray().isEmpty())
             return "当前没有可显示的表面网格。";
         if ((action == "SamplePoints" || action == "MeasurementSelection") && !s["hasMesh"].toBool()
             && (action != "SamplePoints" || s["surfaceResults"].toArray().isEmpty()))
             return "请先生成当前输入的表面网格。";
-        if ((action == "OpenAlignment" || action == "OpenWall") && !s["hasMeasurement"].toBool()) return "请先生成当前输入的有效测量表面。";
+        if ((action == "OpenAlignment" || action == "OpenWall") && !target["hasMeasurement"].toBool()) return "请先生成当前输入的有效测量表面。";
     }
     if (module == "Artifact") {
         if(action=="Recompute" && !s["hasCandidate"].toBool())return "当前没有待丢弃并重新计算的候选。";

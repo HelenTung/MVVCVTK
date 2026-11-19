@@ -207,6 +207,8 @@ public:
         SurfaceDeterminationCallback onComplete);
     SurfaceDeterminationState GetState() const;
     std::optional<SurfaceVisibilityRequest> GetGenerationVisibility(DataRevisionRef revision) const;
+    DataCommitResult RetireGeneration(DataRevisionRef revision, DataRevisionRef mesh,
+        const std::vector<DataBinding>& retained);
     SurfacePointDiagnostic GetPointDiagnostic(DataRevisionRef revision, std::uint64_t pointIndex) const;
     SurfaceRestoreState GetResultValidity(DataRevisionRef revision) const;
     std::vector<HostInternal::FeatureOperationState> GetPublicOperationStates() const;
@@ -249,6 +251,8 @@ private:
         SurfaceVisibilityRequest visibility;
         DataRevisionRef source;
         DataRevisionRef mesh;
+        // Empty is a valid, explicitly headless target. Only missing targets use defaults.
+        std::optional<std::vector<HostFeatureView>> views;
         HostInternal::FeatureOperationState operation;
         std::shared_ptr<FeatureInternal::SpatialMeshCache> cache;
         // The focused generation lends these bindings to m_bindings for object picking.
@@ -401,6 +405,9 @@ private:
     FormalDisplay& GetOrCreateFormalDisplay(const SurfaceGenerationSnapshot& generation,
         bool initialVisibility);
     void SetFocusedVisibility(const SurfaceVisibilityRequest& visibility);
+    const std::vector<HostFeatureView>& GetFormalViews(FormalDisplay& display);
+    bool PublishDisplayViews(const std::vector<std::string>& changedViews = {}) noexcept;
+    void DiscardDisplayCache(DataRevisionRef generation);
     void PruneFormalDisplays();
     bool RemoveAllDisplays();
     std::vector<std::string> GetBoundViewIds() const;
@@ -450,7 +457,7 @@ private:
     VtkImageGridSnapshot m_previewSource;
     std::vector<HostFeatureView> m_previewViews;
     VtkImageGridSnapshot m_activeSource;
-    std::vector<HostFeatureView> m_activeViews;
+    std::vector<std::string> m_retiredDisplayViews;
     std::vector<OverlayBinding> m_bindings,m_objectBindings;
     std::map<DataRevisionRef, FormalDisplay> m_formalDisplays;
     // 预览轮廓按轴 0/1/2（LeftRight/FrontBack/TopDown）独立挂接，互不取消。
@@ -744,7 +751,7 @@ bool SurfaceDeterminationHostFeature::Impl::DetachHost()
     }
     m_requests.clear();
     m_latestRequestId = 0;
-    m_activeSource.reset(); m_activeViews.clear();
+    m_activeSource.reset(); m_retiredDisplayViews.clear();
     m_sourceScopes.clear();
     m_sourceRetirementRetry.clear();
     m_retiredSourceRevisions.clear();
@@ -788,6 +795,8 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     (void)PollContourJobs();
     if (m_isClosing) return false;
     PruneFormalDisplays();
+    if (!m_retiredDisplayViews.empty() && PublishDisplayViews(m_retiredDisplayViews))
+        m_retiredDisplayViews.clear();
     if (m_isStaleCleanupPending && RemoveDisplay()) {
         m_isStaleCleanupPending = false;
     }
@@ -1438,7 +1447,6 @@ void SurfaceDeterminationHostFeature::Impl::ClearRetiredSources(
         m_store.ClearGeneration();
     if (isActiveRetired) {
         m_activeSource.reset();
-        m_activeViews.clear();
     }
     for (auto it = m_sourceScopes.begin(); it != m_sourceScopes.end();) {
         if (retiredSources.count(it->second)) it = m_sourceScopes.erase(it);
@@ -1901,6 +1909,38 @@ SurfaceDeterminationHostFeature::Impl::GetOrCreateFormalDisplay(
     return display;
 }
 
+const std::vector<HostFeatureView>& SurfaceDeterminationHostFeature::Impl::GetFormalViews(FormalDisplay& display)
+{
+    if (!display.views) {
+        auto targets = m_config.defaultStart.targetViews;
+        if (!GetTargetsUsed(targets)) targets.viewRoles = { HostRenderViewRole::Primary3D };
+        display.views = GetTargetViews(targets);
+    }
+    return *display.views;
+}
+
+bool SurfaceDeterminationHostFeature::Impl::PublishDisplayViews(
+    const std::vector<std::string>& changedViews) noexcept
+{
+    try {
+        return m_host && m_host->SetActiveViews(GetBoundViewIds()) && SendDisplayDelta(changedViews);
+    } catch (...) {
+        return false;
+    }
+}
+
+void SurfaceDeterminationHostFeature::Impl::DiscardDisplayCache(DataRevisionRef revision)
+{
+    const auto cached = m_displayCaches.find(revision);
+    if (cached != m_displayCaches.end()) {
+        cached->second->Clear();
+        m_displayCaches.erase(cached);
+    }
+    m_displayCacheSources.erase(revision);
+    m_displayCacheOrder.erase(std::remove(m_displayCacheOrder.begin(), m_displayCacheOrder.end(), revision),
+        m_displayCacheOrder.end());
+}
+
 void SurfaceDeterminationHostFeature::Impl::SetFocusedVisibility(const SurfaceVisibilityRequest& visibility)
 {
     const std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -1953,14 +1993,7 @@ void SurfaceDeterminationHostFeature::Impl::PruneFormalDisplays()
         }
         for (const auto& binding : display.bindings) changedViews.push_back(binding.viewId);
         if (display.cache) display.cache->Clear();
-        const auto cached = m_displayCaches.find(it->first);
-        if (cached != m_displayCaches.end()) {
-            if (cached->second != display.cache) cached->second->Clear();
-            m_displayCaches.erase(cached);
-            m_displayCacheSources.erase(it->first);
-            m_displayCacheOrder.erase(std::remove(m_displayCacheOrder.begin(), m_displayCacheOrder.end(), it->first),
-                m_displayCacheOrder.end());
-        }
+        DiscardDisplayCache(it->first);
         RemoveBindings(it->second.bindings);
         it = m_formalDisplays.erase(it);
     }
@@ -2015,10 +2048,13 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     const bool previousHasPick = m_hasPickBeforeOverride;
     const bool previousPick = m_pickBeforeOverride;
     const auto previousActiveSource = m_activeSource;
-    const auto previousActiveViews = m_activeViews;
     const auto previousResultBinding = m_resultBinding;
     const auto previousState = GetState();
     const auto previousOperation = m_displayOperation;
+    const auto project = [this] {
+        try { return SetDisplayProjection(); }
+        catch (...) { return false; }
+    };
     const auto restorePrevious=[&](bool wasVisible){
         if (wasVisible) {
             if (!PreserveFocusedDisplay()) return false;
@@ -2031,11 +2067,10 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
         m_pickBeforeOverride = previousPick;
         // 无 active 分支会重建投影源/视图/绑定；拒绝时必须回到调用前状态。
         m_activeSource = previousActiveSource;
-        m_activeViews = previousActiveViews;
         m_resultBinding = previousResultBinding;
         m_displayOperation = previousOperation;
         SetFocusedVisibility({ previousState.isOverlayVisible, previousState.is3DVisible, previousState.isSliceVisible });
-        m_isDisplayPending = !SetDisplayProjection();
+        m_isDisplayPending = !project();
         if (m_isDisplayPending) return false;
         // 投影恢复后再恢复拾取与对象选择；对象选择仅在仍属于当前显示代时可恢复。
         if (previousState.isObjectPickingEnabled) (void)SetObjectPicking(true);
@@ -2051,7 +2086,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
         if (!PreserveFocusedDisplay()) return false;
         m_displayOverride.reset();
         m_displayOverrideRevision = {};
-        if (SetDisplayProjection()) {
+        if (project()) {
             m_isDisplayPending = false;
             // 回 active 成功后才提交拾取恢复；对象选择按设计清空，不在此恢复。
             if (m_hasPickBeforeOverride && m_pickBeforeOverride)
@@ -2086,13 +2121,6 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
         const auto currentSource = m_data->GetPrimaryImage();
         if (!currentSource || !currentSource->data
             || currentSource->data->self != generation->sourceRevision) return false;
-        auto views = m_activeViews;
-        if (views.empty()) {
-            auto targets = m_config.defaultStart.targetViews;
-            if (!GetTargetsUsed(targets)) targets.viewRoles = { HostRenderViewRole::Primary3D };
-            views = GetTargetViews(targets);
-            if (views.empty()) return false;
-        }
         // m_resultBinding 是“已投影业务意图”的比较基准。只有确认业务绑定为空（清除墓碑）
         // 才能同步；若外部已激活新 target 而 OnHostTick 尚未投影，先拒绝本次历史切换，
         // 由既有 SetBindingProjection 接管，不能把未应用 target 记成已应用。
@@ -2100,7 +2128,6 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
         if (binding.target) return false;
         // active 已清空：用当前输入重建投影源，后续 tick 的同源性检查也用它。
         m_activeSource = currentSource;
-        m_activeViews = std::move(views);
         m_resultBinding = binding;
     }
     if (!m_hasPickBeforeOverride) {
@@ -2111,7 +2138,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayedGeneration(const DataRev
     if (!PreserveFocusedDisplay()) return false;
     m_displayOverride = generation;
     m_displayOverrideRevision = revision;
-    if (SetDisplayProjection()) {
+    if (project()) {
         m_isDisplayPending = false;
         return true;
     }
@@ -2268,14 +2295,16 @@ bool SurfaceDeterminationHostFeature::Impl::SetObjectPicking(bool enabled)
         if(!generation||generation->purpose!=SurfaceTaskPurpose::Determine||state.stage!=SurfaceDeterminationStage::Ready
             ||!state.isOverlayVisible||m_bindings.empty())return false;
     }
+    std::vector<std::string> viewIds;
+    for (const auto& binding : m_bindings) viewIds.push_back(binding.viewId);
     if(enabled||m_pickOwnerActive) {
         // 清除时不携带可能已经失效的旧视图列表；Host 仅清除本 Feature 当前拥有的路由。
-        const bool applied=m_host->SetInputOwner(featureId,enabled,enabled?GetViewIds(m_activeViews):std::vector<std::string>{});
+        const bool applied=m_host->SetInputOwner(featureId,enabled,enabled?viewIds:std::vector<std::string>{});
         if(!applied)return false;
         m_pickOwnerActive=enabled;
     }
     {const std::lock_guard<std::mutex> lock(m_stateMutex);m_state.isObjectPickingEnabled=enabled;m_stateBeforeRequest.isObjectPickingEnabled=enabled;}
-    (void)m_host->SetViewStatus(GetViewIds(m_activeViews),enabled?u8"Ctrl + 点击选择表面对象":"");
+    (void)m_host->SetViewStatus(viewIds,enabled?u8"Ctrl + 点击选择表面对象":"");
     return true;
 }
 
@@ -2350,12 +2379,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetSiblingVisibility(const SurfaceVi
                 ? dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()) : nullptr;
             const auto geometry = payload ? payload->GetDisplaySource() : nullptr;
             if (!geometry) return false;
-            auto views = m_activeViews;
-            if (views.empty()) {
-                auto targets = m_config.defaultStart.targetViews;
-                if (!GetTargetsUsed(targets)) targets.viewRoles = { HostRenderViewRole::Primary3D };
-                views = GetTargetViews(targets);
-            }
+            const auto& views = GetFormalViews(display);
             if (views.empty()) return false;
             if (!display.cache)
                 display.cache = std::make_shared<FeatureInternal::SpatialMeshCache>(
@@ -2371,7 +2395,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetSiblingVisibility(const SurfaceVi
         const auto focused = GetDisplayGeneration();
         if (focused && focused->purpose == SurfaceTaskPurpose::Preview) layer.isVisible = false;
         ApplyLayerVisibility(display.bindings, layer);
-        if (!m_host->SetActiveViews(GetBoundViewIds()) || !SendDisplayDelta(changedViews))
+        if (!PublishDisplayViews(changedViews))
             throw std::runtime_error("Surface sibling display change was rejected.");
     } catch (...) {
         if (!wasBound) RemoveBindings(display.bindings);
@@ -2381,7 +2405,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetSiblingVisibility(const SurfaceVi
         const auto focused = GetDisplayGeneration();
         if (focused && focused->purpose == SurfaceTaskPurpose::Preview) layer.isVisible = false;
         ApplyLayerVisibility(display.bindings, layer);
-        (void)m_host->SetActiveViews(GetBoundViewIds());
+        (void)PublishDisplayViews();
         return false;
     }
     RemoveBindings(changed);
@@ -2403,29 +2427,61 @@ bool SurfaceDeterminationHostFeature::Impl::SetVisibility(const SurfaceVisibilit
     }
     const auto state = GetState();
     const SurfaceVisibilityRequest previous{ state.isOverlayVisible, state.is3DVisible, state.isSliceVisible };
-    SetFocusedVisibility(request);
-    const auto updated = GetState();
+    auto next = previous;
+    next.isVisible = request.isVisible;
+    if (request.is3DVisible) next.is3DVisible = request.is3DVisible;
+    if (request.isSliceVisible) next.isSliceVisible = request.isSliceVisible;
     if (generation && generation->purpose == SurfaceTaskPurpose::Determine) {
-        auto& display = GetOrCreateFormalDisplay(*generation, request.isVisible);
-        display.visibility = { updated.isOverlayVisible, updated.is3DVisible, updated.isSliceVisible,
-            generation->dataRevision };
+        next.generation = generation->dataRevision;
+        (void)GetOrCreateFormalDisplay(*generation, previous.isVisible);
     }
-    ApplyLayerVisibility();
-    m_isDisplayPending = !SetDisplayProjection();
-    if (!m_isDisplayPending) {
-        if (HasVisibleFormalDisplay()) RemoveContourPreview();
-        return true;
+    const auto setPreference = [&](SurfaceVisibilityRequest visibility) {
+        SetFocusedVisibility(visibility);
+        if (const auto display = m_formalDisplays.find(next.generation); display != m_formalDisplays.end()) {
+            visibility.generation = next.generation;
+            display->second.visibility = visibility;
+        }
+    };
+    std::vector<OverlayBinding> previousBindings;
+    const bool wasBound = !m_bindings.empty();
+    bool accepted = false;
+    if (!next.isVisible) {
+        std::vector<std::string> changedViews;
+        for (const auto& binding : m_bindings) changedViews.push_back(binding.viewId);
+        previousBindings.swap(m_bindings);
+        // The old actors stay attached until both host ports accept the proposed scene.
+        if (!PublishDisplayViews(changedViews)) {
+            m_bindings.swap(previousBindings);
+            (void)PublishDisplayViews(changedViews);
+            return false;
+        }
+        setPreference(next);
+        m_bindings.swap(previousBindings);
+        try { (void)SetObjectPicking(false); } catch (...) {}
+        RemoveBindings(m_bindings);
+        m_displayData.reset();
+        (void)ClearObjectSelection();
+        accepted = true;
+    } else if (wasBound) {
+        if (!SendDisplayDelta()) return false;
+        setPreference(next);
+        ApplyLayerVisibility();
+        accepted = true;
+    } else {
+        setPreference(next);
+        try { accepted = SetDisplayProjection(); }
+        catch (...) {}
+        if (!accepted) {
+            RemoveBindings(m_bindings);
+            m_displayData.reset();
+            setPreference(previous);
+            (void)PublishDisplayViews();
+            return false;
+        }
     }
-
-    SetFocusedVisibility(previous);
-    if (generation && generation->purpose == SurfaceTaskPurpose::Determine) {
-        auto& display = m_formalDisplays.at(generation->dataRevision);
-        display.visibility = { previous.isVisible, previous.is3DVisible, previous.isSliceVisible,
-            generation->dataRevision };
-    }
-    ApplyLayerVisibility();
-    m_isDisplayPending = !SetDisplayProjection();
-    return false;
+    m_isDisplayPending = !accepted;
+    if (HasVisibleFormalDisplay()) RemoveContourPreview();
+    return accepted;
 }
 
 void SurfaceDeterminationHostFeature::Impl::RemoveContourPreview()
@@ -2889,6 +2945,134 @@ bool SurfaceDeterminationHostFeature::Impl::ClearPreview()
     return !m_isDisplayPending;
 }
 
+DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
+    DataRevisionRef revision, DataRevisionRef mesh, const std::vector<DataBinding>& retained)
+{
+    DataCommitResult result;
+    if (!GetIsOwnerThread() || !m_isAttached || m_isClosing || m_isDetaching || !m_data || !m_service
+        || !m_requests.empty() || m_service->GetIsBusy()) {
+        result.message = "Surface is busy or unavailable.";
+        return result;
+    }
+    const auto graph = m_data->GetDataGraph();
+    const auto snapshot = m_data->GetData(graph, revision);
+    const auto* payload = snapshot
+        ? dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()) : nullptr;
+    const auto generation = payload ? payload->GetGeneration() : nullptr;
+    if (!generation || generation->purpose != SurfaceTaskPurpose::Determine
+        || generation->dataRevision != revision || generation->meshRevision != mesh
+        || !GetDataEntityIdValid(snapshot->lifetimeScope)) {
+        result.message = "The selected surface generation is unavailable for retirement.";
+        return result;
+    }
+    const auto lifetime = m_data->GetDataLifetime(snapshot->lifetimeScope);
+    std::set<DataRevisionRef> expected{revision, mesh};
+    if (GetDataRevisionRefValid(generation->selectionMeshRevision)) expected.insert(generation->selectionMeshRevision);
+    const std::set<DataRevisionRef> owned(lifetime.ownedRevisions.begin(), lifetime.ownedRevisions.end());
+    if (lifetime.status != DataLifetimeStatus::Published || owned != expected) {
+        result.message = "The selected surface scope does not own exactly this generation and its meshes.";
+        return result;
+    }
+    DataTransaction transaction;
+    const auto name = SurfaceContract::GetBindingName(generation->resultScope);
+    const auto binding = m_data->GetDataBinding(graph, name).value_or(DataBinding{name, {}, 0});
+    const bool currentScope = generation->resultScope == m_activeScope;
+    if (currentScope && (binding.revision != m_resultBinding.revision || binding.target != m_resultBinding.target)) {
+        result.message = "The active surface binding changed. Refresh before retiring this generation.";
+        return result;
+    }
+    const bool clearsBinding = binding.target == revision;
+    if (clearsBinding) transaction.bindings.push_back({binding.name, binding.revision, true, revision, {}});
+    for (const auto& keep : retained) {
+        if (!keep.target || !owned.count(*keep.target) || keep.name == binding.name) {
+            result.message = "A retention binding does not belong to the selected surface.";
+            return result;
+        }
+        transaction.bindings.push_back({keep.name, keep.revision, true, keep.target, {}});
+    }
+    transaction.retireScopes.push_back({lifetime.scopeId, DataLifetimeStatus::Published,
+        lifetime.ownedRevisions, true});
+
+    const auto active = m_store.GetGeneration();
+    const auto focused = GetDisplayGeneration();
+    const bool wasActive = active && active->dataRevision == revision;
+    const bool wasFocused = focused && focused->dataRevision == revision;
+    auto changedViews = m_retiredDisplayViews;
+    const auto record = m_formalDisplays.find(revision);
+    if (record != m_formalDisplays.end())
+        for (const auto& layer : record->second.bindings) changedViews.push_back(layer.viewId);
+    if (wasFocused)
+        for (const auto& layer : m_bindings) changedViews.push_back(layer.viewId);
+    const auto previous = GetState();
+    SurfaceDeterminationState idle;
+    idle.isOverlayVisible = previous.isOverlayVisible;
+    idle.is3DVisible = previous.is3DVisible;
+    idle.isSliceVisible = previous.isSliceVisible;
+    if (!wasFocused) idle.isObjectPickingEnabled = previous.isObjectPickingEnabled;
+    DataBinding cleared;
+    if (clearsBinding) cleared = {binding.name, {}, binding.revision + 1};
+    const auto data = m_data;
+    auto batch = data->StartDataChanges();
+    if (!batch) return result;
+    struct Receipt final : DataCommitReceipt {
+        bool accepted = false;
+        void SetDataCommitted(const DataCommitResult& value) noexcept override
+        { accepted = value.status == DataCommitStatus::Succeeded; }
+    } receipt;
+    try {
+        result = data->SetDataCommit(std::move(transaction), &receipt);
+    } catch (...) {
+        if (!receipt.accepted) throw;
+        result.status = DataCommitStatus::Succeeded;
+    }
+    // Until the transaction commits, none of the actors, bindings or retention preferences change.
+    if (result.status != DataCommitStatus::Succeeded) return result;
+
+    if (clearsBinding && currentScope)
+        m_resultBinding = std::move(cleared);
+    m_retiredDisplayViews.swap(changedViews);
+    if (wasFocused) {
+        try { (void)SetObjectPicking(false); } catch (...) {}
+        RemoveBindings(m_bindings);
+        m_displayData.reset();
+        m_displayOperation = {};
+        m_displayOverride.reset();
+        m_displayOverrideRevision = {};
+        m_hasPickBeforeOverride = false;
+        m_pickBeforeOverride = false;
+    }
+    if (record != m_formalDisplays.end()) {
+        RemoveBindings(record->second.bindings);
+        m_formalDisplays.erase(record);
+    }
+    if (wasActive) {
+        m_store.ClearGeneration();
+        m_stateBeforeRequest = idle;
+        SetState(std::move(idle));
+    } else if (wasFocused && previous.selectionGeneration == revision) {
+        const std::lock_guard<std::mutex> lock(m_stateMutex);
+        for (auto* state : {&m_state, &m_stateBeforeRequest}) {
+            state->selectionGeneration = {};
+            state->selectedObject.reset();
+            state->isSelectionIsolated = false;
+        }
+    }
+    try {
+        DiscardDisplayCache(revision);
+        if (wasFocused) {
+            if (GetDisplayGeneration()) m_isDisplayPending = !SetDisplayProjection();
+            else m_isDisplayPending = false;
+        }
+        if (!m_retiredDisplayViews.empty() && PublishDisplayViews(m_retiredDisplayViews))
+            m_retiredDisplayViews.clear();
+    } catch (...) {
+        // The committed retirement stays successful; the owner tick retries view publication.
+        m_displayGateDirty = true;
+    }
+    (void)FeatureInternal::ReleaseScope(*data, lifetime.scopeId);
+    return result;
+}
+
 bool SurfaceDeterminationHostFeature::Impl::RemoveAllDisplays()
 {
     std::vector<std::string> changedViews;
@@ -2914,7 +3098,7 @@ bool SurfaceDeterminationHostFeature::Impl::ClearResult()
     m_displayOverrideRevision = {};
     m_hasPickBeforeOverride = false;
     m_pickBeforeOverride = false;
-    m_activeSource.reset(); m_activeViews.clear();
+    m_activeSource.reset(); m_retiredDisplayViews.clear();
     m_isDisplayPending = false;
     SurfaceDeterminationState idle;
     idle.isOverlayVisible = GetState().isOverlayVisible;
@@ -2981,12 +3165,13 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
     }
     if (!generation || !m_host) return RemoveDisplay();
     ObserveGenerationSource(generation);
-    const auto& views = isPreview ? m_previewViews : m_activeViews;
+    const auto* views = &m_previewViews;
     const auto source = isPreview ? m_previewSource : m_activeSource;
     if (!isPreview) PruneFormalDisplays();
     bool bindingsChanged = false;
     if (!isPreview) {
         auto& display = GetOrCreateFormalDisplay(*generation, m_config.isOverlayVisible);
+        views = &GetFormalViews(display);
         SetFocusedVisibility(display.visibility);
         if (m_displayOperation.operation.requestId == 0) m_displayOperation = display.operation;
         if (!display.bindings.empty()) {
@@ -2996,7 +3181,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
             bindingsChanged = true;
         }
     }
-    if (!GetState().isOverlayVisible || views.empty()) return RemoveDisplay();
+    if (!GetState().isOverlayVisible || views->empty()) return RemoveDisplay();
     if (!m_displayData) {
         std::shared_ptr<const FeatureInternal::SpatialMeshSource> display=m_previewDisplay;
         m_displayPrepareError=m_previewDisplayError;
@@ -3046,7 +3231,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
     if (m_bindings.empty()) {
         std::vector<OverlayBinding> bindings;
         try {
-            if (!BuildBindings(m_displayData, views, source, bindings, isPreview)) return false;
+            if (!BuildBindings(m_displayData, *views, source, bindings, isPreview)) return false;
             m_bindings.swap(bindings);
             bindingsChanged = true;
             if (!m_host->SetActiveViews(GetBoundViewIds())) {
@@ -3150,11 +3335,6 @@ void SurfaceDeterminationHostFeature::Impl::SetBindingProjection()
             auto activeSource = std::make_shared<VtkImageGridView>(*source);
             activeSource->binding = generation->sourceBinding;
             m_activeSource = std::move(activeSource);
-            if (m_activeViews.empty()) {
-                auto targets = m_config.defaultStart.targetViews;
-                if (!GetTargetsUsed(targets)) targets.viewRoles = { HostRenderViewRole::Primary3D };
-                m_activeViews = GetTargetViews(targets);
-            }
             m_resultRevision = std::max(m_resultRevision, generation->resultRevision);
             SurfaceDeterminationState ready;
             ready.stage = SurfaceDeterminationStage::Ready;
@@ -3207,7 +3387,6 @@ void SurfaceDeterminationHostFeature::Impl::SetSourceStale()
     const auto previousState = GetState();
     m_store.ClearGeneration();
     m_activeSource.reset();
-    m_activeViews.clear();
     m_isDisplayPending = false;
     if (!RemoveDisplay()) m_isStaleCleanupPending = true;
     const bool isVisible = GetState().isOverlayVisible;
@@ -3569,7 +3748,7 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
             display.visibility.isSliceVisible = previousVisibility.isSliceVisible;
         }
         m_activeSource = request.source;
-        m_activeViews = std::move(nextViews);
+        display.views = std::move(nextViews);
         m_resultRevision = std::max(m_resultRevision, stagedGeneration->resultRevision);
         SurfaceDeterminationState ready;
         ready.stage = SurfaceDeterminationStage::Ready;
@@ -3707,6 +3886,12 @@ std::optional<SurfaceVisibilityRequest>
 SurfaceDeterminationHostFeature::GetGenerationVisibility(const DataRevisionRef generation) const
 {
     return m_impl ? m_impl->GetGenerationVisibility(generation) : std::nullopt;
+}
+
+DataCommitResult SurfaceDeterminationHostFeature::RetireGeneration(
+    DataRevisionRef generation, DataRevisionRef mesh, const std::vector<DataBinding>& retained)
+{
+    return m_impl ? m_impl->RetireGeneration(generation, mesh, retained) : DataCommitResult{};
 }
 
 std::shared_ptr<const SurfaceGenerationSnapshot>

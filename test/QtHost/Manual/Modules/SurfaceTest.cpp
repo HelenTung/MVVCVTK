@@ -238,6 +238,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             representedMeshes.insert(meshText);
             items.append(QJsonObject{{"generation",generationText},{"mesh",meshText},
                 {"treeRef",treeRef},{"isVisible",visibility && visibility->isVisible},
+                {"hasIso",snapshot->isoEstimate.has_value()},
                 {"ordinal",static_cast<qint64>(ordinal)},
                 {"index",static_cast<int>(index)+1},{"isActive",current&&current->dataRevision==snapshot->dataRevision},
                 {"isStale",!input||snapshot->sourceRevision!=input->dataRevision},

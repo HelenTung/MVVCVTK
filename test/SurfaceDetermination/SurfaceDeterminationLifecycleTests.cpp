@@ -5,6 +5,7 @@
 #include "SurfaceDeterminationService.h"
 #include "SurfaceGenerationStore.h"
 #include "SurfaceOverlayStrategy.h"
+#include <vtkRenderer.h>
 #include "SurfaceContracts.h"
 #include "SurfaceGeometryStorage.h"
 #include <vtkPolyData.h>
@@ -152,6 +153,7 @@ public:
     bool SetActiveViews(
         const std::vector<std::string>& viewIds) override
     {
+        if (throwsOnActiveViews) throw std::runtime_error("active views injection");
         if (isActiveViewsRejected) return false;
         activeViews = viewIds;
         return true;
@@ -167,6 +169,7 @@ public:
     bool SendSceneDelta(FeatureSceneDelta delta) override
     {
         ++sceneCount;
+        if (throwsOnSceneDelta) throw std::runtime_error("scene delta injection");
         if (isSceneRejected || delta.requestId == 0 || delta.viewIds.empty()) return false;
         lastDelta = std::move(delta);
         return true;
@@ -196,6 +199,8 @@ public:
     std::string inputOwner;
     FeatureSceneDelta lastDelta;
     bool isActiveViewsRejected = false;
+    bool throwsOnActiveViews = false;
+    bool throwsOnSceneDelta = false;
     bool isSceneRejected = false;
     bool isInputOwnerRejected=false;
     int sceneCount = 0;
@@ -1209,6 +1214,207 @@ void TestIndependentFormalDisplays(Checks& checks)
         && host.views->sliceOverlay->overlays.empty(), "detach releases all formal sibling bindings");
 }
 
+std::shared_ptr<const SurfaceGenerationSnapshot> PublishForSiblingTest(
+    SurfaceDeterminationHostFeature& feature, std::vector<HostRenderViewRole> roles)
+{
+    auto result = std::make_shared<std::optional<SurfaceDeterminationResult>>();
+    auto request = GetStartRequest();
+    request.start->targetViews = {};
+    request.start->targetViews.viewRoles = std::move(roles);
+    if (feature.SendRequest(request, [result](auto value) { *result = std::move(value); }).status
+            != SurfaceAdmissionStatus::Accepted
+        || !WaitUntil(feature, [&] { return result->has_value(); }) || !(**result).isPublished)
+        return {};
+    return feature.GetSurfaceSnapshot();
+}
+
+bool HasFormalView(const TestHost& host, const SurfaceGenerationSnapshot& generation, std::string_view view)
+{
+    const auto& displays = host.host->lastDelta.displays;
+    return std::any_of(displays.begin(), displays.end(), [&](const auto& display) {
+        return display.data == generation.meshRevision && display.viewId == view;
+    });
+}
+
+void TestSiblingViewOwnership(Checks& checks, bool headlessActive)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    const bool attached = feature.AttachHost(host.context);
+    checks.Get(attached, "view ownership fixture attaches");
+    if (!attached) return;
+    const auto first = PublishForSiblingTest(feature, {HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice});
+    const auto a3d = host.views->overlay->overlays.empty() ? nullptr : host.views->overlay->overlays.front();
+    const auto aSlice = host.views->sliceOverlay->overlays.empty() ? nullptr : host.views->sliceOverlay->overlays.front();
+    const auto second = PublishForSiblingTest(feature, headlessActive
+        ? std::vector<HostRenderViewRole>{} : std::vector<HostRenderViewRole>{HostRenderViewRole::FrontBackSlice});
+    checks.Get(first && second && a3d && aSlice, "both generations and the first view pair exist");
+    if (!first || !second || !a3d || !aSlice) { (void)feature.DetachHost(); return; }
+    if (headlessActive) {
+        const bool focused = feature.SetDisplayedGeneration(first->dataRevision);
+        const auto visible = feature.GetGenerationVisibility(first->dataRevision);
+        checks.Get(focused && visible && visible->isVisible && feature.GetSurfaceSnapshot() == second
+            && host.views->overlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{a3d}
+            && host.views->sliceOverlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{aSlice}
+            && HasFormalView(host, *first, "primary") && HasFormalView(host, *first, "slice-top-down"),
+            "selecting historical A under a headless active B retains A's exact overlays and views");
+    } else {
+        if (host.views->sliceOverlay->overlays.size() != 2) {
+            checks.Get(false, "both disjoint slice overlays attach");
+            (void)feature.DetachHost();
+            return;
+        }
+        const auto bSlice = host.views->sliceOverlay->overlays.back();
+        const auto setVisible = [&](bool show) {
+            return feature.SendRequest(SurfaceVisibilityRequest{show, {}, {}, first->dataRevision}).status
+                == SurfaceAdmissionStatus::Accepted;
+        };
+        checks.Get(setVisible(false) && host.views->overlay->overlays.empty()
+            && host.views->sliceOverlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{bSlice},
+            "hiding A keeps B on the distinct slice");
+        const bool shown = setVisible(true);
+        const auto visible = feature.GetGenerationVisibility(first->dataRevision);
+        checks.Get(shown && visible && visible->isVisible && HasFormalView(host, *first, "primary")
+            && HasFormalView(host, *first, "slice-top-down") && !HasFormalView(host, *first, "slice-front-back")
+            && HasFormalView(host, *second, "slice-front-back")
+            && host.views->sliceOverlay->overlays.front() == bSlice,
+            "showing historical A restores the original target set and retains B's actor");
+    }
+    checks.Get(feature.DetachHost(), "view ownership fixture detaches");
+}
+
+void TestFocusedVisibilityRollback(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    const bool attached = feature.AttachHost(host.context);
+    checks.Get(attached, "focused rollback fixture attaches");
+    if (!attached) return;
+    const auto result = PublishForSiblingTest(feature, {HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice});
+    if (!result || host.views->overlay->overlays.empty() || host.views->sliceOverlay->overlays.empty()) {
+        checks.Get(false, "focused rollback fixture publishes both overlays");
+        (void)feature.DetachHost();
+        return;
+    }
+    const auto mesh = host.views->overlay->overlays.front();
+    const auto slice = host.views->sliceOverlay->overlays.front();
+    const auto checkRejected = [&](const char* message) {
+        SurfaceDeterminationAdmission admission;
+        bool escaped = false;
+        try { admission = feature.SendRequest(SurfaceVisibilityRequest{false, false, false, result->dataRevision}); }
+        catch (...) { escaped = true; }
+        const auto visible = feature.GetGenerationVisibility(result->dataRevision);
+        checks.Get(!escaped && admission.status == SurfaceAdmissionStatus::InvalidRequest
+            && visible && visible->isVisible && visible->is3DVisible == true && visible->isSliceVisible == true
+            && host.views->overlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{mesh}
+            && host.views->sliceOverlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{slice}, message);
+    };
+    host.host->isActiveViewsRejected = true;
+    checkRejected("focused hide keeps the original actors on active-view rejection");
+    host.host->isActiveViewsRejected = false;
+    host.host->throwsOnActiveViews = true;
+    checkRejected("focused hide keeps the original actors on active-view exception");
+    host.host->throwsOnActiveViews = false;
+    host.host->isSceneRejected = true;
+    checkRejected("focused hide keeps the original actors on scene rejection");
+    host.host->isSceneRejected = false;
+    host.host->throwsOnSceneDelta = true;
+    checkRejected("focused hide keeps the original actors on scene exception");
+    host.host->throwsOnSceneDelta = false;
+    checks.Get(feature.DetachHost(), "focused rollback fixture detaches");
+}
+
+void TestRetireFocusedGenerationKeepsSibling(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    const auto primary = host.data->GetPrimaryImage();
+    if (!primary || !primary->data || !primary->binding) {
+        checks.Get(false, "exact retirement fixture has a primary binding");
+        return;
+    }
+    const auto binding = *primary->binding;
+    const DataRevisionRef source{host.data->CreateDataEntityId(), 1};
+    DataTransaction scoped;
+    scoped.outputs.push_back({source.entityId, 0, primary->data->type, {}, primary->data->payload,
+        primary->data->provenance, host.data->CreateDataEntityId(), DataLifetimePolicy::ExplicitRetirement});
+    scoped.bindings.push_back({binding.name, binding.revision, true, binding.target, source});
+    const bool setup = host.data->SetDataCommit(std::move(scoped)).status == DataCommitStatus::Succeeded;
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    const bool attached = setup && feature.AttachHost(host.context);
+    checks.Get(attached, "exact retirement fixture attaches to a scoped source");
+    if (!attached) return;
+    const auto targets = {HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice};
+    const auto a = PublishForSiblingTest(feature, targets);
+    const auto b = PublishForSiblingTest(feature, targets);
+    if (!a || !b || host.views->overlay->overlays.size() != 2 || host.views->sliceOverlay->overlays.size() != 2) {
+        checks.Get(false, "exact retirement fixture publishes two visible siblings");
+        (void)feature.DetachHost();
+        return;
+    }
+    const auto meshA = host.views->overlay->overlays.front();
+    const auto sliceA = host.views->sliceOverlay->overlays.front();
+    const auto meshB = host.views->overlay->overlays.back();
+    const auto sliceB = host.views->sliceOverlay->overlays.back();
+    const auto setLayers = feature.SendRequest(SurfaceVisibilityRequest{true, false, true, a->dataRevision});
+    const std::string keepA = "test.keep-a", keepB = "test.keep-b", consumer = "test.consumer";
+    const bool retained = SetBinding(*host.data, keepA, a->meshRevision)
+        && SetBinding(*host.data, keepB, b->meshRevision) && SetBinding(*host.data, consumer, b->dataRevision);
+    const auto getBinding = [&](const std::string& name) {
+        return host.data->GetDataBinding(host.data->GetDataGraph(), name);
+    };
+    const auto keep = getBinding(keepB);
+    if (!retained || !keep) { checks.Get(false, "retirement fixture owns both keep bindings"); (void)feature.DetachHost(); return; }
+    const auto checkA = [&] {
+        const auto visibility = feature.GetGenerationVisibility(a->dataRevision);
+        const auto retainedA = getBinding(keepA);
+        const auto actorA = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(meshA);
+        const auto cutterA = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(sliceA);
+        return retainedA && retainedA->target == a->meshRevision && feature.GetSurfaceSnapshot(a->dataRevision) == a
+            && visibility && visibility->isVisible && visibility->is3DVisible == false && visibility->isSliceVisible == true
+            && actorA && !actorA->IsLayerVisible() && cutterA && cutterA->IsLayerVisible()
+            && !host.views->overlay->overlays.empty() && host.views->overlay->overlays.front() == meshA
+            && !host.views->sliceOverlay->overlays.empty() && host.views->sliceOverlay->overlays.front() == sliceA;
+    };
+    const auto refused = feature.RetireGeneration(b->dataRevision, b->meshRevision, {*keep});
+    const auto keepAfterFailure = getBinding(keepB);
+    checks.Get(setLayers.status == SurfaceAdmissionStatus::Accepted && refused.failureReason == DataCommitFailure::ResultInUse
+        && checkA() && keepAfterFailure && keepAfterFailure->revision == keep->revision
+        && keepAfterFailure->target == keep->target && feature.GetSurfaceSnapshot() == b
+        && host.views->overlay->overlays.size() == 2 && host.views->overlay->overlays.back() == meshB
+        && host.views->sliceOverlay->overlays.size() == 2 && host.views->sliceOverlay->overlays.back() == sliceB,
+        "retirement rejection keeps both generations' retention, scene and original actors");
+    const bool releasedConsumer = SetBinding(*host.data, consumer, {});
+    const auto removed = feature.RetireGeneration(b->dataRevision, b->meshRevision, {*keep});
+    checks.Get(releasedConsumer && removed.status == DataCommitStatus::Succeeded && feature.OnHostTick()
+        && !feature.GetSurfaceSnapshot() && !feature.GetSurfaceSnapshot(b->dataRevision)
+        && checkA() && host.views->overlay->overlays.size() == 1 && host.views->sliceOverlay->overlays.size() == 1
+        && HasFormalView(host, *a, "primary") && HasFormalView(host, *a, "slice-top-down"),
+        "retiring active B preserves A's data and original per-layer overlays across tick");
+    checks.Get(feature.DetachHost(), "exact retirement fixture detaches");
+}
+
+void TestSharedSliceFxaa(Checks& checks)
+{
+    const auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    renderer->UseFXAAOff();
+    SurfaceSliceOverlayStrategy first({0., 0., 1.});
+    SurfaceSliceOverlayStrategy second({0., 0., 1.});
+    SurfaceContourOverlayStrategy contour;
+    first.AttachRenderer(renderer);
+    second.AttachRenderer(renderer);
+    contour.AttachRenderer(renderer);
+    first.DetachRenderer(renderer);
+    checks.Get(renderer->GetUseFXAA(), "detaching the first slice preserves FXAA for remaining slices");
+    second.DetachRenderer(renderer);
+    checks.Get(renderer->GetUseFXAA(), "contour shares the remaining FXAA lease");
+    contour.DetachRenderer(renderer);
+    checks.Get(!renderer->GetUseFXAA(), "last slice/contour detach restores the original disabled setting");
+    renderer->UseFXAAOn();
+    second.AttachRenderer(renderer);
+    second.DetachRenderer(renderer);
+    checks.Get(renderer->GetUseFXAA(), "last detach preserves an originally enabled setting");
+}
+
 void TestBindingAbaAndDisplayRetry(Checks& checks)
 {
     TestHost testHost(BuildSphere());
@@ -2172,6 +2378,11 @@ int GetSurfaceLifecycleFailCount()
     TestSourceStaleAndRollback(checks);
     TestBindingProjection(checks);
     TestIndependentFormalDisplays(checks);
+    TestSiblingViewOwnership(checks, true);
+    TestSiblingViewOwnership(checks, false);
+    TestFocusedVisibilityRollback(checks);
+    TestRetireFocusedGenerationKeepsSibling(checks);
+    TestSharedSliceFxaa(checks);
     TestBindingAbaAndDisplayRetry(checks);
     TestContourClearedByExternalBinding(checks);
     TestCommitObserverReentry(checks);
