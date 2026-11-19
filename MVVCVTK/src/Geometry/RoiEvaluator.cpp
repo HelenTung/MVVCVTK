@@ -857,7 +857,9 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
                 if(p.roundedRectangle){const auto& rounded=*p.roundedRectangle;
                     if(p.shape!=RoiShape::RoundedRectangle || !GetFinite(rounded.halfSize) || !(rounded.halfSize[0]>0) || !(rounded.halfSize[1]>0) || !std::isfinite(rounded.radius) || rounded.radius<0 || rounded.radius>std::min(rounded.halfSize[0],rounded.halfSize[1]))return RoiError::InvalidGeometry;}
                 if (p.boundaryPolicy!=RoiBoundaryPolicy::Closed && p.boundaryPolicy!=RoiBoundaryPolicy::CropV1) return RoiError::UnsupportedRoi;
-                if (p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder && p.shape!=RoiShape::Cone && p.shape!=RoiShape::Brush && (p.radius!=0 || p.height!=0)) return RoiError::InvalidGeometry;
+                if (p.shape!=RoiShape::Sphere && p.shape!=RoiShape::Cylinder && p.shape!=RoiShape::Cone
+                    && p.shape!=RoiShape::Brush && p.shape!=RoiShape::EllipticCylinder
+                    && (p.radius!=0 || p.height!=0)) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::Contour && p.shape!=RoiShape::ProjectedContour && !p.contours.empty()) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::Brush && !p.path.empty()) return RoiError::InvalidGeometry;
                 if (p.shape!=RoiShape::VoxelSet && p.voxels) return RoiError::InvalidGeometry;
@@ -887,7 +889,11 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
                     Matrix inverse;
                     if (!Invert(p.localToSource,inverse) || p.mask || !GetFinite(p.depth) || p.depth[0]>p.depth[1]
                         || ((p.shape==RoiShape::Contour || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || (p.shape==RoiShape::Brush && p.height>0)) && p.depth[0]==p.depth[1])) return RoiError::InvalidGeometry;
-                    if (p.shape==RoiShape::Brush) {
+                    if (p.shape==RoiShape::EllipticCylinder) {
+                        // Positive height marks a slice primitive. A positive radius additionally marks a circle.
+                        if (p.height<0. || p.radius<0. || (p.height==0. && p.radius!=0.))
+                            return RoiError::InvalidGeometry;
+                    } else if (p.shape==RoiShape::Brush) {
                         if(p.height>0)for(int a=0;a<3;++a)for(int b=0;b<3;++b){double dot=0;for(int r=0;r<3;++r)dot+=p.localToSource[r*4+a]*p.localToSource[r*4+b];if(std::abs(dot-(a==b?1.:0.))>1e-9)return RoiError::InvalidGeometry;}
                         if (!(p.radius>0) || p.height<0 || p.path.empty()) return RoiError::InvalidGeometry;
                         for (const auto& point:p.path) if (!GetFinite(point)) return RoiError::InvalidGeometry;

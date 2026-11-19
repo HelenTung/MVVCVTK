@@ -16,9 +16,15 @@
 #include "RoiSparseProjectionView.h"
 #include "RoiVolumeEffect.h"
 #include "Interaction/RoiControlPointWidget.h"
+#include "RoiSliceControls.h"
 #include "Interaction/RoiEditingTheme.h"
 
 #include <vtkActor.h>
+#include <vtkActor2D.h>
+#include <vtkPolyDataMapper2D.h>
+#include <vtkProperty2D.h>
+#include <vtkRenderWindowInteractor.h>
+#include <vtkWeakPointer.h>
 #include <vtkShaderProperty.h>
 #include <vtkObjectFactory.h>
 #include <vtkOutlineSource.h>
@@ -120,12 +126,25 @@ bool GetPrimitiveFinite(const RoiPrimitive& primitive)
     return true;
 }
 
+bool SamePrimitive(const RoiPrimitive& p,const RoiPrimitive& q)
+{
+    return p.shape==q.shape && p.localToSource==q.localToSource && p.origin==q.origin
+        && p.normal==q.normal && p.mask==q.mask && p.boundaryPolicy==q.boundaryPolicy
+        && p.radius==q.radius && p.height==q.height && p.contours==q.contours && p.depth==q.depth
+        && p.sourceToView==q.sourceToView && p.viewToClip==q.viewToClip && p.path==q.path
+        && p.voxels==q.voxels && p.labels==q.labels && p.roundedRectangle.has_value()==q.roundedRectangle.has_value()
+        && (!p.roundedRectangle || (p.roundedRectangle->halfSize==q.roundedRectangle->halfSize
+            && p.roundedRectangle->radius==q.roundedRectangle->radius));
+}
 bool SameDefinition(const RoiDefinition& a,const RoiDefinition& b)
 {
     if(a.source!=b.source || a.nodes.size()!=b.nodes.size())return false;
-    for(std::size_t i=0;i<a.nodes.size();++i){const auto& x=a.nodes[i];const auto& y=b.nodes[i];const auto& p=x.primitive;const auto& q=y.primitive;
-        if(x.kind!=y.kind || x.left!=y.left || x.right!=y.right || p.shape!=q.shape || p.localToSource!=q.localToSource || p.origin!=q.origin || p.normal!=q.normal || p.mask!=q.mask || p.boundaryPolicy!=q.boundaryPolicy || p.radius!=q.radius || p.height!=q.height || p.contours!=q.contours || p.depth!=q.depth || p.sourceToView!=q.sourceToView || p.viewToClip!=q.viewToClip || p.path!=q.path || p.voxels!=q.voxels || p.labels!=q.labels || p.roundedRectangle.has_value()!=q.roundedRectangle.has_value() || (p.roundedRectangle && (p.roundedRectangle->halfSize!=q.roundedRectangle->halfSize || p.roundedRectangle->radius!=q.roundedRectangle->radius)))return false;
-    }return true;
+    for(std::size_t i=0;i<a.nodes.size();++i){
+        const auto& x=a.nodes[i];
+        const auto& y=b.nodes[i];
+        if(x.kind!=y.kind || x.left!=y.left || x.right!=y.right || !SamePrimitive(x.primitive,y.primitive))return false;
+    }
+    return true;
 }
 std::array<double,3> MapRoiPoint(vtkMatrix4x4* matrix,const std::array<double,3>& p)
 {
@@ -133,9 +152,7 @@ std::array<double,3> MapRoiPoint(vtkMatrix4x4* matrix,const std::array<double,3>
 }
 bool HasSpatialControlPoints(const RoiPrimitive& primitive)
 {
-    return primitive.shape!=RoiShape::RoundedRectangle && primitive.shape!=RoiShape::Contour
-        && primitive.shape!=RoiShape::ProjectedContour
-        && (primitive.shape!=RoiShape::Brush || primitive.height==0);
+    return !RoiSliceControls::IsPlanar(primitive) && primitive.shape!=RoiShape::ProjectedContour;
 }
 
 std::vector<std::array<double,3>> GetControlPoints(const RoiPrimitive& primitive)
@@ -233,6 +250,38 @@ std::vector<std::array<double,3>> GetControlPoints(const RoiPrimitive& primitive
         if(primitive.shape==RoiShape::Contour)points.push_back(MapRoiPoint(plane,{point[0],point[1],depth}));
         else if(primitive.shape==RoiShape::ProjectedContour){const auto a=MapRoiPoint(inverseClip,{point[0],point[1],-1}),b=MapRoiPoint(inverseClip,{point[0],point[1],1});const double t=(-depth-a[2])/(b[2]-a[2]);std::array<double,3> view{};for(int k=0;k<3;++k)view[k]=a[k]+t*(b[k]-a[k]);const auto source=MapRoiPoint(inverseView,view);if(std::all_of(source.begin(),source.end(),[](double v){return std::isfinite(v);}))points.push_back(source);}
     }return points;
+}
+
+std::size_t InsertContourVertex(RoiPrimitive& primitive,const RoiSparse::Point& source)
+{
+    const auto local=primitive.shape==RoiShape::Contour
+        ? RoiSparse::Map(RoiSparse::Inverse(primitive.localToSource),source)
+        : RoiSparse::Map(primitive.viewToClip,RoiSparse::Map(primitive.sourceToView,source));
+    if(!std::isfinite(local[0]) || !std::isfinite(local[1]))return SIZE_MAX;
+    double best=INFINITY;
+    std::size_t ringIndex=SIZE_MAX,edgeEnd=0,base=0,offset=0;
+    std::array<double,2> closest{};
+    for(std::size_t r=0;r<primitive.contours.size();++r){
+        const auto& ring=primitive.contours[r];
+        for(std::size_t i=0;i<ring.size();++i){
+            const auto& a=ring[i];
+            const auto& b=ring[(i+1)%ring.size()];
+            const auto dx=b[0]-a[0],dy=b[1]-a[1],length=dx*dx+dy*dy;
+            if(length<=0.)continue;
+            const auto t=std::clamp(((local[0]-a[0])*dx+(local[1]-a[1])*dy)/length,0.,1.);
+            const auto x=a[0]+t*dx,y=a[1]+t*dy;
+            const double d=(x-local[0])*(x-local[0])+(y-local[1])*(y-local[1]);
+            if(d<best){
+                best=d;ringIndex=r;edgeEnd=i+1;base=offset;closest={x,y};
+            }
+        }
+        offset+=ring.size();
+    }
+    if(ringIndex==SIZE_MAX)return SIZE_MAX;
+    auto& ring=primitive.contours[ringIndex];
+    if(closest==ring[edgeEnd-1] || closest==ring[edgeEnd%ring.size()])return SIZE_MAX;
+    ring.insert(ring.begin()+static_cast<std::ptrdiff_t>(edgeEnd),closest);
+    return base+edgeEnd;
 }
 
 // 把被拖动的控制点写回基本图元几何；只改私有交互语义，不改请求/状态契约。
@@ -379,7 +428,15 @@ bool MovePrimitiveControlPoint(RoiPrimitive& primitive,const std::size_t index,
         const auto center=MapRoiPoint(matrix,{0.,0.,middle});
         if(index<4){
             const auto axis=index/2;
-            for(int row=0;row<3;++row)primitive.localToSource[row*4+axis]*=std::max(1e-3,std::abs(local[axis]));
+            const auto factor=std::max(1e-3,std::abs(local[axis]));
+            for(int row=0;row<3;++row)primitive.localToSource[row*4+axis]*=factor;
+            if(primitive.height>0. && primitive.radius>0.){
+                const auto column=RoiSliceControls::Column(primitive.localToSource,static_cast<int>(axis));
+                const auto other=RoiSliceControls::Column(primitive.localToSource,1-static_cast<int>(axis));
+                primitive.radius=std::hypot(column[0],column[1],column[2]);
+                const auto otherFactor=primitive.radius/std::hypot(other[0],other[1],other[2]);
+                for(int row=0;row<3;++row)primitive.localToSource[row*4+(1-axis)]*=otherFactor;
+            }
         }else if(index==4)primitive.depth[0]=std::min(local[2],primitive.depth[1]-1e-6);
         else if(index==5)primitive.depth[1]=std::max(local[2],primitive.depth[0]+1e-6);
         else if(index==6){
@@ -597,11 +654,19 @@ public:
         m_actor->GetProperty()->SetRepresentationToWireframe(); m_actor->GetProperty()->SetColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
         m_actor->GetProperty()->SetLighting(false); m_actor->GetProperty()->SetLineWidth(2);
         m_actor->PickableOff(); AttachProp(m_actor);
+        m_polygonMapper->SetInputData(m_polygonData);
+        m_polygonActor->SetMapper(m_polygonMapper);
+        m_polygonActor->GetProperty()->SetColor(
+            InteractionTheme::selected[0],InteractionTheme::selected[1],InteractionTheme::selected[2]);
+        m_polygonActor->GetProperty()->SetLineWidth(2.f);
+        m_polygonActor->PickableOff();
+        m_polygonActor->VisibilityOff();
+        AttachProp(m_polygonActor);
         m_regionMapper->SetInputDataObject(m_regionData);m_regionMapper->ScalarVisibilityOff();m_regionActor->SetMapper(m_regionMapper);
         m_regionActor->PickableOff();m_regionActor->SetVisibility(false);m_regionActor->GetProperty()->SetRepresentationToWireframe();
         m_regionActor->GetProperty()->SetLighting(false);m_regionActor->GetProperty()->SetLineWidth(2);
         if(axis<0){m_regionActor->pin=m_projection.GetAuxiliaryFramePin();AttachProp(m_regionActor);}
-        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetColor(InteractionTheme::interactive[0],InteractionTheme::interactive[1],InteractionTheme::interactive[2]);m_handleActor->GetProperty()->SetPointSize(7);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();AttachProp(m_handleActor);
+        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetColor(InteractionTheme::interactive[0],InteractionTheme::interactive[1],InteractionTheme::interactive[2]);m_handleActor->GetProperty()->SetPointSize(7);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
         if(axis<0){
             AttachProp(m_projection.GetOwnedProp());
             for(std::size_t i=0;i<m_sectionActors.size();++i){
@@ -681,9 +746,14 @@ public:
     void SetOverlayState(const FeatureOverlayState& state) override
     {
         (void)SliceContourPlane::SetPlane(*m_plane,state.cursor,m_normal,state.modelToWorld);
-        *m_currentSlicePlane=GetSlicePlane();
+        const auto nextPlane=GetSlicePlane();
+        const bool handlesChanged=GetIsSlice() && m_handlePrimitive
+            && (nextPlane.origin!=m_currentSlicePlane->origin || nextPlane.normal!=m_currentSlicePlane->normal
+                || m_modelToWorld!=state.modelToWorld);
+        *m_currentSlicePlane=nextPlane;
         Set3DPropsTransform(state.modelToWorld);
         if(m_modelToWorld!=state.modelToWorld){m_modelToWorld=state.modelToWorld;m_sparseDirty=true;m_appendFrom.reset();}
+        if(handlesChanged)UpdateHandles();
         if(m_regionRead){const auto plane=GetSlicePlane();if(plane.origin!=m_slicePlane.origin || plane.normal!=m_slicePlane.normal){m_sliceDirty=true;m_actor->SetVisibility(false);}}
     }
     RoiPlane GetSlicePlane() const {RoiPlane p;std::copy_n(m_plane->GetOrigin(),3,p.origin.begin());std::copy_n(m_plane->GetNormal(),3,p.normal.begin());return p;}
@@ -748,10 +818,67 @@ public:
         const auto& draftColour=isDraft?InteractionTheme::draft:InteractionTheme::unselected;
         m_actor->GetProperty()->SetColor(draftColour[0],draftColour[1],draftColour[2]);
     }
-    void SetHandles(const RoiPrimitive& primitive,bool visible,std::size_t active=SIZE_MAX){const auto controls=GetControlPoints(primitive);vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> cells;vtkNew<vtkUnsignedCharArray> colours;colours->SetNumberOfComponents(3);
-        const bool dense=controls.size()>32;
-        for(std::size_t i=0;i<controls.size();++i){if(dense && i!=active && i!=0 && i+1!=controls.size() && i*4/controls.size()==(i-1)*4/controls.size())continue;const auto id=points->InsertNextPoint(controls[i].data());cells->InsertNextCell(1,&id);const auto& handleColour=i==active?InteractionTheme::selected:InteractionTheme::unselected;const unsigned char colour[]{static_cast<unsigned char>(std::lround(handleColour[0]*255)),static_cast<unsigned char>(std::lround(handleColour[1]*255)),static_cast<unsigned char>(std::lround(handleColour[2]*255))};colours->InsertNextTypedTuple(colour);}
-        m_handles->SetPoints(points);m_handles->SetVerts(cells);m_handles->GetPointData()->SetScalars(colours);m_handleActor->SetVisibility(visible && !controls.empty());}
+    void SetPolygonPreview(const std::vector<std::array<int,2>>& vertices,std::optional<std::array<int,2>> cursor=std::nullopt)
+    {
+        vtkNew<vtkPoints> points;
+        vtkNew<vtkCellArray> lines;
+        for(const auto& vertex:vertices)points->InsertNextPoint(vertex[0],vertex[1],0.);
+        if(cursor)points->InsertNextPoint((*cursor)[0],(*cursor)[1],0.);
+        if(points->GetNumberOfPoints()>1){
+            lines->InsertNextCell(static_cast<int>(points->GetNumberOfPoints()));
+            for(vtkIdType i=0;i<points->GetNumberOfPoints();++i)lines->InsertCellPoint(i);
+        }
+        m_polygonData->SetPoints(points);
+        m_polygonData->SetLines(lines);
+        m_polygonActor->SetVisibility(points->GetNumberOfPoints()>1);
+    }
+    void SetHandles(const RoiPrimitive& primitive,bool visible,std::size_t active=SIZE_MAX)
+    {
+        if(!visible && !m_handlePrimitive)return;
+        if(visible && m_handlePrimitive && m_activeHandle==active && SamePrimitive(*m_handlePrimitive,primitive))return;
+        m_activeHandle=active;
+        if(visible){
+            m_handlePrimitive=primitive;
+            m_handleControlPoints=GetControlPoints(primitive);
+        }else{
+            m_handlePrimitive.reset();
+            m_handleControlPoints.clear();
+        }
+        UpdateHandles();
+    }
+    void UpdateHandles()
+    {
+        std::vector<RoiSliceControls::Handle> handles;
+        if(m_handlePrimitive){
+            if(GetIsSlice() && GetMatrixValid(m_modelToWorld)){
+                const auto plane=GetSlicePlane();
+                handles=RoiSliceControls::Get(*m_handlePrimitive,
+                    RoiSliceControls::ToSource(m_modelToWorld,plane.origin,plane.normal),m_handleControlPoints);
+            }else if(!GetIsSlice()){
+                for(std::size_t i=0;i<m_handleControlPoints.size();++i)handles.push_back({m_handleControlPoints[i],i});
+            }
+        }
+        vtkNew<vtkPoints> points;
+        points->SetDataTypeToDouble();
+        vtkNew<vtkCellArray> cells;
+        vtkNew<vtkUnsignedCharArray> colours;
+        colours->SetNumberOfComponents(3);
+        for(std::size_t i=0;i<handles.size();++i){
+            const auto& handle=handles[i];
+            if(handles.size()>32 && handle.index!=m_activeHandle && i!=0 && i+1!=handles.size()
+                && i*4/handles.size()==(i-1)*4/handles.size())continue;
+            const auto id=points->InsertNextPoint(handle.point.data());
+            cells->InsertNextCell(1,&id);
+            const auto& colour=handle.index==m_activeHandle?InteractionTheme::selected:InteractionTheme::unselected;
+            const unsigned char rgb[]{static_cast<unsigned char>(std::lround(colour[0]*255)),
+                static_cast<unsigned char>(std::lround(colour[1]*255)),static_cast<unsigned char>(std::lround(colour[2]*255))};
+            colours->InsertNextTypedTuple(rgb);
+        }
+        m_handles->SetPoints(points);
+        m_handles->SetVerts(cells);
+        m_handles->GetPointData()->SetScalars(colours);
+        m_handleActor->SetVisibility(!handles.empty());
+    }
     void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
         const std::array<double,3> xray{colour[0]*.75,colour[1]*.75,colour[2]*.75};
         m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_regionXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_handleXray->GetProperty()->SetColor(colour[0],colour[1],colour[2]);}
@@ -978,6 +1105,12 @@ private:
     vtkSmartPointer<RoiFeedbackActor> m_regionActor=vtkSmartPointer<RoiFeedbackActor>::New();
     RoiReadSnapshot m_regionRead;RoiPlane m_slicePlane;bool m_sliceDirty=false;
     std::shared_ptr<RoiPlane> m_currentSlicePlane=std::make_shared<RoiPlane>();
+    vtkSmartPointer<vtkPolyData> m_polygonData=vtkSmartPointer<vtkPolyData>::New();
+    vtkSmartPointer<vtkPolyDataMapper2D> m_polygonMapper=vtkSmartPointer<vtkPolyDataMapper2D>::New();
+    vtkSmartPointer<vtkActor2D> m_polygonActor=vtkSmartPointer<vtkActor2D>::New();
+    std::optional<RoiPrimitive> m_handlePrimitive;
+    std::vector<RoiSparse::Point> m_handleControlPoints;
+    std::size_t m_activeHandle=SIZE_MAX;
     vtkSmartPointer<vtkPolyData> m_handles=vtkSmartPointer<vtkPolyData>::New();
     vtkSmartPointer<vtkPolyDataMapper> m_handleMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<RoiBoundaryActor> m_handleActor=vtkSmartPointer<RoiBoundaryActor>::New();
@@ -1281,7 +1414,8 @@ public:
     RoiError SetDefinition(RoiDefinition definition)
     {
         const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),definition);
-        if (preview.error!=RoiError::None || !preview.roi) return preview.error;
+        if(preview.error!=RoiError::None || !preview.roi)
+            return preview.error==RoiError::None?RoiError::Unavailable:preview.error;
         m_request.definition=std::move(definition);m_state.draft=m_request.definition;m_state.preview=preview.roi;
         m_geometryChanged=m_history.empty() || !SameDefinition(m_request.definition,m_history.front().request.definition);
         ++m_state.previewRevision;m_geometryDirty=true;
@@ -1290,19 +1424,30 @@ public:
         try{if(!SetProjection()){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}}catch(...){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}
         return RoiError::None;
     }
-    RoiError SetSelection(const RoiPrimitive& primitive)
+    RoiError SetSelection(const RoiPrimitive& primitive,std::optional<RoiSelectionMode> drawingSelection=std::nullopt)
     {
         if(m_operation && m_state.operation.rois.size()>1)return RoiError::InvalidRequest;
         RoiDefinition selection{m_request.definition.source,{{RoiNodeKind::Primitive,primitive}}};
         auto definition=selection;
-        if (m_selection==RoiSelectionMode::Add || m_selection==RoiSelectionMode::Subtract || m_selection==RoiSelectionMode::Intersect) {
+        auto mode=drawingSelection.value_or(m_selection);
+        if(drawingSelection && GetHasEmptyDrawingBase()){
+            if(mode==RoiSelectionMode::Subtract)return RoiError::None;
+            mode=RoiSelectionMode::Replace;
+        }
+        if(mode==RoiSelectionMode::Add || mode==RoiSelectionMode::Subtract || mode==RoiSelectionMode::Intersect){
             definition=m_applied;if(definition.nodes.size()>roiNodeLimit-2)return RoiError::TooLarge;const auto left=static_cast<std::uint32_t>(definition.nodes.size()-1),right=static_cast<std::uint32_t>(definition.nodes.size());
-            definition.nodes.push_back(selection.nodes.front());definition.nodes.push_back({m_selection==RoiSelectionMode::Add ? RoiNodeKind::Union:m_selection==RoiSelectionMode::Subtract ? RoiNodeKind::Difference:RoiNodeKind::Intersection,{},left,right});
-        } else if (m_selection!=RoiSelectionMode::Replace) return RoiError::InvalidRequest;
-        const auto previous=m_tool;m_tool=primitive;m_toolNodeIndex=definition.nodes.size()==1?0:definition.nodes.size()-2;const auto error=SetDefinition(std::move(definition));
+            definition.nodes.push_back(selection.nodes.front());definition.nodes.push_back({mode==RoiSelectionMode::Add ? RoiNodeKind::Union:mode==RoiSelectionMode::Subtract ? RoiNodeKind::Difference:RoiNodeKind::Intersection,{},left,right});
+        }else if(mode!=RoiSelectionMode::Replace)return RoiError::InvalidRequest;
+        const auto previous=m_tool;
+        const auto previousIndex=m_toolNodeIndex;
+        m_tool=primitive;m_toolNodeIndex=definition.nodes.size()==1?0:definition.nodes.size()-2;const auto error=SetDefinition(std::move(definition));
         if(error==RoiError::None){++m_serial;if(m_cancel)m_cancel->store(true);m_pending.reset();m_operation.reset();m_operationApplied=false;m_operationCandidate.reset();m_operationReaders.reset();m_state.operation={};m_state.isComputing=false;m_state.isSaving=false;CancelAsyncCompletions();}
-        if (error!=RoiError::None) m_tool=previous;
+        if(error!=RoiError::None){m_tool=previous;m_toolNodeIndex=previousIndex;}
         return error;
+    }
+    bool GetHasEmptyDrawingBase() const
+    {
+        return m_applied.nodes.size()==1 && m_applied.nodes.front().kind==RoiNodeKind::Empty;
     }
     // One prepared worker result: the opaque candidate is the only commit
     // capability; readers keep its inputs pinned until it is consumed or
@@ -1595,8 +1740,16 @@ public:
         if(m_controlDragActive)CancelControlGesture(true);
         if (!m_state.hasDraft || m_state.isDragging || (!begins && m_operationApplied))
             return { RoiError::InvalidRequest, false };
-        if (begins || !m_operation){m_operationStart=m_request.definition;m_operationOrigin=GetEditState();}
-        auto operation=request;operation.source=m_request.definition.source;operation.input=m_operationStart;
+        if(begins || !m_operation){
+            m_operationStart=m_request.definition;
+            m_operationOrigin=GetEditState();
+            const auto* threshold=std::get_if<RoiThresholdParams>(&request.params);
+            if(m_drawing==RoiDrawingMode::Seed && !m_updateTarget && threshold
+                && (threshold->mode==RoiThresholdMode::SeedGrow || threshold->mode==RoiThresholdMode::Crack))
+                m_operationStart={m_request.definition.source,{{RoiNodeKind::SourceDomain}}};
+        }
+        auto operation=request;operation.source=m_request.definition.source;
+        operation.input=m_operationStart;
         operation.target=m_updateTarget;operation.metadata=m_request.metadata;operation.expectedSourceBinding=m_request.expectedSourceBinding;
         if (!operation.target) operation.output=RoiOutputMode::CreateNew;
         ++m_serial;if (m_cancel) m_cancel->store(true);m_pending=operation;m_operation=std::move(operation);m_operationApplied=false;
@@ -1985,7 +2138,7 @@ public:
     RoiResult CommitDraft()
     {
         RoiResult result;result.error=RoiError::InvalidRequest;
-        if (!m_state.hasDraft || m_state.isDragging) return result;
+        if (!m_state.hasDraft || m_state.isDragging || GetHasPendingPolygon()) return result;
         // No deferred save serial: without a prepared candidate the commit is
         // rejected instead of waiting for a public result replay.
         if (m_state.isComputing) {result.error=RoiError::Unavailable;return result;}
@@ -2055,6 +2208,7 @@ public:
         if (m_owner!=std::thread::id{} && m_owner!=std::this_thread::get_id()) return false;
         CancelControlGesture(false);
         CancelDrawing(false);m_drawing.reset();
+        m_state.pickedSeed.reset();
         m_sliceProjectionPending=false;
         ++m_serial;if (m_cancel) m_cancel->store(true);
         if(m_displayRunning && m_displayRunning->volume)m_volumeDirty=true;
@@ -2148,6 +2302,7 @@ public:
         }
         if (m_state.isDragging && *matrix!=m_displayMatrix) {
             if(m_controlDragActive) CancelControlGesture(true);
+            else if(!m_drawView.empty())CancelDrawing(true);
             else {
                 m_state.isDragging=false; m_isDragCancelled=true;
                 m_tool.localToSource=m_dragStart;(void)SetDefinition(m_dragDefinition);
@@ -2464,6 +2619,19 @@ public:
         auto* widget=GetControlWidget(event.viewId);
         if(!widget || !widget->GetInputAccepted(event.x,event.y))return {};
         if(m_controlDragActive)return {true,false,true};
+        if(event.eventKind==InteractionEventKind::PrimaryPress && event.isCtrlDown && m_tool.shape==RoiShape::Brush){
+            if(!m_state.isVisible || m_state.isComputing || !GetControlSourceCurrent(event.viewId))return {true,true,false};
+            const auto index=widget->GetPickedIndex(event.x,event.y);
+            if(index>=m_tool.path.size() || m_tool.path.size()<=1)return {true,true,true};
+            const auto previous=m_tool;
+            m_tool.path.erase(m_tool.path.begin()+static_cast<std::ptrdiff_t>(index));
+            auto definition=m_request.definition;
+            definition.nodes[m_toolNodeIndex].primitive=m_tool;
+            m_state.error=SetDefinition(std::move(definition));
+            if(m_state.error==RoiError::None)SetHistory();
+            else m_tool=previous;
+            return {true,true,m_state.error==RoiError::None};
+        }
         if(!BeginControlGesture(event.viewId,RoiControlPointWidget::kNoIndex))return {true,true,false};
         return {true,false,true};
     }
@@ -2518,7 +2686,7 @@ public:
     std::optional<std::array<double,3>> GetDrawingPoint(const InteractionEvent& event,const HostInputView& input)
     {
         vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawDisplay.data());inverse->Invert();
-        if(*m_drawing==RoiDrawingMode::VisibleBrush || (*m_drawing==RoiDrawingMode::Seed && !m_drawIsSlice) || (*m_drawing==RoiDrawingMode::EditControlPoint && m_drawPrimitive.shape==RoiShape::Brush && m_drawPrimitive.height==0)){
+        if(*m_drawing==RoiDrawingMode::VisibleBrush || (*m_drawing==RoiDrawingMode::EditControlPoint && m_drawPrimitive.shape==RoiShape::Brush && m_drawPrimitive.height==0)){
             vtkNew<vtkCellPicker> picker;picker->SetTolerance(.001);
             if(!picker->Pick(event.x,event.y,0,input.renderer)){
                 // 整卷等场景下体拾取可能失败；三维笔刷改用过源域中心、朝相机的平面继续取点。
@@ -2530,16 +2698,94 @@ public:
         }
         return GetRayPlanePoint(event,input,inverse.GetPointer(),m_drawPlane.origin,m_drawPlane.normal);
     }
+    bool GetHasPendingPolygon() const {return !m_polygonVertices.empty() && !m_drawView.empty();}
+    void ShowPolygon(std::optional<std::array<int,2>> cursor=std::nullopt,bool visible=true)
+    {
+        for(const auto& binding:m_bindings)if(binding.viewId==m_drawView){
+            if(visible)binding.overlay->SetPolygonPreview(m_polygonVertices,cursor);
+            else binding.overlay->SetPolygonPreview({});
+            (void)binding.view->SetRenderNeeded();
+            break;
+        }
+    }
+    void ObservePolygonPointer(vtkRenderWindowInteractor* interactor)
+    {
+        if(m_polygonObserverTag || !interactor)return;
+        vtkNew<vtkCallbackCommand> observer;
+        using FeatureRef=std::weak_ptr<RoiEditingHostFeature>;
+        observer->SetClientData(new FeatureRef(m_feature));
+        observer->SetClientDataDeleteCallback([](void* data){delete static_cast<FeatureRef*>(data);});
+        observer->SetCallback([](vtkObject* caller,unsigned long,void* data,void*){
+            const auto feature=static_cast<FeatureRef*>(data)->lock();
+            if(!feature)return;
+            auto& self=*feature->m_impl;
+            if(!self.GetHasPendingPolygon() || self.m_state.isDragging)return;
+            try{
+                if(!self.GetPolygonFrameCurrent()){self.ShowPolygon(std::nullopt,false);return;}
+                const auto* point=static_cast<vtkRenderWindowInteractor*>(caller)->GetEventPosition();
+                self.ShowPolygon(std::array<int,2>{point[0],point[1]});
+            }catch(...){}
+        });
+        m_polygonInteractor=interactor;
+        m_polygonObserverTag=interactor->AddObserver(vtkCommand::MouseMoveEvent,observer);
+    }
+    bool GetPolygonFrameCurrent() const
+    {
+        const auto port=m_views->GetFeaturePort(m_drawView);
+        const auto input=m_views->GetInputView({m_drawView});
+        const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
+        if(!stamp || stamp->dataRevision!=m_request.definition.source || !input || !input->renderer
+            || port->GetModelToWorld()!=m_drawDisplay || !GetLeaseReady(m_drawView))return false;
+        const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});
+        if(binding==m_bindings.end())return false;
+        if(binding->overlay->GetIsSlice()){
+            const auto plane=binding->overlay->GetSlicePlane();
+            const auto local=RoiSliceControls::ToSource(m_drawDisplay,plane.origin,plane.normal);
+            if(local.origin!=m_drawPlane.origin || local.normal!=m_drawPlane.normal)return false;
+        }
+        auto* renderer=input->renderer;
+        auto* camera=renderer->GetActiveCamera();
+        std::array<int,4> viewport{};
+        renderer->GetTiledSizeAndOrigin(&viewport[0],&viewport[1],&viewport[2],&viewport[3]);
+        return viewport==m_drawViewport
+            && std::equal(m_polygonCamera.begin(),m_polygonCamera.end(),
+                camera->GetCompositeProjectionTransformMatrix(renderer->GetTiledAspectRatio(),-1.,1.)->GetData());
+    }
+    bool FinishPolygon()
+    {
+        if(!GetHasPendingPolygon() || m_drawPrimitive.contours.empty()
+            || m_drawPrimitive.contours.front().size()<3)return false;
+        if(!GetPolygonFrameCurrent()){
+            CancelDrawing(true);return false;
+        }
+        const bool emptyErase=m_selection==RoiSelectionMode::Subtract && GetHasEmptyDrawingBase();
+        m_state.error=emptyErase?RoiError::None:SetSelection(m_drawPrimitive,m_selection);
+        const bool applied=m_state.error==RoiError::None;
+        CancelDrawing(false);
+        if(applied && !emptyErase)SetHistory();
+        m_geometryDirty=true;(void)SetProjection();
+        return applied;
+    }
     void CancelDrawing(bool restore)
     {
+        if(m_polygonObserverTag && m_polygonInteractor)m_polygonInteractor->RemoveObserver(m_polygonObserverTag);
+        m_polygonObserverTag=0;
+        m_polygonInteractor=nullptr;
+        if(!m_polygonVertices.empty()){
+            m_polygonVertices.clear();ShowPolygon();
+        }
+        m_polygonLasso=false;
         if(!m_drawView.empty()){const auto port=m_views->GetFeaturePort(m_drawView);if(port)(void)port->SetInteracting({"roi-editing","drawing"},false);}
         const bool active=m_state.isDragging;m_state.isDragging=false;m_drawView.clear();m_drawPoints.clear();
-        if(restore && active && m_state.hasDraft){m_tool=m_drawToolStart;m_toolNodeIndex=m_drawToolIndexStart;(void)SetDefinition(m_drawStart);}
+        if(restore && active && m_state.hasDraft && !SameDefinition(m_request.definition,m_drawStart)){
+            m_tool=m_drawToolStart;m_toolNodeIndex=m_drawToolIndexStart;(void)SetDefinition(m_drawStart);
+        }
     }
     InteractionResult OnInput(const InteractionEvent& event)
     {
         if(GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_drawing)return {};
-        if(event.eventKind==InteractionEventKind::Cancel){
+        if(event.eventKind==InteractionEventKind::Cancel
+            || (event.eventKind==InteractionEventKind::SecondaryPress && GetHasPendingPolygon())){
             CancelDrawing(true);(void)SetProjection();return {true,true,true};
         }
         if(event.phase!=InputPhase::Begin && event.phase!=InputPhase::Update && event.phase!=InputPhase::End)return {};
@@ -2553,10 +2799,54 @@ public:
         if(edits && (slice?m_tool.shape==RoiShape::ProjectedContour || (m_tool.shape==RoiShape::Brush && m_tool.height==0.)
                          :m_tool.shape!=RoiShape::ProjectedContour))return {};
         const bool wantsSlice=edits?slice:planarShape || *m_drawing==RoiDrawingMode::SliceContour || *m_drawing==RoiDrawingMode::SliceBrush;
-        if((*m_drawing!=RoiDrawingMode::Seed && !edits && slice!=wantsSlice) || m_state.isComputing)return {};
-        if(event.phase==InputPhase::Begin){
-            CancelDrawing(false);m_state.error=RoiError::None;m_drawStart=m_request.definition;m_drawToolStart=m_tool;m_drawToolIndexStart=m_toolNodeIndex;m_drawPoints.clear();m_drawView=event.viewId;m_drawIsSlice=slice;
-            const auto matrix=port->GetModelToWorld();if(!matrix)return {};m_drawDisplay=*matrix;
+        if(*m_drawing==RoiDrawingMode::Seed){
+            if(event.phase!=InputPhase::Begin)return {};
+            const auto matrix=port->GetModelToWorld();
+            if(!matrix || !GetMatrixValid(*matrix))return {};
+            vtkNew<vtkMatrix4x4> inverse;
+            inverse->DeepCopy(matrix->data());inverse->Invert();
+            std::optional<RoiSparse::Point> point;
+            if(slice){
+                const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});
+                if(binding==m_bindings.end())return {};
+                const auto plane=binding->overlay->GetSlicePlane();
+                const auto local=RoiSliceControls::ToSource(*matrix,plane.origin,plane.normal);
+                point=GetRayPlanePoint(event,*input,inverse,local.origin,local.normal);
+            }else{
+                vtkNew<vtkCellPicker> picker;
+                picker->SetTolerance(.001);
+                if(picker->Pick(event.x,event.y,0,input->renderer)){
+                    const auto* position=picker->GetPickPosition();
+                    point=MapPoint(inverse,{position[0],position[1],position[2]});
+                }
+            }
+            if(!point)return {true,true,false};
+            const auto source=m_data->GetData(m_data->GetDataGraph(),m_request.definition.source);
+            if(!source || !dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()))return {true,true,false};
+            const auto domain=GetSparseDomain(source);
+            auto index=RoiSparse::Map(domain.sourceToIndex,*point);
+            for(int a=0;a<3;++a){
+                index[a]=std::round(index[a]);
+                if(!std::isfinite(index[a]) || index[a]<domain.extent[2*a] || index[a]>domain.extent[2*a+1])
+                    return {true,true,false};
+            }
+            m_state.pickedSeed=RoiSparse::Map(domain.indexToSource,index);
+            ++m_state.pickedSeedRevision;
+            return {true,true,true};
+        }
+        if((!edits && slice!=wantsSlice) || m_state.isComputing)return {};
+        const bool contour=*m_drawing==RoiDrawingMode::SliceContour || *m_drawing==RoiDrawingMode::ProjectedContour;
+        const bool continuing=contour && (event.phase==InputPhase::Begin
+            ? GetHasPendingPolygon():m_polygonContinuing);
+        if(event.phase==InputPhase::Begin)m_polygonContinuing=continuing;
+        if(continuing && event.viewId!=m_drawView)return {};
+        if(event.phase==InputPhase::Begin && continuing){
+            if(!port->SetInteracting({"roi-editing","drawing"},true))return {};
+            m_state.isDragging=true;
+        }else if(event.phase==InputPhase::Begin){
+            CancelDrawing(false);m_state.error=RoiError::None;m_drawStart=m_request.definition;m_drawToolStart=m_tool;m_drawToolIndexStart=m_toolNodeIndex;m_drawPoints.clear();m_drawView=event.viewId;
+            const auto matrix=port->GetModelToWorld();if(!matrix || !GetMatrixValid(*matrix))return {};m_drawDisplay=*matrix;
+            m_sliceHandle.reset();m_insertedPoint=false;
             // 三维笔刷的拾取回退平面：过源域中心，法向取相机方向（源坐标）。
             m_hasPickFallback=false;
             if(*m_drawing==RoiDrawingMode::VisibleBrush){
@@ -2577,36 +2867,39 @@ public:
                 const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});if(binding==m_bindings.end())return {};
                 // 覆盖层的切片平面是世界坐标；草稿几何与 GetDrawingPoint 都在源坐标里工作，先换到源坐标。
                 const auto plane=binding->overlay->GetSlicePlane();
-                vtkNew<vtkMatrix4x4> worldToModel;worldToModel->DeepCopy(m_drawDisplay.data());worldToModel->Invert();
-                m_drawPlane.origin=MapPoint(worldToModel,plane.origin);
-                m_drawPlane.normal=RoiSparse::Normal(*matrix,plane.normal);
+                const auto local=RoiSliceControls::ToSource(*matrix,plane.origin,plane.normal);
+                m_drawPlane.origin=local.origin;
+                m_drawPlane.normal=local.normal;
             }
             if(!port->SetInteracting({"roi-editing","drawing"},true))return {};m_state.isDragging=true;
             if(edits){
                 m_drawPrimitive=m_tool;const auto controls=GetControlPoints(m_tool);
-                double best=144.,planeDistance=INFINITY;m_controlIndex=SIZE_MAX;
+                if(!m_state.isVisible){CancelDrawing(false);return {};}
+                std::vector<RoiSliceControls::Handle> handles;
+                if(slice){
+                    handles=RoiSliceControls::Get(m_tool,{m_drawPlane.origin,m_drawPlane.normal},controls);
+                    if(handles.empty()){CancelDrawing(false);return {};}
+                }else{
+                    for(std::size_t i=0;i<controls.size();++i)handles.push_back({controls[i],i});
+                }
+                double best=144.;
+                m_controlIndex=SIZE_MAX;
                 vtkNew<vtkMatrix4x4> display;display->DeepCopy(matrix->data());
-                for(std::size_t i=0;i<controls.size();++i){
-                    const auto p=MapPoint(display,controls[i]);
+                for(const auto& handle:handles){
+                    const auto p=MapPoint(display,handle.point);
                     input->renderer->SetWorldPoint(p[0],p[1],p[2],1);input->renderer->WorldToDisplay();
                     const auto* q=input->renderer->GetDisplayPoint();
                     const double distance=(q[0]-event.x)*(q[0]-event.x)+(q[1]-event.y)*(q[1]-event.y);
-                    const auto offset=slice?std::abs(RoiSparse::Dot(RoiSparse::Sub(controls[i],m_drawPlane.origin),m_drawPlane.normal)):0.;
-                    if(distance<best || (m_controlIndex!=SIZE_MAX && distance==best && offset<planeDistance)){
-                        best=distance;planeDistance=offset;m_controlIndex=i;
+                    if(distance<best){
+                        best=distance;m_controlIndex=handle.index;
+                        if(slice)m_sliceHandle=handle;
                     }
                 }
-                if(slice && m_controlIndex!=SIZE_MAX)m_drawPlane.origin=controls[m_controlIndex];
-                if(slice && !HasSpatialControlPoints(m_tool) && m_tool.shape!=RoiShape::ProjectedContour){
-                    const auto normal=RoiSparse::Normal(RoiSparse::Inverse(m_tool.localToSource),{0.,0.,1.});
-                    if(std::abs(RoiSparse::Dot(normal,m_drawPlane.normal))<.99){
-                        CancelDrawing(false);return {};
-                    }
-                    m_drawPlane.normal=normal;
-                    if(m_controlIndex==SIZE_MAX){
-                        vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(m_tool.localToSource.data());
-                        m_drawPlane.origin=MapRoiPoint(plane,{0.,0.,(m_tool.depth[0]+m_tool.depth[1])*.5});
-                    }
+                if(m_sliceHandle){
+                    const auto point=GetDrawingPoint(event,*input);
+                    if(!point){CancelDrawing(false);return {};}
+                    m_sliceDragStart=*point;
+                    m_sliceLegacyPoint=controls[m_controlIndex];
                 }
                 // Ctrl+点击控制点：删除该点（轮廓环保持至少 3 点，笔刷保持至少 1 点）。
                 if(m_controlIndex!=SIZE_MAX && event.isCtrlDown
@@ -2614,8 +2907,22 @@ public:
                     if(m_tool.shape==RoiShape::Brush){if(m_drawPrimitive.path.size()>1)m_drawPrimitive.path.erase(m_drawPrimitive.path.begin()+static_cast<std::ptrdiff_t>(m_controlIndex));}
                     else{std::size_t index=m_controlIndex;for(auto it=m_drawPrimitive.contours.begin();it!=m_drawPrimitive.contours.end();++it){if(index<it->size()){if(it->size()>3)it->erase(it->begin()+static_cast<std::ptrdiff_t>(index));else if(m_drawPrimitive.contours.size()>1)m_drawPrimitive.contours.erase(it);break;}index-=it->size();}}
                     auto definition=m_drawStart;definition.nodes[m_toolNodeIndex].primitive=m_drawPrimitive;
-                    if(SetDefinition(std::move(definition))==RoiError::None){m_tool=m_drawPrimitive;SetHistory();}
-                    CancelDrawing(false);return {true,true,true};
+                    const auto previous=m_tool;
+                    m_tool=m_drawPrimitive;
+                    m_state.error=SetDefinition(std::move(definition));
+                    if(m_state.error==RoiError::None){
+                        if(!SameDefinition(m_request.definition,m_drawStart))SetHistory();
+                    }else m_tool=previous;
+                    CancelDrawing(false);
+                    m_geometryDirty=true;(void)SetProjection();
+                    return {true,true,m_state.error==RoiError::None};
+                }
+                if(m_tool.shape==RoiShape::ProjectedContour){
+                    const auto inverse=RoiSparse::Inverse(m_tool.sourceToView);
+                    const RoiSparse::Point normal{m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10]};
+                    const auto depth=-(m_tool.depth[0]+m_tool.depth[1])*.5*std::sqrt(RoiSparse::Dot(normal,normal));
+                    m_drawPlane.origin=RoiSparse::Map(inverse,{0.,0.,depth});
+                    m_drawPlane.normal=normal;
                 }
                 if(m_controlIndex==SIZE_MAX){
                     // 空白处按下：轮廓/笔刷加点；基本图元只拖已有控制点。
@@ -2624,12 +2931,11 @@ public:
                     if(m_tool.shape==RoiShape::Brush){
                         m_drawPrimitive.path.push_back(*newPoint);
                         m_controlIndex=m_drawPrimitive.path.size()-1;
-                    }else if(m_tool.shape==RoiShape::Contour){
-                        vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPrimitive.localToSource.data());inverse->Invert();
-                        const auto local=MapPoint(inverse,*newPoint);
-                        if(m_drawPrimitive.contours.empty())m_drawPrimitive.contours.emplace_back();
-                        m_drawPrimitive.contours.front().push_back({local[0],local[1]});
-                        m_controlIndex=controls.size();
+                    }else if(m_tool.shape==RoiShape::Contour || m_tool.shape==RoiShape::ProjectedContour){
+                        const auto inserted=InsertContourVertex(m_drawPrimitive,*newPoint);
+                        if(inserted==SIZE_MAX){CancelDrawing(false);return {};}
+                        m_controlIndex=inserted;
+                        m_insertedPoint=true;
                     }else{CancelDrawing(false);return {};}
                     auto definition=m_drawStart;
                     const auto previous=m_tool;
@@ -2638,10 +2944,9 @@ public:
                     m_state.error=SetDefinition(std::move(definition));
                     if(m_state.error!=RoiError::None)m_tool=previous;
                 }
-                if(m_tool.shape==RoiShape::ProjectedContour){vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_tool.sourceToView.data());inverse->Invert();m_drawPlane.origin=MapPoint(inverse,{0,0,-(m_tool.depth[0]+m_tool.depth[1])*.5*std::hypot(m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10])});m_drawPlane.normal={m_tool.sourceToView[8],m_tool.sourceToView[9],m_tool.sourceToView[10]};}
                 // 切片视图里按当前切片平面拖动：球/圆柱/圆锥/半空间的局部矩阵没有可用的 Z 平面，
                 // 用图元自身的 Z 平面会把拖动点算到错误的深度。
-                else if(!slice){m_drawPlane.origin={m_tool.localToSource[3],m_tool.localToSource[7],m_tool.localToSource[11]};m_drawPlane.normal={m_tool.localToSource[2],m_tool.localToSource[6],m_tool.localToSource[10]};}
+                if(!slice && m_tool.shape!=RoiShape::ProjectedContour){m_drawPlane.origin={m_tool.localToSource[3],m_tool.localToSource[7],m_tool.localToSource[11]};m_drawPlane.normal={m_tool.localToSource[2],m_tool.localToSource[6],m_tool.localToSource[10]};}
                 m_drawPlaneMatrix=m_drawPrimitive.localToSource;
             }else if(*m_drawing==RoiDrawingMode::ProjectedContour){
                 vtkNew<vtkMatrix4x4> display;display->DeepCopy(matrix->data());vtkNew<vtkMatrix4x4> frozen;
@@ -2654,26 +2959,94 @@ public:
                 input->renderer->GetTiledSizeAndOrigin(&m_drawViewport[0],&m_drawViewport[1],&m_drawViewport[2],&m_drawViewport[3]);
             }else if(*m_drawing!=RoiDrawingMode::Seed){
                 m_drawPrimitive={};m_drawPrimitive.shape=planarShape?(*m_drawing==RoiDrawingMode::SliceRectangle?RoiShape::RoundedRectangle:RoiShape::EllipticCylinder):wantsSlice && *m_drawing==RoiDrawingMode::SliceContour?RoiShape::Contour:RoiShape::Brush;
-                if(m_drawPrimitive.shape==RoiShape::Brush)m_drawPrimitive.radius=m_tool.radius>0?m_tool.radius:1.;
+                if(m_drawPrimitive.shape==RoiShape::Brush)
+                    m_drawPrimitive.radius=m_drawingOptions.brushRadius.value_or(
+                        m_tool.shape==RoiShape::Brush && m_tool.radius>0.?m_tool.radius:1.);
                 if(slice){auto normal=m_drawPlane.normal;vtkMath::Normalize(normal.data());std::array<double,3> u{},v{};vtkMath::Perpendiculars(normal.data(),u.data(),v.data(),0);
                     for(int r=0;r<3;++r){m_drawPrimitive.localToSource[r*4]=u[r];m_drawPrimitive.localToSource[r*4+1]=v[r];m_drawPrimitive.localToSource[r*4+2]=normal[r];m_drawPrimitive.localToSource[r*4+3]=m_drawPlane.origin[r];}
-                    m_drawPrimitive.depth=m_tool.depth;if(m_drawPrimitive.shape==RoiShape::Brush)m_drawPrimitive.height=1;
+                    m_drawPrimitive.depth=m_drawingOptions.sliceDepth.value_or(m_tool.depth);
+                    if(m_drawPrimitive.shape==RoiShape::Brush || m_drawPrimitive.shape==RoiShape::EllipticCylinder)
+                        m_drawPrimitive.height=1.;
                 }
                 m_drawPlaneMatrix=m_drawPrimitive.localToSource;
             }
         }else if(!m_state.isDragging || event.viewId!=m_drawView)return {};
         const auto matrix=port->GetModelToWorld();if(!matrix || *matrix!=m_drawDisplay){CancelDrawing(true);return {true,true,false};}
-        if(*m_drawing==RoiDrawingMode::ProjectedContour){
-            if(m_drawViewport[0]<=0 || m_drawViewport[1]<=0){CancelDrawing(true);return {true,true,false};}
-            const std::array<double,2> p{2.*(event.x-m_drawViewport[2])/m_drawViewport[0]-1,2.*(event.y-m_drawViewport[3])/m_drawViewport[1]-1};
-            if(m_drawPrimitive.contours.empty())m_drawPrimitive.contours.emplace_back();auto& ring=m_drawPrimitive.contours.front();if(ring.empty() || ring.back()!=p)ring.push_back(p);
+        if(slice && edits && event.phase!=InputPhase::Begin){
+            const auto binding=std::find_if(m_bindings.begin(),m_bindings.end(),[&](const auto& b){return b.view==port;});
+            if(binding==m_bindings.end()){CancelDrawing(true);return {true,true,false};}
+            const auto plane=binding->overlay->GetSlicePlane();
+            const auto local=RoiSliceControls::ToSource(*matrix,plane.origin,plane.normal);
+            if(local.origin!=m_drawPlane.origin || local.normal!=m_drawPlane.normal){
+                CancelDrawing(true);return {true,true,false};
+            }
+        }
+        if(contour){
+            const std::array<int,2> pixel{event.x,event.y};
+            const auto distance=[](const auto& a,const auto& b){return std::hypot(double(a[0])-b[0],double(a[1])-b[1]);};
+            if(event.phase==InputPhase::Begin){
+                m_polygonPress=pixel;
+                m_polygonDoubleClick=event.isAutoRepeat;
+                if(!continuing){
+                    auto* renderer=input->renderer;
+                    renderer->GetTiledSizeAndOrigin(&m_drawViewport[0],&m_drawViewport[1],&m_drawViewport[2],&m_drawViewport[3]);
+                    std::copy_n(renderer->GetActiveCamera()->GetCompositeProjectionTransformMatrix(
+                        renderer->GetTiledAspectRatio(),-1.,1.)->GetData(),16,m_polygonCamera.begin());
+                }
+            }
+            if(!GetPolygonFrameCurrent()){CancelDrawing(true);return {true,true,false};}
+            std::array<double,2> vertex{};
+            if(*m_drawing==RoiDrawingMode::ProjectedContour){
+                if(m_drawViewport[0]<=0 || m_drawViewport[1]<=0){CancelDrawing(true);return {true,true,false};}
+                vertex={2.*(event.x-m_drawViewport[2])/m_drawViewport[0]-1,
+                    2.*(event.y-m_drawViewport[3])/m_drawViewport[1]-1};
+            }else{
+                const auto point=GetDrawingPoint(event,*input);
+                if(!point){CancelDrawing(true);return {true,true,false};}
+                const auto local=RoiSparse::Map(RoiSparse::Inverse(m_drawPlaneMatrix),*point);
+                vertex={local[0],local[1]};
+            }
+            if(m_drawPrimitive.contours.empty())m_drawPrimitive.contours.emplace_back();
+            auto& ring=m_drawPrimitive.contours.front();
+            if(!continuing && (m_polygonLasso || distance(pixel,m_polygonPress)>4.))m_polygonLasso=true;
+            if((!continuing && event.phase==InputPhase::Begin) || m_polygonLasso){
+                if(ring.empty() || ring.back()!=vertex){ring.push_back(vertex);m_polygonVertices.push_back(pixel);}
+                ShowPolygon();
+            }
+            if(event.phase!=InputPhase::End)return {true,true,true};
+            if(m_polygonLasso){
+                if(FinishPolygon())return {true,true,true};
+                CancelDrawing(true);return {true,true,false};
+            }
+            const auto now=std::chrono::steady_clock::now();
+            const bool first=continuing && distance(pixel,m_polygonVertices.front())<=6.;
+            const bool repeated=continuing && distance(pixel,m_polygonVertices.back())<=4.
+                && (m_polygonDoubleClick || now-m_polygonLastClick<std::chrono::milliseconds(400));
+            if(!first && !repeated){
+                if(!continuing){ring.front()=vertex;m_polygonVertices.front()=pixel;}
+                else if(ring.back()!=vertex){ring.push_back(vertex);m_polygonVertices.push_back(pixel);}
+            }
+            if((first || repeated || m_polygonDoubleClick) && ring.size()>=3)
+                return {true,true,FinishPolygon()};
+            m_polygonLastClick=now;
+            (void)port->SetInteracting({"roi-editing","drawing"},false);
+            m_state.isDragging=false;
+            ObservePolygonPointer(input->interactor);
+            ShowPolygon(pixel);
+            return {true,true,true};
         }else{
             const auto point=GetDrawingPoint(event,*input);
             if(point){
                 if(edits){
-                    if(event.phase!=InputPhase::Begin){
+                    if(event.phase!=InputPhase::Begin && !m_insertedPoint){
                         auto next=m_drawPrimitive;
-                        if(MovePrimitiveControlPoint(next,m_controlIndex,*point)){
+                        const auto delta=RoiSparse::Sub(*point,m_sliceDragStart);
+                        const bool moved=m_sliceHandle
+                            ? (RoiSparse::Dot(delta,delta)<=1e-20 || (m_sliceHandle->kind==RoiSliceControls::Handle::Kind::Primitive
+                                ? MovePrimitiveControlPoint(next,m_controlIndex,RoiSparse::Add(m_sliceLegacyPoint,delta))
+                                : RoiSliceControls::Move(next,*m_sliceHandle,delta)))
+                            : MovePrimitiveControlPoint(next,m_controlIndex,*point);
+                        if(moved && !SamePrimitive(next,m_tool)){
                             auto definition=m_drawStart;
                             const auto previous=m_tool;
                             m_tool=next;
@@ -2682,12 +3055,13 @@ public:
                             if(m_state.error!=RoiError::None)m_tool=previous;
                         }
                     }
-                }else if(*m_drawing==RoiDrawingMode::Seed){
-                    if(event.phase==InputPhase::Begin && m_operation){auto request=*m_operation;auto* threshold=std::get_if<RoiThresholdParams>(&request.params);if(threshold){threshold->seeds.push_back(*point);CancelDrawing(false);m_state.error=StartOperation(request,false).error;return {true,true,true};}}
                 }else if(planarShape){
                     vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPlaneMatrix.data());inverse->Invert();const auto local=MapPoint(inverse,*point);m_drawPoints.push_back(local);
                     const auto& first=m_drawPoints.front();double x=(first[0]+local[0])*.5,y=(first[1]+local[1])*.5,rx=std::abs(first[0]-local[0])*.5,ry=std::abs(first[1]-local[1])*.5;
-                    if(*m_drawing==RoiDrawingMode::SliceCircle){x=first[0];y=first[1];rx=ry=std::hypot(local[0]-first[0],local[1]-first[1]);}
+                    if(*m_drawing==RoiDrawingMode::SliceCircle){
+                        x=first[0];y=first[1];rx=ry=std::hypot(local[0]-first[0],local[1]-first[1]);
+                        m_drawPrimitive.radius=rx;
+                    }
                     m_drawPrimitive.localToSource=m_drawPlaneMatrix;
                     for(int r=0;r<3;++r)
                         m_drawPrimitive.localToSource[r*4+3]+=m_drawPlaneMatrix[r*4]*x+m_drawPlaneMatrix[r*4+1]*y;
@@ -2696,14 +3070,27 @@ public:
                     else for(int r=0;r<3;++r){
                         m_drawPrimitive.localToSource[r*4]*=rx;m_drawPrimitive.localToSource[r*4+1]*=ry;
                     }
-                }else if(m_drawPrimitive.shape==RoiShape::Contour){vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawPrimitive.localToSource.data());inverse->Invert();const auto local=MapPoint(inverse,*point);if(m_drawPrimitive.contours.empty())m_drawPrimitive.contours.emplace_back();auto& ring=m_drawPrimitive.contours.front();const std::array<double,2> p{local[0],local[1]};if(ring.empty() || ring.back()!=p)ring.push_back(p);}
-                else {if(m_drawPrimitive.path.empty() || m_drawPrimitive.path.back()!=*point)m_drawPrimitive.path.push_back(*point);}
+                }else {if(m_drawPrimitive.path.empty() || m_drawPrimitive.path.back()!=*point)m_drawPrimitive.path.push_back(*point);}
             }
         }
         const bool valid=edits?m_controlIndex!=SIZE_MAX:planarShape?m_drawPoints.size()>1 && GetMatrixValid(m_drawPrimitive.localToSource)
             && (!m_drawPrimitive.roundedRectangle || (m_drawPrimitive.roundedRectangle->halfSize[0]>0 && m_drawPrimitive.roundedRectangle->halfSize[1]>0)):m_drawPrimitive.shape==RoiShape::Brush?!m_drawPrimitive.path.empty():!m_drawPrimitive.contours.empty() && m_drawPrimitive.contours.front().size()>=3;
-        if(valid && !edits && *m_drawing!=RoiDrawingMode::Seed)m_state.error=SetSelection(m_drawPrimitive);
-        if(event.phase==InputPhase::End){const bool applied=valid && m_state.error==RoiError::None;CancelDrawing(!applied);if(applied)SetHistory();m_geometryDirty=true;(void)SetProjection();}
+        const bool brush=!edits && m_drawPrimitive.shape==RoiShape::Brush;
+        const auto mode=brush && (event.isShiftDown || m_drawingOptions.eraseBrush)
+            ? RoiSelectionMode::Subtract:m_selection;
+        const bool emptyErase=!edits && mode==RoiSelectionMode::Subtract && GetHasEmptyDrawingBase();
+        if(valid && !edits && !emptyErase)m_state.error=SetSelection(m_drawPrimitive,mode);
+        if(emptyErase && !SameDefinition(m_request.definition,m_drawStart)){
+            m_tool=m_drawToolStart;m_toolNodeIndex=m_drawToolIndexStart;
+            m_state.error=SetDefinition(m_drawStart);
+        }
+        if(event.phase==InputPhase::End){
+            const bool applied=valid && !emptyErase && m_state.error==RoiError::None;
+            const bool changed=!SameDefinition(m_request.definition,m_drawStart);
+            CancelDrawing(!applied);
+            if(applied && changed)SetHistory();
+            m_geometryDirty=true;(void)SetProjection();
+        }
         return {true,true,m_state.error==RoiError::None};
     }
     RoiError Begin(const RoiRequest& request)
@@ -2714,7 +3101,8 @@ public:
         const auto source=m_data->GetData(graph,request.definition.source);
         if (!source) return RoiError::MissingInput;
         const auto preview=m_data->GetRoiPreview(graph,request.definition);
-        if (preview.error!=RoiError::None || !preview.roi) return preview.error;
+        if(preview.error!=RoiError::None || !preview.roi)
+            return preview.error==RoiError::None?RoiError::Unavailable:preview.error;
         const auto input=m_views->GetInputView(m_config.referenceView);
         if (!input || !input->renderer || !input->interactor) return RoiError::Unavailable;
         const bool reference3D=input->view.role==HostRenderViewRole::Primary3D || input->view.role==HostRenderViewRole::Composite3D;
@@ -2745,7 +3133,11 @@ public:
         m_bindings.reserve(prepared.size());
         m_draftReaders=std::make_shared<const FeatureInternal::InputReads>(std::move(*draftReaders));m_request=request;
         m_request.expectedCatalogRevision.reset();m_updateTarget=request.expectedRoi;m_highlightedRoi=request.expectedRoi;RefreshShownHighlight();m_selection=RoiSelectionMode::Replace;m_applied=request.definition;m_operationStart=request.definition;
-        m_tool=request.definition.nodes.front().primitive;m_toolNodeIndex=0;m_state.preview=preview.roi;m_geometryDirty=true;
+        const auto firstPrimitive=std::find_if(request.definition.nodes.begin(),request.definition.nodes.end(),
+            [](const auto& node){return node.kind==RoiNodeKind::Primitive;});
+        m_toolNodeIndex=static_cast<std::size_t>(std::distance(request.definition.nodes.begin(),firstPrimitive));
+        m_tool=firstPrimitive!=request.definition.nodes.end()?firstPrimitive->primitive:RoiPrimitive{};
+        m_state.preview=preview.roi;m_geometryDirty=true;
         m_history.clear();m_redo.clear();m_geometryChanged=false;++m_state.previewRevision;
         if (!m_request.expectedSourceBinding) {
             const auto primary=m_data->GetDataBinding(graph,primaryVolumeBinding);
@@ -2759,7 +3151,7 @@ public:
             const auto& attached=m_bindings.back();
             if (!attached.service->AttachOverlay(attached.overlay)) { (void)ClearDraft(); return RoiError::Unavailable; }
         }
-        if (reference3D && request.definition.nodes.size()==1 && request.definition.nodes[0].kind==RoiNodeKind::Primitive && request.definition.nodes[0].primitive.shape==RoiShape::Box) {
+        if (reference3D) {
         m_representation=vtkSmartPointer<vtkBoxRepresentation>::New();
         m_representation->GetFaceProperty()->SetOpacity(0);m_representation->GetSelectedFaceProperty()->SetOpacity(0);
         m_representation->SetPlaceFactor(1);
@@ -2780,7 +3172,19 @@ public:
         if(!SetProjection()){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}
         return RoiError::None;
     }
-    std::optional<RoiDrawingMode> m_drawing;std::string m_drawView;bool m_drawIsSlice=false;
+    RoiDrawingOptions m_drawingOptions;
+    std::optional<RoiDrawingMode> m_drawing;
+    std::string m_drawView;
+    std::vector<std::array<int,2>> m_polygonVertices;
+    std::array<int,2> m_polygonPress{};
+    std::array<double,16> m_polygonCamera{};
+    bool m_polygonLasso=false,m_polygonDoubleClick=false,m_polygonContinuing=false,m_insertedPoint=false;
+    std::chrono::steady_clock::time_point m_polygonLastClick{};
+    std::weak_ptr<RoiEditingHostFeature> m_feature;
+    vtkWeakPointer<vtkRenderWindowInteractor> m_polygonInteractor;
+    unsigned long m_polygonObserverTag=0;
+    std::optional<RoiSliceControls::Handle> m_sliceHandle;
+    RoiSparse::Point m_sliceDragStart{},m_sliceLegacyPoint{};
     RoiDefinition m_drawStart;RoiPrimitive m_drawPrimitive,m_drawToolStart;std::size_t m_drawToolIndexStart=0;RoiPlane m_drawPlane;
     std::vector<std::array<double,3>> m_drawPoints;std::array<double,16> m_drawDisplay=roiIdentityMatrix,m_drawPlaneMatrix=roiIdentityMatrix;std::array<int,4> m_drawViewport{};
     // 三维笔刷拾取失败时的退化平面：过源域中心、朝相机，保证拖动仍能生成点。
@@ -2864,11 +3268,17 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
     // port and therefore have no lease contract.
     m_impl->m_leasePort=FeatureInternal::GetViewLeasePort(context);
     const auto weak=weak_from_this();
+    m_impl->m_feature=weak;
     if(context.host && !weak.expired()) {
         HostInputBinding binding;binding.featureId=std::string(GetFeatureId());binding.targetViews=m_impl->m_config.targetViews;
         InteractionActionInfo draw;draw.actionId="roi.draw";draw.ownerId=binding.featureId;
         draw.bindings.push_back({"roi.draw.drag",{InputTriggerKind::Drag,InputMouseButton::Primary},true,{},binding.featureId,{InputTriggerKind::Drag}});
         binding.actions.push_back(std::move(draw));
+        InteractionActionInfo cancelPolygon;
+        cancelPolygon.actionId="roi.polygon.cancel";cancelPolygon.ownerId=binding.featureId;
+        cancelPolygon.bindings.push_back({"roi.polygon.cancel.press",{InputTriggerKind::PointerPress,InputMouseButton::Secondary},
+            true,{},binding.featureId,{InputTriggerKind::PointerPress}});
+        binding.actions.push_back(std::move(cancelPolygon));
         InteractionActionInfo box;box.actionId="roi.box.edit";box.ownerId=binding.featureId;
         const auto addBox=[&](const char* key,InputMouseButton button,std::uint8_t required,std::uint8_t forbidden){
             BindingScope scope;scope.viewClass=InteractionViewClass::ThreeD;
@@ -2894,6 +3304,10 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
                 if(!p.m_drawing || *p.m_drawing!=RoiDrawingMode::EditControlPoint)return false;
                 const auto* widget=p.GetControlWidget(e.viewId);
                 return widget && widget->GetInputAccepted(e.x,e.y);
+            }
+            if(id=="roi.polygon.cancel"){
+                const auto& p=*f->m_impl;
+                return p.GetHasPendingPolygon() && e.viewId==p.m_drawView;
             }
             if(id=="roi.draw"){
                 const auto& p=*f->m_impl;
@@ -2927,18 +3341,23 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
                 f->m_impl->CancelControlGesture(true);
                 return InteractionResult{true,true,true};
             }
-            if(action=="roi.draw"||event.eventKind==InteractionEventKind::Cancel) {
+            if(action=="roi.draw"||action=="roi.polygon.cancel"||event.eventKind==InteractionEventKind::Cancel) {
                 auto routed=event;
                 routed.phase=event.eventKind==InteractionEventKind::PointerMove?InputPhase::Update
                     :event.eventKind==InteractionEventKind::PrimaryRelease||event.eventKind==InteractionEventKind::SecondaryRelease||event.eventKind==InteractionEventKind::MiddleRelease?InputPhase::End:InputPhase::Begin;
                 return f->m_impl->OnInput(routed);
             }
             RoiEditingRequest request;
+            if(action=="interaction.confirm" && f->m_impl->GetHasPendingPolygon())
+                return InteractionResult{true,true,f->m_impl->FinishPolygon()};
             if(action=="interaction.confirm"||action=="roi.commit")request.action=RoiEditingAction::Commit;
             else if(action=="interaction.undo")request.action=RoiEditingAction::Undo;
             else if(action=="interaction.redo")request.action=RoiEditingAction::Redo;
             else if(action=="interaction.cancel") {
                 if(f->m_impl->m_controlDragActive){f->m_impl->CancelControlGesture(true);return InteractionResult{true,true};}
+                if(f->m_impl->GetHasPendingPolygon()){
+                    f->m_impl->CancelDrawing(true);return InteractionResult{true,true};
+                }
                 if(f->m_impl->m_drawing){f->m_impl->CancelDrawing(true);f->m_impl->m_drawing.reset();return InteractionResult{true,true};}
                 request.action=RoiEditingAction::Cancel;
             } else return InteractionResult{};
@@ -2954,6 +3373,11 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
         };
         binding.onTrigger=[weak](std::string_view id,const ActionContext& context){
             const auto f=weak.lock();if(!f)return ActionTriggerResult{};
+            if(id=="interaction.confirm" && f->m_impl->GetHasPendingPolygon()){
+                const bool applied=f->m_impl->FinishPolygon();
+                return MakeActionTriggerResult(applied?ActionAdmissionStatus::Accepted:ActionAdmissionStatus::Rejected,
+                    applied?std::optional<ActionFinalStatus>(ActionFinalStatus::Completed):std::nullopt,0);
+            }
             if(id=="interaction.confirm"||id=="roi.commit") {
                 RoiEditingRequest request;request.action=RoiEditingAction::Commit;
                 if(f->m_impl->m_state.isComputing
@@ -2981,6 +3405,10 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
             else if(id=="interaction.redo")request.action=RoiEditingAction::Redo;
             else if(id=="interaction.cancel") {
                 if(f->m_impl->m_controlDragActive){f->m_impl->CancelControlGesture(true);return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);}
+                if(f->m_impl->GetHasPendingPolygon()){
+                    f->m_impl->CancelDrawing(true);
+                    return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+                }
                 if(f->m_impl->m_drawing){f->m_impl->CancelDrawing(true);f->m_impl->m_drawing.reset();return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);}
                 request.action=RoiEditingAction::Cancel;
             } else return ActionTriggerResult{};
@@ -3088,10 +3516,13 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
     }
     if ((request.action==RoiEditingAction::Begin && !request.draft)
         || (request.draft && request.action!=RoiEditingAction::Begin && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit && request.action!=RoiEditingAction::SetMetadata)
-        || (request.action==RoiEditingAction::SetDraft && !request.primitive)
+        || (request.action==RoiEditingAction::SetDraft && !request.primitive && !request.selection)
+        || (request.drawingOptions && request.action!=RoiEditingAction::BeginDrawing)
+        || (request.editsActivePrimitive && (request.action!=RoiEditingAction::SetDraft || !request.primitive))
         || (request.primitive && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit)
         || ((request.action==RoiEditingAction::BeginOperation || request.action==RoiEditingAction::SetOperation)!=request.operation.has_value())
-        || (request.selection && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit)
+        || (request.selection && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit
+            && request.action!=RoiEditingAction::BeginDrawing)
         || (request.action==RoiEditingAction::Commit && request.selection && !request.primitive)
         || (request.output && request.action!=RoiEditingAction::SetDraft && request.action!=RoiEditingAction::Commit && request.action!=RoiEditingAction::SetMetadata)
         || ((request.action==RoiEditingAction::SetPresentation)!=request.presentation.has_value())
@@ -3101,8 +3532,29 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
         switch (request.action) {
         case RoiEditingAction::Begin: result.error=state.Begin(*request.draft); break;
         case RoiEditingAction::BeginDrawing:
-            if(!state.m_state.hasDraft || !request.drawing || (*request.drawing==RoiDrawingMode::EditControlPoint && (state.m_toolNodeIndex>=state.m_request.definition.nodes.size() || state.m_request.definition.nodes[state.m_toolNodeIndex].primitive.shape!=state.m_tool.shape || GetControlPoints(state.m_tool).empty())) || (*request.drawing==RoiDrawingMode::Seed && (!state.m_operation || !std::holds_alternative<RoiThresholdParams>(state.m_operation->params)))){result.error=RoiError::InvalidRequest;break;}state.CancelDrawing(true);state.m_drawing=request.drawing;
+        {
+            if(!state.m_state.hasDraft || !request.drawing
+                || (*request.drawing==RoiDrawingMode::EditControlPoint
+                    && (state.m_toolNodeIndex>=state.m_request.definition.nodes.size()
+                        || state.m_request.definition.nodes[state.m_toolNodeIndex].kind!=RoiNodeKind::Primitive
+                        || state.m_request.definition.nodes[state.m_toolNodeIndex].primitive.shape!=state.m_tool.shape
+                        || GetControlPoints(state.m_tool).empty()))){
+                result.error=RoiError::InvalidRequest;break;
+            }
+            const auto options=request.drawingOptions.value_or(RoiDrawingOptions{});
+            if((options.brushRadius && (!std::isfinite(*options.brushRadius) || *options.brushRadius<=0.))
+                || (options.sliceDepth && (!std::isfinite((*options.sliceDepth)[0])
+                    || !std::isfinite((*options.sliceDepth)[1]) || (*options.sliceDepth)[0]>=(*options.sliceDepth)[1]))){
+                result.error=RoiError::InvalidRequest;break;
+            }
+            state.CancelControlGesture(true);
+            state.CancelDrawing(true);
+            state.m_drawing=request.drawing;
+            state.m_drawingOptions=options;
+            state.m_state.pickedSeed.reset();
+            if(request.selection)state.m_selection=*request.selection;
             (void)state.SetProjection();result.error=RoiError::None;break;
+        }
         case RoiEditingAction::EndDrawing:
             state.CancelControlGesture(true);state.CancelDrawing(true);state.m_drawing.reset();
             try{(void)state.SetProjection();}catch(...){}
@@ -3114,14 +3566,43 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
                 if(request.draft && (request.draft->definition.source!=state.m_request.definition.source
                     || request.draft->metadata.name.empty() || request.draft->metadata.name.size()>256
                     || request.draft->metadata.group.size()>256 || request.draft->metadata.description.size()>4096)) {result.error=RoiError::InvalidRequest;break;}
-                if (!request.selection && (state.m_request.definition.nodes.size()!=1 || request.primitive->shape!=state.m_tool.shape)) {result.error=RoiError::InvalidRequest;break;}
-                const auto previousSelection=state.m_selection;
-                if(request.output){result.error=state.GetOutputError(*request.output);if(result.error!=RoiError::None)break;}
-                if (request.selection) state.m_selection=*request.selection;
-                result.error=state.SetSelection(*request.primitive);
-                if(result.error!=RoiError::None)state.m_selection=previousSelection;
-                else if(request.output)(void)state.SetOutput(*request.output);
-                if (result.error==RoiError::None && request.draft) state.m_request.metadata=request.draft->metadata;
+                if(!request.primitive){
+                    if(request.draft || request.output){result.error=RoiError::InvalidRequest;break;}
+                    state.m_selection=*request.selection;
+                    result.error=RoiError::None;break;
+                }
+                if(request.output){
+                    result.error=state.GetOutputError(*request.output);
+                    if(result.error!=RoiError::None)break;
+                }
+                if(request.editsActivePrimitive){
+                    if(state.m_toolNodeIndex>=state.m_request.definition.nodes.size()
+                        || state.m_request.definition.nodes[state.m_toolNodeIndex].kind!=RoiNodeKind::Primitive
+                        || request.primitive->shape!=state.m_tool.shape || state.m_operation){
+                        result.error=RoiError::InvalidRequest;break;
+                    }
+                    const auto previous=state.m_tool;
+                    const bool changed=!SamePrimitive(previous,*request.primitive);
+                    if(changed){
+                        auto definition=state.m_request.definition;
+                        state.m_tool=*request.primitive;
+                        definition.nodes[state.m_toolNodeIndex].primitive=state.m_tool;
+                        result.error=state.SetDefinition(std::move(definition));
+                        if(result.error!=RoiError::None){state.m_tool=previous;break;}
+                    }
+                    if(request.output)(void)state.SetOutput(*request.output);
+                    if(request.draft)state.m_request.metadata=request.draft->metadata;
+                    if(changed)state.SetHistory();
+                }else{
+                    if(!request.selection && (state.m_request.definition.nodes.size()!=1
+                        || request.primitive->shape!=state.m_tool.shape)){result.error=RoiError::InvalidRequest;break;}
+                    const auto previousSelection=state.m_selection;
+                    if(request.selection)state.m_selection=*request.selection;
+                    result.error=state.SetSelection(*request.primitive);
+                    if(result.error!=RoiError::None)state.m_selection=previousSelection;
+                    else if(request.output)(void)state.SetOutput(*request.output);
+                    if(result.error==RoiError::None && request.draft)state.m_request.metadata=request.draft->metadata;
+                }
             }
             break;
         case RoiEditingAction::CancelSave:

@@ -14,6 +14,11 @@ enum class RoiEditingAction : std::uint8_t {
     BeginOperation, SetOperation, ApplyOperation, CancelOperation, Undo, Redo, ShowRoi, SetMetadata, BeginDrawing, EndDrawing, CancelSave, SetPresentation
 };
 enum class RoiDrawingMode : std::uint8_t { SliceContour, SliceBrush, ProjectedContour, VisibleBrush, Seed, SliceRectangle, SliceEllipse, SliceCircle, EditControlPoint };
+struct RoiDrawingOptions final {
+    std::optional<double> brushRadius;
+    std::optional<std::array<double,2>> sliceDepth;
+    bool eraseBrush=false;
+};
 struct RoiEditingRequest final {
     RoiEditingAction action = RoiEditingAction::Begin;
     // Begin 的完整草稿；SetDraft 可选携带同源元信息，与有效几何一起更新。
@@ -26,6 +31,8 @@ struct RoiEditingRequest final {
     std::optional<RoiDrawingMode> drawing;
     std::optional<RoiOutputMode> output;
     std::optional<RoiPresentationSettings> presentation;
+    std::optional<RoiDrawingOptions> drawingOptions;
+    bool editsActivePrimitive=false;
 };
 enum class RoiDisplayStatus : std::uint8_t { Updating, Displayed, Empty, Failed };
 struct RoiEditingState final {
@@ -50,6 +57,8 @@ struct RoiEditingState final {
     RoiOutputMode output = RoiOutputMode::CreateNew;
     RoiOperationResult operation;
     std::vector<DataRevisionRef> visibleRois;
+    std::optional<std::array<double,3>> pickedSeed;
+    std::uint64_t pickedSeedRevision=0;
 };
 
 // Feature-private observation used only by the in-tree RoiEditing tests.

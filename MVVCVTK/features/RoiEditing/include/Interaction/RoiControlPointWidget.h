@@ -40,6 +40,7 @@ public:
     bool GetEnabled() const;
 
     bool GetInputAccepted(int x, int y) const;
+    std::size_t GetPickedIndex(int x, int y) const;
     void StartGesture();
     void CancelGesture();
     void SetContextGate(std::function<bool()> gate);

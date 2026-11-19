@@ -33,6 +33,8 @@ public:
 #include "../RenderEffectTestAccess.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
+#include <vtkBoxRepresentation.h>
+#include <vtkPropCollection.h>
 #include <vtkCutter.h>
 #include <vtkMatrix3x3.h>
 #include <vtkActor.h>
@@ -1823,6 +1825,328 @@ void TestAdaptiveImplicitBegin()
 
 int GetRoiControlPointWidgetFailures();
 
+
+void TestSliceHandlesAndDrawingGestures()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;
+    image->SetDimensions(9,9,9);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),729,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    auto slice=std::make_shared<View>("slice",HostRenderViewRole::TopDownSlice);
+    for(auto* view:{main.get(),slice.get()}){
+        view->source=source;
+        view->cursor={4.,4.,4.};
+        view->window->SetSize(400,400);
+        auto* camera=view->renderer->GetActiveCamera();
+        camera->SetFocalPoint(4.,4.,4.);
+        camera->SetPosition(4.,4.,20.);
+        camera->SetViewUp(0.,1.,0.);
+        camera->ParallelProjectionOn();
+        camera->SetParallelScale(5.);
+        camera->SetClippingRange(.1,100.);
+    }
+    views->views={{"main",main},{"slice",slice}};
+    auto host=std::make_shared<Controller>();
+    auto editor=std::make_shared<RoiEditingHostFeature>(RoiEditingConfig{{"main"},{{"main","slice"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;context.host=host;
+    Require(editor->AttachHost(context),"gesture fixture attach failed");
+    const auto begin=[&](std::vector<RoiNode> nodes){
+        if(editor->GetState().hasDraft)Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"gesture fixture cancel failed");
+        RoiRequest draft;draft.metadata.name="gestures";draft.definition={source,std::move(nodes)};
+        Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"gesture fixture begin failed");
+    };
+    const auto activate=[&](RoiDrawingMode mode,RoiSelectionMode selection=RoiSelectionMode::Replace,
+                            std::optional<RoiDrawingOptions> options=std::nullopt){
+        RoiEditingRequest request;request.action=RoiEditingAction::BeginDrawing;
+        request.drawing=mode;request.selection=selection;request.drawingOptions=options;
+        Require(editor->SendRequest(request).error==RoiError::None,"gesture fixture activation failed");
+    };
+    const auto scroll=[&](double z){
+        slice->cursor[2]=z;
+        FeatureOverlayState overlay;overlay.cursor=slice->cursor;
+        for(const auto& item:slice->overlays)item->SetOverlayState(overlay);
+    };
+    const auto eventAt=[&](const View& view,std::array<double,3> point,InteractionEventKind kind,
+                           bool shift=false,bool ctrl=false){
+        view.renderer->SetWorldPoint(point[0],point[1],point[2],1.);
+        view.renderer->WorldToDisplay();
+        const auto* display=view.renderer->GetDisplayPoint();
+        InteractionEvent event;event.viewId=view.view.id;event.eventKind=kind;
+        event.x=static_cast<int>(std::lround(display[0]));event.y=static_cast<int>(std::lround(display[1]));
+        event.isShiftDown=shift;event.isCtrlDown=ctrl;
+        return event;
+    };
+    const auto drag=[&](const View& view,std::array<double,3> a,std::array<double,3> b,bool shift=false){
+        const auto press=eventAt(view,a,InteractionEventKind::PrimaryPress,shift);
+        const auto move=eventAt(view,b,InteractionEventKind::PointerMove,shift);
+        auto release=move;release.eventKind=InteractionEventKind::PrimaryRelease;
+        Require(host->binding.onAction("roi.draw",press,{}).isHandled,"gesture press missed");
+        Require(host->binding.onAction("roi.draw",move,{}).isSucceeded,"gesture update failed");
+        Require(host->binding.onAction("roi.draw",release,{}).isSucceeded,"gesture release failed");
+    };
+    const auto click=[&](const View& view,std::array<double,3> point,bool ctrl=false,bool repeat=false){
+        auto event=eventAt(view,point,InteractionEventKind::PrimaryPress,false,ctrl);
+        event.isAutoRepeat=repeat;
+        Require(host->binding.onAction("roi.draw",event,{}).isHandled,"polygon press missed");
+        event.eventKind=InteractionEventKind::PrimaryRelease;
+        Require(host->binding.onAction("roi.draw",event,{}).isHandled,"polygon release missed");
+    };
+    const auto displayPointCount=[](const View& view){
+        vtkIdType count=0;
+        auto* actors=view.renderer->GetActors();actors->InitTraversal();
+        while(auto* actor=actors->GetNextActor()){
+            if(!actor->GetVisibility() || IsRoiXrayActor(actor) || actor->GetProperty()->GetPointSize()!=7.)continue;
+            auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* points=mapper?mapper->GetInput():nullptr;
+            if(points)count+=points->GetNumberOfVerts();
+        }
+        return count;
+    };
+    const auto hasNativeBox=[&]{
+        auto* props=main->renderer->GetViewProps();props->InitTraversal();
+        while(auto* prop=props->GetNextProp())if(vtkBoxRepresentation::SafeDownCast(prop))return true;
+        return false;
+    };
+
+    RoiPrimitive ellipsoid;ellipsoid.shape=RoiShape::Ellipsoid;
+    ellipsoid.localToSource={2,0,0,4, 0,1.5,0,4, 0,0,1,4, 0,0,0,1};
+    begin({{RoiNodeKind::Primitive,ellipsoid}});
+    activate(RoiDrawingMode::EditControlPoint);
+    Require(hasNativeBox(),"direct ellipsoid lacked a native box representation");
+    begin({{RoiNodeKind::Empty}});
+    Require(!hasNativeBox(),"empty draft enabled the native gizmo");
+    RoiEditingRequest update;update.action=RoiEditingAction::SetDraft;
+    update.primitive=ellipsoid;update.selection=RoiSelectionMode::Replace;
+    Require(editor->SendRequest(update).error==RoiError::None && hasNativeBox(),"shape switch did not enable the native gizmo");
+    update.selection=RoiSelectionMode::Add;
+    Require(editor->SendRequest(update).error==RoiError::None && editor->GetState().draft->nodes.size()==3
+        && hasNativeBox(),"multi-node ellipsoid draft lost the native gizmo");
+
+    begin({{RoiNodeKind::Empty},{RoiNodeKind::Primitive,ellipsoid},{RoiNodeKind::Union,{},0,1}});
+    activate(RoiDrawingMode::EditControlPoint);
+    Require(hasNativeBox(),"an empty first operand hid the following ellipsoid gizmo");
+
+    for(const auto mode:{RoiDrawingMode::SliceCircle,RoiDrawingMode::SliceEllipse}){
+        begin({{RoiNodeKind::Empty}});
+        activate(mode,RoiSelectionMode::Add);
+        if(mode==RoiDrawingMode::SliceCircle)drag(*slice,{4.,4.,4.},{6.,4.,4.});
+        else drag(*slice,{2.,3.,4.},{6.,5.,4.});
+        const auto drawn=editor->GetState();
+        Require(drawn.draft->nodes.size()==1 && drawn.tool && drawn.tool->shape==RoiShape::EllipticCylinder
+            && drawn.tool->height>0.,"first slice gesture retained a seed node or lost its planar marker");
+        activate(RoiDrawingMode::EditControlPoint);
+        Require(displayPointCount(*main)==0 && displayPointCount(*slice)==6,"a slice ellipse exposed the wrong controls");
+        auto center=eventAt(*slice,{4.,4.,4.},InteractionEventKind::PrimaryPress);
+        scroll(6.);
+        Require(displayPointCount(*slice)==0 && !host->binding.onAction("roi.draw",center,{}).isHandled,
+            "off-slice ellipse showed or accepted controls");
+        scroll(4.);
+        drag(*slice,{6.,4.,4.},{7.,4.,4.});
+        const auto changed=editor->GetState().tool.value();
+        Require(std::abs(changed.localToSource[0])!=std::abs(drawn.tool->localToSource[0])
+            || std::abs(changed.localToSource[1])!=std::abs(drawn.tool->localToSource[1]),
+            "slice ellipse radial handle did not resize");
+        const auto x=std::hypot(changed.localToSource[0],changed.localToSource[4],changed.localToSource[8]);
+        const auto y=std::hypot(changed.localToSource[1],changed.localToSource[5],changed.localToSource[9]);
+        Require(mode==RoiDrawingMode::SliceCircle?std::abs(x-y)<1e-9 && changed.radius>0.
+            :std::abs(x-y)>.1 && changed.radius==0.,"circle/ellipse radius constraint was lost");
+        auto form=changed;
+        form.localToSource[3]+=.2;
+        RoiEditingRequest edit;edit.action=RoiEditingAction::SetDraft;edit.primitive=form;
+        edit.selection=RoiSelectionMode::Add;edit.editsActivePrimitive=true;
+        Require(editor->SendRequest(edit).error==RoiError::None && editor->GetState().draft->nodes.size()==1
+            && editor->GetState().tool->height==form.height && editor->GetState().tool->radius==form.radius,
+            "form write lost planar metadata or composed a second operand");
+        const auto saved=editor->SendRequest({RoiEditingAction::Commit});
+        Require(saved.error==RoiError::None && saved.roi,"drawn ellipse did not publish");
+        const auto read=data->GetRoi(data->GetDataGraph(),saved.roi->revision,source);
+        Require(read.error==RoiError::None && read.roi,"formal ellipse could not be read");
+        const auto& stored=read.roi->GetDefinition().nodes.front().primitive;
+        Require(stored.localToSource==form.localToSource && stored.height==form.height && stored.radius==form.radius,
+            "formal save lost the ellipse geometry or interaction markers");
+
+        RoiRequest reopen;
+        reopen.action=RoiAction::SetGeometry;
+        reopen.expectedRoi=saved.roi->revision;
+        reopen.definition=read.roi->GetDefinition();
+        reopen.metadata=saved.roi->metadata;
+        Require(editor->SendRequest({RoiEditingAction::Begin,reopen}).error==RoiError::None,
+            "saved ellipse could not be reopened for editing");
+        activate(RoiDrawingMode::EditControlPoint);
+        const auto reopened=editor->GetState();
+        Require(reopened.tool && reopened.tool->height==form.height && reopened.tool->radius==form.radius
+            && displayPointCount(*main)==0 && displayPointCount(*slice)==6,
+            "reopened ellipse lost its markers or exposed 3D controls");
+        const auto major=eventAt(*slice,{7.2,4.,4.},InteractionEventKind::PrimaryPress);
+        auto spatial=major;
+        spatial.viewId="main";
+        Require(!host->binding.getIsActionAvailable("roi.control.edit",spatial),
+            "reopened ellipse accepted spatial control input");
+        drag(*slice,{7.2,4.,4.},{7.7,4.,4.});
+        const auto updated=editor->GetState().tool.value();
+        const auto& matrix=updated.localToSource;
+        const auto rx=std::hypot(matrix[0],matrix[4],matrix[8]);
+        const auto ry=std::hypot(matrix[1],matrix[5],matrix[9]);
+        Require(updated.localToSource!=form.localToSource
+            && (mode==RoiDrawingMode::SliceCircle
+                ? updated.radius>form.radius && std::abs(rx-ry)<1e-9 && std::abs(rx-updated.radius)<1e-9
+                : updated.radius==0. && std::abs(rx-ry)>.1),
+            "reopened radial edit lost the saved circle or ellipse semantics");
+    }
+
+    for(const auto shape:{RoiShape::RoundedRectangle,RoiShape::Contour,RoiShape::Brush}){
+        RoiPrimitive p;
+        p.shape=shape;
+        p.localToSource[3]=4.;p.localToSource[7]=4.;p.localToSource[11]=4.;
+        if(shape==RoiShape::RoundedRectangle)p.roundedRectangle=RoiRoundedRectangleParams{{1.,1.},.2};
+        if(shape==RoiShape::Contour)p.contours={{{-1.,-1.},{1.,-1.},{0.,1.}}};
+        if(shape==RoiShape::Brush){p.radius=.4;p.height=1.;p.path={{4.,4.,4.},{5.,4.,4.}};}
+        begin({{RoiNodeKind::Primitive,p}});
+        activate(RoiDrawingMode::EditControlPoint);
+        Require(displayPointCount(*slice)>0,"the owning slice lacked planar controls");
+        scroll(5.);
+        const auto off=eventAt(*slice,{4.,4.,5.},InteractionEventKind::PrimaryPress);
+        Require(displayPointCount(*slice)==0 && !host->binding.onAction("roi.draw",off,{}).isHandled,
+            "planar shape allowed editing outside its depth interval");
+        scroll(4.);
+    }
+
+    for(const auto shape:{RoiShape::Sphere,RoiShape::Cylinder,RoiShape::Cone,RoiShape::EllipticCylinder}){
+        RoiPrimitive p;p.shape=shape;p.origin={4.,4.,4.};p.radius=2.;p.height=shape==RoiShape::Sphere?0.:4.;
+        if(shape==RoiShape::EllipticCylinder){
+            p.height=0.;p.localToSource={2,0,0,4, 0,1.5,0,4, 0,0,1,4, 0,0,0,1};
+            p.depth={-2.,2.};
+        }
+        begin({{RoiNodeKind::Primitive,p}});
+        activate(RoiDrawingMode::EditControlPoint);
+        scroll(5.);
+        Require(displayPointCount(*slice)==5,"off-center section lost its center or radial controls");
+        drag(*slice,{4.,4.,5.},{4.5,4.,5.});
+        const auto translated=editor->GetState().tool.value();
+        Require(translated.normal==p.normal && translated.height==p.height && translated.radius==p.radius
+            && translated.depth==p.depth,"section center edited a radius, length, or axis");
+        if(shape==RoiShape::EllipticCylinder)
+            Require(translated.localToSource[3]>4.4 && translated.localToSource[11]==4.,
+                "ellipse center did not translate in the current plane");
+        else Require(translated.origin[0]>4.4 && translated.origin[2]==4.,"section center dragged out of plane");
+
+        Require(editor->SendRequest({RoiEditingAction::Undo}).error==RoiError::None,"section translate undo failed");
+        const double sectionRadius=shape==RoiShape::Sphere?std::sqrt(3.):shape==RoiShape::Cone?.5:2.;
+        drag(*slice,{4.+sectionRadius,4.,5.},{4.+sectionRadius+.5,4.,5.});
+        const auto resized=editor->GetState().tool.value();
+        const auto expected=shape==RoiShape::Sphere?std::hypot(sectionRadius+.5,1.)
+            :shape==RoiShape::Cone?4.:2.5;
+        Require(shape==RoiShape::EllipticCylinder?std::abs(resized.localToSource[0]-expected)<.03
+            :std::abs(resized.radius-expected)<.06,"radial drag did not invert the slice intersection");
+        Require(resized.normal==p.normal && resized.height==p.height,"radial drag tilted the primitive");
+        scroll(8.);
+        const auto off=eventAt(*slice,{4.,4.,8.},InteractionEventKind::PrimaryPress);
+        Require(displayPointCount(*slice)==0 && !host->binding.onAction("roi.draw",off,{}).isHandled,
+            "off-volume slice showed or accepted controls");
+        scroll(4.);
+    }
+
+    begin({{RoiNodeKind::Primitive,ellipsoid}});
+    RoiDrawingOptions brush;brush.brushRadius=.6;
+    for(const auto mode:{RoiSelectionMode::Add,RoiSelectionMode::Intersect}){
+        const auto before=editor->GetState();
+        activate(RoiDrawingMode::SliceBrush,mode,brush);
+        Require(editor->GetState().previewRevision==before.previewRevision && editor->GetState().tool->shape==before.tool->shape,
+            "brush configuration replaced the draft before the stroke");
+        drag(*slice,{3.,4.,4.},{4.,4.,4.});
+        const auto stroke=editor->GetState();
+        Require(stroke.selection==mode && stroke.draft->nodes.back().kind==
+            (mode==RoiSelectionMode::Add?RoiNodeKind::Union:RoiNodeKind::Intersection),"brush overwrote the selected Boolean");
+    }
+    drag(*slice,{3.,4.,4.},{4.,4.,4.},true);
+    Require(editor->GetState().draft->nodes.back().kind==RoiNodeKind::Difference
+        && editor->GetState().selection==RoiSelectionMode::Intersect,"Shift erase leaked into subsequent strokes");
+
+    for(const auto mode:{RoiDrawingMode::SliceContour,RoiDrawingMode::ProjectedContour}){
+        begin({{RoiNodeKind::Empty}});
+        activate(mode,RoiSelectionMode::Intersect);
+        const auto& view=mode==RoiDrawingMode::SliceContour?*slice:*main;
+        const bool ctrl=mode==RoiDrawingMode::ProjectedContour;
+        const std::array<double,3> first{2.,2.,4.},second{6.,2.,4.},third{6.,6.,4.};
+        click(view,first,ctrl);click(view,second,ctrl);click(view,third,ctrl);
+        Require(editor->GetState().undoCount==0 && editor->GetState().draft->nodes.front().kind==RoiNodeKind::Empty,
+            "open polygon changed the draft");
+        InteractionEvent key;key.viewId=view.view.id;key.eventKind=InteractionEventKind::KeyPress;
+        Require(host->binding.onAction("interaction.confirm",key,{}).isSucceeded,"Enter did not close the polygon");
+        auto drawn=editor->GetState();
+        Require(drawn.undoCount==1 && drawn.tool && drawn.tool->contours.front().size()==3,
+            "closed polygon lost vertices or first-stroke semantics");
+        activate(RoiDrawingMode::EditControlPoint);
+        click(view,{4.,2.4,4.});
+        const auto& before=drawn.tool->contours.front();
+        const auto after=editor->GetState().tool->contours.front();
+        Require(after.size()==4 && after[0]==before[0] && after[2]==before[1] && after[3]==before[2]
+            && std::abs(after[1][1]-before[0][1])<1e-9,"nearest-edge insert appended or crossed the ring");
+        activate(mode);
+        click(view,first);click(view,second);click(view,third);click(view,first);
+        Require(editor->GetState().tool->contours.front().size()==3,"click on first vertex did not close");
+        click(view,first);click(view,second);click(view,third);click(view,third,ctrl,true);
+        Require(editor->GetState().tool->contours.front().size()==3,"double-click duplicated a polygon endpoint");
+        const auto beforeCancel=editor->GetState().undoCount;
+        click(view,first);click(view,second);
+        const auto secondary=eventAt(view,second,InteractionEventKind::SecondaryPress);
+        Require(host->binding.onAction("roi.polygon.cancel",secondary,{}).isHandled
+            && editor->GetState().undoCount==beforeCancel,"right-click committed an open polygon");
+        click(view,first);click(view,second);
+        key.eventKind=InteractionEventKind::Cancel;
+        Require(host->binding.onAction("roi.draw",key,{}).isHandled
+            && editor->GetState().undoCount==beforeCancel,"Escape committed an open polygon");
+        const auto firstDrag=eventAt(view,first,InteractionEventKind::PrimaryPress,false,ctrl);
+        Require(host->binding.onAction("roi.draw",firstDrag,{}).isHandled,"lasso press missed");
+        for(const auto& point:{second,third}){
+            const auto move=eventAt(view,point,InteractionEventKind::PointerMove,false,ctrl);
+            Require(host->binding.onAction("roi.draw",move,{}).isSucceeded,"lasso path was rejected");
+        }
+        const auto release=eventAt(view,{2.,6.,4.},InteractionEventKind::PrimaryRelease,false,ctrl);
+        Require(host->binding.onAction("roi.draw",release,{}).isSucceeded
+            && editor->GetState().tool->contours.front().size()==4,"drag lasso did not close on release");
+
+    }
+
+    RoiPrimitive path;path.shape=RoiShape::Brush;path.radius=.4;path.path={{2.,2.,4.},{6.,2.,4.}};
+    begin({{RoiNodeKind::Primitive,path}});
+    activate(RoiDrawingMode::EditControlPoint);
+    main->window->Render();
+    const auto remove=eventAt(*main,path.path[1],InteractionEventKind::PrimaryPress,false,true);
+    Require(host->binding.onAction("roi.control.edit",remove,{}).isHandled
+        && editor->GetState().tool->path.size()==1,"Ctrl+click did not delete a 3D brush point");
+    const auto last=eventAt(*main,path.path.front(),InteractionEventKind::PrimaryPress,false,true);
+    Require(host->binding.onAction("roi.control.edit",last,{}).isHandled
+        && editor->GetState().tool->path.size()==1,"Ctrl+click deleted the final brush point");
+
+    begin({{RoiNodeKind::Empty}});
+    activate(RoiDrawingMode::Seed);
+    const auto seed=eventAt(*slice,{3.2,4.3,4.},InteractionEventKind::PrimaryPress);
+    Require(host->binding.onAction("roi.draw",seed,{}).isSucceeded
+        && editor->GetState().pickedSeed==std::array<double,3>{3.,4.,4.}
+        && !editor->GetState().isComputing,"seed pick required a running operation or did not snap to a voxel");
+    for(const auto mode:{RoiThresholdMode::SeedGrow,RoiThresholdMode::Crack}){
+        RoiOperationRequest operation;
+        RoiThresholdParams parameters;
+        parameters.mode=mode;
+        parameters.range={0.,2.};
+        parameters.seeds={*editor->GetState().pickedSeed};
+        if(mode==RoiThresholdMode::SeedGrow)parameters.grow=RoiGrowParams{};
+        else parameters.crack=RoiCrackParams{};
+        operation.params=parameters;
+        Require(editor->SendOperationAsync(operation,true).status==RoiEditingAdmissionStatus::Accepted,
+            "picked seed did not admit its operation");
+        WaitOperation(*editor);
+        Require(editor->GetState().operation.error==RoiError::None && editor->GetState().preview->GetContains({3.,4.,4.}),
+            "picked seed did not produce a source-domain preview");
+    }
+    Require(DetachEditor(*editor),"gesture fixture detach failed");
+}
+
 void TestControlPointEditing()
 {
     auto data=std::make_shared<TestDataPort>();
@@ -2879,12 +3203,12 @@ int main(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
         if(argc==2&&std::string(argv[1])=="implicit-begin"){TestAdaptiveImplicitBegin();return 0;}
-        if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();return 0;}
+        if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();TestSliceHandlesAndDrawingGestures();return 0;}
         if(argc==2&&std::string(argv[1])=="control-point-widget"){return GetRoiControlPointWidgetFailures();}
         if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

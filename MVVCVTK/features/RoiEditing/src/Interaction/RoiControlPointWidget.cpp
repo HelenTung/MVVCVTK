@@ -145,14 +145,23 @@ public:
         return true;
     }
 
-    bool GetInputAccepted(int x,int y) const
+    std::size_t GetPickedIndex(int x,int y) const
     {
-        if(!enabled || !renderer.GetPointer())return false;
+        if(!enabled || !renderer.GetPointer())return kNoIndex;
+        auto index=kNoIndex;
+        double best=std::numeric_limits<double>::infinity();
         for(const auto& handle:handles) {
-            if(handle->representation
-                && handle->representation->ComputeInteractionState(x,y)!=vtkHandleRepresentation::Outside)return true;
+            if(!handle->representation
+                || handle->representation->ComputeInteractionState(x,y)==vtkHandleRepresentation::Outside)continue;
+            double position[3]{};
+            handle->representation->GetWorldPosition(position);
+            renderer->SetWorldPoint(position[0],position[1],position[2],1.);
+            renderer->WorldToDisplay();
+            const auto* display=renderer->GetDisplayPoint();
+            const auto distance=std::hypot(display[0]-x,display[1]-y);
+            if(distance<best){best=distance;index=handle->controlIndex;}
         }
-        return false;
+        return index;
     }
 
     void StartGesture(){gesturePoints=points;}
@@ -379,7 +388,8 @@ std::size_t RoiControlPointWidget::GetHandleCount() const{return m_impl->GetHand
 void RoiControlPointWidget::SetActiveIndex(std::size_t index){m_impl->SetActiveIndex(index);}
 bool RoiControlPointWidget::SetEnabled(bool enabled){return m_impl->SetEnabled(enabled);}
 bool RoiControlPointWidget::GetEnabled() const{return m_impl->enabled;}
-bool RoiControlPointWidget::GetInputAccepted(int x,int y) const{return m_impl->GetInputAccepted(x,y);}
+bool RoiControlPointWidget::GetInputAccepted(int x,int y) const{return GetPickedIndex(x,y)!=kNoIndex;}
+std::size_t RoiControlPointWidget::GetPickedIndex(int x,int y) const{return m_impl->GetPickedIndex(x,y);}
 void RoiControlPointWidget::StartGesture(){m_impl->StartGesture();}
 void RoiControlPointWidget::CancelGesture(){m_impl->CancelGesture();}
 void RoiControlPointWidget::SetContextGate(std::function<bool()> gate){m_impl->gate=std::move(gate);}
