@@ -546,5 +546,9 @@ static int Run(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
-    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
+    const int result = TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
+    // GapAnalysis.All has a CTest PASS_REGULAR_EXPRESSION for DefX output.
+    // Its accompanying failure pattern must also match a diagnostics-only failure.
+    if (result != 0) std::cerr << "GapAnalysisAlgorithmTests failed: exit status " << result << '\n';
+    return result;
 }
