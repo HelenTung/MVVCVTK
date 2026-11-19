@@ -104,11 +104,11 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
+#include <QVTKInteractor.h>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
-#include <QVTKInteractor.h>
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkProperty.h>
