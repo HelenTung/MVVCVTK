@@ -220,7 +220,12 @@ bool CropPlaneWidget::Impl::SetEnabled(bool isEnabled)
         m_widget->On();
     }
     else {
+        // vtkAbstractWidget removes the representation, but its renderer can
+        // still own the X-ray actors attached independently by SetRenderer.
+        vtkSmartPointer<vtkRenderer> renderer = m_representation->GetRenderer();
         m_widget->Off();
+        if (renderer) renderer->RemoveViewProp(m_representation);
+        m_representation->SetRenderer(nullptr);
     }
 
     m_isEnabled = isEnabled;

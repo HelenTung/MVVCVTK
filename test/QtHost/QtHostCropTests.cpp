@@ -49,6 +49,7 @@
 #include <vtkVolume.h>
 #include <vtkVolumeCollection.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>
@@ -148,6 +149,52 @@ public:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureModelTransformPort> m_transform;
+};
+
+class OrdinaryCancelActionProbe final : public HostFeature {
+public:
+    static constexpr std::string_view actionId = "internal.interaction.cancel-pending";
+    std::string_view GetFeatureId() const noexcept override { return "crop.test.ordinary-action"; }
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (!context.host) return false;
+        HostInputBinding binding;
+        binding.featureId = GetFeatureId();
+        binding.targetViews.viewIds = {"crop-primary"};
+        InteractionActionInfo action;
+        action.actionId = actionId;
+        action.isTriggerable = true;
+        binding.actions.push_back(std::move(action));
+        binding.onInput = [this](const InteractionEvent& event) {
+            if (event.eventKind == InteractionEventKind::Cancel && onCancel) onCancel(event);
+            if (event.eventKind == InteractionEventKind::PrimaryPress && capturePress) return InteractionResult{true,true,true};
+            if (event.eventKind != InteractionEventKind::KeyPress || event.keyCode != 'J') return InteractionResult{};
+            sampledMode = event.toolMode;
+            return InteractionResult{true,true,true};
+        };
+        binding.onTrigger = [this](std::string_view id,const ActionContext&) {
+            if (id != actionId) return ActionTriggerResult{};
+            ++calls;
+            return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+        };
+        if (!context.host->AttachInput(std::move(binding))) return false;
+        host = context.host;
+        return true;
+    }
+    bool DetachHost() override
+    {
+        if (host && !host->DetachInput(GetFeatureId())) return false;
+        host.reset();
+        return true;
+    }
+    bool OnHostTick() override { return true; }
+    int calls = 0;
+    std::optional<ToolMode> sampledMode;
+    std::function<void(const InteractionEvent&)> onCancel;
+    bool capturePress = false;
+
+private:
+    std::shared_ptr<FeatureHostControl> host;
 };
 
 class HostControlProbe final : public FeatureHostControl {
@@ -1172,6 +1219,203 @@ bool GetMeshRootLifecycle()
     return detached&&session.DetachFeature(*probe)&&session.Stop();
 }
 
+bool GetPendingCropCancelRouting()
+{
+    VtkAppHostSession a(GetCropSessionConfig()), b(GetCropSessionConfig());
+    auto cropA = std::make_shared<CropHostFeature>();
+    auto cropB = std::make_shared<CropHostFeature>();
+    auto ordinary = std::make_shared<OrdinaryCancelActionProbe>();
+    auto prepare = [](VtkAppHostSession& session,const std::shared_ptr<CropHostFeature>& crop) {
+        if (!session.BuildSession() || !session.AttachFeature(crop)) return false;
+        const auto* primary = session.GetPrimaryEndpoint();
+        const auto* timer = session.GetRenderViewEndpoint("crop-timer");
+        if (!primary || !timer) return false;
+        for (const auto* view : {primary,timer}) {
+            view->renderWindow->SetOffScreenRendering(1);
+            view->renderWindow->SetSize(100,100);
+        }
+        HostTimerConfig config;
+        config.isTimerEnabled = true;
+        config.targetView = {"crop-timer",false,HostRenderViewRole::Auxiliary};
+        if (!session.AttachTimer(config) || !session.Start()) return false;
+        bool loaded=false, loadOk=false;
+        if (!SendReload(session,loaded,loadOk)) return false;
+        for (int poll=0; poll<1500 && !loaded; ++poll) {
+            SendTicks(*timer,1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return loaded && loadOk;
+    };
+    if (!prepare(a,cropA) || !prepare(b,cropB) || !a.AttachFeature(ordinary)) return false;
+    const auto controller = a.GetInteractionController();
+    if (!controller) return false;
+    const auto actions = controller->GetActions();
+    ActionContext primaryAction;
+    primaryAction.viewId = "crop-primary";
+    const bool ordinaryWorks = std::any_of(actions.begin(),actions.end(),[&](const auto& action) {
+        return action.ownerId == ordinary->GetFeatureId() && action.actionId == OrdinaryCancelActionProbe::actionId;
+    }) && controller->Trigger(OrdinaryCancelActionProbe::actionId,primaryAction).GetAdmission() == ActionAdmissionStatus::Accepted
+       && ordinary->calls == 1;
+
+    const auto open = [](VtkAppHostSession& session,CropHostFeature& crop) {
+        const auto source = session.GetImageDescriptor();
+        if (!source) return CropDocumentAdmission{};
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CreateDocument;
+        request.requestId = CropHostFeature::CreateRequestId();
+        request.target = GetCropTarget();
+        request.sourceRevision = source->dataRevision;
+        return CropHostTestAccess::StartInitialDocument(crop,std::move(request),{});
+    };
+    const auto close = [](CropHostFeature& crop,CropDocumentId document,std::uint64_t revision) {
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CloseDocument;
+        request.documentId = document;
+        request.expectedRevision = revision;
+        request.requestId = CropHostFeature::CreateRequestId();
+        return crop.SendRequest(request).isAccepted;
+    };
+    const auto pendingA = open(a,*cropA);
+    const auto pendingB = open(b,*cropB);
+    if (!pendingA || !pendingB) return false;
+    int cancelledA = 0;
+    // Only A opts in. Both independent sessions use identical view IDs.
+    CropHostTestAccess::SetPendingViewCancelHandler(*cropA,[&](CropDocumentId document,std::uint64_t revision) {
+        if (document != pendingA.documentId || revision != pendingA.stateRevision) return false;
+        if (!close(*cropA,document,revision)) return false;
+        ++cancelledA;
+        return true;
+    });
+    const auto remainsPending = [](const CropHostFeature& crop,const CropDocumentAdmission& pending) {
+        return CropHostTestAccess::GetOpeningPhase(crop,pending.documentId) == CropOpeningPhase::Pending
+            && !crop.GetState().history.documentId;
+    };
+    const auto* viewA = a.GetPrimaryEndpoint();
+    const auto* outsideA = a.GetRenderViewEndpoint("crop-timer");
+    const auto* viewB = b.GetPrimaryEndpoint();
+    if (!viewA || !outsideA || !viewB) return false;
+    const auto pressKey = [](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+        const auto* size = endpoint.renderWindow->GetSize();
+        auto* input = endpoint.interactor;
+        input->SetEventPosition(size[0]/2,size[1]/2);
+        input->SetKeyEventInformation(0,0,code,0,symbol);
+        return input->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
+    };
+    const auto sendKey = [&](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+        const bool handled = pressKey(endpoint,code,symbol);
+        endpoint.interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+        return handled;
+    };
+    (void)sendKey(*outsideA,27,"Escape");
+    const bool nonTargetPreserved = cancelledA==0 && remainsPending(*cropA,pendingA);
+    (void)sendKey(*viewB,27,"Escape");
+    const bool runtimePreserved = cancelledA==0 && remainsPending(*cropA,pendingA) && remainsPending(*cropB,pendingB);
+
+    const auto selectModelTransform = [&] {
+        HostToolSetRequest transform;
+        transform.targetView.viewId = "crop-primary";
+        transform.toolMode = HostToolMode::ModelTransform;
+        return a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted;
+    };
+    const bool modeAccepted = selectModelTransform();
+    sendKey(*viewA,'J',"J");
+    const bool modelSample = ordinary->sampledMode == ToolMode::ModelTransform;
+    const bool firstEscape = sendKey(*viewA,27,"Escape");
+    sendKey(*viewA,'J',"J");
+    const bool navigationSample = ordinary->sampledMode == ToolMode::Navigation;
+    const bool pendingAfterNavigation = cancelledA==0 && remainsPending(*cropA,pendingA);
+    const bool navigationFirst = modeAccepted && modelSample && firstEscape && navigationSample && pendingAfterNavigation;
+    const bool secondEscape = sendKey(*viewA,27,"Escape");
+    const bool pendingSecond = secondEscape && cancelledA==1
+        && !cropA->GetState().history.documentId && remainsPending(*cropB,pendingB);
+    std::cout << "PENDING_CANCEL_ROUTING setMode=" << modeAccepted << " model=" << modelSample
+        << " navigationEscape=" << firstEscape << " navigation=" << navigationSample
+        << " stillPending=" << pendingAfterNavigation << " cancelEscape=" << secondEscape
+        << " cancelledA=" << cancelledA << " secondRuntimePending=" << remainsPending(*cropB,pendingB) << '\n';
+    const bool startedCleanupTest = selectModelTransform();
+    int cleanupBroadcasts = 0;
+    bool reentryRejected = false;
+    ordinary->onCancel = [&](const InteractionEvent& event) {
+        if (++cleanupBroadcasts != 1 || event.toolMode != ToolMode::ModelTransform) return;
+        reentryRejected = controller->Trigger("interaction.cancel",primaryAction).GetAdmission()
+            == ActionAdmissionStatus::Rejected;
+    };
+    // Hold Escape's release until after probing the next ordinary input:
+    // a stale reset must not be consumed before the user selects a new tool.
+    const bool cleanupEscape = pressKey(*viewA,27,"Escape");
+    const bool guardedCleanup = cleanupEscape && cleanupBroadcasts == 1 && reentryRejected;
+
+    std::optional<ToolMode> modeBeforeReselection;
+    ordinary->onCancel = [&](const InteractionEvent& event) { modeBeforeReselection = event.toolMode; };
+    const bool reselected = selectModelTransform();
+    int unrelatedCleanup = 0;
+    ordinary->onCancel = [&](const InteractionEvent&) { ++unrelatedCleanup; };
+    ordinary->sampledMode.reset();
+    const bool unrelatedInput = sendKey(*viewA,'J',"J");
+    const bool nextInputPreserved = unrelatedInput && ordinary->sampledMode == ToolMode::ModelTransform
+        && unrelatedCleanup == 0;
+    ordinary->sampledMode.reset();
+    const bool modelStillActive = sendKey(*viewA,'J',"J") && ordinary->sampledMode == ToolMode::ModelTransform
+        && unrelatedCleanup == 0;
+    ordinary->onCancel = {};
+    viewA->interactor->SetKeyEventInformation(0,0,27,0,"Escape");
+    viewA->interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+    const bool navigationCleanup = GetCaseResult(startedCleanupTest && guardedCleanup && reselected
+        && modeBeforeReselection == ToolMode::Navigation && nextInputPreserved && modelStillActive,
+        "Navigation cleanup rejects synchronous SPI Escape reentry and leaves no reset for ordinary input");
+    std::cout << "NAVIGATION_CLEANUP_REENTRY broadcasts=" << cleanupBroadcasts
+        << " rejected=" << reentryRejected << " navigationBeforeReselection="
+        << (modeBeforeReselection == ToolMode::Navigation) << " unrelatedCleanup=" << unrelatedCleanup
+        << " modelStillActive=" << modelStillActive << '\n';
+
+    const auto* viewSize = viewA->renderWindow->GetSize();
+    auto* interactor = viewA->interactor;
+    interactor->SetEventInformation(viewSize[0]/2,viewSize[1]/2);
+    ordinary->capturePress = true;
+    const bool captured = interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent) != 0;
+    ordinary->capturePress = false;
+    int captureCancels = 0;
+    bool captureReentryBlocked = false;
+    ordinary->onCancel = [&](const InteractionEvent& event) {
+        if (++captureCancels != 1 || !event.isUserCancel || event.toolMode != ToolMode::ModelTransform) return;
+        const auto reentry = controller->Trigger("interaction.cancel",primaryAction);
+        captureReentryBlocked = reentry.GetAdmission() == ActionAdmissionStatus::Rejected
+            || reentry.GetFinalStatus() == ActionFinalStatus::Failed;
+    };
+    const bool captureEscape = pressKey(*viewA,27,"Escape");
+    const bool captureCleanup = captureCancels == 1 && captureReentryBlocked;
+    ordinary->sampledMode.reset();
+    const bool afterCaptureInput = sendKey(*viewA,'J',"J") && ordinary->sampledMode == ToolMode::ModelTransform;
+    ordinary->sampledMode.reset();
+    const bool captureModelStillActive = sendKey(*viewA,'J',"J")
+        && ordinary->sampledMode == ToolMode::ModelTransform && captureCancels == 1;
+    ordinary->onCancel = {};
+    interactor->SetKeyEventInformation(0,0,27,0,"Escape");
+    interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+    interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+    const bool noCaptureReset = GetCaseResult(captured && captureEscape && captureCleanup
+        && afterCaptureInput && captureModelStillActive,
+        "Capture Escape rejects synchronous SPI Escape reentry and leaves no reset for ordinary input");
+    std::cout << "CAPTURE_CANCEL_REENTRY captured=" << captured << " escape=" << captureEscape
+        << " reentryBlocked=" << captureReentryBlocked << " broadcasts=" << captureCancels
+        << " modelStillActive=" << captureModelStillActive << '\n';
+
+    const bool ordinaryUnaffected = ordinaryWorks && ordinary->calls==1;
+    if (remainsPending(*cropA,pendingA)) (void)close(*cropA,pendingA.documentId,pendingA.stateRevision);
+    const bool closedB = close(*cropB,pendingB.documentId,pendingB.stateRevision);
+    for (int i=0; i<10; ++i) {
+        SendTicks(*outsideA,1);
+        if (const auto* timer = b.GetRenderViewEndpoint("crop-timer")) SendTicks(*timer,1);
+    }
+    const bool stoppedA = a.Stop();
+    const bool stoppedB = b.Stop();
+    const bool nonTarget = GetCaseResult(nonTargetPreserved,"Pending crop Escape ignores a non-target view");
+    const bool runtime = GetCaseResult(runtimePreserved && pendingSecond,"Pending crop Escape stays inside its independent Host runtime");
+    const bool navigation = GetCaseResult(navigationFirst,"Escape restores ModelTransform to Navigation before pending crop cancellation");
+    const bool spi = GetCaseResult(ordinaryUnaffected,"An ordinary SPI action keeps registration, enumeration and explicit triggering");
+    return nonTarget && runtime && navigation && navigationCleanup && noCaptureReset && spi && closedB && stoppedA && stoppedB;
+}
+
 bool GetMultiDocumentLifecycle(bool dependencyStop=false)
 {
     VtkAppHostSession session(GetCropSessionConfig());auto feature=std::make_shared<CropHostFeature>();
@@ -1647,6 +1891,7 @@ int GetCropLifecycleFailCount()
     if(!GetCaseResult(closedOk,"CloseDocument destroys history only after release and remains detachable"))return 1;
     int failures=0;
     failures+=GetCaseResult(GetEmptyBuildStopRetryValid(),"EmptyResult followed only by Session Stop retries closes every document before the absolute deadline")?0:1;
+    failures+=GetCaseResult(GetPendingCropCancelRouting(),"Pending crop cancellation respects public input and runtime scope")?0:1;
     failures+=GetCaseResult(GetMultiDocumentLifecycle(),"Multi-document Create/Activate preserves independent roots, results, replays and release ownership")?0:1;
     failures+=GetCaseResult(GetMultiDocumentLifecycle(true),"Dependent document Roots close before their producer scopes and render inputs")?0:1;
     failures+=GetCaseResult(GetMeshRootLifecycle(),"Mesh Root uses real dual-view preview, repeated publication and allocation-aware Return/Close")?0:1;

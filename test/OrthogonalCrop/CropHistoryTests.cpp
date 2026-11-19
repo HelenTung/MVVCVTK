@@ -124,6 +124,40 @@ bool GetFallbackValid()
     history.SetResults({});
     return Check(!history.GetStageReady(stale),"stage ignored protection revision change");
 }
+bool GetDraftDiscardValid()
+{
+    auto history = CropHistory::Create(Ref(1));
+    const auto root = history.GetRootId();
+    const auto published = Append(history, root, 1);
+    const auto draft = Append(history, root, 2);
+    const auto result = Result(published);
+    history.SetResults({result});
+    CropEditRequest request;
+    request.kind = CropEditKind::Prune;
+    request.documentId = history.GetDocumentId();
+    request.requestId = CropHistory::CreateNodeId();
+    request.expectedRevision = history.GetRevision();
+    request.prune.nodeIds = {draft};
+    request.prune.fallback = CropPruneFallback::NearestSurvivingAncestor;
+
+    CropHistoryQueue queue;
+    if (!Check(queue.StartRequest(history, request).failureReason == CropFailure::ReturnToSourceRequired,
+        "ordinary prune did not enforce the Root gate")) return false;
+    if (!Check(queue.StartRequest(history, request, true).isAccepted,
+        "private discard could not admit an unpublished Root sibling")) return false;
+    auto stage = queue.BuildNext(history);
+    if (!Check(stage.failureReason == CropFailure::None && stage.head == root && stage.operations.empty()
+        && history.GetNode(draft).has_value(), "draft discard did not stage an atomic uncropped fallback")) return false;
+    queue.SetComplete(history, std::move(stage));
+    request.requestId = CropHistory::CreateNodeId();
+    request.expectedRevision = history.GetRevision();
+    request.prune.nodeIds = {published};
+    return Check(history.GetAppliedHead() == root
+        && !history.GetNode(draft) && history.GetNode(published).has_value() && history.GetResults().size() == 1
+        && history.GetResults().front().outputRevision == result.outputRevision
+        && queue.StartRequest(history, request, true).failureReason == CropFailure::PublishedResultDependency,
+        "private discard changed a published path or its dependency protection");
+}
 bool GetNoPartialStage()
 {
     auto history=CropHistory::Create(Ref(1)); const auto root=history.GetRootId();
@@ -188,5 +222,5 @@ bool GetLargeHistoryValid()
 int GetCropHistoryQueueFailures();
 int GetCropHistoryFailures()
 {
-    return GetCropHistoryQueueFailures()+(!GetBranchesValid())+(!GetPruneProtected())+(!GetMultiplePublishedValid())+(!GetFallbackValid())+(!GetNoPartialStage())+(!GetLargeHistoryValid());
+    return GetCropHistoryQueueFailures()+(!GetBranchesValid())+(!GetPruneProtected())+(!GetMultiplePublishedValid())+(!GetFallbackValid())+(!GetDraftDiscardValid())+(!GetNoPartialStage())+(!GetLargeHistoryValid());
 }

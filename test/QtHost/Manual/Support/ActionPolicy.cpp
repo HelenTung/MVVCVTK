@@ -7,7 +7,7 @@ QString GetActionRequirement(const QString& module, const QString& action, const
     const QJsonObject& parameters)
 {
     if (module == "Data" && action == "ActivateAccepted") return s["acceptedRevision"].toString().isEmpty() ? "没有已接纳的数据可激活。" : QString();
-    if (action == "GraphInfo") return {};
+    if (action == "GraphInfo" || (module == "Crop" && action == "Exit")) return {};
     if (action == "SurfaceProperties") return {};
     if (action == "CancelRead" || action == "ReadMeasurementSelection") return {};
     if (action == "KeepResult" || action == "ReleaseResult" || action == "UnloadResult") return {};

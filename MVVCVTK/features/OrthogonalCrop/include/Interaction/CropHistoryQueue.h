@@ -9,7 +9,7 @@ class CropHistoryQueue final {
 public:
     static bool GetRequestsSame(const CropEditRequest& a,const CropEditRequest& b);
     void ForgetOutcome(CropRequestId requestId) noexcept;
-    CropEditAdmission StartRequest(CropHistory& history, CropEditRequest request);
+    CropEditAdmission StartRequest(CropHistory& history, CropEditRequest request, bool discardDraft = false);
     std::optional<CropEditOutcome> GetOutcome(CropRequestId requestId) const;
     std::optional<CropNodeSnapshot> GetNode(const CropHistory& history,CropNodeId nodeId) const;
     CropHistory::Stage BuildNext(const CropHistory& history) const;
@@ -27,6 +27,7 @@ private:
         std::optional<CropNodeSnapshot> reserved;
         std::uint64_t admissionOrder = 0;
         bool hadPendingDependency = false;
+        bool discardDraft = false;
     };
     void SetRequestedHead(CropHistory& history) const noexcept;
     void ClearExpired();

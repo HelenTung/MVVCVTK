@@ -197,17 +197,21 @@ private:
 // 裁切段重试：只做指数退避（100 ms→2 s），不判失败、不中止；
 // 长时间等待只在状态栏提示已等待时长。
 struct CropRetryGate final {
+    explicit CropRetryGate(std::function<bool()> current) : isCurrent(std::move(current)) {}
+    const std::function<bool()> isCurrent;
     int tries = 0;
     qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
 };
 void ScheduleCropRetry(QObject* owner, ModulePanel* panel, const std::shared_ptr<CropRetryGate>& gate,
     const std::shared_ptr<std::function<void()>>& retry, const std::function<void(qint64)>& notifyWaiting)
 {
-    if (!owner || !gate || !retry) return;
+    if (!owner || !gate || !retry || !gate->isCurrent()) return;
     const int delay = std::min(2000, 100 << std::min(gate->tries, 4));
     ++gate->tries;
-    QTimer::singleShot(delay, owner, [panel, gate, retry, notifyWaiting] {
-        if (panel) panel->Observe();
+    QTimer::singleShot(delay, owner, [panel=QPointer<ModulePanel>(panel), gate, retry, notifyWaiting] {
+        if (!panel || !gate->isCurrent()) return;
+        panel->Observe();
+        if (!gate->isCurrent()) return;
         if (notifyWaiting) notifyWaiting(QDateTime::currentMSecsSinceEpoch() - gate->startedMs);
         (*retry)();
     });
@@ -393,6 +397,18 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     m_poseCommitted = Identity4();
     m_poseTarget = Identity4();
     setObjectName("prototypePage_" + m_spec.id);
+    if (m_spec.id == "crop" && m_panel) {
+        m_panel->onCropDocumentStopping = [page=QPointer<PrototypePage>(this)] {
+            if (page) page->InvalidateCropIntent(true);
+        };
+        m_panel->onCropDocumentStopped = [page=QPointer<PrototypePage>(this)](const QString& document) {
+            if (page && page->m_cropDraft && page->m_cropDraft->document == document)
+                page->m_cropDraft.reset();
+        };
+        m_panel->onCropToolsExited = [page=QPointer<PrototypePage>(this)] {
+            if (page) page->OnCropToolsExited();
+        };
+    }
     m_outer = new QVBoxLayout(this);
     // 原型 .page padding: 8px 10px；右参数栏逻辑宽 384。
     m_outer->setContentsMargins(10, 8, 10, 8);
@@ -2549,22 +2565,18 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             const bool modeField = field.id == "crop-shape" || field.id == "crop-keep";
             if (!CropInputsReady()) {
                 // 取消勾选 = 中性态：结束工具并清理本次未确认预览，已确认结果保留。
-                if (m_cropEntered || !m_cropPreviewNode.isEmpty() || m_cropPreviewing) CancelCropPreview();
+                if (m_cropEntered || m_cropDraft || m_cropPreviewing) CancelCropPreview();
                 else InvalidateCropStage();
-            } else if (modeField) {
-                // 勾选/切换：先结束当前工具与草稿，再防抖重建预览。
+            } else {
+                // 只有真实字段提交重新建立编辑意图。形状切换只下线旧工具。
                 m_cropEntered = true;
-                m_cropCancelRequested = false;
                 m_cropPreviewReady = false;
                 m_cropConfirmed = false;
-                if (m_panel) {
-                    try { m_panel->SendAction("Exit", QJsonObject{}); } catch (const std::exception&) {}
+                if (modeField && m_panel) {
+                    try { m_panel->SendAction("Exit", {{"keepPageIntent",true}}); } catch (const std::exception&) {}
                 }
                 ScheduleCropPreview();
-            } else if (m_cropEntered) {
-                ScheduleCropPreview();
-            } else {
-                InvalidateCropStage();
+                UpdateFooterState();
             }
         }
         // 盒形 3×3 表与非盒形向量共用同一组规范字段；切换形状后重新投影一次。
@@ -3673,7 +3685,7 @@ void PrototypePage::UpdateFooterState()
                 : (m_cropPreviewReady ? QString() : QStringLiteral("正在生成预览，稍后自动启用。")));
         }
         if (auto* item = m_footerButtons.value("crop-cancel"))
-            item->setEnabled(!m_cropConfirming);
+            item->setEnabled(true);
     }
     // 零件编辑：预览候选就绪后才允许应用；切工具/改参数会重新置为未就绪。
     if (m_spec.id == "part") {
@@ -4093,20 +4105,29 @@ bool PrototypePage::CropInputsReady() const
     return !m_values.value("crop-shape").toString().isEmpty()
         && !m_values.value("crop-keep").toString().isEmpty();
 }
-void PrototypePage::ResetCropTracking()
+void PrototypePage::InvalidateCropIntent(bool stopWarmup)
 {
     if (m_cropAutoTimer) m_cropAutoTimer->stop();
-    ++m_cropPreviewGeneration;
+    if (stopWarmup) {
+        // Closing a document ends this page's background Start chain. A later
+        // explicit preview can still Start a new document on the same input.
+        m_cropWarmed = true;
+        m_cropWarmDone = true;
+    }
+    m_cropDiscardThrough = m_cropPreviewGeneration++;
     m_cropEntered = false;
-    m_cropCancelRequested = true;
-    m_cropHasPublishedBase = false;
-    m_cropPreviewNode.clear();
-    m_cropParentNode.clear();
+    m_cropPreviewWarmPending = false;
     m_cropPreviewing = false;
     m_cropPreviewReady = false;
     m_cropConfirming = false;
     m_cropConfirmed = false;
     UpdateFooterState();
+}
+void PrototypePage::ResetCropTracking(bool stopWarmup)
+{
+    InvalidateCropIntent(stopWarmup);
+    m_cropInputSourceOutput.clear();
+    m_cropDraft.reset();
 }
 void PrototypePage::ScheduleCropPreview()
 {
@@ -4114,6 +4135,7 @@ void PrototypePage::ScheduleCropPreview()
     // 页面参数连续变化时只保留最后一次：250 ms 防抖，避免每敲一位就追加历史。
     if (!m_cropAutoTimer) {
         m_cropAutoTimer = new QTimer(this);
+        m_cropAutoTimer->setObjectName("crop-auto-preview-timer");
         m_cropAutoTimer->setSingleShot(true);
         m_cropAutoTimer->setInterval(250);
         connect(m_cropAutoTimer, &QTimer::timeout, this, [this] { OnCropAutoPreview(); });
@@ -4122,61 +4144,86 @@ void PrototypePage::ScheduleCropPreview()
 }
 void PrototypePage::OnCropAutoPreview()
 {
-    if (m_spec.id != "crop" || !m_panel || !m_cropEntered || !CropInputsReady()) return;
+    if (m_spec.id != "crop" || !m_panel || !m_cropEntered || !CropInputsReady()
+        || m_panel->GetContext().workflow.GetIsClosing()) return;
     // 预览链进行中：等它结束再按最新参数重建，不并发追加历史。
-    if (m_cropPreviewing || m_cropConfirming) { ScheduleCropPreview(); return; }
-    if (m_cropPreviewNode.isEmpty()) { SendCropPreview(); return; }
-    // 先删除本次未确认预览，回到同一父节点后重新追加；已确认节点不在此跟踪范围。
-    const auto previous = m_cropPreviewNode;
-    m_cropPreviewNode.clear();
-    m_cropPreviewing = true;
+    if (m_cropPreviewing || m_cropConfirming || m_cropAppendPending || m_cropDiscarding) {
+        ScheduleCropPreview();
+        return;
+    }
+    SendCropPreview();
+}
+bool PrototypePage::DiscardCropPreview(bool rebuild)
+{
+    if (!m_panel || !m_cropDraft || m_cropDiscarding) return false;
+    const auto draft = *m_cropDraft;
+    const auto generation = m_cropPreviewGeneration;
+    m_cropDiscarding = true;
+    m_cropPreviewReady = false;
     UpdateFooterState();
     try {
-        m_panel->SendAction("PruneSubtree", QJsonObject{{"nodeId", previous}},
-            [this](const QString& status, const QJsonObject& result) {
-                m_cropPreviewing = false;
-                if (status != "Succeeded" && status != "Observed") {
-                    const auto message = result.value("message").toString();
-                    SetStatus(message.isEmpty() ? QStringLiteral("清理上一次裁切预览失败") : message, true);
+        m_panel->SendAction("DiscardPreview", {{"documentId",draft.document},{"nodeId",draft.node}},
+            [page=QPointer<PrototypePage>(this),draft,generation,rebuild](const QString& status, const QJsonObject& result) {
+                if (!page) return;
+                page->m_cropDiscarding = false;
+                const auto& tracked = page->m_cropDraft;
+                if (!tracked || tracked->document != draft.document || tracked->node != draft.node
+                    || tracked->generation != draft.generation) {
+                    page->UpdateFooterState();
+                    return;
                 }
-                if (m_cropEntered && CropInputsReady()) SendCropPreview();
-                else UpdateFooterState();
+                if (status != "Succeeded") {
+                    if (page->m_cropAutoTimer) page->m_cropAutoTimer->stop();
+                    page->m_cropConfirming = false;
+                    const auto message = result.value("message").toString();
+                    page->SetStatus(message.isEmpty() ? QStringLiteral("清理上一次裁切预览失败，请重试。") : message, true);
+                    page->UpdateFooterState();
+                    return;
+                }
+                page->m_cropDraft.reset();
+                page->UpdateFooterState();
+                if (rebuild && generation == page->m_cropPreviewGeneration && page->m_cropEntered
+                    && page->isVisible() && page->CropInputsReady()) {
+                    if (page->m_cropAutoTimer) page->m_cropAutoTimer->stop();
+                    page->SendCropPreview();
+                }
             });
+        return true;
     } catch (const std::exception& error) {
-        m_cropPreviewing = false;
+        m_cropDiscarding = false;
+        m_cropConfirming = false;
+        if (m_cropAutoTimer) m_cropAutoTimer->stop();
         SetStatus(QString::fromUtf8(error.what()), true);
+        UpdateFooterState();
+        return false;
     }
+}
+void PrototypePage::OnCropToolsExited()
+{
+    InvalidateCropIntent(true);
+    DiscardCropPreview(false);
 }
 void PrototypePage::CancelCropPreview()
 {
-    if (m_cropAutoTimer) m_cropAutoTimer->stop();
-    ++m_cropPreviewGeneration;
-    m_cropEntered = false;
-    m_cropCancelRequested = true;
-    m_cropPreviewing = false;
-    m_cropPreviewReady = false;
-    m_cropConfirming = false;
-    m_cropConfirmed = false;
-    m_cropParentNode.clear();
-    const auto preview = m_cropPreviewNode;
-    m_cropPreviewNode.clear();
-    UpdateFooterState();
+    InvalidateCropIntent(true);
     if (!m_panel) return;
-    // 先结束交互工具；随后只清理本次未确认预览节点，已确认节点与结果保留。
-    const auto prune = [this](const QString& node) {
-        if (node.isEmpty() || !m_panel) return;
-        try { m_panel->SendAction("PruneSubtree", QJsonObject{{"nodeId", node}}); }
-        catch (const std::exception&) {}
-    };
     try {
-        m_panel->SendAction("Exit", QJsonObject{}, [prune, preview](const QString&, const QJsonObject&) { prune(preview); });
-    } catch (const std::exception&) {
-        prune(preview);
+        m_panel->SendAction("Exit", {{"keepPageIntent",true},{"cancelOpening",true}});
+        DiscardCropPreview(false);
+    } catch (const std::exception& error) {
+        SetStatus(QString::fromUtf8(error.what()), true);
     }
 }
 bool PrototypePage::SendCropPreview()
 {
-    if (!m_panel) return false;
+    if (!m_panel || m_cropPreviewing || m_cropAppendPending || m_cropDiscarding
+        || m_panel->GetContext().workflow.GetIsClosing()) return false;
+    if (m_cropDraft) {
+        m_panel->Observe();
+        if (m_cropDraft && m_cropDraft->document != m_panel->GetObservedState()["documentId"].toString())
+            m_cropDraft.reset();
+        if (m_cropDraft) return DiscardCropPreview(true);
+    }
     // 预热未完成时用户点了预览：把这次点击排到预热之后，按钮始终可点，
     // 预热本身只是后台优化，失败也会在放弃时立即放行。
     if (GetPageId() == "crop" && !m_cropWarmDone) {
@@ -4304,10 +4351,8 @@ bool PrototypePage::SendCropPreview()
     matrix.append(0.0);
     matrix.append(1.0);
     QJsonArray axis{rotation[2], rotation[5], rotation[8]};
-    // 首次从 Root 追加；已有确认结果时在上一次已应用节点上继续（Applied 由适配层解析）。
-    if (m_cropParentNode.isEmpty())
-        m_cropParentNode = m_cropHasPublishedBase ? QStringLiteral("Applied") : QStringLiteral("Root");
-    QJsonObject exact{{"parentNodeId", m_cropParentNode}, {"shape", shape}, {"removalMode", removal},
+    // 页面参数和 3D 控件共用文档选定的输入，每次在该输入上重算。
+    QJsonObject exact{{"parentNodeId", "Input"}, {"pageDraft", true}, {"shape", shape}, {"removalMode", removal},
         {"matrix", matrix}, {"center", center}, {"axis", axis},
         {"radius", shape == "Sphere" || shape == "Cylinder" ? radius : 1.0},
         {"height", shape == "Cylinder" ? height : 1.0}};
@@ -4319,7 +4364,6 @@ bool PrototypePage::SendCropPreview()
     // 预览：先确保裁剪文档存在（Start 内部按源修订重建），再追加精确操作生成历史节点。
     // Start/AppendExact 在视图收口期间会被拒绝（“请等待当前操作与视图完成”）；保持按钮
     // 置灰并自动重试，避免把一次“未就绪”当成终态。
-    if (m_cropPreviewing) return false;
     m_cropPreviewing = true;
     // 预览链总耗时（点击→文档→追加→提交完成）按阶段输出，定位首次预览的冷启动开销。
     auto previewClock = std::make_shared<QElapsedTimer>();
@@ -4333,14 +4377,17 @@ bool PrototypePage::SendCropPreview()
         m_cropPreviewing = false;
         UpdateFooterState();
     };
-    auto startGate = std::make_shared<CropRetryGate>();
+    auto startGate = std::make_shared<CropRetryGate>([page=QPointer<PrototypePage>(this),generation] {
+        return page && page->m_panel && page->m_cropPreviewGeneration == generation && page->m_cropPreviewing
+            && !page->m_panel->GetContext().workflow.GetIsClosing();
+    });
     auto tryStart = std::make_shared<std::function<void()>>();
     *tryStart = [this, shape, removal, exact, generation, startGate, tryStart, busy, stopPreview, previewClock] {
-        if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
+        if (!startGate->isCurrent()) return;
         try {
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
                 [this, exact, generation, startGate, tryStart, busy, stopPreview, previewClock](const QString& status, const QJsonObject& result) {
-                if (generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
+                if (!startGate->isCurrent()) return;
                 std::cout<<"CROP_START status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()
                          <<" failureReason="<<result.value("failureReason").toInt()
@@ -4358,23 +4405,33 @@ bool PrototypePage::SendCropPreview()
                     return;
                 }
                 if (!m_panel) return;
-                auto appendGate = std::make_shared<CropRetryGate>();
+                auto appendGate = std::make_shared<CropRetryGate>(startGate->isCurrent);
                 auto tryAppend = std::make_shared<std::function<void()>>();
                 *tryAppend = [this, exact, generation, appendGate, tryAppend, busy, stopPreview, previewClock] {
-                    if (!m_panel || generation != m_cropPreviewGeneration || !m_cropPreviewing) return;
+                    if (!appendGate->isCurrent()) return;
                     try {
+                        const QPointer<PrototypePage> page(this);
+                        m_panel->Observe();
+                        const auto document = m_panel->GetObservedState()["documentId"].toString();
+                        m_cropAppendPending = true;
                         m_panel->SendAction("AppendExact", exact,
-                            [this, generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
+                            [this, page, document, generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
+                            if (!page) return;
+                            m_cropAppendPending = false;
                             const auto appendedNode = appendResult.value("nodeId").toString();
-                            // 取消可能发生在追加在途：代次已失效时仍要清理本次刚生成的预览节点。
+                            // 追加终态可能晚于退出。只清理原文档中这次追加的节点。
                             if (generation != m_cropPreviewGeneration) {
-                                if (m_cropCancelRequested && !appendedNode.isEmpty() && m_panel) {
-                                    try { m_panel->SendAction("PruneSubtree", QJsonObject{{"nodeId", appendedNode}}); }
-                                    catch (const std::exception&) {}
+                                if (generation <= m_cropDiscardThrough && appendStatus == "Succeeded" && !appendedNode.isEmpty() && m_panel) {
+                                    m_panel->Observe();
+                                    if (document == m_panel->GetObservedState()["documentId"].toString()) {
+                                        m_cropDraft = CropDraft{document, appendedNode, generation};
+                                        DiscardCropPreview(false);
+                                    }
                                 }
+                                UpdateFooterState();
                                 return;
                             }
-                            if (!m_cropPreviewing) return;
+                            if (!appendGate->isCurrent()) return;
                             std::cout<<"CROP_APPEND_DONE status="<<appendStatus.toStdString()
                                      <<" ms="<<previewClock->elapsed()<<'\n';
                             if (appendStatus != "Succeeded") {
@@ -4393,14 +4450,14 @@ bool PrototypePage::SendCropPreview()
                                 SetStatus(message.isEmpty() ? QStringLiteral("精确裁切预览失败") : message, true);
                                 return;
                             }
-                            m_cropPreviewNode = appendedNode;
-                            m_cropCancelRequested = false;
+                            m_cropDraft = CropDraft{document, appendedNode, generation};
                             m_cropPreviewing = false;
                             m_cropPreviewReady = true;
                             m_cropConfirmed = false;
                             UpdateFooterState();
                         });
                     } catch (const std::exception& error) {
+                        m_cropAppendPending = false;
                         stopPreview();
                         SetStatus(QString::fromUtf8(error.what()), true);
                     }
@@ -4431,11 +4488,15 @@ void PrototypePage::SendCropConfirm()
     // 自动重试，避免把一次“未就绪”当成终态。
     m_cropConfirming = true;
     UpdateFooterState();
-    auto finishGate = std::make_shared<CropRetryGate>();
+    const auto discardThrough = m_cropDiscardThrough;
+    auto finishGate = std::make_shared<CropRetryGate>([page=QPointer<PrototypePage>(this),discardThrough] {
+        return page && page->m_panel && page->m_cropConfirming && page->m_cropDiscardThrough == discardThrough
+            && !page->m_panel->GetContext().workflow.GetIsClosing();
+    });
     auto tryFinish = std::make_shared<std::function<void()>>();
     auto refreshTries = std::make_shared<int>(0);
     *tryFinish = [this, finishGate, tryFinish, refreshTries] {
-        if (!m_panel) { m_cropConfirming = false; UpdateFooterState(); return; }
+        if (!finishGate->isCurrent()) return;
         if (!m_cropPreviewReady) {
             // 确认等待期间参数/换源刷新会清掉预览态（InvalidateCropStage）。若在这里
             // 静默返回，确认链中断且 crop-build 永久不可用；重新预览后继续确认。
@@ -4454,6 +4515,7 @@ void PrototypePage::SendCropConfirm()
             return;
         }
         m_panel->SendAction("FinishEditing", {}, [this, finishGate, tryFinish](const QString& status, const QJsonObject& result) {
+            if (!finishGate->isCurrent()) return;
             std::cout<<"CROP confirm finish status="<<status.toStdString()
                      <<" message="<<result.value("message").toString().toStdString()<<'\n';
             if (status != "PreviewConfirmed") {
@@ -4472,10 +4534,10 @@ void PrototypePage::SendCropConfirm()
             if (!m_panel) return;
             // FinishEditing 之后视图/交互仍在收口；BuildResult 会以“请等待当前操作与视图完成”拒绝，
             // 按指数退避重试，直到工作流空闲或发布成功；无进展超过阈值才判超时。
-            auto buildGate = std::make_shared<CropRetryGate>();
+            auto buildGate = std::make_shared<CropRetryGate>(finishGate->isCurrent);
             auto tryBuild = std::make_shared<std::function<void()>>();
             *tryBuild = [this, buildGate, tryBuild] {
-                if (!m_panel) return;
+                if (!buildGate->isCurrent()) return;
                 try {
                     // 使用页面收集的参数：crop-region 等只绑定在 BuildResult 的字段必须经
                     // Collect 叠加到面板默认值（nodeId）上，不能直接读面板参数。
@@ -4488,15 +4550,14 @@ void PrototypePage::SendCropConfirm()
                     }
                     m_panel->SendAction("BuildResult", buildParams,
                         [this, buildGate, tryBuild](const QString& buildStatus, const QJsonObject& buildResult) {
+                        if (!buildGate->isCurrent()) return;
                         std::cout<<"CROP build status="<<buildStatus.toStdString()
                                  <<" message="<<buildResult.value("message").toString().toStdString()<<'\n';
                         if (buildStatus == "Published") {
                             m_cropConfirmed = true;
                             m_cropConfirming = false;
-                            // 本次预览已转为确认节点：后续追加改在上一次已应用节点上继续。
-                            m_cropHasPublishedBase = true;
-                            m_cropPreviewNode.clear();
-                            m_cropParentNode.clear();
+                            // 发布结果不改变文档选定的裁切输入。
+                            m_cropDraft.reset();
                             UpdateFooterState();
                             return;
                         }
@@ -4642,7 +4703,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         ResetPoseDraft();
         return;
     }
-    if (button.id == "crop-preview") { SendCropPreview(); return; }
+    if (button.id == "crop-preview") { m_cropEntered = true; SendCropPreview(); return; }
     if (button.id == "crop-build") { SendCropConfirm(); return; }
     if (button.id == "crop-save-roi") { SendCropSaveRoi(); return; }
     if (button.id == "roi-save-edit") { SaveRoiEdit(); return; }
@@ -7059,7 +7120,7 @@ bool PrototypePage::IsPageActionEnabled(const QString& id) const
     if (id == "roi-run") return !m_roiOperationPending;
     if (id == "crop-confirm")
         return CropInputsReady() && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming;
-    if (id == "crop-cancel") return !m_cropConfirming;
+    if (id == "crop-cancel") return true;
     if (id == "crop-preview") return CropInputsReady() && !m_cropPreviewing;
     if (id == "crop-build")
         return CropInputsReady() && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming;
@@ -8512,7 +8573,17 @@ void PrototypePage::Refresh()
     UpdateDynamicRanges();
     RefreshReferences();
     if (m_spec.id == "crop") {
-        // 裁切表格与批次/属性投影只读 observed/catalog，不因页面停留而写 Host。
+        const auto observed = m_panel->GetObservedState();
+        if (m_cropDraft && m_cropDraft->document != observed["documentId"].toString()) m_cropDraft.reset();
+        const auto inputSource = observed["inputSourceOutput"].toString();
+        if (inputSource != m_cropInputSourceOutput) {
+            m_cropInputSourceOutput = inputSource;
+            const bool hasDraft = m_cropPreviewing || m_cropDraft.has_value();
+            m_cropPreviewReady = false;
+            m_cropConfirmed = false;
+            if (hasDraft && m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
+            UpdateFooterState();
+        }
         RefreshCropGrid();
         RefreshCropProjection();
     }
@@ -8725,7 +8796,9 @@ void PrototypePage::LeaveRoiSession()
 void PrototypePage::hideEvent(QHideEvent* event)
 {
     // 离开裁切页：结束交互工具并清理本轮未确认预览；确认节点与历史结果保留。
-    if (m_spec.id == "crop" && m_cropEntered) CancelCropPreview();
+    if (m_spec.id == "crop" && (m_cropEntered || m_cropPreviewing || m_cropConfirming || m_cropPreviewWarmPending
+        || (m_cropWarmed && !m_cropWarmDone)))
+        CancelCropPreview();
     if (m_spec.id == "roi") LeaveRoiSession();
     QWidget::hideEvent(event);
 }
@@ -8743,16 +8816,19 @@ void PrototypePage::showEvent(QShowEvent* event)
         auto tries = std::make_shared<int>(0);
         auto tryWarm = std::make_shared<std::function<void()>>();
         *tryWarm = [this, tries, tryWarm] {
-            if (!m_panel || ++*tries > 60) {
+            if (m_cropWarmDone || !m_panel || m_panel->GetContext().workflow.GetIsClosing()) return;
+            if (!isVisible() || ++*tries > 60) {
                 // 放弃预热也要解除禁用，让预览走原有“创建失败再重试”的路径。
                 m_cropWarmDone = true;
                 UpdateFooterState();
                 return;
             }
             try {
+                const QPointer<PrototypePage> page(this);
                 m_panel->SendAction("Start",
-                    QJsonObject{{"shape", "Box"}, {"removalMode", "KeepInside"}},
-                    [this, tries, tryWarm](const QString& status, const QJsonObject& result) {
+                    QJsonObject{{"shape", "Box"}, {"removalMode", "KeepInside"}, {"prepareOnly", true}},
+                    [this, page, tries, tryWarm](const QString& status, const QJsonObject& result) {
+                        if (!page || m_cropWarmDone || !m_panel || m_panel->GetContext().workflow.GetIsClosing()) return;
                         std::cout << "CROP_WARM try=" << *tries << " status=" << status.toStdString()
                                   << " message=" << result.value("message").toString().toStdString()
                                   << '\n';

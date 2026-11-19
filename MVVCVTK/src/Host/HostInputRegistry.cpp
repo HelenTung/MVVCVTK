@@ -254,6 +254,7 @@ public:
         std::function<bool(std::string_view,const InteractionEvent&)> getIsActionAvailable;
         std::function<ActionTriggerResult(std::string_view,const ActionContext&)> onTrigger;
         std::function<bool(std::string_view)> getIsCaptureActive;
+        std::function<bool(const ActionContext&)> pendingCancel;
     };
 
     struct InstalledRoute final {
@@ -348,7 +349,8 @@ public:
 
     class InputPort final
         : public HostInputPort
-        , public FeatureInternal::HostTriggerDispositionPort {
+        , public FeatureInternal::HostTriggerDispositionPort
+        , public FeatureInternal::HostInputPendingCancelPort {
     public:
         explicit InputPort(Impl& owner) noexcept
             : m_owner(owner)
@@ -381,6 +383,15 @@ public:
         {
             return InteractionControllerAccess::SetBoundaryDisposition(
                 *m_owner.controller,context,disposition);
+        }
+        bool SetPendingCancelHandler(std::string_view id, std::function<bool(const ActionContext&)> handler) override
+        {
+            if (!m_owner.m_isStarted || m_owner.m_dispatchDepth || !handler) return false;
+            const auto found=std::find_if(m_owner.m_featureBindings.begin(),m_owner.m_featureBindings.end(),
+                [id](const auto& binding) {return binding->featureId==id;});
+            if (found==m_owner.m_featureBindings.end()) return false;
+            (*found)->pendingCancel = std::move(handler);
+            return true;
         }
         bool DetachInput(std::string_view featureId) override
         {
@@ -611,13 +622,25 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         if(id!="interaction.cancel")return ActionTriggerResult{};
         const auto p=weakOwner.lock();const auto d=p?p->m_directory.lock():nullptr;
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
-        if(!view||view->GetToolMode()==ToolMode::Navigation)return ActionTriggerResult{};
-        return MakeActionTriggerResult(
-            view->SetToolMode(ToolMode::Navigation)
-                ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
-            view->GetToolMode()==ToolMode::Navigation
-                ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
-            0);
+        if (!view) return ActionTriggerResult{};
+        if (view->GetToolMode() != ToolMode::Navigation) {
+            auto* fallback = dynamic_cast<InteractionInternal::ViewNavigationFallbackPort*>(view.get());
+            const bool accepted = fallback ? fallback->RequestNavigationFallback() : view->SetToolMode(ToolMode::Navigation);
+            return MakeActionTriggerResult(
+                accepted ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+                view->GetToolMode()==ToolMode::Navigation
+                    ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+                0);
+        }
+        if (c.area != InputArea::View || !InteractionControllerAccess::GetOwner(*p->controller,c.viewId).empty())
+            return ActionTriggerResult{};
+        const auto bindings = p->m_featureBindings;
+        for (const auto& binding : bindings) {
+            if (binding->pendingCancel && GetTargetMatched(binding->targets,c.viewId,r->role)
+                && binding->pendingCancel(c))
+                return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+        }
+        return ActionTriggerResult{};
     });
     InteractionControllerAccess::SetBindingsChanged(*controller,[weakOwner] {
         const auto owner=weakOwner.lock();if(!owner)return;

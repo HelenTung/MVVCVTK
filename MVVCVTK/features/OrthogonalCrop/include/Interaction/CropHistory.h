@@ -40,7 +40,8 @@ public:
     Stage BuildAppend(CropNodeId parent, CropOpItem operation, CropNodeId reservedId = 0) const;
     Stage BuildReplace(CropNodeId original, CropOpItem operation, CropNodeId reservedId = 0) const;
     Stage BuildSelection(CropNodeId nodeId) const;
-    Stage BuildPrune(const CropPruneRequest& request, bool isQueuedCommand = false) const;
+    Stage BuildPrune(const CropPruneRequest& request, bool isQueuedCommand = false,
+        bool allowDraftRootFallback = false) const;
     CropPruneImpact GetPruneImpact(const CropPruneRequest& request) const;
     bool GetStageReady(const Stage& stage) const noexcept;
     void SetCommit(Stage&& stage) noexcept;

@@ -16,6 +16,7 @@
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
 #include <vtkRenderer.h>
+#include <vtkPropCollection.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSmartPointer.h>
@@ -355,6 +356,57 @@ bool GetWidgetAndSiblingEdits() {
     return true;
 }
 
+bool GetWidgetInputSource()
+{
+    Fixture f;
+    if (!f.ready || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)) return false;
+    const auto root = f.bridge.GetHistory().rootNodeId;
+    const auto drag = [&](int pixels) -> CropNodeId {
+        if (!f.bridge.SwitchCropBox()) return 0;
+        f.window->Render();
+        const auto before = f.bridge.GetHistory().appliedHead;
+        if (!SendWidgetInput(f.renderer, f.interactor, pixels) || !Flush(f.bridge, f.window)) return 0;
+        const auto after = f.bridge.GetHistory().appliedHead;
+        return after == before ? 0 : after;
+    };
+    const auto getKept = [&](CropNodeId head) -> std::optional<bool> {
+        std::vector<CropOpItem> path;
+        for (auto node = f.bridge.GetNode(head); node && node->operation; node = f.bridge.GetNode(node->parentNodeId))
+            path.insert(path.begin(), *node->operation);
+        const auto table = CropAlgorithm::BuildPredicateTable(path, path.size());
+        if (!table.isSucceeded || !table.predicateTable) return {};
+        return CropAlgorithm::GetPointKept(*table.predicateTable, path.size(), {2.9f, 1.5f, 1.5f});
+    };
+    const auto narrow = drag(-24);
+    const auto wide = drag(8);
+    if (!Check(narrow && wide && getKept(narrow) == false && getKept(wide) == true
+        && f.bridge.GetNode(wide)->parentNodeId == root,
+        "widening the box did not recover a point removed by the previous preview")) return false;
+
+    CropResultRecord published;
+    published.resultId = CropHistory::CreateNodeId();
+    published.status = CropResultStatus::Published;
+    published.nodeId = narrow;
+    published.sourceRevision = f.input.data->self;
+    published.scopeId = f.data.CreateDataEntityId();
+    published.outputRevision = {f.data.CreateDataEntityId(), 1};
+    published.recipeRevision = {f.data.CreateDataEntityId(), 1};
+    if (!Check(!f.bridge.SetInputSource(published.outputRevision) && f.bridge.GetInputSourceNode() == root,
+        "an unpublished crop output became the input")) return false;
+    f.bridge.SetResults({published});
+    if (!f.bridge.SetInputSource(published.outputRevision)) return false;
+
+    const auto child = drag(12);
+    const auto sibling = drag(16);
+    if (!Check(child && sibling && f.bridge.GetNode(child)->parentNodeId == narrow
+        && f.bridge.GetNode(sibling)->parentNodeId == narrow && getKept(sibling) == false,
+        "the explicit crop input was lost or the previous child was applied twice")) return false;
+    if (!f.bridge.SetInputSource(std::nullopt)) return false;
+    const auto reset = drag(20);
+    return Check(reset && f.bridge.GetNode(reset)->parentNodeId == root && getKept(reset) == true,
+        "restoring the original input did not restore its full available range");
+}
+
 bool GetCurvedWidgetHistory() {
     for(const auto shape:{CropShape::Sphere,CropShape::Cylinder}) {
         Fixture f;if(!f.ready)return false;
@@ -409,6 +461,31 @@ bool GetBranchesAndFrozenBuilds() {
     return Check(cancelled&&f.bridge.GetHistory().totalNodeCount==count,"build cancellation destroyed history");
 }
 
+bool GetExitWithSourcePreview()
+{
+    Fixture f;
+    if (!f.ready) return false;
+    const auto baseline = f.renderer->GetViewProps()->GetNumberOfItems();
+    if (!f.bridge.SwitchCropBox()) return false;
+    f.window->Render();
+    const auto count = f.renderer->GetViewProps()->GetNumberOfItems();
+    if (!Check(count > baseline, "box ink never attached to the reference renderer")) return false;
+    auto prepared = f.bridge.BuildSourceCommit(f.bridge.GetHistory().rootNodeId, false);
+    if (!prepared || !f.bridge.GetSourceCommitReady(*prepared)) return false;
+    const auto dirty = f.service->dirtyCount;
+    const bool bindingsReleased = f.bridge.ClearBindings();
+    if (!Check(!bindingsReleased && f.bridge.ExitCrop() && !f.bridge.GetCropActive()
+        && f.renderer->GetViewProps()->GetNumberOfItems() == baseline && f.service->dirtyCount > dirty
+        && f.bridge.GetSourceCommitReady(*prepared),
+        "a staged source commit blocked removal of the box and all its renderer props")) return false;
+    prepared.reset();
+    if (!f.bridge.StartView(f.view) || !f.bridge.SwitchCropPlane()) return false;
+    f.window->Render();
+    return Check(f.renderer->GetViewProps()->GetNumberOfItems() > baseline && f.bridge.ExitCrop()
+        && f.renderer->GetViewProps()->GetNumberOfItems() == baseline,
+        "plane X-ray props survived Exit after reentry");
+}
+
 bool GetExitAndRebind() {
     Fixture f;if(!f.ready||!f.bridge.SwitchCropBox()||!f.bridge.SetCropMode(CropRemovalMode::KeepInside))return false;
     if(!SendWidgetInput(f.renderer,f.interactor))return false;
@@ -455,14 +532,15 @@ bool GetQueuedModesAndLag() {
         &&f.bridge.GetNode(original)->operation->removalMode==CropRemovalMode::KeepInside&&!f.service->GetIsInteracting(),
         "queued modes were collapsed or mutated"))return false;
     if(!SendWidgetInput(f.renderer,f.interactor)||!Flush(f.bridge,f.window))return false;
-    return Check(f.bridge.GetNode(f.bridge.GetHistory().appliedHead)->parentNodeId==kept,
-        "next release used a stale mode replacement parent");
+    return Check(f.bridge.GetNode(f.bridge.GetHistory().appliedHead)->parentNodeId==f.bridge.GetHistory().rootNodeId,
+        "next release used the last mode preview as its input");
 }
 
 bool GetShapeSequenceAndRoot() {
     Fixture f;if(!f.ready||!f.bridge.SetCropMode(CropRemovalMode::KeepInside))return false;
     const std::array<bool,8> planes={true,true,false,false,true,false,true,false};
     std::vector<CropNodeId> nodes;
+    const auto root=f.bridge.GetHistory().rootNodeId;
     for(std::size_t index=0;index<planes.size();++index) {
         if(!(planes[index]?f.bridge.SwitchCropPlane():f.bridge.SwitchCropBox()))return false;
         f.window->Render();
@@ -474,19 +552,20 @@ bool GetShapeSequenceAndRoot() {
                 <<" requested="<<f.bridge.GetHistory().requestedHead<<" applied="<<f.bridge.GetHistory().appliedHead<<'\n';
             return false;
         }
-        if(!Check(f.bridge.GetNode(nodes.back())->operation->geometryType==(planes[index]?CropShape::Plane:CropShape::Box),
-            "mixed widget sequence lost shape ordering"))return false;
+        const auto node=f.bridge.GetNode(nodes.back());
+        if(!Check(node && node->parentNodeId == root && node->operation->geometryType==(planes[index]?CropShape::Plane:CropShape::Box),
+            "mixed widget sequence changed the shape or chained a preview implicitly"))return false;
     }
-    for(std::size_t depth=8;depth>0;--depth)if(!f.bridge.PreviousCrop()||!Flush(f.bridge,f.window)
-        ||f.bridge.GetCropHistory().nodeCount!=depth-1)return Check(false,"undo to Root skipped a node");
-    const auto root=f.bridge.GetHistory().rootNodeId;const auto zeroRevision=f.service->GetEffectStateInternal().activeRevision;
+    if (!f.bridge.PreviousCrop() || !Flush(f.bridge,f.window) || f.bridge.GetHistory().appliedHead != root)
+        return Check(false, "undo did not return to the common input");
+    const auto zeroRevision=f.service->GetEffectStateInternal().activeRevision;
     if(!f.bridge.ExitCrop()||!f.bridge.StartView(f.view)||!f.bridge.SwitchCropPlane()
         ||!f.bridge.SetCropMode(CropRemovalMode::KeepInside))return false;
     f.window->Render();
     if(!SendPlaneInput(f.renderer,f.interactor,18)||!Flush(f.bridge,f.window))return false;
     if(!Check(f.bridge.GetHistory().totalNodeCount==10&&f.bridge.GetNode(nodes.back()).has_value()
         &&f.bridge.GetNode(f.bridge.GetHistory().appliedHead)->parentNodeId==root
-        &&f.service->GetEffectStateInternal().activeRevision>zeroRevision,"Root append deleted eight-node redo branch"))return false;
+        &&f.service->GetEffectStateInternal().activeRevision>zeroRevision,"Root append deleted prior sibling branches"))return false;
     // 无有效移动、尚未 Released 的拖拽在 Exit 时不能进入命令队列。
     if(!f.bridge.SwitchCropBox())return false;f.window->Render();
     const auto count=f.bridge.GetHistory().totalNodeCount;
@@ -533,6 +612,63 @@ bool GetPruneAndMultiviewFailure() {
         &&f.service->dirtyCount==dirty1+1&&second->dirtyCount==dirty2+1
         &&f.bridge.GetOutcome(accepted.requestId)->prune.deletedCount==1,
         "all-View Root fallback/prune commit failed");
+}
+
+bool GetDiscardPublishedRootDraft()
+{
+    Fixture f;
+    if (!f.ready) return false;
+    const auto root = f.bridge.GetHistory().rootNodeId;
+    const auto published = Append(f.bridge, root);
+    if (!published || !Flush(f.bridge, f.window)) return false;
+    CropResultRecord result;
+    result.resultId = CropHistory::CreateNodeId();
+    result.status = CropResultStatus::Published;
+    result.nodeId = published.nodeId;
+    result.sourceRevision = f.input.data->self;
+    result.scopeId = f.data.CreateDataEntityId();
+    result.outputRevision = {f.data.CreateDataEntityId(), 1};
+    result.recipeRevision = {f.data.CreateDataEntityId(), 1};
+    f.bridge.SetResults({result});
+    auto edit = Request(f.bridge, CropEditKind::Append, root);
+    edit.operation.geometryType = CropShape::Plane;
+    edit.operation.planeNormalInInputModel = {1,0,0};
+    edit.operation.planeCenterInInputModel = {0.3,0,0};
+    const auto draft = f.bridge.SendRequest(edit, false, true);
+    if (!draft || !Flush(f.bridge, f.window)) return false;
+    const auto renderUntil = [&](CropNodeId node) {
+        f.window->Render();
+        for (int poll = 0; poll < 1000; ++poll) {
+            RenderFrameLifetime::PollAll();
+            if (f.bridge.GetHistory().renderedHead == node) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    const std::array<double,3> sample{0.25,0,0};
+    if (!Check(renderUntil(draft.nodeId) && !f.service->GetPointVisible(sample),
+        "the draft never clipped the witness point")) return false;
+    if (!f.bridge.SwitchCropBox() || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)
+        || !SendWidgetInput(f.renderer, f.interactor)) return false;
+    const auto widget = f.bridge.GetHistory().requestedHead;
+    if (!Check(widget && widget != draft.nodeId && f.bridge.GetShaderTickNeeded(),
+        "the VTK widget release did not queue a sibling draft")) return false;
+    if (!f.bridge.ExitCrop() || !Flush(f.bridge, f.window)) return false;
+    auto discard = Request(f.bridge, CropEditKind::Prune, 0);
+    discard.prune.nodeIds = f.bridge.GetDraftNodes(draft.nodeId);
+    if (!Check(discard.prune.nodeIds == std::vector<CropNodeId>{draft.nodeId, widget},
+        "queued widget draft lost page ownership after Exit")) return false;
+    discard.prune.fallback = CropPruneFallback::NearestSurvivingAncestor;
+    if (!Check(f.bridge.SendRequest(discard).failureReason == CropFailure::ReturnToSourceRequired,
+        "ordinary bridge prune allowed a silent Root fallback")) return false;
+    const auto admitted = f.bridge.SendRequest(discard, true);
+    if (!admitted || !Flush(f.bridge, f.window) || !renderUntil(root)) return false;
+    const auto history = f.bridge.GetHistory();
+    return Check(history.appliedHead == root && history.renderedHead == root
+        && f.service->GetPointVisible(sample) && !f.bridge.GetCropActive()
+        && !f.bridge.GetNode(draft.nodeId) && !f.bridge.GetNode(widget) && f.bridge.GetNode(published.nodeId).has_value()
+        && history.results.size() == 1 && history.results.front().outputRevision == result.outputRevision,
+        "discard failed to present uncropped input while retaining the published result");
 }
 
 bool GetActualRenderedHead() {
@@ -825,12 +961,15 @@ int CropBridgeSuite::GetFailCount() const
     const auto run=[&](bool result,const char* name){if(!result){std::cerr<<"Bridge scenario failed: "<<name<<'\n';++failures;}};
     run(GetInputCancelRetry(),"原生输入取消重试");
     run(GetWidgetAndSiblingEdits(),"widget edits and sibling replacement");
+    run(GetWidgetInputSource(),"widened box and explicitly selected crop input");
+    run(GetExitWithSourcePreview(),"renderer cleanup while source preview owns the effects");
     run(GetCurvedWidgetHistory(),"curved widgets and immutable history");
     run(GetBranchesAndFrozenBuilds(),"branches and fixed Root materialization");
     run(GetExitAndRebind(),"Exit, reentry and transactional target replacement");
     run(GetQueuedModesAndLag(),"pending release and every queued mode");
     run(GetShapeSequenceAndRoot(),"mixed shape sequence and Root redo preservation");
     run(GetPruneAndMultiviewFailure(),"protected prune and required View failure");
+    run(GetDiscardPublishedRootDraft(),"published Root sibling discard and uncropped frame");
     run(GetActualRenderedHead(),"applied, back-buffer and GPU-rendered node identities");
     run(GetArchiveSourceValidation(),"archive source validation and runtime node mapping");
     run(GetSourcePreviewCommit(),"candidate source replay and no-fail adoption");

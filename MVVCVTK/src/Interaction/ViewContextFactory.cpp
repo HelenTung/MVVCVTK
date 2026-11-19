@@ -89,7 +89,7 @@ private:
 
 } // namespace
 
-class StdViewContext final : public AbstractViewContext {
+class StdViewContext final : public AbstractViewContext, public InteractionInternal::ViewNavigationFallbackPort {
 public:
     StdViewContext(InteractionPorts ports, bool isHostInjected,
         bool isHostDriven, const NavigationBindings* bindings);
@@ -126,6 +126,7 @@ public:
         return GetIsOwnerThread() && m_isAxesVisible;
     }
     bool SetToolMode(ToolMode mode) override;
+    bool RequestNavigationFallback() override;
     ToolMode GetToolMode() const override
     {
         return GetIsOwnerThread()
@@ -190,6 +191,8 @@ private:
     vtkSmartPointer<vtkPropPicker> m_picker;
     VizMode m_currentMode = VizMode::Volume;
     ToolMode m_toolMode = ToolMode::Navigation;
+    bool m_restoreNavigationPending = false;
+    bool m_canDeferNavigationFallback = false;
     NavigationBindings m_defaultBindings;
     const NavigationBindings* m_bindings = nullptr;
     InteractionRouter m_interactionRouter;
@@ -745,6 +748,17 @@ bool StdViewContext::SetOrientationAxesVisible(
     return true;
 }
 
+bool StdViewContext::RequestNavigationFallback()
+{
+    if (!GetIsOwnerThread() || !m_interactor || !m_ports.update) return false;
+    if (m_canDeferNavigationFallback) {
+        m_restoreNavigationPending = true;
+        return true;
+    }
+    if (m_isRoutingInput) return false;
+    return SetToolMode(ToolMode::Navigation);
+}
+
 bool StdViewContext::SetToolMode(const ToolMode mode)
 {
     if (!GetIsOwnerThread()
@@ -1223,15 +1237,29 @@ void StdViewContext::OnVTKEvent(
         ? RouterDispatchMode::Broadcast
         : RouterDispatchMode::FirstMatch;
     InteractionResult result;
+    bool restoreNavigation = false;
     try {
-        result = m_interactionRouter.Dispatch(
-            InteractionInternal::RouterEvent{event, routerKind}, dispatchMode);
+        // Only this dispatch can enqueue a reset. Drop it on unwind; a
+        // successful dispatch transfers the request to this event's cleanup.
+        struct ClearPending final {
+            bool& pending;
+            ~ClearPending() { pending = false; }
+        } clearPending{m_restoreNavigationPending};
+        {
+            const BooleanGuard canDefer(m_canDeferNavigationFallback);
+            result = m_interactionRouter.Dispatch(
+                InteractionInternal::RouterEvent{event, routerKind}, dispatchMode);
+        }
+        restoreNavigation = std::exchange(m_restoreNavigationPending, false);
     }
     catch (...) {
         result = {
             true,
             true,
             false };
+    }
+    if (restoreNavigation) {
+        result.isSucceeded = SetToolMode(ToolMode::Navigation) && result.isSucceeded;
     }
     if(const auto c=m_controller.lock())InteractionControllerAccess::SetKeyHandled(*c,event,result.isHandled);
     if (!routerKind && m_isSendingInput&&m_injectedEvent&&eventKind==m_injectedEvent->eventKind) {
