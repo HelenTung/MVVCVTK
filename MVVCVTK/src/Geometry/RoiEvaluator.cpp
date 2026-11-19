@@ -30,6 +30,22 @@ double Dot(const Point& a, const Point& b) noexcept
     return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
 }
 
+bool GetSliceCircleValid(const RoiPrimitive& primitive) noexcept
+{
+    const auto& frame=primitive.localToSource;
+    Point x{frame[0],frame[4],frame[8]},y{frame[1],frame[5],frame[9]};
+    const auto rx=std::hypot(x[0],x[1],x[2]),ry=std::hypot(y[0],y[1],y[2]);
+    const double radius=primitive.radius;
+    constexpr double tolerance=1e-9;
+    if(!std::isfinite(rx) || !std::isfinite(ry) || rx<=0. || ry<=0.
+        || std::abs(rx-ry)>tolerance*std::max(rx,ry)
+        || std::abs(rx-radius)>tolerance*std::max(rx,radius)
+        || std::abs(ry-radius)>tolerance*std::max(ry,radius))
+        return false;
+    for(int i=0;i<3;++i){x[i]/=rx;y[i]/=ry;}
+    return std::abs(Dot(x,y))<=tolerance;
+}
+
 Point GetEdgeIntersection(const Point& a,const Point& b,double distanceA,double distanceB) noexcept {
     // 共享边始终按同一端点顺序插值，使相邻三角形的交点可精确复用，不做近似焊接。
     const bool reverse=b<a;const auto& first=reverse?b:a;const auto& second=reverse?a:b;
@@ -891,7 +907,7 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
                         || ((p.shape==RoiShape::Contour || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || (p.shape==RoiShape::Brush && p.height>0)) && p.depth[0]==p.depth[1])) return RoiError::InvalidGeometry;
                     if (p.shape==RoiShape::EllipticCylinder) {
                         // Positive height marks a slice primitive. A positive radius additionally marks a circle.
-                        if (p.height<0. || p.radius<0. || (p.height==0. && p.radius!=0.))
+                        if (p.height<0. || p.radius<0. || (p.radius>0. && (p.height==0. || !GetSliceCircleValid(p))))
                             return RoiError::InvalidGeometry;
                     } else if (p.shape==RoiShape::Brush) {
                         if(p.height>0)for(int a=0;a<3;++a)for(int b=0;b<3;++b){double dot=0;for(int r=0;r<3;++r)dot+=p.localToSource[r*4+a]*p.localToSource[r*4+b];if(std::abs(dot-(a==b?1.:0.))>1e-9)return RoiError::InvalidGeometry;}

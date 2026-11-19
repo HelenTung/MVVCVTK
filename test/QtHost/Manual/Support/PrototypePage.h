@@ -204,7 +204,9 @@ public:
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
     void ApplyRoiPickedSeed(const QJsonObject& state);
-    void ApplyRoiDraftGeometry(const QJsonObject& geometry);
+    void ApplyRoiDraftGeometry(const QJsonObject& geometry, const QString& correctedField = QString());
+    void ApplyRoiBrushRadius(const QJsonValue& radius);
+    void LeaveRoiSession();
     // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。
     void SetRoiSelection(const QString& name, const QString& ref, int count);
     // 裁切页同源投影入口：72 从统一 SelectionContext/树胶水调用，参数栏不内嵌场景树。
@@ -442,6 +444,8 @@ private:
     bool m_roiOperationPending = false;
     // 当前选中的视图编辑工具（模块动作名）；空表示未进入绘制/控制点编辑。
     QString m_roiTool;
+    std::optional<double> m_roiObservedBrushRadius;
+    bool m_roiSessionDeparted = false;
     // 工具在新建页签建立、尚未提交的草稿；保存时直接 Commit，不再重复 Begin。
     bool m_roiToolDraft = false;
     bool m_roiShapePending = false;

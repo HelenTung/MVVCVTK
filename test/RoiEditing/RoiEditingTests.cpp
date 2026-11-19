@@ -2079,6 +2079,34 @@ void TestSliceHandlesAndDrawingGestures()
     Require(editor->GetState().draft->nodes.back().kind==RoiNodeKind::Difference
         && editor->GetState().selection==RoiSelectionMode::Intersect,"Shift erase leaked into subsequent strokes");
 
+    // A viewport radius change only configures the next brush stroke.
+    for(const auto mode:{RoiDrawingMode::SliceBrush,RoiDrawingMode::VisibleBrush}){
+        activate(mode,RoiSelectionMode::Intersect,brush);
+        const auto before=editor->GetState();
+        auto wheel=eventAt(mode==RoiDrawingMode::SliceBrush?*slice:*main,
+            {4.,4.,4.},InteractionEventKind::WheelForward);
+        Require(!host->binding.getIsActionAvailable("roi.brush.radius",wheel),"plain wheel was claimed by ROI");
+        wheel.isShiftDown=true;
+        auto other=wheel;
+        other.viewId=mode==RoiDrawingMode::SliceBrush?main->view.id:slice->view.id;
+        Require(!host->binding.getIsActionAvailable("roi.brush.radius",other),"brush claimed a wheel on another view class");
+        Require(host->binding.getIsActionAvailable("roi.brush.radius",wheel)
+            && host->binding.onAction("roi.brush.radius",wheel,{}).isPropagationStopped,
+            "shift wheel did not reach the active brush");
+        const auto increased=editor->GetState();
+        Require(increased.drawingBrushRadius && *increased.drawingBrushRadius>*before.drawingBrushRadius
+            && increased.preview==before.preview && increased.previewRevision==before.previewRevision
+            && increased.selection==before.selection && increased.undoCount==before.undoCount,
+            "radius adjustment edited the existing selection or stroke");
+        wheel.eventKind=InteractionEventKind::WheelBackward;
+        Require(host->binding.onAction("roi.brush.radius",wheel,{}).isHandled
+            && std::abs(editor->GetState().drawingBrushRadius.value()-.6)<1e-12,
+            "reverse wheel did not restore the brush radius");
+        Require(editor->SendRequest({RoiEditingAction::EndDrawing}).error==RoiError::None
+            && !host->binding.getIsActionAvailable("roi.brush.radius",wheel)
+            && !editor->GetState().drawingBrushRadius,"ended brush retained its wheel binding");
+    }
+
     for(const auto mode:{RoiDrawingMode::SliceContour,RoiDrawingMode::ProjectedContour}){
         begin({{RoiNodeKind::Empty}});
         activate(mode,RoiSelectionMode::Intersect);

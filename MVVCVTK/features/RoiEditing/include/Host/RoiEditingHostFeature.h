@@ -59,6 +59,7 @@ struct RoiEditingState final {
     std::vector<DataRevisionRef> visibleRois;
     std::optional<std::array<double,3>> pickedSeed;
     std::uint64_t pickedSeedRevision=0;
+    std::optional<double> drawingBrushRadius;
 };
 
 // Feature-private observation used only by the in-tree RoiEditing tests.

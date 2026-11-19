@@ -2781,6 +2781,37 @@ public:
             m_tool=m_drawToolStart;m_toolNodeIndex=m_drawToolIndexStart;(void)SetDefinition(m_drawStart);
         }
     }
+    std::optional<double> GetDrawingBrushRadius() const
+    {
+        if(!m_state.hasDraft || !m_drawing
+            || (*m_drawing!=RoiDrawingMode::SliceBrush && *m_drawing!=RoiDrawingMode::VisibleBrush))return {};
+        return m_drawingOptions.brushRadius.value_or(m_tool.shape==RoiShape::Brush && m_tool.radius>0.?m_tool.radius:1.);
+    }
+    bool CanAdjustBrushRadius(const InteractionEvent& event) const
+    {
+        if(!event.isShiftDown || event.isCtrlDown || event.isAltDown
+            || (event.eventKind!=InteractionEventKind::WheelForward && event.eventKind!=InteractionEventKind::WheelBackward)
+            || !GetDrawingBrushRadius() || !m_state.isVisible || m_state.isComputing || m_state.isSaving
+            || !GetLeaseReady(event.viewId))return false;
+        const auto view=std::find_if(m_bindings.begin(),m_bindings.end(),
+            [&](const auto& binding){return binding.viewId==event.viewId;});
+        if(view==m_bindings.end() || view->overlay->GetIsSlice()!=(*m_drawing==RoiDrawingMode::SliceBrush))return false;
+        const auto stamp=view->view->GetRenderInputStamp();
+        return stamp && stamp->dataRevision==m_request.definition.source;
+    }
+    InteractionResult AdjustBrushRadius(const InteractionEvent& event)
+    {
+        if(GetAccessError()!=RoiError::None || !CanAdjustBrushRadius(event))return {};
+        constexpr double step=1.1;
+        const auto current=*GetDrawingBrushRadius();
+        const auto next=event.eventKind==InteractionEventKind::WheelForward?current*step:current/step;
+        if(next>0. && std::isfinite(next) && next!=current){
+            // The active stroke keeps the radius captured at press time.
+            m_drawingOptions.brushRadius=next;
+            NotifyOwner(m_host);
+        }
+        return {true,true,true};
+    }
     InteractionResult OnInput(const InteractionEvent& event)
     {
         if(GetAccessError()!=RoiError::None || !m_state.hasDraft || !m_drawing)return {};
@@ -2960,8 +2991,7 @@ public:
             }else if(*m_drawing!=RoiDrawingMode::Seed){
                 m_drawPrimitive={};m_drawPrimitive.shape=planarShape?(*m_drawing==RoiDrawingMode::SliceRectangle?RoiShape::RoundedRectangle:RoiShape::EllipticCylinder):wantsSlice && *m_drawing==RoiDrawingMode::SliceContour?RoiShape::Contour:RoiShape::Brush;
                 if(m_drawPrimitive.shape==RoiShape::Brush)
-                    m_drawPrimitive.radius=m_drawingOptions.brushRadius.value_or(
-                        m_tool.shape==RoiShape::Brush && m_tool.radius>0.?m_tool.radius:1.);
+                    m_drawPrimitive.radius=*GetDrawingBrushRadius();
                 if(slice){auto normal=m_drawPlane.normal;vtkMath::Normalize(normal.data());std::array<double,3> u{},v{};vtkMath::Perpendiculars(normal.data(),u.data(),v.data(),0);
                     for(int r=0;r<3;++r){m_drawPrimitive.localToSource[r*4]=u[r];m_drawPrimitive.localToSource[r*4+1]=v[r];m_drawPrimitive.localToSource[r*4+2]=normal[r];m_drawPrimitive.localToSource[r*4+3]=m_drawPlane.origin[r];}
                     m_drawPrimitive.depth=m_drawingOptions.sliceDepth.value_or(m_tool.depth);
@@ -3274,6 +3304,14 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
         InteractionActionInfo draw;draw.actionId="roi.draw";draw.ownerId=binding.featureId;
         draw.bindings.push_back({"roi.draw.drag",{InputTriggerKind::Drag,InputMouseButton::Primary},true,{},binding.featureId,{InputTriggerKind::Drag}});
         binding.actions.push_back(std::move(draw));
+        InteractionActionInfo brushRadius;
+        brushRadius.actionId="roi.brush.radius";
+        brushRadius.ownerId=binding.featureId;
+        brushRadius.bindings.push_back({"roi.brush.radius.increase",{InputTriggerKind::WheelForward,InputMouseButton::None,1,6},
+            true,{},binding.featureId,{InputTriggerKind::WheelForward}});
+        brushRadius.bindings.push_back({"roi.brush.radius.decrease",{InputTriggerKind::WheelBackward,InputMouseButton::None,1,6},
+            true,{},binding.featureId,{InputTriggerKind::WheelBackward}});
+        binding.actions.push_back(std::move(brushRadius));
         InteractionActionInfo cancelPolygon;
         cancelPolygon.actionId="roi.polygon.cancel";cancelPolygon.ownerId=binding.featureId;
         cancelPolygon.bindings.push_back({"roi.polygon.cancel.press",{InputTriggerKind::PointerPress,InputMouseButton::Secondary},
@@ -3299,6 +3337,7 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
         binding.actions.push_back(std::move(control));
         binding.getIsActionAvailable=[weak](std::string_view id,const InteractionEvent& e){
             const auto f=weak.lock();if(!f)return false;
+            if(id=="roi.brush.radius")return f->m_impl->CanAdjustBrushRadius(e);
             if(id=="roi.control.edit"){
                 const auto& p=*f->m_impl;
                 if(!p.m_drawing || *p.m_drawing!=RoiDrawingMode::EditControlPoint)return false;
@@ -3335,6 +3374,7 @@ bool RoiEditingHostFeature::AttachHost(const HostFeatureContext& context)
         }
         binding.onAction=[weak](std::string_view action,const InteractionEvent& event,const std::optional<HostSemanticTarget>&){
             const auto f=weak.lock();if(!f)return InteractionResult{};
+            if(action=="roi.brush.radius")return f->m_impl->AdjustBrushRadius(event);
             if(action=="roi.box.edit")return f->m_impl->OnBoxInput(event);
             if(action=="roi.control.edit")return f->m_impl->OnControlInput(event);
             if(event.eventKind==InteractionEventKind::Cancel && f->m_impl->m_controlDragActive){
@@ -3787,6 +3827,7 @@ RoiEditingState RoiEditingHostFeature::GetState() const
     }
     auto state=m_impl->m_state;
     state.selection=m_impl->m_selection;
+    state.drawingBrushRadius=m_impl->GetDrawingBrushRadius();
     state.output=m_impl->m_operation?m_impl->m_operation->output:m_impl->m_request.action==RoiAction::Create?RoiOutputMode::CreateNew:RoiOutputMode::UpdateTarget;
     if(state.hasDraft && m_impl->m_toolNodeIndex<m_impl->m_request.definition.nodes.size()
         && m_impl->m_request.definition.nodes[m_impl->m_toolNodeIndex].kind==RoiNodeKind::Primitive

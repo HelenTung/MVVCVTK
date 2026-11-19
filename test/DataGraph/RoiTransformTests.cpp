@@ -310,6 +310,27 @@ void SliceEllipsePersistenceAndTransform()
         Check(source.service.SetRoi(invalid).error==RoiError::InvalidGeometry
             && source.store.GetDataGraph().commitId==before,"invalid slice ellipse markers were published");
     }
+    auto unequal=circle;
+    unequal.localToSource[5]=.75;
+    auto skewed=circle;
+    skewed.localToSource[1]=.9;
+    skewed.localToSource[5]=1.2; // Still 1.5 mm long, but no longer orthogonal.
+    auto wrongRadius=circle;
+    wrongRadius.radius=1.25;
+    const std::pair<RoiPrimitive,const char*> invalidCircles[]{
+        {unequal,"unequal circle semiaxes"},{skewed,"skewed circle semiaxes"},
+        {wrongRadius,"circle radius differs from frame"}};
+    for(const auto& invalid:invalidCircles){
+        RoiRequest request;
+        request.definition=Primitive(source.source,invalid.first);
+        request.metadata.name=invalid.second;
+        Check(source.service.SetRoi(request).error==RoiError::InvalidGeometry
+            && source.store.GetDataGraph().commitId==before,invalid.second);
+    }
+    unequal.height=0.;
+    unequal.radius=0.;
+    preview=RoiEvaluator::GetPreview(source.store.GetDataGraph(),Primitive(source.source,unequal));
+    Check(preview.error==RoiError::None && preview.roi,"legitimate spatial ellipse with unequal semiaxes was rejected");
     Passed("slice-ellipse.persistence-transform");
 }
 }
