@@ -4456,9 +4456,13 @@ void TestWindow::QueueObserve()
             const bool active = panel == activePanel;
             if (!active && !panel->GetHasPending() && !panel->observeInBackground) continue;
             const TestTiming moduleTiming(GetRuntime().records, "Observe." + panel->GetName());
-            if (active) panel->Observe(true);
+            // ROI 和伪影适配层在观察时收口后台任务，切页后仍需读到终态。
+            const bool observesCompletion = panel->GetHasPending()
+                && (panel->GetName() == "Roi" || panel->GetName() == "Artifact");
+            if (active || observesCompletion) panel->Observe(active);
             else panel->ObserveIfChanged();
         }
+        RefreshAlgorithmBusyDialog();
         QElapsedTimer refreshClock;refreshClock.start();
         RefreshObjects();
         // 统一联动：观察完成后，由统一刷新口按 Host 修订签名回填所有页面控件。
@@ -8406,6 +8410,7 @@ TestWindow::~TestWindow()
     StopLogWriter(true);
     SaveLayout();
     m_isClosing = true;
+    HideAlgorithmBusyDialog();
     // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
     m_resultsPage = nullptr;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
@@ -8574,6 +8579,7 @@ bool TestWindow::StopSession()
     // 成功后由 closeEvent 统一 hide；不再在首停就隐藏，避免重试期间无可见反馈。
     if(!m_isClosing){ StopStageTiming timing("StopSession.SaveLayout"); SaveLayout(); }m_layoutTimer.stop();
     m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
+    HideAlgorithmBusyDialog();
     InvalidateSurfaceDisplayTracking(QStringLiteral("session-stop"));
     { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
     { StopStageTiming timing("StopSession.PumpStop"); GetRuntime().pump.Stop(); }
@@ -8640,6 +8646,7 @@ bool TestWindow::StopSessionPhased()
         if (!m_isClosing) { StopStageTiming timing("StopSessionPhased.SaveLayout"); SaveLayout(); }
         m_layoutTimer.stop();
         m_isClosing = true;
+        HideAlgorithmBusyDialog();
         m_openVolume->setEnabled(false);
         m_stop->setEnabled(false);
         { StopStageTiming timing("StopSessionPhased.WorkflowStop"); GetRuntime().workflow.Stop(); }
@@ -8894,7 +8901,13 @@ void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);Ge
 void TestWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
+    CenterAlgorithmBusyDialog();
     UpdateActiveLines();
+}
+void TestWindow::moveEvent(QMoveEvent* event)
+{
+    QMainWindow::moveEvent(event);
+    CenterAlgorithmBusyDialog();
 }
 bool TestWindow::eventFilter(QObject* watched, QEvent* event)
 {
@@ -16990,6 +17003,9 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     };
     runtime.pump.onUpdated = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
+        // ROI 取种从视图输入启动，没有对应的异步入队记录。
+        const auto* page = ActivePage();
+        if (m_algorithmBusyPanel || (page && page->GetPageId() == "roi")) RefreshAlgorithmBusyDialog();
         const auto session = runtime.runtime.GetSession(); if (!session) return;
         const auto applied = session->GetRenderViewState({"primary-3d"});
         if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(
@@ -17444,6 +17460,13 @@ void TestWindow::BuildRuntimePages()
 
 void TestWindow::WireRuntimeWorkflowUi()
 {
+        const QPointer<TestWindow> owner(this);
+        auto* runtime = &GetRuntime();
+        for (auto* panel : runtime->modules) {
+            panel->onAlgorithmActivityChanged = [owner, runtime] {
+                if (owner && owner->m_activeRuntime == runtime) owner->RefreshAlgorithmBusyDialog();
+            };
+        }
         GetRuntime().workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
             auto* page = GetModule(module);
             if (!page || !page->GetActions().contains(action)) throw std::invalid_argument("当前构建未启用目标模块");
@@ -17529,6 +17552,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     runtime->pump.SetSession(runtime->runtime.GetSession());
     markStage(QStringLiteral("setSession"));
     SessionRuntime* previous=m_activeRuntime;
+    HideAlgorithmBusyDialog();
     m_activeRuntime=runtime.get();
     BindActiveRuntimeUi();
     WireRuntimeCallbacks(*runtime);
@@ -17541,12 +17565,13 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     markStage(QStringLiteral("workflowUi"));
     auto* adopted=m_sessionManager.AdoptRuntime(key.toStdString(),runtime);
     if(!adopted){
-        m_activeRuntime=previous;if(previous)BindActiveRuntimeUi();
+        m_activeRuntime=previous;
+        if(previous){BindActiveRuntimeUi();RefreshAlgorithmBusyDialog();}
         discard();return fail("运行时限额或 key 冲突");
     }
     m_runtimeKeys.insert(adopted,key);
     markStage(QStringLiteral("adopt"));
-    if(previous){m_activeRuntime=previous;BindActiveRuntimeUi();}
+    if(previous){m_activeRuntime=previous;BindActiveRuntimeUi();RefreshAlgorithmBusyDialog();}
     const auto totalUs=std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now()-timingStart).count();
     AppendLog(QStringLiteral("RUNTIME_TIMING key=%1 %2 total=%3us")
@@ -17624,8 +17649,10 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     QElapsedTimer switchClock;switchClock.start();
     m_sessionManager.SetActive(key.toStdString());
     markActivateStage(QStringLiteral("setActive"));
+    HideAlgorithmBusyDialog();
     m_activeRuntime=target;
     BindActiveRuntimeUi();
+    RefreshAlgorithmBusyDialog();
     markActivateStage(QStringLiteral("bind"));
     for(std::size_t index=0;index<target->views.size()&&index<m_viewSlots.size();++index)
         target->views[index].widget->setRenderWindow(target->views[index].window);

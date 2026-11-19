@@ -942,6 +942,11 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         describeSelection(summary);
         panel->SetState(summary);
     };
+    panel->getAlgorithmProgress = [feature](const QString& requestId) -> std::optional<double> {
+        const auto state = feature->GetState();
+        if (requestId != QString::number(state.requestId)) return std::nullopt;
+        return state.progress01;
+    };
     panel->onStop = [panel] { panel->SendAction("Stop", {{"targetRequestId", "0"}}); };
     const QPointer<ModulePanel> grayOwner(panel);
     grayOwner->onGrayStatistics=[grayOwner,getEstimateSnapshot] {

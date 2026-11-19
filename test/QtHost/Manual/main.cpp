@@ -888,6 +888,7 @@ int main(int argc, char* argv[])
     parser.addOption({"chain-id", "组合链编号 C1..C12", "id"});
     parser.addOption({"surface-delete-probe", "真实数据表面结果删除与内存/目录断言（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"surface-delete-probe-negative", "表面删除反向探针：wall|alignment|invalid-id|duplicate（测试钩子，配合 --surface-delete-probe 目录）", "mode"});
+    parser.addOption({"algo-busy-dialog-probe", "算法进度浮窗与生命周期回归（需提供 --open-raw）"});
     parser.addOption({"surface-history-probe", "表面历史结果选择只读/切回恢复探针（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-source-matrix", "真实数据 ROI 来源查询（手动/裁切后）与树文本取证（测试钩子，参数为证据目录）", "dir"});
@@ -1024,6 +1025,7 @@ int main(int argc, char* argv[])
         const auto surfaceDeleteProbe = parser.value("surface-delete-probe");
         const auto surfaceDeleteProbeNegative = parser.value("surface-delete-probe-negative");
         const auto surfaceHistoryProbe = parser.value("surface-history-probe");
+        const bool algorithmBusyProbe = parser.isSet("algo-busy-dialog-probe");
         const auto roiShapes = parser.value("roi-shapes");
         const auto roiSourceMatrix = parser.value("roi-source-matrix");
         const auto cropCheckMatrix = parser.value("crop-check-matrix");
@@ -1142,7 +1144,7 @@ int main(int argc, char* argv[])
             if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
         }
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, algorithmBusyProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
                 const auto elapsed = clock->elapsed();
                 if (!businessChain.isEmpty()) {
                     const auto uiTid = qint64(GetCurrentThreadId());
@@ -1310,7 +1312,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 }
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (!clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !surfaceHistoryProbe.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty() || !benchBusyNegative.isEmpty() || !upgradeTeardownTiming.isEmpty()) {
+                if (algorithmBusyProbe || !clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !surfaceHistoryProbe.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty() || !benchBusyNegative.isEmpty() || !upgradeTeardownTiming.isEmpty()) {
                     // 本次加载/激活必须真实到终态且 descriptor 匹配、工作流空闲，
                     // 再进入任何数据依赖取证链；不能用 HasActiveData 提前开链。
                     QString evidenceReason;
@@ -1334,7 +1336,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         std::cout << "CHAIN_START ready=" << (ready ? 1 : 0)
                                   << " data=" << (window.HasActiveData() ? 1 : 0)
                                   << " elapsed_ms=" << elapsed << '\n';
-                        if (!clickChain.isEmpty()) window.RunClickChain(clickChain);
+                        if (algorithmBusyProbe) { if (!window.RunAlgorithmBusyProbe()) *chainExitCode = 1; }
+                        else if (!clickChain.isEmpty()) window.RunClickChain(clickChain);
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
                         else if (!surfaceDeleteProbeNegative.isEmpty()) window.RunSurfaceDeleteProbeNegative(surfaceDeleteProbe, surfaceDeleteProbeNegative);

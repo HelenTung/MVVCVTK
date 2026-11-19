@@ -49,6 +49,14 @@ struct ReadTaskContext final {
     // publish 仅提交线程私有文件，不访问 Host 或界面；接纳提交不保证替换一定成功。
     std::function<void(const std::function<void()>&)> commit;
 };
+struct AlgorithmActivity final {
+    std::uint64_t operationId = 0;
+    QString message;
+    QString cancelAction;
+    QJsonObject cancelParameters;
+    std::optional<double> progress01;
+};
+
 class ModulePanel : public QWidget {
 public:
     using Action = std::function<void(std::uint64_t, const QJsonObject&)>;
@@ -115,6 +123,11 @@ public:
     void Observe(bool refresh = true);
     // 后台模块只在状态修订号变化时观察；结果对象很多时避免每帧重建大投影。
     void ObserveIfChanged();
+    std::optional<AlgorithmActivity> GetAlgorithmActivity() const;
+    std::function<void()> onAlgorithmActivityChanged;
+    std::function<std::optional<double>(const QString& requestId)> getAlgorithmProgress;
+    // ROI 参数更新与取种预览也可从 Host 输入启动，未必有工作台动作记录。
+    std::function<QString()> getRunningRoiAction;
     bool GetHasPending() const { return !m_pending.empty(); }
     bool observeInBackground = false;
     void SetDroppedPath(const QString& path);
@@ -165,6 +178,7 @@ private:
     std::map<QString, Entry> m_entries;
     QString m_currentAction;
     std::set<std::uint64_t> m_pending;
+    std::uint64_t m_algorithmId = 0;
     std::map<std::uint64_t, Completion> m_completions;
     QJsonObject m_observed;
     // 每次模块状态更新递增；后台观察据此跳过无变化帧。

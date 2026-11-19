@@ -1,0 +1,157 @@
+// 后台桌面回归：经工作台正常动作入口运行算法，断言真实浮窗与控件。
+#include "TestWindow.h"
+#include <QCoreApplication>
+#include <QDialog>
+#include <QEvent>
+#include <QJsonDocument>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QTest>
+#include <QVTKOpenGLNativeWidget.h>
+#include <iostream>
+
+namespace Manual {
+namespace {
+class DialogShows final : public QObject {
+public:
+    int count = 0;
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() == QEvent::Show) ++count;
+        return QObject::eventFilter(watched, event);
+    }
+};
+}
+
+bool TestWindow::RunAlgorithmBusyProbe()
+{
+    const auto check = [](const char* name, bool passed) {
+        std::cout << "ALGO_BUSY " << name << " pass=" << (passed ? 1 : 0) << std::endl;
+        return passed;
+    };
+    const auto wait = [](const auto& predicate) {
+        QElapsedTimer clock;
+        clock.start();
+        while (!predicate() && clock.elapsed() < 30000) QTest::qWait(20);
+        return predicate();
+    };
+    const auto terminal = [&](ModulePanel* panel, std::uint64_t id, const char* expected) {
+        const bool done = wait([&] { return panel->GetRecord(id)["isTerminal"].toBool(); });
+        const auto record = panel->GetRecord(id);
+        return check(expected, done && record["status"].toString() == QLatin1String(expected))
+            || (std::cout << QJsonDocument(record).toJson(QJsonDocument::Compact).constData() << std::endl, false);
+    };
+    const auto dialog = [&] { return findChild<QDialog*>("algoBusyDialog"); };
+    const auto hidden = [&] { return !dialog() || !dialog()->isVisible(); };
+    const auto cancel = [&] { return dialog()->findChild<QPushButton*>("algoBusyCancel"); };
+    const auto running = [&](ModulePanel* panel, std::uint64_t id, const QString& message, bool determinate) {
+        // 仅投递本面板的 UI 通知，先验证接纳后的状态，再让 Host owner tick 推进任务。
+        QCoreApplication::sendPostedEvents(panel, QEvent::MetaCall);
+        const auto record = panel->GetRecord(id);
+        auto* popup = dialog();
+        const auto* label = popup ? popup->findChild<QLabel*>("algoBusyLabel") : nullptr;
+        const auto* progress = popup ? popup->findChild<QProgressBar*>("algoBusyProgress") : nullptr;
+        return check(message.toUtf8().constData(), record["status"].toString() == "AcceptedPending"
+            && popup && popup->isVisible() && !popup->isModal()
+            && popup->windowModality() == Qt::NonModal && popup->parentWidget() == this
+            && popup->testAttribute(Qt::WA_ShowWithoutActivating)
+            && label && label->text() == message && progress && progress->minimum() == 0
+            && (determinate ? progress->maximum() == 100 && progress->value() >= 0 : progress->maximum() == 0));
+    };
+
+    auto* surface = GetModule("Surface");
+    auto* roi = GetModule("Roi");
+    auto* crop = GetModule("Crop");
+    const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!check("setup", surface && roi && crop && input.has_value())) return false;
+    QString switchError;
+    if (!check("create-idle-session", CreateRuntime("algorithm-probe-idle", &switchError) != nullptr)) {
+        std::cout << switchError.toStdString() << std::endl;
+        return false;
+    }
+
+    auto surfaceParams = surface->GetActionParameters("GlobalAutomatic");
+    const QString surfaceMessage = QStringLiteral("表面测定正在测定中…");
+    const auto firstSurface = surface->SendAction("GlobalAutomatic", surfaceParams);
+    if (!running(surface, firstSurface, surfaceMessage, true)
+        || !terminal(surface, firstSurface, "Succeeded") || !check("surface-hidden-after-success", hidden())) return false;
+
+    DialogShows shows;
+    dialog()->installEventFilter(&shows);
+    auto badSurface = surfaceParams;
+    badSurface["initialIsoValue"] = "invalid";
+    const auto bad = surface->SendAction("GlobalAutomatic", badSurface);
+    if (!terminal(surface, bad, "InvalidInput") || !check("invalid-surface-no-popup", shows.count == 0 && hidden())) return false;
+    const auto slice = surface->SendAction("SetSliceVisible", {{"isVisible", false}});
+    if (!terminal(surface, slice, "Succeeded")
+        || !check("slice-visibility-no-popup", shows.count == 0 && hidden())) return false;
+
+    NavigateTo("Roi");
+    auto threshold = roi->GetActionParameters("Threshold");
+    const auto range = input->scalarRange;
+    threshold["grayRange"] = QJsonArray{(range[0] + range[1]) / 2., range[1]};
+    const QString thresholdMessage = QStringLiteral("阈值分割正在分割中…");
+    const auto thresholdId = roi->SendAction("Threshold", threshold);
+    if (!running(roi, thresholdId, thresholdMessage, false)
+        || !terminal(roi, thresholdId, "PreviewReady") || !check("roi-hidden-after-preview", hidden())) return false;
+
+    const auto seed = roi->SendAction("PickSeed", {});
+    if (!terminal(roi, seed, "PreviewReady") || !check("seed-arm-no-popup", hidden())) return false;
+    auto* sliceView = GetRuntime().views.at(1).widget;
+    const int beforeSeed = shows.count;
+    QTest::mouseClick(sliceView, Qt::LeftButton, Qt::NoModifier, sliceView->rect().center(), 0);
+    if (!check("seed-preview-started", roi->getRunningRoiAction() == "Threshold")) return false;
+    // QVTK 的输入直接启动算法，下一次 Host tick 通知临时窗口。
+    if (!check("seed-preview-popup", wait([&] { return shows.count > beforeSeed; }))
+        || !check("seed-preview-hidden", wait(hidden))) return false;
+
+    auto dilate = roi->GetActionParameters("Dilate");
+    const auto dilateId = roi->SendAction("Dilate", dilate);
+    if (!running(roi, dilateId, QStringLiteral("区域膨胀正在计算中…"), false)) return false;
+    auto* footer = findChild<QPushButton*>("roi-cancel");
+    if (!check("roi-footer-available-with-popup", footer && footer->isVisible() && footer->isEnabled())) return false;
+    QTest::mouseClick(footer, Qt::LeftButton, Qt::NoModifier, {}, 0);
+    if (!terminal(roi, dilateId, "Cancelled") || !check("roi-hidden-after-footer-cancel", hidden())) return false;
+
+    NavigateTo("Crop");
+    const int beforeCrop = shows.count;
+    const auto start = crop->SendAction("Start", crop->GetActionParameters("Start"));
+    if (!terminal(crop, start, "Succeeded")) return false;
+    auto append = crop->GetActionParameters("AppendExact");
+    const double x = (input->dims[0] - 1) * input->spacing[0] / 2.;
+    const double y = (input->dims[1] - 1) * input->spacing[1] / 2.;
+    const double z = (input->dims[2] - 1) * input->spacing[2] / 2.;
+    append["matrix"] = QJsonArray{x / 2, 0, 0, x, 0, y / 2, 0, y, 0, 0, z / 2, z, 0, 0, 0, 1};
+    const auto preview = crop->SendAction("AppendExact", append);
+    if (!terminal(crop, preview, "Succeeded") || !check("crop-draft-no-popup", shows.count == beforeCrop && hidden())) return false;
+    if (!check("crop-preview-rendered", wait([&] {
+            crop->Observe(false);
+            const auto state = crop->GetObservedState();
+            return state["hasCurrentPreview"].toBool() && !state["isBusy"].toBool();
+        }))) return false;
+    if (!terminal(crop, crop->SendAction("FinishEditing", {}), "PreviewConfirmed")) return false;
+    const auto build = crop->SendAction("BuildResult", crop->GetActionParameters("BuildResult"));
+    if (!running(crop, build, QStringLiteral("正交裁切正在计算中…"), false)
+        || !check("crop-cancel-disabled", cancel() && !cancel()->isEnabled())
+        || !terminal(crop, build, "Published") || !check("crop-hidden-after-publication", hidden())) return false;
+
+    NavigateTo("Surface");
+    const auto stopSurface = surface->SendAction("GlobalAutomatic", surfaceParams);
+    if (!running(surface, stopSurface, surfaceMessage, true)
+        || !check("surface-popup-cancel-enabled", cancel() && cancel()->isEnabled())) return false;
+    QTest::mouseClick(cancel(), Qt::LeftButton, Qt::NoModifier, {}, 0);
+    if (!terminal(surface, stopSurface, "Cancelled") || !check("surface-hidden-after-popup-cancel", hidden())) return false;
+
+    const auto parked = surface->SendAction("GlobalAutomatic", surfaceParams);
+    if (!running(surface, parked, surfaceMessage, true)
+        || !check("idle-session-hides-popup", ActivateRuntime("algorithm-probe-idle", &switchError) && hidden())
+        || !check("restore-original-session", ActivateRuntime("default", &switchError))
+        || !terminal(surface, parked, "Succeeded") || !check("restored-session-settles-popup", hidden())) return false;
+
+    const auto closing = surface->SendAction("GlobalAutomatic", surfaceParams);
+    if (!running(surface, closing, surfaceMessage, true)) return false;
+    close();
+    return check("phased-close-hides-popup", IsShutdownRequested() && hidden());
+}
+}

@@ -160,6 +160,11 @@ ModulePanel* CreateArtifactTest(TestContext context, std::shared_ptr<ArtifactRed
         }
         panel->SetState(summary);
     };
+    panel->getAlgorithmProgress = [feature](const QString& requestId) -> std::optional<double> {
+        const auto state = feature->GetState();
+        if (requestId != QString::number(state.requestId)) return std::nullopt;
+        return state.progressPercent / 100.0;
+    };
     panel->onStop = [panel] { panel->SendAction("Cancel", {}); };
     panel->onStatistics=[panel,feature,pending] {
         const auto state=feature->GetState();if(state.status!=ArtifactStatus::Ready)return false;
