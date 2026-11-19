@@ -4356,8 +4356,9 @@ bool PrototypePage::SendCropPreview()
                 *tryAppend = [this, exact, generation, appendGate, tryAppend, busy, stopPreview, previewClock] {
                     if (!appendGate->isCurrent()) return;
                     try {
+                        const QPointer<PrototypePage> page(this);
                         m_panel->SendAction("AppendExact", exact,
-                            [this, page=QPointer<PrototypePage>(this), generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
+                            [this, page, generation, appendGate, tryAppend, busy, stopPreview, previewClock](const QString& appendStatus, const QJsonObject& appendResult) {
                             if (!page) return;
                             const auto appendedNode = appendResult.value("nodeId").toString();
                             // 取消可能发生在追加在途：代次已失效时仍要清理本次刚生成的预览节点。
@@ -8446,9 +8447,10 @@ void PrototypePage::showEvent(QShowEvent* event)
                 return;
             }
             try {
+                const QPointer<PrototypePage> page(this);
                 m_panel->SendAction("Start",
                     QJsonObject{{"shape", "Box"}, {"removalMode", "KeepInside"}, {"prepareOnly", true}},
-                    [this, page=QPointer<PrototypePage>(this), tries, tryWarm](const QString& status, const QJsonObject& result) {
+                    [this, page, tries, tryWarm](const QString& status, const QJsonObject& result) {
                         if (!page || m_cropWarmDone || !m_panel || m_panel->GetContext().workflow.GetIsClosing()) return;
                         std::cout << "CROP_WARM try=" << *tries << " status=" << status.toStdString()
                                   << " message=" << result.value("message").toString().toStdString()
