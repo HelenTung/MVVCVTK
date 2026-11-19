@@ -345,7 +345,8 @@ public:
         if(allowed&&event!=vtkCommand::LeaveEvent&&renderer->IsInViewport(position[0],position[1])) {
             SyncView();
             for(int i=0;i<(operation.geometryType==CropShape::Sphere?2:5);++i)if(GetHandleAvailable(handles[i])&&handles[i].representation->ComputeInteractionState(position[0],position[1])!=vtkHandleRepresentation::Outside){nextHandle=i;break;}
-            nextHover=nextHandle>=0||(operation.geometryType==CropShape::Sphere&&sphereVisual.GetNearOutline(position[0],position[1]));
+            nextHover = nextHandle >= 0
+                || (operation.geometryType == CropShape::Sphere && sphereVisual.PickOutline(position[0], position[1]));
         }
         if(nextHover==hover&&nextHandle==hovered)return;
         hover=nextHover;hovered=nextHandle;if(operation.geometryType==CropShape::Sphere)ApplySphereStyle();else ApplyCylinderStyle();if(renderCallback)renderCallback();
@@ -484,8 +485,19 @@ void CropCurveWidget::SetContextGate(std::function<bool()> gate){m_impl->gate=st
 bool CropCurveWidget::GetInputAccepted(int x,int y) const {
     if(!m_impl->enabled)return false;
     m_impl->SyncView();
-    for(const auto& h:m_impl->handles)if(m_impl->GetHandleAvailable(h)&&h.representation->ComputeInteractionState(x,y)!=vtkHandleRepresentation::Outside)return true;
-    return false;
+    for (const auto& handle : m_impl->handles) {
+        if (m_impl->GetHandleAvailable(handle)
+            && handle.representation->ComputeInteractionState(x, y) != vtkHandleRepresentation::Outside) return true;
+    }
+    if (m_impl->operation.geometryType != CropShape::Sphere) return false;
+    const auto point = m_impl->sphereVisual.PickOutline(x, y);
+    if (!point) return false;
+    // Route a pick on the visible rim through the same VTK radius handle.
+    m_impl->sphereVisual.SetRadiusHandleDirection(Add(*point, m_impl->operation.centerInInputModel, -1));
+    m_impl->SyncView();
+    const auto& radius = m_impl->handles[1];
+    return m_impl->GetHandleAvailable(radius)
+        && radius.representation->ComputeInteractionState(x, y) != vtkHandleRepresentation::Outside;
 }
 void CropCurveWidget::SetInputBindings(const std::vector<EffectiveBinding>& values){for(auto& h:m_impl->handles)FeatureSupport::SetWidgetBindings(h.widget,values,{{"crop.widget.select.drag",vtkWidgetEvent::Select}});}
 void CropCurveWidget::StartGesture(){m_impl->SyncView();m_impl->inputGeometry=m_impl->operation;m_impl->inputRadial=m_impl->radial;m_impl->inputRotation=m_impl->rotationOffset;m_impl->inputRotationLength=m_impl->rotationLength;}

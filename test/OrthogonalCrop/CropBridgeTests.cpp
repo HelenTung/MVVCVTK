@@ -11,7 +11,10 @@
 #include "Render/Support/RenderFrameLifetime.h"
 #include "Render/Contracts/OverlayService.h"
 
+#include <vtkCamera.h>
 #include <vtkCubeSource.h>
+#include <vtkPointHandleRepresentation3D.h>
+#include <vtkTextActor.h>
 #include <vtkBoxRepresentation.h>
 #include <vtkImplicitPlaneRepresentation.h>
 #include <vtkMatrix4x4.h>
@@ -29,7 +32,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <memory>
 #include <thread>
 #include <stdexcept>
@@ -525,7 +531,7 @@ bool GetCurvedWidgetHistory() {
         const bool switched=shape==CropShape::Sphere?f.bridge.SwitchCropSphere():f.bridge.SwitchCropCylinder();
         if(!switched||!f.bridge.SetCropMode(CropRemovalMode::KeepInside))return false;
         f.window->Render();
-        f.renderer->SetWorldPoint(1.5,shape==CropShape::Sphere?1.5:2.25,1.5,1);f.renderer->WorldToDisplay();
+        f.renderer->SetWorldPoint(1.5,shape==CropShape::Sphere?1.5:3.0,1.5,1);f.renderer->WorldToDisplay();
         const auto* point=f.renderer->GetDisplayPoint();const int x=static_cast<int>(point[0]),y=static_cast<int>(point[1]);
         f.interactor->SetEventPosition(x,y);f.interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
         f.interactor->SetEventPosition(x+10,y);f.interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
@@ -1089,17 +1095,189 @@ public:
     bool isFailing=false;
     std::function<void()> onFailure;
     int attachCount=0;
+    vtkRenderer* renderer = nullptr;
     std::vector<std::shared_ptr<FeatureOverlay>> attached;
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override {
-        ++attachCount; attached.push_back(std::move(overlay));
+        ++attachCount;
+        if (renderer) {
+            overlay->AttachRenderer(renderer);
+            FeatureOverlayState projection;
+            projection.cursor = {1.5, 1.5, 1.5};
+            overlay->SetOverlayState(projection);
+        }
+        attached.push_back(std::move(overlay));
         if(isFailing && onFailure)onFailure();
         return !isFailing;
     }
     void RemoveOverlay(std::shared_ptr<FeatureOverlay> overlay) noexcept override {
+        if (renderer) overlay->DetachRenderer(renderer);
         attached.erase(std::remove(attached.begin(),attached.end(),overlay),attached.end());
     }
-    void ClearOverlays() noexcept override { attached.clear(); }
+    void ClearOverlays() noexcept override {
+        if (renderer) for (const auto& overlay : attached) overlay->DetachRenderer(renderer);
+        attached.clear();
+    }
 };
+bool GetPageCurveGeometryAfterDrag(CropShape shape)
+{
+    Fixture f;
+    if (!f.ready) return false;
+    vtkNew<vtkRenderer> slice;
+    f.renderer->SetViewport(0, 0, 0.5, 1);
+    slice->SetViewport(0.5, 0, 1, 1);
+    f.window->SetSize(400, 200);
+    f.window->AddRenderer(slice);
+    for (auto* renderer : {f.renderer.GetPointer(), slice.GetPointer()}) {
+        renderer->GetActiveCamera()->ParallelProjectionOn();
+        renderer->ResetCamera(f.input.inputModelBounds.data());
+    }
+    auto primaryOverlay = std::make_shared<GeometryPort>();
+    auto sliceOverlay = std::make_shared<GeometryPort>();
+    primaryOverlay->renderer = f.renderer;
+    sliceOverlay->renderer = slice;
+    f.view.geometryTargets = {{HostRenderViewRole::Primary3D, f.service, primaryOverlay, "primary"},
+        {HostRenderViewRole::TopDownSlice, f.service, sliceOverlay, "slice"}};
+    const bool sphere = shape == CropShape::Sphere;
+    if (!f.bridge.StartView(f.view)
+        || !(sphere ? f.bridge.SwitchCropSphere() : f.bridge.SwitchCropCylinder())
+        || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)) return false;
+
+    const auto hud = [](vtkRenderer* renderer) {
+        auto* props = renderer->GetViewProps();
+        for (props->InitTraversal(); auto* prop = props->GetNextProp();) {
+            auto* text = vtkTextActor::SafeDownCast(prop);
+            if (text && text->GetVisibility() && text->GetInput()
+                && std::string_view{text->GetInput()}.find(u8"半径：") == 0) return std::string{text->GetInput()};
+        }
+        return std::string{};
+    };
+    constexpr double cylinderHeight = 0.8;
+    const auto hudMatches = [&](double radius, double height) {
+        std::ostringstream expected;
+        expected << std::fixed << std::setprecision(2) << u8"半径：" << radius << " mm";
+        if (!sphere) expected << u8"  长度：" << height << u8" mm\n轴向：(0.00, 0.60, 0.80)";
+        return hud(f.renderer) == expected.str() && hud(slice) == expected.str();
+    };
+    const std::string defaults = sphere ? u8"半径：1.50 mm"
+        : u8"半径：1.50 mm  长度：3.00 mm\n轴向：(0.00, 0.00, 1.00)";
+    if (!Check(hud(f.renderer) == defaults && hud(slice) == defaults,
+        "curve defaults differ between the reference and slice")) return false;
+
+    const auto root = f.bridge.GetHistory().rootNodeId;
+    auto request = Request(f.bridge, CropEditKind::Append, root);
+    request.operation.geometryType = shape;
+    request.operation.centerInInputModel = {1.5, 1.5, 1.5};
+    request.operation.radius = 0.85;
+    request.operation.height = cylinderHeight;
+    request.operation.axisInInputModel = {0.0, 3.0, 4.0};
+    const auto exact = f.bridge.SendRequest(std::move(request), false, true);
+    if (!Check(exact && Flush(f.bridge, f.window) && hudMatches(0.85, cylinderHeight),
+        "exact curve dimensions did not reach both HUDs")) return false;
+    f.window->Render();
+
+    const auto toPixel = [](vtkRenderer* renderer, const CropVectorDouble3Array& p) {
+        renderer->SetWorldPoint(p[0], p[1], p[2], 1.0);
+        renderer->WorldToDisplay();
+        const auto* display = renderer->GetDisplayPoint();
+        return std::array<int, 2>{static_cast<int>(std::lround(display[0])), static_cast<int>(std::lround(display[1]))};
+    };
+    // Pick the sphere's rim away from its existing VTK handle. For the cylinder
+    // locate the actual radial handle, after the exact radius and axis changed.
+    CropVectorDouble3Array radiusPoint{0.65, 1.5, 1.5};
+    if (!sphere) {
+        bool found = false;
+        auto* props = f.renderer->GetViewProps();
+        for (props->InitTraversal(); auto* prop = props->GetNextProp();) {
+            auto* handle = vtkPointHandleRepresentation3D::SafeDownCast(prop);
+            if (!handle || !handle->GetVisibility()) continue;
+            CropVectorDouble3Array point{};
+            handle->GetWorldPosition(point.data());
+            const double dx = point[0] - 1.5, dy = point[1] - 1.5, dz = point[2] - 1.5;
+            if (std::abs(std::hypot(dx, dy, dz) - 0.85) < 1e-6 && std::abs(0.6 * dy + 0.8 * dz) < 1e-6) {
+                radiusPoint = point;
+                found = true;
+                break;
+            }
+        }
+        if (!Check(found, "exact cylinder radial handle was missing")) return false;
+    }
+    const auto pixel = toPixel(f.renderer, radiusPoint);
+    InteractionEvent event;
+    event.viewId = "primary";
+    event.eventKind = InteractionEventKind::PrimaryPress;
+    event.x = pixel[0];
+    event.y = pixel[1];
+    if (!Check(f.bridge.GetInputAccepted(event) && f.bridge.SendWidgetInput(event).isSucceeded,
+        "3D curve pick was not routed")) return false;
+    f.interactor->SetEventPosition(pixel[0], pixel[1]);
+    f.interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+    const auto center = toPixel(f.renderer, {1.5, 1.5, 1.5});
+    f.interactor->SetEventPosition(pixel[0] + (pixel[0] >= center[0] ? 12 : -12), pixel[1]);
+    f.interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+    f.interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+    if (!Flush(f.bridge, f.window)) return false;
+    const auto after3D = f.bridge.GetNode(f.bridge.GetHistory().appliedHead);
+    if (!Check(after3D && after3D->operation && after3D->nodeId != exact.nodeId
+        && std::abs(after3D->operation->radius - 0.85) > 1e-4, "3D radius gesture did not commit")) return false;
+
+    event.viewId = "slice";
+    const auto radius = after3D->operation->radius;
+    const auto edge = toPixel(slice, {1.5 + radius, 1.5, 1.5});
+    event.x = edge[0];
+    event.y = edge[1];
+    if (!Check(f.bridge.GetSliceInputAccepted(event) && f.bridge.SendWidgetInput(event).isSucceeded,
+        "cut curve edge was not accepted in XY")) return false;
+    event.eventKind = InteractionEventKind::PointerMove;
+    // Enlarge the cylinder before the cap test so the 4^3 sample grid
+    // contains retained voxels while the short, oblique cap is visible.
+    event.x += sphere ? -10 : 10;
+    if (!f.bridge.SendWidgetInput(event).isSucceeded) return false;
+    event.eventKind = InteractionEventKind::PrimaryRelease;
+    if (!f.bridge.SendWidgetInput(event).isSucceeded || !Flush(f.bridge, f.window)) return false;
+    const auto afterSlice = f.bridge.GetNode(f.bridge.GetHistory().appliedHead);
+    if (!Check(afterSlice && afterSlice->operation && afterSlice->nodeId != after3D->nodeId
+        && (sphere ? afterSlice->operation->radius < radius : afterSlice->operation->radius > radius)
+        && hudMatches(afterSlice->operation->radius, cylinderHeight)
+        && f.bridge.GetAppliedPageDraftAnchor() == exact.nodeId && !f.service->GetIsInteracting(),
+        "XY radius gesture did not update the docked draft and HUDs")) return false;
+
+    auto applied = afterSlice;
+    if (!sphere) {
+        const auto cap = toPixel(slice, {1.5, 1.5 + cylinderHeight * 0.5 / 0.6, 1.5});
+        event.eventKind = InteractionEventKind::PrimaryPress;
+        event.x = cap[0];
+        event.y = cap[1];
+        if (!Check(f.bridge.GetSliceInputAccepted(event) && f.bridge.SendWidgetInput(event).isSucceeded,
+            "visible cylinder cap was not accepted in XY")) return false;
+        event.eventKind = InteractionEventKind::PrimaryRelease;
+        event.y += 10;
+        if (!f.bridge.SendWidgetInput(event).isSucceeded || !Flush(f.bridge, f.window)) return false;
+        applied = f.bridge.GetNode(f.bridge.GetHistory().appliedHead);
+        if (!Check(applied && applied->operation && applied->nodeId != afterSlice->nodeId,
+            "cap drag did not commit")) return false;
+        const auto& op = *applied->operation;
+        if (!Check(op.height > cylinderHeight && op.radius == afterSlice->operation->radius
+            && std::abs(op.centerInInputModel[1] - 0.6 * op.height * 0.5
+                - (1.5 - 0.6 * cylinderHeight * 0.5)) < 1e-6
+            && hudMatches(op.radius, op.height),
+            "cap drag must change height and keep the opposite cap fixed")) {
+            std::cerr << "Cap drag: radius " << afterSlice->operation->radius << " -> " << op.radius
+                << ", height " << cylinderHeight << " -> " << op.height
+                << ", center y " << op.centerInInputModel[1] << ", HUD " << hud(slice) << '\n';
+            return false;
+        }
+    }
+
+    bool built = false;
+    return Check(f.bridge.BuildCropResult(applied->nodeId, [&](CropMaterializationCandidate result) {
+        if (!result.isSucceeded) std::cerr << "Curve materialization failure: " << static_cast<int>(result.failureReason) << '\n';
+        built = result.isSucceeded && result.failureReason == CropFailure::None
+            && result.sourceRevision == f.input.data->self && result.operations.size() == 1
+            && result.operations.front().radius == applied->operation->radius
+            && (sphere || result.operations.front().height == applied->operation->height);
+    }) && Deliver(f.bridge) && built, "edited curve could not materialize its source");
+}
+
 bool GetGeometryProjectionLifecycle() {
     Fixture f;if(!f.ready)return false;
     auto firstLease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
@@ -1204,6 +1382,8 @@ int CropBridgeSuite::GetFailCount() const
     run(GetPlaneAfterRoiPublication(),"ROI publication settles page ownership and allows an exact plane preview");
     run(GetExitWithSourcePreview(),"renderer cleanup while source preview owns the effects");
     run(GetCurvedWidgetHistory(),"curved widgets and immutable history");
+    run(GetPageCurveGeometryAfterDrag(CropShape::Sphere), "exact sphere, rim drag, slice resize and materialization");
+    run(GetPageCurveGeometryAfterDrag(CropShape::Cylinder), "exact cylinder, radial drag, slice resize and materialization");
     run(GetBranchesAndFrozenBuilds(),"branches and fixed Root materialization");
     run(GetExitAndRebind(),"Exit, reentry and transactional target replacement");
     run(GetWidgetRebindTransaction(false), "direct renderer rebind preserves the live handoff on partial failure");

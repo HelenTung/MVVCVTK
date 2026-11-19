@@ -132,6 +132,9 @@
 #include <vtkWeakPointer.h>
 #include <vtkPolyDataMapper2D.h>
 #include <vtkActor2D.h>
+#include <vtkAlgorithmOutput.h>
+#include <vtkPointHandleRepresentation3D.h>
+#include <vtkTextActor.h>
 #include <vtkActorCollection.h>
 #include <vtkVolumeCollection.h>
 #include <vtkProp3D.h>
@@ -17615,6 +17618,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     auto* display = GetModule("View");
     const auto cropSession = GetSession();
     const auto initialView = cropSession ? cropSession->GetRenderViewState({"primary-3d"}) : std::optional<HostRenderViewState>{};
+    const auto cropInput = cropSession ? cropSession->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     const auto setOpacity = [&](double opacity) {
         if (!display || !cropSession) return false;
         display->SendAction("Set", {{"viewId","primary-3d"},{"opacity",opacity}});
@@ -18697,6 +18701,227 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     const bool outputPlanePassed = verifyPlaneOnUsedOutput();
     if (!outputPlanePassed) ++failures;
     note(QString("CROP REGRESSION roi-output-plane ok=%1").arg(outputPlanePassed ? 1 : 0));
+
+    const auto volumeRevision = cropInput ? GetRefText(cropInput->dataRevision) : QString();
+    const auto verifyCurve = [&](const QString& shape) {
+        mark("f16-" + shape.toLower(), "curve-sync");
+        auto* page = GetPageWidget("crop");
+        if (!page || !objects || !session) return false;
+        if (state()["isActive"].toBool()
+            && (!InvokePageAction("crop", "crop-cancel") || !waitUntil([&] {
+                const auto value = state();
+                return !value["isActive"].toBool() && !value["isBusy"].toBool();
+            }, 15000))) return false;
+        const auto workingInput = session->GetImageDescriptor();
+        if (!workingInput || volumeRevision.isEmpty()) return false;
+        if (GetRefText(workingInput->dataRevision) != volumeRevision) {
+            // A runtime's volume row follows its current binding. Use the
+            // workbench action that explicitly follows provenance to the original.
+            if (!waitUntil([&] {
+                return m_originalInputAction->isEnabled() && m_originalRevision == volumeRevision;
+            }, 15000)) return false;
+            m_originalInputAction->trigger();
+        }
+        if (!waitUntil([&] {
+            const auto input = session->GetImageDescriptor();
+            return input && GetRefText(input->dataRevision) == volumeRevision
+                && state()["framesReady"].toBool();
+        }, 15000)) {
+            dumpState();
+            return false;
+        }
+        const bool cylinder = shape == "Cylinder";
+        const auto getOperation = [&] { return state()["appliedOperation"].toObject(); };
+        const auto number = [](double value) { return QString::number(value, 'f', 2); };
+        const auto field = [page](const QString& id) { return page->findChild<QLineEdit*>(id); };
+        const auto displaysMatch = [&](const QJsonObject& operation) {
+            const double radius = operation["radius"].toDouble();
+            auto* radiusField = field("crop-radius");
+            if (!radiusField || !(radius > 0) || std::abs(radiusField->text().toDouble() - radius) > 1e-4) return false;
+            QString expected = QStringLiteral("半径：") + number(radius) + " mm";
+            if (cylinder) {
+                const double height = operation["height"].toDouble();
+                const auto axis = operation["axis"].toArray();
+                auto* heightField = field("crop-height");
+                if (!heightField || axis.size() != 3 || std::abs(heightField->text().toDouble() - height) > 1e-4)
+                    return false;
+                QStringList direction;
+                for (int i = 0; i < 3; ++i) {
+                    auto* axisField = field(QString("crop-axis-%1").arg(i));
+                    if (!axisField || std::abs(axisField->text().toDouble() - axis[i].toDouble()) > 1e-4) return false;
+                    direction.append(number(axis[i].toDouble()));
+                }
+                expected += QStringLiteral("  长度：") + number(height) + QStringLiteral(" mm\n轴向：(")
+                    + direction.join(", ") + ")";
+            }
+            for (const auto& id : GetAllViews().viewIds) {
+                const auto* view = session->GetRenderViewEndpoint(id);
+                if (!view || !view->renderer) return false;
+                bool matched = false;
+                auto* props = view->renderer->GetViewProps();
+                for (props->InitTraversal(); auto* prop = props->GetNextProp();) {
+                    auto* text = vtkTextActor::SafeDownCast(prop);
+                    if (text && text->GetVisibility() && text->GetInput() && QString::fromUtf8(text->GetInput()) == expected) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+            return true;
+        };
+        if (!click("crop-shape-" + shape) || !waitUntil([&] {
+            return previewSettled(shape, 1) && displaysMatch(getOperation());
+        }, 15000)) return false;
+        note("F16 curve=" + shape + " entry hud=4 form=1");
+
+        const auto edit = [&](const QString& id, const QString& value) {
+            auto* input = field(id);
+            if (!input) return false;
+            input->setText(value);
+            return QMetaObject::invokeMethod(input, "textEdited", Qt::DirectConnection, Q_ARG(QString, value))
+                && QMetaObject::invokeMethod(input, "editingFinished", Qt::DirectConnection);
+        };
+        if (!edit("crop-radius", "23") || (cylinder && (!edit("crop-height", "38")
+                || !edit("crop-axis-1", "0.6") || !edit("crop-axis-2", "0.8")))) return false;
+        if (!waitUntil([&] {
+            const auto operation = getOperation();
+            const auto axis = operation["axis"].toArray();
+            const bool cylinderExact = axis.size() == 3 && std::abs(axis[0].toDouble()) < 1e-6
+                && std::abs(axis[1].toDouble() - 0.6) < 1e-6 && std::abs(axis[2].toDouble() - 0.8) < 1e-6
+                && std::abs(operation["height"].toDouble() - 38.0) < 1e-5;
+            return previewSettled(shape, 1) && std::abs(operation["radius"].toDouble() - 23.0) < 1e-5
+                && (!cylinder || cylinderExact) && displaysMatch(operation);
+        }, 15000)) return false;
+        note("F16 curve=" + shape + " exact hud=4 form=1 radius=23");
+        shot("f16-" + shape.toLower() + "-exact");
+
+        const auto drag = [&](const std::string& id, bool isSlice) {
+            const auto* view = session->GetRenderViewEndpoint(id);
+            if (!view || !view->renderer || !view->interactor || !view->renderWindow) return false;
+            auto* renderer = view->renderer;
+            const auto* size = view->renderWindow->GetSize();
+            const auto operation = getOperation();
+            const auto center = GetArray<double,3>(operation["center"]);
+            const auto axis = GetArray<double,3>(operation["axis"]);
+            const double radius = operation["radius"].toDouble();
+            const auto project = [&](const double* world) {
+                renderer->SetWorldPoint(world[0], world[1], world[2], 1.0);
+                renderer->WorldToDisplay();
+                const auto* display = renderer->GetDisplayPoint();
+                return std::array<double,3>{display[0], display[1], display[2]};
+            };
+            const auto centerPixel = project(center.data());
+            std::optional<std::array<double,3>> hit;
+            const auto consider = [&](const double* world) {
+                const auto point = project(world);
+                if (point[0] >= 24 && point[0] < size[0] - 24 && point[1] >= 24 && point[1] < size[1] - 24
+                    && point[2] >= 0 && point[2] <= 1 && (!hit || point[0] > (*hit)[0])) hit = point;
+            };
+            auto* props = renderer->GetViewProps();
+            for (props->InitTraversal(); auto* prop = props->GetNextProp();) {
+                if (!prop->GetVisibility()) continue;
+                if (!isSlice && cylinder) {
+                    auto* handle = vtkPointHandleRepresentation3D::SafeDownCast(prop);
+                    if (!handle) continue;
+                    double world[3]{};
+                    handle->GetWorldPosition(world);
+                    const std::array<double,3> delta{world[0]-center[0],world[1]-center[1],world[2]-center[2]};
+                    if (std::abs(std::hypot(delta[0],delta[1],delta[2]) - radius) < 1e-4
+                        && std::abs(vtkMath::Dot(delta.data(),axis.data())) < 1e-4) consider(world);
+                    continue;
+                }
+                vtkPolyData* geometry = nullptr;
+                vtkMatrix4x4* model = nullptr;
+                if (isSlice) {
+                    auto* actor = vtkActor2D::SafeDownCast(prop);
+                    auto* mapper = actor ? vtkPolyDataMapper2D::SafeDownCast(actor->GetMapper()) : nullptr;
+                    auto* connection = mapper ? mapper->GetInputConnection(0, 0) : nullptr;
+                    if (connection && connection->GetProducer()->IsA("vtkTransformPolyDataFilter"))
+                        geometry = mapper->GetInput();
+                } else {
+                    auto* actor = vtkActor::SafeDownCast(prop);
+                    auto* mapper = actor && actor->IsA("CropXrayActor")
+                        ? vtkPolyDataMapper::SafeDownCast(actor->GetMapper()) : nullptr;
+                    if (mapper) {
+                        geometry = mapper->GetInput();
+                        model = actor->GetMatrix();
+                    }
+                }
+                if (!geometry) continue;
+                for (vtkIdType i = 0; i < geometry->GetNumberOfPoints(); ++i) {
+                    double point[4]{0,0,0,1}, world[4]{};
+                    geometry->GetPoint(i, point);
+                    if (model) model->MultiplyPoint(point, world);
+                    consider(model ? world : point);
+                }
+            }
+            if (!hit) return false;
+            const double dx = (*hit)[0] - centerPixel[0], dy = (*hit)[1] - centerPixel[1];
+            const double distance = std::hypot(dx, dy);
+            if (!(distance > 18.0)) return false;
+            const auto head = state()["appliedHead"].toString();
+            const int x = static_cast<int>(std::lround((*hit)[0])), y = static_cast<int>(std::lround((*hit)[1]));
+            view->interactor->SetEventInformation(x, y);
+            view->interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+            view->interactor->SetEventPosition(static_cast<int>(std::lround(x - 16.0 * dx / distance)),
+                static_cast<int>(std::lround(y - 16.0 * dy / distance)));
+            view->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+            view->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+            const bool moved = waitUntil([&] {
+                const auto value = getOperation();
+                return previewSettled(shape, 1) && state()["appliedHead"].toString() != head
+                    && std::abs(value["radius"].toDouble() - radius) > 1e-4 && displaysMatch(value);
+            }, 5000);
+            note(QString("F16 curve=%1 view=%2 drag=%3 radius=%4").arg(shape, QString::fromStdString(id))
+                .arg(moved).arg(getOperation()["radius"].toDouble(), 0, 'f', 5));
+            return moved;
+        };
+        if (!drag("primary-3d", false) || !drag("slice-top-down", true)) return false;
+        shot("f16-" + shape.toLower() + "-dragged");
+        const auto before = state()["catalogResults"].toArray();
+        if (!InvokePageAction("crop", "crop-confirm")) return false;
+        QString output;
+        if (!waitUntil([&] {
+            for (const auto& item : state()["catalogResults"].toArray()) {
+                if (before.contains(item)) continue;
+                output = item.toObject()["output"].toString();
+                if (!output.isEmpty()) return true;
+            }
+            return false;
+        }, 15000)) return false;
+        RefreshObjects();
+        auto* result = findCropResult(output);
+        if (!result || m_objects->GetUnattributedCount() != 0
+            || !useCropMenu(objects, result, QStringLiteral("使用裁剪结果"))) return false;
+        const bool used = waitUntil([&] {
+            const auto input = session->GetImageDescriptor();
+            const auto value = state();
+            return input && GetRefText(input->dataRevision) == output && value["framesReady"].toBool()
+                && value["failureReason"].toInt(-1) == 0 && !GetRuntime().workflow.GetBusyOperation();
+        }, 15000);
+        RefreshObjects();
+        const auto unattributed = m_objects->GetUnattributedCount();
+        bool originalVisible = false;
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+            if (node["ref"].toString() == volumeRevision && node["isVolume"].toBool()
+                && node["sourceDatasetId"].toString() == SourceIdForRuntime(&GetRuntime())) {
+                originalVisible = true;
+                break;
+            }
+        }
+        const auto* treeStatus = m_objects->findChild<QLabel*>("sceneStatus");
+        const bool missingSourceStatus = treeStatus && treeStatus->isVisible()
+            && treeStatus->text().contains(QStringLiteral("缺少数据源"));
+        note(QString("F16 curve=%1 published=%2 inTree=1 used=%3 unattributed=%4 originalInTree=%5 missingSourceStatus=%6")
+            .arg(shape, output).arg(used).arg(unattributed).arg(originalVisible).arg(missingSourceStatus));
+        const bool passed = used && unattributed == 0 && originalVisible && !missingSourceStatus;
+        if (passed) shot("f16-" + shape.toLower() + "-published");
+        return passed;
+    };
+    check(verifyCurve("Sphere"), "f16-sphere-form-3d-xy-hud-publish");
+    check(verifyCurve("Cylinder"), "f16-cylinder-form-3d-xy-hud-publish");
     note(QString("CROP FAILURES n=%1").arg(failures));
     m_automationExitCode = failures ? 1 : 0;
     note(QString("CROP EXIT code=%1").arg(m_automationExitCode));

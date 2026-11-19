@@ -61,6 +61,7 @@ public:
     // 不经过本回调。只投影意图，由工作台决定是否切换。
     std::function<void(const QString& id, const QString& ref)> onUserObjectActivate;
     ObjectSelectionContext GetSelectionContext() const;
+    int GetUnattributedCount() const noexcept { return m_unattributedCount; }
     // 65 的组合根可把模块场景树选择镜像进来；只改树选中并更新上下文，不触发动作。
     // ids 为 raw id/ref；sourceDatasetId 非空时只在该源内匹配。多源模式下 source
     // 为空只接受源限定键（selectedKeys 的值），不再按 raw id/ref 全局匹配；无

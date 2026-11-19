@@ -562,7 +562,7 @@ private:
     bool m_cropAppendPending = false;
     bool m_cropDiscarding = false;
     QString m_cropInputSourceOutput;
-    QJsonArray m_cropBoxReadback;
+    QJsonObject m_cropGeometryReadback;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     int m_cropDiscardThrough = -1;
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。

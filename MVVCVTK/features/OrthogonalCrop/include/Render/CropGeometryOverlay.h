@@ -10,6 +10,7 @@
 #include "Render/Support/SliceContourPlane.h"
 #include "Render/CropSphereVisual.h"
 #include "Render/CropCylinderVisual.h"
+#include "Render/CropCurveProjection.h"
 #include <vtkActor2D.h>
 #include <vtkCoordinate.h>
 #include <vtkCubeSource.h>
@@ -94,9 +95,9 @@ public:
         m_renderer=nullptr;
         FeatureOverlayBase::DetachRenderer(renderer);
     }
-    std::optional<CropVectorDouble3Array> GetBoxSlicePoint(int x, int y) const
+    std::optional<CropVectorDouble3Array> GetSlicePoint(int x, int y) const
     {
-        if (m_axis < 0 || !m_renderer || !m_hasSlicePlane || !m_hasGeometry || m_shape != CropShape::Box)
+        if (m_axis < 0 || !m_renderer || !m_hasSlicePlane || !m_hasGeometry)
             return std::nullopt;
         vtkNew<vtkMatrix4x4> worldToModel;
         vtkMatrix4x4::Invert(m_modelToWorld, worldToModel);
@@ -124,7 +125,7 @@ public:
     // The midpoint of each segment belongs to one of the unit box faces.
     std::optional<std::array<int, 2>> GetBoxSliceFace(int x, int y, double tolerance) const
     {
-        if (!GetBoxSlicePoint(x, y)) return std::nullopt;
+        if (m_shape != CropShape::Box || !GetSlicePoint(x, y)) return std::nullopt;
         m_cutter->Update();
         auto* contour = m_cutter->GetOutput();
         auto* lines = contour->GetLines();
@@ -170,6 +171,31 @@ public:
             }
         }
         return face;
+    }
+
+    // 0 selects the radius. -1 and +1 select the corresponding cylinder cap.
+    std::optional<int> PickCurveSlice(int x, int y, double tolerance)
+    {
+        if (m_shape != CropShape::Sphere && m_shape != CropShape::Cylinder) return std::nullopt;
+        if (!GetSlicePoint(x, y)) return std::nullopt;
+        if (m_shape == CropShape::Cylinder) UpdateCylinderSection();
+        const auto hit = CropCurveProjection::PickOutline(m_renderer, m_modelToWorld, *m_mesh, x, y, tolerance);
+        if (!hit) return std::nullopt;
+        if (m_shape == CropShape::Sphere) return 0;
+        const auto& axis = m_operation.axisInInputModel;
+        const auto* normal = m_plane->GetNormal();
+        if (std::abs(axis[0] * normal[0] + axis[1] * normal[1] + axis[2] * normal[2]) >= 1.0 - 1e-8)
+            return 0;
+        const auto axial = [&](const CropVectorDouble3Array& point) {
+            const auto& center = m_operation.centerInInputModel;
+            return (point[0] - center[0]) * axis[0] + (point[1] - center[1]) * axis[1]
+                + (point[2] - center[2]) * axis[2];
+        };
+        const double half = m_operation.height * 0.5;
+        const double first = axial(hit->first), last = axial(hit->last);
+        const double epsilon = std::max(1.0, half) * 1e-8;
+        const int cap = first < 0.0 ? -1 : 1;
+        return std::abs(first - cap * half) <= epsilon && std::abs(last - cap * half) <= epsilon ? cap : 0;
     }
 
     void SetCurveEditing(bool editing)
@@ -219,7 +245,10 @@ public:
         if(op.geometryType==CropShape::Cylinder) {
             m_sectionDirty=true;UpdateCylinderSection();
             std::ostringstream text;text<<std::fixed<<std::setprecision(2)<<u8"半径："<<op.radius<<u8" mm  长度："<<op.height<<" mm";
-            m_text->SetInput(text.str().c_str());m_text->SetVisibility(m_axis>=0);return;
+            const auto& axis = op.axisInInputModel;
+            text << u8"\n轴向：(" << axis[0] << ", " << axis[1] << ", " << axis[2] << ")";
+            m_text->SetInput(text.str().c_str());
+            return;
         }
         auto mesh = vtkSmartPointer<vtkPolyData>::New();
         std::ostringstream text; text << std::fixed << std::setprecision(2);
@@ -236,7 +265,7 @@ public:
         } else if (op.geometryType == CropShape::Sphere) {
             m_center=op.centerInInputModel;m_radius=op.radius;UpdateSphere();
             text << u8"半径：" << op.radius << " mm";m_text->SetInput(text.str().c_str());
-            m_text->SetVisibility(m_axis>=0);return;
+            return;
         } else {
             const auto& n=op.planeNormalInInputModel;
             const double radius = bounds[0] <= bounds[1] && bounds[2] <= bounds[3] && bounds[4] <= bounds[5]

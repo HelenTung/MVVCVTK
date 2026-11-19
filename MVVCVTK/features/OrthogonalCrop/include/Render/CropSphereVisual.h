@@ -5,6 +5,7 @@
 #include <vtkSmartPointer.h>
 #include <vtkWeakPointer.h>
 #include <array>
+#include <optional>
 
 class vtkActor;
 class vtkCallbackCommand;
@@ -32,7 +33,7 @@ public:
     void SetRadiusHandleDirection(const CropVectorDouble3Array& direction);
     void UpdateView();
     CropVectorDouble3Array GetRadiusHandle() const;
-    bool GetNearOutline(int x, int y) const;
+    std::optional<CropVectorDouble3Array> PickOutline(int x, int y) const;
     static void BuildSection(vtkPolyData& output, const CropVectorDouble3Array& center,
         double radius, vtkPlane& plane);
 private:

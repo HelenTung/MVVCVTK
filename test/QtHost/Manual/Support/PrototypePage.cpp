@@ -4144,7 +4144,7 @@ void PrototypePage::ResetCropTracking(bool stopWarmup)
 {
     InvalidateCropIntent(stopWarmup);
     m_cropInputSourceOutput.clear();
-    m_cropBoxReadback = {};
+    m_cropGeometryReadback = {};
     m_cropDraft.reset();
 }
 void PrototypePage::ScheduleCropPreview()
@@ -8276,26 +8276,40 @@ void PrototypePage::SyncCropPreviewState(const QJsonObject& state)
         || state["appliedHead"] != state["renderedHead"]
         || state["appliedPageDraftAnchor"].toString() != m_cropDraft->node) return;
     const auto operation = state["appliedOperation"].toObject();
-    const auto matrix = operation["matrix"].toArray();
-    if (operation["shape"] != "Box" || matrix.size() != 16 || matrix == m_cropBoxReadback) return;
+    if (operation.isEmpty() || operation == m_cropGeometryReadback) return;
 
-    QJsonArray center, size, angles;
-    double rotation[3][3]{};
-    for (int column = 0; column < 3; ++column) {
-        const auto half = std::hypot(matrix[column].toDouble(), matrix[4 + column].toDouble(),
-            matrix[8 + column].toDouble());
-        if (!std::isfinite(half) || half <= 0.0) return;
-        center.append(matrix[4 * column + 3]);
-        size.append(2.0 * half);
-        for (int row = 0; row < 3; ++row) rotation[row][column] = matrix[4 * row + column].toDouble() / half;
+    QHash<QString, QJsonValue> values;
+    const auto shape = operation["shape"].toString();
+    if (shape == "Sphere" || shape == "Cylinder") {
+        values.insert("crop-center", operation["center"]);
+        values.insert("crop-radius", operation["radius"]);
+        if (shape == "Cylinder") {
+            values.insert("crop-height", operation["height"]);
+            values.insert("crop-axis", operation["axis"]);
+        }
+    } else if (shape == "Box") {
+        const auto matrix = operation["matrix"].toArray();
+        if (matrix.size() != 16) return;
+        QJsonArray center, size;
+        double rotation[3][3]{};
+        for (int column = 0; column < 3; ++column) {
+            const auto half = std::hypot(matrix[column].toDouble(), matrix[4 + column].toDouble(),
+                matrix[8 + column].toDouble());
+            if (!std::isfinite(half) || half <= 0.0) return;
+            center.append(matrix[4 * column + 3]);
+            size.append(2.0 * half);
+            for (int row = 0; row < 3; ++row) rotation[row][column] = matrix[4 * row + column].toDouble() / half;
+        }
+        const double y = std::asin(std::clamp(-rotation[2][0], -1.0, 1.0));
+        const bool singular = std::abs(std::cos(y)) < 1e-9;
+        const double degrees = 180.0 / std::acos(-1.0);
+        const QJsonArray angles{singular ? 0.0 : std::atan2(rotation[2][1], rotation[2][2]) * degrees,
+            y * degrees, (singular ? std::atan2(-rotation[0][1], rotation[1][1])
+                                  : std::atan2(rotation[1][0], rotation[0][0])) * degrees};
+        values = {{"crop-center", center}, {"crop-size", size}, {"crop-angles", angles}};
+    } else {
+        return;
     }
-    const double y = std::asin(std::clamp(-rotation[2][0], -1.0, 1.0));
-    const bool singular = std::abs(std::cos(y)) < 1e-9;
-    const double degrees = 180.0 / std::acos(-1.0);
-    angles = QJsonArray{singular ? 0.0 : std::atan2(rotation[2][1], rotation[2][2]) * degrees,
-        y * degrees, (singular ? std::atan2(-rotation[0][1], rotation[1][1])
-                              : std::atan2(rotation[1][0], rotation[0][0])) * degrees};
-    const QHash<QString, QJsonArray> values{{"crop-center", center}, {"crop-size", size}, {"crop-angles", angles}};
     for (const auto& group : m_spec.groups) {
         for (const auto& field : group.fields) {
             const auto it = values.constFind(field.id);
@@ -8303,13 +8317,14 @@ void PrototypePage::SyncCropPreviewState(const QJsonObject& state)
             auto* widgets = FindFieldWidgets(field.id);
             if (!widgets || m_dirtyFields.contains(field.id)) continue;
             std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+            if (widgets->text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->text));
             for (auto* editor : widgets->vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(editor));
             SetFieldValue(field, *widgets, *it);
             m_values.insert(field.id, *it);
             m_userEdited.insert(field.id);
         }
     }
-    m_cropBoxReadback = matrix;
+    m_cropGeometryReadback = operation;
     RefreshCropGrid();
 }
 

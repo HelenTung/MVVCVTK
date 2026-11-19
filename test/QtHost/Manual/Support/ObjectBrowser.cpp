@@ -1143,10 +1143,15 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         root["children"]=ordered;
     }
     QJsonArray groups;
+    const int previousUnattributed = m_unattributedCount;
     if (!sources.isEmpty()) groups = BuildSourceRoots(root, sources, graph, current);
     else { m_unattributedCount = 0; groups.append(root); }
-    if (m_unattributedCount > 0)
-        ShowTreeStatus(QStringLiteral("%1 个节点缺少数据源/分类归属，未投影。").arg(m_unattributedCount));
+    const auto projectionStatus = [](int count) {
+        return QStringLiteral("%1 个节点缺少数据源/分类归属，未投影。").arg(count);
+    };
+    if (m_unattributedCount > 0) ShowTreeStatus(projectionStatus(m_unattributedCount));
+    else if (previousUnattributed > 0 && m_treeStatus && m_treeStatus->text() == projectionStatus(previousUnattributed))
+        m_treeStatus->hide();
     if(groups==m_objects) return;
     m_objects=groups;
     const auto selectedKey=m_tree->currentItem()
@@ -1310,6 +1315,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
     };
     // 每源根：体数据行 + 八类父节点（用户裁决顺序：ROI 在裁切前）。
     QJsonArray roots;
+    QHash<QString, QString> displayedVolumeRefs;
     for (const auto& id : sourceOrder) {
         QJsonObject root{{"id","source:"+id},{"kind","root"},{"sourceDatasetId",id},
             {"title",displayNames.value(id)},{"selectable",false},{"children",QJsonArray{}}};
@@ -1329,6 +1335,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             {"sourceDatasetId",id},{"isVolume",true},{"module","Data"},{"selectable",true}};
         if (!volumeSource.isEmpty() && !volumeSource["ref"].toString().isEmpty()) {
             volume["ref"] = volumeSource["ref"].toString();
+            displayedVolumeRefs.insert(id, volume["ref"].toString());
             for (const auto* key : {"actions","patches","isVisible","status"}) {
                 const auto name = QString::fromLatin1(key);
                 if (volumeSource.contains(name) && !volumeSource[name].isNull())
@@ -1403,10 +1410,24 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                 if (base.contains(QStringLiteral("裁切"))) key = QStringLiteral("crop");
                 else if (base.contains(QStringLiteral("校正"))) key = QStringLiteral("calibration");
             }
-            // 源自身的体数据已作为 volume 行；其它体数据才作为对象归入算法父节点。
-            if (child["isVolume"].toBool() && volumeNodeBySource.contains(sourceId)
-                && child["ref"].toString() == volumeNodeBySource.value(sourceId).value("ref").toString())
-                continue;
+            const auto ref = child["ref"].toString();
+            if (child["isVolume"].toBool() && !ref.isEmpty()) {
+                if (ref == displayedVolumeRefs.value(sourceId)) continue;
+                // After adopting a derived volume, keep the original available
+                // under its source even though it has no algorithm category.
+                if (key.isEmpty() && title == QStringLiteral("数据")) {
+                    const auto index = sourceOrder.indexOf(sourceId);
+                    if (index >= 0) {
+                        auto root = roots[index].toObject();
+                        auto children = root["children"].toArray();
+                        child["sourceDatasetId"] = sourceId;
+                        children.insert(1, child);
+                        root["children"] = children;
+                        roots[index] = root;
+                        continue;
+                    }
+                }
+            }
             if (key.isEmpty()) { ++m_unattributedCount; continue; }
             child["sourceDatasetId"] = sourceId;
             child["parentKey"] = key;

@@ -2576,7 +2576,7 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         for(const auto& d:f->m_impl->m_documents)if(d->m_activeTarget&&d->m_bridge) {
             const auto view=d->m_views->GetInputView(d->m_activeTarget->referenceView);
             if ((view && view->view.id == event.viewId && d->m_bridge->GetInputAccepted(event))
-                || d->m_bridge->GetSliceBoxInputAccepted(event)) return true;
+                || d->m_bridge->GetSliceInputAccepted(event)) return true;
         }
         return false;
     };
@@ -2633,7 +2633,7 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             auto d=f->m_impl->m_inputDocument.lock();
             if(event.eventKind==InteractionEventKind::PrimaryPress||event.eventKind==InteractionEventKind::SecondaryPress||event.eventKind==InteractionEventKind::MiddlePress)
                 for(const auto& candidate:f->m_impl->m_documents)if(candidate->m_activeTarget&&candidate->m_bridge){const auto view=candidate->m_views->GetInputView(candidate->m_activeTarget->referenceView);if ((view && view->view.id == event.viewId && candidate->m_bridge->GetInputAccepted(event))
-                    || candidate->m_bridge->GetSliceBoxInputAccepted(event)) {d=candidate;f->m_impl->m_inputDocument=d;break;}}
+                    || candidate->m_bridge->GetSliceInputAccepted(event)) {d=candidate;f->m_impl->m_inputDocument=d;break;}}
             return d&&d->m_bridge?d->m_bridge->SendWidgetInput(event):InteractionResult{true,true,true};
         }
         if(event.eventKind==InteractionEventKind::Cancel){if(const auto d=f->m_impl->m_inputDocument.lock())if(d->m_bridge)return d->m_bridge->SendWidgetInput(event);return InteractionResult{};}
