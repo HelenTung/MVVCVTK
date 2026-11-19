@@ -270,7 +270,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     };
     panel->getRoiDraftGeometry=[feature,syncGeometry]{
         const auto state=feature->GetState();
-        return QJsonObject{{"isDragging",state.isDragging},
+        return QJsonObject{{"hasDraft",state.hasDraft},{"isDragging",state.isDragging},
             {"brushRadius",state.drawingBrushRadius?QJsonValue(*state.drawingBrushRadius):QJsonValue()},
             {"pickedSeed",state.pickedSeed?QJsonValue(GetValues(*state.pickedSeed)):QJsonValue()},
             {"pickedSeedRevision",QString::number(state.pickedSeedRevision)},

@@ -2867,6 +2867,13 @@ void TestWindow::ConnectSurfacePreviewInputs()
     for (const char* id : {"surface-source-auto", "surface-source-manual"})
         if (auto* button = page->findChild<QAbstractButton*>(QString::fromLatin1(id)))
             connect(button, &QAbstractButton::toggled, this, [startDebounce](bool) { startDebounce(); });
+    if (auto* preview = page->findChild<QCheckBox*>(QStringLiteral("surface-preview-contour"))) {
+        connect(preview, &QCheckBox::toggled, this, [this, runtime = m_activeRuntime](bool enabled) {
+            if (runtime != m_activeRuntime || m_isClosing || !runtime->surfaceModeActive) return;
+            if (enabled) RequestSurfacePreview();
+            else ClearSurfacePreviewDisplay();
+        });
+    }
     GetRuntime().surfacePreviewInputsConnected = true;
 }
 void TestWindow::EnterSurfaceMode()
@@ -3101,6 +3108,9 @@ void TestWindow::ClearSurfacePreviewDisplay()
 bool TestWindow::CanAutoPreviewSurface() const
 {
     const auto& runtime = GetRuntime();
+    const auto* page = GetPageForRuntime(m_activeRuntime, QStringLiteral("surface"));
+    const auto* preview = page ? page->findChild<QCheckBox*>(QStringLiteral("surface-preview-contour")) : nullptr;
+    if (!preview || !preview->isChecked()) return false;
     if (runtime.surfaceVisibilityExplicitlyHidden || runtime.surfaceSliceExplicitlyHidden) return false;
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!surface) return false;
@@ -3210,6 +3220,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     std::cout << "SURFACEMODE phase=baseline actors=" << baseActors
               << " preview=" << (previewActive() ? 1 : 0) << '\n';
     ShowPage(QStringLiteral("surface"));
+    if (auto* preview = page->findChild<QCheckBox*>(QStringLiteral("surface-preview-contour"))) preview->setChecked(true);
     const bool entered = waitFor([&] { return previewActive() && !surface->GetHasPending(); }, 180000);
     std::cout << "SURFACEMODE case=enter expected_preview=1 expected_actors_gt=" << baseActors
               << " actual_preview=" << (previewActive() ? 1 : 0) << " actual_actors=" << actors()
@@ -4129,10 +4140,13 @@ void TestWindow::QueueObserve()
         // 统一联动：观察完成后，由统一刷新口按 Host 修订签名回填所有页面控件。
         // 启动阶段页面尚未构建完成，等就绪后再接入刷新口。
         if (m_isReady) {
-            // 统一刷新：只遍历登记过映射的页面；QPointer 自动跳过已销毁页面。
+            // 当前会话的 Host 快照只回填它自己的页面。
+            QVector<QPointer<PrototypePage>> pages;
+            for (auto* widget : GetRuntime().pageById)
+                if (auto* page = dynamic_cast<PrototypePage*>(widget)) pages.append(page);
             auto* syncPanel = ActivePanel();
             if (!syncPanel) syncPanel = GetModule("View");
-            GetRuntime().hostSync.Refresh(syncPanel, PrototypePage::GetSyncPages());
+            GetRuntime().hostSync.Refresh(syncPanel, pages);
             if (auto* partPage = dynamic_cast<PrototypePage*>(GetPageWidget("part"))) partPage->ApplyPartAutoIsoThreshold();
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
@@ -11882,6 +11896,15 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         return waitForSurfaceControl(page->SendAction("SetSliceVisible", {{"layerVisible", visible}}));
     };
     ShowPage(QStringLiteral("display"));pump(600);
+    auto* previewToggle = pageWidget->findChild<QCheckBox*>(QStringLiteral("surface-preview-contour"));
+    const int beforeEntry = sourceRuntime->surfacePreviewSendCount;
+    ShowPage(QStringLiteral("surface"));pump(500);
+    expect("surface-entry-preview-off-by-default", "unchecked, no contour request",
+        QString::number(sourceRuntime->surfacePreviewSendCount - beforeEntry),
+        previewToggle && !previewToggle->isChecked() && sourceRuntime->surfacePreviewSendCount == beforeEntry);
+    ShowPage(QStringLiteral("display"));
+    // Explicitly opt in before the existing stale-preview and visibility checks.
+    if (previewToggle) previewToggle->setChecked(true);
     const auto initialState = page->GetObservedState();
     if (initialState.value("surfaceResults").toArray().isEmpty()) {
         const auto disabled = setSliceAndWait(false);
@@ -16686,6 +16709,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 fail("reopened-slice-markers-"+tool);
                 continue;
             }
+            if (!F1F8Wait([&] {
+                const auto* button = ActivePage()->findChild<QAbstractButton*>("roi-mode-tool-" + tool);
+                const auto* cylinder = ActivePage()->findChild<QAbstractButton*>("roi-mode-shape-EllipticCylinder");
+                return button && button->isVisible() && button->isChecked() && cylinder && !cylinder->isChecked();
+            }, 5000)) fail("reopened-slice-mode-highlight-" + tool);
+            else note("PASS reopened-slice-mode-highlight-" + tool);
             (void)panel->SendAction("EditControlPoint",{});
             pump(200);
             auto* renderer=GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
@@ -16739,6 +16768,43 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 || !sameCenter(centerOfSlice(*editor->GetState().tool),accepted))
                 fail("constrained-center-reopened-"+tool);
             else note("PASS constrained-center-roundtrip-"+tool);
+            if (!circle) {
+                SetActiveView(1);
+                if (!clickWidget(ActivePage()->findChild<QAbstractButton*>("roi-confirm"))
+                    || !F1F8Wait([&] { return !editor->GetState().hasDraft; }, 15000)) {
+                    fail("brush3d-after-slice-edit-save");
+                    continue;
+                }
+                selectTier("intermediate");
+                auto* brush = ActivePage()->findChild<QAbstractButton*>("roi-mode-tool-DrawBrush3D");
+                if (!brush || !clickWidget(brush) || !F1F8Wait([&] {
+                    const auto state = editor->GetState();
+                    return state.hasDraft && state.drawingBrushRadius.has_value();
+                }, 5000)) {
+                    fail("brush3d-after-slice-edit-activation");
+                    continue;
+                }
+                const auto center = spatialView->rect().center();
+                dragInView(spatialView, center-QPoint(8,0), center+QPoint(8,0), 5, "brush3d-after-slice-edit");
+                const auto painted = editor->GetState();
+                if (!painted.tool || painted.tool->shape != RoiShape::Brush || painted.undoCount == 0) {
+                    fail("brush3d-after-slice-edit-stroke");
+                    continue;
+                }
+                panel->SendAction("Undo", {});
+                if (editor->GetState().undoCount >= painted.undoCount) fail("brush3d-after-slice-edit-undo");
+                panel->SendAction("Redo", {});
+                dragInView(spatialView, center, center+QPoint(3,0), 3, "brush3d-after-slice-edit-erase", {},
+                    Qt::LeftButton, Qt::ShiftModifier);
+                const auto erased = editor->GetState();
+                if (!erased.draft || erased.draft->nodes.empty() || erased.draft->nodes.back().kind != RoiNodeKind::Difference)
+                    fail("brush3d-after-slice-edit-erase");
+                const auto beforeBrushSave = refSet();
+                if (!clickWidget(ActivePage()->findChild<QAbstractButton*>("roi-confirm"))
+                    || !F1F8Wait([&] { return !editor->GetState().hasDraft && refSet().size() > beforeBrushSave.size(); }, 15000))
+                    fail("brush3d-after-slice-edit-publish");
+                else note("PASS brush3d-after-slice-edit-publish");
+            }
         }
         for(const auto tool:{QStringLiteral("DrawContour2D"),QStringLiteral("DrawContour3D")}){
             const bool spatial=tool=="DrawContour3D";

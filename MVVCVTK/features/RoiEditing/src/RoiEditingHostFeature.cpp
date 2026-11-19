@@ -29,6 +29,7 @@
 #include <vtkObjectFactory.h>
 #include <vtkOutlineSource.h>
 #include <vtkOpenGLRenderWindow.h>
+#include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkOpenGLActor.h>
 #include <vtkOpenGLState.h>
 #ifndef GLAD_API_CALL_EXPORT
@@ -2683,9 +2684,46 @@ public:
         if(std::abs(dot)<1e-12)return {};
         std::array<double,3> p{};for(int a=0;a<3;++a)p[a]=ray[0][a]+offset/dot*(ray[1][a]-ray[0][a]);return p;
     }
+    void CaptureVisibleBrushDepth(vtkRenderer& renderer)
+    {
+        auto* window = vtkOpenGLRenderWindow::SafeDownCast(renderer.GetRenderWindow());
+        if (!window || window->GetNeverRendered()) return;
+        auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(window);
+        if (generic && !generic->GetReadyForRendering()) return;
+
+        int width = 0, height = 0, x = 0, y = 0;
+        renderer.GetTiledSizeAndOrigin(&width, &height, &x, &y);
+        if (width <= 0 || height <= 0 || width > (std::numeric_limits<int>::max)() / height) return;
+        window->MakeCurrent();
+        if (generic) generic->SetIsCurrent(false);
+        if (!window->IsCurrent()) return;
+        // Freeze the already presented surfaces for this stroke. Draft redraws
+        // must not feed back into picking or require a GPU read per pointer move.
+        m_brushDepth.resize(static_cast<std::size_t>(width) * height);
+        if (window->GetZbufferData(x, y, x + width - 1, y + height - 1, m_brushDepth.data()) != VTK_OK) {
+            m_brushDepth.clear();
+            return;
+        }
+        m_brushDepthViewport = {width, height, x, y};
+    }
+
     std::optional<std::array<double,3>> GetDrawingPoint(const InteractionEvent& event,const HostInputView& input)
     {
         vtkNew<vtkMatrix4x4> inverse;inverse->DeepCopy(m_drawDisplay.data());inverse->Invert();
+        if (*m_drawing == RoiDrawingMode::VisibleBrush && !m_brushDepth.empty()) {
+            const auto [width, height, originX, originY] = m_brushDepthViewport;
+            const int x = event.x - originX, y = event.y - originY;
+            if (x >= 0 && x < width && y >= 0 && y < height) {
+                const auto depth = m_brushDepth[static_cast<std::size_t>(y) * width + x];
+                if (std::isfinite(depth) && depth >= 0.0f && depth < 1.0f) {
+                    input.renderer->SetDisplayPoint(event.x, event.y, depth);
+                    input.renderer->DisplayToWorld();
+                    const auto* world = input.renderer->GetWorldPoint();
+                    if (world && world[3] != 0.0)
+                        return MapPoint(inverse, {world[0] / world[3], world[1] / world[3], world[2] / world[3]});
+                }
+            }
+        }
         if(*m_drawing==RoiDrawingMode::VisibleBrush || (*m_drawing==RoiDrawingMode::EditControlPoint && m_drawPrimitive.shape==RoiShape::Brush && m_drawPrimitive.height==0)){
             vtkNew<vtkCellPicker> picker;picker->SetTolerance(.001);
             if(!picker->Pick(event.x,event.y,0,input.renderer)){
@@ -2776,6 +2814,7 @@ public:
         }
         m_polygonLasso=false;
         if(!m_drawView.empty()){const auto port=m_views->GetFeaturePort(m_drawView);if(port)(void)port->SetInteracting({"roi-editing","drawing"},false);}
+        m_brushDepth.clear();
         const bool active=m_state.isDragging;m_state.isDragging=false;m_drawView.clear();m_drawPoints.clear();
         if(restore && active && m_state.hasDraft && !SameDefinition(m_request.definition,m_drawStart)){
             m_tool=m_drawToolStart;m_toolNodeIndex=m_drawToolIndexStart;(void)SetDefinition(m_drawStart);
@@ -2894,6 +2933,7 @@ public:
             // 三维笔刷的拾取回退平面：过源域中心，法向取相机方向（源坐标）。
             m_hasPickFallback=false;
             if(*m_drawing==RoiDrawingMode::VisibleBrush){
+                CaptureVisibleBrushDepth(*input->renderer);
                 const auto domain=m_data->GetRoiPreview(m_data->GetDataGraph(),{m_request.definition.source,{{RoiNodeKind::SourceDomain}}});
                 if(domain.roi){
                     const auto bounds=domain.roi->GetBounds();
@@ -3231,6 +3271,8 @@ public:
     RoiDefinition m_drawStart;RoiPrimitive m_drawPrimitive,m_drawToolStart;std::size_t m_drawToolIndexStart=0;RoiPlane m_drawPlane;
     std::vector<std::array<double,3>> m_drawPoints;std::array<double,16> m_drawDisplay=roiIdentityMatrix,m_drawPlaneMatrix=roiIdentityMatrix;std::array<int,4> m_drawViewport{};
     // 三维笔刷拾取失败时的退化平面：过源域中心、朝相机，保证拖动仍能生成点。
+    std::vector<float> m_brushDepth;
+    std::array<int,4> m_brushDepthViewport{};
     std::array<double,3> m_pickFallbackOrigin{},m_pickFallbackNormal{0,0,1};bool m_hasPickFallback=false;
     RoiEditingConfig m_config;
     std::thread::id m_owner;

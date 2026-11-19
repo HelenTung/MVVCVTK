@@ -4178,10 +4178,6 @@ int CheckUiDatasetSessions(TestWindow& window)
             "the second UI import has a distinct runtime and both source roots");
         Check(Wait([&] { return importPath() == bPath; }, timeoutMs),
             "the new runtime receives the accepted import file");
-        auto* cameraB = viewState(bName);
-        cameraB->Azimuth(-29);
-        std::array<double, 3> poseB;
-        cameraB->GetPosition(poseB.data());
         expectFailure(8, QStringLiteral("最多同时打开"));
         Check(datasetName() == bName && root(aName) && root(bName),
             "a third valid import is refused without replacing either source");
@@ -4217,13 +4213,38 @@ int CheckUiDatasetSessions(TestWindow& window)
             if (confirm) Check(!dialogText.isEmpty(), "the user confirmed closing a dataset");
         };
 
+        const auto displayModeSelected = [&](bool volumeMode) {
+            const auto* page = window.GetPageWidgetForTest("display");
+            const auto* button = page ? page->findChild<QAbstractButton*>(
+                volumeMode ? "display-mode-Volume" : "display-mode-IsoSurface") : nullptr;
+            const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
+            if (!button || !button->isChecked() || !state) return false;
+            const bool isVolume = state->viewMode == HostRenderMode::Volume
+                || state->viewMode == HostRenderMode::CompositeVolume;
+            return isVolume == volumeMode;
+        };
+        window.ShowPage("display");
+        auto* volumeButton = window.GetPageWidgetForTest("display")->findChild<QAbstractButton*>("display-mode-Volume");
+        Check(volumeButton && volumeButton->isVisible(), "B's display page has the real Volume button");
+        volumeButton->click();
+        Check(Wait([&] { return displayModeSelected(true)
+                && !window.GetWorkflow().getViewRenderPending("primary-3d"); }, timeoutMs), "B selects volume rendering");
+        auto* cameraB = viewState(bName);
+        cameraB->Azimuth(-29);
+        std::array<double, 3> poseB;
+        cameraB->GetPosition(poseB.data());
         menuAction(aName, QStringLiteral("设为工作输入"), false);
+        window.ShowPage("display");
+        Check(Wait([&] { return displayModeSelected(false); }, timeoutMs),
+            "A's display page highlights its own isosurface after returning from B's volume");
         Check(viewState(aName) == cameraA, "switching to A reuses all four view windows");
         std::array<double, 3> restored;
         cameraA->GetPosition(restored.data());
         Check(restored == poseA && root(bName), "A retains its camera and parked B remains in the tree");
         Check(importPath() == aPath, "A restores its own accepted import file");
         menuAction(bName, QStringLiteral("设为工作输入"), false);
+        Check(Wait([&] { return displayModeSelected(true); }, timeoutMs),
+            "B retains its own volume highlight after returning from A's isosurface");
         Check(viewState(bName) == cameraB, "switching back to B reuses all four view windows");
         cameraB->GetPosition(restored.data());
         Check(restored == poseB && root(aName), "B retains its camera and parked A remains in the tree");

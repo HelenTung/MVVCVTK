@@ -3544,7 +3544,7 @@ void PrototypePage::ApplyRoiTier()
                 button->setVisible(visible);
                 if (!visible) continue;
                 if (!firstVisible) firstVisible = button;
-                if (button->isChecked()) activeVisible = button;
+                if (RoiGridOptionActive(encoded)) activeVisible = button;
             }
             // 树端 surface 入口没有页面按钮；不能让“首个可见模式”自动切换把内部 family=surface 清掉。
             const bool surfaceEntry = m_values.value("roi-family").toString() == "surface";
@@ -6015,11 +6015,25 @@ void PrototypePage::SetRoiTool(const QString& tool)
     };
     const auto begin = [this, start] {
         if (!m_panel) return;
-        if(m_roiDraftOpen || m_panel->GetObservedState().value("hasDraft").toBool()){
-            m_roiDraftOpen=true;
-            start();return;
-        }
+        const bool hasDraft = m_panel->getRoiDraftGeometry
+            ? m_panel->getRoiDraftGeometry().value("hasDraft").toBool()
+            : m_panel->GetObservedState().value("hasDraft").toBool();
+        m_roiDraftOpen = hasDraft;
+        if (hasDraft) { start(); return; }
+        // 保存可能已经关闭 Host 草稿，页面观察快照仍保留旧编辑状态。
+        // 新工具从空草稿起步，不继承已保存对象的编辑任务或几何字段。
+        m_roiDraftGeometry = {};
+        m_roiToolDraft = false;
+        if (m_values.value("roi-task").toString() == "edit" || !m_roiEditTarget.isEmpty())
+            SetRoiDraftNameText(QStringLiteral("区域"));
+        m_roiEditActive = false;
+        m_roiEditRequested = false;
+        m_roiEditSettled = false;
+        m_values.insert("roi-task", QStringLiteral("create"));
+        SyncRoiModeFieldButton("roi-task", QStringLiteral("create"));
+        UpdateConditions();
         auto params=m_panel->GetActionParameters("Begin");
+        params["name"] = RoiDraftNameText();
         params["__emptyDrawing"]=true;
         const auto serial=BeginRoiDraftIntent();
         try {
@@ -6261,8 +6275,18 @@ void PrototypePage::SendRoiEdit(const QString& ref)
                 m_roiRejectedFields.clear();
                 m_dirtyFields.clear();
                 ReloadFromPanel();
-                if(m_panel->getRoiDraftGeometry)
-                    ApplyRoiDraftGeometry(m_panel->getRoiDraftGeometry().value("geometry").toObject());
+                m_roiTool.clear();
+                m_roiObservedBrushRadius.reset();
+                SyncRoiToolField();
+                if (m_panel->getRoiDraftGeometry) {
+                    const auto geometry = m_panel->getRoiDraftGeometry().value("geometry").toObject();
+                    if (geometry.value("isSliceEllipse").toBool()) {
+                        m_values.insert("roi-tier", QStringLiteral("basic"));
+                        SyncRoiModeFieldButton("roi-tier", QStringLiteral("basic"));
+                    }
+                    ApplyRoiDraftGeometry(geometry);
+                }
+                RefreshRoiModeGrid();
                 const auto shape = m_roiDraftGeometry.value("shape").toString();
                 if (!shape.isEmpty() && shape != "MaskReference") {
                     try { m_panel->SendAction("EditControlPoint", QJsonObject{}); } catch (const std::exception&) {}
@@ -6617,6 +6641,11 @@ bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
     if (parts.size() != 2) return false;
     const auto kind = parts[0];
     const auto value = parts[1];
+    if (m_roiEditActive && m_roiTool.isEmpty() && m_roiDraftGeometry.value("isSliceEllipse").toBool()) {
+        const auto sliceTool = m_roiDraftGeometry.value("circleRadius").toDouble() > 0.0
+            ? QStringLiteral("DrawCircle2D") : QStringLiteral("DrawEllipse2D");
+        return kind == "tool" && value == sliceTool;
+    }
     const auto family = m_values.value("roi-family").toString();
     const auto tool = m_values.value("roi-tool").toString();
     if (kind == "grow")
@@ -8735,11 +8764,11 @@ void PrototypePage::ApplyHostModelValue(const QString& fieldId, const QJsonValue
     if (field->type == "modes") {
         QString modeValue;
         if (field->bindKind == "viewMode" && value.isDouble()) {
-            switch (static_cast<int>(value.toDouble())) {
-            case 0: modeValue = QStringLiteral("Volume"); break;
-            case 1: modeValue = QStringLiteral("IsoSurface"); break;
-            case 5: modeValue = QStringLiteral("CompositeVolume"); break;
-            case 6: modeValue = QStringLiteral("CompositeIsoSurface"); break;
+            switch (static_cast<HostRenderMode>(value.toInt())) {
+            case HostRenderMode::Volume:
+            case HostRenderMode::CompositeVolume: modeValue = QStringLiteral("Volume"); break;
+            case HostRenderMode::IsoSurface:
+            case HostRenderMode::CompositeIsoSurface: modeValue = QStringLiteral("IsoSurface"); break;
             default: return; // 切片模式不属于本页选项，保持当前显示。
             }
         }

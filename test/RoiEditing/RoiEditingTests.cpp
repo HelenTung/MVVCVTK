@@ -2117,6 +2117,36 @@ void TestSliceHandlesAndDrawingGestures()
             && !editor->GetState().drawingBrushRadius,"ended brush retained its wheel binding");
     }
 
+    // A formal surface writes depth even when it is intentionally excluded from
+    // the generic picker. Start a real stroke with the camera looking along Z.
+    vtkNew<vtkCubeSource> surface;
+    surface->SetBounds(1., 7., 1., 7., 6., 7.);
+    vtkNew<vtkPolyDataMapper> surfaceMapper;
+    surfaceMapper->SetInputConnection(surface->GetOutputPort());
+    vtkNew<vtkActor> surfaceActor;
+    surfaceActor->SetMapper(surfaceMapper);
+    surfaceActor->PickableOff();
+    main->renderer->AddActor(surfaceActor);
+    const auto brushDepth = [&] {
+        begin({{RoiNodeKind::Empty}});
+        activate(RoiDrawingMode::VisibleBrush, RoiSelectionMode::Replace, brush);
+        main->window->Render();
+        drag(*main, {3., 4., 4.}, {5., 4., 4.});
+        const auto state = editor->GetState();
+        Require(state.tool && state.tool->shape == RoiShape::Brush && state.tool->path.size() >= 2,
+            "the visible 3D brush did not produce a path");
+        return state.tool->path;
+    };
+    const auto onSurface = brushDepth();
+    Require(std::all_of(onSurface.begin(), onSurface.end(), [](const auto& point) {
+        return std::abs(point[2] - 7.) < .01;
+    }), "the 3D brush missed the rendered front face of the non-pickable surface");
+    main->renderer->RemoveActor(surfaceActor);
+    const auto fallback = brushDepth();
+    Require(std::all_of(fallback.begin(), fallback.end(), [](const auto& point) {
+        return std::abs(point[2] - 4.) < .01;
+    }), "the 3D brush lost the center-plane fallback when no opaque surface was rendered");
+
     for(const auto mode:{RoiDrawingMode::SliceContour,RoiDrawingMode::ProjectedContour}){
         begin({{RoiNodeKind::Empty}});
         activate(mode,RoiSelectionMode::Intersect);

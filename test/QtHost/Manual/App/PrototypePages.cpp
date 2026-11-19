@@ -1275,6 +1275,7 @@ ProtoPageSpec BuildSurfaceSpec()
     AddField(resultGroup, "surface-result-state", "", "label", "尚未生成正式表面");
     auto& gray = AddGroup(spec.groups, "灰度模式");
     AddField(gray, "surface-source-label", "阈值来源", "label");
+    AddField(gray, "surface-preview-contour", "预览阈值截线", "check", "false");
     auto& source = AddField(gray, "surface-source", "", "modes", "auto");
     Options(source, {{"auto", "自动估计"}, {"manual", "手动设置"}});
     source.columns = 2;
