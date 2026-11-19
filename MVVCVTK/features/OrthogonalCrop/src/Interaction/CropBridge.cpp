@@ -16,6 +16,7 @@
 #include <vtkMatrix4x4.h>
 #include <vtkMatrix3x3.h>
 #include <vtkNew.h>
+#include <vtkWeakPointer.h>
 
 #include <algorithm>
 #include <array>
@@ -335,6 +336,8 @@ private:
         const char* message) const;
 
     CropRouter m_buildRouter;
+    vtkWeakPointer<vtkRenderWindowInteractor> m_widgetInteractor;
+    vtkWeakPointer<vtkRenderer> m_widgetRenderer;
     CropCurveWidget m_curveWidget;
     CropBoxWidget m_boxWidget;
     CropPlaneWidget m_planeWidget;
@@ -406,6 +409,8 @@ CropBridge::Impl::Impl()
 
 CropBridge::Impl::~Impl()
 {
+    m_widgetInteractor = nullptr;
+    m_widgetRenderer = nullptr;
     m_sourceGate->owner=nullptr;
     m_isAccepting = false;
     m_isActive = false;
@@ -679,6 +684,8 @@ bool CropBridge::Impl::ClearBindings()
     m_curveWidget.SetContext(nullptr,nullptr);
     (void)m_boxWidget.SetInteractor(nullptr);
     (void)m_planeWidget.SetInteractor(nullptr);
+    m_widgetInteractor = nullptr;
+    m_widgetRenderer = nullptr;
     ClearShader();
     m_commands.SetCancelled(m_tree);
     m_referenceService.reset();
@@ -1664,10 +1671,54 @@ bool CropBridge::Impl::GetTargetsReady() const
 
 bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer)
 {
+    vtkSmartPointer<vtkRenderWindowInteractor> oldInteractor = m_widgetInteractor.GetPointer();
+    vtkSmartPointer<vtkRenderer> oldRenderer = m_widgetRenderer.GetPointer();
+    const bool boxWasEnabled = m_boxWidget.GetEnabled();
+    const bool planeWasEnabled = m_planeWidget.GetEnabled();
+    const bool curveWasEnabled = m_curveWidget.GetEnabled();
+    const auto hasContext = [](vtkRenderWindowInteractor* source, vtkRenderer* target) {
+        auto* window = source ? source->GetRenderWindow() : nullptr;
+        return window && target && target->GetRenderWindow() == window;
+    };
+    const bool canRestore = (oldInteractor.GetPointer() != interactor
+        || oldRenderer.GetPointer() != renderer) && hasContext(oldInteractor, oldRenderer);
+    const bool nextIsUsable = hasContext(interactor, renderer);
+    if (canRestore && !nextIsUsable && (boxWasEnabled || planeWasEnabled || curveWasEnabled)) {
+        return false;
+    }
+    const auto bindCurve = [&](vtkRenderWindowInteractor* source, vtkRenderer* target) {
+        m_curveWidget.SetContext(source, target);
+        return !curveWasEnabled || m_curveWidget.GetEnabled() || m_curveWidget.SetEnabled(true);
+    };
+
     const bool boxBound = m_boxWidget.SetInteractor(interactor);
     const bool planeBound = m_planeWidget.SetInteractor(interactor);
-    m_curveWidget.SetContext(interactor, renderer);
-    return boxBound && planeBound;
+    const bool needsRenderer = m_boxWidget.GetEnabled() || m_planeWidget.GetEnabled() || curveWasEnabled;
+    if (boxBound && planeBound && (!needsRenderer || nextIsUsable) && bindCurve(interactor, renderer)) {
+        m_widgetInteractor = interactor;
+        m_widgetRenderer = renderer;
+        return true;
+    }
+
+    // Keep the old renderer/interactor alive throughout rollback. The curve
+    // never adopts an invalid replacement while the box/plane is rebinding.
+    if (canRestore) {
+        const bool boxRestored = m_boxWidget.SetInteractor(oldInteractor)
+            && m_boxWidget.GetEnabled() == boxWasEnabled;
+        const bool planeRestored = m_planeWidget.SetInteractor(oldInteractor)
+            && m_planeWidget.GetEnabled() == planeWasEnabled;
+        const bool curveRestored = bindCurve(oldInteractor, oldRenderer);
+        if (boxRestored && planeRestored && curveRestored) return false;
+    }
+
+    // Leave failed box/plane re-enable intent available for a retry, but
+    // remove any live widgets when there is no complete context to restore.
+    if (m_boxWidget.GetEnabled()) (void)m_boxWidget.SetEnabled(false);
+    if (m_planeWidget.GetEnabled()) (void)m_planeWidget.SetEnabled(false);
+    m_curveWidget.SetContext(nullptr, nullptr);
+    m_widgetInteractor = nullptr;
+    m_widgetRenderer = nullptr;
+    return false;
 }
 
 bool CropBridge::Impl::SetWidgetActive(const bool isActive)
