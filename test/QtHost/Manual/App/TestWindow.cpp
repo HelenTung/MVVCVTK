@@ -12278,6 +12278,28 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         const auto bBefore = feature ? feature->GetSurfaceSnapshot(b) : nullptr;
         const auto aLayerChange = page->SendAction("Set3DVisible",
             {{"generation", historyGeneration}, {"layerVisible", false}});
+        const auto highlight = page->SendAction("HighlightObject",
+            {{"generation", currentGeneration}, {"objectIndex", "0"}});
+        // Highlight adoption crosses frame updates and queued Qt delivery.
+        QElapsedTimer highlightWait;
+        highlightWait.start();
+        auto highlightRecord = page->GetRecord(highlight);
+        while (!highlightRecord["isTerminal"].toBool() && highlightWait.elapsed() < 5000) {
+            pump(20);
+            highlightRecord = page->GetRecord(highlight);
+        }
+        const auto highlightStatus = highlightRecord["isTerminal"].toBool()
+            ? highlightRecord["status"].toString() : QStringLiteral("pending");
+        const auto targetHighlighted = [&] {
+            const auto surfaceSession = GetSession();
+            if (!surfaceSession) return false;
+            for (const auto& scene : surfaceSession->GetSceneViewStates())
+                for (const auto& display : scene.displays)
+                    if (display.localId == "surface-object" && display.data == meshB) return true;
+            return false;
+        };
+        expect("delete-target-adopts-object-highlight", "Succeeded with object display", highlightStatus,
+            highlightStatus == "Succeeded" && targetHighlighted());
         auto& workflow = GetRuntime().workflow;
         const std::string consumer = "probe.surface.retirement.consumer";
         const bool retainedB = workflow.setResultRetained
@@ -12303,6 +12325,9 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
                 && workflow.getResultRetained && workflow.getResultRetained(meshB)
                 && displayedSurfaceMeshes().contains(activeMesh)
                 && page->GetRecord(aLayerChange)["status"] == "Succeeded");
+        expect("delete-target-rejection-restores-highlight", "same object display survives rejection",
+            targetHighlighted() ? QStringLiteral("displayed") : QStringLiteral("absent"),
+            highlightStatus == "Succeeded" && refused && targetHighlighted());
         const bool removedBlocker = blocker
             && workflow.restoreResultBinding(consumer, {}).status == DataCommitStatus::Succeeded;
         const bool deleted = removedBlocker
@@ -12312,6 +12337,9 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             displayedSurfaceMeshes().join('|'),
             deleted && preservesA() && !feature->GetSurfaceSnapshot()
                 && !feature->GetSurfaceSnapshot(b) && !displayedSurfaceMeshes().contains(activeMesh));
+        expect("delete-target-success-clears-highlight", "retired target has no object display",
+            targetHighlighted() ? QStringLiteral("displayed") : QStringLiteral("absent"),
+            deleted && !targetHighlighted());
         page->Observe(false);
         const auto observed = page->GetObservedState();
         const QJsonObject historicalTarget{{"generation", historyGeneration}};

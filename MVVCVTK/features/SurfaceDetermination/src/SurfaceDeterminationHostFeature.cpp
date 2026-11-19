@@ -397,7 +397,7 @@ private:
         std::vector<OverlayBinding>& bindings, bool isPreview);
     static void RemoveBindings(
         std::vector<OverlayBinding>& bindings) noexcept;
-    bool RemoveDisplay();
+    bool RemoveDisplay(bool preserveObjectSelection = false);
     // 实验 A：detach 前清理显示缓存/票据，避免 Stop 卡在数据任务。
     void ClearDisplayCaches();
     bool SendDisplayDelta(const std::vector<std::string>& changedViews = {});
@@ -427,7 +427,7 @@ private:
     DataBinding GetResultBinding() const;
     DataBinding GetResultBinding(std::string_view scope) const;
     void SetBindingProjection();
-    bool SetDisplayProjection();
+    bool SetDisplayProjection(bool preserveObjectSelection = false);
     void SetDisplayFailure(std::uint64_t requestId = 0);
     void SetSourceStale();
     void SetRequestComplete(SurfaceJobComplete complete);
@@ -468,6 +468,8 @@ private:
     std::unique_ptr<ObjectJob> m_objectJob;
     std::vector<std::unique_ptr<ObjectJob>> m_retiredObjectJobs;
     std::shared_ptr<const FeatureInternal::InputReads> m_objectReaders;
+    // A rejected clear can retain readers after removing the visible generation.
+    DataRevisionRef m_objectReaderRevision;
     std::shared_ptr<std::atomic<bool>> m_objectActive;
     std::shared_ptr<const SurfaceGenerationSnapshot> m_objectGeneration;
     VtkImageGridSnapshot m_objectSource;
@@ -631,6 +633,7 @@ void SurfaceDeterminationHostFeature::Impl::RollbackFreshAttach() noexcept
     m_retiredObjectJobs.clear();
     m_objectJob.reset();
     m_objectReaders.reset();
+    m_objectReaderRevision = {};
     m_objectActive.reset();
     m_objectGeneration.reset();
     m_objectSource = {};
@@ -1783,6 +1786,7 @@ bool SurfaceDeterminationHostFeature::Impl::ClearObjectSelection(
     } catch (...) { updated=false; }
     if(updated) {
         m_objectBindings.clear();m_objectSource.reset();m_objectReaders.reset();m_objectActive.reset();
+        m_objectReaderRevision = {};
     }
     try { ReapObjectJobs(); } catch (...) { updated=false; }
     // 不分配完成闭包；回调可查询、请求、清除或重试解绑，之后不再访问旧成员状态。
@@ -1841,6 +1845,7 @@ void SurfaceDeterminationHostFeature::Impl::ContinueObjectSelection()
             m_objectGeneration = job->generation;
             m_objectSource = job->source;
             m_objectReaders = job->readers;
+            m_objectReaderRevision = job->generation->dataRevision;
             m_objectActive = job->active;
             m_objectOperation.status = HostInternal::FeatureRunStatus::Preparing;
             ++m_objectOperation.stateRevision;
@@ -1872,9 +1877,9 @@ void SurfaceDeterminationHostFeature::Impl::ContinueObjectSelection()
         (void)ClearObjectSelection(SurfaceResultStatus::Failed,SurfaceFailureReason::DisplayFailed);
     }
 }
-bool SurfaceDeterminationHostFeature::Impl::RemoveDisplay()
+bool SurfaceDeterminationHostFeature::Impl::RemoveDisplay(const bool preserveObjectSelection)
 {
-    (void)ClearObjectSelection();
+    if (!preserveObjectSelection) (void)ClearObjectSelection();
     (void)SetObjectPicking(false);
     std::vector<std::string> changedViews;
     for (const auto& binding : m_bindings) changedViews.push_back(binding.viewId);
@@ -2965,8 +2970,15 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
         result.message = "The selected surface generation is unavailable for retirement.";
         return result;
     }
+    const auto meshSnapshot = m_data->GetData(graph, mesh);
+    if (!meshSnapshot || meshSnapshot->type != DataTypes::surfaceMesh) {
+        result.message = "The selected surface mesh is unavailable for retirement.";
+        return result;
+    }
     const auto lifetime = m_data->GetDataLifetime(snapshot->lifetimeScope);
-    std::set<DataRevisionRef> expected{revision, mesh};
+    std::set<DataRevisionRef> expected{revision};
+    // A derived generation borrows its parent's measurement mesh.
+    if (meshSnapshot->lifetimeScope == snapshot->lifetimeScope) expected.insert(mesh);
     if (GetDataRevisionRefValid(generation->selectionMeshRevision)) expected.insert(generation->selectionMeshRevision);
     const std::set<DataRevisionRef> owned(lifetime.ownedRevisions.begin(), lifetime.ownedRevisions.end());
     if (lifetime.status != DataLifetimeStatus::Published || owned != expected) {
@@ -2993,6 +3005,34 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
     transaction.retireScopes.push_back({lifetime.scopeId, DataLifetimeStatus::Published,
         lifetime.ownedRevisions, true});
 
+    const auto targetsRevision = [&](const ObjectJob& job) {
+        return job.generation && job.generation->dataRevision == revision;
+    };
+    ReapObjectJobs();
+    if (m_objectJob && targetsRevision(*m_objectJob)) {
+        result.failureReason = DataCommitFailure::ResultInUse;
+        result.message = "The selected surface object job is stopping. Retry retirement after it exits.";
+        // Cancel the target job only. Its completion can reenter, so restart at a fresh graph.
+        if (!m_objectGeneration || m_objectGeneration->dataRevision == revision)
+            (void)ClearObjectSelection();
+        return result;
+    }
+    if (std::any_of(m_retiredObjectJobs.begin(), m_retiredObjectJobs.end(),
+            [&](const auto& job) { return targetsRevision(*job); })) {
+        result.failureReason = DataCommitFailure::ResultInUse;
+        result.message = "The selected surface object job has not exited.";
+        return result;
+    }
+    const bool retireHighlight = (m_objectGeneration && m_objectGeneration->dataRevision == revision)
+        || m_objectReaderRevision == revision;
+    if (retireHighlight && m_objectReaders.use_count() > 1) {
+        result.failureReason = DataCommitFailure::ResultInUse;
+        result.message = "The selected surface object display is still being adopted.";
+        return result;
+    }
+    const bool preserveSiblingHighlight = (m_objectGeneration && m_objectGeneration->dataRevision != revision)
+        || (GetDataRevisionRefValid(m_objectReaderRevision) && m_objectReaderRevision != revision)
+        || (m_objectJob && !targetsRevision(*m_objectJob));
     const auto active = m_store.GetGeneration();
     const auto focused = GetDisplayGeneration();
     const bool wasActive = active && active->dataRevision == revision;
@@ -3003,12 +3043,19 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
         for (const auto& layer : record->second.bindings) changedViews.push_back(layer.viewId);
     if (wasFocused)
         for (const auto& layer : m_bindings) changedViews.push_back(layer.viewId);
+    if (retireHighlight)
+        for (const auto& layer : m_objectBindings) changedViews.push_back(layer.viewId);
     const auto previous = GetState();
     SurfaceDeterminationState idle;
     idle.isOverlayVisible = previous.isOverlayVisible;
     idle.is3DVisible = previous.is3DVisible;
     idle.isSliceVisible = previous.isSliceVisible;
     if (!wasFocused) idle.isObjectPickingEnabled = previous.isObjectPickingEnabled;
+    if (previous.selectionGeneration != revision) {
+        idle.selectionGeneration = previous.selectionGeneration;
+        idle.selectedObject = previous.selectedObject;
+        idle.isSelectionIsolated = previous.isSelectionIsolated;
+    }
     DataBinding cleared;
     if (clearsBinding) cleared = {binding.name, {}, binding.revision + 1};
     const auto data = m_data;
@@ -3019,14 +3066,55 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
         void SetDataCommitted(const DataCommitResult& value) noexcept override
         { accepted = value.status == DataCommitStatus::Succeeded; }
     } receipt;
+    const auto removeHighlight = [&] {
+        if (m_objectActive) m_objectActive->store(false);
+        RemoveBindings(m_objectBindings);
+        m_objectGeneration.reset();
+        m_objectSource.reset();
+        m_objectReaders.reset();
+        m_objectReaderRevision = {};
+        m_objectActive.reset();
+        m_objectOperation.status = HostInternal::FeatureRunStatus::Cancelled;
+        ++m_objectOperation.stateRevision;
+    };
+    const bool releaseReaders = retireHighlight && m_objectReaders;
+    std::shared_ptr<FeatureInternal::InputReads> restoredReaders;
+    std::vector<DataRevisionRef> readerInputs;
+    if (releaseReaders) {
+        restoredReaders = std::make_shared<FeatureInternal::InputReads>();
+        readerInputs = { generation->sourceRevision, revision, mesh };
+        m_objectReaders.reset();
+    }
+    const auto restoreHighlight = [&] {
+        if (!releaseReaders) return;
+        try {
+            auto readers = FeatureInternal::StartInputReads(data->GetDataGraph(), readerInputs, "surface-object-reader");
+            if (readers) {
+                *restoredReaders = std::move(*readers);
+                m_objectReaders = std::move(restoredReaders);
+                return;
+            }
+        } catch (...) {}
+        // A vanished input or resource failure cannot leave a highlight without its Reader.
+        removeHighlight();
+        m_retiredDisplayViews.swap(changedViews);
+        m_displayGateDirty = true;
+    };
     try {
         result = data->SetDataCommit(std::move(transaction), &receipt);
     } catch (...) {
-        if (!receipt.accepted) throw;
+        if (!receipt.accepted) {
+            restoreHighlight();
+            throw;
+        }
         result.status = DataCommitStatus::Succeeded;
     }
-    // Until the transaction commits, none of the actors, bindings or retention preferences change.
-    if (result.status != DataCommitStatus::Succeeded) return result;
+    // Keep the adopted actor and its settings in place until exact retirement commits.
+    if (result.status != DataCommitStatus::Succeeded) {
+        restoreHighlight();
+        return result;
+    }
+    if (retireHighlight) removeHighlight();
 
     if (clearsBinding && currentScope)
         m_resultBinding = std::move(cleared);
@@ -3049,7 +3137,7 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
         m_store.ClearGeneration();
         m_stateBeforeRequest = idle;
         SetState(std::move(idle));
-    } else if (wasFocused && previous.selectionGeneration == revision) {
+    } else if (previous.selectionGeneration == revision) {
         const std::lock_guard<std::mutex> lock(m_stateMutex);
         for (auto* state : {&m_state, &m_stateBeforeRequest}) {
             state->selectionGeneration = {};
@@ -3060,7 +3148,7 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
     try {
         DiscardDisplayCache(revision);
         if (wasFocused) {
-            if (GetDisplayGeneration()) m_isDisplayPending = !SetDisplayProjection();
+            if (GetDisplayGeneration()) m_isDisplayPending = !SetDisplayProjection(preserveSiblingHighlight);
             else m_isDisplayPending = false;
         }
         if (!m_retiredDisplayViews.empty() && PublishDisplayViews(m_retiredDisplayViews))
@@ -3151,7 +3239,7 @@ void SurfaceDeterminationHostFeature::Impl::SetDisplayFailure(const std::uint64_
         :"Surface result is ready; display preparation failed: "+m_displayPrepareError;
 }
 
-bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
+bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection(const bool preserveObjectSelection)
 {
     m_displayGateDirty = true;
     const auto generation = GetDisplayGeneration();
@@ -3163,7 +3251,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
         if (isPreview) layer.isVisible = false;
         ApplyLayerVisibility(display.bindings, layer);
     }
-    if (!generation || !m_host) return RemoveDisplay();
+    if (!generation || !m_host) return RemoveDisplay(preserveObjectSelection);
     ObserveGenerationSource(generation);
     const auto* views = &m_previewViews;
     const auto source = isPreview ? m_previewSource : m_activeSource;
@@ -3181,7 +3269,7 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
             bindingsChanged = true;
         }
     }
-    if (!GetState().isOverlayVisible || views->empty()) return RemoveDisplay();
+    if (!GetState().isOverlayVisible || views->empty()) return RemoveDisplay(preserveObjectSelection);
     if (!m_displayData) {
         std::shared_ptr<const FeatureInternal::SpatialMeshSource> display=m_previewDisplay;
         m_displayPrepareError=m_previewDisplayError;
@@ -3249,7 +3337,12 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection()
                     object->firstTriangle + object->triangleCount), state.isSelectionIsolated);
         }
     }
-    ApplyLayerVisibility();
+    if (preserveObjectSelection) {
+        const auto state = GetState();
+        ApplyLayerVisibility(m_bindings, {state.isOverlayVisible, state.is3DVisible, state.isSliceVisible});
+    } else {
+        ApplyLayerVisibility();
+    }
     return SendDisplayDelta();
 }
 
@@ -3702,6 +3795,14 @@ DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
     const auto published = committed.published.back();
     m_resultRevision = std::max(m_resultRevision, stagedGeneration->resultRevision);
     if (isHistorical || requestId != m_latestRequestId) {
+        if (m_isAttached && m_data == data && request.completeActive && request.completeActive->load()) {
+            try {
+                auto& display = GetOrCreateFormalDisplay(*stagedGeneration, m_config.isOverlayVisible);
+                display.views = std::move(nextViews);
+            } catch (...) {
+                // Publication has committed even if display metadata could not be allocated.
+            }
+        }
         if (isHistorical && m_isAttached && requestId == m_latestRequestId) {
             auto ready = GetState();
             ready.stage = SurfaceDeterminationStage::Ready; ready.progress01 = 1.0;
