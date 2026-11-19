@@ -438,6 +438,7 @@ private:
     // 统一联动：Host 修订签名与回填防回环标记。
     bool m_syncingHost = false;
     void RefreshDataDefaults();
+    void RefreshCropRegion();
     // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
     QString m_roiEditTarget;
     QString m_roiEditPanelSeen;

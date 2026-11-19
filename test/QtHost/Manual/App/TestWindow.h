@@ -130,7 +130,8 @@ public:
     // 测试钩子：10 条业务组合链（整卷、点击驱动、形状轮换、重复稳定性）。
     void RunChainCombo(const QString& outputDir, const QString& chainId);
     // 测试钩子：裁切勾选进入/取消/切换/重复/切页与圆柱 KeepInside/RemoveInside 取证。
-    void RunCropCheckMatrix(const QString& outputDir);
+    void RunCropCheckMatrix(const QString& outputDir, bool checkSourceSwitchPublication = false);
+    bool RunAlignmentUiProbe(const QString& outputDir, const QString& referencePath);
     // 真实数据表面结果删除：测定→删除→等待 Released，输出目录/内存/修订状态与截图。
     void RunSurfaceDeleteProbe(const QString& outputDir);
     // 反向探针：先真实生成壁厚派生，再删除表面，断言被阻止且节点保留；alignment 需夹具，未启用。

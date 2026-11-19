@@ -21,6 +21,9 @@
 #include "FeatureSetup.h"
 #include "PrototypePages.h"
 #include "Support/JsonInput.h"
+#ifdef MANUAL_ALIGNMENT
+#include "Modules/AlignmentInput.h"
+#endif
 #include "Support/CsvFormat.h"
 #include "Data/DataGraphTypes.h"
 #include "Support/UiText.h"
@@ -1527,9 +1530,11 @@ void TestWindow::BuildSceneDock()
         }
         // 树端 ROI 节点把引用写入裁切/表面页的隐藏字段；不复制业务模型。
         if(module=="Crop" && action=="SetCropRegion"){
-            if(auto* page=GetPageForRuntime(targetRuntime,"crop"))
-                page->SetFieldText("crop-region", values.value("roi").toString());
-            navigateIfActive("Crop");
+            if(auto* page=GetPageForRuntime(targetRuntime,"crop");
+                page && page->SetFieldText("crop-region", values.value("roi").toString()))
+                navigateIfActive("Crop");
+            else
+                ShowMessage(QStringLiteral("请选择与当前裁切输入同源的正式 ROI。"));
             return;
         }
         if(module=="Surface" && action=="SetSurfaceRegion"){
@@ -1621,7 +1626,7 @@ void TestWindow::BuildSceneDock()
                 }
                 auto* cropPage=GetPageForRuntime(targetRuntime,"crop");
                 if (!cropPage || !cropPage->SetFieldText(QStringLiteral("crop-region"), refs.at(0))) {
-                    ShowMessage(QStringLiteral("裁切页不可用，未写入裁切范围 ROI。"));
+                    ShowMessage(QStringLiteral("请选择与当前裁切输入同源的正式 ROI。"));
                     return;
                 }
                 std::cout<<"CROP_INPUT ref="<<refs.at(0).toStdString()
@@ -1967,6 +1972,11 @@ void TestWindow::BuildSceneDock()
                          <<" deviation="<<result["deviation"].toString().toStdString()
                          <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()
                          <<" message="<<result["message"].toString().toStdString()<<'\n';});
+        } else if ((module == "Alignment" && action == "ApplyModelPose")
+            || (module == "Artifact" && action == "Commit")) {
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it) params[it.key()] = it.value();
+            page->SendAction(action, params);
         } else if (module == "Crop" && action == "SelectOutput") {
             page->SendAction(action, values, [this, owner=QPointer<ModulePanel>(page)](const QString& status, const QJsonObject&) {
                 if (status != "Succeeded" || m_isClosing || !owner) return;
@@ -2272,6 +2282,7 @@ static QString LocalizedReportKey(const QString& key)
         {"analysisRoi","表面选区 ROI"},{"initialIsoValue","初始 ISO"},{"materialRange","背景/材料灰度范围"},
         {"componentSelection","连通部分保留范围"},{"minimumObjectVoxels","最小封闭部分 / 体素"},
         {"seedModelPoint","拾取位置"},{"outputPath","导出文件"},{"transform","4 × 4 变换"},
+        {"initialPoses","初始姿态矩阵"},
         {"selectionOnly","仅当前选择"},{"isVisible","显示"},{"unit","单位"},{"coneAngleDegrees","搜索锥角 / °"},
         {"directionCount","搜索方向数"},{"boundaryPolicy","边界支持"},{"maxBoundaryError","端点边界误差 / mm"},
         {"format","格式"},{"result","结果"},{"inspection","尺寸结果"},{"deviation","偏差结果"},{"voxelVolume","体素体积"}};
@@ -2303,6 +2314,22 @@ static QString LocalizedReportValue(const QString& key,const QJsonValue& value)
     if(enums.contains(key) && enums[key].contains(text))return enums[key][text];
     return text;
 }
+static QVector<QPair<QString, double>> GetAlignmentReportMeasurements(const QJsonObject& result)
+{
+    const auto matrix = result.value("sourceToTarget").toArray();
+    if (matrix.size() != 16) return {};
+    const auto diagnostics = result.value("diagnostics").toObject();
+    QVector<QPair<QString, double>> measurements;
+    const auto append = [&](const QString& label, const QJsonValue& value) {
+        if (value.isDouble()) measurements.append({label, value.toDouble()});
+    };
+    append(QStringLiteral("平移 X"), matrix.at(3));
+    append(QStringLiteral("平移 Y"), matrix.at(7));
+    append(QStringLiteral("平移 Z"), matrix.at(11));
+    append(QStringLiteral("均方根残差"), diagnostics.value("rms"));
+    append(QStringLiteral("最大残差"), diagnostics.value("maximum"));
+    return measurements;
+}
 void TestWindow::RefreshReportEntries(){
     if(!m_resultsPage)return;
     auto* combo=m_resultsPage->findChild<QComboBox*>("right-show-results");
@@ -2316,6 +2343,7 @@ void TestWindow::RefreshReportEntries(){
         if(!record["isTerminal"].toBool())continue;
         const auto module=record["module"].toString();
         if(!QStringList{"Alignment","Wall","Gap","Surface","Part"}.contains(module))continue;
+        if (module == "Alignment" && (record["action"] == "SaveRecipe" || record["action"] == "ApplyModelPose")) continue;
         if(!QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Published","Observed"}.contains(record["status"].toString()))continue;
         const auto result=record["result"].toObject();
         if(result.isEmpty())continue;
@@ -2379,6 +2407,8 @@ void TestWindow::UpdateReportWorkspace()
         Row row; row.label=field.second; row.minimum=value; row.hasMinimum=true;
         rows.append(row);
     }
+    for (const auto& measurement : GetAlignmentReportMeasurements(result))
+        rows.append({measurement.first, measurement.second, 0, true, false});
     // minimum/maximum 成对显示在同一行的最小/最大列。
     int minRow=-1,maxRow=-1;
     for(int index=0;index<rows.size();++index){
@@ -2465,6 +2495,12 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
             else if(raw.isString()){bool ok=false;number=raw.toString().toDouble(&ok);hasNumber=ok;}
             if(hasNumber){written.insert(field.second);html+="<tr><td>"+field.second.toHtmlEscaped()+"</td><td>"+QString::number(number,'g',8)+"</td><td></td></tr>";}
         }
+        for (const auto& measurement : GetAlignmentReportMeasurements(result))
+            html += "<tr><td>" + measurement.first.toHtmlEscaped() + "</td><td>"
+                + QString::number(measurement.second, 'g', 12) + "</td><td></td></tr>";
+        const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
+        if (!matrix.isEmpty()) html += "<tr><td>源到目标矩阵</td><td>"
+            + matrix.toHtmlEscaped() + "</td><td></td></tr>";
         html+="</table>";
     }
     if(included("report-include-parameters")){
@@ -2514,6 +2550,10 @@ QString TestWindow::BuildReportCsv(const QJsonObject& record) const
             else if(raw.isString()){bool ok=false;number=raw.toString().toDouble(&ok);hasNumber=ok;}
             if(hasNumber){written.insert(field.second);csv+=Csv::Line({field.second,QString::number(number,'g',8),QString()});}
         }
+        for (const auto& measurement : GetAlignmentReportMeasurements(result))
+            csv += Csv::Line({measurement.first, QString::number(measurement.second, 'g', 12), QString()});
+        const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
+        if (!matrix.isEmpty()) csv += Csv::Line({QStringLiteral("源到目标矩阵"), matrix, QString()});
     }
     if(included("report-include-parameters")){
         csv+=Csv::Line({"参数","值"});
@@ -17549,7 +17589,7 @@ bool SendDiscreteWheel(VtkAppHostSession& session, const char* viewId)
 }
 }
 
-void TestWindow::RunCropCheckMatrix(const QString& outputDir)
+void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSwitchPublication)
 {
     QDir root(outputDir);
     QDir().mkpath(root.path());
@@ -18662,6 +18702,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         note(QString("F15 crop published output=%1 inTree=%2").arg(output).arg(inTree));
         if (!inTree) return false;
         shot("f15-box-published");
+        if (panel->GetActionParameters("BuildResult")["inputRoi"] != formalRoi) return false;
         if (!useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))) return false;
         if (!waitUntil([&] {
             const auto input = GetSession()->GetImageDescriptor();
@@ -18673,7 +18714,16 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             dumpState();
             return false;
         }
-        if (!click("crop-shape-Plane") || !waitUntil([&] {
+        // 模拟换源观察之后到达的旧面板草稿，保留当前预览的几何参数。
+        panel->SetParameterPatch("BuildResult", {{"inputRoi", formalRoi}});
+        page->Refresh();
+        const auto* badge = page->findChild<QLabel*>("crop-region-state");
+        const bool roiCleared = badge && badge->text() == QStringLiteral("未选择")
+            && region->property("refId").toString().isEmpty()
+            && panel->GetActionParameters("BuildResult")["inputRoi"].toString().isEmpty()
+            && !page->SetFieldText("crop-region", formalRoi);
+        note(QString("P2-C source=%1 staleRoiCleared=%2").arg(output).arg(roiCleared));
+        if (!roiCleared || !click("crop-shape-Plane") || !waitUntil([&] {
             const auto observed = state();
             const auto currentSource = observed["source"].toString();
             return currentSource == output && currentSource != sourceBefore
@@ -18695,8 +18745,26 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             return previewSettled("Plane", 1) && axis == QJsonArray{1,0,0}
                 && IsPageActionEnabled("crop", "crop-build");
         }, 15000);
-        if (!exact) dumpState();
-        return exact;
+        if (!exact) { dumpState(); return false; }
+        if (!checkSourceSwitchPublication) return true;
+        const auto operationsBefore = GetRecords().GetRecords()["records"].toArray().size();
+        if (!InvokePageAction("crop", "crop-confirm")) return false;
+        QJsonObject firstBuild;
+        const bool publishedOnFirstAttempt = waitUntil([&] {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            for (auto index = operationsBefore; index < records.size(); ++index) {
+                const auto record = records[index].toObject();
+                if (record["module"] != "Crop" || record["action"] != "BuildResult") continue;
+                if (!record["isTerminal"].toBool()) return false;
+                firstBuild = record;
+                return true;
+            }
+            return false;
+        }, 15000) && firstBuild["status"] == "Published"
+            && firstBuild["parameters"].toObject()["inputRoi"].toString().isEmpty()
+            && firstBuild["result"].toObject()["source"] == output;
+        note(QString("P2-C firstBuildPublished=%1").arg(publishedOnFirstAttempt));
+        return publishedOnFirstAttempt;
     };
     const bool outputPlanePassed = verifyPlaneOnUsedOutput();
     if (!outputPlanePassed) ++failures;
@@ -18920,12 +18988,218 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         if (passed) shot("f16-" + shape.toLower() + "-published");
         return passed;
     };
-    check(verifyCurve("Sphere"), "f16-sphere-form-3d-xy-hud-publish");
-    check(verifyCurve("Cylinder"), "f16-cylinder-form-3d-xy-hud-publish");
+    if (!checkSourceSwitchPublication) {
+        check(verifyCurve("Sphere"), "f16-sphere-form-3d-xy-hud-publish");
+        check(verifyCurve("Cylinder"), "f16-cylinder-form-3d-xy-hud-publish");
+    }
     note(QString("CROP FAILURES n=%1").arg(failures));
     m_automationExitCode = failures ? 1 : 0;
     note(QString("CROP EXIT code=%1").arg(m_automationExitCode));
 }
+bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& referencePath)
+{
+#if defined(MANUAL_ALIGNMENT) && defined(MANUAL_SURFACE) && defined(MANUAL_ROI)
+    const QDir dir(outputDir);
+    if (!GetSession()->GetImageDescriptor()) return false;
+    const auto fail = [this, &dir](const char* stage) {
+        std::cout << "ALIGNMENT_UI_FAIL stage=" << stage << std::endl;
+        ExportJson(dir.absoluteFilePath("alignment-failed-records.json"), GetRecords().GetRecords());
+        return false;
+    };
+    const auto nextRecord = [&] { return GetRecords().GetRecords()["records"].toArray().size(); };
+    const auto terminal = [&](int first, const QString& module, const QString& action) {
+        QJsonObject record;
+        F1F8Wait([&] {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            for (int index = first; index < records.size(); ++index) {
+                const auto item = records[index].toObject();
+                if (item["module"] == module && item["action"] == action && item["isTerminal"].toBool()) {
+                    record = item;
+                    return true;
+                }
+            }
+            return false;
+        }, 60000);
+        std::cout << "ALIGNMENT_UI_ACTION " << module.toStdString() << "." << action.toStdString()
+                  << " status=" << record["status"].toString().toStdString()
+                  << " message=" << record["result"].toObject()["message"].toString().toStdString() << std::endl;
+        return record;
+    };
+    const auto click = [](QAbstractButton* button) {
+        if (!button || !button->isEnabled() || !button->isVisible()) return false;
+        QTest::mouseClick(button, Qt::LeftButton);
+        return true;
+    };
+    auto* tree = findChild<QTreeWidget*>("workbenchObjects");
+    const auto findById = [&](const QString& id) {
+        return F1F8FindItem(tree, [&](const auto& node) { return node["id"] == id; });
+    };
+    const auto menu = [&](const QString& id, const QString& action) {
+        RefreshObjects();
+        return F1F8TriggerMenu(this, tree, findById(id), action, {});
+    };
+
+    // Recreate the foreground wrench ROI so the supplied reference keeps the same surface vertex indices.
+    const bool externalReference = !referencePath.isEmpty();
+    auto* roiPanel = GetModule("Roi");
+    ShowPage("roi");
+    const auto begin = nextRecord();
+    roiPanel->SendAction("Begin", {{"shape", "Sphere"}, {"name", "Alignment UI ROI"}, {"group", ""},
+        {"description", ""}, {"isArchived", false},
+        {"centerMM", externalReference ? QJsonArray{-28.405, -28.405, 52.155} : QJsonArray{-31.5, -31.5, 31.5}},
+        {"radius", externalReference ? 7.10125 : 22.0}});
+    if (terminal(begin, "Roi", "Begin")["status"] != "Succeeded") return fail("roi-begin");
+    const auto commit = nextRecord();
+    roiPanel->SendAction("Commit", {{"__draftOnly", true}});
+    if (terminal(commit, "Roi", "Commit")["status"] != "Succeeded") return fail("roi-commit");
+    roiPanel->SendAction("Cancel", {});
+    const auto regions = GetSession()->GetRoiDescriptors(false);
+    if (regions.size() != 1) return fail("roi-descriptor");
+    const auto roiRef = GetRefText(regions.front().revision);
+
+    ShowPage("surface");
+    auto* surfacePage = GetPageWidgetForTest("surface");
+    if (!surfacePage || !surfacePage->SetFieldText("surface-region", roiRef)) return fail("surface-roi-binding");
+    const auto surfaceStart = nextRecord();
+    if (!click(surfacePage->findChild<QPushButton*>("surface-run"))) return fail("surface-button");
+    const auto surfaceRecord = terminal(surfaceStart, "Surface", "GlobalAutomatic");
+    const auto surface = surfaceRecord["result"].toObject();
+    const auto mesh = surface["mesh"].toString();
+    if (surfaceRecord["status"] != "Succeeded" || mesh.isEmpty() || mesh.endsWith(":0")
+        || surfaceRecord["parameters"].toObject()["analysisRoi"] != roiRef) return fail("surface-published");
+
+    QString referenceFile = externalReference ? QFileInfo(referencePath).absoluteFilePath() : QString();
+    const std::array<double, 3> translation{0.25, -0.15, 0.10};
+    if (referenceFile.isEmpty()) {
+        const auto first = nextRecord();
+        GetModule("Surface")->SendAction("SamplePoints", {{"generation", surface["generation"]}, {"maxPoints", "128"}});
+        const auto samples = terminal(first, "Surface", "SamplePoints")["result"].toObject()["samples"].toArray();
+        QJsonArray pairs;
+        for (const auto item : samples) {
+            const auto sample = item.toObject();
+            if (sample["flags"].toInt() != 0 || sample["validSupportRatio"].toDouble() < 0.99) continue;
+            const auto point = GetArray<double, 3>(sample["sourcePoint"]);
+            pairs.append(QJsonObject{{"vertexId", sample["vertexId"]},
+                {"nominalPoint", QJsonArray{point[0] + translation[0], point[1] + translation[1], point[2] + translation[2]}},
+                {"weight", 1.0}});
+        }
+        if (pairs.size() < 3) return fail("reference-samples");
+        auto reference = GetReferenceTemplate(AlignmentMethod::ConstrainedBestFit);
+        auto recipe = reference["recipe"].toObject();
+        recipe["fitPairs"] = pairs;
+        recipe["datumCount"] = 0;
+        reference["recipe"] = recipe;
+        reference["scope"] = "UI alignment regression";
+        reference["evidenceKind"] = "synthetic-regression";
+        reference["provenance"] = "Synthetic sphere with a known translation";
+        referenceFile = dir.absoluteFilePath("alignment-reference.json");
+        ExportJson(referenceFile, reference);
+    }
+
+    const auto surfaceNode = "published:" + mesh;
+    if (!menu(surfaceNode, QStringLiteral("进入计量对齐"))) return fail("alignment-tree-menu");
+    auto* page = GetPageWidgetForTest("alignment");
+    if (!page || !page->isVisible()) return fail("alignment-page");
+    QPushButton* open = nullptr;
+    for (auto* button : page->findChildren<QPushButton*>("prototypeTrailingButton"))
+        if (button->text() == QStringLiteral("打开参考文件…")) { open = button; break; }
+    QTimer picker;
+    QElapsedTimer pickerElapsed;
+    pickerElapsed.start();
+    connect(&picker, &QTimer::timeout, &picker, [&] {
+        auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        if (pickerElapsed.elapsed() > 5000) {
+            dialog->reject();
+            return;
+        }
+        auto* fileName = dialog->findChild<QLineEdit*>("fileNameEdit");
+        if (!fileName) return;
+        dialog->selectNameFilter(dialog->nameFilters().constLast());
+        fileName->setText(QDir::toNativeSeparators(referenceFile));
+        QMetaObject::invokeMethod(dialog, "accept");
+    });
+    picker.start(100);
+    if (!click(open)) return fail("open-reference-button");
+    picker.stop();
+    const auto* referenceField = page->findChild<QLineEdit*>("align-target");
+    if (!referenceField || QFileInfo(referenceField->toolTip()) != QFileInfo(referenceFile)) {
+        std::cout << "ALIGNMENT_UI_REFERENCE field="
+                  << (referenceField ? referenceField->toolTip().toStdString() : "<missing>") << std::endl;
+        return fail("reference-picker");
+    }
+
+    const auto first = nextRecord();
+    if (!click(page->findChild<QPushButton*>("alignment-run"))) return fail("alignment-start-button");
+    if (terminal(first, "Alignment", "ImportReference")["status"] != "ReferencePublished") return fail("import-reference");
+    const auto saved = terminal(first, "Alignment", "SaveRecipe");
+    if (saved["status"] != "FullyDetermined" || saved["parameters"].toObject().contains("recipe")) return fail("save-recipe");
+    const auto solved = terminal(first, "Alignment", "Start");
+    const auto result = solved["result"].toObject();
+    const auto poses = solved["parameters"].toObject()["initialPoses"].toArray();
+    if (solved["status"] != "FullyDetermined" || poses.isEmpty() || poses.first().toArray().size() != 16
+        || result["recipe"] != saved["result"].toObject()["recipe"]) return fail("solve");
+    const auto matrix = GetArray<double, 16>(result["sourceToTarget"]);
+    for (int axis = 0; axis < 3; ++axis)
+        if (std::abs(matrix[axis * 4 + 3] - translation[axis]) > 1e-3) return fail("solve-translation");
+    const auto resultRef = result["result"].toString();
+    const auto id = "published:" + resultRef;
+    if (resultRef.isEmpty() || resultRef.endsWith(":0") || !F1F8Wait([&] {
+        RefreshObjects();
+        return findById(id) != nullptr;
+    }, 5000)) return fail("result-tree");
+
+    const auto poseStart = nextRecord();
+    if (!menu(id, QStringLiteral("应用模型显示姿态"))) return fail("apply-pose-menu");
+    const auto pose = terminal(poseStart, "Alignment", "ApplyModelPose");
+    if (pose["status"] != "FullyDetermined" || pose["parameters"].toObject()["result"] != resultRef
+        || !pose["result"].toObject()["isModelPoseApplied"].toBool()) return fail("apply-pose");
+
+    ShowPage("results");
+    auto* reports = m_resultsPage->findChild<QComboBox*>("right-show-results");
+    const int reportIndex = reports ? reports->findData(solved["operationId"].toString()) : -1;
+    if (reportIndex < 0) return fail("report-result");
+    reports->setCurrentIndex(reportIndex);
+    auto* format = m_resultsPage->findChild<QComboBox*>("report-format");
+    if (!format || !m_reportTable || m_reportTable->rowCount() < 5) return fail("report-measurements");
+    for (const auto& suffix : {QStringLiteral("html"), QStringLiteral("csv")}) {
+        const int formatIndex = format->findData(suffix);
+        if (formatIndex < 0) return fail("report-format");
+        format->setCurrentIndex(formatIndex);
+        const auto reportPath = dir.absoluteFilePath("alignment-report." + suffix);
+        QFile::remove(reportPath);
+        QFile reportFile(reportPath);
+        if (!click(PrepareReportExport(reportPath)) || !reportFile.open(QIODevice::ReadOnly))
+            return fail("report-export");
+        const auto report = reportFile.readAll();
+        if (!report.contains(QStringLiteral("源到目标矩阵").toUtf8())
+            || !report.contains(QStringLiteral("均方根残差").toUtf8())
+            || !report.contains(QStringLiteral("初始姿态矩阵").toUtf8())
+            || !report.contains("0.25") || !report.contains("-0.15")) return fail("report-content");
+    }
+#ifdef MANUAL_ARTIFACT
+    ShowPage("artifact");
+    const auto artifactStart = nextRecord();
+    if (!click(findChild<QPushButton*>("artifact-generate"))) return fail("artifact-button");
+    const auto candidate = terminal(artifactStart, "Artifact", "Ring");
+    if (candidate["status"] != "Ready") return fail("artifact-candidate");
+    const auto candidateId = candidate["result"].toObject()["requestId"].toString();
+    const auto artifactCommit = nextRecord();
+    if (!menu("published:" + candidateId, QStringLiteral("发布校正结果"))) return fail("artifact-commit-menu");
+    const auto corrected = terminal(artifactCommit, "Artifact", "Commit");
+    if (corrected["status"] != "Published" || corrected["result"].toObject()["correctedVolume"].toString().isEmpty())
+        return fail("artifact-publish");
+#endif
+    ExportJson(dir.absoluteFilePath("alignment-records.json"), GetRecords().GetRecords());
+    std::cout << "ALIGNMENT_UI_PROBE pass=1 inTree=1 pose=1 report=1 result=" << resultRef.toStdString() << std::endl;
+    return true;
+#else
+    Q_UNUSED(outputDir);
+    Q_UNUSED(referencePath);
+    return false;
+#endif
+}
+
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
     runtime.workflow.getIsCropPageActive = [this, &runtime] {

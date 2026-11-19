@@ -891,6 +891,21 @@ int RunForegroundStartupProbe(QApplication& app, Manual::TestWindow& window, con
 }
 
 
+static bool WriteUiRegressionVolume(const QString& path)
+{
+    constexpr int size = 64;
+    std::vector<float> voxels(size * size * size);
+    for (int z = 0; z < size; ++z)
+        for (int y = 0; y < size; ++y)
+            for (int x = 0; x < size; ++x) {
+                const double dx = x - 31.5, dy = y - 31.5, dz = z - 31.5;
+                voxels[x + size * (y + size * z)] = dx * dx + dy * dy + dz * dz < 225.0 ? 2000.0f : 0.0f;
+            }
+    QFile file(path);
+    const auto bytes = static_cast<qint64>(voxels.size() * sizeof(float));
+    return file.open(QIODevice::WriteOnly) && file.write(reinterpret_cast<const char*>(voxels.data()), bytes) == bytes;
+}
+
 static int RunWorkbench(int argc, char* argv[]);
 
 int main(int argc, char* argv[])
@@ -942,6 +957,9 @@ static int RunWorkbench(int argc, char* argv[])
     QCommandLineParser parser;
     parser.setApplicationDescription("全功能手动测试；结构化参数支持 JSON 导入。");
     parser.addHelpOption();
+    parser.addOption({"alignment-ui-probe", "Run the workbench alignment UI regression", "dir"});
+    parser.addOption({"alignment-reference", "Reference document for --alignment-ui-probe with --open-raw", "file"});
+    parser.addOption({"crop-roi-source-regression", "Run the crop matrix with a generated volume", "dir"});
     parser.addOption({"foreground-startup-probe", "Check visible cold startup and the import page on the foreground desktop", "dir"});
     parser.addOption({"memory-budget-mib", "算法工作集上限（MiB），0 为不启用估算工作集硬限额", "MiB", "0"});
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在当前桌面（测试钩子）"});
@@ -1214,6 +1232,44 @@ static int RunWorkbench(int argc, char* argv[])
         const auto rawType = parser.value("raw-type");
         const auto transferProbeAltDims = numberList(parser.value("transfer-probe-alt-dims"));
         const auto transferProbeAltSpacing = numberList(parser.value("transfer-probe-alt-spacing"));
+        const bool alignmentUiProbe = parser.isSet("alignment-ui-probe");
+        if (alignmentUiProbe || parser.isSet("crop-roi-source-regression")) {
+            const auto outputDir = parser.value(alignmentUiProbe ? "alignment-ui-probe" : "crop-roi-source-regression");
+            const auto reference = parser.value("alignment-reference");
+            if (!QDir().mkpath(outputDir) || (alignmentUiProbe && openRaw.isEmpty() != reference.isEmpty())) return 2;
+            const bool generated = openRaw.isEmpty();
+            const auto input = generated ? QDir(outputDir).absoluteFilePath("ui-fixture.raw") : openRaw;
+            if (generated && !WriteUiRegressionVolume(input)) return 2;
+            app.setProperty("mvvcvtk.automation-chain", true);
+            app.setAttribute(Qt::AA_DontUseNativeDialogs);
+            QElapsedTimer elapsed;
+            elapsed.start();
+            QTimer probe;
+            bool opened = false, passed = false;
+            QObject::connect(&probe, &QTimer::timeout, &window, [&] {
+                if (!opened && window.GetIsReady()) {
+                    opened = true;
+                    window.OpenRaw(input, generated ? QJsonArray{64, 64, 64} : rawDims,
+                        generated ? QJsonArray{1, 1, 1} : rawSpacing, rawOrigin, rawDirection,
+                        generated ? QStringLiteral("Float32") : rawType);
+                }
+                const bool ready = opened && window.GetIsDataEvidenceReady();
+                if (!ready && window.GetFailure().isEmpty() && !window.GetIsDataEvidenceFailed()
+                    && elapsed.elapsed() < 180000) return;
+                probe.stop();
+                if (ready && alignmentUiProbe) passed = window.RunAlignmentUiProbe(outputDir, reference);
+                else if (ready) {
+                    window.RunCropCheckMatrix(outputDir, true);
+                    passed = window.GetAutomationExitCode() == 0;
+                }
+                window.close();
+            });
+            probe.start(100);
+            const int code = app.exec();
+            const int shutdown = window.GetShutdownExitCode();
+            std::cout << "UI_REGRESSION_SHUTDOWN passed=" << passed << " code=" << shutdown << std::endl;
+            return code != 0 ? code : (passed ? shutdown : 1);
+        }
         // 启动轮询无条件创建：--open-raw/--page/--state/链等不依赖截图；
         // --screenshot 只控制截图与证据输出，未传时完成载入/切页后退出。
         if (!screenshot.isEmpty() || perfSweep.isEmpty()) {

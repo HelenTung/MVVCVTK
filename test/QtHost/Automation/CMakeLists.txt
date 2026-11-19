@@ -121,3 +121,22 @@ add_test(NAME QtFeature.RecordWriterReentry COMMAND qt_feature_tests --record-wr
 SetTestRuntime(QtFeature.RecordWriterReentry qt_feature_tests)
 set_tests_properties(QtFeature.RecordWriterReentry PROPERTIES LABELS "unit" TIMEOUT 60)
 
+
+if(WIN32 AND TARGET qt_feature_manual AND TARGET MVVCVTK::RoiEditing)
+    if(TARGET MVVCVTK::MetrologyAlignment AND TARGET MVVCVTK::SurfaceDetermination)
+        set(alignment_ui_dir "${CMAKE_CURRENT_BINARY_DIR}/alignment-ui-$<CONFIG>")
+        add_test(NAME QtFeature.AlignmentUiRecipe COMMAND qt_feature_manual --background
+            --layout-config "${alignment_ui_dir}/layout.ini" --test-data-root "${alignment_ui_dir}"
+            --alignment-ui-probe "${alignment_ui_dir}")
+        SetTestRuntime(QtFeature.AlignmentUiRecipe qt_feature_manual)
+        set_tests_properties(QtFeature.AlignmentUiRecipe PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+    endif()
+    if(TARGET MVVCVTK::OrthogonalCrop)
+        set(crop_roi_ui_dir "${CMAKE_CURRENT_BINARY_DIR}/crop-roi-ui-$<CONFIG>")
+        add_test(NAME QtFeature.CropRoiSourceSwitch COMMAND qt_feature_manual --background
+            --layout-config "${crop_roi_ui_dir}/layout.ini" --test-data-root "${crop_roi_ui_dir}"
+            --crop-roi-source-regression "${crop_roi_ui_dir}")
+        SetTestRuntime(QtFeature.CropRoiSourceSwitch qt_feature_manual)
+        set_tests_properties(QtFeature.CropRoiSourceSwitch PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+    endif()
+endif()

@@ -7,6 +7,14 @@
 #include <QPointer>
 #include <algorithm>
 namespace Manual {
+namespace {
+QJsonObject ResolveAlignmentRecipe(const QJsonValue& recipe, const ReferenceInput& reference)
+{
+    if (recipe.isNull() || recipe.isUndefined()) return reference.document.value("recipe").toObject();
+    if (!recipe.isObject()) throw std::invalid_argument("对齐方案必须为对象");
+    return recipe.toObject();
+}
+}
 ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyAlignmentHostFeature> feature,
     std::shared_ptr<ReferenceDataSource> dataSource, QWidget* parent)
 {
@@ -84,10 +92,10 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
         }, TestPolicy::Change, true);
     panel->AttachAction("SaveRecipe", {{"recipe", QJsonValue()},{"inputRoi",""}}, [panel, state, feature, complete](auto id, const auto& p) {
         if (!state->reference) throw std::invalid_argument("请先导入参考文件");
-        const auto json = p["recipe"].isNull() ? state->reference->document["recipe"].toObject() : p["recipe"].toObject();
+        const auto json = ResolveAlignmentRecipe(p.value("recipe"), *state->reference);
         AlignmentRequest request; request.action = AlignmentAction::SaveRecipe;
         request.recipe = GetRecipe(json, state->reference->mesh, state->reference->nominal);
-        const QJsonObject normalized{{"recipe",GetRecipeJson(*request.recipe)},{"inputRoi",p["inputRoi"]}};
+        const QJsonObject normalized{{"recipe", GetRecipeJson(*request.recipe)}, {"inputRoi", p.value("inputRoi").toString()}};
         const auto input=GetAlignmentInput(*state->reference);
         if (const auto roi=GetSelectedRoi(*panel->GetSession(),p["inputRoi"],input.source)) {
             for(auto& geometry:request.recipe->geometries)SetRegionRoi(geometry.region,*roi,input.mesh);
@@ -116,9 +124,15 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             if (!state->reference || !GetDataRevisionRefValid(state->recipe)) throw std::invalid_argument("需要已保存配方和有效输入");
             AlignmentRequest request; request.action = AlignmentAction::Start; request.recipeRef = state->recipe;
             request.input = GetAlignmentInput(*state->reference); request.isActivationRequested = false;
+            const auto initialPoses = p.value("initialPoses").toArray();
+            if (initialPoses.isEmpty()) throw std::invalid_argument("需要至少一个初始姿态矩阵");
             request.initialPoses.clear();
-            for (const auto pose : p["initialPoses"].toArray()) request.initialPoses.push_back(GetAffineMatrix(pose, true));
-            QJsonArray poses;for(const auto& pose:request.initialPoses)poses.append(GetValues(pose));const QJsonObject normalized{{"initialPoses",poses}};
+            QJsonArray poses;
+            for (const auto pose : initialPoses) {
+                request.initialPoses.push_back(GetAffineMatrix(pose, true));
+                poses.append(GetValues(request.initialPoses.back()));
+            }
+            const QJsonObject normalized{{"initialPoses", poses}};
             const auto admission = feature->SendRequest(std::move(request), [complete, id,state,normalized](auto result) {if(result.status==AlignmentStatus::FullyDetermined)state->startParameters=normalized; complete(id, result); });
             panel->SetAdmission(id, admission.status == AlignmentAdmissionStatus::Accepted,
                 {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
@@ -194,8 +208,19 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
         }catch(const std::exception&){}
         const bool referenceCurrent = input && state->reference && state->reference->source==desiredSource && state->reference->mesh==desiredMesh && desiredSource==input->dataRevision;
         bool recipeChanged=false,poseChanged=false;
-        if(referenceCurrent)try {const QJsonValue recipe=panel->GetActionParameters("SaveRecipe")["recipe"];const auto json=recipe.isNull()?state->reference->document["recipe"].toObject():recipe.toObject();recipeChanged=!state->savedParameters.isEmpty() && QJsonObject{{"recipe",GetRecipeJson(GetRecipe(json,state->reference->mesh,state->reference->nominal))},{"inputRoi",panel->GetActionParameters("SaveRecipe")["inputRoi"]}}!=state->savedParameters;QJsonArray poses;for(const auto pose:panel->GetActionParameters("Start")["initialPoses"].toArray())poses.append(GetValues(GetAffineMatrix(pose,true)));poseChanged=!state->startParameters.isEmpty() && QJsonObject{{"initialPoses",poses}}!=state->startParameters;}
-        catch(const std::exception&){recipeChanged=true;}
+        if (referenceCurrent) try {
+            const auto draft = panel->GetActionParameters("SaveRecipe");
+            const auto json = ResolveAlignmentRecipe(draft.value("recipe"), *state->reference);
+            const auto recipe = GetRecipe(json, state->reference->mesh, state->reference->nominal);
+            recipeChanged = !state->savedParameters.isEmpty()
+                && QJsonObject{{"recipe", GetRecipeJson(recipe)}, {"inputRoi", draft.value("inputRoi").toString()}}
+                    != state->savedParameters;
+            QJsonArray poses;
+            for (const auto pose : panel->GetActionParameters("Start")["initialPoses"].toArray())
+                poses.append(GetValues(GetAffineMatrix(pose, true)));
+            poseChanged = !state->startParameters.isEmpty()
+                && QJsonObject{{"initialPoses", poses}} != state->startParameters;
+        } catch (const std::exception&) { recipeChanged = true; }
         ParameterChoices results;
         const auto graph = panel->GetContext().workflow.getPublishedGraph ? panel->GetContext().workflow.getPublishedGraph() : QJsonObject();
         for (const auto value : graph["nodes"].toArray()) {

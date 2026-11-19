@@ -4497,6 +4497,7 @@ bool PrototypePage::SendCropPreview()
 void PrototypePage::SendCropConfirm()
 {
     if (!m_panel || !m_cropPreviewReady || m_cropPreviewing || m_cropConfirming) return;
+    RefreshCropRegion();
     // FinishEditing 会把面板 BuildResult 的 inputRoi 记入“已确认范围”；先把页面里的
     // crop-region 落到面板，再确认，否则 BuildResult 会因 ROI 与确认时不符被拒绝。
     {
@@ -4900,26 +4901,33 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             SetStatus("请先通过“打开参考文件…”选择参考文档。", true);
             return;
         }
-        auto panel = m_panel.data();
+        const auto panel = m_panel;
         QPointer<PrototypePage> self(this);
+        const auto startParams = Collect("Start", false);
+        if (m_collectInvalid) return;
         auto params = Collect("ImportReference", true);
         params["filePath"] = m_referenceDocumentPath;
+        if (params.value("mesh").toString().isEmpty()) params["mesh"] = "surface";
         try {
-            panel->SendAction("ImportReference", params, [panel, self](const QString& status, const QJsonObject& result) {
+            panel->SetParameterPatch("ImportReference", params);
+            panel->SendAction("ImportReference", params, [panel, self, startParams](const QString& status, const QJsonObject& result) {
                 if (!self || !panel) return;
                 if (status != "ReferencePublished" && status != "FullyDetermined" && status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     self->SetStatus(message.isEmpty() ? QStringLiteral("导入参考文档失败") : message, true);
                     return;
                 }
-                panel->SendAction("SaveRecipe", QJsonObject{}, [panel, self](const QString& recipeStatus, const QJsonObject& recipeResult) {
+                // 该页使用本次导入文档的方案，清掉诊断表单中可能保存的自定义方案。
+                panel->SetParameterPatch("SaveRecipe", {{"recipe", QJsonValue()}, {"inputRoi", ""}});
+                panel->SendAction("SaveRecipe", QJsonObject{}, [panel, self, startParams](const QString& recipeStatus, const QJsonObject& recipeResult) {
                     if (!self || !panel) return;
                     if (recipeStatus != "FullyDetermined" && recipeStatus != "Succeeded") {
                         const auto message = recipeResult.value("message").toString();
                         self->SetStatus(message.isEmpty() ? QStringLiteral("保存对齐配方失败") : message, true);
                         return;
                     }
-                    panel->SendAction("Start", self->Collect("Start", true), [self](const QString& startStatus, const QJsonObject& startResult) {
+                    panel->SetParameterPatch("Start", startParams);
+                    panel->SendAction("Start", startParams, [self](const QString& startStatus, const QJsonObject& startResult) {
                         if (!self) return;
                         if (startStatus != "FullyDetermined") {
                             const auto message = startResult.value("message").toString();
@@ -8013,6 +8021,7 @@ void PrototypePage::ReloadFromPanel()
         }
     }
     m_building = false;
+    if (m_spec.id == "crop") RefreshCropRegion();
     UpdateDynamicRanges();
     UpdateConditions();
     UpdateFooterState();
@@ -8056,6 +8065,16 @@ void PrototypePage::SetGroupExpanded(const QString& title, bool expanded)
 }
 bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
 {
+    if (fieldId == QLatin1String("crop-region") && !text.isEmpty()) {
+        const auto session = m_panel ? m_panel->GetSession() : nullptr;
+        const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (!input) return false;
+        try { (void)GetSelectedRoi(*session, text, input->dataRevision); }
+        catch (const std::invalid_argument& error) {
+            SetStatus(QString::fromUtf8(error.what()), true);
+            return false;
+        }
+    }
     for (auto& widgets : m_fields) {
         if (widgets.fieldId != fieldId) continue;
         m_userEdited.insert(fieldId);
@@ -8585,14 +8604,7 @@ void PrototypePage::RefreshDataDefaults()
     if (signature == m_dataDefaultsSignature) return;
     m_dataDefaultsSignature = signature;
     // 换源/换数据：裁切文档随源重建，本轮预览跟踪失效；确认结果属于旧源，不再作为增量基线。
-    if (m_spec.id == "crop") {
-        ResetCropTracking();
-        const auto boundRoi = RoiFieldRef(QStringLiteral("crop-region"));
-        if (!boundRoi.isEmpty()) {
-            try { (void)GetSelectedRoi(*session, boundRoi, input->dataRevision); }
-            catch (const std::invalid_argument&) { SetFieldText(QStringLiteral("crop-region"), {}); }
-        }
-    }
+    if (m_spec.id == "crop") ResetCropTracking();
     // 数据签名变化：part-threshold 若仍是上次自动 ISO 文本且用户未编辑，清空等待新自动值；
     // 用户手写值/未提交 dirty 保留，只重置自动记录。
     if (m_spec.id == "part") {
@@ -8696,6 +8708,26 @@ void PrototypePage::RefreshDataDefaults()
     }
     UpdateFooterState();
 }
+void PrototypePage::RefreshCropRegion()
+{
+    const auto session = m_panel->GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    const auto source = input ? input->dataRevision : DataRevisionRef{};
+    const auto invalid = [&](const QString& ref) {
+        if (ref.isEmpty()) return false;
+        if (!session) return true;
+        try {
+            (void)GetSelectedRoi(*session, ref, source);
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    const auto field = QStringLiteral("crop-region");
+    if (invalid(RoiFieldRef(field))) SetFieldText(field, {});
+    if (invalid(m_panel->GetActionParameters("BuildResult").value("inputRoi").toString()))
+        m_panel->SetParameterPatch("BuildResult", {{"inputRoi", ""}});
+}
 void PrototypePage::Refresh()
 {
     if (!m_panel || m_building) return;
@@ -8752,6 +8784,7 @@ void PrototypePage::Refresh()
         UpdateGapPager();
     }
     UpdateDynamicRanges();
+    if (m_spec.id == "crop") RefreshCropRegion();
     RefreshReferences();
     if (m_spec.id == "crop") {
         const auto observed = m_panel->GetObservedState();
