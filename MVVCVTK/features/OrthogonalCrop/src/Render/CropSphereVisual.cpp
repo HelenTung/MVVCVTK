@@ -102,12 +102,20 @@ void CropSphereVisual::DetachRenderer() {
     m_renderTag=0; m_renderer=nullptr; m_camera=nullptr; m_viewDirty=true;
 }
 void CropSphereVisual::SetGeometry(const P& center, double radius, vtkMatrix4x4* modelToWorld) {
+    if (!modelToWorld || !std::isfinite(radius) || radius <= 0.0
+        || !std::all_of(center.begin(), center.end(), [](double value) { return std::isfinite(value); })) return;
     bool same=center==m_center&&radius==m_radius;
     for(int row=0;row<4&&same;++row)for(int col=0;col<4;++col)
         same=same&&modelToWorld->GetElement(row,col)==m_modelToWorld->GetElement(row,col);
     if(same){UpdateView();return;}
+    const double determinant = modelToWorld->Determinant();
+    if (!std::isfinite(determinant) || determinant == 0.0) return;
+    vtkNew<vtkMatrix4x4> inverse;
+    vtkMatrix4x4::Invert(modelToWorld, inverse);
+    if (!std::all_of(inverse->GetData(), inverse->GetData() + 16,
+            [](double value) { return std::isfinite(value); })) return;
     m_center=center; m_radius=radius; m_modelToWorld->DeepCopy(modelToWorld);
-    vtkMatrix4x4::Invert(m_modelToWorld,m_worldToModel);
+    m_worldToModel->DeepCopy(inverse);
     const auto direction=m_hasHandleDirection?m_handleDirection:P{1,0,0};
     for(int i=0;i<3;++i)m_radiusHandle[i]=center[i]+radius*direction[i];
     m_viewDirty=true; UpdateView();

@@ -1,4 +1,5 @@
 // 测试用途：统一调度加载、渲染、标签、视图、功能集成、导出和生命周期方法回归。
+#include "../VtkTestDiagnostics.h"
 #include "QtHostMethodCases.h"
 
 #include <array>
@@ -90,7 +91,7 @@ bool GetCaseResult(bool isExpected, const char* caseName)
     return isExpected;
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     SetMethodExecutable(
         argc > 0 && argv[0] ? argv[0] : "");
@@ -162,4 +163,9 @@ int main(int argc, char* argv[])
     }
     std::cout << "Qt Host method cases passed.\n";
     return 0;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

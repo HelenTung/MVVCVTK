@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "../DataGraph/RoiArchiveTestReader.h"
 #include "../ControlledTaskGate.h"
 #include "Host/RoiEditingHostFeature.h"
@@ -2804,7 +2805,7 @@ void TestAsyncCompletionContract()
     }
 }
 
-int main(int argc,char** argv)
+static int Run(int argc,char** argv)
 {
 #ifdef _MSC_VER
     // 生命周期负例失败时向 CTest 返回错误，不弹出阻塞自动化的 CRT 对话框。
@@ -2846,4 +2847,9 @@ int main(int argc,char** argv)
         TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}
+
+int main(int argc,char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

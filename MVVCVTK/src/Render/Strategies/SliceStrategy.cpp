@@ -834,6 +834,9 @@ bool SliceStrategy::SetVisualState(
                     })) {
                 return false;
             }
+            const double determinant = vtkMatrix4x4::Determinant(params.modelMatrix.data());
+            if (!std::isfinite(determinant) || determinant == 0.0) return false;
+
             std::array<double, 16> worldToInput{};
             vtkMatrix4x4::Invert(
                 params.modelMatrix.data(), worldToInput.data());

@@ -16,6 +16,7 @@
 #include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkOpenGLRenderWindow.h>
+#include <vtkOutputWindow.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #if defined(_WIN32)
@@ -92,7 +93,8 @@ bool AbstractViewContext::SendRender()
     // Generic 窗口由宿主建立上下文；原生窗口首次 Render 可以自行初始化。
     auto window = m_renderWindow;
     auto* genericWindow = vtkGenericOpenGLRenderWindow::SafeDownCast(window);
-    if (genericWindow && !genericWindow->GetReadyForRendering()) return false;
+    if (genericWindow && (!genericWindow->GetReadyForRendering()
+        || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0)) return false;
 
     struct RenderWatch final {
         vtkSmartPointer<vtkRenderWindow> window;
@@ -114,10 +116,15 @@ bool AbstractViewContext::SendRender()
     watch.callback = vtkSmartPointer<vtkCallbackCommand>::New();
     watch.callback->SetClientData(&watch);
     watch.callback->SetCallback([](vtkObject*, unsigned long eventId,
-        void* clientData, void*) {
+        void* clientData, void* message) {
         auto& state = *static_cast<RenderWatch*>(clientData);
         if (eventId == vtkCommand::EndEvent) state.hasEnded = true;
-        if (eventId == vtkCommand::ErrorEvent) state.hasError = true;
+        if (eventId == vtkCommand::ErrorEvent) {
+            state.hasError = true;
+            // VTK delivers macro diagnostics only to ErrorEvent observers
+            // when installed. Keep the original text visible to the host.
+            if (message) vtkOutputWindow::GetInstance()->DisplayErrorText(static_cast<const char*>(message));
+        }
     });
     watch.endTag = window->AddObserver(vtkCommand::EndEvent, watch.callback);
     watch.errorTag = window->AddObserver(vtkCommand::ErrorEvent, watch.callback);

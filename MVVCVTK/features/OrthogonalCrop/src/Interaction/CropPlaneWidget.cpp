@@ -21,6 +21,7 @@
 #include "Data/RoiTypes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 
@@ -136,6 +137,7 @@ CropPlaneWidget::Impl::Impl()
 
 CropPlaneWidget::Impl::~Impl()
 {
+    SetInteractor(nullptr);
     if (m_widget && m_hasObservers) {
         for (const auto observerTag : m_observerTags) {
             if (observerTag != 0) {
@@ -151,8 +153,13 @@ CropPlaneWidget::Impl::~Impl()
 
 void CropPlaneWidget::Impl::SetInteractor(vtkRenderWindowInteractor* interactor)
 {
+    if (m_interactor == interactor) return;
+    const bool wasEnabled = m_isEnabled;
+    if (wasEnabled) (void)SetEnabled(false);
+    m_widget->SetCurrentRenderer(nullptr);
     m_interactor = interactor;
     m_widget->SetInteractor(interactor);
+    if (wasEnabled && interactor) (void)SetEnabled(true);
 }
 
 void CropPlaneWidget::Impl::SetReferenceWorldBounds(const std::array<double, 6>& worldBounds)
@@ -205,7 +212,7 @@ void CropPlaneWidget::Impl::SetPlaneCallback(PlaneCallback callback)
 
 bool CropPlaneWidget::Impl::SetEnabled(bool isEnabled)
 {
-    if (isEnabled && !m_interactor) {
+    if (isEnabled && (!m_interactor || !m_interactor->GetRenderWindow())) {
         return false;
     }
 
@@ -218,6 +225,7 @@ bool CropPlaneWidget::Impl::SetEnabled(bool isEnabled)
 
         SetPlaneRep();
         m_widget->On();
+        if (!m_widget->GetEnabled()) return false;
     }
     else {
         m_widget->Off();
@@ -249,7 +257,8 @@ void CropPlaneWidget::Impl::SendWidgetEvent(
 
 bool CropPlaneWidget::Impl::GetBoundsAreValid(const std::array<double, 6>& bounds)
 {
-    return bounds[0] < bounds[1]
+    return std::all_of(bounds.begin(), bounds.end(), [](double value) { return std::isfinite(value); })
+        && bounds[0] < bounds[1]
         && bounds[2] < bounds[3]
         && bounds[4] < bounds[5];
 }
@@ -257,7 +266,7 @@ bool CropPlaneWidget::Impl::GetBoundsAreValid(const std::array<double, 6>& bound
 bool CropPlaneWidget::Impl::SetUnitNormal(CropVectorDouble3Array& worldNormal)
 {
     const double length = vtkMath::Norm(worldNormal.data());
-    if (length <= kPlaneWidgetNormalEpsilon) {
+    if (!std::isfinite(length) || length <= kPlaneWidgetNormalEpsilon) {
         return false;
     }
 

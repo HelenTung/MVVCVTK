@@ -3640,7 +3640,8 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 auto window=m_renderWindow;
                 auto* generic=vtkGenericOpenGLRenderWindow::SafeDownCast(window);
                 if (!window || window->CheckInRenderStatus() || (!window->GetDoubleBuffer() && !window->GetOffScreenRendering())
-                    || (generic && !generic->GetReadyForRendering()))
+                    || (generic && (!generic->GetReadyForRendering()
+                        || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0)))
                     throw std::runtime_error("Candidate render context is unavailable.");
                 struct RenderWatch final {
                     vtkSmartPointer<vtkRenderWindow> window;

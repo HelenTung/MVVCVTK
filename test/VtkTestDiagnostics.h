@@ -1,0 +1,102 @@
+#pragma once
+
+#include <vtkOutputWindow.h>
+#include <vtkSmartPointer.h>
+
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+
+#ifdef _MSC_VER
+#include <cstdlib>
+#include <crtdbg.h>
+#endif
+
+namespace TestSupport {
+
+class VtkDiagnosticWindow final : public vtkOutputWindow {
+public:
+    static VtkDiagnosticWindow* New()
+    {
+        auto* window = new VtkDiagnosticWindow;
+        window->InitializeObjectBase();
+        return window;
+    }
+    vtkTypeMacro(VtkDiagnosticWindow, vtkOutputWindow);
+
+    void DisplayErrorText(const char* message) override
+    {
+        Record("error", message, m_errors, m_errorSamples);
+    }
+
+    void DisplayWarningText(const char* message) override
+    {
+        Record("warning", message, m_warnings, m_warningSamples);
+    }
+
+    void DisplayGenericWarningText(const char* message) override
+    {
+        DisplayWarningText(message);
+    }
+
+    void DisplayText(const char* message) override
+    {
+        if (!message) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::fputs(message, stderr);
+        std::fflush(stderr);
+    }
+
+    unsigned GetErrorCount() const { return m_errors.load(); }
+    unsigned GetWarningCount() const { return m_warnings.load(); }
+
+private:
+    using Samples = std::array<std::array<char, 512>, 8>;
+
+    void Record(const char* level, const char* message,
+        std::atomic<unsigned>& count, Samples& samples)
+    {
+        if (!message) message = "";
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto index = count.fetch_add(1);
+        if (index < samples.size()) {
+            std::snprintf(samples[index].data(), samples[index].size(), "%s", message);
+        }
+        std::fprintf(stderr, "VTK_OUTPUT level=%s %s\n", level, message);
+        std::fflush(stderr);
+    }
+
+    std::mutex m_mutex;
+    std::atomic<unsigned> m_errors{0};
+    std::atomic<unsigned> m_warnings{0};
+    Samples m_errorSamples{};
+    Samples m_warningSamples{};
+};
+
+// Run the entry point inside the capture lifetime, including destruction of
+// application windows, render contexts and worker owners on every return path.
+template <typename EntryPoint>
+int RunWithVtkDiagnostics(EntryPoint run)
+{
+    const vtkSmartPointer<vtkOutputWindow> previous = vtkOutputWindow::GetInstance();
+    auto capture = vtkSmartPointer<VtkDiagnosticWindow>::New();
+    vtkOutputWindow::SetInstance(capture);
+    struct RestoreWindow {
+        vtkOutputWindow* previous;
+        ~RestoreWindow() { vtkOutputWindow::SetInstance(previous); }
+    } restore{previous};
+
+#ifdef _MSC_VER
+    // Standard assertions keep their fatal exit and report to stderr.
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _CALL_REPORTFAULT);
+#endif
+    const int result = run();
+    const auto errors = capture->GetErrorCount();
+    std::fprintf(stderr, "VTK_ERROR_COUNT=%u VTK_WARNING_COUNT=%u\n",
+        errors, capture->GetWarningCount());
+    return result == 0 && errors != 0 ? 1 : result;
+}
+
+} // namespace TestSupport

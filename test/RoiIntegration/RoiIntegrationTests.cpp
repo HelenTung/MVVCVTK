@@ -1,3 +1,4 @@
+#include "../VtkTestDiagnostics.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/CropHostFeature.h"
 #include "Host/ArtifactReductionHostFeature.h"
@@ -301,7 +302,7 @@ void Run(const char* sample, double spacing, const std::array<double, 3>& origin
         << " surfacePoints=" << mesh->points->size() << " real=" << bool(sample) << std::endl;
 }
 }
-int main(int argc,char** argv)
+static int Run(int argc,char** argv)
 {
     try {
         Check(argc == 1 || argc == 2 || argc == 6,
@@ -315,4 +316,9 @@ int main(int argc,char** argv)
         Run(argc>1 ? argv[1]:nullptr, spacing, origin); return 0;
     }
     catch (const std::exception& e) { std::cerr << "[FAIL] " << e.what() << std::endl; return 1; }
+}
+
+int main(int argc,char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

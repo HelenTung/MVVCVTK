@@ -1,4 +1,5 @@
 // 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
+#include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
 #include "App/UiStallSampler.h"
 #include "App/RenderBench.h"
@@ -817,7 +818,7 @@ std::uint64_t GetRecordBoundary(Manual::TestWindow& window)
     return boundary;
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
 #ifdef Q_OS_WIN
     InstallCrashCapture();
@@ -1890,4 +1891,9 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

@@ -6,6 +6,7 @@
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkPlane.h>
+#include <vtkNew.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -44,9 +45,28 @@ void CropCylinderVisual::DetachRenderer(){if(m_renderer){m_renderer->RemoveObser
 void CropCylinderVisual::SetVisible(bool v){if(m_visible==v)return;m_visible=v;if(v){m_dirty=true;UpdateView();}m_actor->SetVisibility(v);m_auxActor->SetVisibility(v);m_xrayOutline->SetVisibility(v);m_xrayAux->SetVisibility(v);}
 void CropCylinderVisual::SetRadiusActive(bool v){if(m_radiusActive==v)return;m_radiusActive=v;m_dirty=true;UpdateView();}
 void CropCylinderVisual::SetGeometry(const CropOpItem& op,vtkMatrix4x4* matrix){
+    if (!matrix || !std::isfinite(op.radius) || op.radius <= 0.0
+        || !std::isfinite(op.height) || op.height <= 0.0
+        || !std::all_of(op.centerInInputModel.begin(), op.centerInInputModel.end(),
+            [](double value) { return std::isfinite(value); })) return;
+    const auto& axis = op.axisInInputModel;
+    const double length = std::hypot(axis[0], axis[1], axis[2]);
+    if (!std::isfinite(length) || length == 0.0) return;
     bool same=op.centerInInputModel==m_op.centerInInputModel&&op.axisInInputModel==m_op.axisInInputModel&&op.radius==m_op.radius&&op.height==m_op.height;
     for(int j=0;j<4;++j)for(int k=0;k<4;++k)same=same&&matrix->GetElement(j,k)==m_matrix->GetElement(j,k);
-    if(!same){m_op=op;m_matrix->DeepCopy(matrix);vtkMatrix4x4::Invert(m_matrix,m_inverse);m_dirty=true;}UpdateView();
+    if (!same) {
+        const double determinant = matrix->Determinant();
+        if (!std::isfinite(determinant) || determinant == 0.0) return;
+        vtkNew<vtkMatrix4x4> inverse;
+        vtkMatrix4x4::Invert(matrix, inverse);
+        if (!std::all_of(inverse->GetData(), inverse->GetData() + 16,
+                [](double value) { return std::isfinite(value); })) return;
+        m_op = op;
+        m_matrix->DeepCopy(matrix);
+        m_inverse->DeepCopy(inverse);
+        m_dirty = true;
+    }
+    UpdateView();
 }
 void CropCylinderVisual::UpdateView(){
     if(!m_visible||!m_renderer)return;auto* camera=m_renderer->GetActiveCamera();const auto* size=m_renderer->GetSize();const auto* viewport=m_renderer->GetViewport();

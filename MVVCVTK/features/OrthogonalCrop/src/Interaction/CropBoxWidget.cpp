@@ -25,6 +25,8 @@
 #include <vtkSmartPointer.h>
 #include "Data/RoiTypes.h"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 
@@ -132,6 +134,7 @@ CropBoxWidget::Impl::Impl()
 
 CropBoxWidget::Impl::~Impl()
 {
+    SetInteractor(nullptr);
     if (m_widget && m_hasObservers) {
         for (const auto observerTag : m_observerTags) {
             if (observerTag != 0) {
@@ -148,8 +151,13 @@ CropBoxWidget::Impl::~Impl()
 void CropBoxWidget::Impl::SetInteractor(vtkRenderWindowInteractor* interactor)
 {
     // widget 与 interactor 的绑定始终在这里完成，避免上层直接碰 vtkBoxWidget2。
+    if (m_interactor == interactor) return;
+    const bool wasEnabled = m_isEnabled;
+    if (wasEnabled) (void)SetEnabled(false);
+    m_widget->SetCurrentRenderer(nullptr);
     m_interactor = interactor;
     m_widget->SetInteractor(interactor);
+    if (wasEnabled && interactor) (void)SetEnabled(true);
 }
 
 void CropBoxWidget::Impl::SetReferenceWorldBounds(const std::array<double, 6>& worldBounds)
@@ -266,7 +274,7 @@ bool CropBoxWidget::Impl::SetEnabled(bool isEnabled)
 {
     // 启用 widget 必须先绑定 interactor；
     // 没有窗口事件源时直接返回失败，避免创建半启用状态。
-    if (isEnabled && !m_interactor) {
+    if (isEnabled && (!m_interactor || !m_interactor->GetRenderWindow())) {
         return false;
     }
 
@@ -289,6 +297,7 @@ bool CropBoxWidget::Impl::SetEnabled(bool isEnabled)
         m_representation->PlaceWidget(m_currentWorldBounds.data());
         SetVisualState(CropInteractionPhase::Idle);
         m_widget->On();
+        if (!m_widget->GetEnabled()) return false;
     }
     else {
         m_widget->Off();
@@ -321,7 +330,8 @@ void CropBoxWidget::Impl::SendWidgetEvent(
 
 bool CropBoxWidget::Impl::GetBoundsAreValid(const std::array<double, 6>& bounds)
 {
-    return bounds[0] < bounds[1]
+    return std::all_of(bounds.begin(), bounds.end(), [](double value) { return std::isfinite(value); })
+        && bounds[0] < bounds[1]
         && bounds[2] < bounds[3]
         && bounds[4] < bounds[5];
 }

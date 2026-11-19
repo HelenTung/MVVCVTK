@@ -22,6 +22,7 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkOutputWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkCommand.h>
 #include <vtkCallbackCommand.h>
@@ -215,16 +216,36 @@ int GetGpuHeadroomFailCount()
         const auto tag=window->AddObserver(vtkCommand::ErrorEvent,observer);
         candidate.AttachRenderer(renderer);renderer->ResetCamera();
         mark("attached");
+        auto* volume = vtkVolume::SafeDownCast(candidate.GetMainProp());
+        auto* mapper = volume ? vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()) : nullptr;
+        const bool hasHeadroom = free && *free != 0;
+        int expectedErrors = 0;
+        unsigned long expectedErrorTag = 0;
+        if (!hasHeadroom && mapper) {
+            // This branch deliberately denies GPU admission. Keep other VTK
+            // errors on the suite's normal diagnostics path.
+            vtkNew<vtkCallbackCommand> expectDenial;
+            expectDenial->SetClientData(&expectedErrors);
+            expectDenial->SetCallback([](vtkObject*, unsigned long, void* count, void* callData) {
+                const auto* message = static_cast<const char*>(callData);
+                constexpr std::string_view expected = "The volume GPU admission failed; render deferred.";
+                if (message && std::string_view(message).find(expected) != std::string_view::npos) {
+                    ++*static_cast<int*>(count);
+                    std::cerr << "VTK_EXPECTED_ERROR " << message;
+                } else {
+                    vtkOutputWindow::GetInstance()->DisplayErrorText(message);
+                }
+            });
+            expectedErrorTag = mapper->AddObserver(vtkCommand::ErrorEvent, expectDenial);
+        }
         window->Render();window->WaitForCompletion();
+        if (expectedErrorTag) mapper->RemoveObserver(expectedErrorTag);
         mark("render-done");
         const auto state=resources->GetGpuResourceState(window);
-        auto* volume=vtkVolume::SafeDownCast(candidate.GetMainProp());
-        auto* mapper=volume?vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()):nullptr;
         auto* input=mapper?vtkImageData::SafeDownCast(mapper->GetInput()):nullptr;
-        const bool hasHeadroom=free&&*free!=0;
         valid=valid&&candidate.GetGpuQueryCount()>0&&input&&input->GetDimensions()[0]==32
             &&(hasHeadroom?(errors==0&&state.reservationCount==2&&state.reservedBytes==96*MiB+32*32*32*sizeof(float))
-                :(errors>0&&state.reservationCount==1&&state.reservedBytes==96*MiB));
+                :(errors==1&&expectedErrors==1&&state.reservationCount==1&&state.reservedBytes==96*MiB));
         failures+=GetCaseResult(valid,hasHeadroom?
             "GPU driver headroom admits a Root candidate alongside another strategy's resident result":
             "Unknown or zero GPU headroom keeps conservative admission and the displayed reservation")?0:1;
@@ -329,6 +350,9 @@ int GetLatestTransitionFailCount()
         const bool isWindowSet = context && context->SetRenderWindow(probeWindow);
         const bool isDeferred = isWindowSet && !context->SendRender() && probeWindow->renderCount == 0;
         probeWindow->SetReadyForRendering(true);
+        probeWindow->SetSize(0, 32);
+        const bool isZeroSizeDeferred = !context->SendRender() && probeWindow->renderCount == 0;
+        probeWindow->SetSize(32, 32);
         probeWindow->isSkipped = true;
         const bool isSkipped = !context->SendRender();
         probeWindow->isSkipped = false;
@@ -339,7 +363,7 @@ int GetLatestTransitionFailCount()
         bool isCaught = false;
         try { (void)context->SendRender(); } catch (...) { isCaught = true; }
         probeWindow->isThrowing = false;
-        failureCount += GetCaseResult(isDeferred && isSkipped && isError && isCaught && context->SendRender(),
+        failureCount += GetCaseResult(isDeferred && isZeroSizeDeferred && isSkipped && isError && isCaught && context->SendRender(),
             "Render completion requires readiness and EndEvent; error/exception observers are cleaned") ? 0 : 1;
     }
     return failureCount;
@@ -3417,6 +3441,41 @@ int GetSliceTextFailCount()
     return failures;
 }
 
+int GetDegenerateReferencePlaneFailCount()
+{
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    auto image = vtkSmartPointer<vtkImageData>::New();
+    image->SetDimensions(8, 6, 1);
+    auto main = std::make_shared<CompositeMainProbe>();
+    CompositeStrategy strategy(main);
+    strategy.AttachRenderer(renderer);
+    strategy.SetInputData(image);
+
+    const auto getPlaneCounts = [&] {
+        std::array<vtkIdType, 3> counts{};
+        auto* props = renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            auto* actor = vtkActor::SafeDownCast(prop);
+            const int axis = actor ? strategy.GetPlaneAxis(actor) : -1;
+            if (axis < 0) continue;
+            auto* mapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            mapper->Update();
+            counts[axis] = mapper->GetInput()->GetNumberOfCells();
+        }
+        return counts;
+    };
+    const auto flat = getPlaneCounts();
+    image->SetDimensions(8, 6, 4);
+    RenderParams params;
+    const bool rebuilt = strategy.SetVisualState(params, UpdateFlags::Transform | UpdateFlags::Cursor);
+    const auto volume = getPlaneCounts();
+    strategy.DetachRenderer(renderer);
+    return GetCaseResult(flat == std::array<vtkIdType, 3>{0, 0, 1}
+        && rebuilt && volume == std::array<vtkIdType, 3>{1, 1, 1},
+        "Reference planes omit collapsed geometry and recover after an in-place input change") ? 0 : 1;
+}
+
 int GetSliceAndPlaneCacheFailCount()
 {
     int failureCount = 0;
@@ -4072,7 +4131,8 @@ int GetRenderProductFailCount()
             + GetSharedCacheAndGpuFailCount()
             + GetCompositeAtomicFailCount()
             + GetSliceTextFailCount()
-            + GetSliceAndPlaneCacheFailCount();
+            + GetSliceAndPlaneCacheFailCount()
+            + GetDegenerateReferencePlaneFailCount();
     }
     std::cerr << "[RenderSubset] SUBSET=" << subset << '\n';
     int failures = 0;
@@ -4091,7 +4151,10 @@ int GetRenderProductFailCount()
         if (!token.empty()) {
             ++tokenCount;
             std::cerr << "[RenderSubset] RUN=" << token << '\n';
-            if (token == "gpu-headroom") {
+            if (token == "degenerate-planes") {
+                failures += GetDegenerateReferencePlaneFailCount();
+            }
+            else if (token == "gpu-headroom") {
                 failures += GetGpuHeadroomFailCount();
             }
             else if (token == "latest-transition") {

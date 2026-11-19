@@ -1,4 +1,5 @@
 // 测试用途：验证计量对齐的生命周期、输入当前性、显示、重入、故障恢复与工作通知。
+#include "../VtkTestDiagnostics.h"
 #include "../TestDataPort.h"
 #include "../../MVVCVTK/features/common/FeatureResultScopes.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
@@ -2256,7 +2257,7 @@ void AutomaticReferenceLifecycle() {
 
 }
 } // namespace
-int main(int argc, char** argv) {
+static int Run(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--result-scope-lifecycle") == 0) {
         ResultScopeLifecycle();
         ScopeBindingAndUnscopedRecovery();
@@ -2285,4 +2286,9 @@ int main(int argc, char** argv) {
     run("Reentry", Reentry);
     run("ScopeRestoreAndCommitFault", ScopeRestoreAndCommitFault);
     return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

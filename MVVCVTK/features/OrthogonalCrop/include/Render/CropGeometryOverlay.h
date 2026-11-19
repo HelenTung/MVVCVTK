@@ -2,6 +2,7 @@
 
 #include "Data/RoiTypes.h"
 #include "OrthogonalCropTypes.h"
+#include "Algorithms/CropGeometry.h"
 #include "Host/Types/HostViewTypes.h"
 #include "Render/Support/FeatureOverlayBase.h"
 #include "Render/Support/RenderTextStyle.h"
@@ -18,6 +19,7 @@
 #include <vtkCommand.h>
 #include <vtkFeatureEdges.h>
 #include <vtkPlaneSource.h>
+#include <vtkPolyData.h>
 #include <vtkPlane.h>
 #include <vtkPolyDataMapper2D.h>
 #include <vtkProperty2D.h>
@@ -60,6 +62,7 @@ public:
             m_plane->SetNormal(normal.data()); m_cutter->SetCutFunction(m_plane);
             m_cutter->GenerateTrianglesOff();
             m_displayGeometry->SetInputConnection(m_cutter->GetOutputPort());
+            m_actor->VisibilityOff();
             AttachProp(m_actor);
         }
         m_text->GetTextProperty()->SetFontSize(12);
@@ -91,15 +94,18 @@ public:
     void SetCurveEditing(bool editing)
     {
         m_curveEditing=editing;
-        if(m_sphereVisual)m_sphereVisual->SetVisible(m_shape==CropShape::Sphere&&!editing);
-        if(m_cylinderVisual)m_cylinderVisual->SetVisible(m_shape==CropShape::Cylinder&&!editing);
+        if(m_sphereVisual)m_sphereVisual->SetVisible(m_hasGeometry&&m_shape==CropShape::Sphere&&!editing);
+        if(m_cylinderVisual)m_cylinderVisual->SetVisible(m_hasGeometry&&m_shape==CropShape::Cylinder&&!editing);
     }
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
     void SetOverlayState(const FeatureOverlayState& state) override
     {
-        (void)SliceContourPlane::SetPlane(*m_plane,state.cursor,m_sliceNormal,state.modelToWorld);
+        m_hasSlicePlane = SliceContourPlane::SetPlane(*m_plane, state.cursor, m_sliceNormal, state.modelToWorld);
+        m_actor->SetVisibility(m_hasGeometry && m_hasSlicePlane);
+        if (!m_hasSlicePlane) return;
         m_modelToWorld->DeepCopy(state.modelToWorld.data());
         m_displayTransform->SetMatrix(m_modelToWorld);
+        if(!m_hasGeometry) return;
         if(m_shape==CropShape::Sphere) {
             UpdateSphere();Set3DPropsTransform(state.modelToWorld);return;
         }
@@ -117,6 +123,14 @@ public:
     void SetOperation(const CropOpItem& op, const CropBoundsDouble6Array& bounds)
     {
         m_shape=op.geometryType;m_operation=op;UpdateCurveRenderer();
+        m_hasGeometry = CropGeometry::Build(op).has_value();
+        m_actor->SetVisibility(m_hasGeometry && m_hasSlicePlane);
+        if (!m_hasGeometry) {
+            if (m_sphereVisual) m_sphereVisual->SetVisible(false);
+            if (m_cylinderVisual) m_cylinderVisual->SetVisible(false);
+            m_text->VisibilityOff();
+            return;
+        }
         if(m_cylinderVisual){m_cylinderVisual->SetGeometry(op,m_modelToWorld);m_cylinderVisual->SetVisible(m_shape==CropShape::Cylinder&&!m_curveEditing);}
         if(m_sphereVisual)m_sphereVisual->SetVisible(false);m_text->SetVisibility(true);
         m_center=op.planeCenterInInputModel;
@@ -151,6 +165,18 @@ public:
             const std::array<double,3> c{n[1]*a[2]-n[2]*a[1],n[2]*a[0]-n[0]*a[2],n[0]*a[1]-n[1]*a[0]};
             std::array<double,3> p{},q{},r{};
             for(int i=0;i<3;++i){p[i]=op.planeCenterInInputModel[i]-a[i]-c[i];q[i]=p[i]+2*a[i];r[i]=p[i]+2*c[i];}
+            // Collinearity can also come from coincident input bounds or
+            // floating-point rounding when the center is far from the bounds.
+            const std::array<double, 3> u{q[0]-p[0], q[1]-p[1], q[2]-p[2]};
+            const std::array<double, 3> v{r[0]-p[0], r[1]-p[1], r[2]-p[2]};
+            const double area = std::hypot(u[1]*v[2]-u[2]*v[1],
+                u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]);
+            if (!std::isfinite(area) || !(area > 0)) {
+                m_hasGeometry = false;
+                m_actor->VisibilityOff();
+                m_text->VisibilityOff();
+                return;
+            }
             vtkNew<vtkPlaneSource> source;source->SetOrigin(p.data());source->SetPoint1(q.data());source->SetPoint2(r.data());
             source->Update();mesh->ShallowCopy(source->GetOutput());
             text<<u8"法线：("<<n[0]<<", "<<n[1]<<", "<<n[2]<<")";
@@ -206,6 +232,8 @@ private:
     bool m_sectionDirty=true;unsigned long long m_sectionCameraTime=0,m_sectionPlaneTime=0,m_sectionTransformTime=0;
     std::array<int,2> m_sectionSize{};std::array<double,4> m_sectionViewport{};
     bool m_curveEditing=false;
+    bool m_hasGeometry=false;
+    bool m_hasSlicePlane=true;
     double m_radius=1;
     vtkSmartPointer<vtkMatrix4x4> m_modelToWorld=vtkSmartPointer<vtkMatrix4x4>::New();
     std::array<double,3> m_center{},m_normal{};
