@@ -4,6 +4,7 @@
 #include "../ControlledTaskGate.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "SurfaceGenerationStore.h"
+#include "SurfaceOverlayStrategy.h"
 #include "../../MVVCVTK/features/common/FeatureInputReads.h"
 #include "Host/Internal/HostFrameRuntime.h"
 #include "Host/Internal/FeatureViewLease.h"
@@ -208,7 +209,17 @@ public:
     bool DetachInput(std::string_view) override { ++detachInputCount; return true; }
     bool SetInputOwner(std::string_view, bool, const std::vector<std::string>&) override { return true; }
     bool SetActiveViews(const std::vector<std::string>& views) override
-    { activeViews = views; if (afterActiveViews) afterActiveViews(); return true; }
+    {
+        ++activeViewAttempts;
+        if (rejectNextActiveViews) {
+            rejectNextActiveViews = false;
+            ++activeViewRejections;
+            return false;
+        }
+        activeViews = views;
+        if (afterActiveViews) afterActiveViews();
+        return true;
+    }
     bool SetViewStatus(const std::vector<std::string>&, const std::string&) override { return true; }
     bool SendSceneDelta(FeatureSceneDelta delta) override
     {
@@ -270,6 +281,9 @@ public:
     std::shared_ptr<ObjectNoticeProbe> notices;
     std::size_t consumedNotices = 0;
     std::size_t sceneDeltaCalls = 0;
+    std::size_t activeViewAttempts = 0;
+    std::size_t activeViewRejections = 0;
+    bool rejectNextActiveViews = false;
 private:
     std::mutex m_workMutex;
     std::condition_variable m_workReady;
@@ -597,6 +611,151 @@ void TestRetireGenerationWhileObjectWorkerIsHeld(Checks& checks)
     checks.Get(fixture.feature->RetireGeneration(target->dataRevision, target->meshRevision).status
             == DataCommitStatus::Succeeded && !fixture.feature->GetSurfaceSnapshot(target->dataRevision)
             && completion->calls == 1, "retry after worker exit retires the target exactly once");
+}
+
+struct AdoptedHighlight final {
+    std::uint64_t request = 0;
+    std::shared_ptr<SurfaceOverlayStrategy> actor;
+};
+
+AdoptedHighlight ShowAdoptedHighlight(Fixture& fixture, const SurfaceGenerationSnapshot& target)
+{
+    Require(target.objects && !target.objects->empty(), "object highlight fixture has an object");
+    auto terminal = std::make_shared<std::optional<SurfaceDeterminationResult>>();
+    const auto admitted = fixture.feature->SendRequest(SurfaceObjectSelectionRequest{
+        target.dataRevision, target.objects->front().objectIndex, false, SurfaceTest::GetParams().targetViews},
+        [terminal](auto result) { *terminal = std::move(result); });
+    Require(admitted.status == SurfaceAdmissionStatus::Accepted
+        && fixture.Pump([&] { return terminal->has_value(); }) && (**terminal).status == SurfaceResultStatus::Succeeded
+        && fixture.GetObjectCommitted(target.meshRevision, admitted.requestId), "explicit highlight is adopted into the scene");
+    Require(!fixture.views->port->overlays.empty(), "adopted highlight has an overlay");
+    auto actor = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(fixture.views->port->overlays.back());
+    Require(bool(actor), "adopted highlight has a 3D strategy");
+    return {admitted.requestId, std::move(actor)};
+}
+
+bool HasSameHighlight(Fixture& fixture, const SurfaceGenerationSnapshot& target, const AdoptedHighlight& highlight)
+{
+    const auto& overlays = fixture.views->port->overlays;
+    return fixture.GetObjectCommitted(target.meshRevision, highlight.request)
+        && std::find(overlays.begin(), overlays.end(), highlight.actor) != overlays.end();
+}
+
+void TestRetireProjectionRetryKeepsSiblingHighlight(Checks& checks)
+{
+    Fixture fixture;
+    fixture.StartFormal();
+    const auto a = fixture.feature->GetSurfaceSnapshot();
+    Require(bool(a), "A is active");
+    Require(fixture.feature->SendRequest(SurfaceVisibilityRequest{false, {}, {}, a->dataRevision}).status
+        == SurfaceAdmissionStatus::Accepted, "A's formal layer is hidden");
+    auto params = SurfaceTest::GetParams();
+    params.sourceVolume = a->sourceRevision;
+    params.sourcePolicy = DataPublishPolicy::AllowHistoricalResult;
+    params.targetViews = {};
+    auto terminal = std::make_shared<std::optional<SurfaceDeterminationResult>>();
+    const auto request = fixture.feature->SendRequest(SurfaceStartRequest{params},
+        [terminal](auto result) { *terminal = std::move(result); });
+    Require(request.status == SurfaceAdmissionStatus::Accepted
+        && fixture.Pump([&] { return terminal->has_value(); }) && (**terminal).isPublished && !(**terminal).isActivated,
+        "headless B is published without replacing active A");
+    const auto b = fixture.feature->GetSurfaceSnapshot((**terminal).dataRevision);
+    Require(b && fixture.feature->SetDisplayedGeneration(b->dataRevision), "focus is on B");
+    const auto aHighlight = ShowAdoptedHighlight(fixture, *a);
+    const auto aScope = fixture.GetScope(a->dataRevision);
+    Require(fixture.GetObjectReaderCount(aScope) == 1, "A's adopted highlight owns its Reader");
+
+    fixture.host->rejectNextActiveViews = true;
+    const auto retired = fixture.feature->RetireGeneration(b->dataRevision, b->meshRevision);
+    const auto attempts = fixture.host->activeViewAttempts;
+    checks.Get(retired.status == DataCommitStatus::Succeeded && fixture.host->activeViewRejections == 1
+        && fixture.feature->GetSurfaceSnapshot() == a && !fixture.feature->GetSurfaceSnapshot(b->dataRevision)
+        && HasSameHighlight(fixture, *a, aHighlight), "retirement commits even when the first view publication is rejected");
+    fixture.Tick();
+    checks.Get(fixture.host->activeViewAttempts > attempts && HasSameHighlight(fixture, *a, aHighlight)
+        && fixture.GetObjectReaderCount(aScope) == 1,
+        "owner tick retries while preserving the same sibling actor, scene role and Reader");
+}
+
+void TestSiblingHighlightVisibility(Checks& checks)
+{
+    Fixture fixture;
+    fixture.StartFormal();
+    const auto a = fixture.feature->GetSurfaceSnapshot();
+    fixture.StartFormal();
+    const auto b = fixture.feature->GetSurfaceSnapshot();
+    Require(a && b && a->dataRevision != b->dataRevision, "A and active B publish distinct meshes");
+    const auto highlight = ShowAdoptedHighlight(fixture, *a);
+    const auto scope = fixture.GetScope(a->dataRevision);
+    Require(highlight.actor->IsLayerVisible() && fixture.GetObjectReaderCount(scope) == 1,
+        "A's highlight starts visible with an exact Reader");
+    const auto request = [&](const SurfaceVisibilityRequest& visibility) {
+        return fixture.feature->SendRequest(visibility).status;
+    };
+    const auto tracksA = [&] {
+        return HasSameHighlight(fixture, *a, highlight) && fixture.GetObjectReaderCount(scope) == 1;
+    };
+    const auto bLayer = request({true, false, true, b->dataRevision});
+    fixture.Tick();
+    checks.Get(bLayer == SurfaceAdmissionStatus::Accepted && tracksA() && highlight.actor->IsLayerVisible(),
+        "editing B's 3D layer keeps A's visible highlight");
+    const auto bHide = request({false, {}, {}, b->dataRevision});
+    fixture.Tick();
+    checks.Get(bHide == SurfaceAdmissionStatus::Accepted && tracksA() && highlight.actor->IsLayerVisible(),
+        "hiding focused B keeps the sibling's visible highlight and Reader");
+    const auto bShow = request({true, true, true, b->dataRevision});
+    const auto aLayer = request({true, false, true, a->dataRevision});
+    fixture.Tick();
+    checks.Get(bShow == SurfaceAdmissionStatus::Accepted && aLayer == SurfaceAdmissionStatus::Accepted
+        && tracksA() && !highlight.actor->IsLayerVisible(),
+        "editing A's own layer updates its highlight and retains the existing actor");
+    Require(request({true, true, true, a->dataRevision}) == SurfaceAdmissionStatus::Accepted
+        && highlight.actor->IsLayerVisible(), "A's highlight visibility is restored");
+
+    fixture.host->rejectNextActiveViews = true;
+    const auto denied = request({false, {}, {}, a->dataRevision});
+    fixture.Tick();
+    const auto aVisibility = fixture.feature->GetGenerationVisibility(a->dataRevision);
+    checks.Get(denied == SurfaceAdmissionStatus::InvalidRequest && fixture.host->activeViewRejections == 1
+        && aVisibility && aVisibility->isVisible && tracksA() && highlight.actor->IsLayerVisible(),
+        "rejected sibling hide leaves A's formal display, same object actor and Reader");
+    const auto aHide = request({false, {}, {}, a->dataRevision});
+    fixture.Tick();
+    const auto hidden = fixture.feature->GetGenerationVisibility(a->dataRevision);
+    const auto bVisibility = fixture.feature->GetGenerationVisibility(b->dataRevision);
+    const auto& overlays = fixture.views->port->overlays;
+    checks.Get(aHide == SurfaceAdmissionStatus::Accepted && hidden && !hidden->isVisible
+        && !fixture.GetObjectCommitted(a->meshRevision, highlight.request) && fixture.GetObjectReaderCount(scope) == 0
+        && std::find(overlays.begin(), overlays.end(), highlight.actor) == overlays.end()
+        && bVisibility && bVisibility->isVisible && fixture.feature->GetSurfaceSnapshot() == b,
+        "hiding nonfocused A removes both of its displays while B stays visible");
+}
+
+void TestHideSiblingWithObjectWorkerHeld(Checks& checks)
+{
+    Fixture fixture;
+    TaskInterleaving::ReleaseOnExit release(fixture.gate);
+    fixture.StartFormal();
+    const auto a = fixture.feature->GetSurfaceSnapshot();
+    Require(a && a->objects && !a->objects->empty(), "A has a formal object");
+    fixture.gate->Arm();
+    auto terminal = std::make_shared<std::vector<SurfaceResultStatus>>();
+    const auto accepted = fixture.feature->SendRequest(SurfaceObjectSelectionRequest{
+        a->dataRevision, a->objects->front().objectIndex, false, SurfaceTest::GetParams().targetViews},
+        [terminal](auto result) { terminal->push_back(result.status); });
+    Require(accepted.status == SurfaceAdmissionStatus::Accepted && fixture.gate->WaitEntered(),
+        "A holds an in-flight object Reader");
+    fixture.StartFormal();
+    const auto b = fixture.feature->GetSurfaceSnapshot();
+    Require(b && b->dataRevision != a->dataRevision, "B publishes as active during A's read");
+    SurfaceDeterminationAdmission hidden;
+    const auto observed = TaskInterleaving::ObserveOwnerCall(fixture.gate, [&] {
+        hidden = fixture.feature->SendRequest(SurfaceVisibilityRequest{false, {}, {}, a->dataRevision});
+    });
+    checks.Get(observed.returnedWhileHeld && hidden.status == SurfaceAdmissionStatus::Accepted
+        && *terminal == std::vector<SurfaceResultStatus>{SurfaceResultStatus::Cancelled}
+        && fixture.feature->GetSurfaceSnapshot() == b,
+        "hiding nonfocused A cancels its held worker without blocking or changing B");
 }
 
 void TestObjectOwnerWait(Checks& checks, bool replace)
@@ -1124,6 +1283,9 @@ int GetSurfaceObjectRetirementFailCount()
     Run(checks, "exact retirement of adopted object", [&] { TestRetireGenerationWithAdoptedHighlight(checks, true); });
     Run(checks, "exact retirement with sibling object", [&] { TestRetireGenerationWithAdoptedHighlight(checks, false); });
     Run(checks, "exact retirement while object worker is held", [&] { TestRetireGenerationWhileObjectWorkerIsHeld(checks); });
+    Run(checks, "retirement projection retry keeps sibling object", [&] { TestRetireProjectionRetryKeepsSiblingHighlight(checks); });
+    Run(checks, "sibling object visibility and rollback", [&] { TestSiblingHighlightVisibility(checks); });
+    Run(checks, "hide sibling while object worker is held", [&] { TestHideSiblingWithObjectWorkerHeld(checks); });
     Run(checks, "frame rejected", [&] { TestObjectFrameFailure(checks, false); });
     Run(checks, "overlay rejected", [&] { TestObjectFrameFailure(checks, true); });
     Run(checks, "clear before completion", [&] { TestClearBeforeCompletion(checks); });

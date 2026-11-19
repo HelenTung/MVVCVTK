@@ -12276,28 +12276,64 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         const auto meshB = GetRef(activeMesh);
         const auto aBefore = feature ? feature->GetSurfaceSnapshot(a) : nullptr;
         const auto bBefore = feature ? feature->GetSurfaceSnapshot(b) : nullptr;
-        const auto aLayerChange = page->SendAction("Set3DVisible",
-            {{"generation", historyGeneration}, {"layerVisible", false}});
-        const auto highlight = page->SendAction("HighlightObject",
-            {{"generation", currentGeneration}, {"objectIndex", "0"}});
-        // Highlight adoption crosses frame updates and queued Qt delivery.
-        QElapsedTimer highlightWait;
-        highlightWait.start();
-        auto highlightRecord = page->GetRecord(highlight);
-        while (!highlightRecord["isTerminal"].toBool() && highlightWait.elapsed() < 5000) {
-            pump(20);
-            highlightRecord = page->GetRecord(highlight);
-        }
-        const auto highlightStatus = highlightRecord["isTerminal"].toBool()
-            ? highlightRecord["status"].toString() : QStringLiteral("pending");
-        const auto targetHighlighted = [&] {
+        const auto highlightAndWait = [&](const QString& generation) {
+            const auto id = page->SendAction("HighlightObject", {{"generation", generation}, {"objectIndex", "0"}});
+            QElapsedTimer wait;
+            wait.start();
+            auto record = page->GetRecord(id);
+            while (!record["isTerminal"].toBool() && wait.elapsed() < 5000) {
+                pump(20);
+                record = page->GetRecord(id);
+            }
+            return record["isTerminal"].toBool() ? record["status"].toString() : QStringLiteral("pending");
+        };
+        const auto objectDisplay = [&](const DataRevisionRef mesh) -> std::optional<FeatureOperationId> {
             const auto surfaceSession = GetSession();
-            if (!surfaceSession) return false;
+            if (!surfaceSession) return {};
             for (const auto& scene : surfaceSession->GetSceneViewStates())
                 for (const auto& display : scene.displays)
-                    if (display.localId == "surface-object" && display.data == meshB) return true;
-            return false;
+                    if (display.localId == "surface-object" && display.data == mesh) return display.operation;
+            return {};
         };
+        const auto setVisible = [&](const QString& generation, bool visible) {
+            return waitForSurfaceControl(page->SendAction("Visibility", {{"generation", generation}, {"isVisible", visible}}));
+        };
+        const auto setLayer = [&](const QString& action, const QString& generation, bool visible) {
+            return waitForSurfaceControl(page->SendAction(action, {{"generation", generation}, {"layerVisible", visible}}));
+        };
+        const auto adoptedA = highlightAndWait(historyGeneration);
+        const auto highlightA = objectDisplay(meshA);
+        const auto beforeA = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+        const auto b3d = setLayer("Set3DVisible", currentGeneration, false);
+        const auto bSlice = setLayer("SetSliceVisible", currentGeneration, false);
+        const auto hiddenB = setVisible(currentGeneration, false);
+        pump(250);
+        const auto afterA = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+        expect("focused-hide-preserves-sibling-highlight", "same A role and layers after hiding B",
+            QStringLiteral("adopted=%1 b3d=%2 bSlice=%3 bHide=%4 sameHighlight=%5")
+                .arg(adoptedA, b3d, bSlice, hiddenB).arg(highlightA && objectDisplay(meshA) == highlightA),
+            adoptedA == "Succeeded" && b3d == "Succeeded" && bSlice == "Succeeded" && hiddenB == "Succeeded"
+                && highlightA && objectDisplay(meshA) == highlightA && beforeA && afterA
+                && beforeA->isVisible && afterA->isVisible && beforeA->is3DVisible == afterA->is3DVisible
+                && beforeA->isSliceVisible == afterA->isSliceVisible && !displayedSurfaceMeshes().contains(activeMesh));
+
+        const auto shownB = setVisible(currentGeneration, true);
+        const auto restored3d = setLayer("Set3DVisible", currentGeneration, true);
+        const auto restoredSlice = setLayer("SetSliceVisible", currentGeneration, true);
+        const auto hiddenA = setVisible(historyGeneration, false);
+        pump(250);
+        const auto hiddenState = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+        expect("sibling-hide-clears-own-highlight", "A formal and object roles removed, B visible",
+            QStringLiteral("bShow=%1 b3d=%2 bSlice=%3 aHide=%4 aObject=%5")
+                .arg(shownB, restored3d, restoredSlice, hiddenA).arg(bool(objectDisplay(meshA))),
+            shownB == "Succeeded" && restored3d == "Succeeded" && restoredSlice == "Succeeded"
+                && hiddenA == "Succeeded" && hiddenState && !hiddenState->isVisible && !objectDisplay(meshA)
+                && displayedSurfaceMeshes().contains(activeMesh) && !displayedSurfaceMeshes().contains(historyMesh));
+        const auto shownA = setVisible(historyGeneration, true);
+        const auto aLayerChange = page->SendAction("Set3DVisible",
+            {{"generation", historyGeneration}, {"layerVisible", false}});
+        const auto highlightStatus = highlightAndWait(currentGeneration);
+        const auto targetHighlighted = [&] { return bool(objectDisplay(meshB)); };
         expect("delete-target-adopts-object-highlight", "Succeeded with object display", highlightStatus,
             highlightStatus == "Succeeded" && targetHighlighted());
         auto& workflow = GetRuntime().workflow;
@@ -12324,7 +12360,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             retainedB && refused && preservesA() && bBefore && feature->GetSurfaceSnapshot() == bBefore
                 && workflow.getResultRetained && workflow.getResultRetained(meshB)
                 && displayedSurfaceMeshes().contains(activeMesh)
-                && page->GetRecord(aLayerChange)["status"] == "Succeeded");
+                && shownA == "Succeeded" && page->GetRecord(aLayerChange)["status"] == "Succeeded");
         expect("delete-target-rejection-restores-highlight", "same object display survives rejection",
             targetHighlighted() ? QStringLiteral("displayed") : QStringLiteral("absent"),
             highlightStatus == "Succeeded" && refused && targetHighlighted());

@@ -1302,7 +1302,7 @@ void TestSiblingViewOwnership(Checks& checks, bool headlessActive)
     checks.Get(feature.DetachHost(), "view ownership fixture detaches");
 }
 
-void TestHistoricalPublicationKeepsEmptyViews(Checks& checks)
+void TestHistoricalPublicationKeepsEmptyViews(Checks& checks, bool clearActiveBinding)
 {
     TestHost host(BuildSphere());
     SurfaceDeterminationHostFeature feature(GetConfig());
@@ -1325,8 +1325,20 @@ void TestHistoricalPublicationKeepsEmptyViews(Checks& checks)
     checks.Get(historical && historical->dataRevision != active->dataRevision && feature.GetSurfaceSnapshot() == active,
         "same-source H publishes without replacing the active A binding");
     if (!historical) { (void)feature.DetachHost(); return; }
+    if (clearActiveBinding) {
+        const bool kept = SetBinding(*host.data, "test.keep.headless-history", historical->dataRevision);
+        const bool cleared = SetBinding(*host.data, surfaceResultBinding, {});
+        checks.Get(kept && cleared && feature.OnHostTick() && !feature.GetSurfaceSnapshot()
+            && feature.GetSurfaceSnapshot(historical->dataRevision) == historical
+            && host.views->overlay->overlays.empty() && host.views->sliceOverlay->overlays.empty(),
+            "external active-binding clear leaves retained H readable and removes A's display");
+    }
     const auto keepsOnlyA = [&] {
         const auto h = feature.GetGenerationVisibility(historical->dataRevision);
+        if (clearActiveBinding)
+            return h && !h->isVisible && !feature.GetSurfaceSnapshot()
+                && feature.GetSurfaceSnapshot(historical->dataRevision) == historical
+                && host.views->overlay->overlays.empty() && host.views->sliceOverlay->overlays.empty();
         return h && !h->isVisible && feature.GetSurfaceSnapshot() == active
             && host.views->overlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{meshActor}
             && host.views->sliceOverlay->overlays == std::vector<std::shared_ptr<FeatureOverlay>>{sliceActor}
@@ -2488,7 +2500,8 @@ int GetSurfaceLifecycleFailCount()
     TestIndependentFormalDisplays(checks);
     TestSiblingViewOwnership(checks, true);
     TestSiblingViewOwnership(checks, false);
-    TestHistoricalPublicationKeepsEmptyViews(checks);
+    TestHistoricalPublicationKeepsEmptyViews(checks, false);
+    TestHistoricalPublicationKeepsEmptyViews(checks, true);
     TestFocusedVisibilityRollback(checks);
     TestRetireFocusedGenerationKeepsSibling(checks);
     TestRetireDerivedGenerationKeepsBorrowedMesh(checks);
