@@ -35,6 +35,7 @@ public:
     std::array<double,2> lastPosition{};
     std::optional<std::array<double,2>> pointerPosition;
     bool isWheelGesture=false;
+    bool isInteracting=false;
     InteractionSource source{"ViewNavigation",{}};
     explicit Impl(InteractionPorts p,vtkRenderer* r,std::function<bool()> valid,std::function<bool()> captured):ports(std::move(p)),renderer(r) {
         source.channelId=std::to_string(reinterpret_cast<std::uintptr_t>(this));
@@ -181,7 +182,10 @@ public:
     }
     NavigationStatus Cleanup() {
         if(action==NavigationAction::Count)return NavigationStatus::Applied;
-        if(!ports.state->SetInteracting(source,false))return NavigationStatus::Failed;
+        if (isInteracting) {
+            if (!ports.state->SetInteracting(source, false)) return NavigationStatus::Failed;
+            isInteracting = false;
+        }
         action=NavigationAction::Count;release=InteractionEventKind::None;isWheelGesture=false;return NavigationStatus::Applied;
     }
     NavigationContext Context() {
@@ -243,9 +247,8 @@ InteractionResult ViewNavigationExecutor::Send(const InteractionEvent& e,const N
     if(!p.Valid()||e.area!=InputArea::View)return {};
     p.currentMode=e.vizMode;
     const bool wheel=IsWheel(e.eventKind);
-    // 滚轮手势延续：离散滚轮事件不再逐次结束交互。否则每个事件都会让
-    // isInteracting 翻转一次，所有视图被标脏并反复在交互/静止质量间切换。
-    // 后续非滚轮事件到达时再收口（按下类事件先结束滚动手势，避免吞掉点击）。
+    // 连续滚轮手势在 End 或同视图非滚轮输入时收口。
+    // 离散滚轮没有配对的 End，不能依赖指针再次进入该视图。
     if(GetIsActive()&&p.isWheelGesture&&!wheel) {
         (void)p.Cleanup();
         p.isWheelGesture=false;
@@ -272,9 +275,14 @@ InteractionResult ViewNavigationExecutor::Send(const InteractionEvent& e,const N
         p.options=p.navigation->GetOptions();{const auto wl=p.ports.slice->GetWindowLevel();p.initialWindowLevel={wl.windowWidth,wl.windowCenter};}p.precisionBinding=bindings.GetInputBinding(NavigationAction::Precision);p.acceleratedBinding=bindings.GetInputBinding(NavigationAction::Accelerated);p.isWheelGesture=wheel&&e.phase!=InputPhase::Discrete;
         p.release=wheel?InteractionEventKind::None:e.eventKind==InteractionEventKind::MiddlePress?InteractionEventKind::MiddleRelease
             :e.eventKind==InteractionEventKind::SecondaryPress?InteractionEventKind::SecondaryRelease:InteractionEventKind::PrimaryRelease;
-        // 离散滚轮同样视为手势：交互态跨事件保持，由下一个非滚轮事件收口。
-        if(wheel)p.isWheelGesture=true;
-        if(!p.ports.state->SetInteracting(p.source,true)){p.action=NavigationAction::Count;return Result(NavigationStatus::Failed);}
+        // 单次滚轮直接应用导航，避免为四视图反复切换交互画质。
+        if (!wheel || p.isWheelGesture) {
+            if (!p.ports.state->SetInteracting(p.source, true)) {
+                p.action = NavigationAction::Count;
+                return Result(NavigationStatus::Failed);
+            }
+            p.isInteracting = true;
+        }
     }
     const auto position=e.displayPosition.value_or(std::array<double,2>{static_cast<double>(e.x),static_cast<double>(e.y)});
     if(!std::isfinite(e.displayScale)||e.displayScale<=0){(void)p.Cleanup();return Result(NavigationStatus::Invalid);}

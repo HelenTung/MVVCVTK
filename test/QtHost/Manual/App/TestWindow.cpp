@@ -17535,6 +17535,17 @@ void TestWindow::RunRoiSourceMatrix(const QString& outputDir)
     std::exit(failures ? 1 : 0);
 }
 
+namespace {
+bool SendDiscreteWheel(VtkAppHostSession& session, const char* viewId)
+{
+    const auto* endpoint = session.GetRenderViewEndpoint(viewId);
+    if (!endpoint || !endpoint->renderWindow || !endpoint->interactor) return false;
+    const auto* pixels = endpoint->renderWindow->GetSize();
+    endpoint->interactor->SetEventInformation(pixels[0] / 2, pixels[1] / 2);
+    return endpoint->interactor->InvokeEvent(vtkCommand::MouseWheelForwardEvent) != 0;
+}
+}
+
 void TestWindow::RunCropCheckMatrix(const QString& outputDir)
 {
     QDir root(outputDir);
@@ -17914,11 +17925,13 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             const auto ref = GetRef(item.toObject()["output"].toString());
             return session->GetImageDescriptor(ref).has_value();
         }), "published-root-draft-keeps-readable-results");
-    const auto dragBox = [&](qulonglong anchor) -> qulonglong {
-        const auto* endpoint = session ? session->GetPrimaryEndpoint() : nullptr;
-        if (!endpoint || !endpoint->renderer || !endpoint->interactor || !endpoint->renderWindow) return 0;
+    const auto dragBox = [&](qulonglong anchor, const char* viewId = "primary-3d") -> qulonglong {
+        const auto* primary = session ? session->GetPrimaryEndpoint() : nullptr;
+        const auto* endpoint = session ? session->GetRenderViewEndpoint(viewId) : nullptr;
+        if (!primary || !primary->renderer || !endpoint || !endpoint->renderer
+            || !endpoint->interactor || !endpoint->renderWindow) return 0;
         auto* renderer = endpoint->renderer;
-        auto* props = renderer->GetViewProps();
+        auto* props = primary->renderer->GetViewProps();
         vtkBoxRepresentation* box = nullptr;
         props->InitTraversal();
         while (auto* prop = props->GetNextProp()) {
@@ -17930,8 +17943,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         box->GetPolyData(geometry);
         const auto* frameSize = endpoint->renderWindow->GetSize();
         if (!frameSize || geometry->GetNumberOfPoints() < 14) return 0;
-        // VTK's box polydata reports the face handles after the eight corners.
-        for (vtkIdType handle = 8; handle < 14; ++handle) {
+        // XY projects the four side faces to edges. Omit the two Z faces,
+        // which project inside the box instead of onto its outline.
+        const vtkIdType endHandle = endpoint == primary ? 14 : 12;
+        for (vtkIdType handle = 8; handle < endHandle; ++handle) {
             double point[3]{};
             geometry->GetPoint(handle, point);
             renderer->SetWorldPoint(point[0], point[1], point[2], 1.0);
@@ -18434,17 +18449,18 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     QString formalRoi;
     if (session) {
         if (const auto input = session->GetImageDescriptor()) {
-            RoiPrimitive box;
-            box.shape = RoiShape::Box;
+            RoiPrimitive sphere;
+            sphere.shape = RoiShape::Sphere;
             auto centre = input->origin;
             for (int row = 0; row < 3; ++row)
                 for (int axis = 0; axis < 3; ++axis)
                     centre[row] += input->direction[row*3+axis]*input->spacing[axis]*(input->dims[axis]-1)*0.5;
-            box.localToSource = {5,0,0,centre[0],0,5,0,centre[1],0,0,5,centre[2],0,0,0,1};
+            sphere.origin = centre;
+            sphere.radius = 5.0;
             RoiRequest request;
             request.action = RoiAction::Create;
             request.metadata.name = "crop-opening-cancel-roi";
-            request.definition = {input->dataRevision,{{RoiNodeKind::Primitive,box}}};
+            request.definition = {input->dataRevision,{{RoiNodeKind::Primitive,sphere}}};
             const auto created = session->SetRoi(request);
             if (created.error == RoiError::None && created.roi) formalRoi = GetRefText(created.roi->revision);
         }
@@ -18537,12 +18553,95 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     verifyExitWithDebounce(true);
 
     const auto verifyPlaneOnUsedOutput = [&] {
+        mark("f15-restore-source-volume", "regression");
         auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
-        if (!page || formalRoi.isEmpty() || !GetSession()
+        if (!page || !objects || formalRoi.isEmpty() || !session
             || !waitUntil([&] { return previewSettled("Box", 1); }, 15000)) return false;
-        const auto sourceBefore = state()["source"];
+        const auto runtimeSource = SourceIdForRuntime(&GetRuntime());
+        const auto volumeId = QStringLiteral("volume:") + runtimeSource;
+        const auto toggleVolume = [&](bool visible) {
+            if (!objects) return false;
+            for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+                auto* item = *it;
+                if (item->data(0, Qt::UserRole).toJsonObject()["id"].toString() != volumeId) continue;
+                if (!(item->flags() & Qt::ItemIsUserCheckable)) return false;
+                item->setCheckState(0, visible ? Qt::Checked : Qt::Unchecked);
+                return true;
+            }
+            return false;
+        };
+        const auto volumeOpacity = [&] {
+            const auto view = session->GetRenderViewState({"primary-3d"});
+            return view ? view->material.opacity : -1.0;
+        };
+        const auto close = panel->SendAction("CloseDocument", {});
+        if (!waitUntil([&] { return completedOnce(close, "Succeeded"); }, 15000)) return false;
+        ShowPage("roi");
+        auto* viewPanel = GetModule("View");
+        if (!viewPanel) return false;
+        const auto mode = viewPanel->SendAction("Set", {{"viewId","primary-3d"},{"mode","CompositeVolume"}});
+        if (!waitUntil([&] { return completedOnce(mode, "Succeeded"); }, 15000)) return false;
+        RefreshObjects();
+        if (!toggleVolume(false) || !waitUntil([&] { return volumeOpacity() == 0.0; }, 5000)) return false;
+        navigate("mode-Roi", "nav-Crop");
+        RefreshObjects();
+        QTreeWidgetItem* roiItem = nullptr;
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString() != "roi:" + formalRoi) continue;
+            roiItem = *it;
+            break;
+        }
+        const auto* region = page->findChild<QLineEdit*>("crop-region");
+        if (!region || !useCropMenu(objects, roiItem, QStringLiteral("设置为 ROI 输入"))
+            || region->property("refId").toString() != formalRoi) return false;
+        const auto boxMatrix = [&] { return state()["appliedOperation"].toObject()["matrix"].toArray(); };
+        const auto boxWidth = [](const QJsonArray& matrix) {
+            return matrix.size() == 16
+                ? 2.0 * std::hypot(matrix[0].toDouble(), matrix[4].toDouble(), matrix[8].toDouble()) : 0.0;
+        };
+        auto* size = page->findChild<QLineEdit*>("crop-grid-size-0");
+        if (!size) return false;
+        size->setText("47");
+        if (!QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection)
+            || !waitUntil([&] { return previewSettled("Box", 1) && std::abs(boxWidth(boxMatrix()) - 47.0) < 1e-4; }, 15000))
+            return false;
+        note(QString("F15 crop hidden=%1 roi=%2 boxX=%3").arg(volumeOpacity() == 0.0).arg(formalRoi).arg(boxWidth(boxMatrix())));
+        // R1-02 leaves the last wheels in other viewports, without a follow-up
+        // move in those views. Inject the same discrete input before using the tree.
+        for (const auto* viewId : {"primary-3d", "slice-top-down", "slice-front-back"})
+            if (!SendDiscreteWheel(*session, viewId)) return false;
+        const auto beforeRestore = GetRecords().GetRecords()["records"].toArray().size();
+        QElapsedTimer restoreClock;
+        restoreClock.start();
+        if (!toggleVolume(true)) return false;
+        const bool restored = waitUntil([&] {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            for (int index = beforeRestore; index < records.size(); ++index) {
+                const auto record = records[index].toObject();
+                if (record["module"] == "View" && record["action"] == "SetVolumeVisible"
+                    && record["isTerminal"].toBool())
+                    return record["status"] == "Succeeded" && record["completeCount"].toInt() == 1
+                        && volumeOpacity() > 0.0;
+            }
+            return false;
+        }, 5000);
+        note(QString("F15 crop restore succeeded=%1 ms=%2").arg(restored).arg(restoreClock.elapsed()));
+        if (!restored) { dumpState(); return false; }
+        for (const auto* viewId : {"primary-3d", "slice-top-down"}) {
+            const auto beforeDrag = state()["appliedHead"].toString().toULongLong();
+            const auto beforeBox = boxMatrix();
+            const auto afterDrag = dragBox(beforeDrag, viewId);
+            const bool committed = afterDrag && waitUntil([&] {
+                return previewSettled("Box", 1) && state()["appliedHead"].toString().toULongLong() == afterDrag
+                    && boxMatrix() != beforeBox;
+            }, 15000);
+            note(QString("F15 crop drag view=%1 committed=%2 head=%3 boxX=%4")
+                .arg(viewId).arg(committed).arg(afterDrag).arg(boxWidth(boxMatrix()), 0, 'g', 8));
+            if (!committed) return false;
+        }
+        const auto sourceBefore = state()["source"].toString();
         const auto before = state()["catalogResults"].toArray();
-        if (!page->SetFieldText("crop-region", formalRoi) || !InvokePageAction("crop", "crop-build")) return false;
+        if (!InvokePageAction("crop", "crop-confirm")) return false;
         QString output;
         const bool published = waitUntil([&] {
             const auto catalog = state()["catalogResults"].toArray();
@@ -18555,8 +18654,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         }, 15000);
         if (!published || state()["appliedPageDraftAnchor"].toString() != "0") return false;
         RefreshObjects();
-        const auto* region = page->findChild<QLineEdit*>("crop-region");
-        if (!region || !useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))) return false;
+        const bool inTree = findCropResult(output) != nullptr;
+        note(QString("F15 crop published output=%1 inTree=%2").arg(output).arg(inTree));
+        if (!inTree) return false;
+        shot("f15-box-published");
+        if (!useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))) return false;
         if (!waitUntil([&] {
             const auto input = GetSession()->GetImageDescriptor();
             const auto observed = state();
@@ -18569,7 +18671,8 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         }
         if (!click("crop-shape-Plane") || !waitUntil([&] {
             const auto observed = state();
-            return observed["source"].toString() == output && observed["source"] != sourceBefore
+            const auto currentSource = observed["source"].toString();
+            return currentSource == output && currentSource != sourceBefore
                 && previewSettled("Plane", 1);
         }, 15000)) {
             dumpState();
@@ -19788,8 +19891,22 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     check(context.primaryRef!=aRoi,"duplicate title not mixed across sources");
     note(QStringLiteral("TREE_SOURCES TREE_B\n")+treeB);
     note(QString("TREE_SOURCES SHOT B saved=%1").arg(grab().save(root.filePath("tree-B.png"))?1:0));
-    // 跨源动作：A 活动时显式 B source 必须落 B runtime 记录，且路由字段被剥除。
+    // B 的滚轮和显隐提交后立即切换至 A，B 的回执必须在后台收口。
+    auto* bView = GetModuleForRuntime(bRuntime, "View");
+    const auto bSession = bRuntime->runtime.GetSession();
+    const auto mode = bView->SendAction("Set", {{"viewId","primary-3d"},{"mode","CompositeVolume"}});
+    const auto succeeded = [&](std::uint64_t id) {
+        const auto record = bRuntime->records.GetRecord(id);
+        return record["status"] == "Succeeded" && record["completeCount"].toInt() == 1;
+    };
+    check(waitUntil([&] { return succeeded(mode); }, 15000), "B volume mode ready");
+    const bool wheel3D = SendDiscreteWheel(*bSession, "primary-3d");
+    const bool wheel2D = SendDiscreteWheel(*bSession, "slice-top-down");
+    check(wheel3D && wheel2D, "B discrete wheels handled in two views");
+    const auto hide = bView->SendAction("SetContentVisible", {{"isVisible",false}});
     check(ActivateRuntime("default",&error),"activate A for route test");
+    check(waitUntil([&] { return succeeded(hide); }, 5000), "B visibility settles after switch to A");
+    // 跨源动作：A 活动时显式 B source 必须落 B runtime 记录，且路由字段被剥除。
     RefreshObjects();pump(400);
     const auto aBefore=recordCount(aRuntime);
     const auto bBefore=recordCount(bRuntime);
@@ -19800,14 +19917,17 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
     check(bAfter>bBefore,"B action routed to B runtime");
     check(aAfter==aBefore,"A runtime not touched by B action");
     bool stripped=false;
+    bool restored=false;
     const auto bRecords=bRuntime->records.GetRecords().value(QStringLiteral("records")).toArray();
     for(int index=static_cast<int>(bBefore);index<bRecords.size();++index){
         const auto record=bRecords[index].toObject();
         if(record.value(QStringLiteral("action")).toString()!=QStringLiteral("SetVolumeVisible"))continue;
         const auto parameters=record.value(QStringLiteral("parameters")).toObject();
         stripped=!parameters.contains(QStringLiteral("$sourceDatasetId"))&&!parameters.contains(QStringLiteral("$objectId"));
+        restored=record["status"] == "Succeeded" && record["completeCount"].toInt() == 1;
         break;}
     check(stripped,"route fields stripped before module");
+    check(restored,"inactive B volume restore completes once");
     const auto aCountBeforeUnknown=recordCount(aRuntime);
     const auto bCountBeforeUnknown=recordCount(bRuntime);
     m_objects->onAction("View","SetVolumeVisible",QJsonObject{{"$sourceDatasetId","missing-source"},{"graphRevision",bRevision},{"isVisible",true}});

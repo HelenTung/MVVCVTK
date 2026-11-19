@@ -575,6 +575,50 @@ bool TestScheduling()
     valid &= Check(state->frames == idleFrames && state->updates == idleUpdates,
         "idle does not self-trigger updates or render");
     state->isAutomaticDrawing = false;
+
+    // Both wheel targets share interaction state. The next operation can come
+    // from a toolbar while neither viewport receives another pointer event.
+    const auto requestMode = std::make_shared<std::optional<HostResult>>();
+    HostViewSetRequest modeRequest;
+    modeRequest.targetView.viewId = "a";
+    modeRequest.mode = HostRenderMode::CompositeVolume;
+    valid &= Check(session->SendRequest(std::move(modeRequest), [requestMode](HostResult result) {
+        *requestMode = std::move(result);
+    }).status == HostAdmissionStatus::Accepted
+        && Wait([&] { return requestMode->has_value(); }) && requestMode->value().isSucceeded,
+        "volume mode is ready before wheel navigation");
+    const auto sendWheel = [](const HostRenderViewEndpoint& endpoint) {
+        const auto* size = endpoint.renderWindow->GetSize();
+        endpoint.interactor->SetEventInformation(size[0] / 2, size[1] / 2);
+        return endpoint.interactor->InvokeEvent(vtkCommand::MouseWheelForwardEvent) != 0;
+    };
+    const bool aWheelHandled = sendWheel(*endpointA);
+    const bool bWheelHandled = sendWheel(*endpointB);
+    valid &= Check(aWheelHandled && bWheelHandled, "discrete wheel input applies in both views");
+    const auto opacityReceipt = std::make_shared<std::vector<bool>>();
+    HostViewSetRequest opacity;
+    opacity.targetView.viewId = "a";
+    opacity.opacity = 0.5;
+    valid &= Check(session->SendRequest(std::move(opacity), [opacityReceipt](HostResult result) {
+        opacityReceipt->push_back(result.isSucceeded);
+    }).status == HostAdmissionStatus::Accepted
+        && Wait([&] { return !opacityReceipt->empty(); }, 3000)
+        && *opacityReceipt == std::vector<bool>{true},
+        "F-15: opacity settles after discrete wheels without follow-up pointer input");
+    const auto aAfterWheel = session->GetRenderViewState({"a"});
+    const auto bAfterWheel = session->GetRenderViewState({"b"});
+    const bool viewsSettled = aAfterWheel && bAfterWheel && aAfterWheel->material.opacity == 0.5
+        && !aAfterWheel->isInteracting && !bAfterWheel->isInteracting;
+    valid &= Check(viewsSettled, "F-15: both views settle after discrete wheels");
+    if (!viewsSettled) {
+        for (const auto* id : {"a", "b"}) {
+            HostInputEvent cancel;
+            cancel.viewId = id;
+            cancel.kind = HostInputKind::Cancel;
+            (void)session->GetInputEndpoint()->SendInput(cancel);
+        }
+    }
+
     struct StopProbe final {
         bool isAccepted = false;
         bool isNestedRejected = false;
