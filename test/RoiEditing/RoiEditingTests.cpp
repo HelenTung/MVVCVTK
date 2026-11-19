@@ -2090,8 +2090,13 @@ void TestSliceHandlesAndDrawingGestures()
         click(view,{4.,2.4,4.});
         const auto& before=drawn.tool->contours.front();
         const auto after=editor->GetState().tool->contours.front();
-        Require(after.size()==4 && after[0]==before[0] && after[2]==before[1] && after[3]==before[2]
-            && std::abs(after[1][1]-before[0][1])<1e-9,"nearest-edge insert appended or crossed the ring");
+        Require(after.size()==4 && after[0]==before[0] && after[2]==before[1] && after[3]==before[2],
+            "nearest-edge insert changed the original vertex order");
+        const double dx=before[1][0]-before[0][0],dy=before[1][1]-before[0][1];
+        const double x=after[1][0]-before[0][0],y=after[1][1]-before[0][1];
+        const double along=x*dx+y*dy;
+        Require(std::abs(x*dy-y*dx)<1e-9 && along>0. && along<dx*dx+dy*dy,
+            "nearest-edge insert did not project to the interior of the closest edge");
         activate(mode);
         click(view,first);click(view,second);click(view,third);click(view,first);
         Require(editor->GetState().tool->contours.front().size()==3,"click on first vertex did not close");
