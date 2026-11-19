@@ -322,14 +322,16 @@ bool CropBoxWidget::Impl::SetEnabled(bool isEnabled)
         if (renderer) renderer->RemoveViewProp(m_representation);
         m_representation->SetRenderer(nullptr);
         SetVisualState(CropInteractionPhase::Idle);
+    }
+
+    m_retryEnable = false;
+    m_isEnabled = isEnabled;
+    if (!isEnabled) {
         if (m_widget->GetInteractor()) {
             static_cast<FeatureSupport::RoutedBoxWidget*>(m_widget.GetPointer())->ReleaseInputFocus();
         }
         m_widget->SetInteractor(nullptr);
     }
-
-    m_retryEnable = false;
-    m_isEnabled = isEnabled;
     return true;
 }
 

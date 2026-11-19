@@ -249,14 +249,16 @@ bool CropPlaneWidget::Impl::SetEnabled(bool isEnabled)
         m_widget->Off();
         if (renderer) renderer->RemoveViewProp(m_representation);
         m_representation->SetRenderer(nullptr);
+    }
+
+    m_retryEnable = false;
+    m_isEnabled = isEnabled;
+    if (!isEnabled) {
         if (m_widget->GetInteractor()) {
             static_cast<FeatureSupport::RoutedPlaneWidget*>(m_widget.GetPointer())->ReleaseInputFocus();
         }
         m_widget->SetInteractor(nullptr);
     }
-
-    m_retryEnable = false;
-    m_isEnabled = isEnabled;
     return true;
 }
 
