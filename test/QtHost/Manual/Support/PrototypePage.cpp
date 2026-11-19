@@ -7886,7 +7886,14 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
         m_userEdited.insert(fieldId);
         for (const auto& group : m_spec.groups)
             for (const auto& field : group.fields)
-                if (field.id == fieldId && field.type == "seedrows") return SetSeedRows(fieldId, text);
+                if (field.id == fieldId && field.type == "seedrows") {
+                    if (!SetSeedRows(fieldId, text)) return false;
+                    // The batch fixture uses the same serialized rows as the form.
+                    // An open ROI draft must receive those rows before draft-only save.
+                    if (m_spec.id == "roi" && m_roiDraftOpen && field.bindAction == "SetDraft")
+                        ApplyRoiDraftField(field);
+                    return true;
+                }
         if (!widgets.text && widgets.matrix) {
             // 矩阵字段是 QPlainTextEdit；证据钩子也必须能设置其文本。
             widgets.matrix->setPlainText(text);

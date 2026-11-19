@@ -125,6 +125,9 @@
 #include <vtkMath.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkActor2DCollection.h>
+#include <vtkWeakPointer.h>
+#include <vtkPolyDataMapper2D.h>
+#include <vtkActor2D.h>
 #include <vtkActorCollection.h>
 #include <vtkVolumeCollection.h>
 #include <vtkProp3D.h>
@@ -16086,6 +16089,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     const double sz=(descriptor->dims[2]-1)*descriptor->spacing[2];
     const double radius=std::max(0.5,std::min({sx,sy,sz})*.1);
 
+    constexpr int brushFixturePointCount=300;
     const auto createShape=[&](const QString& shape)->std::optional<RoiDescriptor>{
         if(hasDraft()){
             InvokePageAction("roi","roi-cancel");
@@ -16149,19 +16153,35 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 page->SetFieldText("roi-contour",text);
             }
         }
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
         if(shape=="Brush"){
             if(auto* slice=findChild<QCheckBox*>("roi-slice-brush"))if(slice->isChecked())slice->setChecked(false);
             QString text;
-            const int count=300;
-            for(int i=0;i<count;++i){const double x=cx-1.5+3.0*double(i)/(count-1);text+=QString("%1,%2,%3;").arg(x,0,'g',8).arg(cy,0,'g',8).arg(cz,0,'g',8);}
-            // Supply the dense path fixture through the seed-row editor's serializer.
-            if(!ActivePage() || !ActivePage()->SetFieldText("roi-brush-path",text))fail("brush-path-fixture");
+            for(int i=0;i<brushFixturePointCount;++i){
+                const double x=cx-1.5+3.0*double(i)/(brushFixturePointCount-1);
+                text+=QString("%1,%2,%3;").arg(x,0,'g',8).arg(cy,0,'g',8).arg(cz,0,'g',8);
+            }
+            // Submit the dense fixture via the visible seed-row editor's serialization.
+            if(!editor || !ActivePage() || !ActivePage()->SetFieldText("roi-brush-path",text)){
+                fail("brush-path-fixture");
+                return {};
+            }
+            const auto draft=editor->GetState();
+            if(!draft.tool || draft.tool->path.size()!=brushFixturePointCount){
+                fail("brush-path-not-submitted-before-save");
+                return {};
+            }
+            note(QString("BRUSH_FIXTURE submitted=%1").arg(draft.tool->path.size()));
         }
         const auto before=refSet();
         // 新 UI 主保存为 footer roi-confirm：优先真实点击可见按钮；不可见/点击失败再回退旧按钮或页面 roi-save 动作。
         QString savePath;
         if(auto* confirm=findChild<QAbstractButton*>("roi-confirm")){
             if(confirm->isVisible()&&clickWidget(confirm))savePath=QStringLiteral("roi-confirm");
+        }
+        if(shape=="Brush" && savePath.isEmpty()){
+            fail("brush-fixture-confirm-not-delivered");
+            return {};
         }
         if(savePath.isEmpty()){
             if(auto* save=findChild<QPushButton*>("roi-save")){
@@ -16170,7 +16190,6 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         }
         if(savePath.isEmpty()){InvokePageAction("roi", "roi-save");savePath=QStringLiteral("page-roi-save");}
         note("SAVE_PATH "+savePath);
-        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
         std::optional<RoiDescriptor> published;
         const bool saved=editor && F1F8Wait([&]{
             const auto state=editor->GetState();
@@ -16182,6 +16201,11 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         },60000);
         note("CREATE "+shape+" feedback="+GetFeedback());
         if(saved){
+            if(shape=="Brush"){
+                const auto count=published->definition.nodes.front().primitive.path.size();
+                if(count!=brushFixturePointCount){fail("brush-fixture-published-point-count");return {};}
+                note(QString("BRUSH_FIXTURE published=%1").arg(count));
+            }
             note("CREATED_REF "+shape+" "+GetRefText(published->revision));
             return published;
         }
@@ -16218,7 +16242,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(!selectRoiInTree(ref)){fail("edit-target-not-in-tree-"+shape+" ref="+ref);return false;}
         auto* editTarget=findChild<QAbstractButton*>("roi-target-edit");
         if(!editTarget || !editTarget->isEnabled()){fail("edit-target-not-selected-"+shape);return false;}
-        editTarget->click();
+        if(shape=="Brush"){
+            if(!clickWidget(editTarget)){fail("brush-fixture-edit-click-not-delivered");return false;}
+        }else editTarget->click();
         pump(200);
         bool targetReady=false;
         for(int wait=0;wait<100;++wait){
@@ -16234,6 +16260,13 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
         if(!editor){fail("edit-missing-feature-"+shape);return false;}
         const auto opened=editor->GetState();
+        if(shape=="Brush"){
+            if(!opened.tool || opened.tool->path.size()!=brushFixturePointCount){
+                fail("brush-fixture-reopened-point-count");
+                return false;
+            }
+            note(QString("BRUSH_FIXTURE reopened=%1").arg(opened.tool->path.size()));
+        }
         if(!opened.tool || !sameGeometry(primitive,*opened.tool)){fail("edit-geometry-mismatch-"+shape);return false;}
         if(shape=="MaskReference"){
             RoiEditingRequest control;
@@ -16359,13 +16392,34 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         }
         if(shape=="Brush"){
             const auto before=editor->GetState();
-            if(before.tool && before.tool->path.size()>1){
-                QTest::mouseClick(view,Qt::LeftButton,Qt::ControlModifier,projectSourcePoint(before.tool->path.back(),0));
-                pump(150);
-                const auto after=editor->GetState();
-                if(!after.tool || after.tool->path.size()+1!=before.tool->path.size()
-                    || after.undoCount!=before.undoCount+1)fail("brush-ctrl-click-did-not-remove-point");
+            if(!before.tool || before.tool->path.size()!=brushFixturePointCount){
+                fail("brush-path-count-before-ctrl-click");
+                return false;
             }
+            const auto target=projectSourcePoint(before.tool->path.back(),0);
+            if(!view->rect().contains(target)){
+                fail("brush-ctrl-click-target-outside-viewport");
+                return false;
+            }
+            QTest::mouseClick(view,Qt::LeftButton,Qt::ControlModifier,target);
+            pump(150);
+            const auto after=editor->GetState();
+            if(!after.tool || after.tool->path.size()!=brushFixturePointCount-1
+                || after.undoCount!=before.undoCount+1){
+                fail("brush-ctrl-click-did-not-remove-point");
+                return false;
+            }
+            auto expectedPath=before.tool->path;
+            const auto removed=std::mismatch(expectedPath.begin(),expectedPath.end(),
+                after.tool->path.begin(),after.tool->path.end()).first;
+            expectedPath.erase(removed);
+            if(expectedPath!=after.tool->path){
+                fail("brush-ctrl-click-edited-other-points");
+                return false;
+            }
+            note(QString("BRUSH_CTRL_DELETE path=%1 -> %2 undo=%3 -> %4")
+                .arg(before.tool->path.size()).arg(after.tool->path.size())
+                .arg(before.undoCount).arg(after.undoCount));
         }
         if(shape=="Sphere"){
             const auto dragged=editor->GetState().tool;
@@ -16384,7 +16438,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         }
         // Exercise the production page save after both a gesture and a form write.
         const auto expected=editor->GetState().tool;
-        InvokePageAction("roi","roi-confirm");
+        if(shape=="Brush"){
+            if(!clickWidget(findChild<QAbstractButton*>("roi-confirm"))){
+                fail("brush-ctrl-delete-confirm-not-delivered");
+                return false;
+            }
+        }else InvokePageAction("roi","roi-confirm");
         // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
         const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
             // Observe the saved revision, with the page target as fallback while it refreshes.
@@ -16411,6 +16470,32 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         const auto after=updated->definition.nodes.front().primitive;
         if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
         if(!expected || !sameGeometry(*expected,after))fail("page-save-replaced-current-draft-"+shape);
+        if(shape=="Brush"){
+            if(!expected || updated->revision==created.revision || after.path.size()!=brushFixturePointCount-1
+                || after.path!=expected->path){
+                fail("brush-ctrl-delete-published-path");
+                return false;
+            }
+            if(!selectRoiInTree(GetRefText(updated->revision))
+                || !clickWidget(findChild<QAbstractButton*>("roi-target-edit"))
+                || !F1F8Wait([&]{const auto state=editor->GetState();return state.hasDraft && state.tool
+                    && state.tool->shape==RoiShape::Brush;},5000)){
+                fail("brush-ctrl-delete-reopen");
+                return false;
+            }
+            const auto reopened=editor->GetState();
+            if(reopened.tool->path!=after.path){
+                fail("brush-ctrl-delete-reopened-path");
+                return false;
+            }
+            note(QString("BRUSH_CTRL_DELETE published=%1 reopened=%2")
+                .arg(after.path.size()).arg(reopened.tool->path.size()));
+            InvokePageAction("roi","roi-cancel");
+            if(!F1F8Wait([&]{return !editor->GetState().hasDraft;},5000)){
+                fail("brush-ctrl-delete-reopened-draft-not-cancelled");
+                return false;
+            }
+        }
         // 2D/3D 同源核验：同一 Host 草稿写入三张切片视图，投影位置至少有一个二维视图随拖动变化。
         int changed2DViews=0;
         const auto countMoved2D=[&](const std::array<double,3>& beforePoint,const std::array<double,3>& afterPoint){
@@ -16710,9 +16795,33 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             auto* view=spatial?spatialView:sliceView;
             const auto center=view->rect().center();
             const auto modifiers=spatial?Qt::ControlModifier:Qt::NoModifier;
+            vtkWeakPointer<vtkPolyData> pendingOutline;
+            vtkIdType pendingBefore=0;
             if(contour){
+                auto* renderer=GetRuntime().views[spatial?0:1].window->GetRenderers()->GetFirstRenderer();
+                std::vector<vtkWeakPointer<vtkActor2D>> emptyPreviews;
+                auto* actors=renderer->GetActors2D();
+                actors->InitTraversal();
+                while(auto* actor=actors->GetNextActor2D()){
+                    auto* mapper=vtkPolyDataMapper2D::SafeDownCast(actor->GetMapper());
+                    auto* data=mapper?mapper->GetInput():nullptr;
+                    if(data && !actor->GetPickable() && !actor->GetVisibility() && data->GetNumberOfPoints()==0)
+                        emptyPreviews.emplace_back(actor);
+                }
                 for(const auto& point:{center-QPoint(28,25),center+QPoint(35,-22),center+QPoint(10,30)})
                     QTest::mouseClick(view,Qt::LeftButton,modifiers,point);
+                for(const auto& candidate:emptyPreviews){
+                    auto* actor=candidate.GetPointer();
+                    if(!actor || !actor->GetVisibility())continue;
+                    auto* mapper=vtkPolyDataMapper2D::SafeDownCast(actor->GetMapper());
+                    auto* data=mapper?mapper->GetInput():nullptr;
+                    if(data && data->GetNumberOfLines()==1 && data->GetNumberOfPoints()>=3){
+                        pendingOutline=data;
+                        pendingBefore=data->GetNumberOfPoints();
+                        break;
+                    }
+                }
+                if(!pendingOutline)fail("leave-contour-without-pending-vertices-"+tool);
             }else{
                 QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,center-QPoint(20,18));
                 const auto to=center+QPoint(30,22);
@@ -16732,6 +16841,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 const auto state=editor->GetState();
                 return !state.hasDraft && !state.isDragging && !state.drawingBrushRadius;
             },5000))fail("leave-roi-draft-retained-"+tool);
+            if(contour){
+                const auto pendingAfter=pendingOutline?pendingOutline->GetNumberOfPoints():0;
+                if(pendingAfter!=0)fail("leave-contour-retained-pending-vertices-"+tool);
+                else if(pendingBefore>0)note(QString("PASS pending-contour-cleared-%1 vertices=%2 -> %3")
+                    .arg(tool).arg(pendingBefore).arg(pendingAfter));
+            }
             const auto revision=editor->GetState().previewRevision;
             if(contour)QTest::keyClick(view,Qt::Key_Return);
             else QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,center+QPoint(30,22));
