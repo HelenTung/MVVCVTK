@@ -121,7 +121,11 @@ public:
         const auto s=state.lock();if(!s || !s->bound || !s->visible || !s->image || !s->hasKey)return 0;
         try{
             if(s->owner!=std::this_thread::get_id())throw RoiError::WrongThread;
-            auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)throw RoiError::Unavailable;window->MakeCurrent();if(!window->IsCurrent())throw RoiError::Unavailable;
+            auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+            if(!window)throw RoiError::Unavailable;
+            // The overlay usually runs in the target's active render context.
+            if(!window->IsCurrent())window->MakeCurrent();
+            if(!window->IsCurrent())throw RoiError::Unavailable;
             if(!s->renderer || !(MakeKey(*s,s->renderer)==s->key)){s->hasKey=false;s->pending=true;s->actor->SetVisibility(false);s->Changed();return 0;}
             const auto generation=s->generation;auto use=std::make_shared<FrameUse>(FrameUse{s->geometry,s->image,s->texture,s->mapper,s->resource,s->imageBuffers,{},s->caps});
             const std::weak_ptr<State> weak=s;
