@@ -45,6 +45,7 @@ class QTimer;
 class QToolBar;
 class QToolButton;
 namespace Manual {
+class AlgorithmBusyDialog;
 class ResultReport;
 class ObjectBrowser;
 class InputIdentityLabel;
@@ -135,6 +136,7 @@ public:
     void RunSurfaceDeleteProbeNegative(const QString& outputDir,const QString& mode);
     // I-16：两次正式结果 + 真实 combo 选择，断言历史只读/切回恢复；返回 false 表示 VERDICT=FAIL。
     bool RunSurfaceHistoryProbe(const QString& outputDir);
+    bool RunAlgorithmBusyProbe();
     // 业务期 UI 卡顿测试专用六步总链：monitor-ready 后由 main 调用，六步+一致性+最终截图后退出。
     bool RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
         const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,
@@ -229,6 +231,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void moveEvent(QMoveEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
@@ -244,6 +247,7 @@ private:
     // 关闭控制器的阶段化 StopSession：每次只推进一个有界步骤，未完成返回 false，
     // 由既有 100 ms 重试继续；不改变其它调用方的同步 StopSession 语义。
     bool StopSessionPhased();
+    std::vector<SessionRuntime*> GetOwnedRuntimes() const;
     void ResetPhasedStop();
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
@@ -265,6 +269,9 @@ private:
     void QueueObserve();
     // 每运行时记录/泵/工作流回调；非活动运行时只写自身状态并置脏。
     void WireRuntimeCallbacks(SessionRuntime& runtime);
+    void RefreshAlgorithmBusyDialog();
+    void HideAlgorithmBusyDialog();
+    void CenterAlgorithmBusyDialog();
     // 把外层堆栈与活动指针重绑到当前运行时；C2-3b 切换时复用。
     void BindActiveRuntimeUi();
     // 为当前活动运行时建模块页面与工作流 UI 回调；供首次启动和第二个运行时复用。
@@ -575,6 +582,8 @@ private:
     bool m_modalAnswered = false;
     bool m_modalLate = false;
     int m_buildPhase=0;
+    QPointer<AlgorithmBusyDialog> m_algorithmBusyDialog;
+    QPointer<ModulePanel> m_algorithmBusyPanel;
     bool m_isClosing = false;
     QString m_failure;
     int m_automationExitCode=0;

@@ -1082,6 +1082,111 @@ void ModulePanel::QueueParameterFocus()
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
+namespace {
+enum class AlgorithmVerb { Calculate, Segment, Measure };
+struct AlgorithmSpec final {
+    const char* module;
+    const char* action;
+    const char* name;
+    AlgorithmVerb verb;
+    const char* cancel = "";
+    bool targetRequest = false;
+};
+
+const AlgorithmSpec* FindAlgorithm(const QString& module, const QString& action)
+{
+    using V = AlgorithmVerb;
+    // 动作白名单独立于 TestPolicy。PartEdit 动作注册在 Part 面板。
+    static const AlgorithmSpec actions[]{
+        {"Surface", "GlobalAutomatic", "表面测定", V::Measure, "Stop", true},
+        {"Surface", "Determine", "表面测定", V::Measure, "Stop", true},
+        {"Surface", "Preview", "表面测定", V::Measure, "Stop", true},
+        {"Part", "Start", "零件分割", V::Segment, "Stop"},
+        {"Part", "Grow", "区域生长", V::Segment, "Stop"},
+        {"Part", "Split", "零件拆分", V::Segment, "Stop"},
+        {"Part", "Merge", "零件合并", V::Segment, "Stop"},
+        {"Part", "Fill", "孔洞填充", V::Segment, "Stop"},
+        {"Part", "Island", "孤岛移除", V::Segment, "Stop"},
+        {"Part", "Paint", "零件画笔", V::Segment, "Stop"},
+        {"Part", "Erase", "零件擦除", V::Segment, "Stop"},
+        {"Part", "Remove", "零件移除", V::Segment, "Stop"},
+        {"Part", "Undo", "零件撤销", V::Segment, "Stop"},
+        {"Part", "Redo", "零件重做", V::Segment, "Stop"},
+        {"Part", "Commit", "零件编辑", V::Segment},
+        {"Roi", "Threshold", "阈值分割", V::Segment, "CancelOperation"},
+        {"Roi", "Grow", "区域生长", V::Segment, "CancelOperation"},
+        {"Roi", "Crack", "暗裂纹", V::Segment, "CancelOperation"},
+        {"Roi", "Split", "连通域分割", V::Segment, "CancelOperation"},
+        {"Roi", "KeepLargest", "保留最大连通域", V::Segment, "CancelOperation"},
+        {"Roi", "KeepSelected", "保留选定连通域", V::Segment, "CancelOperation"},
+        {"Roi", "RemoveSmall", "移除小连通域", V::Segment, "CancelOperation"},
+        {"Roi", "SurfaceMesh", "表面选区", V::Segment, "CancelOperation"},
+        {"Roi", "AdaptiveRectangle", "自适应矩形", V::Segment, "CancelOperation"},
+        {"Roi", "AdaptivePolygon", "自适应多边形", V::Segment, "CancelOperation"},
+        {"Roi", "AdaptiveLine", "自适应线", V::Segment, "CancelOperation"},
+        {"Roi", "Union", "布尔并集", V::Calculate, "CancelOperation"},
+        {"Roi", "Intersection", "布尔交集", V::Calculate, "CancelOperation"},
+        {"Roi", "Difference", "布尔差集", V::Calculate, "CancelOperation"},
+        {"Roi", "Merge", "区域合并", V::Calculate, "CancelOperation"},
+        {"Roi", "Dilate", "区域膨胀", V::Calculate, "CancelOperation"},
+        {"Roi", "Erode", "区域腐蚀", V::Calculate, "CancelOperation"},
+        {"Roi", "Open", "形态学开运算", V::Calculate, "CancelOperation"},
+        {"Roi", "Close", "形态学闭运算", V::Calculate, "CancelOperation"},
+        {"Roi", "Refinement", "轮廓优化", V::Calculate, "CancelOperation"},
+        {"Roi", "Smoothing", "轮廓平滑", V::Calculate, "CancelOperation"},
+        {"Roi", "FillHoles", "区域填孔", V::Calculate, "CancelOperation"},
+        {"Roi", "Invert", "区域反选", V::Calculate, "CancelOperation"},
+        {"Roi", "Clear", "区域清除", V::Calculate, "CancelOperation"},
+        {"Roi", "Transform", "区域变换", V::Calculate, "CancelOperation"},
+        {"Wall", "Start", "壁厚分析", V::Calculate, "Cancel", true},
+        {"Wall", "SetEvaluation", "壁厚分析", V::Calculate, "Cancel", true},
+        {"Gap", "Start", "间隙分析", V::Calculate, "Exit"},
+        {"Gap", "Evaluate", "间隙分析", V::Calculate, "Exit"},
+        {"Artifact", "Ring", "伪影去除", V::Calculate, "Cancel"},
+        {"Artifact", "Diffusion", "伪影去除", V::Calculate, "Cancel"},
+        {"Artifact", "Combined", "伪影去除", V::Calculate, "Cancel"},
+        {"Artifact", "Recompute", "伪影去除", V::Calculate, "Cancel"},
+        {"Alignment", "Start", "配准对齐", V::Calculate, "Cancel", true},
+        {"Alignment", "EvaluateSurface", "表面偏差", V::Calculate, "Cancel", true},
+        {"Alignment", "InspectGeometry", "几何拟合", V::Calculate, "Cancel", true},
+        {"Alignment", "InspectSection", "截面与尺寸", V::Calculate, "Cancel", true},
+        {"Alignment", "InspectPair", "截面与尺寸", V::Calculate, "Cancel", true},
+        {"Alignment", "EvaluateVoxelVolume", "体素体积", V::Calculate, "Cancel", true},
+        {"Crop", "BuildResult", "正交裁切", V::Calculate},
+    };
+    for (const auto& spec : actions)
+        if (module == QLatin1String(spec.module) && action == QLatin1String(spec.action)) return &spec;
+    return nullptr;
+}
+}
+
+std::optional<AlgorithmActivity> ModulePanel::GetAlgorithmActivity() const
+{
+    if (m_context.workflow.GetIsClosing()) return std::nullopt;
+    const auto record = m_algorithmId ? m_context.records.GetRecord(m_algorithmId) : QJsonObject{};
+    const auto action = getRunningRoiAction ? getRunningRoiAction() : record["action"].toString();
+    if (action.isEmpty()) return std::nullopt;
+    const auto* spec = FindAlgorithm(m_name, action);
+    if (!spec) return std::nullopt;
+
+    AlgorithmActivity activity;
+    activity.operationId = m_algorithmId;
+    activity.message = QString::fromUtf8(spec->name);
+    switch (spec->verb) {
+    case AlgorithmVerb::Calculate: activity.message += QStringLiteral("正在计算中…"); break;
+    case AlgorithmVerb::Segment: activity.message += QStringLiteral("正在分割中…"); break;
+    case AlgorithmVerb::Measure: activity.message += QStringLiteral("正在测定中…"); break;
+    }
+    const auto requestId = record["admission"].toObject()["requestId"].toString();
+    const auto cancel = QString::fromLatin1(spec->cancel);
+    if (m_entries.count(cancel)) {
+        activity.cancelAction = cancel;
+        if (spec->targetRequest) activity.cancelParameters["targetRequestId"] = requestId.isEmpty() ? "0" : requestId;
+    }
+    if (getAlgorithmProgress) activity.progress01 = getAlgorithmProgress(requestId);
+    return activity;
+}
+
 std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& params, Completion onComplete)
 {
     Observe();
@@ -1144,6 +1249,14 @@ bool ModulePanel::ExportParameters(const QString& action, const QString& path, c
 }
 void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){
     m_pending.erase(id);
+    if (m_algorithmId == id) {
+        m_algorithmId = 0;
+        if (onAlgorithmActivityChanged) onAlgorithmActivityChanged();
+    } else if (getRunningRoiAction && onAlgorithmActivityChanged) {
+        const auto action = m_context.records.GetRecord(id)["action"].toString();
+        // 取种预览没有独立动作记录，用户取消时仍在本轮关闭浮窗。
+        if (action == "Cancel" || action == "CancelOperation") onAlgorithmActivityChanged();
+    }
     // 最后一个在途请求结束：只发一次通知，由接收方经既有队列合并后再观察/回读。
     if (m_pending.empty() && onPendingDrained) onPendingDrained();
     const auto session = GetSession();
@@ -1182,7 +1295,15 @@ void ModulePanel::SetAdmission(std::uint64_t id, bool accepted, QJsonObject raw)
 {
     raw["isAccepted"] = accepted;
     m_context.records.SetAdmission(id, raw);
-    if (!accepted && !m_context.records.GetRecord(id)["isTerminal"].toBool()) SetComplete(id, "Rejected", raw);
+    const auto record = m_context.records.GetRecord(id);
+    if (!accepted && !record["isTerminal"].toBool()) SetComplete(id, "Rejected", raw);
+    if (accepted && m_pending.count(id) && FindAlgorithm(m_name, record["action"].toString())) {
+        m_algorithmId = id;
+        // 在派发栈返回后再呈现，同步终态会先清除该 id。
+        QMetaObject::invokeMethod(this, [this] {
+            if (onAlgorithmActivityChanged) onAlgorithmActivityChanged();
+        }, Qt::QueuedConnection);
+    }
     RefreshWorkflow();
 }
 void ModulePanel::SetState(const QJsonObject& value)

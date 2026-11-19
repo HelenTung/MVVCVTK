@@ -1,6 +1,7 @@
 add_library(qt_feature_test_support STATIC
     App/TestWindow.cpp App/TestSession.cpp App/DatasetSessionManager.cpp App/SessionRuntime.cpp App/SessionRuntime.h App/QtHostPump.cpp App/FeatureSetup.cpp App/TestWorkflow.cpp
     App/SyncProbe.cpp
+    App/AlgorithmBusyDialog.cpp App/AlgorithmBusyProbe.cpp
     App/PartBatchEvidence.cpp
     App/RenderBench.cpp App/RenderBench.h App/SurfaceBench.cpp App/SurfaceBench.h App/UiStallSampler.cpp App/UiStallSampler.h
     App/PrototypePages.cpp Support/PrototypePage.cpp Support/HostFieldSync.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp

@@ -196,7 +196,12 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     auto appliedMetadata=std::make_shared<QJsonObject>();auto observedPrimitive=std::make_shared<std::optional<RoiPrimitive>>();
     auto appliedToolParameters=std::make_shared<QJsonObject>();
     auto pendingSave=std::make_shared<std::optional<std::uint64_t>>();auto pendingOperation=std::make_shared<std::optional<std::uint64_t>>();
-    auto operationAction=std::make_shared<QString>();auto operationParametersSeen=std::make_shared<QJsonObject>();
+    struct OperationDraft { QString action; QJsonObject parameters; };
+    struct OperationDraftState {
+        OperationDraft current;
+        OperationDraft origin;
+    };
+    auto operationDraft = std::make_shared<OperationDraftState>();
     const auto remember=[panel,feature,appliedMetadata,observedPrimitive,appliedToolParameters](const RoiPrimitive& primitive,const QJsonObject& metadata) {
         *appliedMetadata=metadata;*observedPrimitive=primitive;
         auto patch=RoiGeometryParameters(primitive);for(auto it=metadata.begin();it!=metadata.end();++it)patch[it.key()]=it.value();
@@ -248,7 +253,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     for (const auto& action:std::vector<std::pair<QString,RoiEditingAction>>{
         {"Commit",RoiEditingAction::Commit},{"Cancel",RoiEditingAction::Cancel},{"Visibility",RoiEditingAction::SetVisible}}) {
         panel->AttachAction(action.first,action.second==RoiEditingAction::SetVisible?QJsonObject{{"isVisible",true},{"roi",""}}:QJsonObject{},
-            [panel,feature,action,pendingSave,pendingOperation,observedPrimitive,appliedToolParameters,finishSave,operationAction,operationParametersSeen,editTarget](auto id,const auto& p) {
+            [panel,feature,action,pendingSave,pendingOperation,observedPrimitive,appliedToolParameters,finishSave,operationDraft,editTarget](auto id,const auto& p) {
                 RoiEditingRequest request;request.action=action.second;
                 if(request.action==RoiEditingAction::SetVisible){request.isVisible=GetBool(p,"isVisible");if(!p["roi"].toString().isEmpty())request.roi=GetRef(p["roi"]);}
                 auto state=feature->GetState();
@@ -263,13 +268,13 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                     const bool draftOnly=p.value("__draftOnly").toBool();
                     if(!draftOnly && (state.tool || *observedPrimitive) && RoiToolParameters(current)!=*appliedToolParameters){
                         request.primitive=GetRoiPrimitive(current,*source,state.tool?*state.tool:**observedPrimitive);request.selection=selection;}
-                    if(!request.primitive && !operationAction->isEmpty() && state.operation.error!=RoiError::Unavailable){
-                        const auto parameters=panel->GetActionParameters(*operationAction);
-                        const auto operation=GetOperationRequest(*operationAction,parameters,state.visibleRois,*editTarget);
-                        if(parameters!=*operationParametersSeen){
+                    if(!request.primitive && !operationDraft->current.action.isEmpty() && state.operation.error!=RoiError::Unavailable){
+                        const auto parameters=panel->GetActionParameters(operationDraft->current.action);
+                        const auto operation=GetOperationRequest(operationDraft->current.action,parameters,state.visibleRois,*editTarget);
+                        if(parameters!=operationDraft->current.parameters){
                             const auto changed=feature->SendOperationAsync(operation, /*begins=*/false);
                             if(changed.status!=RoiEditingAdmissionStatus::Accepted)throw std::invalid_argument("运算参数无法更新");
-                            *operationParametersSeen=parameters;state=feature->GetState();}
+                            operationDraft->current.parameters=parameters;state=feature->GetState();}
                         request.output=state.output;
                     }
                 }
@@ -339,7 +344,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         {"labelPolicy","BinaryOne"},{"geometryPolicy","Legacy"},{"domainPolicy","Legacy"},
         {"mode","Layer"},{"inwardMM",0.0},{"outwardMM",1.0},{"hasOrientation",false}};
     const QStringList operationActions{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","Refinement","Smoothing","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack","SurfaceMesh","Invert","Clear","Transform"};
-    for(const auto& action:operationActions)panel->AttachAction(action,operationParameters,[panel,feature,pendingOperation,operationAction,operationParametersSeen,appliedMetadata,appliedToolParameters,action,editTarget](auto id,const auto& p) {
+    for(const auto& action:operationActions)panel->AttachAction(action,operationParameters,[panel,feature,pendingOperation,operationDraft,appliedMetadata,appliedToolParameters,action,editTarget](auto id,const auto& p) {
         if(action=="AdaptiveRectangle")(void)GetAdaptiveIterations(p); // 参数错误先拒绝，不隐式Begin。
         if(!feature->GetState().hasDraft) {
             const auto input=panel->GetSession()->GetImageDescriptor();if(!input)throw std::invalid_argument("请先选择源数据");
@@ -360,16 +365,63 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             *appliedToolParameters=RoiToolParameters(panel->GetActionParameters("SetDraft"));
             panel->SetParameterPatch("SetDraft",metadata);*appliedMetadata=metadata;
         }
-        RoiEditingRequest request;request.action=RoiEditingAction::BeginOperation;request.operation=GetOperationRequest(action,p,feature->GetState().visibleRois,*editTarget);
-        if(!request.operation)throw std::invalid_argument("运算请求缺失");
-        const auto operationAdmission=feature->SendOperationAsync(*request.operation, /*begins=*/true);
-        if(*pendingOperation){const auto old=**pendingOperation;pendingOperation->reset();panel->SetComplete(old,"Cancelled");}
-        if(operationAdmission.status==RoiEditingAdmissionStatus::Accepted){panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});*operationParametersSeen=p;*operationAction=action;*pendingOperation=id;panel->SetAdmission(id,true);}else panel->SetComplete(id,"Failed",{{"error",int(operationAdmission.rejectionError)}});
+        const auto before = feature->GetState();
+        const auto request = GetOperationRequest(action, p, before.visibleRois, *editTarget);
+        const auto admission = feature->SendOperationAsync(request, /*begins=*/true);
+        if (admission.status != RoiEditingAdmissionStatus::Accepted) {
+            panel->SetComplete(id, "Failed", {{"error", int(admission.rejectionError)}});
+            return;
+        }
+        // Host 的 BeginOperation 冻结上一份有效请求，取消时还原同一份工作台动作和参数。
+        operationDraft->origin = before.operation.error == RoiError::Unavailable
+            ? OperationDraft{} : operationDraft->current;
+        operationDraft->current = {action, p};
+        if (*pendingOperation) {
+            const auto old = **pendingOperation;
+            pendingOperation->reset();
+            panel->SetComplete(old, "Cancelled");
+        }
+        *pendingOperation = id;
+        panel->SetParameterPatch("SetDraft", {{"outputMode", feature->GetState().output == RoiOutputMode::CreateNew ? "CreateNew" : "UpdateTarget"}});
+        panel->SetAdmission(id, true);
     },TestPolicy::Interaction);
     for(const auto& entry:std::vector<std::pair<QString,RoiEditingAction>>{{"ApplySelection",RoiEditingAction::ApplySelection},{"ApplyOperation",RoiEditingAction::ApplyOperation},{"CancelOperation",RoiEditingAction::CancelOperation},{"Undo",RoiEditingAction::Undo},{"Redo",RoiEditingAction::Redo}})
-        panel->AttachAction(entry.first,{},[panel,feature,entry,pendingOperation,pendingSave,appliedToolParameters](auto id,const auto&){RoiEditingRequest request;request.action=entry.second;const auto result=feature->SendRequest(request);if(result.error==RoiError::None && feature->GetState().hasDraft){const auto state=feature->GetState();QJsonObject patch{{"outputMode",state.output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"},{"selectionMode",state.selection==RoiSelectionMode::Add?"Add":state.selection==RoiSelectionMode::Subtract?"Subtract":state.selection==RoiSelectionMode::Intersect?"Intersect":"Replace"}};if(state.tool){const auto geometry=RoiGeometryParameters(*state.tool);for(auto it=geometry.begin();it!=geometry.end();++it)patch[it.key()]=it.value();}panel->SetParameterPatch("SetDraft",patch);*appliedToolParameters=RoiToolParameters(panel->GetActionParameters("SetDraft"));}
-            if(entry.second==RoiEditingAction::CancelOperation){if(*pendingOperation){const auto old=**pendingOperation;pendingOperation->reset();panel->SetComplete(old,"Cancelled");}if(*pendingSave){const auto old=**pendingSave;pendingSave->reset();panel->SetComplete(old,"Cancelled");}}
-            panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});});
+        panel->AttachAction(entry.first, {}, [panel, feature, entry, pendingOperation, pendingSave, appliedToolParameters, operationDraft](auto id, const auto&) {
+            RoiEditingRequest request;
+            request.action = entry.second;
+            const auto result = feature->SendRequest(request);
+            if (result.error == RoiError::None) {
+                // SetParameterPatch 会同步观察；先为显式取消封存被取消的记录。
+                if (entry.second == RoiEditingAction::CancelOperation) {
+                    operationDraft->current = operationDraft->origin;
+                    if (*pendingOperation) {
+                        const auto cancelled = **pendingOperation;
+                        pendingOperation->reset();
+                        panel->SetComplete(cancelled, "Cancelled");
+                    }
+                    if (*pendingSave) {
+                        const auto cancelled = **pendingSave;
+                        pendingSave->reset();
+                        panel->SetComplete(cancelled, "Cancelled");
+                    }
+                }
+                const auto state = feature->GetState();
+                if (state.hasDraft) {
+                    QJsonObject patch{
+                        {"outputMode", state.output == RoiOutputMode::CreateNew ? "CreateNew" : "UpdateTarget"},
+                        {"selectionMode", state.selection == RoiSelectionMode::Add ? "Add"
+                            : state.selection == RoiSelectionMode::Subtract ? "Subtract"
+                            : state.selection == RoiSelectionMode::Intersect ? "Intersect" : "Replace"}};
+                    if (state.tool) {
+                        const auto geometry = RoiGeometryParameters(*state.tool);
+                        for (auto it = geometry.begin(); it != geometry.end(); ++it) patch[it.key()] = it.value();
+                    }
+                    panel->SetParameterPatch("SetDraft", patch);
+                    *appliedToolParameters = RoiToolParameters(panel->GetActionParameters("SetDraft"));
+                }
+            }
+            panel->SetComplete(id, result.error == RoiError::None ? "Succeeded" : "Failed", {{"error", int(result.error)}});
+        }, entry.second == RoiEditingAction::CancelOperation ? TestPolicy::Stop : TestPolicy::Change);
     for(const auto& entry:std::vector<std::pair<QString,RoiDrawingMode>>{{"DrawRectangle2D",RoiDrawingMode::SliceRectangle},{"DrawCircle2D",RoiDrawingMode::SliceCircle},{"DrawEllipse2D",RoiDrawingMode::SliceEllipse},{"DrawContour2D",RoiDrawingMode::SliceContour},{"DrawBrush2D",RoiDrawingMode::SliceBrush},{"DrawContour3D",RoiDrawingMode::ProjectedContour},{"DrawBrush3D",RoiDrawingMode::VisibleBrush},{"PickSeed",RoiDrawingMode::Seed},{"EditControlPoint",RoiDrawingMode::EditControlPoint}})
         panel->AttachAction(entry.first,{},[panel,feature,entry](auto id,const auto&){RoiEditingRequest request;request.action=RoiEditingAction::BeginDrawing;request.drawing=entry.second;const auto result=feature->SendRequest(request);panel->SetComplete(id,result.error==RoiError::None?"PreviewReady":"Failed",{{"error",int(result.error)}});});
     panel->AttachAction("EndDrawing",{},[panel,feature](auto id,const auto&){RoiEditingRequest request;request.action=RoiEditingAction::EndDrawing;const auto result=feature->SendRequest(request);panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});});
@@ -390,7 +442,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto result=panel->GetSession()->SetRoi(request);
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});
     });
-    panel->onParametersEdited=[panel,feature,remember,observedPrimitive,appliedToolParameters,operationActions,operationAction,operationParametersSeen,editTarget](const QString& action,const QJsonObject& p) {
+    panel->onParametersEdited=[panel,feature,remember,observedPrimitive,appliedToolParameters,operationActions,operationDraft,editTarget](const QString& action,const QJsonObject& p) {
         const auto state=feature->GetState();if(!state.hasDraft || state.isDragging)return;
         RoiEditingRequest request;const auto currentSource=panel->GetSession()->GetImageDescriptor();
         if(action=="SetDraft"){
@@ -404,9 +456,9 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                 request.action=RoiEditingAction::SetDraft;request.primitive=primitive;request.selection=selection;request.output=output;
                 if(feature->SendRequest(request).error==RoiError::None)remember(primitive,RoiMetadataParameters(p));
             }else{request.action=RoiEditingAction::SetMetadata;request.output=output;(void)feature->SendRequest(request);}
-        }else if(operationActions.contains(action) && *operationAction==action){
+        }else if(operationActions.contains(action) && operationDraft->current.action==action){
             const auto parameterAdmission=feature->SendOperationAsync(GetOperationRequest(action,p,feature->GetState().visibleRois,*editTarget), /*begins=*/false);
-            if(parameterAdmission.status==RoiEditingAdmissionStatus::Accepted){*operationParametersSeen=p;panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});}
+            if(parameterAdmission.status==RoiEditingAdmissionStatus::Accepted){operationDraft->current.parameters=p;panel->SetParameterPatch("SetDraft",{{"outputMode",feature->GetState().output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget"}});}
         }
     };
 #if defined(MANUAL_CROP)
@@ -421,8 +473,15 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         panel->SetComplete(id,"ParametersCopied",{{"roi",GetRefText(*roi)}});
     },TestPolicy::Read);
 #endif
-    panel->onObserve=[panel,feature,appliedMetadata,observedPrimitive,appliedToolParameters,pendingSave,pendingOperation,finishSave,operationActions,crackSource] {
+    panel->getRunningRoiAction = [feature, operationDraft]() -> QString {
+        // PickSeed 只武装输入；点击后的工作线程重跑当前有效的预览。
+        if (!operationDraft->current.action.isEmpty() && feature->GetState().isComputing) return operationDraft->current.action;
+        return {};
+    };
+    panel->onObserve=[panel,feature,appliedMetadata,observedPrimitive,appliedToolParameters,pendingSave,pendingOperation,finishSave,operationActions,crackSource,operationDraft] {
         const auto state=feature->GetState();
+        if (!state.hasDraft || (!state.isComputing && state.operation.error == RoiError::Unavailable))
+            *operationDraft = {};
         if(*pendingOperation && !state.isComputing){const auto id=**pendingOperation;pendingOperation->reset();panel->SetComplete(id,state.error==RoiError::None?"PreviewReady":"Failed",{{"error",int(state.error)},{"message",QString::fromStdString(state.operation.message)},{"outputCount",int(state.operation.rois.size())}});}
         if(*pendingSave && !state.isComputing && !state.isSaving){const auto id=**pendingSave;pendingSave->reset();const bool saved=!state.hasDraft && state.error==RoiError::None;
             finishSave(id,saved?"Succeeded":state.hasDraft && state.error==RoiError::None?"Cancelled":"Failed",state.error,saved?state.committedRoi:std::nullopt);}
