@@ -1013,6 +1013,8 @@ void TestSourceStaleAndRollback(Checks& checks)
         WaitUntil(*rollbackFeature, [&] { return firstCount.load() == 1; }),
         "rollback baseline generation completes");
     const auto baseline = rollbackFeature->GetSurfaceSnapshot();
+    const auto previousOverlay = rollbackHost.views->overlay->overlays.empty()
+        ? nullptr : rollbackHost.views->overlay->overlays.front();
     rollbackHost.views->overlay->isAttachRejected = true;
     std::atomic<int> failureCount{ 0 };
     SurfaceDeterminationResult failed;
@@ -1034,12 +1036,14 @@ void TestSourceStaleAndRollback(Checks& checks)
             && rollbackFeature->GetSurfaceSnapshot()->resultRevision == baseline->resultRevision + 1
             && rollbackFeature->GetState().stage
                 == SurfaceDeterminationStage::Ready
-            && rollbackHost.views->overlay->overlays.empty(),
-        "display failure keeps new formal data and retires old display");
+            && previousOverlay && rollbackHost.views->overlay->overlays.size() == 1
+            && rollbackHost.views->overlay->overlays.front() == previousOverlay,
+        "display failure keeps the prior display and newly committed data");
     const auto committedId = rollbackHost.data->GetDataGraph().commitId;
     rollbackHost.views->overlay->isAttachRejected = false;
     checks.Get(rollbackFeature->OnHostTick()
-            && rollbackHost.views->overlay->overlays.size() == 1
+            && rollbackHost.views->overlay->overlays.size() == 2
+            && rollbackHost.views->overlay->overlays.front() == previousOverlay
             && rollbackFeature->GetState().failureReason == SurfaceFailureReason::None
             && rollbackHost.data->GetDataGraph().commitId == committedId
             && failureCount == 1 && baseline->resultRevision == 1,
@@ -1080,7 +1084,7 @@ void TestBindingProjection(Checks& checks)
     checks.Get(feature.OnHostTick() && feature.GetState().resultRevision == first->resultRevision
             && feature.GetState().acceptedPointCount == firstState.acceptedPointCount
             && feature.GetState().truncatedPointCount == firstState.truncatedPointCount
-            && testHost.views->overlay->overlays.size() == 1
+            && testHost.views->overlay->overlays.size() == 2
             && testHost.data->GetDataGraph().commitId == commitId,
         "owner projection follows A without publishing a new version");
     const auto historicalDisplays = testHost.host->lastDelta.displays;
@@ -1088,7 +1092,7 @@ void TestBindingProjection(Checks& checks)
     const auto activation = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
         return !historicalDisplays.empty() && operation.operation == historicalDisplays.front().operation;
     });
-    checks.Get(historicalDisplays.size() == 1 && secondDisplays.size() == 1
+    checks.Get(historicalDisplays.size() == 2 && secondDisplays.size() == 2
             && historicalDisplays.front().data == first->meshRevision
             && !(historicalDisplays.front().operation == secondDisplays.front().operation)
             && activation != operations.end()
@@ -1099,8 +1103,8 @@ void TestBindingProjection(Checks& checks)
         "historical display activation identifies A without reusing B operation or outputs");
     checks.Get(SetBinding(*testHost.data, surfaceResultBinding, second->dataRevision)
             && SetBinding(*testHost.data, surfaceResultBinding, first->dataRevision)
-            && feature.OnHostTick() && testHost.views->overlay->overlays.size() == 1,
-        "result binding ABA rebuilds one projection");
+            && feature.OnHostTick() && testHost.views->overlay->overlays.size() == 2,
+        "result binding ABA keeps exactly two projections");
     checks.Get(SetBinding(*testHost.data, surfaceResultBinding, {})
             && !feature.GetSurfaceSnapshot() && feature.OnHostTick()
             && testHost.views->overlay->overlays.empty()
@@ -1108,6 +1112,101 @@ void TestBindingProjection(Checks& checks)
             && first->points && !first->points->empty(),
         "clear binding retires current projection but preserves fixed history");
     checks.Get(feature.DetachHost(), "binding test detaches");
+}
+
+void TestIndependentFormalDisplays(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    SurfaceDeterminationConfig config = GetConfig();
+    config.defaultStart.targetViews.viewRoles = {
+        HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice };
+    SurfaceDeterminationHostFeature feature(config);
+    const bool attached = feature.AttachHost(host.context);
+    checks.Get(attached, "formal sibling fixture attaches");
+    if (!attached) return;
+
+    std::vector<std::shared_ptr<const SurfaceGenerationSnapshot>> generations;
+    for (int index = 0; index < 3; ++index) {
+        std::optional<SurfaceDeterminationResult> result;
+        auto request = GetStartRequest();
+        request.start->targetViews = config.defaultStart.targetViews;
+        const bool published = feature.SendRequest(request, [&](auto completion) { result = std::move(completion); }).status
+                == SurfaceAdmissionStatus::Accepted
+            && WaitUntil(feature, [&] { return result.has_value(); })
+            && result->isPublished;
+        const auto generation = feature.GetSurfaceSnapshot();
+        checks.Get(published && generation, "each formal sibling publishes successfully");
+        if (!published || !generation) {
+            (void)feature.DetachHost();
+            return;
+        }
+        generations.push_back(generation);
+    }
+    const auto first = generations[0];
+    const auto second = generations[1];
+    const auto third = generations[2];
+    const auto visible = [&](const auto& generation) {
+        const auto state = feature.GetGenerationVisibility(generation->dataRevision);
+        return state && state->isVisible;
+    };
+    const auto displayed = [&](const auto& generation, const std::string& view) {
+        const auto& displays = host.host->lastDelta.displays;
+        return std::any_of(displays.begin(), displays.end(), [&](const auto& display) {
+            return display.data == generation->meshRevision && display.viewId == view;
+        });
+    };
+    const auto setVisible = [&](const auto& generation, bool show) {
+        return feature.SendRequest(SurfaceVisibilityRequest{
+            show, std::nullopt, std::nullopt, generation->dataRevision }).status;
+    };
+    const bool allBound = first->dataRevision != second->dataRevision && second->dataRevision != third->dataRevision
+        && host.views->overlay->overlays.size() == 3 && host.views->sliceOverlay->overlays.size() == 3
+        && visible(first) && visible(second) && visible(third);
+    checks.Get(allBound, "three formal generations own concurrent 3D and slice bindings");
+    if (!allBound) {
+        (void)feature.DetachHost();
+        return;
+    }
+    const auto firstActor = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(host.views->overlay->overlays.front());
+    const auto firstSlice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(host.views->sliceOverlay->overlays.front());
+    const auto thirdActor = host.views->overlay->overlays.back();
+    const auto thirdMesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(thirdActor);
+    checks.Get(feature.SendRequest(SurfaceVisibilityRequest{ true, false, true, first->dataRevision }).status
+            == SurfaceAdmissionStatus::Accepted
+        && firstActor && !firstActor->IsLayerVisible() && firstSlice && firstSlice->IsLayerVisible()
+        && thirdMesh && thirdMesh->IsLayerVisible(),
+        "a historical 3D layer toggle preserves its slice and the active 3D layer");
+    checks.Get(setVisible(first, false) == SurfaceAdmissionStatus::Accepted
+        && !visible(first) && visible(second) && visible(third)
+        && host.views->overlay->overlays.size() == 2 && host.views->sliceOverlay->overlays.size() == 2
+        && host.views->overlay->overlays.back() == thirdActor,
+        "hiding a historical generation preserves the other bindings and readbacks");
+    host.host->isSceneRejected = true;
+    checks.Get(setVisible(first, true) == SurfaceAdmissionStatus::InvalidRequest
+        && !visible(first) && visible(second) && visible(third) && host.views->overlay->overlays.size() == 2,
+        "rejected historical show rolls back only its candidate bindings");
+    host.host->isSceneRejected = false;
+    checks.Get(setVisible(third, false) == SurfaceAdmissionStatus::Accepted
+        && setVisible(first, true) == SurfaceAdmissionStatus::Accepted
+        && visible(first) && visible(second) && !visible(third)
+        && host.views->overlay->overlays.size() == 2 && host.views->sliceOverlay->overlays.size() == 2,
+        "an older generation can be shown while the newest remains hidden");
+
+    const auto firstVisibility = feature.GetGenerationVisibility(first->dataRevision);
+    checks.Get(firstVisibility && firstVisibility->is3DVisible == std::optional<bool>{false}
+        && firstVisibility->isSliceVisible == std::optional<bool>{true},
+        "historical layers retain their independent preferences across hide and show");
+    const std::string firstView = "primary";
+    checks.Get(displayed(first, firstView) && displayed(second, firstView) && !displayed(third, firstView)
+        && feature.GetSurfaceSnapshot() == third,
+        "scene contains each visible mesh and keeps the active data binding on the newest generation");
+    checks.Get(feature.SetDisplayedGeneration(second->dataRevision)
+        && feature.SetDisplayedGeneration({})
+        && visible(first) && visible(second) && !visible(third)
+        && host.views->overlay->overlays.size() == 2,
+        "switching the focused result preserves visibility and does not duplicate bindings");
+    checks.Get(feature.DetachHost() && host.views->overlay->overlays.empty()
+        && host.views->sliceOverlay->overlays.empty(), "detach releases all formal sibling bindings");
 }
 
 void TestBindingAbaAndDisplayRetry(Checks& checks)
@@ -1712,8 +1811,9 @@ void TestPurposeIsolation(Checks& checks)
         "repeated previews do not overwrite formal restore state");
     auto headless = GetStartRequest(); headless.start->targetViews = {};
     checks.Get(run(headless) && completed->isPublished && completed->isActivated
-        && completed->failureReason == SurfaceFailureReason::None && host.views->overlay->overlays.empty(),
-        "headless formal completes without render objects");
+        && completed->failureReason == SurfaceFailureReason::None && host.views->overlay->overlays.size() == 1
+        && host.host->lastDelta.displays.size() == 1 && host.host->lastDelta.displays.front().data == formal->meshRevision,
+        "headless formal completes without attaching its own display or removing its visible sibling");
     const auto batch = feature.GetSurfaceSnapshot();
     bool same = batch && formal && batch->points->size() == formal->points->size();
     if (same) for (std::size_t i=0;i<batch->points->size();++i)
@@ -2071,6 +2171,7 @@ int GetSurfaceLifecycleFailCount()
     TestCancelAndSupersede(checks);
     TestSourceStaleAndRollback(checks);
     TestBindingProjection(checks);
+    TestIndependentFormalDisplays(checks);
     TestBindingAbaAndDisplayRetry(checks);
     TestContourClearedByExternalBinding(checks);
     TestCommitObserverReentry(checks);

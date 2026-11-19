@@ -292,7 +292,7 @@ private:
     // 正式表面计算在途时不得补发自动预览，否则正式结果落地后会被排队预览覆盖。
     bool SurfaceFormalBusy() const;
     // 正式结果显示已启用（有正式网格且总显隐/图层至少一层可见）时，预览不得覆盖正式。
-    bool SurfaceFormalDisplayEnabled() const;
+    bool CanAutoPreviewSurface() const;
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;

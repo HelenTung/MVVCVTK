@@ -1,6 +1,7 @@
 // 测试用途：执行前校验当前输入、候选和结果的业务前置条件。
 #include "ActionPolicy.h"
 #include "UiText.h"
+#include <QJsonArray>
 namespace Manual {
 QString GetActionRequirement(const QString& module, const QString& action, const QJsonObject& s, bool hasInput)
 {
@@ -38,8 +39,11 @@ QString GetActionRequirement(const QString& module, const QString& action, const
     if (module == "Surface") {
         if (action.startsWith("CopyIsoTo") && !s["hasIso"].toBool()) return "当前输入还没有有效阈值估计。";
         if (action == "CopyIsoToDisplay" && !s["canApplyIsoToDisplay"].toBool()) return "主三维当前不是等值面模式，请先切换显示模式。";
-        if (action == "Visibility" && !s["hasMesh"].toBool()) return "当前没有可显示的表面网格。";
-        if ((action == "SamplePoints" || action == "MeasurementSelection") && !s["hasMesh"].toBool()) return "请先生成当前输入的表面网格。";
+        if (action == "Visibility" && !s["hasMesh"].toBool() && s["surfaceResults"].toArray().isEmpty())
+            return "当前没有可显示的表面网格。";
+        if ((action == "SamplePoints" || action == "MeasurementSelection") && !s["hasMesh"].toBool()
+            && (action != "SamplePoints" || s["surfaceResults"].toArray().isEmpty()))
+            return "请先生成当前输入的表面网格。";
         if ((action == "OpenAlignment" || action == "OpenWall") && !s["hasMeasurement"].toBool()) return "请先生成当前输入的有效测量表面。";
     }
     if (module == "Artifact") {

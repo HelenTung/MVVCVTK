@@ -32,6 +32,8 @@ public:
         SurfaceDeterminationRequest request,
         SurfaceDeterminationCallback onComplete = nullptr);
     SurfaceDeterminationState GetState() const;
+    // 在 Host owner 线程读取指定正式代的图层状态。未挂接的正式代报告隐藏。
+    std::optional<SurfaceVisibilityRequest> GetGenerationVisibility(DataRevisionRef generation) const;
     std::shared_ptr<const SurfaceGenerationSnapshot>
         GetSurfaceSnapshot() const;
     std::shared_ptr<const SurfaceGenerationSnapshot>

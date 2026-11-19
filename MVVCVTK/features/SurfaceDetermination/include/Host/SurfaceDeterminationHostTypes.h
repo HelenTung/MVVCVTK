@@ -162,6 +162,8 @@ struct SurfaceVisibilityRequest final {
     // 分视图类型显隐：3D 网格与 2D 切片截线可独立开关；缺省沿用当前值。
     std::optional<bool> is3DVisible;
     std::optional<bool> isSliceVisible;
+    // 缺省作用于当前显示代；指定正式代时不改变当前选择。
+    DataRevisionRef generation{};
 };
 struct SurfaceClearRequest final {};
 // 契约：仅清除瞬态预览，统一清除所有已挂接轮廓平面。无预览时必须成功返回且
