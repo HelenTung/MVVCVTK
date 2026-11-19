@@ -16,6 +16,8 @@
 #include <vtkMatrix4x4.h>
 #include <vtkMatrix3x3.h>
 #include <vtkNew.h>
+#include <vtkRenderer.h>
+#include <vtkRenderWindowInteractor.h>
 #include <vtkWeakPointer.h>
 
 #include <algorithm>
