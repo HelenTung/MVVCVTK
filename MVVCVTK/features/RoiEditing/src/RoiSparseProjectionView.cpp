@@ -45,6 +45,7 @@
 namespace RoiSparseProjection {
 namespace {
 thread_local std::optional<std::chrono::steady_clock::time_point> projectionTestTime;
+thread_local ProjectionDemandProbe* demandProbe=nullptr;
 auto ProjectionNow()noexcept{return projectionTestTime?*projectionTestTime:std::chrono::steady_clock::now();}
 double Now(){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 thread_local std::function<void(std::uint64_t,std::uint64_t)> capPreparationObserver;
@@ -140,6 +141,7 @@ public:
             auto* gl=window->GetState();vtkOpenGLState::ScopedglDepthMask depth(gl);vtkOpenGLState::ScopedglEnableDisable depthTest(gl,GL_DEPTH_TEST),blend(gl,GL_BLEND);vtkOpenGLState::ScopedglBlendFuncSeparate function(gl);
             gl->vtkglDepthMask(GL_FALSE);gl->vtkglDisable(GL_DEPTH_TEST);gl->vtkglEnable(GL_BLEND);gl->vtkglBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
             const int rendered=this->Superclass::RenderOverlay(viewport);if(rendered<=0 || glGetError()!=GL_NO_ERROR)throw RoiError::Unavailable;
+            if(demandProbe && s->needsPresentation)++demandProbe->presentations;
             s->needsPresentation=false;
             if(s->pending)s->WakeAt(std::chrono::steady_clock::now()+std::chrono::milliseconds(8));
             return rendered;
@@ -452,13 +454,17 @@ public:
             state->settleAt=ProjectionNow();
             // Avoid replaying the full mesh in the offscreen context for each
             // pose of a high-polygon-count source while the camera is moving.
-            if(state->geometry->surface->GetNumberOfPolys()>=500000){
+            if(state->geometry->surface->GetNumberOfPolys()>=denseProjectionFaceCount){
                 state->settleAt+=std::chrono::milliseconds(80);
                 state->WakeAt(state->settleAt);
             }
             if(hadBitmap || !wasPending)state->Changed();
         }
-        if(state->maskLifetime || state->error!=RoiError::None || ProjectionNow()<state->settleAt)return;
+        if(ProjectionNow()<state->settleAt){
+            if(demandProbe)++demandProbe->settleDeferrals;
+            return;
+        }
+        if(state->maskLifetime || state->error!=RoiError::None)return;
         const auto plan=GetDepthClipPlan(*state->geometry,SourceToClip(key));
         const auto began=Now();
         if(plan.outside || plan.entityEmpty){
@@ -491,6 +497,11 @@ public:
         glFlush();
         if(!fence || glGetError()!=GL_NO_ERROR)throw RoiError::Unavailable;
         transfer=Transfer{state,key,plan,state->geometry,currentCaps?state->caps:nullptr,began};
+        if(demandProbe){
+            ++demandProbe->samples;
+            demandProbe->maximumFaces=std::max(demandProbe->maximumFaces,
+                static_cast<std::size_t>(state->geometry->surface->GetNumberOfPolys()));
+        }
         state->WakeAt(std::chrono::steady_clock::now()+std::chrono::milliseconds(8));
     }
     void QueueReadback(vtkOpenGLRenderWindow* glWindow,const Key& key){
@@ -517,6 +528,7 @@ public:
         fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
         glFlush();
         if(!fence || glGetError()!=GL_NO_ERROR)throw RoiError::Unavailable;
+        if(demandProbe)++demandProbe->asyncReadbacks;
     }
     void Poll(){
         if(rendering || owner!=std::this_thread::get_id() || !renderer)return;
@@ -575,6 +587,7 @@ CapProjectionLayout GetCapProjectionLayout(std::size_t triangles){
     for(auto count:{result.points,result.cells,result.connections,result.offsets})if(count>std::size_t(VTK_ID_MAX))throw RoiError::TooLarge;
     result.bytes=Sum(Product(result.points,3*sizeof(double)),Product(Sum(result.connections,result.offsets),sizeof(vtkIdType)));return result;
 }
+void SetProjectionDemandProbeForTesting(ProjectionDemandProbe* value)noexcept{demandProbe=value;}
 void SetProjectionTimeForTesting(std::optional<std::chrono::steady_clock::time_point> time){projectionTestTime=time;}
 void SetCapPreparationObserverForTesting(std::function<void(std::uint64_t,std::uint64_t)> observer){capPreparationObserver=std::move(observer);}
 class Layer::Impl final {public:std::shared_ptr<State> state=std::make_shared<State>();};
@@ -635,10 +648,19 @@ std::function<bool(std::shared_ptr<const void>)> Layer::GetAuxiliaryFramePin()co
 RoiError Layer::GetError()const noexcept{return m_impl->state->error;}
 bool Layer::GetPending()const noexcept{return m_impl->state->pending;}
 bool Layer::GetHasInput()const noexcept{return bool(m_impl->state->geometry);}
-bool Layer::GetNeedsRender()const noexcept{const auto& s=*m_impl->state;return s.bound && s.visible && s.geometry && s.geometry->surface && s.error==RoiError::None
-        && ProjectionNow()>=s.settleAt
-        && !(s.resource && s.resource->transfer)
-        && (s.needsPresentation || (!s.hasKey && !s.maskLifetime && !s.capWaiting));}
+bool Layer::GetNeedsRender()const noexcept{
+    const auto& s=*m_impl->state;
+    if(!s.bound || !s.visible || !s.geometry || !s.geometry->surface || s.error!=RoiError::None)return false;
+    const bool settling=ProjectionNow()<s.settleAt;
+    const bool transferring=s.resource && s.resource->transfer;
+    const bool needed=!settling && !transferring && (s.needsPresentation || (!s.hasKey && !s.maskLifetime && !s.capWaiting));
+    if(demandProbe){
+        demandProbe->settleChecks+=settling;
+        demandProbe->transferChecks+=transferring;
+        demandProbe->waitingRenderRequests+=needed && (settling || transferring || s.maskLifetime || s.capWaiting);
+    }
+    return needed;
+}
 bool Layer::GetCapWaiting()const noexcept{return m_impl->state->capWaiting;}
 bool Layer::GetUsesFeedback()const noexcept{
     const auto& s=*m_impl->state;return s.visible && s.pending && !s.hasKey && s.error==RoiError::None;

@@ -156,6 +156,7 @@ public:
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
     // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言；cancelOnly 只跑可见 Cancel 专项。
+    bool RunRoiBottleDragPerf();
     void RunRoiControl3D(const QString& outputDir, bool cancelOnly = false);
     int GetAutomationExitCode() const noexcept { return m_automationExitCode; }
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。

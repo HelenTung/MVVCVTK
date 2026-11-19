@@ -352,7 +352,8 @@ inline void TestSparseProjectionViews(){
         Layer left,right,other;for(auto* layer:{&left,&right}){a->AddViewProp(layer->GetOwnedProp());layer->Bind(a);}b->AddViewProp(other.GetOwnedProp());other.Bind(b);
         auto shifted=roiIdentityMatrix;shifted[3]=2;
         left.SetInput(geometry,roiIdentityMatrix,{1,0,0},true);right.SetInput(geometry,shifted,{0,1,0},true);other.SetInput(geometry,roiIdentityMatrix,{0,0,1},true);
-        const auto finish=[&]{FinishProjectionFrames({{first,&left},{first,&right},{second,&other}});require(!left.GetPending() && !right.GetPending() && !other.GetPending() && left.GetError()==RoiError::None && right.GetError()==RoiError::None && other.GetError()==RoiError::None,"multi-ROI/view frame failed");};
+        vtkRenderWindow* rightWindow=first;
+        const auto finish=[&]{FinishProjectionFrames({{first,&left},{rightWindow,&right},{second,&other}});require(!left.GetPending() && !right.GetPending() && !other.GetPending() && left.GetError()==RoiError::None && right.GetError()==RoiError::None && other.GetError()==RoiError::None,"multi-ROI/view frame failed");};
         first->Render();second->Render();finish();
         const auto image=[](Layer& layer){auto* actor=vtkTexturedActor2D::SafeDownCast(layer.GetOwnedProp());return vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));};
         vtkSmartPointer<vtkImageData> oldLeft=image(left),oldRight=image(right),oldOther=image(other);require(oldLeft && oldRight && oldOther && oldLeft!=oldRight && oldLeft!=oldOther,"ROI images aliased shared target storage");
@@ -361,7 +362,7 @@ inline void TestSparseProjectionViews(){
         second->SetSize(112,72);b->GetActiveCamera()->Azimuth(.5);second->Render();finish();require(image(left)==oldLeft && image(right)==oldRight && oldLeft->GetMTime()==leftTime && oldRight->GetMTime()==rightTime,"one view update mutated other view/old snapshot");
         left.SetInput(geometry,roiIdentityMatrix,{1,0,0},false);first->Render();finish();require(!left.GetOwnedProp()->GetVisibility() && right.GetOwnedProp()->GetVisibility() && image(right)==oldRight,"hiding one ROI changed another result");
         // Replace a binding with a distinct live context, preserving old image.
-        a->RemoveViewProp(right.GetOwnedProp());right.Unbind();b->AddViewProp(right.GetOwnedProp());right.Bind(b);right.SetInput(geometry,shifted,{0,1,0},true);second->Render();finish();require(image(right)!=oldRight && oldRight->GetMTime()==rightTime,"renderer replacement reused context-bound result or mutated retired image");
+        a->RemoveViewProp(right.GetOwnedProp());right.Unbind();b->AddViewProp(right.GetOwnedProp());right.Bind(b);rightWindow=second;right.SetInput(geometry,shifted,{0,1,0},true);second->Render();finish();require(image(right)!=oldRight && oldRight->GetMTime()==rightTime,"renderer replacement reused context-bound result or mutated retired image");
         for(auto* layer:{&left,&right,&other}){a->RemoveViewProp(layer->GetOwnedProp());b->RemoveViewProp(layer->GetOwnedProp());layer->SetInput({},roiIdentityMatrix,{1,1,1},false);layer->Unbind();}
         first->Finalize();second->Finalize();Layer::PollFrames();
     }

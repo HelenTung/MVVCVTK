@@ -10,6 +10,7 @@
 
 class vtkProp;class vtkRenderer;
 namespace RoiSparseProjection {
+inline constexpr vtkIdType denseProjectionFaceCount=500000;
 struct PreparedCaps final {
     std::array<std::shared_ptr<const PlaneCap>,2> planes;
     std::shared_ptr<BufferReservation> projectedBuffers;
@@ -29,6 +30,12 @@ struct CapWork final {
 // when a request is made; an empty observer adds no worker callback or state.
 // No installed header, Feature/public API or production scheduler dependency.
 // Deterministic camera-settling evidence. GPU fences always use the real owner context.
+struct ProjectionDemandProbe final {
+    std::size_t settleChecks=0, settleDeferrals=0, transferChecks=0, waitingRenderRequests=0;
+    std::size_t samples=0, asyncReadbacks=0, presentations=0, maximumFaces=0;
+};
+// The caller owns the probe and installs it on the render owner thread only.
+void SetProjectionDemandProbeForTesting(ProjectionDemandProbe*) noexcept;
 void SetProjectionTimeForTesting(std::optional<std::chrono::steady_clock::time_point>);
 void SetCapPreparationObserverForTesting(std::function<void(std::uint64_t,std::uint64_t)>);
 struct CapProjectionLayout final {std::size_t points=0,cells=0,connections=0,offsets=0,bytes=0;};

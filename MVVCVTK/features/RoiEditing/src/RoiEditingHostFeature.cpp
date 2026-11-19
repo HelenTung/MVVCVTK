@@ -21,6 +21,7 @@
 #include <vtkActor.h>
 #include <vtkShaderProperty.h>
 #include <vtkObjectFactory.h>
+#include <vtkOutlineSource.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkOpenGLActor.h>
 #include <vtkOpenGLState.h>
@@ -280,7 +281,7 @@ bool MovePrimitiveControlPoint(RoiPrimitive& primitive,const std::size_t index,
         const auto local=MapRoiPoint(inverse,point);
         std::array<double,3> offset{};
         for(int axis=0;axis<3;++axis){
-            const double sign=(index & (1u<<axis))?1.:-1.;
+            const double sign=(index & (std::size_t{1}<<axis))?1.:-1.;
             const double half=std::max(1e-3,(local[axis]+sign)*sign*.5);
             offset[axis]=sign*(half-1.);
             for(int row=0;row<3;++row)primitive.localToSource[row*4+axis]*=half;
@@ -660,10 +661,7 @@ public:
         for(int axis=0;axis<3;++axis)m_clipSimpleSlice=m_clipSimpleSlice && m_domain.extent[axis*2]<m_domain.extent[axis*2+1];
     }
     void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);m_projection.SetNotifier([this]{
-        // Keep the published 3D edge geometry visible until the current
-        // camera has a projected bitmap. The feedback follows the actual pose.
-        m_regionActor->SetVisibility(m_sparseVisible && m_projection.GetHasInput() && m_projection.GetUsesFeedback() && m_blockCount>0);
-        if(m_projection.GetUsesFeedback()){const auto colour=m_colour.value_or(InteractionTheme::unselected);m_regionActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);}
+        UpdateProjectionFeedback();
         if(m_errorNotifier)m_errorNotifier();});}
     void SetProjectionSchedulers(const std::function<void(RoiSparseProjection::CapWork)>& scheduler,
         std::function<void(ProjectionWake::TimePoint)> wake){
@@ -875,12 +873,39 @@ private:
     void FailSparse(RoiError error)noexcept{const bool notify=m_sparseError!=error;m_sparseError=error;m_sparseDirty=true;m_appendFrom.reset();
         try{m_projection.SetInput({},m_modelToWorld,InteractionTheme::unselected,false);m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);if(notify && m_errorNotifier)m_errorNotifier();}catch(...) {}}
     void RemoveCameraObserver()noexcept{if(m_renderer && m_cameraObserver)m_renderer->RemoveObserver(m_cameraObserver);m_cameraObserver=0;}
+    void UpdateProjectionFeedback(){
+        const bool visible=m_sparseVisible && m_projection.GetUsesFeedback() && m_blockCount>0;
+        m_regionActor->SetVisibility(visible);
+        if(!visible)return;
+        vtkMapper* mapper=m_regionMapper;
+        const auto geometry=m_regions?m_regions->projection:nullptr;
+        if(geometry && geometry->surfaceIndex && !geometry->surfaceIndex->nodes.empty()
+            && geometry->surface->GetNumberOfPolys()>=RoiSparseProjection::denseProjectionFaceCount){
+            // The twelve-edge source bounds are interim positional feedback
+            // while the full-resolution contour catches up to the camera.
+            // The immutable draw geometry and ROI data are retained.
+            if(!m_projectionBoundsMapper){
+                m_projectionBounds=vtkSmartPointer<vtkOutlineSource>::New();
+                m_projectionBoundsMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+                m_projectionBoundsMapper->SetInputConnection(m_projectionBounds->GetOutputPort());
+                m_projectionBoundsMapper->ScalarVisibilityOff();
+            }
+            m_projectionBounds->SetBounds(geometry->surfaceIndex->nodes.front().bounds.data());
+            mapper=m_projectionBoundsMapper;
+        }
+        if(m_regionActor->GetMapper()!=mapper){
+            m_regionActor->SetMapper(mapper);
+            m_regionXray->SetMapper(mapper);
+        }
+        const auto colour=m_colour.value_or(InteractionTheme::unselected);
+        m_regionActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
+    }
     void UpdateSparse(){
         if(GetIsSlice() || !m_renderer)return;
         if(m_regions && m_regions->projection && m_regions->projection->surface && m_regions->projection->surface->GetNumberOfPolys()){
             if(!GetMatrixValid(m_modelToWorld))throw RoiError::InvalidGeometry;
             m_projection.SetInput(m_regions->projection,m_modelToWorld,m_colour.value_or(InteractionTheme::unselected),m_sparseVisible);
-            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);m_regionActor->SetVisibility(m_sparseVisible && m_projection.GetUsesFeedback() && m_blockCount>0);const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
+            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);UpdateProjectionFeedback();const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
         }
         auto* camera=m_renderer->GetActiveCamera();if(!camera)return;
         if(!m_sparseDirty && m_camera.GetPointer()==camera && m_cameraTime==camera->GetMTime()){m_frontActor->SetVisibility(m_sparseVisible);m_backActor->SetVisibility(m_sparseVisible);return;}
@@ -948,6 +973,8 @@ private:
     std::size_t m_blockCount=0;
     vtkSmartPointer<vtkMultiBlockDataSet> m_regionData=vtkSmartPointer<vtkMultiBlockDataSet>::New();
     vtkSmartPointer<vtkCompositePolyDataMapper> m_regionMapper=vtkSmartPointer<vtkCompositePolyDataMapper>::New();
+    vtkSmartPointer<vtkOutlineSource> m_projectionBounds;
+    vtkSmartPointer<vtkPolyDataMapper> m_projectionBoundsMapper;
     vtkSmartPointer<RoiFeedbackActor> m_regionActor=vtkSmartPointer<RoiFeedbackActor>::New();
     RoiReadSnapshot m_regionRead;RoiPlane m_slicePlane;bool m_sliceDirty=false;
     std::shared_ptr<RoiPlane> m_currentSlicePlane=std::make_shared<RoiPlane>();
@@ -2202,7 +2229,7 @@ public:
         if(!m_reference||!m_reference->SetInteracting({"roi-editing","box"},false))return false;
         const bool applied=!m_isDragCancelled;
         m_nativeInputActive=false;m_state.isDragging=false;m_isDragCancelled=false;
-        if(applied)SetHistory();
+        if(applied && !SameDefinition(m_request.definition,m_dragDefinition))SetHistory();
         SetWidgetBindings();return true;
     }
     InteractionResult OnBoxInput(const InteractionEvent& event) {
@@ -2216,11 +2243,19 @@ public:
         if(event.eventKind!=InteractionEventKind::Cancel)return {true,false,true};
         const bool active=m_nativeInputActive||m_state.isDragging;
         if(m_state.isDragging) {
-            if(SetDefinition(m_dragDefinition)!=RoiError::None)return {true,true,false};
-            m_tool.localToSource=m_dragStart;m_isDragCancelled=true;
+            const auto previous=m_tool.localToSource;
+            m_tool.localToSource=m_dragStart;
+            if(SetDefinition(m_dragDefinition)!=RoiError::None){
+                m_tool.localToSource=previous;
+                return {true,true,false};
+            }
+            m_isDragCancelled=true;
         }
         if(active&&m_widget)static_cast<FeatureSupport::RoutedBoxWidget*>(m_widget.GetPointer())->StopGesture();
-        if((m_state.isDragging||m_nativeInputActive)&&!FinishBoxGesture())return {true,true,false};
+        if(m_state.isDragging||m_nativeInputActive){
+            if(!FinishBoxGesture())return {true,true,false};
+            (void)SetProjection();
+        }
         SetWidgetBindings();return {true,true,true};
     }
     RoiControlPointWidget* GetControlWidget(const std::string& viewId) const
@@ -2452,7 +2487,10 @@ public:
             vtkNew<vtkMatrix4x4> inverse; inverse->DeepCopy(m_displayMatrix.data()); inverse->Invert();
             vtkNew<vtkMatrix4x4> source; vtkMatrix4x4::Multiply4x4(inverse,world->GetMatrix(),source);
             std::array<double,16> next{}; std::copy_n(source->GetData(),16,next.begin());
-            if (next!=m_tool.localToSource && GetMatrixValid(next) && m_toolNodeIndex<m_dragDefinition.nodes.size()) {
+            const bool moved=!std::equal(next.begin(),next.end(),m_tool.localToSource.begin(),[](double a,double b){
+                return std::abs(a-b)<=1e-12*std::max({1.,std::abs(a),std::abs(b)});
+            });
+            if (moved && GetMatrixValid(next) && m_toolNodeIndex<m_dragDefinition.nodes.size()) {
                 auto definition=m_dragDefinition;
                 const auto previous=m_tool.localToSource;
                 m_tool.localToSource=next;

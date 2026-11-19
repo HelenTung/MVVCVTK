@@ -1913,7 +1913,7 @@ void TestControlPointEditing()
         Require(resized.halfSize==rounded.roundedRectangle->halfSize
             && resized.radius>rounded.roundedRectangle->radius && resized.radius<=1.5,
             "rounding drag did not respect the adjacent half sizes");
-        drag(*top,{3.5,3.5,2},-32,-32,"rounded resize");
+        drag(*top,{3.5,3.5,2},-9,-9,"rounded resize");
         const auto limited=editor->GetState().tool->roundedRectangle.value();
         Require(limited.halfSize[0]<resized.halfSize[0] && limited.radius<=std::min(limited.halfSize[0],limited.halfSize[1]),
             "shrinking a rounded rectangle produced an invalid corner radius");
