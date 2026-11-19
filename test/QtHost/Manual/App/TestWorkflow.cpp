@@ -2,6 +2,7 @@
 #include "TestWorkflow.h"
 #include "Support/JsonInput.h"
 #include "Data/DataPayloads.h"
+#include <QSet>
 #include <stdexcept>
 #include <algorithm>
 namespace Manual {
@@ -23,23 +24,26 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
 {
     const auto catalog = session.GetDataCatalog();
     if (!catalog) return {};
-    // I-04：先收集产品序号，并把 generation 序号映射到它的 surface-mesh 父节点
-    //（场景树只展示 mesh 节点；不依赖输入 role 名称）。
-    QHash<QString,QString> types;
-    for (const auto& data : catalog->data)
-        types.insert(GetRefText(data.revision), QString::fromStdString(data.type.name));
+    QSet<QString> selectionMeshes;
+    QHash<QString,QString> formalMeshes;
     QHash<QString,qint64> generationOrdinals, meshOrdinals;
-    if(getSurfaceOrdinal){
-        for (const auto& data : catalog->data) {
-            const auto ref = GetRefText(data.revision);
+    for (const auto& data : catalog->data) {
+        const auto ref = GetRefText(data.revision);
+        if (data.type == DataTypes::surfaceMesh &&
+            std::any_of(data.inputs.begin(), data.inputs.end(),
+                [](const auto& input) { return input.role == "measurement-parent"; }))
+            selectionMeshes.insert(ref);
+        if (data.type.name != "org.mvvcvtk.surface-determination.generation") continue;
+        for (const auto& input : data.inputs) {
+            if (input.role == "mesh") formalMeshes.insert(ref, GetRefText(input.source));
+            else if (input.role == "selection-mesh") selectionMeshes.insert(GetRefText(input.source));
+        }
+        if (getSurfaceOrdinal) {
             const auto ordinal = getSurfaceOrdinal(ref);
             if (!ordinal) continue;
             generationOrdinals.insert(ref, static_cast<qint64>(*ordinal));
-            for (const auto& input : data.inputs) {
-                const auto parentRef = GetRefText(input.source);
-                if (types.value(parentRef) == QStringLiteral("org.mvvcvtk.surface-mesh"))
-                    meshOrdinals.insert(parentRef, static_cast<qint64>(*ordinal));
-            }
+            const auto mesh = formalMeshes.value(ref);
+            if (!mesh.isEmpty()) meshOrdinals.insert(mesh, static_cast<qint64>(*ordinal));
         }
     }
     QJsonArray nodes;
@@ -54,6 +58,9 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
             {"operation", data.provenance ? QString::fromStdString(data.provenance->operationId) : QString()},
             {"isRetained", getResultRetained && getResultRetained(data.revision)},
             {"isVolume", data.type == DataTypes::imageGrid3D}, {"order", QString::number(m_catalogOrder.at(ref))}};
+        // 依赖图保留辅助网格，用户目录按正式 mesh role 投影。
+        if (selectionMeshes.contains(ref)) node["isSurfaceSelectionMesh"] = true;
+        if (formalMeshes.contains(ref)) node["surfaceMesh"] = formalMeshes.value(ref);
         // I-04：产品序号随图节点下发；mesh 节点用所属 generation 的序号。
         if(generationOrdinals.contains(ref)) node["surfaceOrdinal"]=generationOrdinals.value(ref);
         else if(meshOrdinals.contains(ref)) node["surfaceOrdinal"]=meshOrdinals.value(ref);

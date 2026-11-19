@@ -11,9 +11,45 @@
 
 #include <cmath>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <vtkWeakPointer.h>
 #include <utility>
 
+// Both slice strategies share the renderer's original FXAA setting.
+class SurfaceFxaaLease final {
+public:
+    explicit SurfaceFxaaLease(vtkRenderer* renderer)
+        : m_renderer(renderer), m_original(renderer->GetUseFXAA())
+    { renderer->UseFXAAOn(); }
+
+    ~SurfaceFxaaLease()
+    { if (auto* renderer = m_renderer.GetPointer()) renderer->SetUseFXAA(m_original); }
+
+    bool Matches(vtkRenderer* renderer) const { return m_renderer.GetPointer() == renderer; }
+
+private:
+    vtkWeakPointer<vtkRenderer> m_renderer;
+    bool m_original;
+};
+
 namespace {
+std::shared_ptr<SurfaceFxaaLease> AcquireFxaa(vtkRenderer* renderer)
+{
+    if (!renderer) return {};
+    // Rendering and final release are on the renderer owner thread; the registry is shared by sessions.
+    static std::mutex mutex;
+    static std::map<vtkRenderer*, std::weak_ptr<SurfaceFxaaLease>> leases;
+    const std::lock_guard<std::mutex> lock(mutex);
+    for (auto it = leases.begin(); it != leases.end();)
+        if (it->second.expired()) it = leases.erase(it);
+        else ++it;
+    auto& slot = leases[renderer];
+    if (auto lease = slot.lock(); lease && lease->Matches(renderer)) return lease;
+    auto lease = std::make_shared<SurfaceFxaaLease>(renderer);
+    slot = lease;
+    return lease;
+}
 
 // 3D 网格保持原有银灰；只有 2D 切片截线用浅暖白高亮当前阈值，
 // 预览仍用黄色区分。正式网格颜色不随模式变化。
@@ -137,24 +173,16 @@ void SurfaceContourOverlayStrategy::SetOverlayState(const FeatureOverlayState& s
 }
 void SurfaceContourOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
+    auto lease = AcquireFxaa(renderer.GetPointer());
     FeatureOverlayBase::AttachRenderer(renderer);
-    if (renderer) {
-        m_previousFxaa = renderer->GetUseFXAA();
-        renderer->UseFXAAOn();
-        m_fxaaRenderer = renderer;
-    }
+    m_fxaaLease = std::move(lease);
 }
 void SurfaceContourOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
     FeatureOverlayBase::DetachRenderer(renderer);
-    if (auto* previous = m_fxaaRenderer.GetPointer()) {
-        if (!renderer || previous == renderer.GetPointer()) {
-            previous->SetUseFXAA(m_previousFxaa);
-            m_fxaaRenderer = nullptr;
-        }
-    }
+    if (m_fxaaLease && (!renderer || m_fxaaLease->Matches(renderer.GetPointer())))
+        m_fxaaLease.reset();
 }
-
 SurfaceSliceOverlayStrategy::SurfaceSliceOverlayStrategy(
     std::array<double, 3> normalModel, bool isPreview)
     : m_actor(m_stream.GetActor())
@@ -196,25 +224,18 @@ void SurfaceSliceOverlayStrategy::SetDisplayCache(std::shared_ptr<FeatureInterna
 }
 void SurfaceSliceOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
-    FeatureOverlayBase::AttachRenderer(renderer);m_stream.AttachRenderer(renderer);
-    if (renderer) {
-        // 仅表面截线显示期间开启 FXAA，改善细线锯齿；卸载时恢复原设置。
-        m_previousFxaa = renderer->GetUseFXAA();
-        renderer->UseFXAAOn();
-        m_fxaaRenderer = renderer;
-    }
+    auto lease = AcquireFxaa(renderer.GetPointer());
+    FeatureOverlayBase::AttachRenderer(renderer);
+    m_stream.AttachRenderer(renderer);
+    m_fxaaLease = std::move(lease);
 }
 void SurfaceSliceOverlayStrategy::DetachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {
-    m_stream.DetachRenderer();FeatureOverlayBase::DetachRenderer(renderer);
-    if (auto* previous = m_fxaaRenderer.GetPointer()) {
-        if (!renderer || previous == renderer.GetPointer()) {
-            previous->SetUseFXAA(m_previousFxaa);
-            m_fxaaRenderer = nullptr;
-        }
-    }
+    m_stream.DetachRenderer();
+    FeatureOverlayBase::DetachRenderer(renderer);
+    if (m_fxaaLease && (!renderer || m_fxaaLease->Matches(renderer.GetPointer())))
+        m_fxaaLease.reset();
 }
-
 void SurfaceSliceOverlayStrategy::SetOverlayState(
     const FeatureOverlayState& state)
 {

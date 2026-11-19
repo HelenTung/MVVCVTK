@@ -63,14 +63,18 @@ public:
     // 显示/预览/裁切状态按运行时隔离；页面字段与姿态草稿在各自 PrototypePage 内。
     QString lastPageId;
     bool surfaceModeActive = false;
+    bool surfaceVisibilityExplicitlyHidden = false;
+    bool surfaceSliceExplicitlyHidden = false;
     bool surfacePreviewBusy = false;
-    bool surfacePreviewStopping = false;
     bool surfacePreviewRestart = false;
     // 预览显示是否可能仍在场景中：成功完成置真，ClearPreview 发出后置假。
     // 页面退出只据此清理预览，不得因控件退出触碰正式结果。
     bool surfacePreviewDisplayed = false;
     bool surfacePreviewInputsConnected = false;
-    std::uint64_t surfacePreviewRequestId = 0;
+    std::uint64_t surfacePreviewEpoch = 0;
+    DataRevisionRef surfacePreviewSource;
+    DataBindingRevision surfacePreviewSourceBinding = 0;
+    bool surfaceContourRequested = false;
     int surfacePreviewSendCount = 0;
     QTimer* surfacePreviewDebounce = nullptr;
     // 当前预览平面：只保留一个切片的轮廓；平面/位置变化时丢弃旧轮廓并重算。
@@ -80,9 +84,6 @@ public:
     // 预览请求→首帧可见的端到端计时（仅测试取证）。
     bool surfaceContourFramePending = false;
     QElapsedTimer surfaceContourFrameClock;
-    // contour worker 完成后主动轮询 owner tick，避免 Host 空闲时挂接延迟到下一次被动更新。
-    QTimer* surfaceContourPoll = nullptr;
-    QElapsedTimer surfaceContourPollClock;
     QString lastSurfaceDefaultMesh;
     bool surfaceDefaultApplying = false;
     QString cropInputRevision;

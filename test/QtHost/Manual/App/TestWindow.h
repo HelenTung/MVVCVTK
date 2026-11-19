@@ -287,12 +287,13 @@ private:
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();
-    void StopSurfacePreview(std::function<void()> onStopped = {});
+    bool IsCurrentSurfacePreview(const SessionRuntime* runtime, std::uint64_t epoch) const;
+    void PollSurfaceContour(SessionRuntime* runtime, std::uint64_t epoch, int expected);
     void ClearSurfacePreviewDisplay();
     // 正式表面计算在途时不得补发自动预览，否则正式结果落地后会被排队预览覆盖。
     bool SurfaceFormalBusy() const;
     // 正式结果显示已启用（有正式网格且总显隐/图层至少一层可见）时，预览不得覆盖正式。
-    bool SurfaceFormalDisplayEnabled() const;
+    bool CanAutoPreviewSurface() const;
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;
@@ -321,7 +322,8 @@ private:
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
     void DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed);
     // SEC-214：历史表面按唯一 generation 整代删除；只解除目标 A 自身显示/保留，外部依赖阻止。
-    void DeleteSurfaceGeneration(ModulePanel* page,const QJsonObject& values,const QString& objectId);
+    bool DeleteSurfaceGeneration(ModulePanel* page, const QJsonObject& values,
+        const QString& objectId, bool isConfirmed = false);
     // 所有测试侧 SetDisplayedGeneration 调用共用：成功记录实际显示代/source，失败或不可读清 known。
     bool ApplySurfaceDisplayedGeneration(const QString& generation,const QString& active,
         const QString& purpose,QString* error);
@@ -530,6 +532,8 @@ private:
     QString m_surfaceDisplayedGeneration;
     QString m_surfaceDisplayedSource;
     QString m_surfaceTrackingActive;
+    std::uint64_t m_surfacePreviewEpoch = 0;
+    std::uint64_t m_discardedSurfacePreviewCompletions = 0;
     bool m_surfaceDisplayedKnown = false;
     QLabel* m_startupFeedback = nullptr;
     bool m_settingsFailureReported = false;
@@ -555,6 +559,9 @@ private:
     std::vector<QString> m_stopReportIds;
     std::size_t m_stopModuleIndex = 0;
     bool m_stopModulesBusy = false;
+    std::vector<ModulePanel*> m_stopModules;
+    std::vector<SessionRuntime*> m_stopRuntimes;
+    std::size_t m_stopRuntimeIndex = 0;
     QJsonObject m_stopCurrentDescriptor;
     std::size_t m_stopViewIndex = 0;
     bool m_isReady = false;

@@ -492,6 +492,11 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             sendLeafChanges(node["children"].toArray());
             return;
         }
+        if (node["kind"] == "surface") {
+            // 保留最后一次后端回读，失败时也不会留下虚假的勾选。
+            const QSignalBlocker blocker(m_tree);
+            item->setCheckState(0, node["isVisible"].toBool() ? Qt::Checked : Qt::Unchecked);
+        }
         SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),node["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
         // 分组眼睛递归向上：嵌套组按直接子项聚合为全选/半选/全不选。
         for (auto* parent = item->parent(); parent; parent = parent->parent()) {
@@ -964,7 +969,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         QHash<QString,qulonglong> surfaceOrder;
         for(const auto value:graph["nodes"].toArray()) {
             const auto data=value.toObject();
-            if(data["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-mesh"))continue;
+            if(data["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-mesh")
+                || data["isSurfaceSelectionMesh"].toBool()) continue;
             surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
         std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
@@ -1006,10 +1012,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             }
             const auto ref=id.section(':',1);represented.insert(ref);node["ref"]=ref;
             node["id"]="published:"+ref;
-            if(node["actions"].toArray().contains("Visibility"))node["isVisible"]=node["status"]=="显示"?true:node["status"]=="隐藏"?false:true;
+            if(node["actions"].toArray().contains("Visibility") && !node["isVisible"].isBool())
+                node["isVisible"] = node["status"] != "隐藏";
             if(surface){
-                // 当前正式结果也参与统一编号；预览节点已在 CatalogNodes 移除。
-                const qulonglong order=surfaceOrder.value(ref,std::numeric_limits<qulonglong>::max());
+                const auto mesh = node["mesh"].toString();
+                represented.insert(mesh);
+                node["kind"] = "surface";
+                const auto order = surfaceOrder.value(mesh, std::numeric_limits<qulonglong>::max());
                 surfaceResults.emplace_back(order,node);
             }else if(reference)AppendToCategory(root,"表面与参考",node);
             else if(part)AppendToCategory(root,"零件目录",node);
@@ -1023,6 +1032,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool volume=data["isVolume"].toBool();
             const bool labelResult=type.contains("label",Qt::CaseInsensitive);
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
+            if (data["isSurfaceSelectionMesh"].toBool()) continue;
             const bool surfaceMesh=type==QStringLiteral("org.mvvcvtk.surface-mesh");
             if(!volume && (represented.contains(ref) || (!surfaceMesh && !labelResult && !partResult))) continue;
             if(volume && ref==current) continue;
@@ -1056,12 +1066,10 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     const auto generationNode=candidate.toObject();
                     if(generationNode["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))
                         continue;
-                    for(const auto& parent:generationNode["parents"].toArray())
-                        if(parent.toString()==ref){
-                            const auto generationRef=generationNode["ref"].toString();
-                            if(!generations.contains(generationRef))generations.append(generationRef);
-                            break;
-                        }
+                    if (generationNode["surfaceMesh"].toString() == ref) {
+                        const auto generationRef = generationNode["ref"].toString();
+                        if (!generations.contains(generationRef)) generations.append(generationRef);
+                    }
                 }
                 // SEC-214：历史表面整删入口只在 generation 唯一时提供；patch 必须在
                 // 节点序列化前写入，surface 分支局部字段不会自动回写。

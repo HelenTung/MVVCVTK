@@ -353,29 +353,35 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (s["hasCandidate"].toBool()) children.append(Node("artifact-candidate:" + s["requestId"].toString(), "校正候选", s["isCandidateCurrent"].toBool() ? "待发布" : "源输入已变化", {"Commit", "Discard"}, {{"Commit", QJsonObject{{"requestId", s["requestId"]}}}}, Quality(s["quality"].toObject())));
         if (!Ref(s["output"]).isEmpty()) children.append(Node("artifact-output:" + Ref(s["output"]), "校正体数据", s["isOutputCurrent"].toBool() ? "当前输入" : s["canSelectOutput"].toBool() ? "已发布" : "源输入已变化", {"SelectOutput", "RestoreSource"}));
     }
-    // 预览是模式内的瞬态显示，不是算法结果，不进入对象树；切页/退出即消失。
-    const auto activeMesh=s["activeMesh"].toString();
-    if (module == "Surface" && !activeMesh.isEmpty()) {
-        // 计数、对象状态与量值由右键“属性”按需读取；目录树只保留表面节点与操作，避免逐对象展开。
-        // 当前模块节点固定 activeMesh+activeGeneration 成对；历史 A 由 published 图节点提供，不得把 selectedGeneration 配到 active mesh。
-        const auto meshRef=activeMesh;
-        const auto generation=s["activeGeneration"].toString();
-        const auto meshOrdinal=s["surfaceOrdinals"].toObject().value(meshRef).toInt();
-        const auto surfaceTitle=meshOrdinal>0?QStringLiteral("表面%1").arg(meshOrdinal)
-            :(s["hasPreview"].toBool()?"保留的正式表面":"正式表面网格");
-        QStringList surfaceActions{"SurfaceProperties", "SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"};
-        QJsonObject surfacePatches{{"UnloadResult", QJsonObject{{"graphRevision", meshRef}, {"isResult", true}, {"resultKind", "surface"}}}};
-        if(!generation.isEmpty()) {
-            surfaceActions.append("CreateRoiFromSurface");
-            surfacePatches["CreateRoiFromSurface"]=QJsonObject{{"mesh", meshRef}, {"generation", generation}};
+    if (module == "Surface") {
+        // 每个正式代走同一个节点模板；数据图中的辅助 mesh 不参与 surfaceResults。
+        for (const auto& value : s["surfaceResults"].toArray()) {
+            const auto result = value.toObject();
+            const auto mesh = result["mesh"].toString();
+            const auto generation = result["generation"].toString();
+            const auto treeRef = result["treeRef"].toString();
+            if (mesh.isEmpty() || generation.isEmpty() || treeRef.isEmpty()) continue;
+            const auto ordinal = result["ordinal"].toInt();
+            const auto title = ordinal > 0 ? QStringLiteral("表面%1").arg(ordinal)
+                : QStringLiteral("正式表面网格");
+            const QStringList surfaceActions{"Visibility", "SurfaceProperties", "SamplePoints",
+                "OpenAlignment", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart",
+                "CreateRoiFromSurface", "UnloadResult"};
+            const QJsonObject target{{"generation", generation}};
+            QJsonObject patches;
+            for (const auto& action : surfaceActions) patches[action] = target;
+            patches["CreateRoiFromSurface"] = QJsonObject{{"mesh", mesh}, {"generation", generation}};
+            patches["UnloadResult"] = QJsonObject{{"graphRevision", mesh}, {"isResult", true},
+                {"resultKind", "surface"}, {"generation", generation}};
+            auto node = Node("surface:" + treeRef, title,
+                result["isStale"].toBool() ? "旧来源的正式网格"
+                : result["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
+                surfaceActions, patches);
+            node["surfaceOrdinal"] = ordinal;
+            node["mesh"] = mesh;
+            node["isVisible"] = result["isVisible"];
+            children.append(node);
         }
-        surfaceActions.append("UnloadResult");
-        QJsonObject surfaceNode=Node("surface:" + meshRef, surfaceTitle,
-            !s["isFormalCurrent"].toBool() ? "旧来源的正式网格"
-                : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
-            surfaceActions, surfacePatches);
-        if(meshOrdinal>0)surfaceNode["surfaceOrdinal"]=meshOrdinal;
-        children.append(surfaceNode);
     }
     if (module == "Surface" && s["hasIso"].toBool()) children.append(Node("surface-iso", "材料阈值 · " + QString::number(s["isoEstimate"].toObject()["iso"].toDouble()), "当前结果", {"GlobalAutomatic", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"},
         {{"GlobalAutomatic", QJsonObject{{"initialIsoValue", s["isoEstimate"].toObject()["iso"]},

@@ -8,6 +8,7 @@
 #if defined(MANUAL_SURFACE)
 #include "Host/SurfaceDeterminationHostFeature.h"
 #endif
+#include "Support/ActionPolicy.h"
 #include "Support/Version.h"
 #include <iostream>
 #include <limits>
@@ -1206,15 +1207,6 @@ void TestWindow::BuildReportWorkspace()
     layout->addStretch(1);
 }
 namespace {
-QString GetDeleteProducerLabel(const QString& producer)
-{
-    static const QHash<QString,QString> labels{
-        {"wall-thickness","壁厚结果"},{"metrology-alignment","对齐结果"},
-        {"gap-analysis","孔隙结果"},{"part-segmentation","零件结果"},
-        {"surface-determination","表面结果"},{"artifact-reduction","校正数据"},
-        {"orthogonal-crop","裁剪数据"},{"org.mvvcvtk.host","导入数据"}};
-    return labels.value(producer,producer.isEmpty()?QStringLiteral("下游结果"):producer);
-}
 QString GetDeleteMemoryText()
 {
     const auto memory=GetProcessMeasurements();
@@ -1234,24 +1226,6 @@ QString GetDeleteBlockerText(const QString& owner)
     if(owner.startsWith("LegacyOwner:"))return QStringLiteral("仍有任务持有结果内存");
     return owner;
 }
-QStringList GetDeleteDependencyTexts(const QJsonObject& revision,const QHash<QString,QString>& producers,
-    const QString& surfaceBinding,const QString& generation)
-{
-    QStringList result;
-    for(const auto value:revision.value("bindings").toArray()){
-        const auto binding=value.toObject();const auto name=binding.value("name").toString();
-        if(name.startsWith("manual.retained."))continue;
-        if(name==surfaceBinding && binding.value("target").toString()==generation)continue;
-        result.append(QStringLiteral("仍被绑定：%1").arg(name));
-    }
-    for(const auto value:revision.value("lifetime").toObject().value("blockers").toArray())
-        result.append(QStringLiteral("仍被占用：%1").arg(GetDeleteBlockerText(value.toObject().value("owner").toString())));
-    for(const auto value:revision.value("derived").toArray()){
-        const auto ref=value.toString();
-        result.append(QStringLiteral("%1 %2").arg(GetDeleteProducerLabel(producers.value(ref)),ref));
-    }
-    return result;
-}
 // SEC-214：surface generation 是 mesh 的父节点，不能从 mesh.parents 反查。
 QStringList GetSurfaceGenerationsForMesh(const QJsonObject& graph,const QString& mesh)
 {
@@ -1260,12 +1234,9 @@ QStringList GetSurfaceGenerationsForMesh(const QJsonObject& graph,const QString&
         const auto node=value.toObject();
         if(node.value("type").toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))
             continue;
-        for(const auto parent:node.value("parents").toArray()){
-            if(parent.toString()!=mesh)continue;
-            const auto generation=node.value("ref").toString();
-            if(!generation.isEmpty()&&!result.contains(generation))result.append(generation);
-            break;
-        }
+        if (node.value("surfaceMesh").toString() != mesh) continue;
+        const auto generation = node.value("ref").toString();
+        if (!generation.isEmpty() && !result.contains(generation)) result.append(generation);
     }
     return result;
 }
@@ -1627,8 +1598,7 @@ void TestWindow::BuildSceneDock()
             return;
         }
         auto* page=GetModuleForRuntime(targetRuntime,module);
-        // SEC-214：surface 节点带唯一 generation 时走历史整代删除；active 目标在
-        // DeleteSurfaceGeneration 内转既有 Clear 路径。只在活动源执行，避免跨 runtime 误删。
+        // 正式 surface 节点以精确 generation 退役。只在活动源执行。
         if(action=="UnloadResult" && objectId.startsWith("published:")
             && values.value("resultKind").toString()==QStringLiteral("surface")){
             if(!targetIsActive){
@@ -1651,10 +1621,20 @@ void TestWindow::BuildSceneDock()
         if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
         if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){
             page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
-            // 对象树把 surface-preview:<id> 改写为 published:<id>；按修订值区分预览与正式网格。
-            const auto preview=module=="Surface"?state["previewRequestId"].toString():QString();
-            const auto expected=module=="Surface"?(!preview.isEmpty()&&ref==preview?state["previewRequestId"]:state["mesh"]):module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
-            if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}
+            const auto generation = values.value("generation").toString();
+            if (module == "Surface" && !generation.isEmpty()) {
+                // 正式表面按节点和 generation 成对校验。历史代与 active 共用此入口。
+                const auto results = state.value("surfaceResults").toArray();
+                const bool matches = std::any_of(results.begin(), results.end(), [&](const QJsonValue& value) {
+                    const auto result = value.toObject();
+                    return result["treeRef"].toString() == ref && result["generation"].toString() == generation;
+                });
+                if (!matches) { ShowMessage("所选对象已经变化，请刷新目录后操作。"); return; }
+            } else {
+                const auto preview=module=="Surface"?state["previewRequestId"].toString():QString();
+                const auto expected=module=="Surface"?(!preview.isEmpty()&&ref==preview?state["previewRequestId"]:state["mesh"]):module=="Wall"?state["result"]:module=="Gap"?state["resultSet"]:QJsonValue(QJsonValue::Undefined);
+                if(!expected.isUndefined()&&expected.toString()!=ref){ShowMessage("所选对象已经变化，请刷新目录后操作。");return;}
+            }
         }
         // 关闭当前数据：有后备数据集时先切源，成功后再卸载；只有一份时直接卸载回空态。
         if(action=="UnloadResult" && objectId=="scene:root"){
@@ -1885,14 +1865,6 @@ void TestWindow::BuildSceneDock()
             ||action=="CopyIsoToDisplay"||action=="CopyIsoToGap"||action=="CopyIsoToPart"||action=="Clear"||action=="ClearPreview")){
             // 对象树通用兜底只填参数不执行；这些表面节点动作必须显式发送。
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
-            if(action=="OpenAlignment"){
-                // 节点参数记录与处理器同源的正式来源和网格；处理器仍以当前正式快照为准。
-                const auto state=page->GetObservedState();
-                const auto mesh=objectId.section(':',1);
-                const auto source=state["formalSource"].toString().isEmpty()?state["source"].toString():state["formalSource"].toString();
-                if(!source.isEmpty())params["source"]=source;
-                if(!mesh.isEmpty())params["mesh"]=mesh;
-            }
             if(action=="Clear"||action=="ClearPreview"){
                 const auto title=action=="Clear"?QStringLiteral("清除正式表面"):QStringLiteral("清除表面预览");
                 const auto text=action=="Clear"?QStringLiteral("清除后将移除当前正式表面结果，是否继续？"):QStringLiteral("清除后将移除当前等值面预览，是否继续？");
@@ -2013,476 +1985,82 @@ bool TestWindow::ApplySurfaceDisplayedGeneration(const QString& generation,const
     CommitSurfaceDisplayTracking(displayed,GetRefText(snapshot->sourceRevision),active,purpose);
     return true;
 }
-void TestWindow::DeleteSurfaceResult(ModulePanel* page,const QJsonObject& values,const QString& objectId,bool isConfirmed)
+void TestWindow::DeleteSurfaceResult(ModulePanel* page, const QJsonObject& values,
+    const QString& objectId, bool isConfirmed)
 {
-    if(!page){ShowMessage(QStringLiteral("当前构建未启用表面页。"));return;}
-    const auto meshText=values.value("graphRevision").toString();
-    DataRevisionRef mesh;
-    try{mesh=GetRef(meshText);}
-    catch(...){ShowMessage(QStringLiteral("表面结果修订无效，请刷新目录后重试。"));return;}
-    if(!GetDataRevisionRefValid(mesh)){ShowMessage(QStringLiteral("表面结果修订无效，请刷新目录后重试。"));return;}
-    if(!isConfirmed && QMessageBox::question(this,QStringLiteral("删除结果"),
-        QStringLiteral("删除该表面结果并释放其占用的内存？\n被壁厚、对齐等下游结果或长期保留依赖时会保留结果。"),
-        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
-    page->Observe(false);
-    const auto state=page->GetObservedState();
-    const auto currentMesh=state.value("mesh").toString();
-    if(!currentMesh.isEmpty() && currentMesh!=meshText){
-        ShowMessage(QStringLiteral("所选表面结果已变化，请刷新目录后重试。"));return;
-    }
-    // 同一结果 scope 的三类修订一起退役；state 只投影当前正式结果。
-    QStringList refs{meshText};
-    for(const auto* key:{"generation","selectionMesh"}){
-        const auto text=state.value(key).toString();
-        if(!text.isEmpty() && !refs.contains(text))refs.append(text);
-    }
-    QSet<QString> scopeRefs;
-    for(const auto& text:refs)scopeRefs.insert(text);
-    const auto generationText=state.value("generation").toString();
-    QJsonObject revisionLifetime;
-    if(GetRuntime().workflow.getResultLifetime)revisionLifetime=GetRuntime().workflow.getResultLifetime(mesh);
-    const auto scopeText=revisionLifetime.value("scope").toString();
-    const auto graphBefore=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-    QHash<QString,QString> producers;
-    for(const auto value:graphBefore["nodes"].toArray()){
-        const auto node=value.toObject();producers[node["ref"].toString()]=node["producer"].toString();
-    }
-    // 删除失败补偿需要恢复原名/目标；目标必须在 Clear 清绑定之前抓取。
-    QString surfaceBindingName;
-    for(const auto value:revisionLifetime.value("bindings").toArray()){
-        const auto binding=value.toObject();
-        if(!generationText.isEmpty() && binding.value("target").toString()==generationText
-            && binding.value("name").toString().startsWith("analysis.surface-determination.")){
-            surfaceBindingName=binding.value("name").toString();break;
-        }
-    }
-    if(surfaceBindingName.isEmpty())surfaceBindingName=QStringLiteral("analysis.surface-determination.active");
-    std::cout<<"SURFACEDELETE stage=before object="<<objectId.toStdString()<<" mesh="<<meshText.toStdString()
-             <<" scope="<<scopeText.toStdString()<<" catalogNodes="<<graphBefore["nodes"].toArray().size()
-             <<' '<<GetDeleteMemoryText().toStdString()
-             <<" lifetime="<<GetDeleteJsonText(revisionLifetime).toStdString()<<'\n';
-    // 1. A1 只读预检：计算占用、数据图绑定、scope 租约、派生活跃；命中只提示并保留。
-    QStringList blockers,retained;
-    QSet<QString> blockerSet;
-    const auto addBlocker=[&](const QString& text){
-        if(text.isEmpty()||blockerSet.contains(text))return;
-        blockerSet.insert(text);blockers.append(text);
-    };
-    if(GetRuntime().workflow.getResultRetained)for(const auto& text:refs){
-        DataRevisionRef ref;
-        try{ref=GetRef(text);}catch(...){continue;}
-        if(GetRuntime().workflow.getResultRetained(ref))retained.append(text);
-    }
-    const int surfaceStage=state.value("stage").toInt(-1);
-    if(page->GetHasPending() || (surfaceStage>=1 && surfaceStage<=6) || surfaceStage==11)
-        addBlocker(QStringLiteral("表面计算仍在进行，请先停止当前计算"));
-    if(!revisionLifetime.value("exists").toBool()){
-        ShowMessage(QStringLiteral("所选表面结果已不可用，请刷新目录后重试。"));return;
-    }
-    if(revisionLifetime.value("lifetime").toObject().value("status").toInt(1)!=1)
-        addBlocker(QStringLiteral("结果正在释放或已卸载，请刷新目录后重试"));
-    for(const auto& text:GetDeleteDependencyTexts(revisionLifetime,producers,surfaceBindingName,generationText))
-        addBlocker(text);
-    // 目录父关系兜底：诊断未覆盖的派生修订仍按活节点阻止。
-    for(const auto value:graphBefore["nodes"].toArray()){
-        const auto node=value.toObject();const auto ref=node["ref"].toString();
-        if(ref.isEmpty()||scopeRefs.contains(ref))continue;
-        for(const auto parent:node["parents"].toArray())if(scopeRefs.contains(parent.toString())){
-            addBlocker(QStringLiteral("%1 %2").arg(GetDeleteProducerLabel(node["producer"].toString()),ref));
-            break;
-        }
-    }
-    if(!blockers.isEmpty()){
-        std::cout<<"SURFACEDELETE stage=blocked mesh="<<meshText.toStdString()
-                 <<" blockers="<<blockers.join('|').toStdString()<<'\n';
-        ShowMessage(QStringLiteral("删除被以下依赖阻止：")+blockers.join(QStringLiteral("、")));
-        return;
-    }
-    // 2. 取消长期保留；自动取消只针对本次明确删除意图，失败则保留结果。
-    if(GetRuntime().workflow.setResultRetained)for(const auto& text:retained){
-        const auto released=GetRuntime().workflow.setResultRetained(GetRef(text),false);
-        std::cout<<"SURFACEDELETE stage=release_retention ref="<<text.toStdString()
-                 <<" status="<<static_cast<int>(released.status)<<" message="<<released.message<<'\n';
-        if(released.status!=DataCommitStatus::Succeeded){
-            ShowMessage(released.message.empty()?QStringLiteral("取消长期保留失败，未删除结果。"):QString::fromStdString(released.message));
-            return;
-        }
-    }
-    // 失败补偿：删除未生效时恢复长期保留与表面绑定，使结果与节点保留。
-    const auto restoreSurface=[this,mesh,meshText,scopeText,surfaceBindingName,generationText,retained]
-        (const QString& blockedText){
-        const auto revision=GetRuntime().workflow.getResultLifetime?GetRuntime().workflow.getResultLifetime(mesh):QJsonObject{};
-        const bool exists=revision.value("exists").toBool();
-        const int scopeStatus=revision.value("lifetime").toObject().value("status").toInt(1);
-        if(!exists || scopeStatus!=1){
-            std::cout<<"SURFACEDELETE stage=restore skipped exists="<<(exists?1:0)
-                     <<" scopeStatus="<<scopeStatus<<'\n';
-            LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
-        }
-        const auto restoreRetention=[this,retained]{
-            if(!GetRuntime().workflow.setResultRetained)return;
-            for(const auto& text:retained){
-                DataRevisionRef ref;
-                try{ref=GetRef(text);}catch(...){continue;}
-                const auto kept=GetRuntime().workflow.setResultRetained(ref,true);
-                std::cout<<"SURFACEDELETE stage=restore_retention ref="<<text.toStdString()
-                         <<" status="<<static_cast<int>(kept.status)<<" message="<<kept.message<<'\n';
-            }
-        };
-        bool bindingIntact=false;
-        for(const auto value:revision.value("bindings").toArray()){
-            const auto binding=value.toObject();
-            if(binding.value("name").toString()==surfaceBindingName
-                && binding.value("target").toString()==generationText){bindingIntact=true;break;}
-        }
-        bool restored=bindingIntact;
-        if(!bindingIntact){
-            DataCommitResult restore;
-            DataRevisionRef target;
-            try{target=GetRef(generationText);}catch(...){}
-            if(GetRuntime().workflow.restoreResultBinding && GetDataRevisionRefValid(target))
-                restore=GetRuntime().workflow.restoreResultBinding(surfaceBindingName.toStdString(),target);
-            restored=restore.status==DataCommitStatus::Succeeded;
-            std::cout<<"SURFACEDELETE stage=restore binding="<<surfaceBindingName.toStdString()
-                     <<" target="<<generationText.toStdString()<<" status="<<static_cast<int>(restore.status)
-                     <<" message="<<restore.message<<'\n';
-        }
-        else std::cout<<"SURFACEDELETE stage=restore already=1 binding="<<surfaceBindingName.toStdString()<<'\n';
-        restoreRetention();
-        const auto statusText=restored
-            ?(bindingIntact?QStringLiteral("表面结果与显示保持不变。"):QStringLiteral("表面结果与显示已恢复。"))
-            :QStringLiteral("恢复绑定失败，请刷新目录后重试。");
-        ShowMessage((blockedText.isEmpty()?QString():blockedText+QStringLiteral("；"))+statusText);
-        LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();
-    };
-    // 4. 兜底：恢复/外部激活结果不在 Feature 账本内，需图级退役；失败时补偿恢复。
-    const auto unloadRemaining=[this,mesh,meshText,scopeText,restoreSurface]{
-        if(!GetRuntime().workflow.unloadResult){
-            ShowMessage(QStringLiteral("表面结果已停止使用，但当前构建不能卸载数据图结果。"));
-            LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;
-        }
-        const auto unloaded=GetRuntime().workflow.unloadResult(mesh);
-        QStringList owners;
-        for(const auto& blocker:unloaded.blockers)owners.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
-        std::cout<<"SURFACEDELETE stage=unload mesh="<<meshText.toStdString()<<" status="<<static_cast<int>(unloaded.status)
-                 <<" message="<<unloaded.message<<" blockers="<<owners.join('|').toStdString()<<'\n';
-        if(unloaded.status!=DataCommitStatus::Succeeded){
-            const auto text=owners.isEmpty()
-                ?(unloaded.message.empty()?QStringLiteral("删除结果失败，请刷新目录后重试。"):QString::fromStdString(unloaded.message))
-                :QStringLiteral("删除被以下依赖阻止：")+owners.join(QStringLiteral("、"));
-            restoreSurface(text);
-            return;
-        }
-        LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();
-    };
-    // 3. 停止使用：清显示绑定、显示缓存与 Feature store；会话内创建的结果在此退役。
-    auto clearParams=page->GetActionParameters("Clear");
-    page->SendAction("Clear",clearParams,[this,mesh,meshText,scopeText,restoreSurface,unloadRemaining]
-        (const QString& status,const QJsonObject& result){
-        if(m_isClosing)return;
-        std::cout<<"SURFACEDELETE stage=clear mesh="<<meshText.toStdString()<<" status="<<status.toStdString()
-                 <<" message="<<result["message"].toString().toStdString()<<'\n';
-        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-        bool present=false;
-        for(const auto value:graph["nodes"].toArray())if(value.toObject()["ref"].toString()==meshText){present=true;break;}
-        const bool succeeded=status=="Succeeded"||status=="SucceededWithDisplayFailure";
-        if(succeeded){
-            if(!present){LogSurfaceDeleteSettled(meshText,scopeText);QueueObserve();return;}
-            unloadRemaining();return;
-        }
-        // A2 补偿：Clear 失败但修订仍 Published 时恢复原绑定并重建显示；Releasing/Released 不恢复。
-        restoreSurface(QString());
-    });
+    auto target = values;
+    const auto graph = GetRuntime().workflow.getPublishedGraph
+        ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
+    const auto generations = GetSurfaceGenerationsForMesh(graph, values["graphRevision"].toString());
+    if (generations.size() == 1) target["generation"] = generations.first();
+    (void)DeleteSurfaceGeneration(page, target, objectId, isConfirmed);
 }
-void TestWindow::DeleteSurfaceGeneration(ModulePanel* page,const QJsonObject& values,const QString& objectId)
-{
-    if(!page){ShowMessage(QStringLiteral("当前构建未启用表面页。"));return;}
-    const auto meshText=values.value("graphRevision").toString();
-    const auto generationText=values.value("generation").toString();
-    if(meshText.isEmpty()||generationText.isEmpty()){
-        ShowMessage(QStringLiteral("历史表面缺少唯一 generation，不能整代删除。"));return;
-    }
-    DataRevisionRef mesh,generation;
-    try{mesh=GetRef(meshText);generation=GetRef(generationText);}
-    catch(...){ShowMessage(QStringLiteral("历史表面修订无效，请刷新目录后重试。"));return;}
-    if(!GetDataRevisionRefValid(mesh)||!GetDataRevisionRefValid(generation)){
-        ShowMessage(QStringLiteral("历史表面修订无效，请刷新目录后重试。"));return;
-    }
-    auto state=page->GetObservedState();
-    // 当前 active 仍走既有 Clear/兜底路径，历史分支不改 active。
-    if(state.value("mesh").toString()==meshText
-        || state.value("activeGeneration").toString()==generationText){
-        DeleteSurfaceResult(page,values,objectId,false);return;
-    }
-    auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-    auto generationRefs=GetSurfaceGenerationsForMesh(graph,meshText);
-    if(generationRefs.size()!=1||generationRefs.first()!=generationText){
-        ShowMessage(QStringLiteral("该表面网格对应多个或缺失历史代，请刷新目录后重试。"));return;
-    }
-    auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(GetTestFeature("surface-determination"));
-    if(!feature){ShowMessage(QStringLiteral("表面显示接口不可用。"));return;}
-    std::shared_ptr<const SurfaceGenerationSnapshot> snapshot;
-    try{snapshot=feature->GetSurfaceSnapshot(GetRef(generationText));}catch(...){}
-    if(!snapshot||GetRefText(snapshot->meshRevision)!=meshText
-        || GetRefText(snapshot->dataRevision)!=generationText){
-        ShowMessage(QStringLiteral("所选历史表面已不可读，请刷新目录后重试。"));return;
-    }
-    if(QMessageBox::question(this,QStringLiteral("删除历史表面"),
-        QStringLiteral("删除该历史表面整代并释放其占用？\n仅取消该表面自身的长期保留；外部 ROI/壁厚/对齐等依赖会阻止删除。"),
-        QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
 
-    // 确认框嵌套事件循环后必须重核实际关系，不能沿用菜单携带字段。
+bool TestWindow::DeleteSurfaceGeneration(ModulePanel* page, const QJsonObject& values,
+    const QString& objectId, bool isConfirmed)
+{
+    const auto fail = [this](const QString& message) { ShowMessage(message); return false; };
+    if (!page || !m_activeRuntime) return fail(QStringLiteral("当前构建未启用表面页。"));
+    const auto owner = QPointer<ModulePanel>(page);
+    auto* const runtime = m_activeRuntime;
+    const auto meshText = values["graphRevision"].toString();
+    const auto generationText = values["generation"].toString();
+    DataRevisionRef mesh, generation;
+    try { mesh = GetRef(meshText); generation = GetRef(generationText); }
+    catch (...) { return fail(QStringLiteral("表面结果修订无效，请刷新目录后重试。")); }
+    if (!GetDataRevisionRefValid(mesh) || !GetDataRevisionRefValid(generation))
+        return fail(QStringLiteral("无法唯一确定表面代，请刷新目录后重试。"));
+    if (!isConfirmed && QMessageBox::question(this, QStringLiteral("删除表面结果"),
+            QStringLiteral("删除所选表面及其选区网格？其他结果仍会保留。"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return false;
+    if (!owner || m_isClosing || m_activeRuntime != runtime) return false;
+
     page->Observe(false);
-    state=page->GetObservedState();
-    if(state.value("mesh").toString()==meshText
-        || state.value("activeGeneration").toString()==generationText){
-        ShowMessage(QStringLiteral("表面状态已变化，未删除结果。"));return;
-    }
-    graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-    generationRefs=GetSurfaceGenerationsForMesh(graph,meshText);
-    if(generationRefs.size()!=1||generationRefs.first()!=generationText){
-        ShowMessage(QStringLiteral("表面历史关系已变化，未删除结果。"));return;
-    }
-    try{snapshot=feature->GetSurfaceSnapshot(GetRef(generationText));}catch(...){snapshot.reset();}
-    if(!snapshot||GetRefText(snapshot->meshRevision)!=meshText
-        || GetRefText(snapshot->dataRevision)!=generationText){
-        ShowMessage(QStringLiteral("所选历史表面已不可读，未删除结果。"));return;
-    }
-    const auto sourceText=GetRefText(snapshot->sourceRevision);
-    if(sourceText.isEmpty()){
-        ShowMessage(QStringLiteral("历史表面来源不可确认，未删除结果。"));return;
-    }
-    bool inSurfaceResults=false;
-    for(const auto value:state.value("surfaceResults").toArray()){
-        const auto item=value.toObject();
-        if(item.value("generation").toString()!=generationText)continue;
-        if(item.value("mesh").toString()!=meshText){
-            ShowMessage(QStringLiteral("表面网格与历史代不一致，未删除结果。"));return;
+    if (page->GetHasPending() || page->GetObservedState()["isBusy"].toBool())
+        return fail(QStringLiteral("表面计算仍在进行，请先完成当前计算。"));
+    const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+        GetTestFeature("surface-determination"));
+    if (!feature || !runtime->workflow.getResultLifetime)
+        return fail(QStringLiteral("表面结果退役接口不可用。"));
+
+    const auto lifetime = runtime->workflow.getResultLifetime(generation);
+    std::vector<DataBinding> retained;
+    DataCommitResult result;
+    try {
+        for (const auto& value : lifetime["bindings"].toArray()) {
+            const auto entry = value.toObject();
+            const auto name = entry["name"].toString();
+            if (!name.startsWith(QStringLiteral("manual.retained."))) continue;
+            const auto ref = GetRef(entry["target"]);
+            if (name != QStringLiteral("manual.retained.") + GetRefText(ref)) continue;
+            bool valid = false;
+            const auto revision = entry["revision"].toString().toULongLong(&valid);
+            if (valid) retained.push_back({name.toStdString(), ref, revision});
         }
-        inSurfaceResults=true;break;
+        result = feature->RetireGeneration(generation, mesh, retained);
+    } catch (const std::exception& error) {
+        return fail(QString::fromUtf8(error.what()));
     }
-    if(!inSurfaceResults){
-        ShowMessage(QStringLiteral("所选历史表面已变化，请刷新目录后重试。"));return;
-    }
-    QJsonObject revisionLifetime;
-    if(GetRuntime().workflow.getResultLifetime)revisionLifetime=GetRuntime().workflow.getResultLifetime(mesh);
-    if(!revisionLifetime.value("exists").toBool()){
-        ShowMessage(QStringLiteral("所选历史表面已不可用，请刷新目录后重试。"));return;
-    }
-    const auto lifetime=revisionLifetime.value("lifetime").toObject();
-    const auto owned=lifetime.value("owned").toArray();
-    if(revisionLifetime.value("lifetimePolicy").toInt(-1)
-            !=static_cast<int>(DataLifetimePolicy::ExplicitRetirement)
-        || revisionLifetime.value("scope").toString().isEmpty()
-        || lifetime.value("status").toInt(0)!=1){
-        ShowMessage(QStringLiteral("该结果不属于可整代删除的显式结果作用域，未删除。"));return;
-    }
-    QSet<QString> ownedSet;
-    bool hasMesh=false,hasGeneration=false;
-    for(const auto value:owned){
-        const auto ref=value.toString();
-        if(ref.isEmpty())continue;
-        ownedSet.insert(ref);
-        if(ref==meshText)hasMesh=true;
-        if(ref==generationText)hasGeneration=true;
-    }
-    if(!hasMesh||!hasGeneration){
-        ShowMessage(QStringLiteral("该表面作用域未完整包含目标代，未删除。"));return;
-    }
-    // 共享 scope：owned 里出现 active/其他 generation 或它们的 mesh 时，不得越权整删。
-    QSet<QString> generationNodes,meshNodes;
-    for(const auto value:graph.value("nodes").toArray()){
-        const auto node=value.toObject();
-        const auto ref=node.value("ref").toString();
-        if(node.value("type").toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
-            generationNodes.insert(ref);
-        else if(node.value("type").toString()==QStringLiteral("org.mvvcvtk.surface-mesh"))
-            meshNodes.insert(ref);
-    }
-    QString sharedRef;
-    const auto activeGeneration=state.value("activeGeneration").toString();
-    for(const auto& ref:ownedSet){
-        if(ref==meshText||ref==generationText)continue;
-        if(!activeGeneration.isEmpty()&&ref==activeGeneration){sharedRef=ref;break;}
-        if(generationNodes.contains(ref)){sharedRef=ref;break;}
-        if(meshNodes.contains(ref)){
-            const auto refs=GetSurfaceGenerationsForMesh(graph,ref);
-            if(refs.size()!=1||refs.first()!=generationText){sharedRef=ref;break;}
-        }
-    }
+    const bool retired = result.status == DataCommitStatus::Succeeded;
     QStringList blockers;
-    QSet<QString> blockerSet;
-    const auto addBlocker=[&](const QString& text){
-        if(text.isEmpty()||blockerSet.contains(text))return;
-        blockerSet.insert(text);blockers.append(text);
-    };
-    if(!sharedRef.isEmpty())
-        addBlocker(QStringLiteral("共享结果作用域包含其他表面代 %1").arg(sharedRef));
-    QHash<QString,QString> producers;
-    for(const auto value:graph.value("nodes").toArray()){
-        const auto node=value.toObject();
-        producers[node.value("ref").toString()]=node.value("producer").toString();
-    }
-    for(const auto& text:GetDeleteDependencyTexts(revisionLifetime,producers,QString(),generationText))
-        addBlocker(text);
-    // 目录父关系兜底：诊断未覆盖的派生修订仍按活节点阻止。
-    for(const auto value:graph.value("nodes").toArray()){
-        const auto node=value.toObject();
-        const auto ref=node.value("ref").toString();
-        if(ref.isEmpty()||ownedSet.contains(ref))continue;
-        for(const auto parent:node.value("parents").toArray()){
-            if(ownedSet.contains(parent.toString())){
-                addBlocker(QStringLiteral("%1 %2").arg(GetDeleteProducerLabel(node.value("producer").toString()),ref));
-                break;
-            }
-        }
-    }
-    // 只自动取消目标 scope 内的 retained；其它 scope/消费者保持阻止。
-    QStringList retainedRefs;
-    for(const auto value:revisionLifetime.value("bindings").toArray()){
-        const auto binding=value.toObject();
-        const auto name=binding.value("name").toString();
-        const auto target=binding.value("target").toString();
-        if(!name.startsWith(QStringLiteral("manual.retained."))||target.isEmpty())continue;
-        if(!ownedSet.contains(target))continue;
-        if(!retainedRefs.contains(target))retainedRefs.append(target);
-    }
-    const int surfaceStage=state.value("stage").toInt(-1);
-    if(page->GetHasPending()||(surfaceStage>=1&&surfaceStage<=6)||surfaceStage==11)
-        addBlocker(QStringLiteral("表面计算仍在进行，请先停止当前计算"));
-    if(!GetRuntime().workflow.unloadResult)
-        addBlocker(QStringLiteral("当前构建不能卸载数据图结果"));
-    if(!retainedRefs.isEmpty()&&!GetRuntime().workflow.setResultRetained)
-        addBlocker(QStringLiteral("当前构建不能取消长期保留"));
-    if(!blockers.isEmpty()){
-        std::cout<<"SURFACEDELETE stage=historical_blocked mesh="<<meshText.toStdString()
-                 <<" generation="<<generationText.toStdString()
-                 <<" blockers="<<blockers.join('|').toStdString()<<'\n';
-        ShowMessage(QStringLiteral("删除被以下依赖阻止：")+blockers.join(QStringLiteral("、")));
-        return;
-    }
-    // 显示身份必须可确认；unknown 不允许裸 retire。只有最后成功显示的确是 A 才 detach。
-    if(!m_surfaceDisplayedKnown){
-        ShowMessage(QStringLiteral("表面显示状态未确认，请先切换/刷新表面显示后重试。"));
-        return;
-    }
-    bool detachTarget=false;
-    if(m_surfaceDisplayedGeneration==generationText){
-        if(m_surfaceDisplayedSource!=sourceText||m_surfaceTrackingActive!=activeGeneration){
-            InvalidateSurfaceDisplayTracking(QStringLiteral("historical-source-mismatch"));
-            ShowMessage(QStringLiteral("表面显示来源已变化，请先重新确认显示后重试。"));
-            return;
-        }
-        detachTarget=true;
-    }
-    bool detached=false;
-    if(detachTarget){
-        QString error;
-        if(!ApplySurfaceDisplayedGeneration(QString(),activeGeneration,QStringLiteral("historical-detach"),&error)){
-            // detach 可能已回滚到 A；只做幂等恢复，不继续取消 retained/retire。
-            QString restoreError;
-            const bool restored=ApplySurfaceDisplayedGeneration(generationText,activeGeneration,
-                QStringLiteral("historical-detach-restore"),&restoreError);
-            std::cout<<"SURFACEDELETE stage=historical_detach_failed mesh="<<meshText.toStdString()
-                     <<" generation="<<generationText.toStdString()
-                     <<" restored="<<(restored?1:0)<<" message="<<error.toStdString()<<'\n';
-            ShowMessage(restored?QStringLiteral("无法解除该历史表面的显示占用，未删除结果。")
-                :QStringLiteral("无法解除显示占用，且恢复显示失败；结果未删除，请刷新后重试。"));
-            LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
-            QueueObserve();
-            return;
-        }
-        detached=true;
-    }
-    QStringList released;
-    const auto compensate=[this,page,meshText,generationText,revisionLifetime,detached,&released]
-        (const QString& reason){
-        auto nowState=page->GetObservedState();
-        const auto nowActive=nowState.value("activeGeneration").toString();
-        const auto graphNow=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-        bool present=false;
-        for(const auto value:graphNow.value("nodes").toArray())
-            if(value.toObject().value("ref").toString()==meshText){present=true;break;}
-        QJsonObject revisionNow;
-        DataRevisionRef meshNow;
-        try{meshNow=GetRef(meshText);}catch(...){}
-        if(GetRuntime().workflow.getResultLifetime&&GetDataRevisionRefValid(meshNow))
-            revisionNow=GetRuntime().workflow.getResultLifetime(meshNow);
-        const bool stillExists=revisionNow.value("exists").toBool();
-        std::cout<<"SURFACEDELETE stage=historical_compensate mesh="<<meshText.toStdString()
-                 <<" generation="<<generationText.toStdString()<<" reason="<<reason.toStdString()
-                 <<" present="<<(present?1:0)<<" exists="<<(stillExists?1:0)
-                 <<" released="<<released.size()<<'\n';
-        if(!present||!stillExists){
-            // 已退役的作用域不复活；仅报告实际状态。
-            std::cout<<"SURFACEDELETE stage=historical_compensate skipped retired=1\n";
-            ShowMessage(reason+QStringLiteral("；结果已退役，未重建。"));
-            LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
-            QueueObserve();
-            return;
-        }
-        bool retentionRestored=true;
-        if(GetRuntime().workflow.setResultRetained)for(const auto& text:released){
-            DataRevisionRef ref;
-            try{ref=GetRef(text);}catch(...){retentionRestored=false;continue;}
-            const auto kept=GetRuntime().workflow.setResultRetained(ref,true);
-            std::cout<<"SURFACEDELETE stage=historical_restore_retention ref="<<text.toStdString()
-                     <<" status="<<static_cast<int>(kept.status)<<" message="<<kept.message<<'\n';
-            if(kept.status!=DataCommitStatus::Succeeded)retentionRestored=false;
-        }
-        bool displayRestored=!detached;
-        if(detached){
-            QString error;
-            displayRestored=ApplySurfaceDisplayedGeneration(generationText,nowActive,
-                QStringLiteral("historical-compensate"),&error);
-            std::cout<<"SURFACEDELETE stage=historical_restore_display mesh="<<meshText.toStdString()
-                     <<" generation="<<generationText.toStdString()
-                     <<" restored="<<(displayRestored?1:0)<<" message="<<error.toStdString()<<'\n';
-        }
-        if(retentionRestored&&displayRestored)
-            ShowMessage(reason+QStringLiteral("；已恢复目标保留与显示，结果未删除。"));
-        else
-            ShowMessage(reason+QStringLiteral("；补偿部分失败（保留=%1，显示=%2），请刷新目录后重试。")
-                .arg(retentionRestored?QStringLiteral("已恢复"):QStringLiteral("失败"))
-                .arg(displayRestored?QStringLiteral("已恢复"):QStringLiteral("失败")));
-        LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
-        QueueObserve();
-    };
-    for(const auto& text:retainedRefs){
-        DataRevisionRef ref;
-        try{ref=GetRef(text);}catch(...){
-            compensate(QStringLiteral("取消长期保留失败"));return;
-        }
-        const auto result=GetRuntime().workflow.setResultRetained(ref,false);
-        std::cout<<"SURFACEDELETE stage=historical_release_retention ref="<<text.toStdString()
-                 <<" status="<<static_cast<int>(result.status)<<" message="<<result.message<<'\n';
-        if(result.status!=DataCommitStatus::Succeeded){
-            compensate(result.message.empty()?QStringLiteral("取消长期保留失败，未删除结果。")
-                :QString::fromStdString(result.message));return;
-        }
-        released.append(text);
-    }
-    const auto unloaded=GetRuntime().workflow.unloadResult(mesh);
-    QStringList owners;
-    for(const auto& blocker:unloaded.blockers)
-        owners.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
-    std::cout<<"SURFACEDELETE stage=historical_unload mesh="<<meshText.toStdString()
-             <<" generation="<<generationText.toStdString()
-             <<" scope="<<revisionLifetime.value("scope").toString().toStdString()
-             <<" status="<<static_cast<int>(unloaded.status)
-             <<" message="<<unloaded.message<<" blockers="<<owners.join('|').toStdString()<<'\n';
-    if(unloaded.status!=DataCommitStatus::Succeeded){
-        const auto text=owners.isEmpty()
-            ?(unloaded.message.empty()?QStringLiteral("删除历史表面失败，请刷新目录后重试。")
-                :QString::fromStdString(unloaded.message))
-            :QStringLiteral("删除被以下依赖阻止：")+owners.join(QStringLiteral("、"));
-        compensate(text);return;
-    }
-    // 成功退役的 A 不得继续留在 known 显示身份中；若已 detach，记录的是 fallback。
-    if(m_surfaceDisplayedGeneration==generationText)
-        InvalidateSurfaceDisplayTracking(QStringLiteral("historical-retired"));
-    LogSurfaceDeleteSettled(meshText,revisionLifetime.value("scope").toString());
+    for (const auto& blocker : result.blockers)
+        blockers.append(GetDeleteBlockerText(QString::fromStdString(blocker.owner)));
+    std::cout << "SURFACEDELETE stage=" << (retired ? "unload" : "blocked")
+              << " object=" << objectId.toStdString() << " mesh=" << meshText.toStdString()
+              << " generation=" << generationText.toStdString()
+              << " status=" << static_cast<int>(result.status)
+              << " blockers=" << blockers.join('|').toStdString()
+              << " message=" << result.message << '\n';
+    if (retired && m_surfaceDisplayedGeneration == generationText)
+        InvalidateSurfaceDisplayTracking(QStringLiteral("generation-retired"));
+    LogSurfaceDeleteSettled(meshText, lifetime["scope"].toString());
     QueueObserve();
+    if (!retired) {
+        return fail(blockers.isEmpty() ? QStringLiteral("所选表面当前无法删除。")
+            : QStringLiteral("删除被以下依赖阻止：") + blockers.join(QStringLiteral("、")));
+    }
+    return true;
 }
 void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& scopeText)
 {
@@ -3147,7 +2725,11 @@ void TestWindow::SyncNavigation()
 }
 void TestWindow::MaybeRequestContourForSliceChange()
 {
-    if (!GetRuntime().surfaceModeActive || SurfaceFormalDisplayEnabled()) return;
+    if (!GetRuntime().surfaceModeActive) return;
+    if (GetDataRevisionRefValid(GetRuntime().surfacePreviewSource)
+        && !IsCurrentSurfacePreview(m_activeRuntime, GetRuntime().surfacePreviewEpoch))
+        ClearSurfacePreviewDisplay();
+    if (!CanAutoPreviewSurface()) return;
     const auto session = GetSession();
     if (!session) return;
     // 预览只针对当前一个切片平面：优先当前激活的切片视图，否则用 XY（TopDown）。
@@ -3175,10 +2757,14 @@ void TestWindow::ConnectSurfacePreviewInputs()
         GetRuntime().surfacePreviewDebounce = new QTimer(this);
         GetRuntime().surfacePreviewDebounce->setSingleShot(true);
         GetRuntime().surfacePreviewDebounce->setInterval(200);
-        connect(GetRuntime().surfacePreviewDebounce, &QTimer::timeout, this, &TestWindow::RequestSurfacePreview);
+        auto* const runtime = m_activeRuntime;
+        connect(runtime->surfacePreviewDebounce, &QTimer::timeout, this, [this, runtime] {
+            if (runtime == m_activeRuntime && !m_isClosing) RequestSurfacePreview();
+        });
     }
-    const auto startDebounce = [this] {
-        if (GetRuntime().surfaceModeActive && GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->start();
+    const auto startDebounce = [this, runtime = m_activeRuntime] {
+        if (runtime == m_activeRuntime && !m_isClosing && runtime->surfaceModeActive
+            && runtime->surfacePreviewDebounce) runtime->surfacePreviewDebounce->start();
     };
     for (const char* id : {"surface-iso", "surface-low", "surface-high"})
         if (auto* edit = page->findChild<QLineEdit*>(QString::fromLatin1(id)))
@@ -3231,34 +2817,19 @@ void TestWindow::LeaveSurfaceMode()
 {
     if (!GetRuntime().surfaceModeActive) return;
     GetRuntime().surfaceModeActive = false;
-    GetRuntime().surfacePreviewRestart = false;
-    if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
-    // 控件/模式会话退出只清理预览；正式结果由 Host/Data 持有，不在这里触碰。
-    // 只有确实存在预览时才发 Stop/Clear，且只发一次，避免重复清理与 Busy 拒绝。
-    if (GetRuntime().surfacePreviewBusy || GetRuntime().surfacePreviewStopping) {
-        StopSurfacePreview([this] { ClearSurfacePreviewDisplay(); });
-    } else if (GetRuntime().surfacePreviewDisplayed) {
-        ClearSurfacePreviewDisplay();
-    }
+    ClearSurfacePreviewDisplay();
 }
 void TestWindow::RequestSurfacePreview()
 {
     if (!GetRuntime().surfaceModeActive) return;
-    // 显示优先级：正式结果显示已启用时，预览不覆盖正式结果。
-    if (SurfaceFormalDisplayEnabled()) {
+    // 进入页面及切片/参数变化共用此准入；正式结果隐藏时仍应优先尊重用户选择。
+    if (!CanAutoPreviewSurface() || SurfaceFormalBusy()) {
         GetRuntime().surfacePreviewRestart = false;
         if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
         return;
     }
-    // 正式测定在途：不预览、不补发；结束也不自动补一次。
-    if (SurfaceFormalBusy()) {
-        GetRuntime().surfacePreviewRestart = false;
-        if (GetRuntime().surfacePreviewDebounce) GetRuntime().surfacePreviewDebounce->stop();
-        return;
-    }
-    if (GetRuntime().surfacePreviewBusy || GetRuntime().surfacePreviewStopping) {
+    if (GetRuntime().surfacePreviewBusy) {
         GetRuntime().surfacePreviewRestart = true;
-        StopSurfacePreview({});
         return;
     }
     SendSurfacePreview();
@@ -3268,21 +2839,39 @@ void TestWindow::SendSurfacePreview()
     if (!GetRuntime().surfaceModeActive) return;
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!surface) return;
-    if (SurfaceFormalBusy()) {
+    if (!CanAutoPreviewSurface() || SurfaceFormalBusy()) {
         GetRuntime().surfacePreviewBusy = false;
         GetRuntime().surfacePreviewRestart = false;
         return;
     }
-    if (!HasActiveData()) {
-        GetRuntime().surfacePreviewBusy = false;
-        QTimer::singleShot(1000, this, [this] {
-            if (GetRuntime().surfaceModeActive && !GetRuntime().surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
-        });
+    // 记录观察可能排在本次切页之后；发送前再以当前已发布目录核对历史代。
+    if (const auto session = GetSession()) {
+        const auto catalog = session->GetDataCatalog();
+        if (catalog && std::any_of(catalog->data.begin(), catalog->data.end(), [](const auto& published) {
+                return published.type.name == "org.mvvcvtk.surface-determination.generation";
+            })) {
+            GetRuntime().surfacePreviewBusy = false;
+            GetRuntime().surfacePreviewRestart = false;
+            return;
+        }
+    }
+    auto* const runtime = m_activeRuntime;
+    const auto epoch = ++m_surfacePreviewEpoch;
+    runtime->surfacePreviewEpoch = epoch;
+    runtime->surfacePreviewRestart = false;
+    runtime->surfaceContourFramePending = false;
+    const auto session = GetSession();
+    const auto image = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    runtime->surfacePreviewSource = image ? image->dataRevision : DataRevisionRef{};
+    runtime->surfacePreviewSourceBinding = image ? image->bindingRevision : 0;
+    const auto retry = [this, runtime, epoch] {
+        if (IsCurrentSurfacePreview(runtime, epoch) && !runtime->surfacePreviewBusy)
+            RequestSurfacePreview();
+    };
+    if (!image) {
+        QTimer::singleShot(1000, this, retry);
         return;
     }
-    GetRuntime().surfacePreviewRestart = false;
-    GetRuntime().surfacePreviewBusy = true;
-    ++GetRuntime().surfacePreviewSendCount;
     // 轻量轮廓预览：只算当前一个切片平面的 2D 等值线，不再触发完整表面提取。
     // 阈值优先取当前手动 ISO，其次已观测的表面估计，最后回退到显示视图的当前/自动 ISO；
     // 这样首次进入模式无需先跑完整 Preview 也能立即出轮廓。
@@ -3297,17 +2886,11 @@ void TestWindow::SendSurfacePreview()
         iso = observed.value(QStringLiteral("isoEstimate")).toObject()
             .value(QStringLiteral("iso")).toDouble();
     if (!(iso > 0.0) || !std::isfinite(iso)) {
-        if (const auto session = GetSession()) {
-            const auto view = session->GetRenderViewState({"primary-3d"});
-            if (view) iso = view->autoIsoThreshold.value_or(view->isoThreshold);
-        }
+        const auto view = session->GetRenderViewState({"primary-3d"});
+        if (view) iso = view->autoIsoThreshold.value_or(view->isoThreshold);
     }
     if (!(iso > 0.0) || !std::isfinite(iso)) {
-        GetRuntime().surfacePreviewBusy = false;
-        QTimer::singleShot(300, this, [this] {
-            if (GetRuntime().surfaceModeActive && !GetRuntime().surfacePreviewBusy && !SurfaceFormalBusy())
-                SendSurfacePreview();
-        });
+        QTimer::singleShot(300, this, retry);
         return;
     }
     QJsonArray cursor{0.0, 0.0, 0.0};
@@ -3319,10 +2902,8 @@ void TestWindow::SendSurfacePreview()
         targetView = GetRuntime().views[activeView].id;
     if (targetView == QStringLiteral("slice-front-back")) planeRole = 1;
     else if (targetView == QStringLiteral("slice-left-right")) planeRole = 0;
-    if (const auto session = GetSession()) {
-        const auto state = session->GetRenderViewState({targetView.toStdString()});
-        if (state) for (int axis = 0; axis < 3; ++axis) cursor[axis] = state->cursorWorld[axis];
-    }
+    if (const auto state = session->GetRenderViewState({targetView.toStdString()}))
+        for (int axis = 0; axis < 3; ++axis) cursor[axis] = state->cursorWorld[axis];
     // 三平面预览：一次请求列出三个切片视图；单视图请求只更新该轴，不清其他轴。
     QJsonArray targetViews;
     for (const auto& view : GetRuntime().views) {
@@ -3331,123 +2912,111 @@ void TestWindow::SendSurfacePreview()
         if (targetViews.size() == 3) break;
     }
     if (targetViews.isEmpty()) targetViews.append(targetView);
-    setProperty("surfaceContourExpectedPlanes", std::max(1, targetViews.size()));
-    GetRuntime().surfaceContourViewId = targetView;
-    for (int axis = 0; axis < 3; ++axis) GetRuntime().surfaceContourCursor[axis] = cursor[axis].toDouble();
-    GetRuntime().surfaceContourCursorValid = true;
-    GetRuntime().surfaceContourFramePending = true;
-    GetRuntime().surfaceContourFrameClock.start();
-    if (!GetRuntime().surfaceContourPoll) {
-        GetRuntime().surfaceContourPoll = new QTimer(this);
-        GetRuntime().surfaceContourPoll->setInterval(8);
-        connect(GetRuntime().surfaceContourPoll, &QTimer::timeout, this, [this] {
-            const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
-                GetTestFeature("surface-determination"));
-            if (!feature) { GetRuntime().surfaceContourPoll->stop(); return; }
-            (void)feature->OnHostTick();
-            const int attached = static_cast<int>(feature->GetContourPreviewPlaneCount());
-            if (attached > 0) {
-                GetRuntime().surfacePreviewDisplayed = true;
-                InvalidateSurfaceDisplayTracking(QStringLiteral("preview-visible"));
-            }
-            // 等待本次请求列出的轴全部挂接；已挂接的轴先显示，不阻塞 UI。
-            const int expected = std::max(1, property("surfaceContourExpectedPlanes").toInt());
-            if (attached >= expected) {
-                std::cout << "SURFACE_CONTOUR_VISIBLE ms="
-                          << GetRuntime().surfaceContourFrameClock.elapsed()
-                          << " planes=" << attached << std::endl;
-                GetRuntime().surfaceContourFramePending = false;
-                GetRuntime().surfaceContourPoll->stop();
-                return;
-            }
-            if (GetRuntime().surfaceContourPollClock.elapsed() > 2000) GetRuntime().surfaceContourPoll->stop();
-        });
-    }
-    GetRuntime().surfaceContourPollClock.restart();
-    GetRuntime().surfaceContourPoll->start();
-    QTimer::singleShot(2000, this, [this] {
-        if (!GetRuntime().surfaceContourFramePending) return;
-        const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
-            GetTestFeature("surface-determination"));
-        const int attached = feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : 0;
-        const int expected = std::max(1, property("surfaceContourExpectedPlanes").toInt());
-        std::cout << "SURFACE_CONTOUR_VISIBLE timeout ms="
-                  << GetRuntime().surfaceContourFrameClock.elapsed()
-                  << " attached=" << attached
-                  << " missing_count=" << std::max(0, expected - attached) << std::endl;
-        GetRuntime().surfaceContourFramePending = false;
-        if (GetRuntime().surfaceContourPoll) GetRuntime().surfaceContourPoll->stop();
-    });
-    const auto actionId = surface->SendAction(QStringLiteral("ContourPreview"),
+    const int expected = std::max(1, targetViews.size());
+    runtime->surfaceContourViewId = targetView;
+    for (int axis = 0; axis < 3; ++axis) runtime->surfaceContourCursor[axis] = cursor[axis].toDouble();
+    runtime->surfaceContourCursorValid = true;
+    runtime->surfacePreviewBusy = true;
+    runtime->surfaceContourRequested = true;
+    runtime->surfaceContourFramePending = true;
+    ++runtime->surfacePreviewSendCount;
+    runtime->surfaceContourFrameClock.start();
+    surface->SendAction(QStringLiteral("ContourPreview"),
         {{QStringLiteral("iso"), iso}, {QStringLiteral("cursor"), cursor},
          {QStringLiteral("planeRole"), planeRole}, {QStringLiteral("targetView"), targetView},
          {QStringLiteral("targetViews"), targetViews}},
-        [this](const QString& status, const QJsonObject&) {
-            std::cout << "SURFACE_CONTOUR status=" << status.toStdString() << '\n';
-            GetRuntime().surfacePreviewBusy = false;
-            if (status == QStringLiteral("Succeeded")
-                || status == QStringLiteral("SucceededWithDisplayFailure"))
-                GetRuntime().surfacePreviewDisplayed = true;
-            if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")
-                || status == QStringLiteral("Failed"))
-                GetRuntime().surfacePreviewDisplayed = false;
-            InvalidateSurfaceDisplayTracking(QStringLiteral("preview-status"));
-            if (GetRuntime().surfacePreviewStopping) return;
-            if (!GetRuntime().surfaceModeActive) { ClearSurfacePreviewDisplay(); return; }
-            if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
-                QTimer::singleShot(800, this, [this] {
-                    if (GetRuntime().surfaceModeActive && !GetRuntime().surfacePreviewBusy && !SurfaceFormalBusy()) SendSurfacePreview();
-                });
+        [this, runtime, epoch, retry](const QString& status, const QJsonObject&) {
+            // ModulePanel always queues completion, even when the Host admitted synchronously.
+            if (!IsCurrentSurfacePreview(runtime, epoch)) {
+                if (!m_isClosing) ++m_discardedSurfacePreviewCompletions;
                 return;
             }
-            if (GetRuntime().surfacePreviewRestart) SendSurfacePreview();
+            std::cout << "SURFACE_CONTOUR status=" << status.toStdString() << '\n';
+            runtime->surfacePreviewBusy = false;
+            if (runtime->surfacePreviewRestart) {
+                RequestSurfacePreview();
+            } else if (status == QStringLiteral("Rejected") || status == QStringLiteral("InvalidInput")) {
+                QTimer::singleShot(800, this, retry);
+            }
         });
-    const auto record = surface->GetRecord(actionId);
-    GetRuntime().surfacePreviewRequestId = record.value(QStringLiteral("requestId")).toString().toULongLong();
+    QTimer::singleShot(8, this, [this, runtime, epoch, expected] {
+        PollSurfaceContour(runtime, epoch, expected);
+    });
 }
-void TestWindow::StopSurfacePreview(std::function<void()> onStopped)
+
+bool TestWindow::IsCurrentSurfacePreview(const SessionRuntime* runtime, std::uint64_t epoch) const
 {
-    auto* surface = GetModule(QStringLiteral("Surface"));
-    if (!surface || GetRuntime().surfacePreviewRequestId == 0 || GetRuntime().surfacePreviewStopping) {
-        if (onStopped) onStopped();
+    if (m_isClosing || !runtime || runtime != m_activeRuntime
+        || (m_sessionManager.GetIsEnabled() && runtime != m_sessionManager.GetActive())
+        || !runtime->surfaceModeActive || runtime->surfacePreviewEpoch != epoch) return false;
+    if (!GetDataRevisionRefValid(runtime->surfacePreviewSource)) return true;
+    const auto session = runtime->runtime.GetSession();
+    const auto image = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    return image && image->dataRevision == runtime->surfacePreviewSource
+        && image->bindingRevision == runtime->surfacePreviewSourceBinding;
+}
+
+void TestWindow::PollSurfaceContour(SessionRuntime* runtime, std::uint64_t epoch, int expected)
+{
+    if (!IsCurrentSurfacePreview(runtime, epoch) || !runtime->surfaceContourFramePending) return;
+    const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+        GetTestFeature("surface-determination"));
+    if (!feature) { runtime->surfaceContourFramePending = false; return; }
+    (void)feature->OnHostTick();
+    if (!IsCurrentSurfacePreview(runtime, epoch)) return;
+    const int attached = static_cast<int>(feature->GetContourPreviewPlaneCount());
+    if (attached > 0 && !runtime->surfacePreviewDisplayed) {
+        runtime->surfacePreviewDisplayed = true;
+        InvalidateSurfaceDisplayTracking(QStringLiteral("preview-visible"));
+    }
+    const auto elapsed = runtime->surfaceContourFrameClock.elapsed();
+    if (attached >= expected || elapsed >= 2000) {
+        std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << elapsed << " planes=" << attached
+                  << " expected=" << expected << '\n';
+        runtime->surfaceContourFramePending = false;
         return;
     }
-    GetRuntime().surfacePreviewStopping = true;
-    const auto requestId = GetRuntime().surfacePreviewRequestId;
-    surface->SendAction(QStringLiteral("Stop"),
-        {{QStringLiteral("targetRequestId"), QString::number(requestId)}},
-        [this, onStopped](const QString&, const QJsonObject&) {
-            GetRuntime().surfacePreviewStopping = false;
-            GetRuntime().surfacePreviewBusy = false;
-            GetRuntime().surfacePreviewRequestId = 0;
-            if (onStopped) onStopped();
-            if (GetRuntime().surfaceModeActive && GetRuntime().surfacePreviewRestart) SendSurfacePreview();
-        });
+    QTimer::singleShot(8, this, [this, runtime, epoch, expected] {
+        PollSurfaceContour(runtime, epoch, expected);
+    });
 }
+
 void TestWindow::ClearSurfacePreviewDisplay()
 {
-    // 只有预览实际显示过才发 ClearPreview；正式结果的生命周期不经过这里。
-    const bool hadPreview = GetRuntime().surfacePreviewDisplayed;
-    // 正式计算在途时不发 ClearPreview（Host 会以 Busy 拒绝）；保留标记，正式终态回调再清。
-    if (hadPreview && SurfaceFormalBusy()) return;
-    GetRuntime().surfacePreviewDisplayed = false;
-    InvalidateSurfaceDisplayTracking(QStringLiteral("preview-cleared"));
-    if (hadPreview)
+    auto& runtime = GetRuntime();
+    const bool hadPreview = runtime.surfaceContourRequested || runtime.surfacePreviewDisplayed;
+    // Invalidate queued completions, retries and polls before sending the synchronous clear.
+    runtime.surfacePreviewEpoch = ++m_surfacePreviewEpoch;
+    runtime.surfacePreviewSource = {};
+    runtime.surfacePreviewSourceBinding = 0;
+    runtime.surfacePreviewDisplayed = false;
+    runtime.surfaceContourFramePending = false;
+    runtime.surfaceContourRequested = false;
+    runtime.surfacePreviewBusy = false;
+    runtime.surfacePreviewRestart = false;
+    runtime.surfaceContourCursorValid = false;
+    if (runtime.surfacePreviewDebounce) runtime.surfacePreviewDebounce->stop();
+    if (hadPreview) {
+        InvalidateSurfaceDisplayTracking(QStringLiteral("preview-cleared"));
         if (auto* surface = GetModule(QStringLiteral("Surface")))
             surface->SendAction(QStringLiteral("ClearPreview"), {});
-    GetRuntime().surfacePreviewBusy = false;
-    GetRuntime().surfacePreviewStopping = false;
-    GetRuntime().surfacePreviewRequestId = 0;
+    }
 }
-bool TestWindow::SurfaceFormalDisplayEnabled() const
+bool TestWindow::CanAutoPreviewSurface() const
 {
+    const auto& runtime = GetRuntime();
+    if (runtime.surfaceVisibilityExplicitlyHidden || runtime.surfaceSliceExplicitlyHidden) return false;
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!surface) return false;
-    const auto state = surface->GetObservedState();
-    return !state.value(QStringLiteral("mesh")).toString().isEmpty()
-        && state.value(QStringLiteral("isOverlayVisible")).toBool()
-        && (state.value(QStringLiteral("is3DVisible")).toBool()
-            || state.value(QStringLiteral("isSliceVisible")).toBool());
+    // Clear 可能删除 active 绑定，但仍留有正式历史代。
+    if (!surface->GetObservedState().value(QStringLiteral("surfaceResults")).toArray().isEmpty())
+        return false;
+#if defined(MANUAL_SURFACE)
+    const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+        GetTestFeature("surface-determination"));
+    if (feature && feature->GetSurfaceSnapshot()) return false;
+#endif
+    return true;
 }
 bool TestWindow::SurfaceFormalBusy() const
 {
@@ -4257,30 +3826,28 @@ void TestWindow::RunSurfaceLifecycleBench(const QString& directory)
     require(!GetRuntime().surfacePreviewDisplayed, "formal display suppresses preview");
     capture(QStringLiteral("04-formal-on-reenter"));
 
-    // 6) 关闭正式显示后，预览应出现；平面切换应替换旧轮廓而非累加
-    if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), false}});
-    pump(600);
-    RequestSurfacePreview();
-    const bool previewAgain = waitFor([this] { return GetRuntime().surfacePreviewDisplayed; }, 5000);
-    // 第二次预览：必须等实际 displayed 且三平面 actor=3 再取 before，避免增量挂接时序假失败。
-    const bool beforeThree = waitFor([&] {
-        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
-                GetTestFeature("surface-determination"))) (void)feature->OnHostTick();
-        return contourPlaneCount() == 3 && countContourActors() == 3;
-    }, 8000);
-    QMap<QString,int> beforeCounts; const int contourBefore = contourCounts(beforeCounts);
-    note(QStringLiteral("PRIORITY formal_display_off preview=%1 planeCount=%2 contourActors=%3 perView={%4}")
-        .arg(previewAgain ? 1 : 0).arg(contourPlaneCount()).arg(contourBefore).arg(perViewDump(beforeCounts)));
-    require(previewAgain && beforeThree && perViewThree(beforeCounts), "preview reappears with three planes on all slice views");
-    SetActiveView(3);
-    pump(1500);
-    QMap<QString,int> afterCounts; const int contourAfter = contourCounts(afterCounts);
-    note(QStringLiteral("PLANE_SWITCH contourActors_before=%1 after=%2 preview=%3 perView={%4}")
-        .arg(contourBefore).arg(contourAfter).arg(GetRuntime().surfacePreviewDisplayed ? 1 : 0)
-        .arg(perViewDump(afterCounts)));
-    require(contourAfter == 3 && contourBefore == 3 && perViewThree(afterCounts) && perViewThree(beforeCounts),
-        "plane switch keeps three contour actors");
-    capture(QStringLiteral("05-plane-switch"));
+    // 6) 显式关闭两层显示后，反复进入表面页和切换平面均不得发送自动轮廓。
+    if (auto* panel = surface()) {
+        panel->SendAction(QStringLiteral("SetSliceVisible"), {{QStringLiteral("layerVisible"), false}});
+        panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), false}});
+        panel->Observe(false);
+    }
+    require(surface() && !surface()->GetObservedState().value("isOverlayVisible").toBool(true)
+        && !surface()->GetObservedState().value("isSliceVisible").toBool(true), "formal and slice displays are hidden");
+    const int requestsBeforeReentry = GetRuntime().surfacePreviewSendCount;
+    for (int round = 0; round < 3; ++round) {
+        ShowPage(QStringLiteral("display"));
+        ShowPage(QStringLiteral("surface"));
+        SetActiveView(1 + round);
+        pump(1100);
+        QMap<QString,int> counts;
+        contourCounts(counts);
+        require(GetRuntime().surfacePreviewSendCount == requestsBeforeReentry
+            && contourPlaneCount() == 0 && perViewZero(counts),
+            "hidden formal result blocks all automatic contours on page and plane changes");
+    }
+    capture(QStringLiteral("05-hidden-reenter"));
+    if (auto* panel = surface()) panel->SendAction(QStringLiteral("SetSliceVisible"), {{QStringLiteral("layerVisible"), true}});
     if (auto* panel = surface()) panel->SendAction(QStringLiteral("Visibility"), {{QStringLiteral("isVisible"), true}});
     // 清预览前先等正式 busy 退出；SurfaceFormalBusy 时 ClearPreview 会按设计早退，不能据此报清 0。
     const bool formalIdle = waitFor([this] { return !SurfaceFormalBusy(); }, 60000);
@@ -5307,7 +4874,11 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
                 timer->stop();timer->deleteLater();return;
             }
             m_dataEvidence.activationOperationId=panel->SendAction("ActivateAccepted",{});
-            m_rawActivating=true;return;
+            m_rawActivating = true;
+            // Activate stages owner work synchronously. The isolated automation load may
+            // have no later window event to advance that transaction.
+            GetRuntime().pump.SendUpdates();
+            return;
         }
         if(session->GetImageDescriptor().has_value()){timer->stop();timer->deleteLater();
             // 数据激活后刷新当前原型页：切片分母、导入几何与灰度范围都绑定 descriptor。
@@ -8409,17 +7980,23 @@ TestWindow::~TestWindow()
     // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
     m_resultsPage = nullptr;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
-    const QSignalBlocker pagesBlocker(m_pages);
-    // 先销毁页面再销毁模块：页面在销毁期仍可能触发定时/槽回调，此时模块面板已释放会悬空。
-    if (m_pages) {
-        while (m_pages->count() > 0) {
-            auto* page = m_pages->widget(0);
-            m_pages->removeWidget(page);
-            delete page;
+    // Destroy every page/module while its runtime still owns the workflow and records.
+    // A parked stack is still a QObject child of this window.
+    const auto destroyUi = [](SessionRuntime& runtime) {
+        if (runtime.pages) {
+            const QSignalBlocker blocker(runtime.pages);
+            while (runtime.pages->count() > 0) {
+                auto* page = runtime.pages->widget(0);
+                runtime.pages->removeWidget(page);
+                delete page;
+            }
         }
-    }
-    for (auto* module : GetRuntime().modules) delete module;
-    GetRuntime().modules.clear();
+        for (auto* module : runtime.modules) delete module;
+        runtime.modules.clear();
+    };
+    for (auto* runtime : m_sessionManager.GetRuntimes())
+        if (runtime != m_activeRuntime) destroyUi(*runtime);
+    if (m_activeRuntime) destroyUi(*m_activeRuntime);
 }
 void TestWindow::BuildSession()
 {
@@ -8616,6 +8193,9 @@ void TestWindow::ResetPhasedStop()
     m_stopReportIds.clear();
     m_stopModuleIndex = 0;
     m_stopModulesBusy = false;
+    m_stopModules.clear();
+    m_stopRuntimes.clear();
+    m_stopRuntimeIndex = 0;
     m_stopCurrentDescriptor = QJsonObject{};
     m_stopViewIndex = 0;
 }
@@ -8642,8 +8222,14 @@ bool TestWindow::StopSessionPhased()
         m_isClosing = true;
         m_openVolume->setEnabled(false);
         m_stop->setEnabled(false);
-        { StopStageTiming timing("StopSessionPhased.WorkflowStop"); GetRuntime().workflow.Stop(); }
-        { StopStageTiming timing("StopSessionPhased.PumpStop"); GetRuntime().pump.Stop(); }
+        m_backgroundTick.stop();
+        m_stopRuntimes = m_sessionManager.GetRuntimes();
+        if (m_stopRuntimes.empty()) m_stopRuntimes.push_back(m_activeRuntime);
+        for (auto* runtime : m_stopRuntimes) {
+            { StopStageTiming timing("StopSessionPhased.WorkflowStop"); runtime->workflow.Stop(); }
+            { StopStageTiming timing("StopSessionPhased.PumpStop"); runtime->pump.Stop(); }
+            m_stopModules.insert(m_stopModules.end(), runtime->modules.begin(), runtime->modules.end());
+        }
         m_stopReportIds.clear();
         for (const auto& id : m_report->GetReportIds()) m_stopReportIds.push_back(id);
         m_stopPhase = phaseReportCancel;
@@ -8681,9 +8267,8 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseModules) {
-        const auto& modules = GetRuntime().modules;
-        if (m_stopModuleIndex < modules.size()) {
-            auto* module = modules[m_stopModuleIndex++];
+        if (m_stopModuleIndex < m_stopModules.size()) {
+            auto* module = m_stopModules[m_stopModuleIndex++];
             StopStageTiming timing(QString("StopSessionPhased.ModuleCancel.%1").arg(m_stopModuleIndex - 1));
             module->CancelReadTasks();
             module->GetStatisticsWidget()->Cancel();
@@ -8703,10 +8288,15 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseRuntime) {
-        const auto session = GetRuntime().runtime.GetSession();
+        if (m_stopRuntimeIndex == m_stopRuntimes.size()) {
+            m_stopPhase = phaseViews;
+            return false;
+        }
+        auto* const runtime = m_stopRuntimes[m_stopRuntimeIndex];
+        const auto session = runtime->runtime.GetSession();
         m_stopCurrentDescriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
         bool isRuntimeStopped = false;
-        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
+        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = runtime->runtime.Stop(); }
         if (!isRuntimeStopped) {
             ShowMessage("正在结束当前任务，请稍候再关闭。");
             return false;
@@ -8715,8 +8305,9 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseRecords) {
-        { StopStageTiming timing("StopSessionPhased.RecordsStopPending"); GetRuntime().records.StopPending(m_stopCurrentDescriptor); }
-        m_stopPhase = phaseViews;
+        StopStageTiming timing("StopSessionPhased.RecordsStopPending");
+        m_stopRuntimes[m_stopRuntimeIndex++]->records.StopPending(m_stopCurrentDescriptor);
+        m_stopPhase = phaseRuntime;
         return false;
     }
     if (m_stopPhase == phaseViews) {
@@ -12060,8 +11651,7 @@ void TestWindow::RunSurfaceDeleteProbe(const QString& outputDir)
     flush();
     std::cout<<"SURFACEDELETE_PROBE_DONE pass="<<(passed?1:0)<<'\n';
 }
-// I-16 最小 GUI 探针：两次正式结果（保留第一条）后经真实 combo activated 选择历史/当前，
-// 断言历史只读、active 显示不变、切回恢复 source/components，并输出 SURFACE_HISTORY/VERDICT。
+// GUI 回归：两次正式结果、ROI 选区网格过滤、树端逐代显隐、历史参数只读和切页预览。
 bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
 {
     QDir dir(outputDir);
@@ -12139,7 +11729,97 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     // combo/label 属于 PrototypePage（pageById），不是 ModulePanel；必须在页面对象上查找。
     auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
     if(!pageWidget){note("RESULT status=fail reason=no-page-widget");flush();return false;}
+    auto* const sourceRuntime = m_activeRuntime;
+    // Host owner updates deliver the visibility receipt without running the queued Qt contour completion.
+    const auto waitForSurfaceControl = [&](std::uint64_t operation) {
+        QElapsedTimer deadline;
+        deadline.start();
+        auto record = page->GetRecord(operation);
+        while (!record["isTerminal"].toBool() && deadline.elapsed() < 5000) {
+            sourceRuntime->pump.SendUpdates();
+            record = page->GetRecord(operation);
+            if (!record["isTerminal"].toBool()) QThread::msleep(1);
+        }
+        return record["isTerminal"].toBool() ? record["status"].toString() : QStringLiteral("pending");
+    };
+    const auto setSliceAndWait = [&](bool visible) {
+        return waitForSurfaceControl(page->SendAction("SetSliceVisible", {{"layerVisible", visible}}));
+    };
     ShowPage(QStringLiteral("display"));pump(600);
+    const auto initialState = page->GetObservedState();
+    if (initialState.value("surfaceResults").toArray().isEmpty()) {
+        const auto disabled = setSliceAndWait(false);
+        const auto countBefore = sourceRuntime->surfacePreviewSendCount;
+        ShowPage(QStringLiteral("surface"));pump(1100);
+        expect("explicit-slice-off-before-formal", "zero automatic requests",
+            QStringLiteral("status=%1 requests=%2").arg(disabled).arg(sourceRuntime->surfacePreviewSendCount - countBefore),
+            disabled == "Succeeded" && sourceRuntime->surfacePreviewSendCount == countBefore);
+        ShowPage(QStringLiteral("display"));
+        const auto enabled = setSliceAndWait(true);
+        expect("initial-slice-reenable-terminal", "Succeeded", enabled,
+            enabled == "Succeeded" && !sourceRuntime->surfaceSliceExplicitlyHidden);
+    }
+    {
+        const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+            GetTestFeature("surface-determination"));
+        const int before = sourceRuntime->surfacePreviewSendCount;
+        ShowPage(QStringLiteral("surface"));
+        const auto oldEpoch = sourceRuntime->surfacePreviewEpoch;
+        ShowPage(QStringLiteral("display"));
+        ShowPage(QStringLiteral("surface"));
+        const auto latestEpoch = sourceRuntime->surfacePreviewEpoch;
+        const bool newerPending = sourceRuntime->surfaceContourFramePending && sourceRuntime->surfacePreviewBusy;
+        PollSurfaceContour(sourceRuntime, oldEpoch, 1);
+        expect("old-poll-keeps-new-preview-pending", "new preview remains pending", QString::number(latestEpoch),
+            newerPending && sourceRuntime->surfacePreviewEpoch == latestEpoch && sourceRuntime->surfaceContourFramePending);
+        const auto discardedBeforeHide = m_discardedSurfacePreviewCompletions;
+        const auto hideStatus = setSliceAndWait(false);
+        const auto hiddenEpoch = sourceRuntime->surfacePreviewEpoch;
+        // Let the stale queued completions and polls run, including their original timeout window.
+        pump(2200);
+        const int requestsWhileRepeating = sourceRuntime->surfacePreviewSendCount - before;
+        const auto discardedAfterHide = m_discardedSurfacePreviewCompletions - discardedBeforeHide;
+        const int hiddenPlanes = feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : -1;
+        expect("late-contour-after-hide-and-page-switch", "hide committed, stale completion discarded, zero contour",
+            QStringLiteral("status=%1 old=%2 latest=%3 hidden=%4 final=%5 requests=%6 discarded=%7 planes=%8")
+                .arg(hideStatus).arg(oldEpoch).arg(latestEpoch).arg(hiddenEpoch).arg(sourceRuntime->surfacePreviewEpoch)
+                .arg(requestsWhileRepeating).arg(discardedAfterHide).arg(hiddenPlanes),
+            feature && requestsWhileRepeating == 2 && oldEpoch < latestEpoch && latestEpoch < hiddenEpoch
+                && hideStatus == "Succeeded" && sourceRuntime->surfaceSliceExplicitlyHidden && discardedAfterHide > 0
+                && sourceRuntime->surfacePreviewEpoch == hiddenEpoch && !sourceRuntime->surfacePreviewBusy
+                && !sourceRuntime->surfacePreviewDisplayed && !sourceRuntime->surfaceContourFramePending
+                && !sourceRuntime->surfaceContourRequested && hiddenPlanes == 0);
+        ShowPage(QStringLiteral("display"));
+        const auto enableStatus = setSliceAndWait(true);
+        QString error;
+        const auto originalKey = QString::fromStdString(m_sessionManager.GetActiveKey());
+        auto* const other = CreateRuntime(QStringLiteral("surface-preview-other"), &error);
+        const int sends = sourceRuntime->surfacePreviewSendCount;
+        const auto discardedBeforeSwitch = m_discardedSurfacePreviewCompletions;
+        ShowPage(QStringLiteral("surface"));
+        const auto sourceEpoch = sourceRuntime->surfacePreviewEpoch;
+        const bool sourcePending = sourceRuntime->surfacePreviewBusy && sourceRuntime->surfaceContourFramePending;
+        const bool switched = other && ActivateRuntime(QStringLiteral("surface-preview-other"), &error);
+        pump(250);
+        const auto discardedAfterSwitch = m_discardedSurfacePreviewCompletions - discardedBeforeSwitch;
+        const int parkedPlanes = feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : -1;
+        const bool newRuntimeClean = other && m_activeRuntime == other && !other->surfacePreviewBusy
+            && !other->surfacePreviewDisplayed && !other->surfaceContourFramePending && !other->surfaceContourRequested;
+        expect("late-contour-after-runtime-switch", "old pending request cancelled, new runtime clean",
+            QStringLiteral("enable=%1 pending=%2 switched=%3 requests=%4 old=%5 parked=%6 discarded=%7 planes=%8 otherClean=%9")
+                .arg(enableStatus).arg(sourcePending).arg(switched).arg(sourceRuntime->surfacePreviewSendCount - sends)
+                .arg(sourceEpoch).arg(sourceRuntime->surfacePreviewEpoch).arg(discardedAfterSwitch).arg(parkedPlanes).arg(newRuntimeClean)
+                + (error.isEmpty() ? QString() : QStringLiteral(" error=") + error),
+            enableStatus == "Succeeded" && !sourceRuntime->surfaceSliceExplicitlyHidden && sourcePending
+                && switched && sourceRuntime->surfacePreviewSendCount == sends + 1
+                && sourceRuntime->surfacePreviewEpoch > sourceEpoch && discardedAfterSwitch > 0
+                && !sourceRuntime->surfacePreviewBusy && !sourceRuntime->surfacePreviewDisplayed
+                && !sourceRuntime->surfaceContourFramePending && !sourceRuntime->surfaceContourRequested
+                && parkedPlanes == 0 && newRuntimeClean);
+        if (switched && !ActivateRuntime(originalKey, &error)) {
+            note("RESULT status=fail reason=runtime-restore " + error); flush(); return false;
+        }
+    }
     ShowPage(QStringLiteral("surface"));pump(900);
     const auto runFormal=[&](const QString& tag,const QString& previousMesh,const QJsonObject& overrides){
         const int countBefore=static_cast<int>(page->GetObservedState().value("surfaceResults").toArray().size());
@@ -12197,6 +11877,24 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         note(QString("FORMAL2_ISO iso=%1 shifted=%2 applied=%3")
             .arg(iso).arg(shifted).arg(secondParams.contains("initialIsoValue")?1:0));
     }
+    const auto session = GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!input) { note("RESULT status=fail reason=no-roi-source"); flush(); return false; }
+    // The box covers the source even when its axes are rotated. This forces publication of the
+    // ROI selection mesh while leaving the existing formal geometry comparisons meaningful.
+    double halfExtent = 1.0;
+    for (int axis = 0; axis < 3; ++axis) halfExtent += input->dims[axis] * input->spacing[axis];
+    RoiPrimitive box;
+    box.shape = RoiShape::Box;
+    box.localToSource = {halfExtent, 0, 0, input->origin[0],
+        0, halfExtent, 0, input->origin[1], 0, 0, halfExtent, input->origin[2], 0, 0, 0, 1};
+    RoiRequest roiRequest;
+    roiRequest.action = RoiAction::Create;
+    roiRequest.metadata.name = "surface-sibling-regression";
+    roiRequest.definition = {input->dataRevision, {{RoiNodeKind::Primitive, box}}};
+    const auto roi = session->SetRoi(roiRequest);
+    if (!roi.roi) { note("RESULT status=fail reason=no-regression-roi"); flush(); return false; }
+    secondParams["analysisRoi"] = GetRefText(roi.roi->revision);
     const bool second=runFormal(QStringLiteral("formal2"),mesh1,secondParams);
     pump(1200);
     if(!second){note("RESULT status=fail reason=surface2");flush();return false;}
@@ -12229,10 +11927,28 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         meshes.removeDuplicates();
         return meshes;
     };
-    const auto widgetState=[&](const QString& id){
-        auto* widget=findChild<QWidget*>(id);
-        if(!widget)return QStringList{QStringLiteral("missing"),QString()};
-        return QStringList{widget->isEnabled()?QStringLiteral("enabled"):QStringLiteral("disabled"),widget->toolTip()};
+    const auto widgetState = [&](const QString& id) {
+        const auto ownerPage = id.startsWith(QStringLiteral("layer-surface-"))
+            ? QStringLiteral("display") : QStringLiteral("surface");
+        const auto* pageRoot = GetPageForRuntime(m_activeRuntime, ownerPage);
+        const auto* widget = pageRoot ? pageRoot->findChild<QWidget*>(id) : nullptr;
+        if (id == QStringLiteral("surface-visible")) {
+            const auto* global = findChild<QWidget*>(id);
+            QString globalOwner = QStringLiteral("missing");
+            for (auto* candidate : m_sessionManager.GetRuntimes()) {
+                const auto* candidatePage = GetPageForRuntime(candidate, ownerPage);
+                if (global && candidatePage && candidatePage->isAncestorOf(global)) {
+                    globalOwner = m_runtimeKeys.value(candidate);
+                    break;
+                }
+            }
+            note(QStringLiteral("CONTROL_OWNER id=%1 active=%2 globalOwner=%3 same=%4 activeEnabled=%5 globalEnabled=%6")
+                .arg(id, QString::fromStdString(m_sessionManager.GetActiveKey()), globalOwner)
+                .arg(widget && widget == global).arg(widget && widget->isEnabled()).arg(global && global->isEnabled()));
+        }
+        if (!widget || m_activeRuntime != sourceRuntime || ActivePage() != pageWidget)
+            return QStringList{QStringLiteral("missing-active-control"), QString()};
+        return QStringList{widget->isEnabled() ? QStringLiteral("enabled") : QStringLiteral("disabled"), widget->toolTip()};
     };
     const auto labelText=[&]{
         auto* label=pageWidget->findChild<QLabel*>(QStringLiteral("surface-result-state"));
@@ -12303,6 +12019,51 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     }
     expect("current-item",QStringLiteral("found"),currentIds.join('|'),
         std::any_of(currentIds.cbegin(),currentIds.cend(),[&](const QString& id){return findTreeItem(id)!=nullptr;}));
+    {
+        auto* history = findTreeItem(QStringLiteral("published:") + historyMesh);
+        auto* current = findTreeItem(QStringLiteral("published:") + activeMesh);
+        const auto nodeData = [](QTreeWidgetItem* item) {
+            return item ? item->data(0, Qt::UserRole).toJsonObject() : QJsonObject{};
+        };
+        const auto oldNode = nodeData(history);
+        const auto newNode = nodeData(current);
+        expect("formal-siblings", "same parent, checkable, same menu", "workbench tree",
+            history && current && history->parent() && history->parent() == current->parent()
+                && history->flags().testFlag(Qt::ItemIsUserCheckable)
+                && current->flags().testFlag(Qt::ItemIsUserCheckable)
+                && history->checkState(0) == Qt::Checked && current->checkState(0) == Qt::Checked
+                && oldNode["actions"].toArray() == newNode["actions"].toArray()
+                && oldNode["patches"].toObject()["Visibility"].toObject()["generation"] == historyGeneration
+                && newNode["patches"].toObject()["Visibility"].toObject()["generation"] == activeGeneration);
+        const auto selectionMesh = state2.value("selectionMesh").toString();
+        bool selectionTagged = false;
+        for (const auto& value : GetRuntime().workflow.getPublishedGraph()["nodes"].toArray()) {
+            const auto node = value.toObject();
+            if (node["ref"] == selectionMesh)
+                selectionTagged = node["isSurfaceSelectionMesh"].toBool() && !node.contains("surfaceOrdinal");
+        }
+        expect("internal-selection-mesh-filter", "graph only", selectionMesh,
+            !selectionMesh.isEmpty() && selectionTagged
+                && !findTreeItem(QStringLiteral("published:") + selectionMesh));
+        expect("both-meshes-displayed", "both", displayedSurfaceMeshes().join('|'),
+            displayedSurfaceMeshes().contains(historyMesh) && displayedSurfaceMeshes().contains(activeMesh));
+        if (history) history->setCheckState(0, Qt::Unchecked);
+        pump(600);
+        page->Observe(false);
+        const auto checkState = [&](const QString& mesh) {
+            const auto* item = findTreeItem(QStringLiteral("published:") + mesh);
+            return item ? item->checkState(0) : Qt::PartiallyChecked;
+        };
+        expect("hide-history-only", activeMesh, displayedSurfaceMeshes().join('|'),
+            !displayedSurfaceMeshes().contains(historyMesh) && displayedSurfaceMeshes().contains(activeMesh)
+                && checkState(historyMesh) == Qt::Unchecked && checkState(activeMesh) == Qt::Checked);
+        if (auto* historyNode = findTreeItem(QStringLiteral("published:") + historyMesh))
+            historyNode->setCheckState(0, Qt::Checked);
+        pump(600);
+        expect("restore-history-only", "both", displayedSurfaceMeshes().join('|'),
+            displayedSurfaceMeshes().contains(historyMesh) && displayedSurfaceMeshes().contains(activeMesh)
+                && checkState(historyMesh) == Qt::Checked && checkState(activeMesh) == Qt::Checked);
+    }
     const auto savedSource=pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"));
     const auto savedComponents=pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"));
     note(QString("SAVED source=%1 components=%2 activeGeneration=%3 activeMesh=%4")
@@ -12318,9 +12079,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         labelText()==QStringLiteral("历史表面（只读）"));
     for(const auto& id:{QStringLiteral("surface-visible"),QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")}){
         const auto state=widgetState(id);
-        expect(id+QStringLiteral("-enabled"),QStringLiteral("disabled"),state.value(0),state.value(0)==QStringLiteral("disabled"));
-        const auto reason=state.value(1);
-        expect(id+QStringLiteral("-reason"),QStringLiteral("non-empty"),reason.isEmpty()?QStringLiteral("<empty>"):reason,!reason.isEmpty());
+        expect(id+QStringLiteral("-enabled"),QStringLiteral("enabled"),state.value(0),state.value(0)==QStringLiteral("enabled"));
     }
     for(const auto& id:{QStringLiteral("surface-iso"),QStringLiteral("surface-low"),
         QStringLiteral("surface-high"),QStringLiteral("surface-minimum"),QStringLiteral("surface-region")}){
@@ -12360,8 +12119,31 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             .arg(page->GetObservedState().value("selectedIsActive").toBool()?1:0),activeSelected);
     const auto restoredState=page->GetObservedState();
     expect("active-label",QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
-    expect("surface-visible-restored",QStringLiteral("enabled"),widgetState(QStringLiteral("surface-visible")).value(0),
-        widgetState(QStringLiteral("surface-visible")).value(0)==QStringLiteral("enabled"));
+    const auto restoredVisibility = widgetState(QStringLiteral("surface-visible")).value(0);
+    expect("surface-visible-restored", QStringLiteral("enabled"), restoredVisibility,
+        restoredVisibility == QStringLiteral("enabled"));
+    {
+        const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+            GetTestFeature("surface-determination"));
+        const auto sliceStatus = setSliceAndWait(false);
+        const auto hideStatus = waitForSurfaceControl(page->SendAction("Visibility", {{"isVisible", false}}));
+        const auto requestCount = sourceRuntime->surfacePreviewSendCount;
+        for (int round = 0; round < 3; ++round) {
+            ShowPage(QStringLiteral("display"));
+            ShowPage(QStringLiteral("surface"));
+            SetActiveView(round + 1);
+            pump(1100);
+        }
+        expect("hidden-surface-page-reentry", "no automatic request or contour",
+            QStringLiteral("slice=%1 visibility=%2 requests=%3").arg(sliceStatus, hideStatus)
+                .arg(sourceRuntime->surfacePreviewSendCount - requestCount),
+            sliceStatus == "Succeeded" && hideStatus == "Succeeded"
+                && feature && feature->GetSurfaceSnapshot() && feature->GetContourPreviewPlaneCount() == 0
+                && GetRuntime().surfacePreviewSendCount == requestCount);
+        page->SendAction("SetSliceVisible", {{"layerVisible", true}});
+        page->SendAction("Visibility", {{"isVisible", true}});
+        pump(400);
+    }
     expect("source-restored",savedSource,pageWidget->GetModesCheckedValue(QStringLiteral("surface-source")),
         pageWidget->GetModesCheckedValue(QStringLiteral("surface-source"))==savedSource);
     expect("components-restored",savedComponents,pageWidget->GetModesCheckedValue(QStringLiteral("surface-components")),
@@ -12479,6 +12261,132 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         expect(QStringLiteral("round%1-active-mesh").arg(round),activeMesh,page->GetObservedState().value("mesh").toString(),
             page->GetObservedState().value("mesh").toString()==activeMesh);
     }
+    // Drive the same exact-generation deletion used by the tree, including a graph-level rejection.
+    if (historyGeneration.isEmpty() || currentGeneration.isEmpty() || historyMesh.isEmpty() || activeMesh.isEmpty()) {
+        note("RESULT status=fail reason=missing-retirement-fixture");
+        flush();
+        return false;
+    }
+    {
+        const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+            GetTestFeature("surface-determination"));
+        const auto a = GetRef(historyGeneration);
+        const auto b = GetRef(currentGeneration);
+        const auto meshA = GetRef(historyMesh);
+        const auto meshB = GetRef(activeMesh);
+        const auto aBefore = feature ? feature->GetSurfaceSnapshot(a) : nullptr;
+        const auto bBefore = feature ? feature->GetSurfaceSnapshot(b) : nullptr;
+        const auto highlightAndWait = [&](const QString& generation) {
+            const auto id = page->SendAction("HighlightObject", {{"generation", generation}, {"objectIndex", "0"}});
+            QElapsedTimer wait;
+            wait.start();
+            auto record = page->GetRecord(id);
+            while (!record["isTerminal"].toBool() && wait.elapsed() < 5000) {
+                pump(20);
+                record = page->GetRecord(id);
+            }
+            return record["isTerminal"].toBool() ? record["status"].toString() : QStringLiteral("pending");
+        };
+        const auto objectDisplay = [&](const DataRevisionRef mesh) -> std::optional<FeatureOperationId> {
+            const auto surfaceSession = GetSession();
+            if (!surfaceSession) return {};
+            for (const auto& scene : surfaceSession->GetSceneViewStates())
+                for (const auto& display : scene.displays)
+                    if (display.localId == "surface-object" && display.data == mesh) return display.operation;
+            return {};
+        };
+        const auto setVisible = [&](const QString& generation, bool visible) {
+            return waitForSurfaceControl(page->SendAction("Visibility", {{"generation", generation}, {"isVisible", visible}}));
+        };
+        const auto setLayer = [&](const QString& action, const QString& generation, bool visible) {
+            return waitForSurfaceControl(page->SendAction(action, {{"generation", generation}, {"layerVisible", visible}}));
+        };
+        const auto adoptedA = highlightAndWait(historyGeneration);
+        const auto highlightA = objectDisplay(meshA);
+        const auto beforeA = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+        const auto b3d = setLayer("Set3DVisible", currentGeneration, false);
+        const auto bSlice = setLayer("SetSliceVisible", currentGeneration, false);
+        const auto hiddenB = setVisible(currentGeneration, false);
+        pump(250);
+        const auto afterA = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+        expect("focused-hide-preserves-sibling-highlight", "same A role and layers after hiding B",
+            QStringLiteral("adopted=%1 b3d=%2 bSlice=%3 bHide=%4 sameHighlight=%5")
+                .arg(adoptedA, b3d, bSlice, hiddenB).arg(highlightA && objectDisplay(meshA) == highlightA),
+            adoptedA == "Succeeded" && b3d == "Succeeded" && bSlice == "Succeeded" && hiddenB == "Succeeded"
+                && highlightA && objectDisplay(meshA) == highlightA && beforeA && afterA
+                && beforeA->isVisible && afterA->isVisible && beforeA->is3DVisible == afterA->is3DVisible
+                && beforeA->isSliceVisible == afterA->isSliceVisible && !displayedSurfaceMeshes().contains(activeMesh));
+
+        const auto shownB = setVisible(currentGeneration, true);
+        const auto restored3d = setLayer("Set3DVisible", currentGeneration, true);
+        const auto restoredSlice = setLayer("SetSliceVisible", currentGeneration, true);
+        const auto hiddenA = setVisible(historyGeneration, false);
+        pump(250);
+        const auto hiddenState = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+        expect("sibling-hide-clears-own-highlight", "A formal and object roles removed, B visible",
+            QStringLiteral("bShow=%1 b3d=%2 bSlice=%3 aHide=%4 aObject=%5")
+                .arg(shownB, restored3d, restoredSlice, hiddenA).arg(bool(objectDisplay(meshA))),
+            shownB == "Succeeded" && restored3d == "Succeeded" && restoredSlice == "Succeeded"
+                && hiddenA == "Succeeded" && hiddenState && !hiddenState->isVisible && !objectDisplay(meshA)
+                && displayedSurfaceMeshes().contains(activeMesh) && !displayedSurfaceMeshes().contains(historyMesh));
+        const auto shownA = setVisible(historyGeneration, true);
+        const auto aLayerChange = page->SendAction("Set3DVisible",
+            {{"generation", historyGeneration}, {"layerVisible", false}});
+        const auto highlightStatus = highlightAndWait(currentGeneration);
+        const auto targetHighlighted = [&] { return bool(objectDisplay(meshB)); };
+        expect("delete-target-adopts-object-highlight", "Succeeded with object display", highlightStatus,
+            highlightStatus == "Succeeded" && targetHighlighted());
+        auto& workflow = GetRuntime().workflow;
+        const std::string consumer = "probe.surface.retirement.consumer";
+        const bool retainedB = workflow.setResultRetained
+            && workflow.setResultRetained(meshB, true).status == DataCommitStatus::Succeeded;
+        const bool blocker = workflow.restoreResultBinding
+            && workflow.restoreResultBinding(consumer, b).status == DataCommitStatus::Succeeded;
+        const auto* activeNode = findTreeItem(QStringLiteral("published:") + activeMesh);
+        const auto target = activeNode ? activeNode->data(0, Qt::UserRole).toJsonObject()
+            .value("patches").toObject().value("UnloadResult").toObject() : QJsonObject{};
+        const auto preservesA = [&] {
+            const auto visible = feature ? feature->GetGenerationVisibility(a) : std::nullopt;
+            return aBefore && feature->GetSurfaceSnapshot(a) == aBefore
+                && workflow.getResultRetained && workflow.getResultRetained(meshA)
+                && visible && visible->isVisible && visible->is3DVisible == false && visible->isSliceVisible == true
+                && displayedSurfaceMeshes().contains(historyMesh);
+        };
+        const bool refused = blocker && !target.isEmpty()
+            && !DeleteSurfaceGeneration(page, target, QStringLiteral("published:") + activeMesh, true);
+        pump(300);
+        expect("delete-active-rejection-preserves-siblings", "both revisions and layer settings unchanged",
+            displayedSurfaceMeshes().join('|'),
+            retainedB && refused && preservesA() && bBefore && feature->GetSurfaceSnapshot() == bBefore
+                && workflow.getResultRetained && workflow.getResultRetained(meshB)
+                && displayedSurfaceMeshes().contains(activeMesh)
+                && shownA == "Succeeded" && page->GetRecord(aLayerChange)["status"] == "Succeeded");
+        expect("delete-target-rejection-restores-highlight", "same object display survives rejection",
+            targetHighlighted() ? QStringLiteral("displayed") : QStringLiteral("absent"),
+            highlightStatus == "Succeeded" && refused && targetHighlighted());
+        const bool removedBlocker = blocker
+            && workflow.restoreResultBinding(consumer, {}).status == DataCommitStatus::Succeeded;
+        const bool deleted = removedBlocker
+            && DeleteSurfaceGeneration(page, target, QStringLiteral("published:") + activeMesh, true);
+        pump(400);
+        expect("delete-active-keeps-historical-sibling", "only A stays published and displayed",
+            displayedSurfaceMeshes().join('|'),
+            deleted && preservesA() && !feature->GetSurfaceSnapshot()
+                && !feature->GetSurfaceSnapshot(b) && !displayedSurfaceMeshes().contains(activeMesh));
+        expect("delete-target-success-clears-highlight", "retired target has no object display",
+            targetHighlighted() ? QStringLiteral("displayed") : QStringLiteral("absent"),
+            deleted && !targetHighlighted());
+        page->Observe(false);
+        const auto observed = page->GetObservedState();
+        const QJsonObject historicalTarget{{"generation", historyGeneration}};
+        const auto copy = GetActionRequirement("Surface", "CopyIsoToGap", observed, true, historicalTarget);
+        const auto alignment = GetActionRequirement("Surface", "OpenAlignment", observed, true, historicalTarget);
+        const auto missing = GetActionRequirement("Surface", "OpenAlignment", observed, true,
+            QJsonObject{{"generation", currentGeneration}});
+        expect("history-menu-without-active", "A accepted and deleted B rejected", copy + alignment,
+            deleted && observed["activeGeneration"].toString().isEmpty()
+                && copy.isEmpty() && alignment.isEmpty() && !missing.isEmpty());
+    }
     // 五态完整列明：历史/当前已实际覆盖；其余逐项 GAP，不用笼统三条代替。
     note("STATE no-input covered=0 GAP residual=no-input reason=探针在已载入数据后运行，未构造无输入会话");
     note("STATE no-formal covered=0 GAP residual=no-formal reason=需无正式结果的独立会话或删除后状态");
@@ -12490,7 +12398,6 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     gap(QStringLiteral("same-generation-param-mutation"),QStringLiteral("无测试钩子可在同一 generation 下外部改写参数快照"));
     gap(QStringLiteral("savedActive-empty"),QStringLiteral("需注入合成状态；UI 路径下保存值总已存在"));
     gap(QStringLiteral("currentParams-missing"),QStringLiteral("需注入缺失 selectedParameters 的合成状态"));
-    gap(QStringLiteral("active-retirement"),QStringLiteral("保留首条结果后 active 不会被退役；释放 active 需外部 Release 且会改变显示"));
     note(QString("RESULT status=%1 retained=%2 results=%3").arg(pass?QStringLiteral("pass"):QStringLiteral("fail"))
         .arg(retained?1:0).arg(resultCount));
     const bool logOk=flush();
@@ -16861,6 +16768,27 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         // 关闭/析构期页面已按 m_pages 顺序删除，晚到的终态回调会触碰已删除的 m_resultsPage；
         // 关闭后不再更新测试窗口 UI（记录与日志仍由各自容器保留），避免退出期 UAF。
         if (m_isClosing) return;
+        const auto status = record["status"].toString();
+        if (record["module"] == "Surface" && record["isTerminal"].toBool() && status == "Succeeded") {
+            const auto action = record["action"].toString();
+            const auto params = record["parameters"].toObject();
+            bool visibilityChanged = false;
+            if (action == "Visibility" && params["isVisible"].isBool()) {
+                runtime.surfaceVisibilityExplicitlyHidden = !params["isVisible"].toBool();
+                visibilityChanged = true;
+            }
+            if (action == "SetSliceVisible" || (action == "Visibility" && params["isSliceVisible"].isBool())) {
+                const auto visible = action == "Visibility" ? params["isSliceVisible"]
+                    : params.contains("layerVisible") ? params["layerVisible"] : params["isVisible"];
+                runtime.surfaceSliceExplicitlyHidden = !visible.toBool();
+                visibilityChanged = true;
+            }
+            if (visibilityChanged && (runtime.surfaceVisibilityExplicitlyHidden || runtime.surfaceSliceExplicitlyHidden)) {
+                runtime.surfacePreviewRestart = false;
+                if (runtime.surfacePreviewDebounce) runtime.surfacePreviewDebounce->stop();
+                if (&runtime == m_activeRuntime) ClearSurfacePreviewDisplay();
+            }
+        }
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         m_responseStep=record["module"].toString()+"."+record["action"].toString();
         m_responseOperation=record["operationId"].toString();
@@ -16869,12 +16797,10 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         if(record["module"].toString()==QStringLiteral("Surface") && !record["isTerminal"].toBool()
             && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
                 || record["action"].toString()==QStringLiteral("Determine"))){
-            GetRuntime().surfacePreviewRestart=false;
-            if(GetRuntime().surfacePreviewDebounce)GetRuntime().surfacePreviewDebounce->stop();
+            ClearSurfacePreviewDisplay();
         }
         if(qApp->property("measureUiResponsiveness").toBool()&&!record["isTerminal"].toBool()){std::fprintf(stdout,"UI_PHASE operation=%s phase=%s\n",m_responseOperation.toUtf8().constData(),m_responseStep.toUtf8().constData());std::fflush(stdout);}
         AppendLog(GetFlowText(record),GetModuleText(record["module"].toString()));
-        const auto status = record["status"].toString();
         // 正式结果落地后立即丢弃轮廓预览，正式显示接管；预览不得残留。
         if(record["module"].toString()==QStringLiteral("Surface") && record["isTerminal"].toBool()
             && (record["action"].toString()==QStringLiteral("GlobalAutomatic")
@@ -17009,7 +16935,9 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         MaybeRequestContourForSliceChange();
         if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
                 GetTestFeature("surface-determination"))) {
-            GetRuntime().surfacePreviewDisplayed = feature->GetHasContourPreview()
+            const bool ownsContour = runtime.surfaceContourRequested
+                && IsCurrentSurfacePreview(&runtime, runtime.surfacePreviewEpoch);
+            runtime.surfacePreviewDisplayed = (ownsContour && feature->GetHasContourPreview())
                 || feature->GetPreviewSnapshot() != nullptr;
         }
         QueueObserve();
@@ -17024,14 +16952,8 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
-        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
-                GetTestFeature("surface-determination"))) {
-            if (feature->GetHasContourPreview()) GetRuntime().surfacePreviewDisplayed = true;
-        }
-        if (GetRuntime().surfaceContourFramePending) {
-            std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
-            GetRuntime().surfaceContourFramePending = false;
-        }
+        // The token-bound contour poll owns completion. A frame from another view
+        // may finish before the current contour is attached.
         UpdateMeasurements();
         QueueObserve();
     };
@@ -17077,7 +16999,7 @@ void SetSurfaceWidgetsEnabled(QWidget* root,const QStringList& prefixes,bool ena
     }
 }
 // I-16 阶段 A：正式结果选择器/标签与只读启停。选择身份用 dataRevision；历史选择不切 active 显示。
-void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObject& state)
+void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, const QJsonObject& state)
 {
     if(!page)return;
     const bool busy=state.value("isBusy").toBool();
@@ -17086,7 +17008,7 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
     const bool selectedActive=state.value("selectedIsActive").toBool();
     const bool hasActive=!state.value("activeGeneration").toString().isEmpty();
     const bool stale=state.value("selectedIsStale").toBool();
-    const bool displayReady=hasFormal&&selectedActive&&!stale&&!busy;
+    const bool displayReady=hasFormal&&!stale&&!busy;
     const bool paramsReady=hasInput&&!busy&&!stale&&(!hasFormal||selectedActive);
     const bool readReady=hasFormal&&!busy;
     // I-16 树点击：下拉框已移除，选择入口只在 workbenchObjects 表面节点。
@@ -17170,12 +17092,17 @@ void SyncSurfaceResultControls(QWidget* root,PrototypePage* page,const QJsonObje
         page->setProperty("surfaceSavedActiveGeneration",QString());
         page->setProperty("surfaceHistoricalGeneration",QString());
     }
-    const QString displayReason=busy?QStringLiteral("表面计算进行中")
-        :(!hasFormal?QStringLiteral("当前没有正式表面")
-        :(stale?QStringLiteral("源输入已变化，旧表面只读"):QStringLiteral("历史表面为只读，不能切换显示")));
+    const QString displayReason = busy ? QStringLiteral("表面计算进行中")
+        : !hasFormal ? QStringLiteral("当前没有正式表面") : QStringLiteral("源输入已变化，旧表面只读");
+    if (hasFormal) {
+        page->ApplyReadOnlyModelValue(QStringLiteral("surface-visible"), state.value("selectedVisible"));
+        if (display) {
+            display->ApplyReadOnlyModelValue(QStringLiteral("layer-surface-3d"), state.value("selected3DVisible"));
+            display->ApplyReadOnlyModelValue(QStringLiteral("layer-surface-slice"), state.value("selectedSliceVisible"));
+        }
+    }
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-visible")},displayReady,displayReason);
-    // 两个显示图层控件位于显示页；历史/无正式结果时同样禁用并给原因，防止误切 active。
-    SetSurfaceWidgetsEnabled(root,{QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")},displayReady,displayReason);
+    SetSurfaceWidgetsEnabled(display,{QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")},displayReady,displayReason);
     const QString paramsReason=busy?QStringLiteral("表面计算进行中")
         :(stale?QStringLiteral("源输入已变化，参数仅可查看"):QStringLiteral("历史表面参数只读"));
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),
@@ -17228,50 +17155,17 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
         return false;
     };
     if(state.value("isBusy").toBool())return blocked(QStringLiteral("表面计算进行中，暂不能切换历史表面"));
+    if (!nodeId.startsWith(QStringLiteral("surface:")) && !nodeId.startsWith(QStringLiteral("published:")))
+        return false;
     QString generation;
-    if(nodeId.startsWith(QStringLiteral("surface:"))){
-        // 模块目录的当前表面节点：只有仍是 active mesh 时才回到 active，避免旧节点误切。
-        if(active.isEmpty())return false;
-        if(ref!=state.value("mesh").toString())return false;
-        generation=active;
-    }else if(nodeId.startsWith(QStringLiteral("published:"))){
-        const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
-        QSet<QString> generations;
-        QHash<QString,QString> meshTypes,meshToGeneration;
-        QSet<QString> ambiguousMeshes;
-        for(const auto value:graph["nodes"].toArray()){
-            const auto node=value.toObject();
-            if(node["type"].toString()==QStringLiteral("org.mvvcvtk.surface-mesh"))meshTypes.insert(node["ref"].toString(),node["type"].toString());
-            if(node["type"].toString()==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
-                generations.insert(node["ref"].toString());
-        }
-        for(const auto value:graph["nodes"].toArray()){
-            const auto node=value.toObject();
-            if(node["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-determination.generation"))continue;
-            for(const auto parent:node["parents"].toArray()){
-                const auto parentRef=parent.toString();
-                if(!meshTypes.contains(parentRef))continue;
-                if(meshToGeneration.contains(parentRef)&&meshToGeneration.value(parentRef)!=node["ref"].toString())
-                    ambiguousMeshes.insert(parentRef);
-                else
-                    meshToGeneration.insert(parentRef,node["ref"].toString());
-            }
-        }
-        // sourceDatasetId 已在选择上下文按活动源过滤；这里再用精确 revision 文本消歧。
-        if(generations.contains(ref))generation=ref;
-        else if(ambiguousMeshes.contains(ref))return blocked(QStringLiteral("表面网格节点对应多个历史代，无法唯一确定"));
-        else if(meshToGeneration.contains(ref))generation=meshToGeneration.value(ref);
-        else return false; // 非表面 published 节点不触发选择。
-        // 跨源/源已变化的历史不允许切换显示。
-        for(const auto value:state.value("surfaceResults").toArray()){
-            const auto item=value.toObject();
-            if(item.value("generation").toString()!=generation)continue;
-            if(item.value("isStale").toBool()){
-                return blocked(QStringLiteral("源输入已变化，历史表面只读，不能切换显示"));
-            }
-            break;
-        }
-    }else return false;
+    for (const auto& value : state.value("surfaceResults").toArray()) {
+        const auto result = value.toObject();
+        if (ref != result["treeRef"].toString() && ref != result["generation"].toString()) continue;
+        if (result["isStale"].toBool())
+            return blocked(QStringLiteral("源输入已变化，历史表面只读，不能切换显示"));
+        generation = result["generation"].toString();
+        break;
+    }
     if(generation.isEmpty())return false;
     // L3-8：先切换产品显示代（3D/2D 同代），再改读取目标；显示不可用时给 reason 且不下发选择。
     auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(GetTestFeature("surface-determination"));
@@ -17394,7 +17288,8 @@ void TestWindow::BuildRuntimePages()
             };
             prototype->onSurface3DVisible=[this](bool visible){
                 if(auto* surface=GetModule("Surface"))
-                    surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible}},
+                    surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible},
+                        {"generation",surface->GetObservedState().value("selectedGeneration")}},
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface3d visible="<<visible
                                      <<" status="<<status.toStdString()
@@ -17403,7 +17298,8 @@ void TestWindow::BuildRuntimePages()
             };
             prototype->onSurfaceSliceVisible=[this](bool visible){
                 if(auto* surface=GetModule("Surface"))
-                    surface->SendAction("SetSliceVisible",{{"isVisible",true},{"layerVisible",visible}},
+                    surface->SendAction("SetSliceVisible",{{"isVisible",true},{"layerVisible",visible},
+                        {"generation",surface->GetObservedState().value("selectedGeneration")}},
                         [visible](const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface-slice visible="<<visible
                                      <<" status="<<status.toStdString()
@@ -17413,14 +17309,15 @@ void TestWindow::BuildRuntimePages()
             GetRuntime().pageById.insert(pageId,prototype);
             if(pageId==QStringLiteral("surface")){
                 QPointer<PrototypePage> surfacePage(prototype);
-                page->onStateChanged=[this,surfacePage](const QJsonObject& state){
-                    if(surfacePage){
+                auto* const runtime = m_activeRuntime;
+                page->onStateChanged = [this, surfacePage, runtime](const QJsonObject& state) {
+                    if (!surfacePage) return;
+                    if (runtime == m_activeRuntime
+                        && (!m_sessionManager.GetIsEnabled() || runtime == m_sessionManager.GetActive()))
                         SyncSurfaceDisplayTracking(state);
-                        SyncSurfaceResultControls(this,surfacePage,state);
-                    }
+                    SyncSurfaceResultControls(surfacePage, GetPageForRuntime(runtime, "display"), state);
                 };
-                SyncSurfaceDisplayTracking(page->GetObservedState());
-                SyncSurfaceResultControls(this,prototype,page->GetObservedState());
+                page->onStateChanged(page->GetObservedState());
             }
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
@@ -17617,7 +17514,7 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
         }
     }
     if(previous){
-        if(previous->surfacePreviewDebounce)previous->surfacePreviewDebounce->stop();
+        LeaveSurfaceMode();
         if(auto* page=ActivePage())previous->lastPageId=page->GetPageId();
     }
     markActivateStage(QStringLiteral("invalidate"));
@@ -17632,6 +17529,8 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     logViewDiagnostics("after",target);
     markActivateStage(QStringLiteral("bindWindow"));
     RefreshActiveRuntimeUi();
+    if (auto* page = ActivePage(); page && page->GetPageId() == QStringLiteral("surface"))
+        EnterSurfaceMode();
     markActivateStage(QStringLiteral("refresh"));
     target->pump.SendUpdates();
     markActivateStage(QStringLiteral("sendUpdates"));

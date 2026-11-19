@@ -1094,7 +1094,7 @@ std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& pa
         return id;
     }
     const auto& entry = m_entries.at(name);
-    auto reason = GetActionRequirement(m_name, name, m_observed, session->GetImageDescriptor().has_value());
+    auto reason = GetActionRequirement(m_name, name, m_observed, session->GetImageDescriptor().has_value(), params);
     try { if (reason.isEmpty() && validateAction) reason = validateAction(name, params); }
     catch (const std::exception& error) { SetComplete(id, "InvalidInput", {{"message", QString::fromUtf8(error.what())}}); return id; }
     if (!reason.isEmpty()) { SetComplete(id, "Rejected", {{"message", reason}}); return id; }
@@ -1174,6 +1174,7 @@ void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObje
     const auto found=m_completions.find(id);
     if(found!=m_completions.end()) {
         auto complete=std::move(found->second); m_completions.erase(found);
+        // The receiver owns delivery; consumers with replaceable requests validate their epoch hereafter.
         QMetaObject::invokeMethod(this,[complete=std::move(complete),status,result]{complete(status,result);},Qt::QueuedConnection);
     }
 }

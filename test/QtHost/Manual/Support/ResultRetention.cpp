@@ -101,14 +101,15 @@ DataCommitResult ResultRetention::UnloadResult(DataRevisionRef ref)
 DataCommitResult ResultRetention::RestoreBinding(const std::string& name, DataRevisionRef target)
 {
     if(!m_data)return {};
-    if(name.empty() || !GetDataRevisionRefValid(target)) {
+    if (name.empty() || (!GetDataRevisionRefValid(target) && target != DataRevisionRef{})) {
         DataCommitResult result; result.message="恢复绑定参数无效"; return result;
     }
     const auto graph=m_data->GetDataGraph();
     const auto binding=m_data->GetDataBinding(graph,name);
     DataTransaction transaction;
     transaction.bindings.push_back({name,binding?binding->revision:0,true,
-        binding?binding->target:std::optional<DataRevisionRef>{},target});
+        binding?binding->target:std::optional<DataRevisionRef>{},
+        GetDataRevisionRefValid(target) ? std::optional<DataRevisionRef>{target} : std::nullopt});
     return m_data->SetDataCommit(std::move(transaction));
 }
 QJsonObject ResultRetention::GetRevisionLifetime(DataRevisionRef ref) const

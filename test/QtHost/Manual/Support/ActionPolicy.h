@@ -2,4 +2,5 @@
 #pragma once
 #include <QString>
 #include <QJsonObject>
-namespace Manual { QString GetActionRequirement(const QString&, const QString&, const QJsonObject&, bool); }
+namespace Manual { QString GetActionRequirement(const QString&, const QString&, const QJsonObject&, bool,
+    const QJsonObject& parameters = {}); }

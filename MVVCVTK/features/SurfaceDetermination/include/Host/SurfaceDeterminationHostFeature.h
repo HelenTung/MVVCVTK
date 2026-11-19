@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 class SurfaceDeterminationHostFeature final : public HostFeature {
 public:
@@ -32,6 +33,11 @@ public:
         SurfaceDeterminationRequest request,
         SurfaceDeterminationCallback onComplete = nullptr);
     SurfaceDeterminationState GetState() const;
+    // 在 Host owner 线程读取指定正式代的图层状态。未挂接的正式代报告隐藏。
+    std::optional<SurfaceVisibilityRequest> GetGenerationVisibility(DataRevisionRef generation) const;
+    // Owner thread. Atomically retires one generation's scope and its checked retention bindings.
+    DataCommitResult RetireGeneration(DataRevisionRef generation, DataRevisionRef mesh,
+        const std::vector<DataBinding>& retained = {});
     std::shared_ptr<const SurfaceGenerationSnapshot>
         GetSurfaceSnapshot() const;
     std::shared_ptr<const SurfaceGenerationSnapshot>
