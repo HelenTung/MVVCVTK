@@ -36,6 +36,11 @@ public:
     QJsonObject partEditContext;
     // 仅识别用户的展示命令；不把 Host 内部展示提交误认成用户改动。
     std::uint64_t primaryPresentationCommand = 0;
+    struct OpacityIntent {
+        std::uint64_t operation = 0;
+        DataRevisionRef source;
+    };
+    OpacityIntent primaryOpacityIntent;
     bool StartOperation(std::uint64_t id, TestPolicy policy, bool exitTools, const QString& module = {});
     void SetComplete(std::uint64_t id);
     void Stop() { m_isClosing = true; }

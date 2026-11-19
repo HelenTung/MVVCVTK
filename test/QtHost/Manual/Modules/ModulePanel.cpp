@@ -1297,6 +1297,18 @@ void ModulePanel::SetAdmission(std::uint64_t id, bool accepted, QJsonObject raw)
     m_context.records.SetAdmission(id, raw);
     const auto record = m_context.records.GetRecord(id);
     if (!accepted && !record["isTerminal"].toBool()) SetComplete(id, "Rejected", raw);
+    if (accepted && m_name == "View") {
+        const auto action = record.value("action").toString();
+        const auto params = record.value("parameters").toObject();
+        const bool setsPrimaryOpacity = action == "SetVolumeVisible" || action == "SetContentVisible"
+            || (action == "Set" && params.value("viewId").toString() == "primary-3d"
+                && params.value("opacity").isDouble());
+        auto& intent = m_context.workflow.primaryOpacityIntent;
+        if (setsPrimaryOpacity && id > intent.operation) {
+            if (const auto view = GetSession()->GetRenderViewState({"primary-3d"}))
+                intent = {id, view->dataRevision};
+        }
+    }
     if (accepted && m_pending.count(id) && FindAlgorithm(m_name, record["action"].toString())) {
         m_algorithmId = id;
         // 在派发栈返回后再呈现，同步终态会先清除该 id。

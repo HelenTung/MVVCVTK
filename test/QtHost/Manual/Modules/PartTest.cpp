@@ -9,8 +9,24 @@ namespace Manual {
 namespace {
 // 分割预览与原始灰度对照使用同一视图；保存用户材质，只在业务状态改变时提交请求。
 struct PartPreviewDisplay : std::enable_shared_from_this<PartPreviewDisplay> {
-    struct View { std::optional<double> savedOpacity; std::optional<bool> requested; DataRevisionRef requestedSource; bool pending = false; QString error; };
+    struct View {
+        std::optional<double> savedOpacity;
+        std::uint64_t savedOpacityIntent = 0;
+        std::optional<bool> requested;
+        DataRevisionRef requestedSource;
+        std::uint64_t requestedPreview = 0;
+        bool pending = false;
+        QString error;
+    };
     std::map<std::string, View> views;
+    std::uint64_t previewIntent = 0;
+
+    void RequestPreview(std::uint64_t id)
+    {
+        previewIntent = std::max(previewIntent, id);
+        RetryFailed();
+    }
+
     void Observe(ModulePanel* panel, bool previewEnabled)
     {
         // 计算/输入事务包含临时视图准备与恢复，自动材质更新须等该事务完成。
@@ -21,12 +37,25 @@ struct PartPreviewDisplay : std::enable_shared_from_this<PartPreviewDisplay> {
             if (view.pending) continue;
             const auto current = panel->GetSession()->GetRenderViewState({id});
             if (!current) continue;
+            const auto& explicitIntent = panel->GetContext().workflow.primaryOpacityIntent;
+            const auto opacityIntent = explicitIntent.source == current->dataRevision ? explicitIntent.operation : 0;
+            // 用户改过显隐后，退出自动预览也不能恢复此前保存的材质。
+            if (view.savedOpacity && opacityIntent > view.savedOpacityIntent) view.savedOpacity.reset();
             const bool enabled = previewEnabled && (current->viewMode == HostRenderMode::IsoSurface || current->viewMode == HostRenderMode::CompositeIsoSurface);
-            if (view.requested == enabled && view.requestedSource == current->dataRevision) continue;
-            view.requested = enabled; view.requestedSource = current->dataRevision; view.error.clear();
+            if (view.requested == enabled && view.requestedSource == current->dataRevision
+                && (!enabled || view.requestedPreview == previewIntent)) continue;
+            view.requested = enabled;
+            view.requestedSource = current->dataRevision;
+            view.requestedPreview = previewIntent;
+            view.error.clear();
             double opacity = 0;
             if (enabled) {
-                if (!view.savedOpacity) view.savedOpacity = current->material.opacity;
+                // 显示结果可能晚于标签发布。按请求先后判断，保留同源更晚的显隐操作。
+                if (opacityIntent > previewIntent) continue;
+                if (!view.savedOpacity) {
+                    view.savedOpacity = current->material.opacity;
+                    view.savedOpacityIntent = opacityIntent;
+                }
             } else {
                 if (!view.savedOpacity) continue;
                 // 用户在预览期间主动修改了材质时，保留用户的新值。
@@ -96,9 +125,9 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
         const auto admission = feature->SendRequest(std::move(request), [owner, id, preview, threshold,segmentationParameters,normalized,feature,partBatches,partBatchCounters](PartSegmentationResult result) {
             if (owner) {
                 if(result.status==PartResultStatus::Succeeded || result.status==PartResultStatus::SucceededWithDisplayFailure)*segmentationParameters=normalized;
-                if (result.status == PartResultStatus::Succeeded) preview->RetryFailed();
                 // 分割一次即一个批次；Start 会替换整个零件集，旧批次按目录身份自然隐藏。
                 if ((result.status == PartResultStatus::Succeeded || result.status == PartResultStatus::SucceededWithDisplayFailure)) {
+                    preview->RequestPreview(id);
                     if (const auto catalog = feature->GetPartSetSnapshot()) {
                         QStringList members;
                         for (const auto& part : catalog->parts) members.append(GetPartStableKey(part.binding));
@@ -122,8 +151,13 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
             [panel, feature, action, preview](auto id, const auto& params) {
                 PartSegmentationRequest request; request.action = action.second;
                 if (request.action == PartSegmentationAction::SetVisibility) request.isVisible = GetBool(params, "isVisible");
+                const bool showPreview = request.action == PartSegmentationAction::SetVisibility
+                    && request.isVisible.value_or(false);
                 const auto admission = feature->SendRequest(std::move(request));
-                if (admission.status == PartAdmissionStatus::Accepted) preview->RetryFailed();
+                if (admission.status == PartAdmissionStatus::Accepted) {
+                    if (showPreview) preview->RequestPreview(id);
+                    else preview->RetryFailed();
+                }
                 panel->SetComplete(id, admission.status == PartAdmissionStatus::Accepted ? "Accepted" : "Rejected",
                     {{"admission", static_cast<int>(admission.status)}});
             }, action.second == PartSegmentationAction::Stop ? TestPolicy::Stop : TestPolicy::Change);
@@ -208,9 +242,10 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
     });
     panel->AttachAction("Catalog", {}, [panel, feature](auto id, const auto&) { panel->SetComplete(id, "Observed", GetCatalog(*feature)); }, TestPolicy::Read);
     // 历史零件结果激活：只切换当前结果与显示，不新建/合并结果。
-    panel->AttachAction("ActivateResult", {{"resultSet", ""}}, [panel, feature](auto id, const auto& params) {
+    panel->AttachAction("ActivateResult", {{"resultSet", ""}}, [panel, feature, preview](auto id, const auto& params) {
         const auto ref = GetRef(params["resultSet"]);
-        const auto admission = feature->SendActivateResult(ref, [panel, id](PartSegmentationResult result) {
+        const auto admission = feature->SendActivateResult(ref, [panel, id, preview](PartSegmentationResult result) {
+            if (result.status == PartResultStatus::Succeeded) preview->RequestPreview(id);
             panel->SetComplete(id, result.status == PartResultStatus::Succeeded ? "Succeeded" : "Failed",
                 {{"resultSet", GetRefText(result.resultSet)}, {"labelMap", GetRefText(result.labelMap)},
                  {"catalogRevision", QString::number(result.catalogRevision)},
@@ -221,7 +256,7 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
             {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
     }, TestPolicy::View);
     for (const auto& action : {QString("Highlight"), QString("ClearHighlight")}) {
-        panel->AttachAction(action, {{"target", "selected"}}, [panel, feature, action](auto id, const auto& params) {
+        panel->AttachAction(action, {{"target", "selected"}}, [panel, feature, action, preview](auto id, const auto& params) {
             const auto catalog = feature->GetPartSetSnapshot();
             if (!catalog || catalog->isStale) throw std::invalid_argument("请先生成有效零件目录");
             const auto target = GetPart(params["target"], *catalog);
@@ -237,10 +272,12 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
             };
             if (*patch.isSelected && !feature->GetState().isOverlayVisible) {
                 PartSegmentationRequest request; request.action = PartSegmentationAction::SetVisibility; request.isVisible = true;
-                const auto admission = feature->SendRequest(std::move(request), [owner, id, apply](PartSegmentationResult result) {
+                const auto admission = feature->SendRequest(std::move(request), [owner, id, apply, preview](PartSegmentationResult result) {
                     if (!owner) return;
-                    if (result.status == PartResultStatus::Succeeded) apply();
-                    else owner->SetComplete(id, "Failed", GetPartResult(result));
+                    if (result.status == PartResultStatus::Succeeded) {
+                        preview->RequestPreview(id);
+                        apply();
+                    } else owner->SetComplete(id, "Failed", GetPartResult(result));
                 });
                 panel->SetAdmission(id, admission.status == PartAdmissionStatus::Accepted,
                     {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
