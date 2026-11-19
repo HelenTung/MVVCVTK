@@ -131,9 +131,10 @@ void SetRoiFields(ParameterEditor& form)
 {
     const auto* field=form.GetField("shape");const auto shape=field?field->GetValue().toString():QString("Box");
     const bool affine=shape=="Box" || shape=="Ellipsoid";
-    form.SetFieldApplicability({{"boxToSource",affine},{"sizeMM",affine},{"direction3D",affine},
+    const bool elliptical=shape=="EllipticCylinder";
+    form.SetFieldApplicability({{"boxToSource",affine},{"sizeMM",affine || elliptical},{"direction3D",affine},
         {"radius",shape=="Sphere" || shape=="Cylinder" || shape=="Cone" || shape=="Brush"},
-        {"axis",shape=="Cylinder" || shape=="Cone" || shape=="HalfSpace"},{"height",shape=="Cylinder" || shape=="Cone"},
+        {"axis",shape=="Cylinder" || shape=="Cone" || shape=="HalfSpace" || elliptical},{"height",shape=="Cylinder" || shape=="Cone"},
         {"centerMM",shape!="RoundedRectangle"},{"roundedSizeMM",shape=="RoundedRectangle"},{"cornerRadiusMM",shape=="RoundedRectangle"},
         {"contours",shape=="Contour" || shape=="ProjectedContour"},{"planeToSource",shape=="Contour" || shape=="Brush" || shape=="RoundedRectangle" || shape=="EllipticCylinder"},
         {"depthMM",shape=="EllipticCylinder" || shape=="RoundedRectangle" || shape=="Contour" || shape=="ProjectedContour" || shape=="Brush"},

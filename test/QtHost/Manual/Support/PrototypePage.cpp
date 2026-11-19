@@ -5787,12 +5787,30 @@ void PrototypePage::StartRoiShapeDraft()
     if (!m_panel || m_roiDraftOpen || m_roiShapePending
         || m_values.value("roi-task").toString("create")!="create" || !OperationFamily().isEmpty()) return;
     const auto shape=m_values.value("roi-shape").toString();
-    if(shape.isEmpty() || shape=="MaskReference" || !m_panel->GetSession()
-        || !m_panel->GetSession()->GetImageDescriptor())return;
+    if(shape.isEmpty() || shape=="MaskReference" || !m_panel->GetSession())return;
+    const auto input=m_panel->GetSession()->GetImageDescriptor();
+    if(!input)return;
     RefreshDataDefaults();
     if(!ValidateRoiRadius())return;
     auto params=Collect("SetDraft",true);
     if(m_collectInvalid)return;
+    if(shape=="Contour" || shape=="ProjectedContour"){
+        const auto rings=params.value("contours").toArray();
+        if(rings.isEmpty() || rings.at(0).toArray().size()<3){
+            const double halfWidth=shape=="Contour"
+                ? .1*std::min(input->spacing[0]*input->dims[0],input->spacing[1]*input->dims[1]) : .35;
+            QJsonArray ring;
+            for(const auto& p:{QJsonArray{-halfWidth,-halfWidth},QJsonArray{halfWidth,-halfWidth},
+                              QJsonArray{halfWidth,halfWidth},QJsonArray{-halfWidth,halfWidth}})ring.append(p);
+            params["contours"]=QJsonArray{QJsonValue(ring)};
+            if(shape=="Contour"){
+                auto plane=params.value("planeToSource").toArray();
+                const auto center=RoiDataCenter(*input);
+                for(int r=0;r<3;++r)plane[4*r+3]=center.at(r);
+                params["planeToSource"]=plane;
+            }
+        }
+    }
     params["outputMode"]="CreateNew";
     const auto serial=BeginRoiDraftIntent();
     m_roiShapePending=true;
@@ -6896,7 +6914,11 @@ void PrototypePage::DiscardRoiDraft(bool showFeedback)
                     ++self->m_roiOperationSerial; // 使该次取消对应的旧运算 Begin/PreviewReady 失效
                     self->m_roiOperationPending = false;
                 }
-                if (formOwner) self->ClearRoiPageDraftState();
+                if (formOwner) {
+                    self->ClearRoiPageDraftState();
+                    // Cancel closes the draft even if the tree still selects the target.
+                    self->m_roiEditSettled=self->m_values.value("roi-task").toString()=="edit";
+                }
                 if (operationOwner || formOwner) {
                     self->Refresh();
                     self->UpdateFooterState();

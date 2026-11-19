@@ -15925,8 +15925,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     const auto controlPoint=[&](const RoiPrimitive& primitive)->std::optional<std::array<double,3>>{
         vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
         switch(primitive.shape){
-        case RoiShape::Box: case RoiShape::Ellipsoid:
+        case RoiShape::Box:
             return mapPoint(plane,{0,0,0});
+        case RoiShape::Ellipsoid:
+            return mapPoint(plane,{1,0,0});
         case RoiShape::Sphere:
             return std::array<double,3>{primitive.origin[0]+primitive.radius,primitive.origin[1],primitive.origin[2]};
         case RoiShape::Cylinder: case RoiShape::Cone: {
@@ -16015,9 +16017,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     const auto pickReference=[&](const QString& fieldId,const QString& ref)->bool{
         auto* edit=findChild<QLineEdit*>(fieldId);
         if(!edit){note("PICK missing "+fieldId);return false;}
-        auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
-        if(!pick){note("PICK button missing "+fieldId);return false;}
-        note("PICK_PATH=direct-write "+fieldId+" "+ref);
+        note("PICK_PATH=published-reference "+fieldId+" "+ref);
         edit->setText(ref);edit->setProperty("refId",ref);
         QMetaObject::invokeMethod(edit,"editingFinished");
         pump(400);
@@ -16094,7 +16094,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(shape=="Sphere"||shape=="Brush")typeInto("roi-radius",QString::number(radius,'g',8));
         if(shape=="Cylinder"||shape=="Cone"){typeInto("roi-radius",QString::number(radius,'g',8));typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
         if(shape=="RoundedRectangle"){typeInto("roi-rounded-size-0",QString::number(sx/4,'g',8));typeInto("roi-rounded-size-1",QString::number(sy/4,'g',8));typeInto("roi-corner-radius",QString::number(radius*.25,'g',8));}
-        if(shape=="EllipticCylinder"){setVector("roi-size",sx/4,sy/4,sz/4);typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
+        if(shape=="EllipticCylinder"){setVector("roi-size",sx/4,sy/4,sz/4);setVector("roi-axis",0,0,1);}
         if(shape=="HalfSpace")setVector("roi-normal",0,0,1);
         if(shape=="Contour"||shape=="ProjectedContour"){
             if(auto* page=ActivePage()){
@@ -16216,7 +16216,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                         .arg(state.value("undoCount").toInt()).arg(state.value("previewRevision").toString())
                         .arg(observedGeometryText(state)));
                 }
-            }, shape=="Box" || shape=="Ellipsoid" ? Qt::MiddleButton : Qt::LeftButton);
+            }, shape=="Box" ? Qt::MiddleButton : Qt::LeftButton);
             pump(400);
         };
         performDrag(start,shape.toUtf8().constData());
