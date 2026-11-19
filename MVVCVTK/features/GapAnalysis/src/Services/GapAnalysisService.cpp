@@ -5,7 +5,7 @@
 #include "LabelMapBuilder.h"
 #include "MappedArrayStorage.h"
 #include "BackedVtkArray.h"
-#include "MeshPayloadBuilder.h"
+#include "PagedArray.h"
 #include "FeatureSupport/ReadTaskQueue.h"
 #include <numeric>
 #include "GapInputBuffer.h"
