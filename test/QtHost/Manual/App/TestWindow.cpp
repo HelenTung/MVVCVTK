@@ -16502,7 +16502,11 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 auto* field=page?page->findChild<QLineEdit*>(QString("roi-center-%1").arg(axis)):nullptr;
                 bool ok=false;
                 const auto value=field?field->text().toDouble(&ok):0.;
-                if(!ok || std::abs(value-center[axis])>1e-7)return false;
+                if(!ok || std::abs(value-center[axis])>1e-7){
+                    note(QString("CENTER_MISMATCH axis=%1 expected=%2 field=%3")
+                        .arg(axis).arg(center[axis],0,'g',17).arg(field?field->text():QString()));
+                    return false;
+                }
             }
             return true;
         };
@@ -16721,7 +16725,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             auto* roiPage=ActivePage();
             const bool hideOnly=tool=="DrawContour2D";
             if(hideOnly)roiPage->hide();
-            else ShowPage("view");
+            else ShowPage("display");
             if(hideOnly?roiPage->isVisible():ActivePage()==roiPage)
                 fail("roi-page-leave-not-delivered-"+tool);
             if(!F1F8Wait([&]{

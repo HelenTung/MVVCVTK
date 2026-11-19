@@ -2407,9 +2407,13 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
     }
     if (field.type == "vector") {
         const auto values = value.toArray();
+        const bool exactSliceCenter=field.id=="roi-center" && m_roiDraftGeometry.value("isSliceEllipse").toBool();
         for (int index = 0; index < widgets.vector.size(); ++index) {
-            widgets.vector[index]->setText(values.at(index).isDouble()
-                ? FormatFieldNumber(values[index].toDouble(), field.isIntegerValue) : values.at(index).toString());
+            const auto component=values.at(index);
+            const auto textValue=component.isDouble()
+                ? (exactSliceCenter?FormatExactNumber(component.toDouble()):FormatFieldNumber(component.toDouble(),field.isIntegerValue))
+                : component.toString();
+            widgets.vector[index]->setText(textValue);
             // 固定 384 面板：向量输入不按文本最小宽撑开；完整值放 tooltip。
             const auto text = widgets.vector[index]->text();
             widgets.vector[index]->setMinimumWidth(0);
