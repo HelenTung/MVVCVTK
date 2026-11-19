@@ -147,6 +147,7 @@ public:
             m_contourActor->GetProperty()->LightingOff();
             m_contourActor->GetProperty()->SetLineWidth(1.5);
             m_contourActor->PickableOff();
+            m_contourActor->VisibilityOff();
             AttachProp(m_contourActor);
         }
 
@@ -188,10 +189,12 @@ public:
         auto img = vtkImageData::SafeDownCast(data);
         if (!img || img->GetNumberOfPoints() == 0 || !img->GetPointData()->GetScalars()) {
             m_slice->VisibilityOff();
+            if (m_contourActor) m_contourActor->VisibilityOff();
             m_mapper->SetInputData(static_cast<vtkImageData*>(nullptr));
             return;
         }
         m_slice->VisibilityOn();
+        if (m_contourActor) m_contourActor->VisibilityOn();
 
         m_mapper->SetInputData(img);
         m_mapper->SliceFacesCameraOff();

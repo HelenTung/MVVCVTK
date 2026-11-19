@@ -3482,9 +3482,12 @@ int GetDegenerateReferencePlaneFailCount()
     RenderParams params;
     const bool rebuilt = strategy.SetVisualState(params, UpdateFlags::Transform | UpdateFlags::Cursor);
     const auto volume = getPlaneCounts();
+    strategy.SetInputData(vtkSmartPointer<vtkImageData>::New());
+    const auto empty = getPlaneCounts();
     strategy.DetachRenderer(renderer);
     return GetCaseResult(flat == std::array<vtkIdType, 3>{0, 0, 1}
-        && rebuilt && volume == std::array<vtkIdType, 3>{1, 1, 1},
+        && rebuilt && volume == std::array<vtkIdType, 3>{1, 1, 1}
+        && empty == std::array<vtkIdType, 3>{0, 0, 0},
         "Reference planes omit collapsed geometry and recover after an in-place input change") ? 0 : 1;
 }
 

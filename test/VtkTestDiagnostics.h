@@ -15,6 +15,16 @@
 
 namespace TestSupport {
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+inline int __cdecl ReportDebugAssertion(int type, char* message, int*)
+{
+    if (type != _CRT_ASSERT) return 0;
+    std::fprintf(stderr, "VTK_TEST_ASSERT %s\n", message ? message : "");
+    std::fflush(stderr);
+    std::abort();
+}
+#endif
+
 class VtkDiagnosticWindow final : public vtkOutputWindow {
 public:
     static VtkDiagnosticWindow* New()
@@ -91,6 +101,15 @@ int RunWithVtkDiagnostics(EntryPoint run)
     // Standard assertions keep their fatal exit and report to stderr.
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _CALL_REPORTFAULT);
+#endif
+#if defined(_MSC_VER) && defined(_DEBUG)
+    _CrtSetReportHook2(_CRT_RPTH_INSTALL, ReportDebugAssertion);
+    struct RestoreAssertionReport {
+        ~RestoreAssertionReport()
+        {
+            _CrtSetReportHook2(_CRT_RPTH_REMOVE, ReportDebugAssertion);
+        }
+    } restoreAssertionReport;
 #endif
     const int result = run();
     const auto errors = capture->GetErrorCount();

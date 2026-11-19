@@ -21,7 +21,8 @@ void SetPlaneGeometry(vtkActor& actor, vtkPlaneSource& source,
     const auto heightAxis = (axis == 2) ? 1 : 2;
     const double height = point2[heightAxis] - origin[heightAxis];
     const auto area = width * height;
-    if (!std::isfinite(area) || !(area > 0) || !std::isfinite(origin[axis])) {
+    if (!(width > 0) || !(height > 0) || !std::isfinite(area) || !(area > 0)
+        || !std::isfinite(origin[axis])) {
         // A single-slice image can support only the plane parallel to that slice.
         // Keep user visibility independent of whether this plane has geometry.
         if (mapper->GetInputConnection(0, 0) == port) {

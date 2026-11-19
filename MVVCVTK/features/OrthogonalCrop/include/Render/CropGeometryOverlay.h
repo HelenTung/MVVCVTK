@@ -158,7 +158,9 @@ public:
             m_text->SetVisibility(m_axis>=0);return;
         } else {
             const auto& n=op.planeNormalInInputModel;
-            const double radius=std::hypot(bounds[1]-bounds[0],bounds[3]-bounds[2],bounds[5]-bounds[4])*0.5;
+            const double radius = bounds[0] <= bounds[1] && bounds[2] <= bounds[3] && bounds[4] <= bounds[5]
+                ? std::hypot(bounds[1]-bounds[0], bounds[3]-bounds[2], bounds[5]-bounds[4]) * 0.5
+                : 0.0;
             std::array<double,3> a{n[1],-n[0],0};
             if(std::hypot(a[0],a[1])<1e-12)a={1,0,0};
             const double length=std::hypot(a[0],a[1],a[2]);for(auto& value:a)value*=radius/length;
