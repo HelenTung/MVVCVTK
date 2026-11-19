@@ -248,6 +248,21 @@ QString TestDataPath(const QString& relative)
     const auto root=qApp->property("testDataRoot").toString();
     return QDir(root.isEmpty()?QCoreApplication::applicationDirPath():root).filePath(relative);
 }
+class WorkbenchView final : public QVTKOpenGLNativeWidget {
+public:
+    using QVTKOpenGLNativeWidget::QVTKOpenGLNativeWidget;
+    std::function<void()> onPrimaryPress;
+
+protected:
+    bool event(QEvent* event) override
+    {
+        const bool handled = QVTKOpenGLNativeWidget::event(event);
+        if (event->type() == QEvent::MouseButtonPress
+            && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton && onPrimaryPress)
+            onPrimaryPress();
+        return handled;
+    }
+};
 }  // namespace
 class InputIdentityLabel final : public QLabel {
 public:
@@ -724,7 +739,14 @@ void TestWindow::BuildViewGrid()
         auto* frame=new ViewFrame;frame->setObjectName("viewFrame_"+ids[i]);frame->setMinimumSize(160,120);
         frame->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(2,2,2,2);fields->setSpacing(0);
-        auto* widget=new QVTKOpenGLNativeWidget(frame);widget->setObjectName(i==0?"primary3D":ids[i]);
+        auto* widget = new WorkbenchView(frame);
+        widget->setObjectName(i == 0 ? "primary3D" : ids[i]);
+        widget->onPrimaryPress = [this] {
+            // 取种在 VTK 处理点击时启动。先读取真实在途状态，再由 owner tick 推进算法。
+            if (!m_isReady || m_isClosing) return;
+            const auto* page = ActivePage();
+            if (page && page->GetPageId() == "roi") RefreshAlgorithmBusyDialog();
+        };
         widget->setMinimumSize(160,96);widget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         fields->addWidget(widget,1);widget->installEventFilter(this);frame->installEventFilter(this);
         // 诊断：记录每次 Qt 合成（paint）耗时；整卷视图收缩/展开时的长停顿需要区分到具体视窗。
@@ -17003,9 +17025,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     };
     runtime.pump.onUpdated = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
-        // ROI 取种从视图输入启动，没有对应的异步入队记录。
-        const auto* page = ActivePage();
-        if (m_algorithmBusyPanel || (page && page->GetPageId() == "roi")) RefreshAlgorithmBusyDialog();
+        if (m_algorithmBusyPanel) RefreshAlgorithmBusyDialog();
         const auto session = runtime.runtime.GetSession(); if (!session) return;
         const auto applied = session->GetRenderViewState({"primary-3d"});
         if (applied) { const QSignalBlocker blocker(m_renderMode); m_renderMode->setCurrentIndex(

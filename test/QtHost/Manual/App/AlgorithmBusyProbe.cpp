@@ -45,19 +45,21 @@ bool TestWindow::RunAlgorithmBusyProbe()
     const auto dialog = [&] { return findChild<QDialog*>("algoBusyDialog"); };
     const auto hidden = [&] { return !dialog() || !dialog()->isVisible(); };
     const auto cancel = [&] { return dialog()->findChild<QPushButton*>("algoBusyCancel"); };
-    const auto running = [&](ModulePanel* panel, std::uint64_t id, const QString& message, bool determinate) {
-        // 仅投递本面板的 UI 通知，先验证接纳后的状态，再让 Host owner tick 推进任务。
-        QCoreApplication::sendPostedEvents(panel, QEvent::MetaCall);
-        const auto record = panel->GetRecord(id);
+    const auto showing = [&](const QString& message, bool determinate) {
         auto* popup = dialog();
         const auto* label = popup ? popup->findChild<QLabel*>("algoBusyLabel") : nullptr;
         const auto* progress = popup ? popup->findChild<QProgressBar*>("algoBusyProgress") : nullptr;
-        return check(message.toUtf8().constData(), record["status"].toString() == "AcceptedPending"
-            && popup && popup->isVisible() && !popup->isModal()
+        return popup && popup->isVisible() && !popup->isModal()
             && popup->windowModality() == Qt::NonModal && popup->parentWidget() == this
             && popup->testAttribute(Qt::WA_ShowWithoutActivating)
             && label && label->text() == message && progress && progress->minimum() == 0
-            && (determinate ? progress->maximum() == 100 && progress->value() >= 0 : progress->maximum() == 0));
+            && (determinate ? progress->maximum() == 100 && progress->value() >= 0 : progress->maximum() == 0);
+    };
+    const auto running = [&](ModulePanel* panel, std::uint64_t id, const QString& message, bool determinate) {
+        // 仅投递本面板的 UI 通知，先验证接纳后的状态，再让 Host owner tick 推进任务。
+        QCoreApplication::sendPostedEvents(panel, QEvent::MetaCall);
+        return check(message.toUtf8().constData(),
+            panel->GetRecord(id)["status"].toString() == "AcceptedPending" && showing(message, determinate));
     };
 
     auto* surface = GetModule("Surface");
@@ -102,8 +104,7 @@ bool TestWindow::RunAlgorithmBusyProbe()
     const int beforeSeed = shows.count;
     QTest::mouseClick(sliceView, Qt::LeftButton, Qt::NoModifier, sliceView->rect().center(), 0);
     if (!check("seed-preview-started", roi->getRunningRoiAction() == "Threshold")) return false;
-    // QVTK 的输入直接启动算法，下一次 Host tick 通知临时窗口。
-    if (!check("seed-preview-popup", wait([&] { return shows.count > beforeSeed; }))
+    if (!check("seed-preview-popup", shows.count == beforeSeed + 1 && showing(thresholdMessage, false))
         || !check("seed-preview-hidden", wait(hidden))) return false;
 
     auto dilate = roi->GetActionParameters("Dilate");

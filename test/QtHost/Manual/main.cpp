@@ -1336,7 +1336,13 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         std::cout << "CHAIN_START ready=" << (ready ? 1 : 0)
                                   << " data=" << (window.HasActiveData() ? 1 : 0)
                                   << " elapsed_ms=" << elapsed << '\n';
-                        if (algorithmBusyProbe) { if (!window.RunAlgorithmBusyProbe()) *chainExitCode = 1; }
+                        if (algorithmBusyProbe) {
+                            if (!window.RunAlgorithmBusyProbe()) {
+                                *chainExitCode = 1;
+                                window.setProperty("benchFailures", 1);
+                                if (!window.IsShutdownRequested()) window.close();
+                            }
+                        }
                         else if (!clickChain.isEmpty()) window.RunClickChain(clickChain);
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
                         else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
