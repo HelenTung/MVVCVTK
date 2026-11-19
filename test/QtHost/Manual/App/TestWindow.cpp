@@ -108,6 +108,7 @@
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
+#include <QVTKInteractor.h>
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkProperty.h>
@@ -17672,7 +17673,9 @@ bool TestWindow::RunWorkbenchWindowRebind(int rounds)
             const auto* endpoint = session->GetRenderViewEndpoint(view.id.toStdString());
             if (!view.widget || view.widget != old.widget || !view.window
                 || view.window == old.window || view.widget->renderWindow() != view.window.GetPointer()
-                || !endpoint || endpoint->renderWindow != view.window.GetPointer()) return false;
+                || !view.window->GetReadyForRendering() || !old.window || old.window->GetReadyForRendering()
+                || !endpoint || endpoint->renderWindow != view.window.GetPointer()
+                || !endpoint->interactor || endpoint->interactor != view.widget->interactor()) return false;
         }
         return true;
     };
