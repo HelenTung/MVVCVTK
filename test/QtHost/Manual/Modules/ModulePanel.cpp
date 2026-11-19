@@ -1139,7 +1139,7 @@ const AlgorithmSpec* FindAlgorithm(const QString& module, const QString& action)
         {"Roi", "Clear", "区域清除", V::Calculate, "CancelOperation"},
         {"Roi", "Transform", "区域变换", V::Calculate, "CancelOperation"},
         {"Wall", "Start", "壁厚分析", V::Calculate, "Cancel", true},
-        {"Wall", "SetEvaluation", "壁厚分析", V::Calculate},
+        {"Wall", "SetEvaluation", "壁厚分析", V::Calculate, "Cancel", true},
         {"Gap", "Start", "间隙分析", V::Calculate, "Exit"},
         {"Gap", "Evaluate", "间隙分析", V::Calculate, "Exit"},
         {"Artifact", "Ring", "伪影去除", V::Calculate, "Cancel"},

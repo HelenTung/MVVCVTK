@@ -110,6 +110,23 @@ bool TestWindow::RunAlgorithmBusyProbe()
         || !check("seed-preview-hidden", wait(hidden))) return false;
 
     auto dilate = roi->GetActionParameters("Dilate");
+    const QString dilateMessage = QStringLiteral("区域膨胀正在计算中…");
+    const auto superseding = roi->SendAction("Dilate", dilate);
+    if (!running(roi, superseding, dilateMessage, false)) return false;
+    const auto cancelOperation = roi->SendAction("CancelOperation", {});
+    if (!terminal(roi, cancelOperation, "Succeeded") || !terminal(roi, superseding, "Cancelled")
+        || !check("d2-cancel-restores-idle-preview", hidden())) return false;
+
+    const int beforeRestoredSeed = shows.count;
+    const auto restoredSeed = roi->SendAction("PickSeed", {});
+    if (!terminal(roi, restoredSeed, "PreviewReady")
+        || !check("d2-restored-seed-arm-no-popup", hidden() && shows.count == beforeRestoredSeed
+            && roi->getRunningRoiAction().isEmpty())) return false;
+    QTest::mouseClick(sliceView, Qt::LeftButton, Qt::NoModifier, sliceView->rect().center(), 0);
+    if (!check("d2-restored-seed-threshold-popup", roi->getRunningRoiAction() == "Threshold"
+            && shows.count == beforeRestoredSeed + 1 && showing(thresholdMessage, false))
+        || !check("d2-restored-seed-hidden", wait(hidden))) return false;
+
     const auto dilateId = roi->SendAction("Dilate", dilate);
     if (!running(roi, dilateId, QStringLiteral("区域膨胀正在计算中…"), false)) return false;
     auto* roiPage = GetPageWidget("roi");
@@ -117,6 +134,36 @@ bool TestWindow::RunAlgorithmBusyProbe()
     if (!check("roi-footer-available-with-popup", footer && footer->isVisible() && footer->isEnabled())) return false;
     QTest::mouseClick(footer, Qt::LeftButton, Qt::NoModifier, {}, 0);
     if (!terminal(roi, dilateId, "Cancelled") || !check("roi-hidden-after-footer-cancel", hidden())) return false;
+
+#if defined(MANUAL_WALL)
+    auto* part = GetModule("Part");
+    auto* wall = GetModule("Wall");
+    if (!check("d1-wall-fixture-modules", part && wall)) return false;
+    const auto labels = part->SendAction("Start", part->GetActionParameters("Start"));
+    if (!terminal(part, labels, "Succeeded")) return false;
+    auto wallStart = wall->GetActionParameters("Start");
+    wallStart["directionCount"] = 1;
+    const auto wallResult = wall->SendAction("Start", wallStart);
+    if (!terminal(wall, wallResult, "Succeeded")) return false;
+
+    auto evaluation = wall->GetActionParameters("SetEvaluation");
+    evaluation["histogramBins"] = 16;
+    const auto evaluationId = wall->SendAction("SetEvaluation", evaluation);
+    const auto requestId = wall->GetRecord(evaluationId)["admission"].toObject()["requestId"].toString();
+    if (!running(wall, evaluationId, QStringLiteral("壁厚分析正在计算中…"), false)
+        || !check("d1-evaluation-popup-cancel-enabled", requestId.toULongLong() > 0 && cancel() && cancel()->isEnabled()))
+        return false;
+    const auto cancelId = std::uint64_t(GetRecords().GetRecords()["records"].toArray().size()) + 1;
+    QTest::mouseClick(cancel(), Qt::LeftButton, Qt::NoModifier, {}, 0);
+    const auto cancelRecord = wall->GetRecord(cancelId);
+    if (!check("d1-evaluation-cancel-target", cancelRecord["module"] == "Wall" && cancelRecord["action"] == "Cancel"
+            && cancelRecord["parameters"].toObject()["targetRequestId"].toString() == requestId)
+        || !terminal(wall, cancelId, "Succeeded")
+        || !terminal(wall, evaluationId, "Cancelled")
+        || !check("d1-evaluation-hidden-after-cancel", hidden())) return false;
+#else
+    std::cout << "ALGO_BUSY_SKIP D-1 WallThickness disabled" << std::endl;
+#endif
 
     // 正式表面完成后工作台默认隐藏灰度等值面；裁切预览要求恢复三维输入内容。
     const auto showContent = view->SendAction("SetContentVisible", {{"isVisible", true}});
