@@ -353,14 +353,14 @@ int GetLatestTransitionFailCount()
         probeWindow->isThrowing = false;
         failureCount += GetCaseResult(isDeferred && isZeroSizeDeferred && isSkipped && isError && isCaught && context->SendRender(),
             "Render completion requires readiness and EndEvent; error/exception observers are cleaned") ? 0 : 1;
-        auto next = vtkSmartPointer<RenderWindowProbe>::New();
+        auto replacementWindow = vtkSmartPointer<RenderWindowProbe>::New();
         const bool axesEnabled = context->SetOrientationAxesVisible(true)
             && probeWindow->GetRenderers()->GetNumberOfItems() == 2;
-        const bool moved = context->SetRenderWindow(next)
+        const bool moved = context->SetRenderWindow(replacementWindow)
             && probeWindow->GetRenderers()->GetNumberOfItems() == 0
-            && next->GetRenderers()->GetNumberOfItems() == 2;
+            && replacementWindow->GetRenderers()->GetNumberOfItems() == 2;
         const bool returned = context->SetRenderWindow(probeWindow)
-            && next->GetRenderers()->GetNumberOfItems() == 0
+            && replacementWindow->GetRenderers()->GetNumberOfItems() == 0
             && probeWindow->GetRenderers()->GetNumberOfItems() == 2;
         failureCount += GetCaseResult(axesEnabled && moved && returned,
             "Orientation axes release the old window before binding to the new one") ? 0 : 1;
