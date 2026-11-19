@@ -166,7 +166,8 @@ public:
         action.isTriggerable = true;
         binding.actions.push_back(std::move(action));
         binding.onInput = [this](const InteractionEvent& event) {
-            if (event.eventKind == InteractionEventKind::Cancel && onCancel) onCancel(event.toolMode);
+            if (event.eventKind == InteractionEventKind::Cancel && onCancel) onCancel(event);
+            if (event.eventKind == InteractionEventKind::PrimaryPress && capturePress) return InteractionResult{true,true,true};
             if (event.eventKind != InteractionEventKind::KeyPress || event.keyCode != 'J') return InteractionResult{};
             sampledMode = event.toolMode;
             return InteractionResult{true,true,true};
@@ -189,7 +190,8 @@ public:
     bool OnHostTick() override { return true; }
     int calls = 0;
     std::optional<ToolMode> sampledMode;
-    std::function<void(ToolMode)> onCancel;
+    std::function<void(const InteractionEvent&)> onCancel;
+    bool capturePress = false;
 
 private:
     std::shared_ptr<FeatureHostControl> host;
@@ -1333,8 +1335,8 @@ bool GetPendingCropCancelRouting()
     const bool startedCleanupTest = selectModelTransform();
     int cleanupBroadcasts = 0;
     bool reentryRejected = false;
-    ordinary->onCancel = [&](ToolMode mode) {
-        if (++cleanupBroadcasts != 1 || mode != ToolMode::ModelTransform) return;
+    ordinary->onCancel = [&](const InteractionEvent& event) {
+        if (++cleanupBroadcasts != 1 || event.toolMode != ToolMode::ModelTransform) return;
         reentryRejected = controller->Trigger("interaction.cancel",primaryAction).GetAdmission()
             == ActionAdmissionStatus::Rejected;
     };
@@ -1344,10 +1346,10 @@ bool GetPendingCropCancelRouting()
     const bool guardedCleanup = cleanupEscape && cleanupBroadcasts == 1 && reentryRejected;
 
     std::optional<ToolMode> modeBeforeReselection;
-    ordinary->onCancel = [&](ToolMode mode) { modeBeforeReselection = mode; };
+    ordinary->onCancel = [&](const InteractionEvent& event) { modeBeforeReselection = event.toolMode; };
     const bool reselected = selectModelTransform();
     int unrelatedCleanup = 0;
-    ordinary->onCancel = [&](ToolMode) { ++unrelatedCleanup; };
+    ordinary->onCancel = [&](const InteractionEvent&) { ++unrelatedCleanup; };
     ordinary->sampledMode.reset();
     const bool unrelatedInput = sendKey(*viewA,'J',"J");
     const bool nextInputPreserved = unrelatedInput && ordinary->sampledMode == ToolMode::ModelTransform
@@ -1366,6 +1368,38 @@ bool GetPendingCropCancelRouting()
         << (modeBeforeReselection == ToolMode::Navigation) << " unrelatedCleanup=" << unrelatedCleanup
         << " modelStillActive=" << modelStillActive << '\n';
 
+    const auto* viewSize = viewA->renderWindow->GetSize();
+    auto* interactor = viewA->interactor;
+    interactor->SetEventInformation(viewSize[0]/2,viewSize[1]/2);
+    ordinary->capturePress = true;
+    const bool captured = interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent) != 0;
+    ordinary->capturePress = false;
+    int captureCancels = 0;
+    bool captureReentryBlocked = false;
+    ordinary->onCancel = [&](const InteractionEvent& event) {
+        if (++captureCancels != 1 || !event.isUserCancel || event.toolMode != ToolMode::ModelTransform) return;
+        const auto reentry = controller->Trigger("interaction.cancel",primaryAction);
+        captureReentryBlocked = reentry.GetAdmission() == ActionAdmissionStatus::Rejected
+            || reentry.GetFinalStatus() == ActionFinalStatus::Failed;
+    };
+    const bool captureEscape = pressKey(*viewA,27,"Escape");
+    const bool captureCleanup = captureCancels == 1 && captureReentryBlocked;
+    ordinary->sampledMode.reset();
+    const bool afterCaptureInput = sendKey(*viewA,'J',"J") && ordinary->sampledMode == ToolMode::ModelTransform;
+    ordinary->sampledMode.reset();
+    const bool captureModelStillActive = sendKey(*viewA,'J',"J")
+        && ordinary->sampledMode == ToolMode::ModelTransform && captureCancels == 1;
+    ordinary->onCancel = {};
+    interactor->SetKeyEventInformation(0,0,27,0,"Escape");
+    interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+    interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+    const bool noCaptureReset = GetCaseResult(captured && captureEscape && captureCleanup
+        && afterCaptureInput && captureModelStillActive,
+        "Capture Escape rejects synchronous SPI Escape reentry and leaves no reset for ordinary input");
+    std::cout << "CAPTURE_CANCEL_REENTRY captured=" << captured << " escape=" << captureEscape
+        << " reentryBlocked=" << captureReentryBlocked << " broadcasts=" << captureCancels
+        << " modelStillActive=" << captureModelStillActive << '\n';
+
     const bool ordinaryUnaffected = ordinaryWorks && ordinary->calls==1;
     if (remainsPending(*cropA,pendingA)) (void)close(*cropA,pendingA.documentId,pendingA.stateRevision);
     const bool closedB = close(*cropB,pendingB.documentId,pendingB.stateRevision);
@@ -1379,7 +1413,7 @@ bool GetPendingCropCancelRouting()
     const bool runtime = GetCaseResult(runtimePreserved && pendingSecond,"Pending crop Escape stays inside its independent Host runtime");
     const bool navigation = GetCaseResult(navigationFirst,"Escape restores ModelTransform to Navigation before pending crop cancellation");
     const bool spi = GetCaseResult(ordinaryUnaffected,"An ordinary SPI action keeps registration, enumeration and explicit triggering");
-    return nonTarget && runtime && navigation && navigationCleanup && spi && closedB && stoppedA && stoppedB;
+    return nonTarget && runtime && navigation && navigationCleanup && noCaptureReset && spi && closedB && stoppedA && stoppedB;
 }
 
 bool GetMultiDocumentLifecycle(bool dependencyStop=false)
