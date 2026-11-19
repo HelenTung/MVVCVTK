@@ -2927,7 +2927,10 @@ void TestWindow::SendSurfacePreview()
          {QStringLiteral("targetViews"), targetViews}},
         [this, runtime, epoch, retry](const QString& status, const QJsonObject&) {
             // ModulePanel always queues completion, even when the Host admitted synchronously.
-            if (!IsCurrentSurfacePreview(runtime, epoch)) return;
+            if (!IsCurrentSurfacePreview(runtime, epoch)) {
+                if (!m_isClosing) ++m_discardedSurfacePreviewCompletions;
+                return;
+            }
             std::cout << "SURFACE_CONTOUR status=" << status.toStdString() << '\n';
             runtime->surfacePreviewBusy = false;
             if (runtime->surfacePreviewRestart) {
@@ -2944,6 +2947,7 @@ void TestWindow::SendSurfacePreview()
 bool TestWindow::IsCurrentSurfacePreview(const SessionRuntime* runtime, std::uint64_t epoch) const
 {
     if (m_isClosing || !runtime || runtime != m_activeRuntime
+        || (m_sessionManager.GetIsEnabled() && runtime != m_sessionManager.GetActive())
         || !runtime->surfaceModeActive || runtime->surfacePreviewEpoch != epoch) return false;
     if (!GetDataRevisionRefValid(runtime->surfacePreviewSource)) return true;
     const auto session = runtime->runtime.GetSession();
@@ -7976,17 +7980,23 @@ TestWindow::~TestWindow()
     // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
     m_resultsPage = nullptr;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
-    const QSignalBlocker pagesBlocker(m_pages);
-    // 先销毁页面再销毁模块：页面在销毁期仍可能触发定时/槽回调，此时模块面板已释放会悬空。
-    if (m_pages) {
-        while (m_pages->count() > 0) {
-            auto* page = m_pages->widget(0);
-            m_pages->removeWidget(page);
-            delete page;
+    // Destroy every page/module while its runtime still owns the workflow and records.
+    // A parked stack is still a QObject child of this window.
+    const auto destroyUi = [](SessionRuntime& runtime) {
+        if (runtime.pages) {
+            const QSignalBlocker blocker(runtime.pages);
+            while (runtime.pages->count() > 0) {
+                auto* page = runtime.pages->widget(0);
+                runtime.pages->removeWidget(page);
+                delete page;
+            }
         }
-    }
-    for (auto* module : GetRuntime().modules) delete module;
-    GetRuntime().modules.clear();
+        for (auto* module : runtime.modules) delete module;
+        runtime.modules.clear();
+    };
+    for (auto* runtime : m_sessionManager.GetRuntimes())
+        if (runtime != m_activeRuntime) destroyUi(*runtime);
+    if (m_activeRuntime) destroyUi(*m_activeRuntime);
 }
 void TestWindow::BuildSession()
 {
@@ -8183,6 +8193,9 @@ void TestWindow::ResetPhasedStop()
     m_stopReportIds.clear();
     m_stopModuleIndex = 0;
     m_stopModulesBusy = false;
+    m_stopModules.clear();
+    m_stopRuntimes.clear();
+    m_stopRuntimeIndex = 0;
     m_stopCurrentDescriptor = QJsonObject{};
     m_stopViewIndex = 0;
 }
@@ -8209,8 +8222,14 @@ bool TestWindow::StopSessionPhased()
         m_isClosing = true;
         m_openVolume->setEnabled(false);
         m_stop->setEnabled(false);
-        { StopStageTiming timing("StopSessionPhased.WorkflowStop"); GetRuntime().workflow.Stop(); }
-        { StopStageTiming timing("StopSessionPhased.PumpStop"); GetRuntime().pump.Stop(); }
+        m_backgroundTick.stop();
+        m_stopRuntimes = m_sessionManager.GetRuntimes();
+        if (m_stopRuntimes.empty()) m_stopRuntimes.push_back(m_activeRuntime);
+        for (auto* runtime : m_stopRuntimes) {
+            { StopStageTiming timing("StopSessionPhased.WorkflowStop"); runtime->workflow.Stop(); }
+            { StopStageTiming timing("StopSessionPhased.PumpStop"); runtime->pump.Stop(); }
+            m_stopModules.insert(m_stopModules.end(), runtime->modules.begin(), runtime->modules.end());
+        }
         m_stopReportIds.clear();
         for (const auto& id : m_report->GetReportIds()) m_stopReportIds.push_back(id);
         m_stopPhase = phaseReportCancel;
@@ -8248,9 +8267,8 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseModules) {
-        const auto& modules = GetRuntime().modules;
-        if (m_stopModuleIndex < modules.size()) {
-            auto* module = modules[m_stopModuleIndex++];
+        if (m_stopModuleIndex < m_stopModules.size()) {
+            auto* module = m_stopModules[m_stopModuleIndex++];
             StopStageTiming timing(QString("StopSessionPhased.ModuleCancel.%1").arg(m_stopModuleIndex - 1));
             module->CancelReadTasks();
             module->GetStatisticsWidget()->Cancel();
@@ -8270,10 +8288,15 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseRuntime) {
-        const auto session = GetRuntime().runtime.GetSession();
+        if (m_stopRuntimeIndex == m_stopRuntimes.size()) {
+            m_stopPhase = phaseViews;
+            return false;
+        }
+        auto* const runtime = m_stopRuntimes[m_stopRuntimeIndex];
+        const auto session = runtime->runtime.GetSession();
         m_stopCurrentDescriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
         bool isRuntimeStopped = false;
-        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
+        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = runtime->runtime.Stop(); }
         if (!isRuntimeStopped) {
             ShowMessage("正在结束当前任务，请稍候再关闭。");
             return false;
@@ -8282,8 +8305,9 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseRecords) {
-        { StopStageTiming timing("StopSessionPhased.RecordsStopPending"); GetRuntime().records.StopPending(m_stopCurrentDescriptor); }
-        m_stopPhase = phaseViews;
+        StopStageTiming timing("StopSessionPhased.RecordsStopPending");
+        m_stopRuntimes[m_stopRuntimeIndex++]->records.StopPending(m_stopCurrentDescriptor);
+        m_stopPhase = phaseRuntime;
         return false;
     }
     if (m_stopPhase == phaseViews) {
@@ -11705,60 +11729,93 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     // combo/label 属于 PrototypePage（pageById），不是 ModulePanel；必须在页面对象上查找。
     auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
     if(!pageWidget){note("RESULT status=fail reason=no-page-widget");flush();return false;}
+    auto* const sourceRuntime = m_activeRuntime;
+    // Host owner updates deliver the visibility receipt without running the queued Qt contour completion.
+    const auto waitForSurfaceControl = [&](std::uint64_t operation) {
+        QElapsedTimer deadline;
+        deadline.start();
+        auto record = page->GetRecord(operation);
+        while (!record["isTerminal"].toBool() && deadline.elapsed() < 5000) {
+            sourceRuntime->pump.SendUpdates();
+            record = page->GetRecord(operation);
+            if (!record["isTerminal"].toBool()) QThread::msleep(1);
+        }
+        return record["isTerminal"].toBool() ? record["status"].toString() : QStringLiteral("pending");
+    };
+    const auto setSliceAndWait = [&](bool visible) {
+        return waitForSurfaceControl(page->SendAction("SetSliceVisible", {{"layerVisible", visible}}));
+    };
     ShowPage(QStringLiteral("display"));pump(600);
     const auto initialState = page->GetObservedState();
     if (initialState.value("surfaceResults").toArray().isEmpty()) {
-        const auto disable = page->SendAction("SetSliceVisible", {{"layerVisible", false}});
-        pump(100);
-        const auto countBefore = GetRuntime().surfacePreviewSendCount;
+        const auto disabled = setSliceAndWait(false);
+        const auto countBefore = sourceRuntime->surfacePreviewSendCount;
         ShowPage(QStringLiteral("surface"));pump(1100);
         expect("explicit-slice-off-before-formal", "zero automatic requests",
-            QString::number(GetRuntime().surfacePreviewSendCount - countBefore),
-            page->GetRecord(disable)["status"] == "Succeeded"
-                && GetRuntime().surfacePreviewSendCount == countBefore);
+            QStringLiteral("status=%1 requests=%2").arg(disabled).arg(sourceRuntime->surfacePreviewSendCount - countBefore),
+            disabled == "Succeeded" && sourceRuntime->surfacePreviewSendCount == countBefore);
         ShowPage(QStringLiteral("display"));
-        page->SendAction("SetSliceVisible", {{"layerVisible", true}});
-        pump(100);
+        const auto enabled = setSliceAndWait(true);
+        expect("initial-slice-reenable-terminal", "Succeeded", enabled,
+            enabled == "Succeeded" && !sourceRuntime->surfaceSliceExplicitlyHidden);
     }
-    // Leave/reenter and hide without pumping the queued completion of the original request.
     {
-        auto* const runtime = m_activeRuntime;
         const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
             GetTestFeature("surface-determination"));
-        const int before = runtime->surfacePreviewSendCount;
+        const int before = sourceRuntime->surfacePreviewSendCount;
         ShowPage(QStringLiteral("surface"));
-        const auto oldEpoch = runtime->surfacePreviewEpoch;
+        const auto oldEpoch = sourceRuntime->surfacePreviewEpoch;
         ShowPage(QStringLiteral("display"));
         ShowPage(QStringLiteral("surface"));
-        const auto latestEpoch = runtime->surfacePreviewEpoch;
-        const bool newerPending = runtime->surfaceContourFramePending;
-        PollSurfaceContour(runtime, oldEpoch, 1);
+        const auto latestEpoch = sourceRuntime->surfacePreviewEpoch;
+        const bool newerPending = sourceRuntime->surfaceContourFramePending && sourceRuntime->surfacePreviewBusy;
+        PollSurfaceContour(sourceRuntime, oldEpoch, 1);
         expect("old-poll-keeps-new-preview-pending", "new preview remains pending", QString::number(latestEpoch),
-            newerPending && runtime->surfacePreviewEpoch == latestEpoch && runtime->surfaceContourFramePending);
-        const auto hide = page->SendAction("SetSliceVisible", {{"layerVisible", false}});
-        const auto hiddenEpoch = runtime->surfacePreviewEpoch;
+            newerPending && sourceRuntime->surfacePreviewEpoch == latestEpoch && sourceRuntime->surfaceContourFramePending);
+        const auto discardedBeforeHide = m_discardedSurfacePreviewCompletions;
+        const auto hideStatus = setSliceAndWait(false);
+        const auto hiddenEpoch = sourceRuntime->surfacePreviewEpoch;
+        // Let the stale queued completions and polls run, including their original timeout window.
         pump(2200);
-        expect("late-contour-after-hide-and-page-switch", "old epochs ignored", QString::number(hiddenEpoch),
-            feature && runtime->surfacePreviewSendCount >= before + 2 && oldEpoch < latestEpoch
-                && latestEpoch < hiddenEpoch && page->GetRecord(hide)["status"] == "Succeeded"
-                && runtime->surfacePreviewEpoch == hiddenEpoch && !runtime->surfacePreviewBusy
-                && !runtime->surfacePreviewDisplayed && !runtime->surfaceContourFramePending
-                && feature->GetContourPreviewPlaneCount() == 0);
+        const int requestsWhileRepeating = sourceRuntime->surfacePreviewSendCount - before;
+        const auto discardedAfterHide = m_discardedSurfacePreviewCompletions - discardedBeforeHide;
+        const int hiddenPlanes = feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : -1;
+        expect("late-contour-after-hide-and-page-switch", "hide committed, stale completion discarded, zero contour",
+            QStringLiteral("status=%1 old=%2 latest=%3 hidden=%4 final=%5 requests=%6 discarded=%7 planes=%8")
+                .arg(hideStatus).arg(oldEpoch).arg(latestEpoch).arg(hiddenEpoch).arg(sourceRuntime->surfacePreviewEpoch)
+                .arg(requestsWhileRepeating).arg(discardedAfterHide).arg(hiddenPlanes),
+            feature && requestsWhileRepeating == 2 && oldEpoch < latestEpoch && latestEpoch < hiddenEpoch
+                && hideStatus == "Succeeded" && sourceRuntime->surfaceSliceExplicitlyHidden && discardedAfterHide > 0
+                && sourceRuntime->surfacePreviewEpoch == hiddenEpoch && !sourceRuntime->surfacePreviewBusy
+                && !sourceRuntime->surfacePreviewDisplayed && !sourceRuntime->surfaceContourFramePending
+                && !sourceRuntime->surfaceContourRequested && hiddenPlanes == 0);
         ShowPage(QStringLiteral("display"));
-        page->SendAction("SetSliceVisible", {{"layerVisible", true}});
+        const auto enableStatus = setSliceAndWait(true);
         QString error;
         const auto originalKey = QString::fromStdString(m_sessionManager.GetActiveKey());
         auto* const other = CreateRuntime(QStringLiteral("surface-preview-other"), &error);
-        const int sends = runtime->surfacePreviewSendCount;
+        const int sends = sourceRuntime->surfacePreviewSendCount;
+        const auto discardedBeforeSwitch = m_discardedSurfacePreviewCompletions;
         ShowPage(QStringLiteral("surface"));
-        const auto sourceEpoch = runtime->surfacePreviewEpoch;
+        const auto sourceEpoch = sourceRuntime->surfacePreviewEpoch;
+        const bool sourcePending = sourceRuntime->surfacePreviewBusy && sourceRuntime->surfaceContourFramePending;
         const bool switched = other && ActivateRuntime(QStringLiteral("surface-preview-other"), &error);
         pump(250);
-        expect("late-contour-after-runtime-switch", "parked source cancelled, new runtime clean", error,
-            switched && runtime->surfacePreviewSendCount > sends && runtime->surfacePreviewEpoch > sourceEpoch
-                && !runtime->surfacePreviewBusy && !runtime->surfacePreviewDisplayed
-                && feature && feature->GetContourPreviewPlaneCount() == 0
-                && !other->surfacePreviewDisplayed && !other->surfaceContourFramePending);
+        const auto discardedAfterSwitch = m_discardedSurfacePreviewCompletions - discardedBeforeSwitch;
+        const int parkedPlanes = feature ? static_cast<int>(feature->GetContourPreviewPlaneCount()) : -1;
+        const bool newRuntimeClean = other && m_activeRuntime == other && !other->surfacePreviewBusy
+            && !other->surfacePreviewDisplayed && !other->surfaceContourFramePending && !other->surfaceContourRequested;
+        expect("late-contour-after-runtime-switch", "old pending request cancelled, new runtime clean",
+            QStringLiteral("enable=%1 pending=%2 switched=%3 requests=%4 old=%5 parked=%6 discarded=%7 planes=%8 otherClean=%9")
+                .arg(enableStatus).arg(sourcePending).arg(switched).arg(sourceRuntime->surfacePreviewSendCount - sends)
+                .arg(sourceEpoch).arg(sourceRuntime->surfacePreviewEpoch).arg(discardedAfterSwitch).arg(parkedPlanes).arg(newRuntimeClean)
+                + (error.isEmpty() ? QString() : QStringLiteral(" error=") + error),
+            enableStatus == "Succeeded" && !sourceRuntime->surfaceSliceExplicitlyHidden && sourcePending
+                && switched && sourceRuntime->surfacePreviewSendCount == sends + 1
+                && sourceRuntime->surfacePreviewEpoch > sourceEpoch && discardedAfterSwitch > 0
+                && !sourceRuntime->surfacePreviewBusy && !sourceRuntime->surfacePreviewDisplayed
+                && !sourceRuntime->surfaceContourFramePending && !sourceRuntime->surfaceContourRequested
+                && parkedPlanes == 0 && newRuntimeClean);
         if (switched && !ActivateRuntime(originalKey, &error)) {
             note("RESULT status=fail reason=runtime-restore " + error); flush(); return false;
         }
@@ -11870,10 +11927,28 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         meshes.removeDuplicates();
         return meshes;
     };
-    const auto widgetState=[&](const QString& id){
-        auto* widget=findChild<QWidget*>(id);
-        if(!widget)return QStringList{QStringLiteral("missing"),QString()};
-        return QStringList{widget->isEnabled()?QStringLiteral("enabled"):QStringLiteral("disabled"),widget->toolTip()};
+    const auto widgetState = [&](const QString& id) {
+        const auto ownerPage = id.startsWith(QStringLiteral("layer-surface-"))
+            ? QStringLiteral("display") : QStringLiteral("surface");
+        const auto* pageRoot = GetPageForRuntime(m_activeRuntime, ownerPage);
+        const auto* widget = pageRoot ? pageRoot->findChild<QWidget*>(id) : nullptr;
+        if (id == QStringLiteral("surface-visible")) {
+            const auto* global = findChild<QWidget*>(id);
+            QString globalOwner = QStringLiteral("missing");
+            for (auto* candidate : m_sessionManager.GetRuntimes()) {
+                const auto* candidatePage = GetPageForRuntime(candidate, ownerPage);
+                if (global && candidatePage && candidatePage->isAncestorOf(global)) {
+                    globalOwner = m_runtimeKeys.value(candidate);
+                    break;
+                }
+            }
+            note(QStringLiteral("CONTROL_OWNER id=%1 active=%2 globalOwner=%3 same=%4 activeEnabled=%5 globalEnabled=%6")
+                .arg(id, QString::fromStdString(m_sessionManager.GetActiveKey()), globalOwner)
+                .arg(widget && widget == global).arg(widget && widget->isEnabled()).arg(global && global->isEnabled()));
+        }
+        if (!widget || m_activeRuntime != sourceRuntime || ActivePage() != pageWidget)
+            return QStringList{QStringLiteral("missing-active-control"), QString()};
+        return QStringList{widget->isEnabled() ? QStringLiteral("enabled") : QStringLiteral("disabled"), widget->toolTip()};
     };
     const auto labelText=[&]{
         auto* label=pageWidget->findChild<QLabel*>(QStringLiteral("surface-result-state"));
@@ -12044,14 +12119,15 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             .arg(page->GetObservedState().value("selectedIsActive").toBool()?1:0),activeSelected);
     const auto restoredState=page->GetObservedState();
     expect("active-label",QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
-    expect("surface-visible-restored",QStringLiteral("enabled"),widgetState(QStringLiteral("surface-visible")).value(0),
-        widgetState(QStringLiteral("surface-visible")).value(0)==QStringLiteral("enabled"));
+    const auto restoredVisibility = widgetState(QStringLiteral("surface-visible")).value(0);
+    expect("surface-visible-restored", QStringLiteral("enabled"), restoredVisibility,
+        restoredVisibility == QStringLiteral("enabled"));
     {
         const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
             GetTestFeature("surface-determination"));
-        const auto sliceAction = page->SendAction("SetSliceVisible", {{"layerVisible", false}});
-        const auto hide = page->SendAction("Visibility", {{"isVisible", false}});
-        const auto requestCount = GetRuntime().surfacePreviewSendCount;
+        const auto sliceStatus = setSliceAndWait(false);
+        const auto hideStatus = waitForSurfaceControl(page->SendAction("Visibility", {{"isVisible", false}}));
+        const auto requestCount = sourceRuntime->surfacePreviewSendCount;
         for (int round = 0; round < 3; ++round) {
             ShowPage(QStringLiteral("display"));
             ShowPage(QStringLiteral("surface"));
@@ -12059,9 +12135,9 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             pump(1100);
         }
         expect("hidden-surface-page-reentry", "no automatic request or contour",
-            QString::number(GetRuntime().surfacePreviewSendCount - requestCount),
-            page->GetRecord(sliceAction)["status"] == "Succeeded"
-                && page->GetRecord(hide)["status"] == "Succeeded"
+            QStringLiteral("slice=%1 visibility=%2 requests=%3").arg(sliceStatus, hideStatus)
+                .arg(sourceRuntime->surfacePreviewSendCount - requestCount),
+            sliceStatus == "Succeeded" && hideStatus == "Succeeded"
                 && feature && feature->GetSurfaceSnapshot() && feature->GetContourPreviewPlaneCount() == 0
                 && GetRuntime().surfacePreviewSendCount == requestCount);
         page->SendAction("SetSliceVisible", {{"layerVisible", true}});
@@ -16795,7 +16871,9 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         MaybeRequestContourForSliceChange();
         if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
                 GetTestFeature("surface-determination"))) {
-            GetRuntime().surfacePreviewDisplayed = feature->GetHasContourPreview()
+            const bool ownsContour = runtime.surfaceContourRequested
+                && IsCurrentSurfacePreview(&runtime, runtime.surfacePreviewEpoch);
+            runtime.surfacePreviewDisplayed = (ownsContour && feature->GetHasContourPreview())
                 || feature->GetPreviewSnapshot() != nullptr;
         }
         QueueObserve();
@@ -16810,14 +16888,8 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
-        if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
-                GetTestFeature("surface-determination"))) {
-            if (feature->GetHasContourPreview()) GetRuntime().surfacePreviewDisplayed = true;
-        }
-        if (GetRuntime().surfaceContourFramePending) {
-            std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
-            GetRuntime().surfaceContourFramePending = false;
-        }
+        // The token-bound contour poll owns completion. A frame from another view
+        // may finish before the current contour is attached.
         UpdateMeasurements();
         QueueObserve();
     };
@@ -16863,7 +16935,7 @@ void SetSurfaceWidgetsEnabled(QWidget* root,const QStringList& prefixes,bool ena
     }
 }
 // I-16 阶段 A：正式结果选择器/标签与只读启停。选择身份用 dataRevision；历史选择不切 active 显示。
-void SyncSurfaceResultControls(QWidget* root, PrototypePage* page, PrototypePage* display, const QJsonObject& state)
+void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, const QJsonObject& state)
 {
     if(!page)return;
     const bool busy=state.value("isBusy").toBool();
@@ -16966,7 +17038,7 @@ void SyncSurfaceResultControls(QWidget* root, PrototypePage* page, PrototypePage
         }
     }
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-visible")},displayReady,displayReason);
-    SetSurfaceWidgetsEnabled(root,{QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")},displayReady,displayReason);
+    SetSurfaceWidgetsEnabled(display,{QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")},displayReady,displayReason);
     const QString paramsReason=busy?QStringLiteral("表面计算进行中")
         :(stale?QStringLiteral("源输入已变化，参数仅可查看"):QStringLiteral("历史表面参数只读"));
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),
@@ -17173,14 +17245,15 @@ void TestWindow::BuildRuntimePages()
             GetRuntime().pageById.insert(pageId,prototype);
             if(pageId==QStringLiteral("surface")){
                 QPointer<PrototypePage> surfacePage(prototype);
-                page->onStateChanged=[this,surfacePage](const QJsonObject& state){
-                    if(surfacePage){
+                auto* const runtime = m_activeRuntime;
+                page->onStateChanged = [this, surfacePage, runtime](const QJsonObject& state) {
+                    if (!surfacePage) return;
+                    if (runtime == m_activeRuntime
+                        && (!m_sessionManager.GetIsEnabled() || runtime == m_sessionManager.GetActive()))
                         SyncSurfaceDisplayTracking(state);
-                        SyncSurfaceResultControls(this, surfacePage, dynamic_cast<PrototypePage*>(GetPageWidget("display")), state);
-                    }
+                    SyncSurfaceResultControls(surfacePage, GetPageForRuntime(runtime, "display"), state);
                 };
-                SyncSurfaceDisplayTracking(page->GetObservedState());
-                SyncSurfaceResultControls(this, prototype, dynamic_cast<PrototypePage*>(GetPageWidget("display")), page->GetObservedState());
+                page->onStateChanged(page->GetObservedState());
             }
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};

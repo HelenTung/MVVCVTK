@@ -533,6 +533,7 @@ private:
     QString m_surfaceDisplayedSource;
     QString m_surfaceTrackingActive;
     std::uint64_t m_surfacePreviewEpoch = 0;
+    std::uint64_t m_discardedSurfacePreviewCompletions = 0;
     bool m_surfaceDisplayedKnown = false;
     QLabel* m_startupFeedback = nullptr;
     bool m_settingsFailureReported = false;
@@ -558,6 +559,9 @@ private:
     std::vector<QString> m_stopReportIds;
     std::size_t m_stopModuleIndex = 0;
     bool m_stopModulesBusy = false;
+    std::vector<ModulePanel*> m_stopModules;
+    std::vector<SessionRuntime*> m_stopRuntimes;
+    std::size_t m_stopRuntimeIndex = 0;
     QJsonObject m_stopCurrentDescriptor;
     std::size_t m_stopViewIndex = 0;
     bool m_isReady = false;
