@@ -640,6 +640,7 @@ bool StdViewContext::SetRenderWindow(
 
     // Context 自己保证换绑失败不遗留半绑定；Host 仍负责 Render port
     // 失败时的跨端口事务回滚。
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     (void)AbstractViewContext::SetRenderWindow(oldWindow);
     const bool isRolledBack = AttachInteractor(oldInteractor)
         && (!wasReady || SetInteractorReady());

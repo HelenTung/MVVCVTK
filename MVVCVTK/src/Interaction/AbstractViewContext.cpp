@@ -93,8 +93,12 @@ bool AbstractViewContext::SendRender()
     // Generic 窗口由宿主建立上下文；原生窗口首次 Render 可以自行初始化。
     auto window = m_renderWindow;
     auto* genericWindow = vtkGenericOpenGLRenderWindow::SafeDownCast(window);
-    if (genericWindow && (!genericWindow->GetReadyForRendering()
-        || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0)) return false;
+    if (!m_renderer || m_renderer->GetRenderWindow() != window.GetPointer()) return false;
+    if (genericWindow && !genericWindow->GetReadyForRendering()) return false;
+    if (genericWindow || !window->GetNeverRendered()) {
+        const auto* size = m_renderer->GetSize();
+        if (size[0] <= 0 || size[1] <= 0) return false;
+    }
 
     struct RenderWatch final {
         vtkSmartPointer<vtkRenderWindow> window;

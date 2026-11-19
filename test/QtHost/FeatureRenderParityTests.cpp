@@ -286,7 +286,10 @@ static int Run()
     vtkNew<vtkCubeSource> cube;cube->Update();vtkNew<vtkRenderer> renderer;
     auto surface=std::make_shared<SurfaceSliceOverlayStrategy>(std::array<double,3>{0,0,1});
     surface->AttachRenderer(renderer);
+    SurfaceOverlayStrategy emptySurface;
+    emptySurface.AttachRenderer(renderer);
     Capture(renderer, "RenderParity-EmptySurfaceSlice.png");
+    emptySurface.DetachRenderer(renderer);
     surface->SetInputData(cube->GetOutput());FeatureOverlayState state;
     state.cursor={10,20,30};state.modelToWorld={0,-2,0,10,3,0,0,20,0,0,4,30,0,0,0,1};
     surface->SetOverlayState(state);
