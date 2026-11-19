@@ -301,6 +301,9 @@ void SurfaceDeterminationService::WorkerLoop() noexcept
         }
         if(read) {
             try {read->task([token=read->cancelled]{return token->load(std::memory_order_acquire);});}catch(...){}
+            // The read closure owns the view query's in-flight token. Retire
+            // it before waking the owner, which may immediately queue a retry.
+            read.reset();
             {const std::lock_guard<std::mutex> lock(m_mutex);m_reads->FinishLocked();}
             try {if(m_onWorkAvailable)m_onWorkAvailable();}catch(...){}
             continue;

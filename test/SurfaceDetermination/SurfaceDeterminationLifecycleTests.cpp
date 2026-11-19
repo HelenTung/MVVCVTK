@@ -22,6 +22,7 @@
 #include <chrono>
 #include <functional>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -2517,9 +2518,30 @@ int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double is
     return checks.failureCount;
 }
 
+namespace {
+void TestReadQueryRetiresBeforeOwnerWake(Checks& checks)
+{
+    auto queryToken = std::make_shared<int>(0);
+    const std::weak_ptr<int> inFlight = queryToken;
+    std::promise<bool> notified;
+    auto ready = notified.get_future();
+    SurfaceDeterminationService service([&] { notified.set_value(inFlight.expired()); });
+    const auto readQueue = service.GetReadQueue();
+    const auto submitted = readQueue->SubmitQuery(
+        [token = std::move(queryToken)](const FeatureInternal::ReadTaskQueue::Cancel&) {
+            // As in a mesh query, releasing the closure clears the in-flight token.
+            (void)token;
+        });
+    checks.Get(bool(submitted), "surface query fixture admitted");
+    const bool didNotify = ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    checks.Get(didNotify && ready.get(), "surface query token retires before notifying the owner");
+}
+} // namespace
+
 int GetSurfaceLifecycleFailCount()
 {
     Checks checks;
+    TestReadQueryRetiresBeforeOwnerWake(checks);
     TestBusinessInputLifecycle(checks);
     TestAttachAndOwnerThread(checks);
     TestSuccessVisibilityAndClear(checks);
