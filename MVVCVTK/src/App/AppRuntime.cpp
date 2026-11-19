@@ -1,3 +1,4 @@
+#include "../Render/Internal/VtkErrorEvent.h"
 #include "AppRuntime.h"
 #include "Data/DataPayloads.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
@@ -3659,10 +3660,13 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 watch.window=window;watch.swapBuffers=window->GetSwapBuffers();
                 watch.callback=vtkSmartPointer<vtkCallbackCommand>::New();
                 watch.callback->SetClientData(&watch);
-                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void*) {
+                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void* message) {
                     auto& value=*static_cast<RenderWatch*>(data);
                     if(event==vtkCommand::EndEvent)value.ended=true;
-                    if(event==vtkCommand::ErrorEvent)value.failed=true;
+                    if (event == vtkCommand::ErrorEvent) {
+                        value.failed = true;
+                        RenderInternal::ForwardVtkErrorEvent(message);
+                    }
                 });
                 watch.endTag=window->AddObserver(vtkCommand::EndEvent,watch.callback);
                 watch.errorTag=window->AddObserver(vtkCommand::ErrorEvent,watch.callback);

@@ -33,7 +33,8 @@ public:
     CropPlaneWidget& operator=(CropPlaneWidget&&) noexcept;
 
     // 绑定非拥有的 interactor；调用方须保证它在 widget 启用期间有效。
-    void SetInteractor(vtkRenderWindowInteractor* interactor);
+    // Keep the new binding disabled on failure and allow a retry once its renderer exists.
+    bool SetInteractor(vtkRenderWindowInteractor* interactor);
 
     // 设置参考 world AABB；合法输入会把当前平面 origin 重置为 bounds 中心，启用时以其合法性作为门槛。
     void SetReferenceWorldBounds(const std::array<double, 6>& worldBounds);

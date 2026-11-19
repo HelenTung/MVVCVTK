@@ -1,4 +1,5 @@
 // 测试用途：启动功能自动化测试，执行默认回归或指定 JSON 用例并导出记录。
+#include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/UiText.h"
@@ -65,6 +66,8 @@ bool IsBackgroundDesktop(const std::string& token)
 #endif
 }
 
+static int RunWorkbench(int argc, char* argv[]);
+
 int main(int argc, char* argv[])
 {
     // 纯文本映射不需要QApplication、窗口或GL上下文。
@@ -105,6 +108,11 @@ int main(int argc, char* argv[])
         std::cerr<<"Background Qt tests require Windows desktop isolation."<<std::endl;return 2;
 #endif
     }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<std::endl;return 2;}
+    return TestSupport::RunWithVtkDiagnostics([&] { return RunWorkbench(argc, argv); });
+}
+
+static int RunWorkbench(int argc, char* argv[])
+{
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     // 自动化不弹原生文件对话框，控件级回归才能从测试进程接管浏览选择。
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);

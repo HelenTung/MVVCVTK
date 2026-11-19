@@ -522,6 +522,11 @@ public:
 
 static int Run(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--vtk-warning-probe") {
+        std::cout << "[GapAnalysis][DefX] labels ready | scalar=int | transfer=borrowed\n";
+        vtkGenericWarningMacro(<< "Warning-only gate probe");
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--mask-bridge")return GetGapMaskBridgeFailCount()?1:0;
     if (argc > 1 && std::string(argv[1]) == "--connectivity") return GetGapConnectivityFailCount(argc > 2 ? argv[2] : "", argc > 3 && std::string(argv[3]) == "write");
     if (argc == 2 && std::string(argv[1]) == "--mask-geometry") {

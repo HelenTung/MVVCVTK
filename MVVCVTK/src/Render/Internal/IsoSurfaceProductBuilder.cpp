@@ -1,3 +1,4 @@
+#include "VtkErrorEvent.h"
 #include "../../Data/Support/VtkDataResourceLease.h"
 #include "Render/Internal/IsoSurfaceProductBuilder.h"
 
@@ -151,11 +152,12 @@ public:
             [](vtkObject* caller,
                 const unsigned long eventId,
                 void* clientData,
-                void*) {
+                void* message) {
                 auto* watch = static_cast<VtkTaskWatch*>(clientData);
                 if (!watch) return;
                 if (eventId == vtkCommand::ErrorEvent) {
                     watch->hasError = true;
+                    RenderInternal::ForwardVtkErrorEvent(message);
                 }
                 if (watch->stopToken
                     && watch->stopToken->GetIsStopped()) {

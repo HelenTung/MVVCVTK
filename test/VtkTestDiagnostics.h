@@ -5,6 +5,7 @@
 #include <vtkOutputWindow.h>
 #include <vtkSmartPointer.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -90,6 +91,35 @@ private:
 // Deliberate failure tests still require the exact VTK error on its source.
 // Unrelated events are sent to the same failure gate as normal test runs.
 class ExpectedVtkError final {
+    static std::string_view GetPayload(std::string_view message)
+    {
+        constexpr std::string_view header = "ERROR: In ";
+        constexpr std::string_view lineMarker = ", line ";
+        const auto newline = message.find('\n');
+        if (message.substr(0, header.size()) != header || newline == message.npos
+            || message.size() - newline < 3 || message.substr(message.size() - 2) != "\n\n") return message;
+
+        const auto location = message.substr(header.size(), newline - header.size());
+        const auto line = location.rfind(lineMarker);
+        if (line == location.npos) return message;
+        const auto digits = location.substr(line + lineMarker.size());
+        if (digits.empty() || !std::all_of(digits.begin(), digits.end(),
+                [](char value) { return value >= '0' && value <= '9'; })) return message;
+
+        const auto body = message.substr(newline + 1, message.size() - newline - 3);
+        const auto object = body.find(" (");
+        const auto separator = body.find("): ");
+        if (object == body.npos || separator == body.npos || object + 2 >= separator
+            || separator >= body.find('\n')) return body;
+        const auto address = body.substr(object + 2, separator - object - 2);
+        const auto hex = address.substr(address.substr(0, 2) == "0x" ? 2 : 0);
+        if (hex.empty() || !std::all_of(hex.begin(), hex.end(), [](char value) {
+                return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')
+                    || (value >= 'A' && value <= 'F');
+            })) return body;
+        return body.substr(separator + 3);
+    }
+
 public:
     ExpectedVtkError(vtkObject* source, std::string_view expected)
         : m_source(source), m_expected(expected)
@@ -100,7 +130,7 @@ public:
         observer->SetCallback([](vtkObject*, unsigned long, void* data, void* callData) {
             auto& self = *static_cast<ExpectedVtkError*>(data);
             const auto* message = static_cast<const char*>(callData);
-            if (message && std::string_view(message).find(self.m_expected) != std::string_view::npos) {
+            if (message && GetPayload(message) == self.m_expected) {
                 ++self.m_count;
                 std::fprintf(stderr, "VTK_EXPECTED_ERROR %s", message);
             } else {
@@ -155,9 +185,9 @@ int RunWithVtkDiagnostics(EntryPoint run)
 #endif
     const int result = run();
     const auto errors = capture->GetErrorCount();
-    std::fprintf(stderr, "VTK_ERROR_COUNT=%u VTK_WARNING_COUNT=%u\n",
-        errors, capture->GetWarningCount());
-    return result == 0 && errors != 0 ? 1 : result;
+    const auto warnings = capture->GetWarningCount();
+    std::fprintf(stderr, "VTK_ERROR_COUNT=%u VTK_WARNING_COUNT=%u\n", errors, warnings);
+    return result == 0 && (errors != 0 || warnings != 0) ? 1 : result;
 }
 
 } // namespace TestSupport

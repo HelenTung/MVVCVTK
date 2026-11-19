@@ -22,6 +22,9 @@
 #include <vtkPolyData.h>
 #include <vtkProperty.h>
 #include <vtkRenderWindowInteractor.h>
+#include <vtkRenderWindow.h>
+#include <vtkRendererCollection.h>
+#include <vtkWeakPointer.h>
 #include <vtkSmartPointer.h>
 #include "Data/RoiTypes.h"
 
@@ -50,7 +53,7 @@ public:
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
 
-    void SetInteractor(vtkRenderWindowInteractor* interactor);
+    bool SetInteractor(vtkRenderWindowInteractor* interactor);
     void SetReferenceWorldBounds(const std::array<double, 6>& worldBounds);
     void SetWidgetWorldBounds(const std::array<double, 6>& worldBounds);
     const std::array<double, 6>& GetCurrentWorldBounds() const;
@@ -80,7 +83,7 @@ private:
     void SetVisualState(CropInteractionPhase phase);
 
     // 非拥有事件源；SetInteractor 注入，启用期间必须有效，Impl 不负责删除。
-    vtkRenderWindowInteractor* m_interactor = nullptr;
+    vtkWeakPointer<vtkRenderWindowInteractor> m_interactor;
     // Impl 持有 widget/representation 的 VTK 引用；widget 同时引用 representation。
     vtkSmartPointer<vtkBoxWidget2> m_widget;
     vtkSmartPointer<vtkBoxRepresentation> m_representation;
@@ -90,6 +93,7 @@ private:
     BoundsCallback m_boundsCallback;
     // 最近一次成功 On/Off 后的逻辑状态；启用前置校验失败时不改写。
     bool m_isEnabled = false;
+    bool m_retryEnable = false;
     // observer 只懒绑定一次；tag 由 AddObserver 生产，Impl 析构逐项 RemoveObserver。
     bool m_hasObservers = false;
     std::array<unsigned long, 3> m_observerTags = { 0, 0, 0 };
@@ -134,7 +138,7 @@ CropBoxWidget::Impl::Impl()
 
 CropBoxWidget::Impl::~Impl()
 {
-    SetInteractor(nullptr);
+    (void)SetInteractor(nullptr);
     if (m_widget && m_hasObservers) {
         for (const auto observerTag : m_observerTags) {
             if (observerTag != 0) {
@@ -148,16 +152,21 @@ CropBoxWidget::Impl::~Impl()
     }
 }
 
-void CropBoxWidget::Impl::SetInteractor(vtkRenderWindowInteractor* interactor)
+bool CropBoxWidget::Impl::SetInteractor(vtkRenderWindowInteractor* interactor)
 {
     // widget 与 interactor 的绑定始终在这里完成，避免上层直接碰 vtkBoxWidget2。
-    if (m_interactor == interactor) return;
-    const bool wasEnabled = m_isEnabled;
-    if (wasEnabled) (void)SetEnabled(false);
-    m_widget->SetCurrentRenderer(nullptr);
+    auto* renderer = m_representation->GetRenderer();
+    const bool isSameContext = m_interactor.GetPointer() == interactor
+        && (!m_isEnabled || (interactor && renderer
+            && renderer->GetRenderWindow() == interactor->GetRenderWindow()));
+    if (isSameContext && !m_retryEnable) return true;
+
+    const bool shouldEnable = m_isEnabled || m_retryEnable;
+    (void)SetEnabled(false);
     m_interactor = interactor;
-    m_widget->SetInteractor(interactor);
-    if (wasEnabled && interactor) (void)SetEnabled(true);
+    if (!shouldEnable || !interactor) return true;
+    m_retryEnable = !SetEnabled(true);
+    return !m_retryEnable;
 }
 
 void CropBoxWidget::Impl::SetReferenceWorldBounds(const std::array<double, 6>& worldBounds)
@@ -274,7 +283,9 @@ bool CropBoxWidget::Impl::SetEnabled(bool isEnabled)
 {
     // 启用 widget 必须先绑定 interactor；
     // 没有窗口事件源时直接返回失败，避免创建半启用状态。
-    if (isEnabled && (!m_interactor || !m_interactor->GetRenderWindow())) {
+    auto* interactor = m_interactor.GetPointer();
+    auto* window = interactor ? interactor->GetRenderWindow() : nullptr;
+    if (isEnabled && (!window || window->GetRenderers()->GetNumberOfItems() == 0)) {
         return false;
     }
 
@@ -296,14 +307,28 @@ bool CropBoxWidget::Impl::SetEnabled(bool isEnabled)
         m_baseBounds = m_currentWorldBounds;
         m_representation->PlaceWidget(m_currentWorldBounds.data());
         SetVisualState(CropInteractionPhase::Idle);
+        m_widget->SetInteractor(interactor);
         m_widget->On();
-        if (!m_widget->GetEnabled()) return false;
+        if (!m_widget->GetEnabled()) {
+            (void)SetEnabled(false);
+            return false;
+        }
     }
     else {
+        // vtkAbstractWidget removes the representation, but its renderer can
+        // still own the X-ray actors attached independently by SetRenderer.
+        vtkSmartPointer<vtkRenderer> renderer = m_representation->GetRenderer();
         m_widget->Off();
+        if (renderer) renderer->RemoveViewProp(m_representation);
+        m_representation->SetRenderer(nullptr);
         SetVisualState(CropInteractionPhase::Idle);
+        if (m_widget->GetInteractor()) {
+            static_cast<FeatureSupport::RoutedBoxWidget*>(m_widget.GetPointer())->ReleaseInputFocus();
+        }
+        m_widget->SetInteractor(nullptr);
     }
 
+    m_retryEnable = false;
     m_isEnabled = isEnabled;
     return true;
 }
@@ -430,9 +455,9 @@ CropBoxWidget::CropBoxWidget(CropBoxWidget&&) noexcept = default;
 
 CropBoxWidget& CropBoxWidget::operator=(CropBoxWidget&&) noexcept = default;
 
-void CropBoxWidget::SetInteractor(vtkRenderWindowInteractor* interactor)
+bool CropBoxWidget::SetInteractor(vtkRenderWindowInteractor* interactor)
 {
-    m_impl->SetInteractor(interactor);
+    return m_impl->SetInteractor(interactor);
 }
 
 void CropBoxWidget::SetReferenceWorldBounds(const std::array<double, 6>& worldBounds)

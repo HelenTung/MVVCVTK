@@ -32,7 +32,8 @@ public:
     CropBoxWidget& operator=(CropBoxWidget&&) noexcept;
 
     // 绑定非拥有的 interactor；调用方须保证它在 widget 启用期间有效。
-    void SetInteractor(vtkRenderWindowInteractor* interactor);
+    // Keep the new binding disabled on failure and allow a retry once its renderer exists.
+    bool SetInteractor(vtkRenderWindowInteractor* interactor);
 
     // 设置参考 world bounds；当前 world bounds 无效时会回退到它。
     void SetReferenceWorldBounds(const std::array<double, 6>& worldBounds);

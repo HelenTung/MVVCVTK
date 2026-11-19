@@ -182,8 +182,9 @@ protected:
         if (!isGpuReady) {
             constexpr char message[] = "The volume GPU admission failed; render deferred.";
             if (renderer && renderer->GetRenderWindow()) {
-                renderer->GetRenderWindow()->InvokeEvent(
-                    vtkCommand::ErrorEvent, const_cast<char*>(message));
+                // Report the frame outcome to the window and the diagnostic
+                // exactly once from the mapper.
+                renderer->GetRenderWindow()->InvokeEvent(vtkCommand::ErrorEvent);
             }
             vtkErrorMacro(<< message);
             return;

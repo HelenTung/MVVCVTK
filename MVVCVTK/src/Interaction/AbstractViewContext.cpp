@@ -16,7 +16,7 @@
 #include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkOpenGLRenderWindow.h>
-#include <vtkOutputWindow.h>
+#include "../Render/Internal/VtkErrorEvent.h"
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #if defined(_WIN32)
@@ -127,7 +127,7 @@ bool AbstractViewContext::SendRender()
             state.hasError = true;
             // VTK delivers macro diagnostics only to ErrorEvent observers
             // when installed. Keep the original text visible to the host.
-            if (message) vtkOutputWindow::GetInstance()->DisplayErrorText(static_cast<const char*>(message));
+            RenderInternal::ForwardVtkErrorEvent(message);
         }
     });
     watch.endTag = window->AddObserver(vtkCommand::EndEvent, watch.callback);

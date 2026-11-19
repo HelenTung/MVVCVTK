@@ -103,6 +103,20 @@ set_property(
         "GapAnalysisAlgorithmTests failed:"
 )
 
+get_property(gapPassPattern TEST GapAnalysis.All PROPERTY PASS_REGULAR_EXPRESSION)
+get_property(gapFailPattern TEST GapAnalysis.All PROPERTY FAIL_REGULAR_EXPRESSION)
+add_test(NAME GapAnalysis.VtkWarningGate COMMAND "${CMAKE_COMMAND}"
+    "-DprobeExecutable=$<TARGET_FILE:mvvcvtk_gap_main_tests>"
+    "-DprobeArgument=--vtk-warning-probe"
+    "-DprobeCounts=VTK_ERROR_COUNT=0 VTK_WARNING_COUNT=1"
+    "-DprobePayloads=Warning-only gate probe;GapAnalysisAlgorithmTests failed: exit status 1"
+    "-DgapPassPattern=${gapPassPattern}"
+    "-DgapFailPattern=${gapFailPattern}"
+    "-DctestExecutable=${CMAKE_CTEST_COMMAND}"
+    "-DprobeDirectory=${CMAKE_CURRENT_BINARY_DIR}/vtk-warning-gate-$<CONFIG>"
+    -P "${PROJECT_SOURCE_DIR}/test/VerifyVtkDiagnostics.cmake")
+SetTestRuntime(GapAnalysis.VtkWarningGate mvvcvtk_gap_main_tests)
+
 # 路径回归测试把测试程序放到独立目录，并在当前工作目录放置同名伪 DLL。
 # 生产加载器必须忽略当前目录，只从 Feature 专属的绝对目录加载 runtime 对。
 BuildGapTests(

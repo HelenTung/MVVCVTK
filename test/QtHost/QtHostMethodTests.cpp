@@ -1,5 +1,6 @@
 // 测试用途：统一调度加载、渲染、标签、视图、功能集成、导出和生命周期方法回归。
 #include "../VtkTestDiagnostics.h"
+#include "../../MVVCVTK/src/Render/Internal/VtkErrorEvent.h"
 #include "QtHostMethodCases.h"
 
 #include <array>
@@ -91,8 +92,35 @@ bool GetCaseResult(bool isExpected, const char* caseName)
     return isExpected;
 }
 
+static int RunObjectErrorProbe()
+{
+    auto object = vtkSmartPointer<vtkObject>::New();
+    auto observer = vtkSmartPointer<vtkCallbackCommand>::New();
+    unsigned events = 0;
+    observer->SetClientData(&events);
+    observer->SetCallback([](vtkObject*, unsigned long, void* count, void* message) {
+        ++*static_cast<unsigned*>(count);
+        RenderInternal::ForwardVtkErrorEvent(message);
+    });
+    const auto tag = object->AddObserver(vtkCommand::ErrorEvent, observer);
+
+    object->InvokeEvent(vtkCommand::ErrorEvent);
+    char emptyMessage[] = "";
+    object->InvokeEvent(vtkCommand::ErrorEvent, emptyMessage);
+    vtkErrorWithObjectMacro(object.GetPointer(), << "Object error probe payload");
+    object->RemoveObserver(tag);
+
+    TestSupport::ExpectedVtkError expected(object, "Expected wrapped error");
+    vtkErrorWithObjectMacro(object.GetPointer(), << "Expected wrapped error");
+    vtkErrorWithObjectMacro(object.GetPointer(), << "Expected wrapped error with unexpected suffix");
+    return events == 3 && expected.GetCount() == 1 ? 0 : 2;
+}
+
 static int Run(int argc, char* argv[])
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--vtk-object-error-probe") {
+        return RunObjectErrorProbe();
+    }
     SetMethodExecutable(
         argc > 0 && argv[0] ? argv[0] : "");
     if (argc == 3
