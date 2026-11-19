@@ -76,6 +76,7 @@ int RunWin32OutputWindowProbe(bool custom)
     view.role = HostRenderViewRole::Primary3D;
     view.renderWindow = renderWindow.GetPointer();
     HostSessionConfig config;
+    config.driveMode = HostDriveMode::HostDriven;
     config.renderViews.push_back(std::move(view));
     VtkAppHostSession session(std::move(config));
     if (!session.BuildSession()) return 3;
