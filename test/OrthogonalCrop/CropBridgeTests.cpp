@@ -614,6 +614,56 @@ bool GetPruneAndMultiviewFailure() {
         "all-View Root fallback/prune commit failed");
 }
 
+bool GetDiscardPublishedRootDraft()
+{
+    Fixture f;
+    if (!f.ready) return false;
+    const auto root = f.bridge.GetHistory().rootNodeId;
+    const auto published = Append(f.bridge, root);
+    if (!published || !Flush(f.bridge, f.window)) return false;
+    CropResultRecord result;
+    result.resultId = CropHistory::CreateNodeId();
+    result.status = CropResultStatus::Published;
+    result.nodeId = published.nodeId;
+    result.sourceRevision = f.input.data->self;
+    result.scopeId = f.data.CreateDataEntityId();
+    result.outputRevision = {f.data.CreateDataEntityId(), 1};
+    result.recipeRevision = {f.data.CreateDataEntityId(), 1};
+    f.bridge.SetResults({result});
+    auto edit = Request(f.bridge, CropEditKind::Append, root);
+    edit.operation.geometryType = CropShape::Plane;
+    edit.operation.planeNormalInInputModel = {1,0,0};
+    edit.operation.planeCenterInInputModel = {0.3,0,0};
+    const auto draft = f.bridge.SendRequest(edit);
+    if (!draft || !Flush(f.bridge, f.window)) return false;
+    const auto renderUntil = [&](CropNodeId node) {
+        f.window->Render();
+        for (int poll = 0; poll < 1000; ++poll) {
+            RenderFrameLifetime::PollAll();
+            if (f.bridge.GetHistory().renderedHead == node) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    const std::array<double,3> sample{0.25,0,0};
+    if (!Check(renderUntil(draft.nodeId) && !f.service->GetPointVisible(sample),
+        "the draft never clipped the witness point")) return false;
+    if (!f.bridge.ExitCrop()) return false;
+    auto discard = Request(f.bridge, CropEditKind::Prune, 0);
+    discard.prune.nodeIds = {draft.nodeId};
+    discard.prune.fallback = CropPruneFallback::NearestSurvivingAncestor;
+    if (!Check(f.bridge.SendRequest(discard).failureReason == CropFailure::ReturnToSourceRequired,
+        "ordinary bridge prune allowed a silent Root fallback")) return false;
+    const auto admitted = f.bridge.SendRequest(discard, true);
+    if (!admitted || !Flush(f.bridge, f.window) || !renderUntil(root)) return false;
+    const auto history = f.bridge.GetHistory();
+    return Check(history.appliedHead == root && history.renderedHead == root
+        && f.service->GetPointVisible(sample) && !f.bridge.GetCropActive()
+        && !f.bridge.GetNode(draft.nodeId) && f.bridge.GetNode(published.nodeId).has_value()
+        && history.results.size() == 1 && history.results.front().outputRevision == result.outputRevision,
+        "discard failed to present uncropped input while retaining the published result");
+}
+
 bool GetActualRenderedHead() {
     Fixture f;if(!f.ready)return false;
     const auto wait=[&](const std::function<bool()>& done) {
@@ -912,6 +962,7 @@ int CropBridgeSuite::GetFailCount() const
     run(GetQueuedModesAndLag(),"pending release and every queued mode");
     run(GetShapeSequenceAndRoot(),"mixed shape sequence and Root redo preservation");
     run(GetPruneAndMultiviewFailure(),"protected prune and required View failure");
+    run(GetDiscardPublishedRootDraft(),"published Root sibling discard and uncropped frame");
     run(GetActualRenderedHead(),"applied, back-buffer and GPU-rendered node identities");
     run(GetArchiveSourceValidation(),"archive source validation and runtime node mapping");
     run(GetSourcePreviewCommit(),"candidate source replay and no-fail adoption");

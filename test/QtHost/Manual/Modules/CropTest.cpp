@@ -83,11 +83,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     auto* panel=new ModulePanel(context,"Crop",parent);
     auto flow=std::make_shared<CropFlow>();
     auto* deadline=new QTimer(panel);deadline->setSingleShot(true);
-    const auto exitCrop = [owner=QPointer<ModulePanel>(panel),feature,flow,deadline] {
-        if (!owner) return true;
-        CropHostRequest request;
-        request.action = CropHostAction::Exit;
-        if (!feature->SendRequest(request)) return false;
+    const auto finishExit = [owner=QPointer<ModulePanel>(panel),flow,deadline] {
+        if (!owner) return;
         flow->isConfirmed = false;
         // Clear both owners before recording either terminal result. A late
         // Host callback cannot arm Start or reenter a cancelled history wait.
@@ -98,8 +95,21 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         deadline->stop();
         if (start) owner->SetComplete(start, "Cancelled");
         if (history) owner->SetComplete(history, "Cancelled");
+    };
+    const auto exitCrop = [feature,finishExit] {
+        CropHostRequest request;
+        request.action = CropHostAction::Exit;
+        if (!feature->SendRequest(request)) return false;
+        finishExit();
         return true;
     };
+    const auto notifyToolsExited = [owner=QPointer<ModulePanel>(panel)] {
+        if (owner && owner->onCropToolsExited) owner->onCropToolsExited();
+    };
+    CropHostTestAccess::SetViewCancelHandler(*feature, [finishExit,notifyToolsExited] {
+        finishExit();
+        notifyToolsExited();
+    });
     context.workflow.AttachExit("Crop",[feature,flow,exitCrop] {
         return (!feature->GetState().isActive && !flow->starting && !flow->historyRequest) || exitCrop();
     });
@@ -265,20 +275,24 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             panel->SetAdmission(id,admission.isAccepted);
         },TestPolicy::Compute);
     }
-    panel->AttachAction("DiscardPreview",{{"nodeId","0"}},[panel,feature](auto id,const auto& p) {
-        const auto history = feature->GetHistory();
-        CropEditRequest request;
-        request.documentId = history.documentId;
-        request.requestId = CropHostFeature::CreateRequestId();
-        request.expectedRevision = history.stateRevision;
-        request.kind = CropEditKind::Prune;
-        request.prune.scope = CropPruneScope::Subtrees;
-        request.prune.nodeIds = {GetId(p["nodeId"])};
-        request.prune.fallback = CropPruneFallback::NearestSurvivingAncestor;
-        const auto admission = feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropEditOutcome outcome) {
-            if (owner) owner->SetComplete(id, outcome.status == CropEditStatus::Succeeded ? "Succeeded" : "Failed");
-        });
-        panel->SetAdmission(id, admission.isAccepted);
+    panel->AttachAction("DiscardPreview",{{"documentId","0"},{"nodeId","0"}},[panel,feature](auto id,const auto& p) {
+        const auto document = GetId(p["documentId"]);
+        const auto node = GetId(p["nodeId"]);
+        if (!document || !node || feature->GetState().history.documentId != document) {
+            panel->SetComplete(id, "Rejected", {{"message","裁剪草稿已不属于当前文档。"}});
+            return;
+        }
+        const auto page = feature->GetHistory(document, node - 1, 1);
+        if (page.documentId == document && (page.nodes.empty() || page.nodes.front().nodeId != node)) {
+            panel->SetComplete(id, "Succeeded");
+            return;
+        }
+        const auto admission = CropHostTestAccess::DiscardPreview(*feature, document, node,
+            [owner=QPointer<ModulePanel>(panel),id](CropEditOutcome outcome) {
+                if (owner) owner->SetComplete(id, outcome.status == CropEditStatus::Succeeded ? "Succeeded" : "Failed",
+                    {{"failureReason",int(outcome.failureReason)}});
+            });
+        panel->SetAdmission(id, admission.isAccepted, {{"failureReason",int(admission.failureReason)}});
     },TestPolicy::Stop);
     for(const auto& action:std::vector<std::pair<QString,CropDocumentAction>>{{"CreateDocument",CropDocumentAction::CreateDocument},{"ActivateDocument",CropDocumentAction::ActivateDocument},{"CloseDocument",CropDocumentAction::CloseDocument},{"RestoreSource",CropDocumentAction::ReturnToSource}}) {
         QJsonObject defaults;if(action.second==CropDocumentAction::ActivateDocument)defaults={{"documentId","0"}};
@@ -305,6 +319,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 if (!owner) return;
                 auto& pending = stopping ? flow->documentStop : flow->pending;
                 if (pending == id) pending = 0;
+                if (stopping && value.status == CropEditStatus::Succeeded && owner->onCropDocumentStopped)
+                    owner->onCropDocumentStopped(QString::number(value.documentId));
                 if(value.status==CropEditStatus::Succeeded&&action.second==CropDocumentAction::CreateDocument)ResetInitialCamera(owner,true);
                 QJsonArray blockers;QStringList references;
                 for(const auto& blocker:value.blockers){
@@ -321,8 +337,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             panel->SetAdmission(id,admission.isAccepted);
         },action.second==CropDocumentAction::CloseDocument||action.second==CropDocumentAction::ReturnToSource?TestPolicy::Stop:TestPolicy::Compute);
     }
-    panel->AttachAction("Exit",{},[panel,exitCrop](auto id,const auto&) {
-        panel->SetComplete(id,exitCrop()?"Exited":"Rejected");
+    panel->AttachAction("Exit",{},[panel,exitCrop,notifyToolsExited](auto id,const auto& p) {
+        const bool exited = exitCrop();
+        if (exited && !p["keepPageIntent"].toBool()) notifyToolsExited();
+        panel->SetComplete(id, exited ? "Exited" : "Rejected");
     },TestPolicy::Stop);
     panel->AttachAction("FinishEditing",{},[panel,feature,flow](auto id,const auto&){
         CropHostRequest request;request.action=CropHostAction::Exit;

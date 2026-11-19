@@ -533,7 +533,14 @@ private:
     bool m_cropWarmed = false;
     // 勾选即进入：用户勾选形状/保留方式后自动预览；取消勾选退出并清理本次未确认预览。
     bool m_cropEntered = false;
-    QString m_cropPreviewNode;
+    struct CropDraft {
+        QString document;
+        QString node;
+        int generation = 0;
+    };
+    std::optional<CropDraft> m_cropDraft;
+    bool m_cropAppendPending = false;
+    bool m_cropDiscarding = false;
     QString m_cropInputSourceOutput;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     int m_cropDiscardThrough = -1;
@@ -551,6 +558,9 @@ private:
     void ScheduleCropPreview();
     void OnCropAutoPreview();
     void CancelCropPreview();
+    bool DiscardCropPreview(bool rebuild);
+    void OnCropToolsExited();
+    void InvalidateCropIntent(bool stopWarmup);
     void ResetCropTracking(bool stopWarmup = false);
     bool CropInputsReady() const;
     // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。

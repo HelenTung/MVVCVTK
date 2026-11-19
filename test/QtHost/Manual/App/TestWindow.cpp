@@ -121,6 +121,7 @@
 #include <vtkProp3D.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
+#include <vtkRenderWindowInteractor.h>
 #include <vtkCallbackCommand.h>
 #include <vtkVolume.h>
 #include <vtkRendererCollection.h>
@@ -16761,7 +16762,30 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     dumpState();
     shot("enter-cylinder");
     DumpParamsGeometry(QStringLiteral("crop_enter_cylinder"));
-    // 在发布前验证取消当前草稿并回到根节点，避免触发已发布结果的回源限制。
+    const auto captureCropSlice = [&] {
+        for (const auto& view : GetRuntime().views) {
+            if (view.id == "slice-top-down" && view.widget && view.widget->isVisible())
+                return view.widget->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        }
+        return QImage{};
+    };
+    const auto getChangedFraction = [](const QImage& baseline, const QImage& frame) {
+        if (baseline.isNull() || frame.isNull() || baseline.size() != frame.size()) return -1.0;
+        std::size_t changed = 0;
+        for (int y = 0; y < baseline.height(); ++y) {
+            const auto* before = reinterpret_cast<const QRgb*>(baseline.constScanLine(y));
+            const auto* after = reinterpret_cast<const QRgb*>(frame.constScanLine(y));
+            for (int x = 0; x < baseline.width(); ++x) {
+                const auto distance = std::abs(qRed(before[x]) - qRed(after[x]))
+                    + std::abs(qGreen(before[x]) - qGreen(after[x]))
+                    + std::abs(qBlue(before[x]) - qBlue(after[x]));
+                if (distance > 12) ++changed;
+            }
+        }
+        return double(changed) / (double(baseline.width()) * baseline.height());
+    };
+    QImage uncroppedSlice;
+    // 在发布前验证取消当前草稿并回到根节点。
     for (int index = 0; index < 3; ++index) {
         const auto shape = checkedShape();
         const auto preview = state();
@@ -16780,6 +16804,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         pump(300);
         dumpState();
         shot(QString("cancel-%1").arg(index + 1));
+        if (index == 0) uncroppedSlice = captureCropSlice();
         mark(QString("repeat-%1").arg(index + 1), "repeat");
         click("crop-shape-" + shape);
         waitPreview(QString("repeat-%1").arg(index + 1), shape, 1);
@@ -16871,6 +16896,72 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         && !parentOfHead(defaultPreview).isEmpty()
         && parentOfHead(defaultPreview) == defaultPreview["inputSourceNode"].toString(),
         "confirm-does-not-select-input");
+    const auto countCropProps = [&] {
+        const auto session = GetSession();
+        if (!session) return -1;
+        const auto endpoint = session->GetRenderViewEndpoint("primary-3d");
+        if (!endpoint || !endpoint->renderer) return -1;
+        auto* props = endpoint->renderer->GetViewProps();
+        int count = 0;
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            if (prop->IsA("CropXrayActor") || prop->IsA("vtkBoxRepresentation")
+                || prop->IsA("vtkImplicitPlaneRepresentation")) ++count;
+        }
+        return count;
+    };
+    // 有正式结果时，替换和取消都必须清除默认原始体下的草稿分支。
+    mark("cancel-published-root-draft", "cancel");
+    const auto session = GetSession();
+    auto* cropPage = GetPageWidget("crop");
+    const auto document = defaultPreview["documentId"].toString().toULongLong();
+    const auto rootNode = defaultPreview["inputSourceNode"].toString().toULongLong();
+    const auto firstDraft = defaultPreview["appliedHead"].toString().toULongLong();
+    const auto resultsBefore = defaultPreview["results"].toArray();
+    click("crop-shape-Box");
+    const bool replaced = waitPreview("replace-published-root-draft", "Box", 1);
+    const auto draft = state();
+    const auto draftNode = draft["appliedHead"].toString().toULongLong();
+    const auto containsNode = [](const QJsonObject& value, qulonglong node) {
+        const auto nodes = value["nodes"].toArray();
+        return std::any_of(nodes.cbegin(), nodes.cend(), [node](const auto& item) {
+            return item.toObject()["nodeId"].toString().toULongLong() == node;
+        });
+    };
+    check(replaced && cropPage && cropPage->isVisible() && document && rootNode && firstDraft
+        && draftNode != firstDraft && draftNode != rootNode && !containsNode(draft, firstDraft)
+        && draft["inputSourceOutput"].toString().isEmpty()
+        && parentOfHead(draft).toULongLong() == rootNode, "published-root-draft-replaced");
+    const auto clippedSlice = captureCropSlice();
+    const auto clippedFraction = getChangedFraction(uncroppedSlice, clippedSlice);
+    note(QString("CROP FRAME stage=draft changed=%1").arg(clippedFraction, 0, 'g', 6));
+    check(clippedFraction > 0.01, "published-root-draft-rendered-clipped");
+    const bool cancelled = InvokePageAction("crop", "crop-cancel");
+    const bool settled = cancelled && waitUntil([&] {
+        const auto value = state();
+        return cropPage && cropPage->isVisible() && value["documentId"].toString().toULongLong() == document
+            && !value["isActive"].toBool() && !value["isBusy"].toBool()
+            && value["appliedHead"].toString().toULongLong() == rootNode
+            && value["renderedHead"].toString().toULongLong() == rootNode
+            && !containsNode(value, draftNode) && countCropProps() == 0;
+    }, 15000);
+    pump(250);
+    const auto restoredSlice = captureCropSlice();
+    const auto restoredFraction = getChangedFraction(uncroppedSlice, restoredSlice);
+    note(QString("CROP FRAME stage=restored changed=%1").arg(restoredFraction, 0, 'g', 6));
+    check(settled && restoredFraction >= 0 && restoredFraction <= 0.005,
+        "published-root-draft-cancelled-to-uncropped-frame");
+    uncroppedSlice.save(root.filePath("published-root-baseline.png"));
+    clippedSlice.save(root.filePath("published-root-draft.png"));
+    restoredSlice.save(root.filePath("published-root-restored.png"));
+    const auto retained = state()["results"].toArray();
+    check(!resultsBefore.isEmpty() && retained == resultsBefore && session
+        && std::all_of(retained.cbegin(), retained.cend(), [&](const auto& item) {
+            const auto ref = GetRef(item.toObject()["output"].toString());
+            return session->GetImageDescriptor(ref).has_value();
+        }), "published-root-draft-keeps-readable-results");
+    click("crop-shape-Sphere");
+    waitPreview("restart-after-published-root-draft-cancel", "Sphere", 1);
     RefreshObjects();
     check(useCropMenu(objects, findCropResult(confirmedOutput), QStringLiteral("设置作为裁切输入源")), "select-input-menu");
     check(waitUntil([&] {
@@ -16978,20 +17069,6 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     navigate("mode-Roi", "nav-Crop");
     pump(700);
     dumpState();
-    const auto countCropProps = [&] {
-        const auto session = GetSession();
-        if (!session) return -1;
-        const auto endpoint = session->GetRenderViewEndpoint("primary-3d");
-        if (!endpoint || !endpoint->renderer) return -1;
-        auto* props = endpoint->renderer->GetViewProps();
-        int count = 0;
-        props->InitTraversal();
-        while (auto* prop = props->GetNextProp()) {
-            if (prop->IsA("CropXrayActor") || prop->IsA("vtkBoxRepresentation")
-                || prop->IsA("vtkImplicitPlaneRepresentation")) ++count;
-        }
-        return count;
-    };
     const auto busyExit = [&](const QString& label, const QString& action, const std::function<void()>& leave) {
         panel->SendAction("Start", {{"shape","Box"},{"removalMode","KeepInside"}});
         const bool attached = countCropProps() > 0;
@@ -17109,6 +17186,75 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             && !GetRuntime().workflow.GetBusyOperation(), "close-visible-page-no-reopen-after-retry-window");
     };
     verifyCloseWithDebounce();
+
+    const auto verifyExitWithDebounce = [&](bool byEscape) {
+        const auto label = QString(byEscape ? "escape-visible-page" : "exit-visible-page");
+        mark(label, "exit");
+        auto* page = GetPageWidget("crop");
+        if (!page || !page->isVisible()) { check(false, label + "-setup"); return; }
+        click("crop-shape-Box");
+        if (!waitUntil([&] { return state()["isActive"].toBool() && previewSettled("Box", 1); }, 15000)) {
+            check(false, label + "-preview-setup");
+            return;
+        }
+        auto* size = page->findChild<QLineEdit*>("crop-grid-size-0");
+        auto* debounce = page->findChild<QTimer*>("crop-auto-preview-timer");
+        bool sizeValid = false;
+        const double oldSize = size ? size->text().toDouble(&sizeValid) : 0.0;
+        if (!size || !size->isVisible() || !sizeValid || oldSize <= 0 || !debounce) {
+            check(false, label + "-controls");
+            return;
+        }
+        const auto before = state();
+        const auto isIdle = !debounce->isActive();
+        size->setText(QString::number(oldSize * 0.9, 'g', 10));
+        const auto edited = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
+        check(countCropProps() > 0 && isIdle && edited && debounce->isActive(), label + "-debounce-armed");
+        std::uint64_t boundary = 0;
+        for (const auto entry : GetRecords().GetRecords()["records"].toArray())
+            boundary = std::max(boundary, static_cast<std::uint64_t>(entry.toObject()["operationId"].toString().toULongLong()));
+        if (byEscape) {
+            const auto* view = session ? session->GetPrimaryEndpoint() : nullptr;
+            auto* interactor = view ? view->interactor : nullptr;
+            const auto* frameSize = view && view->renderWindow ? view->renderWindow->GetSize() : nullptr;
+            bool handled = false;
+            if (interactor && frameSize) {
+                interactor->SetEventPosition(frameSize[0] / 2, frameSize[1] / 2);
+                interactor->SetKeyEventInformation(0, 0, 27, 0, "Escape");
+                handled = interactor->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
+                interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+            }
+            check(handled, label + "-host-key-handled");
+        } else {
+            const auto exit = panel->SendAction("Exit", {});
+            check(completedOnce(exit, "Exited"), label + "-completed-once");
+        }
+        check(!debounce->isActive() && countCropProps() == 0, label + "-debounce-cancelled");
+        QElapsedTimer observation;
+        observation.start();
+        bool remainsExited = true;
+        while (observation.elapsed() < 2200) {
+            pump(25);
+            const auto value = state();
+            remainsExited = remainsExited && page->isVisible() && value["documentId"] == before["documentId"]
+                && !value["isActive"].toBool() && countCropProps() == 0 && !debounce->isActive();
+        }
+        bool lateStart = false;
+        for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
+            const auto record = entry.toObject();
+            if (record["module"].toString() == "Crop" && record["action"].toString() == "Start"
+                && record["operationId"].toString().toULongLong() > boundary) lateStart = true;
+        }
+        check(remainsExited && !lateStart && !GetRuntime().workflow.GetBusyOperation(),
+            label + "-no-start-after-retry-window");
+        size->setText(QString::number(oldSize * 0.8, 'g', 10));
+        const bool reedited = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
+        check(reedited && waitUntil([&] {
+            return state()["isActive"].toBool() && countCropProps() > 0 && previewSettled("Box", 1);
+        }, 15000), label + "-explicit-edit-restarts");
+    };
+    verifyExitWithDebounce(false);
+    verifyExitWithDebounce(true);
     note(QString("CROP FAILURES n=%1").arg(failures));
     m_automationExitCode = failures ? 1 : 0;
     note(QString("CROP EXIT code=%1").arg(m_automationExitCode));

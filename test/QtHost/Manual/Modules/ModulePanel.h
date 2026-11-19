@@ -142,6 +142,8 @@ public:
     // On the owner thread, invalidate page intent before closing or returning
     // a crop document. The page callback updates UI state without sending actions.
     std::function<void()> onCropDocumentStopping;
+    std::function<void(const QString&)> onCropDocumentStopped;
+    std::function<void()> onCropToolsExited;
     QString stopDescription;
     std::function<void(const QString&)> onMessage;
     // 直方图标线等非表单途径改了草稿后，通知当前原型页把草稿值回填到可见字段。

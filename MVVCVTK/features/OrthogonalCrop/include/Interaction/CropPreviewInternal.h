@@ -3,6 +3,7 @@
 #include "OrthogonalCropTypes.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,6 +31,9 @@ public:
     static bool SetInputSource(CropHostFeature& feature, CropDocumentId document,
         std::optional<DataRevisionRef> output);
     static std::optional<CropResultRecord> GetInputSource(const CropHostFeature& feature);
+    static CropEditAdmission DiscardPreview(CropHostFeature& feature, CropDocumentId document,
+        CropNodeId node, std::function<void(CropEditOutcome)> onComplete);
+    static void SetViewCancelHandler(CropHostFeature& feature, std::function<void()> handler);
     static std::vector<CropViewPreviewInternal> GetViewPreviews(
         const CropHostFeature& feature);
     // Source-only test seam: reactivate two non-current documents on the same

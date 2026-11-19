@@ -160,7 +160,8 @@ bool CropHistory::SetSubtree(CropNodeId id,std::set<CropNodeId>& nodes) const
     return true;
 }
 
-CropHistory::Stage CropHistory::BuildPrune(const CropPruneRequest& request, bool isQueuedCommand) const
+CropHistory::Stage CropHistory::BuildPrune(const CropPruneRequest& request, bool isQueuedCommand,
+    bool allowDraftRootFallback) const
 {
     auto stage=BuildStage(m_appliedHead);
     stage.impact.stateRevision=m_revision;
@@ -225,7 +226,10 @@ CropHistory::Stage CropHistory::BuildPrune(const CropPruneRequest& request, bool
             break;
         default: fail(CropFailure::InvalidRequest); return stage;
         }
-        if (stage.head==m_root && std::any_of(m_results.begin(),m_results.end(),
+        // Only the in-tree draft discard may return to the original view without releasing results.
+        const bool discardDraft = allowDraftRootFallback && request.scope == CropPruneScope::Subtrees
+            && request.nodeIds.size() == 1 && request.fallback == CropPruneFallback::NearestSurvivingAncestor;
+        if (stage.head==m_root && !discardDraft && std::any_of(m_results.begin(),m_results.end(),
             [](const auto& result) { return result.status==CropResultStatus::Published; })) {
             fail(CropFailure::ReturnToSourceRequired); return stage;
         }

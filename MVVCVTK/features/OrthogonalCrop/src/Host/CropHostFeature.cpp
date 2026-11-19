@@ -153,7 +153,7 @@ public:
     bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSource() const;
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
-    CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback callback);
+    CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback callback,bool discardDraft=false);
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback callback);
     CropHostState GetState() const;
     CropHostState GetState(CropDocumentId id) const;
@@ -175,6 +175,7 @@ public:
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
     bool GetIsAttached() const noexcept { return m_isAttached; }
+    void SetViewCancelHandler(std::function<void()> handler) { m_onViewCancel = std::move(handler); }
 private:
     bool GetOwnerReady() const noexcept;
     std::shared_ptr<Document> GetDocument(CropDocumentId id) const;
@@ -188,6 +189,7 @@ private:
     bool m_isPublishing=false;
     std::vector<std::shared_ptr<Document>> m_documents;
     std::shared_ptr<Document> m_current;
+    std::function<void()> m_onViewCancel;
     std::weak_ptr<Document> m_inputDocument;
     HostFeatureContext m_context;
     // D-14 dispatch-boundary lease capability shared by managed documents.
@@ -351,7 +353,7 @@ public:
     std::optional<CropBuildOutcome> GetBuildOutcome(CropDocumentId documentId,CropRequestId requestId) const;
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback onComplete);
     std::optional<CropDocumentOutcome> GetDocumentOutcome(CropDocumentId documentId,CropRequestId requestId) const;
-    CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback onComplete);
+    CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback onComplete,bool discardDraft=false);
     CropHistorySnapshot GetHistory(CropDocumentId documentId,CropNodeId after,std::size_t limit) const;
     std::optional<CropEditOutcome> GetOutcome(CropDocumentId documentId,CropRequestId requestId) const;
     CropPruneImpact GetPruneImpact(CropDocumentId documentId,const CropPruneRequest& request) const;
@@ -359,7 +361,7 @@ public:
 private:
     enum class RequestKind { Edit,Build,Document };
     struct RequestEntry final {CropDocumentId documentId=0;RequestKind kind=RequestKind::Edit;std::uint64_t order=0;};
-    struct EditCommand final {CropEditRequest request;CropEditOutcome outcome;CropEditCallback callback;bool delivered=false;};
+    struct EditCommand final {CropEditRequest request;CropEditOutcome outcome;CropEditCallback callback;bool delivered=false;bool discardDraft=false;};
     CropFailure GetRequestFailure(CropDocumentId documentId,CropRequestId requestId,RequestKind kind) const;
     CropFailure ReserveRequest(CropDocumentId documentId,CropRequestId requestId,RequestKind kind);
     void ForgetRequest(CropRequestId requestId) noexcept;
@@ -2148,6 +2150,27 @@ std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHos
     return feature.m_impl->GetInputSource();
 }
 
+CropEditAdmission CropHostTestAccess::DiscardPreview(CropHostFeature& feature, CropDocumentId document,
+    CropNodeId node, std::function<void(CropEditOutcome)> onComplete)
+{
+    const auto keepAlive = feature.weak_from_this().lock();
+    const auto history = feature.GetHistory(document, 0, 1);
+    CropEditRequest request;
+    request.documentId = document;
+    request.requestId = CropHostFeature::CreateRequestId();
+    request.expectedRevision = history.stateRevision;
+    request.kind = CropEditKind::Prune;
+    request.prune.scope = CropPruneScope::Subtrees;
+    request.prune.nodeIds = {node};
+    request.prune.fallback = CropPruneFallback::NearestSurvivingAncestor;
+    return feature.m_impl->SendRequest(std::move(request), std::move(onComplete), true);
+}
+
+void CropHostTestAccess::SetViewCancelHandler(CropHostFeature& feature, std::function<void()> handler)
+{
+    feature.m_impl->SetViewCancelHandler(std::move(handler));
+}
+
 bool CropHostFeature::Impl::SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output)
 {
     const auto document = GetDocument(id);
@@ -2177,13 +2200,13 @@ std::optional<CropDocumentOutcome> CropHostFeature::GetDocumentOutcome(CropDocum
 { return m_impl->GetDocumentOutcome(documentId,requestId); }
 
 CropRequestId CropHostFeature::CreateRequestId() noexcept { return CropHistory::CreateNodeId(); }
-CropEditAdmission CropHostFeature::Impl::Document::SendRequest(CropEditRequest request,CropEditCallback onComplete)
+CropEditAdmission CropHostFeature::Impl::Document::SendRequest(CropEditRequest request,CropEditCallback onComplete,bool discardDraft)
 {
     CropEditAdmission rejected;rejected.requestId=request.requestId;rejected.failureReason=CropFailure::PreviewNotReady;
     if(!GetOwnerReady() || !m_isAttached || m_isPublishing || !m_bridge) return rejected;
     const auto history=m_bridge->GetHistory(0,1);
     if(const auto found=m_editCommands.find(request.requestId);found!=m_editCommands.end()) {
-        if(!CropHistoryQueue::GetRequestsSame(found->second.request,request)) {rejected.failureReason=CropFailure::InvalidRequest;return rejected;}
+        if(found->second.discardDraft!=discardDraft||!CropHistoryQueue::GetRequestsSame(found->second.request,request)) {rejected.failureReason=CropFailure::InvalidRequest;return rejected;}
         rejected.isAccepted=rejected.isReplay=true;rejected.nodeId=found->second.outcome.nodeId;
         rejected.stateRevision=found->second.outcome.stateRevision;rejected.failureReason=CropFailure::None;return rejected;
     }
@@ -2219,9 +2242,9 @@ CropEditAdmission CropHostFeature::Impl::Document::SendRequest(CropEditRequest r
         rejected.failureReason=failure;return rejected;
     }
     RequestReservation reservation{this,request.requestId};
-    EditCommand command;command.request=request;command.callback=std::move(onComplete);
+    EditCommand command;command.request=request;command.callback=std::move(onComplete);command.discardDraft=discardDraft;
     auto inserted=m_editCommands.emplace(request.requestId,std::move(command));
-    const auto admitted=m_bridge->SendRequest(request);
+    const auto admitted=m_bridge->SendRequest(request,discardDraft);
     if(!admitted)return admitted;
     reservation.committed=true;
     inserted.first->second.outcome.requestId=admitted.requestId;inserted.first->second.outcome.nodeId=admitted.nodeId;
@@ -2517,6 +2540,8 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
             writeDisposition(context,InteractionInternal::ActionTriggerDisposition::Failed,isBoundary);
             return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
         }
+        if (id == "interaction.cancel" && d == f->m_impl->m_current && f->m_impl->m_onViewCancel)
+            f->m_impl->m_onViewCancel();
         return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,
             id=="interaction.confirm"?std::nullopt
                 :std::optional<ActionFinalStatus>(ActionFinalStatus::Completed),0);
@@ -2618,12 +2643,12 @@ CropBuildAdmission CropHostFeature::Impl::SendRequest(CropBuildRequest request,C
     CropBuildAdmission result;result.requestId=request.requestId;
     result.failureReason=failure!=CropFailure::None?failure:document?CropFailure::Busy:CropFailure::InvalidRequest;return result;
 }
-CropEditAdmission CropHostFeature::Impl::SendRequest(CropEditRequest request,CropEditCallback callback) {
+CropEditAdmission CropHostFeature::Impl::SendRequest(CropEditRequest request,CropEditCallback callback,bool discardDraft) {
     const auto document=GetDocument(request.documentId);
     const auto failure=GetRequestFailure(request.documentId,request.requestId);
     const bool replay=document&&document->m_requests.count(request.requestId)!=0;
     if(document&&failure==CropFailure::None&&!m_isPublishing&&(replay||(!m_isStopping&&!m_open&&document==m_current)))
-        return document->SendRequest(std::move(request),std::move(callback));
+        return document->SendRequest(std::move(request),std::move(callback),discardDraft);
     CropEditAdmission result;result.requestId=request.requestId;
     result.failureReason=failure!=CropFailure::None?failure:document?CropFailure::Busy:CropFailure::InvalidRequest;return result;
 }

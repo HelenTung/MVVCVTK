@@ -179,7 +179,7 @@ public:
     bool ClearBindings();
     bool SetCropInput(CropInputSnapshot input);
     bool GetOwnerReady() const { return m_ownerThread == std::this_thread::get_id(); }
-    CropEditAdmission SendRequest(CropEditRequest request);
+    CropEditAdmission SendRequest(CropEditRequest request, bool discardDraft = false);
     std::optional<CropViewPreviewInternal> GetViewStateInternal(
         const FeatureViewService* service) const {
         const auto target=std::find_if(m_targets.begin(),m_targets.end(),[service](const auto& value){return value.service.get()==service;});
@@ -874,7 +874,7 @@ CropEditRequest CropBridge::Impl::BuildEditRequest(CropEditKind kind,CropNodeId 
     return request;
 }
 
-CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request)
+CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request, bool discardDraft)
 {
     if (!GetLeaseReady() || !GetCropBound() || !m_isAccepting) {
         CropEditAdmission rejected;rejected.failureReason=CropFailure::PreviewNotReady;return rejected;
@@ -885,7 +885,7 @@ CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request)
         CropEditAdmission rejected;rejected.requestId=request.requestId;rejected.stateRevision=m_tree.GetRevision();
         rejected.failureReason=CropFailure::Busy;return rejected;
     }
-    auto result=m_commands.StartRequest(m_tree,std::move(request));
+    auto result=m_commands.StartRequest(m_tree,std::move(request),discardDraft);
     if (result.isAccepted && !result.isReplay) {
         m_lastRequestId=result.requestId;
         (void)SetInteraction(m_commitSource,true);
@@ -1876,7 +1876,8 @@ bool CropBridge::SetCropInput(CropInputSnapshot input)
     return m_impl->GetOwnerReady()
         && m_impl->SetCropInput(std::move(input));
 }
-CropEditAdmission CropBridge::SendRequest(CropEditRequest request) { return m_impl->SendRequest(std::move(request)); }
+CropEditAdmission CropBridge::SendRequest(CropEditRequest request, bool discardDraft)
+{ return m_impl->SendRequest(std::move(request), discardDraft); }
 CropHistorySnapshot CropBridge::GetHistory(CropNodeId after,std::size_t limit) const
 { return m_impl->GetOwnerReady()?m_impl->GetHistory(after,limit):CropHistorySnapshot{}; }
 CropPruneImpact CropBridge::GetPruneImpact(const CropPruneRequest& request) const
