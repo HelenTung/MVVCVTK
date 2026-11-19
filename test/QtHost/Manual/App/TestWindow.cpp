@@ -1,5 +1,6 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "Support/WorkbenchPresentation.h"
 #include "Support/PrototypeLayout.h"
 #include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
@@ -753,12 +754,14 @@ void TestWindow::BuildViewGrid()
     // 中央视图容器：按布局重建 QSplitter 层级，但复用同一批 VTK 视图 widget。
     m_viewGrid=new QWidget(this);m_viewGrid->setObjectName("viewGrid");m_viewGrid->setFocusPolicy(Qt::StrongFocus);
     m_viewHostLayout=new QVBoxLayout(m_viewGrid);m_viewHostLayout->setContentsMargins(0,0,0,0);m_viewHostLayout->setSpacing(0);
+    QList<QOpenGLWidget*> presentationViews;
     const QStringList ids{"primary-3d","slice-top-down","slice-front-back","slice-left-right"};
     for(int i=0;i<4;++i){
         auto* frame=new ViewFrame;frame->setObjectName("viewFrame_"+ids[i]);frame->setMinimumSize(160,120);
         frame->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto* fields=new QVBoxLayout(frame);fields->setContentsMargins(2,2,2,2);fields->setSpacing(0);
         auto* widget = new WorkbenchView(frame);
+        presentationViews.push_back(widget);
         widget->setObjectName(i == 0 ? "primary3D" : ids[i]);
         widget->onPrimaryPress = [this] {
             // 取种在 VTK 处理点击时启动。先读取真实在途状态，再由 owner tick 推进算法。
@@ -785,6 +788,7 @@ void TestWindow::BuildViewGrid()
     BuildReportWorkspace();
     m_center->addWidget(m_reportWorkspace);
     setCentralWidget(m_center);
+    InstallWorkbenchPresentation(*this, presentationViews);
 }
 void TestWindow::SetViewFrameDisplayed(int index, bool displayed)
 {

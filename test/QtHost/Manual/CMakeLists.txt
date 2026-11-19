@@ -6,6 +6,7 @@ add_library(qt_feature_test_support STATIC
     App/RenderBench.cpp App/RenderBench.h App/SurfaceBench.cpp App/SurfaceBench.h App/UiStallSampler.cpp App/UiStallSampler.h
     App/PrototypePages.cpp Support/PrototypePage.cpp Support/HostFieldSync.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
     Support/RenderWindowRebindProbe.cpp Support/RenderWindowRebindProbe.h
+    Support/WorkbenchPresentation.cpp Support/WorkbenchPresentation.h
     Support/TransferEditor.cpp Support/TransferEditor.h
     "${PROJECT_SOURCE_DIR}/test/Host/FeatureInput.cpp"
     Modules/ModulePanel.cpp Modules/ModuleBusiness.cpp Modules/DataTest.cpp Modules/ViewTest.cpp
@@ -36,7 +37,7 @@ if(TARGET Qt5::Test)
 endif()
 if(WIN32)
     # UI 卡顿看门狗用 StackWalk64 采集调用栈。
-    target_link_libraries(qt_feature_test_support PRIVATE dbghelp)
+    target_link_libraries(qt_feature_test_support PRIVATE dbghelp gdi32)
 endif()
 foreach(spec IN ITEMS "CROP;OrthogonalCrop;Crop" "GAP;GapAnalysis;Gap" "PART;PartSegmentation;Part"
     "SURFACE;SurfaceDetermination;Surface" "ARTIFACT;ArtifactReduction;Artifact" "ROTATION;ModelRotation;Rotation"
@@ -126,7 +127,7 @@ if(MVVCVTK_BUILD_QT_MANUAL)
     target_link_libraries(qt_feature_manual PRIVATE qt_feature_test_support)
     if(WIN32)
         # 稳定性长跑的崩溃捕获用 MiniDumpWriteDump。
-        target_link_libraries(qt_feature_manual PRIVATE dbghelp)
+        target_link_libraries(qt_feature_manual PRIVATE dbghelp gdi32)
     endif()
     # 真实交互证据：Esc 用 QtTest 键盘事件送到弹层；鼠标用 Win32 SendInput。
     if(NOT TARGET Qt5::Test)

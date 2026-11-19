@@ -22,6 +22,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFile>
+#include <QImage>
 #include <QFontInfo>
 #include <QFontMetrics>
 #include <QJsonArray>
@@ -819,6 +820,77 @@ std::uint64_t GetRecordBoundary(Manual::TestWindow& window)
     return boundary;
 }
 
+QImage CaptureForegroundClient(QWidget& window)
+{
+    auto* screen = window.screen();
+    if (!screen || !window.isActiveWindow()) return {};
+    const auto origin = window.mapToGlobal(QPoint()) - screen->geometry().topLeft();
+    return screen->grabWindow(0, origin.x(), origin.y(), window.width(), window.height()).toImage();
+}
+
+bool HasForegroundContent(const QWidget& window, const QWidget* control, const QImage& pixels)
+{
+    if (pixels.isNull() || !control || !control->isVisible()) return false;
+    const QRect zone(control->mapTo(&window, QPoint()), control->size());
+    int dark = 0;
+    int sampled = 0;
+    for (int y = 1; y < 6; ++y) {
+        for (int x = 1; x < 6; ++x) {
+            const int px = (zone.x() + zone.width() * x / 6) * pixels.width() / window.width();
+            const int py = (zone.y() + zone.height() * y / 6) * pixels.height() / window.height();
+            if (!pixels.rect().contains(px, py)) continue;
+            const auto color = pixels.pixelColor(px, py);
+            if (std::max({color.red(), color.green(), color.blue()}) < 220) ++dark;
+            ++sampled;
+        }
+    }
+    return sampled >= 15 && dark >= sampled / 2;
+}
+
+int RunForegroundStartupProbe(QApplication& app, Manual::TestWindow& window, const QString& output)
+{
+    if (!QDir().mkpath(output)) return 2;
+    app.setProperty("mvvcvtk.automation-chain", true);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer poll;
+    bool opened = false;
+    bool passed = false;
+    QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+        const auto pixels = CaptureForegroundClient(window);
+        if (elapsed.elapsed() >= 25000 || !window.GetFailure().isEmpty()) {
+            poll.stop();
+            if (!pixels.isNull()) pixels.save(QDir(output).filePath("failed.png"));
+            window.close();
+            return;
+        }
+        if (!window.GetIsReady() || pixels.isNull()) return;
+        if (!opened) {
+            for (const auto* name : {"mainToolbar", "workbenchObjects", "parameterDock",
+                    "primary3D", "slice-top-down", "slice-front-back", "slice-left-right"}) {
+                if (!HasForegroundContent(window, window.findChild<QWidget*>(name), pixels)) return;
+            }
+            auto* open = window.findChild<QToolButton*>("openVolume");
+            if (!open || !open->isEnabled() || !pixels.save(QDir(output).filePath("startup.png"))) return;
+            std::cout << "FOREGROUND_STARTUP toolbar=1 tree=1 panel=1 views=4" << std::endl;
+            opened = true;
+            QTest::mouseClick(open, Qt::LeftButton);
+            return;
+        }
+        if (!HasForegroundContent(window, window.GetPageWidgetForTest("import"), pixels)
+            || !pixels.save(QDir(output).filePath("import.png"))) return;
+        passed = true;
+        poll.stop();
+        window.close();
+    });
+    poll.start(200);
+    const int code = app.exec();
+    const int shutdown = window.GetShutdownExitCode();
+    std::cout << "FOREGROUND_STARTUP_PROBE pass=" << passed << " shutdown=" << shutdown << std::endl;
+    return code != 0 ? code : (passed ? shutdown : 1);
+}
+
+
 static int RunWorkbench(int argc, char* argv[]);
 
 int main(int argc, char* argv[])
@@ -866,6 +938,7 @@ static int RunWorkbench(int argc, char* argv[])
     QCommandLineParser parser;
     parser.setApplicationDescription("全功能手动测试；结构化参数支持 JSON 导入。");
     parser.addHelpOption();
+    parser.addOption({"foreground-startup-probe", "Check visible cold startup and the import page on the foreground desktop", "dir"});
     parser.addOption({"memory-budget-mib", "算法工作集上限（MiB），0 为不启用估算工作集硬限额", "MiB", "0"});
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在当前桌面（测试钩子）"});
     parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
@@ -963,6 +1036,10 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"screenshot-render", "用窗口自身绘制截图，避免被其他实例遮挡（测试钩子）"});
     parser.addOption({"ui-stall-ms", "UI 卡顿栈采样阈值毫秒（测试钩子；0=关闭）", "ms", "0"});
     parser.process(app);
+    if (parser.isSet("foreground-startup-probe") && (parser.isSet("background") || parser.isSet("open-raw"))) {
+        std::cerr << "The foreground startup probe requires an empty session on the input desktop.\n";
+        return 2;
+    }
     // 测试钩子：独立布局文件，避免复用上次手工退出时保存的工作台状态。
     if (parser.isSet("layout-config")) app.setProperty("workbenchLayoutPath", parser.value("layout-config"));
     if (parser.isSet("test-data-root")) app.setProperty("testDataRoot", parser.value("test-data-root"));
@@ -1001,6 +1078,8 @@ static int RunWorkbench(int argc, char* argv[])
             }
         }
         window.show();
+        if (parser.isSet("foreground-startup-probe"))
+            return RunForegroundStartupProbe(app, window, parser.value("foreground-startup-probe"));
         if (isWindowRebindProbe) {
             app.setProperty("mvvcvtk.automation-chain", true);
             QElapsedTimer startup;
