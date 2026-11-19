@@ -1057,8 +1057,14 @@ void TestContourDraftReplacement()
     for(int i=0;i<4;++i)Require(TickEditor(editor),"replacement stabilization tick failed");
     Require(editor.GetState().preview==replacement && editor.GetState().previewRevision==revision
         && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"late Contour result replaced the current preview or display status");
+    vtkNew<vtkPropCollection> nativeActors;
+    auto* props=main->renderer->GetViewProps();
+    props->InitTraversal();
+    while(auto* prop=props->GetNextProp())
+        if(auto* gizmo=vtkBoxRepresentation::SafeDownCast(prop))gizmo->GetActors(nativeActors);
     unsigned points=0;auto* actors=main->renderer->GetActors();actors->InitTraversal();
-    while(auto* actor=actors->GetNextActor())if(!IsRoiXrayActor(actor) && actor->GetVisibility() && actor->GetMapper())
+    while(auto* actor=actors->GetNextActor())if(!nativeActors->IsItemPresent(actor)
+        && !IsRoiXrayActor(actor) && actor->GetVisibility() && actor->GetMapper())
         if(auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))
             for(vtkIdType i=0;i<mesh->GetNumberOfPoints();++i){double p[3];mesh->GetPoint(i,p);++points;
                 for(int axis=0;axis<3;++axis)Require(p[axis]>=7-1e-10 && p[axis]<=9+1e-10,"late Contour geometry survived in the disjoint replacement display");}

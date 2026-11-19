@@ -138,6 +138,7 @@ void SetRoiFields(ParameterEditor& form,bool sliceEllipse)
     const bool affine=shape=="Box" || shape=="Ellipsoid";
     const bool elliptical=shape=="EllipticCylinder";
     form.SetFieldApplicability({{"boxToSource",affine},{"sizeMM",affine || elliptical},{"direction3D",affine},
+        {"isSliceEllipse",false},{"circleRadius",false},
         {"radius",shape=="Sphere" || shape=="Cylinder" || shape=="Cone" || shape=="Brush"},
         {"axis",shape=="Cylinder" || shape=="Cone" || shape=="HalfSpace" || (elliptical && !sliceEllipse)},{"height",shape=="Cylinder" || shape=="Cone"},
         {"centerMM",shape!="RoundedRectangle"},{"roundedSizeMM",shape=="RoundedRectangle"},{"cornerRadiusMM",shape=="RoundedRectangle"},
@@ -232,7 +233,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         {"cornerRadiusMM",0.25},{"roundedSizeMM",QJsonArray{2,2}},{"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"isArchived",false},
         {"planeToSource",GetValues(roiIdentityMatrix)},{"sourceToView",GetValues(roiIdentityMatrix)},{"viewToClip",GetValues(roiIdentityMatrix)},
         {"depthMM",QJsonArray{-0.5,0.5}},{"contours",QJsonArray{QJsonArray{QJsonArray{-1,-1},QJsonArray{1,-1},QJsonArray{1,1},QJsonArray{-1,1}}}},
-        {"pathMM",QJsonArray{QJsonArray{0,0,0}}},{"isSliceBrush",false},{"mask",""},{"labels",QJsonArray{}}};
+        {"pathMM",QJsonArray{QJsonArray{0,0,0}}},{"isSliceBrush",false},
+        {"isSliceEllipse",false},{"circleRadius",0.},{"mask",""},{"labels",QJsonArray{}}};
     auto editTarget=std::make_shared<std::optional<DataRevisionRef>>();
     auto crackSource=std::make_shared<std::optional<DataRevisionRef>>();
     auto appliedMetadata=std::make_shared<QJsonObject>();auto observedPrimitive=std::make_shared<std::optional<RoiPrimitive>>();
