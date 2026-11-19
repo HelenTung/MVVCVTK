@@ -203,6 +203,7 @@ public:
     bool ApplyReadOnlyModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
+    void ApplyRoiPickedSeed(const QJsonObject& state);
     void ApplyRoiDraftGeometry(const QJsonObject& geometry);
     // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。
     void SetRoiSelection(const QString& name, const QString& ref, int count);
@@ -444,6 +445,7 @@ private:
     // 工具在新建页签建立、尚未提交的草稿；保存时直接 Commit，不再重复 Begin。
     bool m_roiToolDraft = false;
     bool m_roiShapePending = false;
+    QString m_roiPickedSeedRevision;
     QJsonObject m_roiDraftGeometry;
     QSet<QString> m_roiRejectedFields;
     // 页面自己维护草稿是否打开：观察状态可能滞后，工具入口不能依赖它。
@@ -475,7 +477,7 @@ private:
     void CommitRoiOperation(const QString& resultName, quint64 operationSerial, quint64 formSerial);
     // 仅当 operationSerial 仍是当前运算代际时清 pending；返回 false 表示已有新运算接管。
     bool EndRoiOperation(quint64 operationSerial);
-    bool RunRoiOperation();
+    bool RunRoiOperation(bool previewOnly = false);
     // 区域显示：把“显示”页签的体渲染/边界设置下发到 SetPresentation。
     void SendRoiPresentation();
     void SyncRoiExpression();
