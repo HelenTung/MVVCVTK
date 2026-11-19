@@ -298,6 +298,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         if(result.error==RoiError::None){
             editTarget->reset();
             if(node.kind==RoiNodeKind::Primitive)remember(node.primitive,RoiMetadataParameters(p));
+            else panel->SetParameterPatch("SetDraft",{{"outputMode","CreateNew"}});
         }
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},
             {"requestedSource",GetRefText(source->dataRevision)},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},

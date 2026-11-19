@@ -16156,8 +16156,11 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         auto* panel=GetModule("Roi");
         if(!panel || !ActivePage()){fail("edit-missing-page-"+shape);return false;}
         const auto ref=GetRefText(created.revision);
-        RefreshObjects();
-        m_objects->ApplyExternalSelection(QJsonArray{ref},QStringLiteral("roi:")+ref,SourceIdForRuntime(m_activeRuntime));
+        if(!F1F8Wait([&]{
+            RefreshObjects();
+            m_objects->ApplyExternalSelection(QJsonArray{ref},QStringLiteral("roi:")+ref,SourceIdForRuntime(m_activeRuntime));
+            return m_objects->GetSelectionContext().selectedRefs.contains(ref);
+        },5000)){fail("edit-target-not-in-tree-"+shape);return false;}
         auto* editTarget=findChild<QAbstractButton*>("roi-target-edit");
         if(!editTarget || !editTarget->isEnabled()){fail("edit-target-not-selected-"+shape);return false;}
         editTarget->click();
@@ -16446,7 +16449,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             const auto existing=refSet();
             InvokePageAction("roi","roi-confirm");
             if(!F1F8Wait([&]{return !editor->GetState().hasDraft && refSet().size()>existing.size();},15000)){
-                fail("save-slice-primitive-"+tool);
+                fail("save-slice-primitive-"+tool+" feedback="+GetFeedback());
                 continue;
             }
             const auto saved=rois();
@@ -16528,6 +16531,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             if(circle ? resized.tool->radius<=primitive.radius || std::abs(x-y)>1e-8
                 : resized.tool->radius!=0.)
                 fail("reopened-slice-constraint-"+tool);
+            else if(handles==0)note("PASS saved-and-reopened-"+tool);
         }
         for(const auto tool:{QStringLiteral("DrawContour2D"),QStringLiteral("DrawContour3D")}){
             const bool spatial=tool=="DrawContour3D";
@@ -16539,6 +16543,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 QTest::mouseClick(view,Qt::LeftButton,modifiers,point);
             pump(150);
             if(editor->GetState().tool)fail("open-polygon-changed-draft-"+tool);
+            view->setFocus(Qt::OtherFocusReason);
             QTest::keyClick(view,Qt::Key_Return);
             pump(300);
             const auto polygon=editor->GetState();
