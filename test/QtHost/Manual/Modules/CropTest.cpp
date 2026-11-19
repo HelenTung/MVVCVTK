@@ -315,7 +315,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         const auto admission = p["pageDraft"].toBool()
             ? CropHostTestAccess::SendPagePreview(*feature, request, std::move(complete))
             : feature->SendRequest(request, std::move(complete));
-        panel->SetAdmission(id,admission.isAccepted);
+        const auto failure = admission.failureReason;
+        QJsonObject details{{"failureReason", int(failure)}};
+        if (failure == CropFailure::Busy) details["message"] = QStringLiteral("裁剪草稿或请求仍在进行，请结束后重试。");
+        panel->SetAdmission(id,admission.isAccepted,details);
         if(admission.isAccepted){flow->isConfirmed=false;flow->viewedOutput={};}
     },TestPolicy::Compute);
     for(const auto& mode:std::vector<std::pair<QString,CropRemovalMode>>{{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside},{"PositionOnly",CropRemovalMode::None}})
@@ -640,6 +643,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 {"radius", op.radius}, {"height", op.height}};
         }
         panel->SetState({{"openingStage",QString::fromLatin1(openingStage)},
+            {"previewDisplayProblem",displayProblem},
             {"openingDocumentId",QString::number(flow->opening ? flow->opening->document : 0)},
             {"nextPageAfter",QString::number(history.nextPageAfter)},{"documents",documents},{"documentId",QString::number(history.documentId)},{"nodes",nodes},
             {"requestedHead",QString::number(state.history.requestedHead)},

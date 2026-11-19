@@ -1964,6 +1964,12 @@ void TestWindow::BuildSceneDock()
                          <<" deviation="<<result["deviation"].toString().toStdString()
                          <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()
                          <<" message="<<result["message"].toString().toStdString()<<'\n';});
+        } else if (module == "Crop" && action == "SelectOutput") {
+            page->SendAction(action, values, [this, owner=QPointer<ModulePanel>(page)](const QString& status, const QJsonObject&) {
+                if (status != "Succeeded" || m_isClosing || !owner) return;
+                QueueObserve();
+                if (auto* active = ActivePage(); active && active->GetPanel() == owner) active->Refresh();
+            });
         }else if(module=="Crop" && (action=="SetInputSource" || action=="ResetInputSource")){
             page->SendAction(action,values,[this,owner=QPointer<ModulePanel>(page)](const QString& status,const QJsonObject&) {
                 if (status != "Succeeded" || m_isClosing || !owner) return;
@@ -16843,6 +16849,28 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 }, 5000);
                 if (!reopened) fail("reopened-contour2d-mode-highlight");
                 else note("PASS reopened-contour2d-mode-highlight");
+                if (!reopened || !clickWidget(ActivePage()->findChild<QAbstractButton*>("roi-confirm"))
+                    || !F1F8Wait([&] { return !editor->GetState().hasDraft; }, 5000)) {
+                    fail("settle-contour-before-sphere-name");
+                    continue;
+                }
+                const auto beforeSphere = refSet();
+                selectTier("basic");
+                const auto* page = ActivePage();
+                if (!page || !clickWidget(page->findChild<QAbstractButton*>("roi-mode-shape-Sphere"))
+                    || !clickWidget(page->findChild<QAbstractButton*>("roi-output-mode-CreateNew"))
+                    || !clickWidget(page->findChild<QAbstractButton*>("roi-confirm"))
+                    || !F1F8Wait([&] {
+                        for (const auto& item : rois()) {
+                            if (beforeSphere.find(GetRefText(item.revision)) != beforeSphere.end()
+                                || item.definition.nodes.empty()) continue;
+                            if (item.definition.nodes.front().primitive.shape == RoiShape::Sphere
+                                && QString::fromStdString(item.metadata.name).startsWith(QStringLiteral("球模式ROI ")))
+                                return true;
+                        }
+                        return false;
+                    }, 10000)) fail("new-sphere-name-after-contour-edit");
+                else note("PASS new-sphere-name-after-contour-edit");
             }
         }
         const auto checkBrushWheel=[&](QVTKOpenGLNativeWidget* view,const QString& tool){
@@ -17564,9 +17592,35 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         pump(800);
         return true;
     };
-    navigate("mode-Roi", "nav-Crop");
-    pump(700);
+    const auto starts = [&] {
+        int count = 0;
+        for (const auto item : GetRecords().GetRecords()["records"].toArray()) {
+            const auto record = item.toObject();
+            if (record["module"] == "Crop" && record["action"] == "Start") ++count;
+        }
+        return count;
+    };
     const auto state = [&]() { panel->Observe(); return panel->GetObservedState(); };
+    auto* display = GetModule("View");
+    const auto cropSession = GetSession();
+    const auto initialView = cropSession ? cropSession->GetRenderViewState({"primary-3d"}) : std::optional<HostRenderViewState>{};
+    const auto setOpacity = [&](double opacity) {
+        if (!display || !cropSession) return false;
+        display->SendAction("Set", {{"viewId","primary-3d"},{"opacity",opacity}});
+        return waitUntil([&] {
+            const auto current = cropSession->GetRenderViewState({"primary-3d"});
+            return current && current->material.opacity == opacity && !GetRuntime().workflow.GetBusyOperation();
+        }, 15000);
+    };
+    const auto beforeHidden = starts();
+    const bool hidden = initialView && setOpacity(0.0);
+    navigate("mode-Roi", "nav-Crop");
+    pump(1600);
+    const bool skippedHiddenWarmup = hidden && !state()["previewDisplayProblem"].toString().isEmpty()
+        && starts() == beforeHidden;
+    const bool restoredVisibility = initialView && setOpacity(initialView->material.opacity)
+        && waitUntil([&] { return state()["previewDisplayProblem"].toString().isEmpty(); }, 15000);
+    const bool hiddenWarmupPassed = skippedHiddenWarmup && restoredVisibility;
     const auto mark = [&](const QString& caseName, const QString& phase) {
         note(QString("CROP CASE name=%1 phase=%2").arg(caseName, phase));
     };
@@ -17615,7 +17669,8 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             .arg(name).arg(target->isChecked() ? 1 : 0).arg(target->isEnabled() ? 1 : 0));
         return true;
     };
-    int failures = 0;
+    int failures = hiddenWarmupPassed ? 0 : 1;
+    note(QString("CROP REGRESSION hidden-warmup ok=%1").arg(hiddenWarmupPassed ? 1 : 0));
     const auto check = [&](bool ok, const QString& label) {
         if (!ok) ++failures;
         note(QString("CROP CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
@@ -18480,6 +18535,52 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     };
     verifyExitWithDebounce(false);
     verifyExitWithDebounce(true);
+
+    const auto verifyPlaneOnUsedOutput = [&] {
+        auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
+        if (!page || formalRoi.isEmpty() || !GetSession()
+            || !waitUntil([&] { return previewSettled("Box", 1); }, 15000)) return false;
+        const auto sourceBefore = state()["source"];
+        const auto before = state()["catalogResults"].toArray();
+        if (!page->SetFieldText("crop-region", formalRoi) || !InvokePageAction("crop", "crop-build")) return false;
+        QString output;
+        const bool published = waitUntil([&] {
+            const auto catalog = state()["catalogResults"].toArray();
+            for (const auto item : catalog) {
+                if (before.contains(item) || item.toObject()["inputRoi"] != formalRoi) continue;
+                output = item.toObject()["output"].toString();
+                if (!output.isEmpty()) return true;
+            }
+            return false;
+        }, 15000);
+        if (!published || state()["appliedPageDraftAnchor"].toString() != "0") return false;
+        RefreshObjects();
+        if (!useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))
+            || !waitUntil([&] {
+                const auto input = GetSession()->GetImageDescriptor();
+                return input && GetRefText(input->dataRevision) == output;
+            }, 15000)) return false;
+        if (!click("crop-shape-Plane") || !waitUntil([&] {
+            return state()["source"].toString() == output && state()["source"] != sourceBefore
+                && previewSettled("Plane", 1);
+        }, 15000)) return false;
+        const auto* region = page->findChild<QLineEdit*>("crop-region");
+        auto* x = page->findChild<QLineEdit*>("crop-normal-0");
+        auto* z = page->findChild<QLineEdit*>("crop-normal-2");
+        if (!region || !region->property("refId").toString().isEmpty() || !x || !z) return false;
+        x->setText("1");
+        QMetaObject::invokeMethod(x, "editingFinished", Qt::DirectConnection);
+        z->setText("0");
+        QMetaObject::invokeMethod(z, "editingFinished", Qt::DirectConnection);
+        return waitUntil([&] {
+            const auto axis = state()["appliedOperation"].toObject()["axis"].toArray();
+            return previewSettled("Plane", 1) && axis == QJsonArray{1,0,0}
+                && IsPageActionEnabled("crop", "crop-build");
+        }, 15000);
+    };
+    const bool outputPlanePassed = verifyPlaneOnUsedOutput();
+    if (!outputPlanePassed) ++failures;
+    note(QString("CROP REGRESSION roi-output-plane ok=%1").arg(outputPlanePassed ? 1 : 0));
     note(QString("CROP FAILURES n=%1").arg(failures));
     m_automationExitCode = failures ? 1 : 0;
     note(QString("CROP EXIT code=%1").arg(m_automationExitCode));
@@ -19041,7 +19142,7 @@ void TestWindow::BuildRuntimePages()
             } else if (pageId == QStringLiteral("crop")) {
                 const QPointer<PrototypePage> cropPage(prototype);
                 page->onStateChanged = [cropPage](const QJsonObject& state) {
-                    if (cropPage) cropPage->SyncCropBoxDraft(state);
+                    if (cropPage) cropPage->SyncCropPreviewState(state);
                 };
             }
             m_pages->addWidget(prototype);

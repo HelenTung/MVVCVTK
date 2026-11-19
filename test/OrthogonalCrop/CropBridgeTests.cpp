@@ -13,6 +13,7 @@
 
 #include <vtkCubeSource.h>
 #include <vtkBoxRepresentation.h>
+#include <vtkImplicitPlaneRepresentation.h>
 #include <vtkMatrix4x4.h>
 #include <vtkPropCollection.h>
 #include <vtkTransform.h>
@@ -443,6 +444,56 @@ bool GetPageBoxGeometryAfterDrag()
         && std::abs(matrix[0] - 1.) > 1e-4 && std::abs(matrix[3] - matrix[0] - .5) < 1e-6
         && std::abs(matrix[5] - .8) < 1e-6 && std::abs(matrix[10] - .7) < 1e-6,
         "box drag must retain the exact page dimensions on untouched axes and anchor the opposite face");
+}
+
+bool GetPlaneAfterRoiPublication()
+{
+    Fixture f;
+    if (!f.ready || !f.bridge.SwitchCropBox() || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)) return false;
+    const auto root = f.bridge.GetHistory().rootNodeId;
+    const auto box = f.bridge.SendRequest(Request(f.bridge, CropEditKind::Append, root), false, true);
+    if (!box || !Flush(f.bridge, f.window) || !f.bridge.ExitCrop()) return false;
+
+    CropResultRecord roiResult;
+    roiResult.resultId = CropHistory::CreateNodeId();
+    roiResult.nodeId = root;
+    roiResult.sourceRevision = f.input.data->self;
+    roiResult.inputRoi = DataRevisionRef{f.data.CreateDataEntityId(), 1};
+    roiResult.scopeId = f.data.CreateDataEntityId();
+    f.bridge.SetResults({roiResult});
+    if (!Check(f.bridge.GetAppliedPageDraftAnchor() == box.nodeId, "pending publication released the page draft")) return false;
+    roiResult.status = CropResultStatus::Published;
+    roiResult.outputRevision = {f.data.CreateDataEntityId(), 1};
+    roiResult.recipeRevision = {f.data.CreateDataEntityId(), 1};
+    f.bridge.SetResults({roiResult});
+    if (!Check(f.bridge.GetAppliedPageDraftAnchor() == 0 && f.bridge.GetNode(box.nodeId).has_value(),
+        "ROI publication did not settle the page draft while keeping history")) return false;
+
+    if (!f.bridge.StartView(f.view) || !f.bridge.SwitchCropPlane()
+        || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)) return false;
+    auto plane = Request(f.bridge, CropEditKind::Append, root);
+    plane.operation.geometryType = CropShape::Plane;
+    plane.operation.planeCenterInInputModel = {1., 1.5, 1.5};
+    plane.operation.planeNormalInInputModel = {1., 0., 0.};
+    const auto exact = f.bridge.SendRequest(plane, false, true);
+    if (!Check(exact.isAccepted && Flush(f.bridge, f.window), "plane preview rejected after ROI publication")) return false;
+    f.bridge.SetResults({roiResult});
+    const auto history = f.bridge.GetHistory();
+    auto* props = f.renderer->GetViewProps();
+    props->InitTraversal();
+    while (auto* prop = props->GetNextProp()) {
+        if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(prop)) {
+            const auto* origin = rep->GetOrigin();
+            const auto* normal = rep->GetNormal();
+            return Check(history.appliedHead == exact.nodeId && history.results.size() == 1
+                && f.bridge.GetAppliedPageDraftAnchor() == exact.nodeId
+                && std::abs(origin[0] - 1.) < 1e-8 && std::abs(origin[1] - 1.5) < 1e-8
+                && std::abs(origin[2] - 1.5) < 1e-8
+                && std::abs(normal[0] - 1.) < 1e-8 && std::abs(normal[1]) < 1e-8 && std::abs(normal[2]) < 1e-8,
+                "plane preview did not keep its draft or apply the exact pose to the widget");
+        }
+    }
+    return Check(false, "exact plane widget missing");
 }
 
 bool GetCurvedWidgetHistory() {
@@ -1127,6 +1178,7 @@ int CropBridgeSuite::GetFailCount() const
     run(GetWidgetAndSiblingEdits(),"widget edits and sibling replacement");
     run(GetWidgetInputSource(),"widened box and explicitly selected crop input");
     run(GetPageBoxGeometryAfterDrag(),"exact page crop box remains the starting geometry for widget edits");
+    run(GetPlaneAfterRoiPublication(),"ROI publication settles page ownership and allows an exact plane preview");
     run(GetExitWithSourcePreview(),"renderer cleanup while source preview owns the effects");
     run(GetCurvedWidgetHistory(),"curved widgets and immutable history");
     run(GetBranchesAndFrozenBuilds(),"branches and fixed Root materialization");

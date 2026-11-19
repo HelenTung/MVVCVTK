@@ -4133,6 +4133,7 @@ void PrototypePage::InvalidateCropIntent(bool stopWarmup)
     m_cropDiscardThrough = m_cropPreviewGeneration++;
     m_cropEntered = false;
     m_cropPreviewWarmPending = false;
+    m_cropWaitingForDisplay = false;
     m_cropPreviewing = false;
     m_cropPreviewReady = false;
     m_cropConfirming = false;
@@ -4235,14 +4236,18 @@ bool PrototypePage::SendCropPreview()
 {
     if (!m_panel || m_cropPreviewing || m_cropAppendPending || m_cropDiscarding
         || m_panel->GetContext().workflow.GetIsClosing()) return false;
-    if (m_cropDraft) {
-        m_panel->Observe();
-        if (m_cropDraft && m_cropDraft->document != m_panel->GetObservedState()["documentId"].toString())
-            m_cropDraft.reset();
-        if (m_cropDraft) return DiscardCropPreview(true);
+    m_panel->Observe();
+    const auto observed = m_panel->GetObservedState();
+    const auto displayProblem = observed["previewDisplayProblem"].toString();
+    if (!displayProblem.isEmpty()) {
+        if (!m_cropWaitingForDisplay) SetStatus(displayProblem, true);
+        m_cropWaitingForDisplay = true;
+        return false;
     }
-    // 预热未完成时用户点了预览：把这次点击排到预热之后，按钮始终可点，
-    // 预热本身只是后台优化，失败也会在放弃时立即放行。
+    m_cropWaitingForDisplay = false;
+    if (m_cropDraft && m_cropDraft->document != observed["documentId"].toString()) m_cropDraft.reset();
+    if (m_cropDraft) return DiscardCropPreview(true);
+    // Warmup and the first explicit preview share the document preparation.
     if (GetPageId() == "crop" && !m_cropWarmDone) {
         m_cropPreviewWarmPending = true;
         return true;
@@ -5932,6 +5937,7 @@ void PrototypePage::StartRoiShapeDraft()
     if(!input)return;
     RefreshDataDefaults();
     if(!ValidateRoiRadius())return;
+    ClearInheritedRoiEditName();
     auto params=Collect("SetDraft",true);
     if(m_collectInvalid)return;
     if(shape=="Contour" || shape=="ProjectedContour"){
@@ -6279,6 +6285,8 @@ void PrototypePage::SendRoiEdit(const QString& ref)
                 m_roiRejectedFields.clear();
                 m_dirtyFields.clear();
                 ReloadFromPanel();
+                m_roiInheritedEditName = RoiDraftNameText();
+                m_userEdited.remove(QStringLiteral("roi-name"));
                 m_roiTool.clear();
                 m_roiObservedBrushRadius.reset();
                 SyncRoiToolField();
@@ -6895,6 +6903,15 @@ void PrototypePage::SetRoiDraftNameText(const QString& name)
         break;
     }
 }
+void PrototypePage::ClearInheritedRoiEditName()
+{
+    const auto inherited = m_roiInheritedEditName;
+    m_roiInheritedEditName.clear();
+    if (!inherited.isEmpty() && RoiDraftNameText() == inherited
+        && !m_userEdited.contains(QStringLiteral("roi-name")) && !m_dirtyFields.contains(QStringLiteral("roi-name")))
+        SetRoiDraftNameText(QStringLiteral("区域"));
+}
+
 bool PrototypePage::IsAutoRoiName(const QString& name) const
 {
     return name.isEmpty() || name == QStringLiteral("区域")
@@ -6957,6 +6974,7 @@ void PrototypePage::AssignRoiCreationName(const QString& modeLabel)
     if (modeLabel.isEmpty() || m_roiCreationAttempt || m_spec.id != "roi" || m_roiEditActive) return;
     if (m_values.value(QStringLiteral("roi-output-mode")).toString(QStringLiteral("CreateNew"))
         == QStringLiteral("UpdateTarget")) return;
+    ClearInheritedRoiEditName();
     if (!IsAutoRoiName(RoiDraftNameText())) return;
     auto attempt = std::make_shared<RoiCreationAttempt>();
     attempt->sourceKey = RoiSourceDatasetId();
@@ -8246,8 +8264,13 @@ void PrototypePage::RefreshGapCatalog()
         m_values.insert("gap-result-dir", m_gapResultRef);
     }
 }
-void PrototypePage::SyncCropBoxDraft(const QJsonObject& state)
+void PrototypePage::SyncCropPreviewState(const QJsonObject& state)
 {
+    if (m_cropWaitingForDisplay && m_cropEntered && isVisible()
+        && state["previewDisplayProblem"].toString().isEmpty()) {
+        m_cropWaitingForDisplay = false;
+        ScheduleCropPreview();
+    }
     if (!m_cropDraft || m_cropPreviewing || m_cropDiscarding || m_cropConfirming
         || (m_cropAutoTimer && m_cropAutoTimer->isActive()) || state["isBusy"].toBool()
         || state["appliedHead"] != state["renderedHead"]
@@ -8547,7 +8570,14 @@ void PrototypePage::RefreshDataDefaults()
     if (signature == m_dataDefaultsSignature) return;
     m_dataDefaultsSignature = signature;
     // 换源/换数据：裁切文档随源重建，本轮预览跟踪失效；确认结果属于旧源，不再作为增量基线。
-    if (m_spec.id == "crop") ResetCropTracking();
+    if (m_spec.id == "crop") {
+        ResetCropTracking();
+        const auto boundRoi = RoiFieldRef(QStringLiteral("crop-region"));
+        if (!boundRoi.isEmpty()) {
+            try { (void)GetSelectedRoi(*session, boundRoi, input->dataRevision); }
+            catch (const std::invalid_argument&) { SetFieldText(QStringLiteral("crop-region"), {}); }
+        }
+    }
     // 数据签名变化：part-threshold 若仍是上次自动 ISO 文本且用户未编辑，清空等待新自动值；
     // 用户手写值/未提交 dirty 保留，只重置自动记录。
     if (m_spec.id == "part") {
@@ -8720,7 +8750,7 @@ void PrototypePage::Refresh()
             if (hasDraft && m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
             UpdateFooterState();
         }
-        SyncCropBoxDraft(observed);
+        SyncCropPreviewState(observed);
         RefreshCropGrid();
         RefreshCropProjection();
     }
@@ -8945,49 +8975,56 @@ void PrototypePage::showEvent(QShowEvent* event)
     QWidget::showEvent(event);
     if (m_panel) m_panel->Observe();
     Refresh();
-    // 进入裁切页时后台预热裁切文档与控件/视图绑定：首次预览不再承担
-    // 冷启动的文档创建与首帧同步（球/圆柱冷启动会长时间停在“请等待”）。
-    // Start 在视图收口期间会被拒绝，预热同样按 500 ms 重试直到文档建立。
     if (GetPageId() == "crop" && m_panel && !m_cropWarmed) {
         m_cropWarmed = true;
-        auto tries = std::make_shared<int>(0);
-        auto tryWarm = std::make_shared<std::function<void()>>();
-        *tryWarm = [this, tries, tryWarm] {
-            if (m_cropWarmDone || !m_panel || m_panel->GetContext().workflow.GetIsClosing()) return;
-            if (!isVisible() || ++*tries > 60) {
-                // 放弃预热也要解除禁用，让预览走原有“创建失败再重试”的路径。
-                m_cropWarmDone = true;
-                UpdateFooterState();
-                return;
-            }
-            try {
-                const QPointer<PrototypePage> page(this);
-                m_panel->SendAction("Start",
-                    QJsonObject{{"shape", "Box"}, {"removalMode", "KeepInside"}, {"prepareOnly", true}},
-                    [this, page, tries, tryWarm](const QString& status, const QJsonObject& result) {
-                        if (!page || m_cropWarmDone || !m_panel || m_panel->GetContext().workflow.GetIsClosing()) return;
-                        std::cout << "CROP_WARM try=" << *tries << " status=" << status.toStdString()
-                                  << " message=" << result.value("message").toString().toStdString()
-                                  << '\n';
-                        if (status == "Succeeded") {
-                            m_cropWarmDone = true;
-                            UpdateFooterState();
-                            if (m_cropPreviewWarmPending) {
-                                m_cropPreviewWarmPending = false;
-                                SendCropPreview();
-                            }
-                            return;
-                        }
-                        // 进入页面时源数据可能尚未就绪（“请先加载输入数据”），与收口等待
-                        // 一样按固定间隔重试，直到文档真正建立；失败也重试，避免一次
-                        // 瞬时拒绝让预热失效。
-                        QTimer::singleShot(500, this, [tryWarm] { (*tryWarm)(); });
-                    });
-            }
-            catch (...) {}
-        };
-        QTimer::singleShot(0, this, [tryWarm] { (*tryWarm)(); });
+        QTimer::singleShot(0, this, [this] { WarmCropPreview(1); });
         UpdateFooterState();
+    }
+}
+
+void PrototypePage::FinishCropWarmup()
+{
+    m_cropWarmDone = true;
+    const bool previewPending = m_cropPreviewWarmPending;
+    m_cropPreviewWarmPending = false;
+    UpdateFooterState();
+    if (previewPending && isVisible()) SendCropPreview();
+}
+
+void PrototypePage::WarmCropPreview(int attempt)
+{
+    if (m_cropWarmDone || !m_panel || !isVisible() || m_panel->GetContext().workflow.GetIsClosing()) return;
+    m_panel->Observe();
+    const auto problem = m_panel->GetObservedState()["previewDisplayProblem"].toString();
+    if (!problem.isEmpty()) {
+        if (!m_cropPreviewWarmPending) SetStatus(problem, true);
+        FinishCropWarmup();
+        return;
+    }
+    if (attempt > 60) {
+        FinishCropWarmup();
+        return;
+    }
+
+    const auto retry = [this, attempt] { QTimer::singleShot(500, this, [this, attempt] { WarmCropPreview(attempt + 1); }); };
+    const auto session = m_panel->GetSession();
+    if (!session || !session->GetImageDescriptor()) {
+        retry();
+        return;
+    }
+    try {
+        const QPointer<PrototypePage> page(this);
+        m_panel->SendAction("Start", {{"shape", "Box"}, {"removalMode", "KeepInside"}, {"prepareOnly", true}},
+            [page, attempt, retry](const QString& status, const QJsonObject& result) {
+                if (!page || page->m_cropWarmDone || !page->m_panel
+                    || page->m_panel->GetContext().workflow.GetIsClosing()) return;
+                std::cout << "CROP_WARM try=" << attempt << " status=" << status.toStdString()
+                          << " message=" << result.value("message").toString().toStdString() << '\n';
+                if (status == "Succeeded") page->FinishCropWarmup();
+                else retry();
+            });
+    } catch (const std::exception&) {
+        FinishCropWarmup();
     }
 }
 }

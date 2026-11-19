@@ -267,7 +267,7 @@ public:
     void SetGroupExpanded(const QString& title, bool expanded);
     // 截图钩子：按用户输入路径写入字段并走同一提交/分派逻辑。
     bool SetFieldText(const QString& fieldId, const QString& text);
-    void SyncCropBoxDraft(const QJsonObject& state);
+    void SyncCropPreviewState(const QJsonObject& state);
     bool SetFieldChecked(const QString& fieldId, bool checked);
     // I-16 历史/当前切换：保存/恢复 modes 当前选中值（不写 Host）。
     QString GetModesCheckedValue(const QString& fieldId) const;
@@ -494,6 +494,7 @@ private:
     // 自动命名的页面侧状态：候选只在创建成功后计入序号；失败/取消保留原默认名。
     QString RoiDraftNameText() const;
     void SetRoiDraftNameText(const QString& name);
+    void ClearInheritedRoiEditName();
     QString RoiSourceDatasetId() const;
     // 本次创建上下文：source 键/表单代际在分配候选时固定，异步成功结算按该上下文入账。
     struct RoiCreationAttempt final {
@@ -514,6 +515,7 @@ private:
     // 只复位表单候选/代际，不撤销已提交请求稍后的成功结算（请求回调持有自己的 attempt）。
     void ResetRoiCreationForm();
     std::shared_ptr<RoiCreationAttempt> m_roiCreationAttempt; // 表单候选（尚未提交）
+    QString m_roiInheritedEditName;
     QString m_roiAutoNameText;                                 // 最近一次自动候选名
     quint64 m_roiFormSerial = 0;                               // 表单/请求代际
     quint64 m_roiOperationSerial = 0;                          // 运算代际
@@ -575,6 +577,8 @@ private:
     QString m_cropProjectionSignature;
     QTimer* m_cropAutoTimer = nullptr;
     void ScheduleCropPreview();
+    void WarmCropPreview(int attempt);
+    void FinishCropWarmup();
     void OnCropAutoPreview();
     void CancelCropPreview();
     bool DiscardCropPreview(bool rebuild);
@@ -584,6 +588,7 @@ private:
     bool CropInputsReady() const;
     // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。
     bool m_cropPreviewWarmPending = false;
+    bool m_cropWaitingForDisplay = false;
     // 预热建立裁切文档前预览按钮保持禁用，避免用户（或基准）在应用尚未就绪时
     // 触发一次必然要等文档创建的预览。预热放弃时置位，退回原有重试路径。
     bool m_cropWarmDone = false;

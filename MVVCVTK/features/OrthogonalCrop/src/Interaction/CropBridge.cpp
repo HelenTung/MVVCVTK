@@ -329,6 +329,7 @@ private:
     CropBoundsDouble6Array GetWidgetWorldBounds() const;
     std::optional<CropMatrixDouble16Array> GetWorldToInput() const;
     bool SetBoxOperation(const CropOpItem& operation);
+    void SetPlaneOperation(const CropOpItem& operation);
     CropGeometryOverlay* FindSliceOverlay(std::string_view viewId) const;
     InteractionResult SendSliceBoxInput(const InteractionEvent& event);
     bool GetShaderCommitted() const;
@@ -777,10 +778,23 @@ CropNodeId CropBridge::Impl::GetInputSourceNode() const
 
 void CropBridge::Impl::SetResults(std::vector<CropResultRecord>&& results) noexcept
 {
-    if (std::any_of(results.begin(), results.end(), [&](const auto& result) {
-        return result.status == CropResultStatus::Published
-            && std::find(m_pageDraftNodes.begin(), m_pageDraftNodes.end(), result.nodeId) != m_pageDraftNodes.end();
-    })) m_pageDraftNodes.clear();
+    if (!m_pageDraftNodes.empty()) {
+        const auto belongsToPage = [&](CropNodeId node) {
+            return std::find(m_pageDraftNodes.begin(), m_pageDraftNodes.end(), node) != m_pageDraftNodes.end();
+        };
+        const auto& previous = m_tree.GetResults();
+        if (std::any_of(results.begin(), results.end(), [&](const auto& result) {
+            if (result.status != CropResultStatus::Published) return false;
+            if (belongsToPage(result.nodeId)) return true;
+            // An ROI build publishes from Root even when the page confirmed
+            // a geometric draft. Settle only this build's transition and keep its history.
+            return !m_isActive && result.inputRoi && result.nodeId == m_tree.GetRootId()
+                && belongsToPage(m_tree.GetAppliedHead())
+                && std::any_of(previous.begin(), previous.end(), [&](const auto& item) {
+                    return item.resultId == result.resultId && item.status == CropResultStatus::Building;
+                });
+        })) m_pageDraftNodes.clear();
+    }
     m_tree.SetResults(std::move(results));
     if (m_inputSourceOutput && !FindInputSource(*m_inputSourceOutput)) {
         m_inputSourceOutput.reset();
@@ -1420,10 +1434,11 @@ bool CropBridge::Impl::SendShaderCommit()
         m_commands.SetComplete(m_tree,std::move(*pending.stage));
         // A form preview creates the editable anchor. Its shader and its
         // navigation geometry must start from the same committed operation.
-        if (m_geometryType == CropShape::Box && head == m_editNode && !m_pageDraftNodes.empty()
-            && head == m_pageDraftNodes.front() && !m_activePath.empty()
-            && m_activePath.back().geometryType == CropShape::Box)
-            (void)SetBoxOperation(m_activePath.back());
+        if (head == m_editNode && !m_pageDraftNodes.empty() && head == m_pageDraftNodes.front()
+            && !m_activePath.empty() && m_activePath.back().geometryType == m_geometryType) {
+            if (m_geometryType == CropShape::Box) (void)SetBoxOperation(m_activePath.back());
+            else if (m_geometryType == CropShape::Plane) SetPlaneOperation(m_activePath.back());
+        }
         if (m_commands.GetIsEmpty()) ClearFinishedDraft();
     }
     m_activePayload=std::move(pending.payload);
@@ -1464,6 +1479,32 @@ bool CropBridge::Impl::SetBoxOperation(const CropOpItem& operation)
     vtkMatrix4x4::DeepCopy(matrix.data(), boxToWorld);
     m_boxWidget.SetWidgetWorldBox(matrix);
     return true;
+}
+
+void CropBridge::Impl::SetPlaneOperation(const CropOpItem& operation)
+{
+    const auto worldToInput = GetWorldToInput();
+    if (!m_planeWidget.GetEnabled() || !worldToInput) return;
+    const auto bounds = GetWidgetWorldBounds();
+    if (!GetBoundsValid(bounds)) return;
+
+    vtkNew<vtkMatrix4x4> inputToWorld;
+    inputToWorld->DeepCopy(worldToInput->data());
+    inputToWorld->Invert();
+    const auto& center = operation.planeCenterInInputModel;
+    const double localPoint[4]{center[0], center[1], center[2], 1.};
+    double worldPoint[4]{};
+    inputToWorld->MultiplyPoint(localPoint, worldPoint);
+
+    CropVectorDouble3Array normal{};
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column)
+            normal[row] += (*worldToInput)[column * 4 + row] * operation.planeNormalInInputModel[column];
+    }
+    if (!std::all_of(worldPoint, worldPoint + 4, [](double value) { return std::isfinite(value); })
+        || std::abs(worldPoint[3]) <= kVectorTolerance) return;
+    m_planeWidget.SetWidgetWorldPlane({worldPoint[0] / worldPoint[3], worldPoint[1] / worldPoint[3],
+        worldPoint[2] / worldPoint[3]}, normal, {(bounds[1] - bounds[0]) * .5, (bounds[3] - bounds[2]) * .5});
 }
 
 std::optional<CropOpItem> CropBridge::Impl::BuildBoxOp()
