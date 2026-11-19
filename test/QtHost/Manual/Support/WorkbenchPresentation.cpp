@@ -82,7 +82,8 @@ protected:
     {
         if (!m_useGdi && (event->type() == QEvent::Show || event->type() == QEvent::WindowActivate)) {
             m_nativeVisible = false;
-            m_whiteSince.invalidate();
+            m_sawWhite = false;
+            m_lastDesktopSample.invalidate();
             m_checksLeft = 12;
             m_probe.start();
         }
@@ -119,7 +120,7 @@ private:
             if (expected[0] > 200 || expected[1] > 200 || expected[2] > 200) continue;
             ++samples;
             if (GetRValue(rgb) >= 246 && GetGValue(rgb) >= 246 && GetBValue(rgb) >= 246) ++white;
-            else ++visible;
+            else if (++visible >= 2) break;
         }
         ReleaseDC(nullptr, dc);
         if (visible >= 2) return DesktopSample::Visible;
@@ -130,6 +131,10 @@ private:
     void Present()
     {
         if (m_frameHandled || m_nativeVisible || !m_window.isVisible() || m_window.isMinimized()) return;
+        // Front-buffer reads can wait for outstanding drawing. Use the same
+        // cadence as the startup probe even when a gesture composes faster.
+        if (!m_useGdi && m_lastDesktopSample.isValid()
+            && m_lastDesktopSample.elapsed() < m_probe.interval()) return;
         auto* context = QOpenGLContext::currentContext();
         if (!context || context->isOpenGLES() || context->surface() != m_window.windowHandle()) return;
         const auto hwnd = reinterpret_cast<HWND>(m_window.winId());
@@ -147,17 +152,20 @@ private:
         FrontBufferReader front(gl);
 
         if (!m_useGdi) {
+            m_lastDesktopSample.start();
             switch (SampleDesktop(hwnd, size, front)) {
             case DesktopSample::Visible:
                 m_nativeVisible = true;
                 m_probe.stop();
                 return;
             case DesktopSample::Inconclusive:
-                m_whiteSince.invalidate();
+                m_sawWhite = false;
                 return;
             case DesktopSample::White:
-                if (!m_whiteSince.isValid()) m_whiteSince.start();
-                if (m_whiteSince.elapsed() < m_probe.interval()) return;
+                if (!m_sawWhite) {
+                    m_sawWhite = true;
+                    return;
+                }
                 m_useGdi = true;
                 m_probe.stop();
                 break;
@@ -188,11 +196,12 @@ private:
     QWidget& m_window;
     QPointer<QToolBar> m_toolbar;
     QTimer m_probe;
-    QElapsedTimer m_whiteSince;
+    QElapsedTimer m_lastDesktopSample;
     QImage m_pixels;
     int m_checksLeft = 0;
     bool m_frameHandled = false;
     bool m_nativeVisible = false;
+    bool m_sawWhite = false;
     bool m_useGdi = false;
 };
 

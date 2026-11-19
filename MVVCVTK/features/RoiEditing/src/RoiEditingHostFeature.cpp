@@ -2285,6 +2285,41 @@ public:
             && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive
             && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape;
     }
+    void SetOverlayProjection(const Binding& binding)
+    {
+        const bool isSlice=binding.overlay->GetIsSlice();
+        // 控制点默认显示（条件 B）：选中且有可编辑图元时显示 handles，不要求先进入 EditControlPoint；
+        // 活动点仍只在拖动且工具为控制点时生效。被动草稿仍只画投影边界。
+        // 3D 编辑会话由专门手柄绘制，覆盖层点集在对应 3D 视图不重复显示。
+        const bool showHandles=m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size()
+            && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive
+            && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape;
+        const bool spatial=HasSpatialControlPoints(m_tool);
+        const bool native=CanUseBoxWidget() && binding.viewId==m_referenceViewId;
+        const bool useWidgetHandles=showHandles && m_drawing==RoiDrawingMode::EditControlPoint
+            && !isSlice && HasControlWidget(binding.viewId) && spatial;
+        const bool inView=spatial || (m_tool.shape==RoiShape::ProjectedContour
+            ? !isSlice : isSlice);
+        binding.overlay->SetHandles(m_tool,showHandles && inView && !native && !useWidgetHandles,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
+        if(m_state.isDragging && showHandles && m_tool.shape==RoiShape::HalfSpace
+            && m_request.definition.nodes.size()==1 && !isSlice && !binding.overlay->GetHasValidity())
+            binding.overlay->SetPrimitive(m_tool,m_state.isVisible,true,m_state.preview);
+        else if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
+        else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
+        else binding.overlay->SetRegionVisible(false);
+        binding.overlay->SetHighlightState(RoiEditingInternal::HighlightState::Interactive);
+        (void)binding.view->SetRenderNeeded();
+    }
+    void SetPendingSliceProjection()
+    {
+        m_sliceProjectionPending=false;
+        m_nextSliceProjection=std::chrono::steady_clock::now()+std::chrono::milliseconds(50);
+        // The gesture already updated the 3D overlays and widgets. A slice
+        // deadline only publishes the slice state and any changed 3D sections.
+        for(const auto& binding:m_bindings)
+            if(binding.overlay->GetIsSlice())SetOverlayProjection(binding);
+        RefreshSelectedSections();
+    }
     bool SetProjection()
     {
         if (!m_state.hasDraft || !m_reference) {
@@ -2346,27 +2381,7 @@ public:
         else m_projectionWake->Schedule(m_nextSliceProjection);
         for (auto& binding:m_bindings) {
             if(binding.overlay->GetIsSlice() && !refreshSlices)continue;
-            // 控制点默认显示（条件 B）：选中且有可编辑图元时显示 handles，不要求先进入 EditControlPoint；
-            // 活动点仍只在拖动且工具为控制点时生效。被动草稿仍只画投影边界。
-            // 3D 编辑会话由专门手柄绘制，覆盖层点集在对应 3D 视图不重复显示。
-            const bool showHandles=m_state.isVisible && m_toolNodeIndex<m_request.definition.nodes.size()
-                && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive
-                && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape;
-            const bool spatial=HasSpatialControlPoints(m_tool);
-            const bool native=CanUseBoxWidget() && binding.viewId==m_referenceViewId;
-            const bool useWidgetHandles=showHandles && m_drawing==RoiDrawingMode::EditControlPoint
-                && !binding.overlay->GetIsSlice() && HasControlWidget(binding.viewId) && spatial;
-            const bool inView=spatial || (m_tool.shape==RoiShape::ProjectedContour
-                ? !binding.overlay->GetIsSlice() : binding.overlay->GetIsSlice());
-            binding.overlay->SetHandles(m_tool,showHandles && inView && !native && !useWidgetHandles,m_state.isDragging && m_drawing==RoiDrawingMode::EditControlPoint?m_controlIndex:SIZE_MAX);
-            if(m_state.isDragging && showHandles && m_tool.shape==RoiShape::HalfSpace
-                && m_request.definition.nodes.size()==1 && !binding.overlay->GetIsSlice() && !binding.overlay->GetHasValidity())
-                binding.overlay->SetPrimitive(m_tool,m_state.isVisible,true,m_state.preview);
-            else if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
-            else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
-            else binding.overlay->SetRegionVisible(false);
-            binding.overlay->SetHighlightState(RoiEditingInternal::HighlightState::Interactive);
-            (void)binding.view->SetRenderNeeded();
+            SetOverlayProjection(binding);
         }
         UpdateControlWidgets();
         if(refreshSlices)RefreshSelectedSections();
@@ -3593,8 +3608,12 @@ bool RoiEditingHostFeature::OnHostTick()
     // 固定形状不每帧置脏；展示矩阵变化才重新投影。
     const bool sliceDue=state.m_sliceProjectionPending && std::chrono::steady_clock::now()>=state.m_nextSliceProjection;
     if(state.m_sliceProjectionPending && !sliceDue)state.m_projectionWake->Schedule(state.m_nextSliceProjection);
-    if (!matrix || *matrix!=state.m_displayMatrix || state.m_state.displayError==RoiError::Unavailable || sliceDue) {
-        try{(void)state.SetProjection();}catch(...){state.m_state.displayError=RoiError::Unavailable;state.m_state.displayStatus=RoiDisplayStatus::Failed;}
+    const bool refreshAll=!matrix || *matrix!=state.m_displayMatrix || state.m_state.displayError==RoiError::Unavailable;
+    if (refreshAll || sliceDue) {
+        try{
+            if(refreshAll || !state.m_state.isDragging)(void)state.SetProjection();
+            else state.SetPendingSliceProjection();
+        }catch(...){state.m_state.displayError=RoiError::Unavailable;state.m_state.displayStatus=RoiDisplayStatus::Failed;}
     }
     return true;
 }
