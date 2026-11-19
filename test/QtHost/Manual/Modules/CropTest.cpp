@@ -637,7 +637,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             {"requestedHead",QString::number(state.history.requestedHead)},
             {"appliedHead",QString::number(state.history.appliedHead)},{"renderedHead",QString::number(state.history.renderedHead)},
             {"isActive",state.isActive},{"isBusy",busy},{"nodeCount",QString::number(state.history.nodeCount)},{"operationCount",QString::number(state.history.operationCount)},
-            {"framesReady",framesReady},{"editMode",int(state.history.editMode)},{"isConfirmed",flow->isConfirmed},{"source",GetDataRevisionRefValid(state.sourceRevision)?GetRefText(state.sourceRevision):QString()},{"output",GetDataRevisionRefValid(state.outputRevision)?GetRefText(state.outputRevision):QString()},
+            {"framesReady",framesReady},{"editMode",int(state.history.editMode)},{"isConfirmed",flow->isConfirmed},{"source",GetDataRevisionRefValid(history.sourceRevision)?GetRefText(history.sourceRevision):QString()},{"output",GetDataRevisionRefValid(state.outputRevision)?GetRefText(state.outputRevision):QString()},
             {"documentStatus",int(state.documentStatus)},{"failureReason",int(state.failureReason)},{"blockerCount",int(state.blockers.size())},{"disabled",disabled},
             {"outputMatchesPreview",outputMatches},{"viewingOutput",GetDataRevisionRefValid(flow->viewedOutput)},{"viewedOutput",GetDataRevisionRefValid(flow->viewedOutput)?GetRefText(flow->viewedOutput):QString()},
             {"hasCurrentPreview",state.history.nodeCount>0 || roiRoot},{"roiOnly",roiRoot},{"results",results},{"catalogResults",catalogResults},

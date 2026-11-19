@@ -18555,28 +18555,41 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         }, 15000);
         if (!published || state()["appliedPageDraftAnchor"].toString() != "0") return false;
         RefreshObjects();
-        if (!useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))
-            || !waitUntil([&] {
-                const auto input = GetSession()->GetImageDescriptor();
-                return input && GetRefText(input->dataRevision) == output;
-            }, 15000)) return false;
-        if (!click("crop-shape-Plane") || !waitUntil([&] {
-            return state()["source"].toString() == output && state()["source"] != sourceBefore
-                && previewSettled("Plane", 1);
-        }, 15000)) return false;
         const auto* region = page->findChild<QLineEdit*>("crop-region");
-        auto* x = page->findChild<QLineEdit*>("crop-normal-0");
-        auto* z = page->findChild<QLineEdit*>("crop-normal-2");
-        if (!region || !region->property("refId").toString().isEmpty() || !x || !z) return false;
-        x->setText("1");
-        QMetaObject::invokeMethod(x, "editingFinished", Qt::DirectConnection);
-        z->setText("0");
-        QMetaObject::invokeMethod(z, "editingFinished", Qt::DirectConnection);
-        return waitUntil([&] {
+        if (!region || !useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))) return false;
+        if (!waitUntil([&] {
+            const auto input = GetSession()->GetImageDescriptor();
+            const auto observed = state();
+            return input && GetRefText(input->dataRevision) == output
+                && observed["framesReady"].toBool() && observed["previewDisplayProblem"].toString().isEmpty()
+                && region->property("refId").toString().isEmpty();
+        }, 15000)) {
+            dumpState();
+            return false;
+        }
+        if (!click("crop-shape-Plane") || !waitUntil([&] {
+            const auto observed = state();
+            return observed["source"].toString() == output && observed["source"] != sourceBefore
+                && previewSettled("Plane", 1);
+        }, 15000)) {
+            dumpState();
+            return false;
+        }
+        const auto editNormal = [page](const QString& name, const QString& value) {
+            auto* edit = page->findChild<QLineEdit*>(name);
+            if (!edit || !edit->isVisible()) return false;
+            edit->setText(value);
+            return QMetaObject::invokeMethod(edit, "textEdited", Qt::DirectConnection, Q_ARG(QString, value))
+                && QMetaObject::invokeMethod(edit, "editingFinished", Qt::DirectConnection);
+        };
+        if (!editNormal("crop-normal-0", "1") || !editNormal("crop-normal-2", "0")) return false;
+        const bool exact = waitUntil([&] {
             const auto axis = state()["appliedOperation"].toObject()["axis"].toArray();
             return previewSettled("Plane", 1) && axis == QJsonArray{1,0,0}
                 && IsPageActionEnabled("crop", "crop-build");
         }, 15000);
+        if (!exact) dumpState();
+        return exact;
     };
     const bool outputPlanePassed = verifyPlaneOnUsedOutput();
     if (!outputPlanePassed) ++failures;
