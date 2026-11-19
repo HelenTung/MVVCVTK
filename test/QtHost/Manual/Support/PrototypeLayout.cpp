@@ -1,7 +1,18 @@
 // 测试用途：内嵌原型 layout-schema.json，供参数页按原型字段与顺序渲染；内容不改写。
 #include "PrototypeLayout.h"
+#include <QCoreApplication>
+#include <QFileInfo>
+#include <QVariant>
 
 namespace Manual {
+QString GetWorkbenchLayoutPath()
+{
+    const auto configured = QCoreApplication::instance()->property("workbenchLayoutPath").toString();
+    return configured.isEmpty()
+        ? QCoreApplication::applicationDirPath() + "/QtFeatureWorkbench.ini"
+        : QFileInfo(configured).absoluteFilePath();
+}
+
 const char* GetPrototypeLayoutSchema()
 {
     return R"LAYOUTJSON({

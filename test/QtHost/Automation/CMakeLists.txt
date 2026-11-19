@@ -100,6 +100,10 @@ endif()
 
 add_test(NAME QtFeature.RoiUiText COMMAND qt_feature_tests --roi-ui-text-only)
 SetTestRuntime(QtFeature.RoiUiText qt_feature_tests)
+if(MVVCVTK_BUILD_ROI_EDITING)
+    add_test(NAME QtFeature.RoiWorkbenchPreferences COMMAND qt_feature_tests --background --roi-workbench-preferences)
+    SetTestRuntime(QtFeature.RoiWorkbenchPreferences qt_feature_tests)
+endif()
 
 # 记录分发生命周期压力：多写者并发 StartRecord/SetProgress/SetComplete + 并发读者。
 add_test(NAME QtFeature.RecordWriterStress COMMAND qt_feature_tests --record-writer-stress)

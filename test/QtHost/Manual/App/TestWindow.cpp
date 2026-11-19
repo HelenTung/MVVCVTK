@@ -1,5 +1,6 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "Support/PrototypeLayout.h"
 #include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
 #if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
@@ -4423,8 +4424,7 @@ void TestWindow::ConfigureDockTitleButtons(QDockWidget* dock)
 }
 QString TestWindow::GetLayoutPath() const
 {
-    const auto configured=qApp->property("workbenchLayoutPath").toString();
-    return configured.isEmpty()?QCoreApplication::applicationDirPath()+"/QtFeatureWorkbench.ini":configured;
+    return GetWorkbenchLayoutPath();
 }
 void TestWindow::StartResponseProbe()
 {
@@ -15612,8 +15612,11 @@ bool TestWindow::RunRoiBottleDragPerf()
              <<" projectionFaces="<<trace.maximumFaces<<" samples="<<trace.samples<<std::endl;
 
     if(auto* task=findChild<QAbstractButton*>("roi-task-create");task && !task->isChecked())task->click();
-    auto* sphere=findChild<QAbstractButton*>("roi-mode-shape-Sphere");
-    if(!sphere)return fail("sphere-mode");
+    auto* basicTier = page->findChild<QAbstractButton*>("roi-tier-basic");
+    if (!basicTier || !basicTier->isEnabled()) return fail("basic-tier");
+    if (!basicTier->isChecked()) basicTier->click();
+    auto* sphere = page->findChild<QAbstractButton*>("roi-mode-shape-Sphere");
+    if (!sphere || !sphere->isVisible() || !sphere->isEnabled()) return fail("sphere-mode");
     sphere->click();
     if(!F1F8Wait([&]{
         const auto state=editor->GetState();

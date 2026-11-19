@@ -1,8 +1,10 @@
 // 测试用途：启动功能自动化测试，执行默认回归或指定 JSON 用例并导出记录。
 #include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
+#include "App/PrototypePages.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/UiText.h"
+#include "Support/PrototypePage.h"
 #include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
 #include "RecordWriterStress.h"
@@ -12,6 +14,8 @@
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
 #include <QApplication>
+#include <QAbstractButton>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QDir>
 #include <QCommandLineParser>
@@ -19,6 +23,7 @@
 #include <QMetaObject>
 #include <QVTKOpenGLNativeWidget.h>
 #include <iostream>
+#include <memory>
 #include <climits>
 #include <cstring>
 #include <string>
@@ -64,6 +69,45 @@ bool IsBackgroundDesktop(const std::string& token)
         && expected==actual;
 }
 #endif
+}
+
+static void CheckRoiWorkbenchPreferences(QApplication& app)
+{
+    QTemporaryDir profiles;
+    if (!profiles.isValid()) throw std::runtime_error("Cannot create isolated ROI configurations");
+
+    const auto pageFor = [&](const QString& profile) {
+        app.setProperty("workbenchLayoutPath", profiles.filePath(profile));
+        return std::unique_ptr<Manual::PrototypePage>(Manual::BuildPrototypePage("roi", nullptr));
+    };
+    const auto button = [](const Manual::PrototypePage& page, const char* name) {
+        auto* control = page.findChild<QAbstractButton*>(QString::fromLatin1(name));
+        if (!control) throw std::runtime_error(name);
+        return control;
+    };
+
+    auto first = pageFor("first.ini");
+    button(*first, "roi-tier-intermediate")->click();
+    QSettings persisted(profiles.filePath("first.ini"), QSettings::IniFormat);
+    persisted.sync();
+    if (!button(*first, "roi-tier-intermediate")->isChecked()
+        || persisted.value("roi/tier").toString() != "intermediate")
+        throw std::runtime_error("ROI tier did not persist to the workbench configuration");
+
+    auto second = pageFor("second.ini");
+    if (!button(*second, "roi-tier-basic")->isChecked())
+        throw std::runtime_error("ROI tier leaked across independent workbench configurations");
+
+    first = pageFor("first.ini");
+    auto* sphere = button(*first, "roi-mode-shape-Sphere");
+    if (!button(*first, "roi-tier-intermediate")->isChecked() || sphere->property("tierVisible").toBool())
+        throw std::runtime_error("ROI tier was not restored from the original configuration");
+    sphere->click();
+    if (!button(*first, "roi-tier-basic")->isChecked() || !sphere->isChecked()
+        || !sphere->property("tierVisible").toBool())
+        throw std::runtime_error("Explicit Sphere selection was replaced during ROI tier normalization");
+    persisted.sync();
+    std::cout << "ROI_WORKBENCH_PREFERENCES passed\n";
 }
 
 static int RunWorkbench(int argc, char* argv[]);
@@ -127,6 +171,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addHelpOption();
     parser.addOption({"case", "执行指定的 JSON 用例文件", "path"});
     parser.addOption({"record", "导出自动化操作记录", "path"});
+    parser.addOption({"roi-workbench-preferences", "Check profile-scoped ROI tiers and explicit shape selection"});
     parser.addOption({"capture-consistency-only", "仅验证四视图整组截图的绑定切换、重拍和保存失败"});
     parser.addOption({"capture-output", "四视图截图守卫的输出根目录，每次保留独立 attempt", "path"});
     parser.addOption({"report-spatial-only", "仅复跑完整 CSV 的空间配对阶段"});
@@ -146,6 +191,7 @@ static int RunWorkbench(int argc, char* argv[])
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
     try {
+    if (parser.isSet("roi-workbench-preferences")) { CheckRoiWorkbenchPreferences(app); return 0; }
     if(parser.isSet("report-csv")){Manual::CheckSavedReportComparisons(parser.value("report-csv"),parser.isSet("report-spatial-only"));return 0;}
     if(parser.isSet("reports-only")){Manual::CheckImportFooterGate();Manual::CheckReportWorkflow();return 0;}
 #if defined(MANUAL_GAP)

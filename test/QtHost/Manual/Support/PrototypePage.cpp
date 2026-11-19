@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <string>
 #include "PrototypePage.h"
+#include "PrototypeLayout.h"
 #include "Modules/ModulePanel.h"
 #include "JsonInput.h"
 #include "RoiSelection.h"
@@ -46,6 +47,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 namespace Manual {
@@ -57,11 +59,21 @@ QAbstractButton* GetCheckedModeButton(const QButtonGroup* group)
     for (auto* button : group->buttons()) if (button->isChecked()) return button;
     return nullptr;
 }
-// ROI 档位是测试工作台偏好：共用同一 QSettings，写入留在内存，避免界面线程同步落盘。
+const QStringList& RoiTiers()
+{
+    static const QStringList tiers{"basic", "intermediate", "expert"};
+    return tiers;
+}
+
 QSettings& RoiTierSettings()
 {
-    static QSettings settings("MVVCVTK", "QtFeatureManual");
-    return settings;
+    // Each layout owns its ROI tier. Keep the settings object alive so UI
+    // clicks can use Qt's deferred INI writes.
+    static std::map<QString, std::unique_ptr<QSettings>> profiles;
+    const auto path = GetWorkbenchLayoutPath();
+    auto& settings = profiles[path];
+    if (!settings) settings = std::make_unique<QSettings>(path, QSettings::IniFormat);
+    return *settings;
 }
 QString DisabledText(const ProtoField& field)
 {
@@ -2602,7 +2614,7 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
     if (m_spec.id == "roi") {
         if (field.id == "roi-tier") {
-            // 只更新共用内存值；界面线程不同步写盘，进程退出时由 QSettings 落盘。
+            // Qt 合并本工作台配置的延迟写入。
             RoiTierSettings().setValue("roi/tier", m_values.value(field.id).toString());
         }
         if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
@@ -3447,7 +3459,7 @@ bool PrototypePage::NormalizeRoiModeSelections()
 {
     if (m_spec.id != "roi") return false;
     const auto tier = m_values.value("roi-tier").toString("basic");
-    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : tier == "basic" ? 0 : -1;
+    const int rank = RoiTiers().indexOf(tier);
     const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
     bool hasObject = hasDraft;
     if (!hasObject && m_panel)
@@ -3507,7 +3519,7 @@ void PrototypePage::ApplyRoiTier()
 {
     if (m_spec.id != "roi") return;
     const auto tier = m_values.value("roi-tier").toString("basic");
-    const int rank = tier == "expert" ? 2 : tier == "intermediate" ? 1 : tier == "basic" ? 0 : -1;
+    const int rank = RoiTiers().indexOf(tier);
     const auto objectShape = CurrentRoiObjectShape();
     const bool hasDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
     bool hasObject = hasDraft;
@@ -6668,6 +6680,20 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     if (parts.size() != 2) return;
     const auto kind = parts[0];
     const auto value = parts[1];
+    if (!m_roiGridTierSyncing) {
+        const auto& tiers = RoiTiers();
+        const int rank = tiers.indexOf(m_values.value("roi-tier").toString());
+        if (!RoiGridOptionVisible(encoded, rank)) {
+            int matchingRank = 0;
+            while (matchingRank < tiers.size() && !RoiGridOptionVisible(encoded, matchingRank))
+                ++matchingRank;
+            if (matchingRank == tiers.size()) return;
+            const auto& tier = tiers.at(matchingRank);
+            m_values.insert("roi-tier", tier);
+            SyncRoiModeFieldButton("roi-tier", tier);
+            RoiTierSettings().setValue("roi/tier", tier);
+        }
+    }
     const bool sameMode=RoiGridOptionActive(encoded);
     const bool keepsDraft=kind=="tool" && OperationFamily().isEmpty() && m_roiDraftOpen;
     // 模式表是唯一创建模式入口；内部四字段只承接值，不参与归一化勾选。
