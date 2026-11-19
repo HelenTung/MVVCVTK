@@ -129,10 +129,21 @@ bool TestWindow::RunAlgorithmBusyProbe()
             return state["isActive"].toBool() && !state["isBusy"].toBool();
         }))) return false;
     auto append = crop->GetActionParameters("AppendExact");
-    const double x = (input->dims[0] - 1) * input->spacing[0] / 2.;
-    const double y = (input->dims[1] - 1) * input->spacing[1] / 2.;
-    const double z = (input->dims[2] - 1) * input->spacing[2] / 2.;
-    append["matrix"] = QJsonArray{x / 2, 0, 0, x, 0, y / 2, 0, y, 0, 0, z / 2, z, 0, 0, 0, 1};
+    // 裁切矩阵位于输入 RAS 空间，裁切框沿体素轴覆盖每轴中央一半。
+    QJsonArray matrix;
+    for (int row = 0; row < 3; ++row) {
+        double center = input->origin[row];
+        for (int axis = 0; axis < 3; ++axis) {
+            const double step = input->direction[3 * row + axis] * input->spacing[axis];
+            const double first = input->extent[2 * axis];
+            const double last = input->extent[2 * axis + 1];
+            center += step * (first + last) / 2.;
+            matrix.append(step * (last - first) / 4.);
+        }
+        matrix.append(center);
+    }
+    for (const int value : {0, 0, 0, 1}) matrix.append(value);
+    append["matrix"] = matrix;
     const auto preview = crop->SendAction("AppendExact", append);
     if (!terminal(crop, preview, "Succeeded") || !check("crop-draft-no-popup", shows.count == beforeCrop && hidden())) return false;
     if (!check("crop-preview-rendered", wait([&] {
