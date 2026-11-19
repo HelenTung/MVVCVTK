@@ -5691,14 +5691,19 @@ void PrototypePage::ApplyRoiDraftField(const ProtoField& field)
                 params[path]=rings;
             }
         }
-        if(params.value("shape").toString()=="EllipticCylinder"
+        if(m_roiDraftGeometry.value("shape").toString()=="EllipticCylinder"
             && (path=="centerMM" || path=="sizeMM" || path=="axis")){
-            auto matrix=params.value("planeToSource").toArray();
-            auto depth=params.value("depthMM").toArray();
+            // The panel's optional-value controls can omit decomposition fields.
+            // Merge the one edited field into the accepted complete affine draft.
+            const auto values=[&](const QString& key){
+                return (key==path?params.value(key):m_roiDraftGeometry.value(key)).toArray();
+            };
+            auto matrix=m_roiDraftGeometry.value("planeToSource").toArray();
+            auto depth=m_roiDraftGeometry.value("depthMM").toArray();
             if(matrix.size()!=16 || depth.size()!=2){reject();return;}
-            const auto center=params.value("centerMM").toArray();
-            const auto size=params.value("sizeMM").toArray();
-            const auto normal=params.value("axis").toArray();
+            const auto center=values("centerMM");
+            const auto size=values("sizeMM");
+            const auto normal=values("axis");
             if(center.size()!=3 || size.size()!=3 || normal.size()!=3){reject();return;}
             const double middle=(depth[0].toDouble()+depth[1].toDouble())*.5;
             const auto norm=[](const std::array<double,3>& p){return std::hypot(p[0],p[1],p[2]);};

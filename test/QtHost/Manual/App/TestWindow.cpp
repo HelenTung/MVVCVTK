@@ -15801,6 +15801,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(!edit){note("TYPE missing "+id);return;}
         clickWidget(edit);edit->setText(text);EmitEditingFinished(edit);QCoreApplication::processEvents();
         note(QString("TYPE %1=%2").arg(id,text));
+        if(auto* page=ActivePage())if(auto* status=page->findChild<QLabel*>("prototypeStatus"))
+            if(status->isVisible())note(QString("FIELD_STATUS %1 %2").arg(id,status->text()));
     };
     const auto setVector=[&](const QString& id,double x,double y,double z){
         typeInto(id+"-0",QString::number(x,'g',8));
