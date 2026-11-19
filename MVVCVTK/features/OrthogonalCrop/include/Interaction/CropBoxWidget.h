@@ -43,6 +43,7 @@ public:
 
     // 直接设置当前 widget world bounds。
     void SetWidgetWorldBounds(const std::array<double, 6>& worldBounds);
+    void SetWidgetWorldBox(const CropMatrixDouble16Array& boxToWorld);
 
     // 返回当前缓存的 widget world AABB；调用方用它做状态显示、回调同步和下一次 PlaceWidget 的兜底来源。
     const std::array<double, 6>& GetCurrentWorldBounds() const;

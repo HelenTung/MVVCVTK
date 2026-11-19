@@ -1617,17 +1617,10 @@ void TestWindow::BuildSceneDock()
                     return;
                 }
                 auto* cropPage=GetPageForRuntime(targetRuntime,"crop");
-                auto* edit=cropPage?cropPage->findChild<QLineEdit*>(QStringLiteral("crop-region")):nullptr;
-                if(!edit){
+                if (!cropPage || !cropPage->SetFieldText(QStringLiteral("crop-region"), refs.at(0))) {
                     ShowMessage(QStringLiteral("裁切页不可用，未写入裁切范围 ROI。"));
                     return;
                 }
-                {
-                    const QSignalBlocker blocker(edit);
-                    edit->setProperty("refId",refs.at(0));
-                    edit->setText(names.value(0));
-                }
-                QMetaObject::invokeMethod(edit,"editingFinished");
                 std::cout<<"CROP_INPUT ref="<<refs.at(0).toStdString()
                          <<" source="<<requestedSource.toStdString()<<" count=1\n";
                 ShowMessage(QStringLiteral("已设置为裁切范围 ROI。"));
@@ -5724,7 +5717,9 @@ bool TestWindow::ApplyState(const QString& state)
         const bool singleMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
         const auto singleRef=region->property("refId").toString();
         const auto singleText=region->text();
-        std::cout<<"CROP_INPUT_SINGLE menuClicked="<<(singleMenu?1:0)
+        const auto* badge = cropPage->findChild<QLabel*>("crop-region-state");
+        const bool badgeMatches = badge && badge->text() == QStringLiteral("已选");
+        std::cout<<"CROP_INPUT_SINGLE badgeSelected="<<badgeMatches<<" menuClicked="<<(singleMenu?1:0)
                  <<" ref="<<singleRef.toStdString()
                  <<" text="<<singleText.toStdString()
                  <<" expected="<<ref1.toStdString()<<'\n';
@@ -5740,7 +5735,7 @@ bool TestWindow::ApplyState(const QString& state)
                  <<" text="<<region->text().toStdString()<<'\n';
         std::cout<<"CROP_INPUT_REJECT_OBSERVED="<<(rejectObserved?1:0)
                  <<" feedback="<<multiFeedback.toStdString()<<'\n';
-        if(!singleMenu||singleRef!=ref1||!multiMenu||afterMultiRef!=singleRef||!rejectObserved){
+        if(!singleMenu||singleRef!=ref1||!badgeMatches||!multiMenu||afterMultiRef!=singleRef||!rejectObserved){
             std::cout<<"CROP_INPUT_STATE_ASSERT FAIL\n";
             m_automationExitCode=1;
         }else{
@@ -16832,6 +16827,23 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             const auto& original=polygon.tool->contours.front();
             if(!inserted.tool || inserted.tool->contours.empty() || inserted.tool->contours.front().size()!=4
                 || inserted.tool->contours.front()[2]!=original[1])fail("nearest-edge-insert-"+tool);
+            if (!spatial) {
+                const auto before = refSet();
+                if (!clickWidget(ActivePage()->findChild<QAbstractButton*>("roi-confirm")) || !F1F8Wait([&] {
+                    return !editor->GetState().hasDraft && refSet().size() > before.size();
+                }, 15000)) {
+                    fail("publish-contour2d-for-reopen");
+                    continue;
+                }
+                const auto refs = refSet();
+                const auto added = std::find_if(refs.cbegin(), refs.cend(), [&](const auto& ref) { return before.find(ref) == before.end(); });
+                const auto reopened = added != refs.cend() && selectRoiInTree(*added, true) && F1F8Wait([&] {
+                    const auto* mode = ActivePage()->findChild<QAbstractButton*>("roi-mode-tool-DrawContour2D");
+                    return editor->GetState().hasDraft && mode && mode->isVisible() && mode->isChecked();
+                }, 5000);
+                if (!reopened) fail("reopened-contour2d-mode-highlight");
+                else note("PASS reopened-contour2d-mode-highlight");
+            }
         }
         const auto checkBrushWheel=[&](QVTKOpenGLNativeWidget* view,const QString& tool){
             const auto before=editor->GetState();
@@ -18120,6 +18132,42 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     verifyDocumentStop("RestoreSource", "restore-with-in-flight-history");
     verifyDocumentStop("CloseDocument", "close-with-in-flight-history");
 
+    const auto resizeCropBox = [&] {
+        const auto view = std::find_if(GetRuntime().views.begin(), GetRuntime().views.end(),
+            [](const auto& item) { return item.id == "primary-3d"; });
+        if (view == GetRuntime().views.end() || !view->window || !view->window->GetInteractor()) return false;
+        auto* renderer = view->window->GetRenderers()->GetFirstRenderer();
+        if (!renderer) return false;
+        auto* props = renderer->GetViewProps();
+        props->InitTraversal();
+        vtkBoxRepresentation* box = nullptr;
+        while (auto* prop = props->GetNextProp()) {
+            box = vtkBoxRepresentation::SafeDownCast(prop);
+            if (box) break;
+        }
+        if (!box) return false;
+        vtkNew<vtkPolyData> geometry;
+        box->GetPolyData(geometry);
+        if (geometry->GetNumberOfPoints() < 8) return false;
+        double center[3]{};
+        for (const auto index : {1, 2, 5, 6}) {
+            double point[3];
+            geometry->GetPoint(index, point);
+            for (int axis = 0; axis < 3; ++axis) center[axis] += point[axis] * .25;
+        }
+        renderer->SetWorldPoint(center[0], center[1], center[2], 1.);
+        renderer->WorldToDisplay();
+        const auto* position = renderer->GetDisplayPoint();
+        const int x = qRound(position[0]), y = qRound(position[1]);
+        auto* interactor = view->window->GetInteractor();
+        interactor->SetEventPosition(x, y);
+        interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+        interactor->SetEventPosition(x - 24, y);
+        interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
+        interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+        return true;
+    };
+
     const auto verifyCloseWithDebounce = [&] {
         auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
         if (!page || !page->isVisible()) {
@@ -18138,10 +18186,25 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             return;
         }
         const bool toolsAttached = countCropProps() > 0;
-        const bool debounceWasIdle = !debounce->isActive();
-        size->setText(QString::number(oldSize * 0.9, 'g', 10));
+        const bool unchangedFinish = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
+        const bool debounceWasIdle = unchangedFinish && !debounce->isActive();
+        const auto beforeDrag = state();
+        const auto anchor = beforeDrag["appliedPageDraftAnchor"];
+        const bool readback = anchor.toString().toULongLong() && resizeCropBox() && waitUntil([&] {
+            const auto observed = state();
+            const auto matrix = observed["appliedOperation"].toObject()["matrix"].toArray();
+            return previewSettled("Box", 1) && observed["appliedHead"] != beforeDrag["appliedHead"]
+                && observed["appliedPageDraftAnchor"] == anchor && matrix.size() == 16
+                && std::abs(size->text().toDouble() - oldSize) > .1
+                && std::abs(size->text().toDouble() - 2. * std::hypot(matrix[0].toDouble(),
+                    matrix[4].toDouble(), matrix[8].toDouble())) < 1e-4;
+        }, 10000);
+        const auto draggedHead = state()["appliedHead"];
+        pump(800);
+        const bool stable = state()["appliedHead"] == draggedHead && !debounce->isActive();
+        size->setText(QString::number(size->text().toDouble() * 0.9, 'g', 10));
         const bool edited = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
-        check(toolsAttached && debounceWasIdle && edited && debounce->isActive(),
+        check(toolsAttached && debounceWasIdle && readback && stable && edited && debounce->isActive(),
             "close-visible-page-debounce-armed");
         const auto closing = panel->SendAction("CloseDocument", {});
         check(!debounce->isActive() && countCropProps() == 0, "close-visible-page-debounce-cancelled");
@@ -18975,6 +19038,11 @@ void TestWindow::BuildRuntimePages()
                     SyncSurfaceResultControls(surfacePage, GetPageForRuntime(runtime, "display"), state);
                 };
                 page->onStateChanged(page->GetObservedState());
+            } else if (pageId == QStringLiteral("crop")) {
+                const QPointer<PrototypePage> cropPage(prototype);
+                page->onStateChanged = [cropPage](const QJsonObject& state) {
+                    if (cropPage) cropPage->SyncCropBoxDraft(state);
+                };
             }
             m_pages->addWidget(prototype);
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};

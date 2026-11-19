@@ -328,6 +328,9 @@ private:
     CropBoundsDouble6Array GetWorldBounds() const;
     CropBoundsDouble6Array GetWidgetWorldBounds() const;
     std::optional<CropMatrixDouble16Array> GetWorldToInput() const;
+    bool SetBoxOperation(const CropOpItem& operation);
+    CropGeometryOverlay* FindSliceOverlay(std::string_view viewId) const;
+    InteractionResult SendSliceBoxInput(const InteractionEvent& event);
     bool GetShaderCommitted() const;
     bool GetTargetsReady() const;
     bool SetInteraction(
@@ -372,6 +375,14 @@ private:
     // 仅为当前已应用路径的渲染缓存，不能用于查找或改写历史。
     std::vector<CropOpItem> m_activePath;
     CropRequestId m_lastRequestId = 0;
+    struct SliceBoxDrag final {
+        std::string viewId;
+        std::array<int, 2> face;
+        CropVectorDouble3Array start;
+        CropOpItem original;
+        CropMatrixDouble16Array worldToInput;
+    };
+    std::optional<SliceBoxDrag> m_sliceBoxDrag;
     CropNodeId m_editNode = 0;
     // The first ID is the page's anchor. Keep admitted widget edits in the
     // same round even after Exit clears the widget's current edit node.
@@ -1405,7 +1416,14 @@ bool CropBridge::Impl::SendShaderCommit()
     for(const auto& target:pending.targets)if(!target.effect->SetCropComplete(pending.payload.revision))std::terminate();
     if(pending.stage) {
         m_activePath=std::move(pending.stage->operations);
+        const auto head = pending.stage->head;
         m_commands.SetComplete(m_tree,std::move(*pending.stage));
+        // A form preview creates the editable anchor. Its shader and its
+        // navigation geometry must start from the same committed operation.
+        if (m_geometryType == CropShape::Box && head == m_editNode && !m_pageDraftNodes.empty()
+            && head == m_pageDraftNodes.front() && !m_activePath.empty()
+            && m_activePath.back().geometryType == CropShape::Box)
+            (void)SetBoxOperation(m_activePath.back());
         if (m_commands.GetIsEmpty()) ClearFinishedDraft();
     }
     m_activePayload=std::move(pending.payload);
@@ -1428,6 +1446,23 @@ bool CropBridge::Impl::SendShaderCommit()
     for(const auto& target:m_targets)if(target.service)(void)target.service->SetRenderNeeded();
     if(m_commands.GetIsEmpty())(void)SetInteraction(m_commitSource,false);
     else (void)SendNextOp();
+    return true;
+}
+
+bool CropBridge::Impl::SetBoxOperation(const CropOpItem& operation)
+{
+    const auto worldToInput = GetWorldToInput();
+    if (!m_boxWidget.GetEnabled() || !worldToInput) return false;
+    vtkNew<vtkMatrix4x4> inputToWorld;
+    inputToWorld->DeepCopy(worldToInput->data());
+    inputToWorld->Invert();
+    vtkNew<vtkMatrix4x4> boxToInput;
+    boxToInput->DeepCopy(operation.boxToInputModelMatrix.data());
+    vtkNew<vtkMatrix4x4> boxToWorld;
+    vtkMatrix4x4::Multiply4x4(inputToWorld, boxToInput, boxToWorld);
+    CropMatrixDouble16Array matrix{};
+    vtkMatrix4x4::DeepCopy(matrix.data(), boxToWorld);
+    m_boxWidget.SetWidgetWorldBox(matrix);
     return true;
 }
 
@@ -1986,6 +2021,7 @@ bool CropBridge::Impl::ClearInteractions()
 
 bool CropBridge::Impl::ClearDragSources()
 {
+    m_sliceBoxDrag.reset();
     if (!m_referenceService) {
         return true;
     }
@@ -2216,6 +2252,97 @@ std::optional<std::vector<CropOpItem>> CropBridge::GetCropOperations() const {
     return m_impl ? m_impl->GetCropOperations():std::nullopt;
 }
 
+CropGeometryOverlay* CropBridge::Impl::FindSliceOverlay(std::string_view viewId) const
+{
+    for (const auto& binding : m_geometryBindings) {
+        const auto role = binding.target.role;
+        if (binding.target.viewId == viewId && GetTargetLeaseReady(binding.target)
+            && (role == HostRenderViewRole::TopDownSlice || role == HostRenderViewRole::FrontBackSlice
+                || role == HostRenderViewRole::LeftRightSlice))
+            return binding.overlay.get();
+    }
+    return nullptr;
+}
+
+InteractionResult CropBridge::Impl::SendSliceBoxInput(const InteractionEvent& event)
+{
+    if (!m_sliceBoxDrag) {
+        auto* overlay = FindSliceOverlay(event.viewId);
+        const auto face = overlay ? overlay->GetBoxSliceFace(event.x, event.y, 8. * event.displayScale) : std::nullopt;
+        const auto point = face ? overlay->GetBoxSlicePoint(event.x, event.y) : std::nullopt;
+        const auto initial = point ? BuildBoxOp() : std::nullopt;
+        const auto transform = initial ? GetWorldToInput() : std::nullopt;
+        if (!transform || !SetInteraction(m_boxSource, true)) return {true, true, false};
+        m_sliceBoxDrag = SliceBoxDrag{event.viewId, *face, *point, *initial, *transform};
+        hasInputGesture = true;
+        m_hasDrag = true;
+        return {true, true, true};
+    }
+
+    const auto& drag = *m_sliceBoxDrag;
+    const auto finish = [&](bool restore) {
+        if (restore && SetBoxOperation(drag.original)) SetGeometryViews();
+        m_sliceBoxDrag.reset();
+        m_hasDrag = false;
+        const bool closed = SetInteraction(m_boxSource, false);
+        if (closed) hasInputGesture = false;
+        ApplyInputBindings();
+        return InteractionResult{true, true, closed};
+    };
+    if (event.eventKind == InteractionEventKind::Cancel || !GetLeaseReady()
+        || GetWorldToInput() != drag.worldToInput) return finish(true);
+    if (event.viewId != drag.viewId) return {true, true, true};
+    if (event.eventKind == InteractionEventKind::PointerMove || event.eventKind == InteractionEventKind::PrimaryRelease) {
+        auto* overlay = FindSliceOverlay(event.viewId);
+        const auto point = overlay ? overlay->GetBoxSlicePoint(event.x, event.y) : std::nullopt;
+        if (point) {
+            vtkNew<vtkMatrix4x4> modelToBox;
+            modelToBox->DeepCopy(drag.original.boxToInputModelMatrix.data());
+            modelToBox->Invert();
+            const auto [axis, side] = drag.face;
+            double delta = 0.0;
+            for (int column = 0; column < 3; ++column)
+                delta += modelToBox->GetElement(axis, column) * ((*point)[column] - drag.start[column]);
+            const double scale = 1.0 + side * delta * .5;
+            if (std::isfinite(scale) && scale > 1e-9) {
+                auto operation = drag.original;
+                for (int row = 0; row < 3; ++row) {
+                    auto& matrix = operation.boxToInputModelMatrix;
+                    matrix[row * 4 + 3] += matrix[row * 4 + axis] * delta * .5;
+                    matrix[row * 4 + axis] *= scale;
+                }
+                if (SetBoxOperation(operation)) SetGeometryViews();
+            }
+        }
+        if (event.eventKind == InteractionEventKind::PrimaryRelease) {
+            const auto operation = BuildBoxOp();
+            if (!operation || GetOpSame(drag.original, *operation)) return finish(false);
+            return finish(!SetCandidate(*operation));
+        }
+    }
+    return {true, true, true};
+}
+
+bool CropBridge::GetSliceBoxInputAccepted(const InteractionEvent& event) const
+{
+    const auto& p = *m_impl;
+    if (!p.GetOwnerReady() || !p.m_isActive || !p.GetLeaseReady() || !p.GetCropBound()
+        || p.m_geometryType != CropShape::Box || p.m_removalMode == CropRemovalMode::None
+        || p.m_hasDrag || p.m_pendingShader || !p.m_commands.GetIsEmpty() || p.m_buildTask
+        || event.eventKind != InteractionEventKind::PrimaryPress) return false;
+    auto* overlay = p.FindSliceOverlay(event.viewId);
+    return overlay && overlay->GetBoxSliceFace(event.x, event.y, 8. * event.displayScale).has_value();
+}
+
+CropNodeId CropBridge::GetAppliedPageDraftAnchor() const
+{
+    const auto& p = *m_impl;
+    if (!p.GetOwnerReady() || p.m_pageDraftNodes.empty()) return 0;
+    const auto head = p.m_tree.GetAppliedHead();
+    const auto& draft = p.m_pageDraftNodes;
+    return std::find(draft.begin(), draft.end(), head) != draft.end() ? draft.front() : 0;
+}
+
 bool CropBridge::GetInputGestureActive() const {return m_impl->hasInputGesture||m_impl->needsInputCleanup;}
 bool CropBridge::GetInputAccepted(const InteractionEvent& event) const {
     const auto& p=*m_impl;
@@ -2224,6 +2351,7 @@ bool CropBridge::GetInputAccepted(const InteractionEvent& event) const {
 }
 InteractionResult CropBridge::SendWidgetInput(const InteractionEvent& event) {
     auto& p=*m_impl;if(!p.GetOwnerReady())return {true,true,false};
+    if (p.m_sliceBoxDrag || GetSliceBoxInputAccepted(event)) return p.SendSliceBoxInput(event);
     if(event.eventKind==InteractionEventKind::Cancel) {
         if(!p.hasInputGesture&&!p.needsInputCleanup&&!p.m_hasDrag)return {true,true,true};
         // 所有 source 都尝试清理；拒绝时保留捕获和恢复快照，供下一次取消重试。

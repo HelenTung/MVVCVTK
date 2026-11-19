@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <QPointer>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QHash>
@@ -266,6 +267,7 @@ public:
     void SetGroupExpanded(const QString& title, bool expanded);
     // 截图钩子：按用户输入路径写入字段并走同一提交/分派逻辑。
     bool SetFieldText(const QString& fieldId, const QString& text);
+    void SyncCropBoxDraft(const QJsonObject& state);
     bool SetFieldChecked(const QString& fieldId, bool checked);
     // I-16 历史/当前切换：保存/恢复 modes 当前选中值（不写 Host）。
     QString GetModesCheckedValue(const QString& fieldId) const;
@@ -558,6 +560,7 @@ private:
     bool m_cropAppendPending = false;
     bool m_cropDiscarding = false;
     QString m_cropInputSourceOutput;
+    QJsonArray m_cropBoxReadback;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     int m_cropDiscardThrough = -1;
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。

@@ -155,6 +155,7 @@ public:
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
     CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback callback,bool discardDraft=false,bool pageDraft=false);
     std::vector<CropNodeId> GetDraftNodes(CropDocumentId id, CropNodeId anchor) const;
+    CropNodeId GetAppliedPageDraftAnchor() const;
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback callback);
     CropHostState GetState() const;
     CropHostState GetState(CropDocumentId id) const;
@@ -2155,11 +2156,22 @@ std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHos
     return feature.m_impl->GetInputSource();
 }
 
+CropNodeId CropHostTestAccess::GetAppliedPageDraftAnchor(const CropHostFeature& feature)
+{
+    return feature.m_impl ? feature.m_impl->GetAppliedPageDraftAnchor() : 0;
+}
+
 CropEditAdmission CropHostTestAccess::SendPagePreview(CropHostFeature& feature, CropEditRequest request,
     std::function<void(CropEditOutcome)> onComplete)
 {
     const auto keepAlive = feature.weak_from_this().lock();
     return feature.m_impl->SendRequest(std::move(request), std::move(onComplete), false, true);
+}
+
+CropNodeId CropHostFeature::Impl::GetAppliedPageDraftAnchor() const
+{
+    if (!GetOwnerReady() || !m_current || !m_current->m_bridge) return 0;
+    return m_current->m_bridge->GetAppliedPageDraftAnchor();
 }
 
 std::vector<CropNodeId> CropHostFeature::Impl::GetDraftNodes(CropDocumentId id, CropNodeId anchor) const
@@ -2538,6 +2550,9 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
     };
     add("crop.widget.select.drag",InputMouseButton::Primary,0,3);add("crop.widget.translate.drag",InputMouseButton::Middle,0,0);
     add("crop.widget.translate.shift",InputMouseButton::Primary,1,2);add("crop.widget.scale.drag",InputMouseButton::Secondary,0,0);add("crop.widget.translate.ctrl",InputMouseButton::Primary,2,1);
+    BindingScope sliceScope; sliceScope.viewClass = InteractionViewClass::Slice;
+    widget.bindings.push_back({"crop.widget.slice.resize", {InputTriggerKind::Drag, InputMouseButton::Primary, 0, 7},
+        true, sliceScope, "widget:crop", {InputTriggerKind::Drag}});
     binding.actions.push_back(std::move(widget));
     for(const auto* id:{"interaction.confirm","interaction.cancel","interaction.undo","interaction.redo"}) {
         InteractionActionInfo info;info.actionId=id;info.ownerId=binding.featureId;info.isTriggerable=true;info.isCurrentToolCommand=true;binding.actions.push_back(std::move(info));
@@ -2547,7 +2562,8 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         const auto f=weak.lock();if(!f)return false;if(id!="crop.widget.edit")return true;
         for(const auto& d:f->m_impl->m_documents)if(d->m_activeTarget&&d->m_bridge) {
             const auto view=d->m_views->GetInputView(d->m_activeTarget->referenceView);
-            if(view&&view->view.id==event.viewId&&d->m_bridge->GetInputAccepted(event))return true;
+            if ((view && view->view.id == event.viewId && d->m_bridge->GetInputAccepted(event))
+                || d->m_bridge->GetSliceBoxInputAccepted(event)) return true;
         }
         return false;
     };
@@ -2603,7 +2619,8 @@ bool CropHostFeature::Impl::AttachHost(CropHostFeature& owner,const HostFeatureC
         if(id=="crop.widget.edit") {
             auto d=f->m_impl->m_inputDocument.lock();
             if(event.eventKind==InteractionEventKind::PrimaryPress||event.eventKind==InteractionEventKind::SecondaryPress||event.eventKind==InteractionEventKind::MiddlePress)
-                for(const auto& candidate:f->m_impl->m_documents)if(candidate->m_activeTarget&&candidate->m_bridge){const auto view=candidate->m_views->GetInputView(candidate->m_activeTarget->referenceView);if(view&&view->view.id==event.viewId&&candidate->m_bridge->GetInputAccepted(event)){d=candidate;f->m_impl->m_inputDocument=d;break;}}
+                for(const auto& candidate:f->m_impl->m_documents)if(candidate->m_activeTarget&&candidate->m_bridge){const auto view=candidate->m_views->GetInputView(candidate->m_activeTarget->referenceView);if ((view && view->view.id == event.viewId && candidate->m_bridge->GetInputAccepted(event))
+                    || candidate->m_bridge->GetSliceBoxInputAccepted(event)) {d=candidate;f->m_impl->m_inputDocument=d;break;}}
             return d&&d->m_bridge?d->m_bridge->SendWidgetInput(event):InteractionResult{true,true,true};
         }
         if(event.eventKind==InteractionEventKind::Cancel){if(const auto d=f->m_impl->m_inputDocument.lock())if(d->m_bridge)return d->m_bridge->SendWidgetInput(event);return InteractionResult{};}

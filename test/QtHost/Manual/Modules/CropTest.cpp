@@ -650,7 +650,9 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             {"outputMatchesPreview",outputMatches},{"viewingOutput",GetDataRevisionRefValid(flow->viewedOutput)},{"viewedOutput",GetDataRevisionRefValid(flow->viewedOutput)?GetRefText(flow->viewedOutput):QString()},
             {"hasCurrentPreview",state.history.nodeCount>0 || roiRoot},{"roiOnly",roiRoot},{"results",results},{"catalogResults",catalogResults},
             {"inputSourceNode",QString::number(selectedSource?selectedSource->nodeId:history.rootNodeId)},
-            {"inputSourceOutput",selectedSource?GetRefText(selectedSource->outputRevision):QString()},{"appliedOperation",appliedOperation}});
+            {"inputSourceOutput",selectedSource?GetRefText(selectedSource->outputRevision):QString()},
+            {"appliedPageDraftAnchor",QString::number(CropHostTestAccess::GetAppliedPageDraftAnchor(*feature))},
+            {"appliedOperation",appliedOperation}});
     };
     panel->onStop=[panel]{panel->SendAction("RestoreSource",{});};
     panel->onSessionClosing=[panel] {

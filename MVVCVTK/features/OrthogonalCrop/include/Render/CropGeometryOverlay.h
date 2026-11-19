@@ -14,6 +14,7 @@
 #include <vtkCoordinate.h>
 #include <vtkCubeSource.h>
 #include <vtkCutter.h>
+#include <vtkCellArray.h>
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
@@ -28,7 +29,9 @@
 #include <vtkTransform.h>
 #include <vtkTransformPolyDataFilter.h>
 #include <vtkNew.h>
+#include <algorithm>
 #include <cmath>
+#include <optional>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -91,6 +94,84 @@ public:
         m_renderer=nullptr;
         FeatureOverlayBase::DetachRenderer(renderer);
     }
+    std::optional<CropVectorDouble3Array> GetBoxSlicePoint(int x, int y) const
+    {
+        if (m_axis < 0 || !m_renderer || !m_hasSlicePlane || !m_hasGeometry || m_shape != CropShape::Box)
+            return std::nullopt;
+        vtkNew<vtkMatrix4x4> worldToModel;
+        vtkMatrix4x4::Invert(m_modelToWorld, worldToModel);
+        std::array<CropVectorDouble3Array, 2> ray{};
+        for (int endpoint = 0; endpoint < 2; ++endpoint) {
+            m_renderer->SetDisplayPoint(x, y, endpoint);
+            m_renderer->DisplayToWorld();
+            double local[4];
+            worldToModel->MultiplyPoint(m_renderer->GetWorldPoint(), local);
+            if (!std::isfinite(local[3]) || local[3] == 0.0) return std::nullopt;
+            for (int axis = 0; axis < 3; ++axis) ray[endpoint][axis] = local[axis] / local[3];
+        }
+        const auto first = m_plane->EvaluateFunction(ray[0].data());
+        const auto last = m_plane->EvaluateFunction(ray[1].data());
+        const auto distance = first - last;
+        if (!std::isfinite(distance) || std::abs(distance) < 1e-12) return std::nullopt;
+        const auto t = first / distance;
+        CropVectorDouble3Array point;
+        for (int axis = 0; axis < 3; ++axis)
+            point[axis] = ray[0][axis] + t * (ray[1][axis] - ray[0][axis]);
+        return point;
+    }
+
+    // Match the actual polygon edges drawn by the cutter in this slice.
+    // The midpoint of each segment belongs to one of the unit box faces.
+    std::optional<std::array<int, 2>> GetBoxSliceFace(int x, int y, double tolerance) const
+    {
+        if (!GetBoxSlicePoint(x, y)) return std::nullopt;
+        m_cutter->Update();
+        auto* contour = m_cutter->GetOutput();
+        auto* lines = contour->GetLines();
+        vtkNew<vtkMatrix4x4> boxToModel;
+        boxToModel->DeepCopy(m_operation.boxToInputModelMatrix.data());
+        vtkNew<vtkMatrix4x4> modelToBox;
+        vtkMatrix4x4::Invert(boxToModel, modelToBox);
+        double best = tolerance * tolerance;
+        std::optional<std::array<int, 2>> face;
+        vtkIdType count = 0;
+        const vtkIdType* ids = nullptr;
+        for (lines->InitTraversal(); lines->GetNextCell(count, ids);) {
+            for (vtkIdType index = 1; index < count; ++index) {
+                double model[2][4]{}, screen[2][2]{};
+                for (int end = 0; end < 2; ++end) {
+                    contour->GetPoint(ids[index - 1 + end], model[end]);
+                    model[end][3] = 1.0;
+                    double world[4];
+                    m_modelToWorld->MultiplyPoint(model[end], world);
+                    m_renderer->SetWorldPoint(world);
+                    m_renderer->WorldToDisplay();
+                    const auto* p = m_renderer->GetDisplayPoint();
+                    screen[end][0] = p[0];
+                    screen[end][1] = p[1];
+                }
+                const double dx = screen[1][0] - screen[0][0], dy = screen[1][1] - screen[0][1];
+                const double length = dx * dx + dy * dy;
+                if (!(length > 0.0)) continue;
+                const double rx = x - screen[0][0], ry = y - screen[0][1];
+                const double t = std::clamp((rx * dx + ry * dy) / length, 0.0, 1.0);
+                const double distance = std::pow(rx - t * dx, 2) + std::pow(ry - t * dy, 2);
+                if (!(distance < best)) continue;
+                double midpoint[4]{}, local[4]{};
+                for (int axis = 0; axis < 4; ++axis)
+                    midpoint[axis] = (model[0][axis] + model[1][axis]) * .5;
+                modelToBox->MultiplyPoint(midpoint, local);
+                int axis = 0;
+                for (int dimension = 1; dimension < 3; ++dimension)
+                    if (std::abs(local[dimension]) > std::abs(local[axis])) axis = dimension;
+                if (std::abs(std::abs(local[axis]) - 1.0) > 1e-4) continue;
+                best = distance;
+                face = std::array<int, 2>{axis, local[axis] > 0.0 ? 1 : -1};
+            }
+        }
+        return face;
+    }
+
     void SetCurveEditing(bool editing)
     {
         m_curveEditing=editing;

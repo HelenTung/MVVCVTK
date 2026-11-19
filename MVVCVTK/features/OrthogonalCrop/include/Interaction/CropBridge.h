@@ -56,6 +56,7 @@ using CropCandidateCallback =
 class CropBridge final {
 public:
     bool GetInputAccepted(const InteractionEvent&) const;
+    bool GetSliceBoxInputAccepted(const InteractionEvent&) const;
     bool GetInputGestureActive() const;
     InteractionResult SendWidgetInput(const InteractionEvent&);
     void SetInputBindings(const std::vector<EffectiveBinding>&);
@@ -93,6 +94,7 @@ public:
     bool SetCropInput(CropInputSnapshot input);
     CropEditAdmission SendRequest(CropEditRequest request, bool discardDraft = false, bool pageDraft = false);
     std::vector<CropNodeId> GetDraftNodes(CropNodeId anchor) const;
+    CropNodeId GetAppliedPageDraftAnchor() const;
     CropHistorySnapshot GetHistory(CropNodeId after = 0,std::size_t limit = 1000) const;
     CropPruneImpact GetPruneImpact(const CropPruneRequest& request) const;
     std::optional<CropNodeSnapshot> GetNode(CropNodeId node) const;

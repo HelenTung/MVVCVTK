@@ -514,6 +514,20 @@ void CropBoxWidget::SetWidgetWorldBounds(const std::array<double, 6>& worldBound
     m_impl->SetWidgetWorldBounds(worldBounds);
 }
 
+void CropBoxWidget::SetWidgetWorldBox(const CropMatrixDouble16Array& boxToWorld)
+{
+    auto& widget = *m_impl;
+    widget.m_baseBounds = {-1., 1., -1., 1., -1., 1.};
+    widget.m_representation->PlaceWidget(widget.m_baseBounds.data());
+    vtkNew<vtkMatrix4x4> matrix;
+    matrix->DeepCopy(boxToWorld.data());
+    vtkNew<vtkTransform> transform;
+    transform->SetMatrix(matrix);
+    widget.m_representation->SetTransform(transform);
+    const auto* bounds = widget.m_representation->GetBounds();
+    std::copy_n(bounds, 6, widget.m_currentWorldBounds.begin());
+}
+
 const std::array<double, 6>& CropBoxWidget::GetCurrentWorldBounds() const
 {
     return m_impl->GetCurrentWorldBounds();

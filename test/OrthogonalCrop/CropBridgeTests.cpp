@@ -197,12 +197,13 @@ bool SendWidgetInput(
     vtkRenderWindowInteractor* interactor,
     const int moveOffset = 8,
     const bool isReleased = true,
-    const bool isMoveSent = true)
+    const bool isMoveSent = true,
+    const double faceX = 3.0)
 {
     if (!renderer || !interactor) {
         return false;
     }
-    renderer->SetWorldPoint(3.0, 1.5, 1.5, 1.0);
+    renderer->SetWorldPoint(faceX, 1.5, 1.5, 1.0);
     renderer->WorldToDisplay();
     const auto* displayPoint = renderer->GetDisplayPoint();
     const int x = static_cast<int>(displayPoint[0]);
@@ -422,6 +423,26 @@ bool GetWidgetInputSource()
     const auto reset = drag(20);
     return Check(reset && f.bridge.GetNode(reset)->parentNodeId == root && getKept(reset) == true,
         "restoring the original input did not restore its full available range");
+}
+
+bool GetPageBoxGeometryAfterDrag()
+{
+    Fixture f;
+    if (!f.ready || !f.bridge.SwitchCropBox() || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)) return false;
+    auto request = Request(f.bridge, CropEditKind::Append, f.bridge.GetHistory().rootNodeId);
+    request.operation.boxToInputModelMatrix = {1,0,0,1.5,0,.8,0,1.5,0,0,.7,1.5,0,0,0,1};
+    const auto page = f.bridge.SendRequest(request, false, true);
+    if (!page.isAccepted || !Flush(f.bridge, f.window)) return false;
+    const double oldRightFace = request.operation.boxToInputModelMatrix[3] + request.operation.boxToInputModelMatrix[0];
+    if (!SendWidgetInput(f.renderer, f.interactor, 14, true, true, oldRightFace) || !Flush(f.bridge, f.window)) return false;
+    const auto head = f.bridge.GetHistory().appliedHead;
+    const auto edited = f.bridge.GetNode(head);
+    if (!Check(head != page.nodeId && edited && edited->operation, "page box drag did not commit an edit")) return false;
+    const auto& matrix = edited->operation->boxToInputModelMatrix;
+    return Check(f.bridge.GetAppliedPageDraftAnchor() == page.nodeId
+        && std::abs(matrix[0] - 1.) > 1e-4 && std::abs(matrix[3] - matrix[0] - .5) < 1e-6
+        && std::abs(matrix[5] - .8) < 1e-6 && std::abs(matrix[10] - .7) < 1e-6,
+        "box drag must retain the exact page dimensions on untouched axes and anchor the opposite face");
 }
 
 bool GetCurvedWidgetHistory() {
@@ -1105,6 +1126,7 @@ int CropBridgeSuite::GetFailCount() const
     run(GetInputCancelRetry(),"原生输入取消重试");
     run(GetWidgetAndSiblingEdits(),"widget edits and sibling replacement");
     run(GetWidgetInputSource(),"widened box and explicitly selected crop input");
+    run(GetPageBoxGeometryAfterDrag(),"exact page crop box remains the starting geometry for widget edits");
     run(GetExitWithSourcePreview(),"renderer cleanup while source preview owns the effects");
     run(GetCurvedWidgetHistory(),"curved widgets and immutable history");
     run(GetBranchesAndFrozenBuilds(),"branches and fixed Root materialization");

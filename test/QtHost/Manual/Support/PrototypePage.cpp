@@ -1285,8 +1285,10 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     for (const auto& specField : group.fields)
                         if (specField.id == linkedId) initial = specField.values.value(axis);
                 cell->setText(initial);
+                cell->setProperty("cropSyncedText", initial);
                 grid->addWidget(cell, axis + 1, column + 1);
                 connect(cell, &QLineEdit::editingFinished, this, [this, linkedId, axis, cell] {
+                    if (cell->text() == cell->property("cropSyncedText").toString()) return;
                     auto* widgets = FindFieldWidgets(linkedId);
                     if (!widgets || axis < 0 || axis >= widgets->vector.size()) return;
                     double value = 0.0;
@@ -1298,6 +1300,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                         const QSignalBlocker blocker(widgets->vector[axis]);
                         widgets->vector[axis]->setText(cell->text());
                     }
+                    cell->setProperty("cropSyncedText", cell->text());
                     m_userEdited.insert(linkedId);
                     m_dirtyFields.insert(linkedId);
                     QMetaObject::invokeMethod(widgets->vector[axis], "editingFinished");
@@ -4140,6 +4143,7 @@ void PrototypePage::ResetCropTracking(bool stopWarmup)
 {
     InvalidateCropIntent(stopWarmup);
     m_cropInputSourceOutput.clear();
+    m_cropBoxReadback = {};
     m_cropDraft.reset();
 }
 void PrototypePage::ScheduleCropPreview()
@@ -6280,9 +6284,13 @@ void PrototypePage::SendRoiEdit(const QString& ref)
                 SyncRoiToolField();
                 if (m_panel->getRoiDraftGeometry) {
                     const auto geometry = m_panel->getRoiDraftGeometry().value("geometry").toObject();
-                    if (geometry.value("isSliceEllipse").toBool()) {
-                        m_values.insert("roi-tier", QStringLiteral("basic"));
-                        SyncRoiModeFieldButton("roi-tier", QStringLiteral("basic"));
+                    const auto shape = geometry.value("shape").toString();
+                    const auto tier = geometry.value("isSliceEllipse").toBool() ? QStringLiteral("basic")
+                        : shape == "Contour" ? QStringLiteral("intermediate")
+                        : shape == "ProjectedContour" ? QStringLiteral("expert") : QString();
+                    if (!tier.isEmpty()) {
+                        m_values.insert("roi-tier", tier);
+                        SyncRoiModeFieldButton("roi-tier", tier);
                     }
                     ApplyRoiDraftGeometry(geometry);
                 }
@@ -6645,6 +6653,11 @@ bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
         const auto sliceTool = m_roiDraftGeometry.value("circleRadius").toDouble() > 0.0
             ? QStringLiteral("DrawCircle2D") : QStringLiteral("DrawEllipse2D");
         return kind == "tool" && value == sliceTool;
+    }
+    if (m_roiEditActive && m_roiTool.isEmpty()) {
+        const auto shape = m_roiDraftGeometry.value("shape").toString();
+        if (shape == "Contour" || shape == "ProjectedContour")
+            return kind == "tool" && value == (shape == "Contour" ? "DrawContour2D" : "DrawContour3D");
     }
     const auto family = m_values.value("roi-family").toString();
     const auto tool = m_values.value("roi-tool").toString();
@@ -8055,10 +8068,11 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
         }
         if (!widgets.text) continue;
         // 保留 textChanged：滑杆投影、ISO 域外提示等可见状态与手工输入一致。
-        widgets.text->setText(text);
         for (const auto& group : m_spec.groups) {
             for (const auto& field : group.fields) {
                 if (field.id != fieldId) continue;
+                if (field.type == "reference") SetFieldValue(field, widgets, text);
+                else widgets.text->setText(text);
                 m_values.insert(fieldId, FieldValue(field, widgets));
                 if (m_spec.id == "surface") SyncSurfaceParametersToPanel();
                 // 证据钩子与手工输入走同一换算：改比例/绝对值时同步另一种表示。
@@ -8232,6 +8246,50 @@ void PrototypePage::RefreshGapCatalog()
         m_values.insert("gap-result-dir", m_gapResultRef);
     }
 }
+void PrototypePage::SyncCropBoxDraft(const QJsonObject& state)
+{
+    if (!m_cropDraft || m_cropPreviewing || m_cropDiscarding || m_cropConfirming
+        || (m_cropAutoTimer && m_cropAutoTimer->isActive()) || state["isBusy"].toBool()
+        || state["appliedHead"] != state["renderedHead"]
+        || state["appliedPageDraftAnchor"].toString() != m_cropDraft->node) return;
+    const auto operation = state["appliedOperation"].toObject();
+    const auto matrix = operation["matrix"].toArray();
+    if (operation["shape"] != "Box" || matrix.size() != 16 || matrix == m_cropBoxReadback) return;
+
+    QJsonArray center, size, angles;
+    double rotation[3][3]{};
+    for (int column = 0; column < 3; ++column) {
+        const auto half = std::hypot(matrix[column].toDouble(), matrix[4 + column].toDouble(),
+            matrix[8 + column].toDouble());
+        if (!std::isfinite(half) || half <= 0.0) return;
+        center.append(matrix[4 * column + 3]);
+        size.append(2.0 * half);
+        for (int row = 0; row < 3; ++row) rotation[row][column] = matrix[4 * row + column].toDouble() / half;
+    }
+    const double y = std::asin(std::clamp(-rotation[2][0], -1.0, 1.0));
+    const bool singular = std::abs(std::cos(y)) < 1e-9;
+    const double degrees = 180.0 / std::acos(-1.0);
+    angles = QJsonArray{singular ? 0.0 : std::atan2(rotation[2][1], rotation[2][2]) * degrees,
+        y * degrees, (singular ? std::atan2(-rotation[0][1], rotation[1][1])
+                              : std::atan2(rotation[1][0], rotation[0][0])) * degrees};
+    const QHash<QString, QJsonArray> values{{"crop-center", center}, {"crop-size", size}, {"crop-angles", angles}};
+    for (const auto& group : m_spec.groups) {
+        for (const auto& field : group.fields) {
+            const auto it = values.constFind(field.id);
+            if (it == values.constEnd()) continue;
+            auto* widgets = FindFieldWidgets(field.id);
+            if (!widgets || m_dirtyFields.contains(field.id)) continue;
+            std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+            for (auto* editor : widgets->vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(editor));
+            SetFieldValue(field, *widgets, *it);
+            m_values.insert(field.id, *it);
+            m_userEdited.insert(field.id);
+        }
+    }
+    m_cropBoxReadback = matrix;
+    RefreshCropGrid();
+}
+
 void PrototypePage::RefreshCropGrid()
 {
     if (m_spec.id != "crop") return;
@@ -8246,9 +8304,10 @@ void PrototypePage::RefreshCropGrid()
         for (int axis = 0; axis < 3 && axis < widgets->vector.size(); ++axis) {
             auto* cell = findChild<QLineEdit*>(
                 QStringLiteral("crop-grid-%1-%2").arg(QString::fromLatin1(link.key)).arg(axis));
-            if (!cell || cell->hasFocus()) continue;
+            if (!cell || (cell->hasFocus() && cell->text() != cell->property("cropSyncedText").toString())) continue;
             const QSignalBlocker blocker(cell);
             cell->setText(widgets->vector.at(axis)->text());
+            cell->setProperty("cropSyncedText", cell->text());
         }
     }
 }
@@ -8661,6 +8720,7 @@ void PrototypePage::Refresh()
             if (hasDraft && m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
             UpdateFooterState();
         }
+        SyncCropBoxDraft(observed);
         RefreshCropGrid();
         RefreshCropProjection();
     }
