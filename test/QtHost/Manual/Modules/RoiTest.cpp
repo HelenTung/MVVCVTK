@@ -30,13 +30,50 @@ QJsonObject RoiGeometryParameters(const RoiPrimitive& primitive)
     const auto shape=[&]() -> QString {switch(primitive.shape){case RoiShape::Sphere:return "Sphere";case RoiShape::Cylinder:return "Cylinder";case RoiShape::Cone:return "Cone";case RoiShape::RoundedRectangle:return "RoundedRectangle";case RoiShape::Ellipsoid:return "Ellipsoid";case RoiShape::EllipticCylinder:return "EllipticCylinder";case RoiShape::HalfSpace:return "HalfSpace";case RoiShape::Contour:return "Contour";case RoiShape::ProjectedContour:return "ProjectedContour";case RoiShape::Brush:return "Brush";case RoiShape::MaskReference:return "MaskReference";default:return "Box";}}();
     if(primitive.shape==RoiShape::RoundedRectangle){const auto rounded=primitive.roundedRectangle.value_or(RoiRoundedRectangleParams{});
         return {{"shape",shape},{"planeToSource",GetValues(primitive.localToSource)},{"roundedSizeMM",QJsonArray{rounded.halfSize[0]*2,rounded.halfSize[1]*2}},{"cornerRadiusMM",rounded.radius},{"depthMM",GetValues(primitive.depth)}};}
-    if(primitive.shape!=RoiShape::Box && primitive.shape!=RoiShape::Ellipsoid) {
-        QJsonArray rings,path,labels;for(const auto& ring:primitive.contours){QJsonArray points;for(const auto& point:ring)points.append(GetValues(point));rings.append(points);}for(const auto& point:primitive.path)path.append(GetValues(point));for(auto label:primitive.labels)labels.append(QString::number(label));
-        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"axis",GetValues(primitive.normal)},
-        {"radius",primitive.radius},{"height",primitive.height},{"boxToSource",QJsonValue()},
-        {"planeToSource",GetValues(primitive.localToSource)},{"sourceToView",GetValues(primitive.sourceToView)},{"viewToClip",GetValues(primitive.viewToClip)},
-        {"depthMM",GetValues(primitive.depth)},{"contours",rings},{"pathMM",path},{"labels",labels},{"mask",primitive.mask?GetRefText(*primitive.mask):QString()},{"isSliceBrush",primitive.height>0}};
+    if(primitive.shape==RoiShape::EllipticCylinder){
+        const auto& matrix=primitive.localToSource;
+        const auto z=(primitive.depth[0]+primitive.depth[1])*.5;
+        std::array<double,3> center{},size{},normal{};
+        for(int r=0;r<3;++r)center[r]=matrix[r*4+3]+matrix[r*4+2]*z;
+        for(int a=0;a<3;++a)size[a]=2.*std::hypot(matrix[a],matrix[4+a],matrix[8+a]);
+        for(int r=0;r<3;++r)normal[r]=matrix[r*4+2]/(size[2]*.5);
+        size[2]*=(primitive.depth[1]-primitive.depth[0])*.5;
+        return {{"shape",shape},{"centerMM",GetValues(center)},{"sizeMM",GetValues(size)},{"axis",GetValues(normal)},
+            {"planeToSource",GetValues(matrix)},{"depthMM",GetValues(primitive.depth)},
+            {"isSliceEllipse",primitive.height>0.},{"circleRadius",primitive.height>0.?primitive.radius:0.}};
     }
+    if(primitive.shape==RoiShape::Sphere)
+        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"radius",primitive.radius}};
+    if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::Cone)
+        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"axis",GetValues(primitive.normal)},
+            {"radius",primitive.radius},{"height",primitive.height}};
+    if(primitive.shape==RoiShape::HalfSpace)
+        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"axis",GetValues(primitive.normal)}};
+    if(primitive.shape==RoiShape::Brush){
+        QJsonArray path;for(const auto& point:primitive.path)path.append(GetValues(point));
+        return {{"shape",shape},{"centerMM",GetValues(primitive.path.empty()?primitive.origin:primitive.path.front())},
+            {"radius",primitive.radius},{"pathMM",path},{"isSliceBrush",primitive.height>0},
+            {"planeToSource",GetValues(primitive.localToSource)},{"depthMM",GetValues(primitive.depth)}};
+    }
+    if(primitive.shape==RoiShape::Contour || primitive.shape==RoiShape::ProjectedContour){
+        QJsonArray rings;
+        for(const auto& ring:primitive.contours){
+            QJsonArray points;for(const auto& point:ring)points.append(GetValues(point));
+            rings.append(points);
+        }
+        QJsonObject result{{"shape",shape},{"contours",rings},{"depthMM",GetValues(primitive.depth)}};
+        if(primitive.shape==RoiShape::Contour)result["planeToSource"]=GetValues(primitive.localToSource);
+        else{
+            result["sourceToView"]=GetValues(primitive.sourceToView);
+            result["viewToClip"]=GetValues(primitive.viewToClip);
+        }
+        return result;
+    }
+    if(primitive.shape==RoiShape::MaskReference){
+        QJsonArray labels;for(auto label:primitive.labels)labels.append(QString::number(label));
+        return {{"shape",shape},{"mask",primitive.mask?GetRefText(*primitive.mask):QString()},{"labels",labels}};
+    }
+    if(primitive.shape!=RoiShape::Box && primitive.shape!=RoiShape::Ellipsoid)return {{"shape",shape}};
     const auto& matrix=primitive.localToSource;
     std::array<double,3> center{},size{};std::array<double,9> direction{};
     for(int row=0;row<3;++row)center[row]=matrix[row*4+3];
@@ -68,7 +105,11 @@ RoiPrimitive GetRoiPrimitive(const QJsonObject& p,const ImageDescriptor& source,
         primitive.depth=GetArray<double,2>(p["depthMM"]);
         if (shape==RoiShape::Contour) primitive.localToSource=GetAffineMatrix(p["planeToSource"]);
         else {primitive.sourceToView=GetAffineMatrix(p["sourceToView"]);primitive.viewToClip=GetArray<double,16>(p["viewToClip"]);}
-    } else if(shape==RoiShape::EllipticCylinder){primitive.localToSource=GetAffineMatrix(p["planeToSource"]);primitive.depth=GetArray<double,2>(p["depthMM"]);
+    } else if(shape==RoiShape::EllipticCylinder){
+        primitive.localToSource=GetAffineMatrix(p["planeToSource"]);
+        primitive.depth=GetArray<double,2>(p["depthMM"]);
+        if(reuseGeometry && p.contains("isSliceEllipse"))primitive.height=GetBool(p,"isSliceEllipse")?1.:0.;
+        if(reuseGeometry && p.contains("circleRadius"))primitive.radius=GetNumber(p,"circleRadius");
     } else if (shape==RoiShape::Brush) {
         primitive.radius=GetNumber(p,"radius");primitive.path.clear();for (const auto& point:p["pathMM"].toArray()) primitive.path.push_back(GetArray<double,3>(point));
         primitive.height=GetBool(p,"isSliceBrush") ? 1:0;primitive.depth=GetArray<double,2>(p["depthMM"]);
@@ -91,13 +132,15 @@ QJsonObject RoiToolParameters(QJsonObject parameters)
     for(const auto* key:{"name","group","description","outputMode","isArchived"})parameters.remove(key);
     return parameters;
 }
-void SetRoiFields(ParameterEditor& form)
+void SetRoiFields(ParameterEditor& form,bool sliceEllipse)
 {
     const auto* field=form.GetField("shape");const auto shape=field?field->GetValue().toString():QString("Box");
     const bool affine=shape=="Box" || shape=="Ellipsoid";
-    form.SetFieldApplicability({{"boxToSource",affine},{"sizeMM",affine},{"direction3D",affine},
+    const bool elliptical=shape=="EllipticCylinder";
+    form.SetFieldApplicability({{"boxToSource",affine},{"sizeMM",affine || elliptical},{"direction3D",affine},
+        {"isSliceEllipse",false},{"circleRadius",false},
         {"radius",shape=="Sphere" || shape=="Cylinder" || shape=="Cone" || shape=="Brush"},
-        {"axis",shape=="Cylinder" || shape=="Cone" || shape=="HalfSpace"},{"height",shape=="Cylinder" || shape=="Cone"},
+        {"axis",shape=="Cylinder" || shape=="Cone" || shape=="HalfSpace" || (elliptical && !sliceEllipse)},{"height",shape=="Cylinder" || shape=="Cone"},
         {"centerMM",shape!="RoundedRectangle"},{"roundedSizeMM",shape=="RoundedRectangle"},{"cornerRadiusMM",shape=="RoundedRectangle"},
         {"contours",shape=="Contour" || shape=="ProjectedContour"},{"planeToSource",shape=="Contour" || shape=="Brush" || shape=="RoundedRectangle" || shape=="EllipticCylinder"},
         {"depthMM",shape=="EllipticCylinder" || shape=="RoundedRectangle" || shape=="Contour" || shape=="ProjectedContour" || shape=="Brush"},
@@ -190,7 +233,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         {"cornerRadiusMM",0.25},{"roundedSizeMM",QJsonArray{2,2}},{"axis",QJsonArray{0,0,1}},{"radius",1.0},{"height",2.0},{"shape","Box"},{"selectionMode","Replace"},{"outputMode","CreateNew"},{"isArchived",false},
         {"planeToSource",GetValues(roiIdentityMatrix)},{"sourceToView",GetValues(roiIdentityMatrix)},{"viewToClip",GetValues(roiIdentityMatrix)},
         {"depthMM",QJsonArray{-0.5,0.5}},{"contours",QJsonArray{QJsonArray{QJsonArray{-1,-1},QJsonArray{1,-1},QJsonArray{1,1},QJsonArray{-1,1}}}},
-        {"pathMM",QJsonArray{QJsonArray{0,0,0}}},{"isSliceBrush",false},{"mask",""},{"labels",QJsonArray{}}};
+        {"pathMM",QJsonArray{QJsonArray{0,0,0}}},{"isSliceBrush",false},
+        {"isSliceEllipse",false},{"circleRadius",0.},{"mask",""},{"labels",QJsonArray{}}};
     auto editTarget=std::make_shared<std::optional<DataRevisionRef>>();
     auto crackSource=std::make_shared<std::optional<DataRevisionRef>>();
     auto appliedMetadata=std::make_shared<QJsonObject>();auto observedPrimitive=std::make_shared<std::optional<RoiPrimitive>>();
@@ -208,8 +252,29 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto state=feature->GetState();patch["outputMode"]=state.output==RoiOutputMode::CreateNew?"CreateNew":"UpdateTarget";
         patch["selectionMode"]=state.selection==RoiSelectionMode::Add?"Add":state.selection==RoiSelectionMode::Subtract?"Subtract":state.selection==RoiSelectionMode::Intersect?"Intersect":"Replace";
         panel->SetParameterPatch("SetDraft",patch);
+        if(auto* form=panel->GetParameterEditor("SetDraft"))SetRoiFields(*form,patch.value("isSliceEllipse").toBool());
         // 以控件实际呈现的值记录对应关系；矩阵分解往返不代表用户编辑了几何。
         *appliedToolParameters=RoiToolParameters(panel->GetActionParameters("SetDraft"));
+    };
+    const auto syncGeometry=[panel,observedPrimitive,appliedToolParameters](const RoiPrimitive& tool){
+        const auto patch=RoiGeometryParameters(tool);
+        if(!*observedPrimitive || !SameRoiPrimitive(**observedPrimitive,tool)){
+            if(auto* form=panel->GetParameterEditor("SetDraft")){
+                form->SetPatch(patch);
+                SetRoiFields(*form,patch.value("isSliceEllipse").toBool());
+            }
+            *appliedToolParameters=RoiToolParameters(panel->GetActionParameters("SetDraft"));
+            *observedPrimitive=tool;
+        }
+        return patch;
+    };
+    panel->getRoiDraftGeometry=[feature,syncGeometry]{
+        const auto state=feature->GetState();
+        return QJsonObject{{"isDragging",state.isDragging},
+            {"brushRadius",state.drawingBrushRadius?QJsonValue(*state.drawingBrushRadius):QJsonValue()},
+            {"pickedSeed",state.pickedSeed?QJsonValue(GetValues(*state.pickedSeed)):QJsonValue()},
+            {"pickedSeedRevision",QString::number(state.pickedSeedRevision)},
+            {"geometry",state.tool && state.tool->shape!=RoiShape::VoxelSet?syncGeometry(*state.tool):QJsonObject{}}};
     };
     const auto finishSave=[panel](std::uint64_t id,const QString& status,RoiError error,std::optional<DataRevisionRef> saved) {
         panel->SetComplete(id,status,{{"error",int(error)},{"roi",saved?GetRefText(*saved):QString()},
@@ -231,24 +296,42 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             values["centerMM"]=QJsonArray{matrix[3],matrix[7],matrix[11]};
         }
         // 新建工具没有已有几何；按源范围初始化，不能把单位矩阵当成 2 mm 盒。
-        node.primitive=GetRoiPrimitive(values,*source);
+        if(p.value("__emptyDrawing").toBool())node.kind=RoiNodeKind::Empty;
+        else node.primitive=GetRoiPrimitive(values,*source);
         draft.definition.nodes.push_back(node);
         const auto reference=panel->GetSession()->GetRenderViewState({"primary-3d"});
         RoiEditingRequest request;request.action=RoiEditingAction::Begin;request.draft=std::move(draft);const auto result=feature->SendRequest(request);
-        if(result.error==RoiError::None){editTarget->reset();remember(node.primitive,RoiMetadataParameters(p));}
+        if(result.error==RoiError::None){
+            editTarget->reset();
+            if(node.kind==RoiNodeKind::Primitive)remember(node.primitive,RoiMetadataParameters(p));
+            else panel->SetParameterPatch("SetDraft",{{"outputMode","CreateNew"}});
+        }
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},
             {"requestedSource",GetRefText(source->dataRevision)},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
             {"referenceBindingRevision",reference?QString::number(reference->bindingRevision):QString()}});
     },TestPolicy::Interaction,true);
-    panel->AttachAction("SetDraft",parameters,[panel,feature,remember,editTarget](auto id,const auto& p) {
+    panel->AttachAction("SetDrawingSelection",{},[panel,feature](auto id,const auto& p){
+        RoiEditingRequest request;request.action=RoiEditingAction::SetDraft;
+        request.selection=GetEnum<RoiSelectionMode>(p,"selectionMode",{{"Replace",RoiSelectionMode::Replace},
+            {"Add",RoiSelectionMode::Add},{"Subtract",RoiSelectionMode::Subtract},{"Intersect",RoiSelectionMode::Intersect}});
+        const auto result=feature->SendRequest(request);
+        if(result.error==RoiError::None)panel->SetParameterPatch("SetDraft",{{"selectionMode",p["selectionMode"]}});
+        panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});
+    },TestPolicy::Interaction);
+    panel->applyRoiDraftParameters=[panel,feature,remember](const QJsonObject& p) {
         const auto state=feature->GetState();const auto source=panel->GetSession()->GetImageDescriptor();
         if(!source || !state.draft || state.draft->source!=source->dataRevision)throw std::invalid_argument("请先建立当前输入的区域草稿");
         RoiEditingRequest request;request.action=RoiEditingAction::SetDraft;request.primitive=GetRoiPrimitive(p,*source,state.tool?*state.tool:state.draft->nodes.front().primitive);
+        request.editsActivePrimitive=p.value("__editActivePrimitive").toBool();
         request.selection=GetEnum<RoiSelectionMode>(p,"selectionMode",{{"Replace",RoiSelectionMode::Replace},{"Add",RoiSelectionMode::Add},{"Subtract",RoiSelectionMode::Subtract},{"Intersect",RoiSelectionMode::Intersect}});
         request.output=GetEnum<RoiOutputMode>(p,"outputMode",{{"CreateNew",RoiOutputMode::CreateNew},{"UpdateTarget",RoiOutputMode::UpdateTarget}});
         RoiRequest metadata;metadata.definition.source=state.draft->source;metadata.metadata=GetRoiMetadata(p);request.draft=std::move(metadata);
         const auto result=feature->SendRequest(request);if(result.error==RoiError::None)remember(*request.primitive,RoiMetadataParameters(p));
-        panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});
+        return result.error;
+    };
+    panel->AttachAction("SetDraft",parameters,[panel](auto id,const auto& p) {
+        const auto error=panel->applyRoiDraftParameters(p);
+        panel->SetComplete(id,error==RoiError::None?"Succeeded":"Failed",{{"error",int(error)}});
     },TestPolicy::Interaction,true);
     for (const auto& action:std::vector<std::pair<QString,RoiEditingAction>>{
         {"Commit",RoiEditingAction::Commit},{"Cancel",RoiEditingAction::Cancel},{"Visibility",RoiEditingAction::SetVisible}}) {
@@ -301,8 +384,12 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto reference=panel->GetSession()->GetRenderViewState({"primary-3d"});
         RoiEditingRequest request;request.action=RoiEditingAction::Begin;request.draft=std::move(draft);
         const auto result=feature->SendRequest(request);
-        if(result.error==RoiError::None){*editTarget=ref;remember(roi->definition.nodes.front().primitive,
-            {{"name",QString::fromStdString(roi->metadata.name)},{"group",QString::fromStdString(roi->metadata.group)},{"description",QString::fromStdString(roi->metadata.description)}});}
+        if(result.error==RoiError::None){
+            *editTarget=ref;
+            if(const auto tool=feature->GetState().tool)remember(*tool,
+                {{"name",QString::fromStdString(roi->metadata.name)},{"group",QString::fromStdString(roi->metadata.group)},
+                    {"description",QString::fromStdString(roi->metadata.description)}});
+        }
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},
             {"requestedSource",GetRefText(input->dataRevision)},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
             {"referenceBindingRevision",reference?QString::number(reference->bindingRevision):QString()}});
@@ -423,7 +510,19 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             panel->SetComplete(id, result.error == RoiError::None ? "Succeeded" : "Failed", {{"error", int(result.error)}});
         }, entry.second == RoiEditingAction::CancelOperation ? TestPolicy::Stop : TestPolicy::Change);
     for(const auto& entry:std::vector<std::pair<QString,RoiDrawingMode>>{{"DrawRectangle2D",RoiDrawingMode::SliceRectangle},{"DrawCircle2D",RoiDrawingMode::SliceCircle},{"DrawEllipse2D",RoiDrawingMode::SliceEllipse},{"DrawContour2D",RoiDrawingMode::SliceContour},{"DrawBrush2D",RoiDrawingMode::SliceBrush},{"DrawContour3D",RoiDrawingMode::ProjectedContour},{"DrawBrush3D",RoiDrawingMode::VisibleBrush},{"PickSeed",RoiDrawingMode::Seed},{"EditControlPoint",RoiDrawingMode::EditControlPoint}})
-        panel->AttachAction(entry.first,{},[panel,feature,entry](auto id,const auto&){RoiEditingRequest request;request.action=RoiEditingAction::BeginDrawing;request.drawing=entry.second;const auto result=feature->SendRequest(request);panel->SetComplete(id,result.error==RoiError::None?"PreviewReady":"Failed",{{"error",int(result.error)}});});
+        panel->AttachAction(entry.first,{},[panel,feature,entry](auto id,const auto& p){
+            RoiEditingRequest request;request.action=RoiEditingAction::BeginDrawing;request.drawing=entry.second;
+            if(p.contains("selectionMode"))
+                request.selection=GetEnum<RoiSelectionMode>(p,"selectionMode",{{"Replace",RoiSelectionMode::Replace},
+                    {"Add",RoiSelectionMode::Add},{"Subtract",RoiSelectionMode::Subtract},{"Intersect",RoiSelectionMode::Intersect}});
+            RoiDrawingOptions options;
+            if(p.contains("brushRadius"))options.brushRadius=GetNumber(p,"brushRadius");
+            if(p.contains("sliceDepth"))options.sliceDepth=GetArray<double,2>(p["sliceDepth"]);
+            options.eraseBrush=p["eraseBrush"].toBool();
+            request.drawingOptions=options;
+            const auto result=feature->SendRequest(request);
+            panel->SetComplete(id,result.error==RoiError::None?"PreviewReady":"Failed",{{"error",int(result.error)}});
+        });
     panel->AttachAction("EndDrawing",{},[panel,feature](auto id,const auto&){RoiEditingRequest request;request.action=RoiEditingAction::EndDrawing;const auto result=feature->SendRequest(request);panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});});
     panel->AttachAction("Remove",{{"roi",""}},[panel](auto id,const auto& p){RoiRequest request;request.action=RoiAction::Remove;request.expectedRoi=GetRef(p["roi"]);const auto result=panel->GetSession()->SetRoi(request);panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});});
     // 节点局部源域：范围 + 源到索引矩阵；摘要由求值器按同一规则计算后随请求提交。
@@ -486,7 +585,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         if(*pendingSave && !state.isComputing && !state.isSaving){const auto id=**pendingSave;pendingSave->reset();const bool saved=!state.hasDraft && state.error==RoiError::None;
             finishSave(id,saved?"Succeeded":state.hasDraft && state.error==RoiError::None?"Cancelled":"Failed",state.error,saved?state.committedRoi:std::nullopt);}
         // 控件形状草稿决定字段可用性；候选运算暂时没有原工具时也保留原表单。
-        if(auto* form=panel->GetParameterEditor("SetDraft"))SetRoiFields(*form);
+        if(auto* form=panel->GetParameterEditor("SetDraft"))
+            SetRoiFields(*form,state.tool && state.tool->shape==RoiShape::EllipticCylinder && state.tool->height>0.);
         const auto input=panel->GetSession()->GetImageDescriptor();
         if(input && (!*crackSource || **crackSource!=input->dataRevision)){panel->SetParameterPatch("Crack",{{"crackBounds",GetValues(input->extent)}});*crackSource=input->dataRevision;}
         // 数据选择先提交绑定，参考视图随后消费；与编辑器相同，只等待输入修订一致。
@@ -528,9 +628,11 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             try {auto p=panel->GetActionParameters("SetDraft");
                 if(state.tool && (!*observedPrimitive || !SameRoiPrimitive(**observedPrimitive,*state.tool))
                     && RoiToolParameters(p)==*appliedToolParameters) {
-                    panel->SetParameterPatch("SetDraft",RoiGeometryParameters(*state.tool));
+                    if(auto* form=panel->GetParameterEditor("SetDraft"))
+                        form->SetPatch(RoiGeometryParameters(*state.tool));
                     // 重入观察被保护时，先同步新形状的字段适用性，再记录控件基线。
-                    if(auto* form=panel->GetParameterEditor("SetDraft"))SetRoiFields(*form);
+                    if(auto* form=panel->GetParameterEditor("SetDraft"))
+                        SetRoiFields(*form,state.tool->shape==RoiShape::EllipticCylinder && state.tool->height>0.);
                     p=panel->GetActionParameters("SetDraft");
                     *appliedToolParameters=RoiToolParameters(p);*observedPrimitive=*state.tool;
                 }
@@ -600,7 +702,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             const auto state=feature->GetState();if(state.isSaving)(void)feature->SendRequest({RoiEditingAction::CancelSave});
             if(*pendingSave){const auto id=**pendingSave;pendingSave->reset();const bool saved=!state.hasDraft && state.error==RoiError::None;
                 finishSave(id,saved?"Succeeded":"Cancelled",state.error,saved?state.committedRoi:std::nullopt);}
-            if(action=="SetDraft")SetRoiFields(*form);
+            if(action=="SetDraft")
+                SetRoiFields(*form,state.tool && state.tool->shape==RoiShape::EllipticCylinder && state.tool->height>0.);
             if(onEdited)onEdited();
         };
     }

@@ -2,6 +2,10 @@
 #include "TestWindow.h"
 #include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
+#if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
+#include "../../../../MVVCVTK/features/RoiEditing/src/RoiSparseProjectionView.h"
+#include "SurfaceBench.h"
+#endif
 #if defined(MANUAL_ROTATION)
 #include "Host/ModelRotationHostFeature.h"
 #endif
@@ -109,14 +113,22 @@
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QVTKOpenGLNativeWidget.h>
+#include <vtkBoxRepresentation.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkPropCollection.h>
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkProperty.h>
 #include <vtkImageProperty.h>
 #include <vtkImageSlice.h>
 #include <vtkMatrix4x4.h>
+#include <vtkMath.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkActor2DCollection.h>
+#include <vtkWeakPointer.h>
+#include <vtkPolyDataMapper2D.h>
+#include <vtkActor2D.h>
 #include <vtkActorCollection.h>
 #include <vtkVolumeCollection.h>
 #include <vtkProp3D.h>
@@ -1641,6 +1653,17 @@ void TestWindow::BuildSceneDock()
             return;
         }
         if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
+        if(module=="Roi" && action=="Edit"){
+            navigateIfActive("Roi");
+            if(auto* roiPage=GetPageForRuntime(targetRuntime,"roi")){
+                const auto ref=values.value("roi").toString();
+                std::cout<<"ROI_TREE_EDIT ref="<<ref.toStdString()<<'\n';
+                roiPage->OpenRoiTargetForEdit(ref);
+            }
+            m_parameterDock->show();
+            m_parameterDock->raise();
+            return;
+        }
         if(module!="Data"&&module!="Roi"&&!objectId.isEmpty()){
             page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
             const auto generation = values.value("generation").toString();
@@ -2807,6 +2830,10 @@ void TestWindow::EnterSurfaceMode()
 void TestWindow::LeaveModeSession(const QString& pageId)
 {
     // 只结束页面控件/候选会话；正式结果仍由数据图持有。
+    if (pageId == QStringLiteral("roi")) {
+        if (auto* page=GetPageForRuntime(m_activeRuntime,pageId)) page->LeaveRoiSession();
+        return;
+    }
     if (pageId == QStringLiteral("crop")) {
         auto* crop = GetModule(QStringLiteral("Crop"));
         if (!crop) return;
@@ -4004,38 +4031,36 @@ void TestWindow::UpdateInputIdentity()
     const auto identity=ref+":"+QString::number(input->bindingRevision);
     if(identity!=m_inputSummary){AppendLog("输入切换 · "+title+" · "+m_inputGeometry->text()+" · 完整修订 "+ref);m_inputSummary=identity;}
 }
+void TestWindow::SyncRoiDraftForm()
+{
+    auto* page=ActivePage();
+    auto* panel=page && page->GetPageId()=="roi"?page->GetPanel():nullptr;
+    if(!panel || !panel->getRoiDraftGeometry)return;
+    const auto state=panel->getRoiDraftGeometry();
+    page->ApplyRoiDraftGeometry(state.value("geometry").toObject());
+    page->ApplyRoiBrushRadius(state.value("brushRadius"));
+    page->ApplyRoiPickedSeed(state);
+    m_roiDraftFormClock.start();
+}
 void TestWindow::QueueObserve()
 {
     if (m_isClosing) return;
-    // 已有一次观察在队列中：登记尾随，等它执行完再补一次。
-    // 否则“在途请求结束”或最后一次渲染的通知可能正好落在观察执行前被吞掉，
-    // 导致 Host 已应用值停在旧文本且再无触发。
-    if (m_observeQueued) {
-        m_observeFollowUp = true;
-        return;
-    }
+    if (m_observeQueued) return;
     m_observeQueued = true;
     QMetaObject::invokeMethod(this, [this] {
-        m_observeQueued = false;
-        if (m_isClosing) { m_observeFollowUp = false; return; }
-        const bool followUp = std::exchange(m_observeFollowUp, false);
-        // 结果达到 2 万级对象时，每次绘制都全量观察并比较/刷新对象树会持续占用
-        // UI 线程；这里限制到 5 Hz，并尾随补一次，保证最终状态仍会刷新。
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        const qint64 lastObserveMs = property("lastObserveMs").toLongLong();
-        if (lastObserveMs > 0 && nowMs - lastObserveMs < 200) {
-            if (!property("observeTrailing").toBool()) {
-                setProperty("observeTrailing", true);
-                QTimer::singleShot(static_cast<int>(200 - (nowMs - lastObserveMs)), this, [this] {
-                    setProperty("observeTrailing", false);
-                    QueueObserve();
-                });
-            }
-            // 本次请求在队列中到达、但被 5 Hz 限速：尾随已在计时，这里只保留一次补观察。
-            if (followUp) QTimer::singleShot(0, this, [this] { QueueObserve(); });
+        if (m_isClosing) { m_observeQueued = false; return; }
+        // One timer covers all intervening frames, including the release frame.
+        const auto elapsed=m_observeClock.isValid()?m_observeClock.elapsed():200;
+        if(elapsed<200){
+            QTimer::singleShot(static_cast<int>(200-elapsed),this,[this]{
+                m_observeQueued=false;
+                QueueObserve();
+            });
             return;
         }
-        setProperty("lastObserveMs", nowMs);
+        m_observeQueued=false;
+        m_observeClock.start();
+        if(std::exchange(m_measurementsPending,false))UpdateMeasurements();
         UpdateStopCommand();
         UpdateInputIdentity();
         const TestTiming timing(GetRuntime().records, "UI.ObserveAll");
@@ -4065,7 +4090,7 @@ void TestWindow::QueueObserve()
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
-        if (followUp) QMetaObject::invokeMethod(this, [this] { QueueObserve(); }, Qt::QueuedConnection);
+        SyncRoiDraftForm();
     }, Qt::QueuedConnection);
 }
 bool TestWindow::InvokePageAction(const QString& pageId, const QString& actionId)
@@ -7735,6 +7760,14 @@ bool TestWindow::ApplyState(const QString& state)
             else if(!text.isEmpty()) mapped=QStringLiteral("read");
             std::cout<<"F1_IMPORT_FAIL category="<<mapped.toStdString()<<" requested="<<category.toStdString()
                      <<" answered="<<(answered?1:0)<<" text="<<text.toStdString()<<'\n';
+            m_stateReady=true;
+        });
+        return true;
+    }
+    if(state=="roi-bottle-drag-perf"){
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            m_automationExitCode=RunRoiBottleDragPerf()?0:1;
             m_stateReady=true;
         });
         return true;
@@ -15522,6 +15555,166 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
     std::cout << "ROIEDITOP_DONE" << '\n';
 }
 
+bool TestWindow::RunRoiBottleDragPerf()
+{
+#if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
+    const auto fail=[](const char* stage){
+        std::cout<<"ROI_BOTTLE_FAIL stage="<<stage<<std::endl;
+        return false;
+    };
+    const auto session=GetSession();
+    const auto surface=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(GetTestFeature("surface-determination"));
+    const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+    const auto source=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    if(!source || source->dims!=std::array<int,3>{384,380,741} || !surface || !editor)return fail("setup");
+    if(!RunSurfaceBench(*this,TestDataPath("bottle-surface"),1,QStringLiteral("auto"),true))return fail("surface");
+    const auto snapshot=surface->GetSurfaceSnapshot();
+    if(!snapshot || !snapshot->points || !snapshot->triangleIndices)return fail("surface-snapshot");
+    const auto faces=snapshot->triangleIndices->size()/3;
+    std::cout<<"ROI_BOTTLE_SURFACE points="<<snapshot->points->size()<<" faces="<<faces
+             <<" mesh="<<GetRefText(snapshot->meshRevision).toStdString()<<std::endl;
+    if(faces<1000000)return fail("surface-density");
+
+    ShowPage("roi");F1F8Pump(500);
+    auto* page=ActivePage();
+    auto* panel=GetModule("Roi");
+    if(!page || page->GetPageId()!="roi" || !panel)return fail("roi-page");
+    using namespace RoiSparseProjection;
+    ProjectionDemandProbe trace;
+    SetProjectionDemandProbeForTesting(&trace);
+    struct ReleaseProbe{~ReleaseProbe(){SetProjectionDemandProbeForTesting(nullptr);}} releaseProbe;
+    QString error;
+    if(!page->StartSurfaceRoiLayer(GetRefText(snapshot->meshRevision),&error)){
+        std::cout<<"ROI_BOTTLE_LAYER_ERROR "<<error.toStdString()<<std::endl;
+        return fail("layer-start");
+    }
+    if(!F1F8Wait([&]{
+        const auto state=editor->GetState();
+        return state.committedRoi && state.displayStatus==RoiDisplayStatus::Displayed && !state.hasDraft;
+    },300000))return fail("layer-presentation");
+    std::cout<<"ROI_BOTTLE_LAYER roi="<<GetRefText(*editor->GetState().committedRoi).toStdString()
+             <<" projectionFaces="<<trace.maximumFaces<<" samples="<<trace.samples<<std::endl;
+
+    if(auto* task=findChild<QAbstractButton*>("roi-task-create");task && !task->isChecked())task->click();
+    auto* sphere=findChild<QAbstractButton*>("roi-mode-shape-Sphere");
+    if(!sphere)return fail("sphere-mode");
+    sphere->click();
+    if(!F1F8Wait([&]{
+        const auto state=editor->GetState();
+        return state.tool && state.tool->shape==RoiShape::Sphere && state.hasDraft;
+    },10000))return fail("sphere-draft");
+    F1F8Pump(500);
+
+    const auto main=std::find_if(GetRuntime().views.begin(),GetRuntime().views.end(),
+        [](const auto& view){return view.id=="primary-3d";});
+    if(main==GetRuntime().views.end() || !main->widget || !main->window)return fail("view");
+    auto* window=main->window.GetPointer();
+    auto* widget=main->widget;
+    auto* renderer=window->GetRenderers()->GetFirstRenderer();
+    if(!renderer)return fail("renderer");
+    auto world=editor->GetState().tool->origin;
+    auto* props=renderer->GetViewProps();
+    props->InitTraversal();
+    while(auto* prop=props->GetNextProp()){
+        auto* model=vtkProp3D::SafeDownCast(prop);
+        if(!model || !model->GetUserMatrix() || (!vtkVolume::SafeDownCast(prop) && !vtkImageSlice::SafeDownCast(prop)))continue;
+        double a[4]{world[0],world[1],world[2],1.},b[4]{};
+        model->GetUserMatrix()->MultiplyPoint(a,b);
+        if(b[3]!=0.)world={b[0]/b[3],b[1]/b[3],b[2]/b[3]};
+        break;
+    }
+    renderer->SetWorldPoint(world[0],world[1],world[2],1.);
+    renderer->WorldToDisplay();
+    const auto* display=renderer->GetDisplayPoint();
+    const auto* size=renderer->GetSize();
+    if(size[0]<=0 || size[1]<=0)return fail("viewport");
+    const QPoint center(qRound(display[0]*widget->width()/size[0]),
+        qRound((size[1]-display[1])*widget->height()/size[1]));
+    if(!widget->rect().contains(center))return fail("control-projection");
+
+    struct RenderSeries{
+        std::chrono::steady_clock::time_point began;
+        std::vector<double>* frames=nullptr;
+    } series;
+    vtkNew<vtkCallbackCommand> observer;
+    observer->SetClientData(&series);
+    observer->SetCallback([](vtkObject*,unsigned long event,void* raw,void*){
+        auto& data=*static_cast<RenderSeries*>(raw);
+        if(!data.frames)return;
+        const auto now=std::chrono::steady_clock::now();
+        if(event==vtkCommand::StartEvent)data.began=now;
+        else data.frames->push_back(std::chrono::duration<double,std::milli>(now-data.began).count());
+    });
+    // Include projection work from the renderer StartEvent in the frame times.
+    const auto startTag=renderer->AddObserver(vtkCommand::StartEvent,observer,1.f);
+    const auto endTag=renderer->AddObserver(vtkCommand::EndEvent,observer,-1.f);
+    struct RemoveObservers{
+        vtkRenderer* renderer;
+        unsigned long start,end;
+        ~RemoveObservers(){renderer->RemoveObserver(start);renderer->RemoveObserver(end);}
+    } removeObservers{renderer,startTag,endTag};
+
+    const auto drag=[&](const QPoint& from,int dx,int dy){
+        constexpr int moves=64;
+        QTest::mousePress(widget,Qt::LeftButton,Qt::NoModifier,from);
+        QCoreApplication::processEvents();
+        const bool roiCaptured=editor->GetState().isDragging;
+        for(int step=1;step<=moves;++step){
+            const auto point=from+QPoint(step*dx/moves,step*dy/moves);
+            QMouseEvent move(QEvent::MouseMove,point,widget->mapToGlobal(point),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(widget,&move);
+            F1F8Pump(12);
+        }
+        QTest::mouseRelease(widget,Qt::LeftButton,Qt::NoModifier,from+QPoint(dx,dy));
+        return roiCaptured;
+    };
+    const auto printSeries=[](const char* name,std::vector<double> values){
+        std::sort(values.begin(),values.end());
+        const auto value=[&](double p){return values.empty()?0.:values[static_cast<std::size_t>(p*(values.size()-1))];};
+        std::cout<<"ROI_BOTTLE_FRAME stage="<<name<<" count="<<values.size()
+                 <<" p50_ms="<<value(.5)<<" p95_ms="<<value(.95)<<" max_ms="<<value(1.)<<std::endl;
+    };
+    std::vector<double> roiFrames,cameraFrames,trailFrames,idleFrames;
+    const auto before=editor->GetState().tool->origin;
+    series.frames=&roiFrames;
+    const bool roiCaptured=drag(center,48,12);
+    series.frames=nullptr;
+    F1F8Pump(300);
+    const auto after=editor->GetState();
+    if(!roiCaptured || !after.tool || after.tool->origin==before || after.isDragging)return fail("roi-drag");
+    printSeries("roi",roiFrames);
+    if(editor->SendRequest({RoiEditingAction::Cancel}).error!=RoiError::None)return fail("roi-cancel");
+    F1F8Pump(500);
+
+    const auto pose=renderer->GetActiveCamera()->GetMTime();
+    const auto samplesBefore=trace.samples;
+    const auto readsBefore=trace.asyncReadbacks;
+    series.frames=&cameraFrames;
+    (void)drag(QPoint(widget->width()/4,widget->height()/4),80,36);
+    series.frames=&trailFrames;
+    const bool settled=F1F8Wait([&]{
+        return editor->GetState().displayStatus==RoiDisplayStatus::Displayed
+            && trace.samples>samplesBefore && trace.asyncReadbacks>readsBefore;
+    },15000);
+    series.frames=&idleFrames;
+    F1F8Pump(1000);
+    series.frames=nullptr;
+    printSeries("camera",cameraFrames);
+    printSeries("release",trailFrames);
+    printSeries("idle",idleFrames);
+    std::cout<<"ROI_BOTTLE_DEMAND settled="<<(settled?1:0)<<" projectionFaces="<<trace.maximumFaces
+             <<" samples="<<trace.samples<<" pboReads="<<trace.asyncReadbacks<<" presentations="<<trace.presentations
+             <<" settleChecks="<<trace.settleChecks<<" settleDeferrals="<<trace.settleDeferrals
+             <<" transferChecks="<<trace.transferChecks
+             <<" waitingRequests="<<trace.waitingRenderRequests<<std::endl;
+    return settled && renderer->GetActiveCamera()->GetMTime()!=pose && !roiFrames.empty() && !cameraFrames.empty()
+        && trace.settleDeferrals && trace.transferChecks && trace.waitingRenderRequests==0 && idleFrames.size()<=1;
+#else
+    std::cerr<<"ROI_BOTTLE_FAIL stage=features-disabled\n";
+    return false;
+#endif
+}
+
 void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
 {
     QDir dir(outputDir);
@@ -15548,7 +15741,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         QWidget* hit=topWindow->childAt(topWindow->mapFromGlobal(global));
         note(QString("CLICK global=%1,%2 hit=%3").arg(global.x()).arg(global.y())
             .arg(hit?(hit->objectName().isEmpty()?QString(hit->metaObject()->className()):hit->objectName()):QString("none")));
-        QWidget* receiver=hit?hit:topWindow;
+        QPointer<QWidget> receiver=hit?hit:topWindow;
         sendMouse(receiver,QEvent::MouseButtonPress,global,Qt::LeftButton,Qt::LeftButton);
         sendMouse(receiver,QEvent::MouseButtonRelease,global,Qt::NoButton,Qt::LeftButton);
     };
@@ -15556,31 +15749,51 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(!target){note("CLICK target=null");return false;}
         note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
             .arg(target->isEnabled()?1:0).arg(target->isVisible()?1:0));
-        QWidget* viewport=nullptr;QScrollArea* scroll=nullptr;
+        if(!target->isVisible() || !target->isEnabled())return false;
+        QPointer<QWidget> guard=target;
         for(auto* ancestor=target->parentWidget();ancestor;ancestor=ancestor->parentWidget()){
-            if(!scroll)scroll=qobject_cast<QScrollArea*>(ancestor);
-            if(!viewport)if(auto* area=qobject_cast<QAbstractScrollArea*>(ancestor))viewport=area->viewport();
+            if(auto* scroll=qobject_cast<QScrollArea*>(ancestor))
+                scroll->ensureWidgetVisible(target,12,12);
         }
-        if(scroll&&viewport){scroll->ensureWidgetVisible(target,12,12);QCoreApplication::processEvents();}
-        auto local=target->rect().center();
-        if(viewport){
-            const auto visibleRect=target->rect().intersected(QRect(target->mapFrom(viewport,QPoint(0,0)),viewport->size()));
-            if(visibleRect.isEmpty()){note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));return false;}
-            local=visibleRect.center();
+        QCoreApplication::processEvents();
+        if(!guard || !target->isVisible() || !target->isEnabled())return false;
+        QRect visible=target->rect();
+        for(auto* ancestor=target->parentWidget();ancestor;ancestor=ancestor->parentWidget()){
+            visible=visible.intersected(QRect(target->mapFromGlobal(ancestor->mapToGlobal(QPoint())),ancestor->size()));
+            if(ancestor==target->window())break;
         }
-        if(auto* hit=QApplication::widgetAt(target->mapToGlobal(local))){
-            if(hit!=target&&!target->isAncestorOf(hit)&&!hit->isAncestorOf(target)){
-                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2").arg(target->objectName(),hit->objectName()));
+        if(visible.isEmpty())return false;
+        const auto hitTarget=[&](const QPoint& point){
+            auto* window=target->window();
+            auto* hit=window->childAt(window->mapFromGlobal(target->mapToGlobal(point)));
+            return hit==target || (hit && target->isAncestorOf(hit));
+        };
+        auto local=visible.center();
+        if(!hitTarget(local)){
+            bool found=false;
+            for(int y=visible.top();y<=visible.bottom() && !found;y+=3)
+                for(int x=visible.left();x<=visible.right() && !found;x+=3)
+                    if(hitTarget({x,y})){local={x,y};found=true;}
+            if(!found){
+                note("RESULT item="+target->objectName()+" status=fail reason=click-occluded");
                 return false;
             }
         }
-        clickGlobal(target,target->mapToGlobal(local));return true;
+        clickGlobal(target,target->mapToGlobal(local));
+        return true;
     };
     const auto typeInto=[&](const QString& id,const QString& text){
-        auto* edit=findChild<QLineEdit*>(id);
-        if(!edit){note("TYPE missing "+id);return;}
-        clickWidget(edit);edit->setText(text);EmitEditingFinished(edit);QCoreApplication::processEvents();
+        auto* page=ActivePage();
+        QPointer<QLineEdit> edit=page?page->findChild<QLineEdit*>(id):nullptr;
+        if(!edit || !clickWidget(edit) || !edit){fail("type-click-not-delivered-"+id);return;}
+        QTest::keyClick(edit,Qt::Key_A,Qt::ControlModifier);
+        QTest::keyClicks(edit,text);
+        if(edit->text()!=text){fail("type-text-not-delivered-"+id);return;}
+        QTest::keyClick(edit,Qt::Key_Return);
+        QCoreApplication::processEvents();
         note(QString("TYPE %1=%2").arg(id,text));
+        if(auto* active=ActivePage())if(auto* status=active->findChild<QLabel*>("prototypeStatus"))
+            if(status->isVisible())note(QString("FIELD_STATUS %1 %2").arg(id,status->text()));
     };
     const auto setVector=[&](const QString& id,double x,double y,double z){
         typeInto(id+"-0",QString::number(x,'g',8));
@@ -15668,21 +15881,22 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         return QPoint(qRound(display[0]*scaleX),qRound((rh-display[1])*scaleY));
     };
     const auto dragInView=[&](QVTKOpenGLNativeWidget* view,const QPoint& from,const QPoint& to,int steps,const char* tag,
-        std::function<void(int,int)> onStep={}){
+        std::function<void(int,int)> onStep={}, Qt::MouseButton button=Qt::LeftButton,
+        Qt::KeyboardModifiers modifiers=Qt::NoModifier){
         if(!view){fail(QString("missing-view-%1").arg(QString::fromLatin1(tag)));return;}
         note(QString("DRAG %1 start=%2,%3 end=%4,%5 view=%6x%7").arg(QString::fromLatin1(tag))
             .arg(from.x()).arg(from.y()).arg(to.x()).arg(to.y()).arg(view->width()).arg(view->height()));
-        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,from);
+        QTest::mousePress(view,button,modifiers,from);
         QCoreApplication::processEvents(QEventLoop::AllEvents,20);
         for(int step=1;step<=steps;++step){
             const QPoint point=from+QPoint((to.x()-from.x())*step/steps,(to.y()-from.y())*step/steps);
-            QMouseEvent move(QEvent::MouseMove,point,view->mapToGlobal(point),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QMouseEvent move(QEvent::MouseMove,point,view->mapToGlobal(point),Qt::NoButton,button,modifiers);
             QApplication::sendEvent(view,&move);
             QCoreApplication::processEvents(QEventLoop::AllEvents,20);
             QThread::msleep(20);
             if(onStep)onStep(step,steps);
         }
-        QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,to);
+        QTest::mouseRelease(view,button,modifiers,to);
         QCoreApplication::processEvents();
     };
     const auto mapPoint=[&](vtkMatrix4x4* matrix,const std::array<double,3>& point){
@@ -15698,16 +15912,16 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     };
     const auto perpendicular=[&](std::array<double,3> axis){
         axis=normalize(axis);
-        const std::array<double,3> reference=std::abs(axis[0])<0.9?std::array<double,3>{1,0,0}:std::array<double,3>{0,1,0};
-        std::array<double,3> value{axis[1]*reference[2]-axis[2]*reference[1],
-            axis[2]*reference[0]-axis[0]*reference[2],axis[0]*reference[1]-axis[1]*reference[0]};
-        return normalize(value);
+        std::array<double,3> radial{},other{};
+        vtkMath::Perpendiculars(axis.data(),radial.data(),other.data(),0.);
+        return radial;
     };
     const auto controlPoint=[&](const RoiPrimitive& primitive)->std::optional<std::array<double,3>>{
         vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
         switch(primitive.shape){
-        case RoiShape::Box: case RoiShape::Ellipsoid:
-            return mapPoint(plane,{1,1,1});
+        case RoiShape::Box:
+        case RoiShape::Ellipsoid:
+            return mapPoint(plane,{0,0,0});
         case RoiShape::Sphere:
             return std::array<double,3>{primitive.origin[0]+primitive.radius,primitive.origin[1],primitive.origin[2]};
         case RoiShape::Cylinder: case RoiShape::Cone: {
@@ -15796,10 +16010,10 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     const auto pickReference=[&](const QString& fieldId,const QString& ref)->bool{
         auto* edit=findChild<QLineEdit*>(fieldId);
         if(!edit){note("PICK missing "+fieldId);return false;}
-        auto* pick=edit->parentWidget()?edit->parentWidget()->findChild<QPushButton*>("prototypeTrailingButton"):nullptr;
-        if(!pick){note("PICK button missing "+fieldId);return false;}
-        note("PICK_PATH=direct-write "+fieldId+" "+ref);
-        edit->setText(ref);edit->setProperty("refId",ref);EmitEditingFinished(edit);pump(400);
+        note("PICK_PATH=published-reference "+fieldId+" "+ref);
+        edit->setText(ref);edit->setProperty("refId",ref);
+        QMetaObject::invokeMethod(edit,"editingFinished");
+        pump(400);
         // 页面可能在选中后把目标归一化成新修订；只要求已落一个有效引用，形状由后续草稿断言核对。
         return !edit->property("refId").toString().isEmpty();
     };
@@ -15834,8 +16048,12 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     const double sz=(descriptor->dims[2]-1)*descriptor->spacing[2];
     const double radius=std::max(0.5,std::min({sx,sy,sz})*.1);
 
+    constexpr int brushFixturePointCount=300;
     const auto createShape=[&](const QString& shape)->std::optional<RoiDescriptor>{
-        if(hasDraft()){if(auto* cancel=moduleButton("Cancel")){clickWidget(cancel);pump(500);}}
+        if(hasDraft()){
+            InvokePageAction("roi","roi-cancel");
+            if(!F1F8Wait([&]{return !hasDraft();},10000)){fail("draft-cancel-before-create-"+shape);return {};}
+        }
         // 新 UI 的 roi-task 行隐藏：可见时走真实命中；隐藏时程序化点击仍触发同一按钮信号，避免 click-invisible 中止草稿创建。
         if(auto* createTask=findChild<QAbstractButton*>("roi-task-create")){
             scrollTo("roi-task");
@@ -15844,50 +16062,85 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             pump(500);
         }
         const auto tier=shape=="ProjectedContour"?QStringLiteral("expert")
-            :(shape=="RoundedRectangle"||shape=="Cone"||shape=="HalfSpace"||shape=="Contour"||shape=="Brush")?QStringLiteral("intermediate"):QStringLiteral("basic");
+            :(shape=="RoundedRectangle"||shape=="Cone"||shape=="HalfSpace"||shape=="Contour"||shape=="Brush"||shape=="MaskReference")?QStringLiteral("intermediate"):QStringLiteral("basic");
         selectTier(tier);
-        auto* shapeButton=findChild<QAbstractButton*>("roi-shape-"+shape);
-        if(!shapeButton){fail("missing-shape-"+shape);return {};}
-        // 可取消形状组不是互斥的，先清掉其它已勾选形状，再点目标，保证页面提交的是目标形状。
-        for(auto* button:findChildren<QAbstractButton*>())
-            if(button!=shapeButton&&button->objectName().startsWith("roi-shape-")&&button->isChecked())
-                button->click();
-        pump(300);
-        if(!shapeButton->isChecked())shapeButton->click();
+        auto* shapeButton=findChild<QAbstractButton*>("roi-mode-shape-"+shape);
+        if(!shapeButton || !shapeButton->isVisible() || !shapeButton->isEnabled()){fail("missing-shape-"+shape);return {};}
+        shapeButton->click();
         pump(500);
-        setVector("roi-center",cx,cy,cz);
+        if(shape=="MaskReference"){
+            auto* data=GetModule("Data");
+            if(!data){fail("mask-source-module");return {};}
+            auto params=data->GetActionParameters("CreateMask");
+            params["indexBoxes"]=QJsonArray{QJsonValue(QJsonArray{8,11,8,11,8,11})};
+            const auto id=data->SendAction("CreateMask",params);
+            if(!F1F8Wait([&]{return data->GetRecord(id).value("isTerminal").toBool();},15000)){
+                fail("mask-create-timeout");return {};
+            }
+            const auto record=data->GetRecord(id);
+            const auto mask=record.value("result").toObject().value("mask").toString();
+            if(record.value("status").toString()!="MaskPublished" || mask.isEmpty() || !pickReference("roi-mask-reference",mask)){
+                fail("mask-create-or-bind");return {};
+            }
+        }else if(!hasDraft()){fail("shape-did-not-open-interactive-draft-"+shape);return {};}
+        if(shape!="RoundedRectangle" && shape!="Contour" && shape!="ProjectedContour" && shape!="MaskReference")
+            setVector("roi-center",cx,cy,cz);
         if(shape=="Box"||shape=="Ellipsoid")setVector("roi-size",sx/4,sy/4,sz/4);
         if(shape=="Sphere"||shape=="Brush")typeInto("roi-radius",QString::number(radius,'g',8));
         if(shape=="Cylinder"||shape=="Cone"){typeInto("roi-radius",QString::number(radius,'g',8));typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
-        if(shape=="RoundedRectangle"){typeInto("roi-rounded-size-0",QString::number(sx/4,'g',8));typeInto("roi-rounded-size-1",QString::number(sy/4,'g',8));typeInto("roi-corner-radius",QString::number(radius*.25,'g',8));}
-        if(shape=="EllipticCylinder"){setVector("roi-size",sx/4,sy/4,sz/4);typeInto("roi-height",QString::number(sz/4,'g',8));setVector("roi-axis",0,0,1);}
+        if(shape=="RoundedRectangle"){
+            typeInto("roi-rounded-grid-0",QString::number(sx/4,'g',8));
+            typeInto("roi-rounded-grid-1",QString::number(sy/4,'g',8));
+            typeInto("roi-rounded-grid-radius",QString::number(radius*.25,'g',8));
+        }
+        if(shape=="EllipticCylinder"){setVector("roi-size",sx/4,sy/4,sz/4);setVector("roi-axis",0,0,1);}
         if(shape=="HalfSpace")setVector("roi-normal",0,0,1);
         if(shape=="Contour"||shape=="ProjectedContour"){
-            if(auto* contour=findChild<QPlainTextEdit*>("roi-contour")){
+            if(auto* page=ActivePage()){
                 // Contour 用源坐标 mm；ProjectedContour 用视图 NDC（-1..1），不能混用。
                 const bool projected=shape=="ProjectedContour";
                 const int count=projected?32:300;
-                const double centerX=projected?0.0:cx,centerY=projected?0.0:cy,radius=projected?0.4:1.5;
+                const double radius=projected?0.4:1.5;
+                if(!projected)
+                    page->SetFieldText("roi-plane-to-source",QString("1 0 0 %1\n0 1 0 %2\n0 0 1 %3\n0 0 0 1")
+                        .arg(cx,0,'g',17).arg(cy,0,'g',17).arg(cz,0,'g',17));
                 QString text;
                 for(int i=0;i<count;++i){
                     const double angle=6.283185307179586*double(i)/count;
-                    text+=QString("%1 %2\n").arg(centerX+radius*std::cos(angle),0,'g',8).arg(centerY+radius*std::sin(angle),0,'g',8);
+                    text+=QString("%1 %2\n").arg(radius*std::cos(angle),0,'g',8).arg(radius*std::sin(angle),0,'g',8);
                 }
-                clickWidget(contour);contour->setPlainText(text);
+                page->SetFieldText("roi-contour",text);
             }
         }
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
         if(shape=="Brush"){
             if(auto* slice=findChild<QCheckBox*>("roi-slice-brush"))if(slice->isChecked())slice->setChecked(false);
             QString text;
-            const int count=300;
-            for(int i=0;i<count;++i){const double x=cx-1.5+3.0*double(i)/(count-1);text+=QString("%1,%2,%3;").arg(x,0,'g',8).arg(cy,0,'g',8).arg(cz,0,'g',8);}
-            typeInto("roi-brush-path",text);
+            for(int i=0;i<brushFixturePointCount;++i){
+                const double x=cx-1.5+3.0*double(i)/(brushFixturePointCount-1);
+                text+=QString("%1,%2,%3;").arg(x,0,'g',8).arg(cy,0,'g',8).arg(cz,0,'g',8);
+            }
+            // Submit the dense fixture via the visible seed-row editor's serialization.
+            if(!editor || !ActivePage() || !ActivePage()->SetFieldText("roi-brush-path",text)){
+                fail("brush-path-fixture");
+                return {};
+            }
+            const auto draft=editor->GetState();
+            if(!draft.tool || draft.tool->path.size()!=brushFixturePointCount){
+                fail("brush-path-not-submitted-before-save");
+                return {};
+            }
+            note(QString("BRUSH_FIXTURE submitted=%1").arg(draft.tool->path.size()));
         }
         const auto before=refSet();
         // 新 UI 主保存为 footer roi-confirm：优先真实点击可见按钮；不可见/点击失败再回退旧按钮或页面 roi-save 动作。
         QString savePath;
         if(auto* confirm=findChild<QAbstractButton*>("roi-confirm")){
             if(confirm->isVisible()&&clickWidget(confirm))savePath=QStringLiteral("roi-confirm");
+        }
+        if(shape=="Brush" && savePath.isEmpty()){
+            fail("brush-fixture-confirm-not-delivered");
+            return {};
         }
         if(savePath.isEmpty()){
             if(auto* save=findChild<QPushButton*>("roi-save")){
@@ -15896,24 +16149,63 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         }
         if(savePath.isEmpty()){InvokePageAction("roi", "roi-save");savePath=QStringLiteral("page-roi-save");}
         note("SAVE_PATH "+savePath);
-        // 真实体数据上的 ROI 提交可能超过固定 3 s；按新增 ROI 数量有界等待。
-        for(int wait=0;wait<300&&refSet().size()<=before.size();++wait)pump(200);
+        std::optional<RoiDescriptor> published;
+        const bool saved=editor && F1F8Wait([&]{
+            const auto state=editor->GetState();
+            if(state.hasDraft || !state.committedRoi || before.count(GetRefText(*state.committedRoi)))return false;
+            const auto session=GetSession();
+            if(session)published=session->GetRoiDescriptor(*state.committedRoi);
+            return published && !published->metadata.isArchived && !published->definition.nodes.empty()
+                && RoiShapeName(published->definition.nodes.front().primitive.shape)==shape;
+        },60000);
         note("CREATE "+shape+" feedback="+GetFeedback());
-        for(const auto& roi:rois())if(!before.count(GetRefText(roi.revision)))return roi;
+        if(saved){
+            if(shape=="Brush"){
+                const auto count=published->definition.nodes.front().primitive.path.size();
+                if(count!=brushFixturePointCount){fail("brush-fixture-published-point-count");return {};}
+                note(QString("BRUSH_FIXTURE published=%1").arg(count));
+            }
+            note("CREATED_REF "+shape+" "+GetRefText(published->revision));
+            return published;
+        }
         fail("create-failed-"+shape);
         return {};
+    };
+    const auto selectRoiInTree=[&](const QString& ref,bool editFromMenu=false)->bool{
+        auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        if(!tree || !m_objects)return false;
+        QTreeWidgetItem* item=nullptr;
+        if(!F1F8Wait([&]{
+            RefreshObjects();
+            for(QTreeWidgetItemIterator it(tree);*it;++it){
+                const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+                if(node["kind"].toString()=="roi" && node["ref"].toString()==ref){item=*it;return true;}
+            }
+            return false;
+        },5000))return false;
+        for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        tree->scrollToItem(item);
+        const auto rect=tree->visualItemRect(item);
+        if(rect.isEmpty())return false;
+        QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+        if(!F1F8Wait([&]{return m_objects->GetSelectionContext().selectedRefs.contains(ref);},2500))return false;
+        return !editFromMenu || F1F8TriggerMenu(this,tree,item,QStringLiteral("编辑"),{});
     };
     const auto editAndDrag=[&](const QString& shape,const RoiDescriptor& created)->bool{
         const auto primitive=created.definition.nodes.empty()?RoiPrimitive{}:created.definition.nodes.front().primitive;
         const auto point=controlPoint(primitive);
-        if(!point){fail("no-control-point-"+shape);return false;}
+        if(!point && shape!="MaskReference"){fail("no-control-point-"+shape);return false;}
         const auto entity=GetRefText(created.revision).section(':',0,0);
-        scrollTo("roi-task");clickWidget(findChild<QAbstractButton*>("roi-task-edit"));pump(500);
-        scrollTo("roi-edit-target");
-        // 页面可能把目标归一化成新引用；引用字段未保留时仍可由后续 Edit 动作/形状等待恢复。
-        if(!pickReference("roi-edit-target",GetRefText(created.revision)))note("PICK-WARN "+shape);
-        // 引用字段未保留时，直接走页面 Edit 动作按正式 ROI 定义打开会话；再等形状就绪。
-        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Edit",QJsonObject{{"roi",GetRefText(created.revision)}});
+        auto* panel=GetModule("Roi");
+        if(!panel || !ActivePage()){fail("edit-missing-page-"+shape);return false;}
+        const auto ref=GetRefText(created.revision);
+        const bool brush=shape=="Brush";
+        if(!selectRoiInTree(ref,brush)){fail("edit-target-not-in-tree-"+shape+" ref="+ref);return false;}
+        if(!brush){
+            auto* editTarget=findChild<QAbstractButton*>("roi-target-edit");
+            if(!editTarget || !editTarget->isEnabled()){fail("edit-target-not-selected-"+shape);return false;}
+            editTarget->click();
+        }
         pump(200);
         bool targetReady=false;
         for(int wait=0;wait<100;++wait){
@@ -15926,42 +16218,43 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(!hasDraft()){fail("edit-session-not-open-"+shape);return false;}
         if(!targetReady){fail("edit-target-shape-"+shape);return false;}
         pump(300);
-        if(shape=="EllipticCylinder"){
-            QJsonArray expected;
-            for(double value:primitive.localToSource)expected.append(value);
-            bool geometryReady=false;
-            for(int wait=0;wait<50;++wait){
-                if(observed().value("draftGeometry").toObject().value("planeToSource").toArray()==expected){geometryReady=true;break;}
-                pump(200);
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        if(!editor){fail("edit-missing-feature-"+shape);return false;}
+        const auto opened=editor->GetState();
+        if(shape=="Brush"){
+            if(!opened.tool || opened.tool->path.size()!=brushFixturePointCount){
+                fail("brush-fixture-reopened-point-count");
+                return false;
             }
-            if(!geometryReady){fail("edit-geometry-mismatch-EllipticCylinder");return false;}
-            // 手工台对椭圆柱的 center/radius 表单无法还原平面矩阵；直接按正式 ROI 矩阵回填，
-            // 避免点控制点工具时 SetDraft 用错误表单把几何覆盖成零平移。
-            if(auto* page=ActivePage()){
-                QStringList rows;
-                for(int row=0;row<4;++row){
-                    QStringList values;
-                    for(int column=0;column<4;++column)values<<QString::number(primitive.localToSource[row*4+column],'g',12);
-                    rows<<values.join(' ');
-                }
-                page->SetFieldText("roi-plane-to-source",rows.join('\n'));
-                typeInto("roi-depth-0",QString::number(primitive.depth[0],'g',12));
-                typeInto("roi-depth-1",QString::number(primitive.depth[1],'g',12));
-                pump(300);
-            }
+            note(QString("BRUSH_FIXTURE reopened=%1").arg(opened.tool->path.size()));
         }
-        scrollTo("roi-tool");
-        auto* tool=findChild<QAbstractButton*>("roi-tool-EditControlPoint");
-        if(!tool||!tool->isVisible()){fail("control-point-tool-hidden-"+shape);return false;}
-        // 按钮点击会先按表单 SetDraft（椭圆柱表单无法还原 planeToSource，会把几何清零）；
-        // 直接走同一页面动作 BeginDrawing，在已载入的正式草稿上进入控制点会话。
-        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("EditControlPoint",QJsonObject{});
-        else {fail("control-point-action-missing-"+shape);return false;}
-        pump(700);
+        if(!opened.tool || !sameGeometry(primitive,*opened.tool)){fail("edit-geometry-mismatch-"+shape);return false;}
+        if(shape=="MaskReference"){
+            RoiEditingRequest control;
+            control.action=RoiEditingAction::BeginDrawing;
+            control.drawing=RoiDrawingMode::EditControlPoint;
+            if(editor->SendRequest(control).error!=RoiError::InvalidRequest || !opened.tool->mask){
+                fail("mask-exposed-control-points");return false;
+            }
+            InvokePageAction("roi","roi-confirm");
+            if(!F1F8Wait([&]{return !editor->GetState().hasDraft;},10000)){
+                fail("mask-save-did-not-close");return false;
+            }
+            const auto saved=findRoiByEntity(entity);
+            if(!saved || !sameGeometry(primitive,saved->definition.nodes.front().primitive)){
+                fail("mask-save-changed-reference");return false;
+            }
+            note("PASS MaskReference create/edit rejected local control editing");
+            return true;
+        }
         shot("control3d-"+shape+"-before");
-        auto* view=viewWidget(0);
-        if(!view){fail("missing-3d-view-"+shape);return false;}
-        const auto start=projectSourcePoint(*point,0);
+        int viewIndex=0;
+        if(shape=="RoundedRectangle" || shape=="Contour")
+            for(int i=0;i<static_cast<int>(GetRuntime().views.size());++i)
+                if(GetRuntime().views[i].id=="slice-top-down"){viewIndex=i;break;}
+        auto* view=viewWidget(viewIndex);
+        if(!view){fail("missing-control-view-"+shape);return false;}
+        const auto start=projectSourcePoint(*point,viewIndex);
         note(QString("POINT %1 start=%2,%3").arg(shape).arg(start.x()).arg(start.y()));
         const auto observedBefore=observed();
         const int undoBefore=observedBefore.value("undoCount").toInt();
@@ -15983,7 +16276,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                         .arg(state.value("undoCount").toInt()).arg(state.value("previewRevision").toString())
                         .arg(observedGeometryText(state)));
                 }
-            });
+            }, shape=="Box" || shape=="Ellipsoid" ? Qt::MiddleButton : Qt::LeftButton);
             pump(400);
         };
         performDrag(start,shape.toUtf8().constData());
@@ -16010,15 +16303,111 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(observedDuring.isEmpty())fail("geometry-not-updated-during-drag-"+shape);
         if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
         if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
-        clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
-        // 直接 BeginDrawing 不经过按钮，页面不知道有工具草稿；保存也直接走 __draftOnly Commit，
-        // 避免 SaveRoiEdit 的普通路径用表单 SetDraft 覆盖拖动结果。
-        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Commit",QJsonObject{{"__draftOnly",true}});
-        else clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        if(observedDuring.isEmpty()){
+            InvokePageAction("roi","roi-cancel");
+            return false;
+        }
+        if(shape=="Ellipsoid"){
+            auto* renderer=GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
+            vtkBoxRepresentation* box=nullptr;
+            auto* props=renderer->GetViewProps();
+            props->InitTraversal();
+            while(auto* prop=props->GetNextProp()){
+                if((box=vtkBoxRepresentation::SafeDownCast(prop)))break;
+            }
+            const auto pickFace=[&]()->std::optional<QPoint>{
+                if(!box)return {};
+                const auto* size=renderer->GetSize();
+                for(int y=4;y<view->height()-4;y+=3)for(int x=4;x<view->width()-4;x+=3){
+                    const int px=qRound(double(x)*size[0]/view->width());
+                    const int py=qRound(double(view->height()-y)*size[1]/view->height());
+                    if(box->ComputeInteractionState(px,py)==vtkBoxRepresentation::Rotating)return QPoint(x,y);
+                }
+                return {};
+            };
+            if(const auto face=pickFace()){
+                const auto before=editor->GetState();
+                dragInView(view,*face,*face+QPoint(24,18),5,"ellipsoid-native-rotate");
+                pump(300);
+                const auto rotated=editor->GetState();
+                const auto column=[](const RoiPrimitive& p,int i){
+                    return std::array<double,3>{p.localToSource[i],p.localToSource[i+4],p.localToSource[i+8]};
+                };
+                bool axesRotated=false;
+                for(int i=0;i<3 && before.tool && rotated.tool;++i)
+                    axesRotated|=normalize(column(*before.tool,i))!=normalize(column(*rotated.tool,i));
+                if(!axesRotated || rotated.undoCount!=before.undoCount+1 || !samePose(cameraBefore,cameraPose(0)))
+                    fail("ellipsoid-native-rotation");
+                if(const auto scaleFace=pickFace()){
+                    dragInView(view,*scaleFace,*scaleFace+QPoint(14,-30),5,"ellipsoid-native-scale",{},Qt::RightButton);
+                    pump(300);
+                    const auto scaled=editor->GetState();
+                    const auto length=[](const auto& v){return std::hypot(v[0],v[1],v[2]);};
+                    bool axesScaled=false;
+                    for(int i=0;i<3 && rotated.tool && scaled.tool;++i)
+                        axesScaled|=std::abs(length(column(*rotated.tool,i))-length(column(*scaled.tool,i)))>1e-8;
+                    if(!axesScaled || scaled.undoCount!=rotated.undoCount+1 || !samePose(cameraBefore,cameraPose(0)))
+                        fail("ellipsoid-native-scale");
+                }else fail("ellipsoid-scale-face-missing");
+            }else fail("ellipsoid-native-rotation-face-missing");
+        }
+        if(shape=="Brush"){
+            const auto before=editor->GetState();
+            if(!before.tool || before.tool->path.size()!=brushFixturePointCount){
+                fail("brush-path-count-before-ctrl-click");
+                return false;
+            }
+            const auto target=projectSourcePoint(before.tool->path.back(),0);
+            if(!view->rect().contains(target)){
+                fail("brush-ctrl-click-target-outside-viewport");
+                return false;
+            }
+            QTest::mouseClick(view,Qt::LeftButton,Qt::ControlModifier,target);
+            pump(150);
+            const auto after=editor->GetState();
+            if(!after.tool || after.tool->path.size()!=brushFixturePointCount-1
+                || after.undoCount!=before.undoCount+1){
+                fail("brush-ctrl-click-did-not-remove-point");
+                return false;
+            }
+            auto expectedPath=before.tool->path;
+            const auto removed=std::mismatch(expectedPath.begin(),expectedPath.end(),
+                after.tool->path.begin(),after.tool->path.end()).first;
+            expectedPath.erase(removed);
+            if(expectedPath!=after.tool->path){
+                fail("brush-ctrl-click-edited-other-points");
+                return false;
+            }
+            note(QString("BRUSH_CTRL_DELETE path=%1 -> %2 undo=%3 -> %4")
+                .arg(before.tool->path.size()).arg(after.tool->path.size())
+                .arg(before.undoCount).arg(after.undoCount));
+        }
+        if(shape=="Sphere"){
+            const auto dragged=editor->GetState().tool;
+            auto* radiusEdit=findChild<QLineEdit*>("roi-radius");
+            bool valid=false;
+            const auto displayed=radiusEdit?radiusEdit->text().toDouble(&valid):0.;
+            if(!dragged || !valid || std::abs(displayed-dragged->radius)>1e-4)
+                fail("drag-radius-not-projected-to-page");
+            if(dragged && ActivePage()){
+                const auto nextRadius=dragged->radius*1.1;
+                typeInto("roi-radius",QString::number(nextRadius,'g',17));
+                const auto applied=editor->GetState().tool;
+                if(!applied || std::abs(applied->radius-nextRadius)>1e-8 || applied->origin!=dragged->origin)
+                    fail("radius-form-did-not-update-current-draft");
+            }
+        }
+        // Exercise the production page save after both a gesture and a form write.
+        const auto expected=editor->GetState().tool;
+        if(shape=="Brush"){
+            if(!clickWidget(findChild<QAbstractButton*>("roi-confirm"))){
+                fail("brush-ctrl-delete-confirm-not-delivered");
+                return false;
+            }
+        }else InvokePageAction("roi","roi-confirm");
         // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
         const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
-            // 直接 __draftOnly Commit 不经过页面 SaveRoiEdit，编辑目标字段不会回填；
-            // 以观察态的 committedRoi 为准，其次才用页面字段。
+            // Observe the saved revision, with the page target as fallback while it refreshes.
             QString savedRef=observed().value("committedRoi").toString();
             auto* target=findChild<QLineEdit*>("roi-edit-target");
             if(savedRef.isEmpty()&&target)savedRef=target->property("refId").toString();
@@ -16034,13 +16423,39 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         for(int wait=0;wait<150;++wait){
             pump(200);
             const auto candidate=savedDescriptor();
-            if(candidate&&!candidate->definition.nodes.empty()&&changed(primitive,candidate->definition.nodes.front().primitive))break;
+            if(candidate && !hasDraft() && candidate->revision!=created.revision)break;
         }
         note("SAVE "+shape+" feedback="+GetFeedback());
         const auto updated=savedDescriptor();
         if(!updated){fail("updated-missing-"+shape);return false;}
         const auto after=updated->definition.nodes.front().primitive;
         if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
+        if(!expected || !sameGeometry(*expected,after))fail("page-save-replaced-current-draft-"+shape);
+        if(shape=="Brush"){
+            if(!expected || updated->revision==created.revision || after.path.size()!=brushFixturePointCount-1
+                || after.path!=expected->path){
+                fail("brush-ctrl-delete-published-path");
+                return false;
+            }
+            if(!selectRoiInTree(GetRefText(updated->revision),true)
+                || !F1F8Wait([&]{const auto state=editor->GetState();return state.hasDraft && state.tool
+                    && state.tool->shape==RoiShape::Brush;},5000)){
+                fail("brush-ctrl-delete-reopen");
+                return false;
+            }
+            const auto reopened=editor->GetState();
+            if(reopened.tool->path!=after.path){
+                fail("brush-ctrl-delete-reopened-path");
+                return false;
+            }
+            note(QString("BRUSH_CTRL_DELETE published=%1 reopened=%2")
+                .arg(after.path.size()).arg(reopened.tool->path.size()));
+            InvokePageAction("roi","roi-cancel");
+            if(!F1F8Wait([&]{return !editor->GetState().hasDraft;},5000)){
+                fail("brush-ctrl-delete-reopened-draft-not-cancelled");
+                return false;
+            }
+        }
         // 2D/3D 同源核验：同一 Host 草稿写入三张切片视图，投影位置至少有一个二维视图随拖动变化。
         int changed2DViews=0;
         const auto countMoved2D=[&](const std::array<double,3>& beforePoint,const std::array<double,3>& afterPoint){
@@ -16091,7 +16506,391 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         return true;
     };
 
-    const QStringList shapes{"Box","Ellipsoid","Sphere","Cylinder","Cone","HalfSpace","RoundedRectangle","EllipticCylinder","Contour","ProjectedContour","Brush"};
+    const auto exerciseDrawingInteractions=[&]{
+        auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        auto* panel=GetModule("Roi");
+        auto* sliceView=viewWidget(1);
+        auto* spatialView=viewWidget(0);
+        if(!editor || !panel || !sliceView || !spatialView){
+            fail("drawing-scenarios-missing-view-or-feature");
+            return;
+        }
+        const auto cancel=[&]{
+            if(editor->GetState().hasDraft)InvokePageAction("roi","roi-cancel");
+            pump(250);
+        };
+        const auto createTool=[&](const QString& tool,const QString& tier){
+            cancel();
+            if(auto* task=findChild<QAbstractButton*>("roi-task-create"))task->click();
+            selectTier(tier);
+            auto* button=findChild<QAbstractButton*>("roi-mode-tool-"+tool);
+            if(!button || !clickWidget(button)){
+                fail("drawing-scenario-tool-"+tool);
+                return false;
+            }
+            pump(350);
+            if(!editor->GetState().hasDraft){fail("drawing-scenario-open-"+tool);return false;}
+            return true;
+        };
+        const auto middle=sliceView->rect().center();
+        const auto centerOfSlice=[&](const RoiPrimitive& p){
+            vtkNew<vtkMatrix4x4> matrix;matrix->DeepCopy(p.localToSource.data());
+            return mapPoint(matrix,{0.,0.,(p.depth[0]+p.depth[1])*.5});
+        };
+        const auto sameCenter=[](const auto& lhs,const auto& rhs){
+            for(int i=0;i<3;++i)if(std::abs(lhs[i]-rhs[i])>1e-7)return false;
+            return true;
+        };
+        const auto formCenterMatches=[&](const std::array<double,3>& center){
+            for(int axis=0;axis<3;++axis){
+                auto* page=ActivePage();
+                auto* field=page?page->findChild<QLineEdit*>(QString("roi-center-%1").arg(axis)):nullptr;
+                bool ok=false;
+                const auto value=field?field->text().toDouble(&ok):0.;
+                if(!ok || std::abs(value-center[axis])>1e-7){
+                    note(QString("CENTER_MISMATCH axis=%1 expected=%2 field=%3")
+                        .arg(axis).arg(center[axis],0,'g',17).arg(field?field->text():QString()));
+                    return false;
+                }
+            }
+            return true;
+        };
+        for(const auto& tool:{QStringLiteral("DrawCircle2D"),QStringLiteral("DrawEllipse2D")}){
+            const bool circle=tool=="DrawCircle2D";
+            if(!createTool(tool,"basic"))continue;
+            if(circle)dragInView(sliceView,middle,middle+QPoint(45,0),4,"slice-circle");
+            else dragInView(sliceView,middle-QPoint(45,27),middle+QPoint(45,27),4,"slice-ellipse");
+            const auto drawn=editor->GetState();
+            if(!drawn.tool || drawn.tool->height<=0. || (drawn.tool->radius>0.)!=circle
+                || !drawn.draft || drawn.draft->nodes.size()!=1){
+                fail("drawn-slice-markers-"+tool);
+                continue;
+            }
+
+            const auto existing=refSet();
+            InvokePageAction("roi","roi-confirm");
+            if(!F1F8Wait([&]{return !editor->GetState().hasDraft && refSet().size()>existing.size();},15000)){
+                fail("save-slice-primitive-"+tool+" feedback="+GetFeedback());
+                continue;
+            }
+            const auto saved=rois();
+            const auto created=std::find_if(saved.begin(),saved.end(),[&](const auto& item){
+                return !existing.count(GetRefText(item.revision));
+            });
+            if(created==saved.end() || created->definition.nodes.size()!=1
+                || !sameGeometry(*drawn.tool,created->definition.nodes.front().primitive)){
+                fail("stored-slice-markers-"+tool);
+                continue;
+            }
+
+            const auto ref=GetRefText(created->revision);
+            if(!selectRoiInTree(ref)){
+                fail("stored-slice-tree-selection-"+tool+" ref="+ref);
+                continue;
+            }
+            auto* editButton=findChild<QAbstractButton*>(QStringLiteral("roi-target-edit"));
+            if(!editButton || !editButton->isEnabled()){
+                fail("stored-slice-tree-edit-"+tool);
+                continue;
+            }
+            editButton->click();
+            if(!F1F8Wait([&]{return editor->GetState().hasDraft;},5000)){
+                fail("reopen-slice-primitive-"+tool);
+                continue;
+            }
+            const auto opened=editor->GetState();
+            if(!opened.tool || !sameGeometry(*drawn.tool,*opened.tool)){
+                fail("reopened-slice-markers-"+tool);
+                continue;
+            }
+            (void)panel->SendAction("EditControlPoint",{});
+            pump(200);
+            auto* renderer=GetRuntime().views[0].window->GetRenderers()->GetFirstRenderer();
+            auto* actors=renderer->GetActors();
+            actors->InitTraversal();
+            int handles=0;
+            while(auto* actor=actors->GetNextActor()){
+                auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+                auto* geometry=mapper?mapper->GetInput():nullptr;
+                if(actor->GetVisibility() && geometry && actor->GetProperty()->GetPointSize()==7)
+                    handles+=static_cast<int>(geometry->GetNumberOfVerts());
+            }
+            if(handles!=0)fail("reopened-slice-spatial-handles-"+tool);
+            const auto& primitive=*opened.tool;
+            vtkNew<vtkMatrix4x4> plane;
+            plane->DeepCopy(primitive.localToSource.data());
+            const auto depth=(primitive.depth[0]+primitive.depth[1])*.5;
+            const auto begin=projectSourcePoint(mapPoint(plane,{1.,0.,depth}),1);
+            const auto end=projectSourcePoint(mapPoint(plane,{1.4,0.,depth}),1);
+            dragInView(sliceView,begin,end,4,"reopened-slice-radial-drag");
+            const auto resized=editor->GetState();
+            if(!resized.tool || resized.undoCount!=opened.undoCount+1 || sameGeometry(primitive,*resized.tool)){
+                fail("reopened-slice-radial-drag-"+tool);
+                continue;
+            }
+            const auto& m=resized.tool->localToSource;
+            const auto x=std::hypot(m[0],m[4],m[8]),y=std::hypot(m[1],m[5],m[9]);
+            if(circle ? resized.tool->radius<=primitive.radius || std::abs(x-y)>1e-8
+                : resized.tool->radius!=0.)
+                fail("reopened-slice-constraint-"+tool);
+            else if(handles==0)note("PASS saved-and-reopened-"+tool);
+
+            const auto accepted=centerOfSlice(*resized.tool);
+            typeInto("roi-center-2",QString::number(accepted[2]+3.*descriptor->spacing[2],'g',17));
+            const auto edited=editor->GetState();
+            if(!edited.tool || !sameCenter(centerOfSlice(*edited.tool),accepted) || !formCenterMatches(accepted))
+                fail("constrained-center-form-draft-"+tool);
+            if(!clickWidget(findChild<QAbstractButton*>("roi-confirm"))
+                || !F1F8Wait([&]{const auto state=editor->GetState();return !state.hasDraft && state.committedRoi
+                    && *state.committedRoi!=created->revision;},15000)){
+                fail("constrained-center-save-"+tool);continue;
+            }
+            const auto stored=GetSession()->GetRoiDescriptor(*editor->GetState().committedRoi);
+            if(!stored || stored->definition.nodes.size()!=1
+                || !sameCenter(centerOfSlice(stored->definition.nodes.front().primitive),accepted)){
+                fail("constrained-center-stored-"+tool);continue;
+            }
+            if(!selectRoiInTree(GetRefText(stored->revision))
+                || !clickWidget(findChild<QAbstractButton*>("roi-target-edit"))
+                || !F1F8Wait([&]{return editor->GetState().tool.has_value() && formCenterMatches(accepted);},5000)
+                || !sameCenter(centerOfSlice(*editor->GetState().tool),accepted))
+                fail("constrained-center-reopened-"+tool);
+            else note("PASS constrained-center-roundtrip-"+tool);
+        }
+        for(const auto tool:{QStringLiteral("DrawContour2D"),QStringLiteral("DrawContour3D")}){
+            const bool spatial=tool=="DrawContour3D";
+            if(!createTool(tool,spatial?"expert":"intermediate"))continue;
+            auto* view=spatial?spatialView:sliceView;
+            const auto center=view->rect().center();
+            const auto modifiers=spatial?Qt::ControlModifier:Qt::NoModifier;
+            for(const auto& point:{center+QPoint(-48,-34),center+QPoint(48,-34),center+QPoint(25,55)})
+                QTest::mouseClick(view,Qt::LeftButton,modifiers,point);
+            pump(150);
+            if(editor->GetState().tool)fail("open-polygon-changed-draft-"+tool);
+            view->setFocus(Qt::OtherFocusReason);
+            QTest::keyClick(view,Qt::Key_Return);
+            pump(300);
+            const auto polygon=editor->GetState();
+            if(!polygon.tool || polygon.tool->contours.empty() || polygon.tool->contours.front().size()!=3){
+                fail("click-polygon-not-closed-"+tool);
+                continue;
+            }
+            (void)panel->SendAction("EditControlPoint",{});
+            pump(150);
+            QTest::mouseClick(view,Qt::LeftButton,Qt::NoModifier,center+QPoint(0,-29));
+            pump(150);
+            const auto inserted=editor->GetState();
+            const auto& original=polygon.tool->contours.front();
+            if(!inserted.tool || inserted.tool->contours.empty() || inserted.tool->contours.front().size()!=4
+                || inserted.tool->contours.front()[2]!=original[1])fail("nearest-edge-insert-"+tool);
+        }
+        const auto checkBrushWheel=[&](QVTKOpenGLNativeWidget* view,const QString& tool){
+            const auto before=editor->GetState();
+            if(!before.drawingBrushRadius){fail("missing-brush-radius-"+tool);return;}
+            QPointer<QLineEdit> radiusField=ActivePage()->findChild<QLineEdit*>("roi-brush-radius");
+            const auto unchanged=[&](const RoiEditingState& state){
+                return state.previewRevision==before.previewRevision && state.selection==before.selection
+                    && state.undoCount==before.undoCount;
+            };
+            const auto wheel=[&](int delta){
+                const auto pos=view->rect().center();
+                QWheelEvent event(QPointF(pos),QPointF(view->mapToGlobal(pos)),QPoint(),QPoint(0,delta),
+                    Qt::NoButton,Qt::ShiftModifier,Qt::ScrollUpdate,false);
+                QApplication::sendEvent(view,&event);
+            };
+            const auto waitRadius=[&](double expected){
+                return F1F8Wait([&]{
+                    const auto state=editor->GetState();
+                    bool ok=false;
+                    const auto value=radiusField?radiusField->text().toDouble(&ok):0.;
+                    return unchanged(state) && state.drawingBrushRadius && ok
+                        && std::abs(*state.drawingBrushRadius-expected)<1e-8 && std::abs(value-expected)<1e-8;
+                },3500);
+            };
+            wheel(120);
+            if(!waitRadius(*before.drawingBrushRadius*1.1)){fail("brush-wheel-increase-"+tool);return;}
+            wheel(-120);
+            if(!waitRadius(*before.drawingBrushRadius)){fail("brush-wheel-decrease-"+tool);return;}
+            const auto typed=*before.drawingBrushRadius*1.25;
+            typeInto("roi-brush-radius",QString::number(typed,'g',15));
+            if(!waitRadius(typed))fail("brush-radius-form-wheel-sync-"+tool);
+            else note("PASS brush-wheel-roundtrip-"+tool);
+        };
+        if(createTool("DrawRectangle2D","basic")){
+            auto* add=findChild<QAbstractButton*>("roi-selection-mode-Add");
+            if(add)add->click();
+            dragInView(sliceView,middle-QPoint(65,55),middle+QPoint(65,55),5,"first-add-rectangle");
+            const auto rectangle=editor->GetState();
+            if(!rectangle.tool || rectangle.draft->nodes.size()!=1 || rectangle.selection!=RoiSelectionMode::Add)
+                fail("first-add-kept-implicit-seed");
+            selectTier("intermediate");
+            auto* brush=findChild<QAbstractButton*>("roi-mode-tool-DrawBrush2D");
+            if(!brush || !brush->isEnabled())fail("brush-tool-missing");
+            else{
+                brush->click();pump(150);
+                if(editor->GetState().previewRevision!=rectangle.previewRevision)fail("brush-option-replaced-draft");
+                dragInView(sliceView,middle-QPoint(22,0),middle+QPoint(22,0),5,"brush-add");
+                auto state=editor->GetState();
+                if(!state.draft || state.draft->nodes.back().kind!=RoiNodeKind::Union)fail("brush-add-not-preserved");
+                checkBrushWheel(sliceView,"DrawBrush2D");
+                if(auto* intersect=findChild<QAbstractButton*>("roi-selection-mode-Intersect"))intersect->click();
+                dragInView(sliceView,middle-QPoint(22,0),middle+QPoint(22,0),5,"brush-intersect");
+                state=editor->GetState();
+                if(!state.draft || state.draft->nodes.back().kind!=RoiNodeKind::Intersection)
+                    fail("brush-intersect-not-preserved");
+                dragInView(sliceView,middle-QPoint(12,0),middle+QPoint(12,0),5,"brush-shift-erase",{},
+                    Qt::LeftButton,Qt::ShiftModifier);
+                state=editor->GetState();
+                if(!state.draft || state.draft->nodes.back().kind!=RoiNodeKind::Difference
+                    || state.selection!=RoiSelectionMode::Intersect)fail("brush-shift-did-not-temporarily-erase");
+            }
+        }
+        if(createTool("DrawBrush3D","intermediate"))checkBrushWheel(spatialView,"DrawBrush3D");
+        const QStringList departingTools{"DrawCircle2D","DrawEllipse2D","DrawBrush2D","DrawContour2D","DrawContour3D"};
+        for(const auto& tool:departingTools){
+            const bool contour=tool.startsWith("DrawContour");
+            const bool spatial=tool=="DrawContour3D";
+            const auto tier=spatial?"expert":(contour || tool=="DrawBrush2D")?"intermediate":"basic";
+            if(!createTool(tool,tier))continue;
+            auto* view=spatial?spatialView:sliceView;
+            const auto center=view->rect().center();
+            const auto modifiers=spatial?Qt::ControlModifier:Qt::NoModifier;
+            vtkWeakPointer<vtkPolyData> pendingOutline;
+            vtkIdType pendingBefore=0;
+            if(contour){
+                auto* renderer=GetRuntime().views[spatial?0:1].window->GetRenderers()->GetFirstRenderer();
+                std::vector<vtkWeakPointer<vtkActor2D>> emptyPreviews;
+                auto* actors=renderer->GetActors2D();
+                actors->InitTraversal();
+                while(auto* actor=actors->GetNextActor2D()){
+                    auto* mapper=vtkPolyDataMapper2D::SafeDownCast(actor->GetMapper());
+                    auto* data=mapper?mapper->GetInput():nullptr;
+                    if(data && !actor->GetPickable() && !actor->GetVisibility() && data->GetNumberOfPoints()==0)
+                        emptyPreviews.emplace_back(actor);
+                }
+                for(const auto& point:{center-QPoint(28,25),center+QPoint(35,-22),center+QPoint(10,30)})
+                    QTest::mouseClick(view,Qt::LeftButton,modifiers,point);
+                for(const auto& candidate:emptyPreviews){
+                    auto* actor=candidate.GetPointer();
+                    if(!actor || !actor->GetVisibility())continue;
+                    auto* mapper=vtkPolyDataMapper2D::SafeDownCast(actor->GetMapper());
+                    auto* data=mapper?mapper->GetInput():nullptr;
+                    if(data && data->GetNumberOfLines()==1 && data->GetNumberOfPoints()>=3){
+                        pendingOutline=data;
+                        pendingBefore=data->GetNumberOfPoints();
+                        break;
+                    }
+                }
+                if(!pendingOutline)fail("leave-contour-without-pending-vertices-"+tool);
+            }else{
+                QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,center-QPoint(20,18));
+                const auto to=center+QPoint(30,22);
+                QMouseEvent move(QEvent::MouseMove,to,view->mapToGlobal(to),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(view,&move);
+            }
+            const auto active=editor->GetState();
+            const auto published=refSet();
+            if(!active.hasDraft || (!contour && !active.isDragging))fail("leave-gesture-not-active-"+tool);
+            auto* roiPage=ActivePage();
+            const bool hideOnly=tool=="DrawContour2D";
+            if(hideOnly)roiPage->hide();
+            else ShowPage("display");
+            if(hideOnly?roiPage->isVisible():ActivePage()==roiPage)
+                fail("roi-page-leave-not-delivered-"+tool);
+            if(!F1F8Wait([&]{
+                const auto state=editor->GetState();
+                return !state.hasDraft && !state.isDragging && !state.drawingBrushRadius;
+            },5000))fail("leave-roi-draft-retained-"+tool);
+            if(contour){
+                const auto pendingAfter=pendingOutline?pendingOutline->GetNumberOfPoints():0;
+                if(pendingAfter!=0)fail("leave-contour-retained-pending-vertices-"+tool);
+                else if(pendingBefore>0)note(QString("PASS pending-contour-cleared-%1 vertices=%2 -> %3")
+                    .arg(tool).arg(pendingBefore).arg(pendingAfter));
+            }
+            const auto revision=editor->GetState().previewRevision;
+            if(contour)QTest::keyClick(view,Qt::Key_Return);
+            else QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,center+QPoint(30,22));
+            QTest::mouseClick(view,Qt::LeftButton,modifiers,center+QPoint(10,8));
+            pump(150);
+            if(editor->GetState().hasDraft || editor->GetState().previewRevision!=revision || refSet()!=published)
+                fail("hidden-roi-consumed-viewport-input-"+tool);
+            if(hideOnly)roiPage->show();
+            else ShowPage("roi");
+            pump(150);
+            if(editor->GetState().hasDraft || refSet()!=published)fail("roi-draft-reopened-on-return-"+tool);
+            else note("PASS leave-roi-gesture-"+tool);
+        }
+        cancel();
+        if(auto* viewModule=GetModule("View")){
+            RoiRequest draft;draft.metadata.name="slice-section-probe";draft.definition.source=descriptor->dataRevision;
+            RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={cx,cy,cz};sphere.radius=radius;
+            draft.definition.nodes={{RoiNodeKind::Primitive,sphere}};
+            if(editor->SendRequest({RoiEditingAction::Begin,draft}).error!=RoiError::None)fail("section-probe-begin");
+            else{
+                (void)panel->SendAction("EditControlPoint",{});
+                const auto setSlice=[&](double z){
+                    viewModule->SendAction("Cursor",{{"world",QJsonArray{cx,cy,z}},{"axis",2}});
+                    pump(200);
+                };
+                setSlice(cz+radius*.5);
+                const auto center=projectSourcePoint(sphere.origin,1);
+                dragInView(sliceView,center,center+QPoint(12,0),4,"off-center-sphere-translate");
+                const auto translated=editor->GetState();
+                if(!translated.tool || translated.tool->origin==sphere.origin
+                    || std::abs(translated.tool->origin[2]-cz)>1e-8 || translated.tool->radius!=radius)
+                    fail("off-center-sphere-drag-altered-radius-or-depth");
+                setSlice(cz+radius*2.);
+                const auto previous=editor->GetState();
+                dragInView(sliceView,center,center+QPoint(12,0),4,"off-volume-no-pick");
+                const auto off=editor->GetState();
+                if(off.previewRevision!=previous.previewRevision || off.undoCount!=previous.undoCount)
+                    fail("off-volume-slice-picked-a-control");
+                editor->SendRequest({RoiEditingAction::Cancel});
+                setSlice(cz);
+            }
+        }
+        cancel();
+        for(const auto family:{QStringLiteral("grow"),QStringLiteral("crack")}){
+            if(auto* task=findChild<QAbstractButton*>("roi-task-operation"))task->click();
+            selectTier(family=="grow"?"intermediate":"expert");
+            auto* mode=findChild<QAbstractButton*>(family=="grow"?"roi-mode-grow-Static":"roi-mode-family-crack");
+            if(mode)mode->click();
+            pump(150);
+            const auto id="roi-"+family+"-seeds";
+            scrollTo(id);
+            auto* seedButton=findChild<QAbstractButton*>(id+"-pick");
+            if(!seedButton || !clickWidget(seedButton)){fail("pick-seed-button-"+family);continue;}
+            pump(250);
+            const auto before=editor->GetState().pickedSeedRevision;
+            const auto recordsBefore=GetRecords().GetRecords().value("records").toArray().size();
+            QTest::mouseClick(sliceView,Qt::LeftButton,Qt::NoModifier,middle);
+            if(!F1F8Wait([&]{
+                SyncRoiDraftForm();
+                return editor->GetState().pickedSeedRevision>before && editor->GetState().pickedSeed.has_value();
+            },1500)){fail("pick-seed-no-coordinate-"+family);cancel();continue;}
+            const auto seed=editor->GetState().pickedSeed.value();
+            auto* field=findChild<QLineEdit*>(id);
+            const auto coordinates=field?field->text().section(';',0,0).split(','):QStringList{};
+            for(int axis=0;axis<3;++axis){
+                bool parsed=false;
+                const auto value=coordinates.value(axis).toDouble(&parsed);
+                if(!parsed || std::abs(value-seed[axis])>1e-8)fail("pick-seed-form-not-filled-"+family);
+            }
+            const auto action=family=="grow"?QStringLiteral("Grow"):QStringLiteral("Crack");
+            if(!F1F8Wait([&]{
+                const auto records=GetRecords().GetRecords().value("records").toArray();
+                for(int i=recordsBefore;i<records.size();++i)
+                    if(records.at(i).toObject().value("action").toString()==action)return true;
+                return false;
+            },5000))fail("pick-seed-did-not-request-preview-"+family);
+            if(!F1F8Wait([&]{return !editor->GetState().isComputing;},15000))
+                fail("pick-seed-preview-timeout-"+family);
+            cancel();
+        }
+        note("SCENARIO slice-circle polygon brush seed");
+    };
+
+    const QStringList shapes{"Box","Ellipsoid","Sphere","Cylinder","Cone","HalfSpace","RoundedRectangle","EllipticCylinder","Contour","ProjectedContour","Brush","MaskReference"};
     if(cancelOnly){
         note("MODE cancel-only=1");
     }else{
@@ -16099,6 +16898,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             const auto created=createShape(shape);
             if(created)editAndDrag(shape,*created);
         }
+        exerciseDrawingInteractions();
     }
     {
         const auto created=createShape("Sphere");
@@ -16282,6 +17082,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
     flush();
     m_automationExitCode=failures?2:0;
     std::cout<<"ROICONTROL3D_DONE exit="<<m_automationExitCode<<'\n';
+    // Keep the Qt event loop alive while outstanding render work retires.
+    close();
 }
 
 // 测试钩子：三个切片视图各连续滚轮 50 次，记录帧间隔与切片号连续性。
@@ -16972,7 +17774,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
             // 对照实验（B）：停用工作输入变化时自动关闭旧裁剪文档的兜底。
         }
         UpdateInputIdentity();
-        UpdateMeasurements();
+        m_measurementsPending=true;
         ApplySurfaceDisplayDefault();
         MaybeRequestContourForSliceChange();
         if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
@@ -16996,7 +17798,8 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         // The token-bound contour poll owns completion. A frame from another view
         // may finish before the current contour is attached.
-        UpdateMeasurements();
+        m_measurementsPending=true;
+        if(!m_roiDraftFormClock.isValid() || m_roiDraftFormClock.elapsed()>=33)SyncRoiDraftForm();
         QueueObserve();
     };
     runtime.pump.onTiming = [this, &runtime](const QString& name, qint64 ns) {runtime.records.AddTiming(name,ns);

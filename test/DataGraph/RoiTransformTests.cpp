@@ -229,5 +229,109 @@ void G18(){
   auto read=RoiEvaluator::GetRoi(f.store.GetDataGraph(),committed.rois[0].revision,f.source);Check(read.error==RoiError::None,"repro read");auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{committed.rois[0].revision,"ct"}});Check(archive.reader!=nullptr,"repro archive");Fixture other(f.grid);auto saved=other.service.LoadArchiveReader(*archive.reader,{{"ct",other.source}});Check(saved.error==RoiError::None,"repro restore");Equal("G18."+name+".saved",f.Actual(committed.rois[0].definition,f.grid),other.Actual(saved.rois[0].definition,other.grid));
  }Passed("G18.UI-deferred-definition-only");
 }
+void SliceEllipsePersistenceAndTransform()
+{
+    Fixture source;
+    RoiPrimitive circle;
+    circle.shape=RoiShape::EllipticCylinder;
+    circle.localToSource=Scale(1.5,1.5);
+    circle.height=1.;
+    circle.radius=1.5;
+    auto ellipse=circle;
+    ellipse.localToSource[5]=.75;
+    ellipse.radius=0.;
+
+    std::vector<RoiArchiveSelection> selection;
+    for(const auto& primitive:{circle,ellipse}){
+        RoiRequest create;
+        create.definition=Primitive(source.source,primitive);
+        create.metadata.name=primitive.radius>0.?"slice circle":"slice ellipse";
+        const auto saved=source.service.SetRoi(create);
+        Check(saved.error==RoiError::None && saved.roi.has_value(),"slice ellipse publication failed");
+        const auto read=RoiEvaluator::GetRoi(source.store.GetDataGraph(),saved.roi->revision,source.source);
+        Check(read.error==RoiError::None && read.roi,"saved slice ellipse read failed");
+        const auto& stored=read.roi->GetDefinition().nodes.front().primitive;
+        Check(stored.height==primitive.height && stored.radius==primitive.radius,
+            "formal slice ellipse lost its markers");
+        selection.push_back({saved.roi->revision,"ct"});
+    }
+    const auto archive=RoiService::GetArchiveReader(source.store.GetDataGraph(),selection);
+    Check(archive.error==RoiError::None && archive.reader,"slice ellipse archive failed");
+    Fixture target(source.grid);
+    const auto restored=target.service.LoadArchiveReader(*archive.reader,{{"ct",target.source}});
+    Check(restored.error==RoiError::None && restored.rois.size()==2,"slice ellipse archive restore failed");
+    for(const auto& roi:restored.rois){
+        const bool restoredCircle=roi.metadata.name=="slice circle";
+        Check(restoredCircle || roi.metadata.name=="slice ellipse","unexpected restored shape");
+        const auto& original=restoredCircle?circle:ellipse;
+        const auto& stored=roi.definition.nodes.front().primitive;
+        Check(roi.definition.source==target.source && stored.shape==RoiShape::EllipticCylinder
+            && stored.height==original.height && stored.radius==original.radius
+            && stored.depth==original.depth && stored.localToSource==original.localToSource,
+            "archive round-trip changed slice markers or geometry");
+        Equal("slice archive "+roi.metadata.name,source.Actual(Primitive(source.source,original),source.grid),
+            target.Actual(roi.definition,target.grid));
+    }
+
+    // Equal column lengths with a nonzero dot product must also lose the circle constraint.
+    auto shear=roiIdentityMatrix;
+    shear[1]=.6;
+    shear[5]=.8;
+    const auto checkTransform=[&](const M& matrix,double expectedRadius){
+        const auto request=source.Request(Primitive(source.source,circle),matrix,false);
+        const auto result=source.service.SetOperation(request);
+        Check(result.error==RoiError::None && result.rois.size()==1,"slice circle transform failed");
+        const auto& primitive=result.rois.front().definition.nodes.front().primitive;
+        Check(primitive.shape==RoiShape::EllipticCylinder && primitive.height==circle.height
+            && primitive.radius==expectedRadius && primitive.depth==circle.depth,
+            "affine transform wrote incorrect slice circle markers");
+        const auto expected=matrix[0]*circle.localToSource[0];
+        Check(primitive.localToSource[0]==expected && primitive.localToSource[1]==matrix[1]*circle.localToSource[5],
+            "affine transform lost the analytic frame");
+    };
+    checkTransform(Scale(2.,2.,2.),3.);
+    checkTransform(Scale(1.,1.,2.),1.5);
+    checkTransform(Scale(2.,1.,2.),0.);
+    checkTransform(shear,0.);
+
+    auto spatial=circle;
+    spatial.height=0.;
+    spatial.radius=0.;
+    auto preview=RoiEvaluator::GetPreview(source.store.GetDataGraph(),Primitive(source.source,spatial));
+    Check(preview.error==RoiError::None && preview.roi,"legacy 3D elliptic cylinder was rejected");
+    const auto before=source.store.GetDataGraph().commitId;
+    for(const auto& markers:{std::array<double,2>{0.,1.5},std::array<double,2>{-1.,0.},
+        std::array<double,2>{1.,-1.},std::array<double,2>{1.,std::numeric_limits<double>::infinity()}}){
+        spatial.height=markers[0];
+        spatial.radius=markers[1];
+        RoiRequest invalid;
+        invalid.definition=Primitive(source.source,spatial);
+        invalid.metadata.name="invalid slice markers";
+        Check(source.service.SetRoi(invalid).error==RoiError::InvalidGeometry
+            && source.store.GetDataGraph().commitId==before,"invalid slice ellipse markers were published");
+    }
+    auto unequal=circle;
+    unequal.localToSource[5]=.75;
+    auto skewed=circle;
+    skewed.localToSource[1]=.9;
+    skewed.localToSource[5]=1.2; // Still 1.5 mm long, but no longer orthogonal.
+    auto wrongRadius=circle;
+    wrongRadius.radius=1.25;
+    const std::pair<RoiPrimitive,const char*> invalidCircles[]{
+        {unequal,"unequal circle semiaxes"},{skewed,"skewed circle semiaxes"},
+        {wrongRadius,"circle radius differs from frame"}};
+    for(const auto& invalid:invalidCircles){
+        RoiRequest request;
+        request.definition=Primitive(source.source,invalid.first);
+        request.metadata.name=invalid.second;
+        Check(source.service.SetRoi(request).error==RoiError::InvalidGeometry
+            && source.store.GetDataGraph().commitId==before,invalid.second);
+    }
+    unequal.height=0.;
+    unequal.radius=0.;
+    preview=RoiEvaluator::GetPreview(source.store.GetDataGraph(),Primitive(source.source,unequal));
+    Check(preview.error==RoiError::None && preview.roi,"legitimate spatial ellipse with unequal semiaxes was rejected");
+    Passed("slice-ellipse.persistence-transform");
 }
-int RunRoiTransformTests(){try{G01G02();G03();G04G05();G06();G07();G08();G09();G10();G11();G12();G13G14();G15();G16();G17();G18();Passed("G01-G18.algorithm-api");return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+}
+int RunRoiTransformTests(){try{G01G02();G03();G04G05();G06();G07();G08();G09();G10();G11();G12();G13G14();G15();G16();G17();G18();Passed("G01-G18.algorithm-api");SliceEllipsePersistenceAndTransform();return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

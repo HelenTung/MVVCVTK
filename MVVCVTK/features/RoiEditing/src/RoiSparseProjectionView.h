@@ -5,9 +5,12 @@
 #include <functional>
 #include <memory>
 #include <atomic>
+#include <chrono>
+#include <optional>
 
 class vtkProp;class vtkRenderer;
 namespace RoiSparseProjection {
+inline constexpr vtkIdType denseProjectionFaceCount=500000;
 struct PreparedCaps final {
     std::array<std::shared_ptr<const PlaneCap>,2> planes;
     std::shared_ptr<BufferReservation> projectedBuffers;
@@ -26,6 +29,14 @@ struct CapWork final {
 // Private deterministic worker evidence. Captured on the calling owner thread
 // when a request is made; an empty observer adds no worker callback or state.
 // No installed header, Feature/public API or production scheduler dependency.
+// Deterministic camera-settling evidence. GPU fences always use the real owner context.
+struct ProjectionDemandProbe final {
+    std::size_t settleChecks=0, settleDeferrals=0, transferChecks=0, waitingRenderRequests=0;
+    std::size_t samples=0, asyncReadbacks=0, presentations=0, maximumFaces=0;
+};
+// The caller owns the probe and installs it on the render owner thread only.
+void SetProjectionDemandProbeForTesting(ProjectionDemandProbe*) noexcept;
+void SetProjectionTimeForTesting(std::optional<std::chrono::steady_clock::time_point>);
 void SetCapPreparationObserverForTesting(std::function<void(std::uint64_t,std::uint64_t)>);
 struct CapProjectionLayout final {std::size_t points=0,cells=0,connections=0,offsets=0,bytes=0;};
 // Actual AllocateEstimate array upper bounds, including its one offset
@@ -43,6 +54,9 @@ public:
         const std::array<double,3>& colour,bool visible);
     void SetNotifier(std::function<void()>);
     void SetCapScheduler(std::function<void(CapWork)>);
+    void SetMaskScheduler(std::function<void(CapWork)>);
+    // Post a future owner tick without requesting a main view render.
+    void SetWakeScheduler(std::function<void(std::chrono::steady_clock::time_point)>);
     // Registers an auxiliary draw only in the current open frame. The returned
     // closure owns no Layer/overlay; its snapshot pins the real slice arrays.
     std::function<bool(std::shared_ptr<const void>)> GetAuxiliaryFramePin()const;
@@ -51,6 +65,7 @@ public:
     bool GetHasInput()const noexcept;
     bool GetNeedsRender()const noexcept;
     bool GetCapWaiting()const noexcept;
+    bool GetUsesFeedback()const noexcept;
     static void PollFrames();
 private:
     class Impl;std::shared_ptr<Impl> m_impl;

@@ -6,6 +6,7 @@ add_library(roi_editing STATIC ${roiEditingHeaders} src/RoiEditingHostFeature.cp
     include/Interaction/RoiEditingTheme.h
     src/Interaction/RoiEditingTheme.cpp
     src/Interaction/RoiControlPointWidget.cpp
+    src/RoiSliceControls.h
     src/RoiSparseProjectionGeometry.cpp src/RoiSparseProjectionView.cpp src/RoiVolumeEffect.h src/RoiVolumeEffect.cpp)
 add_library(MVVCVTK::RoiEditing ALIAS roi_editing)
 target_include_directories(roi_editing PUBLIC "$<BUILD_INTERFACE:${roiEditingStage}>"

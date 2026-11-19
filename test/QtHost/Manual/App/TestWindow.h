@@ -158,6 +158,7 @@ public:
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
     // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言；cancelOnly 只跑可见 Cancel 专项。
+    bool RunRoiBottleDragPerf();
     void RunRoiControl3D(const QString& outputDir, bool cancelOnly = false);
     int GetAutomationExitCode() const noexcept { return m_automationExitCode; }
     // 测试钩子：ROI 页面布局矩阵截图（面板宽度 × 窗口尺寸 × 四个页签）。
@@ -267,6 +268,7 @@ private:
     void ConfigureDockTitleButtons(QDockWidget* dock);
     void UpdateMeasurements();
     void QueueObserve();
+    void SyncRoiDraftForm();
     // 每运行时记录/泵/工作流回调；非活动运行时只写自身状态并置脏。
     void WireRuntimeCallbacks(SessionRuntime& runtime);
     void RefreshAlgorithmBusyDialog();
@@ -546,7 +548,9 @@ private:
     bool m_settingsFailureReported = false;
     ResultReport* m_report = nullptr;
     bool m_observeQueued = false;
-    bool m_observeFollowUp = false;
+    bool m_measurementsPending = false;
+    QElapsedTimer m_observeClock;
+    QElapsedTimer m_roiDraftFormClock;
     bool m_visibilityQueued = false;
     // 关闭控制器状态（测试宿主）：Requested→RetryPending→Closed/TimedOut。
     QTimer m_closeRetryTimer;

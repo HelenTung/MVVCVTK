@@ -1,4 +1,6 @@
 #pragma once
+#include <initializer_list>
+#include <set>
 #include <set>
 #include <vtkCellArrayIterator.h>
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseMaskStroke.h"
@@ -213,6 +215,96 @@ inline void TestSparseProjectionMask(){
     require(projected(crossing,.25,.25) && projected(crossing,2.5,.25) && !projected(crossing,1.5,.25) && projected(crossing,1.5,1.5),"face preparation did not preserve crossing-ring parity");
 }
 
+// Drive owner polling independently of rendering. Cap tests keep their
+// scheduler under explicit control and stop once only cap work is pending.
+inline void FinishProjectionFrames(
+    std::initializer_list<std::pair<vtkRenderWindow*,RoiSparseProjection::Layer*>> layers)
+{
+    using namespace RoiSparseProjection;
+    const auto pending=[](const auto& entry){return entry.second->GetPending() && !entry.second->GetCapWaiting();};
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(std::any_of(layers.begin(),layers.end(),pending) && std::chrono::steady_clock::now()<until){
+        Layer::PollFrames();
+        std::set<vtkRenderWindow*> render;
+        for(const auto& entry:layers)if(entry.second->GetNeedsRender())render.insert(entry.first);
+        for(auto* window:render)window->Render();
+        std::this_thread::yield();
+    }
+}
+
+inline void TestSparseProjectionRenderDemand()
+{
+    using namespace RoiSparseProjection;
+    using namespace std::chrono_literals;
+    const auto require=[](bool condition,const char* text){if(!condition)throw std::runtime_error(text);};
+    struct ResetClock{~ResetClock(){SetProjectionTimeForTesting(std::nullopt);}} reset;
+    const auto now=std::chrono::steady_clock::now();
+    SetProjectionTimeForTesting(now);
+    vtkNew<vtkRenderer> renderer;
+    vtkNew<vtkRenderWindow> window;
+    window->SetOffScreenRendering(1);window->SetShowWindow(false);window->SetSize(128,96);window->AddRenderer(renderer);
+    auto* camera=renderer->GetActiveCamera();
+    camera->SetPosition(0,0,8);camera->SetFocalPoint(0,0,0);camera->SetParallelProjection(true);camera->SetParallelScale(2);
+    camera->SetClippingRange(.1,20);
+    GeometryBuilder builder({},{},{},{});
+    builder.AddQuad({{{-1,-1,0},{1,-1,0},{1,1,0},{-1,1,0}}});
+    const auto base=builder.Finish(false,true);
+    auto dense=std::make_shared<Geometry>(*base);
+    vtkNew<vtkPolyData> surface;surface->ShallowCopy(base->surface);
+    vtkNew<vtkCellArray> cells;cells->DeepCopy(surface->GetPolys());
+    const vtkIdType degenerate[]{0,0,0};
+    for(int i=0;i<500000;++i)cells->InsertNextCell(3,degenerate);
+    surface->SetPolys(cells);dense->surface=surface;
+    Layer layer;
+    std::optional<CapWork> maskWork;
+    std::vector<std::chrono::steady_clock::time_point> wakes;
+    layer.SetMaskScheduler([&](CapWork job){
+        require(!maskWork,"more than one current sample submitted");
+        maskWork=std::move(job);
+    });
+    layer.SetWakeScheduler([&](auto deadline){wakes.push_back(deadline);});
+    renderer->AddViewProp(layer.GetOwnedProp());
+    layer.Bind(renderer);
+    layer.SetInput(dense,roiIdentityMatrix,{1,.7,.15},true);
+    window->Render();
+    require(layer.GetUsesFeedback() && !layer.GetNeedsRender() && !maskWork
+        && !wakes.empty() && wakes.back()==now+80ms,"initial settle scheduled a display frame or no owner deadline");
+
+    // A newer pose replaces the settle deadline. An older wake observes
+    // the new deadline and never asks the renderer to replay the mesh.
+    SetProjectionTimeForTesting(now+40ms);camera->Azimuth(10);window->Render();
+    SetProjectionTimeForTesting(now+80ms);Layer::PollFrames();
+    require(!layer.GetNeedsRender() && !maskWork && wakes.back()==now+120ms,"old wake rendered an unsettled camera");
+    SetProjectionTimeForTesting(now+120ms);Layer::PollFrames();
+    int requestedFrames=0;
+    const auto renderRequested=[&]{
+        if(layer.GetNeedsRender()){++requestedFrames;window->Render();}
+    };
+    renderRequested();
+    require(requestedFrames==1 && !layer.GetNeedsRender() && !maskWork,"sample did not enter GPU-only wait");
+    const auto until=std::chrono::steady_clock::now()+10s;
+    auto* context=vtkOpenGLRenderWindow::SafeDownCast(window);
+    while(!maskWork && std::chrono::steady_clock::now()<until){
+        context->MakeCurrent();Layer::PollFrames();
+        require(context->IsCurrent(),"owner PBO poll failed to restore the current context");
+        renderRequested();
+        require(requestedFrames==1,"GPU polling requested another 3D frame");
+        std::this_thread::yield();
+    }
+    require(maskWork.has_value() && !layer.GetNeedsRender() && layer.GetUsesFeedback(),"mask worker wait requested a 3D frame");
+    auto prepared=maskWork->prepare({});
+    maskWork->publish(std::move(prepared),RoiError::None);
+    require(layer.GetNeedsRender() && !layer.GetUsesFeedback(),"accepted bitmap did not request presentation");
+    renderRequested();
+    while(layer.GetPending() && std::chrono::steady_clock::now()<until){
+        Layer::PollFrames();renderRequested();
+    }
+    require(!layer.GetPending() && layer.GetError()==RoiError::None && requestedFrames==2 && !layer.GetNeedsRender(),
+        "quiet pose must request one sampling frame and one presentation frame");
+    layer.Unbind();
+    window->Finalize();Layer::PollFrames();
+}
+
 inline void TestSparseProjectionFrames(const DataSnapshot& source,std::shared_ptr<const void> readers,
     const std::function<bool()>& readerHeld={}){
     using namespace RoiSparseProjection;
@@ -222,14 +314,18 @@ inline void TestSparseProjectionFrames(const DataSnapshot& source,std::shared_pt
     GeometryBuilder builder({},source,readers,{});for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){std::array<RoiSparse::Point,4> quad{};for(int k=0;k<4;++k){quad[k][axis]=side?2.5:.5;quad[k][(axis+1)%3]=(k==1 || k==2)?2.5:.5;quad[k][(axis+2)%3]=k>=2?2.5:.5;}if(!side)std::swap(quad[1],quad[3]);builder.AddQuad(quad);}
     auto geometry=builder.Finish(false);std::weak_ptr<const void> weakReaders=readers;readers.reset();
     Layer layer;renderer->AddViewProp(layer.GetOwnedProp());layer.Bind(renderer);unsigned notifications=0;layer.SetNotifier([&]{++notifications;});layer.SetInput(geometry,roiIdentityMatrix,{1,.7,.15},true);
-    const auto finish=[&]{const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(layer.GetPending() && std::chrono::steady_clock::now()<deadline){Layer::PollFrames();std::this_thread::yield();}require(!layer.GetPending() && layer.GetError()==RoiError::None,"2D overlay did not complete its actual frame");};
+    const auto finish=[&]{FinishProjectionFrames({{window,&layer}});require(!layer.GetPending() && layer.GetError()==RoiError::None,"2D overlay did not complete its actual frame");};
     require(layer.GetPending(),"CPU face installation falsely reported Displayed");window->Render();finish();require(notifications>0,"frame completion did not notify owner before state query");
     auto* actor=vtkTexturedActor2D::SafeDownCast(layer.GetOwnedProp());require(actor && actor->GetTexture(),"stock ROI texture actor missing");auto* image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));require(image && image->GetDimensions()[0]==128,"actual frame did not install image");
     auto* stats=image->GetFieldData()->GetArray("RoiSparseProjectionStats");require(stats && stats->GetComponent(0,2)>0,"actual projected boundary absent");const double builds=stats->GetComponent(0,3);const auto imageTime=image->GetMTime();
     auto* gl=vtkOpenGLRenderWindow::SafeDownCast(window);require(gl && gl->IsCurrent(),"offscreen work did not restore main context");
     window->Render();finish();require(actor->GetTexture()->GetInputDataObject(0,0)==image && image->GetMTime()==imageTime && stats->GetComponent(0,3)==builds,"static frame rebuilt/mutated installed snapshot");
     window->SetSize(160,96);window->Render();finish();image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));require(image && image->GetDimensions()[0]==160 && image->GetDimensions()[1]==96 && gl->IsCurrent(),"resize used stale target or failed main-context restore");
-    window->SwapBuffersOff();layer.SetInput(geometry,roiIdentityMatrix,{.9,.7,.15},true);window->Render();window->WaitForCompletion();Layer::PollFrames();require(layer.GetPending() && layer.GetError()==RoiError::None,"candidate back-buffer frame falsely reported visible completion");window->SwapBuffersOn();window->Render();finish();
+    window->SwapBuffersOff();layer.SetInput(geometry,roiIdentityMatrix,{.9,.7,.15},true);window->Render();
+    const auto candidateDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(!actor->GetVisibility() && layer.GetPending() && std::chrono::steady_clock::now()<candidateDeadline)Layer::PollFrames();
+    require(actor->GetVisibility(),"candidate bitmap did not reach presentation");
+    window->Render();window->WaitForCompletion();Layer::PollFrames();require(layer.GetPending() && layer.GetError()==RoiError::None,"candidate back-buffer frame falsely reported visible completion");window->SwapBuffersOn();window->Render();finish();
     vtkNew<vtkCallbackCommand> changeCamera;changeCamera->SetClientData(camera);changeCamera->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{static_cast<vtkCamera*>(client)->Azimuth(.5);});
     const auto cameraTag=window->AddObserver(vtkCommand::EndEvent,changeCamera,1);window->Render();window->RemoveObserver(cameraTag);window->WaitForCompletion();Layer::PollFrames();require(layer.GetPending(),"late old-camera completion accepted a newer pose");window->Render();finish();
     const auto notified=notifications;layer.SetInput(geometry,roiIdentityMatrix,{std::numeric_limits<double>::quiet_NaN(),.7,.15},true);window->Render();require(layer.GetError()==RoiError::InvalidGeometry && !layer.GetPending() && notifications>notified && gl->IsCurrent(),"projection failure crossed VTK boundary or lacked state/context recovery");
@@ -256,7 +352,8 @@ inline void TestSparseProjectionViews(){
         Layer left,right,other;for(auto* layer:{&left,&right}){a->AddViewProp(layer->GetOwnedProp());layer->Bind(a);}b->AddViewProp(other.GetOwnedProp());other.Bind(b);
         auto shifted=roiIdentityMatrix;shifted[3]=2;
         left.SetInput(geometry,roiIdentityMatrix,{1,0,0},true);right.SetInput(geometry,shifted,{0,1,0},true);other.SetInput(geometry,roiIdentityMatrix,{0,0,1},true);
-        const auto finish=[&]{const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while((left.GetPending()||right.GetPending()||other.GetPending()) && std::chrono::steady_clock::now()<until){Layer::PollFrames();std::this_thread::yield();}require(!left.GetPending() && !right.GetPending() && !other.GetPending() && left.GetError()==RoiError::None && right.GetError()==RoiError::None && other.GetError()==RoiError::None,"multi-ROI/view frame failed");};
+        vtkRenderWindow* rightWindow=first;
+        const auto finish=[&]{FinishProjectionFrames({{first,&left},{rightWindow,&right},{second,&other}});require(!left.GetPending() && !right.GetPending() && !other.GetPending() && left.GetError()==RoiError::None && right.GetError()==RoiError::None && other.GetError()==RoiError::None,"multi-ROI/view frame failed");};
         first->Render();second->Render();finish();
         const auto image=[](Layer& layer){auto* actor=vtkTexturedActor2D::SafeDownCast(layer.GetOwnedProp());return vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));};
         vtkSmartPointer<vtkImageData> oldLeft=image(left),oldRight=image(right),oldOther=image(other);require(oldLeft && oldRight && oldOther && oldLeft!=oldRight && oldLeft!=oldOther,"ROI images aliased shared target storage");
@@ -265,7 +362,7 @@ inline void TestSparseProjectionViews(){
         second->SetSize(112,72);b->GetActiveCamera()->Azimuth(.5);second->Render();finish();require(image(left)==oldLeft && image(right)==oldRight && oldLeft->GetMTime()==leftTime && oldRight->GetMTime()==rightTime,"one view update mutated other view/old snapshot");
         left.SetInput(geometry,roiIdentityMatrix,{1,0,0},false);first->Render();finish();require(!left.GetOwnedProp()->GetVisibility() && right.GetOwnedProp()->GetVisibility() && image(right)==oldRight,"hiding one ROI changed another result");
         // Replace a binding with a distinct live context, preserving old image.
-        a->RemoveViewProp(right.GetOwnedProp());right.Unbind();b->AddViewProp(right.GetOwnedProp());right.Bind(b);right.SetInput(geometry,shifted,{0,1,0},true);second->Render();finish();require(image(right)!=oldRight && oldRight->GetMTime()==rightTime,"renderer replacement reused context-bound result or mutated retired image");
+        a->RemoveViewProp(right.GetOwnedProp());right.Unbind();b->AddViewProp(right.GetOwnedProp());right.Bind(b);rightWindow=second;right.SetInput(geometry,shifted,{0,1,0},true);second->Render();finish();require(image(right)!=oldRight && oldRight->GetMTime()==rightTime,"renderer replacement reused context-bound result or mutated retired image");
         for(auto* layer:{&left,&right,&other}){a->RemoveViewProp(layer->GetOwnedProp());b->RemoveViewProp(layer->GetOwnedProp());layer->SetInput({},roiIdentityMatrix,{1,1,1},false);layer->Unbind();}
         first->Finalize();second->Finalize();Layer::PollFrames();
     }
@@ -283,7 +380,7 @@ inline void TestSparseProjectionViewport(){
     GeometryBuilder builder({},{},{},{});builder.AddQuad({{{-1,-1,0},{1,-1,0},{1,1,0},{-1,1,0}}});const auto geometry=builder.Finish(false,true);
     Layer a,b;left->AddViewProp(a.GetOwnedProp());right->AddViewProp(b.GetOwnedProp());a.Bind(left);b.Bind(right);a.SetInput(geometry,roiIdentityMatrix,{1,0,0},true);b.SetInput(geometry,roiIdentityMatrix,{0,1,0},true);
     for(int resize=0;resize<2;++resize){
-        if(resize)window->SetSize(248,136);window->Render();window->WaitForCompletion();Layer::PollFrames();require(!a.GetPending() && !b.GetPending() && a.GetError()==RoiError::None && b.GetError()==RoiError::None,"subviewport did not complete its actual frame");
+        if(resize)window->SetSize(248,136);window->Render();FinishProjectionFrames({{window,&a},{window,&b}});require(!a.GetPending() && !b.GetPending() && a.GetError()==RoiError::None && b.GetError()==RoiError::None,"subviewport did not complete its actual frame");
         std::unique_ptr<unsigned char[]> actual(window->GetRGBACharPixelData(0,0,window->GetSize()[0]-1,window->GetSize()[1]-1,0));require(bool(actual),"subviewport RGBA readback failed");
         for(const auto& entry:{std::make_pair(left.GetPointer(),&a),std::make_pair(right.GetPointer(),&b)}){
             int width=0,height=0,x=0,y=0;entry.first->GetTiledSizeAndOrigin(&width,&height,&x,&y);auto* actor=vtkTexturedActor2D::SafeDownCast(entry.second->GetOwnedProp());auto* image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));require(image && image->GetDimensions()[0]==width && image->GetDimensions()[1]==height,"subviewport bitmap dimensions incorrect");

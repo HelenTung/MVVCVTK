@@ -357,9 +357,10 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         const auto shape=m_fields.find("shape");
         const auto selected=shape==m_fields.end()?QString("Box"):shape->second->GetValue().toString();
         const bool affine=selected=="Box" || selected=="Ellipsoid";
-        if(key=="boxToSource" || key=="sizeMM" || key=="direction3D")return affine;
+        if(key=="boxToSource" || key=="direction3D")return affine;
+        if(key=="sizeMM")return affine || selected=="EllipticCylinder";
         if(key=="radius")return selected=="Sphere" || selected=="Cylinder" || selected=="Cone" || selected=="Brush";
-        if(key=="axis")return selected=="Cylinder" || selected=="Cone" || selected=="HalfSpace";
+        if(key=="axis")return selected=="Cylinder" || selected=="Cone" || selected=="HalfSpace" || selected=="EllipticCylinder";
         if(key=="height")return selected=="Cylinder" || selected=="Cone";
         if(key=="roundedSizeMM" || key=="cornerRadiusMM")return selected=="RoundedRectangle";
         if(key=="centerMM")return selected!="RoundedRectangle";

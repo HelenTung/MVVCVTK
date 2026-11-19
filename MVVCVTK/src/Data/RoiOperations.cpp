@@ -417,7 +417,22 @@ RoiDefinition TransformAnalytic(const RoiDefinition& input,const ImageGrid3DPayl
         if(node.kind!=RoiNodeKind::Primitive)continue;auto& p=node.primitive;
         Require(p.shape!=RoiShape::MaskReference && p.shape!=RoiShape::VoxelSet,RoiError::UnsupportedRoi,"Voxel ROI transforms require explicit resampling.");
         if(p.shape==RoiShape::Sphere){Matrix sphere=roiIdentityMatrix;for(int a=0;a<3;++a){sphere[a*4+a]=p.radius;sphere[a*4+3]=p.origin[a];}p={};p.shape=RoiShape::Ellipsoid;p.localToSource=Multiply(matrix,sphere);}
-        else if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder || p.shape==RoiShape::Contour)p.localToSource=Multiply(matrix,p.localToSource);
+        else if(p.shape==RoiShape::EllipticCylinder){
+            p.localToSource=Multiply(matrix,p.localToSource);
+            if(p.height>0. && p.radius>0.){
+                const auto& frame=p.localToSource;
+                Point x{frame[0],frame[4],frame[8]},y{frame[1],frame[5],frame[9]};
+                const auto rx=std::hypot(x[0],x[1],x[2]),ry=std::hypot(y[0],y[1],y[2]);
+                constexpr double tolerance=1e-9;
+                p.radius=0.;
+                if(std::isfinite(rx) && std::isfinite(ry) && rx>0. && ry>0.
+                    && std::abs(rx-ry)<=tolerance*std::max(rx,ry)){
+                    for(int a=0;a<3;++a){x[a]/=rx;y[a]/=ry;}
+                    if(std::abs(Dot(x,y))<=tolerance)p.radius=rx+(ry-rx)*.5;
+                }
+            }
+        }
+        else if(p.shape==RoiShape::Box || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::Contour)p.localToSource=Multiply(matrix,p.localToSource);
         else if(p.shape==RoiShape::HalfSpace){const auto normal=p.normal;p.origin=Transform(matrix,p.origin);for(int r=0;r<3;++r)p.normal[r]=inverse[r]*normal[0]+inverse[4+r]*normal[1]+inverse[8+r]*normal[2];}
         else if(p.shape==RoiShape::ProjectedContour){const double before=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);p.sourceToView=Multiply(p.sourceToView,inverse);const double after=std::hypot(p.sourceToView[8],p.sourceToView[9],p.sourceToView[10]);p.depth[0]*=before/after;p.depth[1]*=before/after;}
         else if(reencode && p.shape==RoiShape::Cylinder){const auto frame=CylinderFrame(p.origin,p.normal,p.radius,p.height);p={};p.shape=RoiShape::EllipticCylinder;p.localToSource=Multiply(matrix,frame);p.depth={-1,1};}

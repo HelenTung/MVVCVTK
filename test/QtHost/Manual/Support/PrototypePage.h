@@ -203,8 +203,13 @@ public:
     bool ApplyReadOnlyModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
+    void ApplyRoiPickedSeed(const QJsonObject& state);
+    void ApplyRoiDraftGeometry(const QJsonObject& geometry, const QString& correctedField = QString());
+    void ApplyRoiBrushRadius(const QJsonValue& radius);
+    void LeaveRoiSession();
     // 场景树选中投影：顶部“当前选中”与编辑目标行只读显示，不写对象身份。
     void SetRoiSelection(const QString& name, const QString& ref, int count);
+    void OpenRoiTargetForEdit(QString ref);
     // 裁切页同源投影入口：72 从统一 SelectionContext/树胶水调用，参数栏不内嵌场景树。
     void SetCropSelection(const QString& name, const QString& ref, int count);
     // 零件分割页：优先用 HostRenderViewState.autoIsoThreshold 填 part-threshold；
@@ -440,8 +445,14 @@ private:
     bool m_roiOperationPending = false;
     // 当前选中的视图编辑工具（模块动作名）；空表示未进入绘制/控制点编辑。
     QString m_roiTool;
+    std::optional<double> m_roiObservedBrushRadius;
+    bool m_roiSessionDeparted = false;
     // 工具在新建页签建立、尚未提交的草稿；保存时直接 Commit，不再重复 Begin。
     bool m_roiToolDraft = false;
+    bool m_roiShapePending = false;
+    QString m_roiPickedSeedRevision;
+    QJsonObject m_roiDraftGeometry;
+    QSet<QString> m_roiRejectedFields;
     // 页面自己维护草稿是否打开：观察状态可能滞后，工具入口不能依赖它。
     bool m_roiDraftOpen = false;
     // 用户主动取消勾选的形状/工具：归一化不得把它自动勾回。
@@ -449,6 +460,9 @@ private:
     // 运算页输出方式：只有用户显式选过才沿用；否则运算默认新建，避免把输入对象当更新目标。
     bool m_roiOutputExplicit = false;
     void SetRoiTool(const QString& tool);
+    void StartRoiShapeDraft();
+    void ApplyRoiDraftField(const ProtoField& field);
+    bool FlushRoiDraftFields();
     void EndRoiTool();
     void SyncRoiToolField();
     void ApplyRoiBrushParameters();
@@ -468,7 +482,7 @@ private:
     void CommitRoiOperation(const QString& resultName, quint64 operationSerial, quint64 formSerial);
     // 仅当 operationSerial 仍是当前运算代际时清 pending；返回 false 表示已有新运算接管。
     bool EndRoiOperation(quint64 operationSerial);
-    bool RunRoiOperation();
+    bool RunRoiOperation(bool previewOnly = false);
     // 区域显示：把“显示”页签的体渲染/边界设置下发到 SetPresentation。
     void SendRoiPresentation();
     void SyncRoiExpression();
@@ -566,7 +580,6 @@ private:
     // 参数收集发现契约不符（如方向矩阵维度或数值非法）时阻止本次提交，不能静默丢弃字段后继续发送。
     mutable bool m_collectInvalid = false;
     // ROI 保存的短时重复触发去重（定位重复 Begin）。
-    qint64 m_lastRoiSaveMs = 0;
     // 零件编辑：只有候选就绪后才允许应用修改。
     bool m_partPreviewReady = false;
     void InvalidateCropStage();
@@ -642,7 +655,7 @@ private:
     void FillPoseCenter();
     void SendFooter(const ProtoFooter& button);
     void SendAction(const QString& action, bool business, const QJsonObject& extra = {});
-    QJsonObject Collect(const QString& action, bool visibleOnly) const;
+    QJsonObject Collect(const QString& action, bool visibleOnly, const QString& onlyField = {}) const;
     // 把手动灰度/阈值同步到面板草稿；预览等旁路请求从面板取参，不能只留在页内。
     void SyncSurfaceParametersToPanel();
     bool IsFieldActive(const ProtoField& field) const;

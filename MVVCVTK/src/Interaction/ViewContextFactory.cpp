@@ -1062,7 +1062,11 @@ void StdViewContext::BuildInteractionEvent(
     event.keySym = interactor->GetKeySym()
         ? interactor->GetKeySym()
         : "";
-    if(!m_injectedEvent)event.isAutoRepeat=interactor->GetRepeatCount()!=0;
+    // Qt includes the first key press in its key event count. Track pressed
+    // keys below and keep VTK's repeat value for pointer double-clicks.
+    if(!m_injectedEvent && eventKind!=InteractionEventKind::KeyPress
+        && eventKind!=InteractionEventKind::KeyRelease && eventKind!=InteractionEventKind::TextInput)
+        event.isAutoRepeat=interactor->GetRepeatCount()!=0;
     event.vizMode = m_currentMode;
     event.toolMode = m_toolMode;
 }

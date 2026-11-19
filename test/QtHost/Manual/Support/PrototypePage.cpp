@@ -1628,6 +1628,12 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     AddSeedRow(fieldId, body, hidden, split);
                 });
             }
+            if(field.id=="roi-grow-seeds" || field.id=="roi-crack-seeds"){
+                auto* pick=new QPushButton(QStringLiteral("在视窗点选种子"),holder);
+                pick->setObjectName(field.id+QStringLiteral("-pick"));
+                holder->layout()->addWidget(pick);
+                connect(pick,&QPushButton::clicked,this,[this]{SetRoiTool("PickSeed");});
+            }
         } else if (field.type == "vector") {
             auto* holder = new QWidget(row);
             holder->setMinimumWidth(0);
@@ -1720,8 +1726,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     for (auto& widgets : m_fields) {
                         if (widgets.fieldId != "roi-rounded-size"
                             || index >= widgets.vector.size()) continue;
-                        const QSignalBlocker blocker(widgets.vector[index]);
-                        widgets.vector[index]->setText(edit->text());
+                        { const QSignalBlocker blocker(widgets.vector[index]);
+                          widgets.vector[index]->setText(edit->text()); }
                         m_userEdited.insert(QStringLiteral("roi-rounded-size"));
                         m_dirtyFields.insert(QStringLiteral("roi-rounded-size"));
                         QMetaObject::invokeMethod(widgets.vector[index], "editingFinished");
@@ -1748,8 +1754,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 ClearGuardStatus(QStringLiteral("圆角半径必须为有限数值。"));
                 for (auto& widgets : m_fields) {
                     if (widgets.fieldId != "roi-corner-radius" || !widgets.text) continue;
-                    const QSignalBlocker blocker(widgets.text);
-                    widgets.text->setText(radiusEdit->text());
+                    { const QSignalBlocker blocker(widgets.text);
+                      widgets.text->setText(radiusEdit->text()); }
                     m_userEdited.insert(QStringLiteral("roi-corner-radius"));
                     m_dirtyFields.insert(QStringLiteral("roi-corner-radius"));
                     QMetaObject::invokeMethod(widgets.text, "editingFinished");
@@ -2401,9 +2407,13 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
     }
     if (field.type == "vector") {
         const auto values = value.toArray();
+        const bool exactSliceCenter=field.id=="roi-center" && m_roiDraftGeometry.value("isSliceEllipse").toBool();
         for (int index = 0; index < widgets.vector.size(); ++index) {
-            widgets.vector[index]->setText(values.at(index).isDouble()
-                ? FormatFieldNumber(values[index].toDouble(), field.isIntegerValue) : values.at(index).toString());
+            const auto component=values.at(index);
+            const auto textValue=component.isDouble()
+                ? (exactSliceCenter?FormatExactNumber(component.toDouble()):FormatFieldNumber(component.toDouble(),field.isIntegerValue))
+                : component.toString();
+            widgets.vector[index]->setText(textValue);
             // 固定 384 面板：向量输入不按文本最小宽撑开；完整值放 tooltip。
             const auto text = widgets.vector[index]->text();
             widgets.vector[index]->setMinimumWidth(0);
@@ -2574,7 +2584,9 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // 图册要求控件可切换但后端尚未提供对应能力时，明确说明而不是静默吞掉。
     if (field.bindKind == "unsupported" && !field.disabledReason.isEmpty()) SetStatus(field.disabledReason, true);
     if (m_spec.id == "surface") SyncSurfaceParametersToPanel();
-    if (field.applyOnChange) ApplyField(field, true);
+    if (m_spec.id == "roi" && field.bindAction == "SetDraft" && m_roiDraftOpen)
+        ApplyRoiDraftField(field);
+    else if (field.applyOnChange) ApplyField(field, true);
     // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
     if (m_spec.id == "roi") {
         if (field.id == "roi-tier") {
@@ -2613,6 +2625,8 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             || field.id == "roi-operand-a" || field.id == "roi-operand-b"
             || field.id == "roi-expression") {
             SyncRoiExpression();
+        } else if (field.id == "roi-shape") {
+            StartRoiShapeDraft();
         } else if (field.id == "roi-tool") {
             SetRoiTool(m_values.value(field.id).toString());
         } else if (field.id == "roi-brush-radius" || field.id == "roi-brush-erase") {
@@ -2682,6 +2696,8 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             else if (field.bindKind == "boolAction" && !field.bindAction.isEmpty())
                 SendAction(field.bindAction, false, field.bindConstant.toString().isEmpty()
                     ? QJsonObject{} : QJsonObject{{"viewScope", field.bindConstant.toString()}});
+            else if (m_spec.id == "roi" && field.bindAction == "SetDraft" && m_roiDraftOpen)
+                ApplyRoiDraftField(field);
             else if (field.applyOnChange) ApplyField(field, true);
             if (m_spec.id == "roi" && field.id == "roi-brush-erase"
                 && (m_roiTool == "DrawBrush2D" || m_roiTool == "DrawBrush3D"))
@@ -2853,8 +2869,7 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             if (field.bindKind == "hostReport") return;
             // 编辑目标行：编辑打开树上当前选中对象；派生切到共用运算入口。
             if (field.bindKind == "roiTargetEdit") {
-                if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要编辑的 ROI。", true); return; }
-                SendRoiEdit(m_selectedRoiRef);
+                OpenRoiTargetForEdit(m_selectedRoiRef);
                 return;
             }
             if (field.bindKind == "roiTargetDerive") {
@@ -3687,7 +3702,7 @@ void PrototypePage::UpdateFooterState()
             // 只有创建模式允许无形状；编辑态取消勾选会恢复目标形状，保存修改不受影响。
             const bool creating = m_values.value("roi-task").toString("create") == "create";
             const bool hasShape = !m_values.value("roi-shape").toString().isEmpty();
-            const bool enabled = !creating || hasShape;
+            const bool enabled = !m_roiShapePending && (!creating || hasShape || m_roiToolDraft);
             item->setEnabled(enabled);
             item->setToolTip(enabled ? QString() : QStringLiteral("请选择形状。"));
         }
@@ -4902,60 +4917,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             }
         }
     }
-    // ROI 保存：Begin 是异步接纳，必须等草稿建立后再 Commit；
-    // 不能用无等待的同步 sequence，否则 Commit 会被“没有草稿”拒绝。
-    if (button.id == "roi-save" && m_panel) {
-        // 同一保存动作在短时间内的重复触发只处理一次（定位/屏蔽重复 Begin）。
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (now - m_lastRoiSaveMs < 600) {
-            std::cout<<"ROI_SAVE_DEDUPE delta="<<(now - m_lastRoiSaveMs)<<'\n';
-            return;
-        }
-        m_lastRoiSaveMs = now;
-        // 视图工具会先建立草稿；此时保存只提交现有草稿，不再重复 Begin。
-        if (m_roiToolDraft) {
-            std::cout<<"ROI_SAVE_COMMIT_EXISTING_DRAFT"<<'\n';
-            m_roiToolDraft = false;
-            m_roiDraftOpen = false;
-            m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}});
-            return;
-        }
-        auto params = Collect("SetDraft", true);
-        // 首次保存缺少方向矩阵时按源方向补单位阵：适配层后续回填的也是这一默认，
-        // 避免整卷首帧因 direction3D 为 null 与后续保存行为不一致。
-        if (params["direction3D"].isNull())
-            params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-        std::cout<<"ROI_SAVE_CHECK invalid="<<(m_collectInvalid ? 1 : 0)
-                 <<" shape="<<params.value("shape").toString().toStdString()
-                 <<" mask="<<params.value("mask").toString().toStdString()<<'\n';
-        if (m_collectInvalid) {
-            std::cout<<"ROI_SAVE_BLOCKED collect-invalid"<<'\n';
-            return;
-        }
-        std::cout<<"ROI_SAVE_ENTER shape="<<params.value("shape").toString().toStdString()
-                 <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
-        try {
-            m_panel->SetParameters("SetDraft", params);
-            params = m_panel->GetActionParameters("SetDraft");
-            std::cout<<"ROI_SAVE_ROUNDTRIP params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
-            // Begin 同步建立草稿；以完成回执为事件立即提交，不再固定等待 1200 ms。
-            QPointer<PrototypePage> self(this);
-            m_panel->SendAction("Begin", params, [self](const QString& status, const QJsonObject& result) {
-                if (!self || !self->m_panel) return;
-                if (status != "Succeeded") {
-                    const auto message = result.value("message").toString();
-                    self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
-                    return;
-                }
-                try { self->m_panel->SendAction("Commit", {}); }
-                catch (const std::exception& error) { self->SetStatus(QString::fromUtf8(error.what()), true); }
-            });
-        } catch (const std::exception& error) {
-            SetStatus(QString::fromUtf8(error.what()), true);
-            return;
-        }
-        return;
-    }
+    if (button.id == "roi-save" && m_panel) { SaveRoiDraft(); return; }
     // 表面测定：选区 ROI 的结果是完整表面上的选片（selectedAreaMM2/selectionMesh），
     // 选中 ROI 后单独显示选区摘要；网格点数仍是完整表面点数。
     if (button.id == "surface-run" && m_panel) {
@@ -5072,7 +5034,7 @@ void PrototypePage::SyncSurfaceParametersToPanel()
         // 参数尚未合法时不阻塞输入，页脚提交仍会做完整校验。
     }
 }
-QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) const
+QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, const QString& onlyField) const
 {
     QJsonObject params;
     m_collectInvalid = false;
@@ -5083,6 +5045,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
         for (const auto& spec : group.fields) {
             // bindAction 可写 "Ring|Combined"，同一字段参与多模式提交。
             if (!spec.bindAction.split('|').contains(action)) continue;
+            if (!onlyField.isEmpty() && spec.id!=onlyField) continue;
             const FieldWidgets* widgets = nullptr;
             for (const auto& candidate : m_fields) if (candidate.fieldId == spec.id) { widgets = &candidate; break; }
             if (!widgets) continue;
@@ -5094,7 +5057,17 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                     || spec.id == "roi-rounded-size" || spec.id == "roi-corner-radius");
             if (visibleOnly && !forceInclude
                 && (!widgets->row || !widgets->row->isVisible())) continue;
-            const auto value = FieldValue(spec, *widgets);
+            auto value = FieldValue(spec, *widgets);
+            if (!onlyField.isEmpty() && spec.type=="vector") {
+                auto edited=value.toArray();
+                const auto previous=GetPath(params,spec.bindPath).toArray();
+                if(edited.size()==previous.size()){
+                    for(int i=0;i<edited.size();++i)
+                        if(previous[i].isDouble() && FormatFieldNumber(previous[i].toDouble(),spec.isIntegerValue)==widgets->vector[i]->text())
+                            edited[i]=previous.at(i);
+                    value=edited;
+                }
+            }
             if (spec.bindKind == "partTarget") {
                 const auto binding = value.toObject();
                 if (!binding.isEmpty()) PutPath(params, spec.bindPath, binding);
@@ -5214,7 +5187,10 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
                 || spec.bindKind == "ratio" || spec.bindKind == "presenceNumber") {
                 double number = 0.0;
                 if (value.isDouble()) number = value.toDouble();
-                else if (!ToNumber(value.toString(), number)) continue;
+                else if (!ToNumber(value.toString(), number)) {
+                    if(!onlyField.isEmpty())m_collectInvalid=true;
+                    continue;
+                }
                 PutPath(params, spec.bindPath, QJsonValue(number));
                 continue;
             }
@@ -5322,7 +5298,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
     // ROI 特殊形状：适配层（RoiTest.cpp GetRoiPrimitive）要求平面矩阵/深度/路径字段，
     // 由中心+轴/法向与当前体素几何推导；投影轮廓需要相机矩阵，当前宿主不提供，明确拒绝。
     if (m_spec.id == "roi"
-        && (action == "SetDraft" || action == "Begin" || action == "Commit")) {
+        && onlyField.isEmpty() && (action == "SetDraft" || action == "Begin" || action == "Commit")) {
         // ROI 的几何校验由下方按形状完成；隐藏/残留的通用矩阵字段不再参与判定，
         // 否则会拦住掩膜引用等不依赖这些矩阵的形状。
         m_collectInvalid = false;
@@ -5379,7 +5355,8 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly) cons
             const double scaleU = size.size() == 3 && size[0].isDouble() ? std::max(0.01, size[0].toDouble() * 0.5) : 1.0;
             const double scaleV = size.size() == 3 && size[1].isDouble() ? std::max(0.01, size[1].toDouble() * 0.5) : 1.0;
             params["planeToSource"] = planeMatrix(scaleU, scaleV, center);
-            params["depthMM"] = depth;
+            params["depthMM"] = size.size()==3 && size[2].toDouble()>0.0
+                ? QJsonArray{-size[2].toDouble()*.5,size[2].toDouble()*.5}:depth;
         } else if (shape == "Contour" || shape == "ProjectedContour") {
             if (shape == "ProjectedContour") {
                 // 投影轮廓需要当前三维视图的相机矩阵：sourceToView 与 viewToClip 由工作台从
@@ -5634,55 +5611,347 @@ void PrototypePage::ResetRoiSession()
     SyncRoiToolField();
     UpdateFooterState();
 }
-void PrototypePage::SetRoiTool(const QString& tool)
+void PrototypePage::ApplyRoiPickedSeed(const QJsonObject& state)
 {
-    if (!m_panel || m_spec.id != "roi") return;
-    const auto selected = (tool.isEmpty() || tool == "None") ? QString() : tool;
-    // 创建态无形状时不得启动绘制/编辑工具：否则 SetDraft 会带空形状提交。
-    if (!selected.isEmpty() && m_values.value("roi-task").toString("create") == "create"
-        && m_values.value("roi-shape").toString().isEmpty()) {
-        SetStatus("请先选择形状，再使用编辑工具。", true);
-        m_roiTool.clear();
-        SyncRoiToolField();
+    if(m_roiTool!="PickSeed" || m_roiOperationPending)return;
+    const auto seed=state.value("pickedSeed").toArray();
+    const auto revision=state.value("pickedSeedRevision").toString();
+    if(seed.size()!=3 || revision==m_roiPickedSeedRevision)return;
+    const auto family=OperationFamily();
+    if(family!="grow" && family!="crack")return;
+    auto* widgets=FindFieldWidgets(family=="grow"?"roi-grow-seeds":"roi-crack-seeds");
+    if(!widgets || !widgets->text)return;
+    m_roiPickedSeedRevision=revision;
+    QStringList coordinates;
+    for(const auto& coordinate:seed)coordinates.append(FormatExactNumber(coordinate.toDouble()));
+    auto seeds=widgets->text->text().split(';',Qt::SkipEmptyParts);
+    if(seeds.isEmpty())seeds.append(coordinates.join(','));
+    else seeds[0]=coordinates.join(',');
+    if(SetSeedRows(widgets->fieldId,seeds.join(';')))(void)RunRoiOperation(true);
+}
+
+void PrototypePage::ApplyRoiDraftGeometry(const QJsonObject& geometry,const QString& correctedField)
+{
+    if(m_spec.id!="roi" || !m_roiDraftOpen || geometry.isEmpty()
+        || (correctedField.isEmpty() && geometry==m_roiDraftGeometry))return;
+    const auto previous=m_roiDraftGeometry;
+    m_roiDraftGeometry=geometry;
+    const auto shape=geometry.value("shape").toString();
+    m_building=true;
+    for(const auto& group:m_spec.groups)for(const auto& field:group.fields){
+        if(field.bindAction!="SetDraft" || field.bindPath.isEmpty())continue;
+        auto value=GetPath(geometry,field.bindPath);
+        if(value.isNull() || value.isUndefined())continue;
+        if(field.id!=correctedField && (value==GetPath(previous,field.bindPath)
+            || m_dirtyFields.contains(field.id) || m_roiRejectedFields.contains(field.id)))continue;
+        auto* widgets=FindFieldWidgets(field.id);
+        if(!widgets)continue;
+        if(field.id=="roi-shape"){
+            SetModesValueIgnoringEnabled(field,*widgets,value);
+            m_roiModeCleared.remove(field.id);
+        }else if(field.bindKind=="contour"){
+            // The page edits the first ring. Other rings stay in the Host draft.
+            const auto rings=value.toArray();
+            QJsonArray flat;
+            if(!rings.isEmpty())for(const auto& point:rings.at(0).toArray())
+                for(const auto& coordinate:point.toArray())flat.append(coordinate);
+            value=flat;
+            SetFieldValue(field,*widgets,value);
+        }else if(field.bindKind=="points3" || field.bindKind=="idList"){
+            QStringList rows;
+            for(const auto& element:value.toArray()){
+                if(field.bindKind=="idList")rows.append(element.toString());
+                else{
+                    QStringList coordinates;
+                    for(const auto& number:element.toArray())coordinates.append(QString::number(number.toDouble(),'g',17));
+                    rows.append(coordinates.join(','));
+                }
+            }
+            SetFieldValue(field,*widgets,rows.join(field.bindKind=="idList"?",":";"));
+        }else SetFieldValue(field,*widgets,value);
+        m_values.insert(field.id,value);
+    }
+    m_building=false;
+    if(shape!=previous.value("shape").toString()){
+        UpdateConditions();
+        UpdateFooterState();
+    }
+    if(shape=="RoundedRectangle")RefreshRoundedGrid();
+}
+
+void PrototypePage::ApplyRoiDraftField(const ProtoField& field)
+{
+    if(!m_panel || !m_roiDraftOpen || m_roiSessionDeparted || field.bindAction!="SetDraft"
+        || field.id=="roi-shape" || !OperationFamily().isEmpty())return;
+    if(field.id=="roi-selection-mode"){
+        if(m_roiTool=="DrawBrush2D" || m_roiTool=="DrawBrush3D")ApplyRoiBrushParameters();
+        else m_panel->SendAction("SetDrawingSelection",{{"selectionMode",m_values.value(field.id).toString("Replace")}});
+        m_dirtyFields.remove(field.id);
         return;
     }
+    m_dirtyFields.insert(field.id);
+    try{
+        if(m_panel->getRoiDraftGeometry){
+            const auto state=m_panel->getRoiDraftGeometry();
+            if(state.value("isDragging").toBool())return;
+            ApplyRoiDraftGeometry(state.value("geometry").toObject());
+        }
+        m_dirtyFields.remove(field.id);
+        const auto current=m_panel->GetActionParameters("SetDraft");
+        auto params=Collect("SetDraft",false,field.id);
+        const auto reject=[&]{
+            m_roiRejectedFields.insert(field.id);
+            SetStatus(QStringLiteral("参数无效：%1").arg(field.label),true);
+        };
+        if(field.bindKind=="positive" && !ValidateRoiRadius()){m_roiRejectedFields.insert(field.id);return;}
+        if(m_collectInvalid){reject();return;}
+        const auto path=field.bindPath;
+        if(m_roiDraftGeometry.value("isSliceEllipse").toBool()){
+            params["isSliceEllipse"]=true;
+            params["circleRadius"]=m_roiDraftGeometry.value("circleRadius");
+        }
+        if(path=="name" || path=="description" || path=="isArchived" || path=="outputMode"){
+            m_panel->SetParameterPatch("SetDraft",QJsonObject{{path,params.value(path)}});
+            m_roiRejectedFields.remove(field.id);
+            return;
+        }
+        if(!m_panel->applyRoiDraftParameters || m_roiDraftGeometry.isEmpty())return;
+        if(path=="contours"){
+            auto rings=current.value(path).toArray();
+            const auto changed=params.value(path).toArray();
+            if(!rings.isEmpty() && !changed.isEmpty()){
+                rings[0]=changed[0];
+                params[path]=rings;
+            }
+        }
+        const bool elliptic=m_roiDraftGeometry.value("shape").toString()=="EllipticCylinder";
+        const bool sliceEllipse=elliptic && m_roiDraftGeometry.value("isSliceEllipse").toBool();
+        if(sliceEllipse && (path=="axis" || path=="planeToSource")){reject();return;}
+        if(elliptic
+            && (path=="centerMM" || path=="sizeMM" || path=="axis")){
+            // The panel's optional-value controls can omit decomposition fields.
+            // Merge the one edited field into the accepted complete affine draft.
+            const auto values=[&](const QString& key){
+                return (key==path?params.value(key):m_roiDraftGeometry.value(key)).toArray();
+            };
+            auto matrix=m_roiDraftGeometry.value("planeToSource").toArray();
+            auto depth=m_roiDraftGeometry.value("depthMM").toArray();
+            if(matrix.size()!=16 || depth.size()!=2){reject();return;}
+            const auto center=values("centerMM");
+            const auto size=values("sizeMM");
+            const auto normal=values("axis");
+            if(center.size()!=3 || size.size()!=3 || normal.size()!=3){reject();return;}
+            const double middle=(depth[0].toDouble()+depth[1].toDouble())*.5;
+            const auto norm=[](const std::array<double,3>& p){return std::hypot(p[0],p[1],p[2]);};
+            const auto column=[&](int a){return std::array<double,3>{matrix[a].toDouble(),matrix[4+a].toDouble(),matrix[8+a].toDouble()};};
+            if(path=="sizeMM"){
+                for(int a=0;a<3;++a)if(!(size[a].toDouble()>0.) || !(norm(column(a))>0.)){reject();return;}
+                const bool circle=sliceEllipse && params.value("circleRadius").toDouble()>0.;
+                const auto oldX=2.*norm(column(0)),oldY=2.*norm(column(1));
+                const auto diameter=std::abs(size[0].toDouble()-oldX)>=std::abs(size[1].toDouble()-oldY)
+                    ? size[0].toDouble():size[1].toDouble();
+                if(circle)params["circleRadius"]=diameter*.5;
+                for(int a=0;a<2;++a){
+                    const auto factor=(circle?diameter:size[a].toDouble())/(2.*norm(column(a)));
+                    for(int r=0;r<3;++r)matrix[r*4+a]=matrix[r*4+a].toDouble()*factor;
+                }
+                const auto half=size[2].toDouble()/(2.*norm(column(2)));
+                depth=QJsonArray{middle-half,middle+half};
+            }else if(path=="axis"){
+                // Align the ellipse axis while preserving the two half-axis lengths
+                // and the old in-plane direction whenever it stays defined.
+                std::array<double,3> z{normal[0].toDouble(),normal[1].toDouble(),normal[2].toDouble()};
+                const auto length=norm(z);
+                if(!(length>0.)){reject();return;}
+                for(auto& v:z)v/=length;
+                auto u=column(0);
+                const auto dot=[&](const std::array<double,3>& a){return a[0]*z[0]+a[1]*z[1]+a[2]*z[2];};
+                const auto project=[&](std::array<double,3>& a){
+                    const auto along=dot(a);for(int r=0;r<3;++r)a[r]-=along*z[r];
+                };
+                project(u);
+                if(norm(u)<1e-9){u=std::abs(z[0])<.9?std::array<double,3>{1.,0.,0.}:std::array<double,3>{0.,1.,0.};project(u);}
+                const auto uLength=norm(u);
+                for(auto& v:u)v/=uLength;
+                const std::array<double,3> v{z[1]*u[2]-z[2]*u[1],z[2]*u[0]-z[0]*u[2],z[0]*u[1]-z[1]*u[0]};
+                const std::array<double,3> lengths{norm(column(0)),norm(column(1)),norm(column(2))};
+                for(int r=0;r<3;++r){matrix[r*4]=u[r]*lengths[0];matrix[r*4+1]=v[r]*lengths[1];matrix[r*4+2]=z[r]*lengths[2];}
+            }
+            std::array<double,3> translation{};
+            for(int r=0;r<3;++r)translation[r]=center[r].toDouble()-middle*matrix[r*4+2].toDouble()-matrix[r*4+3].toDouble();
+            if(sliceEllipse){
+                const auto x=column(0),y=column(1);
+                std::array<double,3> n{x[1]*y[2]-x[2]*y[1],x[2]*y[0]-x[0]*y[2],x[0]*y[1]-x[1]*y[0]};
+                const auto length=norm(n);
+                if(!(length>0.) || !std::isfinite(length)){reject();return;}
+                for(auto& v:n)v/=length;
+                const auto along=translation[0]*n[0]+translation[1]*n[1]+translation[2]*n[2];
+                for(int r=0;r<3;++r)translation[r]-=along*n[r];
+            }
+            for(int r=0;r<3;++r)matrix[r*4+3]=matrix[r*4+3].toDouble()+translation[r];
+            params["planeToSource"]=matrix;
+            params["depthMM"]=depth;
+        }
+        // Preserve the drawn path and frozen view matrices from the accepted
+        // draft. Collect only merges the field the user changed.
+        if(path=="centerMM" && params.value("shape").toString()=="Brush"){
+            auto points=current.value("pathMM").toArray();
+            if(points.isEmpty()){reject();return;}
+            const auto oldCenter=points.at(0).toArray(),newCenter=params.value(path).toArray();
+            if(oldCenter.size()!=3 || newCenter.size()!=3){reject();return;}
+            for(int i=0;i<points.size();++i){
+                auto point=points.at(i).toArray();
+                for(int a=0;a<3;++a)point[a]=point[a].toDouble()+newCenter[a].toDouble()-oldCenter[a].toDouble();
+                points[i]=point;
+            }
+            auto plane=params.value("planeToSource").toArray();
+            if(plane.size()!=16){reject();return;}
+            for(int a=0;a<3;++a)plane[a*4+3]=plane[a*4+3].toDouble()+newCenter[a].toDouble()-oldCenter[a].toDouble();
+            params["planeToSource"]=plane;params["pathMM"]=points;
+        }
+        if(params!=current){
+            params["__editActivePrimitive"]=true;
+            const auto error=m_panel->applyRoiDraftParameters(params);
+            if(error!=RoiError::None){
+                m_roiRejectedFields.insert(field.id);
+                SetStatus(RoiErrorText(static_cast<int>(error)),true);
+                return;
+            }
+        }
+        m_roiRejectedFields.remove(field.id);
+        if(m_panel->getRoiDraftGeometry){
+            const auto geometry=m_panel->getRoiDraftGeometry().value("geometry").toObject();
+            // The plane may project the requested translation to zero.
+            ApplyRoiDraftGeometry(geometry,sliceEllipse && path=="centerMM"?field.id:QString{});
+        }
+    }catch(const std::exception& error){
+        m_roiRejectedFields.insert(field.id);
+        SetStatus(QString::fromUtf8(error.what()),true);
+    }
+}
+
+bool PrototypePage::FlushRoiDraftFields()
+{
+    if(!ValidateRoiRadius())return false;
+    if(m_panel->getRoiDraftGeometry){
+        const auto state=m_panel->getRoiDraftGeometry();
+        if(state.value("isDragging").toBool())return false;
+        ApplyRoiDraftGeometry(state.value("geometry").toObject());
+    }
+    for(const auto& group:m_spec.groups)for(const auto& field:group.fields)
+        if(m_dirtyFields.contains(field.id) && field.bindAction=="SetDraft")ApplyRoiDraftField(field);
+    return m_roiRejectedFields.isEmpty();
+}
+
+void PrototypePage::StartRoiShapeDraft()
+{
+    if (!m_panel || m_roiSessionDeparted || m_roiDraftOpen || m_roiShapePending
+        || m_values.value("roi-task").toString("create")!="create" || !OperationFamily().isEmpty()) return;
+    const auto shape=m_values.value("roi-shape").toString();
+    if(shape.isEmpty() || shape=="MaskReference" || !m_panel->GetSession())return;
+    const auto input=m_panel->GetSession()->GetImageDescriptor();
+    if(!input)return;
+    RefreshDataDefaults();
+    if(!ValidateRoiRadius())return;
+    auto params=Collect("SetDraft",true);
+    if(m_collectInvalid)return;
+    if(shape=="Contour" || shape=="ProjectedContour"){
+        const auto rings=params.value("contours").toArray();
+        if(rings.isEmpty() || rings.at(0).toArray().size()<3){
+            const double halfWidth=shape=="Contour"
+                ? .1*std::min(input->spacing[0]*input->dims[0],input->spacing[1]*input->dims[1]) : .35;
+            QJsonArray ring;
+            for(const auto& p:{QJsonArray{-halfWidth,-halfWidth},QJsonArray{halfWidth,-halfWidth},
+                              QJsonArray{halfWidth,halfWidth},QJsonArray{-halfWidth,halfWidth}})ring.append(p);
+            params["contours"]=QJsonArray{QJsonValue(ring)};
+            if(shape=="Contour"){
+                auto plane=params.value("planeToSource").toArray();
+                const auto center=RoiDataCenter(*input);
+                for(int r=0;r<3;++r)plane[4*r+3]=center.at(r);
+                params["planeToSource"]=plane;
+            }
+        }
+    }
+    params["outputMode"]="CreateNew";
+    const auto serial=BeginRoiDraftIntent();
+    m_roiShapePending=true;
+    QPointer<PrototypePage> self(this);
+    try{
+        m_panel->SendAction("Begin",params,[self,serial](const QString& status,const QJsonObject& result){
+            if(!self || !self->IsRoiDraftIntentCurrent(serial))return;
+            self->m_roiShapePending=false;
+            if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
+                const auto message=result.value("message").toString();
+                self->SetStatus(message.isEmpty()?RoiErrorText(result.value("error").toInt()):message,true);
+                self->UpdateFooterState();
+                return;
+            }
+            self->m_roiDraftOpen=true;
+            self->m_roiToolDraft=true;
+            if(self->m_panel->getRoiDraftGeometry)
+                self->ApplyRoiDraftGeometry(self->m_panel->getRoiDraftGeometry().value("geometry").toObject());
+            self->m_panel->SendAction("EditControlPoint",{});
+            self->UpdateFooterState();
+        });
+    }catch(const std::exception& error){
+        m_roiShapePending=false;
+        SetStatus(QString::fromUtf8(error.what()),true);
+    }
+}
+void PrototypePage::SetRoiTool(const QString& tool)
+{
+    if (!m_panel || m_spec.id != "roi" || m_roiSessionDeparted) return;
+    const auto selected = (tool.isEmpty() || tool == "None") ? QString() : tool;
     if (selected.isEmpty()) { EndRoiTool(); return; }
     m_roiTool = selected;
+    m_roiObservedBrushRadius.reset();
+    const auto selectedMode=m_values.value("roi-selection-mode").toString("Replace");
     SyncRoiToolField();
-    const auto start = [this, selected] {
-        if (!m_panel) return;
+    const auto start = [self=QPointer<PrototypePage>(this), selected, selectedMode] {
+        if (!self || !self->m_panel || self->m_roiTool!=selected || self->m_roiSessionDeparted) return;
+        if(selected=="DrawBrush2D" || selected=="DrawBrush3D"){self->ApplyRoiBrushParameters();return;}
+        QJsonObject options{{"selectionMode",selectedMode}};
         try {
-            m_panel->SendAction(selected, QJsonObject{},
-                [this, selected](const QString& status, const QJsonObject& result) {
+            self->m_panel->SendAction(selected, options,
+                [self, selected, serial=self->m_roiFormSerial](const QString& status, const QJsonObject& result) {
+                    if(!self || self->m_roiTool!=selected || !self->IsRoiDraftIntentCurrent(serial))return;
                     // 显示失败不阻止交互：整卷下 ROI 体渲染可能返回 SucceededWithDisplayFailure。
                     if (status == "PreviewReady" || status == "Succeeded"
-                        || status == "SucceededWithDisplayFailure") { m_roiToolDraft = true; return; }
+                        || status == "SucceededWithDisplayFailure") {
+                        self->m_roiToolDraft = true;
+                        if(selected=="DrawContour2D" || selected=="DrawContour3D")
+                            self->SetStatus(selected=="DrawContour3D"
+                                ? QStringLiteral("左键或 Ctrl+左键逐点画轮廓，拖动绘制套索。双击、回车或点击首点闭合，Esc 或右键取消。")
+                                : QStringLiteral("左键逐点画轮廓，拖动绘制套索。双击、回车或点击首点闭合，Esc 或右键取消。"));
+                        if(selected=="PickSeed")self->SetStatus(QStringLiteral("单击切片或三维视窗中的体数据以选取种子。"));
+                        return;
+                    }
                     std::cout << "ROI_TOOL_FAIL action=" << selected.toStdString()
                               << " status=" << status.toStdString()
                               << " error=" << result.value("error").toInt()
                               << " message=" << result.value("message").toString().toStdString() << '\n';
-                    m_roiTool.clear();
-                    SyncRoiToolField();
+                    self->m_roiTool.clear();
+                    self->SyncRoiToolField();
                 });
         } catch (const std::exception&) {
-            m_roiTool.clear();
-            SyncRoiToolField();
+            self->m_roiTool.clear();
+            self->SyncRoiToolField();
         }
     };
     const auto begin = [this, start] {
         if (!m_panel) return;
-        if (m_roiDraftOpen) { start(); return; }
-        auto params = Collect("SetDraft", true);
-        if (m_collectInvalid) { m_roiTool.clear(); SyncRoiToolField(); return; }
-        if (params["direction3D"].isNull())
-            params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+        if(m_roiDraftOpen || m_panel->GetObservedState().value("hasDraft").toBool()){
+            m_roiDraftOpen=true;
+            start();return;
+        }
+        auto params=m_panel->GetActionParameters("Begin");
+        params["__emptyDrawing"]=true;
+        const auto serial=BeginRoiDraftIntent();
         try {
-            m_panel->SetParameters("SetDraft", params);
-            params = m_panel->GetActionParameters("SetDraft");
             QPointer<PrototypePage> self(this);
             m_panel->SendAction("Begin", params,
-                [self, start](const QString& status, const QJsonObject& result) {
-                    if (!self) return;
+                [self, start, serial](const QString& status, const QJsonObject& result) {
+                    if (!self || !self->IsRoiDraftIntentCurrent(serial)) return;
                     if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
                         std::cout << "ROI_BEGIN_FAIL status=" << status.toStdString()
                                   << " error=" << result.value("error").toInt()
@@ -5704,21 +5973,12 @@ void PrototypePage::SetRoiTool(const QString& tool)
             SyncRoiToolField();
         }
     };
-    // 笔刷工具先把半径/擦除模式写入草稿工具，再进入绘制；没有草稿时先 Begin。
-    if (selected == "DrawBrush2D" || selected == "DrawBrush3D") {
-        if (m_panel->GetObservedState().value("hasDraft").toBool()) {
-            ApplyRoiBrushParameters();
-            start();
-        } else {
-            begin();
-        }
-        return;
-    }
     begin();
 }
 void PrototypePage::EndRoiTool()
 {
     m_roiTool.clear();
+    m_roiObservedBrushRadius.reset();
     SyncRoiToolField();
     if (!m_panel) return;
     try { m_panel->SendAction("EndDrawing", QJsonObject{}); } catch (const std::exception&) {}
@@ -5728,7 +5988,7 @@ void PrototypePage::CancelRoiDraftForModeSwitch()
     if (!m_panel || m_spec.id != "roi") return;
     // EndRoiTool 会清掉当前工具并回到“选择”；随后取消未被提交的草稿。
     EndRoiTool();
-    if (m_roiDraftOpen || m_panel->GetObservedState().value("hasDraft").toBool()) {
+    if (m_roiDraftOpen || m_roiShapePending || m_panel->GetObservedState().value("hasDraft").toBool()) {
         try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
     }
     m_roiDraftOpen = false;
@@ -5757,12 +6017,29 @@ void PrototypePage::SyncRoiToolField()
         break;
     }
 }
+void PrototypePage::ApplyRoiBrushRadius(const QJsonValue& radius)
+{
+    if(m_roiSessionDeparted || (m_roiTool!="DrawBrush2D" && m_roiTool!="DrawBrush3D") || !radius.isDouble())return;
+    const auto value=radius.toDouble();
+    if(!std::isfinite(value) || value<=0. || m_roiObservedBrushRadius==value)return;
+    auto* widgets=FindFieldWidgets("roi-brush-radius");
+    if(!widgets || !widgets->text)return;
+    m_roiObservedBrushRadius=value;
+    const auto text=FormatExactNumber(value);
+    const QSignalBlocker blocker(widgets->text);
+    widgets->text->setText(text);
+    widgets->text->setToolTip(text);
+    m_values.insert("roi-brush-radius",text);
+}
 void PrototypePage::ApplyRoiBrushParameters()
 {
-    if (!m_panel || m_roiTool != "DrawBrush2D" && m_roiTool != "DrawBrush3D") return;
-    if (!m_roiDraftOpen) return;
-    auto params = Collect("SetDraft", true);
-    if (m_collectInvalid) return;
+    if(!m_panel || !m_roiDraftOpen || m_roiSessionDeparted
+        || (m_roiTool!="DrawBrush2D" && m_roiTool!="DrawBrush3D"))return;
+    if(m_panel->getRoiDraftGeometry){
+        const auto current=m_panel->getRoiDraftGeometry();
+        if(current.value("isDragging").toBool())return;
+    }
+    auto params=m_panel->GetActionParameters("SetDraft");
     double radius = 1.0;
     for (const auto& widgets : m_fields)
         if (widgets.fieldId == "roi-brush-radius" && widgets.text)
@@ -5772,17 +6049,21 @@ void PrototypePage::ApplyRoiBrushParameters()
     for (const auto& widgets : m_fields)
         if (widgets.fieldId == "roi-brush-erase" && widgets.check)
             erase = widgets.check->isChecked();
-    // 笔刷工具用当前半径/切片深度生成 Brush 工具；擦除通过 Subtract 选择模式表达。
-    params["shape"] = "Brush";
-    params["radius"] = radius;
-    params["isSliceBrush"] = m_roiTool == "DrawBrush2D";
-    params["selectionMode"] = erase ? "Subtract" : "Replace";
-    if (params["depthMM"].isNull() || params["depthMM"].toArray().isEmpty())
-        params["depthMM"] = QJsonArray{-0.5, 0.5};
-    try {
-        m_panel->SetParameters("SetDraft", params);
-        m_panel->SendAction("SetDraft", m_panel->GetActionParameters("SetDraft"));
-    } catch (const std::exception&) {}
+    QJsonObject options{{"brushRadius",radius},{"eraseBrush",erase},
+        {"selectionMode",m_values.value("roi-selection-mode").toString("Replace")}};
+    const auto depth=params.value("depthMM").toArray();
+    if(m_roiTool=="DrawBrush2D" && depth.size()==2)options["sliceDepth"]=depth;
+    QPointer<PrototypePage> self(this);
+    m_panel->SendAction(m_roiTool,options,[self, tool=m_roiTool, serial=m_roiFormSerial](const QString& status,const QJsonObject& result){
+        if(!self || self->m_roiTool!=tool || !self->IsRoiDraftIntentCurrent(serial))return;
+        if(status=="PreviewReady" || status=="Succeeded" || status=="SucceededWithDisplayFailure"){
+            self->m_roiToolDraft=true;
+            self->SetStatus(QStringLiteral("左键绘制笔刷，Shift+左键临时擦除，Shift+滚轮调节半径。"));
+        }else{
+            self->SetStatus(result.value("message").toString(QStringLiteral("无法启用笔刷。")),true);
+            self->m_roiTool.clear();self->SyncRoiToolField();
+        }
+    });
 }
 void PrototypePage::resizeEvent(QResizeEvent* event)
 {
@@ -5806,9 +6087,23 @@ void PrototypePage::QueueRoiSync()
     m_roiSyncQueued = true;
     QTimer::singleShot(0, this, [this] { m_roiSyncQueued = false; SyncRoiEditTarget(); });
 }
+void PrototypePage::OpenRoiTargetForEdit(QString ref)
+{
+    if (!m_panel || ref.isEmpty()) { SetStatus("先在场景树选择要编辑的 ROI。", true); return; }
+    if (m_roiEditActive && m_roiEditTarget == ref) return;
+    BeginRoiDraftIntent();
+    m_roiEditPanelSeen.clear();
+    m_roiEditTarget.clear();
+    try {
+        m_panel->SetParameterPatch("Edit", QJsonObject{{"roi", ref}});
+        SyncRoiEditTarget();
+    } catch (const std::exception& error) {
+        SetStatus(QString::fromUtf8(error.what()), true);
+    }
+}
 void PrototypePage::SyncRoiEditTarget()
 {
-    if (!m_panel || m_spec.id != "roi") return;
+    if (!m_panel || m_spec.id != "roi" || m_roiSessionDeparted) return;
     // 场景树的“编辑”动作只写面板参数；发现新目标后切到编辑页签并把目标带回字段。
     const auto panelRef = m_panel->GetActionParameters("Edit").value("roi").toString().trimmed();
     if (!panelRef.isEmpty() && panelRef != m_roiEditPanelSeen && panelRef != m_roiEditTarget) {
@@ -5868,6 +6163,9 @@ void PrototypePage::SyncRoiEditTarget()
     if (m_panel->GetObservedState().value("hasDraft").toBool()) {
         try { m_panel->SendAction("Cancel", QJsonObject{}); } catch (const std::exception&) {}
     }
+    m_roiDraftOpen=false;
+    m_roiToolDraft=false;
+    m_roiDraftGeometry={};
     SendRoiEdit(ref);
 }
 void PrototypePage::SendRoiEdit(const QString& ref)
@@ -5877,16 +6175,21 @@ void PrototypePage::SendRoiEdit(const QString& ref)
         // 面板的 Edit 参数也指向当前目标；ReloadFromPanel 不会把目标字段清空。
         try { m_panel->SetParameterPatch("Edit", QJsonObject{{"roi", ref}}); } catch (const std::exception&) {}
         m_roiEditPanelSeen = ref;
-        m_panel->SendAction("Edit", QJsonObject{{"roi", ref}}, [this, ref](const QString& status, const QJsonObject& result) {
+        m_panel->SendAction("Edit", QJsonObject{{"roi", ref}}, [this, ref, serial=m_roiFormSerial](const QString& status, const QJsonObject& result) {
+            if(!IsRoiDraftIntentCurrent(serial) || ref!=m_roiEditTarget)return;
             m_roiEditRequested = false;
             if (status == "Succeeded" || status == "SucceededWithDisplayFailure") {
                 m_roiEditActive = true;
                 m_roiEditFailed = false;
                 m_roiDraftOpen = true;
+                m_roiDraftGeometry={};
+                m_roiRejectedFields.clear();
+                m_dirtyFields.clear();
                 ReloadFromPanel();
-                // 控制点不再单独占工具入口：选中受支持 ROI 即自动进入控制点拖动。
-                const auto shape = CurrentRoiObjectShape();
-                if (!shape.isEmpty() && shape != "MaskReference" && shape != "EllipticCylinder") {
+                if(m_panel->getRoiDraftGeometry)
+                    ApplyRoiDraftGeometry(m_panel->getRoiDraftGeometry().value("geometry").toObject());
+                const auto shape = m_roiDraftGeometry.value("shape").toString();
+                if (!shape.isEmpty() && shape != "MaskReference") {
                     try { m_panel->SendAction("EditControlPoint", QJsonObject{}); } catch (const std::exception&) {}
                 }
                 std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString()
@@ -5920,7 +6223,10 @@ void PrototypePage::SaveRoiEdit()
     }
     const auto commitDraft = [this] {
         // 工具草稿只提交草稿本身，不再按表单重建图元（表单的数组长度可能与当前形状不匹配）。
-        m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}}, [this](const QString& commitStatus, const QJsonObject& commitResult) {
+        const auto serial=BeginRoiDraftIntent();
+        const auto target=m_roiEditTarget;
+        m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}}, [this,serial,target](const QString& commitStatus, const QJsonObject& commitResult) {
+            if(!IsRoiDraftIntentCurrent(serial) || target!=m_roiEditTarget)return;
             if (commitStatus != "Succeeded" && commitStatus != "SucceededWithDisplayFailure") {
                 const auto message = commitResult.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
@@ -5953,39 +6259,9 @@ void PrototypePage::SaveRoiEdit()
             UpdateFooterState();
         });
     };
-    // 视图工具已把几何写进草稿；表单控件仍是开始工具前的快照，再发 SetDraft 会把草稿覆盖回旧几何。
-    if (m_roiToolDraft) {
-        m_roiToolDraft = false;
-        std::cout << "ROI_EDIT_COMMIT_DRAFT_ONLY" << '\n';
-        try { commitDraft(); } catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
-        return;
-    }
-    // 表单编辑保存同样拒绝空/非有限/≤0 半径，避免回退到面板旧值。
-    if (!ValidateRoiRadius()) return;
-    auto params = Collect("SetDraft", true);
-    if (m_collectInvalid) return;
-    if (params["direction3D"].isNull())
-        params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-    // 编辑保存必须指向既有修订；CreateNew 会把修改变成新对象。
-    params["outputMode"] = "UpdateTarget";
-    try {
-        m_panel->SetParameters("SetDraft", params);
-        params = m_panel->GetActionParameters("SetDraft");
-        std::cout << "ROI_EDIT_SAVE target=" << m_roiEditTarget.toStdString()
-                  << " params=" << QJsonDocument(params).toJson(QJsonDocument::Compact).toStdString() << '\n';
-        m_panel->SendAction("SetDraft", params, [this, commitDraft](const QString& status, const QJsonObject& result) {
-            if (status != "Succeeded") {
-                const auto message = result.value("message").toString();
-                SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
-                std::cout << "ROI_EDIT_SAVE_FAILED status=" << status.toStdString()
-                          << " error=" << result.value("error").toInt() << '\n';
-                return;
-            }
-            commitDraft();
-        });
-    } catch (const std::exception& error) {
-        SetStatus(QString::fromUtf8(error.what()), true);
-    }
+    if(!FlushRoiDraftFields())return;
+    try { commitDraft(); }
+    catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
 }
 void PrototypePage::SetRoiSelection(const QString& name, const QString& ref, int count)
 {
@@ -6331,8 +6607,8 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     if (parts.size() != 2) return;
     const auto kind = parts[0];
     const auto value = parts[1];
-    const auto previousShape = m_values.value("roi-shape").toString();
-    const auto previousTool = m_values.value("roi-tool").toString();
+    const bool sameMode=RoiGridOptionActive(encoded);
+    const bool keepsDraft=kind=="tool" && OperationFamily().isEmpty() && m_roiDraftOpen;
     // 模式表是唯一创建模式入口；内部四字段只承接值，不参与归一化勾选。
     m_roiModeCleared.clear();
     if (kind == "shape") {
@@ -6358,16 +6634,12 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     SyncRoiModeFieldButton("roi-tool", m_values.value("roi-tool").toString());
     SyncRoiModeFieldButton("roi-family", m_values.value("roi-family").toString());
     SyncRoiModeFieldButton("roi-grow-mode", m_values.value("roi-grow-mode").toString());
-    if (!m_roiGridTierSyncing
-        && (m_values.value("roi-shape").toString() != previousShape
-            || m_values.value("roi-tool").toString() != previousTool))
-        CancelRoiDraftForModeSwitch();
-    // 与旧 modes 提交链保持同一副作用：绘制工具立即进入 BeginDrawing，选形状时退出绘制。
-    // 档位切换自动补选模式时不启动绘制，避免用户没点工具却进入绘制态。
+    if (!m_roiGridTierSyncing && !sameMode && !keepsDraft)CancelRoiDraftForModeSwitch();
+    // 只有明确选择模式才打开交互草稿。档位归一化只更新按钮。
     if (!m_roiGridTierSyncing && kind == "tool") SetRoiTool(value);
-    else if (!m_roiGridTierSyncing && kind == "shape" && !m_roiTool.isEmpty()) EndRoiTool();
     RefreshRoiModeGrid();
     UpdateConditions();
+    if (!m_roiGridTierSyncing && kind == "shape") StartRoiShapeDraft();
     UpdateFooterState();
 }
 QString PrototypePage::OperationFamily() const
@@ -6586,6 +6858,9 @@ bool PrototypePage::SettleRoiCreationName(const std::shared_ptr<RoiCreationAttem
 void PrototypePage::ResetRoiCreationForm()
 {
     // 只复位页面候选与表单；已提交请求由回调持有的 attempt 稍后自行结算，不因切模式/清草稿丢号。
+    m_roiShapePending=false;
+    m_roiDraftGeometry={};
+    m_roiRejectedFields.clear();
     const bool hadAutoName = m_roiCreationAttempt || !m_roiAutoNameText.isEmpty();
     m_roiCreationAttempt.reset();
     m_roiAutoNameText.clear();
@@ -6596,16 +6871,16 @@ bool PrototypePage::HasRoiDraft() const
 {
     if (m_spec.id != "roi" || !m_panel) return false;
     // 表单改动也会形成待保存草稿；用户改过任一 ROI 参数后树端即出现草稿节点。
-    return m_roiDraftOpen || m_roiToolDraft || !m_userEdited.isEmpty()
+    return m_roiShapePending || m_roiDraftOpen || m_roiToolDraft || !m_userEdited.isEmpty()
         || m_panel->GetObservedState().value("hasDraft").toBool();
 }
 void PrototypePage::SaveRoiDraft()
 {
     if (m_spec.id != "roi" || !m_panel) return;
-    // 编辑会话或视图工具已有草稿：只提交草稿本身，不按表单重建几何。
+    if(m_roiShapePending)return;
+    // The current Host draft includes both accepted form changes and the last gesture.
     if (m_roiToolDraft || m_roiEditActive) {
-        m_roiToolDraft = false;
-        m_roiDraftOpen = false;
+        if(!FlushRoiDraftFields())return;
         // 工具草稿保存视为创建：按当前模式按钮文案自动命名；编辑会话不重命名。
         if (!m_roiEditActive) AssignRoiCreationName(CurrentRoiCreationModeLabel());
         // 本次提交取得表单候选（提交后由请求持有）；仅当表单仍显示候选名时结算。
@@ -6728,7 +7003,11 @@ void PrototypePage::DiscardRoiDraft(bool showFeedback)
                     ++self->m_roiOperationSerial; // 使该次取消对应的旧运算 Begin/PreviewReady 失效
                     self->m_roiOperationPending = false;
                 }
-                if (formOwner) self->ClearRoiPageDraftState();
+                if (formOwner) {
+                    self->ClearRoiPageDraftState();
+                    // Cancel closes the draft even if the tree still selects the target.
+                    self->m_roiEditSettled=self->m_values.value("roi-task").toString()=="edit";
+                }
                 if (operationOwner || formOwner) {
                     self->Refresh();
                     self->UpdateFooterState();
@@ -6769,12 +7048,12 @@ bool PrototypePage::IsPageActionEnabled(const QString& id) const
     if (id == "roi-confirm") {
         if (!OperationFamily().isEmpty()) return !m_roiOperationPending;
         const bool creating = m_values.value("roi-task").toString("create") == "create";
-        return !creating || !m_values.value("roi-shape").toString().isEmpty();
+        return !m_roiShapePending && (!creating || m_roiToolDraft || !m_values.value("roi-shape").toString().isEmpty());
     }
     if (id == "roi-cancel") return !m_roiOperationPending;
     if (id == "roi-save") {
         const bool creating = m_values.value("roi-task").toString("create") == "create";
-        return !creating || !m_values.value("roi-shape").toString().isEmpty();
+        return !m_roiShapePending && (!creating || m_roiToolDraft || !m_values.value("roi-shape").toString().isEmpty());
     }
     if (id == "roi-save-edit") return !RoiFieldRef("roi-edit-target").isEmpty() && m_roiEditActive;
     if (id == "roi-run") return !m_roiOperationPending;
@@ -6787,7 +7066,7 @@ bool PrototypePage::IsPageActionEnabled(const QString& id) const
     if (id == "crop-save-roi") return m_cropConfirmed;
     return true;
 }
-bool PrototypePage::RunRoiOperation()
+bool PrototypePage::RunRoiOperation(bool previewOnly)
 {
     if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return false; }
     if (m_roiOperationPending) { SetStatus("运算进行中，请等待结果。", true); return false; }
@@ -7181,6 +7460,20 @@ bool PrototypePage::RunRoiOperation()
         // 运算动作的表单与本次参数保持一致，提交时不会被旧的隐藏参数覆盖。
         m_panel->SetParameters(action, params);
         const auto full = m_panel->GetActionParameters(action);
+        if(previewOnly){
+            const auto serial=++m_roiOperationSerial;
+            const auto formSerial=m_roiFormSerial;
+            m_roiOperationPending=true;
+            UpdateFooterState();
+            QPointer<PrototypePage> self(this);
+            m_panel->SendAction(action,full,[self,serial,formSerial](const QString& status,const QJsonObject& result){
+                if(!self || !self->EndRoiOperation(serial) || !self->IsRoiDraftIntentCurrent(formSerial))return;
+                const bool ready=status=="PreviewReady" || status=="SucceededWithDisplayFailure";
+                self->SetStatus(ready?QStringLiteral("种子预览已更新，可继续点选或确认。")
+                    :RoiErrorText(result.value("error").toInt()),!ready);
+            });
+            return true;
+        }
         m_roiOperationPending = true;
         UpdateFooterState();
         std::cout << "ROI_OP_START family=" << family.toStdString() << " action=" << action.toStdString()
@@ -7599,7 +7892,14 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
         m_userEdited.insert(fieldId);
         for (const auto& group : m_spec.groups)
             for (const auto& field : group.fields)
-                if (field.id == fieldId && field.type == "seedrows") return SetSeedRows(fieldId, text);
+                if (field.id == fieldId && field.type == "seedrows") {
+                    if (!SetSeedRows(fieldId, text)) return false;
+                    // The batch fixture uses the same serialized rows as the form.
+                    // An open ROI draft must receive those rows before draft-only save.
+                    if (m_spec.id == "roi" && m_roiDraftOpen && field.bindAction == "SetDraft")
+                        ApplyRoiDraftField(field);
+                    return true;
+                }
         if (!widgets.text && widgets.matrix) {
             // 矩阵字段是 QPlainTextEdit；证据钩子也必须能设置其文本。
             widgets.matrix->setPlainText(text);
@@ -7607,6 +7907,7 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
                 for (const auto& field : group.fields) {
                     if (field.id != fieldId) continue;
                     m_values.insert(fieldId, FieldValue(field, widgets));
+                    if(m_spec.id=="roi" && m_roiDraftOpen && field.bindAction=="SetDraft")ApplyRoiDraftField(field);
                     UpdateConditions();
                     UpdateFooterState();
                     return true;
@@ -7628,7 +7929,8 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
                 UpdateConditions();
                 UpdateFooterState();
                 // 证据钩子只对“改值即提交”的字段走同一提交路径；普通字段等页脚主按钮。
-                if (field.applyOnChange) ApplyField(field, true);
+                if(m_spec.id=="roi" && m_roiDraftOpen && field.bindAction=="SetDraft")ApplyRoiDraftField(field);
+                else if (field.applyOnChange) ApplyField(field, true);
                 return true;
             }
         }
@@ -8155,7 +8457,14 @@ void PrototypePage::RefreshDataDefaults()
 void PrototypePage::Refresh()
 {
     if (!m_panel || m_building) return;
-    // 草稿结束（保存/取消/失败）后视图工具自动退出，参数栏回到“选择”。
+    if(m_spec.id=="roi" && m_roiDraftOpen && !m_roiEditActive
+        && !m_roiShapePending && !m_roiOperationPending
+        && !m_panel->GetObservedState().value("hasDraft").toBool()){
+        m_roiDraftOpen=false;
+        m_roiToolDraft=false;
+        m_roiDraftGeometry={};
+    }
+    // 草稿结束后退出绘制工具。
     if (m_spec.id == "roi" && !m_roiTool.isEmpty() && !m_roiDraftOpen
         && !m_panel->GetObservedState().value("hasDraft").toBool()) {
         m_roiTool.clear();
@@ -8397,14 +8706,32 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
     UpdateFooterState();
     return true;
 }
+void PrototypePage::LeaveRoiSession()
+{
+    if(m_spec.id!="roi" || !m_panel || m_roiSessionDeparted
+        || m_panel->GetContext().workflow.GetIsClosing())return;
+    m_roiSessionDeparted=true;
+    ++m_roiOperationSerial;
+    m_roiOperationPending=false;
+    m_roiTool.clear();
+    m_roiObservedBrushRadius.reset();
+    SyncRoiToolField();
+    ClearRoiPageDraftState();
+    m_roiEditSettled=m_values.value("roi-task").toString()=="edit";
+    // Invalidate the page's intents before Cancel can settle their callbacks.
+    // Cancel closes the input gesture and draft without touching published ROI.
+    DiscardRoiDraft(false);
+}
 void PrototypePage::hideEvent(QHideEvent* event)
 {
     // 离开裁切页：结束交互工具并清理本轮未确认预览；确认节点与历史结果保留。
     if (m_spec.id == "crop" && m_cropEntered) CancelCropPreview();
+    if (m_spec.id == "roi") LeaveRoiSession();
     QWidget::hideEvent(event);
 }
 void PrototypePage::showEvent(QShowEvent* event)
 {
+    m_roiSessionDeparted=false;
     QWidget::showEvent(event);
     if (m_panel) m_panel->Observe();
     Refresh();
