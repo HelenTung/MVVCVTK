@@ -110,15 +110,20 @@ bool TestWindow::RunAlgorithmBusyProbe()
     auto dilate = roi->GetActionParameters("Dilate");
     const auto dilateId = roi->SendAction("Dilate", dilate);
     if (!running(roi, dilateId, QStringLiteral("区域膨胀正在计算中…"), false)) return false;
-    auto* footer = findChild<QPushButton*>("roi-cancel");
+    auto* roiPage = GetPageWidget("roi");
+    auto* footer = roiPage ? roiPage->findChild<QPushButton*>("roi-cancel") : nullptr;
     if (!check("roi-footer-available-with-popup", footer && footer->isVisible() && footer->isEnabled())) return false;
     QTest::mouseClick(footer, Qt::LeftButton, Qt::NoModifier, {}, 0);
     if (!terminal(roi, dilateId, "Cancelled") || !check("roi-hidden-after-footer-cancel", hidden())) return false;
 
-    NavigateTo("Crop");
     const int beforeCrop = shows.count;
-    const auto start = crop->SendAction("Start", crop->GetActionParameters("Start"));
-    if (!terminal(crop, start, "Succeeded")) return false;
+    NavigateTo("Crop");
+    // 切页会自动 Start；等待真实预热完成，避免第二次 Start 抢占裁切文档。
+    if (!check("crop-started", wait([&] {
+            crop->Observe(false);
+            const auto state = crop->GetObservedState();
+            return state["isActive"].toBool() && !state["isBusy"].toBool();
+        }))) return false;
     auto append = crop->GetActionParameters("AppendExact");
     const double x = (input->dims[0] - 1) * input->spacing[0] / 2.;
     const double y = (input->dims[1] - 1) * input->spacing[1] / 2.;
@@ -129,7 +134,8 @@ bool TestWindow::RunAlgorithmBusyProbe()
     if (!check("crop-preview-rendered", wait([&] {
             crop->Observe(false);
             const auto state = crop->GetObservedState();
-            return state["hasCurrentPreview"].toBool() && !state["isBusy"].toBool();
+            return state["hasCurrentPreview"].toBool()
+                && state["disabled"].toObject()["FinishEditing"].toString().isEmpty();
         }))) return false;
     if (!terminal(crop, crop->SendAction("FinishEditing", {}), "PreviewConfirmed")) return false;
     const auto build = crop->SendAction("BuildResult", crop->GetActionParameters("BuildResult"));
