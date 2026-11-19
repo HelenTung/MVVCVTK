@@ -1815,7 +1815,6 @@ bool CropBridge::Impl::SetWidgetContext(vtkRenderWindowInteractor* interactor, v
     needsInputCleanup = false;
     m_hasDrag = false;
     m_dragStart.reset();
-    m_dragParent = 0;
     if (replacement) {
         m_boxWidget.CommitContext(replacement->box);
         m_planeWidget.CommitContext(replacement->plane);
