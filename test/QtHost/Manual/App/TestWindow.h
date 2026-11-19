@@ -263,6 +263,7 @@ private:
     void ConfigureDockTitleButtons(QDockWidget* dock);
     void UpdateMeasurements();
     void QueueObserve();
+    void SyncRoiDraftForm();
     // 每运行时记录/泵/工作流回调；非活动运行时只写自身状态并置脏。
     void WireRuntimeCallbacks(SessionRuntime& runtime);
     // 把外层堆栈与活动指针重绑到当前运行时；C2-3b 切换时复用。
@@ -535,7 +536,9 @@ private:
     bool m_settingsFailureReported = false;
     ResultReport* m_report = nullptr;
     bool m_observeQueued = false;
-    bool m_observeFollowUp = false;
+    bool m_measurementsPending = false;
+    QElapsedTimer m_observeClock;
+    QElapsedTimer m_roiDraftFormClock;
     bool m_visibilityQueued = false;
     // 关闭控制器状态（测试宿主）：Requested→RetryPending→Closed/TimedOut。
     QTimer m_closeRetryTimer;

@@ -54,3 +54,6 @@ SetTestRuntime(RoiEditing.VolumePresentation mvvcvtk_roi_editing_tests)
 
 add_test(NAME RoiEditing.BoundaryPresentation COMMAND mvvcvtk_roi_editing_tests vg-boundary-display)
 SetTestRuntime(RoiEditing.BoundaryPresentation mvvcvtk_roi_editing_tests)
+
+add_test(NAME RoiEditing.ProjectionRenderDemand COMMAND mvvcvtk_roi_editing_tests projection-render-demand)
+SetTestRuntime(RoiEditing.ProjectionRenderDemand mvvcvtk_roi_editing_tests)

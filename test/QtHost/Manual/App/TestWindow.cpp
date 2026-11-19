@@ -4415,38 +4415,33 @@ void TestWindow::UpdateInputIdentity()
     const auto identity=ref+":"+QString::number(input->bindingRevision);
     if(identity!=m_inputSummary){AppendLog("输入切换 · "+title+" · "+m_inputGeometry->text()+" · 完整修订 "+ref);m_inputSummary=identity;}
 }
+void TestWindow::SyncRoiDraftForm()
+{
+    auto* page=ActivePage();
+    auto* panel=page && page->GetPageId()=="roi"?page->GetPanel():nullptr;
+    if(!panel || !panel->getRoiDraftGeometry)return;
+    page->ApplyRoiDraftGeometry(panel->getRoiDraftGeometry().value("geometry").toObject());
+    m_roiDraftFormClock.start();
+}
 void TestWindow::QueueObserve()
 {
     if (m_isClosing) return;
-    // 已有一次观察在队列中：登记尾随，等它执行完再补一次。
-    // 否则“在途请求结束”或最后一次渲染的通知可能正好落在观察执行前被吞掉，
-    // 导致 Host 已应用值停在旧文本且再无触发。
-    if (m_observeQueued) {
-        m_observeFollowUp = true;
-        return;
-    }
+    if (m_observeQueued) return;
     m_observeQueued = true;
     QMetaObject::invokeMethod(this, [this] {
-        m_observeQueued = false;
-        if (m_isClosing) { m_observeFollowUp = false; return; }
-        const bool followUp = std::exchange(m_observeFollowUp, false);
-        // 结果达到 2 万级对象时，每次绘制都全量观察并比较/刷新对象树会持续占用
-        // UI 线程；这里限制到 5 Hz，并尾随补一次，保证最终状态仍会刷新。
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        const qint64 lastObserveMs = property("lastObserveMs").toLongLong();
-        if (lastObserveMs > 0 && nowMs - lastObserveMs < 200) {
-            if (!property("observeTrailing").toBool()) {
-                setProperty("observeTrailing", true);
-                QTimer::singleShot(static_cast<int>(200 - (nowMs - lastObserveMs)), this, [this] {
-                    setProperty("observeTrailing", false);
-                    QueueObserve();
-                });
-            }
-            // 本次请求在队列中到达、但被 5 Hz 限速：尾随已在计时，这里只保留一次补观察。
-            if (followUp) QTimer::singleShot(0, this, [this] { QueueObserve(); });
+        if (m_isClosing) { m_observeQueued = false; return; }
+        // One timer covers all intervening frames, including the release frame.
+        const auto elapsed=m_observeClock.isValid()?m_observeClock.elapsed():200;
+        if(elapsed<200){
+            QTimer::singleShot(static_cast<int>(200-elapsed),this,[this]{
+                m_observeQueued=false;
+                QueueObserve();
+            });
             return;
         }
-        setProperty("lastObserveMs", nowMs);
+        m_observeQueued=false;
+        m_observeClock.start();
+        if(std::exchange(m_measurementsPending,false))UpdateMeasurements();
         UpdateStopCommand();
         UpdateInputIdentity();
         const TestTiming timing(GetRuntime().records, "UI.ObserveAll");
@@ -4472,7 +4467,7 @@ void TestWindow::QueueObserve()
         }
         SetSynchronousSpan("UI.RefreshObjects",refreshClock.nsecsElapsed());
         SetSynchronousSpan("UI.ObserveAll",observeClock.nsecsElapsed());
-        if (followUp) QMetaObject::invokeMethod(this, [this] { QueueObserve(); }, Qt::QueuedConnection);
+        SyncRoiDraftForm();
     }, Qt::QueuedConnection);
 }
 bool TestWindow::InvokePageAction(const QString& pageId, const QString& actionId)
@@ -15759,7 +15754,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         vtkNew<vtkMatrix4x4> plane;plane->DeepCopy(primitive.localToSource.data());
         switch(primitive.shape){
         case RoiShape::Box: case RoiShape::Ellipsoid:
-            return mapPoint(plane,{1,1,1});
+            return mapPoint(plane,{0,0,0});
         case RoiShape::Sphere:
             return std::array<double,3>{primitive.origin[0]+primitive.radius,primitive.origin[1],primitive.origin[2]};
         case RoiShape::Cylinder: case RoiShape::Cone: {
@@ -15907,6 +15902,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         pump(300);
         if(!shapeButton->isChecked())shapeButton->click();
         pump(500);
+        if(!hasDraft()){fail("shape-did-not-open-interactive-draft-"+shape);return {};}
         setVector("roi-center",cx,cy,cz);
         if(shape=="Box"||shape=="Ellipsoid")setVector("roi-size",sx/4,sy/4,sz/4);
         if(shape=="Sphere"||shape=="Brush")typeInto("roi-radius",QString::number(radius,'g',8));
@@ -16011,9 +16007,13 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         else {fail("control-point-action-missing-"+shape);return false;}
         pump(700);
         shot("control3d-"+shape+"-before");
-        auto* view=viewWidget(0);
-        if(!view){fail("missing-3d-view-"+shape);return false;}
-        const auto start=projectSourcePoint(*point,0);
+        int viewIndex=0;
+        if(shape=="RoundedRectangle" || shape=="Contour")
+            for(int i=0;i<static_cast<int>(GetRuntime().views.size());++i)
+                if(GetRuntime().views[i].id=="slice-top-down"){viewIndex=i;break;}
+        auto* view=viewWidget(viewIndex);
+        if(!view){fail("missing-control-view-"+shape);return false;}
+        const auto start=projectSourcePoint(*point,viewIndex);
         note(QString("POINT %1 start=%2,%3").arg(shape).arg(start.x()).arg(start.y()));
         const auto observedBefore=observed();
         const int undoBefore=observedBefore.value("undoCount").toInt();
@@ -16063,14 +16063,29 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(undoAfter-undoBefore!=1)fail(QString("submit-count-%1-delta-%2").arg(shape).arg(undoAfter-undoBefore));
         if(!samePose(cameraBefore,cameraAfter))fail("camera-changed-"+shape);
         clickWidget(findChild<QPushButton*>("roi-end-tool"));pump(500);
-        // 直接 BeginDrawing 不经过按钮，页面不知道有工具草稿；保存也直接走 __draftOnly Commit，
-        // 避免 SaveRoiEdit 的普通路径用表单 SetDraft 覆盖拖动结果。
-        if(auto* panel=GetModule("Roi"))(void)panel->SendAction("Commit",QJsonObject{{"__draftOnly",true}});
-        else clickWidget(findChild<QPushButton*>("roi-save-edit"));
+        if(shape=="Sphere"){
+            const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+            const auto dragged=editor?editor->GetState().tool:std::optional<RoiPrimitive>{};
+            auto* radiusEdit=findChild<QLineEdit*>("roi-radius");
+            bool valid=false;
+            const auto displayed=radiusEdit?radiusEdit->text().toDouble(&valid):0.;
+            if(!dragged || !valid || std::abs(displayed-dragged->radius)>1e-4)
+                fail("drag-radius-not-projected-to-page");
+            if(dragged && ActivePage()){
+                const auto nextRadius=dragged->radius*1.1;
+                ActivePage()->SetFieldText("roi-radius",QString::number(nextRadius,'g',17));
+                const auto applied=editor->GetState().tool;
+                if(!applied || std::abs(applied->radius-nextRadius)>1e-8 || applied->origin!=dragged->origin)
+                    fail("radius-form-did-not-update-current-draft");
+            }
+        }
+        // Exercise the production page save after both a gesture and a form write.
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        const auto expected=editor?editor->GetState().tool:std::optional<RoiPrimitive>{};
+        InvokePageAction("roi","roi-save-edit");
         // 保存后目录会生成新实体修订；以页面回填的 roi-edit-target 为准，不能按原实体 ID 查旧修订。
         const auto savedDescriptor=[&]()->std::optional<RoiDescriptor>{
-            // 直接 __draftOnly Commit 不经过页面 SaveRoiEdit，编辑目标字段不会回填；
-            // 以观察态的 committedRoi 为准，其次才用页面字段。
+            // Observe the saved revision, with the page target as fallback while it refreshes.
             QString savedRef=observed().value("committedRoi").toString();
             auto* target=findChild<QLineEdit*>("roi-edit-target");
             if(savedRef.isEmpty()&&target)savedRef=target->property("refId").toString();
@@ -16093,6 +16108,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         if(!updated){fail("updated-missing-"+shape);return false;}
         const auto after=updated->definition.nodes.front().primitive;
         if(!changed(primitive,after)){fail("geometry-unchanged-"+shape);return false;}
+        if(!expected || !sameGeometry(*expected,after))fail("page-save-replaced-current-draft-"+shape);
         // 2D/3D 同源核验：同一 Host 草稿写入三张切片视图，投影位置至少有一个二维视图随拖动变化。
         int changed2DViews=0;
         const auto countMoved2D=[&](const std::array<double,3>& beforePoint,const std::array<double,3>& afterPoint){
@@ -17004,7 +17020,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
             // 对照实验（B）：停用工作输入变化时自动关闭旧裁剪文档的兜底。
         }
         UpdateInputIdentity();
-        UpdateMeasurements();
+        m_measurementsPending=true;
         ApplySurfaceDisplayDefault();
         MaybeRequestContourForSliceChange();
         if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
@@ -17032,7 +17048,8 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
             std::cout << "SURFACE_CONTOUR_VISIBLE ms=" << GetRuntime().surfaceContourFrameClock.elapsed() << std::endl;
             GetRuntime().surfaceContourFramePending = false;
         }
-        UpdateMeasurements();
+        m_measurementsPending=true;
+        if(!m_roiDraftFormClock.isValid() || m_roiDraftFormClock.elapsed()>=33)SyncRoiDraftForm();
         QueueObserve();
     };
     runtime.pump.onTiming = [this, &runtime](const QString& name, qint64 ns) {runtime.records.AddTiming(name,ns);

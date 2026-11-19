@@ -1889,6 +1889,47 @@ void TestControlPointEditing()
     };
 
     {
+        RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={2,2,2};sphere.radius=1.;
+        beginDraft("sphere center",sphere);
+        drag(*top,sphere.origin,18,0,"sphere center");
+        const auto moved=editor->GetState();
+        Require(moved.tool && std::abs(moved.tool->origin[0]-sphere.origin[0])>.1
+            && std::abs(moved.tool->origin[2]-sphere.origin[2])<1e-8 && moved.tool->radius==sphere.radius && moved.undoCount==1,
+            "sphere center drag changed radius/depth or did not persist translation");
+        const auto committed=editor->SendRequest({RoiEditingAction::Commit});
+        Require(committed.roi && committed.roi->definition.nodes[0].primitive.origin==moved.tool->origin,
+            "sphere commit lost the last accepted control position");
+    }
+    {
+        RoiPrimitive rounded;rounded.shape=RoiShape::RoundedRectangle;
+        rounded.localToSource={1,0,0,2, 0,1,0,2, 0,0,1,2, 0,0,0,1};
+        rounded.roundedRectangle=RoiRoundedRectangleParams{{1.5,1.5},.75};
+        beginDraft("rounded corner",rounded);
+        InteractionEvent threeD;threeD.viewId="main";
+        Require(!host->binding.getIsActionAvailable("roi.draw",threeD),
+            "planar rounded rectangle claimed the 3D pointer");
+        drag(*top,{3.125,3.125,2},-18,-18,"rounded radius");
+        const auto resized=editor->GetState().tool->roundedRectangle.value();
+        Require(resized.halfSize==rounded.roundedRectangle->halfSize
+            && resized.radius>rounded.roundedRectangle->radius && resized.radius<=1.5,
+            "rounding drag did not respect the adjacent half sizes");
+        drag(*top,{3.5,3.5,2},-32,-32,"rounded resize");
+        const auto limited=editor->GetState().tool->roundedRectangle.value();
+        Require(limited.halfSize[0]<resized.halfSize[0] && limited.radius<=std::min(limited.halfSize[0],limited.halfSize[1]),
+            "shrinking a rounded rectangle produced an invalid corner radius");
+        cancelDraft();
+    }
+    {
+        RoiPrimitive cylinder;cylinder.shape=RoiShape::Cylinder;cylinder.origin={2,2,2};
+        cylinder.radius=1.;cylinder.height=2.;
+        beginDraft("cylinder lower end",cylinder);
+        drag(*side,{2,2,1},0,-12,"cylinder lower end");
+        const auto moved=editor->GetState().tool.value();
+        Require(moved.normal[2]>.99 && moved.height>cylinder.height && moved.radius==cylinder.radius
+            && std::abs(moved.origin[2]+moved.height*.5*moved.normal[2]-3.)<1e-8,"cylinder lower end flipped its axis or moved the opposite anchor");
+        cancelDraft();
+    }
+    {
         RoiPrimitive primitive;primitive.shape=RoiShape::EllipticCylinder;
         primitive.localToSource={1.5,0,0,2, 0,1.2,0,2, 0,0,1,2, 0,0,0,1};
         primitive.depth={-.5,.5};
@@ -2815,6 +2856,7 @@ int main(int argc,char** argv)
 #endif
     try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
+        if(argc==2&&std::string(argv[1])=="projection-render-demand"){TestSparseProjectionRenderDemand();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
         if(argc==2&&std::string(argv[1])=="simple-slice-source-intersection"){TestSimpleSliceSourceIntersection();return 0;}
         if(argc==2&&std::string(argv[1])=="contour-draft-replacement"){TestContourDraftReplacement();return 0;}
