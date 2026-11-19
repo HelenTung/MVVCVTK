@@ -111,6 +111,7 @@ public:
         m_slice = vtkSmartPointer<vtkImageSlice>::New();
         m_mapper = vtkSmartPointer<vtkImageResliceMapper>::New();
         m_slice->SetMapper(m_mapper);
+        m_slice->VisibilityOff();
         AttachProp(m_slice);
 
         // 设置红色的透明 LUT 映射
@@ -133,7 +134,9 @@ public:
             legend->SetVisibility(display->params.hasLegend);
             AttachProp(legend);
             m_contour = vtkSmartPointer<vtkCutter>::New();
-            m_contour->SetInputData(display->mesh);
+            m_contour->SetInputData(display->mesh ? display->mesh : vtkSmartPointer<vtkPolyData>::New());
+            m_contourPlane->SetNormal(SlicePlaneState::Build(m_orientation, {}).worldNormal.data());
+            m_contour->SetCutFunction(m_contourPlane);
             m_contour->GenerateTrianglesOff();
             auto contourMapper = vtkSmartPointer<vtkPolyDataMapper>::New();
             contourMapper->SetInputConnection(m_contour->GetOutputPort());
@@ -183,7 +186,12 @@ public:
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {m_stream.DetachRenderer();FeatureOverlayBase::DetachRenderer(renderer);}
     void SetInputData(vtkSmartPointer<vtkDataObject> data) override {
         auto img = vtkImageData::SafeDownCast(data);
-        if (!img) return;
+        if (!img || img->GetNumberOfPoints() == 0 || !img->GetPointData()->GetScalars()) {
+            m_slice->VisibilityOff();
+            m_mapper->SetInputData(static_cast<vtkImageData*>(nullptr));
+            return;
+        }
+        m_slice->VisibilityOn();
 
         m_mapper->SetInputData(img);
         m_mapper->SliceFacesCameraOff();
@@ -195,7 +203,6 @@ public:
         const auto planeState = SlicePlaneState::Build(m_orientation, {});
         plane->SetNormal(planeState.worldNormal.data());
         m_mapper->SetSlicePlane(plane);
-        if (m_contour) m_contour->SetCutFunction(m_contourPlane);
     }
 
     // Transform 同步 overlay 的 modelToWorld；Cursor 把 plane origin 移到当前十字线并沿法线微偏移。

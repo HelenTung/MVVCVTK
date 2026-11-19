@@ -1,4 +1,5 @@
 #include "Viewer3DHandler.h"
+#include "PickViewport.h"
 #include "Host/FeatureModelTransformPort.h"
 #include <vtkActor.h>
 #include <vtkPropPicker.h>
@@ -104,7 +105,7 @@ InteractionInternal::RouterInteractionResult Viewer3DHandler::Send(
     // ── 左键按下：拾取切片平面 ────────────────────────────────────────
     if (m_bindings->GetMatched(NavigationAction::PlaneDrag, eve))
     {
-        if (!m_picker || !m_renderer) {
+        if (!m_picker || !InteractionInternal::IsPickViewportReady(m_renderer)) {
             return {};
         }
 

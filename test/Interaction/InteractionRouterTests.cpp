@@ -31,6 +31,8 @@
 
 #include <vtkCommand.h>
 #include <vtkCamera.h>
+#include "../VtkTestDiagnostics.h"
+#include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkRenderWindow.h>
 #include <cmath>
 #include <limits>
@@ -413,6 +415,16 @@ void StartHiddenPickCase(int& failureCount)
     Viewer2DHandler viewer(&state,&slice,&model,&update,picker,renderer);
     auto event=BuildEvent(InteractionEventKind::PrimaryPress);event.vizMode=VizMode::SliceTop_down;event.isShiftDown=true;
     const auto started=viewer.Send(event);model.isPointVisible=false;event.eventKind=InteractionEventKind::PointerMove;
+    const auto detached = viewer.Send(event);
+    auto window = vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();
+    window->AddRenderer(renderer);
+    window->SetSize(0, 64);
+    window->SetReadyForRendering(true);
+    const auto zeroSize = viewer.Send(event);
+    SetExpect(detached.isHandled && !detached.isSucceeded && zeroSize.isHandled
+        && !zeroSize.isSucceeded && model.pointQueries == 0,
+        "Detached and zero-size views must not touch the picker.", failureCount);
+    window->SetSize(64, 64);
     const auto rejected=viewer.Send(event);
     SetExpect(started.isSucceeded&&rejected.isHandled&&!rejected.isSucceeded&&slice.cursorCount==0&&model.pointQueries==1,
         "Hidden 2D pick must not update the business cursor.",failureCount);
@@ -1075,7 +1087,7 @@ void StartContextStyleCancelRetryCase(int& failureCount)
     }
 };
 
-int main()
+static int Run()
 {
     int failureCount = InteractionCases().GetFailCount();
     failureCount += HostRouterSuite().GetFailCount();
@@ -1090,4 +1102,9 @@ int main()
 
     std::cerr << "Interaction tests failed: " << failureCount << '\n';
     return 1;
+}
+
+int main()
+{
+    return TestSupport::RunWithVtkDiagnostics(Run);
 }

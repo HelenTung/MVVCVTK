@@ -2368,7 +2368,16 @@ public:
             CancelDrawing(true);return {true,true,true};
         }
         if(event.phase!=InputPhase::Begin && event.phase!=InputPhase::Update && event.phase!=InputPhase::End)return {};
-        const auto input=m_views->GetInputView({event.viewId});if(!input || !input->renderer)return {};
+        const auto input = m_views->GetInputView({event.viewId});
+        auto* renderer = input ? input->renderer : nullptr;
+        const auto* size = renderer && renderer->GetRenderWindow() ? renderer->GetSize() : nullptr;
+        if (!size || size[0] <= 0 || size[1] <= 0) {
+            if (event.phase == InputPhase::End && m_drawView == event.viewId) {
+                CancelDrawing(true);
+                return {true, true, true};
+            }
+            return {};
+        }
         if(!GetLeaseReady(event.viewId))return {};
         const auto port=m_views->GetFeaturePort(event.viewId);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;
         if(!stamp || stamp->dataRevision!=m_request.definition.source)return {};
@@ -2378,8 +2387,12 @@ public:
         const bool wantsSlice=edits?slice:planarShape || *m_drawing==RoiDrawingMode::SliceContour || *m_drawing==RoiDrawingMode::SliceBrush;
         if((*m_drawing!=RoiDrawingMode::Seed && !edits && slice!=wantsSlice) || m_state.isComputing)return {};
         if(event.phase==InputPhase::Begin){
+            const auto matrix = port->GetModelToWorld();
+            if (!matrix) return {};
+            const double determinant = vtkMatrix4x4::Determinant(matrix->data());
+            if (!std::isfinite(determinant) || determinant == 0.0) return {};
             CancelDrawing(false);m_state.error=RoiError::None;m_drawStart=m_request.definition;m_drawToolStart=m_tool;m_drawToolIndexStart=m_toolNodeIndex;m_drawPoints.clear();m_drawView=event.viewId;m_drawIsSlice=slice;
-            const auto matrix=port->GetModelToWorld();if(!matrix)return {};m_drawDisplay=*matrix;
+            m_drawDisplay = *matrix;
             // 三维笔刷的拾取回退平面：过源域中心，法向取相机方向（源坐标）。
             m_hasPickFallback=false;
             if(*m_drawing==RoiDrawingMode::VisibleBrush){

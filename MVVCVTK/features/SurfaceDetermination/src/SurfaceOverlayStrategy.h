@@ -47,6 +47,7 @@ private:
 class SurfaceContourOverlayStrategy final : public FeatureOverlayBase {
 public:
     SurfaceContourOverlayStrategy();
+    ~SurfaceContourOverlayStrategy() override;
     void SetInputData(vtkSmartPointer<vtkDataObject> data) override;
     void SetOverlayState(const FeatureOverlayState& state) override;
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
@@ -56,13 +57,13 @@ private:
     vtkSmartPointer<vtkActor> m_actor;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper;
     vtkWeakPointer<vtkRenderer> m_fxaaRenderer;
-    bool m_previousFxaa = false;
 };
 
 class SurfaceSliceOverlayStrategy final : public FeatureOverlayBase {
 public:
     explicit SurfaceSliceOverlayStrategy(
         std::array<double, 3> normalModel, bool isPreview = false);
+    ~SurfaceSliceOverlayStrategy() override;
 
     void SetInputData(
         vtkSmartPointer<vtkDataObject> data) override;
@@ -72,10 +73,7 @@ public:
         std::size_t capacity,std::function<void()> requestFrame);
     FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
     void CollectDisplayCaches(std::set<FeatureInternal::SpatialMeshCache*>& out) const {m_stream.CollectCaches(out);}
-    void SetLayerVisible(bool isVisible) {
-        m_isLayerVisible = isVisible;
-        if (m_actor) m_actor->SetVisibility(isVisible ? 1 : 0);
-    }
+    void SetLayerVisible(bool isVisible);
     bool IsLayerVisible() const { return m_isLayerVisible; }
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
@@ -89,6 +87,6 @@ private:
     std::array<double, 3> m_normalModel{ 0.0, 0.0, 1.0 };
     // 表面截线显示期间临时开启 FXAA；卸载时恢复渲染器原状态。
     vtkWeakPointer<vtkRenderer> m_fxaaRenderer;
-    bool m_previousFxaa = false;
+    vtkWeakPointer<vtkRenderer> m_boundRenderer;
     bool m_isLayerVisible = true;
 };

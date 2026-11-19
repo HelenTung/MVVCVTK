@@ -818,7 +818,9 @@ std::uint64_t GetRecordBoundary(Manual::TestWindow& window)
     return boundary;
 }
 
-static int Run(int argc, char* argv[])
+static int RunWorkbench(int argc, char* argv[]);
+
+int main(int argc, char* argv[])
 {
 #ifdef Q_OS_WIN
     InstallCrashCapture();
@@ -838,6 +840,11 @@ static int Run(int argc, char* argv[])
         std::cerr<<"Background Qt tests require Windows desktop isolation."<<'\n';return 2;
 #endif
     }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<'\n';return 2;}
+    return TestSupport::RunWithVtkDiagnostics([&] { return RunWorkbench(argc, argv); });
+}
+
+static int RunWorkbench(int argc, char* argv[])
+{
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
@@ -1891,9 +1898,4 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
-}
-
-int main(int argc, char* argv[])
-{
-    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

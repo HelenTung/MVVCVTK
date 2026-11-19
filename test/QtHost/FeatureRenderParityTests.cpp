@@ -274,8 +274,10 @@ static int Run()
         mesh->AttachRenderer(renderer);Capture(renderer,"RenderParity-Gap3D.png");
         mesh->DetachRenderer(renderer);Check(renderer->GetViewProps()->GetNumberOfItems()==0,"gap legend and mesh clean up together");
         auto slice=std::make_shared<GapSliceOverlayStrategy>(Orientation::Top_down,display);
+        slice->AttachRenderer(renderer);
+        Capture(renderer, "RenderParity-EmptyGapSlice.png");
         slice->SetInputData(image);slice->SetOverlayState({{6,20.5,36}});
-        slice->AttachRenderer(renderer);Capture(renderer,"RenderParity-GapSlice.png");
+        Capture(renderer,"RenderParity-GapSlice.png");
         slice->DetachRenderer(renderer);Check(renderer->GetViewProps()->GetNumberOfItems()==0,"gap slice colour, outline and legend clean up together");
     }
     stopping=true;Check(!GapDisplayData::Build(image,{a,c},stopping),"cancelled display has no partial candidate");
@@ -283,7 +285,17 @@ static int Run()
     Check(!GapDisplayData::Build(image,{bad},stopping),"out-of-source bbox is rejected before allocation");
     vtkNew<vtkCubeSource> cube;cube->Update();vtkNew<vtkRenderer> renderer;
     auto surface=std::make_shared<SurfaceSliceOverlayStrategy>(std::array<double,3>{0,0,1});
+    const auto previousFxaa = renderer->GetUseFXAA();
     surface->AttachRenderer(renderer);
+    {
+        SurfaceContourOverlayStrategy preview;
+        preview.AttachRenderer(renderer);
+        preview.AttachRenderer(renderer);
+        surface->SetLayerVisible(false);
+        Check(renderer->GetUseFXAA(), "visible preview retains FXAA while the formal surface is hidden");
+    }
+    Check(renderer->GetUseFXAA() == previousFxaa, "last visible surface overlay restores renderer FXAA");
+    surface->SetLayerVisible(true);
     Capture(renderer, "RenderParity-EmptySurfaceSlice.png");
     surface->SetInputData(cube->GetOutput());FeatureOverlayState state;
     state.cursor={10,20,30};state.modelToWorld={0,-2,0,10,3,0,0,20,0,0,4,30,0,0,0,1};

@@ -22,6 +22,7 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkRendererCollection.h>
 #include <vtkOutputWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkCommand.h>
@@ -365,6 +366,17 @@ int GetLatestTransitionFailCount()
         probeWindow->isThrowing = false;
         failureCount += GetCaseResult(isDeferred && isZeroSizeDeferred && isSkipped && isError && isCaught && context->SendRender(),
             "Render completion requires readiness and EndEvent; error/exception observers are cleaned") ? 0 : 1;
+        auto next = vtkSmartPointer<RenderWindowProbe>::New();
+        const bool axesEnabled = context->SetOrientationAxesVisible(true)
+            && probeWindow->GetRenderers()->GetNumberOfItems() == 2;
+        const bool moved = context->SetRenderWindow(next)
+            && probeWindow->GetRenderers()->GetNumberOfItems() == 0
+            && next->GetRenderers()->GetNumberOfItems() == 2;
+        const bool returned = context->SetRenderWindow(probeWindow)
+            && next->GetRenderers()->GetNumberOfItems() == 0
+            && probeWindow->GetRenderers()->GetNumberOfItems() == 2;
+        failureCount += GetCaseResult(axesEnabled && moved && returned,
+            "Orientation axes release the old window before binding to the new one") ? 0 : 1;
     }
     return failureCount;
 }
