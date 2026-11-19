@@ -100,13 +100,45 @@ bool TestWindow::RunAlgorithmBusyProbe()
     if (!running(roi, thresholdId, thresholdMessage, false)
         || !terminal(roi, thresholdId, "PreviewReady") || !check("roi-hidden-after-preview", hidden())) return false;
 
-    const auto seed = roi->SendAction("PickSeed", {});
-    if (!terminal(roi, seed, "PreviewReady") || !check("seed-arm-no-popup", hidden())) return false;
+    auto* roiPage = GetPageWidget("roi");
+    auto* operationTab = roiPage ? roiPage->findChild<QAbstractButton*>("roi-task-operation") : nullptr;
+    auto* intermediate = roiPage ? roiPage->findChild<QAbstractButton*>("roi-tier-intermediate") : nullptr;
+    auto* growMode = roiPage ? roiPage->findChild<QAbstractButton*>("roi-mode-grow-Static") : nullptr;
+    auto* pickSeed = roiPage ? roiPage->findChild<QAbstractButton*>("roi-grow-seeds-pick") : nullptr;
+    if (!operationTab || !intermediate || !growMode || !pickSeed) return false;
+    if (!operationTab->isChecked()) operationTab->click();
+    if (!intermediate->isChecked()) intermediate->click();
+    growMode->click();
+
+    // Host supplies the picked coordinate. The Grow form owns submission of the
+    // new preview, including after CancelOperation restores the previous draft.
+    const auto armSeed = [&] {
+        const auto boundary = GetRecords().GetRecords()["records"].toArray().size();
+        pickSeed->click();
+        std::uint64_t pickId = 0;
+        const bool recorded = wait([&] {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            for (int i = boundary; i < records.size(); ++i) {
+                const auto record = records[i].toObject();
+                if (record["module"] == "Roi" && record["action"] == "PickSeed")
+                    pickId = record["operationId"].toString().toULongLong();
+            }
+            return pickId != 0;
+        });
+        return recorded && terminal(roi, pickId, "PreviewReady");
+    };
     auto* sliceView = GetRuntime().views.at(1).widget;
+    const auto pickPreview = [&] {
+        QTest::mouseClick(sliceView, Qt::LeftButton, Qt::NoModifier, sliceView->rect().center(), 0);
+        SyncRoiDraftForm();
+        QCoreApplication::sendPostedEvents(roi, QEvent::MetaCall);
+        return roi->getRunningRoiAction() == "Grow";
+    };
+    const QString growMessage = QStringLiteral("区域生长正在分割中…");
+    if (!armSeed() || !check("seed-arm-no-popup", hidden())) return false;
     const int beforeSeed = shows.count;
-    QTest::mouseClick(sliceView, Qt::LeftButton, Qt::NoModifier, sliceView->rect().center(), 0);
-    if (!check("seed-preview-started", roi->getRunningRoiAction() == "Threshold")) return false;
-    if (!check("seed-preview-popup", shows.count == beforeSeed + 1 && showing(thresholdMessage, false))
+    if (!check("seed-preview-started", pickPreview())) return false;
+    if (!check("seed-preview-popup", shows.count == beforeSeed + 1 && showing(growMessage, false))
         || !check("seed-preview-hidden", wait(hidden))) return false;
 
     auto dilate = roi->GetActionParameters("Dilate");
@@ -118,18 +150,15 @@ bool TestWindow::RunAlgorithmBusyProbe()
         || !check("d2-cancel-restores-idle-preview", hidden())) return false;
 
     const int beforeRestoredSeed = shows.count;
-    const auto restoredSeed = roi->SendAction("PickSeed", {});
-    if (!terminal(roi, restoredSeed, "PreviewReady")
+    if (!armSeed()
         || !check("d2-restored-seed-arm-no-popup", hidden() && shows.count == beforeRestoredSeed
             && roi->getRunningRoiAction().isEmpty())) return false;
-    QTest::mouseClick(sliceView, Qt::LeftButton, Qt::NoModifier, sliceView->rect().center(), 0);
-    if (!check("d2-restored-seed-threshold-popup", roi->getRunningRoiAction() == "Threshold"
-            && shows.count == beforeRestoredSeed + 1 && showing(thresholdMessage, false))
+    if (!check("d2-restored-seed-grow-popup", pickPreview()
+            && shows.count == beforeRestoredSeed + 1 && showing(growMessage, false))
         || !check("d2-restored-seed-hidden", wait(hidden))) return false;
 
     const auto dilateId = roi->SendAction("Dilate", dilate);
     if (!running(roi, dilateId, QStringLiteral("区域膨胀正在计算中…"), false)) return false;
-    auto* roiPage = GetPageWidget("roi");
     auto* footer = roiPage ? roiPage->findChild<QPushButton*>("roi-cancel") : nullptr;
     if (!check("roi-footer-available-with-popup", footer && footer->isVisible() && footer->isEnabled())) return false;
     QTest::mouseClick(footer, Qt::LeftButton, Qt::NoModifier, {}, 0);
