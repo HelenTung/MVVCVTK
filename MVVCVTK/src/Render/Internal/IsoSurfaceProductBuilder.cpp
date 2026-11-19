@@ -461,12 +461,6 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
             "The iso image working set was rejected before allocation.");
     }
     try {
-        auto isoFilter = vtkSmartPointer<vtkFlyingEdges3D>::New();
-        // 点法线用于平滑着色；梯度数组仍不额外发布，避免增加无关字段。
-        isoFilter->ComputeNormalsOn();
-        isoFilter->ComputeGradientsOff();
-        isoFilter->SetValue(0, request.key.isoValue);
-
         VolumeLodBuildRequest scalarRequest;
         scalarRequest.inputUse = request.inputUse;
         scalarRequest.resources = request.resources;
@@ -485,13 +479,27 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
         auto scalar = VolumeLodProductBuilder().BuildProduct(scalarRequest, stopToken);
         if (!scalar.product) return GetFailure(scalar.failureReason, scalar.message);
         auto* builtImage = scalar.product->volume.GetPointer();
-        isoFilter->SetInputData(builtImage);
+        // A valid image or resampled LOD can have a singleton axis. It has no
+        // 3D cells, so its materialized surface is empty and can use the usual
+        // empty-surface render anchor.
+        const auto* dimensions = builtImage->GetDimensions();
+        const bool has3DCells = std::all_of(dimensions, dimensions + 3,
+            [](int size) { return size > 1; });
+        vtkSmartPointer<vtkFlyingEdges3D> isoFilter;
+        if (has3DCells) {
+            isoFilter = vtkSmartPointer<vtkFlyingEdges3D>::New();
+            // 点法线用于平滑着色；梯度数组仍不额外发布，避免增加无关字段。
+            isoFilter->ComputeNormalsOn();
+            isoFilter->ComputeGradientsOff();
+            isoFilter->SetValue(0, request.key.isoValue);
+            isoFilter->SetInputData(builtImage);
+        }
         vtkSmartPointer<IsoMaskImplicit> maskFunction;
         vtkSmartPointer<vtkClipPolyData> clip;
         vtkAlgorithm* outputAlgorithm = isoFilter;
         VtkObserverSet observers(stopToken);
         observers.Add(isoFilter);
-        if (stopToken.GetIsBudgetEnforced()) {
+        if (has3DCells && stopToken.GetIsBudgetEnforced()) {
             const auto meshBytes = GetMeshBytes(builtImage, request.key.isoValue,
                 request.mask != nullptr, *estimate, stopToken);
             if (stopToken.GetIsStopped()) {
@@ -502,7 +510,7 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
                     "The iso mesh working set was rejected before extraction.");
             }
         }
-        if (request.mask) {
+        if (has3DCells && request.mask) {
             vtkImageData* builtMask = scalar.product->mask;
             if (stopToken.GetIsStopped()) {
                 return GetFailure(
@@ -529,7 +537,7 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
             observers.Add(clip);
             outputAlgorithm = clip;
         }
-        outputAlgorithm->Update();
+        if (outputAlgorithm) outputAlgorithm->Update();
         if (stopToken.GetIsStopped()) {
             return GetFailure(
                 RenderProductFailure::Cancelled,
@@ -541,15 +549,16 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
                 "The iso-surface VTK pipeline reported an error.");
         }
 
-        auto* output = vtkPolyData::SafeDownCast(
-            outputAlgorithm->GetOutputDataObject(0));
-        if (!output) {
+        auto* output = outputAlgorithm
+            ? vtkPolyData::SafeDownCast(outputAlgorithm->GetOutputDataObject(0))
+            : nullptr;
+        if (outputAlgorithm && !output) {
             return GetFailure(
                 RenderProductFailure::BuildFailed,
                 "The iso-surface VTK pipeline produced no output.");
         }
         auto surface = vtkSmartPointer<vtkPolyData>::New();
-        surface->ShallowCopy(output);
+        if (output) surface->ShallowCopy(output);
         // ResetCamera 的 mapper 读取单元范围；在私有候选上完成惰性拓扑扫描，
         // 缓存仍由 VTK 按 points/cells/ghost 的 GetMeshMTime 正常失效。
         if (stopToken.GetIsStopped()) {
@@ -561,7 +570,7 @@ IsoSurfaceBuildResult IsoSurfaceProductBuilder::BuildProduct(
         catch (...) {
             // 原生计算可能先更新缓存时间再分配内存；丢弃此壳，保留未预热的
             // 私有 output，避免半成品缓存，也不因可选预热拒绝原有显示路径。
-            surface = output;
+            if (output) surface = output;
         }
         if (stopToken.GetIsStopped()) {
             return GetFailure(RenderProductFailure::Cancelled, "The iso bounds preparation was cancelled.");

@@ -1209,6 +1209,17 @@ int GetIsoBuilderFailCount()
             "Iso cell bounds preserve analytic grid intersections and invalidate after private geometry changes") ? 0 : 1;
     }
 
+    auto flat = vtkSmartPointer<vtkImageData>::New();
+    flat->SetDimensions(4, 4, 1);
+    flat->AllocateScalars(VTK_FLOAT, 1);
+    flat->GetPointData()->GetScalars()->FillComponent(0, 0.0);
+    const auto flatRequest = GetIsoRequest(flat, 2, VolumeQuality::Ultra, 0.0);
+    const auto flatResult = IsoSurfaceProductBuilder().BuildProduct(flatRequest, RenderTaskToken{});
+    failureCount += GetCaseResult(flatResult.product && flatResult.product->surface
+        && flatResult.product->surface->GetNumberOfCells() == 0
+        && flatResult.product->inputDimensions == std::array<int, 3>{4, 4, 1},
+        "A singleton ISO axis materializes an empty surface without running a 3D filter") ? 0 : 1;
+
     auto invalidMask = vtkSmartPointer<vtkImageData>::New();
     invalidMask->SetDimensions(3, 3, 3);
     invalidMask->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
