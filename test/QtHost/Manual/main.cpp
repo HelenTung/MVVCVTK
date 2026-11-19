@@ -222,7 +222,8 @@ void StartLoadDialogShots(Manual::TestWindow& window, const QString& dirPath,
             log->write(QString("LOAD_DIALOG_DONE ms=%1\n").arg(clock->elapsed()).toUtf8());
             log->close();
             std::cout << "LOAD_DIALOG_DONE ms=" << clock->elapsed() << std::endl;
-            QCoreApplication::quit();
+            QCoreApplication::instance()->setProperty("mvvcvtk.automation-chain", true);
+            window.close();
         }
     };
     QObject::connect(timer, &QTimer::timeout, &window, grab);
@@ -889,6 +890,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"raw-origin", "加载 RAW 的物理原点 mm X,Y,Z（测试钩子；缺省 0,0,0）", "X,Y,Z"});
     parser.addOption({"raw-direction", "加载 RAW 的 3×3 方向余弦行主序（测试钩子；缺省单位矩阵）", "9 个数"});
     parser.addOption({"raw-type", "加载 RAW 的标量类型 Float32/UInt16/Float16（测试钩子；缺省 Float32）", "type"});
+    parser.addOption({"roi-bottle-drag-perf", "Run the bottle ROI drag performance state"});
     parser.addOption({"state", "就绪后切到图册状态（测试钩子）", "id"});
     parser.addOption({"click-chain", "载入数据后以进程内鼠标事件跑通 12 页点击链（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"click-chain2", "第二轮点击调查与修复验证（测试钩子，参数为证据目录）", "dir"});
@@ -1044,7 +1046,8 @@ static int RunWorkbench(int argc, char* argv[])
         const auto screenshot = parser.value("screenshot");
         const auto page = parser.value("page");
         const auto openRaw = parser.value("open-raw");
-        const auto state = parser.value("state");
+        const auto state = parser.isSet("roi-bottle-drag-perf")
+            ? QStringLiteral("roi-bottle-drag-perf") : parser.value("state");
         const auto clickChain = parser.value("click-chain");
         const auto clickChain2 = parser.value("click-chain2");
         const auto chainCombo = parser.value("chain-combo");
@@ -1607,10 +1610,10 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 // （I08 超时负例需要活到 30 s 超时），不得在这里抢先退出。
                 if (screenshot.isEmpty()) {
                     if (window.IsShutdownRequested()) { poll->stop(); return; }
-                    if (!openRaw.isEmpty() || !page.isEmpty() || !state.isEmpty() || !interact.isEmpty())
-                        QCoreApplication::quit();
-                    else
-                        poll->stop();
+                    if (!openRaw.isEmpty() || !page.isEmpty() || !state.isEmpty() || !interact.isEmpty()) {
+                        QCoreApplication::instance()->setProperty("mvvcvtk.automation-chain", true);
+                        window.close();
+                    }
                     return;
                 }
                 const bool onScreen = window.screen()
@@ -1904,7 +1907,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                                       << " enabled=" << (button->isEnabled() ? 1 : 0)
                                       << " iconNull=" << (button->icon().isNull() ? 1 : 0) << '\n';
                         }
-                QCoreApplication::quit();
+                QCoreApplication::instance()->setProperty("mvvcvtk.automation-chain", true);
+                window.close();
             });
             poll->start();
         }
@@ -1930,26 +1934,28 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 std::cout << "PERF_START elapsed_ms=" << elapsed << " actions=" << perfActions.size() << '\n';
                 window.RunPerfSweep(perfSweep, perfActions);
                 std::cout << "PERF_DONE elapsed_ms=" << clock->elapsed() << '\n';
-                QCoreApplication::quit();
+                QCoreApplication::instance()->setProperty("mvvcvtk.automation-chain", true);
+                window.close();
             });
             poll->start();
         }
         const int exitCode = app.exec();
-        if (parser.isSet("surface-history-probe") && window.IsShutdownRequested()) {
+        const char* shutdownMarker = nullptr;
+        if (parser.isSet("surface-history-probe")) shutdownMarker = "SURFACE_HISTORY_SHUTDOWN";
+        else if (parser.isSet("crop-check-matrix")) shutdownMarker = "CROP_SHUTDOWN";
+        else if (parser.isSet("roi-control3d")) shutdownMarker = roiControl3DCancelOnly
+            ? "ROI_CANCEL_SHUTDOWN" : "ROI_CONTROL3D_SHUTDOWN";
+        else if (algorithmBusyProbe) shutdownMarker = "ALGO_BUSY_DIALOG_SHUTDOWN";
+        else if (state == "roi-bottle-drag-perf") shutdownMarker = "ROI_BOTTLE_SHUTDOWN";
+        else if (!state.isEmpty() && window.IsShutdownRequested()) shutdownMarker = "STATE_SHUTDOWN";
+        if (shutdownMarker) {
             const int stopCode = window.GetShutdownExitCode();
-            std::cout << "SURFACE_HISTORY_SHUTDOWN code=" << stopCode << '\n';
-            if (stopCode != 0) return stopCode;
+            std::cout << shutdownMarker << " code=" << stopCode << std::endl;
+            if (stopCode != 0 && exitCode == 0) return stopCode;
         }
         std::cout.flush();
         if (window.property("benchFailures").toInt() > 0) return 1;
-        // 状态自动化失败必须进入进程退出码；截图照常产出，APP_RC 与日志/HARNESS 分开判读。
         if (const int automationExit = window.GetAutomationExitCode(); automationExit != 0) return automationExit;
-        if (parser.isSet("crop-check-matrix") || parser.isSet("roi-control3d")) {
-            const int stopCode = window.GetShutdownExitCode();
-            const auto* marker = parser.isSet("crop-check-matrix") ? "CROP_SHUTDOWN" : "ROI_CANCEL_SHUTDOWN";
-            std::cout << marker << " code=" << stopCode << std::endl;
-            if (stopCode != 0) return stopCode;
-        }
         return exitCode;
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
