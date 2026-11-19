@@ -247,6 +247,7 @@ private:
     // 关闭控制器的阶段化 StopSession：每次只推进一个有界步骤，未完成返回 false，
     // 由既有 100 ms 重试继续；不改变其它调用方的同步 StopSession 语义。
     bool StopSessionPhased();
+    std::vector<SessionRuntime*> GetOwnedRuntimes() const;
     void ResetPhasedStop();
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
@@ -561,7 +562,8 @@ private:
     std::vector<QString> m_stopReportIds;
     std::size_t m_stopModuleIndex = 0;
     bool m_stopModulesBusy = false;
-    QJsonObject m_stopCurrentDescriptor;
+    std::size_t m_stopRuntimeIndex = 0;
+    std::vector<QJsonObject> m_stopDescriptors;
     std::size_t m_stopViewIndex = 0;
     bool m_isReady = false;
     // 测试侧模态自动应答状态；未武装时产品弹窗照常阻塞真实 UI。

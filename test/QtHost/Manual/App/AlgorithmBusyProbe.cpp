@@ -69,7 +69,8 @@ bool TestWindow::RunAlgorithmBusyProbe()
     const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!check("setup", surface && roi && crop && view && input.has_value())) return false;
     QString switchError;
-    if (!check("create-idle-session", CreateRuntime("algorithm-probe-idle", &switchError) != nullptr)) {
+    const auto* idleRuntime = CreateRuntime("algorithm-probe-idle", &switchError);
+    if (!check("create-idle-session", idleRuntime != nullptr)) {
         std::cout << switchError.toStdString() << std::endl;
         return false;
     }
@@ -174,6 +175,10 @@ bool TestWindow::RunAlgorithmBusyProbe()
     const auto closing = surface->SendAction("GlobalAutomatic", surfaceParams);
     if (!running(surface, closing, surfaceMessage, true)) return false;
     close();
-    return check("phased-close-hides-popup", IsShutdownRequested() && hidden());
+    if (!check("phased-close-hides-popup", IsShutdownRequested() && hidden())) return false;
+    return check("phased-close-stops-both-sessions", wait([&] {
+        return IsShutdownSettled() && GetShutdownExitCode() == 0
+            && !GetSession() && !idleRuntime->runtime.GetSession() && hidden();
+    }));
 }
 }

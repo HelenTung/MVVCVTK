@@ -8427,6 +8427,12 @@ bool TestWindow::ApplyState(const QString& state)
     }
     return false;
 }
+std::vector<SessionRuntime*> TestWindow::GetOwnedRuntimes() const
+{
+    auto runtimes = m_sessionManager.GetRuntimes();
+    if (m_bootstrapRuntime) runtimes.push_back(m_bootstrapRuntime.get());
+    return runtimes;
+}
 TestWindow::~TestWindow()
 {
     StopLogWriter(true);
@@ -8436,17 +8442,25 @@ TestWindow::~TestWindow()
     // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
     m_resultsPage = nullptr;
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
-    const QSignalBlocker pagesBlocker(m_pages);
-    // 先销毁页面再销毁模块：页面在销毁期仍可能触发定时/槽回调，此时模块面板已释放会悬空。
-    if (m_pages) {
-        while (m_pages->count() > 0) {
-            auto* page = m_pages->widget(0);
-            m_pages->removeWidget(page);
+    m_backgroundTick.stop();
+    const auto runtimes = GetOwnedRuntimes();
+    // 先销毁所有原型页，再销毁模块。各模块仍持有被重挂到各会话统计栈的控件，
+    // 须在 Qt 销毁统计栈或 SessionRuntime 之前释放，包括已经停放的会话。
+    for (auto* runtime : runtimes) {
+        runtime->pump.Stop();
+        const QSignalBlocker pagesBlocker(runtime->pages);
+        if (!runtime->pages) continue;
+        while (runtime->pages->count() > 0) {
+            auto* page = runtime->pages->widget(0);
+            runtime->pages->removeWidget(page);
             delete page;
         }
+        runtime->pageById.clear();
     }
-    for (auto* module : GetRuntime().modules) delete module;
-    GetRuntime().modules.clear();
+    for (auto* runtime : runtimes) {
+        for (auto* module : runtime->modules) delete module;
+        runtime->modules.clear();
+    }
 }
 void TestWindow::BuildSession()
 {
@@ -8644,7 +8658,8 @@ void TestWindow::ResetPhasedStop()
     m_stopReportIds.clear();
     m_stopModuleIndex = 0;
     m_stopModulesBusy = false;
-    m_stopCurrentDescriptor = QJsonObject{};
+    m_stopRuntimeIndex = 0;
+    m_stopDescriptors.clear();
     m_stopViewIndex = 0;
 }
 
@@ -8660,6 +8675,7 @@ bool TestWindow::StopSessionPhased()
     constexpr int phaseRecords = 5;
     constexpr int phaseViews = 6;
     constexpr int phaseDone = 7;
+    const auto runtimes = GetOwnedRuntimes();
 
     if (m_stopPhase == phaseInit) {
         StopStageTiming totalTiming("StopSessionPhased.Init");
@@ -8671,8 +8687,10 @@ bool TestWindow::StopSessionPhased()
         HideAlgorithmBusyDialog();
         m_openVolume->setEnabled(false);
         m_stop->setEnabled(false);
-        { StopStageTiming timing("StopSessionPhased.WorkflowStop"); GetRuntime().workflow.Stop(); }
-        { StopStageTiming timing("StopSessionPhased.PumpStop"); GetRuntime().pump.Stop(); }
+        m_backgroundTick.stop();
+        { StopStageTiming timing("StopSessionPhased.WorkflowStop"); for (auto* runtime : runtimes) runtime->workflow.Stop(); }
+        { StopStageTiming timing("StopSessionPhased.PumpStop"); for (auto* runtime : runtimes) runtime->pump.Stop(); }
+        m_stopDescriptors.resize(runtimes.size());
         m_stopReportIds.clear();
         for (const auto& id : m_report->GetReportIds()) m_stopReportIds.push_back(id);
         m_stopPhase = phaseReportCancel;
@@ -8710,9 +8728,14 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseModules) {
-        const auto& modules = GetRuntime().modules;
-        if (m_stopModuleIndex < modules.size()) {
-            auto* module = modules[m_stopModuleIndex++];
+        auto nextModule = m_stopModuleIndex;
+        for (auto* runtime : runtimes) {
+            if (nextModule >= runtime->modules.size()) {
+                nextModule -= runtime->modules.size();
+                continue;
+            }
+            auto* module = runtime->modules[nextModule];
+            ++m_stopModuleIndex;
             StopStageTiming timing(QString("StopSessionPhased.ModuleCancel.%1").arg(m_stopModuleIndex - 1));
             module->CancelReadTasks();
             module->GetStatisticsWidget()->Cancel();
@@ -8732,19 +8755,29 @@ bool TestWindow::StopSessionPhased()
         return false;
     }
     if (m_stopPhase == phaseRuntime) {
-        const auto session = GetRuntime().runtime.GetSession();
-        m_stopCurrentDescriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
-        bool isRuntimeStopped = false;
-        { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = GetRuntime().runtime.Stop(); }
-        if (!isRuntimeStopped) {
-            ShowMessage("正在结束当前任务，请稍候再关闭。");
-            return false;
+        if (m_stopRuntimeIndex < runtimes.size()) {
+            auto* runtime = runtimes[m_stopRuntimeIndex];
+            const auto session = runtime->runtime.GetSession();
+            m_stopDescriptors[m_stopRuntimeIndex] =
+                GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
+            bool isRuntimeStopped = false;
+            { StopStageTiming timing("StopSessionPhased.RuntimeStop"); isRuntimeStopped = runtime->runtime.Stop(); }
+            if (!isRuntimeStopped) {
+                ShowMessage("正在结束当前任务，请稍候再关闭。");
+                return false;
+            }
+            if (++m_stopRuntimeIndex < runtimes.size()) return false;
         }
+        m_stopRuntimeIndex = 0;
         m_stopPhase = phaseRecords;
         return false;
     }
     if (m_stopPhase == phaseRecords) {
-        { StopStageTiming timing("StopSessionPhased.RecordsStopPending"); GetRuntime().records.StopPending(m_stopCurrentDescriptor); }
+        if (m_stopRuntimeIndex < runtimes.size()) {
+            StopStageTiming timing("StopSessionPhased.RecordsStopPending");
+            runtimes[m_stopRuntimeIndex]->records.StopPending(m_stopDescriptors[m_stopRuntimeIndex]);
+            if (++m_stopRuntimeIndex < runtimes.size()) return false;
+        }
         m_stopPhase = phaseViews;
         return false;
     }
@@ -17528,6 +17561,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     };
     const auto fail=[&](const QString& message)->SessionRuntime*{
         if(error)*error=message;AppendLog("创建数据集运行时失败："+message);return nullptr;};
+    if (m_isClosing) return fail("工作台正在关闭");
     if(!m_sessionManager.GetIsEnabled())return fail("多数据集会话未启用");
     if(key.isEmpty())return fail("数据集 key 为空");
     if(m_sessionManager.Find(key.toStdString()))return fail("数据集 key 已存在");
@@ -17603,6 +17637,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
 bool TestWindow::ActivateRuntime(const QString& key, QString* error)
 {
     const auto fail=[&](const QString& message){if(error)*error=message;AppendLog("切换数据集失败："+message);return false;};
+    if (m_isClosing) return fail("工作台正在关闭");
     auto* target=m_sessionManager.Find(key.toStdString());
     if(!target)return fail("数据集未打开");
     if(target==m_activeRuntime){if(error)error->clear();return true;}
