@@ -2275,6 +2275,8 @@ bool BuildSceneCameraTest()
         && getCameraEqual(*peerBefore->camera, *peerAfterCamera->camera);
 
     auto replacementWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    // The ready probe represents a laid-out Qt viewport after the rebind.
+    replacementWindow->SetSize(renderWindow->GetSize());
     auto replacementInteractor =
         vtkSmartPointer<RenderProbeInteractor>::New();
     replacementWindow->SetInteractor(replacementInteractor);
