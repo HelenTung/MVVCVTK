@@ -1213,7 +1213,8 @@ int GetIsoBuilderFailCount()
     flat->SetDimensions(4, 4, 1);
     flat->AllocateScalars(VTK_FLOAT, 1);
     flat->GetPointData()->GetScalars()->FillComponent(0, 0.0);
-    const auto flatRequest = GetIsoRequest(flat, 2, VolumeQuality::Ultra, 0.0);
+    auto flatRequest = GetIsoRequest(flat, 2, VolumeQuality::Ultra, 0.0);
+    flatRequest.key.outputDimensions = {4, 4, 1};
     const auto flatResult = IsoSurfaceProductBuilder().BuildProduct(flatRequest, RenderTaskToken{});
     failureCount += GetCaseResult(flatResult.product && flatResult.product->surface
         && flatResult.product->surface->GetNumberOfCells() == 0
