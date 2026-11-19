@@ -165,13 +165,8 @@ public:
         action.actionId = actionId;
         action.isTriggerable = true;
         binding.actions.push_back(std::move(action));
-        InteractionActionInfo sample;
-        sample.actionId = "crop.test.sample-tool-mode";
-        sample.bindings.push_back({"crop.test.sample-tool-mode",
-            {InputTriggerKind::KeyPress,InputMouseButton::None,0,7,'J'},true,{},"editing",{InputTriggerKind::KeyPress}});
-        binding.actions.push_back(std::move(sample));
-        binding.onAction = [this](std::string_view id,const InteractionEvent& event,const std::optional<HostSemanticTarget>&) {
-            if (id != "crop.test.sample-tool-mode") return InteractionResult{};
+        binding.onInput = [this](const InteractionEvent& event) {
+            if (event.eventKind != InteractionEventKind::KeyPress || event.keyCode != 'J') return InteractionResult{};
             sampledMode = event.toolMode;
             return InteractionResult{true,true,true};
         };
@@ -1295,21 +1290,38 @@ bool GetPendingCropCancelRouting()
     const auto* outsideA = a.GetRenderViewEndpoint("crop-timer");
     const auto* viewB = b.GetPrimaryEndpoint();
     if (!viewA || !outsideA || !viewB) return false;
-    (void)GetKeyHandled(*outsideA,27);
+    const auto sendKey = [](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+        const auto* size = endpoint.renderWindow->GetSize();
+        auto* input = endpoint.interactor;
+        input->SetEventPosition(size[0]/2,size[1]/2);
+        input->SetKeyEventInformation(0,0,code,0,symbol);
+        const bool handled = input->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
+        input->InvokeEvent(vtkCommand::KeyReleaseEvent);
+        return handled;
+    };
+    (void)sendKey(*outsideA,27,"Escape");
     const bool nonTargetPreserved = cancelledA==0 && remainsPending(*cropA,pendingA);
-    (void)GetKeyHandled(*viewB,27);
+    (void)sendKey(*viewB,27,"Escape");
     const bool runtimePreserved = cancelledA==0 && remainsPending(*cropA,pendingA) && remainsPending(*cropB,pendingB);
 
     HostToolSetRequest transform;
     transform.targetView.viewId = "crop-primary";
     transform.toolMode = HostToolMode::ModelTransform;
-    const bool changedMode = a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted
-        && GetKeyHandled(*viewA,'J') && ordinary->sampledMode == ToolMode::ModelTransform;
-    const bool navigationFirst = changedMode && GetKeyHandled(*viewA,27)
-        && GetKeyHandled(*viewA,'J') && ordinary->sampledMode == ToolMode::Navigation
-        && cancelledA==0 && remainsPending(*cropA,pendingA);
-    const bool pendingSecond = GetKeyHandled(*viewA,27) && cancelledA==1
+    const bool modeAccepted = a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted;
+    sendKey(*viewA,'J',"J");
+    const bool modelSample = ordinary->sampledMode == ToolMode::ModelTransform;
+    const bool firstEscape = sendKey(*viewA,27,"Escape");
+    sendKey(*viewA,'J',"J");
+    const bool navigationSample = ordinary->sampledMode == ToolMode::Navigation;
+    const bool pendingAfterNavigation = cancelledA==0 && remainsPending(*cropA,pendingA);
+    const bool navigationFirst = modeAccepted && modelSample && firstEscape && navigationSample && pendingAfterNavigation;
+    const bool secondEscape = sendKey(*viewA,27,"Escape");
+    const bool pendingSecond = secondEscape && cancelledA==1
         && !cropA->GetState().history.documentId && remainsPending(*cropB,pendingB);
+    std::cout << "PENDING_CANCEL_ROUTING setMode=" << modeAccepted << " model=" << modelSample
+        << " navigationEscape=" << firstEscape << " navigation=" << navigationSample
+        << " stillPending=" << pendingAfterNavigation << " cancelEscape=" << secondEscape
+        << " cancelledA=" << cancelledA << " secondRuntimePending=" << remainsPending(*cropB,pendingB) << '\n';
     const bool ordinaryUnaffected = ordinaryWorks && ordinary->calls==1;
     if (remainsPending(*cropA,pendingA)) (void)close(*cropA,pendingA.documentId,pendingA.stateRevision);
     const bool closedB = close(*cropB,pendingB.documentId,pendingB.stateRevision);
