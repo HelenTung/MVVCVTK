@@ -2015,8 +2015,7 @@ void TestControlPointEditing()
     }
     {
         // 3D widget → 特征回调 → 写回：稠密 Brush 的末手柄必须报告原始索引 299。
-        RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;primitive.height=1;
-        primitive.depth={1.5,2.5};
+        RoiPrimitive primitive;primitive.shape=RoiShape::Brush;primitive.radius=.3;
         std::vector<std::array<double,3>> controls;
         for(int i=0;i<299;++i){
             const double x=1.0+2.0*double(i)/298.0;

@@ -41,13 +41,38 @@ QJsonObject RoiGeometryParameters(const RoiPrimitive& primitive)
         return {{"shape",shape},{"centerMM",GetValues(center)},{"sizeMM",GetValues(size)},{"axis",GetValues(normal)},
             {"planeToSource",GetValues(matrix)},{"depthMM",GetValues(primitive.depth)}};
     }
-    if(primitive.shape!=RoiShape::Box && primitive.shape!=RoiShape::Ellipsoid) {
-        QJsonArray rings,path,labels;for(const auto& ring:primitive.contours){QJsonArray points;for(const auto& point:ring)points.append(GetValues(point));rings.append(points);}for(const auto& point:primitive.path)path.append(GetValues(point));for(auto label:primitive.labels)labels.append(QString::number(label));
-        return {{"shape",shape},{"centerMM",GetValues(primitive.shape==RoiShape::Brush && !primitive.path.empty()?primitive.path.front():primitive.origin)},{"axis",GetValues(primitive.normal)},
-        {"radius",primitive.radius},{"height",primitive.height},{"boxToSource",QJsonValue()},
-        {"planeToSource",GetValues(primitive.localToSource)},{"sourceToView",GetValues(primitive.sourceToView)},{"viewToClip",GetValues(primitive.viewToClip)},
-        {"depthMM",GetValues(primitive.depth)},{"contours",rings},{"pathMM",path},{"labels",labels},{"mask",primitive.mask?GetRefText(*primitive.mask):QString()},{"isSliceBrush",primitive.height>0}};
+    if(primitive.shape==RoiShape::Sphere)
+        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"radius",primitive.radius}};
+    if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::Cone)
+        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"axis",GetValues(primitive.normal)},
+            {"radius",primitive.radius},{"height",primitive.height}};
+    if(primitive.shape==RoiShape::HalfSpace)
+        return {{"shape",shape},{"centerMM",GetValues(primitive.origin)},{"axis",GetValues(primitive.normal)}};
+    if(primitive.shape==RoiShape::Brush){
+        QJsonArray path;for(const auto& point:primitive.path)path.append(GetValues(point));
+        return {{"shape",shape},{"centerMM",GetValues(primitive.path.empty()?primitive.origin:primitive.path.front())},
+            {"radius",primitive.radius},{"pathMM",path},{"isSliceBrush",primitive.height>0},
+            {"planeToSource",GetValues(primitive.localToSource)},{"depthMM",GetValues(primitive.depth)}};
     }
+    if(primitive.shape==RoiShape::Contour || primitive.shape==RoiShape::ProjectedContour){
+        QJsonArray rings;
+        for(const auto& ring:primitive.contours){
+            QJsonArray points;for(const auto& point:ring)points.append(GetValues(point));
+            rings.append(points);
+        }
+        QJsonObject result{{"shape",shape},{"contours",rings},{"depthMM",GetValues(primitive.depth)}};
+        if(primitive.shape==RoiShape::Contour)result["planeToSource"]=GetValues(primitive.localToSource);
+        else{
+            result["sourceToView"]=GetValues(primitive.sourceToView);
+            result["viewToClip"]=GetValues(primitive.viewToClip);
+        }
+        return result;
+    }
+    if(primitive.shape==RoiShape::MaskReference){
+        QJsonArray labels;for(auto label:primitive.labels)labels.append(QString::number(label));
+        return {{"shape",shape},{"mask",primitive.mask?GetRefText(*primitive.mask):QString()},{"labels",labels}};
+    }
+    if(primitive.shape!=RoiShape::Box && primitive.shape!=RoiShape::Ellipsoid)return {{"shape",shape}};
     const auto& matrix=primitive.localToSource;
     std::array<double,3> center{},size{};std::array<double,9> direction{};
     for(int row=0;row<3;++row)center[row]=matrix[row*4+3];

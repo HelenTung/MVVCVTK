@@ -2859,8 +2859,15 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             if (field.bindKind == "hostReport") return;
             // 编辑目标行：编辑打开树上当前选中对象；派生切到共用运算入口。
             if (field.bindKind == "roiTargetEdit") {
-                if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要编辑的 ROI。", true); return; }
-                SendRoiEdit(m_selectedRoiRef);
+                if (!m_panel || m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要编辑的 ROI。", true); return; }
+                if (m_roiEditActive && m_roiEditTarget==m_selectedRoiRef)return;
+                BeginRoiDraftIntent();
+                m_roiEditPanelSeen.clear();
+                m_roiEditTarget.clear();
+                try{
+                    m_panel->SetParameterPatch("Edit",QJsonObject{{"roi",m_selectedRoiRef}});
+                    SyncRoiEditTarget();
+                }catch(const std::exception& error){SetStatus(QString::fromUtf8(error.what()),true);}
                 return;
             }
             if (field.bindKind == "roiTargetDerive") {
