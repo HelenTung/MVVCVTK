@@ -179,7 +179,10 @@ public:
     bool ClearBindings();
     bool SetCropInput(CropInputSnapshot input);
     bool GetOwnerReady() const { return m_ownerThread == std::this_thread::get_id(); }
-    CropEditAdmission SendRequest(CropEditRequest request, bool discardDraft = false);
+    CropEditAdmission SendRequest(CropEditRequest request, bool discardDraft = false, bool pageDraft = false);
+    std::vector<CropNodeId> GetDraftNodes(CropNodeId anchor) const;
+    CropEditAdmission SendWidgetEdit(CropEditRequest request);
+    void ClearFinishedDraft() noexcept;
     std::optional<CropViewPreviewInternal> GetViewStateInternal(
         const FeatureViewService* service) const {
         const auto target=std::find_if(m_targets.begin(),m_targets.end(),[service](const auto& value){return value.service.get()==service;});
@@ -360,6 +363,9 @@ private:
     std::vector<CropOpItem> m_activePath;
     CropRequestId m_lastRequestId = 0;
     CropNodeId m_editNode = 0;
+    // The first ID is the page's anchor. Keep admitted widget edits in the
+    // same round even after Exit clears the widget's current edit node.
+    std::vector<CropNodeId> m_pageDraftNodes;
     std::optional<DataRevisionRef> m_inputSourceOutput;
     std::shared_ptr<const DataResourceLease> m_sourceLease;
     const std::thread::id m_ownerThread = std::this_thread::get_id();
@@ -704,6 +710,7 @@ bool CropBridge::Impl::SetCropInput(CropInputSnapshot input)
         sourceLease = access ? access->StartResourceUse(input.data->self,"crop-document") : nullptr;
         if (!sourceLease) return false;
     }
+    if (m_tree.GetDocumentId() != history.GetDocumentId()) m_pageDraftNodes.clear();
     m_tree = std::move(history);m_input = std::move(input);m_sourceLease = std::move(sourceLease);
     const auto bounds=GetWidgetWorldBounds();
     if (GetBoundsValid(bounds)) {
@@ -749,6 +756,10 @@ CropNodeId CropBridge::Impl::GetInputSourceNode() const
 
 void CropBridge::Impl::SetResults(std::vector<CropResultRecord>&& results) noexcept
 {
+    if (std::any_of(results.begin(), results.end(), [&](const auto& result) {
+        return result.status == CropResultStatus::Published
+            && std::find(m_pageDraftNodes.begin(), m_pageDraftNodes.end(), result.nodeId) != m_pageDraftNodes.end();
+    })) m_pageDraftNodes.clear();
     m_tree.SetResults(std::move(results));
     if (m_inputSourceOutput && !FindInputSource(*m_inputSourceOutput)) {
         m_inputSourceOutput.reset();
@@ -788,6 +799,7 @@ CropFailure CropBridge::Impl::SetArchive(const CropDocumentArchive& archive,std:
     CropFailure failure;auto history=CropHistory::CreateFromArchive(archive,failure,&mappings);
     if(!history)return failure;
     auto path=history->GetPath(history->GetAppliedHead());
+    m_pageDraftNodes.clear();
     m_tree=std::move(*history);m_activePath=std::move(path);m_activePayload={};return CropFailure::None;
 }
 
@@ -795,6 +807,7 @@ bool CropBridge::Impl::ClearDocument()
 {
     if (!GetOwnerReady() || !m_tree.GetResults().empty() || m_buildTask || m_sourceGate->isPending) return false;
     if (GetCropBound() && !ClearBindings()) return false;
+    m_pageDraftNodes.clear();
     m_commands.SetCancelled(m_tree);m_tree={};m_input={};m_inputSourceOutput.reset();m_sourceLease.reset();m_activePath.clear();m_activePayload={};
     return true;
 }
@@ -874,7 +887,7 @@ CropEditRequest CropBridge::Impl::BuildEditRequest(CropEditKind kind,CropNodeId 
     return request;
 }
 
-CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request, bool discardDraft)
+CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request, bool discardDraft, bool pageDraft)
 {
     if (!GetLeaseReady() || !GetCropBound() || !m_isAccepting) {
         CropEditAdmission rejected;rejected.failureReason=CropFailure::PreviewNotReady;return rejected;
@@ -885,14 +898,57 @@ CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request, bool di
         CropEditAdmission rejected;rejected.requestId=request.requestId;rejected.stateRevision=m_tree.GetRevision();
         rejected.failureReason=CropFailure::Busy;return rejected;
     }
+    if (pageDraft) {
+        CropEditAdmission rejected;rejected.requestId=request.requestId;rejected.stateRevision=m_tree.GetRevision();
+        if (request.kind != CropEditKind::Append) { rejected.failureReason=CropFailure::InvalidRequest; return rejected; }
+        if (!m_commands.GetOutcome(request.requestId) && std::any_of(m_pageDraftNodes.begin(), m_pageDraftNodes.end(),
+            [&](CropNodeId node) { return m_commands.GetNode(m_tree, node).has_value(); })) {
+            rejected.failureReason=CropFailure::Busy;
+            return rejected;
+        }
+        m_pageDraftNodes.reserve(1);
+    }
     auto result=m_commands.StartRequest(m_tree,std::move(request),discardDraft);
     if (result.isAccepted && !result.isReplay) {
+        if (pageDraft) {
+            m_pageDraftNodes.assign(1, result.nodeId);
+            m_editNode = result.nodeId;
+        }
         m_lastRequestId=result.requestId;
         (void)SetInteraction(m_commitSource,true);
         try { if(onWorkAvailable)onWorkAvailable(); } catch(...) {}
         (void)SendNextOp();
     }
     return result;
+}
+
+std::vector<CropNodeId> CropBridge::Impl::GetDraftNodes(CropNodeId anchor) const
+{
+    if (!GetOwnerReady() || !anchor) return {};
+    if (m_pageDraftNodes.empty() || m_pageDraftNodes.front() != anchor)
+        return m_tree.GetNode(anchor) ? std::vector<CropNodeId>{anchor} : std::vector<CropNodeId>{};
+    std::vector<CropNodeId> nodes;
+    for (const auto id : m_pageDraftNodes)
+        if (m_tree.GetNode(id)) nodes.push_back(id);
+    return nodes;
+}
+
+CropEditAdmission CropBridge::Impl::SendWidgetEdit(CropEditRequest request)
+{
+    if (m_commands.GetIsEmpty()) ClearFinishedDraft();
+    if (!m_pageDraftNodes.empty() && m_pageDraftNodes.size() == m_pageDraftNodes.capacity())
+        m_pageDraftNodes.reserve(m_pageDraftNodes.size() * 2);
+    const auto result = SendRequest(std::move(request));
+    if (result && !m_pageDraftNodes.empty()
+        && std::find(m_pageDraftNodes.begin(), m_pageDraftNodes.end(), result.nodeId) == m_pageDraftNodes.end())
+        m_pageDraftNodes.push_back(result.nodeId);
+    return result;
+}
+
+void CropBridge::Impl::ClearFinishedDraft() noexcept
+{
+    if (!m_pageDraftNodes.empty() && std::none_of(m_pageDraftNodes.begin(), m_pageDraftNodes.end(),
+        [&](CropNodeId node) { return m_tree.GetNode(node).has_value(); })) m_pageDraftNodes.clear();
 }
 
 bool CropBridge::Impl::SwitchCrop(const CropShape geometryType)
@@ -970,7 +1026,7 @@ bool CropBridge::Impl::SetCropMode(const CropRemovalMode mode)
         if (node && node->operation) {
             auto request=BuildEditRequest(CropEditKind::Replace,m_editNode);
             request.operation=*node->operation;request.operation.removalMode=mode;
-            const auto accepted=SendRequest(std::move(request));
+            const auto accepted=SendWidgetEdit(std::move(request));
             if (!accepted.isAccepted) return false;
             m_editNode=accepted.nodeId;
         }
@@ -1176,7 +1232,7 @@ bool CropBridge::Impl::SetCandidate(CropOpItem operation)
     auto request = BuildEditRequest(replacesDraft ? CropEditKind::Replace : CropEditKind::Append,
         replacesDraft ? draft->nodeId : parent);
     request.operation=std::move(operation);
-    const auto result=SendRequest(std::move(request));
+    const auto result=SendWidgetEdit(std::move(request));
     if (result.isAccepted) m_editNode=result.nodeId;
     return result.isAccepted;
 }
@@ -1192,6 +1248,7 @@ bool CropBridge::Impl::SendNextOp()
     }
     if (stage.head==m_tree.GetAppliedHead() && GetShaderCommitted()) {
         m_commands.SetComplete(m_tree,std::move(stage));
+        if (m_commands.GetIsEmpty()) ClearFinishedDraft();
         if (m_commands.GetIsEmpty()) (void)SetInteraction(m_commitSource,false);
         return true;
     }
@@ -1327,6 +1384,7 @@ bool CropBridge::Impl::SendShaderCommit()
     if(pending.stage) {
         m_activePath=std::move(pending.stage->operations);
         m_commands.SetComplete(m_tree,std::move(*pending.stage));
+        if (m_commands.GetIsEmpty()) ClearFinishedDraft();
     }
     m_activePayload=std::move(pending.payload);
     if(pending.isTargetRebind) {
@@ -1876,8 +1934,10 @@ bool CropBridge::SetCropInput(CropInputSnapshot input)
     return m_impl->GetOwnerReady()
         && m_impl->SetCropInput(std::move(input));
 }
-CropEditAdmission CropBridge::SendRequest(CropEditRequest request, bool discardDraft)
-{ return m_impl->SendRequest(std::move(request), discardDraft); }
+CropEditAdmission CropBridge::SendRequest(CropEditRequest request, bool discardDraft, bool pageDraft)
+{ return m_impl->SendRequest(std::move(request), discardDraft, pageDraft); }
+std::vector<CropNodeId> CropBridge::GetDraftNodes(CropNodeId anchor) const
+{ return m_impl->GetDraftNodes(anchor); }
 CropHistorySnapshot CropBridge::GetHistory(CropNodeId after,std::size_t limit) const
 { return m_impl->GetOwnerReady()?m_impl->GetHistory(after,limit):CropHistorySnapshot{}; }
 CropPruneImpact CropBridge::GetPruneImpact(const CropPruneRequest& request) const

@@ -634,7 +634,7 @@ bool GetDiscardPublishedRootDraft()
     edit.operation.geometryType = CropShape::Plane;
     edit.operation.planeNormalInInputModel = {1,0,0};
     edit.operation.planeCenterInInputModel = {0.3,0,0};
-    const auto draft = f.bridge.SendRequest(edit);
+    const auto draft = f.bridge.SendRequest(edit, false, true);
     if (!draft || !Flush(f.bridge, f.window)) return false;
     const auto renderUntil = [&](CropNodeId node) {
         f.window->Render();
@@ -648,9 +648,16 @@ bool GetDiscardPublishedRootDraft()
     const std::array<double,3> sample{0.25,0,0};
     if (!Check(renderUntil(draft.nodeId) && !f.service->GetPointVisible(sample),
         "the draft never clipped the witness point")) return false;
-    if (!f.bridge.ExitCrop()) return false;
+    if (!f.bridge.SwitchCropBox() || !f.bridge.SetCropMode(CropRemovalMode::KeepInside)
+        || !SendWidgetInput(f.renderer, f.interactor)) return false;
+    const auto widget = f.bridge.GetHistory().requestedHead;
+    if (!Check(widget && widget != draft.nodeId && f.bridge.GetShaderTickNeeded(),
+        "the VTK widget release did not queue a sibling draft")) return false;
+    if (!f.bridge.ExitCrop() || !Flush(f.bridge, f.window)) return false;
     auto discard = Request(f.bridge, CropEditKind::Prune, 0);
-    discard.prune.nodeIds = {draft.nodeId};
+    discard.prune.nodeIds = f.bridge.GetDraftNodes(draft.nodeId);
+    if (!Check(discard.prune.nodeIds == std::vector<CropNodeId>{draft.nodeId, widget},
+        "queued widget draft lost page ownership after Exit")) return false;
     discard.prune.fallback = CropPruneFallback::NearestSurvivingAncestor;
     if (!Check(f.bridge.SendRequest(discard).failureReason == CropFailure::ReturnToSourceRequired,
         "ordinary bridge prune allowed a silent Root fallback")) return false;
@@ -659,7 +666,7 @@ bool GetDiscardPublishedRootDraft()
     const auto history = f.bridge.GetHistory();
     return Check(history.appliedHead == root && history.renderedHead == root
         && f.service->GetPointVisible(sample) && !f.bridge.GetCropActive()
-        && !f.bridge.GetNode(draft.nodeId) && f.bridge.GetNode(published.nodeId).has_value()
+        && !f.bridge.GetNode(draft.nodeId) && !f.bridge.GetNode(widget) && f.bridge.GetNode(published.nodeId).has_value()
         && history.results.size() == 1 && history.results.front().outputRevision == result.outputRevision,
         "discard failed to present uncropped input while retaining the published result");
 }

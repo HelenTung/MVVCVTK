@@ -4337,7 +4337,7 @@ bool PrototypePage::SendCropPreview()
     matrix.append(1.0);
     QJsonArray axis{rotation[2], rotation[5], rotation[8]};
     // 页面参数和 3D 控件共用文档选定的输入，每次在该输入上重算。
-    QJsonObject exact{{"parentNodeId", "Input"}, {"shape", shape}, {"removalMode", removal},
+    QJsonObject exact{{"parentNodeId", "Input"}, {"pageDraft", true}, {"shape", shape}, {"removalMode", removal},
         {"matrix", matrix}, {"center", center}, {"axis", axis},
         {"radius", shape == "Sphere" || shape == "Cylinder" ? radius : 1.0},
         {"height", shape == "Cylinder" ? height : 1.0}};

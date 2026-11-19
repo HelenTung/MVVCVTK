@@ -123,6 +123,9 @@
 #include <vtkRenderer.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkCallbackCommand.h>
+#include <vtkBoxRepresentation.h>
+#include <vtkNew.h>
+#include <vtkPolyData.h>
 #include <vtkVolume.h>
 #include <vtkRendererCollection.h>
 #include <vtkVolume.h>
@@ -16960,6 +16963,104 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
             const auto ref = GetRef(item.toObject()["output"].toString());
             return session->GetImageDescriptor(ref).has_value();
         }), "published-root-draft-keeps-readable-results");
+    const auto dragBox = [&](qulonglong anchor) -> qulonglong {
+        const auto* endpoint = session ? session->GetPrimaryEndpoint() : nullptr;
+        if (!endpoint || !endpoint->renderer || !endpoint->interactor || !endpoint->renderWindow) return 0;
+        auto* renderer = endpoint->renderer;
+        auto* props = renderer->GetViewProps();
+        vtkBoxRepresentation* box = nullptr;
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            box = vtkBoxRepresentation::SafeDownCast(prop);
+            if (box) break;
+        }
+        if (!box) return 0;
+        vtkNew<vtkPolyData> geometry;
+        box->GetPolyData(geometry);
+        const auto* frameSize = endpoint->renderWindow->GetSize();
+        if (!frameSize || geometry->GetNumberOfPoints() < 14) return 0;
+        // VTK's box polydata reports the face handles after the eight corners.
+        for (vtkIdType handle = 8; handle < 14; ++handle) {
+            double point[3]{};
+            geometry->GetPoint(handle, point);
+            renderer->SetWorldPoint(point[0], point[1], point[2], 1.0);
+            renderer->WorldToDisplay();
+            const auto* screen = renderer->GetDisplayPoint();
+            if (!std::isfinite(screen[0]) || !std::isfinite(screen[1]) || screen[0] < 24
+                || screen[1] < 24 || screen[0] >= frameSize[0] - 24 || screen[1] >= frameSize[1] - 24) continue;
+            const int x = static_cast<int>(std::lround(screen[0]));
+            const int y = static_cast<int>(std::lround(screen[1]));
+            auto* input = endpoint->interactor;
+            input->SetEventInformation(x, y);
+            input->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+            input->SetEventPosition(x + 20, y + 12);
+            input->InvokeEvent(vtkCommand::MouseMoveEvent);
+            input->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+            const auto next = state()["requestedHead"].toString().toULongLong();
+            if (next && next != anchor) return next;
+        }
+        return 0;
+    };
+    const auto vtkEscape = [&] {
+        const auto* view = session ? session->GetPrimaryEndpoint() : nullptr;
+        auto* interactor = view ? view->interactor : nullptr;
+        const auto* frameSize = view && view->renderWindow ? view->renderWindow->GetSize() : nullptr;
+        if (!interactor || !frameSize) return false;
+        interactor->SetEventPosition(frameSize[0] / 2, frameSize[1] / 2);
+        interactor->SetKeyEventInformation(0, 0, 27, 0, "Escape");
+        const bool handled = interactor->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
+        interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+        return handled;
+    };
+    const auto verifyDragDiscard = [&](const QString& label, bool inFlight, const std::function<bool()>& leave) {
+        mark(label, "drag-exit");
+        click("crop-shape-Box");
+        if (!waitUntil([&] { return previewSettled("Box", 1) && countCropProps() > 0; }, 15000)) {
+            check(false, label + "-page-start");
+            return;
+        }
+        const auto before = state();
+        const auto a = before["appliedHead"].toString().toULongLong();
+        const auto b = dragBox(a);
+        const auto afterRelease = state();
+        const bool phase = b && (inFlight
+            ? afterRelease["isBusy"].toBool() && afterRelease["appliedHead"].toString().toULongLong() == a
+            : waitUntil([&] {
+                const auto value = state();
+                return value["renderedHead"].toString().toULongLong() == b
+                    && value["appliedHead"].toString().toULongLong() == b && containsNode(value, b);
+            }, 15000));
+        check(cropPage && cropPage->isVisible() && a && a != rootNode
+            && parentOfHead(before).toULongLong() == rootNode && phase, label + "-vtk-release-phase");
+        check(leave() && countCropProps() == 0, label + "-tools-exit");
+        const bool discarded = waitUntil([&] {
+            const auto value = state();
+            return cropPage && cropPage->isVisible() && value["documentId"].toString().toULongLong() == document
+                && value["appliedHead"].toString().toULongLong() == rootNode
+                && value["renderedHead"].toString().toULongLong() == rootNode
+                && value["requestedHead"].toString().toULongLong() == rootNode
+                && !containsNode(value, a) && !containsNode(value, b)
+                && !value["isActive"].toBool() && !value["isBusy"].toBool() && countCropProps() == 0;
+        }, 15000);
+        pump(250);
+        const auto frame = captureCropSlice();
+        const auto fraction = getChangedFraction(uncroppedSlice, frame);
+        note(QString("CROP DRAG name=%1 A=%2 B=%3 inFlight=%4 restoredFraction=%5")
+            .arg(label).arg(a).arg(b).arg(inFlight ? 1 : 0).arg(fraction, 0, 'g', 6));
+        check(phase && discarded && fraction >= 0 && fraction <= 0.005, label + "-drafts-removed-root-frame");
+        const auto outputs = state()["results"].toArray();
+        check(!resultsBefore.isEmpty() && outputs == resultsBefore && std::all_of(outputs.cbegin(), outputs.cend(),
+            [&](const auto& item) {
+                return session->GetImageDescriptor(GetRef(item.toObject()["output"].toString())).has_value();
+            }), label + "-published-results-readable");
+        if (!frame.isNull()) frame.save(root.filePath(label + ".png"));
+    };
+    verifyDragDiscard("presented-box-page-cancel", false, [&] { return InvokePageAction("crop", "crop-cancel"); });
+    verifyDragDiscard("queued-box-explicit-exit", true, [&] {
+        const auto exit = panel->SendAction("Exit", {});
+        return GetRecords().GetRecord(exit)["status"].toString() == "Exited";
+    });
+    verifyDragDiscard("queued-box-view-escape", true, vtkEscape);
     click("crop-shape-Sphere");
     waitPreview("restart-after-published-root-draft-cancel", "Sphere", 1);
     RefreshObjects();
@@ -17187,6 +17288,61 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
     };
     verifyCloseWithDebounce();
 
+    const auto verifyExitBeforeFirstDocument = [&] {
+        const auto label = QStringLiteral("exit-with-first-document-in-flight");
+        mark(label, "exit");
+        auto* page = GetPageWidget("crop");
+        auto* size = page ? page->findChild<QLineEdit*>("crop-grid-size-0") : nullptr;
+        auto* debounce = page ? page->findChild<QTimer*>("crop-auto-preview-timer") : nullptr;
+        bool sizeValid = false;
+        const double width = size ? size->text().toDouble(&sizeValid) : 0.0;
+        if (!page || !page->isVisible() || !size || !size->isVisible() || !sizeValid || width <= 0 || !debounce) {
+            check(false, label + "-setup");
+            return;
+        }
+        const auto editWidth = [&](double scale) {
+            size->setText(QString::number(width * scale, 'g', 10));
+            return QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
+        };
+        const auto before = GetRecords().GetRecords()["records"].toArray();
+        const auto boundary = before.isEmpty() ? 0ULL : before.last().toObject()["operationId"].toString().toULongLong();
+        const bool edited = editWidth(0.9);
+        const bool preview = InvokePageAction("crop", "crop-preview");
+        std::uint64_t start = 0;
+        for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
+            const auto record = entry.toObject();
+            const auto id = record["operationId"].toString().toULongLong();
+            if (id > boundary && record["module"].toString() == "Crop" && record["action"].toString() == "Start")
+                start = id;
+        }
+        const auto record = GetRecords().GetRecord(start);
+        check(edited && preview && debounce->isActive() && start && !record["isTerminal"].toBool()
+            && record["admission"].toObject()["isAccepted"].toBool()
+            && state()["documentId"].toString() == "0" && countCropProps() == 0, label + "-create-accepted-no-document");
+        const auto exit = panel->SendAction("Exit", {});
+        check(completedOnce(exit, "Exited") && completedOnce(start, "Cancelled")
+            && !debounce->isActive() && countCropProps() == 0, label + "-start-cancelled-once");
+        QElapsedTimer elapsed;
+        elapsed.start();
+        bool quiet = true;
+        while (elapsed.elapsed() < 2200) {
+            pump(25);
+            quiet = quiet && page->isVisible() && !state()["isActive"].toBool()
+                && !debounce->isActive() && countCropProps() == 0;
+        }
+        for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
+            const auto event = entry.toObject();
+            if (event["module"].toString() == "Crop" && event["operationId"].toString().toULongLong() > exit
+                && (event["action"].toString() == "Start" || event["action"].toString() == "AppendExact")) quiet = false;
+        }
+        check(quiet && completedOnce(start, "Cancelled") && !GetRuntime().workflow.GetBusyOperation(),
+            label + "-no-stale-start-append-or-tools");
+        check(editWidth(0.8) && waitUntil([&] {
+            return state()["isActive"].toBool() && countCropProps() > 0 && previewSettled("Box", 1);
+        }, 15000), label + "-explicit-edit-restarts");
+    };
+    verifyExitBeforeFirstDocument();
+
     const auto verifyExitWithDebounce = [&](bool byEscape) {
         const auto label = QString(byEscape ? "escape-visible-page" : "exit-visible-page");
         mark(label, "exit");
@@ -17214,17 +17370,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir)
         for (const auto entry : GetRecords().GetRecords()["records"].toArray())
             boundary = std::max(boundary, static_cast<std::uint64_t>(entry.toObject()["operationId"].toString().toULongLong()));
         if (byEscape) {
-            const auto* view = session ? session->GetPrimaryEndpoint() : nullptr;
-            auto* interactor = view ? view->interactor : nullptr;
-            const auto* frameSize = view && view->renderWindow ? view->renderWindow->GetSize() : nullptr;
-            bool handled = false;
-            if (interactor && frameSize) {
-                interactor->SetEventPosition(frameSize[0] / 2, frameSize[1] / 2);
-                interactor->SetKeyEventInformation(0, 0, 27, 0, "Escape");
-                handled = interactor->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
-                interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
-            }
-            check(handled, label + "-host-key-handled");
+            check(vtkEscape(), label + "-host-key-handled");
         } else {
             const auto exit = panel->SendAction("Exit", {});
             check(completedOnce(exit, "Exited"), label + "-completed-once");

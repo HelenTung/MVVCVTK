@@ -91,7 +91,8 @@ public:
         CropInputSnapshot input);
     bool ClearBindings();
     bool SetCropInput(CropInputSnapshot input);
-    CropEditAdmission SendRequest(CropEditRequest request, bool discardDraft = false);
+    CropEditAdmission SendRequest(CropEditRequest request, bool discardDraft = false, bool pageDraft = false);
+    std::vector<CropNodeId> GetDraftNodes(CropNodeId anchor) const;
     CropHistorySnapshot GetHistory(CropNodeId after = 0,std::size_t limit = 1000) const;
     CropPruneImpact GetPruneImpact(const CropPruneRequest& request) const;
     std::optional<CropNodeSnapshot> GetNode(CropNodeId node) const;
