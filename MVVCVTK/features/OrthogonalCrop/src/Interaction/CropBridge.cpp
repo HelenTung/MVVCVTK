@@ -730,6 +730,8 @@ bool CropBridge::Impl::CancelPending()
 {
     if (!GetOwnerReady() || m_sourceGate->isPending) return false;
     if (m_buildTask) m_buildTask->isCancelled->store(true,std::memory_order_release);
+    const bool wasRebind = m_pendingShader && m_pendingShader->isTargetRebind;
+    if (wasRebind) (void)SetInteraction(m_commitSource, false);
     ClearShaderStage();m_commands.SetCancelled(m_tree);
     m_hasDrag=false;m_dragStart.reset();m_dragParent=0;m_editNode=0;
     return true;
@@ -1260,7 +1262,7 @@ bool CropBridge::Impl::SendShaderCommit()
         if(state.status==RenderInternal::EffectStatus::Failed) {
             // 换源会在暂存之后替换目标 binding；这不是着色器失败，清掉本轮
             // 暂存并在新 binding 上重新暂存（命令仍排在队列里）。
-            if(target.effect->GetStageReplaced()) {
+            if(target.effect->GetStageReplaced() && !pending.isTargetRebind) {
                 ClearShaderStage();
                 (void)SetInteraction(m_commitSource,false);
                 return SendNextOp();
@@ -1740,6 +1742,7 @@ bool CropBridge::Impl::SetWidgetActive(const bool isActive)
 
 void CropBridge::Impl::ClearShaderStage()
 {
+    const bool wasRebind = m_pendingShader && m_pendingShader->isTargetRebind;
     if (m_pendingShader) {
         for (const auto& target : m_pendingShader->targets) {
             (void)target.effect->ClearCropStage(
@@ -1769,9 +1772,13 @@ void CropBridge::Impl::ClearShaderStage()
         }
     }
     m_pendingShader.reset();
-    m_hasDrag = false;
-    m_dragStart.reset();
-    (void)SetInteraction(m_commitSource, false);
+    // A target rebind stages only replacement effects. Dropping it must not
+    // cancel the gesture or release the live view's interaction sources.
+    if (!wasRebind) {
+        m_hasDrag = false;
+        m_dragStart.reset();
+        (void)SetInteraction(m_commitSource, false);
+    }
 }
 
 void CropBridge::Impl::ClearShader()
