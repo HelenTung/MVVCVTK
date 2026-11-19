@@ -176,6 +176,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"capture-output", "四视图截图守卫的输出根目录，每次保留独立 attempt", "path"});
     parser.addOption({"report-spatial-only", "仅复跑完整 CSV 的空间配对阶段"});
     parser.addOption({"report-csv", "复用已保存的完整 CSV 验证生产配对", "path"});
+    parser.addOption({"ui-dataset-sessions", "验证正式 UI 导入、切换与关闭独立数据集"});
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
     parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
     parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
@@ -225,6 +226,11 @@ static int RunWorkbench(int argc, char* argv[])
     if(parser.isSet("background")){window.setAttribute(Qt::WA_ShowWithoutActivating,true);window.setWindowFlag(Qt::WindowDoesNotAcceptFocus,true);window.setWindowFlag(Qt::WindowTransparentForInput,true);}
     window.show();
     QMetaObject::invokeMethod(&window, [&] {
+        if (parser.isSet("ui-dataset-sessions")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckUiDatasetSessions(window));
+            return;
+        }
         if(parser.isSet("capture-consistency-only")) {
             const auto result = Manual::StartCaptureConsistencyTest(window,parser.value("capture-output"),parser.value("record"));
             if (!window.GetSession()) app.exit(result);

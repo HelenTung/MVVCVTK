@@ -203,6 +203,7 @@ public:
     bool ApplyReadOnlyModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
     void ReloadFromPanel();
+    void RestoreImportParameters(const QJsonObject& params);
     void ApplyRoiPickedSeed(const QJsonObject& state);
     void ApplyRoiDraftGeometry(const QJsonObject& geometry, const QString& correctedField = QString());
     void ApplyRoiBrushRadius(const QJsonValue& radius);
@@ -278,6 +279,7 @@ public:
     std::function<void(bool)> onSurface3DVisible;
     std::function<void(bool)> onSurfaceSliceVisible;
     std::function<void()> onOpenReport;
+    std::function<void(const QJsonObject&, ModulePanel::Completion)> onImport;
     // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
     void SetFooterButtonVisible(const QString& id, bool visible);
     void InsertHeaderWidget(QWidget* widget);

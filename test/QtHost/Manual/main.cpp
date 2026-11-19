@@ -1355,7 +1355,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     *opened = true;
                     return;
                 }
-                if (!openRaw.isEmpty() && !window.HasActiveData() && elapsed < 420000) return;
+                if (!openRaw.isEmpty() && !*stateApplied && !*chainDone
+                    && !window.HasActiveData() && elapsed < 420000) return;
                 // I15 专属 Data 成功门：只约束 surfaceLifecycleBench，绑定本次加载后的 ActivateAccepted
                 // 记录、目标输入与成功终态；不改变其他 bench，也不靠全局最新记录提前放行。
                 if (!surfaceLifecycleBench.isEmpty() && !openRaw.isEmpty() && window.HasActiveData() && !*chainDone) {
@@ -1518,15 +1519,20 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!volumeShot.isEmpty()) RunVolumeShot(window, volumeShot);
                         else if (!upgradeTeardownTiming.isEmpty()) RunUpgradeTeardownTiming(window, upgradeTeardownTiming, upgradeTeardownMode, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
                         else if (!viewShot.isEmpty()) RunViewShot(window, viewShot);
-                        else if (!treeSources.isEmpty()) window.RunTreeSourcesMatrix(treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
-                        else if (!datasetSessionMatrix.isEmpty()) window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
+                        else if (!treeSources.isEmpty() || !datasetSessionMatrix.isEmpty()) {
+                            if (!treeSources.isEmpty())
+                                window.RunTreeSourcesMatrix(treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
+                            else
+                                window.RunDatasetSessionMatrix(datasetSessionMatrix, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType);
+                            window.close();
+                            return;
+                        }
                         else if (!transferProbe.isEmpty()) RunTransferProbe(window, transferProbe,
                             openRaw, rawDims, rawSpacing, transferProbeAlt,
                             transferProbeAltDims, transferProbeAltSpacing);
                         else if (!layoutProbe.isEmpty()) window.ProbeCropLayout(layoutProbe);
                         else RunColdPreview(window, coldPreview, coldPreviewShape);
                         int chainResult = *chainExitCode;
-                        if (!roiControl3D.isEmpty() || !treeSources.isEmpty()) chainResult = window.GetAutomationExitCode();
                         if (window.IsShutdownRequested()) {
                             if (!window.IsShutdownSettled()) {
                                 // 关闭仍处于 StopPending/重试：不得在这里抢先结束事件循环。
@@ -2024,6 +2030,8 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
         else if (parser.isSet("crop-check-matrix")) shutdownMarker = "CROP_SHUTDOWN";
         else if (parser.isSet("roi-control3d")) shutdownMarker = roiControl3DCancelOnly
             ? "ROI_CANCEL_SHUTDOWN" : "ROI_CONTROL3D_SHUTDOWN";
+        else if (parser.isSet("dataset-session-matrix")) shutdownMarker = "DATASET_SESSION_SHUTDOWN";
+        else if (parser.isSet("tree-sources")) shutdownMarker = "TREE_SOURCES_SHUTDOWN";
         else if (algorithmBusyProbe) shutdownMarker = "ALGO_BUSY_DIALOG_SHUTDOWN";
         else if (state == "roi-bottle-drag-perf") shutdownMarker = "ROI_BOTTLE_SHUTDOWN";
         else if (!state.isEmpty() && window.IsShutdownRequested()) shutdownMarker = "STATE_SHUTDOWN";

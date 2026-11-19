@@ -37,6 +37,7 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -5588,10 +5589,10 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
 }
 void PrototypePage::ShowImportFailure(const QString& category, const QString& detail)
 {
-    const auto text = ImportFailureText(category);
+    const auto text = category == "session" ? detail : ImportFailureText(category);
     SetStatus(text, true);
     QMessageBox::warning(this, QStringLiteral("导入失败"),
-        detail.isEmpty() ? text : text + QStringLiteral("\n") + detail);
+        category == "session" || detail.isEmpty() ? text : text + QStringLiteral("\n") + detail);
 }
 void PrototypePage::SendImportAction()
 {
@@ -5628,24 +5629,25 @@ void PrototypePage::SendImportAction()
     for (const auto item : direction)
         if (!std::isfinite(item.toDouble())) directionValid = false;
     if (!directionValid) { ShowImportFailure(QStringLiteral("params")); return; }
+    const QPointer<PrototypePage> self(this);
+    const auto complete = [self](const QString& status, const QJsonObject& result) {
+        if (!self) return;
+        if (status == "Succeeded" || status == "SucceededWithDisplayFailure") {
+            self->SetStatus(QStringLiteral("数据已载入。"), false);
+            return;
+        }
+        const auto message = result.value("message").toString();
+        const auto category = result.value("importFailureCategory").toString(ImportFailureCategory(message));
+        self->ShowImportFailure(category, message);
+    };
     try {
-        m_panel->SetParameters("Load", params);
-        params = m_panel->GetActionParameters("Load");
-    } catch (const std::exception&) {
-    }
-    QPointer<PrototypePage> self(this);
-    try {
-        m_panel->SendAction("Load", params, [self](const QString& status, const QJsonObject& result) {
-            if (!self) return;
-            if (status == "Succeeded" || status == "SucceededWithDisplayFailure") {
-                self->SetStatus(QStringLiteral("数据已载入。"), false);
-                return;
-            }
-            const auto message = result.value("message").toString();
-            self->ShowImportFailure(ImportFailureCategory(message), message);
-        });
+        if (onImport) {
+            onImport(params, complete);
+            return;
+        }
+        m_panel->SendAction("Load", params, complete);
     } catch (const std::exception& error) {
-        ShowImportFailure(ImportFailureCategory(QString::fromUtf8(error.what())), QString::fromUtf8(error.what()));
+        complete("InvalidInput", {{"message", QString::fromUtf8(error.what())}});
     }
 }
 bool PrototypePage::IsFieldActive(const ProtoField& field) const
@@ -7903,6 +7905,26 @@ void PrototypePage::ShowFeedback(const QString& text) const
         if (m_status && generation == m_statusGeneration) { m_status->clear(); m_status->hide(); }
     });
 }
+void PrototypePage::RestoreImportParameters(const QJsonObject& params)
+{
+    if (m_spec.id != "import") return;
+    const QScopedValueRollback<bool> building(m_building, true);
+    for (const auto& group : m_spec.groups) {
+        for (const auto& field : group.fields) {
+            if (field.bindAction != "Load") continue;
+            const auto value = params.value(field.bindPath);
+            if (value.isNull() || value.isUndefined()) continue;
+            for (auto& widgets : m_fields) {
+                if (widgets.fieldId != field.id) continue;
+                SetFieldValue(field, widgets, value);
+                m_values.insert(field.id, value);
+                break;
+            }
+        }
+    }
+    UpdateFooterState();
+}
+
 void PrototypePage::ReloadFromPanel()
 {
     if (!m_panel || m_building) return;

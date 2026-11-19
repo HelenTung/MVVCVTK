@@ -281,8 +281,11 @@ private:
     void BuildRuntimePages();
     void WireRuntimeWorkflowUi();
     void RefreshActiveRuntimeUi();
-    // 测试诊断：打印活动运行时全部 renderer 的 actor/volume 数量、名称、可见性与 UserMatrix。
-    void LogPoseProps(const QString& tag);
+    void ImportDataset(SessionRuntime* owner, const QJsonObject& params,
+        std::function<void(const QString&, const QJsonObject&)> complete);
+    void RetireDatasetRuntime(const QString& key, std::function<void()> onRetired = {});
+    void FinishRetiringDatasetRuntime();
+    void DestroyRuntimePages(SessionRuntime& runtime);
     void PumpBackgroundRuntimes();
     void NavigateTo(const QString& pageId);
     void SyncNavigation();
@@ -378,6 +381,10 @@ private:
     SessionRuntime* m_activeRuntime = nullptr;
     // 测试侧 runtime key（default/B），供 sourceDatasetId 无碰撞组合；不扩 Manager。
     QHash<SessionRuntime*, QString> m_runtimeKeys;
+    quint64 m_nextUiDatasetId = 0;
+    bool m_datasetImportPending = false;
+    QString m_retiringDatasetKey;
+    std::function<void()> m_onDatasetRetired;
     // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。
     std::vector<ViewSlot> m_viewSlots;
     // ROI 视图工具拖动时的实际帧时间戳（ms），用于 P50/P95 帧间隔统计。
@@ -445,8 +452,6 @@ private:
     PrototypePage* m_resultsPage = nullptr;
     // 报告页：从真实操作记录中选结果，生成 HTML 并写入选定路径。
     QString m_reportSelection;
-    // 导入页“导入并使用”：Load 成功后自动激活，使数据进入已加载态。
-    bool m_importAutoActivate = false;
     void RefreshReportEntries();
     QJsonObject SelectedReportRecord() const;
     void UpdateReportWorkspace();

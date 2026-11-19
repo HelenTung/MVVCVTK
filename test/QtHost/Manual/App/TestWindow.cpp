@@ -1447,7 +1447,7 @@ void TestWindow::BuildSceneDock()
         QJsonObject values=patch;
         const bool hasExplicitSource=values.contains("$sourceDatasetId");
         const auto requestedSource=values.take("$sourceDatasetId").toString();
-        const auto objectId=values.take("$objectId").toString();
+        auto objectId=values.take("$objectId").toString();
         // 缺省字段才代表活动源；显式空 source 与未知 source 一样拒绝，不回落当前源。
         if(hasExplicitSource && requestedSource.isEmpty()){
             ShowMessage(QStringLiteral("数据源为空，动作未发送。"));
@@ -1459,6 +1459,39 @@ void TestWindow::BuildSceneDock()
             return;
         }
         const bool targetIsActive=targetRuntime==m_activeRuntime;
+        const bool datasetRow = hasExplicitSource && module == "Data"
+            && (objectId == "source:" + requestedSource || objectId == "volume:" + requestedSource);
+        if (datasetRow && (action == "UseData" || action == "UnloadResult")) {
+            if (m_isClosing || m_datasetImportPending || !m_retiringDatasetKey.isEmpty()) {
+                ShowMessage(QStringLiteral("请等待当前数据集操作完成。"));
+                return;
+            }
+            const auto datasetKey = m_runtimeKeys.value(targetRuntime);
+            if (action == "UseData" && !targetIsActive) {
+                QString error;
+                if (!ActivateRuntime(datasetKey, &error)) ShowMessage(error, "error");
+                return;
+            }
+            if (action == "UnloadResult") {
+                const bool multiple = m_sessionManager.GetCount() > 1;
+                const bool fromRoot = objectId == "source:" + requestedSource;
+                // 单会话体数据动作同时供现有脚本直接调用，保留它的非模态卸载路径。
+                if (multiple || fromRoot) {
+                    const auto title = targetIsActive ? QStringLiteral("关闭当前数据") : QStringLiteral("关闭数据集");
+                    const auto message = multiple ? QStringLiteral("关闭此数据集并保留另一份数据。")
+                                                  : QStringLiteral("关闭后工作台回到空态，可从导入页重新打开。");
+                    if (QMessageBox::question(this, title, message, QMessageBox::Yes | QMessageBox::No,
+                            QMessageBox::No) != QMessageBox::Yes
+                        || m_isClosing || m_datasetImportPending || !m_retiringDatasetKey.isEmpty()
+                        || RuntimeForSource(requestedSource) != targetRuntime) return;
+                }
+                if (multiple) {
+                    RetireDatasetRuntime(datasetKey);
+                    return;
+                }
+                objectId = "volume:" + requestedSource;
+            }
+        }
         // 停车源只允许纯模块动作；需要活动页/工作流回跳的操作先切数据集，
         // 不把停车源动作错误地落到当前界面。
         if(!targetIsActive && !QStringList{QStringLiteral("Visibility"),QStringLiteral("SetVolumeVisible"),
@@ -4154,7 +4187,7 @@ void TestWindow::RefreshObjects()
         return {};
     };
     for(auto* runtime:runtimes){
-        if(!runtime)continue;
+        if (!runtime || (!m_retiringDatasetKey.isEmpty() && m_runtimeKeys.value(runtime) == m_retiringDatasetKey)) continue;
         const auto session=runtime->runtime.GetSession();
         if(!session)continue;
         const auto input=session->GetImageDescriptor();
@@ -8061,22 +8094,31 @@ TestWindow::~TestWindow()
     if(m_report){m_report->CancelTasks(true);m_report->onReadReports={};m_report->getSources={};}
     m_backgroundTick.stop();
     const auto runtimes = GetOwnedRuntimes();
-    // 先销毁所有原型页，再销毁模块。各模块仍持有被重挂到各会话统计栈的控件，
-    // 须在 Qt 销毁统计栈或 SessionRuntime 之前释放，包括已经停放的会话。
     for (auto* runtime : runtimes) {
         runtime->pump.Stop();
-        if (!runtime->pages) continue;
-        const QSignalBlocker pagesBlocker(runtime->pages);
-        while (runtime->pages->count() > 0) {
-            auto* page = runtime->pages->widget(0);
-            runtime->pages->removeWidget(page);
+        DestroyRuntimePages(*runtime);
+    }
+}
+
+void TestWindow::DestroyRuntimePages(SessionRuntime& runtime)
+{
+    // 各模块仍拥有被重挂到统计栈的控件。先删原型页，再删模块和容器。
+    if (runtime.pages) {
+        const QSignalBlocker blocker(runtime.pages);
+        while (runtime.pages->count() > 0) {
+            auto* page = runtime.pages->widget(0);
+            runtime.pages->removeWidget(page);
             delete page;
         }
-        runtime->pageById.clear();
     }
-    for (auto* runtime : runtimes) {
-        for (auto* module : runtime->modules) delete module;
-        runtime->modules.clear();
+    runtime.pageById.clear();
+    for (auto* module : runtime.modules) delete module;
+    runtime.modules.clear();
+    delete runtime.surfacePreviewDebounce;
+    runtime.surfacePreviewDebounce = nullptr;
+    for (auto** stack : {&runtime.pages, &runtime.browsers, &runtime.statisticsPages, &runtime.grayPages}) {
+        delete *stack;
+        *stack = nullptr;
     }
 }
 void TestWindow::BuildSession()
@@ -8204,7 +8246,7 @@ SessionRuntime* TestWindow::RuntimeForSource(const QString& sourceDatasetId) con
     auto runtimes = m_sessionManager.GetRuntimes();
     if (runtimes.empty() && m_activeRuntime) runtimes.push_back(m_activeRuntime);
     for (auto* runtime : runtimes) {
-        if (!runtime) continue;
+        if (!runtime || (!m_retiringDatasetKey.isEmpty() && m_runtimeKeys.value(runtime) == m_retiringDatasetKey)) continue;
         if (SourceIdForRuntime(runtime) == sourceDatasetId) return runtime;
     }
     return nullptr;
@@ -18386,28 +18428,18 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         }
         // 记录终态推进后补一次观察（与 completion 通知、渲染通知走同一合并入口）。
         QueueObserve();
-        // “导入并使用”：Load 成功后自动激活一次，进入已加载态；后续显式 Load 不重复激活。
-        if(m_importAutoActivate && record["module"]=="Data" && record["action"]=="Load" && record["isTerminal"].toBool()
-            && QStringList{"Succeeded","FullyDetermined","Published"}.contains(record["status"].toString())){
-            m_importAutoActivate=false;
-            // Load 已自动激活时不重复发送；否则等当前操作收口后再激活一次。
-            if(!HasActiveData())QTimer::singleShot(800,this,[this, &runtime]{
-                if(HasActiveData())return;
-                if(auto* data=GetModule("Data"))try{data->SendAction("ActivateAccepted",{});}catch(const std::exception&){}
-            });
-        }
         if(record["isTerminal"].toBool() && m_reportMode && m_resultsPage){
             RefreshReportEntries();UpdateReportWorkspace();UpdateReportExportState();
         }
     };
     // 记录写入可能发生在非 owner 线程；观察者只在 owner 线程触碰界面。
     // 写者传的是锁内值快照，排队期间不引用写者内部状态。
-    // 生命周期：SessionRuntime 由 DatasetSessionManager 持有；当前树内 Remove/StopAll 无调用点，
-    // 运行时活到 TestWindow 销毁；queued 事件以 this 为上下文，窗口销毁时随接收者丢弃。
-    runtime.records.onChanged = [this, &runtime, ownerThread = QThread::currentThread(), applyRecord](QJsonObject record) {
+    // 关闭单个会话也会销毁其页面栈，尚未投递的记录随接收者一起取消。
+    runtime.records.onChanged = [this, &runtime, receiver = runtime.pages,
+            ownerThread = QThread::currentThread(), applyRecord](QJsonObject record) {
         if (m_isClosing) return;
         if (QThread::currentThread() != ownerThread) {
-            const bool queued = QMetaObject::invokeMethod(this, [&runtime, applyRecord, record = std::move(record)] {
+            const bool queued = QMetaObject::invokeMethod(receiver, [&runtime, applyRecord, record = std::move(record)] {
                 // 该操作若在写者中已是终态，迟到的非终态快照不得把 UI 回退到“处理中”。
                 if (!record["isTerminal"].toBool()) {
                     bool valid = false;
@@ -18537,6 +18569,7 @@ void TestWindow::BindActiveRuntimeUi()
     m_statisticsOuter->setCurrentWidget(runtime.statisticsPages);
     m_grayOuter->setCurrentWidget(runtime.grayPages);
     m_pages=runtime.pages;m_browsers=runtime.browsers;
+    m_resultsPage=dynamic_cast<PrototypePage*>(runtime.pageById.value(QStringLiteral("results")));
     m_statisticsPages=runtime.statisticsPages;m_grayPages=runtime.grayPages;
     m_pageCurrentConnection=connect(m_pages,&QStackedWidget::currentChanged,this,[this]{if(m_isReady)SyncNavigation();});
 }
@@ -18891,9 +18924,12 @@ void TestWindow::BuildRuntimePages()
             page->onDraftChanged = [this,page] {
                 if(auto* active=ActivePage()) if(active->GetPanel()==page) active->ReloadFromPanel();
             };
-            if(pageId=="import")
-                if(auto* run=prototype->findChild<QPushButton*>("import-action"))
-                    connect(run,&QPushButton::clicked,this,[this]{m_importAutoActivate=true;});
+            if (pageId == "import") {
+                prototype->onImport = [this, owner = m_activeRuntime](
+                        const QJsonObject& params, ModulePanel::Completion complete) {
+                    ImportDataset(owner, params, std::move(complete));
+                };
+            }
         }
 }
 
@@ -18934,6 +18970,153 @@ void TestWindow::WireRuntimeWorkflowUi()
         GetRuntime().workflow.ensureCropViews=[this]{m_viewsVisible=true;if(m_viewGrid)m_viewGrid->show();GetRuntime().pump.SetVisible();};
 }
 
+void TestWindow::ImportDataset(SessionRuntime* owner, const QJsonObject& params,
+    ModulePanel::Completion complete)
+{
+    const auto reject = [&complete](const QString& message) {
+        complete("Rejected", {{"importFailureCategory", "session"}, {"message", message}});
+    };
+    if (m_isClosing || owner != m_activeRuntime) return;
+    if (m_datasetImportPending || !m_retiringDatasetKey.isEmpty()) {
+        reject(QStringLiteral("请等待当前数据集操作完成。"));
+        return;
+    }
+
+    const auto previousKey = m_runtimeKeys.value(owner);
+    QString newKey;
+    auto* target = owner;
+    const auto session = owner->runtime.GetSession();
+    if (m_sessionManager.GetIsEnabled() && session && session->GetImageDescriptor()) {
+        if (m_sessionManager.GetCount() >= m_sessionManager.GetMaxSessions()) {
+            reject(QStringLiteral("最多同时打开 %1 个数据集，请先关闭一个。")
+                .arg(static_cast<qulonglong>(m_sessionManager.GetMaxSessions())));
+            return;
+        }
+        do {
+            newKey = QStringLiteral("import-%1").arg(++m_nextUiDatasetId);
+        } while (m_sessionManager.Find(newKey.toStdString()));
+        QString error;
+        target = CreateRuntime(newKey, &error);
+        if (!target) {
+            reject(error);
+            return;
+        }
+        target->lastPageId = QStringLiteral("import");
+        if (!ActivateRuntime(newKey, &error)) {
+            RetireDatasetRuntime(newKey);
+            reject(error);
+            return;
+        }
+    }
+
+    m_datasetImportPending = true;
+    const auto finish = [this, owner, target, previousKey, newKey, params, complete = std::move(complete)](
+            const QString& status, const QJsonObject& result) {
+        m_datasetImportPending = false;
+        if (m_isClosing) return;
+        const bool succeeded = status == "Succeeded" || status == "SucceededWithDisplayFailure";
+        if (!succeeded && !newKey.isEmpty()) {
+            ActivateRuntime(previousKey);
+            RetireDatasetRuntime(newKey, [complete, status, result] { complete(status, result); });
+            return;
+        }
+        if (succeeded) {
+            target->lastUiImportParameters = params;
+            if (auto* page = GetPageForRuntime(target, "import")) page->RestoreImportParameters(params);
+            // 第二次导入使用的是上一页刚提交的表单；提交成功后恢复上一份会话自己的输入。
+            if (owner != target) {
+                auto previousParams = owner->lastUiImportParameters;
+                if (previousParams.isEmpty()) previousParams["filePath"] = QString();
+                if (auto* page = GetPageForRuntime(owner, "import")) page->RestoreImportParameters(previousParams);
+            }
+        }
+        RefreshObjects();
+        complete(status, result);
+    };
+
+    auto* data = GetModuleForRuntime(target, "Data");
+    if (!data) {
+        finish("Rejected", {{"importFailureCategory", "session"}, {"message", "导入模块不可用。"}});
+        return;
+    }
+    try {
+        QJsonObject formParams;
+        if (auto* form = data->GetParameterEditor("Load")) {
+            for (auto it = params.begin(); it != params.end(); ++it)
+                if (form->GetField(it.key())) formParams[it.key()] = it.value();
+        }
+        data->SetParameters("Load", formParams);
+        const auto settle = [this, finish](const QString& status, const QJsonObject& result) {
+            QTimer::singleShot(0, this, [finish, status, result] { finish(status, result); });
+        };
+        data->SendAction("Load", params,
+            [this, data, settle](const QString& status, const QJsonObject& result) {
+                if (!m_isClosing && (status == "Succeeded" || status == "SucceededWithDisplayFailure")
+                    && data->GetSession() && !data->GetSession()->GetImageDescriptor()) {
+                    // 已接纳但尚未激活时，原导入动作仍负责把这次请求变为工作输入。
+                    data->SendAction("ActivateAccepted", {}, settle);
+                    return;
+                }
+                settle(status, result);
+            });
+    } catch (const std::exception& error) {
+        finish("InvalidInput", {{"message", QString::fromUtf8(error.what())}});
+    }
+}
+
+void TestWindow::RetireDatasetRuntime(const QString& key, std::function<void()> onRetired)
+{
+    auto* retiring = m_sessionManager.Find(key.toStdString());
+    if (!retiring) return;
+    if (retiring == m_activeRuntime) {
+        const auto runtimes = m_sessionManager.GetRuntimes();
+        const auto next = std::find_if(runtimes.begin(), runtimes.end(), [retiring](const auto* runtime) {
+            return runtime != retiring;
+        });
+        if (next == runtimes.end()) return;
+        QString error;
+        if (!ActivateRuntime(m_runtimeKeys.value(*next), &error)) {
+            ShowMessage(error, "error");
+            return;
+        }
+    }
+    m_retiringDatasetKey = key;
+    m_onDatasetRetired = std::move(onRetired);
+    retiring->workflow.Stop();
+    retiring->pump.Stop();
+    if (retiring->surfacePreviewDebounce) retiring->surfacePreviewDebounce->stop();
+    RefreshObjects();
+    // 菜单或 Load 完成回调仍可能在栈上。下一轮再释放会话拥有的 Qt 对象。
+    QTimer::singleShot(0, this, &TestWindow::FinishRetiringDatasetRuntime);
+}
+
+void TestWindow::FinishRetiringDatasetRuntime()
+{
+    if (m_isClosing || m_retiringDatasetKey.isEmpty()) return;
+    auto* retiring = m_sessionManager.Find(m_retiringDatasetKey.toStdString());
+    bool readsPending = false;
+    for (auto* module : retiring->modules) {
+        module->CancelReadTasks();
+        module->GetStatisticsWidget()->Cancel();
+        module->GetGrayStatisticsWidget()->Cancel();
+        if (module->onSessionClosing) module->onSessionClosing();
+        readsPending = readsPending || module->property("readTasksBusy").toBool();
+    }
+    const auto session = retiring->runtime.GetSession();
+    const auto descriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
+    if (readsPending || !retiring->runtime.Stop()) {
+        QTimer::singleShot(100, this, &TestWindow::FinishRetiringDatasetRuntime);
+        return;
+    }
+    retiring->records.StopPending(descriptor);
+    DestroyRuntimePages(*retiring);
+    m_runtimeKeys.remove(retiring);
+    m_sessionManager.Remove(m_retiringDatasetKey.toStdString());
+    m_retiringDatasetKey.clear();
+    RefreshObjects();
+    if (const auto done = std::exchange(m_onDatasetRetired, {})) done();
+}
+
 SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
 {
     const auto timingStart=std::chrono::steady_clock::now();
@@ -18965,12 +19148,6 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     m_statisticsOuter->addWidget(runtime->statisticsPages);
     m_grayOuter->addWidget(runtime->grayPages);
     markStage(QStringLiteral("pageStacks"));
-    const auto discard=[&]{
-        m_pageOuter->removeWidget(runtime->pages);delete runtime->pages;runtime->pages=nullptr;
-        m_browserOuter->removeWidget(runtime->browsers);delete runtime->browsers;runtime->browsers=nullptr;
-        m_statisticsOuter->removeWidget(runtime->statisticsPages);delete runtime->statisticsPages;runtime->statisticsPages=nullptr;
-        m_grayOuter->removeWidget(runtime->grayPages);delete runtime->grayPages;runtime->grayPages=nullptr;
-    };
     HostSessionConfig config;
     const HostRenderViewRole roles[]{HostRenderViewRole::Primary3D,HostRenderViewRole::TopDownSlice,HostRenderViewRole::FrontBackSlice,HostRenderViewRole::LeftRightSlice};
     const HostRenderMode modes[]{HostRenderMode::CompositeIsoSurface,HostRenderMode::SliceTopDown,HostRenderMode::SliceFrontBack,HostRenderMode::SliceLeftRight};
@@ -18987,7 +19164,10 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     }
     runtime->pump.SetConfig(config);
     markStage(QStringLiteral("config"));
-    if(!runtime->runtime.BuildSession(std::move(config))){discard();return fail("宿主会话创建失败");}
+    if (!runtime->runtime.BuildSession(std::move(config))) {
+        DestroyRuntimePages(*runtime);
+        return fail("宿主会话创建失败");
+    }
     markStage(QStringLiteral("buildSession"));
     runtime->pump.SetSession(runtime->runtime.GetSession());
     markStage(QStringLiteral("setSession"));
@@ -19000,6 +19180,12 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     runtime->modules=BuildModules({runtime->runtime,runtime->workflow,runtime->records},runtime->pages);
     markStage(QStringLiteral("modules"));
     BuildRuntimePages();
+    if (previous) {
+        runtime->workflow.onShowReports = previous->workflow.onShowReports;
+        runtime->workflow.getReportAvailable = previous->workflow.getReportAvailable;
+        runtime->workflow.onShowBusinessReport = previous->workflow.onShowBusinessReport;
+        BuildResultsPage();
+    }
     markStage(QStringLiteral("runtimePages"));
     WireRuntimeWorkflowUi();
     markStage(QStringLiteral("workflowUi"));
@@ -19007,7 +19193,8 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     if(!adopted){
         m_activeRuntime=previous;
         if(previous){BindActiveRuntimeUi();RefreshAlgorithmBusyDialog();}
-        discard();return fail("运行时限额或 key 冲突");
+        DestroyRuntimePages(*runtime);
+        return fail("运行时限额或 key 冲突");
     }
     m_runtimeKeys.insert(adopted,key);
     markStage(QStringLiteral("adopt"));
@@ -19175,78 +19362,16 @@ bool TestWindow::RunWorkbenchWindowRebind(int rounds)
     return passed;
 }
 
-void TestWindow::LogPoseProps(const QString& tag)
-{
-    int renderers=0,actors=0,volumes=0,withMatrix=0;
-    QStringList props;
-    auto& runtime=GetRuntime();
-    if(runtime.views.empty()||!runtime.views[0].window){
-        std::cout<<"POSE_PROPS tag="<<tag.toStdString()<<" window=none"<<std::endl;return;
-    }
-    auto* collection=runtime.views[0].window->GetRenderers();
-    const auto window=runtime.views[0].window.GetPointer();
-    for(int index=0;collection&&index<collection->GetNumberOfItems();++index){
-        auto* renderer=vtkRenderer::SafeDownCast(collection->GetItemAsObject(index));
-        if(!renderer)continue;
-        ++renderers;
-        if(renderer->GetActors()){
-            auto* actorCollection=renderer->GetActors();
-            for(int actorIndex=0;actorIndex<actorCollection->GetNumberOfItems();++actorIndex){
-                auto* prop=vtkProp::SafeDownCast(actorCollection->GetItemAsObject(actorIndex));
-                if(!prop)continue;
-                ++actors;
-                auto* prop3D=vtkProp3D::SafeDownCast(prop);
-                const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
-                if(matrix)++withMatrix;
-                const auto name=prop->GetObjectName();
-                props<<QString("A:%1:%2:vis%3:m%4")
-                    .arg(QString::fromLatin1(prop->GetClassName()))
-                    .arg(QString::fromStdString(name))
-                    .arg(prop->GetVisibility()?1:0).arg(matrix?1:0);
-            }
-        }
-        if(renderer->GetVolumes()){
-            auto* volumeCollection=renderer->GetVolumes();
-            for(int volumeIndex=0;volumeIndex<volumeCollection->GetNumberOfItems();++volumeIndex){
-                auto* volume=vtkVolume::SafeDownCast(volumeCollection->GetItemAsObject(volumeIndex));
-                if(!volume)continue;
-                ++volumes;
-                auto* prop3D=vtkProp3D::SafeDownCast(volume);
-                const auto* matrix=prop3D?prop3D->GetUserMatrix():nullptr;
-                if(matrix)++withMatrix;
-                const auto name=volume->GetObjectName();
-                props<<QString("V:%1:%2:vis%3:m%4")
-                    .arg(QString::fromLatin1(volume->GetClassName()))
-                    .arg(QString::fromStdString(name))
-                    .arg(volume->GetVisibility()?1:0).arg(matrix?1:0);
-            }
-        }
-    }
-    std::cout<<"POSE_PROPS tag="<<tag.toStdString()
-             <<" key="<<m_sessionManager.GetActiveKey()
-             <<" window=0x"<<std::hex<<reinterpret_cast<quintptr>(window)<<std::dec
-             <<" renderers="<<renderers
-             <<" actors="<<actors<<" volumes="<<volumes<<" withMatrix="<<withMatrix
-             <<" props=["<<props.join(';').toStdString()<<"]"<<std::endl;
-}
-
 void TestWindow::RefreshActiveRuntimeUi()
 {
-    auto& runtime=GetRuntime();
-    const auto step=[&](const char* name,auto&& action){
-        LogPoseProps(QString("%1-before").arg(name));
-        action();
-        LogPoseProps(QString("%1-after").arg(name));
-        QElapsedTimer settle;settle.start();
-        while(settle.elapsed()<500)QCoreApplication::processEvents(QEventLoop::AllEvents,50);
-        LogPoseProps(QString("%1-settled").arg(name));
-    };
-    step("navigate",[&]{if(!runtime.lastPageId.isEmpty())NavigateTo(runtime.lastPageId);});
-    step("objects",[&]{RefreshObjects();});
-    step("input",[&]{UpdateInputIdentity();});
-    step("measure",[&]{UpdateMeasurements();});
-    step("stop",[&]{UpdateStopCommand();});
-    step("observe",[&]{QueueObserve();});
+    const auto pageId = GetRuntime().lastPageId;
+    if (!pageId.isEmpty()) NavigateTo(pageId);
+    SyncNavigation();
+    RefreshObjects();
+    UpdateInputIdentity();
+    UpdateMeasurements();
+    UpdateStopCommand();
+    QueueObserve();
 }
 
 void TestWindow::PumpBackgroundRuntimes()
@@ -19254,7 +19379,7 @@ void TestWindow::PumpBackgroundRuntimes()
     const auto runtimes=m_sessionManager.GetRuntimes();
     QElapsedTimer clock;clock.start();
     for(auto* runtime:runtimes){
-        if(!runtime||runtime==m_activeRuntime)continue;
+        if (!runtime || runtime == m_activeRuntime || m_runtimeKeys.value(runtime) == m_retiringDatasetKey) continue;
         if(!runtime->runtime.GetSession())continue;
         runtime->pump.SendUpdates();
     }
@@ -19447,6 +19572,7 @@ void TestWindow::RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
 void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw,
     const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType)
 {
+    m_automationExitCode = 1;
 #if defined(MANUAL_ROTATION)
     QDir().mkpath(dir);
     QFile csv(QDir(dir).filePath("dataset-session-matrix.csv"));
@@ -19638,6 +19764,7 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
     out<<"pose_result,"<<(pass?1:0)<<",A="<<poseA[3]<<','<<poseA[7]<<','<<poseA[11]
        <<",B="<<poseB[3]<<','<<poseB[7]<<','<<poseB[11]
        <<",A2="<<poseAAgain[3]<<','<<poseAAgain[7]<<','<<poseAAgain[11]<<'\n';
+    m_automationExitCode = pass ? 0 : 1;
     out<<"result="<<(pass?"pass":"fail")<<'\n';out.flush();
     std::cout<<"DATASET_MATRIX pose_result="<<(pass?1:0)<<" A="<<poseA[3]<<","<<poseA[7]<<","<<poseA[11]
              <<" B="<<poseB[3]<<","<<poseB[7]<<","<<poseB[11]

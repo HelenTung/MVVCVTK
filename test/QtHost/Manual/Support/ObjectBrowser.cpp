@@ -823,6 +823,8 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             }
             const auto kind=node["kind"].toString();
             const auto text = action=="CreateRoiFromSurface" ? QStringLiteral("生成 ROI…")
+                : action=="UnloadResult" && (id.startsWith("source:") || id == "volume:" + sourceId)
+                    && node["status"].toString()==QStringLiteral("其他体数据") ? QStringLiteral("关闭数据集")
                 : action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
                 : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
                 : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
@@ -1311,7 +1313,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
     for (const auto& id : sourceOrder) {
         QJsonObject root{{"id","source:"+id},{"kind","root"},{"sourceDatasetId",id},
             {"title",displayNames.value(id)},{"selectable",false},{"children",QJsonArray{}}};
-        if (id == currentSource) root["status"] = QStringLiteral("当前输入");
+        root["status"] = id == currentSource ? QStringLiteral("当前输入") : QStringLiteral("其他体数据");
         QJsonObject volumeSource;
         if (id == currentSource && !legacyRoot["ref"].toString().isEmpty()) volumeSource = legacyRoot;
         else volumeSource = volumeNodeBySource.value(id);
@@ -1336,6 +1338,19 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
         } else {
             volume["status"] = QStringLiteral("未提供体数据");
             volume["selectable"] = false;
+        }
+        QJsonArray datasetActions;
+        QJsonObject datasetPatches;
+        for (const QString& action : {QStringLiteral("UseData"), QStringLiteral("UnloadResult")}) {
+            if (!volume["actions"].toArray().contains(action)) continue;
+            if (action == "UseData" && id == currentSource) continue;
+            datasetActions.append(action);
+            datasetPatches[action] = volume["patches"].toObject().value(action);
+        }
+        if (!datasetActions.isEmpty()) {
+            root["module"] = "Data";
+            root["actions"] = datasetActions;
+            root["patches"] = datasetPatches;
         }
         QJsonArray children; children.append(volume);
         for (const auto& key : AlgorithmParentOrder()) children.append(SourceCategoryNode(id, key));

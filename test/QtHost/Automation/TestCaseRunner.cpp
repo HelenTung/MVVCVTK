@@ -31,6 +31,7 @@
 #include <QTabWidget>
 #include <QDialog>
 #include <QToolButton>
+#include <QMessageBox>
 #include <QMenu>
 #include <QTableWidget>
 #include <QSplitter>
@@ -3952,6 +3953,198 @@ QFileDialog* FindVisibleFileDialog()
             if(dialog->isVisible())return dialog;
     return nullptr;
 }
+}
+
+int CheckUiDatasetSessions(TestWindow& window)
+{
+    constexpr int timeoutMs = 20000;
+    int result = 0;
+    try {
+        Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
+            && window.GetIsReady(), "UI dataset workbench is ready");
+        QTemporaryDir files;
+        Check(files.isValid(), "UI dataset fixture directory exists");
+        const auto aPath = files.filePath("ui-volume-a.raw");
+        const auto bPath = files.filePath("ui-volume-b.raw");
+        for (const auto& path : {aPath, bPath}) {
+            std::array<float, 512> values{};
+            const std::size_t offset = path == aPath ? 0 : values.size() / 2;
+            std::fill_n(values.begin() + offset, values.size() / 4, 1000.f);
+            QFile file(path);
+            Check(file.open(QIODevice::WriteOnly)
+                && file.write(reinterpret_cast<const char*>(values.data()), sizeof(values)) == static_cast<qint64>(sizeof(values)),
+                "UI dataset RAW fixture is written");
+        }
+
+        const auto datasetName = [&] {
+            const auto descriptor = window.GetSession()->GetImageDescriptor();
+            return descriptor ? QString::fromStdString(descriptor->metadata.identity.datasetId) : QString{};
+        };
+        auto* tree = window.findChild<QTreeWidget*>("workbenchObjects");
+        auto* open = window.findChild<QToolButton*>("openVolume");
+        Check(tree && open, "UI dataset tree and Open command exist");
+        const auto root = [tree](const QString& name) -> QTreeWidgetItem* {
+            for (int index = 0; index < tree->topLevelItemCount(); ++index) {
+                auto* item = tree->topLevelItem(index);
+                if (item->data(0, Qt::UserRole).toJsonObject()["title"] == name) return item;
+            }
+            return nullptr;
+        };
+        const auto import = [&](const QString& path, int x = 8) {
+            Check(Wait([] { return !QApplication::activeModalWidget(); }, timeoutMs),
+                "the previous import has released the workbench");
+            open->click();
+            auto* page = window.GetPageWidgetForTest("import");
+            Check(page && page->isVisible() && page->SetFieldText("import-file", path),
+                "Open shows the actual import form");
+            for (int axis = 0; axis < 3; ++axis) {
+                auto* dimension = page->findChild<QLineEdit*>(QString("import-dimension-%1").arg(axis));
+                auto* spacing = page->findChild<QLineEdit*>(QString("import-spacing-%1").arg(axis));
+                Check(dimension && spacing, "import dimension and spacing editors exist");
+                dimension->setText(QString::number(axis == 0 ? x : 8));
+                spacing->setText("1");
+            }
+            auto* submit = page->findChild<QPushButton*>("import-action");
+            Check(submit && submit->isEnabled(), "actual Import and Use footer is enabled");
+            submit->click();
+        };
+        QString dialogText;
+        QString dialogTitle;
+        QMessageBox::StandardButton answer = QMessageBox::Ok;
+        QTimer dialogTimer;
+        QObject::connect(&dialogTimer, &QTimer::timeout, &dialogTimer, [&] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!box || box->windowTitle() != dialogTitle) return;
+            if (auto* button = box->button(answer)) {
+                dialogText = box->text();
+                button->click();
+            }
+        });
+        const auto expectFailure = [&](int x, const QString& text) {
+            dialogText.clear();
+            dialogTitle = QStringLiteral("导入失败");
+            answer = QMessageBox::Ok;
+            dialogTimer.start(20);
+            import(bPath, x);
+            const bool shown = Wait([&] { return !dialogText.isEmpty(); }, timeoutMs);
+            dialogTimer.stop();
+            Check(shown && dialogText.contains(text), "Import failure is visible with the correct reason");
+        };
+
+        const auto aName = QStringLiteral("ui-volume-a");
+        const auto bName = QStringLiteral("ui-volume-b");
+        // Keep the host pointer only while it is owned by the workbench.
+        const auto* original = window.GetSession().get();
+        import(aPath);
+        Check(Wait([&] { return datasetName() == aName && root(aName); }, timeoutMs)
+            && window.GetSession().get() == original && tree->topLevelItemCount() == 1,
+            "the first UI import uses the original empty session");
+        const auto importPath = [&] {
+            const auto* page = window.GetPageWidgetForTest("import");
+            const auto* field = page ? page->findChild<QLineEdit*>("import-file") : nullptr;
+            return field ? field->text() : QString{};
+        };
+        const auto viewState = [&](const QString& name) {
+            const auto* runtime = window.RuntimeForSource({});
+            Check(runtime && runtime->views.size() == 4, "the selected source owns four views");
+            for (const auto& view : runtime->views)
+                Check(view.widget->renderWindow() == view.window.GetPointer(), "each viewport is bound to the selected session");
+            const auto* endpoint = window.GetSession()->GetPrimaryEndpoint();
+            Check(endpoint && endpoint->renderer && datasetName() == name, "the selected volume owns the primary renderer");
+            return endpoint->renderer->GetActiveCamera();
+        };
+        auto* cameraA = viewState(aName);
+        cameraA->Azimuth(17);
+        std::array<double, 3> poseA;
+        cameraA->GetPosition(poseA.data());
+
+        expectFailure(9, QStringLiteral("尺寸与文件长度"));
+        Check(window.GetSession().get() == original && datasetName() == aName
+            && root(aName) && !root(bName), "failed Load returns to the original dataset");
+        import(bPath);
+        Check(Wait([&] { return datasetName() == bName && root(aName) && root(bName); }, timeoutMs)
+            && window.GetSession().get() != original && tree->topLevelItemCount() == 2,
+            "the second UI import has a distinct runtime and both source roots");
+        Check(Wait([&] { return importPath() == bPath; }, timeoutMs),
+            "the new runtime receives the accepted import file");
+        auto* cameraB = viewState(bName);
+        cameraB->Azimuth(-29);
+        std::array<double, 3> poseB;
+        cameraB->GetPosition(poseB.data());
+        expectFailure(8, QStringLiteral("最多同时打开"));
+        Check(datasetName() == bName && root(aName) && root(bName),
+            "a third valid import is refused without replacing either source");
+
+        const auto menuAction = [&](const QString& source, const QString& action, bool confirm) {
+            Check(Wait([] { return !QApplication::activeModalWidget(); }, timeoutMs),
+                "the load progress window has released the workbench before opening the tree menu");
+            auto* item = root(source);
+            Check(item && tree->isVisible(), "the source root is visible in the workbench tree");
+            tree->scrollToItem(item);
+            tree->doItemsLayout();
+            const auto point = GetNodePoint(tree, item);
+            Check(tree->itemAt(point) == item, "the context menu targets the exact source root");
+            QContextMenuEvent context(QContextMenuEvent::Mouse, point, tree->viewport()->mapToGlobal(point));
+            if (confirm) {
+                dialogText.clear();
+                dialogTitle = action;
+                answer = QMessageBox::Yes;
+                dialogTimer.start(20);
+            }
+            DrivePopupInteraction([&] { QApplication::sendEvent(tree->viewport(), &context); }, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu) return false;
+                for (auto* entry : menu->actions()) {
+                    if (entry->text() != action) continue;
+                    menu->close();
+                    entry->trigger();
+                    return true;
+                }
+                throw std::runtime_error("requested dataset action is absent from the real context menu");
+            }, "dataset source context menu did not open");
+            dialogTimer.stop();
+            if (confirm) Check(!dialogText.isEmpty(), "the user confirmed closing a dataset");
+        };
+
+        menuAction(aName, QStringLiteral("设为工作输入"), false);
+        Check(viewState(aName) == cameraA, "switching to A reuses all four view windows");
+        std::array<double, 3> restored;
+        cameraA->GetPosition(restored.data());
+        Check(restored == poseA && root(bName), "A retains its camera and parked B remains in the tree");
+        Check(importPath() == aPath, "A restores its own accepted import file");
+        menuAction(bName, QStringLiteral("设为工作输入"), false);
+        Check(viewState(bName) == cameraB, "switching back to B reuses all four view windows");
+        cameraB->GetPosition(restored.data());
+        Check(restored == poseB && root(aName), "B retains its camera and parked A remains in the tree");
+        Check(importPath() == bPath, "B restores its own accepted import file");
+
+        const auto bKey = root(bName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        const std::weak_ptr<VtkAppHostSession> closing = window.GetSession();
+        menuAction(bName, QStringLiteral("关闭当前数据"), true);
+        Check(Wait([&] { return datasetName() == aName && !root(bName) && !window.RuntimeForSource(bKey) && closing.expired(); }, timeoutMs)
+            && root(aName) && viewState(aName) == cameraA, "closing the active session retains A and switches its views back");
+        // Reopen after closing the active session to prove its capacity was released.
+        import(bPath);
+        Check(Wait([&] { return datasetName() == bName && root(bName); }, timeoutMs),
+            "a closed dataset releases its slot");
+        const auto aKey = root(aName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        const std::weak_ptr<VtkAppHostSession> parked = window.RuntimeForSource(aKey)->runtime.GetSession();
+        menuAction(aName, QStringLiteral("关闭数据集"), true);
+        Check(Wait([&] { return !root(aName) && parked.expired(); }, timeoutMs)
+            && datasetName() == bName && root(bName), "closing a parked session preserves the active one");
+        menuAction(bName, QStringLiteral("关闭当前数据"), true);
+        Check(Wait([&] { return datasetName().isEmpty() && !root(bName); }, timeoutMs),
+            "closing the last dataset restores the empty workbench");
+    } catch (const std::exception& error) {
+        std::cerr << "UI_DATASET_SESSIONS " << error.what() << '\n';
+        result = 1;
+    }
+
+    window.close();
+    const bool stopped = Wait([&] { return window.IsShutdownSettled(); }, timeoutMs);
+    if (!stopped || window.GetShutdownExitCode() != 0) result = 1;
+    std::cout << "UI_DATASET_SESSIONS_SHUTDOWN code=" << result << '\n';
+    return result;
 }
 
 void CheckImportFooterGate()

@@ -17,4 +17,5 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
 // SEC-216 控件级回归：导入页空路径禁用，真实“浏览…”回填后页脚立即恢复可用；
 // 不补填体素数量/间距等其它字段，也不走 textEdited/统一提交链的捷径。
 void CheckImportFooterGate();
+int CheckUiDatasetSessions(TestWindow& window);
 }

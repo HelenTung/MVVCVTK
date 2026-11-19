@@ -62,6 +62,7 @@ public:
 
     // 显示/预览/裁切状态按运行时隔离；页面字段与姿态草稿在各自 PrototypePage 内。
     QString lastPageId;
+    QJsonObject lastUiImportParameters;
     bool surfaceModeActive = false;
     bool surfaceVisibilityExplicitlyHidden = false;
     bool surfaceSliceExplicitlyHidden = false;

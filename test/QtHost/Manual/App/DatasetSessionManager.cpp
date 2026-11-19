@@ -72,7 +72,7 @@ bool DatasetSessionManager::Remove(const std::string& datasetKey)
     if (found == m_runtimes.end()) return false;
     if (auto* runtime = found->second.get()) {
         runtime->pump.Stop();
-        (void)runtime->runtime.Stop();
+        if (!runtime->runtime.Stop()) return false;
     }
     const bool wasActive = m_activeKey == datasetKey;
     m_runtimes.erase(found);
