@@ -624,9 +624,10 @@ bool HostInputRegistry::Impl::Start(const HostViewTargets& allViews)
         const auto r=d?d->GetViewRoute(HostViewTarget{c.viewId}):std::optional<HostViewRoute>{};const auto view=r?r->context.lock():nullptr;
         if (!view) return ActionTriggerResult{};
         if (view->GetToolMode() != ToolMode::Navigation) {
+            auto* fallback = dynamic_cast<InteractionInternal::ViewNavigationFallbackPort*>(view.get());
+            const bool accepted = fallback ? fallback->RequestNavigationFallback() : view->SetToolMode(ToolMode::Navigation);
             return MakeActionTriggerResult(
-                view->SetToolMode(ToolMode::Navigation)
-                    ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+                accepted ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
                 view->GetToolMode()==ToolMode::Navigation
                     ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
                 0);

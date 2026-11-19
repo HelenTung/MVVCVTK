@@ -79,6 +79,12 @@ struct ActionTriggerOutcome final {
     std::uint64_t requestId = 0;
 };
 
+class ViewNavigationFallbackPort {
+public:
+    virtual ~ViewNavigationFallbackPort() = default;
+    virtual bool RequestNavigationFallback() = 0;
+};
+
 enum class TriggerDispositionDelivery : std::uint8_t {
     Delivered,
     NoPort,
