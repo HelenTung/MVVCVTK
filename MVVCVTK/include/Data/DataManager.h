@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Data/DataService.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/Internal/RoiPreparedCandidate.h"
 #include "Data/Internal/VtkPreparedDataView.h"
 
@@ -12,6 +13,7 @@ class ImageGrid3DPayload;
 
 class BaseDataManager
     : public AbstractDataManager
+    , public FeatureInternal::DataLifetimePort
     , public FeatureInternal::RoiOperationPort
     , public FeatureInternal::PreparedDataViewPort {
 protected:
@@ -71,16 +73,12 @@ public:
     VtkSurfaceMeshSnapshot GetSurfaceMesh(
         const DataGraphSnapshot& graph,
         const DataRevisionRef& ref) const override;
-    // B3 Phase 1 deprecated; removal in B5. ReleaseData is the new command.
-    DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override;
-    DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override;
+    DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& scopeId) const override;
     DataReleaseResult ReleaseData(const DataEntityId& scopeId) override;
-    // Source-only internal lifetime access for FeatureInternal::DataLifetimePort.
-    std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
-        const DataEntityId& scopeId) const;
+    std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const override;
     std::unique_ptr<DataChangeBatch> StartDataChanges() override;
-    // Source-only prepared view registration; the public TrustedDataWritePort
-    // method was removed in B4.
+    // Prepared views bind their render resources to the next publication.
     std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
         const DataRevisionRef& ref,
         std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared) override;
@@ -117,9 +115,9 @@ public:
     bool SetFromBuffer(const VolumeBuffer& buffer) override;
     DataLoadStageSnapshot GetLoadStage() const override;
     // 接纳正式修订；此步骤不切换 primary binding 或视图。
-    DataLoadState GetLoadState() const override;
+    DataInternal::LoadState GetLoadState() const override;
     bool SetLoadActivation(const DataRevisionRef&, DataBindingRevision) override;
-    void SetLoadStatus(const DataRevisionRef&, DataLoadStatus) override;
+    void SetLoadStatus(const DataRevisionRef&, DataInternal::LoadStatus) override;
     bool SetLoadAccepted(const DataLoadStageSnapshot& stage) override;
     bool SetLoadCommit(
         const DataLoadStageSnapshot& expectedStage,

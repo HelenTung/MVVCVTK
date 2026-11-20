@@ -4,9 +4,7 @@
 
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <string>
 
 class vtkObject;
 class vtkRenderer;
@@ -41,17 +39,6 @@ enum class RenderTargetKind {
 enum class RenderBindingUse {
     Current,
     Candidate
-};
-
-enum class RenderEffectFailure {
-    None,
-    Unsupported,
-    InputMismatch,
-    ContextLost,
-    CompileFailed,
-    TextureFailed,
-    PrecisionNotMet,
-    ResourceLimit
 };
 
 struct RenderEffectTarget final {
@@ -91,22 +78,8 @@ public:
 class RenderEffect {
 public:
     virtual ~RenderEffect() = default;
-    // Business picks follow the last presented predicate for this input.
-    // A temporarily unproven/mixed preview may reject a pick until rendered.
-    virtual bool GetPointVisible(RenderInputStamp,const std::array<double,3>&) const { return true; }
 
     virtual std::shared_ptr<RenderEffectBinding> BuildEffectBinding(
         const RenderEffectTarget& target,
         RenderBindingUse bindingUse) = 0;
-};
-
-// Conditional replacement carried by one data transaction. Null replacement
-// removes the effect; null expected requires a view with no current effect.
-struct RenderEffectChange final {
-    std::shared_ptr<RenderEffect> expected;
-    std::shared_ptr<RenderEffect> replacement;
-    bool operator==(const RenderEffectChange& other) const noexcept {
-        return expected==other.expected&&replacement==other.replacement;
-    }
-    bool operator!=(const RenderEffectChange& other) const noexcept {return !(*this==other);}
 };

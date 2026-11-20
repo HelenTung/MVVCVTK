@@ -1,4 +1,6 @@
 #include "Host/RoiEditingHostFeature.h"
+#include "Interaction/Internal/InteractionPalette.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "../../common/FeatureInputReads.h"
 #include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "FeatureSupport/WidgetBindings.h"
@@ -2322,7 +2324,7 @@ public:
     bool GetSourceVisible(const DataRevisionRef& ref) const
     {
         const auto data=m_data->GetData(m_data->GetDataGraph(),ref);if(!data)return false;
-        if(GetDataEntityIdValid(data->lifetimeScope)){const auto lifetime=data->lifetime.lock();if(!lifetime || !lifetime->GetIsPublished())return false;}
+        if(GetDataEntityIdValid(data->lifetimeScope)){const auto lifetime=DataInternal::RevisionLifetime::Get(data);if(!lifetime || !lifetime->GetIsPublished())return false;}
         for(const auto& view:m_views->GetViews(m_config.targetViews)){const auto port=m_views->GetFeaturePort(view.id);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;if(stamp && stamp->dataRevision==ref)return true;}return false;
     }
     void SetCommittedCurrent()

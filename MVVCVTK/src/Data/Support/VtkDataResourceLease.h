@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Data/DataGraphTypes.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include <vtkCellArray.h>
 #include <vtkCellData.h>
 #include <vtkCommand.h>
@@ -18,22 +19,22 @@ class Observer final : public vtkCommand {
 public:
     static Observer* New() { return new Observer; }
     void Execute(vtkObject*, unsigned long, void*) override {}
-    std::shared_ptr<const DataResourceLease> lease;
+    std::shared_ptr<const DataInternal::DataResourceLease> lease;
 };
-inline void Attach(vtkObject* object, const std::shared_ptr<const DataResourceLease>& lease)
+inline void Attach(vtkObject* object, const std::shared_ptr<const DataInternal::DataResourceLease>& lease)
 {
     if (!object || !lease) return;
     auto observer = vtkSmartPointer<Observer>::New();
     observer->lease = lease;
     object->AddObserver(vtkCommand::DeleteEvent, observer);
 }
-inline void AttachFields(vtkFieldData* data, const std::shared_ptr<const DataResourceLease>& lease)
+inline void AttachFields(vtkFieldData* data, const std::shared_ptr<const DataInternal::DataResourceLease>& lease)
 {
     if (!data || !lease) return;
     Attach(data, lease);
     for (int index = 0; index < data->GetNumberOfArrays(); ++index) Attach(data->GetAbstractArray(index), lease);
 }
-inline void AttachImage(vtkImageData* image, const std::shared_ptr<const DataResourceLease>& lease)
+inline void AttachImage(vtkImageData* image, const std::shared_ptr<const DataInternal::DataResourceLease>& lease)
 {
     if (!image || !lease) return;
     Attach(image, lease);
@@ -41,7 +42,7 @@ inline void AttachImage(vtkImageData* image, const std::shared_ptr<const DataRes
     AttachFields(image->GetCellData(), lease);
     AttachFields(image->GetFieldData(), lease);
 }
-inline void AttachMesh(vtkPolyData* mesh, const std::shared_ptr<const DataResourceLease>& lease)
+inline void AttachMesh(vtkPolyData* mesh, const std::shared_ptr<const DataInternal::DataResourceLease>& lease)
 {
     if (!mesh || !lease) return;
     Attach(mesh, lease);

@@ -4,6 +4,7 @@
 #include "Host/HostCommandRouter.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/Internal/HostFrameControl.h"
 #include "Host/Internal/HostFeatureRuntime.h"
 #include "Host/Internal/HostImageReadRuntime.h"
@@ -52,11 +53,11 @@ bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
     std::vector<DataEntityId>& releasingScopes)
 {
     releasingScopes.erase(std::remove_if(releasingScopes.begin(), releasingScopes.end(),
-        [&](const auto& scope) { return data.SetDataRelease(scope).status == DataLifetimeStatus::Released; }),
+        [&](const auto& scope) { return data.ReleaseData(scope).outcome == DataReleaseOutcome::Released; }),
         releasingScopes.end());
     const auto graph = data.GetDataGraph();
     if (!graph.view) return releasingScopes.empty();
-    std::map<DataEntityId, DataLifetimeState> scopes;
+    std::map<DataEntityId, DataInternal::DataLifetimeState> scopes;
     std::set<DataRevisionRef> retiringRefs;
     const auto dependsOnFeatureResult = [&](const DataSnapshot& revision) {
         std::vector<DataRevisionRef> pending;
@@ -85,7 +86,7 @@ bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
                     && revision->type == DataTypes::labelMap3D);
             if (!isRoi || revision->lifetimePolicy != DataLifetimePolicy::ExplicitRetirement
                 || !GetDataEntityIdValid(revision->lifetimeScope) || !dependsOnFeatureResult(revision)) continue;
-            const auto lifetime = data.GetDataLifetime(revision->lifetimeScope);
+            const auto lifetime = FeatureInternal::GetLifetimeState(data, revision->lifetimeScope);
             if (lifetime.status == DataLifetimeStatus::Published) {
                 scopes.emplace(lifetime.scopeId, lifetime);
                 retiringRefs.insert(lifetime.ownedRevisions.begin(), lifetime.ownedRevisions.end());
@@ -101,7 +102,7 @@ bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
             const auto derived = graph.view->GetData(ref);
             if (!derived || derived->lifetimePolicy != DataLifetimePolicy::ExplicitRetirement
                 || !GetDataEntityIdValid(derived->lifetimeScope) || scopes.count(derived->lifetimeScope)) continue;
-            const auto lifetime = data.GetDataLifetime(derived->lifetimeScope);
+            const auto lifetime = FeatureInternal::GetLifetimeState(data, derived->lifetimeScope);
             if (lifetime.status != DataLifetimeStatus::Published) continue;
             scopes.emplace(lifetime.scopeId, lifetime);
             for (const auto& owned : lifetime.ownedRevisions)
@@ -179,7 +180,7 @@ bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
     }
     for (const auto& item : scopes) releasingScopes.push_back(item.first);
     releasingScopes.erase(std::remove_if(releasingScopes.begin(), releasingScopes.end(),
-        [&](const auto& scope) { return data.SetDataRelease(scope).status == DataLifetimeStatus::Released; }),
+        [&](const auto& scope) { return data.ReleaseData(scope).outcome == DataReleaseOutcome::Released; }),
         releasingScopes.end());
     return scopes.size() == scopeCount && releasingScopes.empty();
 }
@@ -851,7 +852,6 @@ RoiSourceInfo VtkAppHostSession::Impl::GetRoiSource(const DataRevisionRef& ref)
     if (!source || !source->provenance) return info;
     info.producerId = source->provenance->producerId;
     info.operationId = source->provenance->operationId;
-    info.kind = GetRoiSourceKind(info.producerId, info.operationId);
     return info;
 }
 
@@ -1000,14 +1000,7 @@ VtkAppHostSession::Impl::GetInternalSnapshot() const
         || !core.sharedDataMgr) return std::nullopt;
     try {
         HostInternal::StateSnapshot snapshot;
-        const auto publicLoad = core.sharedDataMgr->GetLoadState();
-        snapshot.load = DataInternal::LoadState{
-            publicLoad.acceptedRevision,
-            publicLoad.requestedRevision,
-            static_cast<DataInternal::LoadStatus>(
-                static_cast<std::uint8_t>(publicLoad.status)),
-            publicLoad.activeRevision,
-            publicLoad.activeBindingRevision};
+        snapshot.load = core.sharedDataMgr->GetLoadState();
         snapshot.sessionGeneration = frameCoordinator->GetSessionGeneration();
         const auto operations = featureRuntime.GetOperationStates();
         if (!operations || !isBuilt || stopControl.GetState() != HostInternal::StopState::Running

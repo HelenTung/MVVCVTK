@@ -1,4 +1,5 @@
 #include "Data/VtkDataBridge.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/Internal/ImageScalarStorageImpl.h"
 #include "Data/Internal/PayloadFactories.h"
 #include "Data/Internal/RoiPreparedCandidate.h"
@@ -15,13 +16,13 @@ DataInternal::PreparedResource BuildInternalPreparedResourceUse(
     vtkImageData* image, vtkPolyData* mesh, std::shared_ptr<const void> backingOwner)
 {
     if (!image && !mesh) return {};
-    struct ResourceLease final : DataResourceLease {
+    struct ResourceLease final : DataInternal::DataResourceLease {
         explicit ResourceLease(std::shared_ptr<const void> owner) : backing(std::move(owner)) {}
         std::shared_ptr<const void> backing;
     };
     DataInternal::PreparedResource resource{
         std::make_shared<const ResourceLease>(std::move(backingOwner)),
-        "prepared-render-arrays", DataResourceKind::RenderObject};
+        "prepared-render-arrays", DataInternal::DataResourceKind::RenderObject};
     VtkDataResourceLease::AttachImage(image, resource.lease);
     VtkDataResourceLease::AttachMesh(mesh, resource.lease);
     return resource;
@@ -124,10 +125,10 @@ std::optional<std::vector<MeshField>> BuildMeshAttributes(vtkDataSetAttributes* 
 }
 
 
-std::shared_ptr<const DataResourceLease> StartDataUse(const DataSnapshot& data)
+std::shared_ptr<const DataInternal::DataResourceLease> StartDataUse(const DataSnapshot& data)
 {
-    const auto lifetime = data->lifetime.lock();
-    return lifetime ? lifetime->StartResourceUse(data->self, "VtkDataBridge", DataResourceKind::RenderObject) : nullptr;
+    const auto lifetime = DataInternal::RevisionLifetime::Get(data);
+    return lifetime ? lifetime->StartResourceUse(data->self, "VtkDataBridge", DataInternal::DataResourceKind::RenderObject) : nullptr;
 }
 
 ImageValueType GetImageValueType(const int vtkType) noexcept
@@ -572,7 +573,7 @@ BuildInternalPreparedDataView(
     if (!payload) return {};
     auto result = std::make_shared<DataInternal::VtkPreparedDataView>();
     result->payload = std::move(payload);
-    result->resourceUse = {std::make_shared<const DataResourceLease>(), "prepared-vtk-view", DataResourceKind::RenderObject};
+    result->resourceUse = {std::make_shared<const DataInternal::DataResourceLease>(), "prepared-vtk-view", DataInternal::DataResourceKind::RenderObject};
     auto draft = std::make_shared<const DataRevision>(DataRevision{{}, result->payload->GetDataType(), {}, result->payload});
     VtkDataBridge worker;
     if (const auto* image = dynamic_cast<const ImageGrid3DPayload*>(result->payload.get())) {

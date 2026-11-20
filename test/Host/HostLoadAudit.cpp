@@ -1,6 +1,7 @@
 #include "Host/VtkAppHostSession.h"
 #include "Host/Internal/HostSessionAccess.h"
 
+#include "Host/Internal/HostSessionAccess.h"
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkImageData.h>
 #include <vtkDataArray.h>

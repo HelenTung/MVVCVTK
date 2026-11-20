@@ -1,4 +1,5 @@
 #include "Interaction/CropCurveWidget.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "Render/CropGeometryOverlay.h"
 #include "Render/CropXrayActor.h"
 #include <vtkActor.h>

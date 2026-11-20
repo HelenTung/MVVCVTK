@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Data/DataGraphTypes.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
+#include "Data/DataTransactionTypes.h"
 #include "Host/HostFeature.h"
 #include "Host/Internal/FeatureOperationState.h"
 
@@ -8,7 +9,7 @@
 #include <memory>
 #include <vector>
 
-// Source-only transition request/state; B4 removed the public aggregate.
+// Source-only transition request and state.
 namespace HostInternal {
 
 struct FeatureRenderEffectChange final {
@@ -20,7 +21,7 @@ struct FeatureDataTransitionRequest final {
     std::uint64_t requestId = 0;
     VtkImageGridSnapshot input;
     DataTransaction transaction;
-    std::shared_ptr<FeatureDataCommit> commit;
+    std::shared_ptr<DataCommitReceipt> commit;
     VtkRenderInputSnapshot renderInput;
     std::vector<FeatureRenderEffectChange> effects;
 };

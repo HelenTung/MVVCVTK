@@ -1,4 +1,6 @@
 #include "ResultRetention.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "JsonInput.h"
 #include <QByteArray>
 #include <QJsonArray>
@@ -23,7 +25,7 @@ bool GetScopeId(const QString& text,DataEntityId& id)
     for(int index=0;index<16;++index)id.bytes[index]=static_cast<std::uint8_t>(bytes[index]);
     return GetDataEntityIdValid(id);
 }
-QJsonObject GetLifetimeJson(const DataLifetimeState& state)
+QJsonObject GetLifetimeJson(const DataInternal::DataLifetimeState& state)
 {
     QJsonArray owned,blockers;
     for(const auto& ref:state.ownedRevisions)owned.append(GetRefText(ref));
@@ -58,7 +60,7 @@ bool ResultRetention::OnHostTick()
     std::vector<DataEntityId> pending;
     { const std::lock_guard<std::mutex> lock(queue->mutex); pending.swap(queue->scopes); }
     for (auto id=pending.begin(); id!=pending.end();)
-        if (data->SetDataRelease(*id).status==DataLifetimeStatus::Released) id=pending.erase(id); else ++id;
+        if (data->ReleaseData(*id).outcome==DataReleaseOutcome::Released) id=pending.erase(id); else ++id;
     { const std::lock_guard<std::mutex> lock(queue->mutex);
         for (const auto& id : pending)
             if (std::find(queue->scopes.begin(),queue->scopes.end(),id)==queue->scopes.end()) queue->scopes.push_back(id);
@@ -93,7 +95,7 @@ DataCommitResult ResultRetention::UnloadResult(DataRevisionRef ref, bool release
         || !GetDataEntityIdValid(value->lifetimeScope)) {
         DataCommitResult result; result.message="此结果由所属业务管理，请先清除或退出该业务"; return result;
     }
-    const auto scope=m_data->GetDataLifetime(value->lifetimeScope);
+    const auto scope=FeatureInternal::GetLifetimeState(*m_data, value->lifetimeScope);
     DataTransaction transaction;
     transaction.retireScopes.push_back({scope.scopeId,scope.status,scope.ownedRevisions,true});
     // Retire and clear the selected retention binding in the same transaction.
@@ -131,7 +133,7 @@ QJsonObject ResultRetention::GetRevisionLifetime(DataRevisionRef ref) const
         result["lifetimePolicy"]=static_cast<int>(value->lifetimePolicy);
         result["scope"]=GetScopeText(value->lifetimeScope);
         if(!GetDataEntityIdValid(value->lifetimeScope))return result;
-        const auto lifetime=m_data->GetDataLifetime(value->lifetimeScope);
+        const auto lifetime=FeatureInternal::GetLifetimeState(*m_data, value->lifetimeScope);
         result["lifetime"]=GetLifetimeJson(lifetime);
         const auto owns=[&](const DataRevisionRef& candidate) {
             return std::find(lifetime.ownedRevisions.begin(),lifetime.ownedRevisions.end(),candidate)
@@ -164,7 +166,7 @@ QJsonObject ResultRetention::GetScopeLifetime(const QString& scope) const
     if(!GetScopeId(scope,id))return {{"available",false},{"message","作用域标识无效"}};
     try {
         return {{"available",true},{"scope",GetScopeText(id)},
-            {"lifetime",GetLifetimeJson(m_data->GetDataLifetime(id))}};
+            {"lifetime",GetLifetimeJson(FeatureInternal::GetLifetimeState(*m_data, id))}};
     }
     catch(...) {
         return {{"available",false},{"message","诊断查询失败"}};

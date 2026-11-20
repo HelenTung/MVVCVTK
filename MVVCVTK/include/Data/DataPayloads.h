@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Data/DataGraphTypes.h"
+#include "Data/DataTransactionTypes.h"
 #include "Data/ImageReadTypes.h"
 #include "Data/RoiTypes.h"
 
@@ -26,6 +26,8 @@
 #include <iterator>
 #include <stdexcept>
 
+namespace DataInternal { class DataArrayStorageAccess; }
+
 // 数组的存储 owner 不要求元素始终驻留 RAM。实现可以由仓内生产者提供文件后备，
 // 读取者继续使用只读连续范围；allocator owner 保活后备存储而不锁定物理页。
 class DataArrayStorage {
@@ -33,8 +35,10 @@ public:
     virtual ~DataArrayStorage() noexcept = default;
     virtual void* Allocate(std::size_t bytes, std::size_t alignment) = 0;
     virtual void Deallocate(void* data, std::size_t bytes, std::size_t alignment) noexcept = 0;
-    // Thread-local allocator hook consumed by DataArrayAllocator and mapped
-    // storage scopes.
+private:
+    template<class T> friend class DataArrayAllocator;
+    friend class DataInternal::DataArrayStorageAccess;
+
     static std::shared_ptr<DataArrayStorage>& GetCurrent() {
         thread_local std::shared_ptr<DataArrayStorage> storage;
         return storage;
@@ -209,16 +213,11 @@ public:
 private:
     friend class ImageGrid3DPayload;
     friend class VtkDataBridge;
-    // Kept inline so data-only consumers that compile a subset of the core
-    // still construct frozen storage; the source-only impl is created lazily
-    // by the bridge that owns the verified-range cache.
     ImageScalarStorage(std::shared_ptr<const void> owner, void* data, std::size_t size)
         : m_owner(std::move(owner)), m_data(data), m_size(size) {}
     std::shared_ptr<const void> m_owner;
     void* m_data = nullptr;
     std::size_t m_size = 0;
-    // Phase 1 pimpl: cache state lives in the source-only implementation;
-    // the public class carries no mutex/cache members.
     mutable std::shared_ptr<DataInternal::ImageScalarStorageImpl> m_impl;
 };
 using ImageScalarBytes = std::shared_ptr<const ImageScalarStorage>;
@@ -742,8 +741,6 @@ class SurfaceMeshPayload final : public IDataPayload {
         MeshReadArray<std::uint64_t> triangles;
         std::vector<MeshField> pointAttributes;
         std::vector<MeshField> cellAttributes;
-        // Phase 1 pimpl: mutable ROI index state is not a public member. The
-        // source-only impl is created lazily by the ROI index owner.
         mutable std::shared_ptr<DataInternal::SurfaceMeshPayloadImpl> impl;
     };
 public:
@@ -1151,95 +1148,5 @@ inline DataTypeDescriptor GetDataCollectionDescriptor(
             }
             return true;
         }
-    };
-}
-
-inline std::vector<DataTypeDescriptor> GetBuiltInDataTypes()
-{
-    return {
-        DataTypeDescriptor{
-            DataTypes::imageGrid3D,
-            { DataFacets::scalarGrid3D },
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* image =
-                    dynamic_cast<const ImageGrid3DPayload*>(&payload);
-                if (!image || !image->GetValid()) {
-                    message = "ImageGrid3D payload is invalid.";
-                    return false;
-                }
-                return true;
-            } },
-        DataTypeDescriptor{
-            DataTypes::labelMap3D,
-            { DataFacets::labelMap3D },
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* labels =
-                    dynamic_cast<const LabelMap3DPayload*>(&payload);
-                if (!labels || !labels->GetValid()) {
-                    message = "LabelMap3D payload is invalid.";
-                    return false;
-                }
-                return true;
-            } },
-        DataTypeDescriptor{
-            DataTypes::surfaceMesh,
-            { DataFacets::surfaceMesh },
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* mesh =
-                    dynamic_cast<const SurfaceMeshPayload*>(&payload);
-                if (!mesh || !mesh->GetValid()) {
-                    message = "SurfaceMesh payload is invalid.";
-                    return false;
-                }
-                return true;
-            } },
-        GetRecordTableDescriptor(DataTypes::recordTable),
-        DataTypeDescriptor{
-            DataTypes::roiGeometry,
-            { DataFacets::roiGeometry },
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* roi =
-                    dynamic_cast<const RoiGeometryPayload*>(&payload);
-                if (!roi || !roi->GetValid()) {
-                    message = "RoiGeometry payload is invalid.";
-                    return false;
-                }
-                return true;
-            } },
-        DataTypeDescriptor{
-            DataTypes::roiCatalog, {},
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* catalog = dynamic_cast<const RoiCatalogPayload*>(&payload);
-                if (!catalog || !catalog->GetValid()) {
-                    message = "RoiCatalog payload is invalid.";
-                    return false;
-                }
-                return true;
-            } },
-        DataTypeDescriptor{
-            DataTypes::transform3D,
-            { DataFacets::transform3D },
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* transform =
-                    dynamic_cast<const Transform3DPayload*>(&payload);
-                if (!transform || !transform->GetValid()) {
-                    message = "Transform3D payload is invalid.";
-                    return false;
-                }
-                return true;
-            } },
-        GetDataCollectionDescriptor(DataTypes::dataCollection),
-        DataTypeDescriptor{
-            DataTypes::binaryMask3D,
-            { DataFacets::binaryMask3D },
-            [](const IDataPayload& payload, std::string& message) {
-                const auto* mask =
-                    dynamic_cast<const BinaryMask3DPayload*>(&payload);
-                if (!mask || !mask->GetValid()) {
-                    message = "BinaryMask3D payload is invalid.";
-                    return false;
-                }
-                return true;
-            } }
     };
 }

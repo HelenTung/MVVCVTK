@@ -1,5 +1,7 @@
 #include "../TestTimer.h"
 #include "Host/Internal/HostTimerControl.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 // 测试用途：验证宿主会话的正交裁剪请求、状态、结果发布和视图集成。
 #include "QtHostMethodCases.h"
 #include "../TestDataPort.h"
@@ -883,7 +885,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
         const auto results = feature->GetHistory().results;
         if (completed != 1 || !derived.isSucceeded || derived.outputRevision == parent.outputRevision
             || results.size() != 2 || CropHostTestAccess::GetParentOutput(*feature, history.documentId, child.nodeId) != parent.outputRevision
-            || probe->m_data->GetDataLifetime(parent.scopeId).status != DataLifetimeStatus::Published
+            || FeatureInternal::GetLifetimeState(*probe->m_data, parent.scopeId).status != DataLifetimeStatus::Published
             || !probe->m_data->GetImageGrid(graph, parent.outputRevision)
             || !probe->m_data->GetImageGrid(graph, derived.outputRevision)) {
             std::cerr << "Crop lineage child build status=" << static_cast<int>(derived.failureReason)
@@ -961,14 +963,14 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
         const auto expected=consumerKind==5?alternate->dataRevision:root->data->self;
         if(!matches(expected)||session.GetImageDescriptor()->bindingRevision!=bindingRevision+(consumerKind==6?1:0)
             ||probe->m_data->GetPrimaryImage()->data->self!=expected
-            ||probe->m_data->GetDataLifetime(result.scopeId).status!=DataLifetimeStatus::Released)return false;
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, result.scopeId).status!=DataLifetimeStatus::Released)return false;
         return wait([&]{return session.DetachFeature(*feature);})&&session.DetachFeature(*probe)&&session.Stop();
     }
     if(consumerKind==3) {
         const auto original=result;
         const auto oldGraph=probe->m_data->GetDataGraph();
         auto issued=probe->m_data->GetData(oldGraph,original.outputRevision);
-        auto reader=issued->lifetime.lock()->StartResourceUse(issued->self,"repeated-build-reader");
+        auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"repeated-build-reader");
         issued.reset();
         const auto originalBinding=probe->m_data->GetDataBinding(oldGraph,primaryVolumeBinding);
         CropBuildResult repeated;int repeatCount=0;
@@ -982,17 +984,17 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
             ||!originalBinding||!bound||bound->revision!=originalBinding->revision||bound->target!=originalBinding->target
             ||session.GetImageDescriptor()->dataRevision!=original.outputRevision||!stamp||stamp->dataRevision!=original.outputRevision
             ||preserved.results.size()!=1||preserved.results.front().resultId!=original.resultId
-            ||probe->m_data->GetDataLifetime(original.scopeId).status!=DataLifetimeStatus::Published)return false;
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status!=DataLifetimeStatus::Published)return false;
         reader.reset();repeatCount=0;
         if(!feature->SendRequest(GetTargetRequest(CropHostAction::BuildResult,target),
             [&](auto value){repeated=std::move(value);++repeatCount;})||!wait([&]{return repeatCount!=0;}))return false;
         if(repeatCount!=1||!repeated.isSucceeded||repeated.nodeId!=original.nodeId
             ||repeated.sourceRevision!=root->data->self||repeated.resultId==original.resultId
             ||session.GetImageDescriptor()->dataRevision!=root->data->self
-            ||probe->m_data->GetDataLifetime(original.scopeId).status!=DataLifetimeStatus::Releasing
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status!=DataLifetimeStatus::Releasing
             ||oldGraph.view->GetData(original.outputRevision))return false;
         held=nullptr;
-        if(!wait([&]{return probe->m_data->GetDataLifetime(original.scopeId).status==DataLifetimeStatus::Released;}))return false;
+        if(!wait([&]{return FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status==DataLifetimeStatus::Released;}))return false;
         result=std::move(repeated);
         output=probe->m_data->GetImageGrid(probe->m_data->GetDataGraph(),result.outputRevision);
         if(!output||!output->validityMask)return false;
@@ -1002,7 +1004,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
         const auto original=result;
         const auto oldGraph=probe->m_data->GetDataGraph();
         auto issued=probe->m_data->GetData(oldGraph,original.outputRevision);
-        auto reader=issued->lifetime.lock()->StartResourceUse(issued->self,"historical-branch-reader");
+        auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"historical-branch-reader");
         issued.reset();
         if(!GetCaseResult(SetSelectedData(session,root->data->self)&&wait([&]{
             const auto state=session.GetImageDescriptor();
@@ -1033,7 +1035,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
         if(!GetCaseResult(!(repeatCount!=1||!repeated.isSucceeded||repeated.nodeId!=edited.nodeId
             ||repeated.outputRevision==original.outputRevision||repeated.sourceRevision!=root->data->self
             ||session.GetImageDescriptor()->dataRevision!=root->data->self
-            ||probe->m_data->GetDataLifetime(original.scopeId).status!=DataLifetimeStatus::Published
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status!=DataLifetimeStatus::Published
             ||!oldGraph.view->GetData(original.outputRevision)||results.size()!=2
             ||std::any_of(results.begin(),results.end(),[](const auto& value){return value.status!=CropResultStatus::Published;})),
             "Historical branch publishes without retiring its live predecessor"))return false;
@@ -1054,7 +1056,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
         consumerGraph=probe->m_data->GetDataGraph();consumerRef=completed.resultSet;
         const auto data=probe->m_data->GetData(consumerGraph,consumerRef);
         if(consumerCount!=1||!data||!GetDataEntityIdValid(data->lifetimeScope)
-            ||probe->m_data->GetDataLifetime(data->lifetimeScope).ownedRevisions.size()!=8)return false;
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, data->lifetimeScope).ownedRevisions.size()!=8)return false;
     }
 #else
     if(consumerKind==1)return false;
@@ -1075,7 +1077,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
         const auto data=probe->m_data->GetData(consumerGraph,consumerRef);
         if(consumerCount!=1||!data||!GetDataEntityIdValid(data->lifetimeScope))return false;
         consumerScope=data->lifetimeScope;
-        if(probe->m_data->GetDataLifetime(consumerScope).ownedRevisions.size()!=4)return false;
+        if(FeatureInternal::GetLifetimeState(*probe->m_data, consumerScope).ownedRevisions.size()!=4)return false;
         auto labels=probe->m_data->GetLabelMap(consumerGraph,partConsumer->GetState().labelMap);
         if(!labels||!labels->labels)return false;
         heldConsumer=labels->labels->GetPointData()->GetScalars();
@@ -1374,7 +1376,7 @@ bool GetMeshRootLifecycle()
     CropDocumentRequest returning;returning.documentId=initial.documentId;returning.requestId=CropHostFeature::CreateRequestId();
     returning.expectedRevision=feature->GetState().history.stateRevision;int returned=0;CropDocumentOutcome terminal;
     if(!feature->SendRequest(returning,[&](auto value){terminal=std::move(value);++returned;})
-        ||!wait([&]{return probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
+        ||!wait([&]{return FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
     if(returned||feature->GetHistory().results.empty())return false;
     points=nullptr;
     if(!wait([&]{return returned!=0;})||returned!=1||terminal.status!=CropEditStatus::Succeeded
@@ -1659,7 +1661,7 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
     }
     const auto b=open(createB);
     if(!check(b&&b!=a&&feature->GetDocuments().size()==2&&feature->GetHistory(a).appliedHead==nodeA
-        &&feature->GetHistory(a).results.size()==1&&probe->m_data->GetDataLifetime(resultA.scopeId).status==DataLifetimeStatus::Published,
+        &&feature->GetHistory(a).results.size()==1&&FeatureInternal::GetLifetimeState(*probe->m_data, resultA.scopeId).status==DataLifetimeStatus::Published,
         "Switching to a mesh document preserves the first document's protected result"))return false;
     const auto nodeB=edit(b,0);
     if(!check(nodeB&&build(b,nodeB,buildB,resultB)&&resultB.sourceRevision==*meshBinding->target,"Second document materializes from its own mesh Root"))return false;
@@ -1686,7 +1688,7 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
         "ActivateDocument restores the fixed Root path while retaining both result owners"))return false;
     CropPruneRequest prune;prune.nodeIds={nodeB};
     CropDocumentRequest returning;returning.documentId=b;returning.requestId=CropHostFeature::CreateRequestId();returning.expectedRevision=feature->GetHistory(b).stateRevision;
-    if(!feature->SendRequest(returning)||!wait([&]{return probe->m_data->GetDataLifetime(resultB.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
+    if(!feature->SendRequest(returning)||!wait([&]{return FeatureInternal::GetLifetimeState(*probe->m_data, resultB.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
     if(!check(feature->GetHistory().documentId==a&&!feature->GetPruneImpact(b,prune).blockers.empty()
         &&probe->GetViewService("crop-primary")->GetRenderInputStamp()->dataRevision==root->data->self,
         "Inactive Return waits for its bare array without taking over the current views"))return false;
@@ -1834,7 +1836,7 @@ bool GetArchiveRestoreCase(bool meshCase)
     if(!check(rejectedDone&&feature->GetDocumentOutcome(rejected.documentId,rejectedRequest.requestId)->failureReason==CropFailure::PrecisionNotMet
         &&gate->control->rejectedPayloads.size()==2&&std::all_of(gate->control->rejectedPayloads.begin(),gate->control->rejectedPayloads.end(),[](const auto& value){return value.expired();})
         &&feature->GetHistory().documentId==initial.documentId&&feature->GetDocuments().size()==1
-        &&probe->m_data->GetDataLifetime(saved->result->scopeId).status==DataLifetimeStatus::Published,
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, saved->result->scopeId).status==DataLifetimeStatus::Published,
         "View rejection after worker preparation releases every candidate payload and preserves the original result"))return false;
     auto restore=makeRestore();int callbacks=0,replays=0;CropDocumentOutcome restored;
     if(!check(restore.availableRamBytes==0,"Archive restore defaults to current available RAM"))return false;
@@ -1875,8 +1877,8 @@ bool GetArchiveRestoreCase(bool meshCase)
     CropDocumentRequest returning;returning.documentId=initial.documentId;returning.requestId=CropHostFeature::CreateRequestId();returning.expectedRevision=feature->GetHistory(initial.documentId).stateRevision;
     if(!feature->SendRequest(returning)||!awaitOutcome(initial.documentId,returning.requestId))return false;
     if(!check(feature->GetDocumentOutcome(initial.documentId,returning.requestId)->status==CropEditStatus::Succeeded
-        &&probe->m_data->GetDataLifetime(saved->result->scopeId).status==DataLifetimeStatus::Released
-        &&probe->m_data->GetDataLifetime(record.scopeId).status==DataLifetimeStatus::Published,
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, saved->result->scopeId).status==DataLifetimeStatus::Released
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, record.scopeId).status==DataLifetimeStatus::Published,
         "Releasing the original result leaves its restored copy valid"))return false;
     const auto afterReturn=feature->GetArchive(initial.documentId);if(!afterReturn||afterReturn->result)return false;
     auto historyOnly=makeRestore();
@@ -2022,7 +2024,7 @@ int GetCropLifecycleFailCount()
     auto issued=probe->m_data->GetData(graph,built.outputRevision);
     auto publishedView=probe->m_data->GetImageGrid(graph,built.outputRevision);
     if (!issued||!publishedView||!publishedView->validityMask) return 1;
-    auto reader=issued->lifetime.lock()->StartResourceUse(issued->self,"crop-lifecycle-reader");
+    auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"crop-lifecycle-reader");
     if (!SetSelectedData(session,built.outputRevision) || !wait([&]{
         const auto descriptor=session.GetImageDescriptor();
         const auto service=probe->GetViewService("crop-primary");
@@ -2035,7 +2037,7 @@ int GetCropLifecycleFailCount()
     if (!feature->SendRequest(returning,[&](auto out){blocked=std::move(out);++blockedCount;})
         || !wait([&]{return blockedCount!=0;})) return GetCaseResult(false,"Blocked ReturnToSource completed")?0:1;
     if (!GetCaseResult(blockedCount==1&&blocked.failureReason==CropFailure::ResultInUse&&!blocked.blockers.empty()
-        &&probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Published
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Published
         &&session.GetImageDescriptor()->dataRevision==built.outputRevision
         &&feature->GetState().history.appliedHead==accepted.nodeId,
         "Reader blocks ReturnToSource atomically and preserves result and preview")) return 1;
@@ -2047,7 +2049,7 @@ int GetCropLifecycleFailCount()
     const auto returnAdmission=feature->SendRequest(returning,[&](auto out){returned=std::move(out);++returnedCount;});
     const auto replay=feature->SendRequest(returning,[&](auto){++replayCallbacks;});
     if (!returnAdmission || !replay.isAccepted || !replay.isReplay || !wait([&]{
-        return probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Releasing;
+        return FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Releasing;
     })) return GetCaseResult(false,"ReturnToSource enters resource release")?0:1;
     if (!GetCaseResult(returnedCount==0&&replayCallbacks==0&&!graph.view->GetData(built.outputRevision)
         &&session.GetImageDescriptor()->dataRevision==root->data->self
@@ -2056,13 +2058,13 @@ int GetCropLifecycleFailCount()
         "Return restores Root and revokes old graphs while bare arrays keep node protection")) return 1;
     heldMask=nullptr;
     if (!wait([&]{return returnedCount!=0;})) {
-        const auto lifetime=probe->m_data->GetDataLifetime(built.scopeId);
+        const auto lifetime=FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId);
         for (const auto& blocker:lifetime.blockers) std::cerr<<"Crop release blocker: "<<blocker.owner<<'\n';
         return GetCaseResult(false,"ReturnToSource awaited actual release")?0:1;
     }
     if (!GetCaseResult(returnedCount==1&&replayCallbacks==0&&returned.status==CropEditStatus::Succeeded
         &&returned.documentStatus==CropDocumentStatus::Ready&&feature->GetHistory().results.empty()
-        &&probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Released,
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Released,
         "ReturnToSource completes once only after result resources are released")) return 1;
     CropEditRequest trim;trim.documentId=history.documentId;trim.requestId=CropHostFeature::CreateRequestId();
     trim.expectedRevision=feature->GetState().history.stateRevision;trim.kind=CropEditKind::Prune;trim.prune=prune;

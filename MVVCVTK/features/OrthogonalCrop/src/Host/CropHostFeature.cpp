@@ -1,4 +1,7 @@
 #include "Host/CropHostFeature.h"
+#include "Host/Internal/FeatureRenderResourcePoll.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Routing/CropRouter.h"
 #include <stdexcept>
 
@@ -260,7 +263,7 @@ public:
     };
 
     std::function<void(DataTransaction,std::shared_ptr<BuildPublication>)> m_publicationSink;
-    struct SourceTransition final : FeatureDataCommit {
+    struct SourceTransition final : DataCommitReceipt {
         CropBridge* bridge;
         CropBridge::SourceCommit prepared;
         std::uint64_t requestId;
@@ -270,7 +273,6 @@ public:
         std::function<void(const DataCommitResult&)> onCommit;
         SourceTransition(CropBridge* value,CropBridge::SourceCommit token,std::uint64_t id)
             : bridge(value),prepared(std::move(token)),requestId(id) {}
-        void SetCommit() noexcept override { SetDataCommitted({}); }
         void SetDataCommitted(const DataCommitResult& committed) noexcept override {
             bridge->SetSourceCommit(std::move(prepared));
             if (onCommit) onCommit(committed);
@@ -504,7 +506,7 @@ bool CropHostFeature::Impl::Document::DetachHost()
                 for (const auto& blocker : m_dataState.blockers) {
                     if (blocker.owner == "DerivedRevision" && graph.view->GetData(blocker.revision)) return false;
                     for (const auto& result : results) {
-                        const auto lifetime = m_data->GetDataLifetime(result.scopeId);
+                        const auto lifetime = FeatureInternal::GetLifetimeState(*m_data, result.scopeId);
                         if (std::any_of(lifetime.blockers.begin(), lifetime.blockers.end(), [&](const auto& live) {
                             return live.revision == blocker.revision && live.owner == blocker.owner;
                         })) return false;
@@ -1833,14 +1835,14 @@ bool CropHostFeature::Impl::Document::SendResultReleases()
     if (!batch) return false;
     bool changed=false;
     for (auto record=records.begin();record!=records.end();) {
-        const auto lifetime=m_data->GetDataLifetime(record->scopeId).status;
+        const auto lifetime=FeatureInternal::GetLifetimeState(*m_data, record->scopeId).status;
         if(record->status==CropResultStatus::Published
             && (lifetime==DataLifetimeStatus::Releasing || lifetime==DataLifetimeStatus::Released)){
             record->status=CropResultStatus::Releasing;changed=true;
         }
         if (record->status==CropResultStatus::Releasing
             && (lifetime==DataLifetimeStatus::Released
-                || m_data->SetDataRelease(record->scopeId).status==DataLifetimeStatus::Released)) {
+                || m_data->ReleaseData(record->scopeId).outcome==DataReleaseOutcome::Released)) {
             record=records.erase(record);changed=true;
         } else ++record;
     }
@@ -1959,7 +1961,7 @@ bool CropHostFeature::Impl::Document::SendDocumentRequest()
     const auto history=m_bridge->GetHistory(0,1);
     m_dataState.blockers.clear();
     for (const auto& record:history.results) {
-        const auto state=m_data->GetDataLifetime(record.scopeId);
+        const auto state=FeatureInternal::GetLifetimeState(*m_data, record.scopeId);
         m_dataState.blockers.insert(m_dataState.blockers.end(),state.blockers.begin(),state.blockers.end());
     }
     if (!history.results.empty()) return false;
@@ -2008,7 +2010,7 @@ bool CropHostFeature::Impl::Document::OnHostTick()
         (void)SendResultReleases();(void)SendReadyCompletes();SendDocumentCompletes();return true;
     }
     for(const auto& view:m_activeViewIds) {
-        const auto port=m_views->GetFeaturePort(view);if(port)(void)port->PollRenderResources();
+        const auto port=m_views->GetFeaturePort(view);if(port)(void)HostInternal::PollFeatureRenderResources(*port);
     }
     (void)m_bridge->RefreshWidgetTransform();
     if (m_sourceTransition) (void)SendSourcePreview();
@@ -2946,7 +2948,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
             document->m_activeTarget=std::move(target);document->m_activeViewIds=std::move(viewIds);}}
     } viewReservation{next.get(),next->m_activeTarget,next->m_activeViewIds};
     if(!next->m_bridge->StartView(view))return reject(CropFailure::PreviewNotReady);
-    DataSnapshot restoreOutput;std::shared_ptr<const DataResourceLease> restoreReader;
+    DataSnapshot restoreOutput;std::shared_ptr<const DataInternal::DataResourceLease> restoreReader;
     std::shared_ptr<const RoiGeometryPayload> restoreRecipe;
     CropResultRecord archivedResult;CropBuildParams restoreParams;
     if(restoring&&request.restoreResult&&request.archive->result) {
@@ -2956,7 +2958,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
             owned=owned||(record.status==CropResultStatus::Published&&CropHistory::GetRecordsSame(record,archivedResult));
         const auto& map=next->m_documentCommands.at(request.requestId).outcome.nodeMappings;
         const auto mapped=std::find_if(map.begin(),map.end(),[&](const auto& item){return item.archivedNodeId==archivedResult.nodeId;});
-        if(owned&&mapped!=map.end()&&m_context.data->GetDataLifetime(archivedResult.scopeId).status==DataLifetimeStatus::Published) {
+        if(owned&&mapped!=map.end()&&FeatureInternal::GetLifetimeState(*m_context.data, archivedResult.scopeId).status==DataLifetimeStatus::Published) {
             const auto graph=m_context.data->GetDataGraph();
             auto output=m_context.data->GetData(graph,archivedResult.outputRevision);const auto recipe=m_context.data->GetData(graph,archivedResult.recipeRevision);
             std::vector<CropOpItem> operations;
@@ -2972,7 +2974,7 @@ CropDocumentAdmission CropHostFeature::Impl::StartDocument(CropDocumentRequest r
                 &&hasInput(recipe,"source-data",history.sourceRevision)
                 && (archivedResult.inputRoi ? hasInput(recipe,"copy-source",*archivedResult.inputRoi)
                     : CropRouter::GetRecipeSame(*roi,operations))) {
-                const auto access=output->lifetime.lock();restoreReader=access?access->StartResourceUse(output->self,"crop-archive-restore"):nullptr;
+                const auto access=DataInternal::RevisionLifetime::Get(output);restoreReader=access?access->StartResourceUse(output->self,"crop-archive-restore"):nullptr;
                 if(restoreReader) {
                     restoreRecipe=roi;restoreOutput=std::move(output);restoreParams.documentId=history.documentId;restoreParams.nodeId=mapped->nodeId;
                     restoreParams.requestId=request.requestId;restoreParams.sourceRevision=history.sourceRevision;
@@ -3140,7 +3142,7 @@ std::optional<CropDocumentArchive> CropHostFeature::Impl::GetArchive(CropDocumen
     auto archive=document->m_bridge->GetArchive();
     if(archive.result) {
         const auto& result=*archive.result;const auto graph=m_context.data->GetDataGraph();
-        if(m_context.data->GetDataLifetime(result.scopeId).status!=DataLifetimeStatus::Published
+        if(FeatureInternal::GetLifetimeState(*m_context.data, result.scopeId).status!=DataLifetimeStatus::Published
             ||!m_context.data->GetData(graph,result.recipeRevision)||!m_context.data->GetData(graph,result.outputRevision))archive.result.reset();
     }
     return archive;

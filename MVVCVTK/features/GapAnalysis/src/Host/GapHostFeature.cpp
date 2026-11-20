@@ -1,4 +1,6 @@
 #include "../GapParentRecord.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../GapResultReader.h"
 #include "VtkDataResourceLease.h"
 #include "../../../common/FeatureInputReads.h"
@@ -463,10 +465,10 @@ GapHostFeature::Impl::GetViewCandidate(
         return std::nullopt;
     }
     if (GetDataEntityIdValid(snapshot->data->lifetimeScope)) {
-        const auto lifetime=snapshot->data->lifetime.lock();
+        const auto lifetime=DataInternal::RevisionLifetime::Get(snapshot->data);
         auto lease=lifetime?lifetime->StartResourceUse(snapshot->data->self,"gap-analysis-reader"):nullptr;
         if (!lease) return std::nullopt;
-        auto retained=std::make_shared<std::pair<VtkImageGridSnapshot,std::shared_ptr<const DataResourceLease>>>(snapshot,std::move(lease));
+        auto retained=std::make_shared<std::pair<VtkImageGridSnapshot,std::shared_ptr<const DataInternal::DataResourceLease>>>(snapshot,std::move(lease));
         auto input=std::make_shared<VtkImageGridView>(*snapshot);
         input->data=DataSnapshot(retained,retained->first->data.get());
         snapshot=std::move(input);
@@ -1245,8 +1247,8 @@ bool GapHostFeature::Impl::SetCompletedResult(
             &&static_cast<std::uint64_t>(geometry->GetNumberOfPolys())==payload->GetTriangleIndices().size()/3
             &&candidate.payloads&&candidate.payloads->mesh
             &&payload->GetDataResources()==candidate.payloads->mesh->GetDataResources()) {
-            const auto lifetime=meshData->lifetime.lock();
-            const auto lease=lifetime?lifetime->StartResourceUse(meshRef,"GapAnalysis.display",DataResourceKind::RenderObject):nullptr;
+            const auto lifetime=DataInternal::RevisionLifetime::Get(meshData);
+            const auto lease=lifetime?lifetime->StartResourceUse(meshRef,"GapAnalysis.display",DataInternal::DataResourceKind::RenderObject):nullptr;
             if(!GetDataEntityIdValid(meshData->lifetimeScope)||lease) {
                 VtkDataResourceLease::AttachMesh(geometry,lease);
                 meshView=std::make_shared<const VtkSurfaceMeshView>(VtkSurfaceMeshView{meshData,geometry});
@@ -1285,7 +1287,7 @@ bool GapHostFeature::Impl::ClearResultScopes()
     auto batch=m_data->StartDataChanges();if(!batch)return false;
     DataTransaction transaction;
     for (const auto& scope:m_resultScopes) {
-        const auto state=m_data->GetDataLifetime(scope.scopeId);
+        const auto state=FeatureInternal::GetLifetimeState(*m_data, scope.scopeId);
         if (state.status==DataLifetimeStatus::Published) transaction.retireScopes.push_back(scope);
         else if (state.status!=DataLifetimeStatus::Releasing && state.status!=DataLifetimeStatus::Released) return false;
     }
@@ -1300,7 +1302,7 @@ bool GapHostFeature::Impl::ClearResultScopes()
         if (!committed.bindings.empty())m_resultBinding=committed.bindings.back();
     }
     for (auto scope=m_resultScopes.begin();scope!=m_resultScopes.end();) {
-        if (m_data->SetDataRelease(scope->scopeId).status==DataLifetimeStatus::Released) scope=m_resultScopes.erase(scope);
+        if (m_data->ReleaseData(scope->scopeId).outcome==DataReleaseOutcome::Released) scope=m_resultScopes.erase(scope);
         else ++scope;
     }
     return m_resultScopes.empty();

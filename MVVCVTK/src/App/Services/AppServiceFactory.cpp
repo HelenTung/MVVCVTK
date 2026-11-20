@@ -1,4 +1,5 @@
 #include "../AppRuntime.h"
+#include "Host/Internal/FeatureRenderResourcePoll.h"
 
 class DataPortAdapter final : public AppDataPort {
 public:
@@ -847,7 +848,9 @@ private:
     std::shared_ptr<AppRuntime> m_service;
 };
 
-class FeatureViewAdapter final : public FeatureViewService {
+class FeatureViewAdapter final
+    : public FeatureViewService
+    , public HostInternal::RenderResourcePollPort {
 public:
     bool PollRenderResources() override {return m_service&&RenderFrameLifetime::PollAll();}
     explicit FeatureViewAdapter(std::shared_ptr<AppRuntime> service)

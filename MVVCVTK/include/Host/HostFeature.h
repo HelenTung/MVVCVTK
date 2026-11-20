@@ -129,16 +129,6 @@ struct FeatureSceneDelta final {
     std::vector<HostDisplayRef> displays;
 };
 
-// 仅保存已经完成全部分配/校验的 Feature 状态；Host 发布成功后无失败接管。
-class FeatureDataCommit {
-public:
-    virtual ~FeatureDataCommit() noexcept = default;
-    virtual void SetCommit() noexcept = 0;
-    // Receives the actual commit identity without a post-publication allocation/query.
-    virtual void SetDataCommitted(const DataCommitResult&) noexcept { SetCommit(); }
-};
-
-
 class FeatureHostControl : public HostInputPort {
 public:
     ~FeatureHostControl() noexcept override = default;

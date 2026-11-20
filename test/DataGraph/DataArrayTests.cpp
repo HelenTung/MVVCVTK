@@ -1,4 +1,5 @@
 #include "Data/DataPayloads.h"
+#include "Data/Internal/DataArrayStorageAccess.h"
 #include "MappedArrayStorage.h"
 #include "PagedArray.h"
 #include <Windows.h>
@@ -112,7 +113,7 @@ bool GetDataArrayTests()
             Require(GetFileAttributesW(missing.c_str())==INVALID_FILE_ATTRIBUTES,"test failure path unexpectedly exists");
             Require(SetEnvironmentVariableW(L"TMP",missing.c_str())!=0,"test cannot set a missing temporary storage location");
             bool failed=false;std::weak_ptr<DataArrayStorage> failedOwner;
-            try{ResultArrayScope scope(0);failedOwner=DataArrayStorage::GetCurrent();DataArray<std::uint64_t> values(4096,7);scope.Finish();}
+            try{ResultArrayScope scope(0);failedOwner=DataInternal::DataArrayStorageAccess::GetCurrent();DataArray<std::uint64_t> values(4096,7);scope.Finish();}
             catch(const std::runtime_error&){failed=true;}
             Require(failed&&failedOwner.expired(),"backing I/O failure fell back to a heap result or leaked the candidate owner");
         }

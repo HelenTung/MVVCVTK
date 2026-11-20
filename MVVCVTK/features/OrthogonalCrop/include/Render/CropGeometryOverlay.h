@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Data/RoiTypes.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "OrthogonalCropTypes.h"
 #include "Algorithms/CropGeometry.h"
 #include "Host/Types/HostViewTypes.h"

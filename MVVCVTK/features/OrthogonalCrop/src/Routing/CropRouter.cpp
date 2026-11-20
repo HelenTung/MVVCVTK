@@ -1,4 +1,5 @@
 #include "Routing/CropRouter.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/Internal/PayloadFactories.h"
 #include "Data/Internal/VtkPreparedDataView.h"
 #include "PagedArray.h"
@@ -203,7 +204,7 @@ template<class T> std::vector<T> CopyRestoreArray(const std::vector<T>& source,c
 }
 std::packaged_task<CropMaterializationCandidate()> CropRouter::BuildRestoreTask(
     CropInputSnapshot input,CropBuildParams params,DataSnapshot output,
-    std::shared_ptr<const DataResourceLease> reader,CropResultRecord record,std::shared_ptr<const RoiGeometryPayload> recipe,std::function<bool()> stop) const {
+    std::shared_ptr<const DataInternal::DataResourceLease> reader,CropResultRecord record,std::shared_ptr<const RoiGeometryPayload> recipe,std::function<bool()> stop) const {
     return std::packaged_task<CropMaterializationCandidate()>(
         [input=std::move(input),params=std::move(params),output=std::move(output),reader=std::move(reader),record,recipe=std::move(recipe),stop=std::move(stop)]() mutable {
         // Move scoped reads out of the packaged callable so its retained future

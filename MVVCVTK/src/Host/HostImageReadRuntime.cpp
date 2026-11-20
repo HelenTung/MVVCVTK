@@ -1,4 +1,5 @@
 #include "Host/Internal/HostImageReadRuntime.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "App/Services/AppServiceFactory.h"
 #include "Data/DataService.h"
 #include "Data/Internal/DataResourceUse.h"
@@ -31,7 +32,7 @@ HostInternal::ImageReadAdmission HostImageReadRuntime::StartImageRead(
     if (!onComplete) return HostInternal::ImageReadAdmission::InvalidRequest;
     if (!data || !executor) return HostInternal::ImageReadAdmission::Unavailable;
     VtkImageGridSnapshot input;
-    std::shared_ptr<const DataResourceLease> readLease;
+    std::shared_ptr<const DataInternal::DataResourceLease> readLease;
     std::shared_ptr<State::ImageReadEntry> entry;
     try {
         input = data->GetPrimaryImage();

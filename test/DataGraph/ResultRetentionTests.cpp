@@ -1,5 +1,6 @@
 // 测试用途：验证重复发布的真实 allocation 释放、显式保留和跨业务依赖保护。
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/DataPayloads.h"
 #include "Data/Internal/PayloadFactories.h"
 #include "../../MVVCVTK/features/common/FeatureInputReads.h"
@@ -85,7 +86,7 @@ bool GetReadersAndSnapshotsProtected()
     if (!Check(!store.GetData(store.GetDataGraph(),first.ref) && snapshot->payload
         && !first.allocation.expired(),"legacy snapshot was invalidated or retired revision revived")) return false;
     snapshot.reset();
-    return Check(first.allocation.expired() && store.SetDataRelease(first.scope).status==DataLifetimeStatus::Released,
+    return Check(first.allocation.expired() && store.ReleaseData(first.scope).outcome==DataReleaseOutcome::Released,
         "legacy allocation was not released after last owner");
 }
 bool GetFailedPublicationAtomic()
@@ -119,7 +120,7 @@ bool GetBatchAndFinalReaderReleased()
     for (const auto& output : outputs)
         if (!Check(!output.allocation.expired(),"one member of a current batch was retired")) return false;
     auto snapshot=store.GetData(store.GetDataGraph(),outputs[0].ref);
-    auto reader=snapshot->lifetime.lock()->StartResourceUse(outputs[0].ref,"last-reader");
+    auto reader=DataInternal::RevisionLifetime::Get(snapshot)->StartResourceUse(outputs[0].ref,"last-reader");
     const auto current=Publish(store,source.ref);
     if (!Check(outputs[1].allocation.expired() && !outputs[0].allocation.expired(),"batch replacement ignored reader protection")) return false;
     DataTransaction unload;

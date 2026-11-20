@@ -1,4 +1,5 @@
 #include "FeatureSupport/WorkLimit.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "../../../common/FeatureResultScopes.h"
 #include "Host/PartSegmentationHostFeature.h"
 
@@ -977,10 +978,10 @@ PartSegmentationAdmission PartSegmentationHostFeature::Impl::SendRequest(
             return admission;
         }
         if (GetDataEntityIdValid(source->data->lifetimeScope)) {
-            const auto lifetime = source->data->lifetime.lock();
+            const auto lifetime = DataInternal::RevisionLifetime::Get(source->data);
             auto lease = lifetime ? lifetime->StartResourceUse(source->data->self, "part-segmentation-reader") : nullptr;
             if (!lease) { admission.status = PartAdmissionStatus::Unavailable; return admission; }
-            auto retained = std::make_shared<std::pair<VtkImageGridSnapshot, std::shared_ptr<const DataResourceLease>>>(source, std::move(lease));
+            auto retained = std::make_shared<std::pair<VtkImageGridSnapshot, std::shared_ptr<const DataInternal::DataResourceLease>>>(source, std::move(lease));
             auto input = std::make_shared<VtkImageGridView>(*source);
             input->data = DataSnapshot(retained, retained->first->data.get());
             source = std::move(input);

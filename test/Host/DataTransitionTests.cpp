@@ -95,7 +95,7 @@ bool GetAcceptedLoadRetry()
     if (coordinator.SetLoadCommit(request).status != LoadCommitStatus::Preparing) return false;
     const auto cancelled = coordinator.SetLoadCancelled(40, LoadCommitFailure::Cancelled);
     if (!Check(cancelled.status == LoadCommitStatus::Cancelled
-        && data->GetLoadState().status == DataLoadStatus::Cancelled
+        && data->GetLoadState().status == DataInternal::LoadStatus::Cancelled
         && data->GetData(data->GetDataGraph(), pending->outputRef)
         && data->GetPrimaryImage()->data->self == old->data->self,
         "activation cancellation keeps accepted data and the old primary")) return false;
@@ -105,7 +105,7 @@ bool GetAcceptedLoadRetry()
     if (!Check(failed.status == LoadCommitStatus::Failed && !first->committed
         && data->GetData(data->GetDataGraph(), pending->outputRef)
         && data->GetPrimaryImage()->data->self == old->data->self
-        && data->GetLoadState().status == DataLoadStatus::Failed, "display failure retains accepted data and coherent old group")) return false;
+        && data->GetLoadState().status == DataInternal::LoadStatus::Failed, "display failure retains accepted data and coherent old group")) return false;
     second->failCommit = false; request.transactionRevision = 42;
     const auto beforeRetry = data->GetDataGraph().commitId;
     if (coordinator.SetLoadCommit(request).status != LoadCommitStatus::Preparing) return false;
@@ -114,7 +114,7 @@ bool GetAcceptedLoadRetry()
     return Check(active && active->data->self == pending->outputRef
         && active->image->GetScalarPointer() == pending->image->image->GetScalarPointer()
         && data->GetDataGraph().commitId == beforeRetry + 1
-        && data->GetLoadState().status == DataLoadStatus::Active, "retry only switches binding; no re-read, copy or republish");
+        && data->GetLoadState().status == DataInternal::LoadStatus::Active, "retry only switches binding; no re-read, copy or republish");
 }
 
 bool GetLoadedSnapshotIdentity()
@@ -206,7 +206,7 @@ bool GetRealMeshTransitions()
 
 // Generic Host test double: the product layer never includes a Crop type.
 class PickEffect final : public RenderEffect,
-    public RenderInternal::EffectInternal {
+    public RenderInternal::EffectInternal, public RenderInternal::PickVisibility {
 public:
     class Binding final : public RenderEffectBinding,
         public RenderInternal::EffectStateProvider {

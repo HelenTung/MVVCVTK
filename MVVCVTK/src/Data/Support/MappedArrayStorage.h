@@ -1,5 +1,6 @@
 #pragma once
 #include "Data/DataPayloads.h"
+#include "Data/Internal/DataArrayStorageAccess.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -112,10 +113,10 @@ private:
 class ResultArrayScope final {
 public:
     explicit ResultArrayScope(std::size_t heapLimit = 8 * 1024 * 1024)
-        : m_previous(DataArrayStorage::GetCurrent()), m_storage(std::make_shared<MappedArrayStorage>(heapLimit)) {
-        DataArrayStorage::GetCurrent() = m_storage;
+        : m_previous(DataInternal::DataArrayStorageAccess::GetCurrent()), m_storage(std::make_shared<MappedArrayStorage>(heapLimit)) {
+        DataInternal::DataArrayStorageAccess::GetCurrent() = m_storage;
     }
-    ~ResultArrayScope() { DataArrayStorage::GetCurrent() = std::move(m_previous); }
+    ~ResultArrayScope() { DataInternal::DataArrayStorageAccess::GetCurrent() = std::move(m_previous); }
     ResultArrayScope(const ResultArrayScope&) = delete;
     ResultArrayScope& operator=(const ResultArrayScope&) = delete;
     void Finish() { m_storage->Finish(); }

@@ -2,6 +2,7 @@
 
 #include "Data/DataGraphTypes.h"
 
+#include "Data/Internal/DataLifetimeAccess.h"
 #include <string>
 #include <vector>
 
@@ -11,9 +12,9 @@
 namespace DataInternal {
 
 struct PreparedResource final {
-    std::shared_ptr<const DataResourceLease> lease;
+    std::shared_ptr<const DataInternal::DataResourceLease> lease;
     std::string owner;
-    DataResourceKind kind = DataResourceKind::RenderObject;
+    DataInternal::DataResourceKind kind = DataInternal::DataResourceKind::RenderObject;
 };
 
 struct TransactionResources final {

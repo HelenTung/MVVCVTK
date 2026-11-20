@@ -511,16 +511,11 @@ public:
             return data ? data->GetSurfaceMesh(graph, ref) : nullptr;
         }
 
-        DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override
+        DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& scopeId) const override
         {
             const auto data = GetReadData();
-            return data ? data->GetDataLifetime(scopeId) : DataLifetimeState{};
-        }
-
-        DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override
-        {
-            const auto data = GetWriteData();
-            return data ? data->SetDataRelease(scopeId) : DataLifetimeState{};
+            return data ? FeatureInternal::GetLifetimeState(*data, scopeId)
+                : DataInternal::DataLifetimeState{};
         }
 
         DataReleaseResult ReleaseData(const DataEntityId& scopeId) override
@@ -559,20 +554,10 @@ public:
             const DataEntityId& scopeId) const override
         {
             const auto data = GetReadData();
-            const auto* base = dynamic_cast<const BaseDataManager*>(data.get());
-            return base
-                ? base->GetLifetimeAccess(scopeId)
+            const auto* port = data ? FeatureInternal::GetDataLifetimePort(*data) : nullptr;
+            return port
+                ? port->GetLifetimeAccess(scopeId)
                 : std::weak_ptr<DataInternal::DataLifetimeAccess>{};
-        }
-
-        DataInternal::ReleaseOutcome Release(
-            const DataEntityId& scopeId) override
-        {
-            const auto data = GetWriteData();
-            if (!data) return DataInternal::ReleaseOutcome::Rejected;
-            const auto result = data->ReleaseData(scopeId);
-            return static_cast<DataInternal::ReleaseOutcome>(
-                static_cast<std::uint8_t>(result.outcome));
         }
 
         std::unique_ptr<DataChangeBatch> StartDataChanges() override
@@ -1375,12 +1360,4 @@ FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(
     // FeatureViewDirectory (tests, independent hosts) has none and features
     // treat a missing port as no lease contract (D-14 removed the public lease).
     return dynamic_cast<ViewLeasePort*>(context.views.get());
-}
-
-FeatureInternal::DataLifetimePort* FeatureInternal::GetDataLifetimePort(
-    TrustedDataPort& data)
-{
-    // B3 (D-03a/c): source-only capability; ports that do not expose it keep
-    // the deprecated public release path.
-    return dynamic_cast<DataLifetimePort*>(&data);
 }

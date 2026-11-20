@@ -1,5 +1,7 @@
 #include "../TestDataPort.h"
 #include "Host/Internal/HostSessionAccess.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../../MVVCVTK/features/common/FeatureResultScopes.h"
 #include "Data/DataManager.h"
 #include "Data/RoiService.h"
@@ -101,7 +103,7 @@ bool GetQueuedExportsProtected()
         "queued exports followed a later primary input"))return false;
     // callable 与 future 仍在作用域内，工作结束必须已经归还源占用。
     if(!Check(Retire(data,result).status==DataCommitStatus::Succeeded,"completed exports retained Reader leases"))return false;
-    return Check(data->SetDataRelease(result.scope).status==DataLifetimeStatus::Released,
+    return Check(data->ReleaseData(result.scope).outcome==DataReleaseOutcome::Released,
         "completed export callable retained source resources");
 }
 
@@ -118,10 +120,10 @@ bool GetFrozenReadsProtected()
     if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded,"finished synchronous read retained lease"))return false;
     if(!Check(data->GetImageReadResult(snapshot,ImageReadRequest{},TaskStopToken{}).error==ImageReadError::ResultRetired,
         "old snapshot reopened a retired source"))return false;
-    if(!Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Releasing,
+    if(!Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::StillInUse,
         "owning VTK snapshot was not tracked"))return false;
     snapshot.reset();
-    return Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,
+    return Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,
         "copied image read bytes retained source allocation");
 }
 
@@ -150,7 +152,7 @@ bool GetQueuedReadProtected()
     if(!Check(value.error==ImageReadError::None&&value.state&&value.state->dataRevision==source.ref,
         "queued image read followed a later primary"))return false;
     if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded,"finished image read retained lease"))return false;
-    return Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,"image reader source not released");
+    return Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,"image reader source not released");
 }
 
 bool GetConsumerStopKeepsRenderReady()
@@ -159,7 +161,7 @@ bool GetConsumerStopKeepsRenderReady()
     const auto source=Publish(data,true),root=Publish(data,false);
     if(!SetPrimary(data,root))return false;
     auto input=data->GetImageGrid(data->GetDataGraph(),source.ref);
-    auto lease=input->data->lifetime.lock()->StartResourceUse(source.ref,"stopping-reader");
+    auto lease=DataInternal::RevisionLifetime::Get(input->data)->StartResourceUse(source.ref,"stopping-reader");
     auto executor=CreateAppTaskExecutor();
     auto broadcaster=std::make_shared<SharedStateBroadcaster>();
     AppServiceArgs args;args.dataManager=data;args.interactionState=std::make_shared<SharedInteractionState>(broadcaster);
@@ -179,7 +181,7 @@ bool GetConsumerStopKeepsRenderReady()
     if(!Check(ports.taskControl->SetDataTaskStopping()&&readDone.wait_for(std::chrono::seconds(3))==std::future_status::ready
         &&readDone.get(),"consumer stop did not cancel an active/queued Reader"))return false;
     if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded
-        &&data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,
+        &&data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,
         "stopped reader kept its source lease"))return false;
     AppTaskWork rejected([](TaskStopToken){return true;});
     if(!Check(SendReadTask(executor,std::move(rejected))==TaskAdmissionResult::Stopping,"consumer stop admitted new read work"))return false;
@@ -245,7 +247,7 @@ bool GetLoadedGenerationsReleased()
     const auto first=active->data->self;const auto firstScope=active->data->lifetimeScope;
     const auto* payload=dynamic_cast<const ImageGrid3DPayload*>(active->data->payload.get());
     std::weak_ptr<const void> allocation=payload->GetValues();
-    auto reader=active->data->lifetime.lock()->StartResourceUse(first,"test-loaded-reader");
+    auto reader=DataInternal::RevisionLifetime::Get(active->data)->StartResourceUse(first,"test-loaded-reader");
     stage.reset();active.reset();data->ClearLoadStage();
     if(!data->SetSpacing({2,2,2}))return false;
     auto next=data->GetPrimaryImage();const auto second=next->data->self;const auto secondScope=next->data->lifetimeScope;
@@ -259,8 +261,8 @@ bool GetLoadedGenerationsReleased()
         && data->GetPrimaryImage()!=nullptr,"reader blocks unload without changing selected data"))return false;
     reader.reset();
     if(!Check(data->SetDataCommit(retire).status==DataCommitStatus::Succeeded,"retire all loaded generations"))return false;
-    return Check(allocation.expired() && data->SetDataRelease(firstScope).status==DataLifetimeStatus::Released
-        && data->SetDataRelease(secondScope).status==DataLifetimeStatus::Released,"loaded scalar allocation releases while graph remains alive");
+    return Check(allocation.expired() && data->ReleaseData(firstScope).outcome==DataReleaseOutcome::Released
+        && data->ReleaseData(secondScope).outcome==DataReleaseOutcome::Released,"loaded scalar allocation releases while graph remains alive");
 }
 
 bool GetGpuFrameResourcesProtected()
@@ -282,7 +284,7 @@ bool GetGpuFrameResourcesProtected()
         auto& value=*static_cast<EndProbe*>(pointer);
         value.retired=Retire(value.data,value.source).status==DataCommitStatus::Succeeded;
         (*value.actor)->SetInputData(nullptr);value.renderer->RemoveViewProp(*value.actor);*value.actor=nullptr;value.image->reset();
-        value.held=value.data->GetDataLifetime(value.source.scope).status==DataLifetimeStatus::Releasing;
+        value.held=FeatureInternal::GetLifetimeState(*value.data, value.source.scope).status==DataLifetimeStatus::Releasing;
     });
     // Retire and remove the actual input before the generic frame-end observer.
     const auto tag=window->AddObserver(vtkCommand::EndEvent,observer,1.0);
@@ -290,10 +292,10 @@ bool GetGpuFrameResourcesProtected()
     if(!Check(probe.retired&&probe.held,"draw arrays disappeared before the GPU frame lifetime could finish"))return false;
     bool released=false;
     for(int poll=0;poll<1000&&!released;++poll) {
-        RenderFrameLifetime::PollAll();released=data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released;
+        RenderFrameLifetime::PollAll();released=data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released;
         if(!released)std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if(!released)for(const auto& blocker:data->GetDataLifetime(source.scope).blockers)std::cerr<<"Frame release blocker: "<<blocker.owner<<'\n';
+    if(!released)for(const auto& blocker:FeatureInternal::GetLifetimeState(*data, source.scope).blockers)std::cerr<<"Frame release blocker: "<<blocker.owner<<'\n';
     frames.reset();window->Finalize();RenderFrameLifetime::PollAll();
     return Check(released,"GPU fence completion did not release the retired draw allocations");
 }
@@ -435,13 +437,13 @@ bool GetDerivedProductsProtected()
         &&IsoSurfaceProductBuilder().BuildProduct(iso,RenderTaskToken{}).failureReason==RenderProductFailure::StaleInput,
         "queued retired source still built a product"))return false;
     input.reset();inputUse.reset();volume={};iso={};builtVolume={};builtIso={};
-    if(!Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Releasing,
+    if(!Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::StillInUse,
         "standalone derived VTK arrays were not retained"))return false;
     volumeArray=nullptr;
-    if(!Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Releasing,
+    if(!Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::StillInUse,
         "iso points escaped resource accounting"))return false;
     meshPoints=nullptr;
-    return Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,
+    return Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,
         "last derived allocation release not acknowledged");
 }
 bool GetScopedConsumerChainReleased()
@@ -468,7 +470,7 @@ bool GetScopedConsumerChainReleased()
     if(!Check(!wall.Clear(data)&&!data.GetData(data.GetDataGraph(),wallRef),"retired consumer must await held allocation and revoke new reads"))return false;
     held.reset();if(!Check(wall.Clear(data)&&surface.Clear(data),"consumers release in dependency order"))return false;
     if(!Check(data.SetDataCommit(retire).status==DataCommitStatus::Succeeded
-        &&data.SetDataRelease(rootScope).status==DataLifetimeStatus::Released,"consumer graph edges must not permanently block Crop"))return false;
+        &&data.ReleaseData(rootScope).outcome==DataReleaseOutcome::Released,"consumer graph edges must not permanently block Crop"))return false;
     // 普通输入的结果不会因该功能关闭而丢失。
     const DataRevisionRef persistent{data.CreateDataEntityId(),1};DataTransaction ordinary;
     ordinary.outputs.push_back({persistent.entityId,0,DataTypes::surfaceMesh,{},mesh(3)});
@@ -519,7 +521,7 @@ bool GetRoiExplicitClosureReleased()
         &&data->GetData(data->GetDataGraph(),activeOwner.ref)
         &&data->GetData(data->GetDataGraph(),first),"active owner consumer must not be retired by ROI cleanup"))return false;
     if(!Check(Retire(data,activeOwner).status==DataCommitStatus::Succeeded
-        &&data->SetDataRelease(activeOwner.scope).status==DataLifetimeStatus::Released,
+        &&data->ReleaseData(activeOwner.scope).outcome==DataReleaseOutcome::Released,
         "owner consumer releases before its explicit inputs"))return false;
     if(!Check(!RoiService::ReleaseTransientScopes(*data,releasing)
         &&!data->GetData(data->GetDataGraph(),deviation.ref)
@@ -534,7 +536,7 @@ bool GetRoiExplicitClosureReleased()
         &&data->GetData(data->GetDataGraph(),ordinary)&&data->GetData(data->GetDataGraph(),unrelated.ref),
         "ordinary ROI and unrelated explicit feature result are preserved"))return false;
     return Check(Retire(data,feature).status==DataCommitStatus::Succeeded
-        &&data->SetDataRelease(feature.scope).status==DataLifetimeStatus::Released,
+        &&data->ReleaseData(feature.scope).outcome==DataReleaseOutcome::Released,
         "ROI closure no longer permanently blocks its producer");
 }
 
@@ -556,13 +558,14 @@ public:
         const auto binding=data->GetDataBinding(data->GetDataGraph(),primaryVolumeBinding);
         primaryAtDetach=binding?binding->target:std::nullopt;
         for(auto it=outputs.rbegin();it!=outputs.rend();++it)if(GetDataEntityIdValid(it->scope)) {
-            if(data->GetDataLifetime(it->scope).status==DataLifetimeStatus::Published) {
+            if(FeatureInternal::GetLifetimeState(*data, it->scope).status==DataLifetimeStatus::Published) {
                 DataTransaction tx;tx.retireScopes.push_back({it->scope,DataLifetimeStatus::Published,{it->ref},true});
                 const auto result=data->SetDataCommit(std::move(tx));failure=result.failureReason;blockers=result.blockers;
                 if(result.status!=DataCommitStatus::Succeeded)return false;
             }
-            const auto result=data->SetDataRelease(it->scope);blockers=result.blockers;
-            if(result.status!=DataLifetimeStatus::Released)return false;
+            const auto result = data->ReleaseData(it->scope);
+            blockers = FeatureInternal::GetLifetimeState(*data, it->scope).blockers;
+            if (result.outcome != DataReleaseOutcome::Released) return false;
         }
         released=true;view.reset();data.reset();return true;
     }
@@ -638,11 +641,11 @@ bool GetOwnedPrimaryStopValid()
             if(!Check(admitted.status==HostAdmissionStatus::Accepted&&chosen&&chosen->target==feature->output.ref&&stamp&&stamp->dataRevision==previous,
                 "new primary is adopted while the actual Host mirror still holds the previous owner"))return false;
         }
-        std::shared_ptr<const DataResourceLease> reader;
+        std::shared_ptr<const DataInternal::DataResourceLease> reader;
         std::shared_ptr<const void> legacyBytes;
         if(protection==1) {
             const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
-            const auto access=snapshot?snapshot->lifetime.lock():nullptr;
+            const auto access=snapshot?DataInternal::RevisionLifetime::Get(snapshot):nullptr;
             if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
             if(!Check(bool(reader),"external Reader admission"))return false;
         }
@@ -703,9 +706,9 @@ bool GetStopPendingRetryValid()
         "stop-pending fixture"))return false;
     const auto port=feature->data;
     // 外部 reader 阻止 owned 结果退休；首停必须留下 StopPending，而不是 Stopping。
-    std::shared_ptr<const DataResourceLease> reader;
+    std::shared_ptr<const DataInternal::DataResourceLease> reader;
     const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
-    const auto access=snapshot?snapshot->lifetime.lock():nullptr;
+    const auto access=snapshot?DataInternal::RevisionLifetime::Get(snapshot):nullptr;
     if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
     if(!Check(bool(reader),"stop-pending external reader admission"))return false;
     const bool isBlockedStop=session.Stop();

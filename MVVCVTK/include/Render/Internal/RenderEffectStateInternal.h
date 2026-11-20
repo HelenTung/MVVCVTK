@@ -8,8 +8,28 @@
 #include <string>
 #include <vector>
 
-// Source-only effect state/completion surface. The public RenderEffect types
-// stay untouched in B1 and are bridged in B2/B4.
+enum class RenderEffectFailure {
+    None,
+    Unsupported,
+    InputMismatch,
+    ContextLost,
+    CompileFailed,
+    TextureFailed,
+    PrecisionNotMet,
+    ResourceLimit
+};
+
+// Conditional replacement carried by one data transaction. Null replacement
+// removes the effect; null expected requires a view with no current effect.
+struct RenderEffectChange final {
+    std::shared_ptr<RenderEffect> expected;
+    std::shared_ptr<RenderEffect> replacement;
+    bool operator==(const RenderEffectChange& other) const noexcept {
+        return expected==other.expected&&replacement==other.replacement;
+    }
+    bool operator!=(const RenderEffectChange& other) const noexcept {return !(*this==other);}
+};
+
 namespace RenderInternal {
 
 enum class EffectStatus : std::uint8_t { Idle, Staged, Ready, Failed, Committed };
@@ -51,9 +71,13 @@ public:
         std::shared_ptr<FrameCompletionPort> completion) = 0;
 };
 
-// Source-only downcasts: B2 Phase 1 keeps the public RenderEffect contract as
-// the entry point while migrated effects/bindings expose the internal state and
-// completion surfaces for B4. Non-migrated implementations simply return null.
+// Picks follow the predicate of the last presented effect for this input.
+class PickVisibility {
+public:
+    virtual ~PickVisibility() = default;
+    virtual bool GetPointVisible(RenderInputStamp input, const std::array<double, 3>& point) const = 0;
+};
+
 inline EffectStateProvider* GetEffectStateProvider(RenderEffectBinding& binding)
 {
     return dynamic_cast<EffectStateProvider*>(&binding);

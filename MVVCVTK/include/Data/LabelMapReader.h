@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Data/DataGraphTypes.h"
+#include "Data/DataTransactionTypes.h"
 #include "Data/ImageReadTypes.h"
 
 #include <string_view>

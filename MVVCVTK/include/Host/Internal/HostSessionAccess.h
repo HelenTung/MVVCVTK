@@ -13,6 +13,7 @@
 
 class VtkAppHostSession;
 
+// Source-only access for host session integration.
 namespace HostInternal {
 
 class SharedUploadContext;
@@ -50,5 +51,6 @@ std::optional<StateSnapshot> GetSessionSnapshot(const VtkAppHostSession& session
 std::optional<FrameSceneState> GetFrameScene(const VtkAppHostSession& session,
     const HostViewTarget& target);
 std::vector<FrameSceneState> GetFrameScenes(const VtkAppHostSession& session);
+
 
 } // namespace HostInternal

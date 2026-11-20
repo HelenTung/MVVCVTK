@@ -5,6 +5,7 @@
 // =====================================================================
 
 #include "Interaction/CropPlaneWidget.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "Interaction/CropWidgetTarget.h"
 #include "FeatureSupport/WidgetBindings.h"
 #include "FeatureSupport/RoutedWidgets.h"

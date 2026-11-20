@@ -867,7 +867,8 @@ bool AppRuntime::GetPointVisible(const std::array<double,3>& world) const
         }
     }
     const auto effect=m_renderEffect.lock();
-    return !effect||effect->GetPointVisible(GetRenderInputStamp(),point);
+    const auto* visibility = dynamic_cast<const RenderInternal::PickVisibility*>(effect.get());
+    return !visibility || visibility->GetPointVisible(GetRenderInputStamp(), point);
 }
 
 bool AppRuntime::AttachRenderEffect(
@@ -2426,8 +2427,8 @@ void AppRuntime::SendLoadCommit()
     const bool isSuccess = result.status == LoadCommitStatus::Succeeded;
     if (m_dataManager && terminal.pending && terminal.pending->data)
         m_dataManager->SetLoadStatus(terminal.pending->data->self,
-            isSuccess ? DataLoadStatus::Active
-                : result.status == LoadCommitStatus::Cancelled ? DataLoadStatus::Cancelled : DataLoadStatus::Failed);
+            isSuccess ? DataInternal::LoadStatus::Active
+                : result.status == LoadCommitStatus::Cancelled ? DataInternal::LoadStatus::Cancelled : DataInternal::LoadStatus::Failed);
     // 显示失败保留正式数据修订和可重试候选。
     m_ownedCallback = std::move(terminal.callback);
     if (!m_sharedState || !m_dataManager) return;

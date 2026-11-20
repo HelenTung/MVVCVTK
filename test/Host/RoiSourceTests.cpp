@@ -67,10 +67,9 @@ int GetRoiSourceFailCount()
         if (!image) return Fail("loaded descriptor");
 
         const auto unknown = host.GetRoiSource(DataRevisionRef{});
-        check(unknown.kind == RoiSourceKind::Unknown
-            && unknown.producerId.empty() && unknown.operationId.empty()
+        check(unknown.producerId.empty() && unknown.operationId.empty()
             && !GetDataEntityIdValid(unknown.sourceRevision.entityId),
-            "missing ROI returns Unknown without error");
+            "missing ROI returns empty provenance and source identity");
 
         RoiRequest create;
         create.definition.source = image->dataRevision;
@@ -81,8 +80,6 @@ int GetRoiSourceFailCount()
 
         const auto before = host.GetRoiDescriptors(true);
         const auto info = host.GetRoiSource(created.roi->revision);
-        check(info.kind == RoiSourceKind::Manual,
-            "manual ROI maps to Manual via org.mvvcvtk.host");
         check(info.producerId == "org.mvvcvtk.host" && info.operationId == "load-volume",
             "manual ROI exposes producer/operation provenance");
         check(SameRevision(info.sourceRevision, image->dataRevision),
@@ -95,7 +92,7 @@ int GetRoiSourceFailCount()
             "source query does not change ROI catalog or revisions");
 
         const auto again = host.GetRoiSource(created.roi->revision);
-        check(again.kind == info.kind && again.producerId == info.producerId
+        check(again.producerId == info.producerId
                 && again.operationId == info.operationId
                 && SameRevision(again.sourceRevision, info.sourceRevision),
             "source query is stable across repeated reads");

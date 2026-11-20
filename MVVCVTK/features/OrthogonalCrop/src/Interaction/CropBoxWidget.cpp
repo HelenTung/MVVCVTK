@@ -9,6 +9,7 @@
 // - 中间不掺入任何 preview 或算法逻辑，便于保持交互链路职责清晰
 
 #include "Interaction/CropBoxWidget.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "Interaction/CropWidgetTarget.h"
 #include "FeatureSupport/WidgetBindings.h"
 #include "FeatureSupport/RoutedWidgets.h"

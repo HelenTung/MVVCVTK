@@ -1,4 +1,5 @@
 #include <future>
+#include "Data/Internal/DataLifetimeAccess.h"
 #include <thread>
 #include "DataManager.h"
 #include "Data/DataGraphStore.h"
@@ -703,8 +704,6 @@ public:
     std::map<DataEntityId, std::vector<DataInternal::PreparedResource>> preparedResources;
     mutable std::mutex m_loadMutex;
     DataLoadStageSnapshot m_loadStage;
-    // B3 (D-11): internal six-value state; the public DataLoadState below is a
-    // deprecated Phase 1 projection.
     DataInternal::LoadState m_loadState;
 
     bool SetRasScalars(
@@ -1115,14 +1114,9 @@ VtkSurfaceMeshSnapshot BaseDataManager::GetSurfaceMesh(
     return m_impl->m_vtk->GetSurfaceMesh(GetData(graph, ref));
 }
 
-DataLifetimeState BaseDataManager::GetDataLifetime(const DataEntityId& scopeId) const
+DataInternal::DataLifetimeState BaseDataManager::GetLifetimeState(const DataEntityId& scopeId) const
 {
-    return m_impl->m_graph->GetDataLifetime(scopeId);
-}
-
-DataLifetimeState BaseDataManager::SetDataRelease(const DataEntityId& scopeId)
-{
-    return m_impl->m_graph->SetDataRelease(scopeId);
+    return m_impl->m_graph->GetLifetimeState(scopeId);
 }
 
 DataReleaseResult BaseDataManager::ReleaseData(const DataEntityId& scopeId)
@@ -1130,7 +1124,7 @@ DataReleaseResult BaseDataManager::ReleaseData(const DataEntityId& scopeId)
     return m_impl->m_graph->ReleaseData(scopeId);
 }
 
-std::weak_ptr<DataLifetimeAccess> BaseDataManager::GetLifetimeAccess(
+std::weak_ptr<DataInternal::DataLifetimeAccess> BaseDataManager::GetLifetimeAccess(
     const DataEntityId& scopeId) const
 {
     return m_impl->m_graph->GetLifetimeAccess(scopeId);
@@ -1165,8 +1159,8 @@ bool BaseDataManager::AttachPreparedResource(const DataEntityId& outputEntity,
     DataInternal::PreparedResource resource)
 {
     if (!GetDataEntityIdValid(outputEntity) || !resource.lease || resource.owner.empty()
-        || (resource.kind != DataResourceKind::Reader
-            && resource.kind != DataResourceKind::RenderObject)) return false;
+        || (resource.kind != DataInternal::DataResourceKind::Reader
+            && resource.kind != DataInternal::DataResourceKind::RenderObject)) return false;
     m_impl->preparedResources[outputEntity].push_back(std::move(resource));
     return true;
 }
@@ -1498,28 +1492,26 @@ DataLoadStageSnapshot BaseDataManager::GetLoadStage() const
     return m_impl->m_loadStage;
 }
 
-DataLoadState BaseDataManager::GetLoadState() const
+DataInternal::LoadState BaseDataManager::GetLoadState() const
 {
-    // Phase 1 (B3) deprecated projection of DataInternal::LoadState.
-    DataInternal::LoadState internal;
-    { std::lock_guard<std::mutex> lock(m_impl->m_loadMutex); internal = m_impl->m_loadState; }
-    DataLoadState state;
-    state.acceptedRevision = internal.acceptedRevision;
-    state.requestedRevision = internal.requestedRevision;
-    state.status = static_cast<DataLoadStatus>(
-        static_cast<std::uint8_t>(internal.status));
-    state.activeRevision = internal.activeRevision;
-    state.activeBindingRevision = internal.activeBindingRevision;
+    DataInternal::LoadState state;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        state = m_impl->m_loadState;
+    }
     const auto primary = GetDataBinding(GetDataGraph(), primaryVolumeBinding);
-    if (primary) { state.activeBindingRevision = primary->revision; state.activeRevision = primary->target.value_or(DataRevisionRef{}); }
+    if (primary) {
+        state.activeBindingRevision = primary->revision;
+        state.activeRevision = primary->target.value_or(DataRevisionRef{});
+    }
     return state;
 }
-void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataLoadStatus status)
+
+void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataInternal::LoadStatus status)
 {
-    std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    const std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     if (m_impl->m_loadState.requestedRevision == ref) {
-        m_impl->m_loadState.status = static_cast<DataInternal::LoadStatus>(
-            static_cast<std::uint8_t>(status));
+        m_impl->m_loadState.status = status;
     }
 }
 bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingRevision expectedRevision)

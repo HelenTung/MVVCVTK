@@ -1,4 +1,5 @@
 #include "FeatureSupport/WorkLimit.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "../../common/FeatureResultScopes.h"
 #include "../../common/FeatureInputReads.h"
@@ -1331,7 +1332,7 @@ void SurfaceDeterminationHostFeature::Impl::ProcessRetiredSources()
         const auto graph = m_data->GetDataGraph();
         for (const auto& entry : m_sourceScopes) {
             const auto value = m_data->GetData(graph, entry.second);
-            const auto lifetime = m_data->GetDataLifetime(entry.first);
+            const auto lifetime = FeatureInternal::GetLifetimeState(*m_data, entry.first);
             if (!value || lifetime.status != DataLifetimeStatus::Published)
                 pending.push_back(entry.first);
         }
@@ -3064,7 +3065,7 @@ DataCommitResult SurfaceDeterminationHostFeature::Impl::RetireGeneration(
         result.message = "The selected surface mesh is unavailable for retirement.";
         return result;
     }
-    const auto lifetime = m_data->GetDataLifetime(snapshot->lifetimeScope);
+    const auto lifetime = FeatureInternal::GetLifetimeState(*m_data, snapshot->lifetimeScope);
     std::set<DataRevisionRef> expected{revision};
     // A derived generation borrows its parent's measurement mesh.
     if (meshSnapshot->lifetimeScope == snapshot->lifetimeScope) expected.insert(mesh);

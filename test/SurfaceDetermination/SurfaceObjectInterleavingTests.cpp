@@ -1,5 +1,6 @@
 // 测试用途：通过受控只读源、真实数据图和真实帧提交核验对象高亮的退役与取消交错。
 #include "SurfaceDeterminationTestCases.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "SurfaceDeterminationTestSupport.h"
 #include "../ControlledTaskGate.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
@@ -377,13 +378,13 @@ struct Fixture final {
     }
     std::size_t GetObjectReaderCount(DataEntityId scope) const
     {
-        const auto state = data->GetDataLifetime(scope);
+        const auto state = FeatureInternal::GetLifetimeState(*data, scope);
         return std::count_if(state.blockers.begin(), state.blockers.end(),
             [](const auto& blocker) { return blocker.owner == "surface-object-reader"; });
     }
     DataCommitResult Retire(DataEntityId scope) const
     {
-        const auto state = data->GetDataLifetime(scope);
+        const auto state = FeatureInternal::GetLifetimeState(*data, scope);
         DataTransaction transaction;
         transaction.retireScopes.push_back({scope, DataLifetimeStatus::Published, state.ownedRevisions, true});
         return data->SetDataCommit(std::move(transaction));

@@ -16,20 +16,7 @@
 #include <string>
 #include <vector>
 
-// ROI/裁切交互的统一三态色。数值与 Qt 工作台 ThemeTokens 的深色主题一致：
-// unselected=primary #315f9d、interactive=focus #b7d5ff、selected=warning #e2bc7a。
-namespace InteractionTheme
-{
-inline constexpr std::array<double, 3> unselected{0.192, 0.373, 0.616};
-inline constexpr std::array<double, 3> interactive{0.718, 0.835, 1.000};
-inline constexpr std::array<double, 3> selected{0.886, 0.737, 0.478};
-inline constexpr std::array<double, 3> draft = interactive;
-inline constexpr std::array<double, 3> handle = selected;
-inline constexpr std::array<double, 3> handleInteractive = interactive;
-inline constexpr std::array<double, 3> section = {0.621, 0.516, 0.334};
-} // namespace InteractionTheme
-
-// 节点索引的表示上限；不按历史长度或 ROI 数量另设业务门槛。
+// 节点索引的表示上限。
 inline constexpr std::size_t roiNodeLimit = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint32_t roiSchemaVersion = 4;
 // 归档编码独立演进，不改变几何类型身份或算法参数指纹。
@@ -139,7 +126,7 @@ struct RoiNode final {
     // 二元节点只引用更早节点；叶节点两项必须为 0，最后节点是根。
     std::uint32_t left = 0;
     std::uint32_t right = 0;
-    // 仅约束本节点的值，组合时不能提升到整个定义。缺省为空，保留旧查询。
+    // 仅约束本节点的值，组合时不能提升到整个定义。
     std::vector<RoiDomainConstraint> domainConstraints;
 };
 
@@ -152,9 +139,9 @@ enum class RoiBoundaryDisplay : std::uint8_t { Default, AllOnTop, Off };
 struct RoiPresentationSettings final {
     bool volumeEnabled = false;
     bool isColourByObject = false;
-    // 只有用户显式设置过颜色才使用 colour；否则按未选中/交互/选中三态取主题色。
+    // colour 表示调用方显式设置的颜色，显示端可为非显式颜色应用交互状态。
     bool hasExplicitColour = false;
-    std::array<double,3> colour = InteractionTheme::unselected;
+    std::array<double,3> colour{0.192, 0.373, 0.616};
     // 乘当前CT传递函数的采样不透明度，范围[0,1]；不是第二个体渲染器。
     double opacityScale = 1;
     RoiBoundaryDisplay boundary = RoiBoundaryDisplay::Default;
@@ -270,7 +257,7 @@ struct RoiAdaptiveParams final {
 enum class RoiCrackType : std::uint8_t { Planar, Linear, Free };
 struct RoiCrackParams final {
     RoiCrackType type = RoiCrackType::Free;
-    double qualityThreshold = .5; // 项目归一化代价上限[0,1]，不是灰度或VG默认值。
+    double qualityThreshold = .5; // 归一化代价上限，范围 [0,1]。
     std::optional<std::array<int,6>> indexBounds; // 源索引含端点限制框；缺省完整源域。
     std::optional<DataRevisionRef> seedRoi; // 额外种子ROI；也可用请求种子或已有input/target。
 };
@@ -279,7 +266,7 @@ struct RoiThresholdParams final {
     std::array<double,2> range{};
     std::vector<std::array<double,3>> seeds; // 连通生长的源物理坐标种子；Crack也可使用；Threshold/Adaptive模式必须为空
     RoiConnectivity connectivity = RoiConnectivity::Faces;
-    // 缺省保留旧SeedGrow的绝对range行为；启用后range不参与生长。
+    // 启用后使用自适应统计阈值，禁用时使用绝对 range。
     // 多种子按给定顺序独立生长后求并，参考统计不跨种子混合。
     std::optional<RoiGrowParams> grow;
     std::optional<RoiAdaptiveParams> adaptive;

@@ -646,7 +646,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                 {"roi",GetRefText(item.revision)},{"name",QString::fromStdString(item.metadata.name)},
                 {"group",QString::fromStdString(item.metadata.group)},{"isArchived",item.metadata.isArchived},
                 {"description",QString::fromStdString(item.metadata.description)},{"source",GetRefText(item.definition.source)},
-                {"sourceKind",static_cast<int>(sourceInfo.kind)},
+                {"sourceKind",static_cast<int>(GetRoiSourceKind(sourceInfo))},
                 {"sourceRevision",GetRefText(sourceInfo.sourceRevision)},
                 {"sourceProducer",QString::fromStdString(sourceInfo.producerId)},
                 {"sourceOperation",QString::fromStdString(sourceInfo.operationId)}});

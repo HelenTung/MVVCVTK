@@ -2256,7 +2256,7 @@ void TestWindow::LogSurfaceDeleteSettled(const QString& meshText,const QString& 
                  <<" scope="<<GetDeleteJsonText(scope).toStdString()<<'\n';
     };
     log();
-    // 释放由 Host tick 的 SetDataRelease 收敛；3 秒后补一条断言记录。
+    // 释放由 Host tick 的 ReleaseData 收敛；3 秒后补一条断言记录。
     QTimer::singleShot(3000,this,log);
 }
 void TestWindow::BuildParameterDock()
@@ -4488,7 +4488,7 @@ void TestWindow::RefreshObjects()
                 {"roi",ref},{"name",QString::fromStdString(roi.metadata.name)},
                 {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
                 {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
-                {"sourceKind",static_cast<int>(origin.kind)},
+                {"sourceKind",static_cast<int>(GetRoiSourceKind(origin))},
                 {"sourceRevision",GetRefText(roi.definition.source)},
                 {"sourceDatasetId",sourceId},{"publishedRevision",revisions.value(ref)},
                 {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
@@ -13104,8 +13104,9 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto roiSourceRef=GetRefText(roiSource.sourceRevision);
     const auto roiDescriptor=session->GetRoiDescriptor(GetRef(roiRef));
     const auto roiDefinitionSource=roiDescriptor?GetRefText(roiDescriptor->definition.source):QString();
-    if(roiSource.kind!=RoiSourceKind::Manual||roiSourceRef!=importRevision||roiDefinitionSource!=importRevision)
-        return fail(QStringLiteral("roi-volume-source-mismatch:")+QString::number(int(roiSource.kind))+QStringLiteral("/")+roiSourceRef+QStringLiteral("/")+roiDefinitionSource+QStringLiteral("/")+importRevision);
+    const auto roiSourceKind = GetRoiSourceKind(roiSource);
+    if(roiSourceKind!=RoiSourceKind::Manual||roiSourceRef!=importRevision||roiDefinitionSource!=importRevision)
+        return fail(QStringLiteral("roi-volume-source-mismatch:")+QString::number(int(roiSourceKind))+QStringLiteral("/")+roiSourceRef+QStringLiteral("/")+roiDefinitionSource+QStringLiteral("/")+importRevision);
     const auto graph=GetRuntime().workflow.getPublishedGraph?GetRuntime().workflow.getPublishedGraph():QJsonObject{};
     QHash<QString,QJsonObject> graphNodes;
     for(const auto& value:graph.value(QStringLiteral("nodes")).toArray()){
@@ -13160,8 +13161,8 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     if(remaining()<=0) return fail(QStringLiteral("roi-settle-deadline"));
     if(roiFeatureRoi->GetState().isComputing||roiFeatureRoi->GetState().isSaving)
         return fail(QStringLiteral("roi-still-computing"));
-    stepDone(QStringLiteral("layer_roi"),QJsonObject{{QStringLiteral("roiRef"),roiRef},{QStringLiteral("sourceKind"),int(roiSource.kind)},
-        {QStringLiteral("sourceKindText"),GetRoiSourceKindText(int(roiSource.kind))},
+    stepDone(QStringLiteral("layer_roi"),QJsonObject{{QStringLiteral("roiRef"),roiRef},{QStringLiteral("sourceKind"),int(roiSourceKind)},
+        {QStringLiteral("sourceKindText"),GetRoiSourceKindText(int(roiSourceKind))},
         {QStringLiteral("sourceRevision"),roiSourceRef},{QStringLiteral("definitionSource"),roiDefinitionSource},
         {QStringLiteral("importRevision"),importRevision},{QStringLiteral("volumeSourceRef"),importRevision},
         {QStringLiteral("meshRef"),mesh},{QStringLiteral("operandMeshRef"),mesh},{QStringLiteral("operandMode"),QStringLiteral("Layer")},
@@ -17878,13 +17879,14 @@ void TestWindow::RunRoiSourceMatrix(const QString& outputDir)
     int failures = 0;
     const auto query = [&](const QString& caseName, const QString& roiRef) {
         const auto info = session->GetRoiSource(GetRef(roiRef));
+        const auto kind = GetRoiSourceKind(info);
         note(QString("ROI_SOURCE case=%1 kind=%2 text=%3 producer=%4 operation=%5 revision=%6")
-            .arg(caseName).arg(static_cast<int>(info.kind))
-            .arg(GetRoiSourceKindText(static_cast<int>(info.kind)))
+            .arg(caseName).arg(static_cast<int>(kind))
+            .arg(GetRoiSourceKindText(static_cast<int>(kind)))
             .arg(QString::fromStdString(info.producerId))
             .arg(QString::fromStdString(info.operationId))
             .arg(GetRefText(info.sourceRevision)));
-        return static_cast<int>(info.kind);
+        return static_cast<int>(kind);
     };
     // 来源一：在当前输入上手动创建 ROI。
     ShowPage("roi"); pump(600);

@@ -1,5 +1,7 @@
 #include "Geometry/RoiEvaluator.h"
 #include "Host/Internal/HostSessionAccess.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../VtkTestDiagnostics.h"
 #include "../DataGraph/RoiArchiveTestReader.h"
 #include "../ControlledTaskGate.h"
@@ -136,13 +138,13 @@ DataRevisionRef SetScopedImage(TestDataPort& data,vtkImageData* image,const Data
 }
 bool GetReaderHeld(const TestDataPort& data,const DataEntityId& scope,const char* owner)
 {
-    const auto lifetime=data.GetDataLifetime(scope);
+    const auto lifetime=FeatureInternal::GetLifetimeState(data, scope);
     return std::any_of(lifetime.blockers.begin(),lifetime.blockers.end(),[&](const auto& blocker){return blocker.owner==owner;});
 }
 void TestProjectionFrameResources(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(4,4,4);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),64,1.f);
     const auto scope=data->CreateDataEntityId();const auto revision=SetScopedImage(*data,image,scope);const auto source=data->GetData(data->GetDataGraph(),revision);
-    const auto lifetime=source->lifetime.lock();Require(bool(lifetime),"projection resource test source lifetime missing");auto reader=lifetime->StartResourceUse(revision,"roi-projection-frame-test");Require(bool(reader),"projection resource reader was rejected");
+    const auto lifetime=DataInternal::RevisionLifetime::Get(source);Require(bool(lifetime),"projection resource test source lifetime missing");auto reader=lifetime->StartResourceUse(revision,"roi-projection-frame-test");Require(bool(reader),"projection resource reader was rejected");
     TestSparseProjectionFrames(source,std::move(reader),[&]{return GetReaderHeld(*data,scope,"roi-projection-frame-test");});
 }
 class View final : public FeatureViewService, public OverlayService {
@@ -252,8 +254,8 @@ void TestVolumePresentation(){
     RoiRequest request;request.definition.source=source;request.metadata.name="volume";RoiPrimitive box;box.localToSource={4,0,0,8,0,4,0,8,0,0,4,8,0,0,0,1};request.definition.nodes={{RoiNodeKind::Primitive,box}};
     const auto created=data->SetRoi(request);Require(created.error==RoiError::None && created.roi,"volume ROI creation failed");
     const auto read=data->GetRoi(data->GetDataGraph(),created.roi->revision,source).roi;Require(bool(read),"volume ROI read failed");
-    auto lifetime=sourceData->lifetime.lock();auto reader=lifetime->StartResourceUse(source,"roi-volume-frame-test");Require(bool(reader),"volume reader rejected");
-    auto readers=std::make_shared<std::vector<std::shared_ptr<const DataResourceLease>>>();readers->push_back(std::move(reader));
+    auto lifetime=DataInternal::RevisionLifetime::Get(sourceData);auto reader=lifetime->StartResourceUse(source,"roi-volume-frame-test");Require(bool(reader),"volume reader rejected");
+    auto readers=std::make_shared<std::vector<std::shared_ptr<const DataInternal::DataResourceLease>>>();readers->push_back(std::move(reader));
     RoiPresentationSettings settings;settings.volumeEnabled=true;settings.colour={1,0,0};
     auto product=RoiVolume::Prepare(sourceData,{{read,settings}},readers,1,[]{});readers.reset();
     Require(product->size==std::array<int,3>{9,9,9},"volume texture must use the ROI candidate box");
@@ -466,10 +468,10 @@ void TestFormalProjectionRetirement(){
     const auto next=data->SetPrimaryImage(image)->data->self;main->source=next;PumpEditor(editor,[&]{return main->overlays.empty() && !GetReaderHeld(*data,scope,"roi-display-reader");});
     // Retire the source and its Host ROI/catalog closure as an unload does;
     // a live DerivedRevision must not be mistaken for a leaked Reader.
-    const auto graph=data->GetDataGraph();std::vector<DataRevisionRef> pending{source};std::set<DataRevisionRef> retiring{source};std::map<DataEntityId,DataLifetimeState> scopes;
-    for(std::size_t i=0;i<pending.size();++i){const auto revision=graph.view->GetData(pending[i]);if(revision && GetDataEntityIdValid(revision->lifetimeScope)){const auto state=data->GetDataLifetime(revision->lifetimeScope);if(state.status==DataLifetimeStatus::Published){scopes.emplace(state.scopeId,state);for(const auto& owned:state.ownedRevisions)if(retiring.insert(owned).second)pending.push_back(owned);}}for(const auto& derived:graph.view->GetDerivedData(pending[i]))if(retiring.insert(derived).second)pending.push_back(derived);}
+    const auto graph=data->GetDataGraph();std::vector<DataRevisionRef> pending{source};std::set<DataRevisionRef> retiring{source};std::map<DataEntityId,DataInternal::DataLifetimeState> scopes;
+    for(std::size_t i=0;i<pending.size();++i){const auto revision=graph.view->GetData(pending[i]);if(revision && GetDataEntityIdValid(revision->lifetimeScope)){const auto state=FeatureInternal::GetLifetimeState(*data, revision->lifetimeScope);if(state.status==DataLifetimeStatus::Published){scopes.emplace(state.scopeId,state);for(const auto& owned:state.ownedRevisions)if(retiring.insert(owned).second)pending.push_back(owned);}}for(const auto& derived:graph.view->GetDerivedData(pending[i]))if(retiring.insert(derived).second)pending.push_back(derived);}
     DataTransaction retirement;for(const auto& entry:scopes)retirement.retireScopes.push_back({entry.first,DataLifetimeStatus::Published,entry.second.ownedRevisions,true});for(const auto& binding:graph.view->GetDataBindings())if(binding.target && retiring.count(*binding.target))retirement.bindings.push_back({binding.name,binding.revision,true,binding.target,{}});
-    const auto retired=data->SetDataCommit(std::move(retirement));if(retired.status!=DataCommitStatus::Succeeded){std::cerr<<"formal retire failure="<<int(retired.failureReason)<<" blockers="<<retired.blockers.size()<<"\n";for(const auto& blocker:retired.blockers)std::cerr<<"blocker="<<blocker.owner<<"\n";}Require(retired.status==DataCommitStatus::Succeeded,"old source/ROI closure retirement rejected after display cache release");for(const auto& entry:scopes)Require(data->SetDataRelease(entry.first).status==DataLifetimeStatus::Released,"source exit left resources blocking old source closure release");Require(DetachEditor(editor),"formal reader retirement Detach failed");std::cout<<"projection-formal: Commit/Hide in-flight pin/Show rebuild/source exit/old source retirement passed\n";
+    const auto retired=data->SetDataCommit(std::move(retirement));if(retired.status!=DataCommitStatus::Succeeded){std::cerr<<"formal retire failure="<<int(retired.failureReason)<<" blockers="<<retired.blockers.size()<<"\n";for(const auto& blocker:retired.blockers)std::cerr<<"blocker="<<blocker.owner<<"\n";}Require(retired.status==DataCommitStatus::Succeeded,"old source/ROI closure retirement rejected after display cache release");for(const auto& entry:scopes)Require(data->ReleaseData(entry.first).outcome==DataReleaseOutcome::Released,"source exit left resources blocking old source closure release");Require(DetachEditor(editor),"formal reader retirement Detach failed");std::cout<<"projection-formal: Commit/Hide in-flight pin/Show rebuild/source exit/old source retirement passed\n";
 }
 void TestSparseClippingAndObservers()
 {

@@ -6,6 +6,7 @@
 #include <string>
 
 class TrustedDataPort;
+struct DataGraphSnapshot;
 
 // Source-only opaque candidate. Only the internal Prepare operation creates it;
 // the public RoiOperationResult never carries the capability. The payload type

@@ -555,6 +555,23 @@ QString GetRoiErrorText(int error)
     }
     return QString("未知区域错误（%1）").arg(error);
 }
+
+RoiSourceKind GetRoiSourceKind(const RoiSourceInfo& source)
+{
+    const auto& producerId = source.producerId;
+    const auto& operationId = source.operationId;
+    if (producerId == "org.mvvcvtk.host") return RoiSourceKind::Manual;
+    if (producerId == "OrthogonalCrop") return RoiSourceKind::Crop;
+    // Global surface publications append a per-generation suffix.
+    if (producerId == "surface-determination"
+        && operationId.rfind("global-automatic-surface", 0) == 0)
+        return RoiSourceKind::Surface;
+    if (producerId == "part-segmentation") return RoiSourceKind::Part;
+    if (producerId == "metrology-alignment") return RoiSourceKind::Alignment;
+    if (producerId == "GapAnalysis") return RoiSourceKind::Gap;
+    return RoiSourceKind::Unknown;
+}
+
 QString GetRoiSourceKindText(int kind)
 {
     switch(static_cast<RoiSourceKind>(kind)){

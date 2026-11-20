@@ -1,6 +1,7 @@
 #pragma once
 
 #include "App/AppTypes.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Platform/TaskStopToken.h"
 #include "Render/Contracts/RenderEffect.h"
 
@@ -18,8 +19,8 @@ class AbstractDataManager;
 namespace HostInternal { class SharedUploadContext; }
 
 struct RenderInputUse final {
-    std::shared_ptr<DataLifetimeAccess> lifetime;
-    std::shared_ptr<const DataResourceLease> resource;
+    std::shared_ptr<DataInternal::DataLifetimeAccess> lifetime;
+    std::shared_ptr<const DataInternal::DataResourceLease> resource;
     bool GetIsPublished() const { return !lifetime || lifetime->GetIsPublished(); }
 };
 

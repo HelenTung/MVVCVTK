@@ -52,6 +52,7 @@ private:
 class CropShaderEffect final
     : public RenderEffect
     , public RenderInternal::EffectInternal
+    , public RenderInternal::PickVisibility
     , public std::enable_shared_from_this<CropShaderEffect> {
 public:
     CropShaderEffect();

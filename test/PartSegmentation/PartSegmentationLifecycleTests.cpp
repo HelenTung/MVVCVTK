@@ -1,5 +1,6 @@
 // 测试用途：验证分割请求的启动、取消、超时、预算、回调和编辑提交生命周期。
 #include "PartSegmentationTestCases.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../TestDataPort.h"
 
 #include "App/Services/FeatureViewService.h"
@@ -1509,7 +1510,7 @@ int GetPartScopeLifecycleFailCount()
                     return input.role == "previous-labels" || input.role == "previous-result";
                 }), "independent Start does not invent previous generation inputs");
                 check(data->GetData(graph, previous.labelMap) && data->GetData(graph, previous.resultSet)
-                      && data->GetDataLifetime(previousScope).status == DataLifetimeStatus::Published,
+                      && FeatureInternal::GetLifetimeState(*data, previousScope).status == DataLifetimeStatus::Published,
                       "kept previous nodes remain readable and their scope Published");
                 if (submission == 1) firstChildLabels = result.labelMap;
             } else {
@@ -1527,7 +1528,7 @@ int GetPartScopeLifecycleFailCount()
     if (scopes.size() > 1) {
         const auto before = data->GetDataGraph();
         const auto bindingBefore = data->GetDataBinding(before, "analysis.parts.active");
-        const auto ancestor = data->GetDataLifetime(scopes.front());
+        const auto ancestor = FeatureInternal::GetLifetimeState(*data, scopes.front());
         DataTransaction retirement;
         retirement.retireScopes.push_back({scopes.front(), DataLifetimeStatus::Published, ancestor.ownedRevisions, true});
         const auto retired = data->SetDataCommit(std::move(retirement));
@@ -1548,7 +1549,7 @@ int GetPartScopeLifecycleFailCount()
         const auto failed = start();
         data->rejectsPublication = false;
         check(failed.status == PartResultStatus::Failed && test.feature->GetState().resultSet == previous.resultSet
-              && data->GetDataLifetime(scopes.back()).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(*data, scopes.back()).status == DataLifetimeStatus::Published,
               "rejected Part publication preserves the previous result, binding, and owner scope");
         const auto recovered = start();
         check(recovered.status == PartResultStatus::Succeeded, "Part publishes again after commit rejection");
@@ -1572,7 +1573,7 @@ int GetPartScopeLifecycleFailCount()
     std::size_t notReleased = 0;
     int firstBadStatus = -1;
     for (const auto& scope : scopes) {
-        const auto status = data->GetDataLifetime(scope).status;
+        const auto status = FeatureInternal::GetLifetimeState(*data, scope).status;
         if (status == DataLifetimeStatus::Released) continue;
         if (firstBadStatus < 0) firstBadStatus = static_cast<int>(status);
         ++notReleased;
@@ -1581,7 +1582,7 @@ int GetPartScopeLifecycleFailCount()
               << " firstBad=" << firstBadStatus << '\n';
     if (firstBadStatus >= 0) {
         for (const auto& scope : scopes) {
-            const auto state = data->GetDataLifetime(scope);
+            const auto state = FeatureInternal::GetLifetimeState(*data, scope);
             if (state.status == DataLifetimeStatus::Released) continue;
             std::cerr << "PART_SCOPE_BLOCKERS count=" << state.blockers.size();
             for (std::size_t index = 0; index < std::min<std::size_t>(state.blockers.size(), 4); ++index)

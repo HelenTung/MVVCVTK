@@ -1,4 +1,5 @@
 #include "FeatureSupport/WorkLimit.h"
+#include "Data/Internal/DataArrayStorageAccess.h"
 #include "SurfaceSeedBuilder.h"
 #include "SurfaceCpuSampling.h"
 
@@ -422,7 +423,7 @@ SurfaceSeedStatus BuildSeedMesh(
     const auto meshBudget = [&](std::size_t pointCount, std::size_t triangleCount) {
         if (cacheBytes) {
             const auto estimate = GetWorkingEstimate(pointCount, triangleCount, cacheBytes + edgeTableBytes);
-            if (estimate && (DataArrayStorage::GetCurrent() || *estimate <= budget)) {
+            if (estimate && (DataInternal::DataArrayStorageAccess::GetCurrent() || *estimate <= budget)) {
                 stats.estimatedWorkingBytes = std::max(stats.estimatedWorkingBytes, *estimate);
                 return true;
             }

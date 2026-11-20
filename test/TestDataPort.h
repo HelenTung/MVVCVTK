@@ -135,13 +135,9 @@ public:
         return m_bridge.GetSurfaceMesh(GetData(graph, ref));
     }
 
-    DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override
+    DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& scopeId) const override
     {
-        return m_store.GetDataLifetime(scopeId);
-    }
-    DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override
-    {
-        return m_store.SetDataRelease(scopeId);
+        return m_store.GetLifetimeState(scopeId);
     }
     DataReleaseResult ReleaseData(const DataEntityId& scopeId) override
     {
@@ -151,11 +147,6 @@ public:
         const DataEntityId& scopeId) const override
     {
         return m_store.GetLifetimeAccess(scopeId);
-    }
-    DataInternal::ReleaseOutcome Release(const DataEntityId& scopeId) override
-    {
-        return static_cast<DataInternal::ReleaseOutcome>(
-            static_cast<std::uint8_t>(m_store.ReleaseData(scopeId).outcome));
     }
     std::unique_ptr<DataChangeBatch> StartDataChanges() override
     {

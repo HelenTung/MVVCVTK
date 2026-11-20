@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Data/DataGraphTypes.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Data/DataTransactionTypes.h"
 #include "Data/Internal/DataTransactionResources.h"
 
 #include <map>
@@ -29,18 +30,15 @@ public:
         std::string_view name) const;
     ProjectDataSnapshot GetProjectData() const;
 
-    // B3 Phase 1 deprecated; removal in B5.
-    DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const;
-    DataLifetimeState SetDataRelease(const DataEntityId& scopeId);
-    // Source-only internal access for FeatureInternal::DataLifetimePort.
-    std::weak_ptr<DataLifetimeAccess> GetLifetimeAccess(
+    DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& scopeId) const;
+    std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
         const DataEntityId& scopeId) const;
     DataReleaseResult ReleaseData(const DataEntityId& scopeId);
     std::unique_ptr<DataChangeBatch> StartDataChanges();
 
     DataEntityId CreateDataEntityId();
     bool SetDataType(DataTypeDescriptor descriptor);
-    // 私有透传：纯值 Store 不包含 SPI/VTK；回执上下文仅借用于本次调用。
+    // 回执上下文仅借用于本次调用；Store 不持有 VTK 对象。
     // preparedResources 按输出 entityId 提供内部预备资源；不进入公开事务类型。
     DataCommitResult SetDataCommit(DataTransaction transaction,
         void* receiptContext = nullptr,
@@ -51,6 +49,7 @@ public:
     bool DetachDataChange(DataObserverId observerId);
 
 private:
+    DataInternal::DataLifetimeState CompleteRelease(const DataEntityId& scopeId);
     class Impl;
     std::shared_ptr<Impl> m_impl;
 };

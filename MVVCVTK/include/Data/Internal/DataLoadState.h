@@ -4,7 +4,6 @@
 
 #include <cstdint>
 
-// Source-only load state; the public enum/struct remain until B3/B5.
 namespace DataInternal {
 
 enum class LoadStatus : std::uint8_t {

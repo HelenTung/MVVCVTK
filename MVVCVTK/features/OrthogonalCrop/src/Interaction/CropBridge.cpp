@@ -1,4 +1,5 @@
 #include "Interaction/CropBridge.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Interaction/CropHistoryQueue.h"
 
 #include "Algorithms/CropAlgorithm.h"
@@ -401,7 +402,7 @@ private:
     // same round even after Exit clears the widget's current edit node.
     std::vector<CropNodeId> m_pageDraftNodes;
     std::optional<DataRevisionRef> m_inputSourceOutput;
-    std::shared_ptr<const DataResourceLease> m_sourceLease;
+    std::shared_ptr<const DataInternal::DataResourceLease> m_sourceLease;
     const std::thread::id m_ownerThread = std::this_thread::get_id();
     CropShaderPayload m_activePayload;
     std::optional<PendingShader> m_pendingShader;
@@ -738,9 +739,9 @@ bool CropBridge::Impl::SetCropInput(CropInputSnapshot input)
         && input.data->payload == m_input.data->payload && input.inputModelBounds == m_input.inputModelBounds;
     auto history = CropHistory::Create(input.data->self);
     if (!history.GetDocumentId()) return false;
-    std::shared_ptr<const DataResourceLease> sourceLease;
+    std::shared_ptr<const DataInternal::DataResourceLease> sourceLease;
     if (GetDataEntityIdValid(input.data->lifetimeScope)) {
-        const auto access = input.data->lifetime.lock();
+        const auto access = DataInternal::RevisionLifetime::Get(input.data);
         sourceLease = access ? access->StartResourceUse(input.data->self,"crop-document") : nullptr;
         if (!sourceLease) return false;
     }

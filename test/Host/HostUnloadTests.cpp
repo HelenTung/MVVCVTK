@@ -1,6 +1,7 @@
 // 测试用途：普通消费者无 autoinit 创建/绘制，卸载历史卷及当前卷，再次加载。
 #include "Host/VtkAppHostSession.h"
 #include "Host/Internal/HostSessionAccess.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Host/HostFeature.h"
 #include "../HostRenderWait.h"
 #include <vtkRenderWindow.h>
@@ -81,7 +82,7 @@ int main()
         };
         const auto roiA=createRoi(first,0,"first-roi");
         const auto roiB=createRoi(second,roiA.catalogRevision,"second-roi");
-        auto reader=source->lifetime.lock()->StartResourceUse(first,"test-unload-reader");
+        auto reader=DataInternal::RevisionLifetime::Get(source)->StartResourceUse(first,"test-unload-reader");
         unload(first,false);
         check(host.GetImageDescriptor()->dataRevision==second && host.GetImageDescriptor(first),"blocked unload preserves selected and historical data");
         DataTransaction unbind; unbind.bindings.push_back({"test.unload.output",1,true,output,{}});

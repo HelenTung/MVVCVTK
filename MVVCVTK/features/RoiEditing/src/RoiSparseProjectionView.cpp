@@ -1,4 +1,5 @@
 #include "RoiSparseProjectionView.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "Data/RoiTypes.h"
 #include "RoiSparseMaskStroke.h"
 #include "Render/Support/RenderFrameLifetime.h"

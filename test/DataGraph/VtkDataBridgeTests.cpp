@@ -435,10 +435,10 @@ bool GetArrayLeaseValid()
         "prepared resource transition could not retire the result")) return false;
     if (!Check(!bridge.GetImageGrid(snapshot), "old DataSnapshot recreated retired VTK resources")) return false;
     snapshot.reset();
-    if (!Check(store.SetDataRelease(scope).status == DataLifetimeStatus::Releasing,
+    if (!Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::StillInUse,
         "resource transition ignored its live VTK array")) return false;
     heldArray = nullptr;
-    return Check(store.SetDataRelease(scope).status == DataLifetimeStatus::Released,
+    return Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::Released,
         "scoped VTK payload did not release");
 }
 
@@ -467,10 +467,10 @@ bool GetBorrowedRenderResourceReleased()
     DataTransaction retirement;retirement.retireScopes.push_back({scope,DataLifetimeStatus::Published,{ref},true});
     if(store.SetDataCommit(std::move(retirement)).status!=DataCommitStatus::Succeeded)return false;
     committed={};payload.reset();backing.reset();image=nullptr;resource={};
-    if(!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Releasing
+    if(!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::StillInUse
         &&!probe.expired()&&array->GetValue(1)==42,"borrowed bare array lost its backing allocation or release probe"))return false;
     array=nullptr;
-    return Check(probe.expired()&&store.SetDataRelease(scope).status==DataLifetimeStatus::Released,
+    return Check(probe.expired()&&store.ReleaseData(scope).outcome==DataReleaseOutcome::Released,
         "borrowed array backing remained pinned after its last VTK owner ended");
 }
 
@@ -515,9 +515,9 @@ bool GetPreparedResultReleased()
     if(!Check(store.SetDataCommit(std::move(retire)).status==DataCommitStatus::Succeeded,"prepared retirement"))return false;
     if(!Check(!bridge.GetImageGrid(committed.published.at(0)),"retired prepared cache remained readable"))return false;
     view.reset();prepared.reset();output.reset();committed={};
-    if(!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Releasing,"bare prepared mask did not retain scope"))return false;
+    if(!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::StillInUse,"bare prepared mask did not retain scope"))return false;
     heldMask=nullptr;
-    return Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Released
+    return Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::Released
         &&static_cast<unsigned char*>(root->image->GetScalarPointer())[1]==8,
         "Root scalar incorrectly retained the prepared result scope");
 }

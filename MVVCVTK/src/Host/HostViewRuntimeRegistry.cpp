@@ -1,4 +1,7 @@
 #include "Host/HostViewRuntimeRegistry.h"
+#include "Host/Internal/FeatureRenderResourcePoll.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/Internal/FeatureDataTransition.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureViewLease.h"
@@ -193,7 +196,9 @@ private:
         bool m_hasOwnerThread = false;
     };
 
-    class FeatureLeasePort final : public FeatureViewService {
+    class FeatureLeasePort final
+        : public FeatureViewService
+        , public HostInternal::RenderResourcePollPort {
     public:
         FeatureLeasePort(
             std::weak_ptr<FeatureViewService> port,
@@ -293,7 +298,7 @@ private:
         LoadCommitRequest load;
         DataReadyState ready;
         HostInternal::FeatureDataTransitionState state;
-        std::shared_ptr<const DataResourceLease> sourceLease;
+        std::shared_ptr<const DataInternal::DataResourceLease> sourceLease;
         bool isAdvancing = false;
     };
     std::shared_ptr<FeatureTransition> m_featureTransition;
@@ -1201,7 +1206,7 @@ bool HostViewRuntimeRegistry::Impl::UnloadData(const DataRevisionRef& ref)
         if (!value || !GetDataEntityIdValid(value->lifetimeScope)
             || value->lifetimePolicy != DataLifetimePolicy::ExplicitRetirement) return false;
         entities.insert(revision.entityId);
-        const auto lifetime = data->GetDataLifetime(value->lifetimeScope);
+        const auto lifetime = FeatureInternal::GetLifetimeState(*data, value->lifetimeScope);
         if (lifetime.status != DataLifetimeStatus::Published) return false;
         scopes[value->lifetimeScope] = {value->lifetimeScope, lifetime.status, lifetime.ownedRevisions, true};
         for (const auto& derived : graph.view->GetDerivedData(revision))
@@ -1320,7 +1325,7 @@ HostInternal::FeatureDataTransitionState HostViewRuntimeRegistry::Impl::StartDat
     const auto canonical = data->GetData(data->GetDataGraph(), transition->request.renderInput->data->self);
     if (!canonical || canonical->payload != transition->request.renderInput->data->payload) return {};
     if (GetDataEntityIdValid(canonical->lifetimeScope)) {
-        const auto lifetime = canonical->lifetime.lock();
+        const auto lifetime = DataInternal::RevisionLifetime::Get(canonical);
         transition->sourceLease = lifetime ? lifetime->StartResourceUse(canonical->self, "input-transition") : nullptr;
         if (!transition->sourceLease) return {HostInternal::FeatureRunStatus::Failed, DataCommitFailure::ResultRetired, {}};
     }
@@ -2674,5 +2679,5 @@ bool HostViewRuntimeRegistry::Impl::FeatureLeasePort::PollRenderResources()
 {
     // Stopping closes ordinary admissions but keeps owner cleanup available.
     const auto lease=m_lease.lock();const auto port=m_port.lock();
-    return lease&&lease->GetIsOwnerThread()&&port&&port->PollRenderResources();
+    return lease&&lease->GetIsOwnerThread()&&port&&HostInternal::PollFeatureRenderResources(*port);
 }

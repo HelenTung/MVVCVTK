@@ -2,6 +2,7 @@
 
 #include "Algorithms/CropAlgorithm.h"
 
+#include "Data/Internal/DataLifetimeAccess.h"
 #include <future>
 #include <optional>
 
@@ -12,7 +13,7 @@ public:
     static bool GetRecipeSame(const RoiGeometryPayload& recipe,const std::vector<CropOpItem>& operations);
     std::packaged_task<CropMaterializationCandidate()> BuildRestoreTask(
         CropInputSnapshot input,CropBuildParams params,DataSnapshot output,
-        std::shared_ptr<const DataResourceLease> reader,CropResultRecord record,std::shared_ptr<const RoiGeometryPayload> recipe,
+        std::shared_ptr<const DataInternal::DataResourceLease> reader,CropResultRecord record,std::shared_ptr<const RoiGeometryPayload> recipe,
         std::function<bool()> getStopRequested) const;
     std::optional<std::packaged_task<CropMaterializationCandidate()>> BuildRoiTask(
         CropInputSnapshot input, CropBuildParams params, RoiReadSnapshot roi, std::function<bool()> getStopRequested) const;

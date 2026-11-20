@@ -1600,7 +1600,7 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
             .arg(loadBefore ? QString::number(loadBefore->load.activeBindingRevision) : QStringLiteral("missing")));
         switchClock.start();
         window.OpenRaw(bRaw, bDims, bSpacing, QJsonArray{}, QJsonArray{}, bType);
-        // 必须等 Host 实际接纳/激活 B Load（DataLoadState::Active 且修订相对切换前变化）；
+        // 必须等 Host 实际接纳/激活 B Load（LoadStatus::Active 且修订相对切换前变化）；
         // OpenRaw 返回只代表请求已发，不代表 Host 接纳。有界 120 s，超时仍 close 但按实际 scope 记录。
         const auto isSwitchAccepted = [&] {
             const auto snapshot = session ? HostInternal::GetSessionSnapshot(*session) : std::nullopt;

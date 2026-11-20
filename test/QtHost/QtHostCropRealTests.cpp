@@ -1,5 +1,6 @@
 #include "QtHostMethodCases.h"
 #include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../TestTimer.h"
 #include "Host/CropHostFeature.h"
 #include "Host/VtkAppHostSession.h"
@@ -255,7 +256,7 @@ int GetCropRealFailCount()
             const auto emptyNode=append(rootNode,outside);auto empty=build;empty.nodeId=emptyNode;empty.requestId=CropHostFeature::CreateRequestId();empty.expectedRevision=fixture.crop->GetHistory().stateRevision;
             const auto emptyDone=std::make_shared<Completion<CropBuildResult>>();Require(bool(fixture.crop->SendRequest(empty,[emptyDone](auto result){emptyDone->Set(std::move(result));})),"real empty admission");
             Require(fixture.Wait([&]{return emptyDone->Ready();})&&emptyDone->Once()&&emptyDone->value.failureReason==CropFailure::EmptyResult,"real EmptyResult contract");
-            Require(fixture.probe->data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Published&&fixture.crop->GetState().outputRevision==built.outputRevision,"empty result replaced the original");
+            Require(FeatureInternal::GetLifetimeState(*fixture.probe->data, built.scopeId).status==DataLifetimeStatus::Published&&fixture.crop->GetState().outputRevision==built.outputRevision,"empty result replaced the original");
             CropEditRequest preview;preview.documentId=document;preview.nodeId=alternateNode;preview.requestId=CropHostFeature::CreateRequestId();preview.expectedRevision=fixture.crop->GetHistory().stateRevision;
             Require(bool(fixture.crop->SendRequest(preview)),"real alternate restoration admission");Require(fixture.Wait([&]{const auto out=fixture.crop->GetOutcome(document,preview.requestId);return out&&out->status==CropEditStatus::Succeeded;}),"real alternate restoration");
             report<<"  \"real_empty_result_preserves_old\": true,\n";
@@ -285,8 +286,8 @@ int GetCropRealFailCount()
         report<<"  \"select_result_ms\": "<<Millis(selectAt)<<",\n";
         const auto returnAt=Clock::now();CropDocumentRequest returning;returning.documentId=document;returning.requestId=CropHostFeature::CreateRequestId();returning.expectedRevision=fixture.crop->GetHistory(document,0,1).stateRevision;const auto returned=std::make_shared<Completion<CropDocumentOutcome>>();
         Require(bool(fixture.crop->SendRequest(returning,[returned](auto result){returned->Set(std::move(result));})),"real Return admission");
-        Require(fixture.Wait([&]{return returned->Ready()||fixture.probe->data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Releasing;}),"held mask did not enter Releasing");Require(!returned->Ready()&&!fixture.crop->GetHistory().results.empty(),"Return rejected or completed while a real full mask was held");
-        heldMask.reset();Require(fixture.Wait([&]{return returned->Ready();}),"real Return release timeout");Require(returned->Once()&&returned->value.status==CropEditStatus::Succeeded&&fixture.probe->data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Released&&!fixture.probe->data->GetData(graph,built.outputRevision),"real result release/old graph revocation");
+        Require(fixture.Wait([&]{return returned->Ready()||FeatureInternal::GetLifetimeState(*fixture.probe->data, built.scopeId).status==DataLifetimeStatus::Releasing;}),"held mask did not enter Releasing");Require(!returned->Ready()&&!fixture.crop->GetHistory().results.empty(),"Return rejected or completed while a real full mask was held");
+        heldMask.reset();Require(fixture.Wait([&]{return returned->Ready();}),"real Return release timeout");Require(returned->Once()&&returned->value.status==CropEditStatus::Succeeded&&FeatureInternal::GetLifetimeState(*fixture.probe->data, built.scopeId).status==DataLifetimeStatus::Released&&!fixture.probe->data->GetData(graph,built.outputRevision),"real result release/old graph revocation");
         report<<"  \"return_release_ms\": "<<Millis(returnAt)<<",\n";
         const auto cancelAt=Clock::now();build.requestId=CropHostFeature::CreateRequestId();build.expectedRevision=fixture.crop->GetHistory().stateRevision;const auto cancelled=std::make_shared<Completion<CropBuildResult>>();
         Require(bool(fixture.crop->SendRequest(build,[cancelled](auto result){cancelled->Set(std::move(result));})),"real cancelled build admission");

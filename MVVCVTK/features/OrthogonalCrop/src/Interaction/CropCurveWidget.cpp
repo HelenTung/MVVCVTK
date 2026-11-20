@@ -1,4 +1,5 @@
 #include "Interaction/CropCurveWidget.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "Interaction/CropWidgetTarget.h"
 #include "Data/RoiTypes.h"
 #include "FeatureSupport/WidgetBindings.h"

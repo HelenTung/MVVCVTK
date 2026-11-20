@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/TrustedDataPort.h"
 #include <algorithm>
 #include <cstddef>
@@ -15,19 +15,14 @@
 #include <vector>
 
 namespace FeatureInternal {
-// B3 (D-03c): release through the source-only lifetime port; ports without the
-// capability keep the deprecated public Phase 1 path.
-inline DataInternal::ReleaseOutcome ReleaseScope(
+inline DataReleaseOutcome ReleaseScope(
     TrustedDataPort& data, const DataEntityId& scopeId) noexcept
 {
     try {
-        if (auto* port = GetDataLifetimePort(data)) return port->Release(scopeId);
-        return data.SetDataRelease(scopeId).status == DataLifetimeStatus::Released
-            ? DataInternal::ReleaseOutcome::Released
-            : DataInternal::ReleaseOutcome::StillInUse;
+        return data.ReleaseData(scopeId).outcome;
     }
     catch (...) {
-        return DataInternal::ReleaseOutcome::Rejected;
+        return DataReleaseOutcome::Rejected;
     }
 }
 
@@ -195,7 +190,7 @@ class ResultScopes final {
             auto& scope = m_scopes[index];
             if (!scope.isPublicationPending) { ++index; continue; }
             try {
-                const auto state = data.GetDataLifetime(scope.retirement.scopeId);
+                const auto state = FeatureInternal::GetLifetimeState(data, scope.retirement.scopeId);
                 if (state.status == DataLifetimeStatus::Unknown) {
                     // 只有未确认候选可由 Unknown 排除；它从未成为需要退役的正式 scope。
                     m_scopes.erase(m_scopes.begin() + index);
@@ -235,7 +230,7 @@ class ResultScopes final {
             if (scope.isPublicationPending) continue;
             try {
                 if (scope.keepUntilExplicitRelease) continue;
-                auto state = data.GetDataLifetime(scope.retirement.scopeId);
+                auto state = FeatureInternal::GetLifetimeState(data, scope.retirement.scopeId);
                 if (state.status == DataLifetimeStatus::Published) {
                     const auto graph = data.GetDataGraph();
                     if (!graph.view) continue; // 无法取得正式图时保留已有绑定时钟，不能按缺失绑定收敛。
@@ -252,7 +247,7 @@ class ResultScopes final {
                 }
                 if (state.status == DataLifetimeStatus::Releasing) {
                     if (ReleaseScope(data, scope.retirement.scopeId)
-                            == DataInternal::ReleaseOutcome::Released)
+                            == DataReleaseOutcome::Released)
                         m_scopes.erase(m_scopes.begin() + index);
                     continue;
                 }
@@ -368,7 +363,7 @@ public:
         std::set<DataRevisionRef> refs;
         const auto graph = data.GetDataGraph();
         for (const auto& scope : m_scopes) {
-            const auto state = data.GetDataLifetime(scope.retirement.scopeId);
+            const auto state = FeatureInternal::GetLifetimeState(data, scope.retirement.scopeId);
             if (state.status == DataLifetimeStatus::Published) transaction.retireScopes.push_back(scope.retirement);
             else if (state.status != DataLifetimeStatus::Releasing && state.status != DataLifetimeStatus::Released) return false;
             for (const auto& clock : scope.bindings) if (clock.second) bindings.insert(clock.first);
@@ -382,7 +377,7 @@ public:
             && data.SetDataCommit(std::move(transaction)).status != DataCommitStatus::Succeeded) return false;
         for (auto scope = m_scopes.begin(); scope != m_scopes.end();)
             if (ReleaseScope(data, scope->retirement.scopeId)
-                    == DataInternal::ReleaseOutcome::Released) scope = m_scopes.erase(scope);
+                    == DataReleaseOutcome::Released) scope = m_scopes.erase(scope);
             else ++scope;
         return m_scopes.empty();
     }
