@@ -144,7 +144,15 @@ bool SameDefinition(const RoiDefinition& a,const RoiDefinition& b)
     for(std::size_t i=0;i<a.nodes.size();++i){
         const auto& x=a.nodes[i];
         const auto& y=b.nodes[i];
-        if(x.kind!=y.kind || x.left!=y.left || x.right!=y.right || !SamePrimitive(x.primitive,y.primitive))return false;
+        if(x.kind!=y.kind || x.left!=y.left || x.right!=y.right
+            || !SamePrimitive(x.primitive,y.primitive)
+            || x.domainConstraints.size()!=y.domainConstraints.size())return false;
+        for(std::size_t j=0;j<x.domainConstraints.size();++j){
+            const auto& left=x.domainConstraints[j];
+            const auto& right=y.domainConstraints[j];
+            if(left.extent!=right.extent || left.sourceToIndex!=right.sourceToIndex
+                || left.validity!=right.validity || left.contentDigest!=right.contentDigest)return false;
+        }
     }
     return true;
 }
@@ -1477,7 +1485,6 @@ public:
         if(preview.error!=RoiError::None || !preview.roi)
             return preview.error==RoiError::None?RoiError::Unavailable:preview.error;
         m_request.definition=std::move(definition);m_state.draft=m_request.definition;m_state.preview=preview.roi;
-        m_geometryChanged=m_history.empty() || !SameDefinition(m_request.definition,m_history.front().request.definition);
         ++m_state.previewRevision;m_geometryDirty=true;
         if(m_displayRunning && !m_displayRunning->ref && !m_displayRunning->volume && !m_displayRunning->cap)CancelDisplay();
         m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& work){return !work.ref && !work.volume;}),m_displayQueue.end());
@@ -1523,14 +1530,15 @@ public:
         std::optional<RoiOperationRequest> operation;
         RoiOperationResult candidate;bool operationApplied=false;
         std::shared_ptr<const RoiPreparedCandidate> preparedCandidate;
+        bool sliceBrushApplied=false;
     };
-    EditState GetEditState()const{return {m_request,m_tool,m_toolNodeIndex,m_selection,m_updateTarget,m_operation,m_state.operation,m_operationApplied,m_operationCandidate};}
+    EditState GetEditState()const{return {m_request,m_tool,m_toolNodeIndex,m_selection,m_updateTarget,m_operation,m_state.operation,m_operationApplied,m_operationCandidate,m_sliceBrushApplied};}
     RoiError SetEditState(const EditState& edit){
         const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),edit.request.definition);if(preview.error!=RoiError::None)return preview.error;
         ++m_serial;if(m_cancel)m_cancel->store(true);m_pending.reset();m_state.isSaving=false;m_state.isComputing=false;
         m_request=edit.request;m_tool=edit.tool;m_toolNodeIndex=edit.toolNodeIndex;m_selection=edit.selection;m_updateTarget=edit.updateTarget;m_operation=edit.operation;m_state.operation=edit.candidate;m_operationApplied=edit.operationApplied;
         m_operationCandidate=edit.preparedCandidate;m_operationReaders.reset();
-        m_applied=edit.request.definition;
+        m_applied=edit.request.definition;m_sliceBrushApplied=edit.sliceBrushApplied;
         const auto result=SetDefinition(edit.request.definition);
         // Settle superseded records only after the new edit state is installed;
         // reentrant callbacks must not be overwritten by this function.
@@ -1779,7 +1787,8 @@ public:
         if(const auto* p=std::get_if<RoiThresholdParams>(&m_operation->params);p && p->crack && p->crack->seedRoi)add(*p->crack->seedRoi,"operation-input-crack-");
         m_request.provenance=m_state.operation.provenance;
     }
-    void SetHistory(){
+    void SetHistory(bool sliceBrushApplied=false){
+        m_sliceBrushApplied=sliceBrushApplied;
         m_applied=m_request.definition;m_history.push_back(GetEditState());m_redo.clear();
         m_state.undoCount=m_history.size()-1;m_state.redoCount=0;
     }
@@ -2218,11 +2227,21 @@ public:
                 result.error=committed.error;result.commitId=committed.commitId;
                 if (!committed.rois.empty()) result.roi=committed.rois.front();
                 outputs=std::move(committed.rois);
-            } else if(m_request.action==RoiAction::SetGeometry && m_request.expectedRoi && !m_geometryChanged){
-                const auto graph=m_data->GetDataGraph();const auto descriptor=GetDraftDescriptor(graph,*m_request.expectedRoi);
+            } else if(m_request.action==RoiAction::SetGeometry && m_request.expectedRoi){
+                const auto graph=m_data->GetDataGraph();
+                const auto descriptor=GetDraftDescriptor(graph,*m_request.expectedRoi);
                 if(!descriptor || descriptor->currentRevision!=*m_request.expectedRoi)result.error=RoiError::RevisionConflict;
-                else{auto request=m_request;request.action=RoiAction::SetMetadata;request.definition={};request.expectedSourceBinding.reset();request.inputs.clear();request.provenance.reset();
-                    if(request.metadata.name.empty())request.metadata=descriptor->metadata;result=m_data->SetRoi(request);}
+                else{
+                    const auto stored=m_data->GetRoi(graph,*m_request.expectedRoi,m_request.definition.source);
+                    if(stored.error!=RoiError::None || !stored.roi)
+                        result.error=stored.error==RoiError::None?RoiError::Unavailable:stored.error;
+                    else if(SameDefinition(m_request.definition,stored.roi->GetDefinition())){
+                        auto request=m_request;request.action=RoiAction::SetMetadata;request.definition={};
+                        request.expectedSourceBinding.reset();request.inputs.clear();request.provenance.reset();
+                        if(request.metadata.name.empty())request.metadata=descriptor->metadata;
+                        result=m_data->SetRoi(request);
+                    }else result=m_data->SetRoi(m_request);
+                }
             }else result=m_data->SetRoi(m_request);
         } catch (...) {m_isPublishing=false;throw;}
         m_isPublishing=false;
@@ -3255,8 +3274,13 @@ public:
         const bool valid=edits?m_controlIndex!=SIZE_MAX:planarShape?m_drawPoints.size()>1 && GetMatrixValid(m_drawPrimitive.localToSource)
             && (!m_drawPrimitive.roundedRectangle || (m_drawPrimitive.roundedRectangle->halfSize[0]>0 && m_drawPrimitive.roundedRectangle->halfSize[1]>0)):m_drawPrimitive.shape==RoiShape::Brush?!m_drawPrimitive.path.empty():!m_drawPrimitive.contours.empty() && m_drawPrimitive.contours.front().size()>=3;
         const bool brush=!edits && m_drawPrimitive.shape==RoiShape::Brush;
+        const bool sliceBrush=brush && *m_drawing==RoiDrawingMode::SliceBrush;
+        // Each gesture uses the last completed draft as its base. Replace
+        // establishes the first stroke, then subsequent slice strokes add to it.
         const auto mode=brush && (event.isShiftDown || m_drawingOptions.eraseBrush)
-            ? RoiSelectionMode::Subtract:m_selection;
+            ? RoiSelectionMode::Subtract
+            : sliceBrush && m_sliceBrushApplied && m_selection==RoiSelectionMode::Replace
+                ? RoiSelectionMode::Add:m_selection;
         const bool emptyErase=!edits && mode==RoiSelectionMode::Subtract && GetHasEmptyDrawingBase();
         if(valid && !edits && !emptyErase)m_state.error=SetSelection(m_drawPrimitive,mode);
         if(emptyErase && !SameDefinition(m_request.definition,m_drawStart)){
@@ -3267,7 +3291,7 @@ public:
             const bool applied=valid && !emptyErase && m_state.error==RoiError::None;
             const bool changed=!SameDefinition(m_request.definition,m_drawStart);
             CancelDrawing(!applied);
-            if(applied && changed)SetHistory();
+            if(applied && changed)SetHistory(sliceBrush);
             m_geometryDirty=true;(void)SetProjection();
         }
         return {true,true,m_state.error==RoiError::None};
@@ -3317,7 +3341,7 @@ public:
         m_toolNodeIndex=static_cast<std::size_t>(std::distance(request.definition.nodes.begin(),firstPrimitive));
         m_tool=firstPrimitive!=request.definition.nodes.end()?firstPrimitive->primitive:RoiPrimitive{};
         m_state.preview=preview.roi;m_geometryDirty=true;
-        m_history.clear();m_redo.clear();m_geometryChanged=false;++m_state.previewRevision;
+        m_history.clear();m_redo.clear();m_sliceBrushApplied=false;++m_state.previewRevision;
         if (!m_request.expectedSourceBinding) {
             const auto primary=m_data->GetDataBinding(graph,primaryVolumeBinding);
             if (primary && primary->target==request.definition.source) m_request.expectedSourceBinding=primary;
@@ -3406,7 +3430,7 @@ public:
     RoiSelectionMode m_selection=RoiSelectionMode::Replace;
     RegionMesh m_draftMesh;
     RoiReadSnapshot m_draftMeshRead;
-    bool m_geometryDirty=false,m_geometryChanged=false;
+    bool m_geometryDirty=false,m_sliceBrushApplied=false;
     std::shared_ptr<CapMailbox> m_capMailbox=std::make_shared<CapMailbox>();
     std::shared_ptr<ProjectionWake> m_projectionWake=std::make_shared<ProjectionWake>();
     std::map<std::string,VolumeBinding> m_volumeBindings;std::uint64_t m_volumeVersion=0;bool m_volumeDirty=false;

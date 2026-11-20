@@ -15,6 +15,7 @@
 #include "Host/VtkAppHostSession.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Render/Support/BaseVisualStrategy.h"
+#include "../TestTimer.h"
 #include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkRenderer.h>
@@ -1058,6 +1059,59 @@ public:
     bool DetachHost() override { ++detaches; context = {}; return true; }
     bool OnHostTick() override { return true; }
 };
+bool GetNativeFrameReleaseValid(bool firstFrame, bool explicitTimer=false)
+{
+    HostRenderViewConfig view;
+    view.id="detach";
+    view.role=HostRenderViewRole::Primary3D;
+    HostSessionConfig config;
+    config.driveMode=HostDriveMode::Native;
+    config.renderViews={view};
+    auto session=std::make_shared<VtkAppHostSession>(std::move(config));
+    const auto feature=std::make_shared<DetachFeatureProbe>();
+    if (!session->BuildSession() || !session->AttachFeature(feature)) {
+        std::cerr << "Native release fixture could not attach.\n";
+        return false;
+    }
+    const auto* endpoint=session->GetPrimaryEndpoint();
+    if (!endpoint || !endpoint->renderWindow || !endpoint->interactor) return false;
+    vtkSmartPointer<vtkRenderWindowInteractor> interactor=endpoint->interactor;
+    endpoint->renderWindow->SetOffScreenRendering(1);
+    endpoint->renderWindow->SetSize(64,64);
+    if (explicitTimer && !session->AttachTimer({true,{"detach",false,HostRenderViewRole::Primary3D}})) return false;
+    if (!firstFrame && !session->Start()) {
+        std::cerr << "Native release fixture could not start.\n";
+        return false;
+    }
+    const auto pending=VtkAppHostSession::GetPendingStopCount();
+    int completions=0;
+    bool detachedInsideCallback=false;
+    if (!feature->context.host->SendOwnerComplete([&] {
+        ++completions;
+        session.reset();
+        detachedInsideCallback=feature->detaches!=0;
+    })) return false;
+    if (firstFrame) {
+        auto* starting=session.get();
+        if (starting->Start()) return false;
+    } else {
+        int timer=GetTestTimerId(interactor);
+        if (!timer) return false;
+        // The first frame can still have GPU work in flight after Start.
+        // Drive the installed timer until the queued owner completion runs.
+        for (int tick=0; tick<500 && session; ++tick) {
+            interactor->InvokeEvent(vtkCommand::TimerEvent,&timer);
+            if (session) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    const auto remaining=VtkAppHostSession::GetPendingStopCount();
+    const bool passed=!session && completions==1 && !detachedInsideCallback && feature->detaches==1
+        && remaining==pending;
+    if (!passed) std::cerr << "Native release firstFrame=" << firstFrame
+        << " completions=" << completions << " detachedInsideCallback=" << detachedInsideCallback
+        << " detaches=" << feature->detaches << " pending=" << remaining << '\n';
+    return passed;
+}
 bool GetActualDetachPendingFrameValid()
 {
     int completions = 0;
@@ -1533,6 +1587,9 @@ int main(int argc, char** argv)
     for (const auto terminal : {RenderProductStatus::Failed, RenderProductStatus::Cancelled})
         for (const bool readyPeer : {false, true})
             check(GetRealCandidateFailureValid(terminal, readyPeer), "real AppPort candidate terminal fails the frame and Router completion");
+    check(GetNativeFrameReleaseValid(true), "first native frame defers last-session release until callback exits");
+    check(GetNativeFrameReleaseValid(false), "native view timer defers last-session release until callback exits");
+    check(GetNativeFrameReleaseValid(false,true), "native host timer defers last-session release until callback exits");
     check(GetActualDetachPendingFrameValid(), "actual DetachFeature drains owned completion while a frame is pending without drawing");
     check(GetRealCandidateFailureValid(RenderProductStatus::Failed, true, true),
         "new request reports prior-candidate cleanup failure and later recovers");

@@ -317,6 +317,7 @@ public:
         ImageReadRequest request,
         ImageReadCallback onComplete);
     bool AttachTimer(const HostInternal::TimerConfig& timerConfig);
+    bool RunNativeFrame(bool viewTimer, bool starting);
     bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
     bool DetachFeature(const HostFeature& feature);
     bool Stop() noexcept;
@@ -353,6 +354,7 @@ public:
     bool isBuilt = false;
     bool isStarted = false;
     bool isFrameExecuting = false;
+    std::unique_ptr<Impl>* nativeFrameRetirement = nullptr;
     bool isRendering = false;
     std::shared_ptr<HostWorkSignal> workSignal;
     HostInternal::StopControl stopControl;
@@ -1167,26 +1169,65 @@ void VtkAppHostSession::Impl::SendOwnerCompletions(const bool isStopping) noexce
 
 void VtkAppHostSession::Impl::OnViewTimer()
 {
-    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-    if (config.driveMode == HostDriveMode::HostDriven
-        || ownerThread != std::this_thread::get_id()
-        || !frameCoordinator || !timerTargets.empty()) {
-        return;
-    }
-    const auto frames = frameCoordinator;
-    (void)frames->FlushOnOwnerTick(true);
+    (void)RunNativeFrame(true, false);
 }
 
 void VtkAppHostSession::Impl::OnHostTimer()
 {
-    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-    if (config.driveMode == HostDriveMode::HostDriven
-        || ownerThread != std::this_thread::get_id()
-        || !frameCoordinator) {
-        return;
+    (void)RunNativeFrame(false, false);
+}
+
+bool VtkAppHostSession::Impl::RunNativeFrame(bool viewTimer, bool starting)
+{
+    struct Retirement {
+        std::unique_ptr<Impl> owner;
+        ~Retirement() { (void)Impl::SendOwnerStop(owner); }
+    } retirement;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+        if (config.driveMode == HostDriveMode::HostDriven || ownerThread != std::this_thread::get_id()
+            || !frameCoordinator || !GetIsReady() || isFrameExecuting
+            || (viewTimer && !timerTargets.empty()) || (starting && isStarted)) return false;
+        const auto frames = frameCoordinator;
+        const auto enclosingRetirement = nativeFrameRetirement;
+        if (!enclosingRetirement) nativeFrameRetirement = &retirement.owner;
+        isFrameExecuting = true;
+        bool ready = false;
+        try {
+            const auto status = frames->FlushOnOwnerTick(true);
+            if (starting && status == HostFrameCoordinator::FlushStatus::Completed
+                && frameCoordinator == frames && GetIsReady()) {
+                ready = renderViews.SetInputsEnabled(true) && GetIsReady();
+                if (!ready && GetIsReady()) (void)renderViews.SetInputsEnabled(false);
+            }
+        } catch (...) {}
+        isFrameExecuting = false;
+        nativeFrameRetirement = enclosingRetirement;
+        if (retirement.owner) return false;
+        if (stopControl.GetState() == HostInternal::StopState::StopRequested
+            || (enclosingRetirement && *enclosingRetirement)) {
+            (void)Stop();
+            return false;
+        }
+        if (!ready) return false;
+        isStarted = true;
+        nativeFrameRetirement = &retirement.owner;
     }
-    const auto frames = frameCoordinator;
-    (void)frames->FlushOnOwnerTick(true);
+    // A native window owns its event loop. Do not hold the session lock while it
+    // dispatches timers or user code.
+    bool started = false;
+    try { started = renderViews.StartStandaloneView(); }
+    catch (...) {}
+    {
+        const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+        if (!started && GetIsReady()) {
+            try { (void)renderViews.SetInputsEnabled(false); }
+            catch (...) {}
+            isStarted = false;
+        }
+        nativeFrameRetirement = nullptr;
+    }
+    return started && !retirement.owner;
 }
 
 void VtkAppHostSession::Impl::SendImageReadComplete(const bool isStopping) noexcept
@@ -1199,14 +1240,18 @@ void VtkAppHostSession::Impl::SendImageReadComplete(const bool isStopping) noexc
 bool VtkAppHostSession::Impl::AttachFeature(const std::shared_ptr<HostFeature>& feature)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-    return isBuilt && !isFrameExecuting && ownerThread == std::this_thread::get_id()
+    const bool canChange = !isFrameExecuting || config.driveMode==HostDriveMode::Native;
+    return isBuilt && canChange && ownerThread == std::this_thread::get_id()
         && featureRuntime.AttachFeature(feature);
 }
 
 bool VtkAppHostSession::Impl::DetachFeature(const HostFeature& feature)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-    if (!isBuilt || isFrameExecuting || ownerThread != std::this_thread::get_id()) return false;
+    // Native frame callbacks have always supported unsubscribing observers
+    // and draining a feature. Whole-session retirement is deferred by Stop().
+    const bool canChange = !isFrameExecuting || config.driveMode==HostDriveMode::Native;
+    if (!isBuilt || !canChange || ownerThread != std::this_thread::get_id()) return false;
     const auto result = featureRuntime.DetachFeature(feature);
     if (result == HostFeatureRuntime::DetachResult::StopPending)
         stopControl.SetState(HostInternal::StopState::StopPending);
@@ -1542,11 +1587,19 @@ bool VtkAppHostSession::Impl::SendOwnerStop(
     std::unique_ptr<Impl>& impl) noexcept
 {
     if (!impl) return true;
-    if (impl->Stop()) {
+    // The native entry keeps the dying session alive until its stack has
+    // released the mutex and returned from any standalone interaction loop.
+    auto* retirement = impl->ownerThread == std::this_thread::get_id()
+        ? impl->nativeFrameRetirement : nullptr;
+    const bool stopped = impl->Stop();
+    if (retirement) {
+        *retirement = std::move(impl);
+        return true;
+    }
+    if (stopped) {
         impl.reset();
         return true;
     }
-
     std::function<bool(std::function<void()>)> sendOwnerTask;
     try { sendOwnerTask = impl->config.sendOwnerTask; }
     catch (...) {
@@ -1655,30 +1708,7 @@ bool VtkAppHostSession::DetachFeature(
 
 bool VtkAppHostSession::Start()
 {
-    if (!m_impl) return false;
-    const std::lock_guard<std::recursive_mutex> lock(
-        m_impl->m_sessionMutex);
-    if (!BuildSession() || m_impl->isStarted
-        || m_impl->config.driveMode == HostDriveMode::HostDriven) {
-        return false;
-    }
-    if (!m_impl->frameCoordinator) return false;
-    const auto frames = m_impl->frameCoordinator;
-    const auto frameStatus = frames->FlushOnOwnerTick(true);
-    if (frameStatus
-            != HostFrameCoordinator::FlushStatus::Completed
-        || !m_impl->GetIsReady() || m_impl->frameCoordinator != frames
-        || !m_impl->renderViews.SetInputsEnabled(true)) {
-        (void)m_impl->renderViews.SetInputsEnabled(false);
-        return false;
-    }
-    m_impl->isStarted = true;
-    if (!m_impl->renderViews.StartStandaloneView()) {
-        (void)m_impl->renderViews.SetInputsEnabled(false);
-        m_impl->isStarted = false;
-        return false;
-    }
-    return true;
+    return m_impl && BuildSession() && m_impl->RunNativeFrame(false, true);
 }
 
 HostAdmission VtkAppHostSession::SendRequest(

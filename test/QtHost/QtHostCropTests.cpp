@@ -828,7 +828,10 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
     }))return false;
     if (consumerKind == 7) {
         const auto parent = result;
-        if (!CropHostTestAccess::SetInputSource(*feature, history.documentId, parent.outputRevision)) return false;
+        if (!wait([&] { return CropHostTestAccess::SetInputSource(*feature, history.documentId, parent.outputRevision); })) {
+            std::cerr << "Crop lineage could not pin the first result.\n";
+            return false;
+        }
         auto childEdit = append;
         childEdit.nodeId = parent.nodeId;
         childEdit.requestId = CropHostFeature::CreateRequestId();
@@ -859,7 +862,57 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
             || results.size() != 2 || CropHostTestAccess::GetParentOutput(*feature, history.documentId, child.nodeId) != parent.outputRevision
             || probe->m_data->GetDataLifetime(parent.scopeId).status != DataLifetimeStatus::Published
             || !probe->m_data->GetImageGrid(graph, parent.outputRevision)
-            || !probe->m_data->GetImageGrid(graph, derived.outputRevision)) return false;
+            || !probe->m_data->GetImageGrid(graph, derived.outputRevision)) {
+            std::cerr << "Crop lineage child build status=" << static_cast<int>(derived.failureReason)
+                << " succeeded=" << derived.isSucceeded << " published results=" << results.size() << '\n';
+            return false;
+        }
+        if (!wait([&] {return CropHostTestAccess::SetInputSource(*feature,history.documentId,derived.outputRevision);})) {
+            std::cerr << "Crop lineage could not pin the middle result.\n";
+            return false;
+        }
+        auto grandchildEdit=childEdit;
+        grandchildEdit.nodeId=child.nodeId;
+        grandchildEdit.requestId=CropHostFeature::CreateRequestId();
+        grandchildEdit.expectedRevision=feature->GetHistory().stateRevision;
+        grandchildEdit.operation.planeNormalInInputModel={0,1,0};
+        grandchildEdit.operation.planeCenterInInputModel[1]=(bounds[2]+bounds[3])*.5;
+        const auto grandchild=feature->SendRequest(grandchildEdit);
+        if (!grandchild || !wait([&] {
+            const auto outcome=feature->GetOutcome(history.documentId,grandchildEdit.requestId);
+            return outcome && outcome->status==CropEditStatus::Succeeded;
+        })) {
+            std::cerr << "Crop lineage grandchild preview failed.\n";
+            return false;
+        }
+        build.nodeId=grandchild.nodeId;
+        build.requestId=CropHostFeature::CreateRequestId();
+        build.expectedRevision=feature->GetHistory().stateRevision;
+        std::optional<CropBuildResult> grandchildResult;
+        if (!feature->SendRequest(build,[&](auto value){grandchildResult=std::move(value);})
+            || !wait([&]{return grandchildResult.has_value();}) || !grandchildResult->isSucceeded) {
+            std::cerr << "Crop lineage grandchild build failed: "
+                << (grandchildResult ? static_cast<int>(grandchildResult->failureReason) : -1) << '\n';
+            return false;
+        }
+        const auto latest=probe->m_data->GetDataGraph();
+        {
+            const auto newest=probe->m_data->GetData(latest,grandchildResult->outputRevision);
+            if (!newest || std::none_of(newest->inputs.begin(),newest->inputs.end(),[&](const auto& input){
+                return input.role=="crop-parent-output" && input.source==derived.outputRevision;
+            })) {
+                std::cerr << "Crop lineage published the wrong parent revision.\n";
+                return false;
+            }
+        }
+        DataTransaction retireMiddle;
+        retireMiddle.retireScopes.push_back({derived.scopeId,DataLifetimeStatus::Published,
+            {derived.recipeRevision,derived.outputRevision},true});
+        if (probe->m_data->SetDataCommit(retireMiddle).status==DataCommitStatus::Succeeded
+            || !probe->m_data->GetData(latest,grandchildResult->outputRevision)) {
+            std::cerr << "Crop lineage retirement did not preserve the grandchild.\n";
+            return false;
+        }
         held = nullptr;
         return wait([&] { return session.Stop(); });
     }
@@ -1801,6 +1854,27 @@ int GetCropLifecycleFailCount()
     const auto target=GetCropTarget();
     if (!feature->SendRequest(GetTargetRequest(CropHostAction::Start,target))) return 1;
     auto history=feature->GetHistory();
+    RoiRequest makeRoi;
+    makeRoi.definition={root->data->self,{{RoiNodeKind::SourceDomain}}};
+    makeRoi.metadata.name="roi-crop-low-ram";
+    const auto roi=session.SetRoi(makeRoi);
+    if (!roi.roi) return 1;
+    const auto beforeLowRam=probe->m_data->GetDataGraph().commitId;
+    CropBuildRequest lowRam;
+    lowRam.documentId=history.documentId;
+    lowRam.nodeId=history.rootNodeId;
+    lowRam.requestId=CropHostFeature::CreateRequestId();
+    lowRam.expectedRevision=history.stateRevision;
+    lowRam.inputRoi=roi.roi->revision;
+    lowRam.options.availableRamBytes=1;
+    std::optional<CropBuildResult> refused;
+    if (!feature->SendRequest(lowRam,[&](auto result){refused=std::move(result);})
+        || !wait([&]{return refused.has_value();})
+        || !GetCaseResult(refused->failureReason==CropFailure::LowRam
+            && probe->m_data->GetDataGraph().commitId==beforeLowRam,
+            "ROI crop with a one-byte RAM budget allocates no candidate and publishes nothing")) return 1;
+    history=feature->GetHistory();
+
     CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
     append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
     double bounds[6]={};root->image->GetBounds(bounds);

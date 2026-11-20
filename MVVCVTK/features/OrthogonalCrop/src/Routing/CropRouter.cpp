@@ -261,8 +261,9 @@ std::optional<std::packaged_task<CropMaterializationCandidate()>> CropRouter::Bu
 {
     if (!CropAlgorithm::GetInputValid(input) || !input.data || !roi || roi->GetSource()!=input.data->self) return {};
     return std::packaged_task<CropMaterializationCandidate()>(
-        [input=std::move(input),params=std::move(params),roi=std::move(roi),getStopRequested=std::move(getStopRequested)] {
-            auto result=CropAlgorithm::GetRoiResult(input,roi,getStopRequested);
+        [input=std::move(input),params=std::move(params),roi=std::move(roi),getStopRequested=std::move(getStopRequested)]() mutable {
+            if (!params.availableRamBytes) params.availableRamBytes=GetRamBytes();
+            auto result=CropAlgorithm::GetRoiResult(input,params,roi,getStopRequested);
             result.documentId=params.documentId;result.nodeId=params.nodeId;result.requestId=params.requestId;
             return result;
         });

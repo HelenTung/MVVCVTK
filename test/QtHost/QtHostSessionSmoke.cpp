@@ -687,11 +687,14 @@ bool BuildTickStopTest()
     config.renderViews = {view};
     VtkAppHostSession session(std::move(config));
     auto feature = std::make_shared<TickStopFeature>();
-    bool wasStopped = false;
-    feature->onTick = [&]() { wasStopped = session.Stop(); return wasStopped; };
+    bool wasDeferred = false;
+    feature->onTick = [&]() {
+        wasDeferred = !session.Stop() && !session.GetIsStopped();
+        return true;
+    };
     if (!session.BuildSession() || !session.AttachFeature(feature)) return false;
     // Start 中的第一个 tick 停止会话，不能继续启用输入或访问已释放的帧协调器。
-    return !session.Start() && wasStopped && session.GetIsStopped()
+    return !session.Start() && wasDeferred && session.GetIsStopped()
         && feature->detachCount == 1 && session.Stop();
 }
 

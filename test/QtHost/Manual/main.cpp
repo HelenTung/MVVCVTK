@@ -1540,7 +1540,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         else if (!roiParamsShots.isEmpty()) window.RunRoiParamsShots(roiParamsShots);
                         else if (!roiShapeResolution.isEmpty()) window.RunRoiShapeResolution(roiShapeResolution);
                         else if (!syncProbe.isEmpty()) window.RunSyncProbe(syncProbe);
-                        else if (!roiEditOp.isEmpty()) window.RunRoiEditOp(roiEditOp);
+                        else if (!roiEditOp.isEmpty()) {
+                            window.RunRoiEditOp(roiEditOp);
+                            window.close();
+                            return;
+                        }
                         else if (!roiControl3D.isEmpty()) {
                             window.RunRoiControl3D(roiControl3D, roiControl3DCancelOnly);
                             window.close();

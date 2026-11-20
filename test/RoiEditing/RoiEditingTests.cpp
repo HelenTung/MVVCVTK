@@ -1,3 +1,4 @@
+#include "Geometry/RoiEvaluator.h"
 #include "../VtkTestDiagnostics.h"
 #include "../DataGraph/RoiArchiveTestReader.h"
 #include "../ControlledTaskGate.h"
@@ -1270,6 +1271,25 @@ void TestOutputIdentityAndDisplay(){
     const auto make=[&]{RoiRequest request;request.metadata.name="A";RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={2,2,2};sphere.radius=.4;request.definition={source,{{RoiNodeKind::Primitive,sphere}}};const auto result=data->SetRoi(request);Require(result.roi.has_value(),"formal identity fixture failed");return *result.roi;};
     const auto edit=[&](const RoiDescriptor& roi){RoiRequest request;request.action=RoiAction::SetGeometry;request.definition=roi.definition;request.expectedRoi=roi.revision;request.metadata=roi.metadata;Require(editor.SendRequest({RoiEditingAction::Begin,request}).error==RoiError::None,"identity draft failed");};
     const auto start=[&](RoiOutputMode output){RoiEditingRequest operation;operation.action=RoiEditingAction::BeginOperation;RoiOperationRequest request;request.output=output;request.params=RoiMorphologyParams{RoiMorphologyOperation::Dilate,1,RoiRadiusUnit::Voxels};operation.operation=request;Require(editor.SendOperationAsync(*operation.operation,true).status==RoiEditingAdmissionStatus::Accepted,"identity operation not admitted");WaitOperation(editor);Require(editor.GetState().error==RoiError::None,"identity operation failed");};
+    for (const bool constraintsOnly : {false,true}) {
+        const auto original=make();
+        auto replacement=original;
+        auto& node=replacement.definition.nodes.front();
+        if (constraintsOnly) {
+            RoiDomainConstraint domain;
+            domain.extent={0,1,0,4,0,4};
+            domain.contentDigest=RoiEvaluator::GetDomainDigest(domain);
+            node.domainConstraints.push_back(std::move(domain));
+        } else node.primitive.origin={3,2,2};
+        edit(replacement);
+        const auto saved=editor.SendRequest({RoiEditingAction::Commit});
+        Require(saved.error==RoiError::None && saved.roi
+            && saved.roi->revision.entityId==original.revision.entityId
+            && saved.roi->revision!=original.revision,"edit baseline suppressed geometry save");
+        const auto current=data->GetRoi(data->GetDataGraph(),saved.roi->revision,source);
+        Require(current.roi && !current.roi->GetContains({2,2,2})
+            && current.roi->GetContains({3,2,2})==!constraintsOnly,"saved ROI discarded the supplied geometry or domain");
+    }
     for(const auto output:{RoiOutputMode::CreateNew,RoiOutputMode::UpdateTarget})for(bool applied:{false,true}){
         const auto original=make();edit(original);start(output);const auto before=data->GetDataGraph().commitId;
         if(applied)Require(editor.SendRequest({RoiEditingAction::ApplyOperation}).error==RoiError::None && data->GetDataGraph().commitId==before,"apply published formal data");
@@ -2114,6 +2134,63 @@ void TestSliceHandlesAndDrawingGestures()
     drag(*slice,{3.,4.,4.},{4.,4.,4.},true);
     Require(editor->GetState().draft->nodes.back().kind==RoiNodeKind::Difference
         && editor->GetState().selection==RoiSelectionMode::Intersect,"Shift erase leaked into subsequent strokes");
+
+    // Start in Replace, the workbench default. The unrelated strokes must
+    // remain separate and survive the draft-to-published overlay handoff.
+    begin({{RoiNodeKind::Empty}});
+    scroll(4.);
+    activate(RoiDrawingMode::SliceBrush,RoiSelectionMode::Replace,brush);
+    drag(*slice,{2.,2.,4.},{6.,2.,4.});
+    const auto press=eventAt(*slice,{2.,6.,4.},InteractionEventKind::PrimaryPress);
+    auto move=eventAt(*slice,{6.,6.,4.},InteractionEventKind::PointerMove);
+    Require(host->binding.onAction("roi.draw",press,{}).isHandled
+        && host->binding.onAction("roi.draw",move,{}).isSucceeded,"second slice brush did not start");
+    const auto bothStrokes=[&](const RoiReadSnapshot& read) {
+        RoiMaskRequest request;
+        request.region.size={9,9,9};
+        const auto mask=read->GetMaskChunk(request);
+        const auto contains=[&](int y){return mask.values.at(4*81+y*9+4)!=0;};
+        return mask.error==RoiError::None && mask.isComplete && contains(2) && contains(6) && !contains(4);
+    };
+    Require(bothStrokes(editor->GetState().preview),"held stroke dropped the previous mask segment");
+    move.eventKind=InteractionEventKind::PrimaryRelease;
+    Require(host->binding.onAction("roi.draw",move,{}).isSucceeded
+        && bothStrokes(editor->GetState().preview),"released stroke dropped the previous mask segment");
+    const auto bothContours=[&] {
+        PumpEditor(*editor,[&]{return editor->GetState().displayStatus!=RoiDisplayStatus::Updating;});
+        bool low=false,high=false;
+        auto* actors=slice->renderer->GetActors();
+        actors->InitTraversal();
+        while (auto* actor=actors->GetNextActor()) {
+            if (!actor->GetVisibility() || IsRoiXrayActor(actor) || !actor->GetMapper()) continue;
+            auto* poly=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+            if (!poly || !poly->GetNumberOfLines()) continue;
+            auto* lines=poly->GetLines();
+            lines->InitTraversal();
+            vtkIdType count=0;
+            const vtkIdType* points=nullptr;
+            while (lines->GetNextCell(count,points)) {
+                if (count<2) continue;
+                double first[3],last[3];
+                poly->GetPoint(points[0],first);
+                poly->GetPoint(points[count-1],last);
+                low|=first[1]<3. && last[1]<3.;
+                high|=first[1]>5. && last[1]>5.;
+            }
+        }
+        return low && high;
+    };
+    Require(bothContours(),"slice draft contour dropped a brush stroke");
+    const auto published=editor->SendRequest({RoiEditingAction::Commit});
+    Require(published.roi && published.error==RoiError::None,"two-stroke brush failed to publish");
+    const auto stored=data->GetRoi(data->GetDataGraph(),published.roi->revision,source);
+    Require(stored.roi && bothStrokes(stored.roi) && bothContours(),"published slice brush dropped a stroke");
+    RoiEditingRequest hideBrush;
+    hideBrush.action=RoiEditingAction::SetVisible;
+    hideBrush.roi=published.roi->revision;
+    hideBrush.isVisible=false;
+    Require(editor->SendRequest(hideBrush).error==RoiError::None,"published brush cleanup failed");
+    begin({{RoiNodeKind::Primitive,ellipsoid}});
 
     // A viewport radius change only configures the next brush stroke.
     for(const auto mode:{RoiDrawingMode::SliceBrush,RoiDrawingMode::VisibleBrush}){

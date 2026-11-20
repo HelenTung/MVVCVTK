@@ -60,6 +60,15 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
             {"isVolume", data.type == DataTypes::imageGrid3D}, {"order", QString::number(m_catalogOrder.at(ref))}};
         // 依赖图保留辅助网格，用户目录按正式 mesh role 投影。
         if (selectionMeshes.contains(ref)) node["isSurfaceSelectionMesh"] = true;
+        if (data.provenance && data.provenance->operationId == "materialize-crop") {
+            for (const auto& input : data.inputs) {
+                if (input.role == "crop-parent-output") {
+                    node["parentOutput"] = GetRefText(input.source);
+                    break;
+                }
+                if (input.role == "source-data") node["parentOutput"] = GetRefText(input.source);
+            }
+        }
         if (formalMeshes.contains(ref)) node["surfaceMesh"] = formalMeshes.value(ref);
         // I-04：产品序号随图节点下发；mesh 节点用所属 generation 的序号。
         if(generationOrdinals.contains(ref)) node["surfaceOrdinal"]=generationOrdinals.value(ref);

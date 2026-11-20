@@ -254,6 +254,7 @@ public:
     // 测试与树端共用页面动作入口：页脚按钮已移除，动作仍走原提交链。
     bool InvokePageAction(const QString& id);
     bool IsPageActionEnabled(const QString& id) const;
+    bool HasLiveCropRetryCallbacksForTest() const;
     // 姿态页：仅编辑态允许改参数，确认/取消后回到禁用态。
     void SetBodyEnabled(bool enabled);
     void SetGroupVisible(const QString& title, bool visible);
@@ -447,6 +448,7 @@ private:
     // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
     QString m_roiEditTarget;
     QString m_roiEditPanelSeen;
+    std::optional<quint64> m_roiEditCommitSerial;
     bool m_roiEditActive = false;
     bool m_roiEditRequested = false;
     bool m_roiEditSettled = false;
@@ -572,7 +574,6 @@ private:
     QString m_cropInputSourceOutput;
     QJsonObject m_cropGeometryReadback;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
-    int m_cropDiscardThrough = -1;
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。
     QLabel* m_cropInputChip = nullptr;
     QLabel* m_cropPreviewCount = nullptr;
@@ -603,6 +604,7 @@ private:
     int m_cropPreviewGeneration = 0;
     // 确认请求在视图收口期间会被拒绝；保持置灰并在空闲后自动重试，避免重复点击。
     bool m_cropConfirming = false;
+    std::array<std::weak_ptr<std::function<void()>>, 4> m_cropRetryCallbacks;
     // 参数收集发现契约不符（如方向矩阵维度或数值非法）时阻止本次提交，不能静默丢弃字段后继续发送。
     mutable bool m_collectInvalid = false;
     // ROI 保存的短时重复触发去重（定位重复 Begin）。

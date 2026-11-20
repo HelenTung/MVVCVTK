@@ -184,7 +184,7 @@ public:
     // 关闭控制器只读状态（测试宿主，不进入 SDK）：链按关闭归属决定最终退出。
     bool IsShutdownRequested() const noexcept { return m_closeRequested; }
     bool IsShutdownSettled() const noexcept { return m_closeSettled || m_closeTimedOut; }
-    int GetShutdownExitCode() const noexcept { return m_closeSettled ? 0 : 1; }
+    int GetShutdownExitCode() const noexcept { return m_closeSettled && !m_closeTimedOut ? 0 : 1; }
     void SaveLayout();
     void RestoreLayout();
     void ResetLayout();
@@ -284,6 +284,7 @@ private:
     void RefreshActiveRuntimeUi();
     void ImportDataset(SessionRuntime* owner, const QJsonObject& params,
         std::function<void(const QString&, const QJsonObject&)> complete);
+    void CloseAdoptedDataset(const QString& key, const QString& original);
     void RetireDatasetRuntime(const QString& key, std::function<void()> onRetired = {});
     void FinishRetiringDatasetRuntime();
     void DestroyRuntimePages(SessionRuntime& runtime);
@@ -413,6 +414,7 @@ private:
     QStringList m_boundRoiInputRefs;
     QString m_boundRoiInputPrimary;
     QString m_boundRoiInputSource;
+    QString m_boundRoiInputRevision;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
     QToolButton* m_openVolume = nullptr;

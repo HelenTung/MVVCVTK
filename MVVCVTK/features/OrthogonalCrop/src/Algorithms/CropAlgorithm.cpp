@@ -1669,7 +1669,7 @@ CropMaterializationCandidate CropAlgorithm::GetResult(
 }
 
 CropMaterializationCandidate CropAlgorithm::GetRoiResult(
-    const CropInputSnapshot& input, RoiReadSnapshot roi,
+    const CropInputSnapshot& input, const CropBuildParams& params, RoiReadSnapshot roi,
     const std::function<bool()>& getStopRequested)
 {
     CropMaterializationCandidate result;
@@ -1685,14 +1685,26 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
         }
         return false;
     };
+    constexpr std::size_t bridgeReserve=16*1024*1024;
+    const auto lowRam=[&] {
+        result.failureReason=CropFailure::LowRam;
+        result.message="ROI crop exceeds the available RAM budget.";
+        return result;
+    };
     try {
         if (cancelled()) return result;
+        if (params.availableRamBytes <= bridgeReserve) return lowRam();
+        const auto budget=params.availableRamBytes-bridgeReserve;
         if (input.image) {
             const auto* image=dynamic_cast<const ImageGrid3DPayload*>(input.data->payload.get());
             if (!image || !image->GetValid()) return result;
-            const auto count=*GetGridVoxelCount(image->GetGeometry());
-            std::vector<std::uint8_t> values(count);
+            const auto count=GetGridVoxelCount(image->GetGeometry());
+            if (!count || !*count) return result;
             RoiMaskRequest request;
+            request.chunkBytes=std::min(request.chunkBytes,*count);
+            // Reserve the output mask, its bridge staging allowance and one read chunk.
+            if (request.chunkBytes>budget || *count>(budget-request.chunkBytes)/2) return lowRam();
+            std::vector<std::uint8_t> values(*count);
             for (int a=0;a<3;++a) request.region.size[a]=static_cast<std::size_t>(image->GetGeometry().dimensions[a]);
             request.getCancelled=getStopRequested;
             std::size_t selected=0;
@@ -1718,20 +1730,42 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
         } else if (input.mesh && input.mesh->mesh) {
             const auto* mesh=dynamic_cast<const SurfaceMeshPayload*>(input.data->payload.get());
             if(!mesh || !mesh->GetValid())return result;
+            // Include paged writer growth and the VTK bridge's offsets and staging.
+            constexpr std::size_t triangleChunk=1024;
+            constexpr std::size_t chunkReserve=triangleChunk*sizeof(RoiTriangle);
+            constexpr std::size_t minWriterBytes=65536;
+            auto meshBudget=budget;
+            for (const auto writerCount : {mesh->GetPointFields().size(),mesh->GetCellFields().size(),std::size_t{4}}) {
+                if (writerCount>meshBudget/minWriterBytes) return lowRam();
+                meshBudget-=writerCount*minWriterBytes;
+            }
+            if (meshBudget<chunkReserve) return lowRam();
+            meshBudget=(meshBudget-chunkReserve)/3;
             PagedArray<double> vertices;PagedArray<std::uint64_t> topology;std::vector<MeshFieldWriter> attributes,cellAttributes;
             for(const auto& attribute:mesh->GetPointFields())attributes.push_back({attribute.name,attribute.componentCount,{}});
             for(const auto& attribute:mesh->GetCellFields())cellAttributes.push_back({attribute.name,attribute.componentCount,{}});
             MeshFieldWriter barycentric{"roi.barycentric",3,{}},parents{"roi.parent-triangle",1,{}};
-            std::size_t bytes=0,pointWidth=sizeof(double)*6+sizeof(std::uint64_t),cellWidth=sizeof(double);
-            for(const auto& attribute:attributes)pointWidth+=attribute.componentCount*sizeof(double);for(const auto& attribute:cellAttributes)cellWidth+=attribute.componentCount*sizeof(double);
+            std::size_t bytes=0;
+            std::size_t cost=3*(sizeof(double)*6+sizeof(std::uint64_t))+sizeof(double)+sizeof(vtkIdType);
+            if (cost>meshBudget) return lowRam();
+            for (const auto& field:attributes) {
+                if (field.componentCount>(meshBudget-cost)/(3*sizeof(double))) return lowRam();
+                cost+=field.componentCount*3*sizeof(double);
+            }
+            for (const auto& field:cellAttributes) {
+                if (field.componentCount>(meshBudget-cost)/sizeof(double)) return lowRam();
+                cost+=field.componentCount*sizeof(double);
+            }
+            bool overBudget=false;
             const auto& sourceVertices=mesh->GetPointValues();const auto& sourceTopology=mesh->GetTriangleIndices();
             for(std::size_t i=0;i<sourceTopology.size()/3;++i){
                 if(cancelled())return result;
                 std::array<std::array<double,3>,3> triangle{};for(int k=0;k<3;++k)for(int axis=0;axis<3;++axis)triangle[k][axis]=sourceVertices[sourceTopology[i*3+k]*3+axis];
                 std::array<double,3> u{},v{};double uu=0,vv=0,uv=0;for(int k=0;k<3;++k){u[k]=triangle[1][k]-triangle[0][k];v[k]=triangle[2][k]-triangle[0][k];uu+=u[k]*u[k];vv+=v[k]*v[k];uv+=u[k]*v[k];}const double determinant=uu*vv-uv*uv;if(!(determinant>0))continue;
-                const auto selected=result.roi->GetTriangleChunks(triangle,1024,[&](const auto& pieces){
+                const auto selected=result.roi->GetTriangleChunks(triangle,triangleChunk,[&](const auto& pieces){
                     for(const auto& piece:pieces){
-                    const auto cost=3*pointWidth+cellWidth;if(cost>std::numeric_limits<std::size_t>::max()-bytes){throw std::length_error("ROI crop output size overflows.");}bytes+=cost;
+                    if(cost>meshBudget-bytes){overBudget=true;return false;}
+                    bytes+=cost;
                     for(const auto& point:piece){double qu=0,qv=0;for(int k=0;k<3;++k){qu+=(point[k]-triangle[0][k])*u[k];qv+=(point[k]-triangle[0][k])*v[k];}const double b=(qu*vv-qv*uv)/determinant,c=(qv*uu-qu*uv)/determinant;const std::array<double,3> weights{1-b-c,b,c};
                         topology.push_back(vertices.size()/3);vertices.insert(vertices.end(),point.begin(),point.end());barycentric.values.insert(barycentric.values.end(),weights.begin(),weights.end());
                         for(std::size_t ai=0;ai<attributes.size();++ai){const auto& source=mesh->GetPointFields()[ai];for(std::size_t component=0;component<source.componentCount;++component){double value=0;
@@ -1742,7 +1776,8 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
                     parents.values.push_back(static_cast<double>(i));for(std::size_t ai=0;ai<cellAttributes.size();++ai){const auto& source=mesh->GetCellFields()[ai];cellAttributes[ai].values.insert(cellAttributes[ai].values.end(),source.values.begin()+i*source.componentCount,source.values.begin()+(i+1)*source.componentCount);}
 
                     }return !getStopRequested || !getStopRequested();
-                },0,getStopRequested);
+                },params.meshTolerance,getStopRequested);
+                if(overBudget)return lowRam();
                 if(selected.error!=RoiError::None){result.failureReason=selected.error==RoiError::TooLarge?CropFailure::LowRam:selected.error==RoiError::Cancelled?CropFailure::Cancelled:CropFailure::ClipFailed;result.isCancelled=selected.error==RoiError::Cancelled;return result;}
                 result.meshErrorBound=std::max(result.meshErrorBound,selected.boundaryTolerance);
                 // 栅格近似的面积误差采用父三角形面积上界，不改变选片容差。

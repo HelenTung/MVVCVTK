@@ -2598,8 +2598,7 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             } else {
                 // 只有真实字段提交重新建立编辑意图。形状切换只下线旧工具。
                 m_cropEntered = true;
-                m_cropPreviewReady = false;
-                m_cropConfirmed = false;
+                InvalidateCropStage();
                 if (modeField && m_panel) {
                     try { m_panel->SendAction("Exit", {{"keepPageIntent",true}}); } catch (const std::exception&) {}
                 }
@@ -2671,6 +2670,9 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
     // textEdited 只由用户输入产生，未失焦的手动输入也应跨数据切换保留。
     const auto edited = [this, id = field.id] {
         if (m_building) return;
+        if (m_spec.id=="crop" && (id=="crop-center" || id=="crop-size" || id=="crop-radius"
+            || id=="crop-height" || id=="crop-angles" || id=="crop-normal" || id=="crop-axis"))
+            InvalidateCropStage();
         m_userEdited.insert(id);
         // 只有用户真正改写过的字段才允许提交；联动回填不进入此集合。
         m_dirtyFields.insert(id);
@@ -3361,6 +3363,11 @@ int RoiTierRequirement(const QString& fieldId, const QString& value)
 }
 }
 namespace {
+bool SameRoiEntity(const QString& first, const QString& second)
+{
+    try { return GetRef(first).entityId==GetRef(second).entityId; }
+    catch (const std::exception&) { return false; }
+}
 QString RoiShapeName(RoiShape shape)
 {
     switch (shape) {
@@ -3684,6 +3691,19 @@ void PrototypePage::UpdateFooterState()
             break;
         }
     }
+    if (m_spec.id == "artifact" && m_panel) {
+        const auto state=m_panel->GetObservedState();
+        const bool hasCandidate=state["hasCandidate"].toBool();
+        const bool canResolve=hasCandidate && !m_panel->GetHasPending();
+        if (auto* publish=m_footerButtons.value("artifact-publish")) {
+            publish->setVisible(hasCandidate);
+            publish->setEnabled(canResolve && state["isCandidateCurrent"].toBool());
+        }
+        if (auto* discard=m_footerButtons.value("artifact-discard")) {
+            discard->setVisible(hasCandidate);
+            discard->setEnabled(canResolve);
+        }
+    }
     // 裁切：确认按钮只在预览节点生成后可用，保存 ROI 只在结果发布后可用。
     if (m_spec.id == "crop") {
         // 形状或保留方式为中性时不生成预览；勾选变化会自动触发预览，按钮仅作手动重试。
@@ -3743,7 +3763,7 @@ void PrototypePage::UpdateFooterState()
         }
         if (auto* item = m_footerButtons.value("roi-save-edit")) {
             const bool hasTarget = !RoiFieldRef("roi-edit-target").isEmpty();
-            const bool ready = hasTarget && m_roiEditActive;
+            const bool ready = IsPageActionEnabled("roi-save-edit");
             item->setEnabled(ready);
             item->setToolTip(ready ? QString()
                 : !hasTarget ? QString("先选择要编辑的 ROI。")
@@ -4114,9 +4134,16 @@ void PrototypePage::SyncGapThresholdFromSlider(int position)
     }
     SyncGapThreshold("gap-ratio");
 }
+bool PrototypePage::HasLiveCropRetryCallbacksForTest() const
+{
+    return std::any_of(m_cropRetryCallbacks.begin(), m_cropRetryCallbacks.end(),
+        [](const auto& callback) { return !callback.expired(); });
+}
+
 void PrototypePage::InvalidateCropStage()
 {
     ++m_cropPreviewGeneration;
+    m_cropConfirming = false;
     m_cropPreviewing = false;
     m_cropPreviewReady = false;
     m_cropConfirmed = false;
@@ -4137,7 +4164,7 @@ void PrototypePage::InvalidateCropIntent(bool stopWarmup)
         m_cropWarmed = true;
         m_cropWarmDone = true;
     }
-    m_cropDiscardThrough = m_cropPreviewGeneration++;
+    ++m_cropPreviewGeneration;
     m_cropEntered = false;
     m_cropPreviewWarmPending = false;
     m_cropWaitingForDisplay = false;
@@ -4411,8 +4438,11 @@ bool PrototypePage::SendCropPreview()
             && !page->m_panel->GetContext().workflow.GetIsClosing();
     });
     auto tryStart = std::make_shared<std::function<void()>>();
-    *tryStart = [this, shape, removal, exact, generation, startGate, tryStart, busy, stopPreview, previewClock] {
+    m_cropRetryCallbacks[0] = tryStart;
+    *tryStart = [this, shape, removal, exact, generation, startGate, weakRetry=std::weak_ptr{tryStart}, busy, stopPreview, previewClock] {
         if (!startGate->isCurrent()) return;
+        const auto tryStart = weakRetry.lock();
+        if (!tryStart) return;
         try {
             m_panel->SendAction("Start", QJsonObject{{"shape", shape}, {"removalMode", removal}},
                 [this, exact, generation, startGate, tryStart, busy, stopPreview, previewClock](const QString& status, const QJsonObject& result) {
@@ -4436,8 +4466,11 @@ bool PrototypePage::SendCropPreview()
                 if (!m_panel) return;
                 auto appendGate = std::make_shared<CropRetryGate>(startGate->isCurrent);
                 auto tryAppend = std::make_shared<std::function<void()>>();
-                *tryAppend = [this, exact, generation, appendGate, tryAppend, busy, stopPreview, previewClock] {
+                m_cropRetryCallbacks[1] = tryAppend;
+                *tryAppend = [this, exact, generation, appendGate, weakRetry=std::weak_ptr{tryAppend}, busy, stopPreview, previewClock] {
                     if (!appendGate->isCurrent()) return;
+                    const auto tryAppend = weakRetry.lock();
+                    if (!tryAppend) return;
                     try {
                         const QPointer<PrototypePage> page(this);
                         m_panel->Observe();
@@ -4450,7 +4483,7 @@ bool PrototypePage::SendCropPreview()
                             const auto appendedNode = appendResult.value("nodeId").toString();
                             // 追加终态可能晚于退出。只清理原文档中这次追加的节点。
                             if (generation != m_cropPreviewGeneration) {
-                                if (generation <= m_cropDiscardThrough && appendStatus == "Succeeded" && !appendedNode.isEmpty() && m_panel) {
+                                if (appendStatus == "Succeeded" && !appendedNode.isEmpty() && m_panel) {
                                     m_panel->Observe();
                                     if (document == m_panel->GetObservedState()["documentId"].toString()) {
                                         m_cropDraft = CropDraft{document, appendedNode, generation};
@@ -4503,7 +4536,12 @@ bool PrototypePage::SendCropPreview()
 }
 void PrototypePage::SendCropConfirm()
 {
-    if (!m_panel || !m_cropPreviewReady || m_cropPreviewing || m_cropConfirming) return;
+    if (!m_panel || !m_cropPreviewReady || m_cropPreviewing || m_cropConfirming
+        || !m_cropDraft || m_cropDraft->generation != m_cropPreviewGeneration) return;
+    const auto requested = *m_cropDraft;
+    const auto observed = m_panel->GetObservedState();
+    if (observed["documentId"].toString() != requested.document
+        || observed["appliedPageDraftAnchor"].toString() != requested.node) return;
     RefreshCropRegion();
     // FinishEditing 会把面板 BuildResult 的 inputRoi 记入“已确认范围”；先把页面里的
     // crop-region 落到面板，再确认，否则 BuildResult 会因 ROI 与确认时不符被拒绝。
@@ -4518,32 +4556,17 @@ void PrototypePage::SendCropConfirm()
     // 自动重试，避免把一次“未就绪”当成终态。
     m_cropConfirming = true;
     UpdateFooterState();
-    const auto discardThrough = m_cropDiscardThrough;
-    auto finishGate = std::make_shared<CropRetryGate>([page=QPointer<PrototypePage>(this),discardThrough] {
-        return page && page->m_panel && page->m_cropConfirming && page->m_cropDiscardThrough == discardThrough
+    auto finishGate = std::make_shared<CropRetryGate>([page=QPointer<PrototypePage>(this),requested] {
+        return page && page->m_panel && page->m_cropConfirming
+            && page->m_cropPreviewGeneration == requested.generation
             && !page->m_panel->GetContext().workflow.GetIsClosing();
     });
     auto tryFinish = std::make_shared<std::function<void()>>();
-    auto refreshTries = std::make_shared<int>(0);
-    *tryFinish = [this, finishGate, tryFinish, refreshTries] {
+    m_cropRetryCallbacks[2] = tryFinish;
+    *tryFinish = [this, finishGate, weakRetry=std::weak_ptr{tryFinish}] {
         if (!finishGate->isCurrent()) return;
-        if (!m_cropPreviewReady) {
-            // 确认等待期间参数/换源刷新会清掉预览态（InvalidateCropStage）。若在这里
-            // 静默返回，确认链中断且 crop-build 永久不可用；重新预览后继续确认。
-            if (*refreshTries < 3) {
-                ++(*refreshTries);
-                if (!m_cropPreviewing) SendCropPreview();
-                ScheduleCropRetry(this, m_panel, finishGate, tryFinish, [this](qint64 waitedMs) {
-                    SetStatus(QString("确认期间预览已刷新，正在重新预览…（已等 %1 分钟）").arg(waitedMs / 60000), false);
-                });
-                return;
-            }
-            // 多次重预览仍不可用：显式失败，不留“无提示的永久禁用”。
-            m_cropConfirming = false;
-            UpdateFooterState();
-            SetStatus("裁切预览在确认期间失效，已停止自动确认；请重新预览后再提交。", true);
-            return;
-        }
+        const auto tryFinish = weakRetry.lock();
+        if (!tryFinish) return;
         m_panel->SendAction("FinishEditing", {}, [this, finishGate, tryFinish](const QString& status, const QJsonObject& result) {
             if (!finishGate->isCurrent()) return;
             std::cout<<"CROP confirm finish status="<<status.toStdString()
@@ -4566,8 +4589,11 @@ void PrototypePage::SendCropConfirm()
             // 按指数退避重试，直到工作流空闲或发布成功；无进展超过阈值才判超时。
             auto buildGate = std::make_shared<CropRetryGate>(finishGate->isCurrent);
             auto tryBuild = std::make_shared<std::function<void()>>();
-            *tryBuild = [this, buildGate, tryBuild] {
+            m_cropRetryCallbacks[3] = tryBuild;
+            *tryBuild = [this, buildGate, weakRetry=std::weak_ptr{tryBuild}] {
                 if (!buildGate->isCurrent()) return;
+                const auto tryBuild = weakRetry.lock();
+                if (!tryBuild) return;
                 try {
                     // 使用页面收集的参数：crop-region 等只绑定在 BuildResult 的字段必须经
                     // Collect 叠加到面板默认值（nodeId）上，不能直接读面板参数。
@@ -4632,6 +4658,21 @@ void PrototypePage::SendCropSaveRoi()
 }
 void PrototypePage::SendFooter(const ProtoFooter& button)
 {
+    if (button.id=="artifact-publish" || button.id=="artifact-discard") {
+        if (!m_panel) return;
+        m_panel->Observe();
+        const auto state=m_panel->GetObservedState();
+        if (!state["hasCandidate"].toBool() || m_panel->GetHasPending()) return;
+        auto params=m_panel->GetActionParameters(button.action);
+        if (button.action=="Commit") {
+            if (!state["isCandidateCurrent"].toBool()) return;
+            params["requestId"]=state["requestId"];
+        }
+        m_panel->SendAction(button.action,params,[page=QPointer<PrototypePage>(this)](const QString&,const QJsonObject&){
+            if (page) page->Refresh();
+        });
+        return;
+    }
     // 撤销：按钮初始禁用，确认过一次姿态后才可用；阻止逻辑放在前置原因检查之前。
     if (button.id == "pose-undo") {
         if (!m_poseHasUndo) { SetStatus("当前没有可撤销的姿态调整。", true); return; }
@@ -6239,7 +6280,7 @@ void PrototypePage::OpenRoiTargetForEdit(QString ref)
 }
 void PrototypePage::SyncRoiEditTarget()
 {
-    if (!m_panel || m_spec.id != "roi" || m_roiSessionDeparted) return;
+    if (!m_panel || m_spec.id != "roi" || m_roiSessionDeparted || m_roiEditCommitSerial==m_roiFormSerial) return;
     // 场景树的“编辑”动作只写面板参数；发现新目标后切到编辑页签并把目标带回字段。
     const auto panelRef = m_panel->GetActionParameters("Edit").value("roi").toString().trimmed();
     if (!panelRef.isEmpty() && panelRef != m_roiEditPanelSeen && panelRef != m_roiEditTarget) {
@@ -6270,6 +6311,7 @@ void PrototypePage::SyncRoiEditTarget()
         return;
     }
     if (ref != m_roiEditTarget) {
+        if (!m_roiEditTarget.isEmpty() && !SameRoiEntity(ref,m_roiEditTarget)) BeginRoiDraftIntent();
         m_roiEditTarget = ref;
         m_roiEditActive = false;
         m_roiEditRequested = false;
@@ -6356,8 +6398,12 @@ void PrototypePage::SendRoiEdit(const QString& ref)
 }
 void PrototypePage::SaveRoiEdit()
 {
-    if (!m_panel) return;
-    if (RoiFieldRef("roi-edit-target").isEmpty()) { SetStatus("先选择要编辑的 ROI。", true); return; }
+    if (!m_panel || m_roiEditCommitSerial==m_roiFormSerial) return;
+    const auto selected=RoiFieldRef("roi-edit-target");
+    if (selected.isEmpty() || selected!=m_roiEditTarget) {
+        SetStatus(QStringLiteral("请确认显示的 ROI 与当前编辑目标一致。"), true);
+        return;
+    }
     if (!m_roiEditActive) {
         SetStatus(m_roiEditRequested ? QStringLiteral("正在打开所选 ROI 的编辑会话，请稍候。")
             : QStringLiteral("所选 ROI 的编辑会话不可用，请重新选择。"), true);
@@ -6367,8 +6413,12 @@ void PrototypePage::SaveRoiEdit()
         // 工具草稿只提交草稿本身，不再按表单重建图元（表单的数组长度可能与当前形状不匹配）。
         const auto serial=BeginRoiDraftIntent();
         const auto target=m_roiEditTarget;
+        m_roiEditCommitSerial=serial;
+        UpdateFooterState();
         m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}}, [this,serial,target](const QString& commitStatus, const QJsonObject& commitResult) {
-            if(!IsRoiDraftIntentCurrent(serial) || target!=m_roiEditTarget)return;
+            if(m_roiEditCommitSerial==serial)m_roiEditCommitSerial.reset();
+            if(!IsRoiDraftIntentCurrent(serial))return;
+            if(!m_roiEditTarget.isEmpty() && !SameRoiEntity(target,m_roiEditTarget))return;
             if (commitStatus != "Succeeded" && commitStatus != "SucceededWithDisplayFailure") {
                 const auto message = commitResult.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(commitResult.value("error").toInt()) : message, true);
@@ -6378,6 +6428,7 @@ void PrototypePage::SaveRoiEdit()
                 return;
             }
             const auto roi = commitResult.value("roi").toString();
+            if (roi.isEmpty() || !SameRoiEntity(target,roi)) return;
             std::cout << "ROI_EDIT_COMMIT roi=" << roi.toStdString() << '\n';
             ClearRoiPageDraftState();
             if (!roi.isEmpty()) {
@@ -6400,7 +6451,10 @@ void PrototypePage::SaveRoiEdit()
     };
     if(!FlushRoiDraftFields())return;
     try { commitDraft(); }
-    catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
+    catch (const std::exception& error) {
+        m_roiEditCommitSerial.reset();
+        SetStatus(QString::fromUtf8(error.what()), true);
+    }
 }
 void PrototypePage::SetRoiSelection(const QString& name, const QString& ref, int count)
 {
@@ -6453,7 +6507,7 @@ void PrototypePage::SyncRoiTargetRow()
     };
     setButton(m_roiTargetEdit, single);
     setButton(m_roiTargetDerive, single);
-    if (!single) {
+    if (!single && m_roiEditCommitSerial!=m_roiFormSerial) {
         // 多选/空选不得保留上一轮的单目标编辑会话，避免误更新 primary。
         m_roiEditTarget.clear();
         m_roiEditActive = false;
@@ -7100,10 +7154,11 @@ void PrototypePage::SaveRoiDraft()
             ? m_roiCreationAttempt : std::shared_ptr<RoiCreationAttempt>{};
         // 每次提交开启新的表单代际：旧请求的晚回调只能结算编号，不得改本代际页面状态。
         const quint64 formSerial = ++m_roiFormSerial;
+        const auto brushTool = m_roiTool=="DrawBrush2D" || m_roiTool=="DrawBrush3D" ? m_roiTool : QString();
         m_roiCreationAttempt.reset();
         QPointer<PrototypePage> self(this);
         m_panel->SendAction("Commit", QJsonObject{{"__draftOnly", true}},
-            [self, attempt, formSerial](const QString& status, const QJsonObject& result) {
+            [self, attempt, formSerial, brushTool](const QString& status, const QJsonObject& result) {
                 if (!self) return;
                 if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
                     if (!self->SettleRoiCreationName(attempt, formSerial, false, result.value("roi").toString())) return;
@@ -7114,6 +7169,11 @@ void PrototypePage::SaveRoiDraft()
                 if (!self->SettleRoiCreationName(attempt, formSerial, true, result.value("roi").toString())) return;
                 self->ClearRoiPageDraftState();
                 self->m_roiEditSettled = true;
+                if (!brushTool.isEmpty()) {
+                    self->m_roiTool.clear();
+                    self->m_values.insert("roi-tool", brushTool);
+                    self->SyncRoiModeFieldButton("roi-tool", brushTool);
+                }
                 self->Refresh();
                 self->UpdateFooterState();
             });
@@ -7268,7 +7328,9 @@ bool PrototypePage::IsPageActionEnabled(const QString& id) const
         const bool creating = m_values.value("roi-task").toString("create") == "create";
         return !m_roiShapePending && (!creating || m_roiToolDraft || !m_values.value("roi-shape").toString().isEmpty());
     }
-    if (id == "roi-save-edit") return !RoiFieldRef("roi-edit-target").isEmpty() && m_roiEditActive;
+    if (id == "roi-save-edit") return !m_roiEditTarget.isEmpty()
+        && RoiFieldRef("roi-edit-target")==m_roiEditTarget && m_roiEditActive
+        && m_roiEditCommitSerial!=m_roiFormSerial;
     if (id == "roi-run") return !m_roiOperationPending;
     if (id == "crop-confirm")
         return CropInputsReady() && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming;
@@ -8346,7 +8408,8 @@ void PrototypePage::SyncCropPreviewState(const QJsonObject& state)
         m_cropWaitingForDisplay = false;
         ScheduleCropPreview();
     }
-    if (!m_cropDraft || m_cropPreviewing || m_cropDiscarding || m_cropConfirming
+    if (!m_cropDraft || m_cropDraft->generation != m_cropPreviewGeneration
+        || m_cropPreviewing || m_cropDiscarding || m_cropConfirming
         || (m_cropAutoTimer && m_cropAutoTimer->isActive()) || state["isBusy"].toBool()
         || state["appliedHead"] != state["renderedHead"]
         || state["appliedPageDraftAnchor"].toString() != m_cropDraft->node) return;
@@ -8864,6 +8927,7 @@ void PrototypePage::Refresh()
     // 裁切形状/ROI 档位等可见性依赖当前值；观察刷新后统一重新求值一次。
     // ROI 的 ApplyRoiTier 只在本页生效，其它页面无副作用。
     UpdateConditions();
+    if (m_spec.id=="artifact") UpdateFooterState();
     // 场景树/外部步骤可能只写了后端参数；页面观察时把编辑目标同步成后端会话。
     QueueRoiSync();
     // 统一联动由 HostFieldSync::Refresh 统一执行（观察完成后按映射回填）。

@@ -433,6 +433,12 @@ ProtoPageSpec BuildArtifactSpec()
     // 环中心留空时后端按数据截面中心自动估计，不作为必填门禁。
     run.tooltip = "参数须为有限数值；环中心留空时按数据截面中心自动估计。";
     run.when = WhenAny("artifact-methods", {"ring", "smooth"});
+    auto& publish = AddFooter(spec.footer, "artifact-publish", "发布校正结果", false);
+    publish.action = "Commit";
+    publish.business = false;
+    auto& discard = AddFooter(spec.footer, "artifact-discard", "丢弃校正候选", false);
+    discard.action = "Discard";
+    discard.business = false;
     // 整数类控件：体素索引、迭代次数、分块深度不带小数。
     IntegerValue(groups, "artifact-index");
     IntegerValue(groups, "artifact-index-v");

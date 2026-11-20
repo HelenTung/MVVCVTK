@@ -2039,7 +2039,9 @@ bool HostViewRuntimeRegistry::Impl::StartStandaloneView() const
         return false;
     }
     const auto* view = GetStandaloneStartView();
-    return !view || (view->context && view->context->Start());
+    if (!view) return true;
+    const auto context = view->context;
+    return context && context->Start();
 }
 
 std::shared_ptr<AppTaskExecutor>

@@ -934,6 +934,7 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
     for (auto& outputDraft:transaction.outputs) outputDraft.lifetimeScope=m_buildRecord->scopeId;
     auto records=m_bridge->GetHistory(0,1).results;
     const auto parentOutput = m_bridge->GetParentOutput(m_buildRecord->nodeId);
+    if (parentOutput) transaction.outputs.back().inputs.push_back({"crop-parent-output",*parentOutput});
     bool hasBuilding=false;
     for (auto& record:records) {
         if (record.resultId==m_buildRecord->resultId && record.status==CropResultStatus::Building) {

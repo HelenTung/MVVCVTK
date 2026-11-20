@@ -88,7 +88,7 @@ public:
         const CropInputSnapshot& right);
 
     static CropMaterializationCandidate GetRoiResult(
-        const CropInputSnapshot& input, RoiReadSnapshot roi,
+        const CropInputSnapshot& input, const CropBuildParams& params, RoiReadSnapshot roi,
         const std::function<bool()>& getStopRequested);
 
     static CropMaterializationCandidate GetResult(

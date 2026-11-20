@@ -58,7 +58,7 @@ public:
 protected:
     void mousePressEvent(QMouseEvent* event) override {
         auto* item = itemAt(event->pos());
-        if (item && IsCheckboxHit(item, event->pos())) {
+        if (event->button() == Qt::LeftButton && item && IsCheckboxHit(item, event->pos())) {
             // 与 itemChanged 的显隐路径共用：不调用基类，避免 Qt 先改选中。
             m_checkboxPress = true;
             item->setCheckState(0, item->checkState(0) == Qt::Checked
@@ -66,11 +66,11 @@ protected:
             event->accept();
             return;
         }
-        m_checkboxPress = false;
+        if (event->button() == Qt::LeftButton) m_checkboxPress = false;
         QTreeWidget::mousePressEvent(event);
     }
     void mouseReleaseEvent(QMouseEvent* event) override {
-        if (m_checkboxPress) { m_checkboxPress = false; event->accept(); return; }
+        if (m_checkboxPress && event->button() == Qt::LeftButton) { m_checkboxPress = false; event->accept(); return; }
         QTreeWidget::mouseReleaseEvent(event);
     }
     void dropEvent(QDropEvent* event) override {
@@ -97,11 +97,18 @@ QJsonObject Category(const QString& title)
 QJsonObject GroupNode(const QString& name,const QJsonArray& leaves)
 {
     bool known=!leaves.isEmpty();
-    for(const auto value:leaves)if(!value.toObject()["isVisible"].isBool())known=false;
+    int visible=0;
+    for(const auto value:leaves){
+        const auto state=value.toObject()["isVisible"];
+        if(!state.isBool())known=false;
+        else if(state.toBool())++visible;
+    }
     // 未知显隐不能显示成“未勾选”，否则会把未知状态说成隐藏。
     // 图册把分组计数放在右侧第二列，标题只留组名；分组的勾选状态由子项实时汇总。
     return {{"id","roi-group:"+name},{"title",name},{"kind","group"},{"count",leaves.size()},
-        {"isVisible",known?QJsonValue(true):QJsonValue()},{"children",leaves}};
+        {"isVisible",known?QJsonValue(visible==leaves.size()):QJsonValue()},
+        {"checkState",visible==0?int(Qt::Unchecked):visible==leaves.size()?int(Qt::Checked):int(Qt::PartiallyChecked)},
+        {"children",leaves}};
 }
 void Append(QJsonObject& node,const QJsonObject& child)
 {
@@ -909,7 +916,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     {"SetMetadata",QJsonObject{{"roi",ref},{"name",roi["name"]},{"group",roi["group"]},{"description",roi["description"]},{"isArchived",roi["isArchived"]}}},
                     {"Remove",QJsonObject{{"roi",ref}}},
                     {"OpenCrop",QJsonObject{{"roi",ref}}},{"OpenGap",QJsonObject{{"roi",ref}}}}}};
-            if(actions.contains("Visibility"))leaf["isVisible"]=true;
+            if(actions.contains("Visibility"))leaf["isVisible"]=roi["isVisible"];
             const auto group=roi["group"].toString().trimmed();
             if(group.isEmpty())AppendToCategory(root,"ROI",leaf);
             else{
@@ -984,12 +991,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool reference=id.startsWith("alignment-reference:") || id.startsWith("alignment-recipe:");
             const bool surface=id.startsWith("surface:");
             const bool result=id.startsWith("wall-result:") || id.startsWith("gap-result:") || id.startsWith("alignment-result:");
-            const bool candidate=id.startsWith("artifact-candidate:") || id.startsWith("edit-preview:");
             const bool part=id.startsWith("part:");
             const bool partGroup=id.startsWith("part-batch:") || id=="parts-unbatched";
             // 真实裁切结果节点只在 catalog 有已发布结果时出现；无产出不预建裁切目录。
             const bool cropOutput=id.startsWith("crop-output:");
-            if(!reference && !surface && !result && !candidate && !part && !partGroup && !cropOutput) continue;
+            if(!reference && !surface && !result && !part && !partGroup && !cropOutput) continue;
             if(cropOutput){
                 const auto ref=id.mid(QStringLiteral("crop-output:").size());
                 if(ref.isEmpty()) continue;
@@ -1000,6 +1006,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 cropResultKeys.insert(key);
                 if (const auto data = graphByCropKey.value(key); !data.isEmpty()) {
                     node["isVolume"] = data["isVolume"];
+                    node["parentOutput"] = data["parentOutput"];
                     auto actions = node["actions"].toArray();
                     auto patches = node["patches"].toObject();
                     QJsonArray dataActions{"GraphInfo", data["isRetained"].toBool() ? "ReleaseResult" : "KeepResult", "UnloadResult"};
@@ -1180,15 +1187,23 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         m_treeStatus->hide();
     if(groups==m_objects) return;
     m_objects=groups;
+    const auto rowKey=[](const QJsonObject& node) {
+        if (node["kind"]!="roi") return NodeTreeKey(node);
+        auto entity=node;
+        const auto ref=node["ref"].toString();
+        entity["id"]="roi:"+ref.left(ref.lastIndexOf(':'));
+        return NodeTreeKey(entity);
+    };
     const auto selectedKey=m_tree->currentItem()
-        ? NodeTreeKey(m_tree->currentItem()->data(0,Qt::UserRole).toJsonObject()) : QString();
+        ? rowKey(m_tree->currentItem()->data(0,Qt::UserRole).toJsonObject()) : QString();
+    bool hasSelectedRow=false;
     const auto scroll=m_tree->verticalScrollBar()->value(); const QSignalBlocker blocker(m_tree);
     // 差量协调保留原有行、选择和折叠；目录刷新不执行任何业务。
     const std::function<void(QTreeWidgetItem*,const QJsonArray&)> reconcile=[&](QTreeWidgetItem* parent,const QJsonArray& nodes) {
         QMap<QString,QTreeWidgetItem*> old;
-        for(int i=0;i<parent->childCount();++i) old[NodeTreeKey(parent->child(i)->data(0,Qt::UserRole).toJsonObject())]=parent->child(i);
+        for(int i=0;i<parent->childCount();++i) old[rowKey(parent->child(i)->data(0,Qt::UserRole).toJsonObject())]=parent->child(i);
         for(int i=0;i<nodes.size();++i) {
-            const auto node=nodes[i].toObject(); auto* item=old.take(NodeTreeKey(node)); const bool created=!item;
+            const auto node=nodes[i].toObject(); auto* item=old.take(rowKey(node)); const bool created=!item;
             if(created){item=new QTreeWidgetItem;parent->insertChild(i,item);
                 // 批次默认收起：成员多时仍能一眼看到各批次节点与件数。
                 // 每源分类按原型：ROI 展开，其余算法父节点收起；根与组展开。
@@ -1247,15 +1262,18 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 for(auto* ancestor=item->parent();ancestor;ancestor=ancestor->parent())
                     ancestor->setExpanded(true);
             }
-            if(NodeTreeKey(node)==selectedKey)m_tree->setCurrentItem(item);
+            if(rowKey(node)==selectedKey){
+                m_tree->setCurrentItem(item);
+                hasSelectedRow=true;
+            }
         }
         for(auto* item:old) delete item;
     };
     reconcile(m_tree->invisibleRootItem(),groups);m_tree->verticalScrollBar()->setValue(scroll);FilterObjects();
     // 结果被删除后不保留悬空选择；节点仍在时由 reconcile 原位恢复。
-    if(!selectedKey.isEmpty()){
-        QJsonObject found;
-        if(!FindNodeByKey(groups,selectedKey,found)){m_tree->clearSelection();m_tree->setCurrentItem(nullptr);}
+    if(!selectedKey.isEmpty() && !hasSelectedRow){
+        m_tree->clearSelection();
+        m_tree->setCurrentItem(nullptr);
     }
     // 刷新后同步通用选择上下文/页脚；冻结的 onSelection 仍只发 ROI 叶。
     UpdateSelectionSummary();

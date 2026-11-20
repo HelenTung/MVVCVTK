@@ -14,7 +14,9 @@ class QTabWidget;
 class QTableWidget;
 class QPushButton;
 class QLabel;
+#include <QHash>
 class QTreeWidget;
+class QTreeWidgetItem;
 class QTableView;
 class QLineEdit;
 class QCheckBox;
@@ -89,6 +91,7 @@ private:
     void ContinueTask();
     QMap<QString, QJsonObject> m_records;
     QMap<QString, ReportDocument> m_documents;
+    QHash<QString, QTreeWidgetItem*> m_reportItems;
     QMap<QString, QJsonObject> m_pendingReports;
     QMap<QString, QString> m_failedReports;
     QSet<QString> m_completedOperations, m_removedReports;

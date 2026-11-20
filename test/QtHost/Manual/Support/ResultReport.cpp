@@ -476,9 +476,11 @@ void ResultReport::AddReport(ReportDocument doc,bool select)
     QTreeWidgetItem* group=nullptr;
     for(int i=0;i<m_reports->topLevelItemCount();++i)if(m_reports->topLevelItem(i)->text(0)==doc.category)group=m_reports->topLevelItem(i);
     if(!group){group=new QTreeWidgetItem(m_reports,{doc.category});group->setExpanded(true);group->setHidden(true);}
-    QTreeWidgetItem* item=nullptr;
-    for(int i=0;i<group->childCount();++i)if(group->child(i)->data(0,Qt::UserRole)==doc.id)item=group->child(i);
-    if(!item)item=new QTreeWidgetItem(group);
+    auto* item=m_reportItems.value(doc.id);
+    if (!item){
+        item=new QTreeWidgetItem(group);
+        m_reportItems.insert(doc.id,item);
+    }
     item->setText(0,doc.title);item->setData(0,Qt::UserRole,doc.id);
     item->setToolTip(0,doc.description+"\n结果修订："+doc.result+"\n数据："+doc.source);
     item->setHidden(!MatchesSource(doc,m_sourceFilter)
@@ -882,9 +884,10 @@ void ResultReport::RemoveReport(QString id)
     if(id==m_baseline){m_baseline.clear();m_baselineLabel->setText("尚未选择基准");}
     if(id==m_selected.id)ClearSelection();
     m_documents.remove(id);if(id.startsWith("operation:"))m_records.remove(id.mid(10));
-    for(int i=0;i<m_reports->topLevelItemCount();++i){auto* group=m_reports->topLevelItem(i);
-        for(int j=group->childCount()-1;j>=0;--j)if(group->child(j)->data(0,Qt::UserRole).toString()==id)delete group->takeChild(j);
-        if(!group->childCount())group->setHidden(true);
+    if (auto* item=m_reportItems.take(id)){
+        auto* group=item->parent();
+        delete item;
+        if(group && !group->childCount())group->setHidden(true);
     }
     m_summary->setText("报告已移除；用户原始 CSV 和业务结果保留。");
 }

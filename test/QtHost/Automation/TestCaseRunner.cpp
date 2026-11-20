@@ -1,3 +1,5 @@
+#include "Support/ObjectBrowser.h"
+#include <QStyleOptionViewItem>
 #include <vtkScalarBarActor.h>
 #include <vtkActor2D.h>
 #include <vtkPolyDataMapper2D.h>
@@ -4188,11 +4190,65 @@ int CheckPartOpacityIntent(TestWindow& window)
     return result;
 }
 
+namespace {
+void CheckSceneCheckboxProjection()
+{
+    ObjectBrowser browser;
+    browser.resize(480,320);
+    browser.show();
+    int visibilityWrites=0;
+    browser.onAction=[&](const QString& module,const QString& action,const QJsonObject& patch){
+        if (module=="Roi" && action=="Visibility" && patch.value("isVisible").isBool()) ++visibilityWrites;
+    };
+    QJsonObject first{{"roi","first:1"},{"name","first"},{"group","group"},{"isVisible",true}};
+    const QJsonObject second{{"roi","second:1"},{"name","second"},{"group","group"},{"isVisible",false}};
+    const QJsonObject draftPart{{"id","edit-preview:1"},{"module","Part"}};
+    const QJsonObject draftArtifact{{"id","artifact-candidate:1"},{"module","Artifact"}};
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"scene tree exists");
+    const auto find=[&](const QString& id)->QTreeWidgetItem* {
+        for (QTreeWidgetItemIterator it(tree);*it;++it)
+            if ((*it)->data(0,Qt::UserRole).toJsonObject()["id"]==id) return *it;
+        return nullptr;
+    };
+    browser.SetObjects({}, {first,second}, {draftPart,draftArtifact}, "volume:1", {"Visibility"});
+    tree->expandAll();
+    QCoreApplication::processEvents();
+    auto* leaf=find("roi:first:1");
+    Check(leaf && leaf->checkState(0)==Qt::Checked && leaf->parent()->checkState(0)==Qt::PartiallyChecked,
+        "exact ROI visibility initializes the leaf and the group");
+    Check(!find("edit-preview:1") && !find("artifact-candidate:1"),"unpublished candidates are absent from the scene");
+    QStyleOptionViewItem style;
+    style.initFrom(tree);
+    style.widget=tree;
+    style.rect=tree->visualItemRect(leaf);
+    style.features|=QStyleOptionViewItem::HasCheckIndicator;
+    style.checkState=leaf->checkState(0);
+    const auto point=tree->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&style,tree).center();
+    for (const auto button:{Qt::RightButton,Qt::MiddleButton,Qt::LeftButton}) {
+        QMouseEvent press(QEvent::MouseButtonPress,point,button,button,Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease,point,button,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(tree->viewport(),&press);
+        QApplication::sendEvent(tree->viewport(),&release);
+        const bool toggles=button==Qt::LeftButton;
+        Check(visibilityWrites==(toggles?1:0) && leaf->checkState(0)==(toggles?Qt::Unchecked:Qt::Checked),
+            "only a left checkbox gesture writes ROI visibility");
+    }
+    first["isVisible"]=false;
+    const QJsonObject published{{"id","part:formal"},{"module","Part"},{"title","formal"}};
+    browser.SetObjects({}, {first,second}, {published}, "volume:1", {"Visibility"});
+    leaf=find("roi:first:1");
+    Check(leaf && leaf->checkState(0)==Qt::Unchecked && leaf->parent()->checkState(0)==Qt::Unchecked
+        && visibilityWrites==1 && find("published:formal"),
+        "refreshed, hidden ROI and the formal scene row match publication state");
+}
+}
 int CheckUiDatasetSessions(TestWindow& window)
 {
     constexpr int timeoutMs = 20000;
     int result = 0;
     try {
+        CheckSceneCheckboxProjection();
         Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
             && window.GetIsReady(), "UI dataset workbench is ready");
         QTemporaryDir files;
@@ -4272,6 +4328,36 @@ int CheckUiDatasetSessions(TestWindow& window)
         Check(Wait([&] { return datasetName() == aName && root(aName); }, timeoutMs)
             && window.GetSession().get() == original && tree->topLevelItemCount() == 1,
             "the first UI import uses the original empty session");
+#if defined(MANUAL_ROI)
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(window.GetTestFeature("roi-editing"));
+        Check(static_cast<bool>(editor),"A owns the real ROI editing feature");
+        RoiPrimitive sphere;
+        sphere.shape=RoiShape::Sphere;
+        sphere.origin={-3.,-3.,3.};
+        sphere.radius=1.;
+        RoiRequest region;
+        region.metadata.name="visible-rois-readback";
+        region.definition={window.GetSession()->GetImageDescriptor()->dataRevision,{{RoiNodeKind::Primitive,sphere}}};
+        const auto created=window.GetSession()->SetRoi(region);
+        Check(created.roi.has_value(),"A publishes a formal ROI");
+        const auto revision=created.roi->revision;
+        const auto roiNodeId="roi:"+GetRefText(revision);
+        const auto matchesVisibility=[&](bool visible) {
+            const auto host=editor->GetState().visibleRois;
+            const auto* row=FindNode(tree,roiNodeId);
+            return (std::find(host.begin(),host.end(),revision)!=host.end())==visible
+                && row && row->checkState(0)==(visible?Qt::Checked:Qt::Unchecked);
+        };
+        for (const bool visible : {true,false}) {
+            RoiEditingRequest visibility;
+            visibility.action=RoiEditingAction::ShowRoi;
+            visibility.roi=revision;
+            visibility.isVisible=visible;
+            Check(editor->SendRequest(visibility).error==RoiError::None
+                && Wait([&] { return matchesVisibility(visible); },timeoutMs),
+                "the workbench checkbox reads back the exact Host VisibleRois revision");
+        }
+#endif
         const auto importPath = [&] {
             const auto* page = window.GetPageWidgetForTest("import");
             const auto* field = page ? page->findChild<QLineEdit*>("import-file") : nullptr;
@@ -4364,6 +4450,10 @@ int CheckUiDatasetSessions(TestWindow& window)
         cameraA->GetPosition(restored.data());
         Check(restored == poseA && root(bName), "A retains its camera and parked B remains in the tree");
         Check(importPath() == aPath, "A restores its own accepted import file");
+#if defined(MANUAL_ROI)
+        Check(Wait([&] { return matchesVisibility(false); },timeoutMs),
+            "A restores its hidden ROI checkbox after switching back from B");
+#endif
         menuAction(bName, QStringLiteral("设为工作输入"), false);
         Check(Wait([&] { return displayModeSelected(true); }, timeoutMs),
             "B retains its own volume highlight after returning from A's isosurface");

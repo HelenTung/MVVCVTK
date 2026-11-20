@@ -60,7 +60,9 @@ void MeshCrop(){Fixture f;const DataRevisionRef source{f.store.CreateDataEntityI
     const auto graph=f.store.GetDataGraph();CropInputSnapshot input;input.graph=graph;input.data=f.store.GetData(graph,source);
     const auto prepared=DataInternal::VtkPreparedDataView::BuildDataView(payload);input.mesh=std::make_shared<const VtkSurfaceMeshView>(VtkSurfaceMeshView{input.data,prepared->mesh->mesh});input.inputModelBounds={.5,6,.5,6,2,2};
     const auto roi=RoiEvaluator::GetRoi(graph,created.roi->revision,source).roi;
-    const auto result=CropAlgorithm::GetRoiResult(input,roi,{});const auto output=std::dynamic_pointer_cast<const SurfaceMeshPayload>(result.outputPayload);
+    CropBuildParams params;
+    params.availableRamBytes=128*1024*1024;
+    const auto result=CropAlgorithm::GetRoiResult(input,params,roi,{});const auto output=std::dynamic_pointer_cast<const SurfaceMeshPayload>(result.outputPayload);
     Require(result.isSucceeded && output && output->GetCoordinateFrame()=="RAS" && result.meshTriangleCount>0 && result.meshErrorBound>0,"generic mesh crop missed ROI wholly inside a parent triangle");
     const auto& points=output->GetPointValues();const auto& attributes=output->GetPointFields();Require(attributes.size()==3,"mesh crop lost point attributes");
     const auto& cells=output->GetCellFields();Require(cells.size()==2,"mesh crop lost cell attributes");

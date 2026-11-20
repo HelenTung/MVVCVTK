@@ -1136,7 +1136,10 @@ void StdViewContext::OnVTKEvent(
     // Session 为每个 View 安装唯一 frame handler。存在该 handler 时，
     // Timer 不再进入单 View TimeUpdateHandler，避免同一心跳重复 apply/render。
     if (eventId == vtkCommand::TimerEvent && m_timerHandler) {
-        try { m_timerHandler(); }
+        try {
+            const auto handler = m_timerHandler;
+            handler();
+        }
         catch (...) {}
         return;
     }
