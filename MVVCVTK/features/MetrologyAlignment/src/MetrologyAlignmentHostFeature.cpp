@@ -13,9 +13,11 @@
 #include "AlignmentReport.h"
 #include "AlignmentVoxelVolumeData.h"
 #include "AlignmentModelPose.h"
+#include "MetrologyHostDiagnostics.h"
 #include "AlignmentSceneDisplay.h"
 #include "Render/Contracts/OverlayService.h"
 #include <vtkPolyData.h>
+#include <atomic>
 #include <limits>
 #include <filesystem>
 #include <set>
@@ -24,6 +26,10 @@
 #include <utility>
 
 namespace {
+// Each feature constructor binds the same accessor before returning to the caller.
+using SceneBytesReader = std::size_t (*)(const MetrologyAlignmentHostFeature&);
+std::atomic<SceneBytesReader> sceneBytesReader{nullptr};
+
 void NotifyOwner(const std::weak_ptr<FeatureHostControl>& weakHost) noexcept {
     try { if (const auto host = weakHost.lock()) (void)host->SendWorkAvailable(); }
     catch (...) {}
@@ -124,7 +130,7 @@ class MetrologyAlignmentHostFeature::Impl final {
             return true;
         if (!GetIsOwner() || m_isCommitting)
             return false;
-        m_state.isStopping = true;
+        m_isStopping = true;
         if(m_modelPose.GetPending()) {
             (void)m_modelPose.Cancel();OnHostTick();
             if(!m_state.isAttached)return true;
@@ -152,7 +158,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         m_modelPose.Clear();
         m_dirty.reset();
         m_state.isAttached = false;
-        m_state.isStopping = false;
+        m_isStopping = false;
         m_state.isCurrent = false;
         return true;
     }
@@ -160,12 +166,15 @@ class MetrologyAlignmentHostFeature::Impl final {
         if(!GetIsOwner() || !m_data || !AlignmentDeviationDataStore::GetResult(m_data->GetDataGraph(),ref))return {};
         return m_deviationDisplay.GetSaved(ref);
     }
+    std::size_t GetSceneWorkingBytes() const {
+        return GetIsOwner() ? m_sceneDisplay.GetWorkingBytes() : 0;
+    }
     AlignmentState GetState() const {
         if (!GetIsOwner())
             return {};
         auto state = m_state;
         if(m_data)state.modelPose=m_modelPose.GetState(m_data->GetDataGraph());
-        state.sceneDisplay=m_sceneDisplay.GetRequest();state.sceneWorkingBytes=m_sceneDisplay.GetWorkingBytes();
+        state.sceneDisplay=m_sceneDisplay.GetRequest();
         state.isSceneDisplayReady=m_data && m_sceneDisplay.GetReady(m_data->GetDataGraph());
         state.deviationDisplay = m_deviationDisplay.GetRequest();
         state.deviationDisplayRange=m_deviationDisplay.GetRange();
@@ -301,7 +310,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         return value;
     }
     AlignmentAdmission SendRequest(AlignmentRequest request, AlignmentCallback callback) {
-        if (!GetIsOwner() || !m_state.isAttached || m_state.isStopping)
+        if (!GetIsOwner() || !m_state.isAttached || m_isStopping)
             return {AlignmentAdmissionStatus::Unavailable, 0};
         if (m_isCommitting)
             return {AlignmentAdmissionStatus::Busy, 0};
@@ -623,7 +632,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         if (task->isStale ||
             !AlignmentData::GetExpectationsCurrent(m_data->GetDataGraph(), task->expectations))
             result.status = AlignmentStatus::Stale;
-        else if (task->work.cancelled->load() || m_state.isStopping)
+        else if (task->work.cancelled->load() || m_isStopping)
             result.status = AlignmentStatus::Cancelled;
         else if(task->volumeContext) {
             if(result.status==AlignmentStatus::FullyDetermined)SetVoxelVolume(*task,result);
@@ -1026,6 +1035,7 @@ class MetrologyAlignmentHostFeature::Impl final {
     }
     AlignmentConfig m_config;
     AlignmentState m_state;
+    bool m_isStopping = false;
     std::thread::id m_owner;
     std::shared_ptr<TrustedDataPort> m_data;
     FeatureInternal::ResultScopes m_resultScopes;
@@ -1044,7 +1054,14 @@ class MetrologyAlignmentHostFeature::Impl final {
 };
 
 MetrologyAlignmentHostFeature::MetrologyAlignmentHostFeature(AlignmentConfig config)
-    : m_impl(std::make_unique<Impl>(std::move(config))) {}
+    : m_impl(std::make_unique<Impl>(std::move(config))) {
+    sceneBytesReader.store([](const MetrologyAlignmentHostFeature& feature) {
+        return feature.m_impl->GetSceneWorkingBytes();
+    }, std::memory_order_relaxed);
+}
+std::size_t MetrologyInternal::GetSceneWorkingBytes(const MetrologyAlignmentHostFeature& feature) {
+    return sceneBytesReader.load(std::memory_order_relaxed)(feature);
+}
 MetrologyAlignmentHostFeature::~MetrologyAlignmentHostFeature() noexcept = default;
 std::string_view MetrologyAlignmentHostFeature::GetFeatureId() const noexcept {
     return "metrology-alignment";

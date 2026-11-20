@@ -1,5 +1,5 @@
 #pragma once
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Interaction/InputBindings.h"
 #include <functional>
 #include <memory>

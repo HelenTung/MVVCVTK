@@ -14,6 +14,8 @@
 
 class vtkPolyData;
 
+namespace CropInternal { class HostFeatureImpl; }
+
 enum class CropHostAction {
     None,
     Start,
@@ -154,7 +156,7 @@ public:
     bool DetachHost() override;
     bool OnHostTick() override;
 
-    // SaveRoi 的已接纳请求同步完成 callback；BuildResult 沿用 owner tick 完成。
+    // SaveRoi 的已接纳请求同步回调。BuildResult 在 owner thread 完成后回调。
     bool SendRequest(
         CropHostRequest request,
         CropBuildCallback onComplete = nullptr);
@@ -179,7 +181,5 @@ public:
     CropPruneImpact GetPruneImpact(CropDocumentId documentId,const CropPruneRequest& request) const;
 
 private:
-    friend class CropHostTestAccess;
-    class Impl;
-    std::unique_ptr<Impl> m_impl;
+    std::unique_ptr<CropInternal::HostFeatureImpl> m_impl;
 };

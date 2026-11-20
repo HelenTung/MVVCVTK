@@ -49,7 +49,13 @@ foreach(spec IN ITEMS "CROP;OrthogonalCrop;Crop" "GAP;GapAnalysis;Gap" "PART;Par
         target_link_libraries(qt_feature_test_support PUBLIC MVVCVTK::${feature})
         target_compile_definitions(qt_feature_test_support PUBLIC MANUAL_${key})
         target_sources(qt_feature_test_support PRIVATE Modules/${module}Test.cpp)
-        if(key STREQUAL "PART")
+        if(key STREQUAL "CROP")
+            target_include_directories(qt_feature_test_support PRIVATE
+                "${PROJECT_SOURCE_DIR}/MVVCVTK/features/OrthogonalCrop/include")
+        elseif(key STREQUAL "GAP")
+            target_include_directories(qt_feature_test_support PRIVATE
+                "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/src/Host")
+        elseif(key STREQUAL "PART")
             target_sources(qt_feature_test_support PRIVATE Modules/PartInput.cpp Modules/PartEditTest.cpp)
         elseif(key STREQUAL "ALIGNMENT")
             target_sources(qt_feature_test_support PRIVATE Modules/AlignmentInput.cpp Modules/AlignmentInspection.cpp

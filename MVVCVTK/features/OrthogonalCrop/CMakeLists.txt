@@ -3,6 +3,7 @@ set(MVVCVTK_CROP_SOURCES
     include/Algorithms/CropGeometry.h
     include/Algorithms/CropMeshAlgorithm.h
     include/Algorithms/CropMeshExact.h
+    include/Internal/CropPipelineTypes.h
     include/Interaction/CropHistory.h
     include/Interaction/CropHistoryQueue.h
     include/Interaction/CropCurveWidget.h
@@ -58,7 +59,6 @@ BuildSourceHeaders(
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${MVVCVTK_CROP_SOURCE_API_INCLUDE_DIR}"
     ${MVVCVTK_CROP_API_HEADERS}
-    include/Interaction/CropPreviewInternal.h
 )
 
 add_library(orthogonal_crop STATIC)

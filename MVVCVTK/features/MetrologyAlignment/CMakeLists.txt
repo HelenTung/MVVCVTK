@@ -66,7 +66,8 @@ target_sources(metrology_alignment
         src/AlignmentVoxelVolume.h src/AlignmentVoxelVolume.cpp
         src/AlignmentVoxelVolumeData.h src/AlignmentVoxelVolumeData.cpp
         src/MetrologyReportWriter.cpp
-        src/MetrologyReportFile.cpp
+        src/MetrologyReportFileInternal.h src/MetrologyReportFile.cpp
+        src/MetrologyHostDiagnostics.h
         src/AlignmentData.h src/AlignmentData.cpp
         src/AlignmentOverlay.h src/AlignmentOverlay.cpp
         src/MetrologyAlignmentHostFeature.cpp)

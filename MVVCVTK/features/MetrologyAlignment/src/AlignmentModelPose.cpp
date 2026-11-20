@@ -120,9 +120,9 @@ AlignmentModelPose::Tick(const DataGraphSnapshot &graph) {
   m_state.status = status;
   m_state.isPending = false;
   m_state.isCurrent = committed && current;
-  m_state.transformRevision = host ? host->transformRevision : 0;
-  m_state.sessionGeneration = host ? host->sessionGeneration : 0;
-  m_state.bindingRevision = host ? host->bindingRevision : 0;
+  m_transformRevision = host ? host->transformRevision : 0;
+  m_sessionGeneration = host ? host->sessionGeneration : 0;
+  m_bindingRevision = host ? host->bindingRevision : 0;
   AlignmentResult value;
   value.requestId = pending.id;
   value.result = m_state.alignmentResult;
@@ -137,9 +137,9 @@ AlignmentModelPose::GetState(const DataGraphSnapshot &graph) const {
   const auto host = m_port ? m_port->GetTransformState() : std::nullopt;
   state.isCurrent = state.isCurrent && GetCurrent(graph) && host &&
                     host->dataRevision == state.displayedData &&
-                    host->sessionGeneration == state.sessionGeneration &&
-                    host->bindingRevision == state.bindingRevision &&
-                    host->transformRevision == state.transformRevision &&
+                    host->sessionGeneration == m_sessionGeneration &&
+                    host->bindingRevision == m_bindingRevision &&
+                    host->transformRevision == m_transformRevision &&
                     host->modelToWorld == state.modelToWorld &&
                     !host->editToken;
   return state;

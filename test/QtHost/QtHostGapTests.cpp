@@ -7,6 +7,7 @@
 
 #include "Data/DataPayloads.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 
 #if defined(MVVCVTK_HAS_SURFACE_DETERMINATION)
@@ -732,7 +733,7 @@ int GetGapFailCount()
     const bool isExitKeyHandled =
         GetKeyHandled(*endpoint, 0, "Escape");
     for (int poll = 0;
-        feature->GetState().isExitPending
+        GapInternal::GetHostDiagnostics(*feature).isExitPending
             && poll < 500;
         ++poll) {
         SendTicks(*endpoint, 1);
@@ -741,6 +742,7 @@ int GetGapFailCount()
     }
     SendTicks(*endpoint, 1);
     const auto hotkeyExitState = feature->GetState();
+    const auto hotkeyExitDiagnostics = GapInternal::GetHostDiagnostics(*feature);
     const auto hotkeyExitPrimaryPropCount =
         endpoint->renderer->GetViewProps()->GetNumberOfItems();
     const auto hotkeyExitSlicePropCount =
@@ -797,7 +799,7 @@ int GetGapFailCount()
     checkHotkeyResult("Exit statistics preserved", hotkeyExitState.statisticsData == hotkeyStartState.statisticsData, true);
     checkHotkeyResult("Exit result set preserved", hotkeyExitState.resultSet == hotkeyStartState.resultSet, true);
     checkHotkeyResult("Exit view active", hotkeyExitState.isViewActive, false);
-    checkHotkeyResult("Exit pending", hotkeyExitState.isExitPending, false);
+    checkHotkeyResult("Exit pending", hotkeyExitDiagnostics.isExitPending, false);
     checkHotkeyResult("Exit primary props", hotkeyExitPrimaryPropCount, primaryBasePropCount);
     checkHotkeyResult("Exit slice props", hotkeyExitSlicePropCount, sliceBasePropCount);
     checkHotkeyResult("Exit primary actors", hotkeyExitPrimaryActorCount, primaryBaseActorCount);
@@ -824,6 +826,7 @@ int GetGapFailCount()
                 callbackThread = std::this_thread::get_id();
             }).status == GapAdmissionStatus::Accepted);
     const auto acceptedState = feature->GetState();
+    const auto acceptedDiagnostics = GapInternal::GetHostDiagnostics(*feature);
     const auto acceptedOperations = FeatureInternal::GetOperationStates(feature.get());
     bool hasRejectedCallback = false;
     const bool isSecondRejected =
@@ -846,7 +849,7 @@ int GetGapFailCount()
             && acceptedState.analysisState
                 != GapAnalysisState::Idle
             && acceptedState.isViewActive
-            && !acceptedState.isExitPending
+            && !acceptedDiagnostics.isExitPending
             && isSecondRejected,
         "Accepted Gap Start keeps its view when a second Start is rejected") ? 0 : 1;
     failureCount += GetCaseResult(
@@ -922,6 +925,7 @@ int GetGapFailCount()
         GetReloadReady(session, *endpoint);
     SendTicks(*endpoint, 2);
     const auto staleState = feature->GetState();
+    const auto staleDiagnostics = GapInternal::GetHostDiagnostics(*feature);
     const bool isStaleOverlayRejected =
         !(feature->SendRequest(GetGapRequest(
             GapHostAction::Overlay)).status == GapAdmissionStatus::Accepted);
@@ -931,7 +935,7 @@ int GetGapFailCount()
             && staleState.analysisState == GapAnalysisState::Stale
             && staleState.statistics.objectVoxelCount > 0
             && !staleState.isViewActive
-            && !staleState.isExitPending
+            && !staleDiagnostics.isExitPending
             && session.GetLabelMapDescriptors().empty(),
         "Primary Binding change exits the stale Gap view without deleting history") ? 0 : 1;
 
@@ -960,6 +964,7 @@ int GetGapFailCount()
         if (!isDetached) {SendTicks(*endpoint,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
     }
     const auto detachedState = pendingFeature->GetState();
+    const auto detachedDiagnostics = GapInternal::GetHostDiagnostics(*pendingFeature);
     SendTicks(*endpoint, 2);
     int detachedSendCount = 0;
     const bool isDetachedRequestRejected =
@@ -981,7 +986,7 @@ int GetGapFailCount()
                 == GapAnalysisState::Idle
             && detachedState.statistics.objectVoxelCount == 0
             && !detachedState.isViewActive
-            && !detachedState.isExitPending,
+            && !detachedDiagnostics.isExitPending,
         "Gap detach succeeds on the Session owner thread") ? 0 : 1;
     failureCount += GetCaseResult(
         pendingFeature.use_count() == pendingUseCount,

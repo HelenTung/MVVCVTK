@@ -7,7 +7,7 @@
 #include <optional>
 
 // Attach、请求、查询、Detach 和已挂接对象析构均由 owner thread 驱动。
-// 宿主须先成功 Detach 再释放对象；返回 false 表示取消仍在收口，需要重试。
+// 宿主须在 DetachHost 成功后释放对象。
 
 class MetrologyAlignmentHostFeature final
     : public HostFeature,
@@ -22,7 +22,7 @@ class MetrologyAlignmentHostFeature final
     std::string_view GetFeatureId() const noexcept override;
     FeatureDataContract GetDataContract() const override;
     bool AttachHost(const HostFeatureContext &context) override;
-    // 尚有 worker 时请求取消并返回 false；owner tick 收口后可以重试。
+    // 返回 false 时继续驱动 OnHostTick，再重试 DetachHost。
     bool DetachHost() override;
     bool OnHostTick() override;
     AlignmentAdmission SendRequest(AlignmentRequest request, AlignmentCallback onComplete = {});

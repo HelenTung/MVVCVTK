@@ -6,7 +6,7 @@
 // 说明: 管理 vtkImplicitPlaneWidget2，把 VTK 平面事件翻译为裁切模块状态回调。
 // =====================================================================
 
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Interaction/InputBindings.h"
 
 #include <array>

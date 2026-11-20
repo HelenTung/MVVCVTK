@@ -1,6 +1,6 @@
 #pragma once
 
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Render/Contracts/RenderEffect.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
 

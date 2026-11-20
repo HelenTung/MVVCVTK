@@ -382,7 +382,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         }
         // A released widget may still own a queued shader commit. Resolve
         // the whole draft only after those accepted edits have settled.
-        if (state.history.pendingRequestCount || state.history.isDragging || state.isPublishing || flow->documentStop)
+        if (state.history.hasPendingEdits || state.history.isDragging || state.isPublishing || flow->documentStop)
             return;
         flow->discard.reset();
         const auto admission = CropHostTestAccess::DiscardPreview(*feature, discard.document, discard.anchor,
@@ -576,7 +576,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             : openingPhase == CropOpeningPhase::Closing ? "Closing" : "None";
         const bool busy=flow->pending||flow->historyRequest||flow->documentStop||flow->discard
             ||(flow->opening && flow->opening->closeRequest)||state.isPublishing
-            ||state.history.pendingRequestCount||state.history.isDragging;
+            ||state.history.hasPendingEdits||state.history.isDragging;
         // 单飞/发布中/拖动只拦所有动作；视图帧就绪只约束“所见即所确认”的 FinishEditing，
         // 发布与保存基于已提交历史，不再等全部视图呈现。
         if(busy)for(const auto* action:{"Start","Previous","Next","Node","ResetPreview","FinishEditing","PruneSubtree","PruneDescendants","PruneOutsidePaths","BuildResult","SaveRoi"})disabled[action]="请等待当前操作与视图完成。";

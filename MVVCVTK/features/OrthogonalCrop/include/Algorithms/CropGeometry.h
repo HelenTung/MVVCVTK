@@ -4,6 +4,9 @@
 
 #include <optional>
 
+// active input model AABB，布局固定为 [minX, maxX, minY, maxY, minZ, maxZ]。
+using CropBoundsDouble6Array = std::array<double, 6>;
+
 struct CropFloatBounds final {
     CropPointClassification classification = CropPointClassification::PrecisionNotMet;
     std::array<std::array<double,2>,3> predicates{};

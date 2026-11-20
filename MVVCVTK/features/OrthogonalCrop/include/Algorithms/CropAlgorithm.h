@@ -1,7 +1,6 @@
 #pragma once
 
-#include "OrthogonalCropTypes.h"
-#include "Algorithms/CropGeometry.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Data/Internal/VtkPreparedDataView.h"
 
 #include <cstddef>
@@ -14,14 +13,6 @@
 #include <vtkImageData.h>
 #include <vtkPolyData.h>
 #include <vtkSmartPointer.h>
-
-// Canonical double predicates are authoritative; rgbaValues is their derived GPU encoding.
-struct CropPredicateTable final {
-    std::uint32_t schemaVersion = 1;
-    std::vector<CropGeometry> geometry;
-    std::vector<float> rgbaValues;
-    std::size_t operationCount = 0;
-};
 
 struct CropTableResult final {
     bool isSucceeded = false;

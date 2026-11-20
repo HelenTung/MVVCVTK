@@ -43,6 +43,7 @@ if(MVVCVTK_BUILD_ORTHOGONAL_CROP)
     target_include_directories(
         mvvcvtk_host_method_tests
         PRIVATE
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/OrthogonalCrop/include"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/OrthogonalCrop/include/Algorithms"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/OrthogonalCrop/include/Interaction"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/OrthogonalCrop/include/Render"
@@ -59,6 +60,7 @@ if(MVVCVTK_BUILD_GAP_ANALYSIS)
         PRIVATE
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/include/Algorithms"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/include/Services"
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/src/Host"
     )
     target_compile_definitions(
         mvvcvtk_host_method_tests
@@ -229,6 +231,8 @@ if(MVVCVTK_BUILD_GAP_ANALYSIS)
             FOLDER "MVVCVTK/test/Automation"
     )
 
+    target_include_directories(mvvcvtk_qt_gap_smoke PRIVATE
+        "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/src/Host")
     target_link_libraries(
         mvvcvtk_qt_gap_smoke
         PRIVATE

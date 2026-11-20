@@ -184,6 +184,8 @@ endif()
 
 if(MVVCVTK_BUILD_SURFACE_DETERMINATION)
     add_executable(mvvcvtk_metrology_timepoint_audit MetrologyTimepointAudit.cpp)
+    target_include_directories(mvvcvtk_metrology_timepoint_audit PRIVATE
+        "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
     target_link_libraries(mvvcvtk_metrology_timepoint_audit PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host
         MVVCVTK::SurfaceDetermination MVVCVTK::MetrologyAlignment bcrypt psapi ${MVVCVTK_VTK_TARGETS} VTK::IOXML VTK::IOImage)
     SetTargetDefaults(mvvcvtk_metrology_timepoint_audit)

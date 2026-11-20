@@ -25,6 +25,9 @@ public:
   void Clear() {
     m_port.reset();
     m_state = {};
+    m_transformRevision = 0;
+    m_sessionGeneration = 0;
+    m_bindingRevision = 0;
   }
 
 private:
@@ -39,4 +42,7 @@ private:
   std::shared_ptr<FeatureModelTransformPort> m_port;
   std::optional<Pending> m_pending;
   AlignmentModelPoseState m_state;
+  std::uint64_t m_transformRevision = 0;
+  std::uint64_t m_sessionGeneration = 0;
+  DataBindingRevision m_bindingRevision = 0;
 };

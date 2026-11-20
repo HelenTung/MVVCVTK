@@ -23,6 +23,7 @@
 #endif
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #endif
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
 #include "Host/PartSegmentationHostFeature.h"
@@ -3105,7 +3106,7 @@ int GetCropFailCount()
         (staleGapCount == 0
             || gapFeature->GetState().analysisState
                 != GapAnalysisState::Stale
-            || gapFeature->GetState().isExitPending)
+            || GapInternal::GetHostDiagnostics(*gapFeature).isExitPending)
             && poll < 3000;
         ++poll) {
         SendHostTick(*endpoint, *timerEndpoint);
@@ -3114,6 +3115,7 @@ int GetCropFailCount()
     }
     const auto staleGapState =
         gapFeature->GetState();
+    const auto staleGapDiagnostics = GapInternal::GetHostDiagnostics(*gapFeature);
     const bool hasGapCommittedFirst =
         staleGapResult.status == GapResultStatus::Succeeded
         || staleGapResult.status
@@ -3153,7 +3155,7 @@ int GetCropFailCount()
             && staleGapState.analysisState
                 == GapAnalysisState::Stale
             && !staleGapState.isViewActive
-            && !staleGapState.isExitPending
+            && !staleGapDiagnostics.isExitPending
             && hasSerializedGapOutcome
             && GetDataRevisionRefValid(publishResult.recipeRevision)
             && GetDataRevisionRefValid(publishResult.outputRevision)

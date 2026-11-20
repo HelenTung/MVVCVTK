@@ -8,7 +8,7 @@
 // 控制器只维护 widget 生命周期、bounds 和交互阶段；
 // 它不生成 request、不执行算法、不刷新 preview，让交互桥基于纯状态决定何时刷新裁切预览。
 
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Interaction/InputBindings.h"
 
 #include <array>

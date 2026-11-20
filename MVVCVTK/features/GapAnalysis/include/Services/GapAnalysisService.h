@@ -30,11 +30,11 @@ struct GapViewRequest final {
     VtkImageGridSnapshot graphInput;
     // 低层直接调用使用的可变输入；StartView 同步 DeepCopy image/mask 后才接纳 worker。
     vtkSmartPointer<vtkImageData> inputImage;
-    // 非零表示有效体素；DefX 暂无对应入口，worker 会在私有 float 副本中以有效体素最小值填充无效域。
+    // 非零表示有效体素；内核不接收掩膜，worker 会在私有 float 副本中以有效体素最小值填充无效域。
     vtkSmartPointer<vtkImageData> validityMask;
     std::map<OverlayService*,std::string> viewIds;
-    GapSurfaceConfig surface; // DefX 材料均值与等值面阈值配置快照。
-    GapVoidParams voidParams; // DefX 过滤开关与最小体积参数快照。
+    GapSurfaceConfig surface;
+    GapVoidParams voidParams;
     RoiReadSnapshot evaluationRoi, detectionRoi;
     GapRoiPolicy roiPolicy = GapRoiPolicy::WholeIfIntersects;
     bool isEvaluationOnly = false;

@@ -8,6 +8,7 @@
 #include "../TestDataPort.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
+#include "MetrologyHostDiagnostics.h"
 #include <vtkImageData.h>
 #include <vtkMatrix3x3.h>
 #include <vtkPolyData.h>
@@ -590,7 +591,7 @@ void CaptureReport(MetrologyAlignmentHostFeature &feature,TestDataPort &data,con
         MetrologyReportWriteOptions options;options.format=format;
         options.includeDeviationSamples=format==MetrologyReportFormat::Json;
         const auto begin=std::chrono::steady_clock::now();const auto written=WriteMetrologyReportFile(report,(folder/file).u8string(),options);
-        Require(written.write.status==MetrologyReportWriteStatus::Succeeded && written.isCommitted && written.remainingTemporaryPath.empty() &&
+        Require(written.write.status==MetrologyReportWriteStatus::Succeeded && written.isCommitted &&
             std::filesystem::file_size(folder/file)==written.write.bytesWritten,"Report file commit failed.");
         out<<"{\"file\":"<<Json(file)<<",\"bytes\":"<<written.write.bytesWritten<<",\"isCommitted\":true,\"elapsedMs\":"
            <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()<<'}';
@@ -656,7 +657,7 @@ void InspectionScenes(MetrologyAlignmentHostFeature &feature,TestDataPort &data,
         Require(std::filesystem::exists(folder/file) && std::filesystem::file_size(folder/file)>0,"Scene image export failed.");
         if(index)out<<',';out<<"{\"inspection\":"<<Json(Id(report->result))<<",\"item\":"<<Json(found->id)<<",\"image\":"<<Json(file)
             <<",\"selectedPixels\":"<<selectedPixels<<",\"coldRenderMs\":"<<coldMs<<",\"warmRenderMs\":"<<warmMs
-            <<",\"workingBytesEstimate\":"<<feature.GetState().sceneWorkingBytes<<",\"nativeStorageUnchanged\":true,\"sharedReport\":true,\"targetToModel\":[";
+            <<",\"workingBytesEstimate\":"<<MetrologyInternal::GetSceneWorkingBytes(feature)<<",\"nativeStorageUnchanged\":true,\"sharedReport\":true,\"targetToModel\":[";
         for(std::size_t i=0;i<16;++i){if(i)out<<',';out<<item->targetToModel[i];}out<<"],\"geometries\":[";
         for(std::size_t i=0;i<item->geometries.size();++i){if(i)out<<',';out<<item->geometries[i];}out<<"],\"regions\":[";
         for(std::size_t i=0;i<item->displayedRegions.size();++i){if(i)out<<',';const auto &region=item->displayedRegions[i];out<<"{\"geometry\":"<<region.geometry<<",\"kind\":"<<unsigned(region.kind)<<",\"sourceCount\":";

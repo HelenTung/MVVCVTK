@@ -1,4 +1,5 @@
 #include "Host/MetrologyReport.h"
+#include "MetrologyReportFileInternal.h"
 #include "AlignmentDeviationColors.h"
 #include <filesystem>
 #include <fstream>
@@ -145,13 +146,15 @@ void FileCases(const MetrologyReport &report,const std::filesystem::path &base) 
         std::filesystem::permissions(ownedTemporary,std::filesystem::perms::owner_read,std::filesystem::perm_options::replace);
         return true;
     };
-    const auto cleanupFailure=folder/"cleanup-failure.json";result=WriteMetrologyReportFile(report,cleanupFailure.u8string(),options);
+    const auto cleanupFailure=folder/"cleanup-failure.json";
+    std::string remainingTemporaryPath;
+    result=MetrologyInternal::WriteReportFile(report,cleanupFailure.u8string(),options,&remainingTemporaryPath);
     Check(result.write.status==Status::Cancelled && !result.isCommitted && !std::filesystem::exists(cleanupFailure) &&
-        !ownedTemporary.empty() && !result.remainingTemporaryPath.empty() && std::filesystem::exists(ownedTemporary) &&
-        std::filesystem::equivalent(ownedTemporary,std::filesystem::u8path(result.remainingTemporaryPath)),
+        !ownedTemporary.empty() && !remainingTemporaryPath.empty() && std::filesystem::exists(ownedTemporary) &&
+        std::filesystem::equivalent(ownedTemporary,std::filesystem::u8path(remainingTemporaryPath)),
         "cleanup failure exposes the exact owned temporary path instead of claiming cleanup succeeded");
-    std::cout<<"CleanupFailureStatus="<<static_cast<unsigned>(result.write.status)<<" CleanupPathPresent="<<!result.remainingTemporaryPath.empty()
-             <<" PathSpellingIdentical="<<(result.remainingTemporaryPath==ownedTemporary.u8string())<<'\n';
+    std::cout<<"CleanupFailureStatus="<<static_cast<unsigned>(result.write.status)<<" CleanupPathPresent="<<!remainingTemporaryPath.empty()
+             <<" PathSpellingIdentical="<<(remainingTemporaryPath==ownedTemporary.u8string())<<'\n';
     if(!ownedTemporary.empty()) {
         // 仅恢复并删除本用例独立目录内、刚刚由回调标记只读的已知临时文件。
         std::filesystem::permissions(ownedTemporary,std::filesystem::perms::owner_all,std::filesystem::perm_options::replace);

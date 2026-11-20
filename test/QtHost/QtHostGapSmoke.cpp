@@ -2,6 +2,7 @@
 #include "../VtkTestDiagnostics.h"
 #include "Host/Internal/HostTimerControl.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
 
@@ -247,7 +248,7 @@ static int Run(int argc, char* argv[])
                 && state.commitId == completedCommit
                 && state.resultSet == completedResultSet
                 && !state.isViewActive
-                && !state.isExitPending && exitCallbackCount == 1) {
+                && !GapInternal::GetHostDiagnostics(*gap).isExitPending && exitCallbackCount == 1) {
                 exitPoll.stop();
                 callbackGrace.start();
             }
@@ -373,7 +374,7 @@ static int Run(int argc, char* argv[])
                                 return;
                             }
                             const auto exitAdmission = gap->SendRequest(std::move(exit), [&](GapHostResult completed) {
-                                if (std::this_thread::get_id() != ownerThread || gap->GetState().isExitPending)
+                                if (std::this_thread::get_id() != ownerThread || GapInternal::GetHostDiagnostics(*gap).isExitPending)
                                     completed.status = GapResultStatus::Failed;
                                 exitResult = std::move(completed);
                                 ++exitCallbackCount;

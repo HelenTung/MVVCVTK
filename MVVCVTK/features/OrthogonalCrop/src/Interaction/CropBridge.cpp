@@ -387,7 +387,6 @@ private:
     CropHistoryQueue m_commands;
     // 仅为当前已应用路径的渲染缓存，不能用于查找或改写历史。
     std::vector<CropOpItem> m_activePath;
-    CropRequestId m_lastRequestId = 0;
     struct SliceDrag final {
         std::string viewId;
         SliceHandle handle;
@@ -971,7 +970,6 @@ CropEditAdmission CropBridge::Impl::SendRequest(CropEditRequest request, bool di
             m_pageDraftNodes.assign(1, result.nodeId);
             m_editNode = result.nodeId;
         }
-        m_lastRequestId=result.requestId;
         (void)SetInteraction(m_commitSource,true);
         try { if(onWorkAvailable)onWorkAvailable(); } catch(...) {}
         (void)SendNextOp();
@@ -2134,7 +2132,7 @@ CropHistoryState CropBridge::Impl::GetCropHistory() const
     CropHistoryState state;
     state.nodeCount=m_activePath.size();state.operationCount=m_tree.GetNodeCount()?m_tree.GetNodeCount()-1:0;
     state.editMode=m_removalMode;state.hasEditableOp=m_editNode!=0;state.isEditing=m_isActive;state.isDragging=m_hasDrag;
-    state.lastRequestId=m_lastRequestId;state.pendingRequestCount=m_commands.GetPendingCount();
+    state.hasPendingEdits = m_commands.GetPendingCount() != 0;
     state.documentId=m_tree.GetDocumentId();state.stateRevision=m_tree.GetRevision();
     state.requestedHead=m_tree.GetRequestedHead();state.appliedHead=m_tree.GetAppliedHead();state.renderedHead=GetRenderedHead();
     return state;

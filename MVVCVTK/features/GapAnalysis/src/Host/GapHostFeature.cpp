@@ -5,6 +5,7 @@
 #include "VtkDataResourceLease.h"
 #include "../../../common/FeatureInputReads.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include "Render/Support/AnalysisColorStyle.h"
 
 #include "App/Services/FeatureViewService.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cctype>
 #include <cstdint>
@@ -32,6 +34,10 @@
 #include <vector>
 
 namespace {
+
+// Each feature constructor binds the same accessor before returning to the caller.
+using DiagnosticsReader = GapInternal::HostDiagnostics (*)(const GapHostFeature&);
+std::atomic<DiagnosticsReader> diagnosticsReader{nullptr};
 
 constexpr std::string_view featureId = "GapAnalysis";
 constexpr std::string_view gapResultBinding =
@@ -111,6 +117,7 @@ public:
         GapHostRequest request,
         GapHostCallback onComplete);
     GapHostState GetState() const;
+    GapInternal::HostDiagnostics GetDiagnostics() const;
     std::optional<GapDisplayParams> GetDisplay(const DataRevisionRef& ref) const {
         if(!GetOwnerThread() || !m_data)return {};
         const auto graph=m_data->GetDataGraph();if(!graph.view || !graph.view->GetData(ref))return {};
@@ -863,13 +870,19 @@ GapHostState GapHostFeature::Impl::GetState() const
         state.analysisState = GapAnalysisState::Stale;
     }
     state.isViewActive = m_service->GetViewOn();
-    state.isExitPending = m_isExitPending;
     state.isOverlayVisible = m_service->GetDisplayOn();
     state.display = m_service->GetDisplayParams();
     state.displayRange=m_service->GetDisplayRange();
     const auto display=m_service->GetDisplayLoadState();state.isDisplayComplete=display.isComplete;state.hasDisplayFailure=display.hasFailure;
-    state.displayRequestedBatches=display.requested;state.displayLoadedBatches=display.loaded;state.displayMessage=display.message;
+    state.displayMessage=display.message;
     return state;
+}
+
+GapInternal::HostDiagnostics GapHostFeature::Impl::GetDiagnostics() const
+{
+    if (!m_isAttached || !m_service || !GetOwnerThread()) return {};
+    const auto display = m_service->GetDisplayLoadState();
+    return {m_isExitPending, display.requested, display.loaded};
 }
 
 std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
@@ -1489,6 +1502,13 @@ GapHostFeature::GapHostFeature(GapHostConfig config)
     : m_impl(std::make_unique<Impl>(
         std::move(config)))
 {
+    diagnosticsReader.store([](const GapHostFeature& feature) { return feature.m_impl->GetDiagnostics(); },
+        std::memory_order_relaxed);
+}
+
+GapInternal::HostDiagnostics GapInternal::GetHostDiagnostics(const GapHostFeature& feature)
+{
+    return diagnosticsReader.load(std::memory_order_relaxed)(feature);
 }
 
 GapHostFeature::~GapHostFeature() noexcept = default;

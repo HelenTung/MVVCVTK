@@ -4,6 +4,7 @@
 #include "Support/ParameterEditor.h"
 #include "Support/RoiSelection.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include <QPointer>
 #include <QMap>
 #include <limits>
@@ -275,15 +276,16 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
     };
     panel->onObserve = [panel, feature,runParameters,listRange,batchNames] {
         const auto state = feature->GetState();
+        const auto diagnostics = GapInternal::GetHostDiagnostics(*feature);
         auto summary = GetStatistics(state.statistics);
         summary["analysisState"] = static_cast<int>(state.analysisState);
-        summary["isExitPending"] = state.isExitPending;
+        summary["isExitPending"] = diagnostics.isExitPending;
         summary["isViewActive"] = state.isViewActive;
         summary["isOverlayVisible"] = state.isOverlayVisible;
         summary["isDisplayComplete"]=state.isDisplayComplete;summary["hasDisplayFailure"]=state.hasDisplayFailure;
-        summary["displayRequestedBatches"]=QString::number(state.displayRequestedBatches);summary["displayLoadedBatches"]=QString::number(state.displayLoadedBatches);
+        summary["displayRequestedBatches"]=QString::number(diagnostics.displayRequestedBatches);summary["displayLoadedBatches"]=QString::number(diagnostics.displayLoadedBatches);
         summary["displayMessage"]=QString::fromStdString(state.displayMessage);
-        summary["hasDisplayGeometry"]=state.displayLoadedBatches>0;
+        summary["hasDisplayGeometry"]=diagnostics.displayLoadedBatches>0;
         summary["selectionResult"]=GetRefText(state.selectionResult);
         summary["selectedObject"]=state.selectedObject?QJsonValue(QString::number(*state.selectedObject)):QJsonValue();
         summary["isSelectionIsolated"]=state.isSelectionIsolated;summary["isObjectPickingEnabled"]=state.isObjectPickingEnabled;
@@ -308,7 +310,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             form->GetField("backgroundMean")->SetDefaultValue(input->scalarRange[0]);
             form->GetField("materialMean")->SetDefaultValue(input->scalarRange[1]);
         }
-        summary["isBusy"] = state.analysisState == GapAnalysisState::Running || state.isExitPending;
+        summary["isBusy"] = state.analysisState == GapAnalysisState::Running || diagnostics.isExitPending;
         summary["hasResult"] = GetDataRevisionRefValid(state.resultSet);
         summary["isCurrent"] = input && input->dataRevision == state.sourceRevision && state.analysisState == GapAnalysisState::Succeeded;
         panel->SetState(summary);

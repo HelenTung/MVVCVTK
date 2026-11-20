@@ -1,20 +1,9 @@
 #pragma once
-// =====================================================================
-// Path: MVVCVTK/features/OrthogonalCrop/include/OrthogonalCropTypes.h
-// 分类: Math / Data Types
-// OrthogonalCropTypes.h — 正交裁切独立插件纯数据结构
-// =====================================================================
-// 类型层只保存公式节点、输入快照、shader transaction 与按需物化结果；
-// 不依赖 App runtime、Renderer、Interactor、mapper 或具体窗口对象。
-
-#include "Host/TrustedDataPort.h"
 #include "Data/DataPayloads.h"
-#include "Render/Contracts/RenderEffect.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,24 +13,9 @@ using CropNodeId = std::uint64_t;
 using CropRequestId = std::uint64_t;
 using CropResultId = std::uint64_t;
 
-struct CropPredicateTable;
-
-struct CropShaderPayload final {
-    std::uint64_t revision = 0;
-    RenderInputStamp sourceStamp;
-    std::size_t nodeCount = 0;
-    std::shared_ptr<const CropPredicateTable> predicateTable;
-    CropNodeId nodeId = 0;
-};
-
-// active input model AABB，布局固定为 [minX, maxX, minY, maxY, minZ, maxZ]。
-using CropBoundsDouble6Array = std::array<double, 6>;
 // 三维点或向量，布局固定为 [x, y, z]；具体坐标系由字段名或接口注释限定。
 using CropVectorDouble3Array = std::array<double, 3>;
 using CropMatrixDouble16Array = std::array<double, 16>; // 4x4 仿射变换矩阵，按 VTK DeepCopy 约定展开。
-using CropPointFloat3Array = std::array<float, 3>;
-// 闭区间 voxel index bounds，布局固定为 [minI, maxI, minJ, maxJ, minK, maxK]。
-using CropIndexBoundsInt6Array = std::array<int, 6>;
 
 // 裁切几何的 Inside 由几何轴决定：Box 是标准盒 [-1,1]^3 内部，
 // Plane 是 active input model 中法线指向的正半空间。
@@ -66,33 +40,17 @@ struct CropHistoryState final {
     bool hasEditableOp = false;
     bool isEditing = false;
     bool isDragging = false;
-    CropRequestId lastRequestId = 0;
-    std::size_t pendingRequestCount = 0;
+    bool hasPendingEdits = false;
 };
 
-// 裁切几何类型；router 用它和数据源、动作一起决定可执行路径。
 enum class CropShape {
-    // 已接入的有向盒裁切。
     Box = 0,
-    // 法线正半空间，保留旧的严格边界语义。
+    // 法线指向的正半空间。
     Plane = 1,
     Cylinder = 2,
     Sphere = 3
 };
 
-// widget 生产、bridge 消费的瞬时交互轴；它与 shader revision、异步导出状态相互独立。
-enum class CropInteractionPhase {
-    // 当前没有任何交互发生。
-    Idle,
-    // 已进入可交互区域，但尚未开始真正拖拽。
-    Hover,
-    // 正在拖拽；bridge 记录最新 world 几何，但阻止 shader 提交和导出。
-    Dragging,
-    // 一次拖拽刚结束；bridge 消费当前几何，导出也重新允许。
-    Released
-};
-
-// 统一归档请求/执行失败原因，便于 bridge 日志和上层 UI 提示复用同一套语义。
 enum class CropFailure {
     // 没有失败，当前请求可以视作正常完成。
     None,
@@ -120,13 +78,13 @@ enum class CropFailure {
     BadInput,
     // 有效前缀计算后没有任何点被保留。
     EmptyResult,
-    // 同一 Bridge 已有一个导出任务执行中。
+    // 已有裁切构建请求正在执行。
     Busy,
     // 导出请求与捕获输入的版本或数据源不一致。
     VersionMismatch,
-    // packaged_task 已创建，但 joinable worker 未能启动。
+    // 无法启动后台任务。
     WorkerStartFailed,
-    // worker 已启动，但任务以异常终止。
+    // 后台任务异常终止。
     WorkerFailed,
     NodeNotFound,
     StateVersionMismatch,
@@ -167,16 +125,6 @@ struct CropOpItem final {
     std::uint32_t boundaryPolicyVersion = 1;
 };
 
-// Host 在 owner thread 从同一图快照捕获的不可拆分快照；正式 ref、binding 与 typed view 一起换代。
-struct CropInputSnapshot final {
-    DataGraphSnapshot graph;
-    std::optional<DataBinding> binding;
-    DataSnapshot data;
-    CropBoundsDouble6Array inputModelBounds = {};
-    VtkImageGridSnapshot image;
-    VtkSurfaceMeshSnapshot mesh;
-};
-
 struct CropBuildOptions final {
     // 0 selects available system RAM when the worker starts; nonzero is an explicit work budget.
     std::size_t availableRamBytes = 0;
@@ -188,19 +136,6 @@ struct CropBuildOptions final {
         return availableRamBytes==other.availableRamBytes && meshTolerance==other.meshTolerance
             && maxCells==other.maxCells && maxDepth==other.maxDepth;
     }
-};
-
-struct CropBuildParams final {
-    CropDocumentId documentId = 0;
-    CropNodeId nodeId = 0;
-    CropRequestId requestId = 0;
-    DataRevisionRef sourceRevision;
-    std::vector<CropOpItem> operations;
-    std::size_t nodeCount = 0;
-    std::size_t availableRamBytes = 0;
-    double meshTolerance = 0.05;
-    std::size_t maxCells = 0;
-    std::uint32_t maxDepth = 64;
 };
 
 struct CropBuildResult final {
