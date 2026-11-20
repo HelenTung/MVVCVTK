@@ -78,7 +78,24 @@ class BusinessStatistics::Plot final : public QWidget {
 public:
     explicit Plot(BusinessStatistics& owner):QWidget(&owner),m_owner(owner){setObjectName("businessHistogramPlot");setMinimumHeight(150);setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);setAccessibleName("灰度直方图；方向键调整候选，Enter 提交，Esc 取消");}
     void ResetRange(){m_owner.CancelInteraction();m_hasRange=false;update();}
-    void CancelInteraction(){m_dragKey.clear();m_dragMode.clear();m_pressBin=-1;m_dragSource={};m_pressSource={};m_transferDrag=-1;update();}
+    void CancelInteraction()
+    {
+        m_dragKey.clear();
+        m_dragMode.clear();
+        m_pressBin = -1;
+        m_dragSource = {};
+        m_pressSource = {};
+        const bool draggingTransfer = m_transferDrag >= 0;
+        m_transferDrag = -1;
+        if (draggingTransfer && m_owner.onTransferDragCancelled)
+            m_owner.onTransferDragCancelled();
+        update();
+    }
+    bool event(QEvent* event) override
+    {
+        if (event->type() == QEvent::UngrabMouse) CancelInteraction();
+        return QWidget::event(event);
+    }
     void ValidateMarkers(const QJsonArray& markers){if(m_dragKey.isEmpty())return;for(const auto item:markers){const auto marker=item.toObject();if(marker["key"].toString(marker["label"].toString())==m_dragKey && marker["editable"].toBool())return;}CancelInteraction();}
     QJsonObject SourceStamp() const{return GetSourceStamp();}
     QPointF MapTransferNode(int index) const{if(index<0 || index>=m_owner.m_transferNodes.size())return {};return TransferPoint(m_owner.m_transferNodes[index].toArray());}
@@ -682,7 +699,7 @@ void BusinessStatistics::CancelInteraction()
     }
     m_markerValue->clear();
 }
-void BusinessStatistics::SelectInteractionMode(const QString& mode){if(m_autoModeSelected)return;const auto index=m_interaction->findText(mode);if(index<0)return;m_autoModeSelected=true;m_interaction->setCurrentIndex(index);}
+void BusinessStatistics::SelectInteractionMode(const QString& mode, bool force){if(m_autoModeSelected && !force)return;const auto index=m_interaction->findText(mode);if(index<0)return;m_autoModeSelected=true;m_interaction->setCurrentIndex(index);}
 QString BusinessStatistics::GetInteractionMode() const{return m_interaction->currentText();}
 void BusinessStatistics::ShowTable(){if(m_tableTab>=0)m_tabs->setCurrentIndex(m_tableTab);}
 bool BusinessStatistics::ContainsInterval(double value,double low,double high) const
@@ -693,7 +710,7 @@ void BusinessStatistics::SetMarkers(const QJsonArray& markers){
     const auto all=DerivedMarkers(markers);
     m_plot->ValidateMarkers(markers);
     if(!m_markerEditKey.isEmpty()){bool found=false;for(const auto item:markers){const auto marker=item.toObject();if(marker["key"].toString(marker["label"].toString())==m_markerEditKey && marker["editable"].toBool())found=true;}if(!found)CancelInteraction();}
-    if(m_markerEditKey.isEmpty())for(const auto item:markers){const auto marker=item.toObject();if(marker["editable"].toBool()){static_cast<MarkerInput*>(m_markerValue)->SetNumber(marker["value"].toDouble());break;}}
+    if(m_markerEditKey.isEmpty() && !m_markerValue->hasFocus() && !m_markerValue->isModified())for(const auto item:markers){const auto marker=item.toObject();if(marker["editable"].toBool()){static_cast<MarkerInput*>(m_markerValue)->SetNumber(marker["value"].toDouble());break;}}
     const bool editable=std::any_of(markers.begin(),markers.end(),[](const QJsonValue& marker){return marker.toObject()["editable"].toBool();});
     m_markerValue->setVisible(editable);m_markerValue->setAccessibleName("当前用途的阈值候选值");m_applyMarker->setVisible(editable);m_markerRow->setVisible(editable&&!m_inlineMarker&&!m_compact);
     m_markerValue->setEnabled(GetInteractionMode()!="查看分布");m_applyMarker->setEnabled(GetInteractionMode()!="查看分布");
@@ -725,7 +742,7 @@ void BusinessStatistics::resizeEvent(QResizeEvent* event)
     m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
     const auto description=m_description->toolTip();m_description->setText(m_description->fontMetrics().elidedText(description,Qt::ElideRight,std::max(1,width()-20)));
     const bool inlineValue=width()>=560;if(inlineValue==m_inlineMarker)return;
-    CancelInteraction();m_controls->removeWidget(m_markerValue);m_controls->removeWidget(m_applyMarker);m_markerLayout->removeWidget(m_markerValue);m_markerLayout->removeWidget(m_applyMarker);
+    m_controls->removeWidget(m_markerValue);m_controls->removeWidget(m_applyMarker);m_markerLayout->removeWidget(m_markerValue);m_markerLayout->removeWidget(m_applyMarker);
     m_inlineMarker=inlineValue;
     if(inlineValue){m_controls->insertWidget(1,m_markerValue,1);m_controls->insertWidget(2,m_applyMarker);}else{m_markerLayout->addWidget(m_markerValue,1);m_markerLayout->addWidget(m_applyMarker);}
     SetMarkers(m_data["markers"].toArray());

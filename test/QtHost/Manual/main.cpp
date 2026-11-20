@@ -1064,6 +1064,8 @@ static int RunWorkbench(int argc, char* argv[])
     }
     // 测试钩子：独立布局文件，避免复用上次手工退出时保存的工作台状态。
     if (parser.isSet("layout-config")) app.setProperty("workbenchLayoutPath", parser.value("layout-config"));
+    else if (parser.isSet("background") || qEnvironmentVariable("QT_QPA_PLATFORM") == "offscreen")
+        app.setProperty("disableLayoutPersistence", true);
     if (parser.isSet("test-data-root")) app.setProperty("testDataRoot", parser.value("test-data-root"));
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);

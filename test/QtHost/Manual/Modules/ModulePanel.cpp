@@ -512,6 +512,23 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
         },TestPolicy::Input,true);
     }
 }
+QString ModulePanel::GetUiActionDisabledReason(const QString& action, bool checkRequirements) const
+{
+    if (m_context.workflow.GetIsClosing()) return QStringLiteral("测试会话正在关闭。");
+    const auto entry = m_entries.find(action);
+    if (entry == m_entries.end())
+        return m_entries.empty() && !m_notice.isEmpty() ? m_notice : QStringLiteral("当前构建未启用此操作。");
+    const auto session = GetSession();
+    if (!session) return QStringLiteral("测试会话尚未就绪。");
+    if (m_context.workflow.GetBusyOperation() && entry->second.policy != TestPolicy::Read
+        && entry->second.policy != TestPolicy::View && entry->second.policy != TestPolicy::Stop)
+        return QStringLiteral("当前任务未完成，请等待或取消。");
+    if (checkRequirements)
+        return GetActionRequirement(m_name, action, m_observed, session->GetImageDescriptor().has_value());
+    if (m_name != "Data" && !session->GetImageDescriptor())
+        return QStringLiteral("请先加载输入数据。");
+    return {};
+}
 void ModulePanel::ShowColorEditor(const QPoint& position,const QString& viewId)
 {
     const QString action=m_name=="Alignment" ? "SetDeviationDisplay":"SetDisplay";
@@ -843,7 +860,7 @@ void ModulePanel::RefreshWorkflow()
     }
     const TestTiming actionTiming(m_context.records, "Actions." + m_name);
     for (const auto& name : m_actionOrder) {
-        auto* button = m_buttons.at(name); const auto& entry = m_entries.at(name);
+        auto* button = m_buttons.at(name);
         const bool shown = m_cards.at(name) == button ? visible.contains(name) : name == m_parameterAction;
         if(shown&&m_forms.count(name)&&!m_forms.at(name)->GetFieldsBuilt()){
             const TestTiming fieldTiming(m_context.records,"UI.BuildFields."+m_name+"."+name);
@@ -851,9 +868,7 @@ void ModulePanel::RefreshWorkflow()
         }
         m_cards.at(name)->setVisible(shown);
         button->setVisible(shown && !(m_name=="Surface"&&name=="GlobalAutomatic") && (name!=m_primary->property("businessAction").toString() || m_primary->property("usesOutput").toBool()));
-        auto reason = GetActionRequirement(m_name, name, state, descriptor.has_value());
-        if (m_context.workflow.GetBusyOperation() && entry.policy != TestPolicy::Read && entry.policy != TestPolicy::View && entry.policy != TestPolicy::Stop)
-            reason = "当前任务未完成，请等待或取消。";
+        auto reason = GetUiActionDisabledReason(name);
         if (!allowed.contains(name) && reason.isEmpty()) reason = "请在左侧选择适用对象，或先完成所需步骤。";
         if (closing) reason = "测试会话正在关闭。";
         // 控件投影已有历史计数；不改变请求入口和 Feature 的拒绝规则。

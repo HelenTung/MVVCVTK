@@ -1509,6 +1509,7 @@ ProtoPageSpec BuildWallSpec()
     result.kinds = "analysis";
     // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变结果生成流程。
     AddField(evaluate, "wall-has-legend", "显示图例", "check", "true");
+    AddField(evaluate, "wall-edit-colors", "编辑色标…", "button").bindKind = "colorEditor";
     AddField(evaluate, "wall-locate", "定位最薄处", "button");
     auto& tolerance = AddGroup(spec.groups, "公差评价", WhenIs("wall-tabs", "evaluate"));
     AddField(tolerance, "wall-lower", "合格厚度下限 / mm", "text", "0");
@@ -1596,6 +1597,7 @@ ProtoPageSpec BuildGapSpec()
     AddField(results, "gap-result-count", "0 个目录对象", "label");
     // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变检测流程。
     AddField(results, "gap-has-legend", "显示图例", "check", "true");
+    AddField(results, "gap-edit-colors", "编辑色标…", "button").bindKind = "colorEditor";
     auto& defectRow = AddField(results, "gap-defect-label", "本页孔隙编号", "label");
     defectRow.row = "gap-defect-row";
     auto& defect = AddField(results, "gap-defect", "孔隙编号", "text", "1");

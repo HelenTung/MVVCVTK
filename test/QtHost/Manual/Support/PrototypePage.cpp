@@ -2901,7 +2901,7 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         }
     }
     if (field.type == "button" && widgets.button) {
-        connect(widgets.button, &QPushButton::clicked, this, [this, field] {
+        connect(widgets.button, &QPushButton::clicked, this, [this, field, button = widgets.button] {
             // 报告导出由宿主 TestWindow 接线；原型页不伪造默认动作。
             if (field.bindKind == "hostReport") return;
             // 编辑目标行：编辑打开树上当前选中对象；派生切到共用运算入口。
@@ -2960,6 +2960,10 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                     other.matrix->setPlainText("1 0 0\n0 1 0\n0 0 1");
                     m_values.insert(other.fieldId, QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
                 }
+                return;
+            }
+            if (field.bindKind == "colorEditor") {
+                if (m_panel) m_panel->ShowColorEditor(button->mapToGlobal(QPoint(0, button->height())), "primary-3d");
                 return;
             }
             if (field.bindKind == "autoWindow") {
@@ -3688,10 +3692,20 @@ void PrototypePage::UpdateFooterState()
             const bool applies = button.when.isEmpty() || MatchesWhen(button.when);
             // hidden 表示仅编辑态出现（姿态页确认/取消）；默认态不占位。
             it.value()->setVisible(applies && (!button.hidden || (m_spec.id == "pose" && m_poseEditing)));
-            if (button.disabledReason.isEmpty()) {
-                if (!applies || button.requires.isEmpty()) it.value()->setEnabled(true);
-                else it.value()->setEnabled(ready(button.requires));
+            QString reason = button.disabledReason;
+            QString action = button.action;
+            if (button.extra.contains("__fromField")) {
+                const auto mode = m_values.value(button.extra.value("__fromField").toString()).toString();
+                action = button.extra.value("__map").toObject().value(mode).toString(mode);
             }
+            if (reason.isEmpty() && m_panel && !action.isEmpty() && action != "report"
+                && m_spec.id != "alignment" && m_spec.id != "artifact") {
+                reason = m_panel->GetUiActionDisabledReason(action);
+            }
+            if (reason.isEmpty() && applies && !ready(button.requires))
+                reason = QStringLiteral("请先填写所需参数。");
+            it.value()->setEnabled(reason.isEmpty());
+            it.value()->setToolTip(reason.isEmpty() ? button.tooltip : reason);
             break;
         }
     }
@@ -3705,14 +3719,12 @@ void PrototypePage::UpdateFooterState()
         }
     }
     if (m_panel && (m_spec.id == "alignment" || m_spec.id == "artifact")) {
-        const auto session = m_panel->GetSession();
-        const bool hasInput = session && session->GetImageDescriptor().has_value();
         const auto state = m_panel->GetObservedState();
-        const bool busy = m_panel->GetHasPending() || m_panel->GetContext().workflow.GetBusyOperation();
-        const auto enable = [&](const char* id, const QString& action, QString reason = {}) {
+        const auto enable = [&](const char* id, const QString& action, const QString& localReason = {}) {
             if (auto* item = m_footerButtons.value(id)) {
-                if (reason.isEmpty()) reason = GetActionRequirement(m_panel->GetName(), action, state, hasInput);
-                if (reason.isEmpty() && busy) reason = QStringLiteral("请等待当前操作完成。");
+                auto reason = m_panel->GetUiActionDisabledReason(action);
+                if (reason.isEmpty()) reason = localReason;
+                if (reason.isEmpty() && m_panel->GetHasPending()) reason = QStringLiteral("当前任务未完成，请等待或取消。");
                 item->setEnabled(reason.isEmpty());
                 item->setToolTip(reason);
             }
@@ -3744,14 +3756,21 @@ void PrototypePage::UpdateFooterState()
     if (m_spec.id == "artifact" && m_panel) {
         const auto state=m_panel->GetObservedState();
         const bool hasCandidate=state["hasCandidate"].toBool();
+        SetLabelText("artifact-candidates", !hasCandidate ? QStringLiteral("无候选")
+            : state["isCandidateCurrent"].toBool() ? QStringLiteral("校正候选已就绪")
+                                                   : QStringLiteral("校正候选已过期"));
         const bool canResolve=hasCandidate && !m_panel->GetHasPending();
         if (auto* publish=m_footerButtons.value("artifact-publish")) {
             publish->setVisible(hasCandidate);
-            publish->setEnabled(canResolve && state["isCandidateCurrent"].toBool());
+            const auto reason = m_panel->GetUiActionDisabledReason("Commit");
+            publish->setEnabled(canResolve && reason.isEmpty());
+            publish->setToolTip(reason);
         }
         if (auto* discard=m_footerButtons.value("artifact-discard")) {
             discard->setVisible(hasCandidate);
-            discard->setEnabled(canResolve);
+            const auto reason = m_panel->GetUiActionDisabledReason("Discard");
+            discard->setEnabled(canResolve && reason.isEmpty());
+            discard->setToolTip(reason);
         }
     }
     // 裁切：确认按钮只在预览节点生成后可用，保存 ROI 只在结果发布后可用。
@@ -3767,7 +3786,7 @@ void PrototypePage::UpdateFooterState()
             item->setEnabled(hasShape && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
             item->setToolTip(!hasShape ? QStringLiteral("请勾选形状和保留方式。")
                 : m_cropConfirming ? QString("正在等待视图收口并确认裁切预览…")
-                : (m_cropPreviewReady ? QString() : QString("正在生成预览，稍后自动启用。")));
+                : (m_cropPreviewing ? QStringLiteral("正在生成预览，稍后自动启用。") : QString()));
         }
         if (auto* item = m_footerButtons.value("crop-save-roi")) {
             item->setEnabled(m_cropConfirmed);
@@ -3776,16 +3795,22 @@ void PrototypePage::UpdateFooterState()
         if (auto* item = m_footerButtons.value("crop-confirm")) {
             item->setEnabled(hasShape && m_cropPreviewReady && !m_cropPreviewing && !m_cropConfirming);
             item->setToolTip(m_cropConfirming ? QStringLiteral("正在确认裁切预览…")
-                : (m_cropPreviewReady ? QString() : QStringLiteral("正在生成预览，稍后自动启用。")));
+                : (m_cropPreviewing ? QStringLiteral("正在生成预览，稍后自动启用。") : QString()));
         }
         if (auto* item = m_footerButtons.value("crop-cancel"))
             item->setEnabled(true);
     }
+    if (m_spec.id == "part" && m_panel)
+        if (auto* start = m_footerButtons.value("part-start"))
+            start->setText(m_panel->GetObservedState()["hasCurrentParts"].toBool()
+                ? QStringLiteral("重新分割") : QStringLiteral("开始分割"));
     // 零件编辑：预览候选就绪后才允许应用；切工具/改参数会重新置为未就绪。
     if (m_spec.id == "part") {
         if (auto* item = m_footerButtons.value("part-commit")) {
-            item->setEnabled(m_partPreviewReady);
-            item->setToolTip(m_partPreviewReady ? QString() : QString("先预览修改并产生候选后再应用。"));
+            if (!m_partPreviewReady && item->isEnabled()) {
+                item->setEnabled(false);
+                item->setToolTip(QStringLiteral("先预览修改并产生候选后再应用。"));
+            }
         }
     }
     // ROI：编辑保存必须有目标且后端编辑会话已建立；运算执行只受进行中状态限制。
@@ -3848,8 +3873,7 @@ void PrototypePage::RefreshReferences()
             : type.contains("label", Qt::CaseInsensitive) ? QStringLiteral("标签") : QStringLiteral("结果");
         // 掩膜引用的真实输入是标签图或二值掩膜；区域几何只是范围，不是掩膜。
         if (type == "org.mvvcvtk.label-map-3d" || type == "org.mvvcvtk.binary-mask-3d")
-            masks.append({ref, (type == "org.mvvcvtk.label-map-3d" ? QStringLiteral("标签") : QStringLiteral("掩膜"))
-                + QStringLiteral(" · ") + ref.right(12)});
+            masks.append({ref, type == "org.mvvcvtk.label-map-3d" ? QStringLiteral("标签图") : QStringLiteral("掩膜")});
         if (node["isVolume"].toBool()) sources.append({ref, label});
         else if (type.contains("label", Qt::CaseInsensitive)) labels.append({ref, label});
         else if (type == "org.mvvcvtk.surface-mesh") meshes.append({ref, label});
@@ -4132,7 +4156,7 @@ void PrototypePage::FillPoseCenter()
     SetVectorValue("pose-center", center);
     m_values.insert("pose-center", center);
 }
-void PrototypePage::SyncGapThreshold(const QString& sourceField)
+void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
 {
     if (m_spec.id != "gap" || !m_panel) return;
     const auto session = m_panel->GetSession();
@@ -4147,6 +4171,8 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField)
     auto* absolute = find("gap-absolute");
     auto* sliderField = find("gap-threshold-slider");
     if (!ratio || !ratio->text || !absolute || !absolute->text) return;
+    if (readback && (ratio->text->hasFocus() || ratio->text->isModified()
+        || absolute->text->hasFocus() || absolute->text->isModified())) return;
     QSlider* slider = nullptr;
     if (sliderField && !sliderField->inputs.isEmpty())
         slider = qobject_cast<QSlider*>(sliderField->inputs.first());
@@ -4205,7 +4231,9 @@ void PrototypePage::InvalidateCropStage()
 }
 bool PrototypePage::CropInputsReady() const
 {
-    return !m_values.value("crop-shape").toString().isEmpty()
+    const auto session = m_panel ? m_panel->GetSession() : nullptr;
+    return session && session->GetImageDescriptor()
+        && !m_values.value("crop-shape").toString().isEmpty()
         && !m_values.value("crop-keep").toString().isEmpty();
 }
 void PrototypePage::InvalidateCropIntent(bool stopWarmup)
@@ -4322,7 +4350,7 @@ void PrototypePage::CancelCropPreview()
 }
 bool PrototypePage::SendCropPreview()
 {
-    if (!m_panel || m_cropPreviewing || m_cropAppendPending || m_cropDiscarding
+    if (!m_panel || !CropInputsReady() || m_cropPreviewing || m_cropAppendPending || m_cropDiscarding
         || m_panel->GetContext().workflow.GetIsClosing()) return false;
     m_panel->Observe();
     const auto observed = m_panel->GetObservedState();
@@ -5065,6 +5093,24 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     QJsonObject extra;
     for (auto it = button.extra.begin(); it != button.extra.end(); ++it)
         if (!it.key().startsWith("__")) extra[it.key()] = it.value();
+    if (action == "Diffusion" || (m_spec.id == "artifact" && action == "Combined")) {
+        const auto inRange = [this](const QString& id, double minimum, double maximum, bool integer) {
+            const auto* widgets = FindFieldWidgets(id);
+            double value = 0.0;
+            return widgets && widgets->text && ToNumber(widgets->text->text(), value)
+                && value >= minimum && value <= maximum && (!integer || std::trunc(value) == value);
+        };
+        QString reason;
+        if (!inRange("artifact-iterations", 1, 16, true))
+            reason = QStringLiteral("迭代次数必须为 1 到 16 的整数。");
+        else if (!inRange("artifact-factor", 0, 1, false))
+            reason = QStringLiteral("扩散系数必须在 0 到 1 之间。");
+        else if (!inRange("artifact-slab", 1, 1024, true))
+            reason = QStringLiteral("分块深度必须为 1 到 1024 的整数。");
+        else if (!inRange("artifact-diffusion-threshold", std::numeric_limits<double>::denorm_min(), 1e30, false))
+            reason = QStringLiteral("扩散阈值必须大于 0 且不超过 1e30。");
+        if (!reason.isEmpty()) { SetStatus(reason, true); return; }
+    }
     // 壁厚页的测厚参数可能被参数编辑器回填成空；提交前补原型默认，避免后端因缺字段拒绝。
     if (m_spec.id == "wall" && action == "Start") {
         const QList<QPair<QString, QString>> defaults{{"wall-distance", "1"}, {"wall-spacing", "0.1"}};
@@ -5218,9 +5264,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     // 导入页主按钮：失败必须把可处理的原因呈现给用户，而不是只留在行内状态。
     if (m_spec.id == "import" && button.id == "import-action") { SendImportAction(); return; }
     SendAction(action, button.business, extra);
-    // 图册：空态“开始分割”，已有结果后同一按钮显示“重新分割”。
-    if (button.id == "part-start")
-        if (auto* item = m_footerButtons.value(button.id)) item->setText("重新分割");
+
 }
 void PrototypePage::SyncSurfaceParametersToPanel()
 {
@@ -5243,8 +5287,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
     QJsonObject params;
     m_collectInvalid = false;
     if (m_panel) params = m_panel->GetActionParameters(action);
-    QJsonValue rangeLow, rangeHigh;
-    QString rangePath;
+    QMap<QString, QPair<QJsonValue, QJsonValue>> ranges;
     for (const auto& group : m_spec.groups) {
         for (const auto& spec : group.fields) {
             // bindAction 可写 "Ring|Combined"，同一字段参与多模式提交。
@@ -5291,9 +5334,9 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                 double number = 0.0;
                 if (value.isDouble()) number = value.toDouble();
                 else if (!ToNumber(value.toString(), number)) continue;
-                if (spec.bindKind == "rangeLow") rangeLow = number;
-                else rangeHigh = number;
-                if (rangePath.isEmpty()) rangePath = spec.bindPath;
+                auto& range = ranges[spec.bindPath];
+                if (spec.bindKind == "rangeLow") range.first = number;
+                else range.second = number;
                 continue;
             }
             if (spec.bindKind == "constant") { PutPath(params, spec.bindPath, spec.bindConstant); continue; }
@@ -5495,10 +5538,12 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
             PutPath(params, spec.bindPath, value);
         }
     }
-    if (rangeLow.isDouble() && rangeHigh.isDouble()
-        && (rangePath == "materialRange" || rangePath == "storedValueRange"))
-        PutPath(params, rangePath, QJsonArray{rangeLow.toDouble(), rangeHigh.toDouble()});
-    else if (onlyField.isEmpty() && action == "EvaluateVoxelVolume" && params.value("method") == "Count")
+    for (auto it = ranges.cbegin(); it != ranges.cend(); ++it)
+        if (it->first.isDouble() && it->second.isDouble())
+            PutPath(params, it.key(), QJsonArray{it->first, it->second});
+    const auto storedRange = ranges.value("storedValueRange");
+    if (!(storedRange.first.isDouble() && storedRange.second.isDouble()) && onlyField.isEmpty()
+        && action == "EvaluateVoxelVolume" && params.value("method") == "Count")
         params["storedValueRange"] = QJsonValue::Null;
     // ROI 特殊形状：适配层（RoiTest.cpp GetRoiPrimitive）要求平面矩阵/深度/路径字段，
     // 由中心+轴/法向与当前体素几何推导；投影轮廓需要相机矩阵，当前宿主不提供，明确拒绝。
@@ -5713,6 +5758,11 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
     try {
         if (business) m_panel->SendBusinessAction(action, true);
         else m_panel->SendAction(action, params);
+        for (const auto& group : m_spec.groups)
+            for (const auto& field : group.fields)
+                if (field.bindAction.split('|').contains(action))
+                    if (auto* widgets = FindFieldWidgets(field.id); widgets && widgets->text)
+                        widgets->text->setModified(false);
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
         return;
@@ -5790,6 +5840,7 @@ QString PrototypePage::ReferenceDisplayName(const QString& fieldId, const QStrin
 {
     for (const auto& choice : m_referenceChoices.value(fieldId))
         if (choice.first == ref) return choice.second;
+    if (fieldId == "roi-mask-reference" && !ref.isEmpty()) return QStringLiteral("掩膜");
     if (fieldId == "roi-edit-target" && !ref.isEmpty() && ref == m_selectedRoiRef && !m_selectedRoiName.isEmpty())
         return m_selectedRoiName;
     return ref;
@@ -8215,7 +8266,7 @@ void PrototypePage::RestoreImportParameters(const QJsonObject& params)
     UpdateFooterState();
 }
 
-void PrototypePage::ReloadFromPanel()
+void PrototypePage::ReloadFromPanel(bool preserveDraft)
 {
     if (!m_panel || m_building) return;
     QHash<QString, QJsonObject> drafts;
@@ -8231,6 +8282,8 @@ void PrototypePage::ReloadFromPanel()
             if (value.isUndefined() || value.isNull()) continue;
             for (auto& widgets : m_fields) {
                 if (widgets.fieldId != field.id) continue;
+                if (preserveDraft && widgets.text && !widgets.text->isReadOnly()
+                    && (widgets.text->hasFocus() || widgets.text->isModified())) continue;
                 // 仅两个表面结果字段在历史切回当前时绕过 isEnabled；其他 modes 不豁免。
                 if (field.type == "modes"
                     && (field.id == QLatin1String("surface-source")
@@ -8249,7 +8302,7 @@ void PrototypePage::ReloadFromPanel()
     UpdateFooterState();
     if (m_spec.id == "roi") RefreshRoundedGrid();
     // 孔隙阈值两字段共享同一值：草稿回填后按最后编辑源重算另一字段。
-    if (m_spec.id == "gap") SyncGapThreshold(m_gapThresholdMode == "AbsoluteValue" ? "gap-absolute" : "gap-ratio");
+    if (m_spec.id == "gap") SyncGapThreshold(m_gapThresholdMode == "AbsoluteValue" ? "gap-absolute" : "gap-ratio", true);
 }
 void PrototypePage::SetLabelText(const QString& fieldId, const QString& text)
 {
@@ -8650,9 +8703,9 @@ void PrototypePage::RefreshCropProjection()
         m_selectionSummary->setText(text);
     }
     if (m_cropInputChip) {
-        const auto name = datasetId.isEmpty() ? QStringLiteral("体数据1") : datasetId;
-        m_cropInputChip->setText(inputTitle.isEmpty()
-            ? QStringLiteral("原始数据（%1）").arg(name) : inputTitle);
+        m_cropInputChip->setText(!input ? QStringLiteral("无输入")
+            : !inputTitle.isEmpty() ? inputTitle
+            : datasetId.isEmpty() ? QStringLiteral("当前输入") : datasetId);
     }
     const auto clearRows = [](QVBoxLayout* layout) {
         if (!layout) return;
@@ -8986,7 +9039,8 @@ void PrototypePage::Refresh()
             const double low = input->scalarRange[0], high = input->scalarRange[1];
             const auto setIfEmpty = [this](const QString& id, const QString& text) {
                 for (auto& widgets : m_fields) {
-                    if (widgets.fieldId != id || !widgets.text || !widgets.text->text().trimmed().isEmpty()) continue;
+                    if (widgets.fieldId != id || !widgets.text || widgets.text->hasFocus()
+                        || widgets.text->isModified() || !widgets.text->text().trimmed().isEmpty()) continue;
                     const QSignalBlocker blocker(widgets.text);
                     widgets.text->setText(text);
                     m_values.insert(id, text);
@@ -8997,7 +9051,7 @@ void PrototypePage::Refresh()
             setIfEmpty("gap-absolute", QString::number((low + high) * 0.5, 'g', 6));
             setIfEmpty("gap-background", QString::number(low, 'g', 6));
             setIfEmpty("gap-material", QString::number(high, 'g', 6));
-            if (m_gapThresholdMode == "DataRangeRatio") SyncGapThreshold("gap-ratio");
+            if (m_gapThresholdMode == "DataRangeRatio") SyncGapThreshold("gap-ratio", true);
         }
         RefreshGapCatalog();
         // 切到“结果与统计”且有正式结果时，自动读取第一页目录（只读动作，不触发计算）。
@@ -9033,7 +9087,7 @@ void PrototypePage::Refresh()
     // 裁切形状/ROI 档位等可见性依赖当前值；观察刷新后统一重新求值一次。
     // ROI 的 ApplyRoiTier 只在本页生效，其它页面无副作用。
     UpdateConditions();
-    if (m_spec.id == "artifact" || m_spec.id == "alignment") UpdateFooterState();
+    UpdateFooterState();
     // 场景树/外部步骤可能只写了后端参数；页面观察时把编辑目标同步成后端会话。
     QueueRoiSync();
     // 统一联动由 HostFieldSync::Refresh 统一执行（观察完成后按映射回填）。

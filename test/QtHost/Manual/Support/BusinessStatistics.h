@@ -54,7 +54,7 @@ public:
     void SetInteractionModes(const QStringList& modes);
     void SetInteractionContext(const QString& context);
     void CancelInteraction();
-    void SelectInteractionMode(const QString& mode);
+    void SelectInteractionMode(const QString& mode, bool force = false);
     QString GetInteractionMode() const;
     void ShowTable();
     QJsonObject GetHistogram() const { return m_data; }
@@ -74,6 +74,7 @@ public:
     std::function<void(const QString&,double)> onMarker;
     // 拖动期间 final=false 用于实时预览，final=true 在松手时提交；返回值是节点新索引。
     std::function<int(int,double,double,bool)> onTransferMove;
+    std::function<void()> onTransferDragCancelled;
     std::function<int(double,double)> onTransferAdd;
     std::function<int(int)> onTransferRemove;
     std::function<void(int)> onTransferColorPick;

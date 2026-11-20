@@ -254,7 +254,7 @@ private:
     void ResetPhasedStop();
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
-    void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first);
+    void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first,const QByteArray& centralLayout);
     void WriteExportNow(const QString& path,const QString& format,QJsonObject records);
     void FinishExport(bool ok,const QString& path,const QString& error);
     void StartLogWriter();
@@ -290,6 +290,7 @@ private:
     void DestroyRuntimePages(SessionRuntime& runtime);
     void PumpBackgroundRuntimes();
     void NavigateTo(const QString& pageId);
+    void RefreshTopBarAvailability();
     void SyncNavigation();
     // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
     void EnterSurfaceMode();
@@ -528,6 +529,7 @@ private:
     QString m_layoutWritePath;
     QByteArray m_layoutWriteState;
     QByteArray m_layoutWriteGeometry;
+    QByteArray m_layoutWriteCentral;
     QString m_layoutWriteModule;
     int m_layoutWriteLocked = -1;
     bool m_layoutWriteFirst = false;
@@ -540,6 +542,7 @@ private:
     // 布局缓存：只在值变化时写盘；关闭路径不做同步 sync。
     QByteArray m_savedLayoutState;
     QByteArray m_savedLayoutGeometry;
+    QByteArray m_savedLayoutCentral;
     QString m_savedLayoutModule;
     int m_savedLayoutLocked = -1;
     bool m_hasSavedLayout = false;

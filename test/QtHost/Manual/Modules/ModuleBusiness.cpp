@@ -119,7 +119,16 @@ void ModulePanel::RefreshGrayStatistics()
         else if(owner->m_name=="View") {
             const auto intent=owner->m_grayStatistics->GetInteractionMode();
             if(intent=="设置等值阈值")owner->SetParameterPatch("Set",{{"iso",(low+high)*0.5}});
-            else if(intent=="设置窗宽窗位")owner->SetParameterPatch("Set",{{"windowLevel",QJsonArray{high-low,(low+high)*0.5}}});
+            else if (intent == "设置窗宽窗位") {
+                const auto target = owner->m_observed["displayView"].toString();
+                if (!target.startsWith("slice-") || !std::isfinite(low) || !std::isfinite(high) || !(high > low)) return;
+                const auto session = owner->GetSession();
+                const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+                const auto state = session ? session->GetRenderViewState({target.toStdString()}) : std::optional<HostRenderViewState>{};
+                if (!input || !state || state->dataRevision != input->dataRevision) return;
+                owner->SendAction("Set", {{"viewId", target}, {"windowLevel", QJsonArray{high - low, low + (high - low) * 0.5}}});
+                return;
+            }
             else if(intent=="添加透明度节点") {
                 auto transfer=owner->GetActionParameters("Set")["transfer"].toObject();if(transfer.isEmpty())transfer=owner->m_observed["appliedDisplay"].toObject()["transfer"].toObject();
                 auto nodes=transfer["opacityNodes"].toArray();const auto value=(low+high)*0.5;bool inserted=false;
@@ -170,7 +179,8 @@ void ModulePanel::RefreshGrayStatistics()
         // 主图不重复回显已应用的 ISO；可编辑的“显示 ISO”已给出同一数值。
         QJsonArray markers;
         // 切片灰度窗口：下/上限用蓝色折线与阈值带显示，取值来自当前切片视图的已应用窗口。
-        if(auto slice=GetSession()->GetRenderViewState({"slice-top-down"})){
+        const auto sliceId = displayView.startsWith("slice-") ? displayView.toStdString() : std::string("slice-top-down");
+        if(auto slice=GetSession()->GetRenderViewState({sliceId})){
             const auto width=slice->windowLevel.windowWidth,center=slice->windowLevel.windowCenter;
             if(std::isfinite(width)&&width>0&&std::isfinite(center)){
                 markers.append(QJsonObject{{"label","窗口下界"},{"tone","window"},{"value",center-width*0.5}});

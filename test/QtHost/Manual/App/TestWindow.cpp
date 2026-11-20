@@ -694,10 +694,28 @@ void TestWindow::BuildTopBar()
             auto* action=m_histogramMenu->addAction(pair.second);action->setObjectName("histogram_"+pair.first);
             connect(action,&QAction::triggered,this,[this,pair](bool){
                 m_histogramMode=pair.first;
-                if(auto* view=GetModule("View"))view->SetTransferMode(pair.first=="transfer");
-                ShowHistogram();
                 NavigateTo("View");
-                if(auto* page=GetModule("View"))if(page->GetActions().contains("Set"))page->SelectAction("Set");
+                if (auto* view = GetModule("View"); view && view->GetActions().contains("Set")) {
+                    view->SetTransferMode(pair.first == "transfer");
+                    QString target = "primary-3d";
+                    if (pair.first == "window") {
+                        const auto session = GetSession();
+                        const auto active = GetActiveView();
+                        const auto slice = active > 0 && active < GetRuntime().views.size()
+                            ? GetRuntime().views[active].id : QStringLiteral("slice-top-down");
+                        target = session && session->GetRenderViewState({slice.toStdString()})
+                            ? slice : QStringLiteral("slice-top-down");
+                    }
+                    view->SetParameterPatch("Set", {{"viewId", target}});
+                    // A restored workspace may have the histogram dock closed. Populate modes after showing it.
+                    ShowHistogram();
+                    if (pair.first == "window")
+                        view->GetGrayStatisticsWidget()->SelectInteractionMode("设置窗宽窗位", true);
+                    else if (pair.first == "iso")
+                        view->GetGrayStatisticsWidget()->SelectInteractionMode("设置等值阈值", true);
+                } else {
+                    ShowHistogram();
+                }
                 if(pair.first=="transfer")OpenTransferEditor();
             });
         }
@@ -822,6 +840,9 @@ void TestWindow::SetViewLayout(int layout)
         auto* splitter=new QSplitter(orientation,m_viewGrid);splitter->setChildrenCollapsible(false);
         // 原生 VTK 子窗口靠近分隔条时容易被误判为目标；加宽命中带并显式设置光标/悬停。
         splitter->setHandleWidth(8);
+        connect(splitter, &QSplitter::splitterMoved, this, [this] {
+            if (!m_restoringLayout && !m_isClosing) m_layoutTimer.start();
+        });
         splitter->setStyleSheet("QSplitter::handle{background:#505050;}QSplitter::handle:hover{background:#b7d5ff;}");
         return splitter;
     };
@@ -894,6 +915,7 @@ void TestWindow::SetViewLayout(int layout)
              <<" widgets="<<GetRuntime().views[0].widget<<","<<GetRuntime().views[1].widget
              <<","<<GetRuntime().views[2].widget<<","<<GetRuntime().views[3].widget<<'\n';
     UpdateActiveLines();
+    if (m_layoutReady && !m_restoringLayout && !m_isClosing) m_layoutTimer.start();
 }
 void TestWindow::SetActiveView(int index)
 {
@@ -2343,7 +2365,8 @@ static QString LocalizedReportKey(const QString& key)
         {"analysisRoi","表面选区 ROI"},{"initialIsoValue","初始 ISO"},{"materialRange","背景/材料灰度范围"},
         {"componentSelection","连通部分保留范围"},{"minimumObjectVoxels","最小封闭部分 / 体素"},
         {"seedModelPoint","拾取位置"},{"outputPath","导出文件"},{"transform","4 × 4 变换"},
-        {"initialPoses","初始姿态矩阵"},
+        {"initialPoses","初始姿态矩阵"},{"storedValueRange","存储灰度闭区间"},
+        {"requireEnclosedSelection","要求封闭选区"},
         {"selectionOnly","仅当前选择"},{"isVisible","显示"},{"unit","单位"},{"coneAngleDegrees","搜索锥角 / °"},
         {"directionCount","搜索方向数"},{"boundaryPolicy","边界支持"},{"maxBoundaryError","端点边界误差 / mm"},
         {"format","格式"},{"result","结果"},{"inspection","尺寸结果"},{"deviation","偏差结果"},{"voxelVolume","体素体积"}};
@@ -2390,6 +2413,25 @@ static QVector<QPair<QString, double>> GetAlignmentReportMeasurements(const QJso
     append(QStringLiteral("均方根残差"), diagnostics.value("rms"));
     append(QStringLiteral("最大残差"), diagnostics.value("maximum"));
     return measurements;
+}
+static QVector<QPair<QString, QString>> GetVoxelVolumeReportRows(const QJsonObject& record)
+{
+    if (record["module"] != "Alignment"
+        || (record["action"] != "EvaluateVoxelVolume" && record["action"] != "VoxelVolumeResult")) return {};
+    const auto result = record["result"].toObject();
+    QVector<QPair<QString, QString>> rows;
+    const QVector<QPair<QString, QString>> fields{
+        {"selected", "选中体素数"}, {"total", "统计体素数"}, {"volumeMm3", "体素体积 / mm³"},
+        {"observedVolumeMm3", "观测体积 / mm³"}, {"cellVolumeMm3", "单体素体积 / mm³"}};
+    for (const auto& field : fields) {
+        const auto value = result.value(field.first);
+        if (value.isString()) rows.append({field.second, value.toString()});
+        if (value.isDouble()) rows.append({field.second, QString::number(value.toDouble(), 'g', 12)});
+    }
+    const auto boundary = result.value("touchesRegionBoundary");
+    if (boundary.isBool())
+        rows.append({QStringLiteral("接触统计范围边界"), boundary.toBool() ? QStringLiteral("是") : QStringLiteral("否")});
+    return rows;
 }
 void TestWindow::RefreshReportEntries(){
     if(!m_resultsPage)return;
@@ -2480,7 +2522,8 @@ void TestWindow::UpdateReportWorkspace()
         rows[minRow].label="数值范围";rows[minRow].maximum=rows[maxRow].minimum;rows[minRow].hasMaximum=true;
         rows.removeAt(maxRow);
     }
-    m_reportTable->setRowCount(rows.size());
+    const auto voxelRows = GetVoxelVolumeReportRows(record);
+    m_reportTable->setRowCount(rows.size() + voxelRows.size());
     for(int row=0;row<rows.size();++row){
         const auto& value=rows[row];
         m_reportTable->setItem(row,0,new QTableWidgetItem(value.label));
@@ -2492,9 +2535,17 @@ void TestWindow::UpdateReportWorkspace()
         labels << row.label;
         ranges << (row.hasMaximum?QString::number(row.minimum,'g',6)+" – "+QString::number(row.maximum,'g',6):QString::number(row.minimum,'g',6));
     }
+    for (int index = 0; index < voxelRows.size(); ++index) {
+        const auto& row = voxelRows[index];
+        m_reportTable->setItem(rows.size() + index, 0, new QTableWidgetItem(row.first));
+        m_reportTable->setItem(rows.size() + index, 1, new QTableWidgetItem(row.second));
+        m_reportTable->setItem(rows.size() + index, 2, new QTableWidgetItem);
+        labels << row.first;
+        ranges << row.second;
+    }
     m_reportSummary->setText("结果："+heading+"\n量值："+labels.join("、")
         +(ranges.isEmpty()?QString():"\n数值范围："+ranges.join("；")));
-    m_reportSummary->setVisible(!rows.isEmpty());
+    m_reportSummary->setVisible(!labels.isEmpty());
 }
 void TestWindow::UpdateReportExportState()
 {
@@ -2559,6 +2610,8 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
         for (const auto& measurement : GetAlignmentReportMeasurements(result))
             html += "<tr><td>" + measurement.first.toHtmlEscaped() + "</td><td>"
                 + QString::number(measurement.second, 'g', 12) + "</td><td></td></tr>";
+        for (const auto& row : GetVoxelVolumeReportRows(record))
+            html += "<tr><td>" + row.first.toHtmlEscaped() + "</td><td>" + row.second.toHtmlEscaped() + "</td><td></td></tr>";
         const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
         if (!matrix.isEmpty()) html += "<tr><td>源到目标矩阵</td><td>"
             + matrix.toHtmlEscaped() + "</td><td></td></tr>";
@@ -2613,6 +2666,8 @@ QString TestWindow::BuildReportCsv(const QJsonObject& record) const
         }
         for (const auto& measurement : GetAlignmentReportMeasurements(result))
             csv += Csv::Line({measurement.first, QString::number(measurement.second, 'g', 12), QString()});
+        for (const auto& row : GetVoxelVolumeReportRows(record))
+            csv += Csv::Line({row.first, row.second, QString()});
         const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
         if (!matrix.isEmpty()) csv += Csv::Line({QStringLiteral("源到目标矩阵"), matrix, QString()});
     }
@@ -2857,6 +2912,35 @@ void TestWindow::ShowPage(const QString& pageId)
     // 同一页已在前台时不会再有 showEvent；数据刚激活也要刷新绑定值。
     if(auto* page=ActivePage())page->Refresh();
 }
+void TestWindow::RefreshTopBarAvailability()
+{
+    if (!m_isReady || m_isClosing) return;
+    const auto openReason = GetModule("Data")->GetUiActionDisabledReason("Load");
+    m_openVolume->setEnabled(openReason.isEmpty());
+    m_openVolume->setToolTip(openReason.isEmpty()
+        ? QStringLiteral("选择体数据，核对尺寸和间距后导入（Ctrl+O）。") : openReason);
+    const QHash<QString, QString> pageActions{{"Data", "Load"}, {"View", "Set"},
+        {"Rotation", "Rotate"}, {"Artifact", "Ring"}, {"Surface", "GlobalAutomatic"},
+        {"Roi", "Begin"}, {"Crop", "Start"}, {"Part", "Start"}, {"Alignment", "ImportReference"},
+        {"Wall", "Start"}, {"Gap", "Start"}};
+    for (const auto& mode : m_modes) {
+        if (mode.menu) mode.menu->setToolTipsVisible(true);
+        const auto actions = mode.menu ? mode.menu->actions() : QList<QAction*>{mode.button->defaultAction()};
+        for (auto* action : actions) {
+            if (!action) continue;
+            const auto id = action->data().toString();
+            if (!pageActions.contains(id)) continue;
+            auto* module = GetModule(id);
+            const bool available = module && !module->GetActions().isEmpty();
+            const auto reason = module ? module->GetUiActionDisabledReason(pageActions.value(id), false)
+                                       : QStringLiteral("当前构建未启用此功能。");
+            // Keep available pages inspectable while the operation itself is gated.
+            action->setEnabled(available);
+            action->setToolTip(reason);
+            if (!mode.menu) mode.button->setToolTip(reason);
+        }
+    }
+}
 void TestWindow::SyncNavigation()
 {
     if(m_isClosing||!m_pages)return;
@@ -2878,6 +2962,7 @@ void TestWindow::SyncNavigation()
     }
     m_reportMode=reportMode;
     if(reportMode && m_resultsPage){ RefreshReportEntries(); UpdateReportWorkspace(); UpdateReportExportState(); }
+    RefreshTopBarAvailability();
     for(auto& mode:m_modes){
         const bool active=std::any_of(mode.pages.cbegin(),mode.pages.cend(),
             [&](const QString& id){return PrototypePageId(id)==pageId;});
@@ -4228,6 +4313,7 @@ void TestWindow::QueueObserve()
         m_observeClock.start();
         if(std::exchange(m_measurementsPending,false))UpdateMeasurements();
         UpdateStopCommand();
+        RefreshTopBarAvailability();
         UpdateInputIdentity();
         const TestTiming timing(GetRuntime().records, "UI.ObserveAll");
         QElapsedTimer observeClock;observeClock.start();
@@ -4242,6 +4328,7 @@ void TestWindow::QueueObserve()
             if (active || observesCompletion) panel->Observe(active);
             else panel->ObserveIfChanged();
         }
+        if (auto* page = ActivePage()) page->UpdateFooterState();
         RefreshAlgorithmBusyDialog();
         QElapsedTimer refreshClock;refreshClock.start();
         RefreshObjects();
@@ -4457,7 +4544,7 @@ void TestWindow::StartLogWriter()
         for(;;) {
             std::vector<QByteArray> batch;
             bool hasLayout=false,layoutFirst=false,hasExport=false;
-            QString layoutPath,layoutModule; QByteArray layoutState,layoutGeometry; int layoutLocked=-1;
+            QString layoutPath,layoutModule; QByteArray layoutState,layoutGeometry,centralLayout; int layoutLocked=-1;
             QString exportPath,exportFormat; QJsonObject exportRecords;
             {
                 std::unique_lock<std::mutex> lock(m_logMutex);
@@ -4475,6 +4562,7 @@ void TestWindow::StartLogWriter()
                 if(m_layoutWritePending){
                     hasLayout=true;
                     layoutPath=m_layoutWritePath;layoutState=m_layoutWriteState;layoutGeometry=m_layoutWriteGeometry;
+                    centralLayout=m_layoutWriteCentral;
                     layoutModule=m_layoutWriteModule;layoutLocked=m_layoutWriteLocked;layoutFirst=m_layoutWriteFirst;
                     m_layoutWritePending=false;
                 }
@@ -4484,13 +4572,13 @@ void TestWindow::StartLogWriter()
                     m_exportPending=false;m_exportRecords=QJsonObject();
                 }
             }
-            if(hasLayout)WriteLayoutNow(layoutPath,layoutState,layoutGeometry,layoutModule,layoutLocked,layoutFirst);
+            if(hasLayout)WriteLayoutNow(layoutPath,layoutState,layoutGeometry,layoutModule,layoutLocked,layoutFirst,centralLayout);
             if(!batch.empty())WriteLogBatch(std::move(batch));
             if(hasExport)WriteExportNow(exportPath,exportFormat,exportRecords);
         }
     });
 }
-void TestWindow::WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first)
+void TestWindow::WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first,const QByteArray& centralLayout)
 {
     QSettings preferences(path,QSettings::IniFormat);
     if(first)preferences.remove("layout");
@@ -4499,6 +4587,7 @@ void TestWindow::WriteLayoutNow(const QString& path,const QByteArray& state,cons
     preferences.setValue("docks/geometry",geometry);
     preferences.setValue("docks/module",module);
     preferences.setValue("docks/locked",locked!=0);
+    if (!centralLayout.isEmpty()) preferences.setValue("center/layout", centralLayout);
     preferences.sync();
     if(preferences.status()!=QSettings::NoError){
         const std::lock_guard<std::mutex> lock(m_logMutex);
@@ -4804,24 +4893,41 @@ void TestWindow::SetColumnVisible(int column,bool visible)
     dock->setVisible(visible);if(visible)dock->raise();
     if(!m_restoringLayout)SaveLayout();
 }
+static QList<QSplitter*> LayoutSplitters(QSplitter* root)
+{
+    QList<QSplitter*> splitters;
+    if (root) {
+        splitters.append(root);
+        splitters.append(root->findChildren<QSplitter*>());
+    }
+    return splitters;
+}
 void TestWindow::SaveLayout()
 {
-    if(m_restoringLayout||!m_layoutReady||!m_isReady)return;
+    if(m_restoringLayout||!m_layoutReady||!m_isReady||qApp->property("disableLayoutPersistence").toBool())return;
     const auto state=saveState(2);
     const auto geometry=saveGeometry();
     QString module;
     if(auto* page=ActivePage())module=page->GetPageId();
     else if(m_pages->currentWidget()==m_resultsPage)module="results";
     const int locked=m_lockAction?(m_lockAction->isChecked()?1:0):-1;
+    QJsonArray ratios;
+    for (const auto* splitter : LayoutSplitters(m_viewRoot)) {
+        QJsonArray sizes;
+        for (int size : splitter->sizes()) sizes.append(size);
+        ratios.append(sizes);
+    }
+    const auto centralLayout = QJsonDocument(QJsonObject{{"preset", m_viewLayout}, {"sizes", ratios}}).toJson(QJsonDocument::Compact);
     const auto previousState=m_savedLayoutState,previousGeometry=m_savedLayoutGeometry;
     const auto previousModule=m_savedLayoutModule;const int previousLocked=m_savedLayoutLocked;
     const bool changed=!m_hasSavedLayout||state!=previousState||geometry!=previousGeometry
-        ||module!=previousModule||locked!=previousLocked;
+        ||module!=previousModule||locked!=previousLocked||centralLayout!=m_savedLayoutCentral;
     // 内容未变化时完全不写盘；界面线程只做 saveState/saveGeometry 与比较。
     if(!changed)return;
     const bool first=!m_hasSavedLayout;
     m_savedLayoutState=state;m_savedLayoutGeometry=geometry;
     m_savedLayoutModule=module;m_savedLayoutLocked=locked;m_hasSavedLayout=true;
+    m_savedLayoutCentral=centralLayout;
     // 运行中与关闭路径一致：布局写盘只入队给写线程（后到覆盖先到）；
     // 仅当写线程已结束（关闭收尾/析构）才允许界面线程同步写。
     bool startWriter=false,writerDone=false;
@@ -4831,13 +4937,13 @@ void TestWindow::SaveLayout()
         if(!writerDone){
             m_layoutWritePending=true;
             m_layoutWritePath=GetLayoutPath();
-            m_layoutWriteState=state;m_layoutWriteGeometry=geometry;
+            m_layoutWriteState=state;m_layoutWriteGeometry=geometry;m_layoutWriteCentral=centralLayout;
             m_layoutWriteModule=module;m_layoutWriteLocked=locked;m_layoutWriteFirst=first;
             if(!m_logWriterRunning){m_logWriterRunning=true;startWriter=true;}
         }
     }
     if(writerDone){
-        WriteLayoutNow(GetLayoutPath(),state,geometry,module,locked,first);
+        WriteLayoutNow(GetLayoutPath(),state,geometry,module,locked,first,centralLayout);
         return;
     }
     if(startWriter)StartLogWriter();
@@ -4845,6 +4951,7 @@ void TestWindow::SaveLayout()
 }
 void TestWindow::RestoreLayout()
 {
+    if (qApp->property("disableLayoutPersistence").toBool()) { ResetLayout(); return; }
     QSettings preferences(GetLayoutPath(),QSettings::IniFormat);
     // 旧外壳的 dock/preset 状态不复用；只有新外壳写出的 schema 才恢复。
     const auto state=preferences.value("docks/schema").toInt()==2?preferences.value("docks/state").toByteArray():QByteArray();
@@ -4858,7 +4965,24 @@ void TestWindow::RestoreLayout()
     const auto visible=[&screens](const QRect& bounds){return std::any_of(screens.cbegin(),screens.cend(),[&](const QScreen* screen){return screen->availableGeometry().intersects(bounds.adjusted(0,0,0,-std::max(0,bounds.height()-40)));});};
     if(!visible(frameGeometry())){const auto available=QApplication::primaryScreen()->availableGeometry();resize(size().boundedTo(available.size()));move(available.topLeft()+QPoint(12,12));}
     for(auto* dock:findChildren<QDockWidget*>(QString(),Qt::FindDirectChildrenOnly))if(dock->isFloating()&&!visible(dock->frameGeometry())){dock->setFloating(false);addDockWidget(Qt::BottomDockWidgetArea,dock);}
+    m_restoringLayout = true;
+    const auto central = QJsonDocument::fromJson(preferences.value("center/layout").toByteArray()).object();
+    const int preset = central.value("preset").toInt(-1);
+    if (preset >= 0 && preset <= 5) {
+        SetViewLayout(preset);
+        const auto splitters = LayoutSplitters(m_viewRoot);
+        const auto ratios = central.value("sizes").toArray();
+        for (int index = 0; index < splitters.size() && index < ratios.size(); ++index) {
+            const auto values = ratios[index].toArray();
+            QList<int> sizes;
+            for (const auto& value : values) sizes.append(value.toInt());
+            if (sizes.size() == splitters[index]->count()
+                && std::all_of(sizes.cbegin(), sizes.cend(), [](int size) { return size > 0; }))
+                splitters[index]->setSizes(sizes);
+        }
+    }
     if(m_lockAction)m_lockAction->setChecked(preferences.value("docks/locked",false).toBool());
+    m_restoringLayout = false;
 }
 void TestWindow::ResetLayout()
 {
@@ -4991,6 +5115,10 @@ void TestWindow::BindTransferHistogram()
         if(!final)if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
             m_transferEditor->SetRestoreQuality(VolumeQualityName(state->volumeQuality));
         return m_transferEditor->MoveNodeAt(index,scalar,alpha,final);
+    };
+    stats->onTransferDragCancelled = [this, view] {
+        if (m_transferEditor && GetModule("View") == view && m_transferEditor->HasCurrentContext(view))
+            m_transferEditor->FinishNodeDrag();
     };
     stats->onTransferAdd=[this, view](double scalar,double alpha){
         return m_transferEditor && GetModule("View") == view && m_transferEditor->HasCurrentContext(view) ?m_transferEditor->AddNodeAt(scalar,alpha):-1;
@@ -19797,6 +19925,19 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             },12000), "last-source-root-close-after-crop-adoption");
         } else if (!closesWithBackup) check(false,"last-source-root-close-fixture-adopted");
     }
+    if (checkSourceSwitchPublication && GetSession() && !GetSession()->GetImageDescriptor()) {
+        ShowPage("crop");
+        auto* emptyCrop = GetPageWidgetForTest("crop");
+        const auto* chip = emptyCrop ? emptyCrop->findChild<QLabel*>("cropInputChip") : nullptr;
+        check(chip && chip->text() == QStringLiteral("无输入"), "B6b-14-empty-crop-chip");
+        auto* part = GetPageWidgetForTest("part");
+        if (part) {
+            part->Refresh();
+            const auto* start = part->findChild<QPushButton*>("part-start");
+            check(start && !start->isEnabled() && start->toolTip() == QStringLiteral("请先加载输入数据。"),
+                "B6b-09-missing-input-footer");
+        }
+    }
     if (checkSourceSwitchPublication) {
         // 此 CTest 的记录仍保存在运行日志；关窗前释放它创建的报告视图条目。
         const auto fixtureReports = m_report->GetReportIds() - initialReportIds;
@@ -19868,6 +20009,134 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
 
     // Recreate the foreground wrench ROI so the supplied reference keeps the same surface vertex indices.
     const bool externalReference = !referencePath.isEmpty();
+    if (!externalReference) {
+        auto* view = GetModule("View");
+        auto* stats = view->GetGrayStatisticsWidget();
+        auto* windowMode = findChild<QAction*>("histogram_window");
+        if (!windowMode) return fail("B6b-06-window-menu");
+        SetActiveView(2);
+        const auto windowRecord = nextRecord();
+        windowMode->trigger();
+        if (view->GetActionParameters("Set")["viewId"] != "slice-front-back"
+            || stats->GetInteractionMode() != QStringLiteral("设置窗宽窗位") || !stats->onInterval)
+            return fail("B6b-06-window-target");
+        stats->onInterval(100, 900);
+        if (terminal(windowRecord, "View", "Set")["status"] != "Succeeded") return fail("B6b-06-window-submit");
+        const auto applied = GetSession()->GetRenderViewState({"slice-front-back"});
+        if (!applied || applied->windowLevel.windowWidth != 800 || applied->windowLevel.windowCenter != 500)
+            return fail("B6b-06-window-readback");
+        std::cout << "PASS B6b-06 slice WW/WC selection and apply" << std::endl;
+
+        // Use the probe's dedicated settings path; round-trip a non-default split.
+        SetViewLayout(3);
+        m_viewRoot->setSizes({600, 450});
+        F1F8Pump(150);
+        const auto expectedSizes = m_viewRoot->sizes();
+        const auto expectedRatio = double(expectedSizes[0]) / (expectedSizes[0] + expectedSizes[1]);
+        SaveLayout();
+        if (!F1F8Wait([&] {
+                QSettings settings(GetLayoutPath(), QSettings::IniFormat);
+                return QJsonDocument::fromJson(settings.value("center/layout").toByteArray()).object()["preset"] == 3;
+            }, 3000)) return fail("B6b-13-save-layout");
+        SetViewLayout(0);
+        RestoreLayout();
+        F1F8Pump(150);
+        if (m_viewLayout != 3 || !m_viewRoot) return fail("B6b-13-restore-preset");
+        const auto actualSizes = m_viewRoot->sizes();
+        const auto actualRatio = double(actualSizes[0]) / (actualSizes[0] + actualSizes[1]);
+        if (std::abs(expectedRatio - actualRatio) > 0.05) return fail("B6b-13-restore-ratio");
+        SetViewLayout(0);
+        std::cout << "PASS B6b-13 central layout and splitter settings round trip" << std::endl;
+
+        auto* transferMode = findChild<QAction*>("histogram_transfer");
+        if (!transferMode) return fail("R1B-P2-01-transfer-menu");
+        transferMode->trigger();
+        if (!F1F8Wait([&] {
+                const auto state = GetSession()->GetRenderViewState({"primary-3d"});
+                return m_transferEditor && m_transferEditor->isVisible() && state && state->viewMode == HostRenderMode::Volume;
+            }, 5000)) return fail("R1B-P2-01-transfer-editor");
+        m_transferEditor->resize(m_transferEditor->minimumSize());
+        F1F8Pump(150);
+        auto* nodeGroup = m_transferEditor->findChild<QWidget*>("tf-node-parameters");
+        if (!nodeGroup || nodeGroup->height() < nodeGroup->minimumSizeHint().height())
+            return fail("R1B-P2-01-transfer-node-group");
+        for (const auto* id : {"tf-node-scalar", "tf-rgb-0", "tf-rgb-1", "tf-rgb-2", "tf-node-alpha"}) {
+            const auto* edit = nodeGroup->findChild<QLineEdit*>(id);
+            if (!edit || edit->height() < edit->sizeHint().height()
+                || !nodeGroup->rect().contains(QRect(edit->mapTo(nodeGroup, QPoint{}), edit->size())))
+                return fail("R1B-P2-01-transfer-input-row");
+        }
+        std::cout << "PASS R1B-P2-01 transfer node form DPR=" << m_transferEditor->devicePixelRatioF() << std::endl;
+        const auto getQuality = [&] { return GetSession()->GetRenderViewState({"primary-3d"})->volumeQuality; };
+        const auto originalQuality = getQuality();
+        auto* plot = stats->findChild<QWidget*>("businessHistogramPlot");
+        if (!plot || !F1F8Wait([&] { return !stats->GetTransferNodePosition(1).isNull(); }, 5000))
+            return fail("B6b-11-transfer-plot");
+        const auto dragStart = stats->GetTransferNodePosition(1);
+        QMouseEvent press(QEvent::MouseButtonPress, dragStart, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(plot, &press);
+        QMouseEvent move(QEvent::MouseMove, dragStart + QPointF(8, 8), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(plot, &move);
+        if (!F1F8Wait([&] { return getQuality() == HostVolumeQuality::Low; }, 5000))
+            return fail("B6b-11-transfer-low-preview");
+        QTest::keyClick(plot, Qt::Key_Escape);
+        if (!F1F8Wait([&] { return getQuality() == originalQuality; }, 5000))
+            return fail("B6b-11-transfer-quality-restore");
+        m_transferEditor->hide();
+        if (auto* iso = findChild<QAction*>("histogram_iso")) iso->trigger();
+        std::cout << "PASS B6b-11 interrupted transfer restores quality" << std::endl;
+
+        ShowPage("gap");
+        auto* gapPage = GetPageWidgetForTest("gap");
+        auto* ratio = gapPage ? gapPage->findChild<QLineEdit*>("gap-ratio") : nullptr;
+        if (!ratio) return fail("B6b-12-gap-ratio-field");
+        for (const auto* draft : {"0.27", "-"}) {
+            ratio->selectAll();
+            QTest::keyClicks(ratio, draft);
+            gapPage->GetPanel()->NotifyDraftChanged();
+            gapPage->Refresh();
+            if (ratio->text() != draft) return fail("B6b-12-gap-draft-readback");
+        }
+        ratio->setModified(false);
+        gapPage->ReloadFromPanel();
+        std::cout << "PASS B6b-12 Gap draft survives histogram readback" << std::endl;
+
+        const auto& workflow = GetRuntime().workflow;
+        ModulePanel unavailable(view->GetContext(), "Wall", this);
+        unavailable.SetNotice(QStringLiteral("当前构建未启用此功能。"));
+        if (unavailable.GetUiActionDisabledReason("Start") != unavailable.GetNotice())
+            return fail("B6b-09-missing-capability");
+        auto* gapStart = gapPage->findChild<QPushButton*>("gap-start");
+        const auto busyProbe = GetRuntime().records.StartRecord("Gap", "BusyGateProbe", {}, {});
+        if (!GetRuntime().workflow.StartOperation(busyProbe, TestPolicy::Compute, false, "Gap"))
+            return fail("B6b-09-prepare-busy");
+        RefreshTopBarAvailability();
+        gapPage->Refresh();
+        const bool busyBlocked = gapStart && !gapStart->isEnabled() && !m_openVolume->isEnabled()
+            && gapStart->toolTip() == m_openVolume->toolTip();
+        GetRuntime().workflow.SetComplete(busyProbe);
+        GetRuntime().records.SetComplete(busyProbe, "Observed", {}, {});
+        RefreshTopBarAvailability();
+        gapPage->Refresh();
+        if (!busyBlocked || workflow.GetBusyOperation() || !gapStart->isEnabled() || !m_openVolume->isEnabled())
+            return fail("B6b-09-busy-and-recovery");
+        std::cout << "PASS B6b-09 shared capability and busy reasons" << std::endl;
+    }
+    const auto applyLegend = [&](const QString& module, const QString& id, const QString& palette) {
+        auto* panel = GetModule(module);
+        auto* page = GetPageWidgetForTest(module.toLower());
+        if (!panel || !page || !click(page->findChild<QPushButton*>(id))) return false;
+        auto* editor = panel->findChild<ParameterEditor*>("colorLegendParameters");
+        auto* apply = panel->findChild<QPushButton*>("applyColorLegend");
+        if (!editor || !apply) return false;
+        editor->SetPatch({{"palette", palette}});
+        const auto first = nextRecord();
+        const bool sent = click(apply);
+        const auto record = sent ? terminal(first, module, "SetDisplay") : QJsonObject{};
+        apply->window()->close();
+        return record["status"] == "Succeeded" && record["parameters"].toObject()["palette"] == palette
+            && panel->getColorParameters()["palette"] == palette;
+    };
     auto* roiPanel = GetModule("Roi");
     ShowPage("roi");
     const auto begin = nextRecord();
@@ -20065,19 +20334,57 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
 
         if (!selectTab("volume") || !page->SetFieldText("volume-min", "100")
             || !page->SetFieldText("volume-max", "40") || footer("alignment-volume")->isEnabled()
-            || !page->SetFieldText("volume-max", "900")) return fail("B6b-05-volume-range-gate");
+            || !page->SetFieldText("volume-max", "2500")) return fail("B6b-05-volume-range-gate");
         const auto counted = measurement("volume", "alignment-volume", "EvaluateVoxelVolume");
         if (counted["status"] != "FullyDetermined"
-            || counted["parameters"].toObject()["storedValueRange"] != QJsonArray{100, 900})
+            || counted["parameters"].toObject()["storedValueRange"] != QJsonArray{100, 2500})
             return fail("B6b-05-volume-range-dispatch");
+        ShowPage("results");
+        const int volumeReport = reports->findData(counted["operationId"].toString());
+        if (volumeReport < 0) return fail("R1B2-P2-02-volume-report-selection");
+        reports->setCurrentIndex(volumeReport);
+        const auto selected = counted["result"].toObject()["selected"].toString();
+        // 64³ fixture, spacing 1 mm, all cell centers inside radius 15 contribute.
+        if (selected != "14328" || counted["result"].toObject()["volumeMm3"] != 14328
+            || m_reportTable->rowCount() < 5
+            || m_reportTable->item(0, 0)->text() != QStringLiteral("选中体素数")
+            || m_reportTable->item(0, 1)->text() != selected)
+            return fail("R1B2-P2-02-volume-report-rows");
+        for (const auto& suffix : {QStringLiteral("csv"), QStringLiteral("html")}) {
+            format->setCurrentIndex(format->findData(suffix));
+            const auto path = dir.absoluteFilePath("voxel-volume-report." + suffix);
+            QFile::remove(path);
+            QFile file(path);
+            if (!click(PrepareReportExport(path)) || !file.open(QIODevice::ReadOnly))
+                return fail("R1B2-P2-02-volume-report-export");
+            const auto bytes = file.readAll();
+            if (!bytes.contains(QStringLiteral("体素体积 / mm³").toUtf8()) || !bytes.contains(selected.toUtf8())
+                || !bytes.contains(QStringLiteral("接触统计范围边界").toUtf8()))
+                return fail("R1B2-P2-02-volume-report-export-rows");
+        }
+        std::cout << "PASS R1B2-P2-02 volume table and CSV/HTML projection" << std::endl;
+        ShowPage("alignment");
         auto* method = page->findChild<QComboBox*>("m-volume-method");
         if (!method || method->findData("LabelVolume") < 0) return fail("B6b-05-volume-label-method");
         method->setCurrentIndex(method->findData("LabelVolume"));
         if (footer("alignment-volume")->isEnabled()) return fail("B6b-05-label-input-gate");
 #ifdef MANUAL_PART
+        ShowPage("part");
+        auto* partPage = GetPageWidgetForTest("part");
+        auto* partStart = partPage->findChild<QPushButton*>("part-start");
+        if (!partStart || partStart->text() != QStringLiteral("开始分割")
+            || !partPage->SetFieldText("part-threshold", QStringLiteral("invalid")))
+            return fail("B6b-15-first-segmentation-state");
+        const auto rejected = nextRecord();
+        if (!click(partStart) || nextRecord() != rejected || partStart->text() != QStringLiteral("开始分割"))
+            return fail("B6b-15-invalid-first-segmentation");
         const auto segmented = nextRecord();
         GetModule("Part")->SendAction("Start", {{"threshold", 100.0}, {"minPartVoxels", "1"}});
         const auto labels = terminal(segmented, "Part", "Start")["result"].toObject()["labelMap"].toString();
+        if (!F1F8Wait([&] { return partStart->text() == QStringLiteral("重新分割"); }, 5000))
+            return fail("B6b-15-published-segmentation");
+        std::cout << "PASS B6b-15 segmentation caption follows published result" << std::endl;
+        ShowPage("alignment");
         if (labels.isEmpty() || labels.endsWith(":0") || !page->SetFieldText("volume-label-source", labels)
             || !page->SetFieldText("volume-labels", "1, 18446744073709551616")
             || footer("alignment-volume")->isEnabled() || !page->SetFieldText("volume-labels", "1"))
@@ -20086,12 +20393,97 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         if (labelVolume["status"] != "FullyDetermined"
             || labelVolume["parameters"].toObject()["method"] != "LabelVolume")
             return fail("B6b-05-label-volume-dispatch");
+
+        ShowPage("roi");
+        auto* roiPage = GetPageWidgetForTest("roi");
+        const auto luminance = [](const QColor& color) {
+            const auto linear = [](double x) { return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); };
+            return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF());
+        };
+        const auto css = GetWorkbenchStyle();
+        for (const auto* state : {"hover", "checked"}) {
+            const QRegularExpression rule(QStringLiteral(R"css(QCheckBox\[uiCheck="true"\]:%1 \{ color: (#[a-fA-F0-9]{6});)css").arg(state));
+            const auto matched = rule.match(css);
+            const auto text = luminance(QColor(matched.captured(1)));
+            const auto background = luminance(QColor("#343434"));
+            if (!matched.hasMatch() || (std::max(text, background) + 0.05) / (std::min(text, background) + 0.05) < 4.5)
+                return fail("B6b-16-roi-tier-contrast");
+        }
+        std::cout << "PASS B6b-16 ROI tier checked and hover contrast" << std::endl;
+        if (!roiPage || !roiPage->SetFieldText("roi-mask-reference", labels))
+            return fail("B6b-17-mask-reference");
+        roiPage->Refresh();
+        const auto* maskField = roiPage->findChild<QLineEdit*>("roi-mask-reference");
+        if (!maskField || maskField->property("refId") != labels
+            || maskField->text() != QStringLiteral("标签图") || maskField->toolTip().contains(labels))
+            return fail("B6b-17-mask-label");
+        std::cout << "PASS B6b-17 mask label keeps revision in refId" << std::endl;
+
+#ifdef MANUAL_WALL
+        ShowPage("wall");
+        auto* wall = GetModule("Wall");
+        auto* wallPage = GetPageWidgetForTest("wall");
+        const auto thickness = nextRecord();
+        auto parameters = wall->GetActionParameters("Start");
+        parameters["maxDistance"] = 40.0;
+        parameters["sampleSpacing"] = 4.0;
+        wall->SendAction("Start", parameters);
+        if (terminal(thickness, "Wall", "Start")["status"] != "Succeeded")
+            return fail("B6b-07-wall-result-fixture");
+        if (!click(wallPage->findChild<QAbstractButton*>("wall-tabs-evaluate")))
+            return fail("B6b-07-wall-evaluation-tab");
+        wallPage->SetGroupExpanded(QStringLiteral("统计条件"), true);
+        if (!wallPage->SetFieldText("wall-hist-low", "2") || !wallPage->SetFieldText("wall-hist-high", "25"))
+            return fail("B6b-07-wall-histogram-input");
+        const auto evaluation = nextRecord();
+        if (!F1F8Wait([&] { return click(wallPage->findChild<QPushButton*>("wall-evaluate")); }, 5000))
+            return fail("B6b-07-wall-evaluation-button");
+        const auto evaluated = terminal(evaluation, "Wall", "SetEvaluation");
+        if (evaluated["status"] != "Succeeded" || evaluated["parameters"].toObject()["histogramRange"] != QJsonArray{2, 25})
+            return fail("B6b-07-wall-histogram-range");
+        if (!applyLegend("Wall", "wall-edit-colors", "Rainbow")) return fail("B6b-08-wall-legend");
+        std::cout << "PASS B6b-07 wall histogram range and B6b-08 wall color editor" << std::endl;
+#endif
+#endif
+#ifdef MANUAL_GAP
+        ShowPage("gap");
+        auto* gap = GetModule("Gap");
+        auto* gapPage = GetPageWidgetForTest("gap");
+        const auto gapRecord = nextRecord();
+        gap->SendAction("Start", gap->GetActionParameters("Start"));
+        const auto gapStatus = terminal(gapRecord, "Gap", "Start")["status"];
+        if (gapStatus != "Succeeded" && gapStatus != "SucceededWithDisplayFailure")
+            return fail("B6b-08-gap-result-fixture");
+        if (!click(gapPage->findChild<QAbstractButton*>("gap-tabs-results"))
+            || !applyLegend("Gap", "gap-edit-colors", "InverseRainbow")) return fail("B6b-08-gap-legend");
+        std::cout << "PASS B6b-08 gap color editor applies palette" << std::endl;
 #endif
         std::cout << "PASS B6b-05 alignment and measurement footer dispatch and guards" << std::endl;
     }
+#ifdef MANUAL_CROP
+    if (!externalReference) {
+        ShowPage("crop");
+        auto* cropPage = GetPageWidgetForTest("crop");
+        auto* sphere = cropPage->findChild<QAbstractButton*>("crop-shape-Sphere");
+        auto* keep = cropPage->findChild<QAbstractButton*>("crop-keep-KeepInside");
+        if (!sphere || !keep || !cropPage->SetFieldText("crop-radius", "0"))
+            return fail("B6b-14-crop-invalid-radius-setup");
+        if (!sphere->isChecked()) sphere->click();
+        if (!keep->isChecked()) keep->click();
+        auto* confirm = cropPage->findChild<QPushButton*>("crop-confirm");
+        const auto* status = cropPage->findChild<QLabel*>("prototypeStatus");
+        if (!F1F8Wait([&] { return status && status->text().contains(QStringLiteral("半径必须为有限正数")); }, 10000)
+            || !confirm || confirm->isEnabled() || confirm->toolTip().contains(QStringLiteral("正在生成预览")))
+            return fail("B6b-14-crop-invalid-radius-state");
+        std::cout << "PASS B6b-14 invalid crop preview clears pending hint" << std::endl;
+    }
+#endif
 #ifdef MANUAL_ARTIFACT
     ShowPage("artifact");
     auto* artifactPage = GetPageWidgetForTest("artifact");
+    const auto candidateSummary = artifactPage->findChild<QLabel*>("artifact-candidates");
+    if (!candidateSummary || candidateSummary->text() != QStringLiteral("无候选"))
+        return fail("R1B2-P2-01-artifact-empty-summary");
     const auto prepareCandidate=[&](const char* mode, const char* action) {
         auto* method = artifactPage->findChild<QAbstractButton*>(QString("artifact-methods-") + mode);
         if (!method || (!method->isChecked() && !F1F8Wait([&] { return click(method); }, 5000))) return false;
@@ -20106,13 +20498,31 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
     };
     for (const auto& mode : std::array<std::pair<const char*, const char*>, 3>{{
             {"ring", "Ring"}, {"diffusion", "Diffusion"}, {"smooth", "Combined"}}}) {
+        if (QString::fromLatin1(mode.first) == "diffusion") {
+            auto* method = artifactPage->findChild<QAbstractButton*>("artifact-methods-diffusion");
+            if (!click(method)) return fail("B6b-10-diffusion-mode");
+            const auto invalidRecord = nextRecord();
+            for (const auto& invalid : std::array<std::array<const char*, 3>, 4>{{
+                    {{"artifact-iterations", "1.5", "4"}}, {{"artifact-factor", "1.1", "0.25"}},
+                    {{"artifact-slab", "1025", "8"}}, {{"artifact-diffusion-threshold", "0", "1"}}}}) {
+                if (!artifactPage->SetFieldText(invalid[0], invalid[1])
+                    || !click(artifactPage->findChild<QPushButton*>("artifact-generate"))
+                    || nextRecord() != invalidRecord || !artifactPage->SetFieldText(invalid[0], invalid[2]))
+                    return fail("B6b-10-diffusion-validation");
+            }
+            std::cout << "PASS B6b-10 diffusion validates before admission" << std::endl;
+        }
         if (!prepareCandidate(mode.first, mode.second)) return fail("B6b-04-artifact-candidate");
+        if (candidateSummary->text() != QStringLiteral("校正候选已就绪"))
+            return fail("R1B2-P2-01-artifact-ready-summary");
         if (artifactPage->findChild<QPushButton*>("artifact-generate")->isEnabled())
             return fail("B6b-04-artifact-existing-candidate-gate");
         const auto artifactDiscard = nextRecord();
         if (!F1F8Wait([&]{return click(findChild<QPushButton*>("artifact-discard"));},5000)
             || terminal(artifactDiscard,"Artifact","Discard")["status"]!="Accepted")
             return fail("artifact-discard-page");
+        if (!F1F8Wait([&] { return candidateSummary->text() == QStringLiteral("无候选"); }, 5000))
+            return fail("R1B2-P2-01-artifact-discard-summary");
     }
     std::cout << "PASS B6b-04 Ring Diffusion Combined footer dispatch" << std::endl;
     if (!prepareCandidate("ring", "Ring")) return fail("artifact-regenerate");
@@ -20124,6 +20534,9 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
     if (corrected["status"]!="Published" || volume.isEmpty()
         || !F1F8Wait([&]{RefreshObjects();return findById("published:"+volume)!=nullptr;},5000))
         return fail("artifact-publish");
+    if (!F1F8Wait([&] { return candidateSummary->text() == QStringLiteral("无候选"); }, 5000))
+        return fail("R1B2-P2-01-artifact-publish-summary");
+    std::cout << "PASS R1B2-P2-01 candidate summary ready and cleared" << std::endl;
 #endif
     ExportJson(dir.absoluteFilePath("alignment-records.json"), GetRecords().GetRecords());
     std::cout << "ALIGNMENT_UI_PROBE pass=1 inTree=1 pose=1 report=1 result=" << resultRef.toStdString() << std::endl;
@@ -20718,9 +21131,9 @@ void TestWindow::BuildRuntimePages()
                 if(message!=prefix+description && message!=prefix+GetActionText(page->GetName(),action)+" ｜ "+description)
                     page->SetFeedback(message);
             };
-            // 直方图标线拖动等非表单途径改了草稿后，把新值回填到当前原型页字段。
+            // 直方图标线更新面板草稿，保留页面本地未提交的输入。
             page->onDraftChanged = [this,page] {
-                if(auto* active=ActivePage()) if(active->GetPanel()==page) active->ReloadFromPanel();
+                if(auto* active=ActivePage()) if(active->GetPanel()==page) active->ReloadFromPanel(true);
             };
             if (pageId == "import") {
                 prototype->onImport = [this, owner = m_activeRuntime](

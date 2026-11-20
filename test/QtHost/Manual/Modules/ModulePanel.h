@@ -109,6 +109,7 @@ public:
     void ShowSources(DataRevisionRef root);
     QString GetName() const { return m_name; }
     QString GetDisplayName() const;
+    QString GetUiActionDisabledReason(const QString& action, bool checkRequirements = true) const;
     void ShowColorEditor(const QPoint& position,const QString& viewId={});
     std::function<QJsonObject()> getColorParameters;
     std::function<QString()> getColorDescription;

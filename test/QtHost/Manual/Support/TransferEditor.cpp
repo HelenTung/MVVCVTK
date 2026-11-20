@@ -108,7 +108,7 @@ TransferEditor::TransferEditor(QWidget* parent)
     });
     BuildUi();
     resize(520, 520);
-    setMinimumSize(460, 440);
+    setMinimumSize(460, 360);
 }
 void TransferEditor::BuildUi()
 {
@@ -126,15 +126,22 @@ void TransferEditor::BuildUi()
     closeTop->setMaximumWidth(28);
     headerRow->addWidget(closeTop);
     outer->addLayout(headerRow);
-    auto* body = new QHBoxLayout;
+    auto* scroll = new QScrollArea(this);
+    scroll->setObjectName("tf-body-scroll");
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* content = new QWidget(scroll);
+    auto* body = new QHBoxLayout(content);
+    body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(12);
-    outer->addLayout(body, 1);
-    auto* left = new QWidget(this);
+    scroll->setWidget(content);
+    outer->addWidget(scroll, 1);
+    auto* left = new QWidget(content);
     auto* leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(0, 0, 0, 0);
     leftLayout->setSpacing(6);
     body->addWidget(left, 1);
-    auto* right = new QWidget(this);
+    auto* right = new QWidget(content);
     auto* rightLayout = new QVBoxLayout(right);
     rightLayout->setContentsMargins(0, 0, 0, 0);
     rightLayout->setSpacing(8);
@@ -152,6 +159,8 @@ void TransferEditor::BuildUi()
     leftLayout->addWidget(m_list);
     leftLayout->addStretch(1);
     auto* properties = new QGroupBox("节点参数", right);
+    properties->setObjectName("tf-node-parameters");
+    properties->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     auto* form = new QVBoxLayout(properties);
     // QGroupBox 标题占据框架上沿；留出上边距避免与标题重叠。
     form->setContentsMargins(10, 18, 10, 10);
@@ -161,6 +170,7 @@ void TransferEditor::BuildUi()
     m_nodeTitle->setProperty("prototypeGroupTitle", true);
     form->addWidget(m_nodeTitle);
     auto* scalarRow = new QWidget(properties);
+    scalarRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     auto* scalarLayout = new QVBoxLayout(scalarRow);
     scalarLayout->setContentsMargins(0, 0, 0, 0);
     scalarLayout->setSpacing(2);
@@ -171,6 +181,7 @@ void TransferEditor::BuildUi()
     scalarLayout->addWidget(m_scalar);
     form->addWidget(scalarRow);
     auto* rgbRow = new QWidget(properties);
+    rgbRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     auto* rgbLayout = new QVBoxLayout(rgbRow);
     rgbLayout->setContentsMargins(0, 0, 0, 0);
     rgbLayout->setSpacing(2);
@@ -189,6 +200,7 @@ void TransferEditor::BuildUi()
     rgbLayout->addLayout(rgbFields);
     form->addWidget(rgbRow);
     auto* alphaRow = new QWidget(properties);
+    alphaRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     auto* alphaLayout = new QVBoxLayout(alphaRow);
     alphaLayout->setContentsMargins(0, 0, 0, 0);
     alphaLayout->setSpacing(2);
@@ -779,7 +791,10 @@ int TransferEditor::MoveNodeAt(int index, double scalar, double alpha, bool fina
     std::vector<Node> candidate;
     int selected = index;
     SortWithSelected(m_nodes, node, candidate, selected);
-    if (!Validate(candidate, selected)) return -1;
+    if (!Validate(candidate, selected)) {
+        if (final) FinishNodeDrag();
+        return -1;
+    }
     m_nodes = candidate;
     m_selected = selected;
     m_invalid = false;
@@ -788,6 +803,15 @@ int TransferEditor::MoveNodeAt(int index, double scalar, double alpha, bool fina
     NotifyModelChanged();
     SchedulePublish(final);
     return selected;
+}
+void TransferEditor::FinishNodeDrag()
+{
+    if (m_degraded || m_pendingPublish) SchedulePublish(true);
+}
+void TransferEditor::hideEvent(QHideEvent* event)
+{
+    FinishNodeDrag();
+    QDialog::hideEvent(event);
 }
 bool TransferEditor::MoveNodeByKey(const QString& key, double scalar)
 {

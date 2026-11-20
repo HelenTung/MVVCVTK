@@ -42,6 +42,7 @@ public:
     // [标量, r, g, b, 不透明度]，与直方图共用同一标量横轴。
     QJsonArray GetNodes() const;
     int GetSelectedIndex() const { return m_selected; }
+    void FinishNodeDrag();
     bool MoveNodeByKey(const QString& key, double scalar);
     // 直方图回调：返回节点新索引，失败返回 -1；final=false 为拖动预览。
     int MoveNodeAt(int index, double scalar, double alpha, bool final);
@@ -63,6 +64,7 @@ public:
     // 模型或选择变化后通知直方图重画。
     std::function<void()> onModelChanged;
 protected:
+    void hideEvent(QHideEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 private:
     QPointer<ModulePanel> m_viewPanel;

@@ -204,7 +204,7 @@ public:
     // I-16 阶段 A：历史表面参数只读投影；不标记 userEdited/dirty、不写面板动作。
     bool ApplyReadOnlyModelValue(const QString& fieldId, const QJsonValue& value);
     // 场景树或外部步骤写入草稿后，把草稿值带回可见控件。
-    void ReloadFromPanel();
+    void ReloadFromPanel(bool preserveDraft = false);
     void RestoreImportParameters(const QJsonObject& params);
     void ApplyRoiPickedSeed(const QJsonObject& state);
     void ApplyRoiDraftGeometry(const QJsonObject& geometry, const QString& correctedField = QString());
@@ -285,6 +285,7 @@ public:
     std::function<void(bool)> onSurfaceSliceVisible;
     std::function<void()> onOpenReport;
     std::function<void(const QJsonObject&, ModulePanel::Completion)> onImport;
+    void UpdateFooterState();
     // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
     void SetFooterButtonVisible(const QString& id, bool visible);
     void InsertHeaderWidget(QWidget* widget);
@@ -535,7 +536,7 @@ private:
     QString m_referenceDocumentPath;
     // 孔隙检测阈值的三种表示（比例/绝对值/滑杆）共享同一取值；记录最后编辑源。
     QString m_gapThresholdMode = "DataRangeRatio";
-    void SyncGapThreshold(const QString& sourceField);
+    void SyncGapThreshold(const QString& sourceField, bool readback = false);
     void SyncGapThresholdFromSlider(int position);
     // 孔隙结果目录：正式结果集引用、当前分页偏移与目录总对象数。
     QString m_gapResultRef;
@@ -628,7 +629,6 @@ private:
     void BuildFieldRow(QVBoxLayout* layout, const QVector<const ProtoField*>& fields, const QJsonObject& groupWhen);
     void BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, const QString& label, const QString& action,
         const QString& constant);
-    void UpdateFooterState();
     void SetVectorValue(const QString& fieldId, const QJsonArray& values);
     bool FieldEmpty(const QString& fieldId) const;
     QWidget* BuildGroup(QVBoxLayout* layout, const ProtoGroup& group);
