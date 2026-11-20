@@ -4363,6 +4363,128 @@ int CheckUiDatasetSessions(TestWindow& window)
                 "the workbench checkbox reads back the exact Host VisibleRois revision");
         }
 
+        window.ShowPage("roi");
+        auto* roiPage = window.GetPageWidgetForTest("roi");
+        Check(roiPage && roiPage->isVisible(), "R1B-P1-01: ROI workbench is visible");
+        auto* roiPanel = roiPage->GetPanel();
+        Check(roiPanel && bool(roiPanel->onStateChanged), "R1B-P1-01: the real ROI observer refreshes the page");
+        const auto mode = [roiPage](const QString& id) {
+            auto* button = roiPage->findChild<QAbstractButton*>("roi-mode-" + id);
+            Check(button && button->isVisible() && button->isEnabled(), "R1B-P1-01: mode is available");
+            return button;
+        };
+        auto* tier = roiPage->findChild<QAbstractButton*>("roi-tier-intermediate");
+        Check(tier && tier->isEnabled(), "R1B-P1-01: intermediate tier is available");
+        tier->click();
+        auto* rounded = mode("shape-RoundedRectangle");
+        auto* brush2d = mode("tool-DrawBrush2D");
+        auto* brush3d = mode("tool-DrawBrush3D");
+        auto* contour = mode("tool-DrawContour2D");
+        auto* cancelRoi = roiPage->findChild<QPushButton*>("roi-cancel");
+        const auto cancelDraft = [&] {
+            Check(cancelRoi && cancelRoi->isEnabled(), "R1B-P1-01: Cancel is available");
+            cancelRoi->click();
+            Check(Wait([&] { return !editor->GetState().hasDraft && !roiPage->HasRoiDraft(); }, timeoutMs),
+                "R1B-P1-01: cancellation settles the Host and page draft");
+        };
+        rounded->click();
+        Check(Wait([&] { return editor->GetState().hasDraft && roiPage->IsPageActionEnabled("roi-confirm"); }, timeoutMs),
+            "R1B-P1-01: rounded rectangle draft opens");
+        cancelDraft();
+        Check(rounded->isChecked() && rounded->text() == QStringLiteral("✓圆角矩形"),
+            "R1B-P1-01: rounded rectangle stays selected with no draft");
+        const auto startBrush = [&](QAbstractButton* button, const QString& checkedText) {
+            button->click();
+            Check(button->isChecked() && button->text() == checkedText && !rounded->isChecked(),
+                "R1B-P1-01: brush selection survives the pre-Begin observation");
+            Check(Wait([&] {
+                const auto state = editor->GetState();
+                return state.hasDraft && state.drawingBrushRadius.has_value();
+            }, timeoutMs), "R1B-P1-01: the Host starts the selected brush");
+            roiPanel->Observe();
+            Check(button->isChecked() && button->text() == checkedText && !rounded->isChecked(),
+                "R1B-P1-01: brush selection survives subsequent observation");
+        };
+        startBrush(brush2d, QStringLiteral("✓二维笔刷"));
+        cancelDraft();
+        startBrush(brush3d, QStringLiteral("✓三维笔刷"));
+        cancelDraft();
+        Check(rounded->isChecked(), "R1B-P1-01: closing a brush draft restores the shape selection");
+        const auto beforeContour = window.GetRecords().GetRecords()["records"].toArray().size();
+        contour->click();
+        Check(Wait([&] {
+            const auto records = window.GetRecords().GetRecords()["records"].toArray();
+            for (auto index = beforeContour; index < records.size(); ++index) {
+                const auto record = records.at(index).toObject();
+                if (record["action"] == "DrawContour2D" && record["status"] == "PreviewReady")
+                    return editor->GetState().hasDraft && contour->isChecked()
+                        && contour->text() == QStringLiteral("✓二维轮廓") && !rounded->isChecked();
+            }
+            return false;
+        }, timeoutMs), "R1B-P1-01: the observed page starts and retains DrawContour2D");
+        startBrush(brush2d, QStringLiteral("✓二维笔刷"));
+
+        const auto sliceEndpoint = window.GetSession()->GetRenderViewEndpoint("slice-top-down");
+        QVTKOpenGLNativeWidget* slice = nullptr;
+        for (auto* widget : window.findChildren<QVTKOpenGLNativeWidget*>()) {
+            if (sliceEndpoint && widget->renderWindow() == sliceEndpoint->renderWindow) {
+                slice = widget;
+                break;
+            }
+        }
+        Check(slice && slice->isVisible(), "R1B-P1-01: the top-down slice viewport is visible");
+        const auto mid = slice->rect().center();
+        const int span = std::min(slice->width(), slice->height()) / 10;
+        const auto paint = [&](int offset) {
+            const auto send = [&](QEvent::Type type, const QPoint& at, Qt::MouseButton button, Qt::MouseButtons buttons) {
+                QMouseEvent event(type, at, slice->mapToGlobal(at), button, buttons, Qt::NoModifier);
+                QApplication::sendEvent(slice, &event);
+            };
+            const QPoint start = mid + QPoint(-span, offset);
+            const QPoint end = mid + QPoint(span, offset);
+            send(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+            for (int i = 1; i <= 6; ++i)
+                send(QEvent::MouseMove, start + (end - start) * i / 6, Qt::NoButton, Qt::LeftButton);
+            send(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+        };
+        const auto brushPaths = [](const RoiDefinition& definition) {
+            std::vector<decltype(RoiPrimitive::path)> paths;
+            for (const auto& node : definition.nodes)
+                if (node.kind == RoiNodeKind::Primitive && node.primitive.shape == RoiShape::Brush)
+                    paths.push_back(node.primitive.path);
+            return paths;
+        };
+        const auto draftPaths = [&] {
+            const auto state = editor->GetState();
+            return state.draft ? brushPaths(*state.draft) : std::vector<decltype(RoiPrimitive::path)>{};
+        };
+        paint(-span);
+        Check(Wait([&] { return draftPaths().size() == 1; }, timeoutMs),
+            "R1B-P1-01: the first slice gesture adds a brush path");
+        const auto firstStroke = draftPaths().front();
+        paint(span);
+        Check(Wait([&] { return draftPaths().size() == 2; }, timeoutMs),
+            "R1B-P1-01: the second slice gesture retains both brush paths");
+        const auto strokes = draftPaths();
+        Check(firstStroke.size() > 1 && strokes.front() == firstStroke
+            && strokes.back().size() > 1 && strokes.back() != firstStroke,
+            "R1B-P1-01: both distinct strokes are present in the draft");
+        auto* confirmRoi = roiPage->findChild<QPushButton*>("roi-confirm");
+        Check(confirmRoi && Wait([&] { return confirmRoi->isEnabled(); }, timeoutMs),
+            "R1B-P1-01: Confirm is available after the tool completion is delivered");
+        confirmRoi->click();
+        Check(Wait([&] {
+            if (editor->GetState().hasDraft || roiPage->HasRoiDraft()) return false;
+            for (const auto& roi : window.GetSession()->GetRoiDescriptors(false))
+                if (brushPaths(roi.definition) == strokes) return true;
+            return false;
+        }, timeoutMs), "R1B-P1-01: Confirm publishes both distinct slice strokes");
+        roiPanel->Observe();
+        Check(brush2d->isChecked() && brush2d->text() == QStringLiteral("✓二维笔刷") && !rounded->isChecked(),
+            "R1B-P1-01: the published brush remains selected");
+        std::cout << "R1B-P1-01 PASS DrawBrush2D DrawBrush3D DrawContour2D contour-to-brush two-stroke-publication"
+                  << " path_points=" << strokes.front().size() << ',' << strokes.back().size() << std::endl;
+
         const auto ownsRoiInput = [&] {
             return InteractionControllerAccess::GetOwner(
                 *window.GetSession()->GetInteractionController(), "primary-3d") == "roi-editing";

@@ -462,6 +462,7 @@ private:
     bool m_roiSessionDeparted = false;
     // 工具在新建页签建立、尚未提交的草稿；保存时直接 Commit，不再重复 Begin。
     bool m_roiToolDraft = false;
+    bool m_roiToolPending = false;
     bool m_roiShapePending = false;
     QString m_roiPickedSeedRevision;
     QJsonObject m_roiDraftGeometry;
