@@ -5,6 +5,7 @@
 #include "PrototypeLayout.h"
 #include "Modules/ModulePanel.h"
 #include "JsonInput.h"
+#include "ActionPolicy.h"
 #include "RoiSelection.h"
 #include "Host/VtkAppHostSession.h"
 #include "Data/DataGraphTypes.h"
@@ -747,6 +748,7 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
                     widgets.text->setProperty("refId", QString());
                     widgets.text->setToolTip(path);
                 }
+                UpdateFooterState();
                 return;
             }
             for (auto& widgets : m_fields) {
@@ -2697,6 +2699,8 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 : qMin(240, edit->fontMetrics().horizontalAdvance(text) + 20));
             edit->setToolTip(text);
         });
+    if (widgets.text && (field.id == "volume-min" || field.id == "volume-max" || field.id == "volume-labels"))
+        connect(widgets.text, &QLineEdit::textChanged, this, [this] { if (!m_building) UpdateFooterState(); });
     if (widgets.aux) connect(widgets.aux, &QLineEdit::textEdited, this, edited);
     for (auto* edit : widgets.vector) connect(edit, &QLineEdit::textEdited, this, edited);
     // 统一写路径：文本/滑杆/层号都汇到 CommitField，这里只做信号适配。
@@ -3691,6 +3695,52 @@ void PrototypePage::UpdateFooterState()
             break;
         }
     }
+    if (m_spec.id == "pose") {
+        if (auto* begin = m_footerButtons.value("pose-begin")) begin->setVisible(!m_poseEditing);
+        for (const auto* id : {"pose-confirm", "pose-cancel"})
+            if (auto* item = m_footerButtons.value(id)) item->setEnabled(!m_poseSubmitting);
+        if (auto* undo = m_footerButtons.value("pose-undo")) {
+            undo->setEnabled(m_poseHasUndo && !m_poseSubmitting);
+            undo->setToolTip(m_poseHasUndo ? QString() : QStringLiteral("当前没有可撤销的姿态调整。"));
+        }
+    }
+    if (m_panel && (m_spec.id == "alignment" || m_spec.id == "artifact")) {
+        const auto session = m_panel->GetSession();
+        const bool hasInput = session && session->GetImageDescriptor().has_value();
+        const auto state = m_panel->GetObservedState();
+        const bool busy = m_panel->GetHasPending() || m_panel->GetContext().workflow.GetBusyOperation();
+        const auto enable = [&](const char* id, const QString& action, QString reason = {}) {
+            if (auto* item = m_footerButtons.value(id)) {
+                if (reason.isEmpty()) reason = GetActionRequirement(m_panel->GetName(), action, state, hasInput);
+                if (reason.isEmpty() && busy) reason = QStringLiteral("请等待当前操作完成。");
+                item->setEnabled(reason.isEmpty());
+                item->setToolTip(reason);
+            }
+        };
+        if (m_spec.id == "alignment") {
+            enable("alignment-run", "ImportReference", m_referenceDocumentPath.isEmpty()
+                ? QStringLiteral("请先通过“打开参考文件…”选择参考文档。") : QString());
+            const auto resultRequired = state["hasMeasurementAlignment"].toBool() ? QString()
+                : QStringLiteral("请选择可用的正式对齐结果。");
+            auto inspectRequired = resultRequired;
+            if (inspectRequired.isEmpty() && FieldEmpty("inspect-roi"))
+                inspectRequired = QStringLiteral("请选择测量选区。");
+            enable("alignment-inspect", "InspectGeometry", inspectRequired);
+            const auto deviationRequired = state["hasDeviationAlignment"].toBool() ? QString()
+                : QStringLiteral("需要包含名义网格的有效对齐结果。");
+            enable("alignment-deviation", "EvaluateSurface", deviationRequired);
+            if (m_values.value("alignment-tabs") == "volume") {
+                auto parameters = Collect("EvaluateVoxelVolume", true);
+                const auto reason = m_panel->validateAction
+                    ? m_panel->validateAction("EvaluateVoxelVolume", parameters) : QString();
+                enable("alignment-volume", "EvaluateVoxelVolume", reason);
+            }
+        } else {
+            const auto method = m_values.value("artifact-methods").toString();
+            const auto action = method == "diffusion" ? "Diffusion" : method == "smooth" ? "Combined" : "Ring";
+            enable("artifact-generate", action);
+        }
+    }
     if (m_spec.id == "artifact" && m_panel) {
         const auto state=m_panel->GetObservedState();
         const bool hasCandidate=state["hasCandidate"].toBool();
@@ -3970,9 +4020,9 @@ void PrototypePage::UpdatePoseScalarRange()
         }
     }
 }
-void PrototypePage::UpdatePosePreview()
+bool PrototypePage::UpdatePosePreview()
 {
-    if (m_spec.id != "pose") return;
+    if (m_spec.id != "pose") return false;
     const auto fieldValue = [this](const QString& id, double& value) {
         for (const auto& widgets : m_fields)
             if (widgets.fieldId == id && widgets.text) return ToNumber(widgets.text->text(), value);
@@ -3982,16 +4032,16 @@ void PrototypePage::UpdatePosePreview()
     std::array<double, 3> translation{0.0, 0.0, 0.0};
     for (const auto& widgets : m_fields) {
         if (widgets.fieldId != "pose-translation") continue;
-        if (widgets.vector.size() != 3) return;
+        if (widgets.vector.size() != 3) return false;
         for (int index = 0; index < 3; ++index)
-            if (!ToNumber(widgets.vector[index]->text(), translation[index])) return;
+            if (!ToNumber(widgets.vector[index]->text(), translation[index])) return false;
         break;
     }
     double scalar = 0.0;
-    if (!fieldValue("pose-scalar", scalar)) return;
+    if (!fieldValue("pose-scalar", scalar)) return false;
     bool ok = false;
     const int axis = m_values.value("pose-axis").toString().toInt(&ok);
-    if (!ok || axis < 0 || axis > 2) return;
+    if (!ok || axis < 0 || axis > 2) return false;
     std::array<double, 3> center{0.0, 0.0, 0.0};
     for (int index = 0; index < 3; ++index) {
         bool found = false;
@@ -4000,13 +4050,16 @@ void PrototypePage::UpdatePosePreview()
             found = ToNumber(widgets.vector[index]->text(), center[index]);
             break;
         }
-        if (!found) return;
+        if (!found) return false;
     }
     // 合成顺序：先绕世界中心旋转，再按世界坐标平移；T·R 的平移列即位移分量。
     Matrix4 delta = Identity4();
     for (int index = 0; index < 3; ++index) delta[index * 4 + 3] = translation[index];
     if (scalar != 0.0) delta = Multiply4(delta, RotationAbout(axis, scalar, center));
-    m_poseTarget = Multiply4(delta, m_poseCommitted);
+    const auto target = Multiply4(delta, m_poseCommitted);
+    if (!std::all_of(target.begin(), target.end(), [](double value) { return std::isfinite(value); }))
+        return false;
+    m_poseTarget = target;
     const auto writeMatrix = [this](const QString& id, const Matrix4& matrix) {
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != id || !widgets.matrix) continue;
@@ -4024,6 +4077,7 @@ void PrototypePage::UpdatePosePreview()
     };
     writeMatrix("pose-delta-matrix", delta);
     writeMatrix("pose-target-matrix", m_poseTarget);
+    return true;
 }
 void PrototypePage::ResetPoseDraft()
 {
@@ -4727,40 +4781,43 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         return;
     }
     if (button.id == "pose-confirm") {
-        // 4×4 入口：目标姿态 = 位移/旋转合成的 Δ × 当前已提交矩阵；平移与旋转共用同一提交路径。
-        UpdatePosePreview();
-        m_poseUndoBefore = m_poseCommitted;
-        m_poseHasUndo = true;
-        m_poseCommitted = m_poseTarget;
-        m_poseEditing = false;
-        if (auto* item = m_footerButtons.value("pose-begin")) item->setVisible(true);
-        for (const auto& id : {"pose-confirm", "pose-cancel"})
-            if (auto* item = m_footerButtons.value(id)) item->setVisible(false);
-        SetBodyEnabled(false);
-        if (auto* undo = m_footerButtons.value("pose-undo")) {
-            undo->setEnabled(true);
-            undo->setToolTip(QString());
+        if (!m_panel || !m_poseEditing || m_poseSubmitting) return;
+        if (!UpdatePosePreview()) {
+            SetStatus(QStringLiteral("姿态参数必须填写有限数值。"), true);
+            return;
         }
+        const auto target = m_poseTarget;
         QJsonArray matrix;
         QStringList matrixText;
-        for (const auto value : m_poseTarget) {
+        for (const auto value : target) {
             matrix.append(value);
             matrixText << QString::number(value, 'g', 12);
         }
         std::cout << "POSEMATRIX submit=" << matrixText.join(',').toStdString() << '\n';
-        if (m_panel) {
-            try {
-                m_panel->SendAction("SetMatrix", QJsonObject{{"modelToWorld", matrix}},
-                    [this](const QString& status, const QJsonObject& result) {
-                        if (status == "Succeeded") return;
-                        const auto message = result.value("message").toString();
-                        SetStatus(message.isEmpty() ? QStringLiteral("姿态矩阵提交失败") : message, true);
-                    });
-            } catch (const std::exception& error) {
-                SetStatus(QString::fromUtf8(error.what()), true);
+        m_poseSubmitting = true;
+        SetBodyEnabled(false);
+        UpdateFooterState();
+        const auto complete = [self = QPointer<PrototypePage>(this), target](const QString& status, const QJsonObject& result) {
+            if (!self) return;
+            self->m_poseSubmitting = false;
+            if (status == "Succeeded") {
+                self->m_poseUndoBefore = self->m_poseCommitted;
+                self->m_poseHasUndo = true;
+                self->m_poseCommitted = target;
+                self->m_poseEditing = false;
+                self->ResetPoseDraft();
+            } else {
+                const auto message = result.value("message").toString();
+                self->SetStatus(message.isEmpty() ? QStringLiteral("姿态矩阵提交失败") : message, true);
             }
+            self->SetBodyEnabled(self->m_poseEditing);
+            self->UpdateFooterState();
+        };
+        try {
+            m_panel->SendAction("SetMatrix", QJsonObject{{"modelToWorld", matrix}}, complete);
+        } catch (const std::exception& error) {
+            complete("Failed", {{"message", QString::fromUtf8(error.what())}});
         }
-        ResetPoseDraft();
         return;
     }
     if (button.id == "pose-cancel") {
@@ -4991,6 +5048,12 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     }
     // 报告页的“打开报告”只打开既有报告窗口，不新增业务请求。
     if (button.action == "report") { if (onOpenReport) onOpenReport(); return; }
+    if (button.id == "alignment-inspect") {
+        const auto kind = m_values.value("inspect-kind").toString();
+        SendAction(button.action, false, {{"measurementMetric",
+            kind == "Cylinder" || kind == "Sphere" ? "Diameter" : "FitRms"}});
+        return;
+    }
     // 原型主按钮的动作随页内模式变化（校正方法、检测/评价、对齐方法）。
     QString action = button.action;
     if (button.extra.contains("__fromField")) {
@@ -5432,10 +5495,11 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
             PutPath(params, spec.bindPath, value);
         }
     }
-    // 表面测定的背景/材料灰度按 materialRange 成对提交为 JSON 数字；
-    // 壁厚直方图与体素体积的成对区间尚未接线，保持原行为，避免顺带改变其他模式。
-    if (rangeLow.isDouble() && rangeHigh.isDouble() && rangePath == "materialRange")
+    if (rangeLow.isDouble() && rangeHigh.isDouble()
+        && (rangePath == "materialRange" || rangePath == "storedValueRange"))
         PutPath(params, rangePath, QJsonArray{rangeLow.toDouble(), rangeHigh.toDouble()});
+    else if (onlyField.isEmpty() && action == "EvaluateVoxelVolume" && params.value("method") == "Count")
+        params["storedValueRange"] = QJsonValue::Null;
     // ROI 特殊形状：适配层（RoiTest.cpp GetRoiPrimitive）要求平面矩阵/深度/路径字段，
     // 由中心+轴/法向与当前体素几何推导；投影轮廓需要相机矩阵，当前宿主不提供，明确拒绝。
     if (m_spec.id == "roi"
@@ -6042,6 +6106,8 @@ void PrototypePage::StartRoiShapeDraft()
             if(self->m_panel->getRoiDraftGeometry)
                 self->ApplyRoiDraftGeometry(self->m_panel->getRoiDraftGeometry().value("geometry").toObject());
             self->m_panel->SendAction("EditControlPoint",{});
+            if (self->m_roiSessionDeparted && self->m_panel->setRoiPageActive)
+                self->m_panel->setRoiPageActive(false);
             self->UpdateFooterState();
         });
     }catch(const std::exception& error){
@@ -8853,6 +8919,8 @@ void PrototypePage::RefreshCropRegion()
 void PrototypePage::Refresh()
 {
     if (!m_panel || m_building) return;
+    if (m_spec.id == "roi" && m_roiSessionDeparted && m_panel->setRoiPageActive)
+        m_panel->setRoiPageActive(false);
     if(m_spec.id=="roi" && m_roiDraftOpen && !m_roiEditActive
         && !m_roiShapePending && !m_roiOperationPending
         && !m_panel->GetObservedState().value("hasDraft").toBool()){
@@ -8927,7 +8995,7 @@ void PrototypePage::Refresh()
     // 裁切形状/ROI 档位等可见性依赖当前值；观察刷新后统一重新求值一次。
     // ROI 的 ApplyRoiTier 只在本页生效，其它页面无副作用。
     UpdateConditions();
-    if (m_spec.id=="artifact") UpdateFooterState();
+    if (m_spec.id == "artifact" || m_spec.id == "alignment") UpdateFooterState();
     // 场景树/外部步骤可能只写了后端参数；页面观察时把编辑目标同步成后端会话。
     QueueRoiSync();
     // 统一联动由 HostFieldSync::Refresh 统一执行（观察完成后按映射回填）。
@@ -9116,8 +9184,7 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
 }
 void PrototypePage::LeaveRoiSession()
 {
-    if(m_spec.id!="roi" || !m_panel || m_roiSessionDeparted
-        || m_panel->GetContext().workflow.GetIsClosing())return;
+    if(m_spec.id!="roi" || !m_panel || m_panel->GetContext().workflow.GetIsClosing())return;
     m_roiSessionDeparted=true;
     ++m_roiOperationSerial;
     m_roiOperationPending=false;
@@ -9139,13 +9206,18 @@ void PrototypePage::hideEvent(QHideEvent* event)
         CancelCropPreview();
         m_cropResumeOnShow = resume;
     }
-    if (m_spec.id == "roi") LeaveRoiSession();
+    if (m_spec.id == "roi" && m_panel && !m_panel->GetContext().workflow.GetIsClosing()) {
+        m_roiSessionDeparted = true;
+        if (m_panel->setRoiPageActive) m_panel->setRoiPageActive(false);
+    }
     QWidget::hideEvent(event);
 }
 void PrototypePage::showEvent(QShowEvent* event)
 {
     m_roiSessionDeparted=false;
     QWidget::showEvent(event);
+    if (m_spec.id == "roi" && m_panel && m_panel->setRoiPageActive)
+        m_panel->setRoiPageActive(true);
     if (m_panel) m_panel->Observe();
     Refresh();
     if (m_spec.id != "crop" || !m_panel) return;

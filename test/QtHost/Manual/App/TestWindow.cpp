@@ -2973,10 +2973,6 @@ void TestWindow::EnterSurfaceMode()
 void TestWindow::LeaveModeSession(const QString& pageId, bool changingPage)
 {
     // 只结束页面控件/候选会话；正式结果仍由数据图持有。
-    if (pageId == QStringLiteral("roi")) {
-        if (auto* page=GetPageForRuntime(m_activeRuntime,pageId)) page->LeaveRoiSession();
-        return;
-    }
     if (pageId == QStringLiteral("crop")) {
         auto* crop = GetModule(QStringLiteral("Crop"));
         if (!crop || !crop->GetActions().contains(QStringLiteral("Exit"))) return;
@@ -4155,6 +4151,7 @@ QString FindOriginalVolume(const QJsonObject& graph, const QString& ref)
 }
 void TestWindow::UpdateInputIdentity()
 {
+    SyncTransferContext();
     const auto session=GetRuntime().runtime.GetSession();
     const auto input=session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     m_sourceAction->setEnabled(input.has_value());
@@ -4895,7 +4892,8 @@ void TestWindow::OpenTransferEditor()
             if(!button->isChecked())button->click();
     view->Observe();
     if(!m_transferEditor){
-        m_transferEditor=new TransferEditor(view,this);
+        m_transferEditor=new TransferEditor(this);
+        m_transferEditor->getActivePanel = [this] { return GetModule("View"); };
         m_transferEditor->move(mapToGlobal(QPoint(60,56)));
         m_transferEditor->onSelectionChanged=[this]{
             if(m_transferEditor)SetTransferSelection(m_transferEditor->SelectedKey());
@@ -4913,8 +4911,22 @@ void TestWindow::OpenTransferEditor()
                 }
         };
     }
-    view->onTransferMarker=[this](const QString& key,double value){
-        return m_transferEditor && m_transferEditor->MoveNodeByKey(key,value);
+    SyncTransferContext(true);
+    m_transferEditor->show();
+    m_transferEditor->raise();
+    m_transferEditor->activateWindow();
+    ShowHistogram();
+}
+
+void TestWindow::SyncTransferContext(bool reopening)
+{
+    if (!m_transferEditor || m_isClosing) return;
+    auto* view = GetModule("View");
+    if (!view || (!reopening && m_transferEditor->HasCurrentContext(view))) return;
+    view->SetTransferMode(m_histogramMode == "transfer");
+    view->onTransferMarker = [this, view](const QString& key, double value) {
+        return m_transferEditor && GetModule("View") == view
+            && m_transferEditor->HasCurrentContext(view) && m_transferEditor->MoveNodeByKey(key, value);
     };
     view->Observe();
     const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
@@ -4924,15 +4936,11 @@ void TestWindow::OpenTransferEditor()
     if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
         opacity=state->material.opacity;
     const QString dataset=input?QString::fromStdString(input->metadata.identity.datasetId):QString();
-    m_transferEditor->SetContext(dataset,"主三维",low,high,applied,opacity);
+    m_transferEditor->SetContext(view,dataset,"主三维",low,high,applied,opacity);
     if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
         m_transferEditor->SetRestoreQuality(VolumeQualityName(state->volumeQuality));
     BindTransferHistogram();
     SyncTransferNodes();
-    m_transferEditor->show();
-    m_transferEditor->raise();
-    m_transferEditor->activateWindow();
-    ShowHistogram();
     SetTransferSelection(m_transferEditor->SelectedKey());
 }
 void TestWindow::SetTransferSelection(const QString& key)
@@ -4954,23 +4962,23 @@ void TestWindow::BindTransferHistogram()
     if(!view)return;
     auto* stats=view->GetGrayStatisticsWidget();
     if(!stats)return;
-    stats->onTransferMove=[this](int index,double scalar,double alpha,bool final){
-        if(!m_transferEditor)return -1;
+    stats->onTransferMove=[this, view](int index,double scalar,double alpha,bool final){
+        if(!m_transferEditor || GetModule("View") != view || !m_transferEditor->HasCurrentContext(view))return -1;
         if(!final)if(const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"}):std::optional<HostRenderViewState>{})
             m_transferEditor->SetRestoreQuality(VolumeQualityName(state->volumeQuality));
         return m_transferEditor->MoveNodeAt(index,scalar,alpha,final);
     };
-    stats->onTransferAdd=[this](double scalar,double alpha){
-        return m_transferEditor?m_transferEditor->AddNodeAt(scalar,alpha):-1;
+    stats->onTransferAdd=[this, view](double scalar,double alpha){
+        return m_transferEditor && GetModule("View") == view && m_transferEditor->HasCurrentContext(view) ?m_transferEditor->AddNodeAt(scalar,alpha):-1;
     };
-    stats->onTransferRemove=[this](int index){
-        return m_transferEditor?m_transferEditor->RemoveNodeAt(index):-1;
+    stats->onTransferRemove=[this, view](int index){
+        return m_transferEditor && GetModule("View") == view && m_transferEditor->HasCurrentContext(view) ?m_transferEditor->RemoveNodeAt(index):-1;
     };
-    stats->onTransferColorPick=[this](int index){
-        if(m_transferEditor)m_transferEditor->PickColor(index);
+    stats->onTransferColorPick=[this, view](int index){
+        if(m_transferEditor && GetModule("View") == view && m_transferEditor->HasCurrentContext(view))m_transferEditor->PickColor(index);
     };
-    stats->onTransferSelect=[this](int index){
-        if(m_transferEditor)m_transferEditor->SelectNode(index);
+    stats->onTransferSelect=[this, view](int index){
+        if(m_transferEditor && GetModule("View") == view && m_transferEditor->HasCurrentContext(view))m_transferEditor->SelectNode(index);
     };
 }
 void TestWindow::ShowHistogram()
@@ -17210,8 +17218,8 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
                 fail("roi-page-leave-not-delivered-"+tool);
             if(!F1F8Wait([&]{
                 const auto state=editor->GetState();
-                return !state.hasDraft && !state.isDragging && !state.drawingBrushRadius;
-            },5000))fail("leave-roi-draft-retained-"+tool);
+                return state.hasDraft && !state.isVisible && !state.isDragging;
+            },5000))fail("leave-roi-draft-not-suspended-"+tool);
             if(contour){
                 const auto pendingAfter=pendingOutline?pendingOutline->GetNumberOfPoints():0;
                 if(pendingAfter!=0)fail("leave-contour-retained-pending-vertices-"+tool);
@@ -17223,13 +17231,15 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             else QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,center+QPoint(30,22));
             QTest::mouseClick(view,Qt::LeftButton,modifiers,center+QPoint(10,8));
             pump(150);
-            if(editor->GetState().hasDraft || editor->GetState().previewRevision!=revision || refSet()!=published)
+            if(!editor->GetState().hasDraft || editor->GetState().previewRevision!=revision || refSet()!=published)
                 fail("hidden-roi-consumed-viewport-input-"+tool);
             if(hideOnly)roiPage->show();
             else ShowPage("roi");
             pump(150);
-            if(editor->GetState().hasDraft || refSet()!=published)fail("roi-draft-reopened-on-return-"+tool);
+            if(!editor->GetState().hasDraft || !editor->GetState().isVisible || refSet()!=published)
+                fail("roi-draft-not-restored-on-return-"+tool);
             else note("PASS leave-roi-gesture-"+tool);
+            cancel();
         }
         cancel();
         if(auto* viewModule=GetModule("View")){
@@ -19814,6 +19824,17 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
     if (!menu(surfaceNode, QStringLiteral("进入计量对齐"))) return fail("alignment-tree-menu");
     auto* page = GetPageWidgetForTest("alignment");
     if (!page || !page->isVisible()) return fail("alignment-page");
+    const auto selectTab = [&](const QString& key) {
+        auto* tab = page->findChild<QAbstractButton*>("alignment-tabs-" + key);
+        return click(tab) && tab->isChecked();
+    };
+    const auto footer = [&](const QString& id) { return page->findChild<QPushButton*>(id); };
+    if (!footer("alignment-run") || footer("alignment-run")->isEnabled()
+        || !selectTab("inspect") || !footer("alignment-inspect")->isVisible()
+        || footer("alignment-inspect")->isEnabled() || footer("alignment-run")->isVisible()
+        || !selectTab("deviation") || !footer("alignment-deviation")->isVisible()
+        || footer("alignment-deviation")->isEnabled() || !selectTab("align"))
+        return fail("B6b-05-before-alignment");
     QPushButton* open = nullptr;
     for (auto* button : page->findChildren<QPushButton*>("prototypeTrailingButton"))
         if (button->text() == QStringLiteral("打开参考文件…")) { open = button; break; }
@@ -19891,23 +19912,107 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             || !report.contains(QStringLiteral("初始姿态矩阵").toUtf8())
             || !report.contains("0.25") || !report.contains("-0.15")) return fail("report-content");
     }
+    if (!externalReference) {
+        ShowPage("alignment");
+        const auto measurement = [&](const QString& tab, const QString& button, const QString& action) {
+            if (!selectTab(tab)) return QJsonObject{};
+            const auto firstMeasurement = nextRecord();
+            if (footer("alignment-run")->isVisible()
+                || !F1F8Wait([&] { return click(footer(button)); }, 5000)) {
+                std::cout << "ALIGNMENT_UI_FOOTER button=" << button.toStdString()
+                          << " tooltip=" << footer(button)->toolTip().toStdString()
+                          << " state=" << QJsonDocument(page->GetPanel()->GetObservedState()).toJson(QJsonDocument::Compact).toStdString()
+                          << std::endl;
+                return QJsonObject{};
+            }
+            return terminal(firstMeasurement, "Alignment", action);
+        };
+        if (!selectTab("inspect") || footer("alignment-inspect")->isEnabled()
+            || !page->SetFieldText("inspect-roi", roiRef)) return fail("B6b-05-inspect-region-gate");
+        auto* kind = page->findChild<QComboBox*>("inspect-kind");
+        if (!kind || kind->findData("Sphere") < 0) return fail("B6b-05-inspect-kind");
+        kind->setCurrentIndex(kind->findData("Sphere"));
+        if (measurement("inspect", "alignment-inspect", "InspectGeometry")["status"] != "FullyDetermined")
+            return fail("B6b-05-inspect-dispatch");
+        if (!selectTab("deviation") || footer("alignment-deviation")->isEnabled())
+            return fail("B6b-05-deviation-requires-reference-mesh");
+
+        const auto nominalPath = dir.absoluteFilePath("nominal-ui.stl");
+        QJsonArray transform{1,0,0,translation[0], 0,1,0,translation[1], 0,0,1,translation[2], 0,0,0,1};
+        const auto nominalRecord = nextRecord();
+        GetModule("Surface")->SendAction("ExportNominalMeshFixture",
+            {{"outputPath", nominalPath}, {"transform", transform}, {"selectionOnly", false}});
+        if (terminal(nominalRecord, "Surface", "ExportNominalMeshFixture")["status"] != "Exported")
+            return fail("B6b-05-export-nominal");
+        auto* alignment = GetModule("Alignment");
+        auto nominalParameters = alignment->GetActionParameters("ImportNominalMesh");
+        nominalParameters["filePath"] = nominalPath;
+        const auto solveNominal = nextRecord();
+        alignment->SendAction("ImportNominalMesh", nominalParameters);
+        if (terminal(solveNominal, "Alignment", "ImportNominalMesh")["status"] != "FullyDetermined")
+            return fail("B6b-05-import-nominal");
+        alignment->SendAction("SaveRecipe", {});
+        if (terminal(solveNominal, "Alignment", "SaveRecipe")["status"] != "FullyDetermined")
+            return fail("B6b-05-save-nominal-recipe");
+        alignment->SendAction("Start", solved["parameters"].toObject());
+        if (terminal(solveNominal, "Alignment", "Start")["status"] != "FullyDetermined")
+            return fail("B6b-05-nominal-alignment");
+        if (measurement("deviation", "alignment-deviation", "EvaluateSurface")["status"] != "FullyDetermined")
+            return fail("B6b-05-deviation-dispatch");
+
+        if (!selectTab("volume") || !page->SetFieldText("volume-min", "100")
+            || !page->SetFieldText("volume-max", "40") || footer("alignment-volume")->isEnabled()
+            || !page->SetFieldText("volume-max", "900")) return fail("B6b-05-volume-range-gate");
+        const auto counted = measurement("volume", "alignment-volume", "EvaluateVoxelVolume");
+        if (counted["status"] != "FullyDetermined"
+            || counted["parameters"].toObject()["storedValueRange"] != QJsonArray{100, 900})
+            return fail("B6b-05-volume-range-dispatch");
+        auto* method = page->findChild<QComboBox*>("m-volume-method");
+        if (!method || method->findData("LabelVolume") < 0) return fail("B6b-05-volume-label-method");
+        method->setCurrentIndex(method->findData("LabelVolume"));
+        if (footer("alignment-volume")->isEnabled()) return fail("B6b-05-label-input-gate");
+#ifdef MANUAL_PART
+        const auto segmented = nextRecord();
+        GetModule("Part")->SendAction("Start", {{"threshold", 100.0}, {"minPartVoxels", "1"}});
+        const auto labels = terminal(segmented, "Part", "Start")["result"].toObject()["labelMap"].toString();
+        if (labels.isEmpty() || labels.endsWith(":0") || !page->SetFieldText("volume-label-source", labels)
+            || !page->SetFieldText("volume-labels", "1, 18446744073709551616")
+            || footer("alignment-volume")->isEnabled() || !page->SetFieldText("volume-labels", "1"))
+            return fail("B6b-05-volume-label-fixture");
+        const auto labelVolume = measurement("volume", "alignment-volume", "EvaluateVoxelVolume");
+        if (labelVolume["status"] != "FullyDetermined"
+            || labelVolume["parameters"].toObject()["method"] != "LabelVolume")
+            return fail("B6b-05-label-volume-dispatch");
+#endif
+        std::cout << "PASS B6b-05 alignment and measurement footer dispatch and guards" << std::endl;
+    }
 #ifdef MANUAL_ARTIFACT
     ShowPage("artifact");
-    const auto prepareCandidate=[&] {
+    auto* artifactPage = GetPageWidgetForTest("artifact");
+    const auto prepareCandidate=[&](const char* mode, const char* action) {
+        auto* method = artifactPage->findChild<QAbstractButton*>(QString("artifact-methods-") + mode);
+        if (!method || (!method->isChecked() && !F1F8Wait([&] { return click(method); }, 5000))) return false;
         const auto first=nextRecord();
-        if (!click(findChild<QPushButton*>("artifact-generate"))) return false;
-        const auto candidate=terminal(first,"Artifact","Ring");
+        if (!F1F8Wait([&] { return click(artifactPage->findChild<QPushButton*>("artifact-generate")); }, 5000))
+            return false;
+        const auto candidate=terminal(first,"Artifact",action);
         const auto candidateId=candidate["result"].toObject()["requestId"].toString();
         RefreshObjects();
         return candidate["status"]=="Ready" && !candidateId.isEmpty()
             && !findById("published:"+candidateId) && !findById("artifact-candidate:"+candidateId);
     };
-    if (!prepareCandidate()) return fail("artifact-candidate");
-    const auto artifactDiscard=nextRecord();
-    if (!F1F8Wait([&]{return click(findChild<QPushButton*>("artifact-discard"));},5000)
-        || terminal(artifactDiscard,"Artifact","Discard")["status"]!="Accepted")
-        return fail("artifact-discard-page");
-    if (!prepareCandidate()) return fail("artifact-regenerate");
+    for (const auto& mode : std::array<std::pair<const char*, const char*>, 3>{{
+            {"ring", "Ring"}, {"diffusion", "Diffusion"}, {"smooth", "Combined"}}}) {
+        if (!prepareCandidate(mode.first, mode.second)) return fail("B6b-04-artifact-candidate");
+        if (artifactPage->findChild<QPushButton*>("artifact-generate")->isEnabled())
+            return fail("B6b-04-artifact-existing-candidate-gate");
+        const auto artifactDiscard = nextRecord();
+        if (!F1F8Wait([&]{return click(findChild<QPushButton*>("artifact-discard"));},5000)
+            || terminal(artifactDiscard,"Artifact","Discard")["status"]!="Accepted")
+            return fail("artifact-discard-page");
+    }
+    std::cout << "PASS B6b-04 Ring Diffusion Combined footer dispatch" << std::endl;
+    if (!prepareCandidate("ring", "Ring")) return fail("artifact-regenerate");
     const auto artifactCommit=nextRecord();
     if (!F1F8Wait([&]{return click(findChild<QPushButton*>("artifact-publish"));},5000))
         return fail("artifact-publish-page");
@@ -20481,10 +20586,11 @@ void TestWindow::BuildRuntimePages()
                     SyncSurfaceResultControls(surfacePage, GetPageForRuntime(runtime, "display"), state);
                 };
                 page->onStateChanged(page->GetObservedState());
-            } else if (pageId == QStringLiteral("artifact")) {
-                const QPointer<PrototypePage> artifactPage(prototype);
-                page->onStateChanged = [artifactPage](const QJsonObject&) {
-                    if (artifactPage) artifactPage->Refresh();
+            } else if (pageId == QStringLiteral("artifact") || pageId == QStringLiteral("alignment")
+                || pageId == QStringLiteral("roi")) {
+                const QPointer<PrototypePage> observedPage(prototype);
+                page->onStateChanged = [observedPage](const QJsonObject&) {
+                    if (observedPage) observedPage->Refresh();
                 };
             } else if (pageId == QStringLiteral("crop")) {
                 const QPointer<PrototypePage> cropPage(prototype);
@@ -20897,6 +21003,15 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     };
     SessionRuntime* previous=m_activeRuntime;
     logViewDiagnostics("before",previous);
+    if (previous && m_transferEditor) {
+        auto* view = GetModuleForRuntime(previous, "View");
+        if (view && m_transferEditor->HasCurrentContext(view) && view->GetHasPending()) {
+            // Apply admitted transfer/quality updates with the old viewport still bound.
+            // The editor rejects its queued callbacks after the context generation changes.
+            previous->pump.SendUpdates();
+            previous->pump.SendRender();
+        }
+    }
     // 显示记录属于活动 runtime；切源后旧快照/旧显示身份不再可确认。
     if(previous&&previous!=target)InvalidateSurfaceDisplayTracking(QStringLiteral("runtime-switch"));
     // 数据源切换是真实失效事件：离开的源上已绑定 ROI 输入/选择随源失效，
@@ -20911,6 +21026,7 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
             m_boundRoiInputRevision.clear();
         }
         if(auto* previousRoi=GetPageForRuntime(previous,"roi")){
+            previousRoi->LeaveRoiSession();
             previousRoi->SetRoiSelection(QString(),QString(),0);
             previousRoi->SetRoiInputs(QStringList{},QStringList{},QString());
             std::cout<<"ROI_INPUT_INVALIDATE reason=source_switch source="

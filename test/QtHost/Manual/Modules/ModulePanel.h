@@ -139,6 +139,7 @@ public:
     TestContext GetContext() const { return m_context; }
     std::function<void()> onObserve;
     std::function<QJsonObject()> getRoiDraftGeometry;
+    std::function<void(bool)> setRoiPageActive;
     std::function<RoiError(const QJsonObject&)> applyRoiDraftParameters;
     // 观测摘要变化：原型页据此同步只读选择器/标签与控件启停（I-16 阶段 A）。
     std::function<void(const QJsonObject&)> onStateChanged;

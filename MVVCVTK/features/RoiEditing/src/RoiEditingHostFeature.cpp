@@ -3910,6 +3910,26 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
                 if (request.roi || (!state.m_state.hasDraft && state.m_state.committedRoi)) {
                     result.error=state.ShowRoi(request.roi ? *request.roi:*state.m_state.committedRoi,*request.isVisible);break;
                 }
+                if (!*request.isVisible && state.m_state.hasDraft) {
+                    if (state.m_nativeInputActive) {
+                        InteractionEvent event;
+                        event.eventKind = InteractionEventKind::Cancel;
+                        (void)state.OnBoxInput(event);
+                    }
+                    if (!state.m_drawView.empty() || state.GetHasPendingPolygon()) state.CancelDrawing(true);
+                    state.m_state.isVisible = false;
+                    if (state.m_widget) state.m_widget->SetEnabled(false);
+                    for (auto& control : state.m_controlWidgets)
+                        if (control.widget) control.widget->SetEnabled(false);
+                    for (const auto& binding : state.m_bindings) {
+                        binding.overlay->SetHandles(state.m_tool, false);
+                        binding.overlay->SetRegionVisible(false);
+                        (void)binding.view->SetRenderNeeded();
+                    }
+                    state.RefreshSelectedSections();
+                    result.error = RoiError::None;
+                    break;
+                }
                 const auto previous=state.m_state.isVisible;
                 state.m_state.isVisible=*request.isVisible;
                 if (state.m_state.hasDraft && !state.SetProjection()) {
@@ -3922,8 +3942,10 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
     } catch (...) { if (request.action==RoiEditingAction::Begin) (void)state.ClearDraft(); result.error=RoiError::Unavailable;}
     state.m_state.error=result.error;
     if(result.error==RoiError::None)if(const auto host=state.m_host) {
-        if(request.action==RoiEditingAction::Begin||request.action==RoiEditingAction::BeginDrawing)(void)host->SetInputOwner(GetFeatureId(),true);
-        if(!state.m_state.hasDraft)(void)host->SetInputOwner(GetFeatureId(),false);
+        if (!state.m_state.hasDraft) (void)host->SetInputOwner(GetFeatureId(), false);
+        else if (request.action == RoiEditingAction::Begin || request.action == RoiEditingAction::BeginDrawing
+            || (request.action == RoiEditingAction::SetVisible && !request.roi))
+            (void)host->SetInputOwner(GetFeatureId(), state.m_state.isVisible);
     }
     return result;
 }

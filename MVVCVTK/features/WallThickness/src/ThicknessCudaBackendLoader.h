@@ -16,5 +16,5 @@ public:
 };
 
 std::unique_ptr<ThicknessCudaPath::Client> Create(const ThicknessCudaPath::Input &input,
-    std::string &reason);
+    std::string &reason, const std::function<void()> &check = {});
 } // namespace ThicknessCudaBackendLoader

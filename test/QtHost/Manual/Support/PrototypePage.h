@@ -404,6 +404,7 @@ private:
     std::array<double, 16> m_poseUndoBefore{};
     bool m_poseHasUndo = false;
     bool m_poseEditing = false;
+    bool m_poseSubmitting = false;
     std::array<double, 16> m_poseTarget{};
     void SyncPoseCommitted();
     // 切片位置行的几何来源：当前已发布数据的维度/间距/原点/方向余弦。
@@ -677,7 +678,7 @@ private:
     void SendViewSet(const QJsonObject& params);
     void SendSliceAxes(bool visible);
     void UpdatePoseScalarRange();
-    void UpdatePosePreview();
+    bool UpdatePosePreview();
     void ResetPoseDraft();
     void FillPoseCenter();
     void SendFooter(const ProtoFooter& button);

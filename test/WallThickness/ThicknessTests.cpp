@@ -5,6 +5,8 @@
 #include "ThicknessMath.h"
 #include "ThicknessDisplaySampling.h"
 #include "ThicknessData.h"
+#include "ThicknessCudaBackendLoader.h"
+#include "ThicknessCudaBackendApi.h"
 #include "ThicknessOverlay.h"
 #include "FeatureSupport/WorkLimit.h"
 #include "App/Services/FeatureViewService.h"
@@ -34,11 +36,35 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <new>
 #include <stdexcept>
 #include <set>
 #include <thread>
+#include <utility>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
+namespace {
+thread_local bool failNextCudaWrapperAllocation = false;
+}
+
+void* operator new(std::size_t size)
+{
+    if (std::exchange(failNextCudaWrapperAllocation, false)) throw std::bad_alloc{};
+    while (true) {
+        if (auto* p = std::malloc(size ? size : 1)) return p;
+        const auto handler = std::get_new_handler();
+        if (!handler) throw std::bad_alloc{};
+        handler();
+    }
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
 
 int GetMaterialFieldTestFailures();
 int GetGrayRayTestFailures();
@@ -725,6 +751,142 @@ class CountedData final : public TestDataPort
     }
     int count = 0;
 };
+void TestExactSurfaceVolume()
+{
+    const auto data = std::make_shared<TestDataPort>();
+    const auto work = BuildSlab();
+    const auto original = Publish(data, work);
+    const DataRevisionRef crop{data->CreateDataEntityId(), 1};
+    const DataRevisionRef nestedCrop{data->CreateDataEntityId(), 1};
+    const DataRevisionRef mesh{data->CreateDataEntityId(), 1};
+    const DataRevisionRef labels{data->CreateDataEntityId(), 1};
+    DataTransaction transaction;
+    transaction.outputs = {
+        {crop.entityId, 0, DataTypes::imageGrid3D, {{"source-data", original.source}}, work.source, {}},
+        {nestedCrop.entityId, 0, DataTypes::imageGrid3D, {{"crop-parent-output", crop}}, work.source, {}},
+        {mesh.entityId, 0, DataTypes::surfaceMesh, {{"source-volume", nestedCrop}}, work.mesh, {}},
+        {labels.entityId, 0, DataTypes::labelMap3D, {{"source-volume", nestedCrop}}, work.labels, {}}
+    };
+    Check(data->SetDataCommit(std::move(transaction)).status == DataCommitStatus::Succeeded,
+        "publish A -> B -> C volumes and C's formal surface");
+    auto archive = work.archive;
+    archive.input = original;
+    archive.input.mesh = mesh;
+    std::vector<DataExpectation> expectations;
+    bool rejected = false;
+    try { (void)ThicknessData::BuildWork(*data, data->GetDataGraph(), archive, expectations); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Check(rejected, "B4-03: ancestor A with A labels and C surface is rejected");
+    archive.input.source = nestedCrop;
+    archive.input.labels = labels;
+    bool accepted = false;
+    try { accepted = ThicknessData::BuildWork(*data, data->GetDataGraph(), archive, expectations).mesh != nullptr; }
+    catch (const std::exception&) {}
+    Check(accepted, "B4-03: exact C volume, labels and C surface remain legal");
+    if (!failures) std::cout << "PASS B4-03 exact surface source and lineage\n";
+}
+
+void TestCudaUploadCheckpoints()
+{
+    constexpr std::size_t mib = 1024 * 1024;
+    std::vector<std::pair<std::size_t, std::size_t>> writes;
+    struct Cancelled {};
+    bool cancelled = false;
+    try {
+        ThicknessCudaPath::UploadChunks(40 * mib, [&] { if (writes.size() == 2) throw Cancelled{}; },
+            [&](auto offset, auto length) { writes.emplace_back(offset, length); });
+    } catch (const Cancelled&) { cancelled = true; }
+    Check(cancelled && writes == decltype(writes){{0, 16 * mib}, {16 * mib, 16 * mib}},
+        "B4-05: cancellation after the second copy prevents the remaining upload");
+    writes.clear();
+    ThicknessCudaPath::UploadChunks(12, {}, [&](auto offset, auto length) { writes.emplace_back(offset, length); });
+    Check(writes == decltype(writes){{0, 12}}, "B4-05: small uploads still perform one copy");
+    if (!failures) std::cout << "PASS B4-05 pure upload checkpoints\n";
+}
+
+void TestCudaWrapperAllocationFailure(const ThicknessCudaPath::Input& input, int armAt)
+{
+    std::string reason;
+    int calls = 0;
+    bool threw = false;
+    try {
+        (void)ThicknessCudaBackendLoader::Create(input, reason, [&] {
+            if (++calls == armAt) failNextCudaWrapperAllocation = true;
+        });
+    } catch (const std::bad_alloc&) { threw = true; }
+    const bool armed = std::exchange(failNextCudaWrapperAllocation, false);
+    Check(threw && !armed && calls == armAt, "B4-04: host allocation fails after CUDA client creation");
+    Check(!GetModuleHandleW(L"WallThicknessCudaBackend.dll"), "B4-04: failed wrapper releases its DLL reference");
+}
+
+void TestMockCudaAllocationFailure()
+{
+    const HANDLE destroyed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Check(destroyed != nullptr, "create mock client destruction event");
+    if (!destroyed) return;
+    ThicknessCudaPath::Input input;
+    input.values = &destroyed;
+    input.valueBytes = sizeof(destroyed);
+    TestCudaWrapperAllocationFailure(input, 1);
+    Check(WaitForSingleObject(destroyed, 0) == WAIT_OBJECT_0,
+        "B4-04: mock CUDA client destroyed before the module unloads");
+    CloseHandle(destroyed);
+    if (!failures) std::cout << "PASS B4-04 mock DLL allocation failure and client/module reclamation\n";
+}
+
+void TestRealCudaUploadAndAllocationFailure()
+{
+    std::vector<std::uint8_t> values(40 * 1024 * 1024, 1);
+    ThicknessCudaPath::Input input;
+    input.values = values.data();
+    input.valueBytes = values.size();
+    input.extent = {0, 1023, 0, 1023, 0, 39};
+    input.scalarType = ThicknessCudaPath::ScalarType::UInt8;
+    input.threshold = 0.5;
+    const auto loadRuntime = LoadLibraryExW(L"cudart64_13.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const auto synchronize = loadRuntime ? reinterpret_cast<int (*)()>(GetProcAddress(loadRuntime, "cudaDeviceSynchronize")) : nullptr;
+    const auto memInfo = loadRuntime ? reinterpret_cast<int (*)(std::size_t*, std::size_t*)>(GetProcAddress(loadRuntime, "cudaMemGetInfo")) : nullptr;
+    const auto freeBytes = [&] {
+        std::size_t free = 0, total = 0;
+        if (synchronize && memInfo && synchronize() == 0 && memInfo(&free, &total) == 0) return free;
+        return std::size_t{0};
+    };
+    std::string reason;
+    int checks = 0;
+    auto warm = ThicknessCudaBackendLoader::Create(input, reason, [&] { ++checks; });
+    Check(warm != nullptr && checks >= 7, "B4-05: real CUDA client uploads a multi-chunk volume");
+    if (warm) {
+        // A second client has an independent set of device resources.
+        const auto before = freeBytes();
+        const auto module = GetModuleHandleW(L"WallThicknessCudaBackend.dll");
+        const auto create = reinterpret_cast<WallCudaCreateFn>(GetProcAddress(module, "WallCudaCreate"));
+        const auto destroy = reinterpret_cast<WallCudaDestroyFn>(GetProcAddress(module, "WallCudaDestroy"));
+        WallCudaInput api;
+        std::copy(input.extent.begin(), input.extent.end(), api.extent);
+        api.scalarType = static_cast<int>(input.scalarType);
+        api.threshold = input.threshold;
+        api.values = input.values;
+        api.valueBytes = input.valueBytes;
+        void* partial = nullptr;
+        char error[256]{};
+        int callbacks = 0;
+        const auto stop = [](void* count) -> int { return ++*static_cast<int*>(count) == 3; };
+        const auto status = create(&api, &partial, error, sizeof(error), stop, &callbacks);
+        Check(status == WallCudaCancelled && callbacks == 3 && partial == nullptr,
+            "B4-05: actual backend returns WallCudaCancelled after one H2D chunk");
+        if (partial) destroy(partial);
+        Check(before != 0 && freeBytes() == before, "B4-05: cancelled upload releases its device memory");
+    }
+    warm.reset();
+    if (checks >= 7) {
+        const auto before = freeBytes();
+        TestCudaWrapperAllocationFailure(input, checks);
+        Check(before != 0 && freeBytes() == before, "B4-04: actual CUDA wrapper failure releases device memory");
+    }
+    if (loadRuntime) FreeLibrary(loadRuntime);
+    if (!failures) std::cout << "PASS B4-04 and B4-05 real CUDA allocation failure and chunk cancellation\n";
+}
+
 void Lifecycle()
 {
     auto data = std::make_shared<TestDataPort>();
@@ -1277,12 +1439,22 @@ int main(int argc, char **argv)
     const std::string suite = argv[1];
     if (suite == "algorithm")
     {
+        TestCudaUploadCheckpoints();
         Algorithm();SamplingReadFailures();
     }
     else if (suite == "evaluation")
         Evaluation();
     else if (suite == "lifecycle")
+    {
+        TestExactSurfaceVolume();
         Lifecycle();
+    }
+    else if (suite == "cuda-upload-checkpoints")
+        TestCudaUploadCheckpoints();
+    else if (suite == "cuda-mock-alloc")
+        TestMockCudaAllocationFailure();
+    else if (suite == "cuda-real-alloc")
+        TestRealCudaUploadAndAllocationFailure();
     else if (suite == "display")
         Display();
     else

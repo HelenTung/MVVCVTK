@@ -756,6 +756,8 @@ void ParameterEditor::BuildValue(const QJsonValue& value)
     }
     auto* layout = new QHBoxLayout(m_body); layout->setContentsMargins(0,0,0,0);
     auto choices = GetParameterChoices(m_module, m_key);
+    if (m_module == "Alignment" && m_action == "EvaluateVoxelVolume" && m_key == "method")
+        choices = {{"Count", "体素计数"}, {"LabelVolume", "标签体积"}};
     if (m_module == "Alignment" && m_key == "kind") {
         if (m_action == "InspectGeometry" || m_action=="InspectPair") choices = {{"Point","点"},{"Line","直线"},{"Plane","平面"},{"Circle", "圆"}, {"Sphere", "球"}, {"Cylinder", "圆柱"}};
         else if (value == "Hard" || value == "Soft" || value == "Check") choices = {{"Hard", "硬约束"}, {"Soft", "软约束"}, {"Check", "校验约束"}};

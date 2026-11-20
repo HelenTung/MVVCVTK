@@ -87,9 +87,9 @@ ThicknessAlgorithm::Work BuildWork(TrustedDataPort& port, const DataGraphSnapsho
     if (!work.source || !work.labels || !work.mesh)
         throw std::invalid_argument("Input payload types differ.");
     std::set<DataRevisionRef> all;
-    const auto collect = [&](const DataRevisionRef &root)
+    const auto collect = [&](const DataRevisionRef &root, bool resolveVolume = false)
     {
-        std::set<DataRevisionRef> visited;
+        std::set<DataRevisionRef> visited, volumes;
         std::vector<DataRevisionRef> pending{root};
         while (!pending.empty())
         {
@@ -102,14 +102,23 @@ ThicknessAlgorithm::Work BuildWork(TrustedDataPort& port, const DataGraphSnapsho
             const auto data = graph.view->GetData(ref);
             if (!data)
                 throw std::invalid_argument("Input lineage revision missing.");
+            if (resolveVolume && std::dynamic_pointer_cast<const ImageGrid3DPayload>(data->payload))
+            {
+                volumes.insert(ref);
+                continue;
+            }
             for (const auto &upstream : data->inputs)
-                pending.push_back(upstream.source);
+                if (!resolveVolume || upstream.role != "analysis-roi")
+                    pending.push_back(upstream.source);
         }
         all.insert(visited.begin(), visited.end());
-        return visited.find(input.source) != visited.end();
+        return volumes.size() == 1 && *volumes.begin() == input.source;
     };
-    if (!collect(input.labels) || !collect(input.mesh))
+    if (!collect(input.labels, true) || !collect(input.mesh, true))
         throw std::invalid_argument("Labels and surface must derive from the exact source volume.");
+    // The exact-volume walk stops at image inputs. Record every dependency for freshness.
+    collect(input.labels);
+    collect(input.mesh);
     collect(input.source);
     if(archive.params.evaluationRoi) {
         const auto roi=port.GetRoi(graph,*archive.params.evaluationRoi,input.source);

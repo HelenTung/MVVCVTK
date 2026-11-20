@@ -77,29 +77,34 @@ class Implementation final : public Client
         std::fprintf(stderr,"WallCuda requests=%zu batches=%zu kernelMs=%.3f hostMeasureMs=%.3f\n",
             m_profileRequests,m_profileBatches,m_kernelMs,m_measureMs);
     }
-    void* Upload(const void* source,std::size_t bytes)
+    void* Upload(const void* source,std::size_t bytes,const std::function<void()>& check)
     {
         if (!bytes) return nullptr;
         void* pointer=nullptr;
         Check(cudaMalloc(&pointer,bytes));
         m_allocations.push_back(pointer);
-        Check(cudaMemcpy(pointer,source,bytes,cudaMemcpyHostToDevice));
+        UploadChunks(bytes, check, [&](std::size_t offset, std::size_t count) {
+            Check(cudaMemcpy(static_cast<unsigned char*>(pointer) + offset,
+                static_cast<const unsigned char*>(source) + offset, count, cudaMemcpyHostToDevice));
+        });
         return pointer;
     }
 public:
-    void Initialize(const Input& input)
+    void Initialize(const Input& input, const std::function<void()>& check)
     {
+        if (check) check();
         int deviceCount = 0;
         Check(cudaGetDeviceCount(&deviceCount));
         if (deviceCount <= 0) throw std::runtime_error("No CUDA device is available.");
         m_allocations.reserve(10);
         m_field=Field::FromInput(input);
-        m_field.values=static_cast<const std::uint8_t*>(Upload(input.values,input.valueBytes));
-        m_field.mask=static_cast<const std::uint8_t*>(Upload(input.mask,input.maskBytes));
-        m_field.signs=static_cast<const std::int8_t*>(Upload(input.signs,input.signCount));
+        m_field.values=static_cast<const std::uint8_t*>(Upload(input.values,input.valueBytes,check));
+        m_field.mask=static_cast<const std::uint8_t*>(Upload(input.mask,input.maskBytes,check));
+        m_field.signs=static_cast<const std::int8_t*>(Upload(input.signs,input.signCount,check));
         m_field.offsets=static_cast<const std::uint32_t*>(
-            Upload(input.offsets,input.offsetCount*sizeof(std::uint32_t)));
-        m_field.children=static_cast<const std::int8_t*>(Upload(input.children,input.childBytes));
+            Upload(input.offsets,input.offsetCount*sizeof(std::uint32_t),check));
+        m_field.children=static_cast<const std::int8_t*>(Upload(input.children,input.childBytes,check));
+        if (check) check();
         Check(cudaStreamCreateWithFlags(&m_stream,cudaStreamNonBlocking));
         const auto profile=std::getenv("MVVCVTK_WALL_PROFILE");
         m_profile=profile&&profile[0]=='1'&&!profile[1];
@@ -177,10 +182,11 @@ public:
     }
 };
 } // namespace
-std::unique_ptr<Client> Create(const Input& input)
+std::unique_ptr<Client> Create(const Input& input, const std::function<void()>& check)
 {
     auto client=std::make_unique<Implementation>();
-    client->Initialize(input);
+    client->Initialize(input, check);
+    if (check) check();
     return client;
 }
 } // namespace ThicknessCudaPath

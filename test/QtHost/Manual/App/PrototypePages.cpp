@@ -432,7 +432,7 @@ ProtoPageSpec BuildArtifactSpec()
         {"__map", QJsonObject{{"ring", "Ring"}, {"diffusion", "Diffusion"}, {"smooth", "Combined"}}}};
     // 环中心留空时后端按数据截面中心自动估计，不作为必填门禁。
     run.tooltip = "参数须为有限数值；环中心留空时按数据截面中心自动估计。";
-    run.when = WhenAny("artifact-methods", {"ring", "smooth"});
+    run.when = WhenAny("artifact-methods", {"ring", "diffusion", "smooth"});
     auto& publish = AddFooter(spec.footer, "artifact-publish", "发布校正结果", false);
     publish.action = "Commit";
     publish.business = false;
@@ -1708,7 +1708,10 @@ ProtoPageSpec BuildAlignmentSpec()
     initialMatrix.matrixCount = 16;
     auto& inspect = AddGroup(spec.groups, "被测几何", WhenIs("alignment-tabs", "inspect"));
     AddField(inspect, "inspect-result", "对齐结果", "reference");
-    AddField(inspect, "inspect-kind", "几何类型", "combo", "Plane");
+    auto& inspectionKind = AddField(inspect, "inspect-kind", "几何类型", "combo", "Cylinder");
+    Options(inspectionKind, {{"Cylinder", "圆柱"}, {"Sphere", "球"}, {"Plane", "平面"}, {"Line", "直线"}});
+    auto& inspectionRegion = AddField(inspect, "inspect-roi", "测量选区", "reference");
+    inspectionRegion.kinds = "roi";
     auto& deviation = AddGroup(spec.groups, "表面偏差", WhenIs("alignment-tabs", "deviation"));
     AddField(deviation, "deviation-result", "对齐结果", "reference");
     auto& metric = AddField(deviation, "deviation-metric", "距离方式", "combo", "UnsignedDistance");
@@ -1721,11 +1724,21 @@ ProtoPageSpec BuildAlignmentSpec()
     auto& volume = AddGroup(spec.groups, "体素体积", WhenIs("alignment-tabs", "volume"));
     auto& volumeMethod = AddField(volume, "m-volume-method", "方法", "combo", "Count");
     Options(volumeMethod, {{"Count", "体素计数"}, {"LabelVolume", "标签体积"}});
-    AddField(volume, "volume-source", "数据源", "reference");
-    auto& volumeMin = AddField(volume, "volume-min", "存储值下限", "text");
+    auto& volumeSource = AddField(volume, "volume-source", "数据源", "reference");
+    volumeSource.kinds = "data";
+    volumeSource.when = WhenIs("m-volume-method", "Count");
+    auto& labelSource = AddField(volume, "volume-label-source", "标签图", "reference", "parts");
+    labelSource.kinds = "labels";
+    labelSource.when = WhenIs("m-volume-method", "LabelVolume");
+    auto& labelIds = AddField(volume, "volume-labels", "标签 ID", "text");
+    labelIds.placeholder = "例如 1, 2, 3";
+    labelIds.when = WhenIs("m-volume-method", "LabelVolume");
+    auto& volumeMin = AddField(volume, "volume-min", "存储值下限", "text", "0");
     volumeMin.row = "volume-range-row";
-    auto& volumeMax = AddField(volume, "volume-max", "存储值上限", "text");
+    volumeMin.when = WhenIs("m-volume-method", "Count");
+    auto& volumeMax = AddField(volume, "volume-max", "存储值上限", "text", "1");
     volumeMax.row = "volume-range-row";
+    volumeMax.when = WhenIs("m-volume-method", "Count");
     AddField(volume, "volume-enclosed", "要求封闭选择", "check", "false");
     auto& groups = spec.groups;
     // 被测表面即导入参考时使用的测量网格；参考表面与配方由参考文件提供。
@@ -1737,14 +1750,17 @@ ProtoPageSpec BuildAlignmentSpec()
     Disable(groups, "align-datum-c", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
     Bind(groups, "m-initial", "Start", "initialPoses.0", "matrix");
     Disable(groups, "inspect-result", "对齐结果选择沿用当前正式结果，尚未接入结果目录引用。");
-    Disable(groups, "inspect-kind", "几何测量参数需按单几何/截面/双几何拆分到 InspectGeometry/InspectSection/InspectPair，尚未接入。");
+    Bind(groups, "inspect-kind", "InspectGeometry", "kind", "string");
+    Bind(groups, "inspect-roi", "InspectGeometry", "inputRoi", "string");
     Disable(groups, "deviation-result", "偏差结果选择沿用当前对齐结果，尚未接入结果目录引用。");
     Bind(groups, "deviation-metric", "EvaluateSurface", "metric", "string");
-    Bind(groups, "deviation-distance", "EvaluateSurface", "maxDistance", "number");
+    Bind(groups, "deviation-distance", "EvaluateSurface", "maxDistance", "positive");
     Bind(groups, "deviation-reverse", "EvaluateSurface", "reverseCoverage", "bool");
     Bind(groups, "m-use-normal", "EvaluateSurface", "minNormalCosine", "normalEnable");
     Bind(groups, "m-normal-cosine", "EvaluateSurface", "minNormalCosine", "number");
-    Bind(groups, "m-volume-method", "EvaluateVoxelVolume", "id", "string");
+    Bind(groups, "m-volume-method", "EvaluateVoxelVolume", "method", "string");
+    Bind(groups, "volume-label-source", "EvaluateVoxelVolume", "labelSource", "string");
+    Bind(groups, "volume-labels", "EvaluateVoxelVolume", "labels", "string");
     Bind(groups, "volume-source", "EvaluateVoxelVolume", "source", "string");
     Bind(groups, "volume-min", "EvaluateVoxelVolume", "storedValueRange", "rangeLow");
     Bind(groups, "volume-max", "EvaluateVoxelVolume", "storedValueRange", "rangeHigh");
@@ -1753,8 +1769,16 @@ ProtoPageSpec BuildAlignmentSpec()
     // 开始对齐 = 导入参考文档 → 保存配方 → 按初始姿态求解；由 PrototypePage 串接既有动作。
     run.action = "ImportReference";
     run.business = false;
-    // 未指定被测表面时后端默认使用当前有效测量表面；没有表面时由后端给出中文错误。
-    run.tooltip = "先通过“打开参考文件…”选择参考文档；未指定被测表面时使用当前有效测量表面。";
+    run.when = WhenIs("alignment-tabs", "align");
+    for (const auto& method : std::array<std::array<const char*, 4>, 3>{{
+            {{"alignment-inspect", "测量几何", "InspectGeometry", "inspect"}},
+            {{"alignment-deviation", "计算表面偏差", "EvaluateSurface", "deviation"}},
+            {{"alignment-volume", "计算体素体积", "EvaluateVoxelVolume", "volume"}}}}) {
+        auto& measurement = AddFooter(spec.footer, method[0], method[1], true);
+        measurement.action = method[2];
+        measurement.business = false;
+        measurement.when = WhenIs("alignment-tabs", method[3]);
+    }
     return spec;
 }
 ProtoPageSpec BuildResultsSpec()

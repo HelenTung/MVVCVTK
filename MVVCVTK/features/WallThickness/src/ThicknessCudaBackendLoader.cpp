@@ -2,6 +2,9 @@
 #include "ThicknessCudaBackendApi.h"
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -77,21 +80,22 @@ WallCudaParams ToApiParams(const ThicknessCudaPath::Params &params)
     return result;
 }
 
+struct ModuleDeleter
+{
+    void operator()(HMODULE module) const noexcept { FreeLibrary(module); }
+};
+using Module = std::unique_ptr<std::remove_pointer_t<HMODULE>, ModuleDeleter>;
+using ClientHandle = std::unique_ptr<void, WallCudaDestroyFn>;
+
 class BackendClient final : public ThicknessCudaPath::Client
 {
-    HMODULE m_module = nullptr;
-    void *m_client = nullptr;
-    WallCudaMeasureFn m_measure = nullptr;
-    WallCudaDestroyFn m_destroy = nullptr;
+    Module m_module;
+    ClientHandle m_client;
+    WallCudaMeasureFn m_measure;
 
 public:
-    BackendClient(HMODULE module, void *client, WallCudaMeasureFn measure, WallCudaDestroyFn destroy)
-        : m_module(module), m_client(client), m_measure(measure), m_destroy(destroy) {}
-    ~BackendClient() override
-    {
-        if (m_client && m_destroy) m_destroy(m_client);
-        if (m_module) FreeLibrary(m_module);
-    }
+    BackendClient(Module&& module, ClientHandle&& client, WallCudaMeasureFn measure) noexcept
+        : m_module(std::move(module)), m_client(std::move(client)), m_measure(measure) {}
     std::vector<ThicknessCudaPath::Value> Measure(
         const std::vector<ThicknessCudaPath::Measurement> &requests,
         const ThicknessCudaPath::Params &params,
@@ -111,7 +115,7 @@ public:
             std::vector<WallCudaValue> output(input.size());
             const auto apiParams = ToApiParams(params);
             std::vector<char> error(1024, 0);
-            const auto status = m_measure(m_client, input.data(), input.size(), &apiParams,
+            const auto status = m_measure(m_client.get(), input.data(), input.size(), &apiParams,
                 output.data(), error.data(), error.size());
             check();
             if (status == WallCudaInvalidArgument)
@@ -128,7 +132,7 @@ public:
 } // namespace
 
 std::unique_ptr<ThicknessCudaPath::Client> Create(const ThicknessCudaPath::Input &input,
-    std::string &reason)
+    std::string &reason, const std::function<void()> &check)
 {
 #ifdef _WIN32
     reason.clear();
@@ -139,44 +143,58 @@ std::unique_ptr<ThicknessCudaPath::Client> Create(const ThicknessCudaPath::Input
         return {};
     }
     const auto path = directory + L"WallThicknessCudaBackend.dll";
-    HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    Module module(LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
     if (!module)
     {
         reason = "WallThicknessCudaBackend.dll could not be loaded";
         return {};
     }
-    const auto abi = reinterpret_cast<WallCudaAbiVersionFn>(GetProcAddress(module, "WallCudaAbiVersion"));
-    const auto create = reinterpret_cast<WallCudaCreateFn>(GetProcAddress(module, "WallCudaCreate"));
-    const auto measure = reinterpret_cast<WallCudaMeasureFn>(GetProcAddress(module, "WallCudaMeasure"));
-    const auto destroy = reinterpret_cast<WallCudaDestroyFn>(GetProcAddress(module, "WallCudaDestroy"));
+    const auto abi = reinterpret_cast<WallCudaAbiVersionFn>(GetProcAddress(module.get(), "WallCudaAbiVersion"));
+    const auto create = reinterpret_cast<WallCudaCreateFn>(GetProcAddress(module.get(), "WallCudaCreate"));
+    const auto measure = reinterpret_cast<WallCudaMeasureFn>(GetProcAddress(module.get(), "WallCudaMeasure"));
+    const auto destroy = reinterpret_cast<WallCudaDestroyFn>(GetProcAddress(module.get(), "WallCudaDestroy"));
     if (!abi || !create || !measure || !destroy)
     {
-        FreeLibrary(module);
         reason = "WallThicknessCudaBackend.dll is missing required exports";
         return {};
     }
     if (abi() != WALLCUDA_ABI_VERSION)
     {
-        FreeLibrary(module);
         reason = "WallThicknessCudaBackend.dll ABI version mismatch";
         return {};
     }
     const auto apiInput = ToApiInput(input);
     void *client = nullptr;
     std::vector<char> error(1024, 0);
-    const auto status = create(&apiInput, &client, error.data(), error.size());
-    if (status != WallCudaOk || !client)
+    struct Cancellation
     {
-        if (client && destroy) destroy(client);
-        FreeLibrary(module);
+        const std::function<void()> &check;
+        std::exception_ptr failure;
+    } cancellation{check, {}};
+    const auto cancelled = [](void *context) noexcept -> int {
+        auto &state = *static_cast<Cancellation*>(context);
+        try {
+            if (state.check) state.check();
+            return 0;
+        } catch (...) {
+            state.failure = std::current_exception();
+            return 1;
+        }
+    };
+    const auto status = create(&apiInput, &client, error.data(), error.size(), cancelled, &cancellation);
+    ClientHandle ownedClient(client, destroy);
+    if (cancellation.failure) std::rethrow_exception(cancellation.failure);
+    if (status != WallCudaOk || !ownedClient)
+    {
         reason = error.data();
         if (reason.empty()) reason = "CUDA wall backend initialization failed";
         return {};
     }
-    return std::make_unique<BackendClient>(module, client, measure, destroy);
+    return std::make_unique<BackendClient>(std::move(module), std::move(ownedClient), measure);
 #else
     (void)input;
+    (void)check;
     reason = "CUDA wall backend is only available on Windows";
     return {};
 #endif

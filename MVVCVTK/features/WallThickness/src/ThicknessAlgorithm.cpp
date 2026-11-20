@@ -141,7 +141,7 @@ class Kernel final
         m_gpu.reset();
         std::string gpuReason;
         if(m_allowGpu) {
-            try { m_gpu=ThicknessCudaBackendLoader::Create(input,gpuReason); }
+            try { m_gpu=ThicknessCudaBackendLoader::Create(input,gpuReason,[this] { CheckWork(m_work); }); }
             catch (const std::exception&) { m_gpu.reset(); }
         }
         m_measure=m_gpu?m_gpu.get():m_cpu.get();

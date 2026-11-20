@@ -688,7 +688,24 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             std::vector<bool> kept;kept.reserve(result.values.size());for(auto value:result.values)kept.push_back(value!=0);return kept;
         };return scope;
     };
-    context.workflow.AttachExit("Roi",[feature,&workflow=context.workflow] {
+    struct PageSuspension { bool paused = false, restoreVisibility = false; };
+    auto suspension = std::make_shared<PageSuspension>();
+    panel->setRoiPageActive = [feature, suspension](bool active) {
+        suspension->paused = !active;
+        const auto state = feature->GetState();
+        if (!state.hasDraft) {
+            suspension->restoreVisibility = false;
+            return;
+        }
+        if ((active && !suspension->restoreVisibility) || (!active && !state.isVisible)) return;
+        RoiEditingRequest request;
+        request.action = RoiEditingAction::SetVisible;
+        request.isVisible = active;
+        if (feature->SendRequest(request).error == RoiError::None)
+            suspension->restoreVisibility = !active;
+    };
+    context.workflow.AttachExit("Roi",[feature,suspension,&workflow=context.workflow] {
+        if (suspension->paused && feature->GetState().hasDraft) return true;
         RoiEditingRequest request;request.action=RoiEditingAction::Cancel;
         const bool cancelled=feature->SendRequest(request).error==RoiError::None;
         if(cancelled)workflow.roiConsumer={};

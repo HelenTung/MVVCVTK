@@ -91,8 +91,8 @@ TransferEditor::Node InterpolatedNode(const std::vector<TransferEditor::Node>& n
     return node;
 }
 }
-TransferEditor::TransferEditor(ModulePanel* viewPanel, QWidget* parent)
-    : QDialog(parent, Qt::Tool), m_viewPanel(viewPanel)
+TransferEditor::TransferEditor(QWidget* parent)
+    : QDialog(parent, Qt::Tool)
 {
     setObjectName("transfer-dialog");
     setWindowTitle("体渲染节点");
@@ -300,12 +300,15 @@ void TransferEditor::BuildUi()
             const QSignalBlocker blocker(m_overallSlider);
             m_overallSlider->setValue(qRound(value * 10000));
         }
+        const auto generation = m_contextGeneration;
+        if (!CanPublish(generation)) return;
         if (onOverallOpacity) onOverallOpacity(value);
+        const QPointer<TransferEditor> self(this);
         try {
-            if (m_viewPanel) m_viewPanel->SendAction("Set", QJsonObject{{"viewId", "primary-3d"}, {"opacity", value}},
-                [this](const QString& status, const QJsonObject& result) {
-                    if (status == "Succeeded" || status == "Observed") return;
-                    ShowBackendError("后端未接受整体不透明度。");
+            m_viewPanel->SendAction("Set", QJsonObject{{"viewId", "primary-3d"}, {"opacity", value}},
+                [self, generation](const QString& status, const QJsonObject& result) {
+                    if (!self || !self->CanPublish(generation) || status == "Succeeded" || status == "Observed") return;
+                    self->ShowBackendError("后端未接受整体不透明度。");
                     std::cout << "TRANSFER opacity status=" << status.toStdString()
                               << " message=" << result.value("message").toString().toStdString() << '\n';
                 });
@@ -318,9 +321,46 @@ void TransferEditor::BuildUi()
     });
     connect(picker, &QPushButton::clicked, this, [this] { PickColor(m_selected); });
 }
-void TransferEditor::SetContext(const QString& dataset, const QString& viewName,
+bool TransferEditor::HasCurrentContext(ModulePanel* panel) const
+{
+    const auto session = panel ? panel->GetSession() : nullptr;
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    return panel == m_viewPanel && session == m_session.lock()
+        && m_sourceRevision == (input ? GetRefText(input->dataRevision) : QString{});
+}
+
+bool TransferEditor::CanPublish(std::uint64_t generation) const
+{
+    return generation == m_contextGeneration && m_viewPanel && !m_sourceRevision.isEmpty()
+        && (!getActivePanel || getActivePanel() == m_viewPanel)
+        && HasCurrentContext(m_viewPanel);
+}
+
+void TransferEditor::SetContext(ModulePanel* panel, const QString& dataset, const QString& viewName,
     double scalarLow, double scalarHigh, const QJsonObject& appliedTransfer, double overallOpacity)
 {
+    if (!HasCurrentContext(panel)) {
+        const auto session = panel ? panel->GetSession() : nullptr;
+        const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        m_viewPanel = panel;
+        m_session = session;
+        m_sourceRevision = input ? GetRefText(input->dataRevision) : QString{};
+        ++m_contextGeneration;
+        m_publishTimer->stop();
+        m_finalPending = m_pendingPublish = m_pendingFinal = m_publishInFlight = false;
+        m_degraded = m_initialized = m_invalid = false;
+        m_restoreQuality.clear();
+        m_selected = 0;
+        m_nodes.clear();
+        m_gradientNodes.clear();
+        {
+            const QSignalBlocker blocker(m_gradientOn);
+            m_gradientOn->setChecked(true);
+        }
+        RefreshGradientList();
+        ShowBackendError({});
+    }
+    setEnabled(!m_sourceRevision.isEmpty());
     m_dataset = dataset;
     m_viewName = viewName;
     m_domainLow = std::isfinite(scalarLow) ? scalarLow : 0.0;
@@ -722,7 +762,8 @@ void TransferEditor::PickColor(int index)
     auto* dialog = new QColorDialog(QColor::fromRgbF(Clamped(node.r), Clamped(node.g), Clamped(node.b)), this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setModal(false);
-    connect(dialog, &QColorDialog::colorSelected, this, [this, index](const QColor& color) {
+    connect(dialog, &QColorDialog::colorSelected, this, [this, index, generation = m_contextGeneration](const QColor& color) {
+        if (!CanPublish(generation)) return;
         SetNodeColor(index, color.redF(), color.greenF(), color.blueF());
     });
     dialog->open();
@@ -766,7 +807,7 @@ QJsonObject TransferEditor::BuildTransfer() const
 }
 void TransferEditor::SchedulePublish(bool final)
 {
-    if (!m_initialized || !m_viewPanel) return;
+    if (!m_initialized || !CanPublish(m_contextGeneration)) return;
     if (final) m_finalPending = true;
     if (m_publishTimer->isActive()) return;
     Publish(final);
@@ -775,7 +816,8 @@ void TransferEditor::SchedulePublish(bool final)
 }
 void TransferEditor::Publish(bool final)
 {
-    if (!m_viewPanel || !m_initialized) return;
+    const auto generation = m_contextGeneration;
+    if (!m_initialized || !CanPublish(generation)) return;
     if (m_publishInFlight) {
         m_pendingPublish = true;
         m_pendingFinal = m_pendingFinal || final;
@@ -803,36 +845,30 @@ void TransferEditor::Publish(bool final)
                   << " quality=" << params.value("quality").toString().toStdString()
                   << " nodes=" << m_nodes.size() << '\n';
         m_viewPanel->SendAction("Set", params,
-            [this, final](const QString& status, const QJsonObject& result) {
-                m_publishInFlight = false;
-                if (status == "Succeeded" || status == "Observed") {
-                    if (final) {
-                        if (onPublished) onPublished();
-                    } else if (onPreviewPublished) {
-                        onPreviewPublished();
-                    }
-                } else {
-                    ShowBackendError("后端未接受当前传递函数。");
-                    std::cout << "TRANSFER backend status=" << status.toStdString()
-                              << " message=" << result.value("message").toString().toStdString() << '\n';
-                }
-                if (m_pendingPublish) {
-                    m_pendingPublish = false;
-                    const bool again = m_pendingFinal;
-                    m_pendingFinal = false;
-                    Publish(again);
-                }
+            [self = QPointer<TransferEditor>(this), generation, final](const QString& status, const QJsonObject& result) {
+                if (self) self->CompletePublish(generation, final, status, result);
             });
     } catch (const std::exception& exception) {
-        m_publishInFlight = false;
+        CompletePublish(generation, final, "Failed", {{"message", QString::fromUtf8(exception.what())}});
+    }
+}
+
+void TransferEditor::CompletePublish(std::uint64_t generation, bool final, const QString& status, const QJsonObject& result)
+{
+    if (!CanPublish(generation)) return;
+    m_publishInFlight = false;
+    if (status == "Succeeded" || status == "Observed") {
+        if (final && onPublished) onPublished();
+        if (!final && onPreviewPublished) onPreviewPublished();
+    } else {
         ShowBackendError("后端未接受当前传递函数。");
-        std::cout << "TRANSFER backend exception=" << exception.what() << '\n';
-        if (m_pendingPublish) {
-            m_pendingPublish = false;
-            const bool again = m_pendingFinal;
-            m_pendingFinal = false;
-            Publish(again);
-        }
+        std::cout << "TRANSFER backend status=" << status.toStdString()
+                  << " message=" << result.value("message").toString().toStdString() << '\n';
+    }
+    if (CanPublish(generation) && m_pendingPublish) {
+        m_pendingPublish = false;
+        const bool again = std::exchange(m_pendingFinal, false);
+        Publish(again);
     }
 }
 void TransferEditor::NotifyModelChanged()

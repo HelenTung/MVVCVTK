@@ -10,6 +10,7 @@
 #include "SurfaceGeometryStorage.h"
 #include <vtkPolyData.h>
 #include "SurfaceDeterminationTestSupport.h"
+#include "Host/FeatureModelTransformPort.h"
 
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Data/Internal/PayloadFactories.h"
@@ -145,7 +146,15 @@ public:
     }
 };
 
-class HostControlStub final : public FeatureHostControl {
+class HostControlStub final : public FeatureHostControl, public FeatureModelTransformPort {
+public:
+    std::optional<ModelTransformSnapshot> transform;
+    std::optional<ModelTransformSnapshot> GetTransformState() const override { return transform; }
+    std::optional<std::uint64_t> StartTransform(const ModelTransformSnapshot&) override { return {}; }
+    bool SetTransformPreview(std::uint64_t, std::uint64_t, const std::array<double,16>&) override { return false; }
+    bool SetTransformCommit(std::uint64_t, std::uint64_t, const std::array<double,16>&) override { return false; }
+    bool StopTransform(std::uint64_t) override { return false; }
+
 public:
     bool AttachInput(HostInputBinding value) override {++attachInputCalls;if(throwOnAttachInput)throw std::runtime_error("attach input injection");if(!attachInputAccepted)return false;input=std::move(value);return true;}
     bool DetachInput(std::string_view) override {++detachInputCalls;if(!detachInputAccepted)return false;input={};inputOwner.clear();return true;}
@@ -1891,6 +1900,43 @@ void TestContourPreviewLifecycle(Checks& checks)
     checks.Get(feature.DetachHost(), "contour fixture detaches");
 }
 
+void TestContourPreviewExtentPoseAndMask(Checks& checks)
+{
+    const auto run = [&](bool clipped) {
+        const auto field = [](const Point3& p) {
+            return (p[0] < 11.5 || p[0] >= 14.5) ? 0.0 : 100.0;
+        };
+        const auto mask = clipped ? ValidityField([](const Point3& p) { return p[0] >= 13.; }) : ValidityField{};
+        TestHost host(BuildSnapshot({8, 6, 4}, {1, 1, 2}, {0, 0, 0},
+            {1,0,0, 0,1,0, 0,0,1}, VTK_FLOAT, field, mask, 1, {10, -4, 7}));
+        const auto source = host.data->GetPrimaryImage();
+        ModelTransformSnapshot pose;
+        pose.dataRevision = source->data->self;
+        pose.modelToWorld = {0,-1,0,100, 1,0,0,50, 0,0,1,-20, 0,0,0,1};
+        pose.worldToModel = {0,1,0,-50, -1,0,0,100, 0,0,1,20, 0,0,0,1};
+        host.host->transform = pose;
+        SurfaceDeterminationHostFeature feature(GetConfig());
+        checks.Get(feature.AttachHost(host.context), "offset contour fixture attaches");
+        SurfaceContourPreviewRequest request;
+        request.source = source->data->self;
+        request.iso = 50.;
+        request.planeRole = HostRenderViewRole::TopDownSlice;
+        request.cursorWorld = {102., 63., -4.}; // model {13,-2,16}, native slice index 8.
+        const auto accepted = feature.SendRequest(request).status == SurfaceAdmissionStatus::Accepted;
+        const auto ready = accepted && WaitUntil(feature, [&] { return feature.GetHasContourPreview(); });
+        const auto bounds = feature.GetContourPreviewBounds();
+        checks.Get(ready && std::abs(bounds[4] - 16.) < 1e-9 && std::abs(bounds[5] - 16.) < 1e-9,
+            "B4-01: posed MPR cursor selects the non-zero native slice in model coordinates");
+        checks.Get(ready && std::abs(bounds[0] - (clipped ? 14.5 : 11.5)) < 1e-9
+            && std::abs(bounds[1] - 14.5) < 1e-9,
+            clipped ? "B4-02: validity mask excludes the clipped crossing and retains the valid crossing"
+                : "unmasked fixture contains both crossings");
+        checks.Get(feature.DetachHost(), "offset contour fixture detaches");
+    };
+    run(false);
+    run(true);
+}
+
 void TestContourAsyncSafety(Checks& checks)
 {
     // 大切片请求后立即 ClearPreview 必须同步返回，不 join 工作线程。
@@ -2566,6 +2612,7 @@ int GetSurfaceLifecycleFailCount()
     TestCommitObserverReentry(checks);
     TestCompletionCapacity(checks);
     TestContourPreviewLifecycle(checks);
+    TestContourPreviewExtentPoseAndMask(checks);
     TestContourAsyncSafety(checks);
     TestContourPendingVisibility(checks);
     TestContourPlaneSwitchOnlyOne(checks);

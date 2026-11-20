@@ -4,14 +4,15 @@
 
 // Private C ABI between the WallThickness host and the optional CUDA backend
 // DLL. No STL/C++ types cross the boundary.
-#define WALLCUDA_ABI_VERSION 1U
+#define WALLCUDA_ABI_VERSION 3U
 
 enum WallCudaStatus : int
 {
     WallCudaOk = 0,
     WallCudaUnavailable = 1,
     WallCudaRuntimeError = 2,
-    WallCudaInvalidArgument = 3
+    WallCudaInvalidArgument = 3,
+    WallCudaCancelled = 4
 };
 
 struct WallCudaInput
@@ -60,7 +61,9 @@ struct WallCudaValue
 };
 
 using WallCudaAbiVersionFn = std::uint32_t (*)();
-using WallCudaCreateFn = int (*)(const WallCudaInput*, void**, char*, std::size_t);
+using WallCudaCancelFn = int (*)(void*);
+using WallCudaCreateFn = int (*)(const WallCudaInput*, void**, char*, std::size_t,
+                                  WallCudaCancelFn, void*);
 using WallCudaMeasureFn = int (*)(void*, const WallCudaMeasurement*, std::size_t,
                                   const WallCudaParams*, WallCudaValue*, char*, std::size_t);
 using WallCudaDestroyFn = void (*)(void*);

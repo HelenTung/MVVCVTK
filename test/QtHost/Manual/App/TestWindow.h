@@ -325,6 +325,7 @@ private:
     void ShowStatisticsWindow();
     // 体渲染传输函数窗口：单实例、非模态，关闭只隐藏。
     void OpenTransferEditor();
+    void SyncTransferContext(bool reopening = false);
     void SetTransferSelection(const QString& key);
     // 把统一节点列表推给直方图折线覆盖层；绑定直方图的拖动/增删/改色回调。
     void SyncTransferNodes();

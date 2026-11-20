@@ -2,7 +2,10 @@
 #include <QDialog>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QPointer>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 class QLineEdit;
@@ -14,6 +17,7 @@ class QCheckBox;
 class QToolButton;
 class QWidget;
 class QTimer;
+class VtkAppHostSession;
 namespace Manual {
 class ModulePanel;
 // 体渲染传输函数编辑窗口：节点统一保存为“标量 + 颜色 + 不透明度”，
@@ -21,14 +25,15 @@ class ModulePanel;
 // 本窗口保留精确数值输入、整体不透明度和节点列表。
 class TransferEditor final : public QDialog {
 public:
-    explicit TransferEditor(ModulePanel* viewPanel, QWidget* parent = nullptr);
+    explicit TransferEditor(QWidget* parent = nullptr);
     struct Node {
         double scalar = 0;
         double r = 0, g = 0, b = 0;
         double alpha = 0;
     };
     // 首次打开时按当前视图与输入范围初始化；再次打开保留同一模型与选择。
-    void SetContext(const QString& dataset, const QString& viewName, double scalarLow, double scalarHigh,
+    bool HasCurrentContext(ModulePanel* panel) const;
+    void SetContext(ModulePanel* panel, const QString& dataset, const QString& viewName, double scalarLow, double scalarHigh,
         const QJsonObject& appliedTransfer, double overallOpacity);
     void SetOverallOpacity(double value);
     void ShowBackendError(const QString& message);
@@ -49,6 +54,7 @@ public:
     // 拖动预览期间降到 Low，松手恢复用户原档位；空字符串表示不改变质量。
     // 已降档时忽略新值，避免把预览期的 Low 记成恢复目标。
     void SetRestoreQuality(const QString& quality) { if (!m_degraded) m_restoreQuality = quality; }
+    std::function<ModulePanel*()> getActivePanel;
     std::function<void()> onSelectionChanged;
     std::function<void()> onPublished;
     // 拖动预览的发布回执；不触发整份统计重读。
@@ -59,7 +65,11 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override;
 private:
-    ModulePanel* m_viewPanel = nullptr;
+    QPointer<ModulePanel> m_viewPanel;
+    std::weak_ptr<VtkAppHostSession> m_session;
+    QString m_sourceRevision;
+    std::uint64_t m_contextGeneration = 0;
+    bool CanPublish(std::uint64_t generation) const;
     std::vector<Node> m_nodes;
     bool m_invalid = false;
     bool m_initialized = false;
@@ -105,6 +115,7 @@ private:
     void RemoveCurrent();
     void SchedulePublish(bool final);
     void Publish(bool final);
+    void CompletePublish(std::uint64_t generation, bool final, const QString& status, const QJsonObject& result);
     bool Validate(const std::vector<Node>& candidate, int selected) const;
     void SortWithSelected(const std::vector<Node>& source, Node node, std::vector<Node>& candidate, int& selected) const;
     void SetInvalidInput(QWidget* widget, bool bad);

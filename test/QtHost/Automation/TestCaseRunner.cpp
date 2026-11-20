@@ -29,6 +29,9 @@
 #include "ReportWorkflowTests.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/PrototypePage.h"
+#include "Support/TransferEditor.h"
+#include "Interaction/InteractionControllerAccess.h"
+#include <QAction>
 #include "App/PrototypePages.h"
 #include <QTabWidget>
 #include <QDialog>
@@ -4257,8 +4260,10 @@ int CheckUiDatasetSessions(TestWindow& window)
         const auto bPath = files.filePath("ui-volume-b.raw");
         for (const auto& path : {aPath, bPath}) {
             std::array<float, 512> values{};
-            const std::size_t offset = path == aPath ? 0 : values.size() / 2;
-            std::fill_n(values.begin() + offset, values.size() / 4, 1000.f);
+            const bool first = path == aPath;
+            values.fill(first ? 0.f : 2000.f);
+            const std::size_t offset = first ? 0 : values.size() / 2;
+            std::fill_n(values.begin() + offset, values.size() / 4, first ? 1000.f : 3000.f);
             QFile file(path);
             Check(file.open(QIODevice::WriteOnly)
                 && file.write(reinterpret_cast<const char*>(values.data()), sizeof(values)) == static_cast<qint64>(sizeof(values)),
@@ -4357,6 +4362,120 @@ int CheckUiDatasetSessions(TestWindow& window)
                 && Wait([&] { return matchesVisibility(visible); },timeoutMs),
                 "the workbench checkbox reads back the exact Host VisibleRois revision");
         }
+
+        const auto ownsRoiInput = [&] {
+            return InteractionControllerAccess::GetOwner(
+                *window.GetSession()->GetInteractionController(), "primary-3d") == "roi-editing";
+        };
+        auto* renderer = window.GetSession()->GetPrimaryEndpoint()->renderer;
+        const auto props = [renderer] {
+            std::vector<vtkSmartPointer<vtkProp>> result;
+            auto* collection = renderer->GetViewProps();
+            collection->InitTraversal();
+            while (auto* prop = collection->GetNextProp()) result.emplace_back(prop);
+            return result;
+        };
+        for (const bool editDraft : {false, true}) {
+            window.ShowPage("roi");
+            auto* page = window.GetPageWidgetForTest("roi");
+            Check(page && page->isVisible(), "ROI workbench page is visible");
+            const auto before = props();
+            if (editDraft) page->OpenRoiTargetForEdit(GetRefText(revision));
+            else {
+                auto* shape = page->findChild<QAbstractButton*>("roi-mode-shape-Sphere");
+                Check(shape && shape->isEnabled(), "new sphere is available");
+                shape->click();
+            }
+            Check(Wait([&] {
+                const auto state = editor->GetState();
+                return state.hasDraft && state.isVisible && ownsRoiInput();
+            }, timeoutMs), "new or edit ROI owns the visible draft and viewport input");
+            const auto state = editor->GetState();
+            std::vector<vtkSmartPointer<vtkProp>> draftProps;
+            for (const auto& prop : props()) {
+                // The x-ray pass draws only when its corresponding source actor is visible.
+                if (!prop->IsA("RoiXrayActor") && prop->GetVisibility()
+                    && std::find(before.begin(), before.end(), prop) == before.end())
+                    draftProps.push_back(prop);
+            }
+            Check(!draftProps.empty(), "ROI draft attached visible geometry or control props");
+            window.ShowPage("display");
+            const auto visibleDraftProps = [&] {
+                return std::count_if(draftProps.begin(), draftProps.end(), [&](const auto& prop) {
+                    return renderer->HasViewProp(prop) && prop->GetVisibility();
+                });
+            };
+            const bool paused = Wait([&] {
+                const auto hidden = editor->GetState();
+                return hidden.hasDraft && !hidden.isVisible && !ownsRoiInput() && visibleDraftProps() == 0;
+            }, timeoutMs);
+            if (!paused)
+                std::cout << "ROI_PAGE_PAUSE hasDraft=" << editor->GetState().hasDraft
+                          << " visible=" << editor->GetState().isVisible << " owner=" << ownsRoiInput()
+                          << " visibleProps=" << visibleDraftProps() << std::endl;
+            Check(paused, "B6b-03: leaving ROI hides draft props and releases viewport input");
+            window.ShowPage("roi");
+            Check(Wait([&] {
+                const auto restored = editor->GetState();
+                return restored.hasDraft && restored.isVisible && ownsRoiInput()
+                    && restored.draft->source == state.draft->source
+                    && restored.draft->nodes.front().primitive.localToSource == state.draft->nodes.front().primitive.localToSource
+                    && std::any_of(draftProps.begin(), draftProps.end(), [&](const auto& prop) {
+                        return renderer->HasViewProp(prop) && prop->GetVisibility();
+                    });
+            }, timeoutMs), "B6b-03: returning restores the same draft and overlays");
+            auto* cancel = page->findChild<QPushButton*>("roi-cancel");
+            Check(cancel && cancel->isEnabled(), "ROI explicit Cancel is available");
+            cancel->click();
+            Check(Wait([&] { return !editor->GetState().hasDraft && !ownsRoiInput(); }, timeoutMs),
+                "B6b-03: explicit cancellation retires the draft and input ownership");
+        }
+#endif
+#ifdef MANUAL_ROTATION
+        window.ShowPage("pose");
+        auto* posePage = window.GetPageWidgetForTest("pose");
+        auto* beginPose = posePage->findChild<QPushButton*>("pose-begin");
+        auto* confirmPose = posePage->findChild<QPushButton*>("pose-confirm");
+        auto* translation = posePage->findChild<QLineEdit*>("pose-translation-0");
+        Check(beginPose && confirmPose && translation, "pose editor has Begin, Confirm and translation");
+        beginPose->click();
+        Check(Wait([&] { return confirmPose->isVisible() && confirmPose->isEnabled()
+            && !posePage->GetPanel()->GetHasPending(); }, timeoutMs), "pose editor entered");
+        auto& poseRecords = window.GetRecords();
+        const auto recordCount = [&] { return poseRecords.GetRecords()["records"].toArray().size(); };
+        const auto baseline = recordCount();
+        const auto readPose = [&] {
+            const auto views = window.GetWorkflow().getViewTransforms()["views"].toArray();
+            for (const auto& value : views) {
+                const auto view = value.toObject();
+                if (view["view"] == "primary-3d")
+                    return GetArray<double, 16>(view["modelToWorld"]);
+            }
+            throw std::runtime_error("the primary view model pose is missing");
+        };
+        const auto originalPose = readPose();
+        translation->setText("1");
+        for (const auto& raw : {QString("abc"), QString("1e999"), QString()}) {
+            translation->setText(raw);
+            confirmPose->click();
+            Check(recordCount() == baseline && confirmPose->isVisible() && translation->text() == raw,
+                "B6b-02: invalid pose does not submit the last valid matrix or clear the draft");
+        }
+        translation->setText("2");
+        const auto busy = std::numeric_limits<std::uint64_t>::max();
+        Check(window.GetWorkflow().StartOperation(busy, TestPolicy::Compute, false, "test"), "reserve a busy slot");
+        confirmPose->click();
+        window.GetWorkflow().SetComplete(busy);
+        Check(Wait([&] {
+            return poseRecords.GetRecord(baseline + 1)["status"] == "Rejected"
+                && confirmPose->isVisible() && confirmPose->isEnabled() && translation->text() == "2";
+        }, timeoutMs), "B6b-02: backend rejection keeps the edit open and preserves the input");
+        confirmPose->click();
+        Check(Wait([&] {
+            return poseRecords.GetRecord(baseline + 2)["status"] == "Succeeded" && !confirmPose->isVisible();
+        }, timeoutMs), "B6b-02: correcting and retrying submits one successful matrix");
+        Check(std::abs(readPose()[3] - originalPose[3] - 2.) < 1e-8,
+            "B6b-02: retry applies the new matrix");
 #endif
         const auto importPath = [&] {
             const auto* page = window.GetPageWidgetForTest("import");
@@ -4463,6 +4582,67 @@ int CheckUiDatasetSessions(TestWindow& window)
         Check(importPath() == bPath, "B restores its own accepted import file");
 
         const auto bKey = root(bName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        {
+            const auto aKey = root(aName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+            const auto runtimeKey = [](const QString& source) { return source.section('@', -1); };
+            Check(window.ActivateRuntime(runtimeKey(aKey)), "open the transfer editor while A is active");
+            auto* openTransfer = window.findChild<QAction*>("openTransferEditor");
+            Check(openTransfer, "the transfer editor action exists");
+            openTransfer->trigger();
+            TransferEditor* transfer = nullptr;
+            for (auto* dialog : window.findChildren<QDialog*>("transfer-dialog"))
+                if ((transfer = dynamic_cast<TransferEditor*>(dialog))) break;
+            Check(transfer && transfer->isVisible(), "the real transfer editor opens");
+            auto* overall = transfer->findChild<QLineEdit*>("tf-overall-opacity");
+            auto* panelA = window.GetPageWidgetForTest("display")->GetPanel();
+            Check(overall && Wait([&] { return !panelA->GetHasPending(); }, timeoutMs),
+                "A display request has settled");
+            auto& recordsA = window.GetRecords();
+            const auto countTransfer = [](TestRecordWriter& records) {
+                int count = 0;
+                for (const auto& item : records.GetRecords()["records"].toArray())
+                    if (item.toObject()["parameters"].toObject()["transfer"].isObject()) ++count;
+                return count;
+            };
+            const auto baseA = countTransfer(recordsA);
+            const auto firstA = transfer->GetNodes().first().toArray().first().toDouble();
+            const auto rangeA = window.GetSession()->GetImageDescriptor()->scalarRange;
+            Check(transfer->MoveNodeAt(0, firstA, .23, false) >= 0
+                && transfer->MoveNodeAt(0, firstA, .47, true) >= 0,
+                "queue a final A transfer edit while its preview is in flight");
+            Check(window.ActivateRuntime(runtimeKey(bKey)), "switch directly to B before processing delayed A updates");
+            auto* panelB = window.GetPageWidgetForTest("display")->GetPanel();
+            const auto firstB = transfer->GetNodes().first().toArray().first().toDouble();
+            const auto rangeB = window.GetSession()->GetImageDescriptor()->scalarRange;
+            Check(rangeA[1] < rangeB[0] && firstB > firstA && transfer->HasCurrentContext(panelB),
+                "B6b-01: the open editor owns B's disjoint scalar domain");
+            const auto bSession = window.GetSession();
+            auto& recordsB = window.GetRecords();
+            const auto baseB = countTransfer(recordsB);
+            Check(transfer->MoveNodeAt(0, firstB, .61, true) >= 0,
+                "edit B's opacity transfer node");
+            Check(Wait([&] {
+                const auto nodes = bSession->GetRenderViewState({"primary-3d"})->volumeTransferFunction.opacityNodes;
+                return !nodes.empty() && std::abs(nodes.front().opacity - .61) < 1e-8 && !panelB->GetHasPending();
+            }, timeoutMs), "B6b-01: B receives its own transfer edit");
+            overall->setText("0.72");
+            Check(Wait([&] {
+                return std::abs(bSession->GetRenderViewState({"primary-3d"})->material.opacity - .72) < 1e-8
+                    && !panelB->GetHasPending();
+            }, timeoutMs), "B6b-01: overall opacity is submitted to B");
+            Check(window.ActivateRuntime(runtimeKey(aKey)) && transfer->HasCurrentContext(panelA),
+                "B6b-01: the same editor rebinds to A");
+            Check(countTransfer(recordsA) == baseA + 1 && countTransfer(recordsB) == baseB + 1
+                && std::abs(window.GetSession()->GetRenderViewState({"primary-3d"})->material.opacity - .72) > 1e-8,
+                "B6b-01: the delayed A final and B opacity do not cross contexts");
+            transfer->hide();
+            Check(window.ActivateRuntime(runtimeKey(bKey)), "restore B for the close-session test");
+            window.raise();
+            window.activateWindow();
+            QApplication::setActiveWindow(&window);
+            tree->setFocus();
+            QCoreApplication::processEvents();
+        }
         const std::weak_ptr<VtkAppHostSession> closing = window.GetSession();
         menuAction(bName, QStringLiteral("关闭当前数据"), true);
         Check(Wait([&] { return datasetName() == aName && !root(bName) && !window.RuntimeForSource(bKey) && closing.expired(); }, timeoutMs)

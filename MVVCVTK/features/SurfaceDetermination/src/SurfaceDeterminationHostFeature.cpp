@@ -4,6 +4,7 @@
 #include "../../common/FeatureInputReads.h"
 #include "Data/DataPayloads.h"
 #include "Host/Internal/FeatureOperationState.h"
+#include "Host/FeatureModelTransformPort.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "MappedArrayStorage.h"
@@ -21,8 +22,11 @@
 #include <vtkCellArray.h>
 #include <vtkImageData.h>
 #include <iostream>
+#include <vtkContourFilter.h>
+#include <vtkExtractCells.h>
 #include <vtkExtractVOI.h>
-#include <vtkMarchingSquares.h>
+#include <vtkIdList.h>
+#include <vtkUnstructuredGrid.h>
 #include "Render/Contracts/SlicePlaneState.h"
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
@@ -263,7 +267,7 @@ private:
         HostFeatureView view;
         int axis = 0;
         int slice = 0;
-        vtkSmartPointer<vtkImageData> sourceImage;
+        vtkSmartPointer<vtkImageData> sourceImage, validityMask;
         int extent[6]{ 0, 0, 0, 0, 0, 0 };
         double iso = 0.0;
         vtkSmartPointer<vtkPolyData> data;
@@ -2707,17 +2711,30 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     if (selectedCount == 0) return false;
 
     auto* image = source->image.GetPointer();
-    int dims[3] = { 0, 0, 0 };
-    image->GetDimensions(dims);
-    double point[3] = { request.cursorWorld[0], request.cursorWorld[1], request.cursorWorld[2] };
-    double continuous[3] = { 0.0, 0.0, 0.0 };
-    image->TransformPhysicalPointToContinuousIndex(point, continuous);
+    int extent[6];
+    image->GetExtent(extent);
+    const auto transform = std::dynamic_pointer_cast<FeatureModelTransformPort>(m_host);
+    const auto pose = transform ? transform->GetTransformState() : std::nullopt;
+    auto point = request.cursorWorld;
+    if (pose) {
+        const auto& inverse = pose->worldToModel;
+        for (int axis = 0; axis < 3; ++axis) {
+            const int row = axis * 4;
+            point[axis] = inverse[row] * request.cursorWorld[0]
+                + inverse[row + 1] * request.cursorWorld[1]
+                + inverse[row + 2] * request.cursorWorld[2] + inverse[row + 3];
+        }
+    }
+    double continuous[3]{};
+    image->TransformPhysicalPointToContinuousIndex(point.data(), continuous);
+    if (!std::all_of(std::begin(continuous), std::end(continuous),
+            [](double value) { return std::isfinite(value); })) return false;
 
     for (int axis = 0; axis < 3; ++axis) {
-        if (!selectedAxis[axis] || dims[axis] <= 0) continue;
+        if (!selectedAxis[axis] || extent[axis * 2] > extent[axis * 2 + 1]) continue;
         const auto& view = planeViews[axis];
-        int slice = static_cast<int>(std::lround(continuous[axis]));
-        slice = std::max(0, std::min(dims[axis] - 1, slice));
+        const auto slice = static_cast<int>(std::lround(std::clamp(continuous[axis],
+            static_cast<double>(extent[axis * 2]), static_cast<double>(extent[axis * 2 + 1]))));
         // 只替换本轴 job；其他两轴保持现有 job/binding，不互相取消。
         auto& plane = m_contourPlanes[axis];
         CancelContourJob(axis);
@@ -2730,58 +2747,72 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         job->slice = slice;
         job->iso = request.iso;
         job->sourceImage = source->image;
-        job->extent[0] = 0; job->extent[1] = dims[0] - 1;
-        job->extent[2] = 0; job->extent[3] = dims[1] - 1;
-        job->extent[4] = 0; job->extent[5] = dims[2] - 1;
+        job->validityMask = source->validityMask;
+        std::copy_n(extent, 6, job->extent);
         job->extent[axis * 2] = slice;
         job->extent[axis * 2 + 1] = slice;
         job->requestedAt = started;
         auto* rawJob = job.get();
         job->worker = std::thread([rawJob] {
-            auto voi = vtkSmartPointer<vtkExtractVOI>::New();
-            voi->SetInputData(rawJob->sourceImage);
-            voi->SetVOI(rawJob->extent);
-            try { voi->Update(); }
-            catch (...) {
-                rawJob->failed.store(true, std::memory_order_release);
-                rawJob->completedAt = std::chrono::steady_clock::now();
-                rawJob->ready.store(true, std::memory_order_release);
-                return;
+            try {
+                auto voi = vtkSmartPointer<vtkExtractVOI>::New();
+                voi->SetInputData(rawJob->sourceImage);
+                voi->SetVOI(rawJob->extent);
+                voi->Update();
+                auto* sliceImage = voi->GetOutput();
+                if (sliceImage && sliceImage->GetDataDimension() == 2
+                    && !rawJob->cancelled->load(std::memory_order_acquire)) {
+                    auto contour = vtkSmartPointer<vtkContourFilter>::New();
+                    bool canContour = !rawJob->validityMask;
+                    vtkSmartPointer<vtkExtractCells> extract;
+                    if (rawJob->validityMask) {
+                        auto maskVoi = vtkSmartPointer<vtkExtractVOI>::New();
+                        maskVoi->SetInputData(rawJob->validityMask);
+                        maskVoi->SetVOI(rawJob->extent);
+                        maskVoi->Update();
+                        auto* mask = maskVoi->GetOutput();
+                        if (mask && mask->GetNumberOfPoints() == sliceImage->GetNumberOfPoints()
+                            && mask->GetScalarType() == VTK_UNSIGNED_CHAR
+                            && mask->GetNumberOfScalarComponents() == 1) {
+                            const auto* valid = static_cast<const unsigned char*>(mask->GetScalarPointer());
+                            auto validCells = vtkSmartPointer<vtkIdList>::New();
+                            auto points = vtkSmartPointer<vtkIdList>::New();
+                            for (vtkIdType cell = 0; valid && cell < sliceImage->GetNumberOfCells(); ++cell) {
+                                if ((cell & 1023) == 0 && rawJob->cancelled->load(std::memory_order_acquire))
+                                    break;
+                                sliceImage->GetCellPoints(cell, points);
+                                bool keep = true;
+                                for (vtkIdType i = 0; i < points->GetNumberOfIds(); ++i)
+                                    keep = keep && valid[points->GetId(i)] != 0;
+                                if (keep) validCells->InsertNextId(cell);
+                            }
+                            // Exclude the whole cell when any of its four samples was clipped.
+                            if (validCells->GetNumberOfIds() && !rawJob->cancelled->load(std::memory_order_acquire)) {
+                                extract = vtkSmartPointer<vtkExtractCells>::New();
+                                extract->SetInputData(sliceImage);
+                                extract->SetCellList(validCells);
+                                contour->SetInputConnection(extract->GetOutputPort());
+                                canContour = true;
+                            }
+                        }
+                    } else {
+                        // The 2D contour filter consumes the slice's native extent.
+                        contour->SetInputData(sliceImage);
+                    }
+                    if (canContour) {
+                        contour->SetValue(0, rawJob->iso);
+                        contour->Update();
+                        auto* output = contour->GetOutput();
+                        if (output && output->GetNumberOfLines() && !rawJob->cancelled->load(std::memory_order_acquire)) {
+                            rawJob->data = output;
+                            output->GetBounds(rawJob->bounds.data());
+                        }
+                    }
+                }
+            } catch (...) {
+                rawJob->data = nullptr;
             }
-            auto* sliceImage = voi->GetOutput();
-            if (!sliceImage || sliceImage->GetNumberOfPoints() == 0) {
-                rawJob->failed.store(true, std::memory_order_release);
-                rawJob->completedAt = std::chrono::steady_clock::now();
-                rawJob->ready.store(true, std::memory_order_release);
-                return;
-            }
-            auto squares = vtkSmartPointer<vtkMarchingSquares>::New();
-            squares->SetInputData(sliceImage);
-            int outputExtent[6] = { 0, 0, 0, 0, 0, 0 };
-            sliceImage->GetExtent(outputExtent);
-            squares->SetImageRange(outputExtent[0], outputExtent[1], outputExtent[2], outputExtent[3],
-                outputExtent[4], outputExtent[5]);
-            squares->SetNumberOfContours(1);
-            squares->SetValue(0, rawJob->iso);
-            try { squares->Update(); }
-            catch (...) {
-                rawJob->failed.store(true, std::memory_order_release);
-                rawJob->completedAt = std::chrono::steady_clock::now();
-                rawJob->ready.store(true, std::memory_order_release);
-                return;
-            }
-            auto* output = squares->GetOutput();
-            if (rawJob->cancelled->load(std::memory_order_acquire)) return;
-            if (!output || output->GetNumberOfPoints() == 0) {
-                rawJob->failed.store(true, std::memory_order_release);
-                rawJob->completedAt = std::chrono::steady_clock::now();
-                rawJob->ready.store(true, std::memory_order_release);
-                return;
-            }
-            auto data = vtkSmartPointer<vtkPolyData>::New();
-            data->ShallowCopy(output);
-            rawJob->data = data;
-            output->GetBounds(rawJob->bounds.data());
+            rawJob->failed.store(!rawJob->data, std::memory_order_release);
             rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
         });

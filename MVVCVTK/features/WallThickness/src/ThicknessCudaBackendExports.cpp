@@ -8,6 +8,7 @@
 
 namespace
 {
+struct UploadCancelled {};
 void SetError(char *error, std::size_t capacity, const char *message) noexcept
 {
     if (!error || !capacity) return;
@@ -72,7 +73,7 @@ extern "C" __declspec(dllexport) std::uint32_t WallCudaAbiVersion()
 }
 
 extern "C" __declspec(dllexport) int WallCudaCreate(const WallCudaInput *input, void **client,
-    char *error, std::size_t errorCapacity)
+    char *error, std::size_t errorCapacity, WallCudaCancelFn cancelled, void *context)
 {
     SetError(error, errorCapacity, "");
     if (!input || !client)
@@ -83,7 +84,9 @@ extern "C" __declspec(dllexport) int WallCudaCreate(const WallCudaInput *input, 
     *client = nullptr;
     try
     {
-        auto created = ThicknessCudaPath::Create(ToInput(*input));
+        auto created = ThicknessCudaPath::Create(ToInput(*input), [=] {
+            if (cancelled && cancelled(context)) throw UploadCancelled{};
+        });
         if (!created)
         {
             SetError(error, errorCapacity, "CUDA wall backend returned no client");
@@ -91,6 +94,10 @@ extern "C" __declspec(dllexport) int WallCudaCreate(const WallCudaInput *input, 
         }
         *client = created.release();
         return WallCudaOk;
+    }
+    catch (const UploadCancelled &)
+    {
+        return WallCudaCancelled;
     }
     catch (const std::bad_alloc &)
     {
