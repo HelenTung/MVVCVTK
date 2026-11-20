@@ -66,6 +66,7 @@
 #include <QCoreApplication>
 #include <QStringList>
 #include <QDateTime>
+#include <QDataStream>
 #include <QtTest/QTest>
 #include <QDesktopServices>
 #include <QDialog>
@@ -1539,7 +1540,12 @@ void TestWindow::BuildSceneDock()
                     CloseAdoptedDataset(datasetKey, original);
                     return;
                 }
-                if (multiple) {
+                if (multiple || (fromRoot && m_sessionManager.GetIsEnabled() && !original.isEmpty())) {
+                    QString error;
+                    if (!multiple && !CreateEmptyDatasetRuntime(&error)) {
+                        ShowMessage(error, "error");
+                        return;
+                    }
                     RetireDatasetRuntime(datasetKey);
                     return;
                 }
@@ -2411,17 +2417,24 @@ static QString LocalizedReportValue(const QString& key,const QJsonValue& value)
 static QVector<QPair<QString, double>> GetAlignmentReportMeasurements(const QJsonObject& result)
 {
     const auto matrix = result.value("sourceToTarget").toArray();
-    if (matrix.size() != 16) return {};
-    const auto diagnostics = result.value("diagnostics").toObject();
     QVector<QPair<QString, double>> measurements;
     const auto append = [&](const QString& label, const QJsonValue& value) {
         if (value.isDouble()) measurements.append({label, value.toDouble()});
     };
-    append(QStringLiteral("平移 X"), matrix.at(3));
-    append(QStringLiteral("平移 Y"), matrix.at(7));
-    append(QStringLiteral("平移 Z"), matrix.at(11));
-    append(QStringLiteral("均方根残差"), diagnostics.value("rms"));
-    append(QStringLiteral("最大残差"), diagnostics.value("maximum"));
+    if (matrix.size() == 16) {
+        const auto diagnostics = result.value("diagnostics").toObject();
+        append(QStringLiteral("平移 X"), matrix.at(3));
+        append(QStringLiteral("平移 Y"), matrix.at(7));
+        append(QStringLiteral("平移 Z"), matrix.at(11));
+        append(QStringLiteral("均方根残差"), diagnostics.value("rms"));
+        append(QStringLiteral("最大残差"), diagnostics.value("maximum"));
+    }
+    const auto deviation = result.value("surfaceDeviation").toObject();
+    append(QStringLiteral("表面偏差最小值 / mm"), deviation.value("minimum"));
+    append(QStringLiteral("表面偏差最大值 / mm"), deviation.value("maximum"));
+    append(QStringLiteral("表面偏差平均值 / mm"), deviation.value("mean"));
+    append(QStringLiteral("表面偏差均方根 / mm"), deviation.value("rms"));
+    append(QStringLiteral("表面偏差计算面积 / mm²"), deviation.value("evaluatedArea"));
     return measurements;
 }
 static QVector<QPair<QString, QString>> GetVoxelVolumeReportRows(const QJsonObject& record)
@@ -20045,6 +20058,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
 #if defined(MANUAL_ALIGNMENT) && defined(MANUAL_SURFACE) && defined(MANUAL_ROI)
     const QDir dir(outputDir);
     if (!GetSession()->GetImageDescriptor()) return false;
+    const bool externalStl = QFileInfo(referencePath).suffix().compare("stl", Qt::CaseInsensitive) == 0;
     const LayeredWindowMessages layeredWindowMessages;
     const auto fail = [this, &dir](const char* stage) {
         std::cout << "ALIGNMENT_UI_FAIL stage=" << stage << std::endl;
@@ -20064,7 +20078,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 }
             }
             return false;
-        }, 60000);
+        }, externalStl ? 240000 : 60000);
         std::cout << "ALIGNMENT_UI_ACTION " << module.toStdString() << "." << action.toStdString()
                   << " status=" << record["status"].toString().toStdString()
                   << " message=" << record["result"].toObject()["message"].toString().toStdString() << std::endl;
@@ -20083,6 +20097,113 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         RefreshObjects();
         return F1F8TriggerMenu(this, tree, findById(id), action, {});
     };
+
+    const auto runStl = [&](const QString& filePath, const QString& mesh) {
+        if (!menu("published:" + mesh, QStringLiteral("进入计量对齐"))) return fail("R3B-P1-01-alignment-menu");
+        auto* page = GetPageWidgetForTest("alignment");
+        if (!page || !click(page->findChild<QAbstractButton*>("alignment-tabs-align")))
+            return fail("R3B-P1-01-align-tab");
+        QPushButton* open = nullptr;
+        for (auto* button : page->findChildren<QPushButton*>("prototypeTrailingButton"))
+            if (button->text() == QStringLiteral("打开参考文件…")) { open = button; break; }
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QTimer picker;
+        bool hasFilters = false;
+        connect(&picker, &QTimer::timeout, &picker, [&] {
+            auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            if (elapsed.elapsed() > 5000) { dialog->reject(); return; }
+            const auto filter = dialog->nameFilters().value(0);
+            hasFilters = filter.contains("*.stl") && filter.contains("*.json");
+            dialog->selectNameFilter(filter);
+            auto* edit = dialog->findChild<QLineEdit*>("fileNameEdit");
+            if (!edit) return;
+            edit->setText(QDir::toNativeSeparators(filePath));
+            QMetaObject::invokeMethod(dialog, "accept");
+        });
+        picker.start(50);
+        if (!click(open)) return fail("R3B-P1-01-file-picker");
+        picker.stop();
+        const auto* target = page->findChild<QLineEdit*>("align-target");
+        if (!hasFilters || !target || QFileInfo(target->toolTip()) != QFileInfo(filePath))
+            return fail("R3B-P1-01-stl-selected");
+
+        const auto first = nextRecord();
+        elapsed.restart();
+        if (!click(page->findChild<QPushButton*>("alignment-run"))) return fail("R3B-P1-01-start-button");
+        const auto imported = terminal(first, "Alignment", "ImportReference");
+        const auto nominal = imported["result"].toObject();
+        if (imported["status"] != "ReferencePublished" || nominal["evidenceKind"] != "stl-reference")
+            return fail("R3B-P1-01-import");
+        const auto saved = terminal(first, "Alignment", "SaveRecipe");
+        if (saved["status"] != "FullyDetermined") return fail("R3B-P1-01-save");
+        const auto solved = terminal(first, "Alignment", "Start");
+        const auto result = solved["result"].toObject();
+        std::cout << "R3B-P1-01 nominal=" << QJsonDocument(nominal).toJson(QJsonDocument::Compact).toStdString()
+                  << "\nR3B-P1-01 alignmentMs=" << elapsed.elapsed()
+                  << " result=" << QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+        if (solved["status"] != "FullyDetermined" || result["recipe"] != saved["result"].toObject()["recipe"])
+            return fail("R3B-P1-01-solve");
+
+        const auto resultId = "published:" + result["result"].toString();
+        if (!F1F8Wait([&] {
+                RefreshObjects();
+                return findById(resultId) != nullptr;
+            }, 5000)) return fail("R3B-P1-01-alignment-node");
+        const auto poseStart = nextRecord();
+        if (!menu(resultId, QStringLiteral("应用模型显示姿态"))) return fail("R3B-P1-01-apply-menu");
+        const auto pose = terminal(poseStart, "Alignment", "ApplyModelPose");
+        if (pose["status"] != "FullyDetermined" || !pose["result"].toObject()["isModelPoseApplied"].toBool())
+            return fail("R3B-P1-01-apply-pose");
+        if (!click(page->findChild<QAbstractButton*>("alignment-tabs-deviation")))
+            return fail("R3B-P1-01-deviation-tab");
+        const auto deviationStart = nextRecord();
+        elapsed.restart();
+        if (!F1F8Wait([&] { return click(page->findChild<QPushButton*>("alignment-deviation")); }, 5000))
+            return fail("R3B-P1-01-deviation-button");
+        const auto evaluated = terminal(deviationStart, "Alignment", "EvaluateSurface");
+        std::cout << "R3B-P1-01 deviationMs=" << elapsed.elapsed()
+                  << " result=" << QJsonDocument(evaluated["result"].toObject()).toJson(QJsonDocument::Compact).toStdString()
+                  << std::endl;
+        if (evaluated["status"] != "FullyDetermined"
+            || !evaluated["result"].toObject()["surfaceDeviation"].toObject()["hasValues"].toBool())
+            return fail("R3B-P1-01-evaluate");
+
+        ShowPage("results");
+        auto* reports = m_resultsPage->findChild<QComboBox*>("right-show-results");
+        auto* format = m_resultsPage->findChild<QComboBox*>("report-format");
+        const int reportIndex = reports ? reports->findData(evaluated["operationId"].toString()) : -1;
+        if (reportIndex < 0 || !format) return fail("R3B-P1-01-report-selection");
+        reports->setCurrentIndex(reportIndex);
+        for (const auto& suffix : {QStringLiteral("html"), QStringLiteral("csv")}) {
+            format->setCurrentIndex(format->findData(suffix));
+            const auto reportPath = dir.absoluteFilePath("stl-deviation-report." + suffix);
+            QFile::remove(reportPath);
+            QFile reportFile(reportPath);
+            if (!click(PrepareReportExport(reportPath)) || !reportFile.open(QIODevice::ReadOnly)
+                || !reportFile.readAll().contains(QStringLiteral("表面偏差").toUtf8()))
+                return fail("R3B-P1-01-report-file");
+        }
+        std::cout << "PASS R3B-P1-01 STL import, alignment, pose, deviation and HTML/CSV reports"
+                  << " DPR=" << devicePixelRatioF() << std::endl;
+        return true;
+    };
+
+    if (externalStl) {
+        ShowPage("surface");
+        QElapsedTimer elapsed;
+        elapsed.start();
+        const auto first = nextRecord();
+        GetModule("Surface")->SendAction("GlobalAutomatic", {{"componentSelection", "All"},
+            {"minimumObjectVoxels", "0"}});
+        const auto record = terminal(first, "Surface", "GlobalAutomatic");
+        const auto surface = record["result"].toObject();
+        std::cout << "R3B-P1-01 surfaceMs=" << elapsed.elapsed()
+                  << " result=" << QJsonDocument(surface).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+        return record["status"] == "Succeeded"
+            && runStl(QFileInfo(referencePath).absoluteFilePath(), surface["mesh"].toString());
+    }
 
     // The background desktop cannot sample the real display. Record Paint events first,
     // then capture the target widgets and verify that their rendered contents changed.
@@ -20456,6 +20577,34 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             return fail("B6b-05-nominal-alignment");
         if (measurement("deviation", "alignment-deviation", "EvaluateSurface")["status"] != "FullyDetermined")
             return fail("B6b-05-deviation-dispatch");
+
+        const auto surfaceFeature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+            GetTestFeature("surface-determination"));
+        const auto fixture = surfaceFeature ? surfaceFeature->GetSurfaceSnapshot(GetRef(surface["generation"])) : nullptr;
+        if (!fixture || !fixture->points || !fixture->triangleIndices || fixture->triangleIndices->size() < 6)
+            return fail("R3B-P1-01-fixture-surface");
+        const auto stlPath = dir.absoluteFilePath("open-boundary-fixture.stl");
+        QFile stl(stlPath);
+        if (!stl.open(QIODevice::WriteOnly | QIODevice::Truncate) || stl.write(QByteArray(80, 0)) != 80)
+            return fail("R3B-P1-01-fixture-file");
+        QDataStream binary(&stl);
+        binary.setByteOrder(QDataStream::LittleEndian);
+        binary.setFloatingPointPrecision(QDataStream::SinglePrecision);
+        const auto& triangles = *fixture->triangleIndices;
+        // Drop one face from the measured sphere to leave genuine boundary edges.
+        binary << quint32(triangles.size() / 3 - 1);
+        for (std::size_t index = 3; index < triangles.size(); index += 3) {
+            binary << 0.0f << 0.0f << 0.0f;
+            for (int corner = 0; corner < 3; ++corner) {
+                const auto& point = (*fixture->points)[triangles[index + corner]].positionModel;
+                binary << float(point[0]) << float(point[1]) << float(point[2]);
+            }
+            binary << quint16(0);
+        }
+        if (binary.status() != QDataStream::Ok || !stl.flush()) return fail("R3B-P1-01-fixture-write");
+        stl.close();
+        if (!runStl(stlPath, mesh)) return false;
+        ShowPage("alignment");
 
         if (!selectTab("volume") || !page->SetFieldText("volume-min", "100")
             || !page->SetFieldText("volume-max", "40") || footer("alignment-volume")->isEnabled()
@@ -20904,42 +21053,81 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         RefreshObjects();
         if (source.isEmpty() || !findById(sourceNode)) return fail("R2C-P1-01-source-root");
 
-        bool answeredYes = false;
-        QTimer::singleShot(0, this, [&] {
-            auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-            if (question && question->windowTitle() == QStringLiteral("关闭当前数据")) {
-                question->button(QMessageBox::Yes)->click();
-                answeredYes = true;
-            }
-        });
+        const auto companionKey = QStringLiteral("r3b-companion");
+        if (!CreateRuntime(companionKey) || !ActivateRuntime(companionKey))
+            return fail("R3B-P0-01-create-companion");
+        OpenRaw(QString::fromStdString(original->metadata.source.uri),
+            {original->dims[0], original->dims[1], original->dims[2]},
+            {original->spacing[0], original->spacing[1], original->spacing[2]}, {}, {}, "Float32");
+        if (!F1F8Wait([&] { return GetIsDataEvidenceReady() && !QApplication::activeModalWidget(); }, 15000))
+            return fail("R3B-P0-01-load-companion");
+        const auto companionSource = SourceIdForRuntime(m_activeRuntime);
+        const auto closeDataset = [&](const QString& dataset, const QString& title) {
+            if (!F1F8Wait([] { return !QApplication::activeModalWidget(); }, 5000)) return false;
+            m_objectDock->show();
+            tree->clearSelection();
+            RefreshObjects();
+            auto* item = findById("source:" + dataset);
+            if (!item || !item->data(0, Qt::UserRole).toJsonObject()["actions"].toArray().contains("UnloadResult"))
+                return false;
+            tree->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+            tree->doItemsLayout();
+            const auto point = tree->visualItemRect(item).center();
+            if (tree->itemAt(point) != item) return false;
+            bool selected = false;
+            bool confirmed = false;
+            QTimer confirmation;
+            connect(&confirmation, &QTimer::timeout, &confirmation, [&] {
+                auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                if (!question) return;
+                confirmed = question->windowTitle() == title;
+                confirmation.stop();
+                if (confirmed) question->button(QMessageBox::Yes)->click();
+                else question->reject();
+            });
+            QTimer menuAction;
+            connect(&menuAction, &QTimer::timeout, &menuAction, [&] {
+                auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!popup) return;
+                menuAction.stop();
+                for (auto* action : popup->actions()) {
+                    if (action->text() != title || !action->isEnabled()) continue;
+                    selected = true;
+                    popup->close();
+                    action->trigger();
+                    return;
+                }
+                popup->close();
+            });
+            confirmation.start(20);
+            menuAction.start(20);
+            QContextMenuEvent context(QContextMenuEvent::Mouse, point, tree->viewport()->mapToGlobal(point));
+            QApplication::sendEvent(tree->viewport(), &context);
+            std::cout << "R3B-P0-01 menu=" << title.toStdString()
+                      << " selected=" << selected << " confirmed=" << confirmed << std::endl;
+            return selected && confirmed;
+        };
         struct CloseDiagnostics final {
             std::ostringstream messages;
             std::streambuf* previous = std::cerr.rdbuf(messages.rdbuf());
             ~CloseDiagnostics() { std::cerr.rdbuf(previous); std::cerr << messages.str(); }
         };
-        bool observedWaiting = false;
-        bool sourceStayedVisible = true;
-        bool settled = false;
-        bool hasCommitError = false;
         {
             CloseDiagnostics diagnostics;
-            m_objects->onAction("Data", "UnloadResult", {{"$sourceDatasetId", source}, {"$objectId", sourceNode}});
-            settled = F1F8Wait([&] {
-                if (!m_closingAdoptedDatasetKey.isEmpty()) {
-                    observedWaiting = true;
-                    RefreshObjects();
-                    sourceStayedVisible = sourceStayedVisible && findById(sourceNode)
-                        && !GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"));
-                }
-                return m_sessionManager.GetActiveKey() == "empty-1" && m_sessionManager.GetCount() == 1
-                    && m_retiringDatasetKey.isEmpty() && m_closingAdoptedDatasetKey.isEmpty()
-                    && !RuntimeForSource(source) && !GetSession()->GetImageDescriptor();
-            }, 15000);
-            hasCommitError = diagnostics.messages.str().find(
-                "[SetDataStageReady] Failed: Candidate render effect commit failed.") != std::string::npos;
+            if (!closeDataset(source, QStringLiteral("关闭数据集")) || !F1F8Wait([&] {
+                    return m_retiringDatasetKey.isEmpty() && !RuntimeForSource(source)
+                        && m_sessionManager.GetCount() == 1 && m_sessionManager.GetActiveKey() == companionKey.toStdString();
+                }, 12000))
+                return fail("R3B-P0-01-close-parked-crop");
+            if (!closeDataset(companionSource, QStringLiteral("关闭当前数据")) || !F1F8Wait([&] {
+                    return m_sessionManager.GetActiveKey() == "empty-1" && m_sessionManager.GetCount() == 1
+                        && m_retiringDatasetKey.isEmpty() && !RuntimeForSource(companionSource)
+                        && GetSession() && !GetSession()->GetImageDescriptor();
+                }, 15000))
+                return fail("R3B-P0-01-close-last-volume");
+            if (diagnostics.messages.str().find("[Crop] Release blocker: render-product") != std::string::npos)
+                return fail("R3B-P0-01-render-product");
         }
-        if (!answeredYes || !observedWaiting || !sourceStayedVisible || hasCommitError || !settled)
-            return fail("R2C-P1-01-close-adopted");
         F1F8Pump(200);
         if (!m_parameterDock->windowTitle().contains(QStringLiteral("数据导入"))
             || !ActivePage() || ActivePage()->GetPageId() != "import" || !ActivePage()->isVisible()
@@ -20958,8 +21146,8 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             if (frame.width() < 8 || frame.height() < 8 || !IsNearlyUniform(frame))
                 return fail("R2B-P1-02-closed-view-frame");
         }
-        std::cout << "PASS R2C-P1-01 source stayed visible during UseData; empty-1 with import dock, empty histogram,"
-                     " four cleared viewports and zero candidate effect commit errors" << std::endl;
+        std::cout << "PASS R3B-P0-01 parked adopted crop retired and the final dataset closed to empty-1 with import dock, empty histogram,"
+                     " four cleared viewports and zero render-product blockers" << std::endl;
         std::cout << "PASS R2B-P1-02 restored layout, dock paints and widget frames, four cleared viewports" << std::endl;
 #endif
     }
@@ -21703,6 +21891,19 @@ void TestWindow::ImportDataset(SessionRuntime* owner, const QJsonObject& params,
     }
 }
 
+bool TestWindow::CreateEmptyDatasetRuntime(QString* error)
+{
+    QString key;
+    int index = 0;
+    do {
+        key = QStringLiteral("empty-%1").arg(++index);
+    } while (m_sessionManager.Find(key.toStdString()));
+    auto* empty = CreateRuntime(key, error);
+    if (!empty) return false;
+    empty->lastPageId = QStringLiteral("import");
+    return true;
+}
+
 void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original)
 {
     if (m_isClosing || m_datasetImportPending || !m_closingAdoptedDatasetKey.isEmpty()
@@ -21753,18 +21954,10 @@ void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original
                     fail(QStringLiteral("原始输入的视图尚未就绪，数据集仍打开。"));
                     return;
                 }
-                if (m_sessionManager.GetCount() == 1) {
-                    QString emptyKey;
-                    do {
-                        emptyKey = QStringLiteral("empty-%1").arg(++m_nextUiDatasetId);
-                    } while (m_sessionManager.Find(emptyKey.toStdString()));
-                    QString error;
-                    auto* empty = CreateRuntime(emptyKey, &error);
-                    if (!empty) {
-                        fail(error);
-                        return;
-                    }
-                    empty->lastPageId = QStringLiteral("import");
+                QString error;
+                if (m_sessionManager.GetCount() == 1 && !CreateEmptyDatasetRuntime(&error)) {
+                    fail(error);
+                    return;
                 }
                 RetireDatasetRuntime(key);
                 // A failed activation can return before taking ownership of retirement.

@@ -284,6 +284,7 @@ private:
     void RefreshActiveRuntimeUi();
     void ImportDataset(SessionRuntime* owner, const QJsonObject& params,
         std::function<void(const QString&, const QJsonObject&)> complete);
+    bool CreateEmptyDatasetRuntime(QString* error);
     void CloseAdoptedDataset(const QString& key, const QString& original);
     void RetireDatasetRuntime(const QString& key, std::function<void()> onRetired = {});
     void FinishRetiringDatasetRuntime();

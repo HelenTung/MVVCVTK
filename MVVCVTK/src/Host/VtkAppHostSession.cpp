@@ -1336,6 +1336,9 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             return false;
         }
         if(inputRegistry)if(const auto c=inputRegistry->GetController())InteractionControllerAccess::Stop(*c);
+        // No new frames may submit uploads. Drain providers before retiring
+        // strategies or asking Features to release their source leases.
+        StopSharedUploadContexts();
         if (!renderViews.SetDataTasksStopping()) {
             stopControl.SetState(HostInternal::StopState::StopPending);
             return false;
@@ -1374,8 +1377,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             stopControl.SetState(HostInternal::StopState::StopPending);
             return false;
         }
-        // 绘制/更新入口已关闭；先排空共享上传任务，再销毁视图策略。
-        StopSharedUploadContexts();
         if (!renderViews.StopLease()) {
             SendDiagnostic("[Host] Stop pending at render view lease.");
             stopControl.SetState(HostInternal::StopState::StopPending);

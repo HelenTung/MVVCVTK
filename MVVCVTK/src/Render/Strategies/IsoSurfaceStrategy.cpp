@@ -1,3 +1,4 @@
+#include "../Internal/IsoInputRetirement.h"
 #include "IsoSurfaceStrategy.h"
 #include "../Internal/IsoSurfaceShareWindowHook.h"
 #include "Render/Contracts/SharedUploadContext.h"
@@ -494,7 +495,16 @@ void InvalidateWindowForContext(
 
 } // namespace mvvcvtk_share_detail
 
-class IsoSurfaceStrategy::Mapper final : public vtkOpenGLPolyDataMapper {
+namespace {
+class IsoMapperInput {
+public:
+    virtual void RetireInput() = 0;
+protected:
+    ~IsoMapperInput() = default;
+};
+}
+
+class IsoSurfaceStrategy::Mapper final : public vtkOpenGLPolyDataMapper, public IsoMapperInput {
 public:
     static Mapper* New();
     vtkTypeMacro(Mapper, vtkOpenGLPolyDataMapper);
@@ -528,6 +538,15 @@ public:
         // 几何内容变化由稳定输入对象的 MTime 驱动 VBO 更新；不在这里
         // Modified()，否则会触发 UpdateShaders 的无谓重建。
     }
+    void RetireInput() override
+    {
+        SetPreparedProduct(nullptr);
+        // Submitted work owns its upload buffers until its fence completes.
+        // Keep the fence and target buffers for graphics teardown.
+        if (m_pending) m_pending->product.reset();
+        this->SetInputData(static_cast<vtkPolyData*>(nullptr));
+    }
+
     // 提交路径调用；返回 true 表示该产品由共享上传接管（已排队或已提交），
     // 调用方不要再依赖 VTK 主线程上传。返回 false 时该提交走原有路径。
     bool QueueSharedUpload(std::shared_ptr<const IsoSurfaceProduct> product)
@@ -1503,6 +1522,14 @@ IsoSurfaceStrategy::IsoSurfaceStrategy(
     m_actor->SetPickable(false);
 
     AttachProp(m_actor);
+}
+
+void RenderInternal::RetireIsoMapperInput(AbstractVisualStrategy& strategy)
+{
+    const auto actor = vtkActor::SafeDownCast(strategy.GetMainProp());
+    if (!actor) return;
+    if (auto* input = dynamic_cast<IsoMapperInput*>(actor->GetMapper()))
+        input->RetireInput();
 }
 
 IsoSurfaceStrategy::~IsoSurfaceStrategy()

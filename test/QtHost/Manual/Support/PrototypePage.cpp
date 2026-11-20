@@ -737,10 +737,12 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
         }
         if (action == "openFile") {
             // 标题行右侧的“打开参考文件…”：写入对应输入框，不额外新增字段。
-            const auto path = QFileDialog::getOpenFileName(this, "选择文件", QString(),
-                "数据文件 (*.raw *.bin *.tif *.tiff *.dcm);;所有文件 (*)");
+            const bool isAlignmentReference = m_spec.id == "alignment" && constant == "align-target";
+            const auto path = QFileDialog::getOpenFileName(this, "选择文件", QString(), isAlignmentReference
+                ? QStringLiteral("参考文件 (*.stl *.json);;所有文件 (*)")
+                : QStringLiteral("数据文件 (*.raw *.bin *.tif *.tiff *.dcm);;所有文件 (*)"));
             if (path.isEmpty()) return;
-            if (m_spec.id == "alignment" && constant == "align-target") {
+            if (isAlignmentReference) {
                 m_referenceDocumentPath = path;
                 for (auto& widgets : m_fields) {
                     if (widgets.fieldId != "align-target" || !widgets.text) continue;
@@ -5061,17 +5063,24 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                     self->SetStatus(message.isEmpty() ? QStringLiteral("导入参考文档失败") : message, true);
                     return;
                 }
-                // 该页使用本次导入文档的方案，清掉诊断表单中可能保存的自定义方案。
+                auto poses = startParams;
+                const auto initialPose = result.value("initialPose").toArray();
+                const auto suppliedPoses = poses.value("initialPoses").toArray();
+                const QJsonArray identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                if (!initialPose.isEmpty() && (suppliedPoses.isEmpty()
+                    || (suppliedPoses.size() == 1 && suppliedPoses.first().toArray() == identity)))
+                    poses["initialPoses"] = QJsonArray{QJsonValue(initialPose)};
+                // 该页使用本次导入的方案，清掉诊断表单中可能保存的自定义方案。
                 panel->SetParameterPatch("SaveRecipe", {{"recipe", QJsonValue()}, {"inputRoi", ""}});
-                panel->SendAction("SaveRecipe", QJsonObject{}, [panel, self, startParams](const QString& recipeStatus, const QJsonObject& recipeResult) {
+                panel->SendAction("SaveRecipe", QJsonObject{}, [panel, self, poses](const QString& recipeStatus, const QJsonObject& recipeResult) {
                     if (!self || !panel) return;
                     if (recipeStatus != "FullyDetermined" && recipeStatus != "Succeeded") {
                         const auto message = recipeResult.value("message").toString();
                         self->SetStatus(message.isEmpty() ? QStringLiteral("保存对齐配方失败") : message, true);
                         return;
                     }
-                    panel->SetParameterPatch("Start", startParams);
-                    panel->SendAction("Start", startParams, [self](const QString& startStatus, const QJsonObject& startResult) {
+                    panel->SetParameterPatch("Start", poses);
+                    panel->SendAction("Start", poses, [self](const QString& startStatus, const QJsonObject& startResult) {
                         if (!self) return;
                         if (startStatus != "FullyDetermined") {
                             const auto message = startResult.value("message").toString();

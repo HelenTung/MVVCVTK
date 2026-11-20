@@ -1,3 +1,4 @@
+#include "../Render/Internal/IsoInputRetirement.h"
 #include "../Render/Internal/VtkErrorEvent.h"
 #include "../Render/Internal/VtkRuntimeOutputWindow.h"
 #include "AppRuntime.h"
@@ -916,6 +917,10 @@ void AppRuntime::ClearStrategies()
             (void)m_currentStrategy->DetachRenderEffect(effect.get());
         }
     }
+    // During session Stop, a parked window may still own the detached ISO
+    // actor. Return the mapper's input before retiring the source scope.
+    if (m_currentStrategy && !m_isAccepting.load())
+        RenderInternal::RetireIsoMapperInput(*m_currentStrategy);
     m_currentStrategy.reset();
     m_renderNeededProductRevision = 0;
     m_currentMode.reset();

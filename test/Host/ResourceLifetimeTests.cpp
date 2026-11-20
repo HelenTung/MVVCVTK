@@ -409,16 +409,27 @@ bool GetDerivedProductsProtected()
     vtkSmartPointer<vtkDataArray> volumeArray=builtVolume.product->volume->GetPointData()->GetScalars();
     vtkSmartPointer<vtkDataArray> meshPoints=builtIso.product->surface->GetPoints()->GetData();
     const auto volumeKey=volume.key;const auto isoKey=iso.key;
+    // A finishing worker can reach cache publication just after StartStop
+    // drains the cache. Leave the data scope published until detach begins.
+    if (!Check(resources.StartStop(), "render lane begins stopping")) return false;
+    const bool volumeReinserted = resources.SetVolumeProduct(volume.key, builtVolume.product);
+    const bool isoReinserted = resources.SetIsoSurfaceProduct(iso.key, builtIso.product);
+    if (!Check(resources.Stop(std::chrono::steady_clock::now()) && !volumeReinserted
+            && !isoReinserted && resources.GetResourceState().cacheBytes == 0,
+        "R3B-P0-01 stopped render lane rejects late cache publication")) return false;
+    RenderResourceCoordinator retirementResources([](RenderLaneWork) {return false;}, data);
+    if (!Check(retirementResources.SetVolumeProduct(volumeKey, builtVolume.product)
+        && retirementResources.SetIsoSurfaceProduct(isoKey, builtIso.product), "cache with live source")) return false;
     // 模拟批处理通知尚未派发：即使缓存还在，退役后也不能重新读出。
     {
         auto batch=data->StartDataChanges();
         if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded,"prepared render transition retirement"))return false;
-        if(!Check(!resources.GetVolumeProduct(volumeKey)&&!resources.GetIsoSurfaceProduct(isoKey)
-            &&!resources.SetVolumeProduct(volumeKey,builtVolume.product)
-            &&!resources.SetIsoSurfaceProduct(isoKey,builtIso.product)
-            &&!resources.StartDataUse({source.ref}),"retired cache/late product reactivation"))return false;
+        if(!Check(!retirementResources.GetVolumeProduct(volumeKey)&&!retirementResources.GetIsoSurfaceProduct(isoKey)
+            &&!retirementResources.SetVolumeProduct(volumeKey,builtVolume.product)
+            &&!retirementResources.SetIsoSurfaceProduct(isoKey,builtIso.product)
+            &&!retirementResources.StartDataUse({source.ref}),"retired cache/late product reactivation"))return false;
     }
-    if(!Check(resources.GetResourceState().cacheBytes==0,"retirement did not evict derived caches"))return false;
+    if(!Check(retirementResources.GetResourceState().cacheBytes==0,"retirement did not evict derived caches"))return false;
     if(!Check(VolumeLodProductBuilder().BuildProduct(volume,RenderTaskToken{}).failureReason==RenderProductFailure::StaleInput
         &&IsoSurfaceProductBuilder().BuildProduct(iso,RenderTaskToken{}).failureReason==RenderProductFailure::StaleInput,
         "queued retired source still built a product"))return false;

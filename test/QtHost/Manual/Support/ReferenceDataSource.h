@@ -26,6 +26,9 @@ public:
     bool AttachHost(const HostFeatureContext& context) override;
     bool DetachHost() override;
     bool OnHostTick() override { return true; }
+    QString GetMeshCoordinateFrame(DataRevisionRef mesh) const;
+    ReferenceInput CreateMeshReference(DataRevisionRef source, DataRevisionRef mesh,
+        DataRevisionRef nominal, const QString& targetFrame, double voxelSpacing) const;
     ReferenceInput LoadReference(const QString& path, DataRevisionRef source, DataRevisionRef mesh);
     DataRevisionRef CreateMask(DataRevisionRef source, const QJsonObject& params);
     QJsonObject GetViewTransforms();

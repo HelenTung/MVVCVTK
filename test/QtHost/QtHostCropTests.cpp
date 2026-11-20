@@ -34,10 +34,13 @@
 #include "Render/Contracts/OverlayService.h"
 #include "VolumeTypes.h"
 
+#include <vtkActor.h>
+#include <vtkActorCollection.h>
 #include <vtkCommand.h>
 #include <vtkCubeSource.h>
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkImageData.h>
+#include <vtkMapper.h>
 #include <vtkPointData.h>
 #include <vtkPoints.h>
 #include <vtkDataArray.h>
@@ -53,6 +56,7 @@
 #include <chrono>
 #include <cmath>
 #include <optional>
+#include <sstream>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -781,7 +785,7 @@ bool SendCropInput(
 
 }
 
-bool GetCropCloseRetryValid(bool published,int consumerKind=0)
+bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=false)
 {
     VtkAppHostSession session(GetCropSessionConfig());
     auto feature=std::make_shared<CropHostFeature>();auto probe=std::make_shared<ContextProbeFeature>();
@@ -800,7 +804,25 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         return done();
     };
     bool loaded=false,loadOk=false;
-    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return false;
+    if (stopDirectly) {
+        HostReloadRequest reload;
+        constexpr int extent = 40;
+        reload.geometry.dimensions = {extent, extent, extent};
+        reload.geometry.spacing = {1, 1, 1};
+        reload.metadata = GetCropTestMetadata();
+        reload.voxels.resize(extent * extent * extent);
+        for (int z = 0; z < extent; ++z)
+            for (int y = 0; y < extent; ++y)
+                for (int x = 0; x < extent; ++x) {
+                    const auto dx = x - extent / 2, dy = y - extent / 2, dz = z - extent / 2;
+                    reload.voxels[x + extent * (y + extent * z)] = dx*dx + dy*dy + dz*dz < 225 ? 1.f : 0.f;
+                }
+        if (session.SendRequest(std::move(reload), [&](const HostResult& result) {
+                loaded = true;
+                loadOk = result.isSucceeded;
+            }).status != HostAdmissionStatus::Accepted) return false;
+    } else if (!SendReload(session, loaded, loadOk)) return false;
+    if (!wait([&]{return loaded;}) || !loadOk) return false;
     auto root=probe->m_data->GetPrimaryImage();const auto target=GetCropTarget();
     if(!feature->SendRequest(GetTargetRequest(CropHostAction::Start,target)))return false;
     const auto history=feature->GetHistory();double bounds[6]={};root->image->GetBounds(bounds);
@@ -1060,6 +1082,58 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
 #else
     if(consumerKind==2)return false;
 #endif
+    if (stopDirectly) {
+        held = nullptr;
+        // Keep the ISO mapper alive across Stop, as can happen when a parked
+        // render window retains an actor after its strategy has retired.
+        vtkSmartPointer<vtkMapper> parkedMapper;
+        HostViewSetRequest update;
+        update.targetView.viewId = "crop-primary";
+        update.iso = 0.4;
+        bool isUpdated = false;
+        if (session.SendRequest(std::move(update), [&](HostResult value) { isUpdated = value.isSucceeded; })
+                .status != HostAdmissionStatus::Accepted
+            || !wait([&] {
+                if (!isUpdated) return false;
+                auto* actors = primary->renderer->GetActors();
+                actors->InitTraversal();
+                while (auto* actor = actors->GetNextActor()) {
+                    auto* mapper = actor->GetMapper();
+                    if (!mapper || std::string_view(mapper->GetClassName()) != "Mapper") continue;
+                    auto* mesh = vtkPolyData::SafeDownCast(mapper->GetInput());
+                    if (mesh && mesh->GetNumberOfPolys() > 3) {
+                        parkedMapper = mapper;
+                        return true;
+                    }
+                }
+                return false;
+            })) return false;
+        const auto iso = session.GetRenderViewState({"crop-primary"});
+        const auto volume = session.GetRenderViewState({"crop-timer"});
+        const auto lifetime = probe->m_data->GetDataLifetime(result.scopeId);
+        if (!iso || iso->viewMode != HostRenderMode::CompositeIsoSurface || iso->dataRevision != result.outputRevision
+            || !volume || volume->viewMode != HostRenderMode::Volume || volume->dataRevision != result.outputRevision
+            || std::none_of(lifetime.blockers.begin(), lifetime.blockers.end(), [&](const auto& blocker) {
+                return blocker.owner == "render-product" && blocker.revision == result.outputRevision;
+            })) return false;
+
+        bool stopped = false;
+        bool hasRenderBlocker = false;
+        {
+            struct StopDiagnostics final {
+                std::ostringstream messages;
+                std::streambuf* previous = std::cerr.rdbuf(messages.rdbuf());
+                ~StopDiagnostics() { std::cerr.rdbuf(previous); std::cerr << messages.str(); }
+            } diagnostics;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline && !(stopped = session.Stop()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            hasRenderBlocker = diagnostics.messages.str().find("[Crop] Release blocker: render-product") != std::string::npos;
+        }
+        std::cerr << "R3B-P0-01 engine stopped=" << stopped << " has render-product blocker=" << hasRenderBlocker << '\n';
+        return stopped && !hasRenderBlocker && parkedMapper->GetInput() == nullptr
+            && feature->GetHistory().documentId == 0;
+    }
     if(session.Stop())return false;
     if(consumerKind==2) {
         for(int poll=0;poll<1500;++poll) {
@@ -2015,6 +2089,8 @@ int GetCropLifecycleFailCount()
     failures+=GetCaseResult(GetCropCloseRetryValid(true),"Session Stop keeps Crop owned while a bare result array prevents release")?0:1;
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
     failures+=GetCaseResult(GetCropCloseRetryValid(true,1),"Gap retires its eight controlled outputs before the dependent Crop can finish Session Stop")?0:1;
+    failures+=GetCaseResult(GetCropCloseRetryValid(true,1,true),
+        "R3B-P0-01 Session Stop retires the adopted Crop with volume, iso and Gap active")?0:1;
 #endif
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
     failures+=GetCaseResult(GetCropCloseRetryValid(true,2),"Part retires all controlled outputs and waits for a bare label array before Crop closes")?0:1;

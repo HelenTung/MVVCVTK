@@ -127,6 +127,9 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
             if (GetDataRevisionRefValid(result.voxelVolumeResult)) selected->voxelVolume = result.voxelVolumeResult;
             if(result.status==AlignmentStatus::FullyDetermined) {const auto record=owner->GetContext().records.GetRecord(id);selected->successfulParameters[record["action"].toString()]=record["parameters"].toObject();}
             auto json = GetAlignmentResult(result);
+            if (GetDataRevisionRefValid(result.deviationResult))
+                if (const auto deviation = feature->GetDeviation(result.deviationResult); deviation && deviation->forward)
+                    json["surfaceDeviation"] = Statistics(*deviation->forward);
             json["inspection"] = GetRefText(result.inspectionResult);
             json["deviation"] = GetRefText(result.deviationResult);
             json["voxelVolume"] = GetRefText(result.voxelVolumeResult);

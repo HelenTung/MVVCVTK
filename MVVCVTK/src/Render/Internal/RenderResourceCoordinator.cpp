@@ -1577,7 +1577,9 @@ bool RenderResourceCoordinator::SetVolumeProduct(
     }
     std::lock_guard<std::mutex> lock(m_impl->state->mutex);
     auto& state = *m_impl->state;
-    if (!product->inputUse.GetIsPublished()) return false;
+    // A worker may finish after StartStop has drained the caches. Keep
+    // publication and the stop gate under the same lock.
+    if (state.isStopping || !product->inputUse.GetIsPublished()) return false;
     const auto existing = std::find_if(
         state.volumeCache.begin(), state.volumeCache.end(),
         [&key](const VolumeCacheEntry& candidate) {
@@ -1650,7 +1652,9 @@ bool RenderResourceCoordinator::SetIsoSurfaceProduct(
     }
     std::lock_guard<std::mutex> lock(m_impl->state->mutex);
     auto& state = *m_impl->state;
-    if (!product->inputUse.GetIsPublished()) return false;
+    // A worker may finish after StartStop has drained the caches. Keep
+    // publication and the stop gate under the same lock.
+    if (state.isStopping || !product->inputUse.GetIsPublished()) return false;
     const void* const productIdentity = product.get();
     const std::weak_ptr<const void> productOwner = product;
     const std::weak_ptr<const IsoSurfaceProduct> isoProduct = product;

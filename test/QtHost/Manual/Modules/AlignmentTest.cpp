@@ -5,6 +5,7 @@
 #include "AlignmentInput.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
 #include <QPointer>
+#include <QFileInfo>
 #include <algorithm>
 namespace Manual {
 namespace {
@@ -31,7 +32,7 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             }, TestPolicy::Read);
     }
     panel->AttachAction("ImportReference", {{"filePath", ""}, {"source", "current"}, {"mesh", "surface"}},
-        [panel, dataSource, state](auto id, const auto& p) {
+        [panel, dataSource, state, feature](auto id, const auto& p) {
             const auto descriptor = panel->GetSession()->GetImageDescriptor();
             if (!descriptor) throw std::invalid_argument("需要源输入");
             const auto source = GetText(p, "source") == "current" ? descriptor->dataRevision : GetRef(p["source"]);
@@ -41,13 +42,58 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             const auto mesh = GetText(p, "mesh") == "surface" ? (surface ? surface->mesh : DataRevisionRef{}) : GetRef(p["mesh"]);
             if (GetText(p, "mesh") == "surface" && (!surface || surface->source != source))
                 throw std::invalid_argument("已生成表面不属于选定源修订");
-            state->reference = dataSource->LoadReference(GetText(p, "filePath"), source, mesh);
+            const auto path = GetText(p, "filePath");
+            if (QFileInfo(path).suffix().compare("stl", Qt::CaseInsensitive) == 0) {
+                const auto frame = dataSource->GetMeshCoordinateFrame(mesh);
+                const auto spacing = *std::min_element(descriptor->spacing.begin(), descriptor->spacing.end());
+                const QString targetFrame = "nominal-frame";
+                AlignmentRequest request;
+                request.action = AlignmentAction::ImportReference;
+                request.reference = AlignmentReferenceRequest{QFileInfo(path).absoluteFilePath().toUtf8().toStdString(),
+                    targetFrame.toStdString(), frame.toStdString(), AlignmentUnit::Millimeter, AlignmentUnit::Millimeter};
+                const auto admission = feature->SendRequest(std::move(request),
+                    [owner = QPointer<ModulePanel>(panel), state, feature, dataSource, id, source, mesh,
+                     spacing, targetFrame](const AlignmentResult& result) {
+                        if (!owner) return;
+                        if (result.status != AlignmentStatus::FullyDetermined
+                            || !GetDataRevisionRefValid(result.referenceMesh)) {
+                            owner->SetComplete(id, "Failed", GetAlignmentResult(result));
+                            return;
+                        }
+                        try {
+                            const auto descriptor = owner->GetSession()->GetImageDescriptor();
+                            if (!descriptor || descriptor->dataRevision != source)
+                                throw std::invalid_argument("导入 STL 时源输入已改变");
+                            const auto metadata = feature->GetReference(result.referenceMesh);
+                            if (!metadata) throw std::runtime_error("STL 参考元数据不可读");
+                            state->reference = dataSource->CreateMeshReference(source, mesh, result.referenceMesh,
+                                targetFrame, spacing);
+                            state->recipe = {}; state->result = {}; state->savedParameters = {};
+                            state->startParameters = {}; state->isReviewed = false;
+                            owner->SetComplete(id, "ReferencePublished",
+                                {{"input", GetInputJson(GetAlignmentInput(*state->reference))},
+                                    {"recipe", state->reference->document["recipe"]},
+                                    {"initialPose", state->reference->document["initialPose"]},
+                                    {"validAreaRatio", state->reference->document["validAreaRatio"]},
+                                    {"nominal", GetRefText(result.referenceMesh)}, {"evidenceKind", "stl-reference"},
+                                    {"sha256", QString::fromStdString(metadata->sha256)},
+                                    {"points", QString::number(metadata->pointCount)},
+                                    {"triangles", QString::number(metadata->triangleCount)}});
+                        } catch (const std::exception& error) {
+                            owner->SetComplete(id, "Failed", {{"message", QString::fromUtf8(error.what())}});
+                        }
+                    });
+                panel->SetAdmission(id, admission.status == AlignmentAdmissionStatus::Accepted,
+                    {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
+                return;
+            }
+            state->reference = dataSource->LoadReference(path, source, mesh);
             state->recipe = {}; state->result = {}; state->savedParameters={};state->startParameters={};state->isReviewed = false;
             panel->SetComplete(id, "ReferencePublished", {{"input", GetInputJson(GetAlignmentInput(*state->reference))},
                 {"recipe", state->reference->document["recipe"]},
                 {"nominal", GetRefText(state->reference->nominal)}, {"evidenceKind", state->reference->document["evidenceKind"]},
                 {"provenance", state->reference->document["provenance"]}, {"validationRoute", "trusted-input + public-feature"}});
-        });
+        }, TestPolicy::Change, true);
     const auto complete = [owner = QPointer<ModulePanel>(panel), state, feature](std::uint64_t id, AlignmentResult result) {
         if (!owner) return;
         const auto action = owner->GetContext().records.GetRecord(id)["action"].toString();
