@@ -1902,6 +1902,10 @@ void TestWindow::BuildSceneDock()
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                if (module == "Data" && action == "UseData" && !m_isClosing
+                    && (status == "Succeeded" || status == "SucceededWithDisplayFailure")) {
+                    if (auto* crop = GetModuleForRuntime(targetRuntime, "Crop")) crop->Observe(false);
+                }
                 // ROI 真实删除事件：绑定输入里失效的 ref 立即失效（含 primary），
                 // 过滤后回写页面；不是普通换选/刷新造成的暗改。
                 if(action=="Remove"&&module=="Roi"
@@ -18132,9 +18136,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
     check(inputChip && inputChip->text().contains(QStringLiteral("圆柱模式 "))
         && resultRowCount(confirmedOutput) == 1 && resultRowCount(childRef) == 1, "crop-names-and-unique-rows");
     check(useCropMenu(objects, findCropResult(childRef), QStringLiteral("设置作为裁切输入源")), "select-nested-input-menu");
+    const auto sphereTitle = QStringLiteral("球形模式 1");
     const bool nestedReady = waitUntil([&] {
-        return state()["inputSourceOutput"].toString() == childRef && previewSettled("Sphere", 1)
-            && inputChip && inputChip->text() == QStringLiteral("球形模式 1");
+        return panel->GetObservedState()["inputSourceOutput"].toString() == childRef
+            && inputChip && inputChip->text() == sphereTitle && previewSettled("Sphere", 1);
     }, 15000);
     check(nestedReady, "select-nested-input-state");
     if (nestedReady && child) {
@@ -18859,10 +18864,62 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         const auto* box = findCropResult(boxOutput);
         const auto* plane = findCropResult(planeOutput);
         const auto* roi = findCropResult(output);
-        return boxPublished && box && plane && roi && box->parent() == plane && plane->parent() == roi
-            && roi->isExpanded() && plane->isExpanded() && box->text(0) == QStringLiteral("盒形模式 1")
-            && resultRowCount(boxOutput) == 1 && session->GetImageDescriptor(GetRef(output))
-            && session->GetImageDescriptor(GetRef(planeOutput)) && session->GetImageDescriptor(GetRef(boxOutput));
+        const auto boxTitle = QStringLiteral("盒形模式 1");
+        if (!boxPublished || !box || !plane || !roi || box->parent() != plane || plane->parent() != roi
+            || !roi->isExpanded() || !plane->isExpanded() || box->text(0) != boxTitle
+            || resultRowCount(boxOutput) != 1 || !session->GetImageDescriptor(GetRef(output))
+            || !session->GetImageDescriptor(GetRef(planeOutput)) || !session->GetImageDescriptor(GetRef(boxOutput)))
+            return false;
+
+        const auto document = panel->GetObservedState().value("documentId");
+        const bool pinned = useCropMenu(objects, findCropResult(boxOutput), QStringLiteral("设置作为裁切输入源"))
+            && waitUntil([&] {
+                const auto observed = panel->GetObservedState();
+                return observed["inputSourceOutput"] == boxOutput && observed["documentId"] == document
+                    && inputChip && inputChip->text() == boxTitle && !observed["isBusy"].toBool();
+            }, 15000);
+        check(pinned, "f21-chip-pinned-source");
+        const auto useInput = [&](const QString& ref, const QString& title) {
+            return useCropMenu(objects, findCropResult(ref), QStringLiteral("设为工作输入"))
+                && waitUntil([&] {
+                    // Wait for the normal completion/observe path to update the widget.
+                    const auto input = session->GetImageDescriptor();
+                    return input && GetRefText(input->dataRevision) == ref && inputChip && inputChip->text() == title;
+                }, 15000);
+        };
+        const auto startsBeforeSwitch = starts();
+        const auto roiTitle = QStringLiteral("ROI模式 1");
+        const bool switched = pinned && useInput(output, roiTitle) && ActivePage() == page
+            && panel->GetObservedState()["documentId"] == document && starts() == startsBeforeSwitch;
+        check(switched, "f21-chip-working-input-before-new-document");
+        if (!switched) return false;
+
+        ShowPage("roi");
+        ShowPage("crop");
+        const bool chipRestored = ActivePage() == page && inputChip->text() == roiTitle;
+        check(chipRestored, "f21-chip-after-page-switch");
+        if (!chipRestored || !click("crop-shape-Cylinder") || !waitUntil([&] {
+            const auto observed = state();
+            return observed["source"] == output && observed["documentId"] != document
+                && previewSettled("Cylinder", 1) && IsPageActionEnabled("crop", "crop-build");
+        }, 15000) || !InvokePageAction("crop", "crop-confirm")) return false;
+        const bool childPublished = waitUntil([&] {
+            const auto observed = panel->GetObservedState();
+            const auto results = observed["catalogResults"].toArray();
+            return std::any_of(results.cbegin(), results.cend(), [&](const auto& value) {
+                const auto result = value.toObject();
+                return result["documentId"] == observed["documentId"] && result["parentOutput"] == output;
+            });
+        }, 15000);
+        const bool childChipMatches = childPublished && inputChip->text() == roiTitle;
+        check(childChipMatches, "f21-chip-after-cross-document-publication");
+        if (!childChipMatches) return false;
+
+        ShowPage("roi");
+        const bool background = useInput(planeOutput, QStringLiteral("平面模式 1")) && ActivePage() != page;
+        check(background, "f21-chip-updates-while-crop-page-inactive");
+        ShowPage("crop");
+        return background && inputChip->text() == QStringLiteral("平面模式 1");
     };
     const bool outputPlanePassed = verifyPlaneOnUsedOutput();
     if (!outputPlanePassed) ++failures;
@@ -19855,7 +19912,9 @@ void TestWindow::BuildRuntimePages()
             } else if (pageId == QStringLiteral("crop")) {
                 const QPointer<PrototypePage> cropPage(prototype);
                 page->onStateChanged = [cropPage](const QJsonObject& state) {
-                    if (cropPage) cropPage->SyncCropPreviewState(state);
+                    if (!cropPage) return;
+                    cropPage->SyncCropPreviewState(state);
+                    cropPage->RefreshCropProjection();
                 };
             }
             m_pages->addWidget(prototype);

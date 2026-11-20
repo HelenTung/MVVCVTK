@@ -17,6 +17,7 @@
 #include <QVector>
 #include <QWidget>
 #include <functional>
+#include <vector>
 class QAbstractButton;
 class QCheckBox;
 class QComboBox;
@@ -268,6 +269,7 @@ public:
     // 截图钩子：按用户输入路径写入字段并走同一提交/分派逻辑。
     bool SetFieldText(const QString& fieldId, const QString& text);
     void SyncCropPreviewState(const QJsonObject& state);
+    void RefreshCropProjection();
     bool SetFieldChecked(const QString& fieldId, bool checked);
     // I-16 历史/当前切换：保存/恢复 modes 当前选中值（不写 Host）。
     QString GetModesCheckedValue(const QString& fieldId) const;
@@ -576,7 +578,7 @@ private:
     QLabel* m_cropOutputValue = nullptr;
     QLabel* m_cropResultSizeValue = nullptr;
     QLabel* m_cropVoxelCountValue = nullptr;
-    QString m_cropProjectionSignature;
+    std::vector<QString> m_cropProjectionSignature;
     QTimer* m_cropAutoTimer = nullptr;
     void ScheduleCropPreview();
     void WarmCropPreview(int attempt);
@@ -664,7 +666,6 @@ private:
     // 空值不得回退到面板 SetDraft 里残留的旧半径。
     bool ValidateRoiRadius() const;
     void ClearRoiRadiusStatus();
-    void RefreshCropProjection();
     void ApplyField(const ProtoField& field, bool dispatch);
     // 单个显示字段直接下发目标视图，避免把互斥的 Set 字段一起提交。
     void SendViewSet(const QJsonObject& params);

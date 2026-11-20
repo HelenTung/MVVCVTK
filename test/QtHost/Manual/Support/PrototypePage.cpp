@@ -8402,13 +8402,19 @@ void PrototypePage::RefreshCropProjection()
     const auto output = observed.value("output").toString();
     const auto viewedOutput = observed.value("viewedOutput").toString();
     const auto inputRef = observed.value("source").toString();
-    QString signature = appliedHead + '|' + output + '|' + viewedOutput + '|' + inputRef;
+    const auto inputTitle = observed.value("inputSourceTitle").toString();
+    const auto session = m_panel->GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    const auto datasetId = input ? QString::fromStdString(input->metadata.identity.datasetId) : QString();
+    std::vector<QString> signature{appliedHead, output, viewedOutput, inputRef,
+        observed.value("documentId").toString(), observed.value("inputSourceOutput").toString(),
+        inputTitle, input ? GetRefText(input->dataRevision) : QString(), datasetId};
     for (const auto& value : nodes)
-        signature += "|n" + value.toObject().value("nodeId").toString();
+        signature.push_back("n" + value.toObject().value("nodeId").toString());
     for (const auto& value : results)
-        signature += "|r" + value.toObject().value("output").toString();
+        signature.push_back("r" + value.toObject().value("output").toString());
     if (signature == m_cropProjectionSignature) return;
-    m_cropProjectionSignature = signature;
+    m_cropProjectionSignature = std::move(signature);
 
     if (m_selectionSummary && !m_cropSelectionFromContext) {
         // 唯一场景树上下文未提供选中时的只读回退；提供后由 SetCropSelection 保持。
@@ -8422,12 +8428,7 @@ void PrototypePage::RefreshCropProjection()
         m_selectionSummary->setText(text);
     }
     if (m_cropInputChip) {
-        QString name;
-        if (const auto session = m_panel->GetSession())
-            if (const auto descriptor = session->GetImageDescriptor())
-                name = QString::fromStdString(descriptor->metadata.identity.datasetId);
-        if (name.isEmpty()) name = QStringLiteral("体数据1");
-        const auto inputTitle = observed["inputSourceTitle"].toString();
+        const auto name = datasetId.isEmpty() ? QStringLiteral("体数据1") : datasetId;
         m_cropInputChip->setText(inputTitle.isEmpty()
             ? QStringLiteral("原始数据（%1）").arg(name) : inputTitle);
     }
