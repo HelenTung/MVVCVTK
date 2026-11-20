@@ -1,5 +1,7 @@
 // 测试用途：验证宿主驱动的更新与渲染调度、隐藏视图恢复和延迟绘制。
 #include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/HostFeature.h"
 #include "Manual/Support/QtOwnerTaskQueue.h"
@@ -70,15 +72,15 @@ struct ScheduleState final {
     bool isRunning = true;
     bool hasUnexpectedRender = false;
     std::array<int, 2> frames{};
-    HostUpdateResult lastUpdate;
+    HostInternal::UpdateResult lastUpdate;
     QTimer* renderTimer = nullptr;
     bool isAutomaticDrawing = false;
     std::chrono::steady_clock::time_point nextFrame{};
     std::vector<std::chrono::steady_clock::time_point> renderStarts;
     std::vector<std::string> pendingDrawIds;
     // 最近一次自动绘制的返回状态，仅用于失败诊断。
-    HostRenderStatus lastRenderStatus = HostRenderStatus::Failed;
-    std::vector<HostViewRenderResult> lastRenderViews;
+    HostInternal::RenderStatus lastRenderStatus = HostInternal::RenderStatus::Failed;
+    std::vector<HostInternal::ViewRenderResult> lastRenderViews;
 };
 
 class WorkFeature final : public HostFeature {
@@ -119,7 +121,7 @@ void DumpSchedulingState(
     vtkGenericOpenGLRenderWindow* windowB,
     const QVTKOpenGLNativeWidget& widgetA,
     const QVTKOpenGLNativeWidget& widgetB,
-    const HostRenderResult* render)
+    const HostInternal::RenderResult* render)
 {
     std::cerr << "[SchedulingDiag] " << tag << '\n';
     if (render) {
@@ -157,14 +159,14 @@ void DumpSchedulingState(
               << " windowB.ready=" << windowB->GetReadyForRendering()
               << " windowB.visible=" << widgetB.isVisible() << '\n';
     if (const auto session = state.session.lock()) {
-        const auto scenes = session->GetSceneViewStates();
+        const auto scenes = HostInternal::GetFrameScenes(*session);
         std::cerr << "  scenes=" << scenes.size() << '\n';
         for (const auto& scene : scenes) {
-            std::cerr << "  scene=" << scene.id
-                      << " available=" << scene.isAvailable
+            std::cerr << "  scene=" << scene.scene.id
+                      << " available=" << scene.scene.isAvailable
                       << " sceneEpoch=" << scene.sceneEpoch
                       << " renderedEpoch=" << scene.renderedEpoch
-                      << " presentationRevision=" << scene.presentationRevision
+                      << " presentationRevision=" << scene.scene.presentationRevision
                       << '\n';
         }
     } else {
@@ -233,8 +235,8 @@ bool TestScheduling()
             const auto session = current->session.lock();
             if (!session) return;
             const auto before = current->frames;
-            current->lastUpdate = session->SendUpdates();
-            if(current->lastUpdate.status==HostUpdateStatus::Deferred)++current->deferredUpdates;
+            current->lastUpdate = HostInternal::UpdateFrame(*session);
+            if(current->lastUpdate.status==HostInternal::UpdateStatus::Deferred)++current->deferredUpdates;
             ++current->updates;
             current->hasUnexpectedRender |= current->frames != before;
             if (current->isAutomaticDrawing) {
@@ -256,17 +258,17 @@ bool TestScheduling()
             renderTimer.start(static_cast<int>(remaining + 1));
             return;
         }
-        HostRenderRequest request;
+        HostInternal::RenderRequest request;
         for (const auto& id : state->pendingDrawIds) {
             if ((id == "a" && widgetA.isVisible()) || (id == "b" && widgetB.isVisible()))
                 request.viewIds.push_back(id);
         }
         if (request.viewIds.empty()) return;
         state->nextFrame = now + std::chrono::milliseconds(20);
-        const auto result = session->SendRender(request);
+        const auto result = HostInternal::RenderFrame(*session, request);
         state->lastRenderStatus = result.status;
         state->lastRenderViews = result.views;
-        if (result.status == HostRenderStatus::Rendered)
+        if (result.status == HostInternal::RenderStatus::Rendered)
             state->renderStarts.push_back(now);
         // Deferred 留待窗口恢复/新工作通知；不以立即重试制造忙循环。
         state->pendingDrawIds.clear();
@@ -280,9 +282,9 @@ bool TestScheduling()
     valid &= Check(windowA->GetSize()[0] == sizeA[0]
         && windowA->GetSize()[1] == sizeA[1]
         && std::string(windowA->GetWindowName()) == "external-title", "external layout retained");
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
-    valid &= Check(!session->AttachTimer(timer) && !session->Start(), "mixed drive rejected");
+    valid &= Check(!HostInternal::SetSessionTimer(*session, timer) && !session->Start(), "mixed drive rejected");
 
     int reloads = 0;
     auto sendReload = [&] {
@@ -305,20 +307,20 @@ bool TestScheduling()
         "load completes without render");
     valid &= Check(!state->hasUnexpectedRender, "updates never render");
     const auto beforeA = state->frames[0];
-    auto renderA = session->SendRender({{"a"}, 42.0});
-    auto hasSelectedRender = renderA.status == HostRenderStatus::Rendered
+    auto renderA = HostInternal::RenderFrame(*session, {{"a"}, 42.0});
+    auto hasSelectedRender = renderA.status == HostInternal::RenderStatus::Rendered
         && state->frames[0] == beforeA + 1;
     // 契约允许 Deferred；有界泵送更新并重试，最终仍要求 Rendered 且帧计数增加。
     const auto renderDeadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(15);
     int renderRetries = 0;
-    while (!hasSelectedRender && renderA.status == HostRenderStatus::Deferred
+    while (!hasSelectedRender && renderA.status == HostInternal::RenderStatus::Deferred
         && std::chrono::steady_clock::now() < renderDeadline) {
         ++renderRetries;
         (void)Wait([] { return false; }, 20); // 驱动 owner 任务与事件循环。
-        (void)session->SendUpdates();
-        renderA = session->SendRender({{"a"}, 42.0});
-        hasSelectedRender = renderA.status == HostRenderStatus::Rendered
+        (void)HostInternal::UpdateFrame(*session);
+        renderA = HostInternal::RenderFrame(*session, {{"a"}, 42.0});
+        hasSelectedRender = renderA.status == HostInternal::RenderStatus::Rendered
             && state->frames[0] == beforeA + 1;
     }
     if (renderRetries > 0) {
@@ -330,7 +332,7 @@ bool TestScheduling()
             widgetA, widgetB, &renderA);
     }
     valid &= Check(hasSelectedRender, "selected view renders");
-    auto scenes = session->GetSceneViewStates();
+    auto scenes = HostInternal::GetFrameScenes(*session);
     valid &= Check(scenes.size() == 2 && scenes[1].renderedEpoch < scenes[1].sceneEpoch,
         "unselected view remains pending");
     const auto firstEpoch = scenes.empty() ? 0 : scenes[0].sceneEpoch;
@@ -338,25 +340,25 @@ bool TestScheduling()
     windowB->SetReadyForRendering(false);
     valid &= Check(sendReload() && Wait([&] { return reloads == 2; }),
         "hidden view does not block next commit");
-    scenes = session->GetSceneViewStates();
+    scenes = HostInternal::GetFrameScenes(*session);
     valid &= Check(scenes.size() == 2 && scenes[1].sceneEpoch > firstEpoch
         && scenes[1].renderedEpoch < scenes[1].sceneEpoch, "pending inherits latest epoch");
-    valid &= Check(session->SendRender({{"b"}, 8.0}).status == HostRenderStatus::Deferred,
+    valid &= Check(HostInternal::RenderFrame(*session, {{"b"}, 8.0}).status == HostInternal::RenderStatus::Deferred,
         "not ready does not complete render");
     const int beforeReadyUpdate = state->updates;
     widgetB.show();
     windowB->SetReadyForRendering(true);
     valid &= Check(Wait([&] { return state->updates > beforeReadyUpdate; }),
         "window recovery wakes update");
-    const auto restored = session->SendRender({{"b"}, 8.0});
-    valid &= Check(restored.status == HostRenderStatus::Rendered, "ready draws latest");
-    valid &= Check(session->SendRender({{}, 8.0}).status == HostRenderStatus::Unchanged,
+    const auto restored = HostInternal::RenderFrame(*session, {{"b"}, 8.0});
+    valid &= Check(restored.status == HostInternal::RenderStatus::Rendered, "ready draws latest");
+    valid &= Check(HostInternal::RenderFrame(*session, {{}, 8.0}).status == HostInternal::RenderStatus::Unchanged,
         "empty selection never renders");
     const auto beforeInvalid = state->frames;
-    valid &= Check(session->SendRender({{"a", "missing"}, 8.0}).status == HostRenderStatus::Failed
-        && session->SendRender({{"a", "a"}, 8.0}).status == HostRenderStatus::Failed
-        && session->SendRender({{"a"}, std::numeric_limits<double>::quiet_NaN()}).status
-            == HostRenderStatus::Failed
+    valid &= Check(HostInternal::RenderFrame(*session, {{"a", "missing"}, 8.0}).status == HostInternal::RenderStatus::Failed
+        && HostInternal::RenderFrame(*session, {{"a", "a"}, 8.0}).status == HostInternal::RenderStatus::Failed
+        && HostInternal::RenderFrame(*session, {{"a"}, std::numeric_limits<double>::quiet_NaN()}).status
+            == HostInternal::RenderStatus::Failed
         && state->frames == beforeInvalid, "invalid batch rejected before render");
 
     const int beforeInput = state->frames[0];
@@ -364,7 +366,7 @@ bool TestScheduling()
     endpointA->interactor->Render();
     valid &= Check(state->frames[0] == beforeInput, "interactor cannot bypass schedule");
     valid &= Check(Wait([&] { return state->updates > beforeUpdates; }), "input wakes update");
-    valid &= Check(session->SendRender({{"a"}, 37.0}).status == HostRenderStatus::Rendered
+    valid &= Check(HostInternal::RenderFrame(*session, {{"a"}, 37.0}).status == HostInternal::RenderStatus::Rendered
         && windowA->GetDesiredUpdateRate() == 37.0, "host render budget");
 
     widgetA.hide();
@@ -502,7 +504,7 @@ bool TestScheduling()
         const auto prior = state->updates;
         endpointA->interactor->Render();
         (void)Wait([&] { return state->updates > prior; });
-        (void)session->SendRender({{"a"}, 0.001});
+        (void)HostInternal::RenderFrame(*session, {{"a"}, 0.001});
         endpointA->renderer->SetWorldPoint(point[0], point[1], point[2], 1.0);
         endpointA->renderer->WorldToDisplay();
         const auto* display = endpointA->renderer->GetDisplayPoint();
@@ -543,10 +545,10 @@ bool TestScheduling()
     valid &= Check(Wait([&] { return feature->completions == 1; }), "worker wakes feature tick");
     valid &= Check(session->DetachFeature(*feature) && !oldHost->SendWorkAvailable(),
         "detached feature wake rejected");
-    HostUpdateResult wrongThread;
-    std::thread wrong([&] { wrongThread = session->SendUpdates(); });
+    HostInternal::UpdateResult wrongThread;
+    std::thread wrong([&] { wrongThread = HostInternal::UpdateFrame(*session); });
     wrong.join();
-    valid &= Check(wrongThread.status == HostUpdateStatus::Failed, "wrong thread rejected");
+    valid &= Check(wrongThread.status == HostInternal::UpdateStatus::Failed, "wrong thread rejected");
     state->isAutomaticDrawing = true;
     QTimer inputTimer(&receiver);
     QObject::connect(&inputTimer, &QTimer::timeout, &receiver, [&] {
@@ -644,8 +646,8 @@ bool TestScheduling()
     valid &= Check(Wait([&] { return state->updates > beforeFinalUpdate; }), "final update");
     bool hasDeferredReentry = false;
     std::function<void()> onRender = [&] {
-        hasDeferredReentry = session->SendUpdates().status == HostUpdateStatus::Deferred
-            && session->SendRender({{"a"}, 1.0}).status == HostRenderStatus::Deferred
+        hasDeferredReentry = HostInternal::UpdateFrame(*session).status == HostInternal::UpdateStatus::Deferred
+            && HostInternal::RenderFrame(*session, {{"a"}, 1.0}).status == HostInternal::RenderStatus::Deferred
             && !session->Stop();
     };
     vtkNew<vtkCallbackCommand> stopObserver;
@@ -655,7 +657,7 @@ bool TestScheduling()
     });
     const auto stopTag = windowA->AddObserver(vtkCommand::EndEvent, stopObserver);
     const int beforeStopB = state->frames[1];
-    const auto stoppedRender = session->SendRender({{"a", "b"}, 10.0});
+    const auto stoppedRender = HostInternal::RenderFrame(*session, {{"a", "b"}, 10.0});
     windowA->RemoveObserver(stopTag);
     state->isRunning = false;
     // 会话配置了 sendOwnerTask：render lane 未收口时 Stop 按契约返回
@@ -666,14 +668,14 @@ bool TestScheduling()
         (void)session->Stop();
         return session->GetIsStopped();
     });
-    valid &= Check(hasDeferredReentry && stoppedRender.status == HostRenderStatus::Stopped
+    valid &= Check(hasDeferredReentry && stoppedRender.status == HostInternal::RenderStatus::Stopped
         && isStopped && state->frames[1] == beforeStopB,
         "render reentry deferred; Stop prevents remaining views");
     valid &= Check(stopProbe->isAccepted && stopProbe->isNestedRejected
         && stopProbe->isStopReentryDeferred
         && stopProbe->completions == 1,
         "Stop drains admitted completion once and rejects new completion admission");
-    valid &= Check(session->SendUpdates().status == HostUpdateStatus::Stopped
+    valid &= Check(HostInternal::UpdateFrame(*session).status == HostInternal::UpdateStatus::Stopped
         && !oldHost->SendWorkAvailable(), "stopped work rejected");
     windowA->RemoveObserver(tagA);
     windowB->RemoveObserver(tagB);

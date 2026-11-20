@@ -1,4 +1,5 @@
 #include "QtHostMethodCases.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "../TestTimer.h"
 #include "Host/CropHostFeature.h"
 #include "Host/VtkAppHostSession.h"
@@ -104,7 +105,7 @@ public:
     std::shared_ptr<Probe> probe=std::make_shared<Probe>();
     Measurements metrics;
     const HostRenderViewEndpoint* timer=nullptr;
-    Fixture(){Require(session.BuildSession()&&session.AttachFeature(crop)&&session.AttachFeature(probe),"real fixture attach");for(const auto& id:{"real-volume","real-slice"}){const auto* view=session.GetRenderViewEndpoint(id);Require(view&&view->renderWindow,"real view");view->renderWindow->SetOffScreenRendering(1);}timer=session.GetRenderViewEndpoint("real-slice");HostTimerConfig tick;tick.isTimerEnabled=true;tick.targetView.viewId="real-slice";Require(session.AttachTimer(tick)&&session.Start(),"real fixture timer");}
+    Fixture(){Require(session.BuildSession()&&session.AttachFeature(crop)&&session.AttachFeature(probe),"real fixture attach");for(const auto& id:{"real-volume","real-slice"}){const auto* view=session.GetRenderViewEndpoint(id);Require(view&&view->renderWindow,"real view");view->renderWindow->SetOffScreenRendering(1);}timer=session.GetRenderViewEndpoint("real-slice");HostInternal::TimerConfig tick;tick.isTimerEnabled=true;tick.targetView.viewId="real-slice";Require(HostInternal::SetSessionTimer(session, tick)&&session.Start(),"real fixture timer");}
     ~Fixture(){(void)Stop();}
     void Tick(){const auto start=Clock::now();int id=GetTestTimerId(timer->interactor);Require(id!=0,"real fixture timer missing");timer->interactor->InvokeEvent(vtkCommand::TimerEvent,&id);metrics.ticks.push_back(Millis(start));metrics.Sample();if(metrics.gpuFreeFirst)metrics.SampleGpu(session.GetRenderViewEndpoint("real-volume")->renderWindow);}
     bool Wait(const std::function<bool()>& ready){const auto limit=Clock::now()+std::chrono::minutes(10);while(!ready()){if(Clock::now()>limit)return false;Tick();std::this_thread::sleep_for(std::chrono::milliseconds(1));}return true;}

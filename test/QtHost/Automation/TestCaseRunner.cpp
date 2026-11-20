@@ -450,8 +450,9 @@ void CheckPopupInteraction()
     Check(sawResidual && residualExpired && !blocked.isVisible() && combo.view()->window()->isHidden()
         && combo.currentIndex()==2 && activations==1,"unrelated residual combo is rejected and closed without dispatching a menu action");
 }
-QJsonObject GetCaptureScene(const HostSceneViewState& scene)
+QJsonObject GetCaptureScene(const HostInternal::FrameSceneState& frame)
 {
+    const auto& scene = frame.scene;
     QJsonArray inputs, displays, features;
     for (const auto& input : scene.inputs)
         inputs.append(QJsonObject{{"role",QString::fromStdString(input.role)},{"source",GetRefText(input.source)}});
@@ -465,7 +466,7 @@ QJsonObject GetCaptureScene(const HostSceneViewState& scene)
     for (const auto& feature : scene.activeFeatureIds) features.append(QString::fromStdString(feature));
     QJsonObject result{{"view",QString::fromStdString(scene.id)},{"role",int(scene.role)},
         {"isAvailable",scene.isAvailable},{"presentationRevision",QString::number(scene.presentationRevision)},
-        {"sceneEpoch",QString::number(scene.sceneEpoch)},{"renderedEpoch",QString::number(scene.renderedEpoch)},
+        {"sceneEpoch",QString::number(frame.sceneEpoch)},{"renderedEpoch",QString::number(frame.renderedEpoch)},
         {"graphCommitId",QString::number(scene.graphCommitId)},
         {"source",scene.presentation ? GetRefText(scene.presentation->dataRevision) : QString()},
         {"bindingRevision",QString::number(scene.presentation ? scene.presentation->bindingRevision : 0)},
@@ -493,8 +494,7 @@ std::optional<QJsonObject> GetBusinessCaptureState(TestWindow& window,const QJso
     }
     const auto session=window.GetSession();
     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
-    auto* sessionAccess=session?HostInternal::GetHostSessionAccess(*session):nullptr;
-    const auto state=sessionAccess?sessionAccess->GetInternalSnapshot():std::optional<HostInternal::StateSnapshot>{};
+    const auto state=session?HostInternal::GetSessionSnapshot(*session):std::nullopt;
     if(!input||!state||state->sessionGeneration==0||state->scenes.size()!=4||state->scenes.front().sceneEpoch==0
         ||!window.GetWorkflow().getRenderPending||GetId(window.GetDiagnostics()["pendingUpdateFailures"])!=0)return {};
     QJsonArray scenes,viewports,operations;
@@ -511,13 +511,13 @@ std::optional<QJsonObject> GetBusinessCaptureState(TestWindow& window,const QJso
     }
     QSet<QString> sceneIds,widgetIds;
     for(const auto& scene:state->scenes) {
-        const auto current=session->GetRenderViewState({scene.id});
-        if(!scene.isAvailable||!scene.presentation||!scene.camera||!current
-            ||scene.presentation->dataRevision!=input->dataRevision||scene.presentation->bindingRevision!=input->bindingRevision
+        const auto current=session->GetRenderViewState({scene.scene.id});
+        if(!scene.scene.isAvailable||!scene.scene.presentation||!scene.scene.camera||!current
+            ||scene.scene.presentation->dataRevision!=input->dataRevision||scene.scene.presentation->bindingRevision!=input->bindingRevision
             ||current->dataRevision!=input->dataRevision||current->bindingRevision!=input->bindingRevision
             ||scene.sceneEpoch!=state->scenes.front().sceneEpoch||scene.renderedEpoch==0||scene.renderedEpoch>scene.sceneEpoch
-            ||window.GetWorkflow().getRenderPending(scene.id))return {};
-        scenes.append(GetCaptureScene(scene));sceneIds.insert(QString::fromStdString(scene.id));
+            ||window.GetWorkflow().getRenderPending(scene.scene.id))return {};
+        scenes.append(GetCaptureScene(scene));sceneIds.insert(QString::fromStdString(scene.scene.id));
     }
     for(auto* widget:window.findChildren<QVTKOpenGLNativeWidget*>())if(widget->isVisible()) {
         const auto id=widget->objectName()=="primary3D"?QString("primary-3d"):widget->objectName();
@@ -1771,8 +1771,8 @@ void CheckCropWorkflow(TestWindow& window)
         panel->onObserve();
         std::cerr << "Crop diagnostic: " << GetJsonText(panel->GetObservedState()).toStdString()
             << "updates=" << window.GetUpdateCount() << ", renders=" << window.GetRenderCount() << std::endl;
-        for (const auto& scene : window.GetSession()->GetSceneViewStates()) std::cerr << scene.id << " epoch " << scene.sceneEpoch
-            << "/" << scene.renderedEpoch << " interacting=" << (scene.presentation && scene.presentation->isInteracting) << std::endl;
+        for (const auto& scene : HostInternal::GetFrameScenes(*window.GetSession())) std::cerr << scene.scene.id << " epoch " << scene.sceneEpoch
+            << "/" << scene.renderedEpoch << " interacting=" << (scene.scene.presentation && scene.scene.presentation->isInteracting) << std::endl;
     }
     Check(count >= 2,"actual VTK drags create immutable crop history nodes");
     const auto history=panel->GetObservedState()["nodes"].toArray();
@@ -2092,7 +2092,7 @@ void CheckRenderModeSwitch(TestWindow& window)
                 const auto admission=window.GetSession()->SendRequest(std::move(request),[completed](HostResult result){*completed=result.isSucceeded;});
                 Check(admission.status==HostAdmissionStatus::Accepted,"temporary mode request is admitted during calculation");
                 // 提交模式但尚未绘制时，确定性触发后台观察，而非依赖定时器碰巧交错。
-                (void)window.GetSession()->SendUpdates();
+                (void)HostInternal::UpdateFrame(*window.GetSession());
                 part->Observe();const auto after=window.GetSession()->GetRenderViewState({"primary-3d"});
                 Check(before && after && after->material.opacity==before->material.opacity,"busy calculation defers automatic part material changes");
                 Check(Wait([&]{return completed->has_value();}) && completed->value(),"temporary mode completion survives background part observation");
@@ -3152,8 +3152,8 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         const auto checkpointPath = step["performanceCheckpoint"].toString();
         const auto timingsBefore = checkpointPath.isEmpty() ? QJsonObject{} : window.GetRecords().GetTimings();
         const auto measurementsBefore = checkpointPath.isEmpty() ? QJsonObject{} : window.GetRecords().GetMeasurements();
-        const auto sceneBefore = checkpointPath.isEmpty() ? std::optional<HostSceneViewState>{}
-            : window.GetSession()->GetSceneViewState({"primary-3d"});
+        const auto sceneBefore = checkpointPath.isEmpty() ? std::optional<HostInternal::FrameSceneState>{}
+            : HostInternal::GetFrameScene(*window.GetSession(), {"primary-3d"});
         const auto requestedUtc = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer checkpointClock; checkpointClock.start();
         if (!checkpointPath.isEmpty()) std::cout << "phase=" << GetText(step,"module").toStdString() << "."
@@ -3585,28 +3585,28 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         if (step["checkSceneConsistency"].toBool()) {
             const bool consistent = Wait([&] {
                 const auto descriptor = window.GetSession()->GetImageDescriptor();
-                const auto scenes = window.GetSession()->GetSceneViewStates();
+                const auto scenes = HostInternal::GetFrameScenes(*window.GetSession());
                 if (!descriptor || scenes.size() != 4 || scenes.front().sceneEpoch == 0
                     || !window.GetWorkflow().getRenderPending
                     || GetId(window.GetDiagnostics()["pendingUpdateFailures"]) != 0) return false;
                 return std::all_of(scenes.begin(), scenes.end(), [&](const auto& scene) {
-                    return scene.isAvailable && scene.presentation
-                        && scene.presentation->dataRevision == descriptor->dataRevision
-                        && scene.presentation->bindingRevision == descriptor->bindingRevision
+                    return scene.scene.isAvailable && scene.scene.presentation
+                        && scene.scene.presentation->dataRevision == descriptor->dataRevision
+                        && scene.scene.presentation->bindingRevision == descriptor->bindingRevision
                         && scene.sceneEpoch == scenes.front().sceneEpoch
                         // HostDriven 无 dirty 的视图保留最后实际绘制的 epoch；完成以 owner/render 队列为空为准。
                         && scene.renderedEpoch > 0 && scene.renderedEpoch <= scene.sceneEpoch
-                        && !window.GetWorkflow().getRenderPending(scene.id);
+                        && !window.GetWorkflow().getRenderPending(scene.scene.id);
                 });
             }, static_cast<int>(timeout));
             if (!consistent) {
                 QJsonArray scenes;
                 const auto descriptor = window.GetSession()->GetImageDescriptor();
-                for (const auto& scene : window.GetSession()->GetSceneViewStates())
-                    scenes.append(QJsonObject{{"id", QString::fromStdString(scene.id)}, {"isAvailable", scene.isAvailable},
+                for (const auto& scene : HostInternal::GetFrameScenes(*window.GetSession()))
+                    scenes.append(QJsonObject{{"id", QString::fromStdString(scene.scene.id)}, {"isAvailable", scene.scene.isAvailable},
                         {"sceneEpoch", QString::number(scene.sceneEpoch)}, {"renderedEpoch", QString::number(scene.renderedEpoch)},
-                        {"dataRevision", scene.presentation ? GetRefText(scene.presentation->dataRevision) : QString()},
-                        {"bindingRevision", QString::number(scene.presentation ? scene.presentation->bindingRevision : 0)}});
+                        {"dataRevision", scene.scene.presentation ? GetRefText(scene.scene.presentation->dataRevision) : QString()},
+                        {"bindingRevision", QString::number(scene.scene.presentation ? scene.scene.presentation->bindingRevision : 0)}});
                 std::cerr << GetJsonText(QJsonObject{{"scenes", scenes},
                     {"selectedInput", descriptor ? GetRefText(descriptor->dataRevision) : QString()},
                     {"selectedBindingRevision", QString::number(descriptor ? descriptor->bindingRevision : 0)},
@@ -3630,7 +3630,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         if (step.contains("businessCapture")) SaveBusinessCapture(window,GetText(step,"businessCapture"),step,id);
         if (!checkpointPath.isEmpty()) {
             const auto timingsAfter = window.GetRecords().GetTimings();
-            const auto sceneAfter = window.GetSession()->GetSceneViewState({"primary-3d"});
+            const auto sceneAfter = HostInternal::GetFrameScene(*window.GetSession(), {"primary-3d"});
             const auto callCount = [&](const char* key) {
                 return timingsAfter[key].toObject()["count"].toInt()
                     - timingsBefore[key].toObject()["count"].toInt();
@@ -3793,15 +3793,15 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
             return window.GetSession()->GetImageDescriptor()->dataRevision;
         };
         const auto first=load(false),second=load(true);
-        const auto original=window.GetSession()->GetStateSnapshot()->scenes.front();
-        auto changedScene=original;changedScene.camera->position[0]+=.5;
-        Check(changedScene.presentationRevision==original.presentationRevision&&GetCaptureScene(changedScene)!=GetCaptureScene(original),
+        const auto original=HostInternal::GetSessionSnapshot(*window.GetSession())->scenes.front();
+        auto changedScene=original;changedScene.scene.camera->position[0]+=.5;
+        Check(changedScene.scene.presentationRevision==original.scene.presentationRevision&&GetCaptureScene(changedScene)!=GetCaptureScene(original),
             "camera-only changes invalidate a capture even with unchanged presentation revision");
         changedScene=original;++changedScene.renderedEpoch;
         Check(GetCaptureScene(changedScene)!=GetCaptureScene(original),"draw epoch changes invalidate a capture group");
-        changedScene=original;changedScene.inputs.push_back({"capture-guard",first});
+        changedScene=original;changedScene.scene.inputs.push_back({"capture-guard",first});
         Check(GetCaptureScene(changedScene)!=GetCaptureScene(original),"exact scene input changes invalidate a capture group");
-        changedScene=original;changedScene.displays.push_back({original.id,"capture-guard","overlay",first,{"capture-guard",1,1}});
+        changedScene=original;changedScene.scene.displays.push_back({original.scene.id,"capture-guard","overlay",first,{"capture-guard",1,1}});
         Check(GetCaptureScene(changedScene)!=GetCaptureScene(original),"feature overlay changes invalidate a capture with unchanged presentation revision");
         const auto select=[&](DataRevisionRef revision) {
             GetComplete(window,Send(window,"Data","Select",{{"revision",GetRefText(revision)},{"expectedBindingRevision","current"}}),"Succeeded",timeoutMs);

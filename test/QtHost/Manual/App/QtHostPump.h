@@ -12,6 +12,8 @@
 #include <memory>
 #include <set>
 
+namespace HostInternal { struct ViewRenderResult; }
+
 namespace Manual {
 class QtHostPump final : public QObject {
 public:
@@ -26,7 +28,7 @@ public:
     std::function<bool(const std::string&)> getVisible;
     std::function<void()> onUpdated;
     std::function<void()> onRendered;
-    std::function<void(const HostViewRenderResult&)> onViewRendered;
+    std::function<void(const HostInternal::ViewRenderResult&)> onViewRendered;
     std::function<void(const QString&)> onError;
     std::function<void(const QString&, qint64)> onTiming;
     // 无接纳或完成语义；存在 Session 时，在实际 Host 调用前由所属线程同步通知。

@@ -50,7 +50,7 @@ public:
         const std::vector<HostRenderViewConfig>& configs,
         const NavigationBindings* bindings);
     bool SetSharedUploadContexts(
-        std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts);
+        std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>> contexts);
     const std::vector<HostRenderViewRuntime>& GetViews() const;
     const HostRenderViewRuntime* GetViewById(
         const std::string& id) const;
@@ -61,9 +61,9 @@ public:
     std::optional<HostRenderViewState> GetViewState(
         const HostViewTarget& target) const;
     std::vector<HostRenderViewState> GetViewStates() const;
-    std::optional<HostSceneViewState> GetSceneViewState(
+    std::optional<HostInternal::FrameSceneState> GetFrameScene(
         const HostViewTarget& target);
-    std::vector<HostSceneViewState> GetSceneViewStates();
+    std::vector<HostInternal::FrameSceneState> GetFrameScenes();
     std::optional<HostInternal::FrameTracking> GetFrameTracking(
         const std::string& viewId);
     std::optional<HostDataRoute> GetDataRoute(
@@ -127,10 +127,9 @@ public:
     HostFrameStageStatus BuildFrameStage(std::uint64_t nextEpoch);
     void SetFrameCommit(std::uint64_t epoch) noexcept;
     bool SendFrameRender(std::uint64_t epoch);
-    HostRenderResult SendFrameRender(const HostRenderRequest& request,
+    HostInternal::RenderResult SendFrameRender(const HostInternal::RenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
-    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const;
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -302,7 +301,7 @@ private:
     std::weak_ptr<SharedInteractionState> m_transitionState;
     std::shared_ptr<AppTaskExecutor> m_taskExecutor;
     std::shared_ptr<RenderStrategyServices> m_renderServices;
-    std::map<std::string, std::shared_ptr<SharedUploadContext>>
+    std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>>
         m_uploadContexts;
     std::unique_ptr<HostFrameRuntime> m_frameRuntime;
 };
@@ -906,7 +905,7 @@ bool HostViewRuntimeRegistry::Impl::Build(
 }
 
 bool HostViewRuntimeRegistry::Impl::SetSharedUploadContexts(
-    std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts)
+    std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>> contexts)
 {
     // Build 之后拓扑已固定，不再接受注入，避免影响已创建的策略。
     if (m_renderServices) return false;
@@ -996,8 +995,8 @@ HostViewRuntimeRegistry::Impl::GetViewStates() const
     return states;
 }
 
-std::optional<HostSceneViewState>
-HostViewRuntimeRegistry::Impl::GetSceneViewState(
+std::optional<HostInternal::FrameSceneState>
+HostViewRuntimeRegistry::Impl::GetFrameScene(
     const HostViewTarget& target)
 {
     if (!m_lease
@@ -1013,8 +1012,8 @@ HostViewRuntimeRegistry::Impl::GetSceneViewState(
     return m_frameRuntime->GetSceneState(index);
 }
 
-std::vector<HostSceneViewState>
-HostViewRuntimeRegistry::Impl::GetSceneViewStates()
+std::vector<HostInternal::FrameSceneState>
+HostViewRuntimeRegistry::Impl::GetFrameScenes()
 {
     if (!m_lease
         || !m_lease->GetIsActive()
@@ -1032,17 +1031,17 @@ HostViewRuntimeRegistry::Impl::GetFrameTracking(const std::string& viewId)
         || !m_lease->GetIsOwnerThread()) {
         return std::nullopt;
     }
-    const auto scene = GetSceneViewState(
+    const auto frame = GetFrameScene(
         { viewId, false, HostRenderViewRole::Auxiliary });
-    if (!scene) return std::nullopt;
+    if (!frame) return std::nullopt;
     HostInternal::FrameTracking tracking;
-    tracking.viewId = scene->id;
-    if (scene->presentation) {
-        tracking.dataRevision = scene->presentation->dataRevision;
-        tracking.bindingRevision = scene->presentation->bindingRevision;
+    tracking.viewId = frame->scene.id;
+    if (frame->scene.presentation) {
+        tracking.dataRevision = frame->scene.presentation->dataRevision;
+        tracking.bindingRevision = frame->scene.presentation->bindingRevision;
     }
-    tracking.sceneEpoch = scene->sceneEpoch;
-    tracking.renderedEpoch = scene->renderedEpoch;
+    tracking.sceneEpoch = frame->sceneEpoch;
+    tracking.renderedEpoch = frame->renderedEpoch;
     return tracking;
 }
 
@@ -1979,14 +1978,8 @@ HostViewRuntimeRegistry::Impl::GetRenderViewIds() const
     return m_frameRuntime->GetRenderViewIds();
 }
 
-std::uint64_t HostViewRuntimeRegistry::Impl::GetLastRenderDurationUs(
-    const std::string& viewId) const
-{
-    return m_frameRuntime->GetLastRenderDurationUs(viewId);
-}
-
-HostRenderResult HostViewRuntimeRegistry::Impl::SendFrameRender(
-    const HostRenderRequest& request,
+HostInternal::RenderResult HostViewRuntimeRegistry::Impl::SendFrameRender(
+    const HostInternal::RenderRequest& request,
     const std::function<bool()>& getIsRunning)
 {
     return m_frameRuntime->SendFrameRender(request, getIsRunning);
@@ -2337,7 +2330,7 @@ bool HostViewRuntimeRegistry::Build(
 }
 
 bool HostViewRuntimeRegistry::SetSharedUploadContexts(
-    std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts)
+    std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>> contexts)
 {
     return m_impl && m_impl->SetSharedUploadContexts(std::move(contexts));
 }
@@ -2363,17 +2356,31 @@ std::optional<HostSceneViewState>
 HostViewRuntimeRegistry::GetSceneViewState(
     const HostViewTarget& target)
 {
-    return m_impl
-        ? m_impl->GetSceneViewState(target)
-        : std::nullopt;
+    auto frame = GetFrameScene(target);
+    if (!frame) return std::nullopt;
+    return std::move(frame->scene);
 }
 
 std::vector<HostSceneViewState>
 HostViewRuntimeRegistry::GetSceneViewStates() const
 {
-    return m_impl
-        ? m_impl->GetSceneViewStates()
-        : std::vector<HostSceneViewState>{};
+    auto frames = GetFrameScenes();
+    std::vector<HostSceneViewState> scenes;
+    scenes.reserve(frames.size());
+    for (auto& frame : frames) scenes.push_back(std::move(frame.scene));
+    return scenes;
+}
+
+std::optional<HostInternal::FrameSceneState>
+HostViewRuntimeRegistry::GetFrameScene(const HostViewTarget& target) const
+{
+    return m_impl ? m_impl->GetFrameScene(target) : std::nullopt;
+}
+
+std::vector<HostInternal::FrameSceneState>
+HostViewRuntimeRegistry::GetFrameScenes() const
+{
+    return m_impl ? m_impl->GetFrameScenes() : std::vector<HostInternal::FrameSceneState>{};
 }
 
 std::optional<HostInternal::FrameTracking>
@@ -2637,17 +2644,11 @@ bool HostViewRuntimeRegistry::GetRoleIsSliceView(
     return m_impl && m_impl->GetRoleIsSliceView(role);
 }
 
-HostRenderResult HostViewRuntimeRegistry::SendFrameRender(
-    const HostRenderRequest& request,
+HostInternal::RenderResult HostViewRuntimeRegistry::SendFrameRender(
+    const HostInternal::RenderRequest& request,
     const std::function<bool()>& getIsRunning)
 {
-    return m_impl ? m_impl->SendFrameRender(request, getIsRunning) : HostRenderResult{};
-}
-
-std::uint64_t HostViewRuntimeRegistry::GetLastRenderDurationUs(
-    const std::string& viewId) const
-{
-    return m_impl ? m_impl->GetLastRenderDurationUs(viewId) : 0;
+    return m_impl ? m_impl->SendFrameRender(request, getIsRunning) : HostInternal::RenderResult{};
 }
 
 std::vector<std::string> HostViewRuntimeRegistry::GetRenderViewIds() const

@@ -1,5 +1,6 @@
 // 测试用途：验证旋转会话的输入、帧提交、取消、恢复以及宿主驱动失败路径。
 #include "Host/ModelRotationHostFeature.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/FeatureModelTransformPort.h"
 #include "Host/VtkAppHostSession.h"
 #include "../HostRenderWait.h"
@@ -210,12 +211,12 @@ void TestRotationSession()
     tick();
     failureOverlay->matrices.clear();
     failureOverlay->failures = 2;
-    const auto epochBeforeFailure = session.GetSceneViewState({"rotation-0"})->renderedEpoch;
+    const auto epochBeforeFailure = HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch;
     numeric.angleDeg = 15;
     VERIFY((feature->SendRequest(numeric).status == ModelRotationAdmissionStatus::Accepted));
     tick();
     VERIFY(port->GetTransformState()->modelToWorld == rotated.modelToWorld);
-    VERIFY(session.GetSceneViewState({"rotation-0"})->renderedEpoch == epochBeforeFailure);
+    VERIFY(HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch == epochBeforeFailure);
     VERIFY(failureOverlay->matrices.size()==2);
     tick();
     VERIFY(failureOverlay->matrices.size()>=4);
@@ -261,10 +262,10 @@ void TestRotationSession()
     const auto gestureToken = port->GetTransformState()->editToken;
     VERIFY(gestureToken != 0);
     VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
-    const auto renderEpoch = session.GetSceneViewState({"rotation-0"})->renderedEpoch;
+    const auto renderEpoch = HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch;
     for (int index=0;index<1000;++index) send(HostInputKind::PointerMove,180,130);
     VERIFY(port->GetTransformState()->hasPending);
-    VERIFY(session.GetSceneViewState({"rotation-0"})->renderedEpoch == renderEpoch);
+    VERIFY(HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch == renderEpoch);
     tick();
     const auto preview = port->GetTransformState()->modelToWorld;
     VERIFY(preview != rotated.modelToWorld);
@@ -457,8 +458,8 @@ void TestRotationHostDriven()
     auto port = std::dynamic_pointer_cast<FeatureModelTransformPort>(probe->context.host);
     VERIFY(port && interactor->timerId == 0);
     const auto update = [&] {
-        const auto result = session.SendUpdates();
-        VERIFY(result.status == HostUpdateStatus::Completed);
+        const auto result = HostInternal::UpdateFrame(session);
+        VERIFY(result.status == HostInternal::UpdateStatus::Completed);
         if (!result.renderViewIds.empty()) {
             // renderViewIds 非空即表示这些 view 有 pending；若仍返回 Unchanged，
             // 说明 pending 丢失，必须真正绘制：立即失败而不是空转等待。

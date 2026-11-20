@@ -1,5 +1,6 @@
 // 测试用途：整卷交互渲染基准；注入真实 Qt 鼠标事件驱动裁切/ROI 控件拖动。
 #include "RenderBench.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "App/TestWindow.h"
 #include "Modules/ModulePanel.h"
 #include "Host/CropHostFeature.h"
@@ -1590,7 +1591,7 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
             note("FAIL switch-close-without-b-raw");
             return;
         }
-        const auto loadBefore = session ? session->GetStateSnapshot() : std::nullopt;
+        const auto loadBefore = session ? HostInternal::GetSessionSnapshot(*session) : std::nullopt;
         note(QString("SWITCH_BEFORE load_status=%1 requested=%2 accepted=%3 active=%4 activeBinding=%5")
             .arg(loadBefore ? static_cast<int>(loadBefore->load.status) : -1)
             .arg(loadBefore ? refText(loadBefore->load.requestedRevision) : QStringLiteral("missing"))
@@ -1602,9 +1603,9 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
         // 必须等 Host 实际接纳/激活 B Load（DataLoadState::Active 且修订相对切换前变化）；
         // OpenRaw 返回只代表请求已发，不代表 Host 接纳。有界 120 s，超时仍 close 但按实际 scope 记录。
         const auto isSwitchAccepted = [&] {
-            const auto snapshot = session ? session->GetStateSnapshot() : std::nullopt;
+            const auto snapshot = session ? HostInternal::GetSessionSnapshot(*session) : std::nullopt;
             if (!snapshot) return false;
-            if (snapshot->load.status != DataLoadStatus::Active) return false;
+            if (snapshot->load.status != DataInternal::LoadStatus::Active) return false;
             if (!loadBefore) return true;
             return !(snapshot->load.activeRevision == loadBefore->load.activeRevision)
                 || !(snapshot->load.requestedRevision == loadBefore->load.requestedRevision)
@@ -1612,7 +1613,7 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
                 || snapshot->load.status != loadBefore->load.status;
         };
         const bool switchAccepted = WaitUntil(isSwitchAccepted, 120000);
-        const auto loadAfter = session ? session->GetStateSnapshot() : std::nullopt;
+        const auto loadAfter = session ? HostInternal::GetSessionSnapshot(*session) : std::nullopt;
         const auto switchScope = switchAccepted
             ? QStringLiteral("switch-accepted-then-close")
             : QStringLiteral("switch-not-accepted-then-close");
@@ -1633,7 +1634,7 @@ void RunUpgradeTeardownTiming(TestWindow& window, const QString& outputDir, cons
     if (session) {
         const bool stopped = WaitUntil([&] { return session->GetIsStopped(); }, 5000);
         note(QString("STOP stopped=%1 stopState=%2 close_ms=%3")
-            .arg(stopped ? 1 : 0).arg(static_cast<int>(session->GetStopState())).arg(closeClock.elapsed()));
+            .arg(stopped ? 1 : 0).arg(static_cast<int>(HostInternal::GetSessionStopState(*session))).arg(closeClock.elapsed()));
     }
     note(QString("END total_ms=%1 pid=%2").arg(total.elapsed()).arg(pid));
     QCoreApplication::quit();

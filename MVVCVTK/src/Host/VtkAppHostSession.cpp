@@ -207,29 +207,6 @@ RoiSourceKind GetRoiSourceKind(const std::string& producerId, const std::string&
 }
 }
 
-namespace {
-std::mutex& SessionAccessMutex()
-{
-    static auto* mutex = new std::mutex;
-    return *mutex;
-}
-std::map<VtkAppHostSession*, HostInternal::HostSessionAccess*>& SessionAccesses()
-{
-    static auto* accesses = new std::map<VtkAppHostSession*, HostInternal::HostSessionAccess*>;
-    return *accesses;
-}
-void RegisterSessionAccess(VtkAppHostSession& session, HostInternal::HostSessionAccess* access)
-{
-    const std::lock_guard<std::mutex> lock(SessionAccessMutex());
-    SessionAccesses()[&session] = access;
-}
-void UnregisterSessionAccess(VtkAppHostSession& session)
-{
-    const std::lock_guard<std::mutex> lock(SessionAccessMutex());
-    SessionAccesses().erase(&session);
-}
-}
-
 class VtkAppHostSession::Impl final : public HostInternal::HostSessionAccess {
 public:
     using StopToken = std::uint64_t;
@@ -273,8 +250,8 @@ public:
 
     bool BuildSession();
     void StopSharedUploadContexts() noexcept;
-    HostInternal::UpdateResult SendUpdates();
-    HostInternal::RenderResult SendRender(const HostInternal::RenderRequest& request);
+    HostInternal::UpdateResult UpdateFrame() override;
+    HostInternal::RenderResult RenderFrame(const HostInternal::RenderRequest& request) override;
     bool DispatchRequest(
         HostRequest&& request,
         HostCompleteCallback onComplete);
@@ -288,12 +265,11 @@ public:
     std::optional<HostSceneViewState> GetSceneViewState(
         const HostViewTarget& target);
     std::vector<HostSceneViewState> GetSceneViewStates();
-    std::optional<HostStateSnapshot> GetStateSnapshot() const;
-    std::optional<HostInternal::StateSnapshot> GetInternalStateSnapshot() const;
-    std::optional<HostInternal::StateSnapshot> GetInternalSnapshot() const override
-    {
-        return GetInternalStateSnapshot();
-    }
+    std::optional<HostInternal::StateSnapshot> GetInternalSnapshot() const override;
+    std::optional<HostInternal::FrameSceneState> GetFrameScene(const HostViewTarget& target) const override;
+    std::vector<HostInternal::FrameSceneState> GetFrameScenes() const override;
+    bool AttachUploadContext(const std::string& viewId,
+        std::shared_ptr<HostInternal::SharedUploadContext> context) override;
     std::optional<ImageDescriptor> GetImageDescriptor();
     RoiResult SetRoi(const RoiRequest& request);
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request);
@@ -316,7 +292,7 @@ public:
     HostInternal::ImageReadAdmission StartImageRead(
         ImageReadRequest request,
         ImageReadCallback onComplete);
-    bool AttachTimer(const HostInternal::TimerConfig& timerConfig);
+    bool SetSessionTimer(const HostInternal::TimerConfig& timerConfig) override;
     bool RunNativeFrame(bool viewTimer, bool starting);
     bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
     bool DetachFeature(const HostFeature& feature);
@@ -325,18 +301,18 @@ public:
         const std::function<bool(std::function<void()>)>& dispatch, Impl* owner) noexcept;
     bool GetIsReady() const noexcept;
     bool GetIsStopped() const noexcept;
-    HostInternal::StopState GetStopState() const noexcept;
+    HostInternal::StopState GetSessionStopState() const noexcept override;
     static bool SendOwnerStop(
         std::unique_ptr<Impl>& impl) noexcept;
-    static bool SendPendingStops() noexcept;
-    static std::size_t GetPendingStopCount() noexcept;
+    static bool DrainPendingStops() noexcept;
+    static std::size_t GetPendingSessionStopCount() noexcept;
 
     HostSessionConfig config;
     HostCoreServices core;
     std::vector<DataEntityId> roiReleasingScopes;
     HostViewRuntimeRegistry renderViews;
     // 仅 BuildSession 前有效；按 HostRenderViewConfig::id 保存宿主注入的 provider。
-    std::map<std::string, std::shared_ptr<SharedUploadContext>>
+    std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>>
         sharedUploadContexts;
     std::set<std::string> stoppedSharedUploads;
     std::shared_ptr<HostFrameCoordinator> frameCoordinator;
@@ -555,7 +531,7 @@ bool VtkAppHostSession::Impl::BuildSession()
         HostFrameCoordinator::Callbacks frameCallbacks;
         frameCallbacks.collectUpdates = [this]() {
             // 提交后的 Transform 刷新延迟到下一帧 collect 之前广播：提交帧结束
-            // 时不残留 dirty，调用方紧随的 SendRender 才能返回 Rendered。
+            // 时不残留 dirty，调用方紧随的 RenderFrame 才能返回 Rendered。
             (void)core.sharedState->ConsumeTransformRefresh();
             return renderViews.CollectFrameUpdates();
         };
@@ -1001,8 +977,22 @@ VtkAppHostSession::Impl::GetSceneViewStates()
     return renderViews.GetSceneViewStates();
 }
 
+std::optional<HostInternal::FrameSceneState>
+VtkAppHostSession::Impl::GetFrameScene(const HostViewTarget& target) const
+{
+    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+    return GetIsReady() ? renderViews.GetFrameScene(target) : std::nullopt;
+}
+
+std::vector<HostInternal::FrameSceneState>
+VtkAppHostSession::Impl::GetFrameScenes() const
+{
+    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+    return GetIsReady() ? renderViews.GetFrameScenes() : std::vector<HostInternal::FrameSceneState>{};
+}
+
 std::optional<HostInternal::StateSnapshot>
-VtkAppHostSession::Impl::GetInternalStateSnapshot() const
+VtkAppHostSession::Impl::GetInternalSnapshot() const
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     if (!isBuilt || ownerThread != std::this_thread::get_id()
@@ -1024,7 +1014,7 @@ VtkAppHostSession::Impl::GetInternalStateSnapshot() const
             || !frameCoordinator || snapshot.sessionGeneration != frameCoordinator->GetSessionGeneration())
             return std::nullopt;
         snapshot.operations = *operations;
-        snapshot.scenes = renderViews.GetSceneViewStates();
+        snapshot.scenes = renderViews.GetFrameScenes();
         const auto graph = core.sharedDataMgr->GetDataGraph();
         snapshot.graphCommitId = graph.commitId;
         for (const auto& operation : snapshot.operations) {
@@ -1038,25 +1028,6 @@ VtkAppHostSession::Impl::GetInternalStateSnapshot() const
     catch (...) {
         return std::nullopt;
     }
-}
-
-std::optional<HostStateSnapshot> VtkAppHostSession::Impl::GetStateSnapshot() const
-{
-    // Phase 1 (B3) deprecated projection of the internal snapshot.
-    const auto internal = GetInternalStateSnapshot();
-    if (!internal) return std::nullopt;
-    HostStateSnapshot snapshot;
-    snapshot.load = DataLoadState{
-        internal->load.acceptedRevision,
-        internal->load.requestedRevision,
-        static_cast<DataLoadStatus>(
-            static_cast<std::uint8_t>(internal->load.status)),
-        internal->load.activeRevision,
-        internal->load.activeBindingRevision};
-    snapshot.sessionGeneration = internal->sessionGeneration;
-    snapshot.graphCommitId = internal->graphCommitId;
-    snapshot.scenes = internal->scenes;
-    return snapshot;
 }
 
 bool VtkAppHostSession::Impl::DetachTimer()
@@ -1076,7 +1047,7 @@ bool VtkAppHostSession::Impl::DetachTimer()
     return isCleared && timerTargets.empty();
 }
 
-bool VtkAppHostSession::Impl::AttachTimer(
+bool VtkAppHostSession::Impl::SetSessionTimer(
     const HostInternal::TimerConfig& timerConfig)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
@@ -1348,7 +1319,7 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         //
         // 异步关闭契约：宿主提供 sendOwnerTask 时，表示它承诺在 owner 线程持续
         // 泵送 owner 任务（TestWindow/QtHostPump 的关闭控制器即按 100 ms 节奏
-        // 重发 Stop 并调用 SendPendingStops）。此时这里只提交取消并做 0 ms
+        // 重发 Stop 并调用 DrainPendingStops）。此时这里只提交取消并做 0 ms
         // 状态查询，未完成立即返回 StopPending，绝不在 owner/UI 线程等待 worker；
         // 后续同节奏重试。未提供该派发器的调用方保持原有 2 s 有界等待语义。
         // StopLease 在 StopRenderTasks 成功（各 lane 均已停）之后才执行，其内部
@@ -1443,7 +1414,7 @@ bool VtkAppHostSession::Impl::GetIsReady() const noexcept
         && ownerThread == std::this_thread::get_id();
 }
 
-HostInternal::StopState VtkAppHostSession::Impl::GetStopState() const noexcept
+HostInternal::StopState VtkAppHostSession::Impl::GetSessionStopState() const noexcept
 {
     return stopControl.GetState();
 }
@@ -1552,7 +1523,7 @@ bool VtkAppHostSession::Impl::SendPendingStop(
     return false;
 }
 
-bool VtkAppHostSession::Impl::SendPendingStops() noexcept
+bool VtkAppHostSession::Impl::DrainPendingStops() noexcept
 {
     std::vector<StopToken> pendingTokens;
     try {
@@ -1578,7 +1549,7 @@ bool VtkAppHostSession::Impl::SendPendingStops() noexcept
     return isComplete;
 }
 
-std::size_t VtkAppHostSession::Impl::GetPendingStopCount() noexcept
+std::size_t VtkAppHostSession::Impl::GetPendingSessionStopCount() noexcept
 {
     const std::lock_guard<std::mutex> lock(s_stopMutex);
     return s_pendingStops.size();
@@ -1607,7 +1578,7 @@ bool VtkAppHostSession::Impl::SendOwnerStop(
     }
     if (!sendOwnerTask) {
         impl->SendDiagnostic(
-            "[Host] Owner Stop dispatcher is missing; use SendPendingStops() on the owner thread.");
+            "[Host] Owner Stop dispatcher is missing; use DrainPendingStops() on the owner thread.");
         const StopToken token = GetStopToken();
         (void)SetPendingStop(impl, token);
         return false;
@@ -1638,39 +1609,48 @@ bool VtkAppHostSession::Impl::SendOwnerStop(
 VtkAppHostSession::VtkAppHostSession(HostSessionConfig config)
     : m_impl(std::make_unique<Impl>(std::move(config)))
 {
-    if (m_impl) RegisterSessionAccess(*this, m_impl.get());
 }
 
 VtkAppHostSession::~VtkAppHostSession()
 {
-    UnregisterSessionAccess(*this);
     (void)Impl::SendOwnerStop(m_impl);
 }
 VtkAppHostSession::VtkAppHostSession(
     VtkAppHostSession&& other) noexcept
     : m_impl(std::move(other.m_impl))
 {
-    UnregisterSessionAccess(other);
-    if (m_impl) RegisterSessionAccess(*this, m_impl.get());
 }
 VtkAppHostSession& VtkAppHostSession::operator=(
     VtkAppHostSession&& other) noexcept
 {
     if (this == &other) return *this;
     (void)Impl::SendOwnerStop(m_impl);
-    UnregisterSessionAccess(*this);
     m_impl = std::move(other.m_impl);
-    UnregisterSessionAccess(other);
-    if (m_impl) RegisterSessionAccess(*this, m_impl.get());
     return *this;
 }
 
-HostInternal::HostSessionAccess* HostInternal::GetHostSessionAccess(
-    VtkAppHostSession& session)
+HostInternal::HostSessionAccess* HostInternal::HostSessionAccess::Get(
+    VtkAppHostSession& session) noexcept
 {
-    const std::lock_guard<std::mutex> lock(SessionAccessMutex());
-    const auto found = SessionAccesses().find(&session);
-    return found == SessionAccesses().end() ? nullptr : found->second;
+    return session.m_impl.get();
+}
+
+const HostInternal::HostSessionAccess* HostInternal::HostSessionAccess::Get(
+    const VtkAppHostSession& session) noexcept
+{
+    return session.m_impl.get();
+}
+
+HostInternal::HostSessionAccess* HostInternal::GetHostSessionAccess(
+    VtkAppHostSession& session) noexcept
+{
+    return HostSessionAccess::Get(session);
+}
+
+const HostInternal::HostSessionAccess* HostInternal::GetHostSessionAccess(
+    const VtkAppHostSession& session) noexcept
+{
+    return HostSessionAccess::Get(session);
 }
 
 bool VtkAppHostSession::BuildSession()
@@ -1681,18 +1661,6 @@ bool VtkAppHostSession::BuildSession()
 std::shared_ptr<InteractionController> VtkAppHostSession::GetInteractionController() {
     if(!m_impl||!BuildSession()||m_impl->ownerThread!=std::this_thread::get_id())return {};
     return m_impl->inputRegistry?m_impl->inputRegistry->GetController():nullptr;
-}
-
-bool VtkAppHostSession::AttachTimer(
-    const HostTimerConfig& config)
-{
-    // Phase 1 (B3) deprecated wrapper: the internal control owns the policy rate.
-    if (!BuildSession() || !m_impl) return false;
-    HostInternal::TimerConfig internal;
-    internal.isTimerEnabled = config.isTimerEnabled;
-    internal.targetView = config.targetView;
-    internal.desiredUpdateRate = 30.0;
-    return m_impl->AttachTimer(internal);
 }
 
 bool VtkAppHostSession::AttachFeature(
@@ -1791,21 +1759,14 @@ bool VtkAppHostSession::GetIsStopped() const noexcept
     return !m_impl || m_impl->GetIsStopped();
 }
 
-HostStopState VtkAppHostSession::GetStopState() const noexcept
+bool HostInternal::HostSessionAccess::DrainPendingStops() noexcept
 {
-    // Phase 1 (B3) deprecated projection of the internal stop control.
-    const auto state = m_impl ? m_impl->GetStopState() : HostInternal::StopState::Stopped;
-    return static_cast<HostStopState>(static_cast<std::uint8_t>(state));
+    return VtkAppHostSession::Impl::DrainPendingStops();
 }
 
-bool VtkAppHostSession::SendPendingStops() noexcept
+std::size_t HostInternal::HostSessionAccess::GetPendingSessionStopCount() noexcept
 {
-    return Impl::SendPendingStops();
-}
-
-std::size_t VtkAppHostSession::GetPendingStopCount() noexcept
-{
-    return Impl::GetPendingStopCount();
+    return VtkAppHostSession::Impl::GetPendingSessionStopCount();
 }
 
 std::optional<HostRenderViewState>
@@ -1839,11 +1800,6 @@ VtkAppHostSession::GetSceneViewStates()
     return m_impl
         ? m_impl->GetSceneViewStates()
         : std::vector<HostSceneViewState>{};
-}
-
-std::optional<HostStateSnapshot> VtkAppHostSession::GetStateSnapshot() const
-{
-    return m_impl ? m_impl->GetStateSnapshot() : std::nullopt;
 }
 
 std::optional<ImageReadState>
@@ -2004,7 +1960,7 @@ LabelMapReadChunkResult VtkAppHostSession::GetLabelMapReadChunk(const LabelMapRe
 }
 
 
-HostInternal::UpdateResult VtkAppHostSession::Impl::SendUpdates()
+HostInternal::UpdateResult VtkAppHostSession::Impl::UpdateFrame()
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     HostInternal::UpdateResult result;
@@ -2057,7 +2013,7 @@ void VtkAppHostSession::Impl::SendPendingFrameWork() noexcept
         }
 }
 
-HostInternal::RenderResult VtkAppHostSession::Impl::SendRender(
+HostInternal::RenderResult VtkAppHostSession::Impl::RenderFrame(
     const HostInternal::RenderRequest& request)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
@@ -2075,25 +2031,9 @@ HostInternal::RenderResult VtkAppHostSession::Impl::SendRender(
     isFrameExecuting = true;
     isRendering = true;
     try {
-        // Phase 1 keeps the caller rate observable; internal callers may use the
-        // 30.0 default owned by HostInternal::RenderRequest.
-        HostRenderRequest internalRequest;
-        internalRequest.viewIds = request.viewIds;
-        internalRequest.desiredUpdateRate = request.desiredUpdateRate;
-        const auto publicResult = renderViews.SendFrameRender(internalRequest, [this] {
+        result = renderViews.SendFrameRender(request, [this] {
             return stopControl.GetState() == HostInternal::StopState::Running;
         });
-        result.status = static_cast<HostInternal::RenderStatus>(
-            static_cast<std::uint8_t>(publicResult.status));
-        result.views.reserve(publicResult.views.size());
-        for (const auto& view : publicResult.views) {
-            result.views.push_back(HostInternal::ViewRenderResult{
-                view.viewId,
-                static_cast<HostInternal::RenderStatus>(
-                    static_cast<std::uint8_t>(view.status)),
-                view.sceneEpoch,
-                renderViews.GetLastRenderDurationUs(view.viewId)});
-        }
     }
     catch (...) { result.status = HostInternal::RenderStatus::Failed; }
     SendPendingFrameWork();
@@ -2105,50 +2045,6 @@ HostInternal::RenderResult VtkAppHostSession::Impl::SendRender(
     }
     return result;
 }
-
-HostUpdateResult VtkAppHostSession::SendUpdates()
-{
-    // Phase 1 (B3) projection of the internal result for deprecated callers.
-    HostUpdateResult result;
-    if (!m_impl) {
-        result.status = HostUpdateStatus::Stopped;
-        return result;
-    }
-    const auto internal = m_impl->SendUpdates();
-    result.status = static_cast<HostUpdateStatus>(
-        static_cast<std::uint8_t>(internal.status));
-    result.sceneEpoch = internal.sceneEpoch;
-    result.renderViewIds = internal.renderViewIds;
-    return result;
-}
-
-HostRenderResult VtkAppHostSession::SendRender(const HostRenderRequest& request)
-{
-    // Phase 1 (B3) projection of the internal result for deprecated callers.
-    HostRenderResult result;
-    if (!m_impl) {
-        result.status = HostRenderStatus::Stopped;
-        return result;
-    }
-    HostInternal::RenderRequest internalRequest;
-    internalRequest.viewIds = request.viewIds;
-    // Phase 1 keeps the deprecated caller's rate observable; the internal
-    // default (30.0, user L3 D-20) applies to internal callers only.
-    internalRequest.desiredUpdateRate = request.desiredUpdateRate;
-    const auto internal = m_impl->SendRender(internalRequest);
-    result.status = static_cast<HostRenderStatus>(
-        static_cast<std::uint8_t>(internal.status));
-    result.views.reserve(internal.views.size());
-    for (const auto& view : internal.views) {
-        result.views.push_back(HostViewRenderResult{
-            view.viewId,
-            static_cast<HostRenderStatus>(static_cast<std::uint8_t>(view.status)),
-            view.sceneEpoch});
-    }
-    return result;
-}
-
-
 
 RoiArchiveReadResult VtkAppHostSession::Impl::GetRoiArchiveReader(const std::vector<RoiArchiveSelection>& selection){
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
@@ -2167,36 +2063,68 @@ RoiArchiveReadResult VtkAppHostSession::GetRoiArchiveReader(const std::vector<Ro
 RoiArchiveRestoreResult VtkAppHostSession::LoadRoiArchiveReader(const RoiArchiveReader& reader,const std::vector<RoiSourceMapping>& mappings,const RoiArchiveRestoreOptions& options)
 {return m_impl?m_impl->LoadRoiArchiveReader(reader,mappings,options):RoiArchiveRestoreResult{};}
 
-namespace HostInternal {
-bool AttachTimer(VtkAppHostSession& session, const TimerConfig& config)
+bool VtkAppHostSession::Impl::AttachUploadContext(
+    const std::string& viewId,
+    std::shared_ptr<HostInternal::SharedUploadContext> context)
 {
-    HostTimerConfig publicConfig;
-    publicConfig.isTimerEnabled = config.isTimerEnabled;
-    publicConfig.targetView = config.targetView;
-    return session.AttachTimer(publicConfig);
+    if (viewId.empty() || !context) return false;
+    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+    if (isBuilt || stopControl.GetState() != HostInternal::StopState::Stopped) return false;
+    if (ownerThread != std::thread::id{} && ownerThread != std::this_thread::get_id()) return false;
+    return sharedUploadContexts.emplace(viewId, std::move(context)).second;
 }
 
-bool AttachSharedUploadContext(VtkAppHostSession& session,
+namespace HostInternal {
+
+UpdateResult UpdateFrame(VtkAppHostSession& session)
+{
+    if (auto* access = GetHostSessionAccess(session)) return access->UpdateFrame();
+    return {UpdateStatus::Stopped};
+}
+
+RenderResult RenderFrame(VtkAppHostSession& session, const RenderRequest& request)
+{
+    if (auto* access = GetHostSessionAccess(session)) return access->RenderFrame(request);
+    return {RenderStatus::Stopped};
+}
+
+bool SetSessionTimer(VtkAppHostSession& session, const TimerConfig& config)
+{
+    if (!session.BuildSession()) return false;
+    auto* access = GetHostSessionAccess(session);
+    return access && access->SetSessionTimer(config);
+}
+
+StopState GetSessionStopState(const VtkAppHostSession& session) noexcept
+{
+    const auto* access = GetHostSessionAccess(session);
+    return access ? access->GetSessionStopState() : StopState::Stopped;
+}
+
+std::optional<StateSnapshot> GetSessionSnapshot(const VtkAppHostSession& session)
+{
+    const auto* access = GetHostSessionAccess(session);
+    return access ? access->GetInternalSnapshot() : std::nullopt;
+}
+
+std::optional<FrameSceneState> GetFrameScene(const VtkAppHostSession& session,
+    const HostViewTarget& target)
+{
+    const auto* access = GetHostSessionAccess(session);
+    return access ? access->GetFrameScene(target) : std::nullopt;
+}
+
+std::vector<FrameSceneState> GetFrameScenes(const VtkAppHostSession& session)
+{
+    const auto* access = GetHostSessionAccess(session);
+    return access ? access->GetFrameScenes() : std::vector<FrameSceneState>{};
+}
+
+bool AttachUploadContext(VtkAppHostSession& session,
     const std::string& viewId, std::shared_ptr<SharedUploadContext> context)
 {
-    return ::AttachSharedUploadContext(session, viewId, std::move(context));
+    auto* access = GetHostSessionAccess(session);
+    return access && access->AttachUploadContext(viewId, std::move(context));
 }
-} // namespace HostInternal
 
-bool AttachSharedUploadContext(
-    VtkAppHostSession& session,
-    const std::string& viewId,
-    std::shared_ptr<SharedUploadContext> context)
-{
-    if (!session.m_impl || viewId.empty() || !context) return false;
-    auto& impl = *session.m_impl;
-    const std::lock_guard<std::recursive_mutex> lock(impl.m_sessionMutex);
-    if (impl.isBuilt || impl.stopControl.GetState() != HostInternal::StopState::Stopped) {
-        return false;
-    }
-    if (impl.ownerThread != std::thread::id{}
-        && impl.ownerThread != std::this_thread::get_id()) {
-        return false;
-    }
-    return impl.sharedUploadContexts.emplace(viewId, std::move(context)).second;
-}
+} // namespace HostInternal

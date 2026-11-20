@@ -1,5 +1,6 @@
 // 测试用途：从普通 Host API 验证接纳/完成边界、历史值查询和快照独立性。
 #include "QtHostMethodCases.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/VtkAppHostSession.h"
 #include "Data/VtkDataBridge.h"
 #include <vtkImageData.h>
@@ -192,7 +193,7 @@ int GetConsumerContractFailCount()
         // 仅为测试等待设置安全 deadline，不作为产品时延指标。
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!count() && std::chrono::steady_clock::now() < deadline) {
-            session.SendUpdates();
+            HostInternal::UpdateFrame(session);
             std::this_thread::yield();
         }
         {
@@ -201,7 +202,7 @@ int GetConsumerContractFailCount()
             check(state->isOwner, "completion runs on owner thread");
             check(state->queryReady, "completion can reenter a value query");
         }
-        session.SendUpdates();
+        HostInternal::UpdateFrame(session);
         check(count() == 1, "accepted completion is delivered exactly once");
         return *session.GetImageDescriptor();
     };
@@ -254,7 +255,7 @@ int GetConsumerContractFailCount()
         invalid.geometry.dimensions = {2, 2, 2};
         invalid.voxels.assign(7, 1.F);
         const auto rejected = session.SendRequest(std::move(invalid), [&](HostResult) { ++rejectedCompletions; });
-        session.SendUpdates();
+        HostInternal::UpdateFrame(session);
         check(rejected.status == HostAdmissionStatus::Rejected && rejected.errorCode == HostErrorCode::RequestRejected
             && rejectedCompletions == 0, "invalid request has admission diagnostics and no later completion");
         check(session.Stop(), "consumer Session stops");

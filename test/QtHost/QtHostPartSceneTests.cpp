@@ -1,5 +1,6 @@
 // 测试用途：验证零件分割结果在宿主多视图场景中的显示、关联和交互。
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 
 #include "Host/PartSegmentationHostFeature.h"
@@ -8,15 +9,6 @@
 #include "Host/Internal/HostSessionAccess.h"
 
 #include "App/Services/FeatureViewService.h"
-
-
-namespace {
-std::optional<HostInternal::StateSnapshot> GetInternalSnapshot(VtkAppHostSession& session)
-{
-    auto* access = HostInternal::GetHostSessionAccess(session);
-    return access ? access->GetInternalSnapshot() : std::nullopt;
-}
-}
 
 #include <vtkCommand.h>
 #include <vtkRenderWindow.h>
@@ -335,11 +327,11 @@ int GetPartSceneFailCount()
     timer->renderWindow->SetOffScreenRendering(1);
     primary->interactor->Initialize();
     timer->interactor->Initialize();
-    HostTimerConfig timerConfig;
+    HostInternal::TimerConfig timerConfig;
     timerConfig.isTimerEnabled = true;
     timerConfig.targetView = {
         timerViewId, false, HostRenderViewRole::Auxiliary };
-    const bool isTimerAttached = session.AttachTimer(timerConfig);
+    const bool isTimerAttached = HostInternal::SetSessionTimer(session, timerConfig);
     if (!isTimerAttached) {
         std::cerr << "Part timer diagnostic: attach failed\n";
     }
@@ -351,7 +343,7 @@ int GetPartSceneFailCount()
         : std::nullopt;
     auto firstSnapshot = feature->GetPartSetSnapshot();
     const auto scenes = session.GetSceneViewStates();
-    const auto primaryScene = session.GetSceneViewState({
+    const auto primaryScene = HostInternal::GetFrameScene(session, {
         primaryViewId, false, HostRenderViewRole::Primary3D });
     const auto timerScene = session.GetSceneViewState({
         timerViewId, false, HostRenderViewRole::Auxiliary });
@@ -360,7 +352,7 @@ int GetPartSceneFailCount()
         && firstSnapshot
         && firstSnapshot->parts.size() == 2
         && scenes.size() == 2
-        && primaryScene && HasFeature(*primaryScene, featureId)
+        && primaryScene && HasFeature(primaryScene->scene, featureId)
         && timerScene && !HasFeature(*timerScene, featureId);
     if (!isSceneJoined) {
         std::cerr
@@ -374,7 +366,7 @@ int GetPartSceneFailCount()
             << " scenes=" << scenes.size()
             << " primary=" << primaryScene.has_value()
             << " primaryActive=" << (primaryScene
-                ? HasFeature(*primaryScene, featureId) : false)
+                ? HasFeature(primaryScene->scene, featureId) : false)
             << " timer=" << timerScene.has_value()
             << " timerActive=" << (timerScene
                 ? HasFeature(*timerScene, featureId) : false)
@@ -389,21 +381,20 @@ int GetPartSceneFailCount()
         return failureCount;
     }
 
-    const auto joined = GetInternalSnapshot(session);
+    const auto joined = HostInternal::GetSessionSnapshot(session);
     bool hasWrongThreadSnapshot = true;
-    std::thread reader([&] { hasWrongThreadSnapshot = session.GetStateSnapshot().has_value(); });
+    std::thread reader([&] { hasWrongThreadSnapshot = HostInternal::GetSessionSnapshot(session).has_value(); });
     reader.join();
     failureCount += GetCaseResult(joined && !hasWrongThreadSnapshot
         && joined->sessionGeneration != 0 && joined->operations.size() == 1
         && joined->operations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && joined->operations.front().outputs.size() == 3
-        && primaryScene->displays.size() == 1
-        && primaryScene->displays.front().operation == joined->operations.front().operation,
+        && primaryScene->scene.displays.size() == 1
+        && primaryScene->scene.displays.front().operation == joined->operations.front().operation,
         "Combined snapshot correlates published operations and displays on owner thread") ? 0 : 1;
 
     HostSemanticTarget oldTarget;
-    if (!primaryScene->displays.empty()) oldTarget.display = primaryScene->displays.front();
-    oldTarget.sceneEpoch = primaryScene->sceneEpoch;
+    if (!primaryScene->scene.displays.empty()) oldTarget.display = primaryScene->scene.displays.front();
     oldTarget.resultRevision = firstSnapshot->resultRevision;
     constexpr char digits[] = "0123456789abcdef";
     oldTarget.objectId.assign(32, '0');
@@ -434,21 +425,21 @@ int GetPartSceneFailCount()
     };
     const auto cancelledPress = sendPointer(HostInputKind::PrimaryPress);
     const auto cancel = sendPointer(HostInputKind::Cancel);
-    const auto cancelled = session.GetStateSnapshot();
+    const auto cancelled = HostInternal::GetSessionSnapshot(session);
     failureCount += GetCaseResult(cancelledPress.isHandled && cancel.isSucceeded && cancelled
         && joined && cancelled->graphCommitId == joined->graphCommitId
         && feature->GetPartSetSnapshot()->catalogRevision == firstSnapshot->catalogRevision,
         "Cancel discards the real Part preview without publishing a data revision") ? 0 : 1;
     (void)sendPointer(HostInputKind::PrimaryPress);
     for (int move = 0; move < 4; ++move) (void)sendPointer(HostInputKind::PointerMove);
-    const auto preview = session.GetStateSnapshot();
+    const auto preview = HostInternal::GetSessionSnapshot(session);
     const auto previewCatalog = feature->GetPartSetSnapshot();
     (void)sendPointer(HostInputKind::PrimaryRelease);
     const auto selected = feature->GetPartSetSnapshot();
     if (!selected || selected->catalogRevision == firstSnapshot->catalogRevision) {
         std::cerr << "Semantic pick diagnostic: pixel=" << x << ',' << y
             << " world=" << point[0] << ',' << point[1] << ',' << point[2]
-            << " display=" << primaryScene->displays.size()
+            << " display=" << primaryScene->scene.displays.size()
             << " epoch=" << primaryScene->sceneEpoch << '/' << primaryScene->renderedEpoch
             << " previewGraph=" << (preview ? preview->graphCommitId : 0)
             << " beforeGraph=" << (joined ? joined->graphCommitId : 0) << '\n';
@@ -468,9 +459,9 @@ int GetPartSceneFailCount()
             && GetTreeMatchesSnapshot(firstTree, *firstSnapshot),
         "Host-side value tree mirrors Volume, PartSet, and Part snapshots") ? 0 : 1;
 
-    const auto presentationRevision = primaryScene->presentationRevision;
-    const auto dataRevision = primaryScene->presentation
-        ? primaryScene->presentation->dataRevision : DataRevisionRef{};
+    const auto presentationRevision = primaryScene->scene.presentationRevision;
+    const auto dataRevision = primaryScene->scene.presentation
+        ? primaryScene->scene.presentation->dataRevision : DataRevisionRef{};
     const auto firstObject = firstSnapshot->parts.front().binding.object.objectId;
     PartStatePatch patch;
     patch.name = "reviewed-primary-part";
@@ -507,7 +498,7 @@ int GetPartSceneFailCount()
         "Part mutation changes only the joined Part node and catalog revision") ? 0 : 1;
 
     const bool isFrameSent = SendTimer(timer->interactor);
-    const auto renderedMutation = session.GetSceneViewState({
+    const auto renderedMutation = HostInternal::GetFrameScene(session, {
         primaryViewId, false, HostRenderViewRole::Primary3D });
     failureCount += GetCaseResult(
         isFrameSent && renderedMutation
@@ -527,23 +518,23 @@ int GetPartSceneFailCount()
     replacementRequest.action = PartSegmentationAction::Start;
     const auto replacementAdmission = feature->SendRequest(replacementRequest,
         [replacement](PartSegmentationResult value) { *replacement = std::move(value); });
-    const auto oldScene = session.GetSceneViewState({ primaryViewId, false, HostRenderViewRole::Primary3D });
+    const auto oldScene = HostInternal::GetFrameScene(session, { primaryViewId, false, HostRenderViewRole::Primary3D });
     std::optional<HostInternal::StateSnapshot> ready;
     for (int poll = 0; poll < 5000; ++poll) {
-        ready = GetInternalSnapshot(session);
+        ready = HostInternal::GetSessionSnapshot(session);
         if (ready && std::any_of(ready->operations.begin(), ready->operations.end(),
             [&](const auto& value) { return value.operation.requestId == replacementAdmission.requestId
                 && value.status == HostInternal::FeatureRunStatus::Ready; })) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    const auto sameReady = GetInternalSnapshot(session);
+    const auto sameReady = HostInternal::GetSessionSnapshot(session);
     failureCount += GetCaseResult(ready && sameReady && ready->operations.size() == 2
         && ready->operations.front().status == HostInternal::FeatureRunStatus::Ready
         && ready->operations.front().outputs.empty()
         && ready->operations.front().stateRevision == sameReady->operations.front().stateRevision
         && oldScene && ready->scenes.front().sceneEpoch == oldScene->sceneEpoch
         && oldScene->renderedEpoch < oldScene->sceneEpoch
-        && ready->scenes.front().displays == oldScene->displays && !replacement->has_value(),
+        && ready->scenes.front().scene.displays == oldScene->scene.displays && !replacement->has_value(),
         "Worker Ready advances during RenderPending while the committed old display remains") ? 0 : 1;
     renderProbe->isFailing = false;
     const bool replacementPumped = replacementAdmission.status == PartAdmissionStatus::Accepted
@@ -607,7 +598,7 @@ int GetPartSceneFailCount()
         const bool previewReady = previewAdmission.status == PartAdmissionStatus::Accepted
             && PumpUntil(*primary, *timer, [&] { return previewResult.has_value(); });
         const auto preview = feature->GetEditPreview();
-        const auto previewState = GetInternalSnapshot(session);
+        const auto previewState = HostInternal::GetSessionSnapshot(session);
         const auto previewScene = session.GetSceneViewState({primaryViewId});
         const bool operationReady = previewState && std::any_of(previewState->operations.begin(),
             previewState->operations.end(), [&](const auto& value) {
@@ -626,20 +617,20 @@ int GetPartSceneFailCount()
             && PumpUntil(*primary, *timer, [&] { return committedEdit.has_value(); });
         (void)SendTimer(timer->interactor);
         const auto afterEdit = feature->GetState();
-        const auto afterScene = session.GetSceneViewState({primaryViewId});
-        const auto afterState = GetInternalSnapshot(session);
+        const auto afterScene = HostInternal::GetFrameScene(session, {primaryViewId});
+        const auto afterState = HostInternal::GetSessionSnapshot(session);
         const auto afterParts = feature->GetPartSetSnapshot();
-        const bool operationJoined = afterState && afterScene && afterScene->displays.size() == 1
+        const bool operationJoined = afterState && afterScene && afterScene->scene.displays.size() == 1
             && std::any_of(afterState->operations.begin(), afterState->operations.end(), [&](const auto& value) {
                 return value.operation.requestId == commitAdmission.requestId
-                    && value.operation == afterScene->displays.front().operation
+                    && value.operation == afterScene->scene.displays.front().operation
                     && value.status == HostInternal::FeatureRunStatus::Succeeded
                     && std::find(value.outputs.begin(), value.outputs.end(), afterEdit.labelMap) != value.outputs.end()
                     && std::find(value.outputs.begin(), value.outputs.end(), afterEdit.resultSet) != value.outputs.end();
             });
         failureCount += GetCaseResult(committedReady && committedEdit->status == PartResultStatus::Succeeded
             && commitAdmission.requestId != previewAdmission.requestId && operationJoined
-            && afterScene->displays.front().data == afterEdit.labelMap
+            && afterScene->scene.displays.front().data == afterEdit.labelMap
             && afterScene->renderedEpoch == afterScene->sceneEpoch
             && afterEdit.labelMap != beforeEdit.labelMap && afterParts && afterParts->parts.size() == 1,
             "Real Host edit commit joins new labels, display and operation after rendering") ? 0 : 1;

@@ -1,5 +1,6 @@
 // 测试用途：验证 Qt 与 VTK OpenGL 窗口的创建、会话接入和基础渲染。
 #include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "App/Services/FeatureViewService.h"
 #include "Host/HostFeature.h"
 #include "Host/VtkAppHostSession.h"
@@ -294,11 +295,11 @@ static int Run(int argc, char* argv[])
             return;
         }
 
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView.viewId = "clean-room-primary";
-        if (!session->AttachTimer(timer)) {
-            sendExit(false, "AttachTimer");
+        if (!HostInternal::SetSessionTimer(*session, timer)) {
+            sendExit(false, "SetSessionTimer");
             return;
         }
         widget.makeCurrent();

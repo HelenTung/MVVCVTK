@@ -15,7 +15,7 @@
 #include <string>
 
 class AbstractDataManager;
-class SharedUploadContext;
+namespace HostInternal { class SharedUploadContext; }
 
 struct RenderInputUse final {
     std::shared_ptr<DataLifetimeAccess> lifetime;
@@ -259,5 +259,5 @@ struct RenderStrategyServices final {
     std::shared_ptr<RenderResourceCoordinator> resources;
     // 可选：仅当宿主为该视图注入了共享上传上下文且已 Start 时才非空。
     // 未注入时策略完全走原有主线程上传路径。
-    std::shared_ptr<SharedUploadContext> uploadContext;
+    std::shared_ptr<HostInternal::SharedUploadContext> uploadContext;
 };

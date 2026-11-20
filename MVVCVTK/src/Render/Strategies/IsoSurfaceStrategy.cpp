@@ -1,7 +1,7 @@
 #include "../Internal/IsoInputRetirement.h"
 #include "IsoSurfaceStrategy.h"
 #include "../Internal/IsoSurfaceShareWindowHook.h"
-#include "Render/Contracts/SharedUploadContext.h"
+#include "Host/Internal/SharedUploadContext.h"
 #include <vtkImageData.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCellArray.h>
@@ -516,7 +516,7 @@ public:
     }
 
     void SetEffectBinding(RenderEffectBinding* binding) { m_binding = binding; }
-    void SetSharedUploadContext(std::shared_ptr<SharedUploadContext> context)
+    void SetSharedUploadContext(std::shared_ptr<HostInternal::SharedUploadContext> context)
     {
         m_uploadContext = std::move(context);
     }
@@ -826,7 +826,7 @@ private:
         vtkSmartPointer<vtkOpenGLIndexBufferObject> ownedIndex;
     };
     struct PendingUpload final {
-        std::shared_ptr<SharedUploadContext::Fence> fence;
+        std::shared_ptr<HostInternal::SharedUploadContext::Fence> fence;
         std::shared_ptr<const IsoSurfaceProduct> product;
         std::size_t indexCount = 0;
         int targetSet = 0;
@@ -836,7 +836,7 @@ private:
     // 明确回退；重投不重新取得缓冲，也不改变缓存常驻内容。
     struct PreparedUpload final {
         std::shared_ptr<const IsoSurfaceProduct> product;
-        std::vector<SharedUploadContext::BufferUpload> uploads;
+        std::vector<HostInternal::SharedUploadContext::BufferUpload> uploads;
         std::size_t indexCount = 0;
         int targetSet = 0;
     };
@@ -1161,13 +1161,13 @@ private:
             static_cast<const void*>(normals->GetVoidPointer(0)));
         const std::shared_ptr<const void> indexKeep(values,
             static_cast<const void*>(values->data()));
-        std::vector<SharedUploadContext::BufferUpload> uploads;
+        std::vector<HostInternal::SharedUploadContext::BufferUpload> uploads;
         uploads.reserve(3);
-        uploads.push_back({ SharedUploadContext::BufferKind::Vertex,
+        uploads.push_back({ HostInternal::SharedUploadContext::BufferKind::Vertex,
             set.vertex, 0, pointKeep.get(), vertexBytes, pointKeep });
-        uploads.push_back({ SharedUploadContext::BufferKind::Vertex,
+        uploads.push_back({ HostInternal::SharedUploadContext::BufferKind::Vertex,
             set.normal, 0, normalKeep.get(), normalBytes, normalKeep });
-        uploads.push_back({ SharedUploadContext::BufferKind::Index,
+        uploads.push_back({ HostInternal::SharedUploadContext::BufferKind::Index,
             set.index, 0, indexKeep.get(), indexCount * sizeof(unsigned int),
             indexKeep });
 
@@ -1182,9 +1182,9 @@ private:
     UploadResult SubmitPrepared(PreparedUpload& prepared)
     {
         // Submit 按值接收：复制一份尝试，队列满时保留 prepared 供下一帧重投。
-        std::vector<SharedUploadContext::BufferUpload> attempt =
+        std::vector<HostInternal::SharedUploadContext::BufferUpload> attempt =
             prepared.uploads;
-        std::shared_ptr<SharedUploadContext::Fence> fence;
+        std::shared_ptr<HostInternal::SharedUploadContext::Fence> fence;
         try {
             fence = m_uploadContext->Submit(std::move(attempt));
         }
@@ -1450,7 +1450,7 @@ private:
     // BuildIBO 执行中：此时归还共享指针属于正常换绑，不再要求额外重建。
     bool m_isBuildingIndexBuffer = false;
 
-    std::shared_ptr<SharedUploadContext> m_uploadContext;
+    std::shared_ptr<HostInternal::SharedUploadContext> m_uploadContext;
     BufferSet m_sets[2];
     // 上下文重绑/释放时若 fence 未能排空，保留在途目标组直到析构。
     std::vector<BufferSet> m_orphanedSets;

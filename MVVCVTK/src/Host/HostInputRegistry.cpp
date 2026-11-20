@@ -982,7 +982,7 @@ InteractionDispatch HostInputRegistry::Impl::Route(
                     target = binding->getTarget(routedEvent);
                     if (target && (target->display.viewId != viewId
                         || target->display.featureId != binding->featureId
-                        || target->objectId.empty() || target->sceneEpoch == 0)) {
+                        || target->objectId.empty())) {
                         notifyCapture(*binding, *target, false);
                         MergeResult(aggregate, GetRouteFailure(event.eventKind));
                         return { aggregate, nullptr };

@@ -111,7 +111,7 @@ enum class ImageReadError {
     ResultRetired
 };
 
-// Phase 1 final admission surface.
+// 异步读取接纳状态与稳定拒绝原因。
 enum class ImageReadAdmissionStatus : std::uint8_t { Accepted, Rejected };
 enum class ImageReadRejectionReason : std::uint8_t {
     InvalidRequest,

@@ -171,6 +171,7 @@ set_target_properties(
 target_link_libraries(
     mvvcvtk_qt_host_smoke
     PRIVATE
+        mvvcvtk_host_test_internal
         MVVCVTK::Host
         MVVCVTK::FeatureSPI
         Qt5::Core
@@ -195,7 +196,7 @@ SetTestRuntime(QtHost.Smoke mvvcvtk_qt_host_smoke)
 
 add_executable(mvvcvtk_qt_host_scheduling_tests QtHostSchedulingTests.cpp)
 target_link_libraries(mvvcvtk_qt_host_scheduling_tests PRIVATE
-    MVVCVTK::Host MVVCVTK::FeatureSPI
+    mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::FeatureSPI
     Qt5::Core Qt5::Gui Qt5::Widgets Qt5::OpenGL
     VTK::GUISupportQt ${MVVCVTK_VTK_TARGETS})
 SetQtTargetDefaults(mvvcvtk_qt_host_scheduling_tests)
@@ -231,6 +232,7 @@ if(MVVCVTK_BUILD_GAP_ANALYSIS)
     target_link_libraries(
         mvvcvtk_qt_gap_smoke
         PRIVATE
+            mvvcvtk_host_test_internal
             MVVCVTK::Host
             MVVCVTK::GapAnalysis
             Qt5::Core

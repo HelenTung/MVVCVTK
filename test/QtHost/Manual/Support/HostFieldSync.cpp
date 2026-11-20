@@ -1,5 +1,6 @@
 // 测试用途：统一联动刷新口；一次快照、一次修订签名，按页面映射把 Host 原始值回填控件。
 #include "HostFieldSync.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "PrototypePage.h"
 #include "JsonInput.h"
 #include "Modules/ModulePanel.h"
@@ -28,15 +29,15 @@ bool HostFieldSync::Refresh(ModulePanel* panel, const QVector<QPointer<Prototype
     const auto session = panel->GetSession();
     if (!session) return false;
     const auto descriptor = session->GetImageDescriptor();
-    const auto snapshot = session->GetStateSnapshot();
+    const auto snapshot = HostInternal::GetSessionSnapshot(*session);
     const auto observed = panel->GetObservedState();
     QString signature = descriptor ? GetRefText(descriptor->dataRevision) : QString();
     if (descriptor) signature += QString("|%1").arg(descriptor->bindingRevision);
     if (snapshot) {
         signature += QString("|%1").arg(snapshot->graphCommitId);
         for (const auto& scene : snapshot->scenes)
-            signature += QString("|%1:%2:%3").arg(QString::fromStdString(scene.id))
-                .arg(scene.presentationRevision).arg(scene.sceneEpoch);
+            signature += QString("|%1:%2:%3").arg(QString::fromStdString(scene.scene.id))
+                .arg(scene.scene.presentationRevision).arg(scene.sceneEpoch);
     }
     signature += "|" + observed.value("syncRevision").toString();
     if (signature == m_signature) return false;

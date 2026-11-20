@@ -27,7 +27,7 @@ public:
             if (m_onWorkAvailable) m_onWorkAvailable();
         }
         catch (...) {
-            // 保留 Pending；宿主仍可显式 SendUpdates 恢复。
+            // 保留 Pending；宿主仍可显式提交帧恢复。
         }
         return true;
     }

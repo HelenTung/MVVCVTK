@@ -1,6 +1,7 @@
 // 测试用途：表面测定工作台端到端基准。
 // 计时对象是“点击生成表面 → 业务终态 → 显示就绪”，并单独采样 UI 线程停顿。
 #include "SurfaceBench.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "App/TestWindow.h"
 #include "Modules/ModulePanel.h"
 #include "Support/JsonInput.h"
@@ -278,8 +279,8 @@ bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary,
         // 本次 Load 成功当刻固定 acceptedRevision（只读 snapshot；不拿 record.current 旧 descriptor）。
         if (boundLoadId == 0 && loadTerminal && loadStatus == QStringLiteral("Succeeded")
             && loadAccepted) {
-            const auto snapshot = session ? session->GetStateSnapshot()
-                                          : std::optional<HostStateSnapshot>{};
+            const auto snapshot = session ? HostInternal::GetSessionSnapshot(*session)
+                                          : std::optional<HostInternal::StateSnapshot>{};
             if (snapshot && GetDataRevisionRefValid(snapshot->load.acceptedRevision)) {
                 acceptedRef = GetRefText(snapshot->load.acceptedRevision);
                 boundLoadId = loadId;
@@ -318,8 +319,8 @@ bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary,
         if (busy == 0 && loadOk && activateOk && !acceptedRef.isEmpty() && !target.isEmpty()
             && target == acceptedRef && !activeRef.isEmpty() && target == activeRef) {
             // 最后再核实 session 侧 active 修订与 target 相等（非空）；不重新解释 accepted。
-            const auto snapshot = session ? session->GetStateSnapshot()
-                                          : std::optional<HostStateSnapshot>{};
+            const auto snapshot = session ? HostInternal::GetSessionSnapshot(*session)
+                                          : std::optional<HostInternal::StateSnapshot>{};
             const auto snapshotActive = snapshot && GetDataRevisionRefValid(snapshot->load.activeRevision)
                 ? GetRefText(snapshot->load.activeRevision) : QString();
             if (!snapshotActive.isEmpty() && target == snapshotActive) {
@@ -334,7 +335,7 @@ bool WaitForBusyNegativeSetup(TestWindow& window, std::uint64_t boundary,
     // 超时细分：缺 accepted / active 不匹配 / 记录或配对未到（含 workflow 未空闲）。
     QString snapshotActive;
     if (const auto session = window.GetSession()) {
-        const auto snapshot = session->GetStateSnapshot();
+        const auto snapshot = HostInternal::GetSessionSnapshot(*session);
         if (snapshot && GetDataRevisionRefValid(snapshot->load.activeRevision))
             snapshotActive = GetRefText(snapshot->load.activeRevision);
     }

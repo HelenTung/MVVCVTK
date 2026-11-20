@@ -1,5 +1,7 @@
 // 测试用途：通过数据页面测试体数据加载、精确输入选择、导出、标签读取和掩码准备。
 #include "ModuleFactories.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostLoadActivationRequest.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/ParameterEditor.h"
 #include "Support/ThemeTokens.h"
@@ -115,7 +117,7 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
     panel->AttachAction("Load", GetJson(R"({"filePath":"","datasetId":"","dimensions":null,"spacingLPS":[1,1,1],"originLPS":[0,0,0],"directionLPS":[1,0,0,0,1,0,0,0,1],"sourceDigest":"","evidenceKind":"unconfigured"})"),
         [panel,activation,loadStage,loadStagePoll](auto id, const auto& params) {
             activation->event=id;activation->target={};
-            const auto before=panel->GetSession()->GetStateSnapshot();activation->acceptedBeforeLoad=before?before->load.acceptedRevision:DataRevisionRef{};
+            const auto before=HostInternal::GetSessionSnapshot(*panel->GetSession());activation->acceptedBeforeLoad=before?before->load.acceptedRevision:DataRevisionRef{};
             const auto input=panel->GetSession()->GetImageDescriptor();activation->binding=input?input->bindingRevision:0;
             FeatureTestOptions options;
             const auto path = GetText(params, "filePath");
@@ -145,10 +147,10 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
             panel->SendHost(id, std::move(request));
         }, TestPolicy::Input, true);
     panel->AttachAction("ActivateAccepted", {}, [panel,activation,loadStage,loadStagePoll](auto id, const auto&) {
-        const auto snapshot = panel->GetSession()->GetStateSnapshot();
+        const auto snapshot = HostInternal::GetSessionSnapshot(*panel->GetSession());
         if (!snapshot || !GetDataRevisionRefValid(snapshot->load.acceptedRevision))
             throw std::invalid_argument("没有已接纳的数据可激活");
-        HostLoadActivationRequest request;
+        HostInternal::HostLoadActivationRequest request;
         request.dataRevision = GetDataRevisionRefValid(activation->target)?activation->target:snapshot->load.acceptedRevision;
         request.expectedBindingRevision = snapshot->load.activeBindingRevision;
         // move 之前保存真实目标修订，随 admission 写入供证据链精确绑定本次激活。
@@ -258,14 +260,14 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
         QJsonArray labels;
         for (const auto& label : panel->GetSession()->GetLabelMapDescriptors()) labels.append(QJsonObject{{"id", QString::fromStdString(label.id)}, {"revision", GetRefText(label.dataRevision)}, {"source", GetRefText(label.sourceRevision)}});
         QJsonObject state{{"labels", labels}};
-        if (const auto snapshot = panel->GetSession()->GetStateSnapshot()) {
+        if (const auto snapshot = HostInternal::GetSessionSnapshot(*panel->GetSession())) {
             state["acceptedRevision"] = GetRefText(snapshot->load.acceptedRevision);
             state["activeRevision"] = GetRefText(snapshot->load.activeRevision);
             state["activationPhase"] = static_cast<int>(snapshot->load.status);
             const auto event=panel->GetContext().records.GetRecord(activation->event);
             const bool failed=event["isTerminal"].toBool() && event["status"]=="Failed";
             // 加载失败只有当本次事件确实接纳了新修订，才能重试其激活。
-            if(failed && event["action"]=="Load" && snapshot->load.status==DataLoadStatus::Failed
+            if(failed && event["action"]=="Load" && snapshot->load.status==DataInternal::LoadStatus::Failed
                 && GetDataRevisionRefValid(snapshot->load.requestedRevision) && snapshot->load.requestedRevision==snapshot->load.acceptedRevision
                 && activation->acceptedBeforeLoad!=snapshot->load.acceptedRevision)activation->target=snapshot->load.requestedRevision;
             const auto input=panel->GetSession()->GetImageDescriptor();

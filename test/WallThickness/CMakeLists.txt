@@ -80,7 +80,7 @@ set_target_properties(wall_thickness_header_probe PROPERTIES
     PROJECT_LABEL WallThicknessHeaderProbe FOLDER "MVVCVTK/test/Automation/HeaderProbes")
 if(MVVCVTK_BUILD_SURFACE_DETERMINATION AND MVVCVTK_BUILD_PART_SEGMENTATION)
     add_executable(wall_thickness_session_tests ThicknessSessionTests.cpp)
-    target_link_libraries(wall_thickness_session_tests PRIVATE MVVCVTK::Host MVVCVTK::WallThickness
+    target_link_libraries(wall_thickness_session_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::WallThickness
         MVVCVTK::SurfaceDetermination MVVCVTK::PartSegmentation ${MVVCVTK_VTK_TARGETS})
     SetTargetDefaults(wall_thickness_session_tests)
     set_target_properties(wall_thickness_session_tests PROPERTIES

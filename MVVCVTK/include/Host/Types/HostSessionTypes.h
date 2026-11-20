@@ -18,12 +18,6 @@
 class vtkRenderer;
 class vtkRenderWindowInteractor;
 
-// B3 Phase 1 deprecated; HostInternal::TimerConfig owns the policy rate; removal in B5.
-struct HostTimerConfig {
-    bool isTimerEnabled = false; // false 表示卸载当前 host timer handler。
-    HostViewTarget targetView{ "", false, HostRenderViewRole::Primary3D };
-};
-
 struct HostViewInitConfig {
     // has* 是显式写入位：字段本身保留可用默认值，但只有对应 has* 为 true 时才覆盖策略状态。
     HostRenderMode viewMode = HostRenderMode::IsoSurface; // 首次构建的主策略模式。
@@ -67,7 +61,7 @@ struct HostRenderViewConfig {
 
 // 上位机读取单视图当前状态的值快照；所有容器均为独立副本，不暴露 VizService/SharedState。
 // 单视图查询读取最近一次 draw 结果；Scene 快照在 Session 完成绘制后冻结该值。
-// 外部直接 VTK 截图的即时结果通过 GetRenderViewState 读取；Visible 不替代 renderedEpoch。
+// 外部直接 VTK 截图的即时结果通过 GetRenderViewState 读取。
 struct HostRenderViewState final {
     std::string id;
     HostRenderViewRole role = HostRenderViewRole::Auxiliary;
@@ -117,23 +111,9 @@ struct HostSceneViewState final {
     // 仅表示 App presentation 事务，不覆盖 Camera、Feature 或 Overlay。
     std::uint64_t presentationRevision = 0;
     std::vector<std::string> activeFeatureIds;
-    // sceneEpoch 是该值快照的 Session 逻辑提交。
-    // renderedEpoch 表示画面已覆盖该提交的变化；无 dirty 时也可推进，不是 Render 调用次数。
-    // B3 Phase 1 deprecated; HostInternal::FrameTracking owns these values; removal in B5.
-    std::uint64_t sceneEpoch = 0;
-    std::uint64_t renderedEpoch = 0;
     DataCommitId graphCommitId = 0;
     std::vector<DataInputRef> inputs;
     std::vector<HostDisplayRef> displays;
-};
-
-// 每域保持自己的版本依据；最新运行状态不被解释为旧场景提交的一部分。
-// B3 Phase 1 deprecated; HostInternal::StateSnapshot is the internal source; removal in B5.
-struct HostStateSnapshot final {
-    DataLoadState load;
-    std::uint64_t sessionGeneration = 0;
-    DataCommitId graphCommitId = 0;
-    std::vector<HostSceneViewState> scenes;
 };
 
 struct HostDataDescriptor final {
@@ -156,51 +136,7 @@ struct HostRenderViewEndpoint {
     vtkRenderWindowInteractor* interactor = nullptr;
 };
 
-// B3 Phase 1 deprecated; internal HostInternal::StopState/StopControl; removal in B5.
-enum class HostStopState : std::uint8_t {
-    Stopped,
-    Building,
-    Running,
-    StopRequested,
-    Stopping,
-    StopPending
-};
-
 enum class HostDriveMode : std::uint8_t { Native, HostDriven };
-// B3 Phase 1 deprecated; HostInternal::UpdateStatus is the internal value; removal in B5.
-enum class HostUpdateStatus : std::uint8_t {
-    Completed, Deferred, Failed, Stopped
-};
-// B3 Phase 1 deprecated; HostInternal::RenderStatus is the internal value; removal in B5.
-enum class HostRenderStatus : std::uint8_t {
-    Unchanged, Rendered, Deferred, Failed, Stopped
-};
-
-// B3 Phase 1 deprecated projection of HostInternal::UpdateResult; removal in B5.
-struct HostUpdateResult final {
-    HostUpdateStatus status = HostUpdateStatus::Failed;
-    std::uint64_t sceneEpoch = 0;
-    std::vector<std::string> renderViewIds;
-};
-
-struct HostRenderRequest final {
-    // 精确 ID 集合；空集合不绘制，未知/重复 ID 整批拒绝。
-    std::vector<std::string> viewIds;
-    // B3 Phase 1 deprecated; host-internal TimerConfig/RenderRequest uses 30.0; removal in B5.
-    double desiredUpdateRate = 0.001; // VTK 时间预算率，不是 FPS。
-};
-
-struct HostViewRenderResult final {
-    std::string viewId;
-    HostRenderStatus status = HostRenderStatus::Failed;
-    std::uint64_t sceneEpoch = 0;
-};
-
-// B3 Phase 1 deprecated projection of HostInternal::RenderResult; removal in B5.
-struct HostRenderResult final {
-    HostRenderStatus status = HostRenderStatus::Failed;
-    std::vector<HostViewRenderResult> views;
-};
 
 struct HostSessionConfig {
     std::vector<HostRenderViewConfig> renderViews; // 声明顺序即 topology 顺序，也决定多目标返回与首选窗口顺序。

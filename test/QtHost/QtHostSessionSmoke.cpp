@@ -1,12 +1,15 @@
 // 测试用途：验证完整 Qt 宿主会话的数据、交互、渲染和停止基础流程。
 #include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSharedUpload.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostCommandRouter.h"
 #include "Host/HostFeature.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
-#include "Render/Contracts/SharedUploadContext.h"
+#include "Host/Internal/SharedUploadContext.h"
 #include "App/AppState.h"
 #include "App/AppStateEvents.h"
 #include "App/AppTypes.h"
@@ -698,7 +701,7 @@ bool BuildTickStopTest()
         && feature->detachCount == 1 && session.Stop();
 }
 
-class SharedUploadStopProbe final : public SharedUploadContext {
+class SharedUploadStopProbe final : public HostInternal::SharedUploadContext {
 public:
     bool IsAvailable() const override { return !stopped; }
     bool Start() override { return !stopped; }
@@ -737,7 +740,7 @@ bool BuildSharedUploadProviderLifecycleTest()
 
     auto first = std::make_shared<SharedUploadStopProbe>();
     const bool isFirstAttached =
-        AttachSharedUploadContext(session, viewId, first);
+        HostInternal::AttachUploadContext(session, viewId, first);
     const bool isBuilt = isFirstAttached && session.BuildSession();
     const bool isStopped = isBuilt && session.Stop();
     const bool isProviderStopped = first->stops == 1 && !first->IsAvailable();
@@ -752,7 +755,7 @@ bool BuildSharedUploadProviderLifecycleTest()
     // 证明旧的 stopped 标记已清除。
     auto second = std::make_shared<SharedUploadStopProbe>();
     const bool isSecondAttached = isRepeatedStop
-        && AttachSharedUploadContext(session, viewId, second);
+        && HostInternal::AttachUploadContext(session, viewId, second);
     const bool isRebuilt = isSecondAttached && session.BuildSession();
     const bool isSecondStopped = isRebuilt && session.Stop()
         && second->stops == 1 && first->stops == 1
@@ -772,12 +775,12 @@ bool BuildSharedUploadProviderLifecycleTest()
 
     auto third = std::make_shared<SharedUploadStopProbe>();
     const bool isThirdAttached =
-        AttachSharedUploadContext(failing, duplicateA.id, third);
+        HostInternal::AttachUploadContext(failing, duplicateA.id, third);
     const bool isBadBuildRejected = !failing.BuildSession();
     const bool isRollbackStopped = third->stops == 1 && third.use_count() == 1;
     auto fourth = std::make_shared<SharedUploadStopProbe>();
     const bool isRetryAttachAccepted =
-        AttachSharedUploadContext(failing, duplicateA.id, fourth);
+        HostInternal::AttachUploadContext(failing, duplicateA.id, fourth);
     const bool isRetryRejectedAgain = !failing.BuildSession();
     const bool isRetryStoppedOnce = fourth->stops == 1 && third->stops == 1
         && fourth.use_count() == 1;
@@ -1337,10 +1340,10 @@ bool BuildCompletionRetryTest()
     HostSessionConfig config;
     config.renderViews = { view };
     VtkAppHostSession session(std::move(config));
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = view.id;
-    if (!session.BuildSession() || !session.AttachTimer(timer) || !session.Start()) return false;
+    if (!session.BuildSession() || !HostInternal::SetSessionTimer(session, timer) || !session.Start()) return false;
     std::vector<int> completes;
     const auto send = [&](int id) {
         HostViewSetRequest request;
@@ -1352,11 +1355,11 @@ bool BuildCompletionRetryTest()
     };
     window->SetRenderRejected(true);
     if (!send(1) || !SendTimer(interactor) || !completes.empty()) return false;
-    const auto pending = session.GetSceneViewState({ view.id });
+    const auto pending = HostInternal::GetFrameScene(session, { view.id });
     if (!pending || pending->renderedEpoch >= pending->sceneEpoch || !send(2)) return false;
     window->SetRenderRejected(false);
     if (!SendTimer(interactor) || completes != std::vector<int>{-1,2}) return false;
-    const auto retried = session.GetSceneViewState({ view.id });
+    const auto retried = HostInternal::GetFrameScene(session, { view.id });
     if (!retried || retried->sceneEpoch <= pending->sceneEpoch
         || retried->renderedEpoch != retried->sceneEpoch) return false;
     // 新状态已在重试 tick 提交和绘制，旧状态完成以被替换失败收口。
@@ -1416,17 +1419,17 @@ bool BuildCoordinatedFrameProtocolTest()
     primaryEndpoint->interactor->InvokeEvent(vtkCommand::KeyPressEvent);
     const bool wasInputClosed = featureA->GetInputCount() == 0;
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "frame-peer";
-    if (!session.AttachTimer(timer) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) return false;
 
-    const auto initialScenes = session.GetSceneViewStates();
+    const auto initialScenes = HostInternal::GetFrameScenes(session);
     const bool isAttachOrderStable = tickOrder.size() >= 2
         && tickOrder[0] == "frame.a"
         && tickOrder[1] == "frame.z";
     const bool isFeatureVisibleInFirstFrame = initialScenes.size() == 2
-        && initialScenes[0].activeFeatureIds
+        && initialScenes[0].scene.activeFeatureIds
             == std::vector<std::string>{ "frame.a", "frame.z" }
         && initialScenes[0].sceneEpoch != 0
         && initialScenes[0].renderedEpoch
@@ -1449,7 +1452,7 @@ bool BuildCoordinatedFrameProtocolTest()
         std::move(request),
         [&](HostResult hostResultIsSucceeded) { const bool isSucceeded = hostResultIsSucceeded.isSucceeded;
             ++callbackCount;
-            const auto states = session.GetSceneViewStates();
+            const auto states = HostInternal::GetFrameScenes(session);
             wasCallbackAfterRender = isSucceeded
                 && states.size() == 2
                 && states[0].sceneEpoch == states[1].sceneEpoch
@@ -1473,7 +1476,7 @@ bool BuildCoordinatedFrameProtocolTest()
     std::uint64_t observedEpoch = initialEpoch;
     for (auto* interactor : timers) {
         (void)SendTimer(interactor);
-        const auto states = session.GetSceneViewStates();
+        const auto states = HostInternal::GetFrameScenes(session);
         if (states.size() != 2
             || states[0].sceneEpoch != states[1].sceneEpoch
             || states[0].renderedEpoch != states[0].sceneEpoch
@@ -1488,7 +1491,7 @@ bool BuildCoordinatedFrameProtocolTest()
             ? observedEpoch : states.front().sceneEpoch;
     }
 
-    const auto finalScenes = session.GetSceneViewStates();
+    const auto finalScenes = HostInternal::GetFrameScenes(session);
     const bool isSnapshotSingleEpoch = initialScenes.size() == 2
         && finalScenes.size() == 2
         && finalScenes[0].sceneEpoch == finalScenes[1].sceneEpoch
@@ -2600,12 +2603,12 @@ bool BuildDefaultRenderTest()
         return false;
     }
     interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "render-probe", false, HostRenderViewRole::Primary3D
     };
-    if (!session.AttachTimer(timer) || !session.Start()) {
+    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) {
         return false;
     }
     const std::size_t startedRenderCount =
@@ -2665,12 +2668,12 @@ bool BuildZoomRenderTest()
         return false;
     }
     interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "zoom-probe", false, HostRenderViewRole::TopDownSlice
     };
-    if (!session.AttachTimer(timer) || !session.Start()) {
+    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) {
         return false;
     }
     const auto* endpoint =
@@ -2774,10 +2777,10 @@ public:
         m_session = std::make_unique<VtkAppHostSession>(std::move(config));
         const std::size_t renderStartCount = m_renderStartCount;
         const bool isBuilt = m_session->BuildSession();
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView = { "primary-3d", false, HostRenderViewRole::Primary3D };
-        const bool isTimerAttached = m_session->AttachTimer(timer);
+        const bool isTimerAttached = HostInternal::SetSessionTimer(*m_session, timer);
         const bool hasNoRenderBeforeStart =
             m_renderStartCount == renderStartCount;
         m_widget->makeCurrent();

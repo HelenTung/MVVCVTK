@@ -1,4 +1,5 @@
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
 // 测试用途：验证宿主会话的正交裁剪请求、状态、结果发布和视图集成。
 #include "QtHostMethodCases.h"
 #include "../TestDataPort.h"
@@ -648,8 +649,8 @@ struct CropTriggerHarness final {
         primary=session.GetPrimaryEndpoint();timer=session.GetRenderViewEndpoint("crop-timer");
         if(!primary||!timer)return;
         for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
-        HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-        if(!session.AttachTimer(config)||!session.Start())return;
+        HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+        if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return;
         bool loaded=false,loadOk=false;
         if(!SendReload(session,loaded,loadOk))return;
         ready=Wait([&]{return loaded;})&&loadOk;
@@ -794,8 +795,8 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
     if(!primary||!timer)return false;
     primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
     timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<1500;++poll) {
             if(done())return true;
@@ -1176,10 +1177,10 @@ bool GetEmptyBuildStopRetryValid()
     primary->renderWindow->SetSize(160, 160);
     timer->renderWindow->SetOffScreenRendering(1);
     timer->renderWindow->SetSize(160, 160);
-    HostTimerConfig timerConfig;
+    HostInternal::TimerConfig timerConfig;
     timerConfig.isTimerEnabled = true;
     timerConfig.targetView = {"crop-timer", false, HostRenderViewRole::Auxiliary};
-    if (!session.AttachTimer(timerConfig) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timerConfig) || !session.Start()) return false;
     // 沿用 QtHostCropRealTests.cpp::Fixture::Stop 的 30 秒进程保护，不作为性能门限。
     const auto retryTimeout = std::chrono::seconds(30);
     const auto wait = [&](const std::function<bool()>& done) {
@@ -1304,8 +1305,8 @@ bool GetMeshRootLifecycle()
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");
     if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(120,120);}
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<2000;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         return done();
@@ -1398,10 +1399,10 @@ bool GetPendingCropCancelRouting()
             view->renderWindow->SetOffScreenRendering(1);
             view->renderWindow->SetSize(100,100);
         }
-        HostTimerConfig config;
+        HostInternal::TimerConfig config;
         config.isTimerEnabled = true;
         config.targetView = {"crop-timer",false,HostRenderViewRole::Auxiliary};
-        if (!session.AttachTimer(config) || !session.Start()) return false;
+        if (!HostInternal::SetSessionTimer(session, config) || !session.Start()) return false;
         bool loaded=false, loadOk=false;
         if (!SendReload(session,loaded,loadOk)) return false;
         for (int poll=0; poll<1500 && !loaded; ++poll) {
@@ -1588,8 +1589,8 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");
     if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         return done();
@@ -1730,8 +1731,8 @@ bool GetArchiveRestoreCase(bool meshCase)
     if(!session.BuildSession()||!session.AttachFeature(gate)||!session.AttachFeature(probe))return false;
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
     const auto wait=[&](const std::function<bool()>& done){for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}return done();};
     const auto check=[](bool value,const char* text){return GetCaseResult(value,text);};
     bool loaded=false,loadOk=false;if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return false;
@@ -1912,9 +1913,9 @@ int GetCropLifecycleFailCount()
     if (!primary || !timer) return 1;
     primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(180,180);
     timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(180,180);
-    HostTimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
     timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if (!session.AttachTimer(timerConfig) || !session.Start()) return 1;
+    if (!HostInternal::SetSessionTimer(session, timerConfig) || !session.Start()) return 1;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<1500;++poll) {
             if(done())return true;
@@ -2388,12 +2389,12 @@ int GetCropFailCount()
     endpoint->renderWindow->SetOffScreenRendering(1);
     endpoint->renderWindow->SetSize(200, 200);
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "crop-timer", false,
         HostRenderViewRole::Auxiliary };
-    const bool isTimerAttached = session.AttachTimer(timer);
+    const bool isTimerAttached = HostInternal::SetSessionTimer(session, timer);
     const bool isSessionStarted = isTimerAttached && session.Start();
     bool isReloadComplete = false;
     bool isReloadSucceeded = false;

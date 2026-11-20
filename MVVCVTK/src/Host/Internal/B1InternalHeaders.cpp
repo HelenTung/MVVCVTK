@@ -1,6 +1,7 @@
 // B1 source-only compile probe. It deliberately contains no behavior: the
 // headers are internal preparation and must stay out of installed surfaces.
 #include "Host/Internal/FeatureDataTransition.h"
+#include "Host/Internal/HostLoadActivationRequest.h"
 #include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"

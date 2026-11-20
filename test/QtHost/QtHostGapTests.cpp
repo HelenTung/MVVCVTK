@@ -1,5 +1,7 @@
 // 测试用途：验证孔隙请求、结果叠加、视图注册和退出清理。
 #include "../TestTimer.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 #include "../TestDataPort.h"
 
@@ -571,13 +573,13 @@ int GetGapFailCount()
     endpoint->renderWindow->SetOffScreenRendering(1);
     endpoint->renderWindow->SetSize(160, 160);
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "gap-primary", false,
         HostRenderViewRole::Primary3D };
     const bool isTimerAttached =
-        session.AttachTimer(timer);
+        HostInternal::SetSessionTimer(session, timer);
     const bool isStarted = isTimerAttached && session.Start();
     const bool isReloadReady =
         GetReloadReady(session, *endpoint);
@@ -855,14 +857,14 @@ int GetGapFailCount()
             && !hasRejectedCallback,
         "Gap Start callback runs once on the owner thread") ? 0 : 1;
     const auto gapOperations = FeatureInternal::GetOperationStates(feature.get());
-    const auto gapSnapshot = session.GetStateSnapshot();
+    const auto gapSnapshot = HostInternal::GetSessionSnapshot(session);
     failureCount += GetCaseResult(acceptedOperations.size() == 1 && gapOperations.size() == 1
         && gapOperations.front().operation == acceptedOperations.front().operation
         && gapOperations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && gapOperations.front().stateRevision > acceptedOperations.front().stateRevision
         && gapOperations.front().inputs.size() == 1 && gapOperations.front().outputs.size() == 8
         && gapSnapshot && std::any_of(gapSnapshot->scenes.begin(), gapSnapshot->scenes.end(),
-            [&](const auto& scene) { return std::any_of(scene.displays.begin(), scene.displays.end(),
+            [&](const auto& scene) { return std::any_of(scene.scene.displays.begin(), scene.scene.displays.end(),
                 [&](const auto& display) { return display.operation == gapOperations.front().operation
                     && display.data == feature->GetState().resultSet; }); }),
         "Gap snapshot joins worker outcome, published result set and actual displays") ? 0 : 1;

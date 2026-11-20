@@ -1,4 +1,5 @@
 #include "../TestDataPort.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "../../MVVCVTK/features/common/FeatureResultScopes.h"
 #include "Data/DataManager.h"
 #include "Data/RoiService.h"
@@ -616,7 +617,7 @@ bool GetOwnedPrimaryStopValid()
         const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         bool presented=false;
         do {
-            session.SendUpdates();
+            HostInternal::UpdateFrame(session);
             const auto scenes=session.GetSceneViewStates();
             const auto stamp=feature->view->GetRenderInputStamp();
             presented=!scenes.empty()&&scenes.front().presentation
@@ -709,27 +710,27 @@ bool GetStopPendingRetryValid()
     if(!Check(bool(reader),"stop-pending external reader admission"))return false;
     const bool isBlockedStop=session.Stop();
     std::cerr<<"[g5a] first stopped="<<(isBlockedStop?1:0)
-        <<" state="<<static_cast<int>(session.GetStopState())
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(session))
         <<" released="<<(feature->released?1:0)
         <<" blockers="<<feature->blockers.size()<<'\n';
     for(const auto& blocker:feature->blockers)std::cerr<<"[g5a] first-blocker="<<blocker.owner<<'\n';
-    passed=Check(!isBlockedStop&&session.GetStopState()==HostStopState::StopPending,
+    passed=Check(!isBlockedStop&&HostInternal::GetSessionStopState(session)==HostInternal::StopState::StopPending,
         "blocked Stop leaves the session StopPending")&&passed;
     reader.reset();
     std::cerr<<"[g5a] released reader\n";
     const bool isRetriedStop=session.Stop();
     std::cerr<<"[g5a] second stopped="<<(isRetriedStop?1:0)
-        <<" state="<<static_cast<int>(session.GetStopState())
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(session))
         <<" released="<<(feature->released?1:0)
         <<" blockers="<<feature->blockers.size()<<'\n';
     for(const auto& blocker:feature->blockers)std::cerr<<"[g5a] second-blocker="<<blocker.owner<<'\n';
     passed=Check(isRetriedStop&&feature->released
-        &&session.GetStopState()==HostStopState::Stopped,
+        &&HostInternal::GetSessionStopState(session)==HostInternal::StopState::Stopped,
         "released blocker allows Stop retry")&&passed;
     (void)session.Stop();
-    std::cerr<<"[g5a] third state="<<static_cast<int>(session.GetStopState())
+    std::cerr<<"[g5a] third state="<<static_cast<int>(HostInternal::GetSessionStopState(session))
         <<" isStopped="<<(session.GetIsStopped()?1:0)<<'\n';
-    passed=Check(session.GetIsStopped()&&session.GetStopState()==HostStopState::Stopped,
+    passed=Check(session.GetIsStopped()&&HostInternal::GetSessionStopState(session)==HostInternal::StopState::Stopped,
         "repeated Stop keeps the stopped state")&&passed;
     return passed;
 }
@@ -755,13 +756,13 @@ bool GetAsyncShutdownStopValid()
     const auto firstMs=std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now()-firstStart).count();
     std::cerr<<"[async-stop] first stopped="<<(isFirstStopped?1:0)
-        <<" state="<<static_cast<int>(asyncSession.GetStopState())
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(asyncSession))
         <<" elapsedMs="<<firstMs<<'\n';
     // 该夹具没有在途 render task 时，Stop 可能在首轮即完成；异步契约的核心是
     // “不等待 worker”：首轮必须在 100 ms 内返回，未完成则必须是 StopPending。
     const bool isFirstStateValid = isFirstStopped
-        ? asyncSession.GetStopState()==HostStopState::Stopped
-        : asyncSession.GetStopState()==HostStopState::StopPending;
+        ? HostInternal::GetSessionStopState(asyncSession)==HostInternal::StopState::Stopped
+        : HostInternal::GetSessionStopState(asyncSession)==HostInternal::StopState::StopPending;
     passed=Check(isFirstStateValid,
         "async Stop leaves a consistent state when not waiting")&&passed;
     passed=Check(firstMs<100,"async Stop does not wait on render workers")&&passed;
@@ -774,8 +775,8 @@ bool GetAsyncShutdownStopValid()
         isRetriedStopped=asyncSession.Stop();
     }
     std::cerr<<"[async-stop] retried stopped="<<(isRetriedStopped?1:0)
-        <<" state="<<static_cast<int>(asyncSession.GetStopState())<<'\n';
-    passed=Check(isRetriedStopped&&asyncSession.GetStopState()==HostStopState::Stopped,
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(asyncSession))<<'\n';
+    passed=Check(isRetriedStopped&&HostInternal::GetSessionStopState(asyncSession)==HostInternal::StopState::Stopped,
         "async Stop retry reaches Stopped")&&passed;
 
     // 未提供 sendOwnerTask 的旧调用保持原语义：一次 Stop 完成，不引入 StopPending。
@@ -785,7 +786,7 @@ bool GetAsyncShutdownStopValid()
     passed=Check(legacySession.BuildSession(),"legacy shutdown fixture build")&&passed;
     const bool isLegacyStopped=legacySession.Stop();
     std::cerr<<"[async-stop] legacy stopped="<<(isLegacyStopped?1:0)
-        <<" state="<<static_cast<int>(legacySession.GetStopState())<<'\n';
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(legacySession))<<'\n';
     passed=Check(isLegacyStopped&&legacySession.GetIsStopped(),
         "legacy Stop without sendOwnerTask keeps one-call semantics")&&passed;
     return passed;
@@ -804,7 +805,7 @@ bool GetBuildFailureRollbackValid()
     {
         VtkAppHostSession session(invalidConfig);
         passed=Check(!session.BuildSession(),"invalid view config rejects BuildSession")&&passed;
-        passed=Check(session.GetIsStopped()&&session.GetStopState()==HostStopState::Stopped,
+        passed=Check(session.GetIsStopped()&&HostInternal::GetSessionStopState(session)==HostInternal::StopState::Stopped,
             "failed BuildSession rolls back to Stopped")&&passed;
     }
     // 回滚后另建有效 Session，证明失败构建未污染后续构建/停止。

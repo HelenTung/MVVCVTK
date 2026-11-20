@@ -15,7 +15,7 @@
 #include <vtkSmartPointer.h>
 
 class HostFeature;
-class SharedUploadContext;
+namespace HostInternal { class HostSessionAccess; }
 
 // 一次 VTK 宿主会话的顶层 owner：惰性组装共享数据/状态服务、窗口拓扑、feature 注册、
 // 命令路由和 standalone 输入适配。外部只通过 HostRequest/Endpoint 交互，不直接依赖 AppService。
@@ -33,17 +33,6 @@ public:
     // 幂等构建；首次成功后复用既有服务和窗口，空 renderViews 或任一构建步骤失败返回 false。
     bool BuildSession();
     std::shared_ptr<InteractionController> GetInteractionController();
-    // 仅 Running/HostDriven/owner thread。只提交，不绘制；业务 callback
-    // 在提交完成阶段兑现，不再等待窗口绘制。重入返回 Deferred。
-    // B3 Phase 1 deprecated result projection; internal HostInternal results; removal in B5.
-    HostUpdateResult SendUpdates();
-    // 绘制选中视图的最新提交，不隐式 SendUpdates、不派发业务 callback。
-    // Rendered 表示 VTK 绘制结束，不承诺 GPU fence 或显示器呈现。
-    // B3 Phase 1 deprecated result projection; internal HostInternal results; removal in B5.
-    HostRenderResult SendRender(const HostRenderRequest& request);
-    // 把主线程 TimerEvent pump 绑定到指定视图；重复调用会替换旧 timer handler。
-    // B3 Phase 1 deprecated; HostInternal::TimerConfig; removal in B5.
-    bool AttachTimer(const HostTimerConfig& config);
     // HostDriven 的更新/绘制回调期间拒绝 Attach/Detach，避免改变正在遍历的拓扑。
     bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
     bool DetachFeature(const HostFeature& feature);
@@ -52,12 +41,6 @@ public:
     // owner thread 显式停止；幂等且失败后保留未完成阶段，可修复后重试。
     bool Stop() noexcept;
     bool GetIsStopped() const noexcept;
-    // B3 Phase 1 deprecated projection of HostInternal::StopControl; removal in B5.
-    HostStopState GetStopState() const noexcept;
-    // Qt owner thread 可在 dispatcher 拒绝/抛异常或首次 Stop 失败后显式泵送滞留项。
-    // B3 Phase 1 deprecated process-wide stop queue; removal in B5.
-    static bool SendPendingStops() noexcept;
-    static std::size_t GetPendingStopCount() noexcept;
 
     // 仅 owner thread；拒绝不回调，Accepted 恰好一次 owner 回调。
     // 短命令可在返回前完成；回调可再次请求，更新/绘制中的拓扑变更仍拒绝。
@@ -82,9 +65,6 @@ public:
         const HostViewTarget& target);
     // 仅 owner thread 可读；按配置顺序返回全部 View，包括当前不可用的 View。
     std::vector<HostSceneViewState> GetSceneViewStates();
-    // Running Session 的 owner-thread 纯值读取；不要求画面已完成绘制。
-    // B3 Phase 1 deprecated projection of HostInternal::StateSnapshot; removal in B5.
-    std::optional<HostStateSnapshot> GetStateSnapshot() const;
     // 深拷贝当前体素为不含 VTK identity 的只读值；无有效体数据时返回空。
     // metadata-only 查询不复制体素；几何为加载边界转换后的规范 RAS。
     std::optional<ImageDescriptor> GetImageDescriptor();
@@ -103,8 +83,7 @@ public:
     ImageReadChunkResult GetImageReadChunk(
         const ImageReadRequest& request,
         std::size_t voxelOffset);
-    // worker 只复制不可变快照；结果在 owner frame/SendUpdates 回调。一次会话只接纳一个未回调读取。
-    // Phase 1 final admission: Accepted/Rejected + stable rejection reason.
+    // worker 只复制不可变快照；结果在 owner frame 回调。一次会话只接纳一个未回调读取。
     ImageReadAdmissionResult StartImageReadAdmission(
         ImageReadRequest request,
         ImageReadCallback onComplete);
@@ -134,9 +113,5 @@ public:
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
-    // B3 Phase 1 deprecated; use HostInternal::AttachSharedUploadContext; removal in B5.
-    friend bool AttachSharedUploadContext(
-        VtkAppHostSession& session,
-        const std::string& viewId,
-        std::shared_ptr<SharedUploadContext> context);
+    friend class HostInternal::HostSessionAccess;
 };

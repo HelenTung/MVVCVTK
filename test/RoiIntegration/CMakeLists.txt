@@ -1,5 +1,5 @@
 add_executable(mvvcvtk_roi_integration_tests RoiIntegrationTests.cpp)
-target_link_libraries(mvvcvtk_roi_integration_tests PRIVATE MVVCVTK::Host MVVCVTK::OrthogonalCrop
+target_link_libraries(mvvcvtk_roi_integration_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::OrthogonalCrop
     MVVCVTK::ArtifactReduction MVVCVTK::PartSegmentation MVVCVTK::SurfaceDetermination ${MVVCVTK_VTK_TARGETS})
 SetTargetDefaults(mvvcvtk_roi_integration_tests)
 set_target_properties(mvvcvtk_roi_integration_tests PROPERTIES

@@ -1,5 +1,6 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Support/WorkbenchPresentation.h"
 #include "Support/PrototypeLayout.h"
 #include "DatasetSessionManager.h"
@@ -5253,7 +5254,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
         }
         const auto session=GetRuntime().runtime.GetSession();
         if(!session){timer->stop();timer->deleteLater();return;}
-        const auto snapshot=session->GetStateSnapshot();
+        const auto snapshot=HostInternal::GetSessionSnapshot(*session);
         if(!snapshot)return;
         if(!m_rawActivating){
             // 必须先等本次 Load 真实终态成功；旧 active 仍为 Active 时不能提前激活旧数据。
@@ -5267,7 +5268,7 @@ void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, cons
             }
             // 先等本次 Load 在快照中到达获接纳/激活状态：状态与 acceptedRevision 由 Host
             // 同一次赋值，避免用尚未刷新的旧快照判定 accepted 缺失。
-            if(snapshot->load.status!=DataLoadStatus::Accepted && snapshot->load.status!=DataLoadStatus::Active)return;
+            if(snapshot->load.status!=DataInternal::LoadStatus::Accepted && snapshot->load.status!=DataInternal::LoadStatus::Active)return;
             // 本次 Load 的 acceptedRevision 只认 Load 成功后的快照；Load 记录的 current
             // 可能仍是旧 descriptor，不得作为 accepted 的替代。
             const auto acceptedRevision=GetRefText(snapshot->load.acceptedRevision);
@@ -5310,7 +5311,7 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
     if(m_dataEvidence.activationOperationId==0)return fail(QStringLiteral("本次 Activate 未发出"));
     const auto session=m_activeRuntime->runtime.GetSession();
     if(!session)return fail(QStringLiteral("会话未就绪"));
-    const auto snapshot=session->GetStateSnapshot();
+    const auto snapshot=HostInternal::GetSessionSnapshot(*session);
     if(!snapshot)return fail(QStringLiteral("没有数据状态快照"));
     const auto loadRecord=m_dataEvidence.runtime->records.GetRecord(m_dataEvidence.loadOperationId);
     if(loadRecord.isEmpty() || !loadRecord.value(QStringLiteral("isTerminal")).toBool())
@@ -5330,7 +5331,7 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
     const auto activationTarget=activationAdmission.value(QStringLiteral("target")).toString();
     if(activationTarget.isEmpty())
         return fail(QStringLiteral("本次 Activate 没有真实 target"));
-    if(snapshot->load.status!=DataLoadStatus::Active)
+    if(snapshot->load.status!=DataInternal::LoadStatus::Active)
         return fail(QStringLiteral("加载/激活未到 Active（status=%1）").arg(static_cast<int>(snapshot->load.status)));
     if(!GetDataRevisionRefValid(snapshot->load.activeRevision))
         return fail(QStringLiteral("没有有效激活修订"));
@@ -8841,7 +8842,7 @@ void TestWindow::OnCloseRetryTick()
                   << " inFlight=" << (m_closeAttemptInFlight ? 1 : 0) << '\n';
     if (!m_closeTimedOut && IsCloseTimedOut()) { HandleCloseTimeout(); return; }
     // 兜底泵送 Host 侧滞留的 owner 停止项；正常关闭路径不产生该项。
-    (void)VtkAppHostSession::SendPendingStops();
+    (void)HostInternal::HostSessionAccess::DrainPendingStops();
     AttemptClose();
     if (m_closeSettled) {
         if (m_closeTimedOut) QCoreApplication::exit(1);
@@ -13244,8 +13245,8 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto aRevisionAfter=GetRefText(aDescAfter->dataRevision);
     const auto aBindingAfter=aDescAfter->bindingRevision;
     const auto aDatasetAfter=QString::fromStdString(aDescAfter->metadata.identity.datasetId);
-    const auto aSnapshot=aSessionAfter->GetStateSnapshot();
-    const bool aLoadActive=aSnapshot&&aSnapshot->load.status==DataLoadStatus::Active
+    const auto aSnapshot=HostInternal::GetSessionSnapshot(*aSessionAfter);
+    const bool aLoadActive=aSnapshot&&aSnapshot->load.status==DataInternal::LoadStatus::Active
         &&GetRefText(aSnapshot->load.activeRevision)==aRevisionBefore
         &&aSnapshot->load.activeBindingRevision==aBindingBefore;
     const bool runtimeSame=(m_activeRuntime==runtimeA);
@@ -21345,7 +21346,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         }
         QueueObserve();
     };
-    runtime.pump.onViewRendered = [this, &runtime](const HostViewRenderResult& rendered) {
+    runtime.pump.onViewRendered = [this, &runtime](const HostInternal::ViewRenderResult& rendered) {
         const auto session = runtime.runtime.GetSession();
         const auto state = session ? session->GetRenderViewState({rendered.viewId}) : std::optional<HostRenderViewState>{};
         // Whole-frame wall time; not a per-view measurement and never summed

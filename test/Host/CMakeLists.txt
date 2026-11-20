@@ -76,7 +76,7 @@ SetTestRuntime(Host.RoiSource mvvcvtk_host_runtime_tests)
 # 工具不读取专用数据环境变量；缺必需参数、RAW 不存在/尺寸不符或审计失败时输出 [FAIL] 并返回 1，成功返回 0。
 # 不注册为缺数据即跳过的常规 CTest，运行时须显式提供真实数据。
 add_executable(host_load_audit HostLoadAudit.cpp)
-target_link_libraries(host_load_audit PRIVATE MVVCVTK::Host ${MVVCVTK_VTK_TARGETS} VTK::IOImage Psapi dxgi)
+target_link_libraries(host_load_audit PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host ${MVVCVTK_VTK_TARGETS} VTK::IOImage Psapi dxgi)
 SetTargetDefaults(host_load_audit)
 set_target_properties(host_load_audit PROPERTIES
     OUTPUT_NAME HostLoadAudit PROJECT_LABEL HostLoadAudit FOLDER "MVVCVTK/test/Automation")
@@ -104,7 +104,7 @@ vtk_module_autoinit(TARGETS mvvcvtk_robust_range_parity_probe MODULES ${MVVCVTK_
 
 # 不补 vtk_module_autoinit，验证 Host 静态库的最小消费路径。
 add_executable(host_unload_tests HostUnloadTests.cpp)
-target_link_libraries(host_unload_tests PRIVATE MVVCVTK::Host MVVCVTK::FeatureSPI)
+target_link_libraries(host_unload_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::FeatureSPI)
 SetTargetDefaults(host_unload_tests)
 set_target_properties(host_unload_tests PROPERTIES
     PROJECT_LABEL HostUnloadTests FOLDER "MVVCVTK/test/Automation")

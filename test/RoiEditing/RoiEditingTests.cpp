@@ -1,4 +1,5 @@
 #include "Geometry/RoiEvaluator.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "../VtkTestDiagnostics.h"
 #include "../DataGraph/RoiArchiveTestReader.h"
 #include "../ControlledTaskGate.h"
@@ -1627,7 +1628,7 @@ void TestHostEditing(const char* sample)
     // 60 秒沿用 RoiIntegrationTests 的实际 Host 加载/完成保护，非取消响应门限。
     const auto pump=[&](const std::function<bool()>& done){
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(60);
-        while(!done() && std::chrono::steady_clock::now()<deadline){(void)session.SendUpdates();std::this_thread::yield();}
+        while(!done() && std::chrono::steady_clock::now()<deadline){(void)HostInternal::UpdateFrame(session);std::this_thread::yield();}
         Require(done(),"actual Host work did not converge");
     };
     bool loaded=false;HostResult loadResult;
@@ -1754,10 +1755,10 @@ void TestHostEditing(const char* sample)
         pump([&]{const auto effect=editor->GetVolumeEffectStateForTests();
             if(effect.isFailed)throw std::runtime_error("actual Host volume failed");
             if(effect.isReady && effect.renderedRevision)return true;
-            (void)session.SendRender({{"main"}});return false;});
+            (void)HostInternal::RenderFrame(session, {{"main"}, 0.001});return false;});
         const auto shown=session.GetRoiDescriptor(saved.roi->revision);Require(shown && shown->metadata.presentation && shown->metadata.presentation->volumeEnabled,"actual Host volume metadata missing");
         presentation.presentation->volumeEnabled=false;presentation.presentation->boundary=RoiBoundaryDisplay::Default;Require(editor->SendRequest(presentation).error==RoiError::None,"actual Host volume disable failed");
-        (void)session.SendUpdates();Require(!editor->GetVolumeEffectStateForTests().hasState,"actual Host disabled volume still holds its effect slot");
+        (void)HostInternal::UpdateFrame(session);Require(!editor->GetVolumeEffectStateForTests().hasState,"actual Host disabled volume still holds its effect slot");
     }
     if(!sample){
         auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);

@@ -18,7 +18,7 @@
 #include "Data/DataManager.h"
 #include "Interaction/ViewContextFactory.h"
 #include "Render/Internal/RenderWorkBudget.h"
-#include "Render/Contracts/SharedUploadContext.h"
+#include "Host/Internal/SharedUploadContext.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include <vtkGenericOpenGLRenderWindow.h>
@@ -3665,7 +3665,7 @@ int GetInteractionPeelingSnapshotFailCount()
     return failureCount;
 }
 
-class UploadFenceProbe final : public SharedUploadContext::Fence {
+class UploadFenceProbe final : public HostInternal::SharedUploadContext::Fence {
 public:
     bool IsSignaled() const override { return signaled; }
     bool Wait(int timeoutMs) override
@@ -3678,7 +3678,7 @@ public:
     int lastTimeoutMs = -1;
 };
 
-class UploadContextProbe final : public SharedUploadContext {
+class UploadContextProbe final : public HostInternal::SharedUploadContext {
 public:
     bool IsAvailable() const override { return available && !stopped; }
     bool Start() override { return available && !stopped; }
@@ -4095,7 +4095,7 @@ int GetSharedUploadTopologyFailCount()
     const bool isRebuilt = isBuilt && views.Build(
         core, { makeView("shared-upload-topology-rebuilt") });
     const bool isRejectedAfterBuild = !views.SetSharedUploadContexts(
-        std::map<std::string, std::shared_ptr<SharedUploadContext>>{});
+        std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>>{});
     const bool isStoppedOnce = provider->stops == 1;
     return GetCaseResult(isInjected && isBuilt && isRebuilt
             && isStoppedOnce && isRejectedAfterBuild,

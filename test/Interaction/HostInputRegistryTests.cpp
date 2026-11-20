@@ -294,7 +294,6 @@ void StartSemanticCaptureCase(int& failureCount)
     current.display = { "primary", "feature.semantic", "parts", { { 1, 2 }, 1 },
         { "feature.semantic", 3, 4 } };
     current.objectId = "part-a";
-    current.sceneEpoch = 5;
     current.resultRevision = 6;
     int pickCount = 0;
     std::vector<HostSemanticTarget> captured;
@@ -617,7 +616,6 @@ HostSemanticTarget BuildGuardTarget()
     target.display = { "primary", "feature.semantic", "parts",
         { { 1, 2 }, 1 }, { "feature.semantic", 3, 4 } };
     target.objectId = "part-a";
-    target.sceneEpoch = 5;
     target.resultRevision = 6;
     return target;
 }

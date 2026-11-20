@@ -1,5 +1,6 @@
 // 测试用途：公开 ROI 来源查询（A′）：只读、缺失返回 Unknown、手动来源映射与结构 ABI 基线。
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Data/DataPayloads.h"
 
 #include <chrono>
@@ -58,7 +59,7 @@ int GetRoiSourceFailCount()
             }).status != HostAdmissionStatus::Accepted) return Fail("load accepted");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (!isLoaded && std::chrono::steady_clock::now() < deadline) {
-            host.SendUpdates();
+            HostInternal::UpdateFrame(host);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (!isLoaded || !isSucceeded) return Fail("load completes");

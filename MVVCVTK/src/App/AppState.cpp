@@ -984,7 +984,7 @@ bool SharedInteractionState::SetTransformFrameCommit() noexcept
             m_impl->ClearTransformEdit(candidate.boundary);
     }
     // 提交帧之后 modelToWorld 才成为 committed；刷新不能在本帧末尾直接广播，
-    // 否则调用方紧随的 SendRender 会先看到未消费的 dirty 而 Deferred。
+    // 否则调用方紧随的宿主帧绘制 会先看到未消费的 dirty 而 Deferred。
     // 改由宿主在下一帧 collect 之前 ConsumeTransformRefresh() 发出：
     // 策略仍会在下一帧用新快照重建 actor，最终画面不变。
     return true;

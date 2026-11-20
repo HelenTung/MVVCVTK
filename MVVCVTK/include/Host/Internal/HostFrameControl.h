@@ -4,7 +4,6 @@
 #include <string>
 #include <vector>
 
-// Source-only frame status/result storage; public result types are removed in B5.
 namespace HostInternal {
 
 enum class UpdateStatus : std::uint8_t { Completed, Deferred, Failed, Stopped };
@@ -28,9 +27,9 @@ struct RenderResult final {
     std::vector<ViewRenderResult> views;
 };
 
-// Source-only render request; desiredUpdateRate is host policy (30.0 per the
-// user L3 D-20 decision) and never enters a public header.
+// VTK 时间预算率由宿主管理。
 struct RenderRequest final {
+    // 精确 ID 集合；空集合不绘制，未知或重复 ID 整批拒绝。
     std::vector<std::string> viewIds;
     double desiredUpdateRate = 30.0;
 };

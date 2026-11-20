@@ -1,4 +1,5 @@
 #include "../DataGraph/RoiArchiveTestReader.h"
+#include "Host/Internal/HostSessionAccess.h"
 // 测试用途：真实公共 ROI 读取驱动大父三角形内的局部选择，核对面积、来源与无盖面语义。
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
@@ -76,7 +77,7 @@ void GapSavedParent(){
     HostSessionConfig config;config.renderViews={view};config.driveMode=HostDriveMode::HostDriven;config.onWorkAvailable=[]{};VtkAppHostSession session(config);struct Stop{VtkAppHostSession& s;~Stop(){s.Stop();}}stop{session};
     auto probe=std::make_shared<Probe>();GapHostConfig gapConfig;gapConfig.keys.switchOverlay.keySym="g";gapConfig.keys.exit.keySym="Escape";gapConfig.inputViews.viewIds={"primary"};gapConfig.defaultStart.targetViews.viewIds={"primary"};gapConfig.defaultStart.surface.isoMode=GapIsoMode::AbsoluteValue;gapConfig.defaultStart.surface.absoluteIsoValue=50;gapConfig.defaultStart.surface.backgroundMean=0;gapConfig.defaultStart.surface.materialMean=100;
     auto gap=std::make_shared<GapHostFeature>(gapConfig);Require(session.BuildSession() && session.AttachFeature(probe) && session.AttachFeature(gap),"gap host fixture failed");
-    auto pump=[&](const std::function<bool()>& done){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);while(!done() && std::chrono::steady_clock::now()<until){session.SendUpdates();std::this_thread::sleep_for(std::chrono::milliseconds(1));}Require(done(),"gap callback timed out");};
+    auto pump=[&](const std::function<bool()>& done){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);while(!done() && std::chrono::steady_clock::now()<until){HostInternal::UpdateFrame(session);std::this_thread::sleep_for(std::chrono::milliseconds(1));}Require(done(),"gap callback timed out");};
     HostReloadRequest load;load.geometry.dimensions={24,24,24};load.geometry.spacing={1,1,1};load.metadata.source.kind=ImageSourceKind::Memory;load.metadata.source.uri="memory://gap-saved-parent";load.metadata.identity.datasetId="gap-saved-parent";load.voxels.resize(24*24*24);
     for(int z=0;z<24;++z)for(int y=0;y<24;++y)for(int x=0;x<24;++x){const bool solid=x>=3 && x<=20 && y>=3 && y<=20 && z>=3 && z<=20;const bool cavity=(x-12)*(x-12)+(y-12)*(y-12)+(z-12)*(z-12)<=9;load.voxels[x+24*(y+24*z)]=solid&&!cavity?100.F:0.F;}
     bool loaded=false;HostResult loadResult;Require(session.SendRequest(std::move(load),[&](HostResult r){loadResult=r;loaded=true;}).status==HostAdmissionStatus::Accepted,"gap source refused");pump([&]{return loaded;});Require(loadResult.isSucceeded,"gap source failed");

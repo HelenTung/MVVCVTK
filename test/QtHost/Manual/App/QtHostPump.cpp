@@ -1,5 +1,6 @@
 // 测试用途：为 Qt 功能测试合并工作通知，在所属线程推进更新并按需绘制可见视图。
 #include "QtHostPump.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Support/JsonInput.h"
 #include "Support/QtOwnerTaskQueue.h"
 #include <QCoreApplication>
@@ -102,7 +103,7 @@ void QtHostPump::SendUpdates()
     const bool isTimingOn = GetInteractionTimingOn();
     const std::uint64_t updateStartUs = isTimingOn ? GetSteadyNowUs() : 0;
     QElapsedTimer clock; clock.start();
-    const auto update = session->SendUpdates();
+    const auto update = HostInternal::UpdateFrame(*session);
     if (onTiming) onTiming("Host.Update", clock.nsecsElapsed());
     if (isTimingOn) {
         const std::uint64_t updateEndUs = GetSteadyNowUs();
@@ -123,7 +124,7 @@ void QtHostPump::SendUpdates()
                   << " interacting=" << interactingMask << '\n';
     }
     ++m_updateCount;
-    if (update.status == HostUpdateStatus::Failed) {
+    if (update.status == HostInternal::UpdateStatus::Failed) {
         ++m_updateFailures; ++m_pendingUpdateFailures;
         QJsonArray views; QString first; bool different = false;
         for (const auto& view : session->GetRenderViewStates()) {
@@ -137,7 +138,7 @@ void QtHostPump::SendUpdates()
             m_failureSamples.append(sample);
         }
         if (m_pendingUpdateFailures == 1 && onError) onError(different ? "Host 更新失败：视图输入版本尚未一致，等待后续工作事件。" : "Host 更新失败；诊断已记录，等待后续工作或窗口事件。");
-    } else if (update.status == HostUpdateStatus::Completed && m_pendingUpdateFailures) {
+    } else if (update.status == HostInternal::UpdateStatus::Completed && m_pendingUpdateFailures) {
         if (onError) onError(QString("Host 更新已恢复；此前连续 %1 次未提交，诊断保留在测试记录中。").arg(m_pendingUpdateFailures));
         m_pendingUpdateFailures = 0;
     }
@@ -177,8 +178,7 @@ void QtHostPump::SendRender()
     // 永远赶在阶段提交之后、画面长时间不刷新。正常帧不额外收口，避免每帧重复做
     // 一次可能很重的 SendUpdates（整卷交互开始时可到数百毫秒）。
     if (m_isRenderDeferred) SendUpdates();
-    HostRenderRequest request;
-    request.desiredUpdateRate = 30.0;
+    HostInternal::RenderRequest request;
     for (const auto& id : m_pending) if (getVisible && getVisible(id)) request.viewIds.push_back(id);
     if (request.viewIds.empty()) return;
     if(onPhaseStarting)onPhaseStarting("Host.Render");
@@ -186,7 +186,7 @@ void QtHostPump::SendRender()
     static std::uint64_t s_lastFrameEndUs = 0;
     const std::uint64_t frameStartUs = isTimingOn ? GetSteadyNowUs() : 0;
     QElapsedTimer clock; clock.start();
-    const auto result = session->SendRender(request);
+    const auto result = HostInternal::RenderFrame(*session, request);
     const auto renderDurationUs = static_cast<std::uint64_t>(clock.nsecsElapsed() / 1000);
     m_lastRenderDurationUs = renderDurationUs;
     if (onTiming) onTiming("Host.Render", clock.nsecsElapsed());
@@ -203,7 +203,7 @@ void QtHostPump::SendRender()
         s_lastFrameEndUs = frameEndUs;
     }
     ++m_renderCount;
-    m_isRenderDeferred = result.status == HostRenderStatus::Deferred;
+    m_isRenderDeferred = result.status == HostInternal::RenderStatus::Deferred;
     // 交互期不排下一帧间隔；静止期从绘制返回时刻重新计 33 ms，避免长帧后连续无间隔重绘。
     m_nextFrame = std::chrono::steady_clock::now()
         + (isViewInteracting ? std::chrono::milliseconds(0) : std::chrono::milliseconds(33));
@@ -211,14 +211,14 @@ void QtHostPump::SendRender()
     // One frame-level metric; per-view duplication would multiply the same
     // wall time by the number of visible views.
     if (onTiming && std::any_of(result.views.begin(), result.views.end(),
-            [](const auto& view) { return view.status == HostRenderStatus::Rendered; }))
+            [](const auto& view) { return view.status == HostInternal::RenderStatus::Rendered; }))
         onTiming("Render.frame", static_cast<qint64>(renderDurationUs) * 1000);
     for (const auto& view : result.views) {
-        if (view.status == HostRenderStatus::Rendered && onViewRendered) onViewRendered(view);
-        wasRendered = wasRendered || view.status == HostRenderStatus::Rendered;
-        if (view.status == HostRenderStatus::Rendered || view.status == HostRenderStatus::Unchanged)
+        if (view.status == HostInternal::RenderStatus::Rendered && onViewRendered) onViewRendered(view);
+        wasRendered = wasRendered || view.status == HostInternal::RenderStatus::Rendered;
+        if (view.status == HostInternal::RenderStatus::Rendered || view.status == HostInternal::RenderStatus::Unchanged)
             m_pending.erase(view.viewId);
-        else if (view.status == HostRenderStatus::Failed && onError) onError("视图绘制失败：" + QString::fromStdString(view.viewId) + "，保留绘制需求等待后续事件。");
+        else if (view.status == HostInternal::RenderStatus::Failed && onError) onError("视图绘制失败：" + QString::fromStdString(view.viewId) + "，保留绘制需求等待后续事件。");
     }
     // GPU effect 在绘制结束后才可提交；由本次真实绘制事件安排一次 owner 更新，空闲不续约。
     if (wasRendered && m_queueUpdates) m_queueUpdates();

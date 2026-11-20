@@ -347,10 +347,10 @@ struct Fixture final {
         host->frames = std::make_shared<HostFrameCoordinator>(1, std::move(callbacks));
         host->getDisplayTarget = [this](const auto& view, const auto& role) -> std::optional<HostSemanticTarget> {
             const auto scene = runtime.GetSceneState(0);
-            if (!scene || scene->sceneEpoch == 0 || scene->id != view) return {};
-            for (const auto& display : scene->displays)
+            if (!scene || scene->sceneEpoch == 0 || scene->scene.id != view) return {};
+            for (const auto& display : scene->scene.displays)
                 if (display.featureId == surfaceFeatureId && display.localId == role)
-                    return HostSemanticTarget{display, {}, scene->sceneEpoch, 0};
+                    return HostSemanticTarget{display, {}, 0};
             return {};
         };
         SurfaceDeterminationConfig config; config.maxWorkingBytes = 128U * 1024U * 1024U;
@@ -438,7 +438,7 @@ struct Fixture final {
     bool GetObjectCommitted(DataRevisionRef mesh, std::uint64_t requestId) const
     {
         const auto state = runtime.GetSceneState(0);
-        return state && std::any_of(state->displays.begin(), state->displays.end(), [&](const auto& display) {
+        return state && std::any_of(state->scene.displays.begin(), state->scene.displays.end(), [&](const auto& display) {
             return display.localId == "surface-object" && display.data == mesh && display.operation.requestId == requestId;
         });
     }
@@ -452,7 +452,7 @@ void TestObjectRetirement(Checks& checks, bool protectWithReader)
     const auto first = fixture.feature->GetSurfaceSnapshot();
     Require(first && first->objects && !first->objects->empty(), "formal generation must have an object");
     const auto scene = fixture.runtime.GetSceneState(0);
-    Require(scene && std::any_of(scene->displays.begin(), scene->displays.end(), [&](const auto& display) {
+    Require(scene && std::any_of(scene->scene.displays.begin(), scene->scene.displays.end(), [&](const auto& display) {
         return display.localId == "surface" && display.data == first->meshRevision;
     }), "control: first formal mesh must actually commit");
     const auto objectScope = fixture.GetScope(first->dataRevision);

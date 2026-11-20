@@ -1,5 +1,6 @@
 // 测试用途：通过视图页面测试显示模式、质量、阈值、游标与视图重置。
 #include "ModuleFactories.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Support/UiText.h"
 #include "Support/ParameterEditor.h"
 #include <QPointer>
@@ -47,7 +48,7 @@ std::vector<HostRenderViewState> GetScope(ModulePanel* panel, const QString& sco
 {
     std::vector<HostRenderViewState> result;
     for (const auto& view : panel->GetSession()->GetRenderViewStates())
-        if (scope == "all" || (scope == "slices" && QString::fromStdString(view.id).startsWith("slice-")) || view.id == scope.toStdString()) result.push_back(view);
+        if (scope == "all" || (scope == "slices" && QString::fromStdString(view.scene.id).startsWith("slice-")) || view.id == scope.toStdString()) result.push_back(view);
     return result;
 }
 QJsonValue GetVisibility(const std::vector<HostRenderViewState>& views, std::uint32_t bit)
@@ -269,8 +270,8 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
     }, TestPolicy::View);
     panel->AttachAction("State", {}, [panel](auto id, const auto&) {
         QJsonArray views;
-        for (const auto& view : panel->GetSession()->GetSceneViewStates())
-            views.append(QJsonObject{{"viewId", QString::fromStdString(view.id)},
+        for (const auto& view : HostInternal::GetFrameScenes(*panel->GetSession()))
+            views.append(QJsonObject{{"viewId", QString::fromStdString(view.scene.id)},
                 {"sceneEpoch", QString::number(view.sceneEpoch)}, {"renderedEpoch", QString::number(view.renderedEpoch)}});
         panel->SetComplete(id, "Observed", {{"views", views}});
     }, TestPolicy::Read);

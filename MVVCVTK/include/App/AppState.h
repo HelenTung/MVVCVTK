@@ -133,7 +133,7 @@ public:
     bool GetTransformFrameValid() const;
     bool SetTransformFrameCommit() noexcept;
     // 提交帧只登记一次待刷新；由宿主在下一帧 collect 之前消费并广播 Transform。
-    // 在提交帧末尾直接广播会让调用方紧随的 SendRender 先看到未消费的 dirty。
+    // 在提交帧末尾直接广播会让调用方紧随的宿主帧绘制 先看到未消费的 dirty。
     bool ConsumeTransformRefresh();
     bool HasTransformRefreshPending() const;
     bool ClearTransformFrame() noexcept;

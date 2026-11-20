@@ -191,7 +191,7 @@ public:
         // 该单元端口在 SendSceneDelta 中同步采用描述；真实帧时序由交错测试覆盖。
         for (const auto& display : lastDelta.displays)
             if (display.viewId == view && display.localId == localId)
-                return HostSemanticTarget{display, {}, 1, 0};
+                return HostSemanticTarget{display, {}, 0};
         return {};
     }
 

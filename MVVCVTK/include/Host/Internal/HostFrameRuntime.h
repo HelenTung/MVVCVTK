@@ -1,5 +1,7 @@
 #pragma once
 #include "Host/HostFrameCoordinator.h"
+#include "Host/Internal/HostFrameTracking.h"
+#include "Host/Internal/HostFrameControl.h"
 #include "Host/Internal/FeatureViewLease.h"
 #include "Host/Internal/HostRenderViewRuntime.h"
 #include <functional>
@@ -22,8 +24,8 @@ public:
     bool GetIsBusy() const noexcept { return m_executionDepth != 0; }
     void Clear() noexcept;
     void SetViewUnavailable(std::size_t index) noexcept;
-    std::optional<HostSceneViewState> GetSceneState(std::size_t index) const;
-    std::vector<HostSceneViewState> GetSceneStates() const;
+    std::optional<HostInternal::FrameSceneState> GetSceneState(std::size_t index) const;
+    std::vector<HostInternal::FrameSceneState> GetSceneStates() const;
     bool SetFrameGeneration(std::uint64_t sessionGeneration);
     bool SetFrameIntents(
         const std::vector<HostFrameIntent>& intents);
@@ -32,16 +34,9 @@ public:
     HostFrameStageStatus BuildFrameStage(std::uint64_t nextEpoch);
     void SetFrameCommit(std::uint64_t epoch) noexcept;
     bool SendFrameRender(std::uint64_t epoch);
-    HostRenderResult SendFrameRender(const HostRenderRequest& request,
+    HostInternal::RenderResult SendFrameRender(const HostInternal::RenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
-    // Last per-view render duration measured by the frame pass; 0 if the view
-    // was not attempted in the latest frame.
-    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const
-    {
-        const auto found = m_lastRenderDurationUs.find(viewId);
-        return found == m_lastRenderDurationUs.end() ? 0 : found->second;
-    }
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -64,7 +59,7 @@ private:
         std::uint64_t epoch = 0;
         DataGraphSnapshot graph;
         std::shared_ptr<const SceneBindings> bindings;
-        std::vector<HostSceneViewState> sceneStates;
+        std::vector<HostInternal::FrameSceneState> sceneStates;
         std::vector<std::size_t> renderOrder;
         std::vector<bool> renderNeeded;
         std::vector<std::size_t> dirtyIndices;
@@ -88,9 +83,8 @@ private:
     std::shared_ptr<const TrustedDataReadPort> m_dataRead;
     DataGraphSnapshot m_sceneGraph;
     std::shared_ptr<const SceneBindings> m_sceneBindings;
-    std::vector<HostSceneViewState> m_sceneStates;
+    std::vector<HostInternal::FrameSceneState> m_sceneStates;
     std::vector<std::size_t> m_renderOrder;
-    std::map<std::string, std::uint64_t> m_lastRenderDurationUs;
     std::uint64_t m_sessionGeneration = 0;
     std::uint64_t m_committedEpoch = 0;
 };

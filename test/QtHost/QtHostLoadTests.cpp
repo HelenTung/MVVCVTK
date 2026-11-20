@@ -1,5 +1,6 @@
 // 测试用途：验证宿主数据加载、提交协调、路由、源切换和加载失败处理。
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 
 #include "App/AppState.h"
@@ -18,15 +19,6 @@
 #include "Host/Internal/HostSessionAccess.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Interaction/InteractionPorts.h"
-
-
-namespace {
-std::optional<HostInternal::StateSnapshot> GetInternalSnapshot(VtkAppHostSession& session)
-{
-    auto* access = HostInternal::GetHostSessionAccess(session);
-    return access ? access->GetInternalSnapshot() : std::nullopt;
-}
-}
 
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
@@ -160,7 +152,7 @@ std::uint64_t GetCommittedEpoch(
     HostViewRuntimeRegistry& views)
 {
     std::uint64_t epoch = 0;
-    for (const auto& state : views.GetSceneViewStates()) {
+    for (const auto& state : views.GetFrameScenes()) {
         epoch = (std::max)(epoch, state.sceneEpoch);
     }
     return epoch;
@@ -251,28 +243,28 @@ bool SetPrimaryBaseline(HostCoreServices& core)
 bool SendSceneReady(HostViewRuntimeRegistry& views,
     const DataRevisionRef& input, std::uint64_t& epoch, DataBindingRevision expectedBinding = 0)
 {
-    const auto previous = views.GetSceneViewStates();
+    const auto previous = views.GetFrameScenes();
     const auto oldEpoch = previous.empty() ? 0 : previous.front().sceneEpoch;
-    const auto oldBinding = previous.empty() || !previous.front().presentation
-        ? 0 : previous.front().presentation->bindingRevision;
+    const auto oldBinding = previous.empty() || !previous.front().scene.presentation
+        ? 0 : previous.front().scene.presentation->bindingRevision;
     const auto started = std::chrono::steady_clock::now();
     for (int poll = 0; poll < 1000; ++poll) {
         if (!SendFrame(views, epoch)) return false;
-        const auto scenes = views.GetSceneViewStates();
+        const auto scenes = views.GetFrameScenes();
         if (expectedBinding != 0) {
             // 缓存索引可在worker等待额外帧；提交前保持旧一致场景，
             // 提交时两视图必须原子切到目标代次，不能出现混epoch/混binding。
             const bool isConsistent = scenes.size() == 2
-                && scenes.front().presentation
+                && scenes.front().scene.presentation
                 && std::all_of(scenes.begin(), scenes.end(), [&](const auto& scene) {
-                    return scene.presentation && scene.presentation->dataRevision == input
+                    return scene.scene.presentation && scene.scene.presentation->dataRevision == input
                         && scene.sceneEpoch == scenes.front().sceneEpoch
-                        && scene.presentation->bindingRevision == scenes.front().presentation->bindingRevision;
+                        && scene.scene.presentation->bindingRevision == scenes.front().scene.presentation->bindingRevision;
                 });
-            if (!isConsistent || (scenes.front().presentation->bindingRevision != expectedBinding
+            if (!isConsistent || (scenes.front().scene.presentation->bindingRevision != expectedBinding
                 && (scenes.front().sceneEpoch != oldEpoch
-                    || scenes.front().presentation->bindingRevision != oldBinding))
-                || (scenes.front().presentation->bindingRevision == expectedBinding
+                    || scenes.front().scene.presentation->bindingRevision != oldBinding))
+                || (scenes.front().scene.presentation->bindingRevision == expectedBinding
                     && expectedBinding != oldBinding && scenes.front().sceneEpoch <= oldEpoch)) {
                 std::cerr << "Scene binding wait observed a mixed or unexpected frame; poll=" << poll << '\n';
                 return false;
@@ -281,8 +273,8 @@ bool SendSceneReady(HostViewRuntimeRegistry& views,
         if (!views.GetFrameRenderPending() && epoch != 0
             && scenes.size() == 2
             && std::all_of(scenes.begin(), scenes.end(), [&](const auto& scene) {
-                return scene.presentation && scene.presentation->dataRevision == input
-                    && (expectedBinding == 0 || scene.presentation->bindingRevision == expectedBinding);
+                return scene.scene.presentation && scene.scene.presentation->dataRevision == input
+                    && (expectedBinding == 0 || scene.scene.presentation->bindingRevision == expectedBinding);
             })) {
             if (expectedBinding != 0)
                 std::cout << "SCENE_BIND_READY polls=" << poll + 1 << " elapsed_ms="
@@ -520,11 +512,11 @@ bool GetStateAttachmentValid()
     HostSessionConfig config;
     config.renderViews = GetLoadViews();
     VtkAppHostSession session(config);
-    if (GetInternalSnapshot(session) || !session.BuildSession()) return false;
+    if (HostInternal::GetSessionSnapshot(session) || !session.BuildSession()) return false;
     auto first = std::make_shared<StateFeature>();
     if (!session.AttachFeature(first)) return false;
-    const auto initial = GetInternalSnapshot(session);
-    const auto repeated = GetInternalSnapshot(session);
+    const auto initial = HostInternal::GetSessionSnapshot(session);
+    const auto repeated = HostInternal::GetSessionSnapshot(session);
     if (!initial || !repeated || initial->operations.size() != 1
         || first->tickCount != 0 || initial->graphCommitId != repeated->graphCommitId
         || initial->operations.front().stateRevision != repeated->operations.front().stateRevision) return false;
@@ -537,15 +529,15 @@ bool GetStateAttachmentValid()
         || retiredPort->SetViewStatus({ "load-primary" }, "retired")
         || retiredPort->SendOwnerComplete([] {})) return false;
     second->operation.operation.requestId = 0;
-    if (GetInternalSnapshot(session)) return false;
+    if (HostInternal::GetSessionSnapshot(session)) return false;
     second->operation.operation.requestId = 1;
     second->operation.outputs.push_back({ { 123, 124 }, 1 });
-    if (GetInternalSnapshot(session)) return false;
+    if (HostInternal::GetSessionSnapshot(session)) return false;
     second->operation.outputs.clear();
-    const auto current = GetInternalSnapshot(session);
+    const auto current = HostInternal::GetSessionSnapshot(session);
     return current && current->operations.size() == 1
         && current->operations.front().operation.attachmentId == second->host->GetAttachmentId()
-        && session.DetachFeature(*second) && session.Stop() && !GetInternalSnapshot(session);
+        && session.DetachFeature(*second) && session.Stop() && !HostInternal::GetSessionSnapshot(session);
 }
 
 bool GetExplicitSceneInputsValid()
@@ -728,21 +720,21 @@ bool GetSceneBindingValid()
     if (rejected != HostFrameStageStatus::Deferred
         || GetCommittedEpoch(views) != epoch) return false;
     const auto deferred = views.SendFrameRender({{"load-primary", "load-aux"}, .001}, [] { return true; });
-    if (deferred.status != HostRenderStatus::Deferred || deferred.views.size() != 2
+    if (deferred.status != HostInternal::RenderStatus::Deferred || deferred.views.size() != 2
         || !std::all_of(deferred.views.begin(), deferred.views.end(), [epoch](const auto& view) {
-            return view.status == HostRenderStatus::Deferred && view.sceneEpoch == epoch;
+            return view.status == HostInternal::RenderStatus::Deferred && view.sceneEpoch == epoch;
         })) return false;
-    for (const auto& scene : views.GetSceneViewStates()) {
-        if (scene.sceneEpoch != epoch || !scene.presentation
-            || scene.presentation->bindingRevision != original->binding->revision) return false;
+    for (const auto& scene : views.GetFrameScenes()) {
+        if (scene.sceneEpoch != epoch || !scene.scene.presentation
+            || scene.scene.presentation->bindingRevision != original->binding->revision) return false;
     }
 
     if (!SendSceneReady(views, original->data->self, epoch, ready.bindingRevision)
         || views.GetFrameRenderPending()) return false;
-    const auto scenes = views.GetSceneViewStates();
-    return scenes.size() == 2 && scenes[0].presentation && scenes[1].presentation
-        && scenes[0].presentation->bindingRevision == ready.bindingRevision
-        && scenes[1].presentation->bindingRevision == ready.bindingRevision
+    const auto scenes = views.GetFrameScenes();
+    return scenes.size() == 2 && scenes[0].scene.presentation && scenes[1].scene.presentation
+        && scenes[0].scene.presentation->bindingRevision == ready.bindingRevision
+        && scenes[1].scene.presentation->bindingRevision == ready.bindingRevision
         && scenes[0].sceneEpoch == scenes[1].sceneEpoch
         && views.StopLease();
 }
@@ -2534,10 +2526,10 @@ bool GetHostResultValid()
     const auto* endpoint = session.GetPrimaryEndpoint();
     if (!endpoint || !endpoint->interactor) return false;
     endpoint->interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "load-primary";
-    if (!session.AttachTimer(timer) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) return false;
     const auto sendTimer = [&]() {
         int timerId = GetTestTimerId(endpoint->interactor);
         if (timerId == 0) return false;

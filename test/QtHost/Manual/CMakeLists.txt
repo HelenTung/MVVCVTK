@@ -22,7 +22,7 @@ target_include_directories(qt_feature_test_support PUBLIC "$<BUILD_INTERFACE:${C
 target_include_directories(qt_feature_test_support PRIVATE "${PROJECT_SOURCE_DIR}/MVVCVTK/src")
 target_link_libraries(qt_feature_test_support PUBLIC MVVCVTK::Host MVVCVTK::FeatureSPI
     Qt5::Core Qt5::Gui Qt5::Widgets Qt5::OpenGL VTK::GUISupportQt ${MVVCVTK_VTK_TARGETS})
-target_link_libraries(qt_feature_test_support PRIVATE MVVCVTKInternal::FeatureSupport)
+target_link_libraries(qt_feature_test_support PRIVATE mvvcvtk_host_test_internal MVVCVTKInternal::FeatureSupport)
 # C2-3a 后 TestWindow.cpp 的对象节数超过 MSVC 默认 /bigobj 上限；该支持库必须显式开启。
 if(MSVC)
     target_compile_options(qt_feature_test_support PRIVATE /bigobj)

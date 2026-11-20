@@ -167,8 +167,6 @@ HostSceneViewState HostRenderViewRuntime::BuildSceneViewState(
     state.id = config.id;
     state.role = config.role;
     state.isAvailable = isAvailable;
-    state.sceneEpoch = appliedEpoch;
-    state.renderedEpoch = renderedEpoch;
     if (!isAvailable || !app.view) return state;
 
     const auto appState = app.view->GetViewState();

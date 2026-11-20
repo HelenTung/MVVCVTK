@@ -1,4 +1,5 @@
 #include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "ThicknessInputFingerprint.h"
 #include "Host/WallThicknessHostFeature.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
@@ -301,7 +302,7 @@ void TestSession(Acceptance c, bool useRoi = false)
         }
         while (!ready() && std::chrono::steady_clock::now() < deadline)
         {
-            session.SendUpdates();
+            HostInternal::UpdateFrame(session);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         Require(ready(), "Public entry completion deadline exceeded.");
@@ -616,7 +617,7 @@ void TestSession(Acceptance c, bool useRoi = false)
     }
     Require(result->statistics.coverage >= c.minCoverage, "Reference minimum coverage failed.");
     Require(completed->isDisplayReady, "Wall four-view display failed.");
-    session.SendUpdates();
+    HostInternal::UpdateFrame(session);
     ThicknessRequest selected;
     selected = ThicknessSampleRequest{};
     std::get<ThicknessSampleRequest>(selected).resultRevision = completed->result;
@@ -635,9 +636,9 @@ void TestSession(Acceptance c, bool useRoi = false)
     Require((session.SendRequest(std::move(cursor), [&](HostResult hostResultOk) { const bool ok = hostResultOk.isSucceeded; positioned = ok; }).status == HostAdmissionStatus::Accepted),
             "Cursor request rejected.");
     wait([&] { return positioned; });
-    session.SendUpdates();
-    Require(session.SendRender({display.targetViews.viewIds, 0.001}).status ==
-                HostRenderStatus::Rendered,
+    HostInternal::UpdateFrame(session);
+    Require(HostInternal::RenderFrame(session, {display.targetViews.viewIds, 0.001}).status ==
+                HostInternal::RenderStatus::Rendered,
             "Actual OpenGL render failed.");
     const auto before = wall->GetResult(completed->result)->samples;
     const auto nodesBefore = wall->GetResult(completed->result)->nodes;

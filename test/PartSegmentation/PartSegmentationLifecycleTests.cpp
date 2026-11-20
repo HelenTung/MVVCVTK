@@ -1653,7 +1653,6 @@ int GetPartCaptureLifecycleFailCount()
         displayTarget.display.featureId = "part-segmentation";
         displayTarget.display.localId = "parts";
         displayTarget.display.data = test.feature->GetState().labelMap;
-        displayTarget.sceneEpoch = 1;
         test.host->displayTarget = std::move(displayTarget);
         test.host->isSemanticTargetValid = true;
         return true;
@@ -1846,7 +1845,6 @@ int GetPartLifecycleFailCount()
             displayTarget.display.featureId = "part-segmentation";
             displayTarget.display.localId = "parts";
             displayTarget.display.data = test.feature->GetState().labelMap;
-            displayTarget.sceneEpoch = 1;
             test.host->displayTarget = displayTarget;
             test.host->isSemanticTargetValid = true;
             InteractionEvent click;

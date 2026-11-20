@@ -1,4 +1,5 @@
 #include "Host/HostCommandRouter.h"
+#include "Host/Internal/HostLoadActivationRequest.h"
 #include "Host/Internal/HostViewTransaction.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Platform/Path.h"
@@ -123,7 +124,7 @@ bool HostCommandRouter::Impl::Dispatch(
         return sendSync(false);
     };
 
-    if (const auto* value = dynamic_cast<const HostLoadActivationRequest*>(&request)) {
+    if (const auto* value = dynamic_cast<const HostInternal::HostLoadActivationRequest*>(&request)) {
         const auto route = GetDataRoute(HostViewTarget{});
         const auto data = route ? route->data.lock() : nullptr;
         return data && data->StartDataActivation(value->dataRevision, value->expectedBindingRevision,

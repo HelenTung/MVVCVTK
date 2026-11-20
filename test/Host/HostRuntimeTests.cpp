@@ -1,5 +1,7 @@
 // 测试用途：验证宿主运行时的视图上下文、帧租约、渲染更新与完成通知。
 #include "Host/Internal/HostFrameRuntime.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "Host/Internal/FeatureViewLease.h"
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/Internal/PartCaptureGuard.h"
@@ -160,7 +162,7 @@ bool GetFailedFrameWakeValid()
             || f.updates[1]->notifications != 0) return false;
     }
     const auto deferred = f.frames.SendFrameRender({{"0"}, .001}, [] { return true; });
-    if (deferred.status != HostRenderStatus::Deferred || f.contexts[0]->renderCount != 0) return false;
+    if (deferred.status != HostInternal::RenderStatus::Deferred || f.contexts[0]->renderCount != 0) return false;
     // 模拟异步产品完成的新事件；恢复领取保留需求并提交，无需周期重试。
     f.contexts[1]->hasCamera = true;
     (void)f.updates[1]->SetRenderNeeded();
@@ -224,7 +226,7 @@ bool GetInputTransitionBarrierValid(const bool changesData,
     if (coordinator.SendUpdates() != HostFrameCoordinator::FlushStatus::Completed
         || coordinator.GetCommittedEpoch() != 1) return false;
     const auto previous = f.frames.GetSceneStates();
-    if (previous.size() != 2 || !previous[0].presentation || !previous[1].presentation) return false;
+    if (previous.size() != 2 || !previous[0].scene.presentation || !previous[1].scene.presentation) return false;
 
     // 图绑定已经成功，显示候选完成顺序仍可不同；场景必须保留完整旧帧。
     const DataRevisionRef target = changesData
@@ -256,8 +258,8 @@ bool GetInputTransitionBarrierValid(const bool changesData,
         const auto scenes = f.frames.GetSceneStates();
         if (scenes.size() != 2) return false;
         for (const auto& scene : scenes) {
-            if (!scene.presentation || scene.presentation->dataRevision != target
-                || scene.presentation->bindingRevision != binding) return std::nullopt;
+            if (!scene.scene.presentation || scene.scene.presentation->dataRevision != target
+                || scene.scene.presentation->bindingRevision != binding) return std::nullopt;
         }
         return true;
     }, [&](bool succeeded) { ++completions; completed = succeeded; })) return false;
@@ -272,13 +274,13 @@ bool GetInputTransitionBarrierValid(const bool changesData,
             && appliedIntents.size() == 1 && appliedIntents[0].delta.requestId == 77,
             "deferral lost dirty, pending render, intent or completion boundary")) return false;
         for (const auto& scene : scenes) {
-            if (!check(scene.sceneEpoch == 1 && scene.presentation
-                && scene.presentation->dataRevision == original->data->self
-                && scene.presentation->bindingRevision == original->binding->revision,
+            if (!check(scene.sceneEpoch == 1 && scene.scene.presentation
+                && scene.scene.presentation->dataRevision == original->data->self
+                && scene.scene.presentation->bindingRevision == original->binding->revision,
                 "deferred stage exposed a partial scene")) return false;
         }
         const auto render = f.frames.SendFrameRender({{"0", "1"}, .001}, [] { return true; });
-        if (!check(render.status == HostRenderStatus::Deferred
+        if (!check(render.status == HostInternal::RenderStatus::Deferred
             && f.contexts[0]->renderCount == 0 && f.contexts[1]->renderCount == 0,
             "mixed state reached a draw")) return false;
     }
@@ -346,9 +348,9 @@ bool GetInputTransitionBarrierValid(const bool changesData,
         && !f.views[0].GetRenderNeeded() && !f.views[1].GetRenderNeeded(),
         "new work did not commit the complete group exactly once")) return false;
     for (const auto& scene : f.frames.GetSceneStates()) {
-        if (!check(scene.sceneEpoch == 2 && scene.presentation
-            && scene.presentation->dataRevision == target
-            && scene.presentation->bindingRevision == binding,
+        if (!check(scene.sceneEpoch == 2 && scene.scene.presentation
+            && scene.scene.presentation->dataRevision == target
+            && scene.scene.presentation->bindingRevision == binding,
             "recovered scene has the wrong input")) return false;
     }
     return check(f.frames.SendFrameRender(2)
@@ -356,8 +358,8 @@ bool GetInputTransitionBarrierValid(const bool changesData,
         && f.contexts[0]->renderCount == 1 && f.contexts[1]->renderCount == 1
         && coordinator.SendUpdates() == HostFrameCoordinator::FlushStatus::Completed
         && coordinator.GetCommittedEpoch() == 2 && completions == 1
-        && previous[0].presentation->dataRevision == original->data->self
-        && previous[0].presentation->bindingRevision == original->binding->revision,
+        && previous[0].scene.presentation->dataRevision == original->data->self
+        && previous[0].scene.presentation->bindingRevision == original->binding->revision,
         "recovery changed the old snapshot or repeated commit/completion");
 }
 bool GetRenderRetryValid()
@@ -387,8 +389,8 @@ bool GetStoppedStageValid()
     f.frames.SetFrameCommit(1);
     if (!f.frames.SendFrameRender(1)) return false;
     const auto states = f.frames.GetSceneStates();
-    const bool isStopped = !states[0].isAvailable && !states[0].presentation
-        && !states[0].camera && f.contexts[0]->renderCount == 0
+    const bool isStopped = !states[0].scene.isAvailable && !states[0].scene.presentation
+        && !states[0].scene.camera && f.contexts[0]->renderCount == 0
         && f.contexts[1]->renderCount == 1;
     (void)f.lease->StopLease();
     return isStopped && !f.frames.CollectFrameUpdates();
@@ -412,12 +414,12 @@ bool GetProjectionReuseValid()
     if (f.frames.BuildFrameStage(2) != HostFrameStageStatus::Ready || f.featureReadCount != 2) return false;
     f.frames.SetFrameCommit(2);
     const auto state = f.frames.GetSceneState(1);
-    if (!state || !state->camera || !state->presentation || state->sceneEpoch != 2
-        || state->camera->position != f.contexts[1]->camera.position
-        || !state->presentation->isAxesVisible || !state->presentation->isInteracting
-        || state->presentation->cursorWorld != view->state.cursorWorld
-        || state->presentation->scalarRange != view->state.scalarRange
-        || state->presentation->volumeTransferFunction.colorNodes.size() != 2) return false;
+    if (!state || !state->scene.camera || !state->scene.presentation || state->sceneEpoch != 2
+        || state->scene.camera->position != f.contexts[1]->camera.position
+        || !state->scene.presentation->isAxesVisible || !state->scene.presentation->isInteracting
+        || state->scene.presentation->cursorWorld != view->state.cursorWorld
+        || state->scene.presentation->scalarRange != view->state.scalarRange
+        || state->scene.presentation->volumeTransferFunction.colorNodes.size() != 2) return false;
     if (!f.frames.SendFrameRender(2)) return false;
     f.updates[0]->SetRenderNeeded();
     f.contexts[1]->hasCamera = false;
@@ -645,8 +647,8 @@ bool GetAutoIsoRequestValid()
     if (!check(f.ports[0].app.view->GetViewState().isoThreshold == autoState.isoThreshold,
         "repeated isoAuto resolves to the same shared automatic value")) return false;
     const auto autoScene = f.frames.GetSceneState(0);
-    if (!check(autoScene && autoScene->presentation
-        && autoScene->presentation->isoThreshold == autoState.isoThreshold,
+    if (!check(autoScene && autoScene->scene.presentation
+        && autoScene->scene.presentation->isoThreshold == autoState.isoThreshold,
         "isoAuto result is published to the Host presentation")) return false;
 
     HostViewSetRequest manual;
@@ -809,9 +811,9 @@ bool GetInvalidAutoIsoRangeValid(const HostRenderMode mode)
     const auto scenes = f.frames.GetSceneStates();
     for (std::size_t index = 0; index < scenes.size(); ++index) {
         if (!check(scenes[index].sceneEpoch == previous[index].sceneEpoch
-            && scenes[index].presentation && previous[index].presentation
-            && scenes[index].presentation->dataRevision == previous[index].presentation->dataRevision
-            && scenes[index].presentation->bindingRevision == previous[index].presentation->bindingRevision,
+            && scenes[index].scene.presentation && previous[index].scene.presentation
+            && scenes[index].scene.presentation->dataRevision == previous[index].scene.presentation->dataRevision
+            && scenes[index].scene.presentation->bindingRevision == previous[index].scene.presentation->bindingRevision,
             "range failure changed the committed scene")) return false;
     }
     (void)f.coordinator->SendUpdates();
@@ -882,14 +884,14 @@ bool GetRealCandidateFailureValid(const RenderProductStatus terminal, const bool
     const auto scenes = f.frames.GetSceneStates();
     for (std::size_t index = 0; index < scenes.size(); ++index) {
         if (!check(scenes[index].sceneEpoch == previous[index].sceneEpoch
-            && scenes[index].presentation && previous[index].presentation
-            && scenes[index].presentation->dataRevision == previous[index].presentation->dataRevision
-            && scenes[index].presentation->bindingRevision == previous[index].presentation->bindingRevision,
+            && scenes[index].scene.presentation && previous[index].scene.presentation
+            && scenes[index].scene.presentation->dataRevision == previous[index].scene.presentation->dataRevision
+            && scenes[index].scene.presentation->bindingRevision == previous[index].scene.presentation->bindingRevision,
             "terminal candidate changed the committed scene")) return false;
     }
     // 混批时连显式绘制也必须暂缓；一致的旧帧仍允许调用方单独重绘。
     if (hasReadyPeer && !check(f.frames.SendFrameRender({{"0", "1", "2"}, .001},
-        [] { return true; }).status == HostRenderStatus::Deferred, "mixed candidate allowed an explicit draw")) return false;
+        [] { return true; }).status == HostInternal::RenderStatus::Deferred, "mixed candidate allowed an explicit draw")) return false;
     if (!check(std::all_of(f.contexts.begin(), f.contexts.end(), [](const auto& context) { return context->renderCount == 0; }),
         "terminal candidate allowed a draw")) return false;
     // 无关图提交不使同一输入上的失败消失。
@@ -938,8 +940,8 @@ bool GetRealCandidateFailureValid(const RenderProductStatus terminal, const bool
         && completions == 1 && recoveredCompletions == 1 && recovered,
         "new input did not recover exactly once")) return false;
     for (const auto& scene : f.frames.GetSceneStates()) {
-        if (!check(scene.presentation && scene.presentation->dataRevision == restored->data->self
-            && scene.presentation->bindingRevision == restored->binding->revision,
+        if (!check(scene.scene.presentation && scene.scene.presentation->dataRevision == restored->data->self
+            && scene.scene.presentation->bindingRevision == restored->binding->revision,
             "recovery used an old data or binding revision")) return false;
     }
     return check(f.Stop(), "real App workers did not stop");
@@ -985,10 +987,10 @@ bool GetRealCandidateRetryValid(const RenderProductStatus terminal, const bool r
         if (scenes.size() != previous.size() || f.coordinator->GetCommittedEpoch() != epoch) return false;
         for (std::size_t index = 0; index < scenes.size(); ++index)
             if (scenes[index].sceneEpoch != previous[index].sceneEpoch
-                || scenes[index].presentationRevision != previous[index].presentationRevision
-                || !scenes[index].presentation || !previous[index].presentation
-                || scenes[index].presentation->dataRevision != previous[index].presentation->dataRevision
-                || scenes[index].presentation->bindingRevision != previous[index].presentation->bindingRevision) return false;
+                || scenes[index].scene.presentationRevision != previous[index].scene.presentationRevision
+                || !scenes[index].scene.presentation || !previous[index].scene.presentation
+                || scenes[index].scene.presentation->dataRevision != previous[index].scene.presentation->dataRevision
+                || scenes[index].scene.presentation->bindingRevision != previous[index].scene.presentation->bindingRevision) return false;
         return true;
     };
     if (!check(f.coordinator->SendUpdates() == HostFrameCoordinator::FlushStatus::Failed
@@ -1025,8 +1027,8 @@ bool GetRealCandidateRetryValid(const RenderProductStatus terminal, const bool r
         return false;
     }
     for (const auto& scene : f.frames.GetSceneStates())
-        if (!check(scene.presentation && scene.presentation->dataRevision == selected->data->self
-            && scene.presentation->bindingRevision == selected->binding->revision,
+        if (!check(scene.scene.presentation && scene.scene.presentation->dataRevision == selected->data->self
+            && scene.scene.presentation->bindingRevision == selected->binding->revision,
             "retry changed the primary input identity")) return false;
     return check(std::all_of(f.contexts.begin(), f.contexts.end(), [](const auto& context) {
         return context->renderCount == 0;
@@ -1078,12 +1080,12 @@ bool GetNativeFrameReleaseValid(bool firstFrame, bool explicitTimer=false)
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=endpoint->interactor;
     endpoint->renderWindow->SetOffScreenRendering(1);
     endpoint->renderWindow->SetSize(64,64);
-    if (explicitTimer && !session->AttachTimer({true,{"detach",false,HostRenderViewRole::Primary3D}})) return false;
+    if (explicitTimer && !HostInternal::SetSessionTimer(*session, {true,{"detach",false,HostRenderViewRole::Primary3D}})) return false;
     if (!firstFrame && !session->Start()) {
         std::cerr << "Native release fixture could not start.\n";
         return false;
     }
-    const auto pending=VtkAppHostSession::GetPendingStopCount();
+    const auto pending=HostInternal::HostSessionAccess::GetPendingSessionStopCount();
     int completions=0;
     bool detachedInsideCallback=false;
     if (!feature->context.host->SendOwnerComplete([&] {
@@ -1104,7 +1106,7 @@ bool GetNativeFrameReleaseValid(bool firstFrame, bool explicitTimer=false)
             if (session) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
-    const auto remaining=VtkAppHostSession::GetPendingStopCount();
+    const auto remaining=HostInternal::HostSessionAccess::GetPendingSessionStopCount();
     const bool passed=!session && completions==1 && !detachedInsideCallback && feature->detaches==1
         && remaining==pending;
     if (!passed) std::cerr << "Native release firstFrame=" << firstFrame
@@ -1138,10 +1140,10 @@ bool GetActualDetachPendingFrameValid()
         std::cerr << "Actual detach: session/feature construction\n";
         return false;
     }
-    const auto update = session.SendUpdates();
-    const auto before = session.GetSceneViewStates();
+    const auto update = HostInternal::UpdateFrame(session);
+    const auto before = HostInternal::GetFrameScenes(session);
     const auto saved = feature->context;
-    if (update.status != HostUpdateStatus::Completed || update.renderViewIds.empty()
+    if (update.status != HostInternal::UpdateStatus::Completed || update.renderViewIds.empty()
         || before.size() != 1 || window->draws != 0
         || !saved.host->SendOwnerComplete([&] {
             ++completions;
@@ -1158,11 +1160,11 @@ bool GetActualDetachPendingFrameValid()
             << " completes=" << completions << " revoked=" << wasRevoked << " draws=" << window->draws << '\n';
         return false;
     }
-    const auto after = session.GetSceneViewStates();
+    const auto after = HostInternal::GetFrameScenes(session);
     return after.size() == 1 && after[0].sceneEpoch == before[0].sceneEpoch
-        && after[0].activeFeatureIds == before[0].activeFeatureIds
+        && after[0].scene.activeFeatureIds == before[0].scene.activeFeatureIds
         && !session.DetachFeature(*feature) && completions == 1
-        && session.SendUpdates().status == HostUpdateStatus::Completed
+        && HostInternal::UpdateFrame(session).status == HostInternal::UpdateStatus::Completed
         && window->draws == 0 && session.Stop() && completions == 1;
 }
 
@@ -1206,7 +1208,6 @@ public:
             target.display.viewId = "detach";
             target.display.featureId = m_id;
             target.display.localId = "parts";
-            target.sceneEpoch = 1;
             target.objectId = "part";
             return std::optional<HostSemanticTarget>{ std::move(target) };
         };

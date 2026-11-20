@@ -152,7 +152,7 @@ target_link_libraries(app PRIVATE
 
 `VtkAppHostSession` 通过 `BuildSession` 建立会话，通过 `AttachFeature` / `DetachFeature` 接入和移除业务。外部使用请求、结果、状态快照和受生命周期约束的 endpoint，不取得 Host 私有 AppRuntime 或 Context。
 
-Qt 宿主使用外部事件循环；当前工作台的 `QtHostPump` 使用 `HostDriven` 模式，分别调用 `SendUpdates` 提交更新、`SendRender` 绘制，不调用面向原生 VTK 循环的 `Start()`。Session 构建、Feature 绑定、渲染写入和显式 `Stop` 在 owner thread（所属线程）执行，跨线程任务通过配置的 `sendOwnerTask` 投递。停止失败保留可重试状态，不能当作已停止。
+Qt 宿主使用外部事件循环；当前工作台的 `QtHostPump` 使用 `HostDriven` 模式，分别调用内部的 `HostInternal::UpdateFrame` 提交更新、`HostInternal::RenderFrame` 绘制，不调用面向原生 VTK 循环的 `Start()`。Session 构建、Feature 绑定、渲染写入和显式 `Stop` 在 owner thread（所属线程）执行，跨线程任务通过配置的 `sendOwnerTask` 投递。停止失败保留可重试状态，不能当作已停止。
 
 普通图像读取返回不暴露 VTK 对象身份或可写 scalar 指针的值数据；可信 Feature 通过 SPI 取得受约束的数据与渲染能力。Feature 是同一信任域内的进程内扩展，不是沙箱。接口用法与边界另见[Qt 接入指南](md/report/QtIntegrationGuide.md)和[Feature 开发规范](md/development/FEATURE_DEVELOPMENT.md)，具体行为以当前公开头与源码为准。
 

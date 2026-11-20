@@ -1,5 +1,6 @@
 // 测试用途：验证 Qt、VTK 和孔隙分析在图形会话中的基础集成。
 #include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "Host/GapHostFeature.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
@@ -276,11 +277,11 @@ static int Run(int argc, char* argv[])
             return;
         }
 
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView.viewId = viewId;
-        if (!session->AttachTimer(timer)) {
-            sendExit(false, "AttachTimer");
+        if (!HostInternal::SetSessionTimer(*session, timer)) {
+            sendExit(false, "SetSessionTimer");
             return;
         }
         widget.makeCurrent();

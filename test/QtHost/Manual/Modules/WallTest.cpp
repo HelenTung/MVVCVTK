@@ -1,5 +1,6 @@
 // 测试用途：通过公开 Feature 请求测试壁厚计算、评估、显示、结果激活与采样定位。
 #include "ModuleFactories.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Support/ColorSegmentInput.h"
 #include "Support/ParameterEditor.h"
 #include "Support/RoiSelection.h"
@@ -123,7 +124,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         // Host 写入回调与已提交的场景快照不是同一时钟；退出当前回调栈后推进展示事务。
         if(wallOwner)QMetaObject::invokeMethod(wallOwner,[wallOwner,next]{
             if(!wallOwner)return;
-            if(const auto session=wallOwner->GetSession())(void)session->SendUpdates();
+            if(const auto session=wallOwner->GetSession())(void)HostInternal::UpdateFrame(*session);
             next();
         },Qt::QueuedConnection);
     };
@@ -149,12 +150,12 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
                     std::cerr<<"[Wall] View restore failed action="<<saved->action<<" error="<<static_cast<int>(result.errorCode)
                         <<" message="<<result.message<<" targetMode="<<static_cast<int>(saved->original)
                         <<" source="<<GetRefText(saved->source).toStdString()<<'\n';
-                    if(wallOwner)if(const auto session=wallOwner->GetSession())for(const auto& view:session->GetSceneViewStates())if(view.id=="primary-3d") {
-                        std::cerr<<"[Wall] Restore scene presentationRevision="<<view.presentationRevision<<" sceneEpoch="<<view.sceneEpoch
+                    if(wallOwner)if(const auto session=wallOwner->GetSession())for(const auto& view:HostInternal::GetFrameScenes(*session))if(view.scene.id=="primary-3d") {
+                        std::cerr<<"[Wall] Restore scene presentationRevision="<<view.scene.presentationRevision<<" sceneEpoch="<<view.sceneEpoch
                             <<" renderedEpoch="<<view.renderedEpoch<<" command="<<wallOwner->GetContext().workflow.primaryPresentationCommand
                             <<" expectedCommand="<<saved->presentationCommand;
-                        if(view.presentation)std::cerr<<" mode="<<static_cast<int>(view.presentation->viewMode)
-                            <<" source="<<GetRefText(view.presentation->dataRevision).toStdString();
+                        if(view.scene.presentation)std::cerr<<" mode="<<static_cast<int>(view.scene.presentation->viewMode)
+                            <<" source="<<GetRefText(view.scene.presentation->dataRevision).toStdString();
                         std::cerr<<'\n';
                     }
                 }

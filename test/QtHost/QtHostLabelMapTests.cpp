@@ -1,5 +1,6 @@
 // 测试用途：验证标签图读取、VTK 桥接和宿主标签显示流程。
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 
 #include "Host/HostFeature.h"
@@ -273,10 +274,10 @@ bool GetLabelMapLifecycleValid()
     const auto* endpoint = session.GetPrimaryEndpoint();
     if (!endpoint || !endpoint->interactor) return false;
     endpoint->interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "label-map-primary";
-    if (!session.AttachTimer(timer)
+    if (!HostInternal::SetSessionTimer(session, timer)
         || !session.Start()
         || !Reload(
             session, endpoint->interactor,

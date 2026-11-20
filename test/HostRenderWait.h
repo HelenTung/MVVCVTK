@@ -1,9 +1,10 @@
-// 测试专用：SendRender 的有界等待。
+// 测试专用：RenderFrame 的有界等待。
 // 产品契约允许 Deferred（仍在绘制）和 Unchanged（本次没有 pending render），
-// 测试不能把单次 SendRender 当作同步 Rendered。
+// 测试不能把单次 RenderFrame 当作同步 Rendered。
 #pragma once
 
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
 
 #include <chrono>
 #include <sstream>
@@ -16,19 +17,19 @@ namespace TestHostRenderWait {
 struct Result final {
     bool ok = false;
     bool timedOut = false;
-    HostRenderStatus status = HostRenderStatus::Failed;
+    HostInternal::RenderStatus status = HostInternal::RenderStatus::Failed;
     int attempts = 0;
-    HostRenderResult last;
+    HostInternal::RenderResult last;
 };
 
-inline const char* StatusName(HostRenderStatus status)
+inline const char* StatusName(HostInternal::RenderStatus status)
 {
     switch (status) {
-    case HostRenderStatus::Unchanged: return "Unchanged";
-    case HostRenderStatus::Rendered: return "Rendered";
-    case HostRenderStatus::Deferred: return "Deferred";
-    case HostRenderStatus::Failed: return "Failed";
-    case HostRenderStatus::Stopped: return "Stopped";
+    case HostInternal::RenderStatus::Unchanged: return "Unchanged";
+    case HostInternal::RenderStatus::Rendered: return "Rendered";
+    case HostInternal::RenderStatus::Deferred: return "Deferred";
+    case HostInternal::RenderStatus::Failed: return "Failed";
+    case HostInternal::RenderStatus::Stopped: return "Stopped";
     }
     return "Unknown";
 }
@@ -45,23 +46,23 @@ inline Result Wait(
     Result result;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
-        (void)session.SendUpdates();
-        HostRenderRequest request;
+        (void)HostInternal::UpdateFrame(session);
+        HostInternal::RenderRequest request;
         request.viewIds = viewIds;
         request.desiredUpdateRate = 0.001;
-        result.last = session.SendRender(request);
+        result.last = HostInternal::RenderFrame(session, request);
         ++result.attempts;
         result.status = result.last.status;
-        if (result.status == HostRenderStatus::Rendered) {
+        if (result.status == HostInternal::RenderStatus::Rendered) {
             result.ok = true;
             return result;
         }
-        if (result.status == HostRenderStatus::Unchanged) {
+        if (result.status == HostInternal::RenderStatus::Unchanged) {
             // 必须真正绘制：Unchanged 表示没有 pending/未实际绘制，直接按失败返回。
             return result;
         }
-        if (result.status == HostRenderStatus::Failed
-            || result.status == HostRenderStatus::Stopped) {
+        if (result.status == HostInternal::RenderStatus::Failed
+            || result.status == HostInternal::RenderStatus::Stopped) {
             return result;
         }
         // Deferred：产品仍在绘制/提交，退避后继续泵送。
@@ -74,7 +75,7 @@ inline Result Wait(
 inline std::string Describe(const char* message, const Result& result)
 {
     std::ostringstream detail;
-    if (result.ok && result.status == HostRenderStatus::Rendered) {
+    if (result.ok && result.status == HostInternal::RenderStatus::Rendered) {
         detail << message << " attempts=" << result.attempts;
         return detail.str();
     }

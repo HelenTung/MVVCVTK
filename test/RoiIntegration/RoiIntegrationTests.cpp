@@ -1,4 +1,5 @@
 #include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/CropHostFeature.h"
 #include "Host/ArtifactReductionHostFeature.h"
@@ -34,7 +35,7 @@ void Pump(VtkAppHostSession& session,const std::function<bool()>& done)
 {
     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
     while (!done() && std::chrono::steady_clock::now()<until) {
-        session.SendUpdates(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        HostInternal::UpdateFrame(session); std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Check(done(),"owner 完成回调/工作状态在期限内兑现");
 }

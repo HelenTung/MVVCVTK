@@ -1,5 +1,6 @@
 // 测试用途：普通消费者无 autoinit 创建/绘制，卸载历史卷及当前卷，再次加载。
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/HostFeature.h"
 #include "../HostRenderWait.h"
 #include <vtkRenderWindow.h>
@@ -38,7 +39,7 @@ int main()
             bool done=false,success=false;
             check(host.SendRequest(std::move(request),[&](HostResult result){done=true;success=result.isSucceeded;}).status==HostAdmissionStatus::Accepted,"load accepted");
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
-            while(!done && std::chrono::steady_clock::now()<deadline) { host.SendUpdates(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            while(!done && std::chrono::steady_clock::now()<deadline) { HostInternal::UpdateFrame(host); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
             check(done&&success,"load completes");
             const auto image=host.GetImageDescriptor(); check(bool(image),"loaded descriptor exists");
             check(image->spacing[0]==.153712345678 && image->origin[0]==-100000.003-.153712345678,"layout and VTK preserve double geometry");
@@ -58,7 +59,7 @@ int main()
             HostDataUnloadRequest request; request.dataRevision=ref; bool done=false,success=false;
             const auto admission=host.SendRequest(std::move(request),[&](HostResult result){done=true;success=result.isSucceeded;});
             check(admission.status==HostAdmissionStatus::Accepted,"unload completion admitted");
-            for(int i=0;i<3&&!done;++i)host.SendUpdates();
+            for(int i=0;i<3&&!done;++i)HostInternal::UpdateFrame(host);
             check(done&&success==expected,"unload completion matches transaction");
         };
         unload({first.entityId,first.generation+1},false);
@@ -98,14 +99,14 @@ int main()
         bool spacingDone=false,spacingSucceeded=false;
         check(host.SendRequest(std::move(spacing),[&](HostResult result){spacingDone=true;spacingSucceeded=result.isSucceeded;}).status==HostAdmissionStatus::Accepted,"spacing creates another generation");
         const auto spacingDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
-        while(!spacingDone && std::chrono::steady_clock::now()<spacingDeadline){host.SendUpdates();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+        while(!spacingDone && std::chrono::steady_clock::now()<spacingDeadline){HostInternal::UpdateFrame(host);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         check(spacingDone&&spacingSucceeded,"spacing display preparation completes");
-        host.SendUpdates(); const auto changed=host.GetImageDescriptor(); check(bool(changed),"updated generation exists");
+        HostInternal::UpdateFrame(host); const auto changed=host.GetImageDescriptor(); check(bool(changed),"updated generation exists");
         unload(changed->dataRevision,true);
         check(!host.GetImageDescriptor(second) && !host.GetImageDescriptor(changed->dataRevision)
             && !host.GetImageDescriptor() && host.GetRoiDescriptors().empty()
             && host.GetDataCatalog()->data.empty(),"all dataset generations and their ROI retire without orphan catalog scopes");
-        host.SendUpdates();
+        HostInternal::UpdateFrame(host);
         const auto third=load("third");
         check(bool(host.GetImageDescriptor(third)),"session image after unload and reload");
         waitRendered("session renders after unload and reload");

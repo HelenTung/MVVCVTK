@@ -4,9 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
-// Source-only stop state machine storage. B3 wires this control into
-// VtkAppHostSession::Impl; the public HostStopState stays as a deprecated
-// Phase 1 projection until B5.
+class VtkAppHostSession;
+
 namespace HostInternal {
 
 enum class StopState : std::uint8_t {
@@ -17,6 +16,8 @@ enum class StopState : std::uint8_t {
     Stopping,
     StopPending
 };
+
+StopState GetSessionStopState(const VtkAppHostSession& session) noexcept;
 
 class StopControl final {
 public:

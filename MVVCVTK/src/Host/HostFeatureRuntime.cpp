@@ -853,9 +853,7 @@ public:
             for (const auto& display : scene->displays) {
                 if (display.featureId == m_featureId && display.localId == localId
                     && display.operation.attachmentId == GetAttachmentId()) {
-                    // Deprecated public epoch projection, sourced from the
-                    // internal frame tracking.
-                    return HostSemanticTarget{ display, {}, tracking->sceneEpoch, 0 };
+                    return HostSemanticTarget{ display, {}, 0 };
                 }
             }
             return std::nullopt;
@@ -981,13 +979,14 @@ public:
             const HostSemanticTarget& target)
         {
             if (!lifetime || !lifetime->isActive.load() || target.display.featureId != id
-                || target.sceneEpoch == 0 || target.objectId.empty() || target.resultRevision == 0
+                || target.objectId.empty() || target.resultRevision == 0
                 || target.display.operation.attachmentId != lifetime->id) return false;
             const auto bridge = weakBridge.lock();
             const auto scene = bridge ? bridge->GetSceneViewState(target.display.viewId) : std::nullopt;
             const auto tracking = bridge ? bridge->GetFrameTracking(target.display.viewId) : std::nullopt;
+            // 已提交场景中的显示身份和挂载代次决定目标是否仍可使用。
             return scene && tracking && scene->isAvailable
-                && target.sceneEpoch <= tracking->sceneEpoch
+                && tracking->sceneEpoch != 0
                 && std::find(scene->displays.begin(), scene->displays.end(), target.display)
                     != scene->displays.end();
         }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Host/HostCoreServices.h"
+#include "Host/Internal/HostFrameControl.h"
 #include "Host/HostFeature.h"
 #include "Host/HostFrameCoordinator.h"
 #include "Host/Internal/FeatureDataTransition.h"
@@ -28,7 +29,7 @@ class AppViewPort;
 class FeatureViewService;
 class OverlayService;
 class RenderUpdatePort;
-class SharedUploadContext;
+namespace HostInternal { class SharedUploadContext; }
 
 struct HostDataRoute final {
     std::string id;
@@ -97,7 +98,7 @@ public:
     // 仅供 VtkAppHostSession::BuildSession 在构建前注入；viewId 取
     // HostRenderViewConfig::id。构建开始后调用无效。
     bool SetSharedUploadContexts(
-        std::map<std::string, std::shared_ptr<SharedUploadContext>> contexts);
+        std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>> contexts);
 
     // 返回目标视图的独立业务状态快照；调用方不获得 runtime/service 所有权。
     std::optional<HostRenderViewState> GetViewState(
@@ -109,6 +110,8 @@ public:
         const HostViewTarget& target);
     // 按 topology 顺序返回全部 View；不可用项不读取 App 或 VTK 状态。
     std::vector<HostSceneViewState> GetSceneViewStates() const;
+    std::optional<HostInternal::FrameSceneState> GetFrameScene(const HostViewTarget& target) const;
+    std::vector<HostInternal::FrameSceneState> GetFrameScenes() const;
     // Source-only B3 (D-01) frame identity for exact view; the public scene
     // snapshot stays as the deprecated Phase 1 projection.
     std::optional<HostInternal::FrameTracking> GetFrameTracking(
@@ -161,11 +164,10 @@ public:
     HostFrameStageStatus BuildFrameStage(std::uint64_t nextEpoch);
     void SetFrameCommit(std::uint64_t epoch) noexcept;
     bool SendFrameRender(std::uint64_t epoch);
-    HostRenderResult SendFrameRender(const HostRenderRequest& request,
+    HostInternal::RenderResult SendFrameRender(const HostInternal::RenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
     // Source-only last-frame duration for the internal result projection.
-    std::uint64_t GetLastRenderDurationUs(const std::string& viewId) const;
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
