@@ -4162,8 +4162,9 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
     if (m_spec.id != "gap" || !m_panel) return;
     const auto session = m_panel->GetSession();
     const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-    if (!descriptor || !(descriptor->scalarRange[1] > descriptor->scalarRange[0])) return;
-    const double low = descriptor->scalarRange[0], high = descriptor->scalarRange[1];
+    const auto range = descriptor ? m_panel->GetGapScalarRange(*descriptor) : std::nullopt;
+    if (!range) return;
+    const auto [low, high] = *range;
     const auto find = [this](const QString& id) -> FieldWidgets* {
         for (auto& widgets : m_fields) if (widgets.fieldId == id) return &widgets;
         return nullptr;
@@ -4172,8 +4173,9 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
     auto* absolute = find("gap-absolute");
     auto* sliderField = find("gap-threshold-slider");
     if (!ratio || !ratio->text || !absolute || !absolute->text) return;
-    if (readback && (ratio->text->hasFocus() || ratio->text->isModified()
-        || absolute->text->hasFocus() || absolute->text->isModified())) return;
+    // Readback only overwrites the derived field, and leaves an in-progress edit there alone.
+    const auto* derived = sourceField == "gap-ratio" ? absolute->text : ratio->text;
+    if (readback && (derived->hasFocus() || derived->isModified())) return;
     QSlider* slider = nullptr;
     if (sliderField && !sliderField->inputs.isEmpty())
         slider = qobject_cast<QSlider*>(sliderField->inputs.first());
@@ -4184,16 +4186,16 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
         iso = low + valueRatio * (high - low);
         {
             const QSignalBlocker blocker(absolute->text);
-            absolute->text->setText(QString::number(iso, 'g', 6));
+            absolute->text->setText(QString::number(iso, 'g', 16));
         }
         m_gapThresholdMode = "DataRangeRatio";
         if (slider) { const QSignalBlocker blocker(slider); slider->setValue(qBound(0, qRound(valueRatio * 10000.0), 10000)); }
     } else if (sourceField == "gap-absolute") {
         if (!ToNumber(absolute->text->text(), iso)) return;
-        valueRatio = (iso - low) / (high - low);
+        valueRatio = high > low ? (iso - low) / (high - low) : 0.0;
         {
             const QSignalBlocker blocker(ratio->text);
-            ratio->text->setText(QString::number(valueRatio, 'g', 6));
+            ratio->text->setText(QString::number(valueRatio, 'g', 16));
         }
         m_gapThresholdMode = "AbsoluteValue";
         if (slider) { const QSignalBlocker blocker(slider); slider->setValue(qBound(0, qRound(qBound(0.0, valueRatio, 1.0) * 10000.0), 10000)); }
@@ -8281,6 +8283,11 @@ void PrototypePage::ReloadFromPanel(bool preserveDraft)
 {
     if (!m_panel || m_building) return;
     QHash<QString, QJsonObject> drafts;
+    if (m_spec.id == "gap") {
+        const auto start = m_panel->GetActionParameters("Start");
+        m_gapThresholdMode = start["isoMode"].toString("DataRangeRatio");
+        drafts.insert("Start", start);
+    }
     m_building = true;
     for (const auto& group : m_spec.groups) {
         for (const auto& field : group.fields) {
@@ -9043,7 +9050,7 @@ void PrototypePage::Refresh()
         // 目标零件为目录选择器，多选列表也随目录换代刷新；保留当前勾选/选择。
         RefreshPartCatalog();
     }
-    // 孔隙页阈值/均值初值来自当前数据 scalarRange；用户已填写时不覆盖。
+    // 阈值使用 Gap 当前有效域，背景和材料均值沿用原输入默认值。
     if (m_spec.id == "gap") {
         const auto input = m_panel->GetSession() ? m_panel->GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
         if (input && input->scalarRange[1] > input->scalarRange[0]) {
@@ -9059,10 +9066,13 @@ void PrototypePage::Refresh()
                 }
             };
             setIfEmpty("gap-ratio", "0.5");
-            setIfEmpty("gap-absolute", QString::number((low + high) * 0.5, 'g', 6));
+            if (const auto range = m_panel->GetGapScalarRange(*input)) {
+                const auto [gapLow, gapHigh] = *range;
+                setIfEmpty("gap-absolute", QString::number(gapLow + 0.5 * (gapHigh - gapLow), 'g', 16));
+            }
             setIfEmpty("gap-background", QString::number(low, 'g', 6));
             setIfEmpty("gap-material", QString::number(high, 'g', 6));
-            if (m_gapThresholdMode == "DataRangeRatio") SyncGapThreshold("gap-ratio", true);
+            SyncGapThreshold(m_gapThresholdMode == "AbsoluteValue" ? "gap-absolute" : "gap-ratio", true);
         }
         RefreshGapCatalog();
         // 切到“结果与统计”且有正式结果时，自动读取第一页目录（只读动作，不触发计算）。
@@ -9140,6 +9150,10 @@ std::optional<double> PrototypePage::GetAppliedDisplayValue(const QString& key,
 bool PrototypePage::PrepareHostSync(const std::shared_ptr<VtkAppHostSession>& session)
 {
     if (m_building) return false;
+    if (m_spec.id == "gap") {
+        SyncGapThreshold(m_gapThresholdMode == "AbsoluteValue" ? "gap-absolute" : "gap-ratio", true);
+        return true;
+    }
     // 层数/间距/原点/方向余弦与导入几何是控件配置；会话由刷新口传入。
     UpdateSliceGeometry(session);
     UpdateImportGeometry(session);

@@ -2,6 +2,7 @@
 #include "ModulePanel.h"
 #include <iostream>
 #include "Support/ColorLegendEditor.h"
+#include "Support/ReferenceDataSource.h"
 #include "Support/UiText.h"
 #include "Support/ActionPolicy.h"
 #include "Support/SceneNodes.h"
@@ -39,7 +40,6 @@
 #include <QStyle>
 #include <QApplication>
 #include <QScreen>
-#include <QWindow>
 #include <QClipboard>
 #include <QSplitter>
 #include <QToolButton>
@@ -314,7 +314,7 @@ void ModulePanel::SetFeedback(const QString& text,const char* tone)
     SetCommandHeight();
 }
 QString ModulePanel::GetFeedback() const { return m_feedbackText; }
-ModulePanel::~ModulePanel(){CancelReadTasks();m_readTasks.clear();m_statistics->Cancel();m_grayStatistics->Cancel();delete m_statistics;delete m_grayStatistics;}
+ModulePanel::~ModulePanel(){if(m_colorEditor)m_colorEditor->close();CancelReadTasks();m_readTasks.clear();m_statistics->Cancel();m_grayStatistics->Cancel();delete m_statistics;delete m_grayStatistics;}
 void ModulePanel::StartReadTask(std::uint64_t id, QString status,
     std::function<QJsonObject(const ReadTaskContext&)> work, std::function<void()> onSucceeded, ReadTaskConfig config)
 {
@@ -550,15 +550,12 @@ void ModulePanel::ShowColorEditor(const QPoint& position,const QString& viewId)
                 if(owner->m_colorEditor)owner->m_colorEditor->SetApplied(status+"\n"+text);
                 if(status=="Rejected" || status=="Failed")if(owner->onMessage)owner->onMessage("色标更新失败，保留此前生效配置。"+text);
             });
-        },this);
+        },window());
         m_colorEditor->SetApplied(getColorDescription ? getColorDescription():QString());
         auto* screen = QGuiApplication::screenAt(position);
-        if (!screen) screen = QGuiApplication::primaryScreen();
-        if (screen) {
-            m_colorEditor->winId();
-            m_colorEditor->windowHandle()->setScreen(screen);
-        }
-        const auto place = [&] {
+        if (!screen) screen = window()->screen();
+        // Let Qt own the native tool window and its screen transition.
+        const auto place = [&](const QScreen* screen) {
             if (!screen) { m_colorEditor->move(position); return; }
             const auto available = screen->availableGeometry();
             const auto decorations = m_colorEditor->frameGeometry().size() - m_colorEditor->size();
@@ -571,11 +568,17 @@ void ModulePanel::ShowColorEditor(const QPoint& position,const QString& viewId)
                 qBound(available.top(), position.y(),
                        qMax(available.top(), available.bottom() - frame.height() + 1)));
         };
-        place();
+        place(screen);
         m_colorEditor->show();
-        // Windows may report different frame margins after the tool window is shown.
-        place();
+        // Frame margins and device pixel ratio can change when the tool becomes visible.
+        place(m_colorEditor->screen());
     } catch(const std::exception& e){if(onMessage)onMessage(QString::fromUtf8(e.what()));}
+}
+std::optional<std::array<float, 2>> ModulePanel::GetGapScalarRange(const ImageDescriptor& input) const
+{
+    const auto reference = std::dynamic_pointer_cast<ReferenceDataSource>(
+        m_context.runtime.GetTestFeature("manual.reference-input"));
+    return reference ? reference->ReadGapScalarRange(input.dataRevision) : std::nullopt;
 }
 void ModulePanel::SelectAction(const QString& action)
 {

@@ -32,10 +32,13 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         [panel, feature,runParameters,action,batchNames,batchCounters](auto id, const auto& params) {
             const auto input = panel->GetSession()->GetImageDescriptor();
             if (!input) throw std::invalid_argument("请先选择体数据输入");
+            const auto range = panel->GetGapScalarRange(*input);
+            if (!range) throw std::invalid_argument("孔隙分析的输入没有可用灰度范围");
+            const auto [low, high] = *range;
             GapHostStartParams start;
             start.targetViews = GetAllViews();
             start.surface.isoMode = GetEnum<GapIsoMode>(params, "isoMode", {{"AbsoluteValue", GapIsoMode::AbsoluteValue}, {"DataRangeRatio", GapIsoMode::DataRangeRatio}});
-            start.surface.absoluteIsoValue = GetInputNumber(params, "absoluteIsoValue", GetScalarMidpoint(*input));
+            start.surface.absoluteIsoValue = GetInputNumber(params, "absoluteIsoValue", low + 0.5 * (high - low));
             start.surface.dataRangeRatio = GetNumber(params, "dataRangeRatio");
             start.surface.backgroundMean = static_cast<float>(GetInputNumber(params, "backgroundMean", input->scalarRange[0]));
             start.surface.materialMean = static_cast<float>(GetInputNumber(params, "materialMean", input->scalarRange[1]));
@@ -298,7 +301,10 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         const auto input = panel->GetSession()->GetImageDescriptor();
         if (input) {
             auto* form = panel->GetParameterEditor("Start");
-            form->GetField("absoluteIsoValue")->SetDefaultValue(GetScalarMidpoint(*input));
+            if (const auto range = panel->GetGapScalarRange(*input)) {
+                const auto [low, high] = *range;
+                form->GetField("absoluteIsoValue")->SetDefaultValue(low + 0.5 * (high - low));
+            }
             form->GetField("backgroundMean")->SetDefaultValue(input->scalarRange[0]);
             form->GetField("materialMean")->SetDefaultValue(input->scalarRange[1]);
         }

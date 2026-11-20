@@ -103,13 +103,20 @@ void ModulePanel::RefreshGrayStatistics()
     // 估一遍峰值（会与后端默认值矛盾），只显示后端已应用状态给出的标线。
     m_grayStatistics->SetDerivedGrayMarkers(m_name=="Part" || m_name=="Wall");
     // 灰度直方图横轴取当前输入数据的 scalarRange；看的是输出/历史修订时才回退到样本极值。
-    const bool axisFromInput = GetRefText(source)==GetRefText(input->dataRevision)
-        && std::isfinite(input->scalarRange[0]) && input->scalarRange[1]>input->scalarRange[0];
+    const auto gapRange = m_name == "Gap" ? GetGapScalarRange(*input) : std::nullopt;
+    if (m_name == "Gap" && !gapRange) {
+        m_grayStatistics->SetMessage("灰度分布", "孔隙分析的输入没有可用灰度范围。");
+        return;
+    }
+    const std::array<double, 2> axisRange = gapRange
+        ? std::array<double, 2>{(*gapRange)[0], (*gapRange)[1]} : input->scalarRange;
+    const bool axisFromInput = source == input->dataRevision
+        && std::isfinite(axisRange[0]) && axisRange[1] > axisRange[0];
     m_grayStatistics->StartHistogram(GetRefText(source)+":"+GetRefText(roi)+":"+scope.key,scope.title.isEmpty() ? GetDataRevisionRefValid(roi) ? "正式 ROI 的有效灰度分布" : m_name=="Crop" && m_observed["viewingOutput"].toBool() ? "所看裁剪结果的有效灰度分布" : "当前输入有效域的灰度分布" : scope.title,
         "原始灰度（未自动标定为 HU）","体素数量",[owner,read,source,roi,scope](auto offset){
             if(!owner || owner->m_context.workflow.GetIsClosing())throw std::runtime_error("会话已停止");auto result=read(source,roi,offset,scope.filter);result.description+=" · "+scope.description;return result;
         },
-        axisFromInput ? std::optional<std::array<double,2>>{input->scalarRange} : std::nullopt);
+        axisFromInput ? std::optional<std::array<double,2>>{axisRange} : std::nullopt);
     if(!m_grayStatistics->onInterval) m_grayStatistics->onInterval=[owner](double low,double high) {
         if(!owner)return;
         if(owner->m_name=="Part") owner->SetParameterPatch("Start",{{"threshold",(low+high)*0.5}});
@@ -237,13 +244,13 @@ void ModulePanel::RefreshGrayStatistics()
     if(m_name=="Wall"){const auto p=GetActionParameters("Start");m_grayStatistics->SetMarkers(QJsonArray{QJsonObject{{"label","材料阈值"},{"key","materialThreshold"},{"editable",true},{"value",GetInputNumber(p,"materialThreshold",GetScalarMidpoint(*input))}}});m_grayStatistics->onMarker=[owner](const QString& key,double value){if(owner && !owner->m_context.workflow.GetIsClosing()){owner->SetParameterPatch("Start",{{key,value}});owner->m_grayStatistics->UpdateMarkerValue(key,value);owner->NotifyDraftChanged();}};}
     if(m_name=="Gap"){
         const auto p=GetActionParameters("Start");
-        const double low=input->scalarRange[0],high=input->scalarRange[1];
+        const auto [low, high] = *gapRange;
         const double iso=p["isoMode"]=="AbsoluteValue"
-            ? GetInputNumber(p,"absoluteIsoValue",GetScalarMidpoint(*input))
+            ? GetInputNumber(p,"absoluteIsoValue",low+0.5*(high-low))
             : low+GetInputNumber(p,"dataRangeRatio",0.5)*(high-low);
         m_grayStatistics->SetMarkers(QJsonArray{
-            QJsonObject{{"label","背景"},{"key","backgroundMean"},{"editable",true},{"value",GetInputNumber(p,"backgroundMean",low)}},
-            QJsonObject{{"label","材料"},{"key","materialMean"},{"editable",true},{"value",GetInputNumber(p,"materialMean",high)}},
+            QJsonObject{{"label","背景"},{"key","backgroundMean"},{"editable",true},{"value",GetInputNumber(p,"backgroundMean",input->scalarRange[0])}},
+            QJsonObject{{"label","材料"},{"key","materialMean"},{"editable",true},{"value",GetInputNumber(p,"materialMean",input->scalarRange[1])}},
             QJsonObject{{"label","检出阈值"},{"key","iso"},{"editable",true},{"value",iso}}});
         m_grayStatistics->onMarker=[owner](const QString& key,double value){
             if(!owner || owner->m_context.workflow.GetIsClosing())return;
@@ -252,8 +259,10 @@ void ModulePanel::RefreshGrayStatistics()
             }
             if(key!="iso")return;
             const auto input=owner->GetSession()?owner->GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
-            if(!input)return;const double low=input->scalarRange[0],high=input->scalarRange[1];
-            if(high<=low)return;
+            if (!input) return;
+            const auto range = owner->GetGapScalarRange(*input);
+            if (!range || (*range)[1] <= (*range)[0]) return;
+            const auto [low, high] = *range;
             // 等值线与比例/绝对值是同一阈值：两个字段同时回填，提交口径沿用当前 isoMode。
             owner->SetParameterPatch("Start",{{"dataRangeRatio",(value-low)/(high-low)},{"absoluteIsoValue",value}});
             owner->m_grayStatistics->UpdateMarkerValue(key,value);

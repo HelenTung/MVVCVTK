@@ -1,5 +1,5 @@
 #pragma once
-#include "GapAnalysisTypes.h"
+#include "../include/GapAnalysisTypes.h"
 #include "Data/DataPayloads.h"
 #include <cmath>
 inline const DataTypeId gapParentRecordType{"org.mvvcvtk.gap-analysis.parent-record",1};

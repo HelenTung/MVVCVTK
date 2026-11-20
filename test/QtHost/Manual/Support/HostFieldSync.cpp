@@ -112,7 +112,7 @@ bool HostFieldSync::Refresh(ModulePanel* panel, const QVector<QPointer<Prototype
         if (!page) continue;
         // 映射条目先拷贝为局部值；Prepare 可能触发面板重建。
         const auto bindings = page->GetHostBindings();
-        if (bindings.isEmpty()) continue;
+        if (bindings.isEmpty() && page->GetPageId() != "gap") continue;
         page->PrepareHostSync(session);
         // Prepare 期间页面可能已被销毁，使用前重新检查。
         if (guard.isNull()) continue;

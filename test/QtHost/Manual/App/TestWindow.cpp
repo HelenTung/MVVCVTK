@@ -238,6 +238,8 @@ QPixmap CaptureWindowPixmap(QWidget* widget)
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <atomic>
+#include "Support/ReferenceDataSource.h"
 #include <cstdlib>
 #include <set>
 namespace Manual {
@@ -19965,11 +19967,74 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
     m_automationExitCode = failures ? 1 : 0;
     note(QString("CROP EXIT code=%1").arg(m_automationExitCode));
 }
+namespace {
+class LayeredWindowMessages final {
+public:
+    LayeredWindowMessages()
+    {
+        count = 0;
+        previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& context, const QString& message) {
+            if (message.contains(QStringLiteral("UpdateLayeredWindowIndirect"))) ++count;
+            if (const auto handler = previous.load()) handler(type, context, message);
+            else std::fprintf(stderr, "%s\n", qFormatLogMessage(type, context, message).toLocal8Bit().constData());
+        });
+    }
+    ~LayeredWindowMessages() { qInstallMessageHandler(previous.load()); }
+    static inline std::atomic<int> count{0};
+private:
+    static inline std::atomic<QtMessageHandler> previous{nullptr};
+};
+
+class DockPaintProbe final : public QObject {
+public:
+    using Counts = std::array<int, 3>;
+
+    explicit DockPaintProbe(std::array<QDockWidget*, 3> docks) : m_docks(docks)
+    {
+        qApp->installEventFilter(this);
+    }
+    Counts GetCounts() const { return m_counts; }
+
+    bool PaintedSince(const Counts& before) const
+    {
+        for (std::size_t index = 0; index < before.size(); ++index) {
+            if (m_counts[index] == before[index]) {
+                std::cout << "R2B-P1-02_DOCK_NO_PAINT index=" << index << std::endl;
+                return false;
+            }
+        }
+        return true;
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() == QEvent::Paint) {
+            if (const auto* widget = qobject_cast<QWidget*>(watched)) {
+                for (std::size_t index = 0; index < m_docks.size(); ++index) {
+                    const auto* dock = m_docks[index];
+                    const bool paintsTarget = index == 1 ? widget == dock
+                        : (index == 0 ? qobject_cast<QTreeWidget*>(widget->parentWidget()) != nullptr : true)
+                            && dock->isAncestorOf(widget);
+                    if (paintsTarget) ++m_counts[index];
+                }
+            }
+        }
+        return false;
+    }
+
+private:
+    std::array<QDockWidget*, 3> m_docks;
+    Counts m_counts{};
+};
+}
+
 bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& referencePath)
 {
 #if defined(MANUAL_ALIGNMENT) && defined(MANUAL_SURFACE) && defined(MANUAL_ROI)
     const QDir dir(outputDir);
     if (!GetSession()->GetImageDescriptor()) return false;
+    const LayeredWindowMessages layeredWindowMessages;
     const auto fail = [this, &dir](const char* stage) {
         std::cout << "ALIGNMENT_UI_FAIL stage=" << stage << std::endl;
         ExportJson(dir.absoluteFilePath("alignment-failed-records.json"), GetRecords().GetRecords());
@@ -20008,6 +20073,30 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         return F1F8TriggerMenu(this, tree, findById(id), action, {});
     };
 
+    // The background desktop cannot sample the real display. Record Paint events first,
+    // then capture the target widgets and verify that their rendered contents changed.
+    DockPaintProbe dockPaints({m_objectDock, m_parameterDock, m_grayDock});
+    const auto dockFrames = [&] {
+        return std::array<QImage, 3>{
+            m_objectDock->grab().toImage(),
+            m_parameterDock->grab(QRect(0, 0, qMin(165, m_parameterDock->width()),
+                m_parameterDock->widget()->geometry().top())).toImage(),
+            m_grayDock->grab().toImage()};
+    };
+    const auto changedDocks = [](const auto& before, const auto& after) {
+        bool changed = true;
+        for (std::size_t index = 0; index < before.size(); ++index) {
+            if (before[index].isNull() || after[index].isNull() || before[index] == after[index]) {
+                std::cout << "R2B-P1-02_DOCK_FRAME_UNCHANGED index=" << index << std::endl;
+                changed = false;
+            }
+        }
+        return changed;
+    };
+    std::array<QImage, 3> wallDocks;
+    DockPaintProbe::Counts wallPaints{};
+    bool wallToGapPainted = true;
+
     // Recreate the foreground wrench ROI so the supplied reference keeps the same surface vertex indices.
     const bool externalReference = !referencePath.isEmpty();
     if (!externalReference) {
@@ -20037,7 +20126,10 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         SaveLayout();
         if (!F1F8Wait([&] {
                 QSettings settings(GetLayoutPath(), QSettings::IniFormat);
-                return QJsonDocument::fromJson(settings.value("center/layout").toByteArray()).object()["preset"] == 3;
+                return settings.value("docks/schema").toInt() == 2
+                    && !settings.value("docks/state").toByteArray().isEmpty()
+                    && !settings.value("docks/geometry").toByteArray().isEmpty()
+                    && QJsonDocument::fromJson(settings.value("center/layout").toByteArray()).object()["preset"] == 3;
             }, 3000)) return fail("B6b-13-save-layout");
         SetViewLayout(0);
         RestoreLayout();
@@ -20135,17 +20227,20 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             return fail("B6b-09-busy-and-recovery");
         std::cout << "PASS B6b-09 shared capability and busy reasons" << std::endl;
     }
+    const auto visibleLegendApply = [this] {
+        const auto buttons = findChildren<QPushButton*>("applyColorLegend");
+        const auto visible = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto* button) {
+            return button->isVisible();
+        });
+        return visible == buttons.cend() ? nullptr : *visible;
+    };
     const auto applyLegend = [&](const QString& module, const QString& id, const QString& palette) {
         auto* panel = GetModule(module);
         auto* page = GetPageWidgetForTest(module.toLower());
         if (!panel || !page || !click(page->findChild<QPushButton*>(id))) return false;
         // A closed tool window can still be present until Qt processes DeferredDelete.
-        const auto buttons = panel->findChildren<QPushButton*>("applyColorLegend");
-        const auto visible = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto* button) {
-            return button->isVisible();
-        });
-        if (visible == buttons.cend()) return false;
-        auto* apply = *visible;
+        auto* apply = visibleLegendApply();
+        if (!apply || apply->window()->parentWidget() != this) return false;
         auto* editor = apply->window()->findChild<ParameterEditor*>("colorLegendParameters");
         if (!editor) return false;
         editor->SetPatch({{"palette", palette}});
@@ -20460,6 +20555,12 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         const auto evaluated = terminal(evaluation, "Wall", "SetEvaluation");
         if (evaluated["status"] != "Succeeded" || evaluated["parameters"].toObject()["histogramRange"] != QJsonArray{2, 25})
             return fail("B6b-07-wall-histogram-range");
+        if (!F1F8Wait([&] { return IsGrayHistogramReady(); }, 5000)
+            || !m_parameterDock->windowTitle().contains(QStringLiteral("壁厚")))
+            return fail("R2B-P1-02-wall-docks");
+        F1F8Pump(100);
+        wallDocks = dockFrames();
+        wallPaints = dockPaints.GetCounts();
         if (!applyLegend("Wall", "wall-edit-colors", "Rainbow")) return fail("B6b-08-wall-legend");
         std::cout << "PASS B6b-07 wall histogram range and B6b-08 wall color editor" << std::endl;
 #endif
@@ -20474,6 +20575,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         if (!ratio || !start || !background) return fail("R2-P1-01-gap-controls");
         const auto grayRange = GetSession()->GetImageDescriptor()->scalarRange;
         const double expectedIso = grayRange[0] + 0.15 * (grayRange[1] - grayRange[0]);
+        QString displayedGapResult;
         for (const bool blurFirst : {true, false}) {
             if (!F1F8Wait([&] { return ratio->isVisible() && start->isEnabled(); }, 5000))
                 return fail("R2-P1-01-gap-ready");
@@ -20501,15 +20603,16 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 || params["dataRangeRatio"] != 0.15 || params["backgroundMean"] != (blurFirst ? 1 : 2)
                 || record["result"].toObject()["dataRangeRatio"] != 0.15)
                 return fail("R2-P1-01-gap-request-result");
+            displayedGapResult = record["result"].toObject()["resultSet"].toString();
             std::cout << "PASS R2-P1-01 Gap.Start "
                       << (blurFirst ? "after blur" : "from focused ratio")
                       << " request=0.15 result=0.15 candidate=" << expectedIso << std::endl;
         }
-        auto* screen = QGuiApplication::primaryScreen();
-        if (!screen) return fail("R2-P2-03-screen");
-        const auto available = screen->availableGeometry();
+        auto* edgeScreen = screen();
+        if (!edgeScreen) return fail("R2-P2-03-screen");
+        const auto available = edgeScreen->availableGeometry();
         gap->ShowColorEditor(available.bottomRight(), "primary-3d");
-        auto* edgeApply = gap->findChild<QPushButton*>("applyColorLegend");
+        auto* edgeApply = visibleLegendApply();
         if (!edgeApply || !edgeApply->isVisible()) return fail("R2-P2-03-popup");
         auto* popup = edgeApply->window();
         F1F8Pump(100);
@@ -20521,6 +20624,18 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         if (!click(gapPage->findChild<QAbstractButton*>("gap-tabs-results"))
             || !applyLegend("Gap", "gap-edit-colors", "InverseRainbow")) return fail("B6b-08-gap-legend");
         std::cout << "PASS B6b-08 gap color editor applies palette" << std::endl;
+#if defined(MANUAL_WALL) && defined(MANUAL_PART)
+        if (!F1F8Wait([&] { return IsGrayHistogramReady(); }, 5000)
+            || !m_parameterDock->windowTitle().contains(QStringLiteral("孔隙")))
+            return fail("R2B-P1-02-gap-docks");
+        RefreshObjects();
+        auto* resultNode = findById("published:" + displayedGapResult);
+        if (!resultNode || resultNode->text(0).isEmpty()) return fail("R2B-P1-02-gap-tree-result");
+        for (auto* parent = resultNode->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+        tree->scrollToItem(resultNode, QAbstractItemView::PositionAtCenter);
+        F1F8Pump(100);
+        wallToGapPainted = dockPaints.PaintedSince(wallPaints) && changedDocks(wallDocks, dockFrames());
+#endif
 #endif
         std::cout << "PASS B6b-05 alignment and measurement footer dispatch and guards" << std::endl;
     }
@@ -20603,6 +20718,137 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
     std::cout << "PASS R1B2-P2-01 candidate summary ready and cleared" << std::endl;
 #endif
     ExportJson(dir.absoluteFilePath("alignment-records.json"), GetRecords().GetRecords());
+#ifdef MANUAL_GAP
+    if (!externalReference) {
+        const auto reference = std::dynamic_pointer_cast<ReferenceDataSource>(GetTestFeature("manual.reference-input"));
+        const auto original = GetSession()->GetImageDescriptor();
+        if (!reference || !original) return fail("R2B-P1-01-original");
+        const auto masked = reference->PublishGapMaskedFixture(original->dataRevision);
+        const auto select = [&](DataRevisionRef revision) {
+            if (!GetDataRevisionRefValid(revision)) return false;
+            const auto first = nextRecord();
+            GetModule("Data")->SendAction("UseData", {{"graphRevision", GetRefText(revision)}});
+            const auto status = terminal(first, "Data", "UseData")["status"].toString();
+            if (status != "Succeeded" && status != "SucceededWithDisplayFailure") return false;
+            return F1F8Wait([&] {
+                const auto current = GetSession()->GetImageDescriptor();
+                return current && current->dataRevision == revision;
+            }, 5000);
+        };
+        if (!select(masked)) return fail("R2B-P1-01-adopt");
+        const auto maskedInput = GetSession()->GetImageDescriptor();
+        if (!maskedInput || maskedInput->scalarRange != std::array<double, 2>{-10000, 50000})
+            return fail("R2B-P1-01-fixture-range");
+        ShowPage("gap");
+        auto* gap = GetModule("Gap");
+        auto* page = GetPageWidgetForTest("gap");
+        auto* ratio = page->findChild<QLineEdit*>("gap-ratio");
+        auto* absolute = page->findChild<QLineEdit*>("gap-absolute");
+        auto* start = page->findChild<QPushButton*>("gap-start");
+        auto* background = page->findChild<QLineEdit*>("gap-background");
+        auto* material = page->findChild<QLineEdit*>("gap-material");
+        if (!ratio || !absolute || !start || !background || !material
+            || !click(page->findChild<QAbstractButton*>("gap-tabs-detect")))
+            return fail("R2B-P1-01-fields");
+        const auto edit = [](QLineEdit* field, const QString& text) {
+            field->setFocus();
+            field->selectAll();
+            QTest::keyClicks(field, text);
+        };
+        const auto displayedIso = [&] {
+            gap->RefreshGrayStatistics();
+            for (const auto& item : gap->GetGrayStatisticsWidget()->GetHistogram()["markers"].toArray()) {
+                const auto marker = item.toObject();
+                if (marker["key"] == "iso" && marker["label"] == QStringLiteral("检出阈值"))
+                    return marker["value"].toDouble();
+            }
+            return std::numeric_limits<double>::quiet_NaN();
+        };
+        const auto withinTolerance = [](double actual, double expected) { return std::abs(actual - expected) < 1e-3; };
+        if (!F1F8Wait([&] { return ratio->isVisible() && start->isEnabled(); }, 5000))
+            return fail("R2B-P1-01-ready");
+        gap->SetParameterPatch("Start", {{"isoMode", "DataRangeRatio"}, {"dataRangeRatio", 0.5},
+            {"absoluteIsoValue", QJsonValue()}});
+        page->ReloadFromPanel();
+        if (!withinTolerance(absolute->text().toDouble(), 7209.0) || !withinTolerance(displayedIso(), 7209.0))
+            return fail("R2B-P1-01-masked-default");
+        // Isolate ISO mode conversion from the independently editable DefX means.
+        edit(background, "0");
+        edit(material, "14418");
+        for (const bool ratioMode : {false, true}) {
+            const double expected = ratioMode ? 2162.7 : 2500.125;
+            edit(ratioMode ? ratio : absolute, ratioMode ? QStringLiteral("0.15") : QStringLiteral("2500.125"));
+            background->setFocus();
+            F1F8Pump(100);
+            if (ratio->hasFocus() || absolute->hasFocus() || !withinTolerance(absolute->text().toDouble(), expected)
+                || std::abs(ratio->text().toDouble() - expected / 14418.0) >= 1e-9
+                || !withinTolerance(displayedIso(), expected))
+                return fail("R2B-P1-01-form-and-marker");
+            const auto first = nextRecord();
+            if (!click(start)) return fail("R2B-P1-01-start");
+            const auto record = terminal(first, "Gap", "Start");
+            const auto result = record["result"].toObject();
+            if ((record["status"] != "Succeeded" && record["status"] != "SucceededWithDisplayFailure")
+                || result["source"] != GetRefText(masked) || result["resultSet"].toString().isEmpty()
+                || result["isoMode"] != (ratioMode ? "DataRangeRatio" : "AbsoluteValue"))
+                return fail("R2B-P1-01-gap-result");
+            const auto resolved = reference->ReadGapDetectionIso(GetRef(result["resultSet"]));
+            if (!resolved || !withinTolerance(*resolved, expected)) return fail("R2B-P1-01-defx-iso");
+            std::cout << "PASS R2B-P1-01 mode=" << (ratioMode ? "DataRangeRatio" : "AbsoluteValue")
+                      << " form=" << absolute->text().toStdString()
+                      << " histogram=" << QString::number(displayedIso(), 'g', 16).toStdString()
+                      << " defx=" << QString::number(*resolved, 'g', 16).toStdString() << std::endl;
+        }
+        if (!select(original->dataRevision)) return fail("R2B-P1-01-restore-unmasked");
+        background->setFocus();
+        const double originalIso = original->scalarRange[0] + 0.15 * (original->scalarRange[1] - original->scalarRange[0]);
+        if (!F1F8Wait([&] {
+                return withinTolerance(absolute->text().toDouble(), originalIso)
+                    && withinTolerance(displayedIso(), originalIso);
+            }, 5000)) {
+            std::cout << "R2B-P1-01_UNMASKED form=" << absolute->text().toStdString()
+                      << " ratio=" << ratio->text().toStdString() << " histogram=" << displayedIso()
+                      << " expected=" << originalIso << std::endl;
+            return fail("R2B-P1-01-unmasked-range");
+        }
+        if (!select(masked)) return fail("R2B-P1-02-readopt");
+        SetViewLayout(0);
+        if (!F1F8Wait([&] { return IsGrayHistogramReady(); }, 5000)) return fail("R2B-P1-02-gap-histogram");
+        F1F8Pump(100);
+        const auto gapDocks = dockFrames();
+        const auto gapPaints = dockPaints.GetCounts();
+        ExportJson(dir.absoluteFilePath("alignment-records.json"), GetRecords().GetRecords());
+        const auto datasetKey = m_runtimeKeys.value(m_activeRuntime);
+        if (datasetKey.isEmpty()) return fail("R2B-P1-02-dataset-key");
+        CloseAdoptedDataset(datasetKey, GetRefText(original->dataRevision));
+        if (!F1F8Wait([&] {
+                return m_retiringDatasetKey.isEmpty() && m_runtimeKeys.value(m_activeRuntime) != datasetKey
+                    && !GetSession()->GetImageDescriptor() && ActivePage()
+                    && ActivePage()->GetPageId() == "import";
+            }, 15000)) return fail("R2B-P1-02-close-adopted");
+        F1F8Pump(200);
+        if (!m_parameterDock->windowTitle().contains(QStringLiteral("数据导入"))
+            || !GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"))
+            || !dockPaints.PaintedSince(gapPaints) || !changedDocks(gapDocks, dockFrames()))
+            return fail("R2B-P1-02-closed-docks");
+        for (const auto& id : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"}) {
+            const auto state = GetSession()->GetRenderViewState({id});
+            const auto& views = GetRuntime().views;
+            const auto view = std::find_if(views.cbegin(), views.cend(), [id](const auto& candidate) {
+                return candidate.id == id;
+            });
+            if (!state || GetDataRevisionRefValid(state->dataRevision) || view == views.cend()
+                || !view->widget->isVisible()) return fail("R2B-P1-02-closed-view");
+            const auto frame = view->widget->grabFramebuffer();
+            if (frame.width() < 8 || frame.height() < 8 || !IsNearlyUniform(frame))
+                return fail("R2B-P1-02-closed-view-frame");
+        }
+        std::cout << "PASS R2B-P1-02 restored layout, dock paints and widget frames, four cleared viewports" << std::endl;
+    }
+#endif
+    if (!wallToGapPainted) return fail("R2B-P1-02-wall-to-gap-dock-frames");
+    std::cout << "R2B-P1-02 UpdateLayeredWindowIndirect errors=" << LayeredWindowMessages::count << std::endl;
+    if (LayeredWindowMessages::count != 0) return fail("R2B-P1-02-layered-window-errors");
     std::cout << "ALIGNMENT_UI_PROBE pass=1 inTree=1 pose=1 report=1 result=" << resultRef.toStdString() << std::endl;
     return true;
 #else

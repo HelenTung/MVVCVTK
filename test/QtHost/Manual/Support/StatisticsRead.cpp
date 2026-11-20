@@ -5,6 +5,7 @@
 #include "JsonInput.h"
 #include <algorithm>
 #include <cstring>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <type_traits>
@@ -23,6 +24,44 @@ double Scalar(const std::uint8_t* bytes,ImageValueType type)
 }
 const RecordColumn* Column(const RecordTablePayload& table,const std::string& name)
 {for(const auto& column:table.GetColumns())if(column.name==name)return &column;return nullptr;}
+}
+std::optional<std::array<float, 2>> ReferenceDataSource::ReadGapScalarRange(DataRevisionRef source)
+{
+    if (!m_data || !GetDataRevisionRefValid(source)) return std::nullopt;
+    if (m_gapRangeSource == source) return m_gapRange;
+
+    const auto data = m_data->GetData(m_data->GetDataGraph(), source);
+    const auto* image = data ? dynamic_cast<const ImageGrid3DPayload*>(data->payload.get()) : nullptr;
+    if (!image || !image->GetValid() || image->GetComponentCount() != 1) return std::nullopt;
+
+    m_gapRangeSource = source;
+    m_gapRange.reset();
+    const auto& mask = image->GetValidityMask();
+    if (!mask) {
+        const auto& range = image->GetScalarRange();
+        const auto low = static_cast<float>(range[0]);
+        const auto high = static_cast<float>(range[1]);
+        if (std::isfinite(low) && std::isfinite(high))
+            m_gapRange = std::array<float, 2>{low, high};
+        return m_gapRange;
+    }
+
+    // Match GapAnalysisService::BuildInputBuffer after conversion to float.
+    // Histogram samples have a stride and can omit the actual extrema.
+    const auto type = image->GetValueType();
+    const auto bytes = GetImageValueBytes(type);
+    const auto* values = image->GetValues()->data();
+    float low = std::numeric_limits<float>::infinity();
+    float high = -low;
+    for (std::size_t index = 0; index < mask->size(); ++index) {
+        if (!(*mask)[index]) continue;
+        const auto value = static_cast<float>(Scalar(values + index * bytes, type));
+        if (!std::isfinite(value)) return std::nullopt;
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    if (low <= high) m_gapRange = std::array<float, 2>{low, high};
+    return m_gapRange;
 }
 std::size_t ReferenceDataSource::GetGraySampleStride(std::size_t total,const std::array<int,3>& dimensions)
 {

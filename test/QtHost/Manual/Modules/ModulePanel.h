@@ -104,6 +104,7 @@ public:
     BusinessStatistics* GetGrayStatisticsWidget() const { return m_grayStatistics; }
     void RefreshStatistics();
     void RefreshGrayStatistics();
+    std::optional<std::array<float, 2>> GetGapScalarRange(const ImageDescriptor& input) const;
     // 直方图“显示 ISO”标线的统一提交点；只有显示页持有对应的 Set 链。
     void ApplyDisplayIso(double value);
     void ShowSources(DataRevisionRef root);

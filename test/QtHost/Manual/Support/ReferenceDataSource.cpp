@@ -7,6 +7,10 @@
 #include <type_traits>
 #include "JsonInput.h"
 #include "Data/DataPayloads.h"
+#ifdef MANUAL_GAP
+#include "../../../../MVVCVTK/features/GapAnalysis/src/GapParentRecord.h"
+#endif
+#include <cstring>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QSaveFile>
@@ -25,6 +29,8 @@ bool ReferenceDataSource::DetachHost()
 {
     // 临时输入派生的测试参考/掩码须由本生产者退休；仍有消费者时保留状态以便重试。
     if (m_data && !m_resultScopes.Clear(*m_data)) return false;
+    m_gapRangeSource = {};
+    m_gapRange.reset();
     m_data.reset(); m_views.reset();
     return true;
 }
@@ -168,6 +174,64 @@ QJsonObject ReferenceDataSource::ReadImageEvidence(DataRevisionRef source, const
     if(compareScalars)result["scalarSha256"]=digest(reinterpret_cast<const char*>(image->GetValues()->data()),image->GetValues()->size());
     return result;
 }
+
+#ifdef MANUAL_GAP
+DataRevisionRef ReferenceDataSource::PublishGapMaskedFixture(DataRevisionRef source)
+{
+    if (!m_data) return {};
+    const auto data = m_data->GetData(m_data->GetDataGraph(), source);
+    const auto* image = data ? dynamic_cast<const ImageGrid3DPayload*>(data->payload.get()) : nullptr;
+    if (!image || image->GetGeometry().dimensions != std::array<int, 3>{64, 64, 64}
+        || image->GetValueType() != ImageValueType::Float32 || image->GetComponentCount() != 1
+        || image->GetValidityMask() || !image->GetValid()) return {};
+
+    // Keep the sphere from the standard UI fixture and put outliers outside its valid domain.
+    const auto& original = *image->GetValues();
+    auto values = std::make_shared<std::vector<std::uint8_t>>(original.data(), original.data() + original.size());
+    auto mask = std::make_shared<std::vector<std::uint8_t>>(values->size() / sizeof(float));
+    for (int z = 0; z < 64; ++z) {
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const double dx = x - 31.5, dy = y - 31.5, dz = z - 31.5;
+                const auto index = x + 64 * (y + 64 * z);
+                (*mask)[index] = dx*dx + dy*dy + dz*dz < 28.0*28.0;
+                float value;
+                std::memcpy(&value, original.data() + index * sizeof(float), sizeof(value));
+                if (value == 2000.0f) {
+                    const float material = 14418.0f;
+                    std::memcpy(values->data() + index * sizeof(float), &material, sizeof(material));
+                }
+            }
+        }
+    }
+    const float outliers[]{-10000.0f, 50000.0f};
+    std::memcpy(values->data(), outliers, sizeof(outliers));
+    const auto payload = std::make_shared<const ImageGrid3DPayload>(image->GetGeometry(),
+        ImageValueType::Float32, 1, values, mask, std::array<double, 2>{outliers[0], outliers[1]},
+        image->GetMetadata());
+    const DataRevisionRef output{m_data->CreateDataEntityId(), 1};
+    DataTransaction transaction;
+    transaction.outputs = {{output.entityId, 0, DataTypes::imageGrid3D, {{"source-volume", source}},
+        payload, DataProvenance{"manual.reference-input", "gap-masked-fixture", "1", {}}}};
+    return m_resultScopes.Commit(*m_data, std::move(transaction)).status == DataCommitStatus::Succeeded
+        ? output : DataRevisionRef{};
+}
+
+std::optional<float> ReferenceDataSource::ReadGapDetectionIso(DataRevisionRef result) const
+{
+    if (!m_data) return std::nullopt;
+    const auto graph = m_data->GetDataGraph();
+    const auto data = m_data->GetData(graph, result);
+    if (!data) return std::nullopt;
+    for (const auto& input : data->inputs) {
+        if (input.role != "parent-detection") continue;
+        const auto parent = m_data->GetData(graph, input.source);
+        const auto* record = parent ? dynamic_cast<const GapParentRecord*>(parent->payload.get()) : nullptr;
+        if (record) return record->parameters.isoValue;
+    }
+    return std::nullopt;
+}
+#endif
 
 QJsonObject ReferenceDataSource::ReadWallInputs(DataRevisionRef labelsRef, DataRevisionRef meshRef) const
 {

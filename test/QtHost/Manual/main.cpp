@@ -264,7 +264,7 @@ void DragInjectAllLayouts(Manual::TestWindow& window)
                               << " vtk=" << vtk->objectName().toStdString() << ":" << vtkRect.x() << "," << vtkRect.y()
                               << "," << vtkRect.width() << "x" << vtkRect.height()
                               << " overlap=" << (overlap.isEmpty() ? 0 : overlap.width() * overlap.height())
-                              << " vtkWinId=" << vtk->winId() << '\n';
+                              << " vtkWinId=" << vtk->internalWinId() << '\n';
                 }
             }
         }

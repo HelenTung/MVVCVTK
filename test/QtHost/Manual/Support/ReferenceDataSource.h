@@ -34,6 +34,11 @@ public:
     std::function<QJsonObject(const ReadTaskContext&)> CreateRoiReadTask(
         DataRevisionRef roi, DataRevisionRef source, const QString& maskPath = {});
     QJsonObject ReadImageEvidence(DataRevisionRef source, const QString& maskPath, bool compareScalars);
+    std::optional<std::array<float, 2>> ReadGapScalarRange(DataRevisionRef source);
+#ifdef MANUAL_GAP
+    DataRevisionRef PublishGapMaskedFixture(DataRevisionRef source);
+    std::optional<float> ReadGapDetectionIso(DataRevisionRef result) const;
+#endif
     QJsonObject ReadWallInputs(DataRevisionRef labels, DataRevisionRef mesh) const;
     std::vector<std::uint64_t> GetRoiVertices(DataRevisionRef roi, DataRevisionRef source, DataRevisionRef mesh) const;
     QJsonObject ReadTransform();
@@ -46,6 +51,8 @@ public:
     std::array<double,3> GetModelWorldPosition(DataRevisionRef source,const std::array<double,3>& model);
 private:
     std::shared_ptr<TrustedDataPort> m_data;
+    DataRevisionRef m_gapRangeSource;
+    std::optional<std::array<float, 2>> m_gapRange;
     FeatureInternal::ResultScopes m_resultScopes;
     std::shared_ptr<FeatureViewDirectory> m_views;
 };
