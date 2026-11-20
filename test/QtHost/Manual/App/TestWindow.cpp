@@ -17840,10 +17840,12 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
                 pump(100);
                 return m_objects->GetSelectionContext().selectedRefs.contains(ref);
             };
-            if (!waitUntil([&] { RefreshObjects(); return treeItem(sphereRef) && treeItem(boxRef); }, 8000)
-                || !pick(sphereRef) || !pick(boxRef, Qt::ControlModifier)
-                || !F1F8TriggerMenu(this, objects, treeItem(boxRef), QStringLiteral("设置为 ROI 输入"), {}))
-                return false;
+            const auto bindInputs = [&](const QString& target) {
+                return waitUntil([&] { RefreshObjects(); return treeItem(sphereRef) && treeItem(target); }, 8000)
+                    && pick(sphereRef) && pick(target, Qt::ControlModifier)
+                    && F1F8TriggerMenu(this, objects, treeItem(target), QStringLiteral("设置为 ROI 输入"), {});
+            };
+            if (!bindInputs(boxRef)) return false;
             const auto inputs = roiPage->GetRoiInputRefs();
             if (inputs.size() != 2 || !inputs.contains(boxRef) || !inputs.contains(sphereRef)) return false;
             const auto named = [&](const QString& name) {
@@ -17852,13 +17854,28 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
                     return QString::fromStdString(roi.metadata.name) == name;
                 });
             };
-            const auto beforeUnion = count();
             auto* set = roiButton("roi-op-family-set");
             auto* unionButton = roiButton("roi-set-operation-union");
-            const bool ranUnion = set && unionButton && clickRoi("roi-op-family-set") && set->isChecked()
-                && clickRoi("roi-set-operation-union") && unionButton->isChecked() && clickRoi("roi-confirm")
-                && waitUntil([&] { return !hasDraft() && count() == beforeUnion + 1
-                    && named(QStringLiteral("ROI并集1")); }, 12000);
+            const auto modeGridClear = [&] {
+                for (auto* button : roiPage->findChildren<QAbstractButton*>())
+                    if (button->objectName().startsWith(QStringLiteral("roi-mode-")) && button->isChecked())
+                        return false;
+                return true;
+            };
+            const auto confirmUnion = [&](const QString& resultName) {
+                const auto beforeUnion = count();
+                return set->isChecked() && clickRoi("roi-set-operation-union") && unionButton->isChecked()
+                    && clickRoi("roi-confirm") && waitUntil([&] {
+                        return !hasDraft() && count() == beforeUnion + 1 && named(resultName);
+                    }, 12000);
+            };
+            if (!set || !unionButton) return false;
+            const bool replacedCreation = clickRoi("roi-mode-shape-Cylinder") && waitUntil(hasDraft, 8000)
+                && clickRoi("roi-op-family-set") && waitUntil([&] {
+                    return !hasDraft() && set->isChecked() && modeGridClear();
+                }, 8000);
+            check(replacedCreation, "f22-explicit-operation-discards-creation");
+            const bool ranUnion = replacedCreation && confirmUnion(QStringLiteral("ROI并集1"));
             check(ranUnion, "f22-visible-union-published");
             if (!ranUnion || !pick(boxRef) || m_objects->GetSelectionContext().count != 1
                 || !clickRoi("roi-target-edit")) return false;
@@ -17872,6 +17889,9 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             const bool cleared = opened && !set->isChecked() && !unionButton->isVisible()
                 && retainedInputs.size() == 2 && retainedInputs.contains(sphereRef) && retainedInputs.contains(boxRef);
             check(cleared, "f22-edit-clears-operation-selection");
+            const auto* editTarget = roiPage->findChild<QLineEdit*>("roi-edit-target");
+            check(opened && editTarget && !editTarget->text().isEmpty() && editTarget->text() != boxRef,
+                "f22-edit-target-displays-name");
             if (!opened) return false;
 
             auto* size = roiPage->findChild<QLineEdit*>("roi-size-0");
@@ -17917,11 +17937,20 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
                 && waitUntil([&] { return !hasDraft() && !roiButton("roi-confirm")->isEnabled(); }, 8000);
             check(derived, "f22-derive-discards-edit-and-awaits-operation");
             if (!derived) return false;
-            const bool selectedOperation = reopen() && clickRoi("roi-op-family-set")
-                && waitUntil([&] { return !hasDraft() && set->isChecked()
-                    && roiButton("roi-confirm")->isEnabled() && !roiPage->IsPageActionEnabled("roi-save-edit"); }, 8000);
+            const bool selectedOperation = reopen() && roiButton("roi-mode-shape-Box")->isChecked()
+                && clickRoi("roi-op-family-set") && waitUntil([&] {
+                    return !hasDraft() && set->isChecked() && modeGridClear()
+                        && roiButton("roi-confirm")->isEnabled() && !roiPage->IsPageActionEnabled("roi-save-edit");
+                }, 8000);
             check(selectedOperation, "f22-explicit-operation-discards-edit");
-            return selectedOperation && publish("Cylinder", RoiShape::Cylinder).has_value() && !set->isChecked();
+            // 显式执行第二次并集，再从已完成的运算直接切到创建。
+            if (!selectedOperation || !bindInputs(editedRef) || !confirmUnion(QStringLiteral("ROI并集2")))
+                return false;
+            const bool createdAfterUnion = publish("Cylinder", RoiShape::Cylinder).has_value()
+                && !set->isChecked() && !unionButton->isVisible()
+                && !named(QStringLiteral("ROI并集3"));
+            check(createdAfterUnion, "f22-completed-union-then-create-shape");
+            return createdAfterUnion;
         };
         check(verifyRoiEditAfterUnion(), "f22-union-edit-confirm-then-create");
         if (auto* roiPanel = GetModule("Roi")) {

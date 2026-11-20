@@ -2399,10 +2399,7 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
     if (field.type == "reference") {
         if (!widgets.text) return;
         const auto ref = value.isString() ? value.toString() : value.toVariant().toString();
-        QString display = ref;
-        for (const auto& choice : m_referenceChoices.value(field.id))
-            if (choice.first == ref) display = choice.second;
-        widgets.text->setText(display);
+        widgets.text->setText(ReferenceDisplayName(field.id, ref));
         widgets.text->setProperty("refId", ref);
         SetReferenceState(field.id, ref.isEmpty() ? QStringLiteral("未选择")
             : (field.id == "roi-edit-target" ? QStringLiteral("当前选中") : QStringLiteral("已选")));
@@ -2563,10 +2560,19 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // 切换形状或工具前结束当前工具并取消草稿，避免旧草稿留到新选择。
     if (roiModeField && value != m_values.value(field.id)) CancelRoiDraftForModeSwitch();
     if (m_spec.id == "roi" && field.id == "roi-op-family" && !value.toString().isEmpty()) {
-        LeaveRoiEditForModeSwitch();
+        if (!LeaveRoiEditForModeSwitch()) {
+            const bool hasHostDraft = m_panel && m_panel->GetObservedState().value("hasDraft").toBool();
+            if (m_roiDraftOpen || m_roiShapePending || m_roiToolDraft || !m_roiTool.isEmpty()
+                || m_roiOperationPending || hasHostDraft)
+                CancelRoiDraftForModeSwitch();
+            ClearRoiPageDraftState();
+        }
         ClearRoiOperationSelection();
+        for (const auto* modeField : {"roi-shape", "roi-tool"}) {
+            m_values.insert(modeField, QString());
+            SyncRoiModeFieldButton(modeField, QString());
+        }
         SyncRoiModeFieldButton(field.id, value.toString());
-        RefreshRoiModeGrid();
     }
     m_values.insert(field.id, value);
     if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
@@ -3551,7 +3557,9 @@ void PrototypePage::ApplyRoiTier()
             }
             // 树端 surface 入口没有页面按钮；不能让“首个可见模式”自动切换把内部 family=surface 清掉。
             const bool surfaceEntry = m_values.value("roi-family").toString() == "surface";
-            if (!activeVisible && firstVisible && !surfaceEntry) {
+            // 显式运算期间保留空的创建模式格，档位刷新不能替用户重新选择创建项。
+            const bool operationSelected = !m_values.value("roi-op-family").toString().isEmpty();
+            if (!activeVisible && firstVisible && !surfaceEntry && !operationSelected) {
                 for (const auto& encoded : m_roiModeOrder)
                     if (m_roiModeButtons.value(encoded) == firstVisible) {
                         m_roiGridTierSyncing = true;
@@ -3825,8 +3833,7 @@ void PrototypePage::RefreshReferences()
             }
             SetReferenceState(spec.id, spec.id == "roi-edit-target"
                 ? QStringLiteral("当前选中") : QStringLiteral("已选"));
-            QString display = ref;
-            for (const auto& option : options) if (option.first == ref) display = option.second;
+            const auto display = ReferenceDisplayName(spec.id, ref);
             if (display == widgets->text->text()) continue;
             const QSignalBlocker blocker(widgets->text);
             widgets->text->setText(display);
@@ -5674,6 +5681,14 @@ bool PrototypePage::IsFieldActive(const ProtoField& field) const
     for (const auto& item : m_fields) if (item.fieldId == field.id) return item.row && item.row->isVisible();
     return false;
 }
+QString PrototypePage::ReferenceDisplayName(const QString& fieldId, const QString& ref) const
+{
+    for (const auto& choice : m_referenceChoices.value(fieldId))
+        if (choice.first == ref) return choice.second;
+    if (fieldId == "roi-edit-target" && !ref.isEmpty() && ref == m_selectedRoiRef && !m_selectedRoiName.isEmpty())
+        return m_selectedRoiName;
+    return ref;
+}
 QString PrototypePage::RoiFieldRef(const QString& id) const
 {
     for (const auto& widgets : m_fields) {
@@ -6233,10 +6248,7 @@ void PrototypePage::SyncRoiEditTarget()
             if (widgets.fieldId != "roi-edit-target" || !widgets.text) continue;
             const QSignalBlocker blocker(widgets.text);
             widgets.text->setProperty("refId", panelRef);
-            QString display = panelRef;
-            for (const auto& choice : m_referenceChoices.value(widgets.fieldId))
-                if (choice.first == panelRef) display = choice.second;
-            widgets.text->setText(display);
+            widgets.text->setText(ReferenceDisplayName(widgets.fieldId, panelRef));
             m_values.insert(widgets.fieldId, panelRef);
             break;
         }
@@ -6376,10 +6388,7 @@ void PrototypePage::SaveRoiEdit()
                     if (widgets.fieldId != "roi-edit-target" || !widgets.text) continue;
                     const QSignalBlocker blocker(widgets.text);
                     widgets.text->setProperty("refId", roi);
-                    QString display = roi;
-                    for (const auto& choice : m_referenceChoices.value(widgets.fieldId))
-                        if (choice.first == roi) display = choice.second;
-                    widgets.text->setText(display);
+                    widgets.text->setText(ReferenceDisplayName(widgets.fieldId, roi));
                     m_values.insert(widgets.fieldId, roi);
                     break;
                 }
@@ -6668,6 +6677,7 @@ bool PrototypePage::RoiGridOptionVisible(const QString& encoded, int rank) const
 }
 bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
 {
+    if (!m_values.value("roi-op-family").toString().isEmpty()) return false;
     const auto parts = encoded.split(':');
     if (parts.size() != 2) return false;
     const auto kind = parts[0];
@@ -6697,6 +6707,11 @@ bool PrototypePage::RoiGridOptionActive(const QString& encoded) const
 }
 void PrototypePage::RefreshRoiModeGrid()
 {
+    auto* field = FindFieldWidgets("roi-mode-grid");
+    auto* group = field ? field->modes : nullptr;
+    // 同步状态时允许空选，用户点击时仍由互斥按钮组保证单选。
+    const bool exclusive = group && group->exclusive();
+    if (exclusive) group->setExclusive(false);
     for (auto it = m_roiModeButtons.begin(); it != m_roiModeButtons.end(); ++it) {
         auto* button = it.value();
         if (!button) continue;
@@ -6709,6 +6724,7 @@ void PrototypePage::RefreshRoiModeGrid()
         button->setText(active ? QStringLiteral("✓") + shown : shown);
         button->setToolTip(plain);
     }
+    if (exclusive) group->setExclusive(true);
 }
 void PrototypePage::RelayoutRoiModeGrid()
 {
@@ -6735,9 +6751,12 @@ void PrototypePage::SyncRoiModeFieldButton(const QString& fieldId, const QString
     for (auto& widgets : m_fields) {
         if (widgets.fieldId != fieldId || !widgets.modes) continue;
         const QSignalBlocker blocker(widgets.modes);
+        const bool clearExclusive = value.isEmpty() && widgets.modes->exclusive();
+        if (clearExclusive) widgets.modes->setExclusive(false);
         for (auto* button : widgets.modes->buttons())
             button->setChecked(!value.isEmpty()
                 && button->property("fieldValue").toString() == value);
+        if (clearExclusive) widgets.modes->setExclusive(true);
         break;
     }
 }
@@ -6769,6 +6788,7 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
             || (kind == "tool" && value != "EditControlPoint"));
     const bool leftEdit = creation && !keepsDraft && LeaveRoiEditForModeSwitch();
     if (creation) {
+        // 只有用户选择的创建项接管运算，档位归一化不改变当前意图。
         ClearRoiOperationSelection();
         if (!keepsDraft) {
             m_values.insert("roi-task", QStringLiteral("create"));

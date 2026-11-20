@@ -478,6 +478,7 @@ private:
     void ApplyRoiBrushParameters();
     QString m_roiExpressionAuto;
     QString RoiFieldRef(const QString& id) const;
+    QString ReferenceDisplayName(const QString& fieldId, const QString& ref) const;
     // 差集 primary 必须是显式传入的实际 ROI、在 refs 中且与所有输入同源。
     bool RoiInputPrimaryValid(QString* reason = nullptr) const;
     void RefreshSetOperationAvailability();
