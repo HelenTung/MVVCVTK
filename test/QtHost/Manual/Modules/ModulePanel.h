@@ -66,7 +66,7 @@ public:
     QWidget* GetBrowser() const;
     QTreeWidget* GetCatalogTree() const { return m_nodes; }
     QTreeWidget* GetSceneTree() const { return m_scene; }
-    QJsonArray GetObjectNodes() const { return m_sceneNodes; }
+    QJsonArray GetObjectNodes(const QString& partSearch = {}, const QSet<QString>& retainedParts = {}) const;
     void AttachAction(const QString& name, const QJsonObject& defaults, Action action,
         TestPolicy policy = TestPolicy::Change, bool exitTools = false);
     using Completion = std::function<void(const QString&, const QJsonObject&)>;
@@ -252,6 +252,7 @@ private:
     QJsonObject m_lastResult;
     QString m_sourceRoot;
     QJsonArray m_sceneNodes;
+    QJsonArray m_catalogNodes;
     QJsonArray m_displayNodes;
     // 分别保留 Qt 隐式共享值，避免每次把大型目录嵌入一个新 JSON 对象后再比较。
     struct RefreshState {
@@ -260,6 +261,7 @@ private:
         QString action;
         std::uint64_t busy = 0;
         bool closing = false;
+        QString partSearch;
     };
     RefreshState m_refreshState;
     bool m_hasRefreshed = false;
@@ -271,6 +273,7 @@ private:
     void SetRequirementLayout();
     void SetNode(QTreeWidgetItem* item);
     void SelectSceneItem(QTreeWidgetItem* item);
+    QJsonArray ProjectParts(const QString& search, const QSet<QString>& retained) const;
     void FilterNodes();
     void SendButton(const QString& action, const QJsonObject& context = {});
     QString GetActionGroup(const QString& action) const;

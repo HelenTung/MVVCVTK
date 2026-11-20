@@ -1,5 +1,8 @@
 // 测试用途：用场景节点选择对象，通过业务按钮直接分派请求并编辑紧凑参数。
 #include "ModulePanel.h"
+#if defined(MANUAL_PART)
+#include "PartInput.h"
+#endif
 #include <iostream>
 #include "Support/ColorLegendEditor.h"
 #include "Support/ReferenceDataSource.h"
@@ -197,7 +200,10 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
             });
         }
         catalogLayout->addLayout(tools);
-        connect(m_nodeSearch, &QLineEdit::textChanged, this, [this] { FilterNodes(); });
+        connect(m_nodeSearch, &QLineEdit::textChanged, this, [this] {
+            if (m_name == "Part") RefreshWorkflow();
+            FilterNodes();
+        });
     }
     m_nodes = new SceneGraphTree(this); m_nodes->setObjectName("resultCatalog");
     m_nodes->setAlternatingRowColors(true);
@@ -584,7 +590,7 @@ void ModulePanel::SelectAction(const QString& action)
 {
     if (action.isEmpty()) return;
     try {
-        SetParameterPatch(action, m_node["patches"].toObject()[action].toObject());
+        SetParameterPatch(action, GetNodeActionPatch(m_node, action));
         if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action));
     } catch (const std::exception& e) { SetState({{"inputError", QString::fromUtf8(e.what())}}); }
 }
@@ -629,7 +635,7 @@ void ModulePanel::SendButton(const QString& action, const QJsonObject& context)
             const auto id = m_context.records.StartRecord(m_name, action, {}, GetDescriptor(GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}));
             SetComplete(id, "Rejected", {{"message", "所选场景节点已变化，请重新选择对象"}}); return;
         }
-        auto patch = node["patches"].toObject()[action].toObject();
+        auto patch = GetNodeActionPatch(node, action);
         if (context.isEmpty()) {
             const auto bound = GetBoundParameters(m_name, action);
             for (const auto& key : patch.keys()) if (!bound.contains(key)) patch.remove(key);
@@ -657,7 +663,14 @@ void ModulePanel::SetNode(QTreeWidgetItem* item)
         }
         if (parts.size() > 1) node = {{"id", "part-selection"}, {"actions", QJsonArray{"Merge"}}, {"patches", QJsonObject{{"Merge", QJsonObject{{"parts", parts}}}}}};
     }
-    const auto patches = node["patches"].toObject();
+    auto patches = node["patches"].toObject();
+    if (node.contains("binding")) {
+        for (const auto value : node["actions"].toArray()) {
+            const auto action = value.toString();
+            const auto patch = GetNodeActionPatch(node, action);
+            if (!patch.isEmpty()) patches[action] = patch;
+        }
+    }
     // 先检查整组字段，避免后面的无参/未知字段错误留下部分已切换的目标。
     for (auto it = patches.begin(); it != patches.end(); ++it) if (m_entries.count(it.key())) {
         const auto& defaults = m_entries.at(it.key()).defaults;
@@ -690,6 +703,21 @@ void ModulePanel::SetNode(QTreeWidgetItem* item)
         SetState({{"inputError", QString::fromUtf8(e.what())}});
     }
 }
+QJsonArray ModulePanel::GetObjectNodes(const QString& partSearch, const QSet<QString>& retainedParts) const
+{
+    if (m_name != "Part" || (partSearch.isEmpty() && retainedParts.isEmpty())) return m_sceneNodes;
+    return ProjectParts(partSearch, retainedParts);
+}
+
+QJsonArray ModulePanel::ProjectParts(const QString& search, const QSet<QString>& retained) const
+{
+    const auto session = GetSession();
+    const auto graph = m_context.workflow.getPublishedGraph ? m_context.workflow.getPublishedGraph() : QJsonObject();
+    return GetCatalogNodes(m_name, m_observed,
+        GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{}),
+        GetActions(), m_lastResult, graph, search, retained);
+}
+
 void ModulePanel::RefreshWorkflow()
 {
     if (m_isObserving) return;
@@ -750,11 +778,24 @@ void ModulePanel::RefreshWorkflow()
     const auto busy = m_context.workflow.GetBusyOperation(); const bool closing = m_context.workflow.GetIsClosing();
     RefreshBusinessStep(state,input);
     if (m_browser->currentIndex()==2) RefreshSources(graph,input);
-    if (m_hasRefreshed && m_refreshState.state == state && m_refreshState.input == input
+    const auto partSearch = m_name == "Part" && m_nodeSearch ? m_nodeSearch->text().trimmed() : QString();
+    if (m_hasRefreshed && m_refreshState.partSearch == partSearch && m_refreshState.state == state && m_refreshState.input == input
         && m_refreshState.node == m_node && m_refreshState.result == m_lastResult && m_refreshState.graph == graph && m_refreshState.action == m_currentAction
         && m_refreshState.busy == busy && m_refreshState.closing == closing
         && actions.size() == m_refreshState.actions.size() && std::equal(actions.cbegin(), actions.cend(), m_refreshState.actions.cbegin())) return;
-    const auto displayNodes = GetSceneNodes(m_name, state, input, actions);
+    QSet<QString> retained;
+#if defined(MANUAL_PART)
+    if (m_name == "Part") {
+        for (auto* item : m_nodes->selectedItems()) {
+            const auto binding = item->data(0, Qt::UserRole).toJsonObject()["binding"].toObject();
+            if (!binding.isEmpty()) retained.insert(GetPartStableKey(binding));
+        }
+    }
+#endif
+    const auto nodes = GetCatalogNodes(m_name, state, input, actions, m_lastResult, graph, partSearch, retained);
+    m_sceneNodes = partSearch.isEmpty() ? nodes
+        : GetCatalogNodes(m_name, state, input, actions, m_lastResult, graph, {}, retained);
+    const auto displayNodes = GetSceneNodes(m_name, state, input, actions, m_sceneNodes);
     if (displayNodes != m_displayNodes) {
         m_displayNodes = displayNodes;
         const auto selected = m_scene->currentItem() ? m_scene->currentItem()->data(0, Qt::UserRole).toJsonObject()["id"].toString() : "root";
@@ -778,10 +819,9 @@ void ModulePanel::RefreshWorkflow()
         };
         update(m_scene->invisibleRootItem(), displayNodes); m_scene->verticalScrollBar()->setValue(scroll);
     }
-    const auto nodes = GetCatalogNodes(m_name, state, input, actions, m_lastResult, graph);
-    if (nodes != m_sceneNodes) {
+    if (nodes != m_catalogNodes) {
         const TestTiming treeTiming(m_context.records, "Tree.Update." + m_name);
-        m_sceneNodes = nodes; const QSignalBlocker blocker(m_nodes);
+        m_catalogNodes = nodes; const QSignalBlocker blocker(m_nodes);
         const auto selected = m_nodes->currentItem() ? m_nodes->currentItem()->data(0, Qt::UserRole).toJsonObject()["id"].toString() : "root";
         QSet<QString> selectedKeys;
         for (auto* item : m_nodes->selectedItems()) selectedKeys.insert(item->data(0, Qt::UserRole).toJsonObject()["id"].toString());
@@ -991,7 +1031,7 @@ void ModulePanel::RefreshWorkflow()
         entry->setCheckable(parameter); entry->setChecked(parameter && name == m_parameterAction);
         entry->setEnabled(parameter ? !closing : m_buttons.at(name)->isEnabled()); entry->setToolTip(m_buttons.at(name)->toolTip());
     }
-    m_refreshState = {state, input, m_node, m_lastResult, graph, actions, m_currentAction, busy, closing};
+    m_refreshState = {state, input, m_node, m_lastResult, graph, actions, m_currentAction, busy, closing, partSearch};
     m_hasRefreshed = true;
     QueueFocusOrder();
     SetCommandHeight();

@@ -71,6 +71,9 @@ public:
         const QString& sourceDatasetId = {});
     // 测试钩子与窗口菜单共用同一场景树对象；不复制模型。
     void SetSearchText(const QString& text);
+    QString GetSearchText() const;
+    QJsonArray GetSelectedPartBindings(const QString& sourceId) const;
+    std::function<void()> onSearchChanged;
     // 选择上下文错误（如跨源批选）在树底给出明确原因，不静默吞掉。
     void ShowSelectionStatus(const QString& text);
     void CollapseSourceRoot();

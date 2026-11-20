@@ -46,6 +46,11 @@
 #if defined(MANUAL_ALIGNMENT)
 #include "Modules/AlignmentInput.h"
 #endif
+#if defined(MANUAL_PART)
+#include "Modules/PartInput.h"
+#endif
+#include <QScopeGuard>
+#include <atomic>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -1146,9 +1151,14 @@ QJsonObject CheckPartDirectories(TestWindow& window)
         "highlight and actual editing targets remain in separate truthful directories");
     Check(FindNode(tree,"parts-all") == all && FindNode(tree,nodeId("part:",a)) == first && resets == 0,
         "highlight projection changes preserve the complete catalog items without model reset");
-    auto* search = panel->findChild<QLineEdit*>("nodeSearch"); search->setText(first->text(0));
-    Check(!first->isHidden() && FindNode(tree,nodeId("part:",b))->isHidden(), "part name/label search filters scene items");
-    panel->findChild<QPushButton*>("focus_part-highlights")->click();
+    auto* browser = panel->GetBrowser();
+    auto* search = browser->findChild<QLineEdit*>("nodeSearch");
+    auto* focusHighlights = browser->findChild<QPushButton*>("focus_part-highlights");
+    Check(search && focusHighlights, "Part catalog browser owns search and highlight controls");
+    search->setText(first->text(0));
+    auto* second = FindNode(tree, nodeId("part:", b));
+    Check(second && !first->isHidden() && second->isHidden(), "part name/label search filters scene items");
+    focusHighlights->click();
     Check(search->text().isEmpty() && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["binding"] == b
         && tree->viewport()->rect().intersects(tree->visualItemRect(tree->currentItem())), "highlight locator reveals the actual selected part in the viewport");
     window.GetWorkflow().onNavigate("Part","Paint",{{"target",a}}); edit->Observe();
@@ -4072,15 +4082,205 @@ int CheckVolumeModePixels(TestWindow& window)
     return result;
 }
 
-int CheckPartOpacityIntent(TestWindow& window)
+#if defined(MANUAL_PART)
+namespace {
+std::atomic<int> partJsonWarnings{0};
+std::atomic<QtMessageHandler> previousPartMessageHandler{nullptr};
+
+void CountPartJsonWarnings(QtMsgType type, const QMessageLogContext& context, const QString& message)
+{
+    if (message.contains("QJson: Document too large")) ++partJsonWarnings;
+    if (const auto handler = previousPartMessageHandler.load()) handler(type, context, message);
+    else std::cerr << qFormatLogMessage(type, context, message).toLocal8Bit().constData() << std::endl;
+}
+
+void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
+{
+    constexpr int refreshLimitMs = 3000;
+    const bool real = !pedalRaw.isEmpty();
+    const int expected = real ? 10061 : 10500;
+    QTemporaryDir fixture;
+    if (real) {
+        window.OpenRaw(pedalRaw, {900, 314, 967}, {0.116, 0.116, 0.116}, {}, {}, "UInt16");
+    } else {
+        Check(fixture.isValid(), "large Part fixture directory exists");
+        // 25 × 21 × 20 isolated components. The last has a second voxel so volume ranking is observable.
+        constexpr int nx = 100, ny = 84, nz = 80;
+        std::vector<float> voxels(nx * ny * nz);
+        for (int z = 1; z < nz; z += 4)
+            for (int y = 1; y < ny; y += 4)
+                for (int x = 1; x < nx; x += 4)
+                    voxels[x + nx * (y + ny * z)] = 100.0f;
+        voxels[98 + nx * (81 + ny * 77)] = 100.0f;
+        QFile raw(fixture.filePath("large-part-catalog.raw"));
+        const auto bytes = static_cast<qint64>(voxels.size() * sizeof(voxels.front()));
+        Check(raw.open(QIODevice::WriteOnly) && raw.write(reinterpret_cast<const char*>(voxels.data()), bytes) == bytes,
+            "large Part fixture is written");
+        raw.close();
+        window.OpenRaw(raw.fileName(), {nx, ny, nz}, {1, 1, 1}, {}, {}, "Float32");
+    }
+    const int operationTimeout = real ? 600000 : 20000;
+    Check(Wait([&] { return window.GetIsDataEvidenceReady() || window.GetIsDataEvidenceFailed(); }, operationTimeout)
+        && window.GetIsDataEvidenceReady(), "large Part input is ready");
+    window.ShowPage("part");
+    auto* panel = window.GetModule("Part");
+    auto* page = window.GetPageWidgetForTest("part");
+    auto* tree = window.findChild<QTreeWidget*>("workbenchObjects");
+    auto* browser = tree ? dynamic_cast<ObjectBrowser*>(tree->parentWidget()) : nullptr;
+    Check(panel && page && browser && browser->onSearchChanged, "large Part workbench hooks exist");
+    auto* combo = page->findChild<QComboBox*>("part-target");
+    auto* edit = page->findChild<QAbstractButton*>("part-tabs-edit");
+    auto* segment = page->findChild<QAbstractButton*>("part-tabs-segment");
+    Check(tree && combo && edit && segment && segment->isChecked(), "large Part starts on the segment tab");
+
+    const QStringList listIds{"part-merge-parts", "part-protected-parts", "part-overwrite-parts"};
+    const auto countChoices = [&] {
+        int count = 0;
+        for (const auto& id : listIds) count += page->findChild<QWidget*>(id)->findChildren<QCheckBox*>().size();
+        return count;
+    };
+    const auto assertTree = [&](int emitted, int remaining) {
+        auto* all = FindNode(tree, "parts-all");
+        const auto title = QString("全部零件 · %1").arg(expected);
+        Check(all && all->text(0) == title, "left tree keeps the full catalog total");
+        auto* batch = all->child(0);
+        const auto node = batch ? batch->data(0, Qt::UserRole).toJsonObject() : QJsonObject{};
+        Check(batch && node["childCount"].toInt() == expected && batch->childCount() == emitted
+            && node["status"].toString() == QString("%1 件").arg(expected)
+            && batch->text(0).endsWith(QString("· %1 件").arg(expected))
+            && batch->text(1) == QString("%1 件").arg(expected), "batch totals are independent of its bounded rows");
+        auto* more = FindNode(tree, "parts-show-more");
+        Check(more && more->text(0) == QString("显示更多（+100） · 其余 %1 个").arg(remaining),
+            "ShowMoreParts counts remaining catalog parts");
+        int rows = 0;
+        for (QTreeWidgetItemIterator it(tree); *it; ++it) ++rows;
+        Check(rows < emitted + 40, "left tree has a bounded number of items");
+    };
+
+    partJsonWarnings = 0;
+    previousPartMessageHandler = qInstallMessageHandler(CountPartJsonWarnings);
+    const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previousPartMessageHandler.load()); });
+    QElapsedTimer timer;
+    qint64 segmentMs;
+    {
+        // The engine publishes normally. Defer observation so the timed sample includes the first UI projection.
+        const auto observe = panel->onObserve;
+        const auto restoreObserve = qScopeGuard([&] { panel->onObserve = observe; });
+        panel->onObserve = {};
+        timer.start();
+        const auto result = GetComplete(window, panel->SendAction("Start",
+            {{"threshold", real ? 14647.0 : 50.0}, {"minPartVoxels", "1"}}), {}, operationTimeout);
+        Check(result["status"] == "Succeeded" || result["status"] == "SucceededWithDisplayFailure",
+            "large Part segmentation published a catalog");
+        std::cout << "PART_CATALOG start_ms=" << timer.elapsed() << std::endl;
+        panel->onObserve = observe;
+        timer.restart();
+        panel->Observe();
+        page->Refresh();
+        browser->onSearchChanged();
+        segmentMs = timer.elapsed();
+    }
+    const auto parts = panel->GetObservedState()["parts"].toArray();
+    Check(parts.size() == expected && combo->count() == 1 && countChoices() == 0,
+        "segment refresh sees every part and creates no hidden edit choices");
+    assertTree(100, expected - 100);
+    for (auto* projected : {panel->GetCatalogTree(), panel->GetSceneTree()}) {
+        int rows = 0;
+        for (QTreeWidgetItemIterator it(projected); *it; ++it) ++rows;
+        Check(rows < 140, "Part catalog and scene trees are both bounded");
+    }
+    const auto binding = parts.last().toObject()["binding"].toObject();
+    auto oldKey = binding;
+    oldKey.remove("resultRevision");
+    Check(GetPartStableKey(binding) == QString::fromUtf8(QJsonDocument(oldKey).toJson(QJsonDocument::Compact)),
+        "formatted batch key preserves compact Qt JSON byte order");
+
+    timer.restart();
+    edit->click();
+    Check(Wait([&] { return combo->count() > 1; }, refreshLimitMs), "edit tab lazily fills its choices");
+    const auto editMs = timer.elapsed();
+    Check(combo->count() == 201 && countChoices() == 600, "edit exposes only 200 choices per field");
+    for (const auto& id : listIds + QStringList{"part-target"}) {
+        const auto* hint = page->findChild<QLabel*>(id + "-limit");
+        Check(hint && hint->text().contains(QString::number(expected)), "edit choices disclose the full count");
+    }
+    if (!real) {
+        const auto largest = std::max_element(parts.begin(), parts.end(), [](const auto& a, const auto& b) {
+            return a.toObject()["volumeMM3"].toDouble() < b.toObject()["volumeMM3"].toDouble();
+        });
+        Check(combo->itemData(1).toJsonObject() == (*largest).toObject()["binding"].toObject(),
+            "larger synthetic part is offered first");
+    }
+    for (const auto& id : listIds) page->findChild<QWidget*>(id)->findChild<QCheckBox*>()->setChecked(true);
+    segment->click();
+    const QPointer<QCheckBox> firstChoice = page->findChild<QWidget*>(listIds.first())->findChild<QCheckBox*>();
+    Check(firstChoice, "return to segmentation preserves the edit draft");
+
+    timer.restart();
+    ClickNode(tree, FindNode(tree, "parts-show-more"));
+    Check(Wait([&] {
+        auto* all = FindNode(tree, "parts-all");
+        return all && all->child(0) && all->child(0)->childCount() == 200;
+    }, refreshLimitMs), "clicking ShowMoreParts projects 100 more rows");
+    const auto moreMs = timer.elapsed();
+    assertTree(200, expected - 200);
+    if (!real) {
+        const auto outside = parts.at(expected - 2).toObject();
+        const auto outsideBinding = outside["binding"].toObject();
+        const auto outsideId = "part:" + QString::fromUtf8(QJsonDocument(outsideBinding).toJson(QJsonDocument::Compact));
+        Check(!FindNode(tree, outsideId), "off-page part is absent before searching");
+        browser->SetSearchText(outside["name"].toString().isEmpty()
+            ? "零件 " + outside["labelId"].toString() : outside["name"].toString());
+        auto* found = FindNode(tree, outsideId);
+        Check(found && !found->isHidden(), "catalog search reaches a part outside the loaded page");
+        ClickNode(tree, found);
+        browser->SetSearchText({});
+        Check(FindNode(tree, outsideId) && FindNode(tree, outsideId)->isSelected(),
+            "clearing search retains an explicitly selected off-page part");
+        const auto hiddenBinding = parts.at(expected - 3).toObject()["binding"].toObject();
+        const auto hiddenId = "part:" + QString::fromUtf8(QJsonDocument(hiddenBinding).toJson(QJsonDocument::Compact));
+        Check(!FindNode(tree, hiddenId), "part to hide is outside the rendered batch");
+        GetComplete(window, panel->SendAction("SetPartVisible",
+            {{"target", hiddenBinding}, {"expectedCatalogRevision", "current"}, {"isVisible", false}}),
+            "Succeeded", operationTimeout);
+        GetComplete(window, panel->SendAction("Highlight", {{"target", outsideBinding}}), "Succeeded", operationTimeout);
+        panel->Observe();
+        page->Refresh();
+        browser->onSearchChanged();
+        auto* batch = FindNode(tree, "parts-all")->child(0);
+        Check(batch->checkState(0) == Qt::PartiallyChecked && batch->childCount() == 201 && !FindNode(tree, hiddenId)
+            && batch->toolTip(0).contains(QString("总体积：%1.00 mm³").arg(expected + 1))
+            && batch->toolTip(0).contains(QString("可见：%1 / %2").arg(expected - 1).arg(expected)),
+            "batch tri-state and volume include omitted parts while a highlighted part remains projected");
+        Check(firstChoice && firstChoice == page->findChild<QWidget*>(listIds.first())->findChild<QCheckBox*>(),
+            "refresh on the segment tab leaves edit controls untouched");
+        edit->click();
+        Check(Wait([&] { return combo->currentData().toJsonObject() == outsideBinding; }, refreshLimitMs),
+            "edit offers a selected part outside the volume limit");
+        for (const auto& id : listIds) {
+            const auto choices = page->findChild<QWidget*>(id)->findChildren<QCheckBox*>();
+            Check(choices.size() == 200 && std::count_if(choices.begin(), choices.end(),
+                [](QCheckBox* check) { return check->isChecked(); }) == 1,
+                "refresh preserves checked choices while including the highlighted part");
+        }
+        segment->click();
+    }
+    std::cout << "PART_CATALOG parts=" << expected << " segment_ms=" << segmentMs << " edit_ms=" << editMs
+        << " show_more_ms=" << moreMs << " checkboxes=" << countChoices() << " combo_items=" << combo->count()
+        << " json_warnings=" << partJsonWarnings.load() << std::endl;
+    Check(segmentMs <= refreshLimitMs && editMs <= refreshLimitMs && moreMs <= refreshLimitMs,
+        "large Part UI stays within the Release regression limit");
+    Check(partJsonWarnings == 0, "large Part refresh emits no QJson size warnings");
+}
+}
+#endif
+
+int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw)
 {
     constexpr int timeoutMs = 20000;
     constexpr double originalOpacity = 0.625;
     constexpr double explicitOpacity = 0.375;
-    int result = 0;
-    try {
-        Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
-            && window.GetIsReady(), "part opacity workbench is ready");
+    const auto checkOpacity = [&] {
         auto* part = window.GetModule("Part");
         auto* view = window.GetModule("View");
         Check(part && view, "part and view modules are available");
@@ -4183,6 +4383,21 @@ int CheckPartOpacityIntent(TestWindow& window)
         view->SetAdmission(synchronous, true);
         Check(intentIs(synchronous) && workflow.pendingOpacityIntents.empty(),
             "completion before admission commits the live source without leaving a stale pending intent");
+    };
+    int result = 0;
+    try {
+        Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
+            && window.GetIsReady(), "Part workbench is ready");
+#if defined(MANUAL_PART)
+        if (pedalRaw.isEmpty()) {
+            checkOpacity();
+            CheckLargePartCatalog(window, {});
+        } else {
+            CheckLargePartCatalog(window, pedalRaw);
+        }
+#else
+        checkOpacity();
+#endif
     } catch (const std::exception& error) {
         std::cerr << "PART_OPACITY_INTENT " << error.what() << std::endl;
         result = 1;

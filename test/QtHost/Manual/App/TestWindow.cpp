@@ -33,6 +33,9 @@
 #include "Support/RoiSelection.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
+#if defined(MANUAL_PART)
+#include "Modules/PartInput.h"
+#endif
 #include "Support/SceneNodes.h"
 #include "Support/ProcessMeasurements.h"
 #include "Support/ParameterEditor.h"
@@ -1346,6 +1349,7 @@ void TestWindow::BuildSceneDock()
     m_browsers=GetRuntime().browsers;
     m_objectDock=CreateDock("sceneDock","场景与对象",scenePanel,Qt::LeftDockWidgetArea);
     // 场景树选中只投影到参数栏顶部/编辑目标，不写对象身份、不自动切动作页。
+    m_objects->onSearchChanged = [this] { RefreshObjects(); };
     m_objects->onSelection=[this](const QJsonArray& selected){
         auto* roiPage=dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
         if(!roiPage)return;
@@ -1950,7 +1954,7 @@ void TestWindow::BuildSceneDock()
                 QStringLiteral("删除该 ROI？被下游结果引用时后端会保留并给出占用者。"),
                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         }
-        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
+        if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="ShowMoreParts"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             const auto unloadSourceBefore=(module=="Data"&&action=="UnloadResult")
                 ?SourceIdForRuntime(targetRuntime):QString();
@@ -4402,7 +4406,6 @@ void TestWindow::RefreshObjects()
     }
     QJsonArray regions,nodes,sources,graphNodes;
     std::vector<QJsonArray> projections;
-    QStringList projectionModules;
     QString current,currentName;std::optional<double> opacity;
     // 每源根/八类父节点需要真实数据源归属：聚合管理器持有的全部运行时，
     // 而不是只投影活动会话。无运行时（降级开关）时退回活动运行时。
@@ -4493,36 +4496,50 @@ void TestWindow::RefreshObjects()
                 {"sourceDatasetId",sourceId},{"publishedRevision",revisions.value(ref)},
                 {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
         }
+        QSet<QString> retainedParts;
+#if defined(MANUAL_PART)
+        for (const auto value : m_objects->GetSelectedPartBindings(sourceId))
+            retainedParts.insert(GetPartStableKey(value.toObject()));
+#endif
         for(auto* module:runtime->modules){
             if(!module)continue;
-            auto projection=module->GetObjectNodes();
+            const auto projection=module->GetObjectNodes(m_objects->GetSearchText(), retainedParts);
             const auto parentKey=parentKeyForModule(module->GetName());
             // 节点身份随运行时不复制，只补来源/分类归属；嵌套成员继承同一来源。
-            const std::function<void(QJsonObject&)> tag=[&](QJsonObject& node){
-                if(node["sourceDatasetId"].toString().isEmpty())node["sourceDatasetId"]=sourceId;
-                if(!parentKey.isEmpty() && node["parentKey"].toString().isEmpty())node["parentKey"]=parentKey;
-                auto children=node["children"].toArray();
-                for(int index=0;index<children.size();++index){
-                    auto child=children[index].toObject();tag(child);children[index]=child;
+            const auto moduleName = module->GetName();
+            const std::function<QJsonArray(const QJsonArray&)> tag = [&](const QJsonArray& values) {
+                QJsonArray tagged;
+                for (const auto value : values) {
+                    auto node = value.toObject();
+                    if (node["sourceDatasetId"].toString().isEmpty()) node["sourceDatasetId"] = sourceId;
+                    if (!parentKey.isEmpty() && node["parentKey"].toString().isEmpty()) node["parentKey"] = parentKey;
+                    node["module"] = moduleName;
+                    if (node.contains("children")) node["children"] = tag(node["children"].toArray());
+                    tagged.append(node);
                 }
-                node["children"]=children;
+                return tagged;
             };
-            for(int index=0;index<projection.size();++index){
-                auto node=projection[index].toObject();tag(node);projection[index]=node;
-            }
-            projections.push_back(projection);
-            projectionModules.append(module->GetName());
+            projections.push_back(tag(projection));
         }
         if(isCurrent){current=revision;opacity=sourceOpacity;currentName=datasetId;}
     }
     const QJsonObject graph{{"nodes",graphNodes},{"sources",sources}};
     if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput && projections==m_objectModules && opacity==m_objectOpacity)return;
     m_objectGraph=graph;m_objectRegions=regions;m_objectInput=current;m_objectModules=projections;m_objectOpacity=opacity;
-    const std::function<void(const QJsonArray&,const QString&)> append=[&](const QJsonArray& values,const QString& module) {
-        for(const auto value:values){auto node=value.toObject();node["module"]=module;nodes.append(node);append(node["children"].toArray(),module);}
+    const std::function<void(const QJsonArray&)> append = [&](const QJsonArray& values) {
+        for (const auto value : values) {
+            auto node = value.toObject();
+            // 对象树直接消费目录；批次和成员只在这棵子树中出现。
+            if (node["id"] == "parts-all" && node["module"] == "Part") {
+                nodes.append(node);
+                continue;
+            }
+            const auto descendants = node.take("children").toArray();
+            nodes.append(node);
+            append(descendants);
+        }
     };
-    for(std::size_t i=0;i<projections.size()&&i<static_cast<std::size_t>(projectionModules.size());++i)
-        append(projections[i],projectionModules.at(static_cast<int>(i)));
+    for (const auto& projection : projections) append(projection);
     m_objects->SetObjects(graph,regions,nodes,current,GetModule("Roi")?GetModule("Roi")->GetActions():QStringList{},opacity,currentName);
 }
 void TestWindow::AppendLog(const QString& message,const QString& module)

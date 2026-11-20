@@ -1552,7 +1552,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                             window.close();
                             return;
                         }
-                        else if (!partBatches.isEmpty()) window.RunPartBatches(partBatches);
+                        else if (!partBatches.isEmpty()) {
+                            window.RunPartBatches(partBatches);
+                            window.close();
+                            return;
+                        }
                         else if (!occlusionEvidence.isEmpty()) window.RunOcclusionEvidence(occlusionEvidence);
                         else if (!renderBench.isEmpty()) RunRenderBench(window, renderBench, renderBenchMoves, previewRepeats);
                         else if (!surfaceBench.isEmpty()) { if (!RunSurfaceBench(window, surfaceBench, surfaceBenchRepeats, surfaceBenchModes)) *chainExitCode = 1; }

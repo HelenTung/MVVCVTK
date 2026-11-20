@@ -1572,7 +1572,13 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
             combo->addItem("未选择", QVariant());
             combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
             combo->setMinimumContentsLength(10);
+            auto* hint = new QLabel(row);
+            hint->setObjectName(field.id + "-limit");
+            hint->setWordWrap(true);
+            hint->hide();
+            column->addWidget(hint);
             column->addWidget(combo);
+            out.partChoiceHint = hint;
             out.combo = combo;
             out.control = combo;
         } else if (field.type == "multiparts") {
@@ -2318,16 +2324,16 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
     if (field.type == "check") return widgets.check ? widgets.check->isChecked() : QJsonValue(field.text == "true");
     if (field.type == "partselect") {
         if (!widgets.combo) return QJsonValue();
-        const auto raw = widgets.combo->currentData().toString();
-        return raw.isEmpty() ? QJsonValue() : QJsonValue(QJsonDocument::fromJson(raw.toUtf8()).object());
+        const auto binding = widgets.combo->currentData().toJsonObject();
+        return binding.isEmpty() ? QJsonValue() : QJsonValue(binding);
     }
     if (field.type == "multiparts") {
         QJsonArray refs;
         if (widgets.listBody)
             for (auto* check : widgets.listBody->findChildren<QCheckBox*>())
                 if (check->isChecked()) {
-                    const auto raw = check->property("partBinding").toString();
-                    if (!raw.isEmpty()) refs.append(QJsonDocument::fromJson(raw.toUtf8()).object());
+                    const auto binding = check->property("partBinding").toJsonObject();
+                    if (!binding.isEmpty()) refs.append(binding);
                 }
         return refs;
     }
@@ -8470,77 +8476,104 @@ void PrototypePage::SyncPartListValues()
 void PrototypePage::RefreshPartCatalog()
 {
     if (!m_panel) return;
-    const auto parts = m_panel->GetObservedState()["parts"].toArray();
-    QStringList signature;
-    for (const auto& value : parts) {
-        const auto part = value.toObject();
-        signature << part["labelId"].toString() << part["name"].toString()
-            << (part["selected"].toBool() ? QString("1") : QString("0"));
+    const auto state = m_panel->GetObservedState();
+    const auto parts = state["parts"].toArray();
+    const std::array<QString, 6> signature{state["source"].toString(), state["setHigh"].toString(), state["setLow"].toString(),
+        state["resultRevision"].toString(), state["catalogRevision"].toString(), QString::number(parts.size())};
+    if (signature != m_partCatalogSignature) {
+        m_partCatalogSignature = signature;
+        m_partCatalogDirty = true;
     }
-    const auto signatureText = signature.join('|');
-    if (signatureText == m_partCatalogSignature) return;
-    m_partCatalogSignature = signatureText;
+    if (!m_partCatalogDirty || !isVisible() || GetModesCheckedValue("part-tabs") != "edit") return;
+    m_partCatalogDirty = false;
+
+    constexpr int maxUiPartChoices = 200;
+    struct Choice {
+        QJsonObject binding;
+        QString label;
+        QString name;
+        double volume;
+        bool selected;
+    };
+    std::vector<Choice> choices;
+    choices.reserve(parts.size());
+    int selectedCount = 0;
+    QJsonObject highlighted;
+    for (const auto value : parts) {
+        const auto part = value.toObject();
+        choices.push_back({part["binding"].toObject(), part["labelId"].toString(), PartDisplayName(part),
+            part["volumeMM3"].toDouble(), part["selected"].toBool()});
+        if (choices.back().selected) {
+            ++selectedCount;
+            highlighted = choices.back().binding;
+        }
+    }
+    if (parts.size() > maxUiPartChoices)
+        std::stable_sort(choices.begin(), choices.end(),
+            [](const Choice& a, const Choice& b) { return a.volume > b.volume; });
+
     for (auto& widgets : m_fields) {
         for (const auto& group : m_spec.groups) {
             for (const auto& field : group.fields) {
-                if (field.id != widgets.fieldId) continue;
-                if (field.type == "partselect" && widgets.combo) {
-                    const auto previous = widgets.combo->currentData().toString();
-                    QString preferred = previous;
-                    if (preferred.isEmpty()) {
-                        int selected = 0;
-                        QString selectedBinding;
-                        for (const auto& value : parts) {
-                            const auto part = value.toObject();
-                            if (!part["selected"].toBool()) continue;
-                            ++selected;
-                            selectedBinding = QString::fromUtf8(QJsonDocument(part["binding"].toObject()).toJson(QJsonDocument::Compact));
-                        }
-                        if (selected == 1) preferred = selectedBinding;
-                    }
-                    const QSignalBlocker blocker(widgets.combo);
-                    widgets.combo->clear();
-                    widgets.combo->addItem("未选择", QString());
-                    int restore = 0;
-                    for (const auto& value : parts) {
-                        const auto part = value.toObject();
-                        const auto binding = QString::fromUtf8(QJsonDocument(part["binding"].toObject()).toJson(QJsonDocument::Compact));
-                        widgets.combo->addItem(PartDisplayName(part), binding);
-                        if (!preferred.isEmpty() && binding == preferred) restore = widgets.combo->count() - 1;
-                    }
-                    widgets.combo->setCurrentIndex(restore);
-                    m_values.insert(field.id, FieldValue(field, widgets));
-                } else if (field.type == "multiparts" && widgets.listBody) {
-                    // 保留用户已勾选的标签编号；目录换代后只保留仍存在的零件。
-                    QSet<QString> checkedLabels;
+                if (field.id != widgets.fieldId || (field.type != "partselect" && field.type != "multiparts")) continue;
+                const auto previous = widgets.combo ? widgets.combo->currentData().toJsonObject() : QJsonObject{};
+                const auto preferred = previous.isEmpty() && selectedCount == 1 ? highlighted : previous;
+                QSet<QString> checkedLabels;
+                if (widgets.listBody) {
                     for (auto* check : widgets.listBody->findChildren<QCheckBox*>())
                         if (check->isChecked()) checkedLabels.insert(check->property("labelId").toString());
-                    if (auto* layout = qobject_cast<QVBoxLayout*>(widgets.listBody->layout())) {
-                        while (QLayoutItem* item = layout->takeAt(0)) {
-                            if (auto* widget = item->widget()) { widget->setParent(nullptr); widget->deleteLater(); }
-                            delete item;
-                        }
+                }
+                const auto retained = [&](const Choice& choice) {
+                    return choice.selected || choice.binding == preferred || checkedLabels.contains(choice.label);
+                };
+                int remaining = std::max(0, maxUiPartChoices - static_cast<int>(
+                    std::count_if(choices.begin(), choices.end(), retained)));
+                std::vector<const Choice*> visible;
+                for (const auto& choice : choices) {
+                    if (retained(choice)) visible.push_back(&choice);
+                    else if (remaining > 0) {
+                        visible.push_back(&choice);
+                        --remaining;
                     }
-                    if (parts.isEmpty()) {
-                        auto* empty = new QLabel("尚无零件", widgets.listBody);
-                        empty->setObjectName(field.id + "-empty");
-                        if (auto* layout = qobject_cast<QVBoxLayout*>(widgets.listBody->layout()))
-                            layout->addWidget(empty);
+                }
+                const auto hint = visible.size() < choices.size()
+                    ? QString("按体积和当前选择显示 %1 / 共 %2 个零件（其余可在目录搜索选中）")
+                        .arg(visible.size()).arg(choices.size()) : QString();
+                if (widgets.combo) {
+                    widgets.partChoiceHint->setText(hint);
+                    widgets.partChoiceHint->setVisible(!hint.isEmpty());
+                    const QSignalBlocker blocker(widgets.combo);
+                    widgets.combo->clear();
+                    widgets.combo->addItem("未选择", QVariant());
+                    int restore = 0;
+                    for (const auto* choice : visible) {
+                        widgets.combo->addItem(choice->name, QVariant::fromValue(choice->binding));
+                        if (choice->binding == preferred) restore = widgets.combo->count() - 1;
                     }
-                    for (const auto& value : parts) {
-                        const auto part = value.toObject();
-                        auto* check = new QCheckBox(PartDisplayName(part), widgets.listBody);
-                        check->setObjectName(field.id + "-" + part["labelId"].toString());
-                        check->setProperty("labelId", part["labelId"].toString());
-                        check->setProperty("partBinding",
-                            QString::fromUtf8(QJsonDocument(part["binding"].toObject()).toJson(QJsonDocument::Compact)));
-                        check->setChecked(checkedLabels.contains(part["labelId"].toString()));
-                        if (auto* layout = qobject_cast<QVBoxLayout*>(widgets.listBody->layout()))
-                            layout->addWidget(check);
+                    widgets.combo->setCurrentIndex(restore);
+                } else if (widgets.listBody) {
+                    auto* layout = qobject_cast<QVBoxLayout*>(widgets.listBody->layout());
+                    while (auto* item = layout->takeAt(0)) {
+                        delete item->widget();
+                        delete item;
+                    }
+                    if (!hint.isEmpty() || parts.isEmpty()) {
+                        auto* label = new QLabel(parts.isEmpty() ? "尚无零件" : hint, widgets.listBody);
+                        label->setObjectName(field.id + (parts.isEmpty() ? "-empty" : "-limit"));
+                        label->setWordWrap(true);
+                        layout->addWidget(label);
+                    }
+                    for (const auto* choice : visible) {
+                        auto* check = new QCheckBox(choice->name, widgets.listBody);
+                        check->setObjectName(field.id + "-" + choice->label);
+                        check->setProperty("labelId", choice->label);
+                        check->setProperty("partBinding", QVariant::fromValue(choice->binding));
+                        check->setChecked(checkedLabels.contains(choice->label));
+                        layout->addWidget(check);
                         connect(check, &QCheckBox::toggled, this, [this] { SyncPartListValues(); });
                     }
-                    m_values.insert(field.id, FieldValue(field, widgets));
                 }
+                m_values.insert(field.id, FieldValue(field, widgets));
             }
         }
     }

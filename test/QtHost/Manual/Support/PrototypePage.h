@@ -333,6 +333,7 @@ private:
         QLineEdit* text = nullptr;
         QLineEdit* aux = nullptr;
         QLabel* suffix = nullptr;
+        QLabel* partChoiceHint = nullptr;
         QPlainTextEdit* matrix = nullptr;
         // 折叠矩阵的可见控件与共享编辑值；非折叠矩阵保持 matrix 的原行为。
         std::shared_ptr<MatrixState> matrixState;
@@ -548,7 +549,8 @@ private:
     void RefreshGapDefects(int offset);
     void UpdateGapPager();
     // 零件目录派生控件：目标零件选择器、多选零件列表。
-    QString m_partCatalogSignature;
+    std::array<QString, 6> m_partCatalogSignature;
+    bool m_partCatalogDirty = true;
     void RefreshPartCatalog();
     void SyncPartListValues();
     // 种子行序列化/反序列化（seedrows）。

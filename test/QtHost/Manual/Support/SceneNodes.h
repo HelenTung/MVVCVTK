@@ -5,5 +5,5 @@
 #include <QStringList>
 namespace Manual {
 QJsonArray GetSceneNodes(const QString& module, const QJsonObject& state, const QJsonObject& input,
-    const QStringList& actions);
+    const QStringList& actions, const QJsonArray& catalog = {});
 }

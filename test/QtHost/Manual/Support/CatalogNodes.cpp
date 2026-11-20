@@ -25,24 +25,27 @@ QJsonArray Quality(const QJsonObject& quality)
     return {Node("quality-change", "变化体素", quality["changedCount"].toString()), Node("quality-mean", "平均灰度变化", QString::number(quality["meanDelta"].toDouble(), 'g', 6)),
         Node("quality-rms", "灰度变化 RMS", QString::number(quality["rmsDelta"].toDouble(), 'g', 6)), Node("quality-fidelity", "校正保真", quality["fidelityVerified"].toBool() ? "已核验" : "待核验")};
 }
+QString PartTitle(const QJsonObject& part)
+{
+    const auto name = part["name"].toString();
+    return name.isEmpty() ? "零件 " + part["labelId"].toString() : name;
+}
+QString PartStatus(const QJsonObject& part, bool current)
+{
+    if (!current) return "已过期";
+    if (part["selected"].toBool()) return "视图中高亮";
+    const auto volume = part["volumeMM3"].toDouble();
+    return volume > 0.0 ? QString("%1 mm³").arg(volume, 0, 'f', 2)
+        : part["voxelCount"].toString() + " 体素";
+}
 QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefix = "part:")
 {
     const auto binding = part["binding"].toObject();
     const auto id = QString::fromUtf8(QJsonDocument(binding).toJson(QJsonDocument::Compact));
-    QJsonObject patches;
     QStringList actions{"Highlight", "ClearHighlight", "EditSelected", "SetState", "SetPartVisible", "Catalog", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo"};
-    const QStringList targeted{"Highlight", "ClearHighlight", "EditSelected", "SetState", "SetPartVisible", "Paint", "Erase", "Fill", "Island", "Grow", "Split"};
-    for (const auto& action : targeted) patches[action] = QJsonObject{{"target", binding}};
-    // 只有正式零件支持从目录删除；高亮/编辑目标/候选节点不提供删除入口。
-    if (prefix == "part:") {
-        actions.append("Remove");
-        patches["Remove"] = QJsonObject{{"target", binding}};
-    }
-    const auto name = part["name"].toString().isEmpty() ? "零件 " + part["labelId"].toString() : part["name"].toString();
-    const auto volume=part["volumeMM3"].toDouble();
-    const auto measure=volume>0.0?QString("%1 mm³").arg(volume,0,'f',2):part["voxelCount"].toString()+" 体素";
-    auto node = Node(prefix + id, name,
-        current ? (part["selected"].toBool() ? "视图中高亮" : measure) : "已过期", actions, patches);
+    // 只有正式零件支持从目录删除。
+    if (prefix == "part:") actions.append("Remove");
+    auto node = Node(prefix + id, PartTitle(part), PartStatus(part, current), actions);
     node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true); return node;
 }
 QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current, const QJsonObject& ordinals)
@@ -156,8 +159,19 @@ QString GetRoiOriginText(const QJsonObject& roi,const QJsonObject& revision)
     return text;
 }
 
+QJsonObject GetNodeActionPatch(const QJsonObject& node, const QString& action)
+{
+    auto patch = node["patches"].toObject().value(action).toObject();
+    static const QSet<QString> partTargetActions{"Highlight", "ClearHighlight", "EditSelected",
+        "SetState", "SetPartVisible", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Remove"};
+    if (node.contains("binding") && !patch.contains("target") && partTargetActions.contains(action))
+        patch["target"] = node["binding"];
+    return patch;
+}
+
 QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJsonObject& input,
-    const QStringList& availableActions, const QJsonObject& result, const QJsonObject& publishedGraph)
+    const QStringList& availableActions, const QJsonObject& result, const QJsonObject& publishedGraph,
+    const QString& partSearch, const QSet<QString>& retainedParts)
 {
     auto actions = availableActions;
     actions.removeAll("UseData"); actions.removeAll("GraphInfo");
@@ -277,25 +291,77 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             node["description"] = "上一版目录的来源零件，仅展示真实拆分、合并或延续关系；历史来源不支持单独恢复或编辑。";
             previous[from] = node;
         }
-        std::vector<QJsonObject> partValues;
-        for(const auto& value:s["parts"].toArray())partValues.push_back(value.toObject());
-        std::sort(partValues.begin(),partValues.end(),[](const QJsonObject& a,const QJsonObject& b){
-            const double av=a["volumeMM3"].toDouble(),bv=b["volumeMM3"].toDouble();
-            if(av!=bv)return av>bv;
-            return a["voxelCount"].toString().toULongLong()>b["voxelCount"].toString().toULongLong();});
-        const int limit=std::max(1,s["partListLimit"].toInt(100));
-        QMap<QString, QJsonObject> partByKey;
-        for (const auto& part : partValues) partByKey[GetPartStableKey(part["binding"].toObject())] = part;
-        QSet<QString> used;
-        int emitted = 0;
-        // 每个批次只显示当前目录中仍存在的成员；全部消失的批次自动不显示。
-        const auto makePartNode = [&](const QJsonObject& p, const QString& key) {
-            auto node = PartNode(p, s["hasCurrentParts"].toBool()); const auto id = node["id"].toString();
-            node["parents"] = parents.value(id); node["current"] = p["selected"].toBool();
-            if (emitted >= limit) node["deferred"] = true;
-            ++emitted; used.insert(key);
+        struct CatalogPart {
+            QJsonObject value;
+            QString key;
+            double volume;
+            qulonglong voxels;
+            bool emitNode = false;
+            bool batched = false;
+        };
+        const auto parts = s["parts"].toArray();
+        std::vector<CatalogPart> partValues;
+        partValues.reserve(parts.size());
+        for (const auto value : parts) {
+            const auto part = value.toObject();
+            partValues.push_back({part, GetPartStableKey(part["binding"].toObject()),
+                part["volumeMM3"].toDouble(), part["voxelCount"].toString().toULongLong()});
+        }
+        std::stable_sort(partValues.begin(), partValues.end(), [](const CatalogPart& a, const CatalogPart& b) {
+            return a.volume != b.volume ? a.volume > b.volume : a.voxels > b.voxels;
+        });
+        const auto listLimit = s["partListLimit"];
+        bool stringLimitOk = false;
+        const int stringLimit = listLimit.toString().toInt(&stringLimitOk);
+        const int limit = std::max(1, stringLimitOk ? stringLimit : listLimit.toInt(100));
+        auto retained = retainedParts;
+        for (const auto value : s["editingParts"].toArray())
+            retained.insert(GetPartStableKey(value.toObject()["binding"].toObject()));
+        QHash<QString, int> partByKey;
+        partByKey.reserve(parts.size());
+        int admitted = 0;
+        int omitted = 0;
+        for (int index = 0; index < parts.size(); ++index) {
+            auto& part = partValues[index];
+            partByKey.insert(part.key, index);
+            const bool matches = partSearch.isEmpty()
+                || PartTitle(part.value).contains(partSearch, Qt::CaseInsensitive)
+                || PartStatus(part.value, current).contains(partSearch, Qt::CaseInsensitive);
+            const bool withinLimit = matches && admitted < limit;
+            if (withinLimit) ++admitted;
+            part.emitNode = parts.size() <= limit || withinLimit
+                || retained.contains(part.key) || part.value["selected"].toBool();
+            if (matches && !part.emitNode) ++omitted;
+        }
+        const auto makePartNode = [&](const QJsonObject& part) {
+            auto node = PartNode(part, current);
+            const auto id = node["id"].toString();
+            node["parents"] = parents.value(id);
+            node["current"] = part["selected"].toBool();
             if (!kinds.value(id).isEmpty()) node["description"] = "与上一版零件目录的关系：" + kinds.value(id).join("、") + "。当前零件可执行节点菜单中的业务操作。";
             return node;
+        };
+        struct BatchStats {
+            int count = 0;
+            int visible = 0;
+            int selected = 0;
+            double volume = 0;
+            void Add(const CatalogPart& part)
+            {
+                ++count;
+                visible += part.value["visible"].toBool(true);
+                selected += part.value["selected"].toBool();
+                volume += part.volume;
+            }
+            void Apply(QJsonObject& node, const QString& title, const QString& source) const
+            {
+                node["kind"] = "part-batch";
+                node["childCount"] = count;
+                node["isVisible"] = visible == count;
+                node["checkState"] = visible == 0 ? 0 : visible == count ? 2 : 1;
+                node["tooltip"] = QString("批次：%1\n来源：%2\n件数：%3\n总体积：%4 mm³\n可见：%5 / %6\n高亮：%7")
+                    .arg(title, source).arg(count).arg(volume, 0, 'f', 2).arg(visible).arg(count).arg(selected);
+            }
         };
         QJsonArray batchGroups;
         std::vector<QJsonObject> batchValues;
@@ -310,57 +376,45 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         for (const auto& batch : batchValues) {
             if (batch["source"].toString() != source) continue;
             if (batch["setHigh"].toString() != s["setHigh"].toString() || batch["setLow"].toString() != s["setLow"].toString()) continue;
-            QJsonArray members; double volume = 0.0; bool anyVisible = false, allVisible = true; int selected = 0;
+            QJsonArray members;
+            BatchStats stats;
             for (const auto value : batch["members"].toArray()) {
-                const auto key = value.toString();
-                const auto found = partByKey.constFind(key);
-                if (found == partByKey.constEnd() || used.contains(key)) continue;
-                const auto part = *found;
-                members.append(makePartNode(part, key));
-                volume += part["volumeMM3"].toDouble();
-                const bool visible = part["visible"].toBool(true);
-                anyVisible = anyVisible || visible; allVisible = allVisible && visible;
-                if (part["selected"].toBool()) ++selected;
+                const auto found = partByKey.constFind(value.toString());
+                if (found == partByKey.constEnd()) continue;
+                auto& part = partValues[*found];
+                if (part.batched) continue;
+                part.batched = true;
+                stats.Add(part);
+                if (part.emitNode) members.append(makePartNode(part.value));
             }
-            if (members.isEmpty()) continue;
+            if (!stats.count) continue;
+            const auto countText = QString("%1 件").arg(stats.count);
             auto node = Node("part-batch:" + batch["id"].toString(),
-                batch["name"].toString() + QString(" · %1 件").arg(members.size()),
-                QString("%1 件").arg(members.size()), {"RenameBatch","SetBatchVisible"},
-                QJsonObject{{"RenameBatch", QJsonObject{{"batchId", batch["id"]}}},
+                batch["name"].toString() + " · " + countText, countText, {"RenameBatch", "SetBatchVisible"},
+                {{"RenameBatch", QJsonObject{{"batchId", batch["id"]}}},
                     {"SetBatchVisible", QJsonObject{{"batchId", batch["id"]}}}}, members);
-            node["kind"] = "part-batch"; node["batchId"] = batch["id"]; node["childCount"] = members.size();
+            stats.Apply(node, batch["name"].toString(), source);
+            node["batchId"] = batch["id"];
             node["batchName"] = batch["name"];
-            node["isVisible"] = anyVisible && allVisible;
-            // 勾选三态：全显示/部分显示/全隐藏，供批次眼与子项真实一致。
-            node["checkState"] = allVisible ? 2 : anyVisible ? 1 : 0;
-            node["tooltip"] = QString("批次：%1\n来源：%2\n件数：%3\n总体积：%4 mm³\n可见：%5 / %6\n高亮：%7")
-                .arg(batch["name"].toString(), source).arg(members.size()).arg(volume, 0, 'f', 2)
-                .arg(allVisible ? "全部" : anyVisible ? "部分" : "无").arg(members.size()).arg(selected);
             batchGroups.append(node);
         }
         QJsonArray unbatched;
+        BatchStats unbatchedStats;
         for (const auto& part : partValues) {
-            const auto key = GetPartStableKey(part["binding"].toObject());
-            if (used.contains(key)) continue;
-            unbatched.append(makePartNode(part, key));
+            if (part.batched) continue;
+            unbatchedStats.Add(part);
+            if (part.emitNode) unbatched.append(makePartNode(part.value));
         }
-        if (!unbatched.isEmpty()) {
-            auto node = Node("parts-unbatched", QString("其他零件 · %1").arg(unbatched.size()), "未分批", {}, {}, unbatched);
-            node["kind"] = "part-batch"; node["childCount"] = unbatched.size();
-            // 叶节点存的是 partVisible；聚合必须读同一字段，三态与子项一致。
-            bool anyVisible = false, allVisible = true;
-            for (const auto value : unbatched) {
-                const bool visible = value.toObject()["partVisible"].toBool(true);
-                anyVisible = anyVisible || visible; allVisible = allVisible && visible;
-            }
-            node["isVisible"] = allVisible;
-            node["checkState"] = allVisible ? 2 : anyVisible ? 1 : 0;
-            node["tooltip"] = QString("尚未归入任何批次的零件\n件数：%1").arg(unbatched.size());
+        if (unbatchedStats.count) {
+            auto node = Node("parts-unbatched", QString("其他零件 · %1 件").arg(unbatchedStats.count),
+                QString("%1 件 · 未分批").arg(unbatchedStats.count), {"SetBatchVisible"},
+                {{"SetBatchVisible", QJsonObject{{"batchId", "parts-unbatched"}}}}, unbatched);
+            unbatchedStats.Apply(node, "其他零件", source);
             batchGroups.append(node);
         }
-        if (partValues.size() > limit) {
-            auto more=Node("parts-show-more",QString("显示更多（+100） · 其余 %1 个").arg(partValues.size()-limit),
-                "按体积从大到小",{"ShowMoreParts"},{{"ShowMoreParts",QJsonObject{}}});
+        if (omitted > 0) {
+            auto more = Node("parts-show-more", QString("显示更多（+100） · 其余 %1 个").arg(omitted),
+                "按体积从大到小", {"ShowMoreParts"});
             more["module"]="Part";
             batchGroups.append(more);
         }
@@ -387,9 +441,9 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 "待确认", {"Commit", "Discard"}, patches, candidates));
         }
         if (!batchGroups.isEmpty()) {
-            auto all = Node("parts-all", QString("全部零件 · %1").arg(s["parts"].toArray().size()),
+            auto all = Node("parts-all", QString("全部零件 · %1").arg(parts.size()),
                 current ? "当前目录与来源" : "已过期", actions, {}, batchGroups);
-            all["defaultExpanded"] = false; children.append(all);
+            all["defaultExpanded"] = false; all["childCount"] = parts.size(); children.append(all);
         }
     }
     if (module == "Artifact") {

@@ -216,29 +216,36 @@ ModulePanel* CreatePartTest(TestContext context, std::shared_ptr<PartSegmentatio
         if (!catalog || catalog->isStale) throw std::invalid_argument("请先生成有效零件目录");
         const auto batchId = GetText(params, "batchId");
         const bool visible = GetBool(params, "isVisible");
+        const bool unbatched = batchId == "parts-unbatched";
+        const auto source = GetRefText(catalog->sourceRevision);
+        const auto setHigh = QString::number(catalog->partSetId.high);
+        const auto setLow = QString::number(catalog->partSetId.low);
         QSet<QString> members;
-        bool found = false;
+        bool found = unbatched;
         for (const auto value : *partBatches) {
             const auto batch = value.toObject();
-            if (batch["id"].toString() != batchId) continue;
+            if (batch["source"] != source || batch["setHigh"] != setHigh || batch["setLow"] != setLow) continue;
+            if (!unbatched && batch["id"] != batchId) continue;
             found = true;
             for (const auto member : batch["members"].toArray()) members.insert(member.toString());
-            break;
+            if (!unbatched) break;
         }
         if (!found) {
             panel->SetComplete(id, "Failed", {{"batchId", batchId}, {"message", "批次已不存在"}});
             return;
         }
         int changed = 0; QStringList failures;
+        auto revision = catalog->catalogRevision;
         for (const auto& part : catalog->parts) {
-            if (!members.contains(GetPartStableKey(part.binding))) continue;
+            if (members.contains(GetPartStableKey(part.binding)) == unbatched) continue;
             // 已是目标状态的成员跳过，避免无变化提交。
             if (part.presentation.isVisible == visible) continue;
             PartStatePatch patch; patch.isVisible = visible;
-            const auto current = feature->GetPartSetSnapshot();
-            if (!current) { failures << "Unavailable"; break; }
-            const auto result = feature->SetPartState(part.binding, patch, current->catalogRevision);
-            if (result.status == PartMutationStatus::Succeeded) ++changed;
+            const auto result = feature->SetPartState(part.binding, patch, revision);
+            if (result.status == PartMutationStatus::Succeeded) {
+                revision = result.catalogRevision;
+                ++changed;
+            }
             else { failures << QString::number(static_cast<int>(result.status)); break; }
         }
         // 合法批次但已无当前成员或全部已是目标状态，与“批次不存在”区分。

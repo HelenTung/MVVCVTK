@@ -3,6 +3,7 @@
 #include <QJsonDocument>
 #include <QMap>
 #include <QSet>
+#include <algorithm>
 namespace Manual {
 QJsonObject GetPartRef(const PartBindingRef& part)
 {
@@ -10,14 +11,43 @@ QJsonObject GetPartRef(const PartBindingRef& part)
         {"objectHigh", QString::number(part.object.objectId.high)}, {"objectLow", QString::number(part.object.objectId.low)},
         {"resultRevision", QString::number(part.resultRevision)}};
 }
+namespace {
+QString FormatPartStableKey(const QString& objectHigh, const QString& objectLow,
+    const QString& setHigh, const QString& setLow)
+{
+    // Qt 的紧凑 JSON 使用字典序；批次身份不包含结果修订。
+    return QStringLiteral(R"({"objectHigh":"%1","objectLow":"%2","setHigh":"%3","setLow":"%4"})")
+        .arg(objectHigh, objectLow, setHigh, setLow);
+}
+
+bool IsPartIdText(const QString& value)
+{
+    return !value.isEmpty() && std::all_of(value.cbegin(), value.cend(),
+        [](QChar ch) { return ch >= QLatin1Char('0') && ch <= QLatin1Char('9'); });
+}
+}
+
 QString GetPartStableKey(const QJsonObject& binding)
 {
+    const auto objectHigh = binding["objectHigh"].toString();
+    const auto objectLow = binding["objectLow"].toString();
+    const auto setHigh = binding["setHigh"].toString();
+    const auto setLow = binding["setLow"].toString();
+    if (binding.size() == 4 + binding.contains("resultRevision")
+        && IsPartIdText(objectHigh) && IsPartIdText(objectLow)
+        && IsPartIdText(setHigh) && IsPartIdText(setLow))
+        return FormatPartStableKey(objectHigh, objectLow, setHigh, setLow);
+
     auto key = binding;
-    // 目录修订随每次编辑变化，不能进入成员身份。
     key.remove("resultRevision");
     return QString::fromUtf8(QJsonDocument(key).toJson(QJsonDocument::Compact));
 }
-QString GetPartStableKey(const PartBindingRef& part) { return GetPartStableKey(GetPartRef(part)); }
+
+QString GetPartStableKey(const PartBindingRef& part)
+{
+    return FormatPartStableKey(QString::number(part.object.objectId.high), QString::number(part.object.objectId.low),
+        QString::number(part.object.partSetId.high), QString::number(part.object.partSetId.low));
+}
 PartBindingRef GetPart(const QJsonValue& value, const PartSetSnapshot& catalog)
 {
     if (value.isString() && value.toString() == "selected") {
