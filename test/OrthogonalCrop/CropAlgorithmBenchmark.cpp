@@ -243,9 +243,8 @@ int RunCropAlgorithmBenchmark(int argc, char* argv[])
 
     const auto cases = BuildBenchCases(width, height, depth);
     const auto sourceRevision = GetBenchRevision();
-    auto sourceRevisionData = std::make_shared<const DataRevision>(DataRevision{
-        sourceRevision, DataTypes::imageGrid3D, {}, sourcePayload,
-        std::nullopt, {}, {}, DataLifetimePolicy::OwnerRetirement });
+    auto sourceRevisionData = std::make_shared<const DataRevision>(
+        sourceRevision, DataTypes::imageGrid3D, std::vector<DataInputRef>{}, sourcePayload);
     auto sourceView = std::make_shared<VtkImageGridView>();
     sourceView->data = sourceRevisionData;
     sourceView->image = image;

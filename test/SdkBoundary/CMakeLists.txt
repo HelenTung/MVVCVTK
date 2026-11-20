@@ -303,7 +303,8 @@ if(MVVCVTK_BUILD_METROLOGY_ALIGNMENT AND MVVCVTK_METROLOGY_SDK_MESH)
     endif()
     add_executable(mvvcvtk_metrology_sdk_pipeline MetrologySdkPipeline.cpp)
     SetTargetDefaults(mvvcvtk_metrology_sdk_pipeline)
-    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE MVVCVTK::Host MVVCVTK::MetrologyAlignment
+    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE
+        MVVCVTK::Host MVVCVTK::MetrologyAlignment MVVCVTK::FeatureSPI
         VTK::IOXML VTK::RenderingOpenGL2 VTK::InteractionStyle bcrypt)
     vtk_module_autoinit(TARGETS mvvcvtk_metrology_sdk_pipeline MODULES VTK::RenderingOpenGL2 VTK::InteractionStyle)
     set_target_properties(mvvcvtk_metrology_sdk_pipeline PROPERTIES
@@ -611,6 +612,28 @@ SetHeaderGuard(
     FeatureSpi
     "${MVVCVTK_FEATURE_SPI_INCLUDE_DIR}"
 )
+set(_b5_private_headers
+    Render/Contracts/SharedUploadContext.h
+    MVVCVTK/API/Render/Contracts/SharedUploadContext.h
+    Host/Internal/SharedUploadContext.h
+    Host/Internal/HostLoadActivationRequest.h
+    Data/Internal/DataArrayStorageAccess.h
+    Host/Internal/FeatureDataPortAccess.h
+    Host/Internal/FeatureRenderResourcePoll.h
+    Interaction/Internal/InteractionPalette.h
+)
+foreach(_header IN LISTS _b5_private_headers)
+    string(MAKE_C_IDENTIFIER "${_header}" _probe_id)
+    BuildForbiddenProbe(_probe "Forbidden_${_probe_id}.cpp" "${_header}")
+    SetHeaderGuard("${_probe}" "${_header}" HostApi "${MVVCVTK_HOST_SDK_INCLUDE_DIR}")
+    SetHeaderGuard("${_probe}" "${_header}" FeatureSpi "${MVVCVTK_FEATURE_SPI_INCLUDE_DIR}")
+endforeach()
+foreach(_header IN ITEMS Data/DataTransactionTypes.h MVVCVTK/SPI/Data/DataTransactionTypes.h)
+    string(MAKE_C_IDENTIFIER "${_header}" _probe_id)
+    BuildForbiddenProbe(_probe "Forbidden_${_probe_id}.cpp" "${_header}")
+    SetHeaderGuard("${_probe}" "${_header}" HostApi "${MVVCVTK_HOST_SDK_INCLUDE_DIR}")
+endforeach()
+
 if(MVVCVTK_BUILD_ORTHOGONAL_CROP)
     SetHeaderGuard(
         "${MVVCVTK_FORBID_CROP_PROBE}"

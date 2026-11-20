@@ -1,5 +1,7 @@
 // 仓库与安装态共用的真实 C3 派生网格控制。恒等真值只证明数值链，不证明实物精度。
 #include "MVVCVTK/API/Host/VtkAppHostSession.h"
+#include "MVVCVTK/SPI/Data/DataPayloads.h"
+#include "MVVCVTK/SPI/Data/DataTransactionTypes.h"
 #include "MVVCVTK/API/Features/MetrologyAlignment/Host/MetrologyAlignmentHostFeature.h"
 #include <vtkCellArray.h>
 #include <vtkCellData.h>

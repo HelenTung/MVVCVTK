@@ -48,7 +48,7 @@ std::vector<HostRenderViewState> GetScope(ModulePanel* panel, const QString& sco
 {
     std::vector<HostRenderViewState> result;
     for (const auto& view : panel->GetSession()->GetRenderViewStates())
-        if (scope == "all" || (scope == "slices" && QString::fromStdString(view.scene.id).startsWith("slice-")) || view.id == scope.toStdString()) result.push_back(view);
+        if (scope == "all" || (scope == "slices" && QString::fromStdString(view.id).startsWith("slice-")) || view.id == scope.toStdString()) result.push_back(view);
     return result;
 }
 QJsonValue GetVisibility(const std::vector<HostRenderViewState>& views, std::uint32_t bit)

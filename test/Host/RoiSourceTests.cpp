@@ -21,11 +21,12 @@ bool SameRevision(const DataRevisionRef& left, const DataRevisionRef& right)
 }
 }
 
-// 基线来自集成 HEAD 683d0cb4（MSVC 19.51 x64，Release），A′ 只新增符号，不应改变既有布局。
-static_assert(sizeof(RoiMetadata) == 160, "RoiMetadata layout changed from 683d0cb4 baseline");
-static_assert(sizeof(RoiDescriptor) == 264, "RoiDescriptor layout changed from 683d0cb4 baseline");
-static_assert(sizeof(RoiRequest) == 536, "RoiRequest layout changed from 683d0cb4 baseline");
-static_assert(sizeof(RoiCatalogEntry) == 184, "RoiCatalogEntry layout changed from 683d0cb4 baseline");
+// Both layouts were measured at 683d0cb4 with MSVC 19.51 x64.
+constexpr bool hasDebugIterators = _ITERATOR_DEBUG_LEVEL == 2;
+static_assert(sizeof(RoiMetadata) == (hasDebugIterators ? 184 : 160), "RoiMetadata layout changed from 683d0cb4 baseline");
+static_assert(sizeof(RoiDescriptor) == (hasDebugIterators ? 296 : 264), "RoiDescriptor layout changed from 683d0cb4 baseline");
+static_assert(sizeof(RoiRequest) == (hasDebugIterators ? 616 : 536), "RoiRequest layout changed from 683d0cb4 baseline");
+static_assert(sizeof(RoiCatalogEntry) == (hasDebugIterators ? 208 : 184), "RoiCatalogEntry layout changed from 683d0cb4 baseline");
 
 int GetRoiSourceFailCount()
 {

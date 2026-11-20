@@ -1114,7 +1114,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
             })) return false;
         const auto iso = session.GetRenderViewState({"crop-primary"});
         const auto volume = session.GetRenderViewState({"crop-timer"});
-        const auto lifetime = probe->m_data->GetDataLifetime(result.scopeId);
+        const auto lifetime = FeatureInternal::GetLifetimeState(*probe->m_data, result.scopeId);
         if (!iso || iso->viewMode != HostRenderMode::CompositeIsoSurface || iso->dataRevision != result.outputRevision
             || !volume || volume->viewMode != HostRenderMode::Volume || volume->dataRevision != result.outputRevision
             || std::none_of(lifetime.blockers.begin(), lifetime.blockers.end(), [&](const auto& blocker) {

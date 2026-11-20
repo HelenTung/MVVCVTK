@@ -175,11 +175,11 @@ int RunWithVtkDiagnostics(EntryPoint run)
     _set_abort_behavior(0, _CALL_REPORTFAULT);
 #endif
 #if defined(_MSC_VER) && defined(_DEBUG)
-    _CrtSetReportHook2(_CRT_RPTH_INSTALL, ReportDebugAssertion);
+    _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, ReportDebugAssertion);
     struct RestoreAssertionReport {
         ~RestoreAssertionReport()
         {
-            _CrtSetReportHook2(_CRT_RPTH_REMOVE, ReportDebugAssertion);
+            _CrtSetReportHook2(_CRT_RPTHOOK_REMOVE, ReportDebugAssertion);
         }
     } restoreAssertionReport;
 #endif

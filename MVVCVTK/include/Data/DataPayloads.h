@@ -22,9 +22,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-#include <functional>
-#include <iterator>
-#include <stdexcept>
 
 namespace DataInternal { class DataArrayStorageAccess; }
 
@@ -51,14 +48,7 @@ public:
     using propagate_on_container_move_assignment = std::true_type;
     using propagate_on_container_swap = std::true_type;
     std::shared_ptr<DataArrayStorage> storage;
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable:4996)
-#endif
     DataArrayAllocator() noexcept : storage(DataArrayStorage::GetCurrent()) {}
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
     explicit DataArrayAllocator(std::shared_ptr<DataArrayStorage> owner) noexcept
         : storage(std::move(owner)) {}
     DataArrayAllocator(const DataArrayAllocator&) noexcept = default;

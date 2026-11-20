@@ -42,6 +42,11 @@ public:
     bool Stop() noexcept;
     bool GetIsStopped() const noexcept;
 
+    // HostDriven owner thread only. True when the update completes.
+    bool SendUpdates();
+    // True when rendering completes or no view needs drawing. An empty list draws nothing.
+    bool SendRender(const std::vector<std::string>& viewIds = {});
+
     // 仅 owner thread；拒绝不回调，Accepted 恰好一次 owner 回调。
     // 短命令可在返回前完成；回调可再次请求，更新/绘制中的拓扑变更仍拒绝。
     HostAdmission SendRequest(

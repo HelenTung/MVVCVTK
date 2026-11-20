@@ -185,29 +185,6 @@ bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
     return scopes.size() == scopeCount && releasingScopes.empty();
 }
 
-namespace {
-// 数据图 provenance → 来源类型。producerId/operationId 出处：
-// OrthogonalCrop：features/OrthogonalCrop/src/Host/CropHostFeature.cpp:33,816
-// surface-determination：SurfaceDeterminationHostFeature.cpp:50,2062
-// part-segmentation：PartSegmentationHostFeature.cpp:46,2021
-// metrology-alignment：AlignmentDeviationData.cpp:76
-// GapAnalysis：GapHostFeature.cpp:32,1105
-// 加载输入：VtkAppHostSession.cpp:63 / RoiService.cpp:54
-RoiSourceKind GetRoiSourceKind(const std::string& producerId, const std::string& operationId)
-{
-    if (producerId == "org.mvvcvtk.host") return RoiSourceKind::Manual;
-    if (producerId == "OrthogonalCrop") return RoiSourceKind::Crop;
-    // 正式表面 operationId 带代内唯一后缀；来源类型按前缀识别，历史代仍归 Surface。
-    if (producerId == "surface-determination"
-        && operationId.rfind("global-automatic-surface", 0) == 0)
-        return RoiSourceKind::Surface;
-    if (producerId == "part-segmentation") return RoiSourceKind::Part;
-    if (producerId == "metrology-alignment") return RoiSourceKind::Alignment;
-    if (producerId == "GapAnalysis") return RoiSourceKind::Gap;
-    return RoiSourceKind::Unknown;
-}
-}
-
 class VtkAppHostSession::Impl final : public HostInternal::HostSessionAccess {
 public:
     using StopToken = std::uint64_t;
@@ -2037,6 +2014,17 @@ HostInternal::RenderResult VtkAppHostSession::Impl::RenderFrame(
         result.status = HostInternal::RenderStatus::Stopped;
     }
     return result;
+}
+
+bool VtkAppHostSession::SendUpdates()
+{
+    return HostInternal::UpdateFrame(*this).status == HostInternal::UpdateStatus::Completed;
+}
+
+bool VtkAppHostSession::SendRender(const std::vector<std::string>& viewIds)
+{
+    const auto status = HostInternal::RenderFrame(*this, HostInternal::RenderRequest{viewIds}).status;
+    return status == HostInternal::RenderStatus::Rendered || status == HostInternal::RenderStatus::Unchanged;
 }
 
 RoiArchiveReadResult VtkAppHostSession::Impl::GetRoiArchiveReader(const std::vector<RoiArchiveSelection>& selection){

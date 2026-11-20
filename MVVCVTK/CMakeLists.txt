@@ -118,12 +118,12 @@ SetSdkHeaderMap(
     "include/Host/HostFeature.h|MVVCVTK/SPI/Host/HostFeature.h"
     "include/App/Services/FeatureViewService.h|MVVCVTK/SPI/App/Services/FeatureViewService.h"
     "include/Render/Contracts/FeatureOverlay.h|MVVCVTK/SPI/Render/Contracts/FeatureOverlay.h"
-    "include/Render/Contracts/SharedUploadContext.h|MVVCVTK/API/Render/Contracts/SharedUploadContext.h"
     "include/Render/Contracts/OverlayService.h|MVVCVTK/SPI/Render/Contracts/OverlayService.h"
     "include/Render/Contracts/RenderEffect.h|MVVCVTK/SPI/Render/Contracts/RenderEffect.h"
     "include/App/FeatureTypes.h|MVVCVTK/SPI/App/FeatureTypes.h"
     "include/App/ViewTypes.h|MVVCVTK/SPI/App/ViewTypes.h"
     "include/Data/DataPayloads.h|MVVCVTK/SPI/Data/DataPayloads.h"
+    "include/Data/DataTransactionTypes.h|MVVCVTK/SPI/Data/DataTransactionTypes.h"
     "include/Host/TrustedDataPort.h|MVVCVTK/SPI/Host/TrustedDataPort.h"
     "include/Interaction/InteractionTypes.h|MVVCVTK/SPI/Interaction/InteractionTypes.h"
     "include/Host/CropHostFeature.h|MVVCVTK/API/Features/OrthogonalCrop/Host/CropHostFeature.h"
@@ -429,6 +429,7 @@ set(MVVCVTK_HOST_SOURCES
     include/Host/Internal/FeatureViewLeaseAccess.h
     include/Host/Internal/HostFrameControl.h
     include/Host/Internal/HostFrameTracking.h
+    include/Host/Internal/HostLoadActivationRequest.h
     include/Host/Internal/HostSessionAccess.h
     include/Host/Internal/HostSharedUpload.h
     include/Host/Internal/HostStateSnapshot.h
@@ -438,6 +439,7 @@ set(MVVCVTK_HOST_SOURCES
     include/Host/Internal/ImageReadAdmissionInternal.h
     include/Host/Internal/PartCaptureGuard.h
     include/Host/Internal/SharedUploadContext.h
+    src/Render/Internal/IsoInputRetirement.h
     src/Host/Internal/B1InternalHeaders.cpp
     include/Data/Internal/DataLifetimeAccess.h
     include/Data/Internal/DataLoadState.h
@@ -572,7 +574,6 @@ SetHeaderSurface(
     MVVCVTK_HOST_PUBLIC_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     include/Host/VtkAppHostSession.h
-    include/Render/Contracts/SharedUploadContext.h
     include/Interaction/InputBindings.h
     include/Interaction/InteractionController.h
     include/Interaction/ViewNavigation.h
@@ -598,6 +599,7 @@ SetHeaderSurface(
     include/Host/HostFeature.h
     include/Host/TrustedDataPort.h
     include/Host/RoiReadTypes.h
+    include/Data/DataTransactionTypes.h
     include/App/Services/FeatureViewService.h
     include/Render/Contracts/FeatureOverlay.h
     include/Render/Contracts/OverlayService.h
@@ -690,17 +692,21 @@ BuildSourceHeaders(
     ${_mvvcvtk_spi_stage_headers}
     include/Host/FeatureModelTransformPort.h
     include/Render/Contracts/SlicePlaneState.h
+    include/Data/Internal/DataArrayStorageAccess.h
     include/Data/Internal/DataLifetimeAccess.h
     include/Data/Internal/DataTransactionResources.h
     include/Data/Internal/PayloadFactories.h
     include/Data/Internal/RoiPreparedCandidate.h
     include/Data/Internal/VtkPreparedDataView.h
+    include/Host/Internal/FeatureDataPortAccess.h
     include/Host/Internal/FeatureDataTransition.h
     include/Host/Internal/FeatureOperationState.h
+    include/Host/Internal/FeatureRenderResourcePoll.h
     include/Host/Internal/FeatureViewLease.h
     include/Host/Internal/FeatureViewLeaseAccess.h
     include/Host/Internal/FeatureRuntimePort.h
     include/Host/Internal/PartCaptureGuard.h
+    include/Interaction/Internal/InteractionPalette.h
     include/Interaction/Internal/InteractionRoutingTypes.h
     include/Render/Internal/RenderEffectStateInternal.h
 )

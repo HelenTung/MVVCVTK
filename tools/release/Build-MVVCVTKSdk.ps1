@@ -8,7 +8,8 @@ param(
     [string]$MetrologyMesh,
     [string]$MetrologyMeshSha256,
     [switch]$SkipTests,
-    [switch]$SkipCleanRoom
+    [switch]$SkipCleanRoom,
+    [string]$OutputRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -364,7 +365,7 @@ set(MVVCVTK_VERIFY_METROLOGY_MESH "" CACHE FILEPATH "Frozen real C3 mesh used on
 if(MVVCVTK_PROBE_METROLOGY AND MVVCVTK_VERIFY_METROLOGY_MESH)
     add_executable(mvvcvtk_metrology_sdk_pipeline MetrologySdkPipeline.cpp)
     target_compile_features(mvvcvtk_metrology_sdk_pipeline PRIVATE cxx_std_17)
-    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE ${_mvvcvtk_links}
+    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE ${_mvvcvtk_links} MVVCVTK::FeatureSPI
         VTK::IOXML VTK::RenderingOpenGL2 VTK::InteractionStyle bcrypt)
     vtk_module_autoinit(TARGETS mvvcvtk_metrology_sdk_pipeline MODULES VTK::RenderingOpenGL2 VTK::InteractionStyle)
 endif()
@@ -476,6 +477,12 @@ function(SetForbiddenHeader headerName)
 endfunction()
 SetForbiddenHeader(Data/DataManager.h)
 SetForbiddenHeader(Host/HostViewRuntimeRegistry.h)
+SetForbiddenHeader(Host/Internal/HostLoadActivationRequest.h)
+SetForbiddenHeader(Render/Contracts/SharedUploadContext.h)
+SetForbiddenHeader(MVVCVTK/API/Render/Contracts/SharedUploadContext.h)
+if(NOT (MVVCVTK_PROBE_CROP OR MVVCVTK_PROBE_GAP OR MVVCVTK_PROBE_METROLOGY))
+    SetForbiddenHeader(Data/DataTransactionTypes.h)
+endif()
 SetForbiddenHeader(Render/Strategies/SliceStrategy.h)
 SetForbiddenHeader(Render/Support/FeatureOverlayBase.h)
 if(MVVCVTK_PROBE_CROP)
@@ -566,7 +573,7 @@ int main()
     if(!navigationState||std::abs(navigationState->zoomRatio-1.2*1.08*1.08)>1e-9)return 15;
     if(!navigationSession.Stop()||customNavigation->ZoomBy(1.2)!=NavigationStatus::Unbound)return 16;
     VtkAppHostSession session{ HostSessionConfig{} };
-    if (!session.GetIsStopped()) {
+    if (!session.GetIsStopped() || session.SendUpdates() || session.SendRender()) {
         return 1;
     }
 
@@ -835,7 +842,7 @@ function Start-CleanRoomProbe(
             Start-Command $script:cmakePath @(
                 '--build', $caseBuildRoot,
                 '--config', $configuration,
-                '--parallel'
+                '--', '/nr:false', '/m:6'
             )
             Start-RuntimeExecutable (
                 Join-Path $caseBuildRoot `
@@ -879,7 +886,14 @@ if ($buildRoot -eq $repoRoot -or -not (Get-IsPathWithin $repoRoot $buildRoot)) {
     throw "SDK preset binaryDir must belong to this worktree: $buildRoot"
 }
 Get-SafeAncestors $buildRoot
-$stageBase = Join-Path $repoRoot 'out\stage'
+$outputBase = Join-Path $repoRoot 'out'
+if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
+    $outputBase = [IO.Path]::GetFullPath($OutputRoot)
+    Assert-SafeVerifyRoot $repoRoot $outputBase
+    $buildRoot = Join-Path $outputBase "build\$Preset"
+    Get-SafeAncestors $buildRoot
+}
+$stageBase = Join-Path $outputBase 'stage'
 $verifyBase = if ([string]::IsNullOrWhiteSpace($VerifyRoot)) {
     Join-Path (Split-Path -Parent $repoRoot) 'MVVCVTK-sdk-verify'
 }
@@ -888,7 +902,7 @@ else {
     [IO.Path]::GetFullPath($VerifyRoot)
 }
 Assert-SafeVerifyRoot $repoRoot $verifyBase
-$packageRoot = Join-Path $repoRoot 'out\packages'
+$packageRoot = Join-Path $outputBase 'packages'
 if ([string]::IsNullOrWhiteSpace($DepsRoot)) {
     $DepsRoot = Join-Path $repoRoot 'deps\official'
 }
@@ -946,7 +960,8 @@ if ((Get-IsPathWithin $stage $originalLocation) -or
 try {
     Set-Location -LiteralPath $repoRoot
     Clear-BuildEnv
-    $configure = @('--preset', $Preset,
+    $env:MSBUILDDISABLENODEREUSE = '1'
+    $configure = @('--preset', $Preset, '-B', $buildRoot,
         "-DMVVCVTK_DEPS_ROOT=$depsRootPath", "-DMVVCVTK_DEFX_ROOT=$defxRootPath",
         "-DMVVCVTK_METROLOGY_SDK_MESH=$MetrologyMesh", "-DMVVCVTK_METROLOGY_SDK_MESH_SHA256=$MetrologyMeshSha256")
     Start-Command $script:cmakePath $configure
@@ -961,14 +976,14 @@ try {
                 'orthogonal_crop',
                 'gap_analysis',
                 'metrology_alignment',
-                '--parallel'
+                '--', '/nr:false', '/m:6'
             )
         }
         else {
             Start-Command $script:cmakePath @(
                 '--build', $buildRoot,
                 '--config', $configuration,
-                '--parallel'
+                '--', '/nr:false', '/m:6'
             )
         }
         if (-not $SkipTests) {
