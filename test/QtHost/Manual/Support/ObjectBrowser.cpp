@@ -812,7 +812,8 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         if(node["isVolume"].toBool() && node["actions"].toArray().contains("SetVolumeVisible"))for(const bool visible:{true,false})
             menu.addAction(visible?"显示当前三维体数据":"隐藏当前三维体数据",this,[this,id,sourceId,visible]{SendObjectAction(sourceId,id,"SetVolumeVisible",{{"isVisible",visible}});});
         for(const auto value:node["actions"].toArray()) {
-            const auto action=value.toString(),module=node["module"].toString();
+            const auto action=value.toString();
+            const auto module = node["dataActions"].toArray().contains(action) ? QStringLiteral("Data") : node["module"].toString();
             if(action=="SetVolumeVisible")continue;
             if(action=="SaveRoiDraft"||action=="DiscardRoiDraft")continue;
             if(action=="Visibility") {
@@ -878,6 +879,12 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(currentOpacity)root["isVisible"]=*currentOpacity>0;
         }
         QSet<QString> represented;
+        QHash<QString, QJsonObject> graphByCropKey;
+        for (const auto& value : graph["nodes"].toArray()) {
+            auto data = value.toObject();
+            data["id"] = "crop:" + data["ref"].toString();
+            graphByCropKey.insert(NodeTreeKey(data), data);
+        }
         for(const auto value:regions) {
             const auto roi=value.toObject(); const auto ref=roi["roi"].toString(); represented.insert(ref);
             QJsonArray actions;
@@ -986,10 +993,26 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(cropOutput){
                 const auto ref=id.mid(QStringLiteral("crop-output:").size());
                 if(ref.isEmpty()) continue;
-                represented.insert(ref);
                 node["ref"]=ref;node["id"]="crop:"+ref;
                 node["kind"]="crop-result";node["parentKey"]="crop";
-                cropResultKeys.insert(NodeTreeKey(node));
+                const auto key = NodeTreeKey(node);
+                if (cropResultKeys.contains(key)) continue;
+                cropResultKeys.insert(key);
+                if (const auto data = graphByCropKey.value(key); !data.isEmpty()) {
+                    node["isVolume"] = data["isVolume"];
+                    auto actions = node["actions"].toArray();
+                    auto patches = node["patches"].toObject();
+                    QJsonArray dataActions{"GraphInfo", data["isRetained"].toBool() ? "ReleaseResult" : "KeepResult", "UnloadResult"};
+                    if (data["isVolume"].toBool()) dataActions.prepend("UseData");
+                    for (const auto& value : dataActions) {
+                        const auto action = value.toString();
+                        actions.append(action);
+                        patches[action] = QJsonObject{{"graphRevision", ref}};
+                    }
+                    node["actions"] = actions;
+                    node["patches"] = patches;
+                    node["dataActions"] = dataActions;
+                }
                 cropResults.append(node);
                 continue;
             }
@@ -1032,6 +1055,9 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
             if (data["isSurfaceSelectionMesh"].toBool()) continue;
             const bool surfaceMesh=type==QStringLiteral("org.mvvcvtk.surface-mesh");
+            auto cropKey = data;
+            cropKey["id"] = "crop:" + ref;
+            if (cropResultKeys.contains(NodeTreeKey(cropKey))) continue;
             if(!volume && (represented.contains(ref) || (!surfaceMesh && !labelResult && !partResult))) continue;
             if(volume && ref==current) continue;
             const auto producer=data["producer"].toString();
@@ -1209,7 +1235,14 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             reconcile(item,node["children"].toArray());
             // 组默认展开到真实成员；用户收起后，成员数不变时保持收起。
             const int childCount=node["children"].toArray().size();
-            if(node["kind"].toString()=="group" && childCount>0 && (created || previousChildren!=childCount)){
+            const auto kind = node["kind"].toString();
+            QSet<QString> oldCropChildren;
+            if (kind == "crop-result")
+                for (const auto& child : previousNode["children"].toArray()) oldCropChildren.insert(NodeTreeKey(child.toObject()));
+            const auto children = node["children"].toArray();
+            const bool hasNewCropChild = kind == "crop-result" && std::any_of(children.cbegin(), children.cend(),
+                [&](const auto& child) { return !oldCropChildren.contains(NodeTreeKey(child.toObject())); });
+            if (hasNewCropChild || (kind == "group" && childCount > 0 && (created || previousChildren != childCount))) {
                 item->setExpanded(true);
                 for(auto* ancestor=item->parent();ancestor;ancestor=ancestor->parent())
                     ancestor->setExpanded(true);
@@ -1411,7 +1444,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                 else if (base.contains(QStringLiteral("校正"))) key = QStringLiteral("calibration");
             }
             const auto ref = child["ref"].toString();
-            if (child["isVolume"].toBool() && !ref.isEmpty()) {
+            if (child["kind"] != "crop-result" && child["isVolume"].toBool() && !ref.isEmpty()) {
                 if (ref == displayedVolumeRefs.value(sourceId)) continue;
                 // After adopting a derived volume, keep the original available
                 // under its source even though it has no algorithm category.
@@ -1905,7 +1938,9 @@ void ObjectBrowser::SendObjectAction(const QString& sourceDatasetId,const QStrin
     for(auto it=overrides.begin();it!=overrides.end();++it)patch[it.key()]=it.value();
     if(!sourceDatasetId.isEmpty())patch["$sourceDatasetId"]=sourceDatasetId;
     patch["$objectId"]=id;
-    if(onAction)onAction(action=="SetVolumeVisible"?"View":node["module"].toString(),action,patch);
+    auto module = node["module"].toString();
+    if (node["dataActions"].toArray().contains(action)) module = QStringLiteral("Data");
+    if(onAction)onAction(action=="SetVolumeVisible"?"View":module,action,patch);
 }
 bool ObjectBrowser::FilterItem(QTreeWidgetItem* item,const QString& text)
 {

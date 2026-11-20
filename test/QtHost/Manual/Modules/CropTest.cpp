@@ -3,6 +3,8 @@
 #include "Host/CropHostFeature.h"
 #include "Interaction/CropPreviewInternal.h"
 #include <iostream>
+#include <map>
+#include <QHash>
 #include <utility>
 #include "Support/RoiSelection.h"
 #include <QPointer>
@@ -589,8 +591,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         if(!state.history.nodeCount && !roiRoot)disabled["FinishEditing"]="当前路径没有裁剪操作；请调整控件，或选择同源正式 ROI。";
         bool outputMatches=false;
         QJsonArray results, catalogResults, documents;
-        const auto selectedSource = CropHostTestAccess::GetInputSource(*feature);
-        QSet<QString> seenOutputs;
+        const auto selectedSource = history.sourceRevision == current
+            ? CropHostTestAccess::GetInputSource(*feature) : std::nullopt;
+        const auto inputOutput = selectedSource ? GetRefText(selectedSource->outputRevision) : GetRefText(current);
+        std::map<CropResultId, QJsonObject> published;
         const auto appendResults = [&](const CropHistorySnapshot& document) {
             const bool currentDocument = document.documentId == history.documentId;
             for (const auto& result : document.results) {
@@ -598,14 +602,24 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 const auto inputRoi = result.inputRoi ? GetRefText(*result.inputRoi) : QString();
                 const auto output = GetRefText(result.outputRevision);
                 const auto parentOutput = CropHostTestAccess::GetParentOutput(*feature, document.documentId, result.nodeId);
-                const QJsonObject entry{{"node",QString::number(result.nodeId)},{"output",output},
-                    {"source",GetRefText(result.sourceRevision)},{"inputRoi",inputRoi},{"parentOutput",parentOutput ? GetRefText(*parentOutput) : QString()},
-                    {"documentId",QString::number(document.documentId)},{"canSetInputSource",currentDocument && !result.inputRoi},
-                    {"isInputSource",currentDocument && selectedSource && selectedSource->outputRevision == result.outputRevision}};
-                if (!seenOutputs.contains(output)) {
-                    seenOutputs.insert(output);
-                    catalogResults.append(entry);
+                const auto shape = CropHostTestAccess::GetNodeShape(*feature, document.documentId, result.nodeId);
+                QString mode = QStringLiteral("ROI模式");
+                if (!result.inputRoi && shape) {
+                    switch (*shape) {
+                    case CropShape::Box: mode = QStringLiteral("盒形模式"); break;
+                    case CropShape::Plane: mode = QStringLiteral("平面模式"); break;
+                    case CropShape::Sphere: mode = QStringLiteral("球形模式"); break;
+                    case CropShape::Cylinder: mode = QStringLiteral("圆柱模式"); break;
+                    }
                 }
+                const auto source = GetRefText(result.sourceRevision);
+                const QJsonObject entry{{"node",QString::number(result.nodeId)},{"output",output},
+                    {"source",source},{"inputRoi",inputRoi},{"parentOutput",parentOutput ? GetRefText(*parentOutput) : source},
+                    {"mode",mode},{"documentId",QString::number(document.documentId)},
+                    {"canSetInputSource",currentDocument && !result.inputRoi},
+                    {"isPinnedInput",selectedSource && selectedSource->outputRevision == result.outputRevision},
+                    {"isInputSource",output == inputOutput}};
+                published.emplace(result.resultId, entry);
                 if (!currentDocument) continue;
                 results.append(entry);
                 if (result.outputRevision == state.outputRevision)
@@ -617,6 +631,19 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         for (const auto document : feature->GetDocuments()) {
             documents.append(QString::number(document));
             if (document != history.documentId) appendResults(feature->GetHistory(document));
+        }
+        QHash<QString, int> modeCounts;
+        QSet<QString> seenOutputs;
+        QString inputSourceTitle;
+        for (auto& [resultId, entry] : published) {
+            const auto output = entry["output"].toString();
+            if (seenOutputs.contains(output)) continue;
+            seenOutputs.insert(output);
+            const auto mode = entry.take("mode").toString();
+            const auto title = QStringLiteral("%1 %2").arg(mode).arg(++modeCounts[mode]);
+            entry["title"] = title;
+            if (output == inputOutput) inputSourceTitle = title;
+            catalogResults.append(entry);
         }
         QJsonArray nodes;for(const auto& node:history.nodes)nodes.append(QJsonObject{{"nodeId",QString::number(node.nodeId)},{"parentNodeId",QString::number(node.parentNodeId)}});
         QJsonObject appliedOperation;
@@ -643,6 +670,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             {"hasCurrentPreview",state.history.nodeCount>0 || roiRoot},{"roiOnly",roiRoot},{"results",results},{"catalogResults",catalogResults},
             {"inputSourceNode",QString::number(selectedSource?selectedSource->nodeId:history.rootNodeId)},
             {"inputSourceOutput",selectedSource?GetRefText(selectedSource->outputRevision):QString()},
+            {"inputSourceTitle",inputSourceTitle},
             {"appliedPageDraftAnchor",QString::number(CropHostTestAccess::GetAppliedPageDraftAnchor(*feature))},
             {"appliedOperation",appliedOperation}});
     };

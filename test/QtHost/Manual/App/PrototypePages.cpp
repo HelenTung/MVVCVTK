@@ -1186,8 +1186,8 @@ ProtoPageSpec BuildCropSpec()
     ProtoPageSpec spec;
     spec.id = "crop";
     spec.title = "裁切";
-    // 顶部“当前选中”条已移除；输入数据与选择集合均由唯一场景树表达。
     auto& scopeGroup = AddGroup(spec.groups, "裁切范围");
+    AddField(scopeGroup, "crop-input", "", "crop-input-volume");
     auto& keep = AddField(scopeGroup, "crop-keep", "", "modes", "KeepInside");
     Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
     keep.columns = 2;

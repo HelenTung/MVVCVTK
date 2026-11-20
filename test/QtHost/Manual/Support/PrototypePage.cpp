@@ -1127,7 +1127,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         auto* headLine = new QHBoxLayout(head);
         headLine->setContentsMargins(0, 0, 0, 0);
         headLine->setSpacing(6);
-        auto* caption = new QLabel(QStringLiteral("输入体数据"), head);
+        auto* caption = new QLabel(QStringLiteral("裁切输入源"), head);
         caption->setProperty("prototypeFieldLabel", true);
         auto* badge = new QLabel(QStringLiteral("当前"), head);
         badge->setProperty("readonlyBadge", true);
@@ -4124,6 +4124,7 @@ bool PrototypePage::CropInputsReady() const
 void PrototypePage::InvalidateCropIntent(bool stopWarmup)
 {
     if (m_cropAutoTimer) m_cropAutoTimer->stop();
+    m_cropResumeOnShow = false;
     if (stopWarmup) {
         // Closing a document ends this page's background Start chain. A later
         // explicit preview can still Start a new document on the same input.
@@ -8426,7 +8427,9 @@ void PrototypePage::RefreshCropProjection()
             if (const auto descriptor = session->GetImageDescriptor())
                 name = QString::fromStdString(descriptor->metadata.identity.datasetId);
         if (name.isEmpty()) name = QStringLiteral("体数据1");
-        m_cropInputChip->setText(name);
+        const auto inputTitle = observed["inputSourceTitle"].toString();
+        m_cropInputChip->setText(inputTitle.isEmpty()
+            ? QStringLiteral("原始数据（%1）").arg(name) : inputTitle);
     }
     const auto clearRows = [](QVBoxLayout* layout) {
         if (!layout) return;
@@ -8792,10 +8795,9 @@ void PrototypePage::Refresh()
         const auto inputSource = observed["inputSourceOutput"].toString();
         if (inputSource != m_cropInputSourceOutput) {
             m_cropInputSourceOutput = inputSource;
-            const bool hasDraft = m_cropPreviewing || m_cropDraft.has_value();
             m_cropPreviewReady = false;
             m_cropConfirmed = false;
-            if (hasDraft && m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
+            if (m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
             UpdateFooterState();
         }
         SyncCropPreviewState(observed);
@@ -9012,8 +9014,11 @@ void PrototypePage::hideEvent(QHideEvent* event)
 {
     // 离开裁切页：结束交互工具并清理本轮未确认预览；确认节点与历史结果保留。
     if (m_spec.id == "crop" && (m_cropEntered || m_cropPreviewing || m_cropConfirming || m_cropPreviewWarmPending
-        || (m_cropWarmed && !m_cropWarmDone)))
+        || (m_cropWarmed && !m_cropWarmDone))) {
+        const bool resume = m_cropEntered && CropInputsReady();
         CancelCropPreview();
+        m_cropResumeOnShow = resume;
+    }
     if (m_spec.id == "roi") LeaveRoiSession();
     QWidget::hideEvent(event);
 }
@@ -9023,10 +9028,19 @@ void PrototypePage::showEvent(QShowEvent* event)
     QWidget::showEvent(event);
     if (m_panel) m_panel->Observe();
     Refresh();
-    if (GetPageId() == "crop" && m_panel && !m_cropWarmed) {
+    if (m_spec.id != "crop" || !m_panel) return;
+    if (!m_cropWarmed) {
         m_cropWarmed = true;
         QTimer::singleShot(0, this, [this] { WarmCropPreview(1); });
         UpdateFooterState();
+    }
+    if (m_cropResumeOnShow) {
+        m_cropResumeOnShow = false;
+        const auto session = m_panel->GetSession();
+        if (CropInputsReady() && session && session->GetImageDescriptor()) {
+            m_cropEntered = true;
+            ScheduleCropPreview();
+        }
     }
 }
 

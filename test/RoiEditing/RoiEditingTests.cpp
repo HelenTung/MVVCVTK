@@ -35,6 +35,7 @@ public:
 #include "Render/Contracts/OverlayService.h"
 #include <vtkCamera.h>
 #include <vtkBoxRepresentation.h>
+#include <vtkPointHandleRepresentation3D.h>
 #include <vtkPropCollection.h>
 #include <vtkCutter.h>
 #include <vtkMatrix3x3.h>
@@ -1920,7 +1921,7 @@ void TestSliceHandlesAndDrawingGestures()
         vtkIdType count=0;
         auto* actors=view.renderer->GetActors();actors->InitTraversal();
         while(auto* actor=actors->GetNextActor()){
-            if(!actor->GetVisibility() || IsRoiXrayActor(actor) || actor->GetProperty()->GetPointSize()!=7.)continue;
+            if(!actor->GetVisibility() || IsRoiXrayActor(actor) || actor->GetProperty()->GetPointSize()<11.)continue;
             auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
             auto* points=mapper?mapper->GetInput():nullptr;
             if(points)count+=points->GetNumberOfVerts();
@@ -2504,8 +2505,44 @@ void TestControlPointEditing()
     {
         // 端口拒绝结束交互：FinishControlGesture 必须统一取消收尾，不留下 isDragging。
         RoiPrimitive primitive;primitive.shape=RoiShape::Sphere;primitive.origin={2,2,2};primitive.radius=1;
+        const auto collectActors = [](const View& view) {
+            std::vector<vtkActor*> actors;
+            auto* collection = view.renderer->GetActors();
+            collection->InitTraversal();
+            while (auto* actor = collection->GetNextActor()) actors.push_back(actor);
+            return actors;
+        };
+        const auto priorMain = collectActors(*main);
+        const auto priorSlice = collectActors(*top);
         beginDraft("release rejection",primitive);
+        top->window->Render();
         main->window->Render();
+        const auto findOutline = [&](const View& view, const auto& prior, bool xray) -> vtkActor* {
+            for (auto* actor : collectActors(view)) {
+                if (std::find(prior.begin(), prior.end(), actor) != prior.end() || !actor->GetVisibility()
+                    || IsRoiXrayActor(actor) != xray || !actor->GetMapper()) continue;
+                auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+                if (!mesh || !mesh->GetNumberOfLines()) continue;
+                if (view.view.id == "main" && !xray && !mesh->GetFieldData()->GetArray("RoiSparseStats")) continue;
+                return actor;
+            }
+            return nullptr;
+        };
+        auto* front = findOutline(*main, priorMain, false);
+        auto* xray = findOutline(*main, priorMain, true);
+        auto* slice = findOutline(*top, priorSlice, false);
+        const auto projectedBounds = [](vtkActor* actor) -> std::optional<std::array<double, 6>> {
+            if (!actor || !actor->GetVisibility()) return {};
+            auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+            if (!mesh || !mesh->GetNumberOfLines()) return {};
+            std::array<double, 6> bounds{};
+            mesh->GetBounds(bounds.data());
+            return bounds;
+        };
+        const auto oldFront = projectedBounds(front);
+        const auto oldXray = projectedBounds(xray);
+        const auto oldSlice = projectedBounds(slice);
+        Require(oldFront && oldXray && oldSlice, "sphere must start with solid, dashed and slice outlines");
         const std::array<double,3> handle{3,2,2};
         const auto start=displayIn(*main,handle);
         main->releaseRejections=0;
@@ -2519,6 +2556,40 @@ void TestControlPointEditing()
         main->interactor->InvokeEvent(vtkCommand::MouseMoveEvent);
         Require(editor->GetState().draft->nodes[0].primitive.radius!=primitive.radius,
             "release rejection move did not change the radius");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        auto sliceBounds = projectedBounds(slice);
+        while (sliceBounds == oldSlice && std::chrono::steady_clock::now() < deadline) {
+            Require(TickEditor(*editor), "slice projection tick failed during held drag");
+            top->window->Render();
+            sliceBounds = projectedBounds(slice);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        main->window->Render();
+        const auto frontBounds = projectedBounds(front);
+        const auto xrayBounds = projectedBounds(xray);
+        Require(editor->GetState().isDragging, "outline assertions must run before the sphere drag releases");
+        Require(frontBounds && oldFront != frontBounds, "held sphere drag must update the visible 3D solid outline");
+        Require(xrayBounds && oldXray != xrayBounds, "held sphere drag must update the visible 3D dashed outline");
+        Require(sliceBounds && oldSlice != sliceBounds, "held sphere drag must update the visible 2D section");
+        bool movedHandleVisible = false;
+        auto* props = main->renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            auto* representation = vtkPointHandleRepresentation3D::SafeDownCast(prop);
+            if (!representation || !representation->GetVisibility()) continue;
+            std::array<double, 3> position{};
+            representation->GetWorldPosition(position.data());
+            const auto radius = editor->GetState().draft->nodes[0].primitive.radius;
+            if (std::abs(position[0] - (primitive.origin[0] + radius)) >= 1e-6) continue;
+            vtkNew<vtkPropCollection> actors;
+            representation->GetActors(actors);
+            actors->InitTraversal();
+            auto* actor = vtkActor::SafeDownCast(actors->GetNextProp());
+            auto* mesh = actor && actor->GetMapper() ? vtkPolyData::SafeDownCast(actor->GetMapper()->GetInput()) : nullptr;
+            movedHandleVisible = actor && actor->GetVisibility() && mesh && mesh->GetNumberOfPolys() > 0;
+            if (movedHandleVisible) break;
+        }
+        Require(movedHandleVisible, "the held 3D handle must remain visible at the edited radius");
         main->interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
         InteractionEvent release;release.viewId="main";release.x=start[0]+12;release.y=start[1];release.eventKind=InteractionEventKind::PrimaryRelease;
         (void)host->binding.onAction("roi.control.edit",release,{});

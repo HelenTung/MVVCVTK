@@ -826,6 +826,43 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
         return state&&state->dataRevision==result.outputRevision&&stamp&&stamp->dataRevision==result.outputRevision;
     }))return false;
+    if (consumerKind == 7) {
+        const auto parent = result;
+        if (!CropHostTestAccess::SetInputSource(*feature, history.documentId, parent.outputRevision)) return false;
+        auto childEdit = append;
+        childEdit.nodeId = parent.nodeId;
+        childEdit.requestId = CropHostFeature::CreateRequestId();
+        childEdit.expectedRevision = feature->GetHistory().stateRevision;
+        childEdit.operation.planeCenterInInputModel[0] = (bounds[0] + 3 * bounds[1]) * .25;
+        const auto child = feature->SendRequest(childEdit);
+        if (!child || !wait([&] {
+            const auto outcome = feature->GetOutcome(history.documentId, childEdit.requestId);
+            return outcome && outcome->status == CropEditStatus::Succeeded;
+        })) return false;
+        if (!SetSelectedData(session, parent.outputRevision) || !wait([&] {
+            const auto input = session.GetImageDescriptor();
+            return input && input->dataRevision == parent.outputRevision;
+        })) return false;
+
+        CropBuildRequest build;
+        build.documentId = history.documentId;
+        build.nodeId = child.nodeId;
+        build.requestId = CropHostFeature::CreateRequestId();
+        build.expectedRevision = feature->GetHistory().stateRevision;
+        CropBuildResult derived;
+        int completed = 0;
+        if (!feature->SendRequest(build, [&](auto value) { derived = std::move(value); ++completed; })
+            || !wait([&] { return completed != 0; })) return false;
+        const auto graph = probe->m_data->GetDataGraph();
+        const auto results = feature->GetHistory().results;
+        if (completed != 1 || !derived.isSucceeded || derived.outputRevision == parent.outputRevision
+            || results.size() != 2 || CropHostTestAccess::GetParentOutput(*feature, history.documentId, child.nodeId) != parent.outputRevision
+            || probe->m_data->GetDataLifetime(parent.scopeId).status != DataLifetimeStatus::Published
+            || !probe->m_data->GetImageGrid(graph, parent.outputRevision)
+            || !probe->m_data->GetImageGrid(graph, derived.outputRevision)) return false;
+        held = nullptr;
+        return wait([&] { return session.Stop(); });
+    }
     if(consumerKind==5||consumerKind==6) {
         // 外部选择后，后台关闭保留选择；用户主动返回来源仍须恢复文档 Root。
         held=nullptr;loaded=false;loadOk=false;
@@ -1897,6 +1934,7 @@ int GetCropLifecycleFailCount()
     failures+=GetCaseResult(GetMeshRootLifecycle(),"Mesh Root uses real dual-view preview, repeated publication and allocation-aware Return/Close")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,3),"Repeated build preserves binding on retirement failure and publishes Root plus replacement atomically")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,4),"Publishing a sibling branch from Root preserves historical outputs with live readers")?0:1;
+    failures+=GetCaseResult(GetCropCloseRetryValid(true,7),"Publishing a child preserves the adopted parent and both readable outputs")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,5),"Closing an editing document preserves an externally selected primary revision and binding")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,6),"Explicit ReturnToSource still restores Root after an external primary selection")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(false),"Detach cancels Building exactly once and retries the same close before releasing ports")?0:1;

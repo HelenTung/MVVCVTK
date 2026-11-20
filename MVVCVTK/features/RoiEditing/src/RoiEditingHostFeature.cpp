@@ -16,6 +16,7 @@
 #include "RoiSparseProjectionView.h"
 #include "RoiVolumeEffect.h"
 #include "Interaction/RoiControlPointWidget.h"
+#include "Interaction/RoiHandleStyle.h"
 #include "RoiSliceControls.h"
 #include "Interaction/RoiEditingTheme.h"
 
@@ -644,6 +645,58 @@ public:
     }
 };
 vtkStandardNewMacro(RoiXrayActor);
+
+void SetXrayDashStyle(vtkActor* actor)
+{
+    actor->GetShaderProperty()->AddFragmentShaderReplacement("//VTK::Color::Impl", true,
+        "//VTK::Color::Impl\n  if (fract((gl_FragCoord.x+gl_FragCoord.y)/12.0)>0.5) discard;\n", false);
+}
+
+class RoiBoxRepresentation final : public vtkBoxRepresentation {
+public:
+    static RoiBoxRepresentation* New();
+    vtkTypeMacro(RoiBoxRepresentation, vtkBoxRepresentation);
+
+    int RenderOverlay(vtkViewport* viewport) override
+    {
+        if (!GetVisibility()) return 0;
+        BuildRepresentation();
+        const int outline = m_xrayOutline->RenderOverlay(viewport);
+        return outline + RoiHandleStyle::RenderOnTop(viewport, [&] {
+            int rendered = 0;
+            for (int i = 0; i < 7; ++i)
+                if (Handle[i]->GetVisibility()) rendered += Handle[i]->RenderOpaqueGeometry(viewport);
+            return rendered;
+        });
+    }
+
+    void ReleaseGraphicsResources(vtkWindow* window) override
+    {
+        m_xrayOutline->ReleaseGraphicsResources(window);
+        Superclass::ReleaseGraphicsResources(window);
+    }
+
+protected:
+    RoiBoxRepresentation()
+    {
+        SetHandleSize(RoiHandleStyle::size);
+        GetHandleProperty()->SetColor(RoiHandleStyle::normal[0], RoiHandleStyle::normal[1], RoiHandleStyle::normal[2]);
+        GetSelectedHandleProperty()->SetColor(RoiHandleStyle::active[0], RoiHandleStyle::active[1], RoiHandleStyle::active[2]);
+        GetHandleProperty()->BackfaceCullingOn();
+        GetSelectedHandleProperty()->BackfaceCullingOn();
+        m_xrayOutline->source = HexOutline;
+        m_xrayOutline->SetMapper(OutlineMapper);
+        m_xrayOutline->PickableOff();
+        m_xrayOutline->GetProperty()->LightingOff();
+        m_xrayOutline->GetProperty()->SetColor(.94, .72, .25);
+        SetXrayDashStyle(m_xrayOutline);
+    }
+
+private:
+    vtkNew<RoiXrayActor> m_xrayOutline;
+};
+vtkStandardNewMacro(RoiBoxRepresentation);
+
 class RoiOverlay final : public FeatureOverlayBase {
 public:
     explicit RoiOverlay(HostRenderViewRole role)
@@ -675,7 +728,7 @@ public:
         m_regionActor->PickableOff();m_regionActor->SetVisibility(false);m_regionActor->GetProperty()->SetRepresentationToWireframe();
         m_regionActor->GetProperty()->SetLighting(false);m_regionActor->GetProperty()->SetLineWidth(2);
         if(axis<0){m_regionActor->pin=m_projection.GetAuxiliaryFramePin();AttachProp(m_regionActor);}
-        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetColor(InteractionTheme::interactive[0],InteractionTheme::interactive[1],InteractionTheme::interactive[2]);m_handleActor->GetProperty()->SetPointSize(7);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
+        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetPointSize(RoiHandleStyle::size);m_handleActor->GetProperty()->SetRenderPointsAsSpheres(true);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
         if(axis<0){
             AttachProp(m_projection.GetOwnedProp());
             for(std::size_t i=0;i<m_sectionActors.size();++i){
@@ -695,12 +748,10 @@ public:
                 actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(1.4f);
                 // 覆盖阶段的 Superclass 绘制要求 actor 视为不透明；虚线由片元丢弃形成。
                 actor->GetProperty()->SetOpacity(1.0);
-                if(dashed){
-                    // 屏幕空间虚线：沿屏幕对角线交替丢弃片元，不依赖已弃用的线型。
-                    auto shader=vtkSmartPointer<vtkShaderProperty>::New();
-                    shader->AddFragmentShaderReplacement("//VTK::Color::Impl",true,
-                        "//VTK::Color::Impl\n  if (fract((gl_FragCoord.x+gl_FragCoord.y)/12.0)>0.5) discard;\n",false);
-                    actor->SetShaderProperty(shader);
+                if (dashed) SetXrayDashStyle(actor);
+                else {
+                    actor->GetProperty()->SetPointSize(RoiHandleStyle::size);
+                    actor->GetProperty()->SetRenderPointsAsSpheres(true);
                 }
                 AttachProp(actor);
             };
@@ -878,7 +929,7 @@ public:
                 && i*4/handles.size()==(i-1)*4/handles.size())continue;
             const auto id=points->InsertNextPoint(handle.point.data());
             cells->InsertNextCell(1,&id);
-            const auto& colour=handle.index==m_activeHandle?InteractionTheme::selected:InteractionTheme::unselected;
+            const auto& colour = handle.index == m_activeHandle ? RoiHandleStyle::active : RoiHandleStyle::normal;
             const unsigned char rgb[]{static_cast<unsigned char>(std::lround(colour[0]*255)),
                 static_cast<unsigned char>(std::lround(colour[1]*255)),static_cast<unsigned char>(std::lround(colour[2]*255))};
             colours->InsertNextTypedTuple(rgb);
@@ -2099,7 +2150,7 @@ public:
                 for(auto& binding:shown.bindings){const auto stamp=binding.view->GetRenderInputStamp();
                     if(stamp && stamp->dataRevision==shown.source){binding.overlay->SetRegion(shown.mesh,shown.read,shown.isVisible,false,binding.viewId);(void)binding.view->SetRenderNeeded();}}
                 if(finished && result.error!=RoiError::None && !m_state.hasDraft){m_state.displayError=result.error;m_state.displayStatus=RoiDisplayStatus::Failed;}
-            }else{m_draftMesh=m_displayProduct;
+            }else{m_draftMesh=m_displayProduct;m_draftMeshRead=work.read;
                 if(finished){m_state.displayError=result.error;m_state.displayStatus=result.error!=RoiError::None?RoiDisplayStatus::Failed:result.isEmpty?RoiDisplayStatus::Empty:RoiDisplayStatus::Displayed;}
                 try{(void)SetProjection();}catch(...){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;CancelDisplay();}
             }
@@ -2238,7 +2289,7 @@ public:
             try { (void)binding.view->SetRenderNeeded(); } catch (...) {}
         }
         m_bindings.clear(); m_state.hasDraft=false; m_state.draft.reset(); m_request={}; m_reference.reset();m_referenceViewId.clear();
-        m_state.preview.reset();m_draftReaders.reset();m_draftMesh.reset();m_history.clear();m_redo.clear();m_state.undoCount=m_state.redoCount=0;
+        m_state.preview.reset();m_draftReaders.reset();m_draftMesh.reset();m_draftMeshRead.reset();m_history.clear();m_redo.clear();m_state.undoCount=m_state.redoCount=0;
         if(m_host)(void)m_host->SetInputOwner("roi-editing",false);
         return true;
     }
@@ -2281,7 +2332,8 @@ public:
     void RefreshSelectedSections(){
         std::array<std::optional<RoiSectionPlane>,3> planes;
         for(const auto& binding:m_bindings){const int slot=binding.overlay->GetSliceSlot();if(slot>=0 && !planes[slot])planes[slot]=RoiSectionPlane{binding.viewId,binding.overlay->GetSlicePlane(),binding.overlay->GetSlicePlaneVersion()};}
-        for(const auto& binding:m_bindings)if(binding.overlay->SetSelectedSections(m_draftMesh,m_state.preview,planes,m_state.hasDraft && m_state.isVisible))
+        const auto& read = m_draftMesh && m_state.isDragging ? m_draftMeshRead : m_state.preview;
+        for(const auto& binding:m_bindings)if(binding.overlay->SetSelectedSections(m_draftMesh,read,planes,m_state.hasDraft && m_state.isVisible))
             (void)binding.view->SetRenderNeeded();
     }
     bool CanUseBoxWidget() const
@@ -2292,6 +2344,24 @@ public:
             && m_toolNodeIndex<m_request.definition.nodes.size()
             && m_request.definition.nodes[m_toolNodeIndex].kind==RoiNodeKind::Primitive
             && m_request.definition.nodes[m_toolNodeIndex].primitive.shape==m_tool.shape;
+    }
+    bool HasAnalyticDraftProjection() const
+    {
+        const auto& nodes = m_request.definition.nodes;
+        if (nodes.size() != 1 || nodes.front().kind != RoiNodeKind::Primitive) return false;
+        switch (nodes.front().primitive.shape) {
+        case RoiShape::Box:
+        case RoiShape::Sphere:
+        case RoiShape::Cylinder:
+        case RoiShape::Ellipsoid:
+        case RoiShape::Cone:
+        case RoiShape::RoundedRectangle:
+        case RoiShape::EllipticCylinder:
+            return std::none_of(m_bindings.begin(), m_bindings.end(),
+                [](const auto& binding) { return binding.overlay->GetHasValidity(); });
+        default:
+            return false;
+        }
     }
     void SetOverlayProjection(const Binding& binding)
     {
@@ -2312,8 +2382,12 @@ public:
         if(m_state.isDragging && showHandles && m_tool.shape==RoiShape::HalfSpace
             && m_request.definition.nodes.size()==1 && !isSlice && !binding.overlay->GetHasValidity())
             binding.overlay->SetPrimitive(m_tool,m_state.isVisible,true,m_state.preview);
-        else if (m_draftMesh) binding.overlay->SetRegion(m_draftMesh,m_state.preview,m_state.isVisible,true,binding.viewId);
-        else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
+        else if (m_state.isDragging && HasAnalyticDraftProjection())
+            binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive, m_state.isVisible, true, m_state.preview);
+        else if (m_draftMesh) {
+            const auto& read = m_state.isDragging ? m_draftMeshRead : m_state.preview;
+            binding.overlay->SetRegion(m_draftMesh, read, m_state.isVisible, true, binding.viewId);
+        } else if(m_state.displayStatus==RoiDisplayStatus::Displayed)binding.overlay->SetPrimitive(m_request.definition.nodes.front().primitive,m_state.isVisible,true,m_state.preview);
         else binding.overlay->SetRegionVisible(false);
         binding.overlay->SetHighlightState(RoiEditingInternal::HighlightState::Interactive);
         (void)binding.view->SetRenderNeeded();
@@ -2371,12 +2445,11 @@ public:
                 // 释放时再补一次完整区域，拖动帧只更新手柄与已投影轮廓。
                 if (!m_draftMesh) m_state.displayStatus=RoiDisplayStatus::Updating;
             } else {
-            m_draftMesh=nullptr;
+            m_draftMesh.reset();
+            m_draftMeshRead.reset();
             const auto bounds=m_state.preview->GetBounds();const bool emptyBounds=bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5] || std::any_of(m_bindings.begin(),m_bindings.end(),[&](const auto& binding){return binding.overlay->GetReadEmpty(m_state.preview);});
-            if(emptyBounds){m_draftMesh=std::make_shared<const RegionProduct>(RegionProduct{{},{},true});m_state.displayStatus=RoiDisplayStatus::Empty;}
-            else if (!(m_request.definition.nodes.size()==1 && m_request.definition.nodes[0].kind==RoiNodeKind::Primitive
-                && (m_request.definition.nodes[0].primitive.shape==RoiShape::Box || m_request.definition.nodes[0].primitive.shape==RoiShape::Sphere || m_request.definition.nodes[0].primitive.shape==RoiShape::Cylinder || m_request.definition.nodes[0].primitive.shape==RoiShape::Ellipsoid || m_request.definition.nodes[0].primitive.shape==RoiShape::Cone || m_request.definition.nodes[0].primitive.shape==RoiShape::RoundedRectangle || m_request.definition.nodes[0].primitive.shape==RoiShape::EllipticCylinder)
-                && std::none_of(m_bindings.begin(),m_bindings.end(),[](const auto& b){return b.overlay->GetHasValidity();}))) {
+            if(emptyBounds){m_draftMesh=std::make_shared<const RegionProduct>(RegionProduct{{},{},true});m_draftMeshRead=m_state.preview;m_state.displayStatus=RoiDisplayStatus::Empty;}
+            else if (!HasAnalyticDraftProjection()) {
                 m_state.displayStatus=RoiDisplayStatus::Updating;QueueDisplay(m_state.preview);
             }else m_state.displayStatus=RoiDisplayStatus::Displayed;
             m_geometryDirty=false;
@@ -3258,7 +3331,7 @@ public:
             if (!attached.service->AttachOverlay(attached.overlay)) { (void)ClearDraft(); return RoiError::Unavailable; }
         }
         if (reference3D) {
-        m_representation=vtkSmartPointer<vtkBoxRepresentation>::New();
+        m_representation=vtkSmartPointer<RoiBoxRepresentation>::New();
         m_representation->GetFaceProperty()->SetOpacity(0);m_representation->GetSelectedFaceProperty()->SetOpacity(0);
         m_representation->SetPlaceFactor(1);
         double bounds[6]{-1,1,-1,1,-1,1}; m_representation->PlaceWidget(bounds);
@@ -3332,6 +3405,7 @@ public:
     std::shared_ptr<const FeatureInternal::InputReads> m_operationReaders;
     RoiSelectionMode m_selection=RoiSelectionMode::Replace;
     RegionMesh m_draftMesh;
+    RoiReadSnapshot m_draftMeshRead;
     bool m_geometryDirty=false,m_geometryChanged=false;
     std::shared_ptr<CapMailbox> m_capMailbox=std::make_shared<CapMailbox>();
     std::shared_ptr<ProjectionWake> m_projectionWake=std::make_shared<ProjectionWake>();

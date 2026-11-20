@@ -20,7 +20,10 @@ QString GetActionRequirement(const QString& module, const QString& action, const
         ||(module=="Gap"&&QStringList{"Defects","NextDefectPage","ReadDefectGeometry"}.contains(action));
     if (!hasInput && !readableResult && !inspectionRead && !objectRead && module != "Data" && !(module == "Alignment" && action.startsWith("Export"))) return "请先加载输入数据。";
     if (module == "Data" && !hasInput && action != "Load" && action != "Select" && action != "Descriptor" && action != "LabelDescriptors") return "此操作需要当前输入数据。";
-    if (module == "Crop") return s["disabled"].toObject()[action].toString();
+    if (module == "Crop") {
+        if (action == "SelectOutput" && !parameters["revision"].toString().isEmpty()) return {};
+        return s["disabled"].toObject()[action].toString();
+    }
     if (module == "Roi") {
         const auto reason=s["disabled"].toObject()[action].toString();
         if(!reason.isEmpty())return reason;

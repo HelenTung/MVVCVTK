@@ -38,6 +38,8 @@ public:
     static std::optional<CropResultRecord> GetInputSource(const CropHostFeature& feature);
     static std::optional<DataRevisionRef> GetParentOutput(const CropHostFeature& feature,
         CropDocumentId document, CropNodeId nodeId);
+    static std::optional<CropShape> GetNodeShape(const CropHostFeature& feature,
+        CropDocumentId document, CropNodeId nodeId);
     static CropNodeId GetAppliedPageDraftAnchor(const CropHostFeature& feature);
     static CropEditAdmission SendPagePreview(CropHostFeature& feature, CropEditRequest request,
         std::function<void(CropEditOutcome)> onComplete);

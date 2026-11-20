@@ -294,7 +294,7 @@ private:
     void EnterSurfaceMode();
     void LeaveSurfaceMode();
     // 页面退出只结束该页的控件/候选会话，不删除正式算法结果。
-    void LeaveModeSession(const QString& pageId);
+    void LeaveModeSession(const QString& pageId, bool changingPage = false);
     // 当前切片平面/游标变化时重算 contour 预览。
     void MaybeRequestContourForSliceChange();
     // 预览是否可用时同步页脚 ROI 按钮显隐。

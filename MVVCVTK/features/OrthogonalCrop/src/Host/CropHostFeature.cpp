@@ -153,6 +153,7 @@ public:
     bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSource() const;
     std::optional<DataRevisionRef> GetParentOutput(CropDocumentId document, CropNodeId nodeId) const;
+    std::optional<CropShape> GetNodeShape(CropDocumentId document, CropNodeId nodeId) const;
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
     CropEditAdmission SendRequest(CropEditRequest request,CropEditCallback callback,bool discardDraft=false,bool pageDraft=false);
     std::vector<CropNodeId> GetDraftNodes(CropDocumentId id, CropNodeId anchor) const;
@@ -932,6 +933,7 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
     if (candidate.inputRoi) transaction.outputs.back().inputs.push_back({"crop-roi",*candidate.inputRoi});
     for (auto& outputDraft:transaction.outputs) outputDraft.lifetimeScope=m_buildRecord->scopeId;
     auto records=m_bridge->GetHistory(0,1).results;
+    const auto parentOutput = m_bridge->GetParentOutput(m_buildRecord->nodeId);
     bool hasBuilding=false;
     for (auto& record:records) {
         if (record.resultId==m_buildRecord->resultId && record.status==CropResultStatus::Building) {
@@ -939,9 +941,12 @@ std::optional<CropBuildResult> CropHostFeature::Impl::Document::SetBuildResult(
             record.recipeRevision=recipeRef;record.outputRevision=outputRef;
             record.meshErrorBound=candidate.meshErrorBound;record.meshAreaErrorBound=candidate.meshAreaErrorBound;record.meshTriangleCount=candidate.meshTriangleCount;
         } else if (record.status==CropResultStatus::Published && completeItem->primaryBinding
-            && completeItem->primaryBinding->target==std::optional<DataRevisionRef>{record.outputRevision}) {
-            // 替换正在采用的输出仍须原子退役；非当前历史由图的依赖保留策略回收。
-            // 回到 Root 后发布兄弟分支，不应强制删除仍被下游业务使用的旧输出。
+            && completeItem->primaryBinding->target==std::optional<DataRevisionRef>{record.outputRevision}
+            && record.nodeId == m_buildRecord->nodeId
+            && record.inputRoi == m_buildRecord->inputRoi
+            && record.outputRevision != source.data->self && record.outputRevision != parentOutput) {
+            // Only rebuilding the adopted result can replace it. A published input
+            // or parent is part of the new result's lineage and stays published.
             transaction.retireScopes.push_back({record.scopeId,DataLifetimeStatus::Published,
                 {record.recipeRevision,record.outputRevision},true});
             record.status=CropResultStatus::Releasing;
@@ -2157,6 +2162,12 @@ std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHos
     return feature.m_impl->GetInputSource();
 }
 
+std::optional<CropShape> CropHostTestAccess::GetNodeShape(const CropHostFeature& feature,
+    CropDocumentId document, CropNodeId nodeId)
+{
+    return feature.m_impl->GetNodeShape(document, nodeId);
+}
+
 std::optional<DataRevisionRef> CropHostTestAccess::GetParentOutput(const CropHostFeature& feature,
     CropDocumentId document, CropNodeId nodeId)
 {
@@ -2259,6 +2270,14 @@ std::optional<DataRevisionRef> CropHostFeature::Impl::GetParentOutput(CropDocume
 {
     const auto document = GetDocument(id);
     return document && document->m_isVisible ? document->m_bridge->GetParentOutput(nodeId) : std::nullopt;
+}
+
+std::optional<CropShape> CropHostFeature::Impl::GetNodeShape(CropDocumentId id, CropNodeId nodeId) const
+{
+    const auto document = GetDocument(id);
+    if (!document || !document->m_isVisible) return std::nullopt;
+    const auto node = document->m_bridge->GetNode(nodeId);
+    return node && node->operation ? std::optional{node->operation->geometryType} : std::nullopt;
 }
 
 CropHostState CropHostFeature::GetState() const

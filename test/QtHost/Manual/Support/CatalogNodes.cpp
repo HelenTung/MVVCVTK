@@ -211,14 +211,15 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             QStringList actions{"ViewOutput","SelectOutput"};
             QJsonObject patches{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}}};
             if (result["canSetInputSource"].toBool()) {
-                const auto action = selected ? QStringLiteral("ResetInputSource") : QStringLiteral("SetInputSource");
+                const bool pinned = result["isPinnedInput"].toBool();
+                const auto action = pinned ? QStringLiteral("ResetInputSource") : QStringLiteral("SetInputSource");
                 actions.append(action);
                 QJsonObject patch{{"documentId",result["documentId"]}};
-                if (!selected) patch["revision"] = ref;
+                if (!pinned) patch["revision"] = ref;
                 patches[action] = patch;
             }
             if (result["documentId"] == s["documentId"]) actions.append("RestoreSource");
-            auto title = QStringLiteral("裁剪结果 · 节点 ") + result["node"].toString();
+            auto title = result["title"].toString();
             if (selected) title += QStringLiteral(" · 裁切输入源");
             auto node = Node("crop-output:"+ref,title,selected?"裁切输入源":s["viewedOutput"]==ref?"正在读取此记录与统计":"历史已发布",actions,patches);
             node["parentOutput"] = result["parentOutput"];

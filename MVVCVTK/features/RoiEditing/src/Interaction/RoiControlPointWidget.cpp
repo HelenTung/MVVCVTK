@@ -1,5 +1,8 @@
 #include "Interaction/RoiControlPointWidget.h"
 #include "Data/RoiTypes.h"
+#include "RoiHandleStyle.h"
+
+#include <vtkActor.h>
 #include "FeatureSupport/RoutedWidgets.h"
 #include "FeatureSupport/WidgetBindings.h"
 
@@ -9,7 +12,11 @@
 #include <vtkHandleWidget.h>
 #include <vtkMatrix4x4.h>
 #include <vtkNew.h>
+#include <vtkObjectFactory.h>
 #include <vtkPointHandleRepresentation3D.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkPropCollection.h>
+#include <vtkSphereSource.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindowInteractor.h>
@@ -22,6 +29,56 @@
 #include <limits>
 
 namespace {
+class RoiSphereHandleRepresentation final : public vtkPointHandleRepresentation3D {
+public:
+    static RoiSphereHandleRepresentation* New();
+    vtkTypeMacro(RoiSphereHandleRepresentation, vtkPointHandleRepresentation3D);
+
+    int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
+
+    int RenderOverlay(vtkViewport* viewport) override
+    {
+        if (!GetVisibility() || !GetRenderer()) return 0;
+        BuildRepresentation();
+        double center[3]{};
+        GetWorldPosition(center);
+        m_sphereActor->SetPosition(center);
+        m_sphereActor->SetScale(SizeHandlesInPixels(RoiHandleStyle::size / GetHandleSize(), center));
+        m_sphereActor->SetProperty(Actor->GetProperty());
+        return RoiHandleStyle::RenderOnTop(viewport, [&] {
+            return m_sphereActor->RenderOpaqueGeometry(viewport);
+        });
+    }
+
+    void GetActors(vtkPropCollection* actors) override
+    {
+        if (actors) actors->AddItem(m_sphereActor);
+    }
+
+    void ReleaseGraphicsResources(vtkWindow* window) override
+    {
+        m_sphereActor->ReleaseGraphicsResources(window);
+        Superclass::ReleaseGraphicsResources(window);
+    }
+
+protected:
+    RoiSphereHandleRepresentation()
+    {
+        m_sphere->SetRadius(1.0);
+        m_sphere->SetThetaResolution(16);
+        m_sphere->SetPhiResolution(12);
+        m_sphereMapper->SetInputConnection(m_sphere->GetOutputPort());
+        m_sphereActor->SetMapper(m_sphereMapper);
+        m_sphereActor->PickableOff();
+    }
+
+private:
+    vtkNew<vtkSphereSource> m_sphere;
+    vtkNew<vtkPolyDataMapper> m_sphereMapper;
+    vtkNew<vtkActor> m_sphereActor;
+};
+vtkStandardNewMacro(RoiSphereHandleRepresentation);
+
 using Point = std::array<double,3>;
 using Matrix16 = std::array<double,16>;
 
@@ -57,7 +114,7 @@ public:
         std::size_t visibleIndex=0;
         std::size_t controlIndex=0;
         vtkSmartPointer<FeatureSupport::RoutedHandleWidget> widget;
-        vtkSmartPointer<vtkPointHandleRepresentation3D> representation;
+        vtkSmartPointer<RoiSphereHandleRepresentation> representation;
         vtkSmartPointer<vtkCallbackCommand> observer;
         std::array<unsigned long,3> tags{};
     };
@@ -225,17 +282,18 @@ public:
             handle->visibleIndex=i;
             handle->controlIndex=visibleIndices[i];
             handle->widget=vtkSmartPointer<FeatureSupport::RoutedHandleWidget>::New();
-            handle->representation=vtkSmartPointer<vtkPointHandleRepresentation3D>::New();
+            handle->representation=vtkSmartPointer<RoiSphereHandleRepresentation>::New();
             handle->representation->UseBoundsOff();
+            // The point representation retains its original gesture and hit-test geometry.
             handle->representation->AllOff();
             handle->representation->TranslationModeOn();
-            handle->representation->GetProperty()->SetColor(
-                InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
-            handle->representation->GetSelectedProperty()->SetColor(
-                InteractionTheme::selected[0],InteractionTheme::selected[1],InteractionTheme::selected[2]);
-            // 与 ROI 2D 控制点的 SetPointSize(7) 保持一致；裁切手柄为 8，
-            // 这里取同一 ROI 编辑会话的 2D 值，不引入新的手柄尺寸。
             handle->representation->SetHandleSize(7);
+            auto* normal = handle->representation->GetProperty();
+            auto* selected = handle->representation->GetSelectedProperty();
+            normal->SetColor(RoiHandleStyle::normal[0], RoiHandleStyle::normal[1], RoiHandleStyle::normal[2]);
+            selected->SetColor(RoiHandleStyle::active[0], RoiHandleStyle::active[1], RoiHandleStyle::active[2]);
+            normal->BackfaceCullingOn();
+            selected->BackfaceCullingOn();
             handle->widget->AllowHandleResizeOff();
             handle->widget->EnableAxisConstraintOff();
             handle->widget->SetRepresentation(handle->representation);
@@ -290,7 +348,7 @@ public:
             if(!handle->representation)continue;
             const bool isActive=(active!=kNoIndex && handle->visibleIndex==active)
                 || (activeControlIndex!=kNoIndex && handle->controlIndex==activeControlIndex);
-            const auto& colour=isActive?InteractionTheme::selected:InteractionTheme::unselected;
+            const auto& colour = isActive ? RoiHandleStyle::active : RoiHandleStyle::normal;
             handle->representation->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
         }
     }

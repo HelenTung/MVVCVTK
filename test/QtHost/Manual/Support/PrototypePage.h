@@ -552,6 +552,7 @@ private:
     // 预览的 Start/AppendExact 在视图收口期间同样会被拒绝；自动重试并阻止重复点击。
     bool m_cropPreviewing = false;
     bool m_cropWarmed = false;
+    bool m_cropResumeOnShow = false;
     // 勾选即进入：用户勾选形状/保留方式后自动预览；取消勾选退出并清理本次未确认预览。
     bool m_cropEntered = false;
     struct CropDraft {
