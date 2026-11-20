@@ -437,6 +437,9 @@ private:
     void ShowImportFailure(const QString& category, const QString& detail = {});
     // 切换 ROI 形状/工具前结束当前工具并发 Cancel，避免旧草稿留到新选择。
     void CancelRoiDraftForModeSwitch();
+    bool LeaveRoiEditForModeSwitch();
+    void ClearRoiOperationSelection();
+    void ResetImplicitRoiOutputMode();
     // 统一联动：Host 修订签名与回填防回环标记。
     bool m_syncingHost = false;
     void RefreshDataDefaults();

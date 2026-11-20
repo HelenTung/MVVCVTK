@@ -17670,6 +17670,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
     const auto state = [&]() { panel->Observe(); return panel->GetObservedState(); };
     auto* display = GetModule("View");
     const auto cropSession = GetSession();
+    const auto initialReportIds = checkSourceSwitchPublication ? m_report->GetReportIds() : QSet<QString>{};
     const auto initialView = cropSession ? cropSession->GetRenderViewState({"primary-3d"}) : std::optional<HostRenderViewState>{};
     const auto cropInput = cropSession ? cropSession->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     const auto setOpacity = [&](double opacity) {
@@ -17743,6 +17744,208 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         if (!ok) ++failures;
         note(QString("CROP CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
     };
+    if (checkSourceSwitchPublication) {
+        // 在创建裁切文档前运行并清理 ROI 回归，使两个场景各自使用原始源。
+        const auto session = cropSession;
+        auto* objects = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        const bool sourceReady = session && cropInput && objects && waitUntil([&] {
+            const auto input = session->GetImageDescriptor();
+            return input && input->dataRevision == cropInput->dataRevision && !GetRuntime().workflow.GetBusyOperation();
+        }, 15000);
+        check(sourceReady, "f22-original-source-ready");
+        if (!sourceReady) {
+            m_automationExitCode = 1;
+            return;
+        }
+        const auto previousInputNames = m_boundRoiInputNames;
+        const auto previousInputRefs = m_boundRoiInputRefs;
+        const auto previousInputPrimary = m_boundRoiInputPrimary;
+        const auto previousInputSource = m_boundRoiInputSource;
+        std::set<QString> baselineRois;
+        for (const auto& roi : session->GetRoiDescriptors(false))
+            baselineRois.insert(GetRefText(roi.revision).section(':', 0, 0));
+
+        // 集合运算留在页面时，从场景树打开原 Box，页脚确认保存该实体的新修订。
+        const auto verifyRoiEditAfterUnion = [&] {
+            if (!navigate("mode-Roi", "nav-Roi")) return false;
+            auto* roiPage = dynamic_cast<PrototypePage*>(GetPageWidget("roi"));
+            auto* roiPanel = GetModule("Roi");
+            if (!roiPage || !roiPanel || !session || !objects || !m_objects) return false;
+            const auto roiButton = [roiPage](const QString& name) {
+                return roiPage->findChild<QAbstractButton*>(name);
+            };
+            const auto reveal = [](QWidget* widget) {
+                if (!widget || !widget->isVisible() || !widget->isEnabled()) return false;
+                for (auto* ancestor = widget->parentWidget(); ancestor; ancestor = ancestor->parentWidget())
+                    if (auto* scroll = qobject_cast<QScrollArea*>(ancestor))
+                        scroll->ensureWidgetVisible(widget, 12, 12);
+                return true;
+            };
+            const auto clickRoi = [&](const QString& name) {
+                auto* target = roiButton(name);
+                if (!reveal(target)) return false;
+                QTest::mouseClick(target, Qt::LeftButton);
+                pump(100);
+                return true;
+            };
+            const auto hasDraft = [&] {
+                roiPanel->Observe();
+                return roiPanel->GetObservedState()["hasDraft"].toBool();
+            };
+            const auto count = [&] { return session->GetRoiDescriptors(false).size(); };
+            const auto publish = [&](const QString& shape, RoiShape expected) -> std::optional<RoiDescriptor> {
+                std::set<QString> previous;
+                for (const auto& roi : session->GetRoiDescriptors(false))
+                    previous.insert(GetRefText(roi.revision));
+                if (!clickRoi("roi-mode-shape-" + shape) || !waitUntil(hasDraft, 8000)
+                    || !clickRoi("roi-confirm")) return {};
+                std::optional<RoiDescriptor> created;
+                waitUntil([&] {
+                    if (hasDraft() || count() != previous.size() + 1) return false;
+                    for (const auto& roi : session->GetRoiDescriptors(false))
+                        if (!previous.count(GetRefText(roi.revision)) && roi.definition.nodes.size() == 1
+                            && roi.definition.nodes.front().primitive.shape == expected) {
+                            created = roi;
+                            return true;
+                        }
+                    return false;
+                }, 12000);
+                return created;
+            };
+            auto* basic = roiButton("roi-tier-basic");
+            if (!basic || (!basic->isChecked() && !clickRoi("roi-tier-basic"))) return false;
+            const auto sphere = publish("Sphere", RoiShape::Sphere);
+            const auto box = publish("Box", RoiShape::Box);
+            check(sphere && box, "f22-publish-sphere-and-box");
+            if (!sphere || !box) return false;
+
+            const auto sphereRef = GetRefText(sphere->revision);
+            const auto boxRef = GetRefText(box->revision);
+            const auto treeItem = [&](const QString& ref) -> QTreeWidgetItem* {
+                for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+                    const auto row = (*it)->data(0, Qt::UserRole).toJsonObject();
+                    if (row["kind"] == "roi" && row["ref"] == ref) return *it;
+                }
+                return nullptr;
+            };
+            const auto pick = [&](const QString& ref, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+                auto* item = treeItem(ref);
+                if (!item) return false;
+                for (auto* parent = item->parent(); parent; parent = parent->parent())
+                    parent->setExpanded(true);
+                objects->scrollToItem(item);
+                const auto rect = objects->visualItemRect(item);
+                if (!rect.isValid()) return false;
+                QTest::mouseClick(objects->viewport(), Qt::LeftButton, modifiers, rect.center());
+                pump(100);
+                return m_objects->GetSelectionContext().selectedRefs.contains(ref);
+            };
+            if (!waitUntil([&] { RefreshObjects(); return treeItem(sphereRef) && treeItem(boxRef); }, 8000)
+                || !pick(sphereRef) || !pick(boxRef, Qt::ControlModifier)
+                || !F1F8TriggerMenu(this, objects, treeItem(boxRef), QStringLiteral("设置为 ROI 输入"), {}))
+                return false;
+            const auto inputs = roiPage->GetRoiInputRefs();
+            if (inputs.size() != 2 || !inputs.contains(boxRef) || !inputs.contains(sphereRef)) return false;
+            const auto named = [&](const QString& name) {
+                const auto descriptors = session->GetRoiDescriptors(false);
+                return std::any_of(descriptors.begin(), descriptors.end(), [&](const auto& roi) {
+                    return QString::fromStdString(roi.metadata.name) == name;
+                });
+            };
+            const auto beforeUnion = count();
+            auto* set = roiButton("roi-op-family-set");
+            auto* unionButton = roiButton("roi-set-operation-union");
+            const bool ranUnion = set && unionButton && clickRoi("roi-op-family-set") && set->isChecked()
+                && clickRoi("roi-set-operation-union") && unionButton->isChecked() && clickRoi("roi-confirm")
+                && waitUntil([&] { return !hasDraft() && count() == beforeUnion + 1
+                    && named(QStringLiteral("ROI并集1")); }, 12000);
+            check(ranUnion, "f22-visible-union-published");
+            if (!ranUnion || !pick(boxRef) || m_objects->GetSelectionContext().count != 1
+                || !clickRoi("roi-target-edit")) return false;
+
+            const bool opened = waitUntil([&] {
+                return hasDraft() && roiPanel->GetActionParameters("Edit")["roi"] == boxRef
+                    && roiButton("roi-confirm")->isEnabled()
+                    && roiButton("roi-mode-shape-Box")->isChecked();
+            }, 8000);
+            const auto retainedInputs = roiPage->GetRoiInputRefs();
+            const bool cleared = opened && !set->isChecked() && !unionButton->isVisible()
+                && retainedInputs.size() == 2 && retainedInputs.contains(sphereRef) && retainedInputs.contains(boxRef);
+            check(cleared, "f22-edit-clears-operation-selection");
+            if (!opened) return false;
+
+            auto* size = roiPage->findChild<QLineEdit*>("roi-size-0");
+            if (!reveal(size)) return false;
+            const double oldWidth = 2.0 * std::abs(box->definition.nodes.front().primitive.localToSource[0]);
+            const double newWidth = std::round(oldWidth) + 2.0;
+            QTest::mouseClick(size, Qt::LeftButton);
+            QTest::keyClick(size, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(size, QString::number(newWidth));
+            QTest::keyClick(size, Qt::Key_Tab);
+            const auto beforeEdit = count();
+            if (!clickRoi("roi-confirm")) return false;
+            std::optional<RoiDescriptor> edited;
+            const bool saved = waitUntil([&] {
+                if (hasDraft()) return false;
+                for (const auto& roi : session->GetRoiDescriptors(false))
+                    if (roi.revision.entityId == box->revision.entityId
+                        && roi.revision.generation > box->revision.generation) {
+                        edited = roi;
+                        return true;
+                    }
+                return false;
+            }, 12000);
+            const bool validBox = saved && edited->definition.nodes.size() == 1
+                && edited->definition.nodes.front().primitive.shape == RoiShape::Box;
+            const double savedWidth = validBox
+                ? 2.0 * std::abs(edited->definition.nodes.front().primitive.localToSource[0]) : 0.0;
+            const auto editedRef = saved ? GetRefText(edited->revision) : QString();
+            note(QString("F22_BOX oldRef=%1 newRef=%2 oldWidth=%3 expectedWidth=%4 savedWidth=%5 before=%6 after=%7")
+                .arg(boxRef, editedRef).arg(oldWidth).arg(newWidth).arg(savedWidth).arg(beforeEdit).arg(count()));
+            const bool updated = validBox && std::abs(savedWidth - newWidth) < 1e-6
+                && count() == beforeEdit && !named(QStringLiteral("ROI并集2"))
+                && roiButton("roi-output-mode-CreateNew")->isChecked();
+            check(updated, "f22-confirm-updates-box-revision-and-size");
+            if (!cleared || !updated) return false;
+
+            const auto reopen = [&] {
+                return waitUntil([&] { RefreshObjects(); return treeItem(editedRef) != nullptr; }, 8000)
+                    && pick(editedRef) && clickRoi("roi-target-edit")
+                    && waitUntil([&] { return hasDraft() && roiPage->IsPageActionEnabled("roi-save-edit"); }, 8000);
+            };
+            const bool derived = reopen() && clickRoi("roi-target-derive")
+                && waitUntil([&] { return !hasDraft() && !roiButton("roi-confirm")->isEnabled(); }, 8000);
+            check(derived, "f22-derive-discards-edit-and-awaits-operation");
+            if (!derived) return false;
+            const bool selectedOperation = reopen() && clickRoi("roi-op-family-set")
+                && waitUntil([&] { return !hasDraft() && set->isChecked()
+                    && roiButton("roi-confirm")->isEnabled() && !roiPage->IsPageActionEnabled("roi-save-edit"); }, 8000);
+            check(selectedOperation, "f22-explicit-operation-discards-edit");
+            return selectedOperation && publish("Cylinder", RoiShape::Cylinder).has_value() && !set->isChecked();
+        };
+        check(verifyRoiEditAfterUnion(), "f22-union-edit-confirm-then-create");
+        if (auto* roiPanel = GetModule("Roi")) {
+            (void)InvokePageAction("roi", "roi-cancel");
+            bool cleaned = true;
+            const auto fixtures = session->GetRoiDescriptors(false);
+            for (auto it = fixtures.rbegin(); it != fixtures.rend(); ++it) {
+                const auto ref = GetRefText(it->revision);
+                if (baselineRois.count(ref.section(':', 0, 0))) continue;
+                const auto remove = roiPanel->SendAction("Remove", QJsonObject{{"roi", ref}});
+                const bool removed = waitUntil([&] { return roiPanel->GetRecord(remove)["isTerminal"].toBool(); }, 5000)
+                    && roiPanel->GetRecord(remove)["status"] == "Succeeded";
+                cleaned = removed && cleaned;
+            }
+            check(cleaned && session->GetRoiDescriptors(false).size() == baselineRois.size(), "f22-fixtures-released");
+        }
+        m_boundRoiInputNames = previousInputNames;
+        m_boundRoiInputRefs = previousInputRefs;
+        m_boundRoiInputPrimary = previousInputPrimary;
+        m_boundRoiInputSource = previousInputSource;
+        if (auto* roiPage = dynamic_cast<PrototypePage*>(GetPageWidget("roi")))
+            roiPage->SetRoiInputs(previousInputNames, previousInputRefs, previousInputPrimary);
+        navigate("mode-Roi", "nav-Crop");
+    }
     // 预览就绪：必须读到本次期望的形状/保留方式（避免 prune 后的过期状态提前放行），
     // 且历史与画面头一致、无进行中请求。
     const auto previewSettled = [&](const QString& shape, int removal) {
@@ -18339,9 +18542,17 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         }
         if (checked("crop-shape-Box")) click("crop-shape-Box");
         click("crop-shape-Box");
-        if (!waitPreview("close-visible-page-with-debounce", "Box", 1)) return;
         auto* size = page->findChild<QLineEdit*>("crop-grid-size-0");
         auto* debounce = page->findChild<QTimer*>("crop-auto-preview-timer");
+        // 文档切换后上一帧可能仍可读取；等待本轮工具及页面防抖都进入可交互状态。
+        (void)InvokePageAction("crop", "crop-preview");
+        if (!waitUntil([&] {
+            return state()["isActive"].toBool() && previewSettled("Box", 1) && countCropProps() > 0
+                && IsPageActionEnabled("crop", "crop-confirm") && debounce && !debounce->isActive();
+        }, 15000)) {
+            check(false, "close-visible-page-with-debounce-preview-ready");
+            return;
+        }
         bool sizeValid = false;
         const double oldSize = size ? size->text().toDouble(&sizeValid) : 0.0;
         if (!size || !size->isVisible() || !sizeValid || oldSize <= 0.0 || !debounce) {
@@ -19146,6 +19357,12 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
     if (!checkSourceSwitchPublication) {
         check(verifyCurve("Sphere"), "f16-sphere-form-3d-xy-hud-publish");
         check(verifyCurve("Cylinder"), "f16-cylinder-form-3d-xy-hud-publish");
+    }
+    if (checkSourceSwitchPublication) {
+        // 此 CTest 的记录仍保存在运行日志；关窗前释放它创建的报告视图条目。
+        const auto fixtureReports = m_report->GetReportIds() - initialReportIds;
+        for (const auto& id : fixtureReports) m_report->RemoveReport(id);
+        note(QString("CROP FIXTURE_REPORTS_RELEASED count=%1").arg(fixtureReports.size()));
     }
     note(QString("CROP FAILURES n=%1").arg(failures));
     m_automationExitCode = failures ? 1 : 0;

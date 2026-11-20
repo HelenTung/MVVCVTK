@@ -2562,6 +2562,12 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     }
     // 切换形状或工具前结束当前工具并取消草稿，避免旧草稿留到新选择。
     if (roiModeField && value != m_values.value(field.id)) CancelRoiDraftForModeSwitch();
+    if (m_spec.id == "roi" && field.id == "roi-op-family" && !value.toString().isEmpty()) {
+        LeaveRoiEditForModeSwitch();
+        ClearRoiOperationSelection();
+        SyncRoiModeFieldButton(field.id, value.toString());
+        RefreshRoiModeGrid();
+    }
     m_values.insert(field.id, value);
     if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
     UpdateConditions();
@@ -2630,20 +2636,11 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
         }
         if (field.id == "roi-task") {
             ClearRoiSurfaceEntry();
+            const auto task = m_values.value(field.id).toString();
+            ResetImplicitRoiOutputMode();
+            if (task == "create" || task == "edit") ClearRoiOperationSelection();
             ResetRoiSession();
-            // 切到运算页时把未显式选择的输出方式复位为新建，显示与默认语义一致。
-            if (m_values.value(field.id).toString() == "operation" && !m_roiOutputExplicit) {
-                for (auto& other : m_fields)
-                    if (other.fieldId == "roi-output-mode" && other.modes)
-                        for (auto* button : other.modes->buttons())
-                            if (button->property("fieldValue").toString() == "CreateNew") {
-                                const QSignalBlocker blocker(other.modes);
-                                button->setChecked(true);
-                                m_values.insert("roi-output-mode", "CreateNew");
-                                break;
-                            }
-            }
-            if (m_values.value(field.id).toString() == "edit") QueueRoiSync();
+            if (task == "edit") QueueRoiSync();
             // 入口清掉后 surface 字段依赖 when 条件重算；CommitField 的统一 UpdateConditions 发生在该分支之前。
             UpdateConditions();
         } else if (field.id == "roi-edit-target") {
@@ -2902,9 +2899,12 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
             }
             if (field.bindKind == "roiTargetDerive") {
                 if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要派生的 ROI。", true); return; }
+                LeaveRoiEditForModeSwitch();
                 ClearRoiSurfaceEntry();
                 m_values.insert("roi-task", QStringLiteral("operation"));
+                SyncRoiModeFieldButton("roi-task", QStringLiteral("operation"));
                 UpdateConditions();
+                UpdateFooterState();
                 ShowFeedback(QStringLiteral("已进入派生运算，请选择 ROI 运算。"));
                 return;
             }
@@ -3714,14 +3714,13 @@ void PrototypePage::UpdateFooterState()
     if (m_spec.id == "roi") {
         // 固定“确认 / 取消”：确认按当前任务保存草稿或执行运算；取消始终可用。
         if (auto* item = m_footerButtons.value("roi-confirm")) {
-            const bool operating = !OperationFamily().isEmpty();
-            const bool creating = m_values.value("roi-task").toString("create") == "create";
-            const bool hasShape = !m_values.value("roi-shape").toString().isEmpty();
-            const bool enabled = operating ? !m_roiOperationPending
-                : (!creating || hasShape);
+            const bool editing = m_roiEditActive || m_values.value("roi-task").toString() == "edit";
+            const bool enabled = IsPageActionEnabled("roi-confirm");
             item->setEnabled(enabled);
             item->setToolTip(enabled ? QString()
-                : operating ? QStringLiteral("运算进行中，请等待结果。")
+                : editing ? QStringLiteral("请等待编辑会话就绪。")
+                : !OperationFamily().isEmpty() ? QStringLiteral("运算进行中，请等待结果。")
+                : m_values.value("roi-task").toString() == "operation" ? QStringLiteral("请选择 ROI 运算。")
                 : QStringLiteral("请选择创建模式。"));
         }
         if (auto* item = m_footerButtons.value("roi-cancel"))
@@ -4641,8 +4640,10 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     }
     // ROI 页脚固定“确认 / 取消”：确认按当前任务保存草稿或执行运算，取消恢复原值。
     if (button.id == "roi-confirm") {
-        if (!OperationFamily().isEmpty()) RunRoiOperation();
-        else if (m_roiEditActive) SaveRoiEdit();
+        if (m_roiEditActive || m_values.value("roi-task").toString() == "edit") SaveRoiEdit();
+        else if (!OperationFamily().isEmpty()) RunRoiOperation();
+        else if (m_values.value("roi-task").toString() == "operation")
+            SetStatus(QStringLiteral("请选择 ROI 运算。"), true);
         else SaveRoiDraft();
         return;
     }
@@ -6108,6 +6109,17 @@ void PrototypePage::CancelRoiDraftForModeSwitch()
     ResetRoiCreationForm();
     std::cout << "ROI_MODE_SWITCH cancel-draft" << '\n';
 }
+bool PrototypePage::LeaveRoiEditForModeSwitch()
+{
+    if (!m_roiEditActive && !m_roiEditRequested && m_values.value("roi-task").toString() != "edit")
+        return false;
+    CancelRoiDraftForModeSwitch();
+    ClearRoiPageDraftState();
+    ClearInheritedRoiEditName();
+    m_values.insert("roi-task", QStringLiteral("create"));
+    SyncRoiModeFieldButton("roi-task", QStringLiteral("create"));
+    return true;
+}
 void PrototypePage::SyncRoiToolField()
 {
     const auto value = m_roiTool.isEmpty() ? QString("None") : m_roiTool;
@@ -6204,6 +6216,7 @@ void PrototypePage::OpenRoiTargetForEdit(QString ref)
     m_roiEditTarget.clear();
     try {
         m_panel->SetParameterPatch("Edit", QJsonObject{{"roi", ref}});
+        ClearRoiOperationSelection();
         SyncRoiEditTarget();
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
@@ -6227,18 +6240,8 @@ void PrototypePage::SyncRoiEditTarget()
             m_values.insert(widgets.fieldId, panelRef);
             break;
         }
-        ClearRoiSurfaceEntry();
-        for (auto& widgets : m_fields) {
-            if (widgets.fieldId != "roi-task" || !widgets.modes) continue;
-            for (auto* button : widgets.modes->buttons())
-                if (button->property("fieldValue").toString() == "edit") {
-                    const QSignalBlocker blocker(widgets.modes);
-                    button->setChecked(true);
-                }
-            m_values.insert("roi-task", "edit");
-            break;
-        }
-        UpdateConditions();
+        m_values.insert("roi-task", QStringLiteral("edit"));
+        SyncRoiModeFieldButton("roi-task", QStringLiteral("edit"));
         m_roiEditSettled = false;
         m_roiEditFailed = false;
     }
@@ -6265,7 +6268,10 @@ void PrototypePage::SyncRoiEditTarget()
     }
     SetReferenceState("roi-edit-target", QStringLiteral("当前选中"));
     if (m_roiEditActive || m_roiEditRequested || m_roiEditSettled || m_roiEditFailed) return;
+    if (m_roiOperationPending) CancelRoiDraftForModeSwitch();
+    ClearRoiOperationSelection();
     m_roiEditRequested = true;
+    UpdateConditions();
     std::cout << "ROI_EDIT_SELECT ref=" << ref.toStdString() << '\n';
     UpdateFooterState();
     if (m_panel->GetObservedState().value("hasDraft").toBool()) {
@@ -6756,7 +6762,19 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
         }
     }
     const bool sameMode=RoiGridOptionActive(encoded);
-    const bool keepsDraft=kind=="tool" && OperationFamily().isEmpty() && m_roiDraftOpen;
+    const bool operating = !OperationFamily().isEmpty();
+    const bool keepsDraft = kind == "tool" && !operating && m_roiDraftOpen;
+    const bool creation = !m_roiGridTierSyncing
+        && (kind == "shape" || kind == "grow" || kind == "family"
+            || (kind == "tool" && value != "EditControlPoint"));
+    const bool leftEdit = creation && !keepsDraft && LeaveRoiEditForModeSwitch();
+    if (creation) {
+        ClearRoiOperationSelection();
+        if (!keepsDraft) {
+            m_values.insert("roi-task", QStringLiteral("create"));
+            SyncRoiModeFieldButton("roi-task", QStringLiteral("create"));
+        }
+    }
     // 模式表是唯一创建模式入口；内部四字段只承接值，不参与归一化勾选。
     m_roiModeCleared.clear();
     if (kind == "shape") {
@@ -6782,13 +6800,28 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     SyncRoiModeFieldButton("roi-tool", m_values.value("roi-tool").toString());
     SyncRoiModeFieldButton("roi-family", m_values.value("roi-family").toString());
     SyncRoiModeFieldButton("roi-grow-mode", m_values.value("roi-grow-mode").toString());
-    if (!m_roiGridTierSyncing && !sameMode && !keepsDraft)CancelRoiDraftForModeSwitch();
+    if (!m_roiGridTierSyncing && !leftEdit && !keepsDraft && (!sameMode || (creation && operating)))
+        CancelRoiDraftForModeSwitch();
     // 只有明确选择模式才打开交互草稿。档位归一化只更新按钮。
     if (!m_roiGridTierSyncing && kind == "tool") SetRoiTool(value);
     RefreshRoiModeGrid();
     UpdateConditions();
     if (!m_roiGridTierSyncing && kind == "shape") StartRoiShapeDraft();
     UpdateFooterState();
+}
+void PrototypePage::ClearRoiOperationSelection()
+{
+    for (const auto* field : {"roi-op-family", "roi-family", "roi-grow-mode"}) {
+        m_values.insert(field, QString());
+        SyncRoiModeFieldButton(field, QString());
+    }
+}
+void PrototypePage::ResetImplicitRoiOutputMode()
+{
+    if (m_roiOutputExplicit) return;
+    const auto mode = QStringLiteral("CreateNew");
+    m_values.insert("roi-output-mode", mode);
+    SyncRoiModeFieldButton("roi-output-mode", mode);
 }
 QString PrototypePage::OperationFamily() const
 {
@@ -7182,6 +7215,7 @@ void PrototypePage::ClearRoiPageDraftState()
     // 取消/清草稿是终态，页面本地草稿标志与本轮用户编辑记录必须一起收口。
     // 取消/重置不占用自动命名序号；只复位表单候选，已提交请求稍后成功仍按其上下文入账。
     ResetRoiCreationForm();
+    ResetImplicitRoiOutputMode();
     m_roiDraftOpen = false;
     m_roiToolDraft = false;
     m_roiEditActive = false;
@@ -7204,9 +7238,10 @@ bool PrototypePage::InvokePageAction(const QString& id)
 bool PrototypePage::IsPageActionEnabled(const QString& id) const
 {
     if (id == "roi-confirm") {
+        if (m_roiEditActive || m_values.value("roi-task").toString() == "edit")
+            return IsPageActionEnabled("roi-save-edit");
         if (!OperationFamily().isEmpty()) return !m_roiOperationPending;
-        const bool creating = m_values.value("roi-task").toString("create") == "create";
-        return !m_roiShapePending && (!creating || m_roiToolDraft || !m_values.value("roi-shape").toString().isEmpty());
+        return m_values.value("roi-task").toString() != "operation" && IsPageActionEnabled("roi-save");
     }
     if (id == "roi-cancel") return !m_roiOperationPending;
     if (id == "roi-save") {
