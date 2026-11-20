@@ -1,5 +1,6 @@
 #include "Algorithms/CropAlgorithm.h"
 #include "Algorithms/CropMeshExact.h"
+#include "../TestDataPort.h"
 #include <limits>
 #include <vtkCellArray.h>
 #include <vtkCellData.h>
@@ -84,6 +85,37 @@ int GetCropMeshFailures()
         }
     }
     check(exact,"expansion signs survive mixed-magnitude products and reversed cancellation");
+    TestDataPort data;
+    const DataRevisionRef ref{data.CreateDataEntityId(),1};
+    const auto payload=std::make_shared<const SurfaceMeshPayload>(
+        std::vector<double>{-4,-4,0,4,-4,0,0,4,0},std::vector<std::uint64_t>{0,1,2},
+        std::vector<MeshAttribute>{},"RAS");
+    DataTransaction tx;
+    tx.outputs.push_back({ref.entityId,0,DataTypes::surfaceMesh,{},payload});
+    check(data.SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded,"ROI tangent source published");
+    const auto prepared=DataInternal::VtkPreparedDataView::BuildDataView(payload);
+    CropInputSnapshot input;
+    input.graph=data.GetDataGraph();
+    input.data=data.GetData(input.graph,ref);
+    input.mesh=std::make_shared<const VtkSurfaceMeshView>(VtkSurfaceMeshView{input.data,prepared->mesh->mesh});
+    input.inputModelBounds={-4,4,-4,4,0,0};
+    RoiPrimitive plane;
+    plane.shape=RoiShape::HalfSpace;
+    plane.origin={0,4,0};
+    plane.normal={0,1,0};
+    const auto clip=[&] {
+        const auto roi=data.GetRoiPreview(input.graph,{ref,{{RoiNodeKind::Primitive,plane}}});
+        CropBuildParams params;
+        params.availableRamBytes=128*1024*1024;
+        return CropAlgorithm::GetRoiResult(input,params,roi.roi,{});
+    };
+    const auto pointContact=clip();
+    check(!pointContact.isSucceeded && !pointContact.outputPayload && pointContact.failureReason==CropFailure::EmptyResult,
+        "B23-07: convex ROI touching a single mesh vertex must remain empty",&pointContact);
+    plane.origin={0,0,0};
+    const auto positiveArea=clip();
+    check(positiveArea.isSucceeded && positiveArea.meshTriangleCount==1 && std::abs(Area(positiveArea.polyData)-8.)<1e-10,
+        "B23-07: positive-area clipping still produces a valid triangle",&positiveArea);
     constexpr double pi=3.14159265358979323846;
     auto source=Source();const auto sourceTime=source->GetMTime();
     CropOpItem sphere;sphere.geometryType=CropShape::Sphere;sphere.radius=1;

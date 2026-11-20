@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QStringList>
 namespace Manual {
+QString GetRoiOriginText(const QJsonObject& roi, const QJsonObject& revision);
 QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& state, const QJsonObject& input,
     const QStringList& actions, const QJsonObject& lastResult, const QJsonObject& publishedGraph = {});
 }

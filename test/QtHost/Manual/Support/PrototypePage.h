@@ -493,15 +493,16 @@ private:
     void SaveRoiEdit();
     // startDraft 为 false 时直接发送运算动作，由适配层按源域隐式建立草稿。
     void StartRoiOperation(const QString& action, const QJsonObject& params,
-        const QString& resultName, const QString& editRef, bool startDraft = true);
-    void CommitRoiOperation(const QString& resultName, quint64 operationSerial, quint64 formSerial);
+        const QString& nameBase, const QString& editRef, bool startDraft = true);
+    void CommitRoiOperation(const QString& nameBase, quint64 operationSerial, quint64 formSerial);
     // 仅当 operationSerial 仍是当前运算代际时清 pending；返回 false 表示已有新运算接管。
     bool EndRoiOperation(quint64 operationSerial);
     bool RunRoiOperation(bool previewOnly = false);
     // 区域显示：把“显示”页签的体渲染/边界设置下发到 SetPresentation。
     void SendRoiPresentation();
     void SyncRoiExpression();
-    QString NextRoiResultName(const QString& base) const;
+    QString NextRoiResultName(const QString& base);
+    QHash<QString,int> m_roiResultOrdinals;
     // 自动命名的页面侧状态：候选只在创建成功后计入序号；失败/取消保留原默认名。
     QString RoiDraftNameText() const;
     void SetRoiDraftNameText(const QString& name);

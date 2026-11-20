@@ -16,6 +16,21 @@ $backend = Join-Path $bin 'WallThicknessCudaBackend.dll'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "missing test exe: $exe" }
 if (-not (Test-Path -LiteralPath $backend -PathType Leaf)) { throw "missing backend dll: $backend" }
 
+# Verify dependency resolution with the backend loader's search flags.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class WallFallbackLoader
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool FreeLibrary(IntPtr module);
+}
+"@
+
 function Invoke-Case {
     param(
         [string]$Name,
@@ -24,33 +39,57 @@ function Invoke-Case {
         [hashtable]$Environment = @{}
     )
     $root = Join-Path ([IO.Path]::GetTempPath()) ('wall-fallback-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $root | Out-Null
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $root $ExeName) -Force
-    if ($WithBackend) {
-        $source = if ($BackendOverride) { $BackendOverride } else { $backend }
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "missing backend case dll: $source" }
-        Copy-Item -LiteralPath $source -Destination (Join-Path $root 'WallThicknessCudaBackend.dll') -Force
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $root = [IO.Path]::GetFullPath($root)
+    if ((Split-Path -Parent $root) -ne $temp.TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+        throw "Unsafe fallback case directory: $root"
     }
+    $null = New-Item -ItemType Directory -Path $root
     $old = @{}
-    foreach ($key in $Environment.Keys) {
-        $old[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
-        [Environment]::SetEnvironmentVariable($key, [string]$Environment[$key], 'Process')
-    }
     $oldPath = $env:PATH
-    $env:PATH = "$bin;$oldPath"
-    Push-Location $root
     try {
-        & (Join-Path $root $ExeName) algorithm *> (Join-Path $root 'stdout.log')
-        $rc = $LASTEXITCODE
-        $lines = @(Get-Content -LiteralPath (Join-Path $root 'stdout.log'))
-    } finally {
-        Pop-Location
-        $env:PATH = $oldPath
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $root $ExeName)
+        if ($WithBackend) {
+            $source = if ($BackendOverride) { $BackendOverride } else { $backend }
+            $stagedBackend = Join-Path $root 'WallThicknessCudaBackend.dll'
+            Copy-Item -LiteralPath $source -Destination $stagedBackend
+            if (-not $BackendOverride) {
+                $runtime = @(Get-ChildItem -LiteralPath $bin -File -Filter 'cudart64_*.dll')
+                if ($runtime.Count -eq 0) { throw "Missing staged CUDA runtime in $bin" }
+                Copy-Item -LiteralPath $runtime.FullName -Destination $root
+                $module = [WallFallbackLoader]::LoadLibraryEx($stagedBackend, [IntPtr]::Zero, 0x1100)
+                if ($module -eq [IntPtr]::Zero) {
+                    throw "Staged backend did not load: Win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+                }
+                $null = [WallFallbackLoader]::FreeLibrary($module)
+                Write-Host "Loaded real CUDA backend with local runtime: $($runtime.Name -join ', ')"
+            }
+        }
         foreach ($key in $Environment.Keys) {
-            [Environment]::SetEnvironmentVariable($key, $old[$key], 'Process')
+            $old[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+            [Environment]::SetEnvironmentVariable($key, [string]$Environment[$key], 'Process')
+        }
+        $env:PATH = "$bin;$oldPath"
+        Push-Location -LiteralPath $root
+        try {
+            & (Join-Path $root $ExeName) algorithm *> (Join-Path $root 'stdout.log')
+            $rc = $LASTEXITCODE
+            $lines = @(Get-Content -LiteralPath (Join-Path $root 'stdout.log'))
+        }
+        finally {
+            Pop-Location
         }
     }
-    [pscustomobject]@{ name=$name; root=$root; rc=$rc; lines=$lines }
+    finally {
+        $env:PATH = $oldPath
+        foreach ($key in $old.Keys) {
+            [Environment]::SetEnvironmentVariable($key, $old[$key], 'Process')
+        }
+        Remove-Item -LiteralPath $root -Recurse -Force
+        if (Test-Path -LiteralPath $root) { throw "Fallback case directory remains: $root" }
+        Write-Host "Cleaned fallback case: $root"
+    }
+    [pscustomobject]@{ name=$Name; rc=$rc; lines=$lines }
 }
 
 function Get-Normalized {
@@ -76,17 +115,17 @@ if ($MockMissingSymbolDll) {
 
 $baselineText = (Get-Normalized $baseline) -join "`n"
 foreach ($case in $cases) {
-    if ($case.rc -ne 0) { throw "$($case.name) failed rc=$($case.rc); see $($case.root)\stdout.log" }
+    if ($case.rc -ne 0) { throw "$($case.name) failed rc=$($case.rc)`n$($case.lines -join "`n")" }
     $profile = @($case.lines | Where-Object { $_ -match '^WallProfile phase=' })
     if (@($profile | Where-Object { $_ -match 'cpu-ready' }).Count -eq 0) {
-        throw "$($case.name) did not report cpu-ready; see $($case.root)\stdout.log"
+        throw "$($case.name) did not report cpu-ready`n$($case.lines -join "`n")"
     }
     if (@($case.lines | Where-Object { $_ -match '^WallProfile phase=cuda-ready|^WallCuda ' }).Count -gt 0) {
-        throw "$($case.name) used CUDA despite fallback condition; see $($case.root)\stdout.log"
+        throw "$($case.name) used CUDA despite fallback condition`n$($case.lines -join "`n")"
     }
     $normalized = (Get-Normalized $case) -join "`n"
     if ($normalized -ne $baselineText) {
-        throw "$($case.name) output differs from cpu-only baseline; see $($case.root)\stdout.log"
+        throw "$($case.name) output differs from cpu-only baseline`n$($case.lines -join "`n")"
     }
     "PASS $($case.name) rc=$($case.rc)"
 }

@@ -1947,7 +1947,8 @@ bool CropHostFeature::Impl::Document::SendDocumentRequest()
 {
     if (!m_pendingDocumentRequest || m_sourceTransition) return false;
     if (m_isBuildPending) {
-        if (m_bridge->GetBuildTickNeeded()) (void)m_bridge->SendBuildResult();
+        if (m_bridge->GetBuildTickNeeded() && !m_bridge->SendBuildResult())
+            (void)m_host->SendWorkAvailable();
         if (m_isBuildPending) return false;
     }
     if (!m_documentSourceCommitted) {
@@ -2022,8 +2023,9 @@ bool CropHostFeature::Impl::Document::OnHostTick()
     }
     if (!m_sourceTransition && m_bridge->GetSourceTransitionNeeded()) (void)StartSourcePreview();
     // Drain accepted previews first, while the worker remains fixed to its captured node.
-    if (!m_sourceTransition && !m_bridge->GetShaderTickNeeded() && m_bridge->GetBuildTickNeeded())
-        (void)m_bridge->SendBuildResult();
+    if (!m_sourceTransition && !m_bridge->GetShaderTickNeeded() && m_bridge->GetBuildTickNeeded()
+        && !m_bridge->SendBuildResult())
+        (void)m_host->SendWorkAvailable();
     if (!m_sourceTransition) (void)SendResultReleases();
     if (!m_bridge->GetCropActive() && !m_bridge->GetShaderTickNeeded()) (void)SetActiveViews({});
     (void)SendReadyCompletes();SendDocumentCompletes();

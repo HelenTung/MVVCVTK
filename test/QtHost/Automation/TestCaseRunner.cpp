@@ -25,6 +25,7 @@
 #include "Support/SceneNodes.h"
 #include "Support/CatalogNodes.h"
 #include "Support/ResultReport.h"
+
 #include "Support/ReferenceDataSource.h"
 #include "ReportWorkflowTests.h"
 #include "Support/WorkbenchStyle.h"
@@ -4194,6 +4195,214 @@ int CheckPartOpacityIntent(TestWindow& window)
 }
 
 namespace {
+void CheckSceneContextSelection()
+{
+    ObjectBrowser browser;
+    browser.resize(640,480);
+    browser.show();
+    const QJsonArray sources{
+        QJsonObject{{"datasetId","A"},{"volumeRef","root-a:1"},{"isCurrent",true}},
+        QJsonObject{{"datasetId","B"},{"volumeRef","root-b:1"}}};
+    const QJsonArray surfaces{
+        QJsonObject{{"id","surface:first:1"},{"module","Surface"},{"sourceDatasetId","A"},
+            {"actions",QJsonArray{"CreateRoiFromSurface","UnloadResult"}}},
+        QJsonObject{{"id","surface:second:1"},{"module","Surface"},{"sourceDatasetId","B"},
+            {"actions",QJsonArray{"CreateRoiFromSurface","UnloadResult"}}}};
+    const QJsonObject derived{{"roi","derived:1"},{"name","derived"},{"sourceDatasetId","A"},
+        {"source","crop:1"},{"sourceRevision","crop:1"},{"sourceKind",2},{"isArchived",true},
+        {"publishedRevision",QJsonObject{{"producer","Host.Roi"},{"parents",QJsonArray{"crop:1","operand:1"}},{"isRetained",true}}}};
+    const QJsonObject parked{{"roi","parked:1"},{"name","parked"},{"sourceDatasetId","B"},{"source","root-b:1"}};
+    auto moduleNodes=surfaces;
+    moduleNodes.append(QJsonObject{{"id","crop-output:parked-crop:1"},{"module","Crop"},
+        {"sourceDatasetId","B"},{"title","parked crop"}});
+    const QJsonArray volumes{QJsonObject{{"ref","parked-crop:1"},{"sourceDatasetId","B"},
+        {"producer","OrthogonalCrop"},{"isVolume",true}}};
+    browser.SetObjects({{"sources",sources},{"nodes",volumes}}, {derived,parked}, moduleNodes,
+        "root-a:1", {"Edit","SetMetadata","Visibility"});
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"test scene tree exists");
+    tree->expandAll();
+    const auto find=[&](const QString& ref) -> QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(tree);*it;++it)
+            if((*it)->data(0,Qt::UserRole).toJsonObject()["ref"]==ref)return *it;
+        return nullptr;
+    };
+    auto* first=find("first:1");
+    auto* second=find("second:1");
+    auto* aRoi=find("derived:1");
+    auto* bRoi=find("parked:1");
+    auto* bCrop=find("parked-crop:1");
+    Check(first && second && aRoi && bRoi && bCrop,"two-source scene fixture has all rows");
+    const auto tooltip=aRoi->toolTip(0);
+    Check(tooltip.contains(QStringLiteral("来源：裁切 crop:1")) &&
+        tooltip.contains(QStringLiteral("派生输入：operand:1")) &&
+        tooltip.contains(QStringLiteral("已归档")) && tooltip.contains(QStringLiteral("长期保留")),
+        "B6a-10 derived ROI tooltip carries actual crop/operand and retention");
+
+    const auto useMenu=[&](QTreeWidgetItem* row,const std::function<void(QMenu&)>& read){
+        tree->scrollToItem(row);
+        const auto point=tree->visualItemRect(row).center();
+        DrivePopupInteraction([&]{QMetaObject::invokeMethod(tree,"customContextMenuRequested",Q_ARG(QPoint,point));},
+            [&]{
+                auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if(!menu)return false;
+                read(*menu);
+                menu->close();
+                return true;
+            },"scene context menu did not open");
+    };
+    const auto enabled=[](QMenu& menu,const QString& label){
+        for(const auto* action:menu.actions())
+            if(action->text()==label && action->isEnabled())return true;
+        return false;
+    };
+    useMenu(bRoi,[&](QMenu& menu){
+        Check(!enabled(menu,QStringLiteral("编辑")) && !enabled(menu,QStringLiteral("设置为 ROI 输入")),
+            "B6a-06 inactive ROI exposed a revision-dependent action");
+    });
+    useMenu(bCrop,[&](QMenu& menu){
+        Check(!enabled(menu,QStringLiteral("设为工作输入")),
+            "B6a-06 an inactive crop result cannot replace that runtime's working revision");
+    });
+    const auto checkBatch=[&](QTreeWidgetItem* clicked,QTreeWidgetItem* other){
+        tree->clearSelection();
+        clicked->setSelected(true);
+        other->setSelected(true);
+        useMenu(clicked,[&](QMenu& menu){
+            Check(enabled(menu,QStringLiteral("批量显示")) && !enabled(menu,QStringLiteral("查看报告"))
+                && !enabled(menu,QStringLiteral("生成 ROI…")) && !enabled(menu,QStringLiteral("编辑"))
+                && !enabled(menu,QStringLiteral("设置为 ROI 输入")), "B6a-11 multiselect exposed a single-object action");
+        });
+    };
+    checkBatch(first,second);
+    checkBatch(aRoi,first);
+
+    ResultReport reports;
+    reports.onReadReports=[](const QJsonObject& record,const QSet<QString>&){
+        ReportDocument doc;
+        doc.source=record["reportSourceDatasetId"].toString();
+        doc.module="Surface";
+        doc.category="本次会话结果";
+        doc.id=doc.source+"-report";
+        doc.title=doc.id;
+        doc.result=record["result"].toObject()["mesh"].toString();
+        doc.columns={{"value","value",{},false}};
+        doc.table=std::make_shared<ReportTable>();
+        doc.table->Append({"fixture"});
+        return QVector<ReportDocument>{doc};
+    };
+    browser.onReport=[&](const QString& source,const QString& ref,bool volume){
+        Check(!volume && ((source=="A" && ref=="first:1") || (source=="B" && ref=="second:1")),
+            "B6a-07 scene menu did not transmit the clicked row's source and ref");
+        reports.ShowRecordReport({{"operationId","1"},{"module","Surface"},{"reportSourceDatasetId",source},
+            {"result",QJsonObject{{"mesh",ref}}}},ref);
+        reports.show();
+    };
+    for(const auto& row:{second,first}){
+        tree->clearSelection();
+        useMenu(row,[&](QMenu& menu){
+            for(auto* action:menu.actions())if(action->text()==QStringLiteral("查看报告"))action->trigger();
+        });
+        const auto id=row==first?QStringLiteral("A-report"):QStringLiteral("B-report");
+        Check(Wait([&]{return reports.GetSelectedReport().id==id;},5000),
+            "B6a-07 exact report selection mixed two source-local operation IDs");
+    }
+    Check(reports.GetReportIds().size()==2,"B6a-07 reports from separate sources were not both generated");
+}
+
+void CheckAtomicResultRetention(TestWindow& window,QTreeWidget& tree)
+{
+    class RetentionFixture final : public HostFeature {
+    public:
+        std::shared_ptr<TrustedDataPort> data;
+        std::string_view GetFeatureId() const noexcept override {return "retention-menu-fixture";}
+        bool AttachHost(const HostFeatureContext& context) override {data=context.data;return bool(data);}
+        bool DetachHost() override {data.reset();return true;}
+        bool OnHostTick() override {return false;}
+    };
+    const auto fixture=std::make_shared<RetentionFixture>();
+    const auto session=window.GetSession();
+    Check(session->AttachFeature(fixture),"retention menu test obtained the real data port");
+    const auto data=fixture->data;
+    GridGeometry3D geometry;
+    geometry.extent={0,1,0,0,0,0};
+    geometry.dimensions={2,1,1};
+    auto pixels=std::make_shared<const std::vector<std::uint8_t>>(2,1);
+    const auto payload=std::make_shared<const LabelMap3DPayload>(geometry,pixels);
+    const auto publish=[&](DataRevisionRef parent){
+        const DataRevisionRef ref{data->CreateDataEntityId(),1};
+        DataRevisionDraft draft{ref.entityId,0,DataTypes::labelMap3D,{{"source",parent}},payload,
+            DataProvenance{"org.mvvcvtk.part.fixture","result","1","{}"}};
+        draft.lifetimeScope=data->CreateDataEntityId();
+        draft.lifetimePolicy=DataLifetimePolicy::ExplicitRetirement;
+        DataTransaction tx;
+        tx.outputs.push_back(std::move(draft));
+        Check(data->SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded,"retention fixture published");
+        return ref;
+    };
+    const auto result=publish(session->GetImageDescriptor()->dataRevision);
+    const auto downstream=publish(result);
+    auto& workflow=window.GetWorkflow();
+    Check(workflow.setResultRetained(result,true).status==DataCommitStatus::Succeeded,"retention fixture kept result");
+    const auto find=[&]() -> QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(&tree);*it;++it){
+            const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+            if(node["id"]=="published:"+GetRefText(result))return *it;
+        }
+        return nullptr;
+    };
+    const auto deleteRow=[&] {
+        Check(Wait([&]{return !workflow.GetBusyOperation();},5000),"retention menu waits for dataset admission");
+        Check(Wait([&]{return find()!=nullptr;},5000),"retained result appeared in scene tree");
+        auto* item=find();
+        tree.clearSelection();
+        for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        tree.scrollToItem(item);
+        const auto point=tree.visualItemRect(item).center();
+        bool confirmed=false;
+        QTimer answer;
+        QObject::connect(&answer,&QTimer::timeout,&answer,[&]{
+            auto* dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(!dialog || dialog->windowTitle()!=QStringLiteral("删除结果"))return;
+            auto* yes=dialog->button(QMessageBox::Yes);
+            if(!yes)return;
+            confirmed=true;
+            yes->click();
+        });
+        answer.start(20);
+        DrivePopupInteraction([&]{QMetaObject::invokeMethod(&tree,"customContextMenuRequested",Q_ARG(QPoint,point));},
+            [&]{
+                auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if(!menu)return false;
+                for(auto* action:menu->actions()){
+                    if(action->text()!=QStringLiteral("删除结果") || !action->isEnabled())continue;
+                    menu->close();
+                    action->trigger();
+                    return true;
+                }
+                return false;
+            },"retained result delete menu did not open");
+        Check(confirmed,"the real delete confirmation was accepted");
+    };
+    deleteRow();
+    const auto rejected=[&]{
+        for(const auto value:window.GetRecords().GetRecords()["records"].toArray()){
+            const auto record=value.toObject();
+            if(record["action"]=="UnloadResult" && record["status"]=="Failed"
+                && record["parameters"].toObject()["graphRevision"]==GetRefText(result)
+                && record["result"].toObject()["blockers"].toArray().contains("DerivedRevision"))return true;
+        }
+        return false;
+    };
+    Check(Wait(rejected,5000) && workflow.getResultRetained(result) && data->GetData(data->GetDataGraph(),result),
+        "B6a-08 a refused delete cleared retention or lost the downstream blocker");
+    Check(workflow.unloadResult(downstream,false).status==DataCommitStatus::Succeeded,"downstream result retired");
+    deleteRow();
+    Check(Wait([&]{return !workflow.getResultRetained(result) && !data->GetData(data->GetDataGraph(),result);},5000),
+        "B6a-08 a successful delete did not retire the result and retention together");
+    Check(session->DetachFeature(*fixture),"retention menu fixture detached");
+}
+
 void CheckSceneCheckboxProjection()
 {
     ObjectBrowser browser;
@@ -4252,6 +4461,7 @@ int CheckUiDatasetSessions(TestWindow& window)
     int result = 0;
     try {
         CheckSceneCheckboxProjection();
+        CheckSceneContextSelection();
         Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
             && window.GetIsReady(), "UI dataset workbench is ready");
         QTemporaryDir files;
@@ -4333,6 +4543,7 @@ int CheckUiDatasetSessions(TestWindow& window)
         Check(Wait([&] { return datasetName() == aName && root(aName); }, timeoutMs)
             && window.GetSession().get() == original && tree->topLevelItemCount() == 1,
             "the first UI import uses the original empty session");
+        CheckAtomicResultRetention(window,*tree);
 #if defined(MANUAL_ROI)
         const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(window.GetTestFeature("roi-editing"));
         Check(static_cast<bool>(editor),"A owns the real ROI editing feature");

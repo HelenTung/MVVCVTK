@@ -2,6 +2,7 @@
 #include "CatalogNodes.h"
 #include "Modules/PartInput.h"
 #include "UiText.h"
+#include <QHash>
 #include <QJsonDocument>
 #include <QMap>
 #include <QSet>
@@ -138,6 +139,23 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
     group["defaultExpanded"] = false; return group;
 }
 }
+QString GetRoiOriginText(const QJsonObject& roi,const QJsonObject& revision)
+{
+    const auto source=roi["sourceRevision"].toString(roi["source"].toString());
+    const auto kind=GetRoiSourceKindText(roi["sourceKind"].toInt());
+    QString text=QStringLiteral("来源：")+kind;
+    if(!source.isEmpty())text+=QStringLiteral(" ")+source;
+    if(revision["producer"]=="Host.Roi"){
+        QStringList inputs;
+        for(const auto value:revision["parents"].toArray()){
+            const auto ref=value.toString();
+            if(!ref.isEmpty() && ref!=source)inputs.append(ref);
+        }
+        if(!inputs.isEmpty())text+=QStringLiteral(" · 派生输入：")+inputs.join(QStringLiteral("、"));
+    }
+    return text;
+}
+
 QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJsonObject& input,
     const QStringList& availableActions, const QJsonObject& result, const QJsonObject& publishedGraph)
 {
@@ -145,6 +163,11 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
     actions.removeAll("UseData"); actions.removeAll("GraphInfo");
     if (module == "Crop") { actions.removeAll("Node"); actions.removeAll("PruneSubtree"); actions.removeAll("PruneDescendants"); actions.removeAll("PruneOutsidePaths"); }
     QJsonArray children;
+    QHash<QString,QJsonObject> roiRevisions;
+    if(module=="Roi")for(const auto value:publishedGraph["nodes"].toArray()){
+        const auto revision=value.toObject();
+        roiRevisions.insert(revision["ref"].toString(),revision);
+    }
     if(module=="Roi") for(const auto value:s["regions"].toArray()) {
         const auto roi=value.toObject();const auto ref=roi["roi"].toString();
         QJsonObject metadata=roi;metadata.remove("source");
@@ -153,12 +176,12 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if(!roi["isArchived"].toBool() && roi["source"]==input["dataRevision"] && availableActions.contains("OpenCrop")) {
             regionActions.append("OpenCrop");patches["OpenCrop"]=QJsonObject{{"roi",ref}};
         }
-        const auto sourceKind=GetRoiSourceKindText(roi["sourceKind"].toInt(0));
-        const auto sourceRevision=roi["sourceRevision"].toString(roi["source"].toString());
+        const auto revision=roiRevisions.value(ref);
         QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("已保存，可用于分析");
-        status+=QStringLiteral(" · 来源：")+sourceKind;
-        if(!sourceRevision.isEmpty()) status+=QStringLiteral(" ")+sourceRevision;
-        children.append(Node("roi:"+ref,roi["name"].toString(),status,regionActions,patches));
+        status+=QStringLiteral(" · ")+GetRoiOriginText(roi,revision);
+        auto node=Node("roi:"+ref,roi["name"].toString(),status,regionActions,patches);
+        node["tooltip"]=revision["isRetained"].toBool()?status+QStringLiteral("\n长期保留"):status;
+        children.append(node);
     }
     if (input["available"].toBool()) children.append(Node("input:" + input["dataRevision"].toString(), input["datasetId"].toString("当前体数据"), "当前输入",
         module == "Data" ? QStringList{"Descriptor", "ExportData", "ExportSlices", "CreateMask", "Select"} : actions,

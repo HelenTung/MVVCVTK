@@ -39,6 +39,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <Windows.h>
+#endif
 
 namespace {
 constexpr double kVectorTolerance = 1.0e-12;
@@ -1763,11 +1766,15 @@ bool CropBridge::Impl::StartBuildTask(std::packaged_task<CropMaterializationCand
     active.phase = std::make_shared<std::atomic<std::uint64_t>>(1);
     try {
         active.worker = std::thread(
-            [task = std::move(task), phase = active.phase, onWork = onWorkAvailable]() mutable {
+            [task = std::move(task), phase = active.phase,
+                onWork = onWorkAvailable]() mutable {
                 phase->store(2, std::memory_order_release);
                 task();
+                task = {};
                 phase->store(3, std::memory_order_release);
                 try { if (onWork) onWork(); } catch (...) {}
+                onWork={};
+                phase->store(4, std::memory_order_release);
             });
     }
     catch (...) {
@@ -1792,15 +1799,14 @@ bool CropBridge::Impl::StartBuildTask(std::packaged_task<CropMaterializationCand
 bool CropBridge::Impl::GetBuildTickNeeded() const
 {
     return m_buildTask
-        && m_buildTask->result.valid()
-        && m_buildTask->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        && m_buildTask->phase->load(std::memory_order_acquire) >= 3;
 }
 
 HostInternal::FeatureOperationState CropBridge::Impl::GetExecutionState() const
 {
     HostInternal::FeatureOperationState state;
     if (!m_buildTask || !m_buildTask->phase) return state;
-    state.stateRevision = m_buildTask->phase->load(std::memory_order_acquire);
+    state.stateRevision = std::min<std::uint64_t>(3,m_buildTask->phase->load(std::memory_order_acquire));
     state.status = state.stateRevision == 1 ? HostInternal::FeatureRunStatus::Preparing
         : state.stateRevision == 2 ? HostInternal::FeatureRunStatus::Running : HostInternal::FeatureRunStatus::Ready;
     if (state.status == HostInternal::FeatureRunStatus::Ready) {
@@ -1823,8 +1829,16 @@ bool CropBridge::Impl::SendBuildResult()
     if (!GetBuildTickNeeded()) {
         return false;
     }
+    // The future is ready before the work notification completes.
+    // Join only after the worker has released the notification and exited.
+#ifdef _WIN32
+    if (WaitForSingleObject(m_buildTask->worker.native_handle(),0)!=WAIT_OBJECT_0) return false;
+#else
+    if (m_buildTask->phase->load(std::memory_order_acquire)!=4) return false;
+#endif
     auto active = std::move(*m_buildTask);
     m_buildTask.reset();
+    active.worker.join();
     CropMaterializationCandidate result;
     try {
         result = active.result.get();
@@ -1840,9 +1854,6 @@ bool CropBridge::Impl::SendBuildResult()
             active.params,
             CropFailure::WorkerFailed,
             "Crop build worker failed with an unknown exception.");
-    }
-    if (active.worker.joinable()) {
-        active.worker.join();
     }
     // 取消后即使 worker 刚好完成，也不能把该候选发布给已失效输入。
     if (active.isCancelled->load(std::memory_order_acquire)) {

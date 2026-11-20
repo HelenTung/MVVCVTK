@@ -136,12 +136,7 @@ Get-SafeAncestors $packagePath
 $archivePath = Join-Path $packagePath $ArchiveName
 $retiredChecksumPath = "$archivePath.sha256"
 Get-SafeAncestors $archivePath
-if ([IO.File]::Exists($archivePath)) {
-    [IO.File]::Delete($archivePath)
-}
-if ([IO.File]::Exists($retiredChecksumPath)) {
-    [IO.File]::Delete($retiredChecksumPath)
-}
+$temporaryArchive = "$archivePath.$([guid]::NewGuid().ToString('N')).tmp"
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -156,123 +151,161 @@ if (-not $stagePrefix.EndsWith(
     $stagePrefix += [IO.Path]::DirectorySeparatorChar
 }
 
-$stream = [IO.File]::Open(
-    $archivePath,
-    [IO.FileMode]::CreateNew,
-    [IO.FileAccess]::ReadWrite,
-    [IO.FileShare]::None)
+$expectedLibraries = @(
+    'Debug/GapAnalysis.lib'
+    'Debug/MVVCVTKHost.lib'
+    'Debug/MetrologyAlignment.lib'
+    'Debug/OrthogonalCrop.lib'
+    'Release/GapAnalysis.lib'
+    'Release/MVVCVTKHost.lib'
+    'Release/MetrologyAlignment.lib'
+    'Release/OrthogonalCrop.lib'
+    'cmake/MVVCVTK/MVVCVTKConfig.cmake'
+    'cmake/MVVCVTK/MVVCVTKInternalDependencies.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets-debug.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets-release.cmake'
+)
+$libraryPrefix = Join-Path $stagePrefix 'lib\'
+$files = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Force | Sort-Object FullName)
+$actualLibraries = @($files | Where-Object {
+        $_.FullName.StartsWith($libraryPrefix, [StringComparison]::OrdinalIgnoreCase)
+    } | ForEach-Object { $_.FullName.Substring($libraryPrefix.Length).Replace('\', '/') })
+if (@(Compare-Object $expectedLibraries $actualLibraries -CaseSensitive).Count -ne 0) {
+    throw 'SDK library closure mismatch.'
+}
+
 try {
-    $archive = [IO.Compression.ZipArchive]::new(
-        $stream,
-        [IO.Compression.ZipArchiveMode]::Create,
-        $false)
+    $stream = [IO.File]::Open(
+        $temporaryArchive,
+        [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::ReadWrite,
+        [IO.FileShare]::None)
     try {
-        foreach ($file in (
-            Get-ChildItem -LiteralPath $stageRoot -Recurse -File |
-                Sort-Object FullName)) {
-            if (-not $file.FullName.StartsWith(
-                $stagePrefix,
-                [StringComparison]::OrdinalIgnoreCase)) {
-                throw "Archive input escapes the SDK stage: $($file.FullName)"
-            }
-            $relativePath = $file.FullName.Substring(
-                $stagePrefix.Length).Replace('\', '/')
-            if (-not (Test-SafeRelativePath $relativePath)) {
-                throw "Unsafe SDK archive input path: $relativePath"
-            }
-            $entryName = "$topDirectory/$relativePath"
-            if ($expectedEntries.ContainsKey($entryName)) {
-                throw "Duplicate SDK archive entry: $entryName"
-            }
-            Get-SafeAncestors $file.FullName
-            $inputStream = [IO.File]::Open(
-                $file.FullName,
-                [IO.FileMode]::Open,
-                [IO.FileAccess]::Read,
-                [IO.FileShare]::None)
-            try {
-                $sourceHasher = [Security.Cryptography.SHA256]::Create()
+        $archive = [IO.Compression.ZipArchive]::new(
+            $stream,
+            [IO.Compression.ZipArchiveMode]::Create,
+            $false)
+        try {
+            foreach ($file in $files) {
+                if (-not $file.FullName.StartsWith(
+                    $stagePrefix,
+                    [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Archive input escapes the SDK stage: $($file.FullName)"
+                }
+                $relativePath = $file.FullName.Substring(
+                    $stagePrefix.Length).Replace('\', '/')
+                if (-not (Test-SafeRelativePath $relativePath)) {
+                    throw "Unsafe SDK archive input path: $relativePath"
+                }
+                $entryName = "$topDirectory/$relativePath"
+                if ($expectedEntries.ContainsKey($entryName)) {
+                    throw "Duplicate SDK archive entry: $entryName"
+                }
+                Get-SafeAncestors $file.FullName
+                $inputStream = [IO.File]::Open(
+                    $file.FullName,
+                    [IO.FileMode]::Open,
+                    [IO.FileAccess]::Read,
+                    [IO.FileShare]::None)
                 try {
-                    $sourceHash = [BitConverter]::ToString(
-                        $sourceHasher.ComputeHash($inputStream)).Replace('-', '')
+                    $sourceHasher = [Security.Cryptography.SHA256]::Create()
+                    try {
+                        $sourceHash = [BitConverter]::ToString(
+                            $sourceHasher.ComputeHash($inputStream)).Replace('-', '')
+                    }
+                    finally {
+                        $sourceHasher.Dispose()
+                    }
+                    $inputStream.Position = 0
+                    $entry = $archive.CreateEntry(
+                        $entryName,
+                        [IO.Compression.CompressionLevel]::Optimal)
+                    $entryStream = $entry.Open()
+                    try {
+                        $inputStream.CopyTo($entryStream)
+                    }
+                    finally {
+                        $entryStream.Dispose()
+                    }
+                    $expectedEntries.Add($entryName, $inputStream.Length)
+                    $expectedHashes.Add($entryName, $sourceHash)
                 }
                 finally {
-                    $sourceHasher.Dispose()
+                    $inputStream.Dispose()
                 }
-                $inputStream.Position = 0
-                $entry = $archive.CreateEntry(
-                    $entryName,
-                    [IO.Compression.CompressionLevel]::Optimal)
+            }
+        }
+        finally {
+            $archive.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+
+    $readStream = [IO.File]::Open(
+        $temporaryArchive,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        [IO.FileShare]::None)
+    try {
+        $readArchive = [IO.Compression.ZipArchive]::new(
+            $readStream,
+            [IO.Compression.ZipArchiveMode]::Read,
+            $false)
+        try {
+            if ($readArchive.Entries.Count -ne $expectedEntries.Count) {
+                throw 'SDK archive entry count does not match the staging tree.'
+            }
+            $seenEntries = [Collections.Generic.HashSet[string]]::new(
+                [StringComparer]::Ordinal)
+            foreach ($entry in $readArchive.Entries) {
+                if (-not $seenEntries.Add($entry.FullName) -or
+                    -not $expectedEntries.ContainsKey($entry.FullName) -or
+                    $entry.Length -ne $expectedEntries[$entry.FullName]) {
+                    throw "Unexpected SDK archive entry: $($entry.FullName)"
+                }
                 $entryStream = $entry.Open()
                 try {
-                    $inputStream.CopyTo($entryStream)
+                    $entryHasher = [Security.Cryptography.SHA256]::Create()
+                    try {
+                        $entryHash = [BitConverter]::ToString(
+                            $entryHasher.ComputeHash($entryStream)).Replace('-', '')
+                    }
+                    finally {
+                        $entryHasher.Dispose()
+                    }
                 }
                 finally {
                     $entryStream.Dispose()
                 }
-                $expectedEntries.Add($entryName, $inputStream.Length)
-                $expectedHashes.Add($entryName, $sourceHash)
+                if ($entryHash -ne $expectedHashes[$entry.FullName]) {
+                    throw "SDK archive content mismatch: $($entry.FullName)"
+                }
             }
-            finally {
-                $inputStream.Dispose()
-            }
+        }
+        finally {
+            $readArchive.Dispose()
         }
     }
     finally {
-        $archive.Dispose()
+        $readStream.Dispose()
     }
-}
-finally {
-    $stream.Dispose()
-}
 
-$readStream = [IO.File]::Open(
-    $archivePath,
-    [IO.FileMode]::Open,
-    [IO.FileAccess]::Read,
-    [IO.FileShare]::None)
-try {
-    $readArchive = [IO.Compression.ZipArchive]::new(
-        $readStream,
-        [IO.Compression.ZipArchiveMode]::Read,
-        $false)
-    try {
-        if ($readArchive.Entries.Count -ne $expectedEntries.Count) {
-            throw 'SDK archive entry count does not match the staging tree.'
-        }
-        $seenEntries = [Collections.Generic.HashSet[string]]::new(
-            [StringComparer]::Ordinal)
-        foreach ($entry in $readArchive.Entries) {
-            if (-not $seenEntries.Add($entry.FullName) -or
-                -not $expectedEntries.ContainsKey($entry.FullName) -or
-                $entry.Length -ne $expectedEntries[$entry.FullName]) {
-                throw "Unexpected SDK archive entry: $($entry.FullName)"
-            }
-            $entryStream = $entry.Open()
-            try {
-                $entryHasher = [Security.Cryptography.SHA256]::Create()
-                try {
-                    $entryHash = [BitConverter]::ToString(
-                        $entryHasher.ComputeHash($entryStream)).Replace('-', '')
-                }
-                finally {
-                    $entryHasher.Dispose()
-                }
-            }
-            finally {
-                $entryStream.Dispose()
-            }
-            if ($entryHash -ne $expectedHashes[$entry.FullName]) {
-                throw "SDK archive content mismatch: $($entry.FullName)"
-            }
-        }
+    Get-SafeAncestors $archivePath
+    if ([IO.File]::Exists($archivePath)) {
+        [IO.File]::Replace($temporaryArchive, $archivePath, [NullString]::Value)
     }
-    finally {
-        $readArchive.Dispose()
+    else {
+        [IO.File]::Move($temporaryArchive, $archivePath)
+    }
+    if ([IO.File]::Exists($retiredChecksumPath)) {
+        [IO.File]::Delete($retiredChecksumPath)
     }
 }
 finally {
-    $readStream.Dispose()
+    [IO.File]::Delete($temporaryArchive)
 }
 
 Write-Host "MVVCVTK SDK archive: $archivePath"

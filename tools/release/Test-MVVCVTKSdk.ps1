@@ -219,28 +219,19 @@ $expectedLibraries = @(
     'Release/MVVCVTKHost.lib'
     'Release/MetrologyAlignment.lib'
     'Release/OrthogonalCrop.lib'
+    'cmake/MVVCVTK/MVVCVTKConfig.cmake'
+    'cmake/MVVCVTK/MVVCVTKInternalDependencies.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets-debug.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets-release.cmake'
 )
 $libraryRoot = Join-Path $stageRoot 'lib'
 $actualLibraries = @(
-    Get-ChildItem -LiteralPath $libraryRoot -Recurse -File -Filter '*.lib' |
-        ForEach-Object { Get-RelativePath $libraryRoot $_.FullName } |
-        Sort-Object
+    Get-ChildItem -LiteralPath $libraryRoot -Recurse -File -Force |
+        ForEach-Object { Get-RelativePath $libraryRoot $_.FullName }
 )
-if (@(Compare-Object $expectedLibraries $actualLibraries).Count -ne 0) {
+if (@(Compare-Object $expectedLibraries $actualLibraries -CaseSensitive).Count -ne 0) {
     throw 'SDK library closure mismatch.'
-}
-
-$requiredPaths = @(
-    'lib/cmake/MVVCVTK/MVVCVTKConfig.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKInternalDependencies.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKTargets.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKTargets-debug.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKTargets-release.cmake'
-)
-foreach ($requiredPath in $requiredPaths) {
-    if (-not [IO.File]::Exists((Get-SafePath $stageRoot $requiredPath))) {
-        throw "SDK package metadata is missing: $requiredPath"
-    }
 }
 
 $expectedTopLevel = @(
@@ -257,20 +248,6 @@ if (@(Compare-Object ($expectedTopLevel | Sort-Object) $actualTopLevel).Count -n
     throw 'SDK root contains an undeclared compatibility directory or file.'
 }
 
-$cmakeRoot = Join-Path $stageRoot 'lib\cmake\MVVCVTK'
-$cmakeMetadata = @(Get-ChildItem -LiteralPath $cmakeRoot -File)
-$expectedCMakeFiles = @(
-    'MVVCVTKConfig.cmake'
-    'MVVCVTKInternalDependencies.cmake'
-    'MVVCVTKTargets.cmake'
-    'MVVCVTKTargets-debug.cmake'
-    'MVVCVTKTargets-release.cmake'
-)
-$actualCMakeFiles = @($cmakeMetadata.Name | Sort-Object)
-if (@(Compare-Object `
-        ($expectedCMakeFiles | Sort-Object) $actualCMakeFiles).Count -ne 0) {
-    throw 'SDK CMake metadata closure mismatch.'
-}
 $forbiddenRoots = @(
     [IO.Path]::GetFullPath($RepoRoot)
     [IO.Path]::GetFullPath($BuildRoot)

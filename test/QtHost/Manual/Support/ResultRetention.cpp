@@ -83,10 +83,11 @@ DataCommitResult ResultRetention::SetRetained(DataRevisionRef ref, bool retained
         binding?binding->target:std::optional<DataRevisionRef>{},retained?std::optional<DataRevisionRef>{ref}:std::nullopt});
     return m_data->SetDataCommit(std::move(transaction));
 }
-DataCommitResult ResultRetention::UnloadResult(DataRevisionRef ref)
+DataCommitResult ResultRetention::UnloadResult(DataRevisionRef ref, bool releaseRetained)
 {
     if (!m_data) return {};
-    const auto value=m_data->GetData(m_data->GetDataGraph(),ref);
+    const auto graph=m_data->GetDataGraph();
+    const auto value=m_data->GetData(graph,ref);
     if (!value || !value->provenance || value->provenance->producerId=="org.mvvcvtk.host"
         || value->lifetimePolicy!=DataLifetimePolicy::ExplicitRetirement
         || !GetDataEntityIdValid(value->lifetimeScope)) {
@@ -95,7 +96,14 @@ DataCommitResult ResultRetention::UnloadResult(DataRevisionRef ref)
     const auto scope=m_data->GetDataLifetime(value->lifetimeScope);
     DataTransaction transaction;
     transaction.retireScopes.push_back({scope.scopeId,scope.status,scope.ownedRevisions,true});
-    // 显式保留、当前显示和下游业务绑定仍由图事务阻塞；卸载不夺取其他消费者的资源。
+    // Retire and clear the selected retention binding in the same transaction.
+    // A downstream blocker leaves both the revision and its retention intact.
+    if(releaseRetained){
+        const auto name=GetKeepBinding(ref);
+        const auto binding=m_data->GetDataBinding(graph,name);
+        if(binding && binding->target==ref)
+            transaction.bindings.push_back({name,binding->revision,true,ref,std::nullopt});
+    }
     return m_data->SetDataCommit(std::move(transaction));
 }
 DataCommitResult ResultRetention::RestoreBinding(const std::string& name, DataRevisionRef target)

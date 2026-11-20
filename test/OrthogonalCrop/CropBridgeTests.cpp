@@ -33,6 +33,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -321,8 +322,11 @@ bool Flush(CropBridge& bridge,vtkRenderWindow* window) {
 }
 bool Deliver(CropBridge& bridge) {
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
-    while(!bridge.GetBuildTickNeeded()&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    return bridge.SendBuildResult();
+    do {
+        if(bridge.SendBuildResult())return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while(std::chrono::steady_clock::now()<deadline);
+    return false;
 }
 CropEditRequest Request(CropBridge& bridge,CropEditKind kind,CropNodeId node) {
     const auto history=bridge.GetHistory();CropEditRequest request;
@@ -546,6 +550,37 @@ bool GetCurvedWidgetHistory() {
             &&node->operation->removalMode==CropRemovalMode::KeepInside&&f.bridge.ExitCrop(),"curve mode replacement overwrote its original branch"))return false;
     }
     return true;
+}
+
+bool GetBuildNotificationDoesNotBlockOwner()
+{
+    Fixture f;
+    if(!f.ready)return false;
+    const auto edit=Append(f.bridge,f.bridge.GetHistory().rootNodeId);
+    if(!edit.isAccepted || !Flush(f.bridge,f.window))return false;
+    std::promise<void> entered, release;
+    const auto enteredFuture=entered.get_future();
+    const auto released=release.get_future().share();
+    f.bridge.SetWorkAvailable([&]{entered.set_value();released.wait();});
+    int callbacks=0;
+    bool succeeded=false;
+    if(!f.bridge.BuildCropResult(edit.nodeId,[&](CropMaterializationCandidate result){
+        ++callbacks;
+        succeeded=result.isSucceeded;
+    }))return false;
+    const bool notified=enteredFuture.wait_for(std::chrono::seconds(3))==std::future_status::ready;
+    std::promise<void> ownerReturned;
+    auto ownerDone=ownerReturned.get_future();
+    auto watchdog=std::async(std::launch::async,[&]{
+        (void)ownerDone.wait_for(std::chrono::seconds(1));
+        release.set_value();
+    });
+    const bool premature=f.bridge.SendBuildResult();
+    const bool pending=callbacks==0;
+    ownerReturned.set_value();
+    watchdog.get();
+    return Check(notified && !premature && pending && Deliver(f.bridge) && succeeded && callbacks==1,
+        "B23-04: owner must defer publication while the worker notification is blocked");
 }
 
 bool GetBranchesAndFrozenBuilds() {
@@ -1385,6 +1420,7 @@ int CropBridgeSuite::GetFailCount() const
     run(GetPageCurveGeometryAfterDrag(CropShape::Sphere), "exact sphere, rim drag, slice resize and materialization");
     run(GetPageCurveGeometryAfterDrag(CropShape::Cylinder), "exact cylinder, radial drag, slice resize and materialization");
     run(GetBranchesAndFrozenBuilds(),"branches and fixed Root materialization");
+    run(GetBuildNotificationDoesNotBlockOwner(),"B23-04 nonblocking worker notification");
     run(GetExitAndRebind(),"Exit, reentry and transactional target replacement");
     run(GetWidgetRebindTransaction(false), "direct renderer rebind preserves the live handoff on partial failure");
     run(GetWidgetRebindTransaction(true), "shader renderer rebind preserves the live handoff on partial failure");

@@ -330,6 +330,21 @@ inline void TestSparseProjectionFrames(const DataSnapshot& source,std::shared_pt
     const auto cameraTag=window->AddObserver(vtkCommand::EndEvent,changeCamera,1);window->Render();window->RemoveObserver(cameraTag);window->WaitForCompletion();Layer::PollFrames();require(layer.GetPending(),"late old-camera completion accepted a newer pose");window->Render();finish();
     const auto notified=notifications;layer.SetInput(geometry,roiIdentityMatrix,{std::numeric_limits<double>::quiet_NaN(),.7,.15},true);window->Render();require(layer.GetError()==RoiError::InvalidGeometry && !layer.GetPending() && notifications>notified && gl->IsCurrent(),"projection failure crossed VTK boundary or lacked state/context recovery");
     layer.SetInput(geometry,roiIdentityMatrix,{1,.7,.15},true);window->Render();finish();const auto recoveredNotifications=notifications;for(int i=0;i<3;++i){(void)layer.GetError();(void)layer.GetPending();}require(notifications==recoveredNotifications,"read-only state drove notifications");
+    const auto textureBytes=[] {
+        auto& totals=DisplayBuffers();
+        const std::lock_guard<std::mutex> guard(totals.mutex);
+        return totals.textures;
+    };
+    const auto bytesBeforeHide=textureBytes();
+    vtkWeakPointer<vtkImageData> oldBitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0));
+    require(oldBitmap,"B23-06: no bitmap installed before hiding");
+    layer.SetInput(geometry,roiIdentityMatrix,{1,.7,.15},false);
+    require(!actor->GetTexture()->GetInputDataObject(0,0),"B23-06: hiding bound layer retained the bitmap as texture input");
+    Layer::PollFrames();
+    require(!oldBitmap && textureBytes()<bytesBeforeHide,"B23-06: hiding bound layer retained bitmap resources");
+    layer.SetInput(geometry,roiIdentityMatrix,{1,.7,.15},true);window->Render();finish();
+    require(actor->GetVisibility() && actor->GetTexture()->GetInputDataObject(0,0),
+        "B23-06: re-showing the same geometry must install a new bitmap");
     struct Retirement{Layer* layer;vtkRenderer* renderer;GeometrySnapshot* geometry;std::weak_ptr<const void>* readers;const std::function<bool()>* held;bool observed=false,retained=false;} retirement{&layer,renderer,&geometry,&weakReaders,&readerHeld};
     vtkNew<vtkCallbackCommand> retire;retire->SetClientData(&retirement);retire->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& r=*static_cast<Retirement*>(client);try{r.layer->SetInput({},roiIdentityMatrix,{1,.7,.15},false);r.renderer->RemoveViewProp(r.layer->GetOwnedProp());r.layer->Unbind();r.geometry->reset();r.retained=!r.readers->expired() && (!*r.held || (*r.held)());r.observed=true;}catch(...) {}});
     const auto endTag=window->AddObserver(vtkCommand::EndEvent,retire,1);window->Render();window->RemoveObserver(endTag);require(retirement.observed && retirement.retained,"2D frame did not pin geometry/readers across removal before its fence");

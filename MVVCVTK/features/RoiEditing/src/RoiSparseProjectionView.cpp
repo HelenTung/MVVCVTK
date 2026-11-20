@@ -617,15 +617,29 @@ void Layer::Unbind()noexcept{
 }
 void Layer::SetInput(GeometrySnapshot geometry,const std::array<double,16>& model,const std::array<double,3>& colour,bool visible){
     auto& s=*m_impl->state;if(s.owner!=std::this_thread::get_id())throw RoiError::WrongThread;
-    const bool becameVisible=visible && !s.visible;const bool changed=s.geometry!=geometry || s.model!=model || s.colour!=colour;
+    const bool becameVisible=visible && !s.visible;
+    const bool becameHidden=s.visible && !visible;
+    const bool changed=s.geometry!=geometry || s.model!=model || s.colour!=colour;
     const bool geometryChanged=s.geometry!=geometry;const bool wasWaiting=s.capWaiting;
     if(geometryChanged || !visible)s.CancelCaps();
     if(changed || !visible){s.CancelMask();s.observedKey.reset();s.settleAt={};}
     s.geometry=std::move(geometry);s.model=model;s.colour=colour;s.visible=visible && bool(s.geometry);
     if(s.bound && s.visible && !s.capLifetime)s.capLifetime=std::make_shared<std::atomic<bool>>(false);
     if(wasWaiting && !s.capWaiting)s.Changed();
-    if(changed){++s.generation;s.hasKey=false;s.pending=s.visible;s.error=RoiError::None;s.actor->SetVisibility(false);s.image=nullptr;}
-    else if(becameVisible && s.geometry){++s.generation;s.pending=true;}
+    if(changed || becameHidden){
+        ++s.generation;
+        s.hasKey=false;
+        s.needsPresentation=false;
+        s.pending=s.visible;
+        s.error=RoiError::None;
+        s.actor->SetVisibility(false);
+        if(s.texture)s.texture->SetInputData(nullptr);
+        s.image=nullptr;
+        s.imageBuffers.reset();
+    }else if(becameVisible && s.geometry){
+        ++s.generation;
+        s.pending=true;
+    }
     if(!s.visible){s.actor->SetVisibility(false);s.pending=false;}
 }
 void Layer::SetNotifier(std::function<void()> notify){m_impl->state->notify=std::move(notify);}

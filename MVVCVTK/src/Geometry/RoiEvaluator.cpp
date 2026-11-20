@@ -48,6 +48,8 @@ bool GetSliceCircleValid(const RoiPrimitive& primitive) noexcept
 
 Point GetEdgeIntersection(const Point& a,const Point& b,double distanceA,double distanceB) noexcept {
     // 共享边始终按同一端点顺序插值，使相邻三角形的交点可精确复用，不做近似焊接。
+    if (distanceA==0.) return a;
+    if (distanceB==0.) return b;
     const bool reverse=b<a;const auto& first=reverse?b:a;const auto& second=reverse?a:b;
     const double from=reverse?distanceB:distanceA,to=reverse?distanceA:distanceB,t=from/(from-to);
     return {first[0]+(second[0]-first[0])*t,first[1]+(second[1]-first[1])*t,first[2]+(second[2]-first[2])*t};
@@ -395,7 +397,17 @@ public:
         RoiTriangleSelection result;
         if(!chunkTriangles || !onTriangles){result.error=RoiError::InvalidRequest;return result;}
         const auto flush=[&]{if(result.triangles.empty())return true;const bool accepted=onTriangles(result.triangles);result.triangles.clear();return accepted;};
-        const auto emit=[&](RoiTriangle piece){result.triangles.push_back(std::move(piece));return result.triangles.size()<chunkTriangles || flush();};
+        const auto emit=[&](RoiTriangle piece){
+            Point u{},v{};
+            for(int axis=0;axis<3;++axis){
+                u[axis]=piece[1][axis]-piece[0][axis];
+                v[axis]=piece[2][axis]-piece[0][axis];
+            }
+            const auto area=std::hypot(u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]);
+            if(!(area>0.) || !std::isfinite(area))return true;
+            result.triangles.push_back(std::move(piece));
+            return result.triangles.size()<chunkTriangles || flush();
+        };
         if (!std::isfinite(tolerance) || tolerance<0) {result.error=RoiError::InvalidRequest;return result;}
         try {if(cancelled && cancelled()){result.error=RoiError::Cancelled;return result;}}
         catch(...){result.error=RoiError::Cancelled;return result;}
@@ -521,12 +533,14 @@ public:
                 double previousDistance=distance(previous);
                 for (const auto& point:polygon) {
                     const double currentDistance=distance(point);
-                    if ((currentDistance>=0)!=(previousDistance>=0)) {
+                    if ((currentDistance>0 && previousDistance<0) || (currentDistance<0 && previousDistance>0)) {
                         next.push_back(GetEdgeIntersection(previous,point,previousDistance,currentDistance));
                     }
                     if (currentDistance>=0) next.push_back(point);
                     previous=point; previousDistance=currentDistance;
                 }
+                next.erase(std::unique(next.begin(),next.end()),next.end());
+                if(next.size()>1 && next.front()==next.back())next.pop_back();
                 polygon.swap(next);
             }
             result.points=std::move(polygon); result.error=RoiError::None;
@@ -920,7 +934,7 @@ RoiError RoiEvaluator::GetDefinitionError(const RoiDefinition& definition) noexc
                 } else if (p.shape==RoiShape::ProjectedContour) {
                     Matrix inverse;
                     if (p.mask || p.localToSource!=roiIdentityMatrix || !Invert(p.sourceToView,inverse) || !GetProjectiveValid(p.viewToClip) || !GetFinite(p.depth)
-                        || p.depth[0]<0 || p.depth[0]>=p.depth[1] || p.contours.empty()) return RoiError::InvalidGeometry;
+                        || p.depth[0]<0 || p.depth[1]<=0 || p.depth[0]>p.depth[1] || p.contours.empty()) return RoiError::InvalidGeometry;
                     for (const auto& ring:p.contours) if(!GetRingValid(ring)) return RoiError::InvalidGeometry;
                 } else if (p.shape==RoiShape::VoxelSet) {
                     if (!p.voxels || p.mask || p.localToSource!=roiIdentityMatrix) return RoiError::InvalidGeometry;

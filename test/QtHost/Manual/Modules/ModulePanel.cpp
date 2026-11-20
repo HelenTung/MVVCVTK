@@ -504,11 +504,11 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
                 const auto ref=GetRef(data(params)["ref"]);
                 complete(id,m_context.workflow.setResultRetained(ref,action=="KeepResult"));
             },TestPolicy::Change);
-        AttachAction("UnloadResult",{{"graphRevision",""}},[this,data,complete](auto id,const auto& params) {
+        AttachAction("UnloadResult",{{"graphRevision",""},{"releaseRetained",false}},[this,data,complete](auto id,const auto& params) {
             const auto node=data(params); const auto ref=GetRef(node["ref"]);
             if (node["producer"]=="org.mvvcvtk.host") {
                 HostDataUnloadRequest request; request.dataRevision=ref; SendHost(id,std::move(request));
-            } else complete(id,m_context.workflow.unloadResult(ref));
+            } else complete(id,m_context.workflow.unloadResult(ref,params["releaseRetained"].toBool()));
         },TestPolicy::Input,true);
     }
 }

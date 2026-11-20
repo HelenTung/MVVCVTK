@@ -7830,7 +7830,6 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
             if (!ref.isEmpty()) { editRef = ref; break; }
         }
     }
-    const auto resultName = NextRoiResultName(nameBase);
     try {
         // 运算动作的表单与本次参数保持一致，提交时不会被旧的隐藏参数覆盖。
         m_panel->SetParameters(action, params);
@@ -7852,9 +7851,9 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
         m_roiOperationPending = true;
         UpdateFooterState();
         std::cout << "ROI_OP_START family=" << family.toStdString() << " action=" << action.toStdString()
-                  << " name=" << resultName.toStdString()
+                  << " nameBase=" << nameBase.toStdString()
                   << " params=" << QJsonDocument(full).toJson(QJsonDocument::Compact).toStdString() << '\n';
-        StartRoiOperation(action, full, resultName, editRef, startDraft);
+        StartRoiOperation(action, full, nameBase, editRef, startDraft);
     } catch (const std::exception& error) {
         // 同步异常没有可结算的回调；使本次已分配的运算代际失效。
         ++m_roiOperationSerial;
@@ -7901,7 +7900,7 @@ void PrototypePage::SendRoiPresentation()
     }
 }
 void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& params,
-    const QString& resultName, const QString& editRef, bool startDraft)
+    const QString& nameBase, const QString& editRef, bool startDraft)
 {
     if (!m_panel) return;
     // 每次运算启动分配新代际；只有该代际的回调可结束 pending 或提交当前草稿。
@@ -7913,7 +7912,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
         // 源域运算（灰度选区/生长/裂纹/表面）由适配层自行建立源域草稿；
         // 这里直接发送运算动作，不再先建 1 mm 盒草稿。
         try {
-            m_panel->SendAction(action, params, [this, resultName, operationSerial, formSerial](const QString& opStatus, const QJsonObject& opResult) {
+            m_panel->SendAction(action, params, [this, nameBase, operationSerial, formSerial](const QString& opStatus, const QJsonObject& opResult) {
                 if (opStatus != "PreviewReady") {
                     if (!EndRoiOperation(operationSerial)) return;
                     // 旧运算错误不得写进已切换的新表单。
@@ -7935,7 +7934,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
                 }
                 std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
                           << opResult.value("outputCount").toInt() << '\n';
-                CommitRoiOperation(resultName, operationSerial, formSerial);
+                CommitRoiOperation(nameBase, operationSerial, formSerial);
             });
         } catch (const std::exception& error) {
             if (!EndRoiOperation(operationSerial)) return;
@@ -7953,7 +7952,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
             return;
         }
     }
-    const auto beginReady = [this, action, params, resultName, operationSerial, formSerial](const QString& status, const QJsonObject& result) {
+    const auto beginReady = [this, action, params, nameBase, operationSerial, formSerial](const QString& status, const QJsonObject& result) {
         if (status != "Succeeded") {
             if (!EndRoiOperation(operationSerial)) return;
             if (formSerial != m_roiFormSerial) return;
@@ -7972,7 +7971,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
             return;
         }
         try {
-            m_panel->SendAction(action, params, [this, resultName, operationSerial, formSerial](const QString& opStatus, const QJsonObject& opResult) {
+            m_panel->SendAction(action, params, [this, nameBase, operationSerial, formSerial](const QString& opStatus, const QJsonObject& opResult) {
                 if (opStatus != "PreviewReady") {
                     if (!EndRoiOperation(operationSerial)) return;
                     if (formSerial != m_roiFormSerial) return;
@@ -7993,7 +7992,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
                 }
                 std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
                           << opResult.value("outputCount").toInt() << '\n';
-                CommitRoiOperation(resultName, operationSerial, formSerial);
+                CommitRoiOperation(nameBase, operationSerial, formSerial);
             });
         } catch (const std::exception& error) {
             if (!EndRoiOperation(operationSerial)) return;
@@ -8034,7 +8033,7 @@ bool PrototypePage::EndRoiOperation(quint64 operationSerial)
     UpdateFooterState();
     return true;
 }
-void PrototypePage::CommitRoiOperation(const QString& resultName, quint64 operationSerial, quint64 formSerial)
+void PrototypePage::CommitRoiOperation(const QString& nameBase, quint64 operationSerial, quint64 formSerial)
 {
     if (!m_panel) return;
     std::shared_ptr<RoiCreationAttempt> attempt;
@@ -8045,7 +8044,8 @@ void PrototypePage::CommitRoiOperation(const QString& resultName, quint64 operat
         const bool creationMode = QStringList{QStringLiteral("threshold"), QStringLiteral("grow"),
             QStringLiteral("adaptive"), QStringLiteral("crack")}.contains(family);
         const auto currentName = RoiDraftNameText();
-        auto commitName = resultName;
+        const auto generated=NextRoiResultName(nameBase);
+        auto commitName = generated;
         if (creationMode && !m_roiEditActive) {
             const bool explicitName = !IsAutoRoiName(currentName);
             if (explicitName) {
@@ -8062,7 +8062,7 @@ void PrototypePage::CommitRoiOperation(const QString& resultName, quint64 operat
         }
         // 结果名称按业务顺序编号；提交前写入保存表单，Commit 的元信息取这里。
         m_panel->SetParameterPatch("SetDraft", QJsonObject{{"name", commitName}, {"outputMode", "CreateNew"}});
-        m_panel->SendAction("Commit", QJsonObject{}, [this, commitName, attempt, formSerial, operationSerial](const QString& status, const QJsonObject& result) {
+        m_panel->SendAction("Commit", QJsonObject{}, [this, commitName, generated, nameBase, attempt, formSerial, operationSerial](const QString& status, const QJsonObject& result) {
             const auto roi = result.value("roi").toString();
             const auto error = result.value("error").toInt();
             if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
@@ -8074,6 +8074,10 @@ void PrototypePage::CommitRoiOperation(const QString& resultName, quint64 operat
                 const auto message = result.value("message").toString();
                 SetStatus(message.isEmpty() ? RoiErrorText(error) : message, true);
                 return;
+            }
+            if(commitName==generated){
+                auto& ordinal=m_roiResultOrdinals[nameBase];
+                ordinal=std::max(ordinal,generated.mid(nameBase.size()).toInt());
             }
             const bool currentAttempt = SettleRoiCreationName(attempt, formSerial, true, roi);
             std::cout << "ROI_OP_COMMIT name=" << commitName.toStdString()
@@ -8110,9 +8114,9 @@ void PrototypePage::SyncRoiExpression()
         break;
     }
 }
-QString PrototypePage::NextRoiResultName(const QString& base) const
+QString PrototypePage::NextRoiResultName(const QString& base)
 {
-    int maximum = 0;
+    auto& maximum = m_roiResultOrdinals[base];
     const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
     if (session) {
         const QRegularExpression pattern("^" + QRegularExpression::escape(base) + "([0-9]+)$");

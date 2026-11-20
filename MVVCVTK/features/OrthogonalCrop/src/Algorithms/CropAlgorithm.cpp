@@ -1764,6 +1764,14 @@ CropMaterializationCandidate CropAlgorithm::GetRoiResult(
                 std::array<double,3> u{},v{};double uu=0,vv=0,uv=0;for(int k=0;k<3;++k){u[k]=triangle[1][k]-triangle[0][k];v[k]=triangle[2][k]-triangle[0][k];uu+=u[k]*u[k];vv+=v[k]*v[k];uv+=u[k]*v[k];}const double determinant=uu*vv-uv*uv;if(!(determinant>0))continue;
                 const auto selected=result.roi->GetTriangleChunks(triangle,triangleChunk,[&](const auto& pieces){
                     for(const auto& piece:pieces){
+                    std::array<double,3> edgeA{},edgeB{},normal{};
+                    for(int axis=0;axis<3;++axis){
+                        edgeA[axis]=piece[1][axis]-piece[0][axis];
+                        edgeB[axis]=piece[2][axis]-piece[0][axis];
+                    }
+                    vtkMath::Cross(edgeA.data(),edgeB.data(),normal.data());
+                    const auto area=std::hypot(normal[0],normal[1],normal[2]);
+                    if(!(area>0.) || !std::isfinite(area))continue;
                     if(cost>meshBudget-bytes){overBudget=true;return false;}
                     bytes+=cost;
                     for(const auto& point:piece){double qu=0,qv=0;for(int k=0;k<3;++k){qu+=(point[k]-triangle[0][k])*u[k];qv+=(point[k]-triangle[0][k])*v[k];}const double b=(qu*vv-qv*uv)/determinant,c=(qv*uu-qu*uv)/determinant;const std::array<double,3> weights{1-b-c,b,c};

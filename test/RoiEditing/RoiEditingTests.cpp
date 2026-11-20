@@ -1864,13 +1864,14 @@ void TestAdaptiveImplicitBegin()
 int GetRoiControlPointWidgetFailures();
 
 
-void TestSliceHandlesAndDrawingGestures()
+void TestSliceHandlesAndDrawingGestures(bool singleSlice=false)
 {
     auto data=std::make_shared<TestDataPort>();
     vtkNew<vtkImageData> image;
-    image->SetDimensions(9,9,9);
+    if(singleSlice)image->SetExtent(0,8,0,8,4,4);
+    else image->SetDimensions(9,9,9);
     image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
-    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),729,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),image->GetNumberOfPoints(),1);
     const auto source=data->SetPrimaryImage(image)->data->self;
     auto views=std::make_shared<Views>();
     auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
@@ -1937,6 +1938,40 @@ void TestSliceHandlesAndDrawingGestures()
         event.eventKind=InteractionEventKind::PrimaryRelease;
         Require(host->binding.onAction("roi.draw",event,{}).isHandled,"polygon release missed");
     };
+    if(singleSlice){
+        begin({{RoiNodeKind::Empty}});
+        activate(RoiDrawingMode::ProjectedContour);
+        main->window->Render();
+        click(*main,{2.,2.,4.},true);
+        click(*main,{6.,2.,4.},true);
+        click(*main,{6.,6.,4.},true);
+        click(*main,{2.,6.,4.},true);
+        InteractionEvent confirm;
+        confirm.viewId=main->view.id;
+        confirm.eventKind=InteractionEventKind::KeyPress;
+        Require(host->binding.onAction("interaction.confirm",confirm,{}).isSucceeded,
+            "B23-05: front-facing single slice rejected a closed projected contour");
+        const auto state=editor->GetState();
+        Require(state.tool && state.tool->shape==RoiShape::ProjectedContour && state.preview
+            && state.preview->GetContains({4.,4.,4.}) && !state.preview->GetContains({0.,0.,4.}),
+            "B23-05: single-slice projection lost contour membership");
+        auto definition=*state.draft;
+        auto& depth=definition.nodes.back().primitive.depth;
+        depth={16.,16.};
+        Require(RoiEvaluator::GetDefinitionError(definition)==RoiError::None,
+            "B23-05: closed projected depth accepts an exact positive plane");
+        depth={16.,15.};
+        Require(RoiEvaluator::GetDefinitionError(definition)==RoiError::InvalidGeometry,
+            "B23-05: reversed projected depth must remain invalid");
+        depth={-1.,16.};
+        Require(RoiEvaluator::GetDefinitionError(definition)==RoiError::InvalidGeometry,
+            "B23-05: negative projected depth must remain invalid");
+        const auto published=editor->SendRequest({RoiEditingAction::Commit});
+        Require(published.error==RoiError::None && published.roi,
+            "B23-05: single-slice projected contour failed publication");
+        Require(DetachEditor(*editor),"single-slice fixture detach failed");
+        return;
+    }
     const auto displayPointCount=[](const View& view){
         vtkIdType count=0;
         auto* actors=view.renderer->GetActors();actors->InitTraversal();
@@ -3467,7 +3502,7 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceHandlesAndDrawingGestures(true);
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

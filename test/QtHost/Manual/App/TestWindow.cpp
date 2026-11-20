@@ -1521,11 +1521,7 @@ void TestWindow::BuildSceneDock()
         }
         // 停车源只允许纯模块动作；需要活动页/工作流回跳的操作先切数据集，
         // 不把停车源动作错误地落到当前界面。
-        if(!targetIsActive && !QStringList{QStringLiteral("Visibility"),QStringLiteral("SetVolumeVisible"),
-            QStringLiteral("SetMetadata"),QStringLiteral("Remove"),QStringLiteral("UseData"),
-            QStringLiteral("GraphInfo"),QStringLiteral("KeepResult"),QStringLiteral("ReleaseResult"),
-            QStringLiteral("SetPartVisible"),QStringLiteral("SetBatchVisible"),
-            QStringLiteral("Highlight"),QStringLiteral("ClearHighlight")}.contains(action)){
+        if(!targetIsActive && !CanInvokeObjectActionOnInactiveSource(action)){
             ShowMessage(QStringLiteral("该操作只支持当前数据源；请先切换到该数据集。"));
             return;
         }
@@ -1847,15 +1843,15 @@ void TestWindow::BuildSceneDock()
             });
             return;
         }
-        // 结果节点删除：确认后先释放长期保留再卸载；blocker 原样提示并保留节点。
+        // Explicit deletion retires the result and its retention binding atomically.
         if(action=="UnloadResult" && objectId.startsWith("published:") && values.value("isResult").toBool()){
-            const bool retained=values.value("isRetained").toBool();
             values.remove("isRetained");
             values.remove("isResult");
             if(QMessageBox::question(this,QStringLiteral("删除结果"),
                 QStringLiteral("删除该结果并释放其占用的资源？"),
                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
-            auto sendUnload=[this,page,module,objectId,values] {
+            {
+                values["releaseRetained"]=true;
                 auto params=page->GetActionParameters("UnloadResult");
                 for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
                 page->SendAction("UnloadResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
@@ -1869,19 +1865,7 @@ void TestWindow::BuildSceneDock()
                         ShowMessage(!blockers.isEmpty()?QStringLiteral("删除被以下依赖阻止：")+blockers.join(QStringLiteral("、"))
                             : message.isEmpty()?QStringLiteral("删除结果失败"):message);
                 });
-            };
-            if(!retained){ sendUnload(); return; }
-            auto release=page->GetActionParameters("ReleaseResult");
-            release["graphRevision"]=values.value("graphRevision");
-            page->SendAction("ReleaseResult",release,[this,sendUnload](const QString& status,const QJsonObject& result){
-                std::cout<<"OBJECTACTION Data ReleaseResult status="<<status.toStdString()
-                         <<" message="<<result["message"].toString().toStdString()<<'\n';
-                if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
-                    ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("释放长期保留失败，未删除结果。"):result["message"].toString());
-                    return;
-                }
-                sendUnload();
-            });
+            }
             return;
         }
         // 正式零件删除：确认后走 Remove 预览并自动提交；失败保留节点。
@@ -2285,15 +2269,48 @@ void TestWindow::BuildReportWindows()
     });
     GetRuntime().workflow.onShowReports=[this](const QString& source,const QString& result){if(m_isClosing)return;m_report->ShowReports(source,result);ShowReportWindow();};    GetRuntime().workflow.getReportAvailable=[this](const QString& module,const QString& result){return m_report->GetReportAvailable(module,result);};
     GetRuntime().workflow.onShowBusinessReport=[this](const QString& module,const QString& result){if(m_isClosing)return;m_report->ShowReports({},result,module);ShowReportWindow();};
-    m_objects->onReport=GetRuntime().workflow.onShowReports;
-    m_report->onReadReports=[this](const QJsonObject& record,const QSet<QString>& known){
-        if(m_isClosing)return QVector<ReportDocument>{};
-        const auto provider=GetRuntime().workflow.readReports.find(record["module"].toString());
-        return provider==GetRuntime().workflow.readReports.end()?QVector<ReportDocument>{}:provider->second(record,known);
+    m_objects->onReport=[this](const QString& sourceId,const QString& ref,bool volume){
+        if(m_isClosing)return;
+        auto* runtime=RuntimeForSource(sourceId);
+        if(!runtime)return;
+        if(volume)m_report->ShowReports(ref);
+        else{
+            const auto records=runtime->records.GetRecords()["records"].toArray();
+            QJsonObject selected;
+            for(const auto value:records){
+                auto record=value.toObject();
+                if(!record["isTerminal"].toBool() || !QStringList{"Succeeded","SucceededWithDisplayFailure",
+                    "FullyDetermined","Observed","Published"}.contains(record["status"].toString())
+                    || runtime->workflow.readReports.find(record["module"].toString())==runtime->workflow.readReports.end()
+                    || !GetReportResultRefs(record).contains(ref))continue;
+                record["reportSourceDatasetId"]=sourceId;
+                record["reportRuntimeKey"]=m_runtimeKeys.value(runtime);
+                selected=std::move(record);
+                break;
+            }
+            if(selected.isEmpty())m_report->ShowReports({},ref);
+            else m_report->ShowRecordReport(selected,ref);
+        }
+        ShowReportWindow();
     };
-    m_report->onPrepareReports=[this](const QJsonObject& record,const QSet<QString>& known)->ReportPreparation {
-        if(m_isClosing)return {};const auto provider=GetRuntime().workflow.prepareReports.find(record["module"].toString());
-        return provider==GetRuntime().workflow.prepareReports.end()?ReportPreparation{}:provider->second(record,known);
+    const auto reportRuntime=[this](const QJsonObject& record)->SessionRuntime*{
+        if(m_isClosing)return nullptr;
+        const auto key=record["reportRuntimeKey"].toString();
+        if(key.isEmpty())return RuntimeForSource(record["reportSourceDatasetId"].toString());
+        if(key==m_retiringDatasetKey)return nullptr;
+        return m_sessionManager.Find(key.toStdString());
+    };
+    m_report->onReadReports=[reportRuntime](const QJsonObject& record,const QSet<QString>& known){
+        auto* runtime=reportRuntime(record);
+        if(!runtime)return QVector<ReportDocument>{};
+        const auto provider=runtime->workflow.readReports.find(record["module"].toString());
+        return provider==runtime->workflow.readReports.end()?QVector<ReportDocument>{}:provider->second(record,known);
+    };
+    m_report->onPrepareReports=[reportRuntime](const QJsonObject& record,const QSet<QString>& known)->ReportPreparation {
+        auto* runtime=reportRuntime(record);
+        if(!runtime)return {};
+        const auto provider=runtime->workflow.prepareReports.find(record["module"].toString());
+        return provider==runtime->workflow.prepareReports.end()?ReportPreparation{}:provider->second(record,known);
     };
     m_report->getSources=[this]{QMap<QString,QString> sources;if(GetRuntime().workflow.getPublishedGraph)
         for(const auto value:GetRuntime().workflow.getPublishedGraph()["nodes"].toArray()) {const auto node=value.toObject();sources[node["ref"].toString()]=node["type"].toString();}return sources;};
@@ -4340,14 +4357,7 @@ void TestWindow::RefreshObjects()
         if (const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(runtime->runtime.GetTestFeature("roi-editing")))
             for (const auto& ref:editor->GetState().visibleRois) visibleRois.insert(GetRefText(ref));
 #endif
-        for(const auto& roi:session->GetRoiDescriptors(true))regions.append(QJsonObject{
-            {"isVisible",visibleRois.contains(GetRefText(roi.revision))},
-            {"roi",GetRefText(roi.revision)},{"name",QString::fromStdString(roi.metadata.name)},
-            {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
-            {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
-            {"sourceRevision",GetRefText(roi.definition.source)},
-            {"sourceDatasetId",sourceId},
-            {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
+        QHash<QString,QJsonObject> revisions;
         if(runtime->workflow.getPublishedGraph){
             const auto graph=runtime->workflow.getPublishedGraph();
             for(const auto value:graph["nodes"].toArray()){
@@ -4355,8 +4365,22 @@ void TestWindow::RefreshObjects()
                 node["sourceDatasetId"]=sourceId;
                 const auto parentKey=parentKeyForGraphNode(node);
                 if(!parentKey.isEmpty())node["parentKey"]=parentKey;
+                revisions.insert(node["ref"].toString(),node);
                 graphNodes.append(node);
             }
+        }
+        for(const auto& roi:session->GetRoiDescriptors(true)){
+            const auto ref=GetRefText(roi.revision);
+            const auto origin=session->GetRoiSource(roi.revision);
+            regions.append(QJsonObject{
+                {"isVisible",visibleRois.contains(ref)},
+                {"roi",ref},{"name",QString::fromStdString(roi.metadata.name)},
+                {"group",QString::fromStdString(roi.metadata.group)},{"description",QString::fromStdString(roi.metadata.description)},
+                {"isArchived",roi.metadata.isArchived},{"source",GetRefText(roi.definition.source)},
+                {"sourceKind",static_cast<int>(origin.kind)},
+                {"sourceRevision",GetRefText(roi.definition.source)},
+                {"sourceDatasetId",sourceId},{"publishedRevision",revisions.value(ref)},
+                {"shape",roi.definition.nodes.empty()?QString():RoiShapeName(roi.definition.nodes.back().primitive.shape)}});
         }
         for(auto* module:runtime->modules){
             if(!module)continue;
@@ -18123,9 +18147,20 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             // 显式执行第二次并集，再从已完成的运算直接切到创建。
             if (!selectedOperation || !bindInputs(editedRef) || !confirmUnion(QStringLiteral("ROI并集2")))
                 return false;
-            const bool createdAfterUnion = publish("Cylinder", RoiShape::Cylinder).has_value()
+            const auto descriptors=session->GetRoiDescriptors(false);
+            const auto secondUnion=std::find_if(descriptors.begin(),descriptors.end(),[](const auto& roi){
+                return QString::fromStdString(roi.metadata.name)==QStringLiteral("ROI并集2");
+            });
+            if(secondUnion==descriptors.end() || !roiPanel)return false;
+            const auto remove=roiPanel->SendAction("Remove",{{"roi",GetRefText(secondUnion->revision)}});
+            const bool removed=waitUntil([&]{
+                return roiPanel->GetRecord(remove)["status"]=="Succeeded" && !named(QStringLiteral("ROI并集2"));
+            },5000);
+            const bool nextUnion=removed && bindInputs(editedRef) && confirmUnion(QStringLiteral("ROI并集3"));
+            check(nextUnion && !named(QStringLiteral("ROI并集2")), "B6a-12-union-ordinal-survives-deletion");
+            const bool createdAfterUnion = nextUnion && publish("Cylinder", RoiShape::Cylinder).has_value()
                 && !set->isChecked() && !unionButton->isVisible()
-                && !named(QStringLiteral("ROI并集3"));
+                && !named(QStringLiteral("ROI并集4"));
             check(createdAfterUnion, "f22-completed-union-then-create-shape");
             return createdAfterUnion;
         };
@@ -18305,7 +18340,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
             if (!menu) return;
             for (auto* action : menu->actions()) {
-                if (action->text() != label) continue;
+                if (action->text() != label || !action->isEnabled()) continue;
                 *triggered = true;
                 action->trigger();
                 break;
@@ -18640,6 +18675,25 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         browser.onAction = [&](const QString& module, const QString& action, const QJsonObject& parameters) {
             if (module == "Crop") { routedAction = action; routed = parameters; }
         };
+        check(!useCropMenu(tree, childB, QStringLiteral("设置作为裁切输入源"))
+            && !useCropMenu(tree, grandchildB, QStringLiteral("恢复默认原始体输入源"))
+            && routedAction.isEmpty(), "B6a-06-inactive-crop-source-actions-disabled");
+        auto activeSources=sources;
+        auto aSource=activeSources.at(0).toObject();
+        auto bSource=activeSources.at(1).toObject();
+        aSource["isCurrent"]=false;
+        bSource["isCurrent"]=true;
+        activeSources.replace(0,aSource);
+        activeSources.replace(1,bSource);
+        browser.SetObjects(QJsonObject{{"sources",activeSources}}, {}, nodes, "input-b", {});
+        childB=nullptr;
+        grandchildB=nullptr;
+        for(QTreeWidgetItemIterator it(tree);*it;++it){
+            const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+            if(node["sourceDatasetId"]!="B")continue;
+            if(node["id"]=="crop:child")childB=*it;
+            if(node["id"]=="crop:grandchild")grandchildB=*it;
+        }
         check(useCropMenu(tree, childB, QStringLiteral("设置作为裁切输入源"))
             && routedAction == "SetInputSource" && routed["$sourceDatasetId"] == "B"
             && routed["revision"] == "child" && routed["documentId"] == "22", "multi-source-crop-set-menu");
@@ -18740,6 +18794,55 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
     };
     verifyDocumentStop("RestoreSource", "restore-with-in-flight-history");
     verifyDocumentStop("CloseDocument", "close-with-in-flight-history");
+    if(checkSourceSwitchPublication){
+        const auto remaining=state()["catalogResults"].toArray();
+        const bool secondRetired=std::none_of(remaining.begin(),remaining.end(),[](const auto& value){
+            return value.toObject()["title"]==QStringLiteral("球形模式 2");
+        });
+        check(secondRetired,"B6a-09-second-sphere-result-retired");
+        const auto start=panel->SendAction("Start",{{"shape","Sphere"},{"removalMode","KeepInside"}});
+        bool ordinal=waitUntil([&]{return completedOnce(start,"Succeeded");},15000);
+        if(ordinal){
+            auto params=panel->GetActionParameters("AppendExact");
+            params["shape"]="Sphere";
+            params["parentNodeId"]="Input";
+            if(cropInput){
+                QJsonArray center;
+                for(int row=0;row<3;++row){
+                    double value=cropInput->origin[row];
+                    for(int axis=0;axis<3;++axis){
+                        const auto midpoint=0.5*cropInput->extent[axis*2]+0.5*cropInput->extent[axis*2+1];
+                        value+=cropInput->direction[row*3+axis]*cropInput->spacing[axis]*midpoint;
+                    }
+                    center.append(value);
+                }
+                params["center"]=center;
+                params["radius"]=3.0*std::max({cropInput->spacing[0],cropInput->spacing[1],cropInput->spacing[2]});
+            }
+            const auto appended=panel->SendAction("AppendExact",params);
+            ordinal=waitUntil([&]{return completedOnce(appended,"Succeeded") && previewSettled("Sphere",1);},15000);
+        }
+        if(ordinal){
+            const auto confirm=panel->SendAction("FinishEditing",{});
+            ordinal=completedOnce(confirm,"PreviewConfirmed");
+        }
+        if(ordinal){
+            const auto build=panel->SendAction("BuildResult",panel->GetActionParameters("BuildResult"));
+            const bool finished=waitUntil([&]{return GetRecords().GetRecord(build)["isTerminal"].toBool();},15000);
+            const auto record=GetRecords().GetRecord(build);
+            const auto output=record["result"].toObject()["output"].toString();
+            const auto rows=state()["catalogResults"].toArray();
+            QString title;
+            for(const auto value:rows){
+                const auto row=value.toObject();
+                if(row["output"]==output){title=row["title"].toString();break;}
+            }
+            note(QStringLiteral("B6a-09 publish status=%1 title=%2").arg(record["status"].toString(),title));
+            ordinal=finished && completedOnce(build,"Published") && !output.isEmpty()
+                && title==QStringLiteral("球形模式 3");
+        }
+        check(ordinal,"B6a-09-crop-mode-ordinal-survives-document-retirement");
+    }
 
     const auto verifyCloseWithDebounce = [&] {
         auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
@@ -20094,7 +20197,12 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         m_report->SetRecord(record);
         if(record["isTerminal"].toBool() && QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Observed","Published"}.contains(record["status"].toString())) {
             const auto found=runtime.workflow.readReports.find(record["module"].toString());
-            if(!m_isClosing && found!=runtime.workflow.readReports.end())m_report->QueueReport(record);
+            if(!m_isClosing && found!=runtime.workflow.readReports.end()){
+                auto reportRecord=record;
+                reportRecord["reportSourceDatasetId"]=SourceIdForRuntime(&runtime);
+                reportRecord["reportRuntimeKey"]=m_runtimeKeys.value(&runtime);
+                m_report->QueueReport(reportRecord);
+            }
         }
         if(record["isTerminal"].toBool() && m_resultsPage) {
             m_resultsPage->SetLabelText("report-summary",GetFlowText(record,false));

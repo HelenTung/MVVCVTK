@@ -15,7 +15,7 @@ public:
     bool OnHostTick() override;
     bool GetRetained(DataRevisionRef ref) const;
     DataCommitResult SetRetained(DataRevisionRef ref, bool retained);
-    DataCommitResult UnloadResult(DataRevisionRef ref);
+    DataCommitResult UnloadResult(DataRevisionRef ref, bool releaseRetained);
     // 仅删除失败补偿使用：把表面结果绑定恢复到 generation；正常删除与其他测试不得调用。
     DataCommitResult RestoreBinding(const std::string& name, DataRevisionRef target);
     // 只读诊断：删除断言用；只读取数据图与 lifetime，不分配业务结果。

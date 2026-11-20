@@ -3152,9 +3152,17 @@ public:
                 vtkMatrix4x4::Multiply4x4(input->renderer->GetActiveCamera()->GetModelViewTransformMatrix(),display,frozen);
                 m_drawPrimitive={};m_drawPrimitive.shape=RoiShape::ProjectedContour;std::copy_n(frozen->GetData(),16,m_drawPrimitive.sourceToView.begin());
                 std::copy_n(input->renderer->GetActiveCamera()->GetProjectionTransformMatrix(input->renderer->GetTiledAspectRatio(),-1,1)->GetData(),16,m_drawPrimitive.viewToClip.begin());
-                const auto domain=m_data->GetRoiPreview(m_data->GetDataGraph(),{m_request.definition.source,{{RoiNodeKind::SourceDomain}}});if(!domain.roi){CancelDrawing(true);return {true,true,false};}const auto bounds=domain.roi->GetBounds();m_drawPrimitive.depth={INFINITY,0};
+                const auto domain=m_data->GetRoiPreview(m_data->GetDataGraph(),{m_request.definition.source,{{RoiNodeKind::SourceDomain}}});if(!domain.roi){CancelDrawing(true);return {true,true,false};}const auto bounds=domain.roi->GetBounds();m_drawPrimitive.depth={INFINITY,-INFINITY};
                 for(int k=0;k<8;++k){const auto p=MapPoint(frozen,{bounds[(k&1)?1:0],bounds[(k&2)?3:2],bounds[(k&4)?5:4]});m_drawPrimitive.depth[0]=std::min(m_drawPrimitive.depth[0],-p[2]);m_drawPrimitive.depth[1]=std::max(m_drawPrimitive.depth[1],-p[2]);}
                 const double depthScale=std::hypot(m_drawPrimitive.sourceToView[8],m_drawPrimitive.sourceToView[9],m_drawPrimitive.sourceToView[10]);m_drawPrimitive.depth[0]=std::max(0.,m_drawPrimitive.depth[0]/depthScale);m_drawPrimitive.depth[1]/=depthScale;
+                if(m_drawPrimitive.depth[0]==m_drawPrimitive.depth[1] && m_drawPrimitive.depth[0]>0.
+                    && std::isfinite(m_drawPrimitive.depth[1])){
+                    // Include the front-facing slice even if evaluation rounds its
+                    // transformed depth to the adjacent representable value.
+                    m_drawPrimitive.depth[0]=std::nextafter(m_drawPrimitive.depth[0],0.);
+                    const auto upper=std::nextafter(m_drawPrimitive.depth[1],INFINITY);
+                    if(std::isfinite(upper))m_drawPrimitive.depth[1]=upper;
+                }
                 input->renderer->GetTiledSizeAndOrigin(&m_drawViewport[0],&m_drawViewport[1],&m_drawViewport[2],&m_drawViewport[3]);
             }else if(*m_drawing!=RoiDrawingMode::Seed){
                 m_drawPrimitive={};m_drawPrimitive.shape=planarShape?(*m_drawing==RoiDrawingMode::SliceRectangle?RoiShape::RoundedRectangle:RoiShape::EllipticCylinder):wantsSlice && *m_drawing==RoiDrawingMode::SliceContour?RoiShape::Contour:RoiShape::Brush;

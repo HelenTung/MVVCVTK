@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$Preset,
     [string]$PackageRevision,
@@ -72,6 +72,34 @@ function Get-IsPathWithin(
     return $candidatePath.StartsWith(
         $prefix,
         [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-SafeVerifyRoot([string]$repoRoot, [string]$verifyBase)
+{
+    $probeRoot = Join-Path $verifyBase 'cmake'
+    $oldEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $entries = & git.exe -C $repoRoot worktree list --porcelain -z
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not enumerate registered worktrees for clean-room verification.'
+        }
+    }
+    finally {
+        [Console]::OutputEncoding = $oldEncoding
+    }
+    $worktrees = @(($entries -join "`n").Split([char]0) | Where-Object { $_.StartsWith('worktree ') })
+    if ($worktrees.Count -eq 0) {
+        throw 'No registered worktrees found for clean-room verification.'
+    }
+    foreach ($entry in $worktrees) {
+        $worktree = $entry.Substring('worktree '.Length)
+        if ((Get-IsPathWithin $worktree $verifyBase) -or
+            (Get-IsPathWithin $probeRoot $worktree)) {
+            throw "Clean-room verification overlaps a registered worktree: $worktree"
+        }
+    }
+    Get-SafeAncestors $probeRoot
 }
 
 function Get-SafeAncestors([string]$path)
@@ -774,6 +802,7 @@ function Start-CleanRoomProbe(
     [string]$productBuildRoot)
 {
     $probeRoot = Join-Path $verifyBase 'cmake'
+    Assert-SafeVerifyRoot $repoRoot $verifyBase
     Clear-SafeDirectory $verifyBase $probeRoot
     $sourceRoot = Join-Path $probeRoot 'src'
     Build-CleanRoomSource $sourceRoot
@@ -858,9 +887,7 @@ else {
     # 并行工作树显式隔离 clean-room；不改变 SDK stage/ZIP 的闭包。
     [IO.Path]::GetFullPath($VerifyRoot)
 }
-if (Get-IsPathWithin $repoRoot $verifyBase) {
-    throw 'Clean-room verification must run outside the source repository.'
-}
+Assert-SafeVerifyRoot $repoRoot $verifyBase
 $packageRoot = Join-Path $repoRoot 'out\packages'
 if ([string]::IsNullOrWhiteSpace($DepsRoot)) {
     $DepsRoot = Join-Path $repoRoot 'deps\official'

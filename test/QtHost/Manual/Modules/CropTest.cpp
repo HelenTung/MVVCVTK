@@ -81,6 +81,8 @@ struct CropFlow {
     CropNodeId historyAfter=0;
     std::optional<CropNodeId> expectedNode;
     CropRemovalMode preferredMode=CropRemovalMode::KeepInside;
+    QHash<QString,int> publishedModeCounts;
+    QHash<QString,QString> publishedTitles;
 
     std::uint64_t TakeHistoryRequest()
     {
@@ -632,7 +634,6 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             documents.append(QString::number(document));
             if (document != history.documentId) appendResults(feature->GetHistory(document));
         }
-        QHash<QString, int> modeCounts;
         QSet<QString> seenOutputs;
         QString inputSourceTitle;
         for (auto& [resultId, entry] : published) {
@@ -640,7 +641,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             if (seenOutputs.contains(output)) continue;
             seenOutputs.insert(output);
             const auto mode = entry.take("mode").toString();
-            const auto title = QStringLiteral("%1 %2").arg(mode).arg(++modeCounts[mode]);
+            auto& title=flow->publishedTitles[output];
+            if(title.isEmpty())title=QStringLiteral("%1 %2").arg(mode).arg(++flow->publishedModeCounts[mode]);
             entry["title"] = title;
             if (output == inputOutput) inputSourceTitle = title;
             catalogResults.append(entry);

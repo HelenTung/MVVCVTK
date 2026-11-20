@@ -1,4 +1,5 @@
 #include "ObjectBrowser.h"
+#include "CatalogNodes.h"
 #include "UiText.h"
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
@@ -33,6 +34,13 @@
 #include <utility>
 #include <vector>
 namespace Manual {
+bool CanInvokeObjectActionOnInactiveSource(const QString& action)
+{
+    static const QSet<QString> actions{
+        "Visibility","SetVolumeVisible","SetMetadata","Remove","GraphInfo",
+        "KeepResult","ReleaseResult","SetPartVisible","SetBatchVisible","Highlight","ClearHighlight"};
+    return actions.contains(action);
+}
 namespace {
 // 只有 ROI 叶节点可以拖入分组；校验通过后把分组成员写入 ROI 元信息，树自身执行 InternalMove。
 class ObjectTree final : public QTreeWidget {
@@ -544,10 +552,17 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         const auto id=node["id"].toString();
         // 本地动作必须带行实际来源；多源下不得按 raw id 回退到首个同名节点/active。
         const auto sourceId=node["sourceDatasetId"].toString();
+        const auto activeSource=CurrentSourceId();
+        const bool inactiveSource=!m_lastSources.isEmpty() && sourceId!=activeSource;
+        const auto limitToActive=[&](QAction* action){
+            action->setEnabled(!inactiveSource);
+            if(inactiveSource)action->setToolTip(QStringLiteral("请先切换到此数据源。"));
+        };
         const bool isRoi=node["kind"].toString()=="roi";
         const bool isGroup=node["kind"].toString()=="group";
         // 右键分组行时先展开选中成员，菜单动作作用于成员集合（组行不计入已选数）。
-        if(isGroup){
+        const bool groupMenu=isGroup && selected.size()<=1;
+        if(groupMenu){
             item->setSelected(true);
             for(int index=0;index<item->childCount();++index)
                 item->child(index)->setSelected(true);
@@ -555,7 +570,10 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         // 右键点击只改变当前项；若 selection 未变不会触发 itemSelectionChanged，
         // 这里显式刷新上下文，保证显式 primary 与实际当前项一致。
         UpdateSelectionSummary();
-        if(isRoi || isGroup){
+        const bool allSelectedRoi=std::all_of(selected.begin(),selected.end(),[](const auto* entry){
+            return entry->data(0,Qt::UserRole).toJsonObject()["kind"]=="roi";
+        });
+        if((isRoi && allSelectedRoi) || groupMenu){
             // batch-11 110：菜单顺序/分组语义与图册一致；分组行展开为成员，不计入已选数。
             const auto leaves=SelectedRoiNodes();
             const auto showTreeStatus=[this](const QString& text){
@@ -600,9 +618,11 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                     if(leafSources.size()==1)patch["$sourceDatasetId"]=*leafSources.begin();
                     if(onAction)onAction("Roi","SetRoiInputs",patch);
                 });
-                if(!sameSource){
+                if(!sameSource || (!m_lastSources.isEmpty() &&
+                    (leafSources.size()!=1 || !leafSources.contains(activeSource)))){
                     input->setEnabled(false);
-                    input->setToolTip(QStringLiteral("跨源选择不能设为单一 ROI 输入源。"));
+                    input->setToolTip(!sameSource ? QStringLiteral("跨源选择不能设为单一 ROI 输入源。")
+                        : QStringLiteral("请先切换到此数据源。"));
                 }
             }
             if(!isGroup && !leaves.isEmpty()){
@@ -621,7 +641,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                     create->setToolTip(QStringLiteral("分组内对象必须同类型同源。"));
                 }
             }
-            const bool singleRoi=isRoi && leaves.size()==1;
+            const bool singleRoi=isRoi && selected.size()==1 && leaves.size()==1;
             if(isGroup || singleRoi){
                 menu.addAction(QStringLiteral("重命名…"),this,[this,item,isGroup,sourceId,id]{
                     if(!item)return;
@@ -651,7 +671,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 edit->setEnabled(false);
                 edit->setToolTip(QStringLiteral("组实体编辑需要后端支持；未启用。"));
             } else if(singleRoi && node["actions"].toArray().contains("Edit"))
-                menu.addAction(QStringLiteral("编辑"),this,[this,id,sourceId]{SendObjectAction(sourceId,id,"Edit");});
+                limitToActive(menu.addAction(QStringLiteral("编辑"),this,[this,id,sourceId]{SendObjectAction(sourceId,id,"Edit");}));
             else if(!isGroup && leaves.size()>1){
                 auto* edit=menu.addAction(QStringLiteral("编辑"));
                 edit->setEnabled(false);
@@ -781,26 +801,8 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                             "SetMetadata",{{"group",group.trimmed()}});}
                 });
             }
-            menu.addSeparator();
-        }
-        if(node["kind"]=="roi" && node["actions"].toArray().contains("SetMetadata")){
-            const auto metadata=node["patches"].toObject()["SetMetadata"].toObject();
-            const auto currentName=metadata["name"].toString();
-            menu.addAction("重命名…",this,[this,id,sourceId,currentName] {
-                bool ok=false;
-                const auto name=QInputDialog::getText(m_tree,QStringLiteral("重命名 ROI"),
-                    QStringLiteral("名称"),QLineEdit::Normal,currentName,&ok);
-                if(ok && !name.trimmed().isEmpty())SendObjectAction(sourceId,id,"SetMetadata",{{"name",name.trimmed()}});
-            });
-            const bool archived=node["status"].toString().startsWith(QStringLiteral("已归档"));
-            menu.addAction(archived?QStringLiteral("恢复归档"):QStringLiteral("归档"),this,[this,id,sourceId,archived] {
-                SendObjectAction(sourceId,id,"SetMetadata",{{"isArchived",!archived}});
-            });
-            if(!ref.isEmpty() && onAction){
-                menu.addAction("用作裁切范围",this,[this,ref]{onAction("Crop","SetCropRegion",{{"roi",ref}});});
-                menu.addAction("用作表面选区",this,[this,ref]{onAction("Surface","SetSurfaceRegion",{{"roi",ref}});});
-            }
-            menu.addSeparator();
+            menu.exec(m_tree->viewport()->mapToGlobal(point));
+            return;
         }
         if(node["kind"]=="part-batch"){
             if(node["actions"].toArray().contains("RenameBatch"))
@@ -814,7 +816,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         if(!ref.isEmpty())menu.addAction("查看报告",this,[this,id,sourceId] {
             QJsonObject target;
             if(FindNode(m_objects,sourceId,id,target) && onReport)
-                onReport(target["isVolume"].toBool()?target["ref"].toString():QString(),target["isVolume"].toBool()?QString():target["ref"].toString());
+                onReport(sourceId,target["ref"].toString(),target["isVolume"].toBool());
         });
         if(node["isVolume"].toBool() && node["actions"].toArray().contains("SetVolumeVisible"))for(const bool visible:{true,false})
             menu.addAction(visible?"显示当前三维体数据":"隐藏当前三维体数据",this,[this,id,sourceId,visible]{SendObjectAction(sourceId,id,"SetVolumeVisible",{{"isVisible",visible}});});
@@ -837,9 +839,12 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
                 : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
                 : GetActionText(module,action);
-            menu.addAction(text,this,[this,id,sourceId,action] {
+            auto* entry=menu.addAction(text,this,[this,id,sourceId,action] {
                 SendObjectAction(sourceId,id,action);
             });
+            const bool datasetAction=(action=="UseData" || action=="UnloadResult")
+                && (id=="source:"+sourceId || id=="volume:"+sourceId);
+            if(!datasetAction && !CanInvokeObjectActionOnInactiveSource(action))limitToActive(entry);
         }
         if(!menu.isEmpty()) menu.exec(m_tree->viewport()->mapToGlobal(point));
     });
@@ -901,11 +906,9 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 actions.append(QString(action));
             }
             const QString shape=roi["shape"].toString();
-            const auto sourceKind=GetRoiSourceKindText(roi["sourceKind"].toInt(0));
-            const auto sourceRevision=roi["sourceRevision"].toString(roi["source"].toString());
+            const auto revision=roi["publishedRevision"].toObject();
             QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("正式范围");
-            status+=QStringLiteral(" · 来源：")+sourceKind;
-            if(!sourceRevision.isEmpty()) status+=QStringLiteral(" ")+sourceRevision;
+            status+=QStringLiteral(" · ")+GetRoiOriginText(roi,revision);
             QJsonObject leaf{{"id","roi:"+ref},{"title",ShapeGlyph(shape)+" "+(roi["name"].toString().isEmpty()?QString("未命名 ROI"):roi["name"].toString())},
                 {"kind","roi"},{"status",status},
                 {"ref",ref},{"module","Roi"},{"source",roi["source"]},
@@ -916,6 +919,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     {"SetMetadata",QJsonObject{{"roi",ref},{"name",roi["name"]},{"group",roi["group"]},{"description",roi["description"]},{"isArchived",roi["isArchived"]}}},
                     {"Remove",QJsonObject{{"roi",ref}}},
                     {"OpenCrop",QJsonObject{{"roi",ref}}},{"OpenGap",QJsonObject{{"roi",ref}}}}}};
+            if(revision["isRetained"].toBool())leaf["tooltip"]=status+QStringLiteral("\n长期保留");
             if(actions.contains("Visibility"))leaf["isVisible"]=roi["isVisible"];
             const auto group=roi["group"].toString().trimmed();
             if(group.isEmpty())AppendToCategory(root,"ROI",leaf);
@@ -1081,7 +1085,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(labelResult || partResult) actions.append("ActivateResult");
             QJsonObject unloadPatch{{"graphRevision",ref}};
             if(labelResult || partResult){
-                // 结果节点删除会先释放长期保留，并把依赖占用者原样带回界面。
+                // 显式删除在同一退役事务中处理保留绑定与依赖阻断。
                 unloadPatch["isRetained"]=data["isRetained"].toBool();
                 unloadPatch["isResult"]=true;
             }

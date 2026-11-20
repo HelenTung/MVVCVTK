@@ -79,7 +79,7 @@ public:
     std::function<std::optional<std::uint64_t>(const QString&)> getSurfaceOrdinal;
     std::function<bool(DataRevisionRef)> getResultRetained;
     std::function<DataCommitResult(DataRevisionRef,bool)> setResultRetained;
-    std::function<DataCommitResult(DataRevisionRef)> unloadResult;
+    std::function<DataCommitResult(DataRevisionRef, bool)> unloadResult;
     // 仅删除失败补偿：恢复表面结果绑定；正常删除路径不得调用。
     std::function<DataCommitResult(const std::string&,DataRevisionRef)> restoreResultBinding;
     // 只读诊断：用于删除前后断言修订与作用域的 lifetime 状态，不改变业务状态。

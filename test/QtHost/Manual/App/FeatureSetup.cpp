@@ -45,7 +45,9 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     if (!context.runtime.AttachFeature(retention)) throw std::runtime_error("结果保留入口挂载失败");
     context.workflow.getResultRetained = [retention](DataRevisionRef ref) { return retention->GetRetained(ref); };
     context.workflow.setResultRetained = [retention](DataRevisionRef ref, bool retained) { return retention->SetRetained(ref,retained); };
-    context.workflow.unloadResult = [retention](DataRevisionRef ref) { return retention->UnloadResult(ref); };
+    context.workflow.unloadResult = [retention](DataRevisionRef ref, bool releaseRetained) {
+        return retention->UnloadResult(ref,releaseRetained);
+    };
     context.workflow.restoreResultBinding = [retention](const std::string& name, DataRevisionRef target) {
         return retention->RestoreBinding(name,target);
     };

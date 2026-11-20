@@ -13,6 +13,7 @@ class QLineEdit;
 class QPushButton;
 class QLabel;
 namespace Manual {
+bool CanInvokeObjectActionOnInactiveSource(const QString& action);
 // 本地选择上下文：只投影当前选中对象，不写业务状态、不扩 Host/SDK。
 // 冻结的 onSelection 仍只发 ROI 叶；非 ROI 对象只进本上下文，不伪装成 ROI。
 // 客户端分组模型：空组可存在、可嵌套；id/parentId 在同一工作台会话内稳定。
@@ -49,7 +50,7 @@ public:
         const QJsonArray& moduleNodes, const QString& current, const QStringList& roiActions,
         std::optional<double> currentOpacity = {},const QString& currentName = {});
     std::function<void(const QString&, const QString&, const QJsonObject&)> onAction;
-    std::function<void(const QString&,const QString&)> onReport;
+    std::function<void(const QString&,const QString&,bool)> onReport;
     // 树选中投影：只传当前选中的对象节点（分组/批次展开为成员），不写业务状态。
     std::function<void(const QJsonArray&)> onSelection;
     // 裁切页投影：只传权威裁切类节点（parentKey/module/producer/id 判类），
