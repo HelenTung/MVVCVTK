@@ -4269,8 +4269,12 @@ void CheckSceneContextSelection()
         clicked->setSelected(true);
         other->setSelected(true);
         useMenu(clicked,[&](QMenu& menu){
+            const auto actions = menu.actions();
+            const bool hasEdit = std::any_of(actions.cbegin(), actions.cend(), [](const QAction* action) {
+                return action->text() == QStringLiteral("编辑");
+            });
             Check(enabled(menu,QStringLiteral("批量显示")) && !enabled(menu,QStringLiteral("查看报告"))
-                && !enabled(menu,QStringLiteral("生成 ROI…")) && !enabled(menu,QStringLiteral("编辑"))
+                && !enabled(menu,QStringLiteral("生成 ROI…")) && !hasEdit
                 && !enabled(menu,QStringLiteral("设置为 ROI 输入")), "B6a-11 multiselect exposed a single-object action");
         });
     };

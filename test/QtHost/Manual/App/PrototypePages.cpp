@@ -1629,7 +1629,6 @@ ProtoPageSpec BuildGapSpec()
     auto& policy = AddField(scope, "gap-policy", "统计口径", "combo", "WholeIfIntersects");
     Options(policy, {{"WholeIfIntersects", "相交则整个孔隙"}, {"InsideOnly", "仅计算 ROI 内交集"}});
     auto& groups = spec.groups;
-    Bind(groups, "gap-source", "Start", "source", "string");
     Bind(groups, "gap-has-legend", "SetDisplay", "hasLegend", "bool");
     if (auto* field = FindField(groups, "gap-has-legend")) field->applyOnChange = true;
     Bind(groups, "gap-detection-roi", "Start", "detectionRoi", "string");

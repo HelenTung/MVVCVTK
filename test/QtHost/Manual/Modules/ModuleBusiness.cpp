@@ -244,7 +244,7 @@ void ModulePanel::RefreshGrayStatistics()
         m_grayStatistics->SetMarkers(QJsonArray{
             QJsonObject{{"label","背景"},{"key","backgroundMean"},{"editable",true},{"value",GetInputNumber(p,"backgroundMean",low)}},
             QJsonObject{{"label","材料"},{"key","materialMean"},{"editable",true},{"value",GetInputNumber(p,"materialMean",high)}},
-            QJsonObject{{"label","等值"},{"key","iso"},{"editable",true},{"value",iso}}});
+            QJsonObject{{"label","检出阈值"},{"key","iso"},{"editable",true},{"value",iso}}});
         m_grayStatistics->onMarker=[owner](const QString& key,double value){
             if(!owner || owner->m_context.workflow.GetIsClosing())return;
             if(key=="backgroundMean" || key=="materialMean"){

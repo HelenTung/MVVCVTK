@@ -16,6 +16,7 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStyle>
+#include <QStyleOptionFrame>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -190,13 +191,23 @@ void TransferEditor::BuildUi()
     for (int index = 0; index < 3; ++index) {
         m_rgb[index] = new QLineEdit(rgbRow);
         m_rgb[index]->setObjectName("tf-rgb-" + QString::number(index));
-        rgbFields->addWidget(m_rgb[index]);
+        auto* edit = m_rgb[index];
+        edit->ensurePolished();
+        QStyleOptionFrame option;
+        option.initFrom(edit);
+        option.lineWidth = edit->style()->pixelMetric(QStyle::PM_DefaultFrameWidth, &option, edit);
+        const QSize textSize(edit->fontMetrics().horizontalAdvance(QStringLiteral("0.0017654")) + 6,
+                             edit->fontMetrics().height());
+        edit->setMinimumWidth(edit->style()->sizeFromContents(QStyle::CT_LineEdit, &option, textSize, edit).width());
+        rgbFields->addWidget(edit, 1);
     }
     auto* picker = new QPushButton("选色…", rgbRow);
     picker->setObjectName("tf-color-picker");
     picker->setProperty("uiCompact", true);
-    rgbFields->addWidget(picker);
-    rgbLayout->addWidget(rgbLabel);
+    auto* rgbHeader = new QHBoxLayout;
+    rgbHeader->addWidget(rgbLabel, 1);
+    rgbHeader->addWidget(picker);
+    rgbLayout->addLayout(rgbHeader);
     rgbLayout->addLayout(rgbFields);
     form->addWidget(rgbRow);
     auto* alphaRow = new QWidget(properties);

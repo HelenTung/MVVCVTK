@@ -672,11 +672,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 edit->setToolTip(QStringLiteral("组实体编辑需要后端支持；未启用。"));
             } else if(singleRoi && node["actions"].toArray().contains("Edit"))
                 limitToActive(menu.addAction(QStringLiteral("编辑"),this,[this,id,sourceId]{SendObjectAction(sourceId,id,"Edit");}));
-            else if(!isGroup && leaves.size()>1){
-                auto* edit=menu.addAction(QStringLiteral("编辑"));
-                edit->setEnabled(false);
-                edit->setToolTip(QStringLiteral("多选没有单一编辑目标。"));
-            } else if(singleRoi){
+            else if(singleRoi){
                 auto* edit=menu.addAction(QStringLiteral("编辑"));
                 edit->setEnabled(false);
                 edit->setToolTip(QStringLiteral("当前 ROI 不支持编辑动作。"));

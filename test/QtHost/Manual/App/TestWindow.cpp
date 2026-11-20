@@ -77,6 +77,7 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QScreen>
+#include <QStyleOptionFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -20066,6 +20067,18 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 || !nodeGroup->rect().contains(QRect(edit->mapTo(nodeGroup, QPoint{}), edit->size())))
                 return fail("R1B-P2-01-transfer-input-row");
         }
+        for (const auto* id : {"tf-rgb-0", "tf-rgb-1", "tf-rgb-2"}) {
+            auto* edit = nodeGroup->findChild<QLineEdit*>(id);
+            QStyleOptionFrame option;
+            option.initFrom(edit);
+            option.lineWidth = edit->style()->pixelMetric(QStyle::PM_DefaultFrameWidth, &option, edit);
+            const auto margins = edit->textMargins();
+            const auto content = edit->style()->subElementRect(QStyle::SE_LineEditContents, &option, edit);
+            const int textWidth = edit->fontMetrics().horizontalAdvance(QStringLiteral("0.0017654"));
+            if (content.width() - margins.left() - margins.right() - 4 < textWidth)
+                return fail("R2-P2-01-rgb-text-width");
+        }
+        std::cout << "PASS R2-P2-01 transfer RGB text fits DPR=" << m_transferEditor->devicePixelRatioF() << std::endl;
         std::cout << "PASS R1B-P2-01 transfer node form DPR=" << m_transferEditor->devicePixelRatioF() << std::endl;
         const auto getQuality = [&] { return GetSession()->GetRenderViewState({"primary-3d"})->volumeQuality; };
         const auto originalQuality = getQuality();
@@ -20126,9 +20139,15 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         auto* panel = GetModule(module);
         auto* page = GetPageWidgetForTest(module.toLower());
         if (!panel || !page || !click(page->findChild<QPushButton*>(id))) return false;
-        auto* editor = panel->findChild<ParameterEditor*>("colorLegendParameters");
-        auto* apply = panel->findChild<QPushButton*>("applyColorLegend");
-        if (!editor || !apply) return false;
+        // A closed tool window can still be present until Qt processes DeferredDelete.
+        const auto buttons = panel->findChildren<QPushButton*>("applyColorLegend");
+        const auto visible = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto* button) {
+            return button->isVisible();
+        });
+        if (visible == buttons.cend()) return false;
+        auto* apply = *visible;
+        auto* editor = apply->window()->findChild<ParameterEditor*>("colorLegendParameters");
+        if (!editor) return false;
         editor->SetPatch({{"palette", palette}});
         const auto first = nextRecord();
         const bool sent = click(apply);
@@ -20449,11 +20468,56 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         ShowPage("gap");
         auto* gap = GetModule("Gap");
         auto* gapPage = GetPageWidgetForTest("gap");
-        const auto gapRecord = nextRecord();
-        gap->SendAction("Start", gap->GetActionParameters("Start"));
-        const auto gapStatus = terminal(gapRecord, "Gap", "Start")["status"];
-        if (gapStatus != "Succeeded" && gapStatus != "SucceededWithDisplayFailure")
-            return fail("B6b-08-gap-result-fixture");
+        auto* ratio = gapPage->findChild<QLineEdit*>("gap-ratio");
+        auto* start = gapPage->findChild<QPushButton*>("gap-start");
+        auto* background = gapPage->findChild<QLineEdit*>("gap-background");
+        if (!ratio || !start || !background) return fail("R2-P1-01-gap-controls");
+        const auto grayRange = GetSession()->GetImageDescriptor()->scalarRange;
+        const double expectedIso = grayRange[0] + 0.15 * (grayRange[1] - grayRange[0]);
+        for (const bool blurFirst : {true, false}) {
+            if (!F1F8Wait([&] { return ratio->isVisible() && start->isEnabled(); }, 5000))
+                return fail("R2-P1-01-gap-ready");
+            // This independently edited field must also reach the request through Collect.
+            background->setFocus();
+            background->selectAll();
+            QTest::keyClicks(background, blurFirst ? "1" : "2");
+            ratio->setFocus();
+            ratio->selectAll();
+            QTest::keyClicks(ratio, "0.15");
+            if (blurFirst) background->setFocus();
+            if (ratio->hasFocus() == blurFirst) return fail("R2-P1-01-gap-focus");
+            gap->RefreshGrayStatistics();
+            const auto markers = gap->GetGrayStatisticsWidget()->GetHistogram()["markers"].toArray();
+            const bool draftMarker = std::any_of(markers.begin(), markers.end(), [expectedIso](const auto& item) {
+                const auto marker = item.toObject();
+                return marker["key"] == "iso" && std::abs(marker["value"].toDouble() - expectedIso) < 1e-8;
+            });
+            if (!draftMarker) return fail("R2-P1-01-gap-histogram-draft");
+            const auto first = nextRecord();
+            if (!click(start)) return fail("R2-P1-01-gap-click");
+            const auto record = terminal(first, "Gap", "Start");
+            const auto params = record["parameters"].toObject();
+            if ((record["status"] != "Succeeded" && record["status"] != "SucceededWithDisplayFailure")
+                || params["dataRangeRatio"] != 0.15 || params["backgroundMean"] != (blurFirst ? 1 : 2)
+                || record["result"].toObject()["dataRangeRatio"] != 0.15)
+                return fail("R2-P1-01-gap-request-result");
+            std::cout << "PASS R2-P1-01 Gap.Start "
+                      << (blurFirst ? "after blur" : "from focused ratio")
+                      << " request=0.15 result=0.15 candidate=" << expectedIso << std::endl;
+        }
+        auto* screen = QGuiApplication::primaryScreen();
+        if (!screen) return fail("R2-P2-03-screen");
+        const auto available = screen->availableGeometry();
+        gap->ShowColorEditor(available.bottomRight(), "primary-3d");
+        auto* edgeApply = gap->findChild<QPushButton*>("applyColorLegend");
+        if (!edgeApply || !edgeApply->isVisible()) return fail("R2-P2-03-popup");
+        auto* popup = edgeApply->window();
+        F1F8Pump(100);
+        if (!available.contains(popup->frameGeometry())) return fail("R2-P2-03-frame-within-screen");
+        std::cout << "PASS R2-P2-03 color popup frame within available screen DPR="
+                  << popup->devicePixelRatioF() << std::endl;
+        popup->close();
+        F1F8Pump(50);
         if (!click(gapPage->findChild<QAbstractButton*>("gap-tabs-results"))
             || !applyLegend("Gap", "gap-edit-colors", "InverseRainbow")) return fail("B6b-08-gap-legend");
         std::cout << "PASS B6b-08 gap color editor applies palette" << std::endl;

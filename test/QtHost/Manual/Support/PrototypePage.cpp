@@ -3,6 +3,7 @@
 #include <string>
 #include "PrototypePage.h"
 #include "PrototypeLayout.h"
+#include "BusinessStatistics.h"
 #include "Modules/ModulePanel.h"
 #include "JsonInput.h"
 #include "ActionPolicy.h"
@@ -4176,19 +4177,20 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
     QSlider* slider = nullptr;
     if (sliderField && !sliderField->inputs.isEmpty())
         slider = qobject_cast<QSlider*>(sliderField->inputs.first());
+    double valueRatio = 0.0;
+    double iso = 0.0;
     if (sourceField == "gap-ratio") {
-        double value = 0.0;
-        if (!ToNumber(ratio->text->text(), value) || value < 0.0 || value > 1.0) return;
+        if (!ToNumber(ratio->text->text(), valueRatio) || valueRatio < 0.0 || valueRatio > 1.0) return;
+        iso = low + valueRatio * (high - low);
         {
             const QSignalBlocker blocker(absolute->text);
-            absolute->text->setText(QString::number(low + value * (high - low), 'g', 6));
+            absolute->text->setText(QString::number(iso, 'g', 6));
         }
         m_gapThresholdMode = "DataRangeRatio";
-        if (slider) { const QSignalBlocker blocker(slider); slider->setValue(qBound(0, qRound(value * 10000.0), 10000)); }
+        if (slider) { const QSignalBlocker blocker(slider); slider->setValue(qBound(0, qRound(valueRatio * 10000.0), 10000)); }
     } else if (sourceField == "gap-absolute") {
-        double value = 0.0;
-        if (!ToNumber(absolute->text->text(), value)) return;
-        const double valueRatio = (value - low) / (high - low);
+        if (!ToNumber(absolute->text->text(), iso)) return;
+        valueRatio = (iso - low) / (high - low);
         {
             const QSignalBlocker blocker(ratio->text);
             ratio->text->setText(QString::number(valueRatio, 'g', 6));
@@ -4199,6 +4201,11 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
     for (auto& widgets : m_fields) {
         if (widgets.fieldId == "gap-ratio" && widgets.text) m_values.insert("gap-ratio", widgets.text->text());
         if (widgets.fieldId == "gap-absolute" && widgets.text) m_values.insert("gap-absolute", widgets.text->text());
+    }
+    if (!readback) {
+        m_panel->SetParameterPatch("Start", {{"isoMode", m_gapThresholdMode},
+            {"dataRangeRatio", valueRatio}, {"absoluteIsoValue", iso}});
+        m_panel->GetGrayStatisticsWidget()->UpdateMarkerValue("iso", iso);
     }
 }
 void PrototypePage::SyncGapThresholdFromSlider(int position)
@@ -5211,7 +5218,9 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             try {
                 m_panel->SetParameters("GlobalAutomatic", params);
                 params = m_panel->GetActionParameters("GlobalAutomatic");
-            } catch (const std::exception&) {
+            } catch (const std::exception& error) {
+                SetStatus(QString::fromUtf8(error.what()), true);
+                return;
             }
         }
         if (roi.isEmpty()) { SendAction("GlobalAutomatic", true); return; }
@@ -5749,11 +5758,13 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
     for (auto it = extra.begin(); it != extra.end(); ++it) params[it.key()] = it.value();
     std::cout<<"SEND "<<m_spec.id.toStdString()<<" "<<action.toStdString()
              <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
-    // 既有表单能接受的参数先落到草稿，业务主按钮再从草稿发出；未建模字段直接随动作发送。
+    // 草稿校验通过后才允许发出业务请求。
     try {
         m_panel->SetParameters(action, params);
         params = m_panel->GetActionParameters(action);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
+        SetStatus(QString::fromUtf8(error.what()), true);
+        return;
     }
     try {
         if (business) m_panel->SendBusinessAction(action, true);

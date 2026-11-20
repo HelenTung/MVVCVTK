@@ -38,6 +38,8 @@
 #include <QHash>
 #include <QStyle>
 #include <QApplication>
+#include <QScreen>
+#include <QWindow>
 #include <QClipboard>
 #include <QSplitter>
 #include <QToolButton>
@@ -550,7 +552,29 @@ void ModulePanel::ShowColorEditor(const QPoint& position,const QString& viewId)
             });
         },this);
         m_colorEditor->SetApplied(getColorDescription ? getColorDescription():QString());
-        m_colorEditor->move(position);m_colorEditor->show();
+        auto* screen = QGuiApplication::screenAt(position);
+        if (!screen) screen = QGuiApplication::primaryScreen();
+        if (screen) {
+            m_colorEditor->winId();
+            m_colorEditor->windowHandle()->setScreen(screen);
+        }
+        const auto place = [&] {
+            if (!screen) { m_colorEditor->move(position); return; }
+            const auto available = screen->availableGeometry();
+            const auto decorations = m_colorEditor->frameGeometry().size() - m_colorEditor->size();
+            const auto fitted = m_colorEditor->size().boundedTo(available.size() - decorations);
+            if (fitted != m_colorEditor->size()) m_colorEditor->resize(fitted);
+            const auto frame = m_colorEditor->frameGeometry().size();
+            m_colorEditor->move(
+                qBound(available.left(), position.x(),
+                       qMax(available.left(), available.right() - frame.width() + 1)),
+                qBound(available.top(), position.y(),
+                       qMax(available.top(), available.bottom() - frame.height() + 1)));
+        };
+        place();
+        m_colorEditor->show();
+        // Windows may report different frame margins after the tool window is shown.
+        place();
     } catch(const std::exception& e){if(onMessage)onMessage(QString::fromUtf8(e.what()));}
 }
 void ModulePanel::SelectAction(const QString& action)
