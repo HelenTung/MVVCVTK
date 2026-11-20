@@ -387,6 +387,7 @@ private:
     QHash<SessionRuntime*, QString> m_runtimeKeys;
     quint64 m_nextUiDatasetId = 0;
     bool m_datasetImportPending = false;
+    QString m_closingAdoptedDatasetKey;
     QString m_retiringDatasetKey;
     std::function<void()> m_onDatasetRetired;
     // QVTK 控件与布局 frame 只有一套；每个运行时的 window 独立。

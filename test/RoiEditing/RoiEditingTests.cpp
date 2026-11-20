@@ -6,6 +6,9 @@
 #include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Host/VtkAppHostSession.h"
 #include "Data/DataManager.h"
+#include "App/AppState.h"
+#include "App/AppStateEvents.h"
+#include "App/Services/AppServiceFactory.h"
 #include "TestDataPort.h"
 #include "RoiSparseGeometryTests.h"
 #include "RoiSparseProjectionTests.h"
@@ -295,6 +298,57 @@ void TestVolumePresentation(){
     Require(retained.expired() && !GetReaderHeld(*data,scope,"roi-volume-frame-test"),"completed volume frame retained its mask/reader");
     binding.reset();effect.reset();renderer->RemoveVolume(volume);window->Finalize();
     std::cout<<"ROI volume actual frame changed="<<changed<<" red="<<red<<" disabled=exact; mask/reader retirement passed\n";
+}
+void TestVolumeEffectAllowsIsoDataStage()
+{
+    auto data = std::make_shared<RawVolumeDataManager>();
+    vtkNew<vtkImageData> image;
+    image->SetDimensions(4, 4, 4);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+    auto* values = static_cast<unsigned char*>(image->GetScalarPointer());
+    for (int index = 0; index < 64; ++index) values[index] = index % 2 ? 9 : 3;
+    const DataRevisionRef source{data->CreateDataEntityId(), 1};
+    DataTransaction transaction;
+    VtkDataBridge bridge;
+    transaction.outputs.push_back({source.entityId, 0, DataTypes::imageGrid3D, {}, bridge.CreateImagePayload(image), {}});
+    transaction.bindings.push_back({std::string(primaryVolumeBinding), 0, true, {}, source});
+    Require(data->SetDataCommit(std::move(transaction)).status == DataCommitStatus::Succeeded,
+        "ISO effect staging fixture did not publish its input");
+    const auto input = data->GetPrimaryImage();
+
+    auto events = std::make_shared<SharedStateBroadcaster>();
+    AppServiceArgs args;
+    args.dataManager = data;
+    args.interactionState = std::make_shared<SharedInteractionState>(events);
+    args.eventSource = events;
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    auto ports = CreateAppPorts(std::move(args));
+    Require(ports.renderBind->SetRenderTarget(window, vtkSmartPointer<vtkRenderer>::New()),
+        "ISO effect staging fixture could not attach its renderer");
+    auto effect = std::make_shared<RoiVolume::Effect>();
+    Require(ports.featureView->AttachRenderEffect(effect), "could not attach the real ROI volume effect");
+    std::uint64_t revision = 1;
+    for (const auto mode : {VizMode::IsoSurface, VizMode::CompositeIsoSurface}) {
+        AppViewUpdate update;
+        update.mode = mode;
+        Require(ports.app.view->SendViewUpdate(update), "ISO mode request rejected");
+        Require(ports.dataStage->StartDataStage(input, revision) == DataStageStatus::Preparing,
+            "could not start the real ROI volume effect candidate");
+        auto status = ports.dataStage->SetDataStageReady(input, revision);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (status == DataStageStatus::Preparing && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            status = ports.dataStage->SetDataStageReady(input, revision);
+        }
+        Require(status == DataStageStatus::Ready && ports.dataStage->SetViewStage(input, revision),
+            "real ROI volume effect blocked an ISO data commit");
+        ports.dataStage->SetDataStageComplete(revision++);
+        std::cout << "[PASS] R2C-P1-01 real RoiVolumeEffect in "
+            << (mode == VizMode::IsoSurface ? "IsoSurface" : "CompositeIsoSurface") << '\n';
+    }
+    ports.taskControl->StopTasks(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    window->Finalize();
 }
 void TestBoundaryPresentation(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),125,1.f);const auto source=data->SetPrimaryImage(image)->data->self;
@@ -3471,7 +3525,7 @@ static int Run(int argc,char** argv)
     _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);
     _CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
 #endif
-    try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
+    try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();TestVolumeEffectAllowsIsoDataStage();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render-demand"){TestSparseProjectionRenderDemand();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}

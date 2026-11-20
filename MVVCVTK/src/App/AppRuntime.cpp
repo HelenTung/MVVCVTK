@@ -3672,9 +3672,21 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 });
                 watch.endTag=window->AddObserver(vtkCommand::EndEvent,watch.callback);
                 watch.errorTag=window->AddObserver(vtkCommand::ErrorEvent,watch.callback);
-                // Prepare shader resources in the back buffer; no candidate frame is presented.
-                window->SwapBuffersOff();window->Render();
-                if(!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
+                // Hidden iso actors skip the mapper and its shader callbacks. Draw the
+                // candidate in the back buffer to validate the replay, then restore visibility.
+                const bool needsVisibleProbe = stage.nextParams.material.opacity == 0.0
+                    && (stage.mode == VizMode::IsoSurface || stage.mode == VizMode::CompositeIsoSurface);
+                if (needsVisibleProbe) {
+                    auto probeParams = stage.nextParams;
+                    probeParams.material.opacity = 1.0;
+                    if (!stage.nextStrategy->SetVisualState(probeParams, UpdateFlags::Material))
+                        throw std::runtime_error("Candidate shader probe material was rejected.");
+                }
+                window->SwapBuffersOff();
+                window->Render();
+                if (needsVisibleProbe && !stage.nextStrategy->SetVisualState(stage.nextParams, UpdateFlags::Material))
+                    throw std::runtime_error("Candidate visual state could not be restored after shader validation.");
+                if (!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
                 effectState=GetStrategyEffectState(stage.nextStrategy.get());
             }
             const bool hasNoReplay =
@@ -3686,9 +3698,16 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 && effectState.stagedRevision != 0
                 && stage.nextStrategy->SetRenderEffectCommit(
                     effectState.stagedRevision);
-            if ((!hasNoReplay && !isCommitted && !isReadyCommitted)
+            const bool isUnsupported =
+                effectState.status == RenderInternal::EffectStatus::Failed
+                && effectState.failureReason == RenderEffectFailure::Unsupported;
+            if ((!hasNoReplay && !isCommitted && !isReadyCommitted && !isUnsupported)
                 || !stage.nextStrategy->SetRenderEffectUse(
                     RenderBindingUse::Current)) {
+                std::cerr << "[SetDataStageReady] Effect commit rejected: mode="
+                    << static_cast<int>(stage.mode) << " status=" << static_cast<int>(effectState.status)
+                    << " reason=" << static_cast<int>(effectState.failureReason)
+                    << " staged=" << effectState.stagedRevision << ' ' << effectState.message << '\n';
                 throw std::runtime_error(
                     "Candidate render effect commit failed.");
             }

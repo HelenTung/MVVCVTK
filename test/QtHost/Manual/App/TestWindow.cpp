@@ -17,6 +17,7 @@
 #include "Support/ActionPolicy.h"
 #include "Support/Version.h"
 #include <iostream>
+#include <sstream>
 #include <limits>
 #include "FeatureSetup.h"
 #include "PrototypePages.h"
@@ -744,7 +745,10 @@ void TestWindow::BuildTopBar()
         identity->setWordWrap(true);identity->setTextFormat(Qt::PlainText);identity->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
         fields->addWidget(identity);auto* close=new QPushButton("关闭",&details);fields->addWidget(close);
         connect(close,&QPushButton::clicked,&details,&QDialog::accept);details.resize(600,280);details.exec();});
-    connect(m_originalInputAction,&QAction::triggered,this,[this]{if(!m_originalRevision.isEmpty())if(auto* page=GetModule("Data"))page->SendAction("UseData",{{"graphRevision",m_originalRevision}});});
+    connect(m_originalInputAction, &QAction::triggered, this, [this] {
+        if (m_isClosing || !m_closingAdoptedDatasetKey.isEmpty() || m_originalRevision.isEmpty()) return;
+        if (auto* page = GetModule("Data")) page->SendAction("UseData", {{"graphRevision", m_originalRevision}});
+    });
     connect(m_sourceAction,&QAction::triggered,this,[this]{const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};if(input)if(auto* page=ActivePanel()){page->ShowSources(input->dataRevision);m_objectDock->show();m_objectDock->raise();if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);}});
     auto* transferEditorAction=toolMenu->addAction("体渲染节点");transferEditorAction->setObjectName("openTransferEditor");
     connect(transferEditorAction,&QAction::triggered,this,&TestWindow::OpenTransferEditor);
@@ -1494,11 +1498,13 @@ void TestWindow::BuildSceneDock()
         const bool targetIsActive=targetRuntime==m_activeRuntime;
         const bool datasetRow = hasExplicitSource && module == "Data"
             && (objectId == "source:" + requestedSource || objectId == "volume:" + requestedSource);
-        if (datasetRow && (action == "UseData" || action == "UnloadResult")) {
-            if (m_isClosing || m_datasetImportPending || !m_retiringDatasetKey.isEmpty()) {
-                ShowMessage(QStringLiteral("请等待当前数据集操作完成。"));
-                return;
-            }
+        const bool changesDataset = module == "Data" && (action == "UseData" || action == "UnloadResult");
+        if (changesDataset && (m_isClosing || m_datasetImportPending || !m_closingAdoptedDatasetKey.isEmpty()
+            || !m_retiringDatasetKey.isEmpty())) {
+            ShowMessage(QStringLiteral("请等待当前数据集操作完成。"));
+            return;
+        }
+        if (datasetRow && changesDataset) {
             const auto datasetKey = m_runtimeKeys.value(targetRuntime);
             if (action == "UseData" && !targetIsActive) {
                 QString error;
@@ -1515,8 +1521,9 @@ void TestWindow::BuildSceneDock()
                                                   : QStringLiteral("关闭后工作台回到空态，可从导入页重新打开。");
                     if (QMessageBox::question(this, title, message, QMessageBox::Yes | QMessageBox::No,
                             QMessageBox::No) != QMessageBox::Yes
-                        || m_isClosing || m_datasetImportPending || !m_retiringDatasetKey.isEmpty()
-                        || RuntimeForSource(requestedSource) != targetRuntime) return;
+                        || m_isClosing || m_datasetImportPending || !m_closingAdoptedDatasetKey.isEmpty()
+                        || !m_retiringDatasetKey.isEmpty() || RuntimeForSource(requestedSource) != targetRuntime
+                        || targetIsActive != (targetRuntime == m_activeRuntime)) return;
                 }
                 if (multiple && !targetIsActive) {
                     RetireDatasetRuntime(datasetKey);
@@ -8381,6 +8388,7 @@ TestWindow::~TestWindow()
     StopLogWriter(true);
     SaveLayout();
     m_isClosing = true;
+    m_closingAdoptedDatasetKey.clear();
     HideAlgorithmBusyDialog();
     // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
     m_resultsPage = nullptr;
@@ -8570,7 +8578,9 @@ bool TestWindow::StopSession()
         LeaveModeSession(QStringLiteral("crop"));
     }
     m_layoutTimer.stop();
-    m_isClosing = true; m_openVolume->setEnabled(false); m_stop->setEnabled(false);
+    m_isClosing = true;
+    m_closingAdoptedDatasetKey.clear();
+    m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     HideAlgorithmBusyDialog();
     InvalidateSurfaceDisplayTracking(QStringLiteral("session-stop"));
     { StopStageTiming timing("StopSession.WorkflowStop"); GetRuntime().workflow.Stop(); }
@@ -8643,6 +8653,7 @@ bool TestWindow::StopSessionPhased()
         }
         m_layoutTimer.stop();
         m_isClosing = true;
+        m_closingAdoptedDatasetKey.clear();
         HideAlgorithmBusyDialog();
         m_openVolume->setEnabled(false);
         m_stop->setEnabled(false);
@@ -20811,24 +20822,128 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                       << " expected=" << originalIso << std::endl;
             return fail("R2B-P1-01-unmasked-range");
         }
-        if (!select(masked)) return fail("R2B-P1-02-readopt");
+#ifdef MANUAL_CROP
+        const auto roi = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        const auto visibleRoi = GetRef(roiRef);
+        RoiEditingRequest showRoi;
+        showRoi.action = RoiEditingAction::ShowRoi;
+        showRoi.roi = visibleRoi;
+        showRoi.isVisible = true;
+        const auto roiIsVisible = [&] {
+            const auto shown = roi->GetState().visibleRois;
+            return std::find(shown.begin(), shown.end(), visibleRoi) != shown.end();
+        };
+        if (!roi || roi->SendRequest(showRoi).error != RoiError::None || !F1F8Wait(roiIsVisible, 5000))
+            return fail("R2C-P1-01-visible-original-roi");
+
+        ShowPage("crop");
+        auto* crop = GetModule("Crop");
+        const auto perform = [&](ModulePanel* module, const QString& action, const QJsonObject& params) {
+            const auto first = nextRecord();
+            module->SendAction(action, params);
+            return terminal(first, module->GetName(), action);
+        };
+        auto sphere = crop->GetActionParameters("AppendExact");
+        sphere["shape"] = "Sphere";
+        sphere["removalMode"] = "KeepInside";
+        sphere["parentNodeId"] = "Input";
+        sphere["center"] = QJsonArray{-31.5, -31.5, 31.5};
+        sphere["radius"] = 29.0;
+        sphere["pageDraft"] = true;
+        if (perform(crop, "Start", {{"shape", "Sphere"}, {"removalMode", "KeepInside"}})["status"] != "Succeeded"
+            || perform(crop, "AppendExact", sphere)["status"] != "Succeeded")
+            return fail("R2C-P1-01-crop-preview");
+        if (!F1F8Wait([&] {
+                crop->Observe(false);
+                return crop->GetUiActionDisabledReason("FinishEditing").isEmpty();
+            }, 5000)
+            || perform(crop, "FinishEditing", {})["status"] != "PreviewConfirmed")
+            return fail("R2C-P1-01-confirm-crop-preview");
+        const auto publishedCrop = perform(crop, "BuildResult", crop->GetActionParameters("BuildResult"));
+        const auto adoptedCrop = GetRef(publishedCrop["result"].toObject()["output"]);
+        if (publishedCrop["status"] != "Published" || !select(adoptedCrop))
+            return fail("R2C-P1-01-adopt-crop");
+        if (perform(GetModule("View"), "Set", {{"viewId", "primary-3d"},
+                {"mode", "CompositeIsoSurface"}})["status"] != "Succeeded")
+            return fail("R2C-P1-01-composite-iso");
+
+        ShowPage("surface");
+        if (perform(GetModule("Surface"), "GlobalAutomatic", {{"componentSelection", "All"},
+                {"minimumObjectVoxels", "0"}})["status"] != "Succeeded")
+            return fail("R2C-P1-01-surface-after-adoption");
+        if (perform(GetModule("View"), "SetContentVisible", {{"isVisible", false}})["status"] != "Succeeded")
+            return fail("R2C-P1-01-hide-base-iso");
+        ShowPage("gap");
+        if (!click(page->findChild<QAbstractButton*>("gap-tabs-detect"))) return fail("R2C-P1-01-gap-detect");
+        gap->SetParameterPatch("Start", {{"isoMode", "DataRangeRatio"}, {"dataRangeRatio", 0.15},
+            {"absoluteIsoValue", QJsonValue()}, {"backgroundMean", 0.0}, {"materialMean", 14418.0}});
+        page->ReloadFromPanel();
+        const auto detection = perform(gap, "Start", gap->GetActionParameters("Start"));
+        if ((detection["status"] != "Succeeded" && detection["status"] != "SucceededWithDisplayFailure")
+            || detection["result"].toObject()["source"] != GetRefText(adoptedCrop)
+            || !click(page->findChild<QAbstractButton*>("gap-tabs-results"))
+            || !applyLegend("Gap", "gap-edit-colors", "Rainbow"))
+            return fail("R2C-P1-01-gap-display");
+
         SetViewLayout(0);
-        if (!F1F8Wait([&] { return IsGrayHistogramReady(); }, 5000)) return fail("R2B-P1-02-gap-histogram");
+        const auto primaryIsAdoptedIso = [&] {
+            const auto primary = GetSession()->GetRenderViewState({"primary-3d"});
+            return primary && primary->viewMode == HostRenderMode::CompositeIsoSurface
+                && primary->dataRevision == adoptedCrop && primary->material.opacity == 0.0;
+        };
+        const auto retainedRoi = GetSession()->GetRoiDescriptor(visibleRoi);
+        if (!retainedRoi || retainedRoi->definition.source != original->dataRevision
+            || !F1F8Wait([&] { return primaryIsAdoptedIso() && IsGrayHistogramReady(); }, 5000))
+            return fail("R2C-P1-01-preclose-state");
         F1F8Pump(100);
         const auto gapDocks = dockFrames();
         const auto gapPaints = dockPaints.GetCounts();
         ExportJson(dir.absoluteFilePath("alignment-records.json"), GetRecords().GetRecords());
-        const auto datasetKey = m_runtimeKeys.value(m_activeRuntime);
-        if (datasetKey.isEmpty()) return fail("R2B-P1-02-dataset-key");
-        CloseAdoptedDataset(datasetKey, GetRefText(original->dataRevision));
-        if (!F1F8Wait([&] {
-                return m_retiringDatasetKey.isEmpty() && m_runtimeKeys.value(m_activeRuntime) != datasetKey
-                    && !GetSession()->GetImageDescriptor() && ActivePage()
-                    && ActivePage()->GetPageId() == "import";
-            }, 15000)) return fail("R2B-P1-02-close-adopted");
+        const auto source = SourceIdForRuntime(m_activeRuntime);
+        const auto sourceNode = "source:" + source;
+        RefreshObjects();
+        if (source.isEmpty() || !findById(sourceNode)) return fail("R2C-P1-01-source-root");
+
+        bool answeredYes = false;
+        QTimer::singleShot(0, this, [&] {
+            auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (question && question->windowTitle() == QStringLiteral("关闭当前数据")) {
+                question->button(QMessageBox::Yes)->click();
+                answeredYes = true;
+            }
+        });
+        struct CloseDiagnostics final {
+            std::ostringstream messages;
+            std::streambuf* previous = std::cerr.rdbuf(messages.rdbuf());
+            ~CloseDiagnostics() { std::cerr.rdbuf(previous); std::cerr << messages.str(); }
+        };
+        bool observedWaiting = false;
+        bool sourceStayedVisible = true;
+        bool settled = false;
+        bool hasCommitError = false;
+        {
+            CloseDiagnostics diagnostics;
+            m_objects->onAction("Data", "UnloadResult", {{"$sourceDatasetId", source}, {"$objectId", sourceNode}});
+            settled = F1F8Wait([&] {
+                if (!m_closingAdoptedDatasetKey.isEmpty()) {
+                    observedWaiting = true;
+                    RefreshObjects();
+                    sourceStayedVisible = sourceStayedVisible && findById(sourceNode)
+                        && !GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"));
+                }
+                return m_sessionManager.GetActiveKey() == "empty-1" && m_sessionManager.GetCount() == 1
+                    && m_retiringDatasetKey.isEmpty() && m_closingAdoptedDatasetKey.isEmpty()
+                    && !RuntimeForSource(source) && !GetSession()->GetImageDescriptor();
+            }, 15000);
+            hasCommitError = diagnostics.messages.str().find(
+                "[SetDataStageReady] Failed: Candidate render effect commit failed.") != std::string::npos;
+        }
+        if (!answeredYes || !observedWaiting || !sourceStayedVisible || hasCommitError || !settled)
+            return fail("R2C-P1-01-close-adopted");
         F1F8Pump(200);
         if (!m_parameterDock->windowTitle().contains(QStringLiteral("数据导入"))
-            || !GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"))
+            || !ActivePage() || ActivePage()->GetPageId() != "import" || !ActivePage()->isVisible()
+            || IsGrayHistogramReady() || !GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"))
             || !dockPaints.PaintedSince(gapPaints) || !changedDocks(gapDocks, dockFrames()))
             return fail("R2B-P1-02-closed-docks");
         for (const auto& id : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"}) {
@@ -20843,7 +20958,10 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             if (frame.width() < 8 || frame.height() < 8 || !IsNearlyUniform(frame))
                 return fail("R2B-P1-02-closed-view-frame");
         }
+        std::cout << "PASS R2C-P1-01 source stayed visible during UseData; empty-1 with import dock, empty histogram,"
+                     " four cleared viewports and zero candidate effect commit errors" << std::endl;
         std::cout << "PASS R2B-P1-02 restored layout, dock paints and widget frames, four cleared viewports" << std::endl;
+#endif
     }
 #endif
     if (!wallToGapPainted) return fail("R2B-P1-02-wall-to-gap-dock-frames");
@@ -21498,7 +21616,7 @@ void TestWindow::ImportDataset(SessionRuntime* owner, const QJsonObject& params,
         complete("Rejected", {{"importFailureCategory", "session"}, {"message", message}});
     };
     if (m_isClosing || owner != m_activeRuntime) return;
-    if (m_datasetImportPending || !m_retiringDatasetKey.isEmpty()) {
+    if (m_datasetImportPending || !m_closingAdoptedDatasetKey.isEmpty() || !m_retiringDatasetKey.isEmpty()) {
         reject(QStringLiteral("请等待当前数据集操作完成。"));
         return;
     }
@@ -21587,18 +21705,22 @@ void TestWindow::ImportDataset(SessionRuntime* owner, const QJsonObject& params,
 
 void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original)
 {
+    if (m_isClosing || m_datasetImportPending || !m_closingAdoptedDatasetKey.isEmpty()
+        || !m_retiringDatasetKey.isEmpty()) return;
     auto* runtime = m_sessionManager.Find(key.toStdString());
+    if (!runtime || runtime != m_activeRuntime) return;
     auto* data = GetModuleForRuntime(runtime, "Data");
     if (!data) return;
-    m_retiringDatasetKey = key;
+    // Keep the source visible while UseData restores the original input and views.
+    m_closingAdoptedDatasetKey = key;
     const auto fail = [this](const QString& message) {
-        m_retiringDatasetKey.clear();
+        m_closingAdoptedDatasetKey.clear();
         ShowMessage(message, "error");
         RefreshObjects();
     };
     data->SendAction("UseData", {{"graphRevision", original}},
         [this, key, original, fail](const QString& status, const QJsonObject&) {
-            if (m_isClosing) return;
+            if (m_closingAdoptedDatasetKey != key) return;
             if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
                 fail(QStringLiteral("无法恢复原始工作输入，数据集仍打开。"));
                 return;
@@ -21611,9 +21733,10 @@ void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original
             const auto started = std::chrono::steady_clock::now();
             connect(timer, &QTimer::timeout, this, [this, timer, key, original, started, fail] {
                 auto* owner = m_sessionManager.Find(key.toStdString());
-                if (m_isClosing || !owner || owner != m_activeRuntime) {
+                if (m_closingAdoptedDatasetKey != key || !owner || owner != m_activeRuntime) {
+                    timer->stop();
                     timer->deleteLater();
-                    m_retiringDatasetKey.clear();
+                    if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
                     return;
                 }
                 const auto session = owner->runtime.GetSession();
@@ -21630,19 +21753,22 @@ void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original
                     fail(QStringLiteral("原始输入的视图尚未就绪，数据集仍打开。"));
                     return;
                 }
-                if (m_sessionManager.GetCount() > 1) {
-                    RetireDatasetRuntime(key);
-                    return;
-                }
-                QString emptyKey;
-                do {
-                    emptyKey = QStringLiteral("empty-%1").arg(++m_nextUiDatasetId);
-                } while (m_sessionManager.Find(emptyKey.toStdString()));
-                QString error;
-                if (auto* empty = CreateRuntime(emptyKey, &error)) {
+                if (m_sessionManager.GetCount() == 1) {
+                    QString emptyKey;
+                    do {
+                        emptyKey = QStringLiteral("empty-%1").arg(++m_nextUiDatasetId);
+                    } while (m_sessionManager.Find(emptyKey.toStdString()));
+                    QString error;
+                    auto* empty = CreateRuntime(emptyKey, &error);
+                    if (!empty) {
+                        fail(error);
+                        return;
+                    }
                     empty->lastPageId = QStringLiteral("import");
-                    RetireDatasetRuntime(key);
-                } else fail(error);
+                }
+                RetireDatasetRuntime(key);
+                // A failed activation can return before taking ownership of retirement.
+                if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
             });
             timer->start();
         });
@@ -21665,6 +21791,7 @@ void TestWindow::RetireDatasetRuntime(const QString& key, std::function<void()> 
         }
     }
     m_retiringDatasetKey = key;
+    if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
     m_onDatasetRetired = std::move(onRetired);
     retiring->workflow.Stop();
     retiring->pump.Stop();
