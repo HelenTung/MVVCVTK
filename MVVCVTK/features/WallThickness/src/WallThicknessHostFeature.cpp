@@ -31,6 +31,29 @@ bool GetDisplayValid(const ThicknessDisplay& requested) noexcept
     return ThicknessOverlay::GetColorValid(display) && ThicknessAlgorithm::GetDisplayValid(display);
     } catch(...) { return false; }
 }
+bool ResolveDisplay(ThicknessDisplay& display, const ThicknessStatistics& statistics,
+                    const ThicknessEvaluation& evaluation)
+{
+    if (display.rangeMode == ThicknessRangeMode::Result) {
+        display.range = statistics.minimum && statistics.maximum
+            ? std::array<double, 2>{*statistics.minimum, *statistics.maximum}
+            : std::array<double, 2>{0, 0};
+    } else if (display.rangeMode == ThicknessRangeMode::Histogram) {
+        display.range = evaluation.histogramRange;
+    }
+    if (display.range[0] != display.range[1])
+        return ThicknessAlgorithm::GetDisplayValid(display);
+    auto checked = display;
+    checked.range = {0, 1};
+    return ThicknessAlgorithm::GetDisplayValid(checked);
+}
+
+bool HasDisplayTargets(const ThicknessDisplay& display)
+{
+    return display.isVisible &&
+           (!display.targetViews.viewIds.empty() || !display.targetViews.viewRoles.empty());
+}
+
 void SendComplete(ThicknessCallback callback, const ThicknessResult &result) noexcept
 {
     try
@@ -75,10 +98,35 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         std::shared_ptr<Completion> completion;
         std::optional<ThicknessDisplay> display;
         ThicknessAlgorithm::Candidate candidate;
+        std::optional<ThicknessDisplayData> precomputedDisplay;
         std::atomic<bool> isDone{false};
         std::thread worker;
         bool isStale = false;
     };
+    static void PrecomputeDisplay(Task& task)
+    {
+        const auto& candidate = task.candidate;
+        const auto isCancelled = [&] { return task.work.cancelled->load(std::memory_order_relaxed); };
+        if ((candidate.status != ThicknessStatus::Succeeded &&
+             candidate.status != ThicknessStatus::NoValidSamples) ||
+            isCancelled() || !task.display || !HasDisplayTargets(*task.display) || !task.work.mesh)
+            return;
+
+        auto display = *task.display;
+        const auto& evaluation = task.work.archive.evaluation;
+        if (!ThicknessOverlay::GetColorValid(display) ||
+            !ResolveDisplay(display, candidate.statistics, evaluation))
+            return;
+
+        ThicknessData::Record record{};
+        record.archive.evaluation.lower = evaluation.lower;
+        record.archive.evaluation.upper = evaluation.upper;
+        record.field.samples = candidate.field.samples;
+        record.statistics.validCount = candidate.statistics.validCount;
+        auto prepared = ThicknessOverlay::BuildData(record, *task.work.mesh, display, nullptr, isCancelled);
+        if (prepared.mesh && !isCancelled())
+            task.precomputedDisplay.emplace(std::move(prepared));
+    }
     struct Binding final
     {
         std::string viewId;
@@ -199,7 +247,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         m_state.isDisplayReady = false;
         m_state.displayResult={};
     }
-    bool SetDisplay(const ThicknessDisplay &requested)
+    bool SetDisplay(const ThicknessDisplay &requested, const ThicknessDisplayData* prebuilt = nullptr)
     {
         if (!m_active || !ThicknessOverlay::GetColorValid(requested) || !m_context.views)
             return false;
@@ -216,20 +264,12 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         auto saved=requested;AnalysisColorStyle::SetTailColors(saved.colorBand);
         if(std::none_of(m_resultDisplays.begin(),m_resultDisplays.end(),[&](const auto& e){return e.first==resultRef;}))
             m_resultDisplays.reserve(m_resultDisplays.size()+1);
-        if (display.rangeMode == ThicknessRangeMode::Result) {
-            display.range=record.statistics.minimum && record.statistics.maximum
-                ? std::array<double,2>{*record.statistics.minimum,*record.statistics.maximum}:std::array<double,2>{0,0};
-        } else if (display.rangeMode == ThicknessRangeMode::Histogram)
-            display.range = record.archive.evaluation.histogramRange;
-        auto checked=display;
-        if(checked.range[0]==checked.range[1])checked.range={0,1};
-        if (!ThicknessAlgorithm::GetDisplayValid(checked)) return false;
+        if (!ResolveDisplay(display, record.statistics, record.archive.evaluation)) return false;
         const auto graph = m_context.data->GetDataGraph();
         if (ThicknessData::GetBinding(graph).target != m_state.result ||
             !ThicknessData::GetCurrent(graph, m_active->GetRecord().expectations))
             return false;
-        if (!display.isVisible ||
-            (display.targetViews.viewIds.empty() && display.targetViews.viewRoles.empty()))
+        if (!HasDisplayTargets(display))
         {
             RemoveDisplay();
             SaveDisplay(std::move(saved),display.range);
@@ -246,8 +286,9 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         if (!mesh)
             return false;
         const bool reuse=m_displayData.mesh && m_geometryMesh==meshRef && m_geometrySamples==record.field.samples;
-        auto ramp=ThicknessOverlay::BuildData; // 只用同一结果的几何；发布新结果时失效。
-        auto prepared=ramp(record,*mesh,display,reuse ? &m_displayData:nullptr);
+        auto prepared = prebuilt && ThicknessOverlay::MatchesDisplay(*prebuilt, record, display)
+            ? *prebuilt
+            : ThicknessOverlay::BuildData(record, *mesh, display, reuse ? &m_displayData : nullptr);
         prepared.resultLabel=AnalysisColorStyle::GetResultLabel(m_state.result);
         const bool sameViews=reuse && views.size()==m_bindings.size() && std::equal(views.begin(),views.end(),m_bindings.begin(),
             [](const auto& view,const auto& binding){return view.id==binding.viewId;});
@@ -666,6 +707,15 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                                 : ThicknessAlgorithm::BuildField(raw->work);
                         if (previous)
                             raw->candidate.field = previous->GetRecord().field;
+                        else
+                            try
+                            {
+                                PrecomputeDisplay(*raw);
+                            }
+                            catch (...)
+                            {
+                                // Display preparation is optional; publication owns the measurement status.
+                            }
                         raw->isDone.store(true, std::memory_order_release);
                         if (const auto h = host.lock())
                             try
@@ -900,7 +950,8 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                         try
                         {
                             m_state.isDisplayReady=false;m_state.appliedDisplay.reset();m_state.displayRange.reset();
-                            const bool applied=SetDisplay(task->display.value_or(ThicknessDisplay{}));
+                            const bool applied = SetDisplay(task->display.value_or(ThicknessDisplay{}),
+                                task->precomputedDisplay ? &*task->precomputedDisplay : nullptr);
                             result.isDisplayReady=applied && m_state.isDisplayReady && m_state.displayResult==ref;
                             if(!applied)result.message="Result is ready; display is not ready.";
                         }

@@ -9033,7 +9033,7 @@ void PrototypePage::RefreshDataDefaults()
     setDefault("part-grow-seeds", seedIndex);
     setDefault("part-split-seeds", seedIndex + ",1");
     setDefault("wall-distance", span / 16);
-    setDefault("wall-spacing", voxel / 2);
+    setDefault("wall-spacing", 2 * voxel);
     setDefault("wall-upper", span / 16);
     setDefault("wall-hist-high", span / 16);
     setDefault("deviation-distance", span / 16);

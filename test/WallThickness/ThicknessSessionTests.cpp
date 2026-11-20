@@ -13,6 +13,14 @@
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkPropCollection.h>
+#include <vtkActorCollection.h>
+#include <vtkActor.h>
+#include <vtkCellData.h>
+#include <vtkDataArray.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkTimeStamp.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -239,7 +247,21 @@ public:
         return m_wall->AttachHost(candidate);
     }
     bool DetachHost() override {return m_wall->DetachHost();}
-    bool OnHostTick() override {return m_wall->OnHostTick();}
+    bool OnHostTick() override {
+        const bool busy = m_wall->GetState().isBusy;
+        vtkTimeStamp before;
+        before.Modified();
+        const auto start = std::chrono::steady_clock::now();
+        const bool ok = m_wall->OnHostTick();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (busy && !m_wall->GetState().isBusy) {
+            publicationStart = before.GetMTime();
+            publicationTime = elapsed;
+        }
+        return ok;
+    }
+    vtkMTimeType publicationStart = 0;
+    std::chrono::steady_clock::duration publicationTime{};
 private:
     std::shared_ptr<WallThicknessHostFeature> m_wall;
     std::shared_ptr<DisplayFault> m_fault;
@@ -617,6 +639,29 @@ void TestSession(Acceptance c, bool useRoi = false)
     }
     Require(result->statistics.coverage >= c.minCoverage, "Reference minimum coverage failed.");
     Require(completed->isDisplayReady, "Wall four-view display failed.");
+    const auto mainView = probe->context.views->GetInputView({display.targetViews.viewIds.front()});
+    Require(mainView && mainView->renderer, "Primary wall renderer is available.");
+    const auto displayMesh = [&]() -> vtkPolyData* {
+        auto* actors = mainView->renderer->GetActors();
+        actors->InitTraversal();
+        while (auto* actor = actors->GetNextActor()) {
+            auto* mapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* mesh = mapper ? mapper->GetInput() : nullptr;
+            auto* scalars = mesh ? mesh->GetCellData()->GetScalars() : nullptr;
+            if (scalars && scalars->GetName() && std::strcmp(scalars->GetName(), "thickness.display") == 0)
+                return mesh;
+        }
+        return nullptr;
+    };
+    auto* initialMesh = displayMesh();
+    Require(initialMesh && initialMesh->GetPoints() &&
+                initialMesh->GetPoints()->GetMTime() < wallMount->publicationStart,
+            "The first displayed points were finalized before the publishing host tick.");
+    Require(c.isReal || wallMount->publicationTime < std::chrono::seconds(1),
+            "Publishing the prepared synthetic display exceeded one second.");
+    std::cout << "Wall publication tick ms="
+              << std::chrono::duration<double, std::milli>(wallMount->publicationTime).count() << '\n';
+    const auto* initialPoints = initialMesh->GetPoints();
     HostInternal::UpdateFrame(session);
     ThicknessRequest selected;
     selected = ThicknessSampleRequest{};
@@ -668,6 +713,8 @@ void TestSession(Acceptance c, bool useRoi = false)
     std::get<ThicknessDisplayRequest>(color).display.targetViews=display.targetViews;
     Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted,
             "Tolerance display rejected.");
+    Require(displayMesh() && displayMesh()->GetPoints() == initialPoints,
+            "Changing the palette and range keeps the published point buffer.");
     Require(wall->GetState().displayRange==std::optional<std::array<double,2>>({*result->statistics.minimum,*result->statistics.maximum}),
             "Tolerance classification must retain the measured result range.");
     Require(wall->GetResult(completed->result)->samples == before &&

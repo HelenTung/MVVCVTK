@@ -180,6 +180,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"ui-dataset-sessions", "验证正式 UI 导入、切换与关闭独立数据集"});
     parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
     parser.addOption({"part-catalog-pedal", "在真实 pedal RAW 上运行大目录回归", "path"});
+    parser.addOption({"wall-pedal", "在真实 pedal RAW 上验证默认测厚和 owner tick 耗时", "path"});
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
     parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
     parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
@@ -224,11 +225,17 @@ static int RunWorkbench(int argc, char* argv[])
     if(!layoutDirectory.isValid())throw std::runtime_error("cannot isolate workbench layout");
     app.setProperty("workbenchLayoutPath",parser.isSet("layout-config")?parser.value("layout-config"):layoutDirectory.filePath("layout.ini"));
     app.setProperty("measureUiResponsiveness",true);
+    app.setProperty("measureWallPublication", parser.isSet("wall-pedal"));
     Manual::TestWindow window(budget);
     window.setWindowTitle("功能自动化测试");
     if(parser.isSet("background")){window.setAttribute(Qt::WA_ShowWithoutActivating,true);window.setWindowFlag(Qt::WindowDoesNotAcceptFocus,true);window.setWindowFlag(Qt::WindowTransparentForInput,true);}
     window.show();
     QMetaObject::invokeMethod(&window, [&] {
+        if (parser.isSet("wall-pedal")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckPedalWall(window, parser.value("wall-pedal")));
+            return;
+        }
         if (parser.isSet("volume-mode-pixels")) {
             app.setQuitOnLastWindowClosed(false);
             app.exit(Manual::CheckVolumeModePixels(window));

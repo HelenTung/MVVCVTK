@@ -20,4 +20,5 @@ void CheckImportFooterGate();
 int CheckUiDatasetSessions(TestWindow& window);
 int CheckVolumeModePixels(TestWindow& window);
 int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw = {});
+int CheckPedalWall(TestWindow& window, const QString& raw);
 }

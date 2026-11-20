@@ -4392,6 +4392,23 @@ int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw)
         if (pedalRaw.isEmpty()) {
             checkOpacity();
             CheckLargePartCatalog(window, {});
+            if (GetEnabled(window, "Wall")) {
+                window.ShowPage("wall");
+                auto* page = window.GetPageWidgetForTest("wall");
+                auto* spacing = page ? page->findChild<QLineEdit*>("wall-spacing") : nullptr;
+                const auto input = window.GetSession()->GetImageDescriptor();
+                Check(input && spacing &&
+                      spacing->text().toDouble() == 2 * *std::max_element(input->spacing.begin(), input->spacing.end()),
+                      "the Wall page defaults to twice the voxel spacing");
+                spacing->selectAll();
+                QKeyEvent edit(QEvent::KeyPress, Qt::Key_3, Qt::NoModifier, "3");
+                QApplication::sendEvent(spacing, &edit);
+                window.ShowPage("display");
+                window.ShowPage("wall");
+                auto* reopened = window.GetPageWidgetForTest("wall")->findChild<QLineEdit*>("wall-spacing");
+                Check(reopened && reopened->text().toDouble() == 3,
+                      "reopening the Wall page keeps the manually edited spacing");
+            }
         } else {
             CheckLargePartCatalog(window, pedalRaw);
         }
@@ -4407,6 +4424,87 @@ int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw)
         result = 1;
     std::cout << "PART_OPACITY_INTENT_SHUTDOWN code=" << result << std::endl;
     return result;
+}
+
+int CheckPedalWall(TestWindow& window, const QString& raw)
+{
+    constexpr int operationTimeout = 600000;
+    int exitCode = 0;
+    try {
+        Check(QFileInfo(raw).size() == 546548400, "pedal RAW matches the expected byte count");
+        Check(Wait([&] { return window.GetIsReady(); }, 20000), "pedal workbench is ready");
+        window.OpenRaw(raw, {900, 314, 967}, {0.116, 0.116, 0.116}, {}, {}, "UInt16");
+        Check(Wait([&] { return window.GetIsDataEvidenceReady() || window.GetIsDataEvidenceFailed(); }, operationTimeout)
+              && window.GetIsDataEvidenceReady(), "pedal volume is ready");
+
+        const auto clickFooter = [&](const QString& pageId, const QString& buttonId) {
+            auto* page = window.GetPageWidgetForTest(pageId);
+            auto* button = page ? page->findChild<QPushButton*>(buttonId) : nullptr;
+            Check(button && Wait([&] { return button->isVisible() && button->isEnabled(); }, 20000),
+                  "the production footer action is ready");
+            const auto next = window.GetRecords().GetRecords()["records"].toArray().size() + 1;
+            button->click();
+            return static_cast<std::uint64_t>(next);
+        };
+        window.ShowPage("surface");
+        const auto surface = GetComplete(window, clickFooter("surface", "surface-run"), "Succeeded", operationTimeout);
+        Check(surface["module"] == "Surface" && surface["action"] == "GlobalAutomatic",
+              "pedal publishes its automatic measurement surface");
+        window.ShowPage("part");
+        auto* partPage = window.GetPageWidgetForTest("part");
+        Check(partPage && partPage->SetFieldText("part-threshold", "14647") &&
+              partPage->SetFieldText("part-minimum", "1"), "pedal Part form uses the recorded segmentation parameters");
+        GetComplete(window, clickFooter("part", "part-start"), "Succeeded", operationTimeout);
+
+        window.ShowPage("wall");
+        auto* page = window.GetPageWidgetForTest("wall");
+        const auto* spacing = page ? page->findChild<QLineEdit*>("wall-spacing") : nullptr;
+        Check(spacing && std::abs(spacing->text().toDouble() - 0.232) < 1e-12,
+              "the untouched pedal Wall form uses 0.232 mm");
+        QElapsedTimer total, heartbeat;
+        qint64 maxGapMs = 0;
+        QTimer pulse;
+        pulse.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&pulse, &QTimer::timeout, [&] {
+            maxGapMs = std::max(maxGapMs, heartbeat.restart());
+        });
+        std::cout << "PEDAL_WALL_BEGIN" << std::endl;
+        total.start();
+        heartbeat.start();
+        pulse.start(20);
+        const auto operation = clickFooter("wall", "wall-run");
+        const auto record = GetComplete(window, operation, "Succeeded", operationTimeout);
+        const auto totalMs = total.elapsed();
+        // Include the first queued renders following publication in the responsiveness evidence.
+        QEventLoop settle;
+        QTimer::singleShot(2000, &settle, &QEventLoop::quit);
+        settle.exec();
+        pulse.stop();
+        maxGapMs = std::max(maxGapMs, heartbeat.elapsed());
+        const auto parameters = record["parameters"].toObject();
+        const auto result = record["result"].toObject();
+        const auto sampleSpacing = parameters["sampleSpacing"].toDouble();
+        Check(record["module"] == "Wall" && record["action"] == "Start" &&
+              std::abs(sampleSpacing - 0.232) < 1e-12, "Wall.Start retains the form's 0.232 mm spacing");
+        Check(result["isDisplayReady"].toBool() && result["validCount"].toString().toULongLong() > 0,
+              "pedal thickness publishes valid samples and a display");
+        const auto evidence = QJsonObject{
+            {"totalMs", totalMs}, {"maxUiHeartbeatGapMs", maxGapMs},
+            {"sampleSpacing", sampleSpacing}, {"maximum", result["maximum"]},
+            {"minimum", result["minimum"]}, {"coverage", result["coverage"]},
+            {"sampleCount", result["sampleCount"]}, {"validCount", result["validCount"]},
+            {"algorithmVersion", result["algorithmVersion"]}, {"isDisplayReady", result["isDisplayReady"]}};
+        std::cout << "PEDAL_WALL_RESULT " << QJsonDocument(evidence).toJson(QJsonDocument::Compact).constData()
+                  << std::endl;
+        Check(maxGapMs < 15000, "pedal Wall.Start stays below the 15 s UI freeze threshold");
+    } catch (const std::exception& error) {
+        std::cerr << "PEDAL_WALL " << error.what() << std::endl;
+        exitCode = 1;
+    }
+    window.close();
+    if (!Wait([&] { return window.IsShutdownSettled(); }, 60000) || window.GetShutdownExitCode() != 0)
+        exitCode = 1;
+    return exitCode;
 }
 
 namespace {

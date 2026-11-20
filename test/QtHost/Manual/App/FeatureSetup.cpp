@@ -30,11 +30,42 @@
 #endif
 #if defined(MANUAL_WALL)
 #include "Host/WallThicknessHostFeature.h"
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <iostream>
 #endif
 #if defined(MANUAL_ALIGNMENT)
 #include "Host/MetrologyAlignmentHostFeature.h"
 #endif
 namespace Manual {
+#if defined(MANUAL_WALL)
+namespace {
+class TimedWallFeature final : public HostFeature
+{
+public:
+    explicit TimedWallFeature(std::shared_ptr<WallThicknessHostFeature> wall) : m_wall(std::move(wall)) {}
+    std::string_view GetFeatureId() const noexcept override { return m_wall->GetFeatureId(); }
+    FeatureDataContract GetDataContract() const override { return m_wall->GetDataContract(); }
+    bool AttachHost(const HostFeatureContext& context) override { return m_wall->AttachHost(context); }
+    bool DetachHost() override { return m_wall->DetachHost(); }
+    bool OnHostTick() override
+    {
+        const bool wasBusy = m_wall->GetState().isBusy;
+        QElapsedTimer timer;
+        timer.start();
+        const bool ok = m_wall->OnHostTick();
+        const auto elapsed = timer.nsecsElapsed();
+        if (wasBusy && !m_wall->GetState().isBusy)
+            std::cout << "WALL_PUBLISH_TICK_NS=" << elapsed << std::endl;
+        return ok;
+    }
+
+private:
+    std::shared_ptr<WallThicknessHostFeature> m_wall;
+};
+}
+#endif
+
 std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
 {
     std::vector<ModulePanel*> modules;
@@ -166,7 +197,11 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
 #endif
 #if defined(MANUAL_WALL)
     ThicknessConfig thicknessConfig; if (context.workflow.resources.hasExplicitWorkingLimit) thicknessConfig.maxWorkingBytes = context.workflow.resources.workingBytes;
-    auto wall = std::make_shared<WallThicknessHostFeature>(thicknessConfig); attach(wall);
+    auto wall = std::make_shared<WallThicknessHostFeature>(thicknessConfig);
+    if (QCoreApplication::instance()->property("measureWallPublication").toBool())
+        attach(std::make_shared<TimedWallFeature>(wall));
+    else
+        attach(wall);
     modules.push_back(CreateWallTest(context, wall, parent));
 #else
     unavailable("Wall");

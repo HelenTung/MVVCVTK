@@ -20,6 +20,8 @@
 #include <vtkUnsignedCharArray.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <new>
 
 namespace {
 void SetThicknessLegend(AnalysisLegend& legend, const char* title)
@@ -56,6 +58,21 @@ AnalysisColorStyle::RampParams GetColorRamp(const ThicknessDisplay& display)
         params.segments.push_back({segment.lower,segment.upper,GetRampMode(segment.mode),segment.lowColor,segment.highColor});
     return params;
 }
+
+AnalysisColorStyle::RampParams GetDisplayRamp(const ThicknessData::Record& record,
+                                              const ThicknessDisplay& display)
+{
+    auto ramp = GetColorRamp(display);
+    if (display.mode == ThicknessDisplayMode::Tolerance) {
+        ramp.tolerance = std::array<double, 2>{record.archive.evaluation.lower, record.archive.evaluation.upper};
+        ramp.toleranceBelowColor = display.toleranceBelowColor;
+        ramp.toleranceAboveColor = display.toleranceAboveColor;
+        ramp.toleranceColor = display.toleranceWithinColor;
+        ramp.segments.clear();
+    }
+    AnalysisColorStyle::SetTailColors(ramp);
+    return ramp;
+}
 }
 
 bool ThicknessOverlay::GetColorValid(const ThicknessDisplay& display) noexcept
@@ -69,32 +86,64 @@ bool ThicknessOverlay::GetColorValid(const ThicknessDisplay& display) noexcept
     } catch (...) { return false; }
 }
 
+bool ThicknessOverlay::MatchesDisplay(const ThicknessDisplayData& data,
+                                      const ThicknessData::Record& record,
+                                      const ThicknessDisplay& display)
+{
+    return data.mesh && data.range == display.range && data.hasValues == (record.statistics.validCount > 0)
+        && AnalysisColorStyle::GetRampEqual(data.ramp, GetDisplayRamp(record, display));
+}
+
 ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &record,
                                                  const SurfaceMeshPayload &mesh,
-                                                 const ThicknessDisplay &display,const ThicknessDisplayData* previous)
+                                                 const ThicknessDisplay &display,
+                                                 const ThicknessDisplayData* previous,
+                                                 const std::function<bool()>& isCancelled)
 {
-    auto ramp=GetColorRamp(display);
-    if(display.mode==ThicknessDisplayMode::Tolerance) {
-        ramp.tolerance=std::array<double,2>{record.archive.evaluation.lower,record.archive.evaluation.upper};
-        ramp.toleranceBelowColor=display.toleranceBelowColor;ramp.toleranceAboveColor=display.toleranceAboveColor;
-        ramp.toleranceColor=display.toleranceWithinColor;
-        ramp.segments.clear();
+    if (isCancelled && isCancelled()) return {};
+    auto ramp = GetDisplayRamp(record, display);
+    if (previous && previous->range == display.range && AnalysisColorStyle::GetRampEqual(previous->ramp, ramp))
+        return *previous;
+    const auto& samples = *record.field.samples;
+    const auto cancelledAt = [&](std::size_t i) { return i % 4096 == 0 && isCancelled && isCancelled(); };
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (cancelledAt(i)) return {};
+        if (samples[i].validity != ThicknessValidity::OutsideEvaluation)
+            ++count;
     }
-    AnalysisColorStyle::SetTailColors(ramp);
-    if(previous && previous->range==display.range && AnalysisColorStyle::GetRampEqual(previous->ramp,ramp))return *previous;
-    auto lookup=AnalysisColorStyle::BuildRamp(display.range,ramp);
-    const bool hasAlpha=display.style==ThicknessDisplayStyle::Inclined || display.style==ThicknessDisplayStyle::InverseInclined;
-    auto points = vtkSmartPointer<vtkPoints>::New();
-    points->SetDataTypeToDouble();
-    auto cells = vtkSmartPointer<vtkCellArray>::New();
+    if (isCancelled && isCancelled()) return {};
+    const bool hasAlpha = display.style == ThicknessDisplayStyle::Inclined ||
+                          display.style == ThicknessDisplayStyle::InverseInclined;
+    const int components = hasAlpha ? 4 : 3;
+    // vtkPoints stores three coordinates for each of the three vertices per sample.
+    const auto maxId = static_cast<std::size_t>(std::numeric_limits<vtkIdType>::max());
+    if (count > maxId / (previous ? components : 9) || samples.size() > maxId)
+        throw std::bad_alloc{};
+    const auto activeCount = static_cast<vtkIdType>(count);
+    vtkSmartPointer<vtkPoints> points;
+    vtkSmartPointer<vtkCellArray> cells;
+    vtkSmartPointer<vtkIdTypeArray> ids;
+    if (!previous) {
+        points = vtkSmartPointer<vtkPoints>::New();
+        points->SetDataTypeToDouble();
+        cells = vtkSmartPointer<vtkCellArray>::New();
+        ids = vtkSmartPointer<vtkIdTypeArray>::New();
+        ids->SetName("thickness.sample");
+        if (!points->Allocate(activeCount * 3) ||
+            !cells->AllocateExact(activeCount, activeCount * 3) ||
+            !ids->Allocate(activeCount))
+            throw std::bad_alloc{};
+    }
     auto colors = vtkSmartPointer<vtkUnsignedCharArray>::New();
     colors->SetName("thickness.display");
-    colors->SetNumberOfComponents(hasAlpha ? 4 : 3);
-    auto ids = vtkSmartPointer<vtkIdTypeArray>::New();
-    ids->SetName("thickness.sample");
-    const auto &samples = *record.field.samples;
+    colors->SetNumberOfComponents(components);
+    if (!colors->Allocate(activeCount * components))
+        throw std::bad_alloc{};
+    auto lookup = AnalysisColorStyle::BuildRamp(display.range, ramp);
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
+        if (cancelledAt(i)) return {};
         const auto &sample = samples[i];
         if (sample.validity == ThicknessValidity::OutsideEvaluation)
             continue;
@@ -112,6 +161,7 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
         }
         colors->InsertNextTypedTuple(rgb);
     }
+    if (isCancelled && isCancelled()) return {};
     auto output = vtkSmartPointer<vtkPolyData>::New();
     if(previous)output->ShallowCopy(previous->mesh);
     else { output->SetPoints(points);output->SetPolys(cells);output->GetCellData()->AddArray(ids); }

@@ -23,6 +23,7 @@
 #include <vtkDataArray.h>
 #include <vtkDoubleArray.h>
 #include <vtkPointData.h>
+#include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
@@ -1022,7 +1023,20 @@ void Lifecycle()
           "cancel admitted");
     Wait(feature, completions);
     Check(outcome.status == ThicknessStatus::Cancelled, "cancel completes once");
+    ThicknessDisplay visible;
+    visible.targetViews.viewIds = {"sample"};
+    std::get<ThicknessStartRequest>(request).display = visible;
+    completions = 0;
+    Check(feature->SendRequest(request, [&](const auto& result) {
+        ++completions;
+        outcome = result;
+    }).status == ThicknessAdmissionStatus::Accepted, "displayable request starts before detach");
+    const auto detachStart = std::chrono::steady_clock::now();
     Check(feature->DetachHost() && feature->DetachHost(), "detach idempotent");
+    Check(std::chrono::steady_clock::now() - detachStart < std::chrono::seconds(5) &&
+          completions == 1 && outcome.status == ThicknessStatus::Cancelled,
+          "detach cancels and joins a displayable measurement within five seconds");
+    std::get<ThicknessStartRequest>(request).display.reset();
     auto counted = std::make_shared<CountedData>();
     auto failing = std::make_shared<Control>();
     failing->isThrowAttach = true;
@@ -1157,6 +1171,25 @@ void Lifecycle()
     data->DetachDataChange(eraseObserver);
     Check(feature->DetachHost(), "post-commit conflict cleanup");
 }
+void CheckDisplayCancellation(const ThicknessData::Record& record, const SurfaceMeshPayload& mesh,
+                              const ThicknessDisplay& display)
+{
+    auto many = record;
+    auto samples = std::make_shared<std::vector<ThicknessSample>>(8193, record.field.samples->front());
+    many.field.samples = samples;
+    // Checks occur at entry, every 4096 samples in each pass, and between the two passes.
+    for (const int stopAt : {3, 7}) {
+        int checks = 0;
+        const auto start = std::chrono::steady_clock::now();
+        const auto cancelled = ThicknessOverlay::BuildData(many, mesh, display, nullptr,
+            [&] { return ++checks == stopAt; });
+        Check(!cancelled.mesh && checks == stopAt &&
+              std::chrono::steady_clock::now() - start < std::chrono::seconds(5),
+              stopAt == 3 ? "cancelling the count discards the display"
+                          : "cancelling geometry assembly discards the partial display");
+    }
+}
+
 void Display()
 {
     auto w = BuildSlab();
@@ -1177,8 +1210,30 @@ void Display()
     ThicknessDisplay display;
     display.range = {0, 4};
     auto prepared = ThicknessOverlay::BuildData(record, *w.mesh, display);
+    CheckDisplayCancellation(record, *w.mesh, display);
+    auto sparse = record;
+    auto sparseSamples = std::make_shared<std::vector<ThicknessSample>>(2, mixed->front());
+    (*sparseSamples)[0].validity = ThicknessValidity::OutsideEvaluation;
+    (*sparseSamples)[1].validity = ThicknessValidity::NoValidSource;
+    sparse.field.samples = sparseSamples;
+    sparse.statistics.validCount = 0;
+    const auto sparseData = ThicknessOverlay::BuildData(sparse, *w.mesh, display);
+    auto* sparseIds = vtkIdTypeArray::SafeDownCast(sparseData.mesh->GetCellData()->GetArray("thickness.sample"));
+    Check(!sparseData.hasValues && sparseData.mesh->GetNumberOfCells() == 1 &&
+          sparseData.mesh->GetNumberOfPoints() == 3 && sparseData.mesh->GetPoints()->GetDataType() == VTK_DOUBLE &&
+          sparseIds && sparseIds->GetValue(0) == 1,
+          "outside samples consume no geometry and remaining IDs preserve their source indices");
+    Check(ThicknessOverlay::MatchesDisplay(prepared, record, display), "matching display can reuse worker data");
+    auto missingValues = prepared;
+    missingValues.hasValues = !prepared.hasValues;
+    Check(!ThicknessOverlay::MatchesDisplay(missingValues, record, display), "value availability guards worker data");
     auto recolor=display;recolor.colorBand.mode=ThicknessColorMode::Gradient;
+    recolor.range = {1, 3};
+    Check(!ThicknessOverlay::MatchesDisplay(prepared, record, recolor), "changed range and ramp invalidate worker colors");
     const auto recolored=ThicknessOverlay::BuildData(record,*w.mesh,recolor,&prepared);
+    Check(recolored.range == recolor.range &&
+          recolored.mesh->GetCellData()->GetScalars() != prepared.mesh->GetCellData()->GetScalars(),
+          "changed colors and range replace the cell scalars");
     Check(recolored.mesh->GetPoints()==prepared.mesh->GetPoints() && recolored.mesh->GetPolys()==prepared.mesh->GetPolys()
         && recolored.mesh->GetCellData()->GetArray("thickness.sample")==prepared.mesh->GetCellData()->GetArray("thickness.sample"),
         "recolor preserves points, cells and sample IDs without reconstructing footprints");

@@ -3,6 +3,7 @@
 #include "Render/Support/AnalysisLegend.h"
 #include "Render/Support/FeatureOverlayBase.h"
 #include <vtkSmartPointer.h>
+#include <functional>
 
 class vtkActor;
 class vtkCutter;
@@ -26,9 +27,13 @@ class ThicknessOverlay final : public FeatureOverlayBase
 {
   public:
     static bool GetColorValid(const ThicknessDisplay& display) noexcept;
+    static bool MatchesDisplay(const ThicknessDisplayData& data, const ThicknessData::Record& record,
+                               const ThicknessDisplay& display);
     static ThicknessDisplayData BuildData(const ThicknessData::Record &record,
                                           const SurfaceMeshPayload &mesh,
-                                          const ThicknessDisplay &display, const ThicknessDisplayData* previous=nullptr);
+                                          const ThicknessDisplay &display,
+                                          const ThicknessDisplayData* previous = nullptr,
+                                          const std::function<bool()>& isCancelled = {});
     ThicknessOverlay(ThicknessDisplayData data, const ThicknessDisplay &display, ThicknessUnit unit,
                      HostRenderViewRole role);
     void SetInputData(vtkSmartPointer<vtkDataObject> data) override;
