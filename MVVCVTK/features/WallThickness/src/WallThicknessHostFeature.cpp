@@ -468,11 +468,11 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
         auto& terminal = job.terminal;
         const bool current = job.generation == m_generation && job.payload == m_active &&
             terminal.result == m_state.result && GetState().isCurrent;
-        if (!current || task.isStale) {
-            terminal.status = ThicknessStatus::StaleInput;
-            terminal.isActivated = false;
-        } else if (job.serial != m_displaySerial || task.work.cancelled->load()) {
-            terminal.status = ThicknessStatus::Cancelled;
+        const bool stale = !current || task.isStale;
+        if (stale || job.serial != m_displaySerial || task.work.cancelled->load()) {
+            terminal.status = stale ? ThicknessStatus::StaleInput : ThicknessStatus::Cancelled;
+            if (stale) terminal.isActivated = false;
+            if (m_state.displayResult != m_state.result) RemoveDisplay();
         } else {
             bool applied = false;
             try {
@@ -484,7 +484,7 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
             if (!applied) {
                 terminal.message = "Result is ready; display is not ready.";
                 if (job.isControl) terminal.status = ThicknessStatus::DisplayFailed;
-                if (!job.isControl || m_state.displayResult != terminal.result) RemoveDisplay();
+                if (m_state.displayResult != m_state.result) RemoveDisplay();
             }
         }
         task.readers.clear();
@@ -977,6 +977,8 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                     {
                         m_active = result;
                         m_state.result = activation->resultRevision;
+                        if (GetDataRevisionRefValid(m_state.displayResult) && m_state.displayResult != m_state.result)
+                            RemoveDisplay();
                         m_state.isCurrent = true;
                         m_state.selectedSample.reset();
                         m_displayOperation = BuildOperation(id, result->GetRecord().archive);
@@ -1126,6 +1128,8 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                     {
                         m_active = published;
                         m_state.result = ref;
+                        if (GetDataRevisionRefValid(m_state.displayResult) && m_state.displayResult != m_state.result)
+                            RemoveDisplay();
                         m_state.isCurrent = true;
                         m_state.selectedSample.reset();
                         m_operation.status = HostInternal::FeatureRunStatus::Succeeded;

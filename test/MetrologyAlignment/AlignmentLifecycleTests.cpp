@@ -29,6 +29,7 @@
 #include <sstream>
 #include <cstring>
 #include <thread>
+#include <future>
 
 namespace AlignmentReceiptAllocations {
 thread_local bool enabled = false;
@@ -227,7 +228,12 @@ class WorkControl : public FeatureHostControl {
     bool AttachInput(HostInputBinding) override { return true; }
     bool DetachInput(std::string_view) override { return true; }
     bool SendOwnerComplete(std::function<void()>) override { return false; }
-    bool SendWorkAvailable() override { ++notifications; return true; }
+    bool SendWorkAvailable() override {
+        ++notifications;
+        if (onWork) onWork();
+        return true;
+    }
+    std::function<void()> onWork;
     std::atomic<int> notifications{0};
 };
 class PoseControl final : public WorkControl,public FeatureModelTransformPort {
@@ -1635,9 +1641,9 @@ void WorkNotifications() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Check(host->notifications.load() > before && completed == 0 && f.feature->GetState().isBusy,
         "worker wakes owner after result publication without consuming completion");
-    f.feature->OnHostTick();
+    f.Drain();
     Check(completed == 1 && !f.feature->GetState().isBusy,
-        "one notified owner tick consumes the finished task");
+        "owner consumes the notified task once its worker exits");
     const auto binding = f.data->GetDataBinding(f.data->GetDataGraph(), f.input.sourceBinding);
     const auto changesBefore = host->notifications.load();
     DataTransaction change;
@@ -1823,6 +1829,61 @@ void InspectionLifecycle(bool hasSectionMesh=false) {
     Check(historical && !historical->isCurrent && report && historical->report==report->report,"historical report retains values with explicit stale state");
     Check(f.feature->SendRequest(request).status==AlignmentAdmissionStatus::InvalidRequest,"inspection refuses stale alignment source");
 }
+void DisplayWorkerExit() {
+    const auto owner = std::this_thread::get_id();
+    std::promise<void> enteredNotification, ownerReturned;
+    auto entered = enteredNotification.get_future();
+    auto returned = ownerReturned.get_future();
+    std::promise<void> releaseNotification;
+    auto release = releaseNotification.get_future().share();
+    auto host = std::make_shared<WorkControl>();
+    auto views = std::make_shared<Views>();
+    Fixture f(views, host, true);
+    const DataRevisionRef nominal{f.data->CreateDataEntityId(), 1};
+    DataTransaction input;
+    input.outputs.push_back({nominal.entityId, 0, DataTypes::surfaceMesh, {}, f.mesh, {}});
+    Check(f.data->SetDataCommit(std::move(input)).status == DataCommitStatus::Succeeded,
+        "display exit fixture publishes a reference surface");
+    f.recipe.nominalData = nominal;
+    AlignmentRequest save;
+    save.action = AlignmentAction::SaveRecipe;
+    save.recipe = f.recipe;
+    Check(f.feature->SendRequest(save, [&](AlignmentResult result) { f.recipeRef = result.recipe; }).status
+        == AlignmentAdmissionStatus::Accepted, "display exit fixture saves the reference recipe");
+    const auto alignment = f.Solve();
+    host->onWork = [&] {
+        if (std::this_thread::get_id() == owner) return;
+        enteredNotification.set_value();
+        release.wait();
+    };
+    AlignmentRequest request;
+    request.action = AlignmentAction::SetSceneDisplay;
+    request.sceneDisplay = AlignmentSceneDisplay{};
+    request.sceneDisplay->anchorAlignment = alignment.result;
+    request.sceneDisplay->parts = {{"part", alignment.result}};
+    std::optional<AlignmentResult> terminal;
+    Check(f.feature->SendRequest(request, [&](AlignmentResult result) { terminal = std::move(result); }).status
+        == AlignmentAdmissionStatus::Accepted, "display exit fixture accepted");
+    const bool notifying = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    Check(notifying, "display worker published its result and entered the host notification");
+    // Bound the failure path too, so a regression in join cannot hang the test.
+    auto watchdog = std::async(std::launch::async, [&] {
+        const bool returnedBeforeRelease = returned.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        releaseNotification.set_value();
+        return returnedBeforeRelease;
+    });
+    const bool ticked = f.feature->OnHostTick();
+    const bool retained = f.feature->GetState().isBusy && !terminal;
+    const bool detached = f.feature->DetachHost();
+    const bool stillAttached = f.feature->GetState().isAttached && f.feature->GetState().isBusy && !terminal;
+    ownerReturned.set_value();
+    Check(watchdog.get() && ticked && retained && !detached && stillAttached,
+        "tick and detach return while notification is blocked and retain the task");
+    f.Drain();
+    Check(terminal && terminal->status == AlignmentStatus::Cancelled && f.feature->DetachHost(),
+        "native worker exit allows cancellation completion and detach");
+}
+
 void SceneLifecycle() {
     auto views=std::make_shared<Views>();Fixture f(views,{},true);
     const DataRevisionRef nominal{f.data->CreateDataEntityId(),1};DataTransaction tx;
@@ -2319,6 +2380,7 @@ static int Run(int argc, char** argv) {
     run("VoxelVolumeLifecycle", VoxelVolumeLifecycle);
     run("ModelPoseLifecycle", ModelPoseLifecycle);
     run("SceneLifecycle", SceneLifecycle);
+    run("DisplayWorkerExit", DisplayWorkerExit);
     run("SectionInspectionLifecycle", [] { InspectionLifecycle(true); });
     run("AutomaticReferenceLifecycle", AutomaticReferenceLifecycle);
     run("SurfaceReferenceLifecycle", SurfaceReferenceLifecycle);

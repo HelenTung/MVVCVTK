@@ -158,7 +158,7 @@ SetTestRuntime(MetrologyAlignment.Section mvvcvtk_alignment_section_tests)
 
 add_executable(mvvcvtk_voxel_volume_tests AlignmentVoxelVolumeTests.cpp)
 target_include_directories(mvvcvtk_voxel_volume_tests PRIVATE "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_voxel_volume_tests PRIVATE MVVCVTK::MetrologyAlignment)
+target_link_libraries(mvvcvtk_voxel_volume_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTK::FeatureSPI)
 SetTargetDefaults(mvvcvtk_voxel_volume_tests)
 set_target_properties(mvvcvtk_voxel_volume_tests PROPERTIES PROJECT_LABEL VoxelVolumeTests FOLDER "MVVCVTK/test/Automation")
 add_test(NAME MetrologyAlignment.VoxelVolume COMMAND mvvcvtk_voxel_volume_tests)

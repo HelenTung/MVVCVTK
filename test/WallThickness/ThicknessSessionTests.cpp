@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -201,6 +202,7 @@ class Probe final : public HostFeature
 struct DisplayFault final {
     bool isEnabled=false;
     std::vector<std::shared_ptr<FeatureOverlay>> candidates;
+    std::vector<std::shared_ptr<FeatureOverlay>> attached;
 };
 class FaultOverlayPort final : public OverlayService {
 public:
@@ -209,10 +211,13 @@ public:
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override {
         if(m_fault->isEnabled)m_fault->candidates.push_back(overlay);
         const bool attached=m_port->AttachOverlay(overlay);
+        if (attached) m_fault->attached.push_back(overlay);
         return attached && !(m_fault->isEnabled && m_isLast);
     }
     void RemoveOverlay(std::shared_ptr<FeatureOverlay> overlay) noexcept override {
         m_port->RemoveOverlay(overlay);
+        auto& attached=m_fault->attached;
+        attached.erase(std::remove(attached.begin(),attached.end(),overlay),attached.end());
         auto& items=m_fault->candidates;
         items.erase(std::remove(items.begin(),items.end(),overlay),items.end());
     }
@@ -236,6 +241,35 @@ private:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<DisplayFault> m_fault;
 };
+class DisplayWorkerControl final : public FeatureHostControl {
+public:
+    explicit DisplayWorkerControl(std::shared_ptr<FeatureHostControl> host) : m_host(std::move(host)) {}
+    bool AttachInput(HostInputBinding input) override { return m_host->AttachInput(std::move(input)); }
+    bool DetachInput(std::string_view id) override { return m_host->DetachInput(id); }
+    bool SetActiveViews(const std::vector<std::string>& ids) override { return m_host->SetActiveViews(ids); }
+    bool SetViewStatus(const std::vector<std::string>& ids, const std::string& status) override {
+        return m_host->SetViewStatus(ids, status);
+    }
+    bool SendSceneDelta(FeatureSceneDelta delta) override { return m_host->SendSceneDelta(std::move(delta)); }
+    bool SendOwnerComplete(std::function<void()> complete) override {
+        return m_host->SendOwnerComplete(std::move(complete));
+    }
+    std::uint64_t GetAttachmentId() const noexcept override { return m_host->GetAttachmentId(); }
+    std::optional<HostSemanticTarget> GetDisplayTarget(const std::string& view, const std::string& item) const override {
+        return m_host->GetDisplayTarget(view, item);
+    }
+    bool GetSemanticTargetValid(const HostSemanticTarget& target) const override {
+        return m_host->GetSemanticTargetValid(target);
+    }
+    bool SendWorkAvailable() override {
+        if (std::this_thread::get_id() != m_owner && displayWake.valid()) displayWake.wait();
+        return m_host->SendWorkAvailable();
+    }
+    std::shared_future<void> displayWake;
+private:
+    std::shared_ptr<FeatureHostControl> m_host;
+    const std::thread::id m_owner = std::this_thread::get_id();
+};
 class WallMount final : public HostFeature {
 public:
     WallMount(std::shared_ptr<WallThicknessHostFeature> wall,std::shared_ptr<DisplayFault> fault)
@@ -244,6 +278,8 @@ public:
     FeatureDataContract GetDataContract() const override {return m_wall->GetDataContract();}
     bool AttachHost(const HostFeatureContext& context) override {
         auto candidate=context;candidate.views=std::make_shared<FaultViews>(context.views,m_fault);
+        control=std::make_shared<DisplayWorkerControl>(context.host);
+        candidate.host=control;
         return m_wall->AttachHost(candidate);
     }
     bool DetachHost() override {return m_wall->DetachHost();}
@@ -260,6 +296,7 @@ public:
         }
         return ok;
     }
+    std::shared_ptr<DisplayWorkerControl> control;
     vtkMTimeType publicationStart = 0;
     std::chrono::steady_clock::duration publicationTime{};
 private:
@@ -786,6 +823,30 @@ void TestSession(Acceptance c, bool useRoi = false)
         && wall->GetState().appliedDisplay->rangeMode==aDisplay->rangeMode,"A to B to A must restore the complete color ramp and range intent.");
     Require(submitDisplay(ThicknessActivationRequest{b,{}}) == ThicknessStatus::Succeeded
         && wall->GetState().appliedDisplay->colorBand.aboveColor==bDisplay.colorBand.aboveColor,"B retains its own unbounded tail color.");
+    Require(submitDisplay(ThicknessActivationRequest{a,{}}) == ThicknessStatus::Succeeded
+        && !displayFault->attached.empty(), "Displayed A is required for cancellation.");
+    std::optional<ThicknessResult> cancelledDisplay;
+    const auto activateB = wall->SendRequest(ThicknessActivationRequest{b,{}},
+        [&](auto result) { cancelledDisplay = std::move(result); });
+    Require(activateB.status == ThicknessAdmissionStatus::Accepted && !cancelledDisplay,
+        "Activation B must start an asynchronous display build.");
+    Require(displayFault->attached.empty() && !displayMesh(), "Activation B must immediately remove A's overlays.");
+    std::promise<void> releaseDisplayWorker;
+    wallMount->control->displayWake = releaseDisplayWorker.get_future().share();
+    const bool ticked = wall->OnHostTick(); // Start the worker while preventing owner publication.
+    const auto cancelB = wall->SendRequest(ThicknessCancelRequest{activateB.requestId});
+    releaseDisplayWorker.set_value();
+    Require(ticked && cancelB.status == ThicknessAdmissionStatus::Accepted,
+        "Cancel must target B's in-flight display.");
+    wait([&] { return cancelledDisplay.has_value(); });
+    wallMount->control->displayWake = {};
+    const auto activeBinding = probe->context.data->GetDataBinding(
+        probe->context.data->GetDataGraph(), "wall-thickness.active");
+    const auto active = wall->GetState();
+    Require(cancelledDisplay->status == ThicknessStatus::Cancelled && activeBinding &&
+        activeBinding->target == b && active.result == b && !active.isDisplayReady &&
+        displayFault->attached.empty() && !displayMesh(),
+        "Cancelling B must preserve its result binding with no A overlays.");
     const auto retained=probe->context.data->GetDataBinding(probe->context.data->GetDataGraph(),"color-regression.keep-a");
     DataTransaction release;release.bindings.push_back({"color-regression.keep-a",retained->revision,true,retained->target,{}});
     Require(probe->context.data->SetDataCommit(std::move(release)).status==DataCommitStatus::Succeeded,"Release test-owned A retention.");

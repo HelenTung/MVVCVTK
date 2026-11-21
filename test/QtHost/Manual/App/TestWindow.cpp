@@ -24,6 +24,7 @@
 #include "PrototypePages.h"
 #include "Support/JsonInput.h"
 #ifdef MANUAL_ALIGNMENT
+#include "Host/MetrologyAlignmentHostFeature.h"
 #include "Modules/AlignmentInput.h"
 #endif
 #include "Support/CsvFormat.h"
@@ -20717,6 +20718,40 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         }
         if (binary.status() != QDataStream::Ok || !stl.flush()) return fail("R3B-P1-01-fixture-write");
         stl.close();
+        auto* panel = GetModule("Alignment");
+        const auto alignmentFeature = std::dynamic_pointer_cast<MetrologyAlignmentHostFeature>(
+            GetTestFeature("metrology-alignment"));
+        if (!panel || !alignmentFeature) return fail("alignment-reference-race-fixture");
+        const auto stlRead = panel->SendAction("ImportReference",
+            {{"filePath", stlPath}, {"source", "current"}, {"mesh", mesh}});
+        QElapsedTimer readStart;
+        readStart.start();
+        while (!panel->property("readTasksBusy").toBool() && readStart.elapsed() < 5000
+            && !panel->GetRecord(stlRead)["isTerminal"].toBool()) {
+            alignmentFeature->OnHostTick();
+            if (!panel->property("readTasksBusy").toBool()) QThread::msleep(1);
+        }
+        if (!panel->property("readTasksBusy").toBool()) return fail("alignment-reference-race-read");
+        const auto jsonRead = panel->SendAction("ImportReference",
+            {{"filePath", referenceFile}, {"source", "current"}, {"mesh", mesh}});
+        const auto jsonRecord = panel->GetRecord(jsonRead);
+        if (jsonRecord["status"] != "InvalidInput" || !jsonRecord["isTerminal"].toBool())
+            return fail("alignment-reference-race-json");
+        AlignmentRequest otherRequest;
+        otherRequest.action = AlignmentAction::ImportReference;
+        otherRequest.reference = AlignmentReferenceRequest{stlPath.toUtf8().toStdString(),
+            "nominal-frame", "RAS", AlignmentUnit::Millimeter, AlignmentUnit::Millimeter};
+        auto otherResult = std::make_shared<std::optional<AlignmentResult>>();
+        const auto other = alignmentFeature->SendRequest(std::move(otherRequest),
+            [otherResult](AlignmentResult result) { *otherResult = std::move(result); });
+        if (other.status != AlignmentAdmissionStatus::Accepted) return fail("alignment-reference-race-core");
+        const auto cancel = panel->SendAction("Cancel", {{"targetRequestId", QString::number(other.requestId)}});
+        if (!panel->GetRecord(cancel)["admission"].toObject()["isAccepted"].toBool()
+            || !F1F8Wait([&] { return otherResult->has_value() && panel->GetRecord(stlRead)["isTerminal"].toBool(); }, 15000)
+            || otherResult->value().status != AlignmentStatus::Cancelled
+            || panel->GetRecord(stlRead)["status"] != "ReferencePublished")
+            return fail("alignment-reference-race-cancel");
+        std::cout << "PASS Alignment reference read rejects JSON and forwards targeted Core cancellation" << std::endl;
         if (!runStl(stlPath, mesh)) return false;
         ShowPage("alignment");
 
@@ -21204,6 +21239,15 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
                 if (!popup) return;
                 menuAction.stop();
+                const auto* focus = QApplication::focusWidget();
+                const auto* active = QApplication::activeWindow();
+                std::cout << "R3B-P0-01 popup actions=" << popup->actions().size()
+                          << " focus=" << (focus ? focus->metaObject()->className() : "none")
+                          << " activeWindow=" << (active ? active->windowTitle().toUtf8().constData() : "none")
+                          << std::endl;
+                for (auto* action : popup->actions())
+                    std::cout << "R3B-P0-01 action=" << action->text().toUtf8().constData()
+                              << " enabled=" << action->isEnabled() << std::endl;
                 for (auto* action : popup->actions()) {
                     if (action->text() != title || !action->isEnabled()) continue;
                     selected = true;

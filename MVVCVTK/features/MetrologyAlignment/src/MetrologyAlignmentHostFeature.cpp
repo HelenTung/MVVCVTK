@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <Windows.h>
 
 namespace {
 // Each feature constructor binds the same accessor before returning to the caller.
@@ -146,6 +147,8 @@ class MetrologyAlignmentHostFeature::Impl final {
             OnHostTick();
             if (!m_state.isAttached)
                 return true;
+            if (m_task)
+                return false;
         }
         CommitGuard guard(m_isCommitting);
         if (m_observer && !m_data->DetachDataChange(m_observer))
@@ -639,6 +642,10 @@ class MetrologyAlignmentHostFeature::Impl final {
         }
         if (!m_task || !m_task->isDone.load(std::memory_order_acquire))
             return true;
+        if (!m_task->GetWorkerExited()) {
+            NotifyOwner(m_host);
+            return true;
+        }
         auto task = std::move(m_task);
         if (task->worker.joinable())
             task->worker.join();
@@ -789,6 +796,10 @@ class MetrologyAlignmentHostFeature::Impl final {
         std::atomic<bool> isDone{false};
         bool isStale = false, isActivationRequested = true;
         std::thread worker;
+
+        bool GetWorkerExited() {
+            return !worker.joinable() || WaitForSingleObject(worker.native_handle(), 0) == WAIT_OBJECT_0;
+        }
     };
     AlignmentAdmission StartDisplay(std::uint64_t id, const DataGraphSnapshot& graph,
         AlignmentRequest request, AlignmentCallback callback,

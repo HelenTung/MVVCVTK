@@ -1,4 +1,5 @@
 #include "FeatureSupport/ReadTaskQueue.h"
+#include <condition_variable>
 #include <future>
 // 测试用途：验证孔隙结果显示、视图切换、退出清理、失败重试和回调边界。
 #include "GapDisplayTests.h"
@@ -980,6 +981,78 @@ int GapDisplaySuite::GetFailCount() const
             "ClearView cancels an active read, returns pending, and clears after native exit.");
     } else {
         expect(false, "Read cancellation fixture starts a committed display.");
+    }
+
+    {
+        // A coalescing, notification-only owner. No ticks occur while waiting for a wake.
+        std::mutex wakeMutex;
+        std::condition_variable wakeCondition;
+        bool pendingWake = false;
+        std::atomic<int> notifications{0};
+        std::promise<void> enteredRead, releaseRead, enteredTail, releaseTail;
+        auto readGate = releaseRead.get_future().share();
+        auto tailGate = releaseTail.get_future().share();
+        GapAnalysisService service;
+        const auto makeRequest = [&] {
+            GapViewRequest request;
+            request.inputImage = image;
+            request.surface = surfaceConfig;
+            request.voidParams = voidParams;
+            request.sliceTargets = sliceTargets;
+            return request;
+        };
+        if (StartDisplay(service, makeRequest(), image)) {
+            service.SetWorkAvailable([&] {
+                const int call = ++notifications;
+                {
+                    const std::lock_guard<std::mutex> lock(wakeMutex);
+                    pendingWake = true;
+                }
+                wakeCondition.notify_one();
+                if (call == 2) {
+                    enteredTail.set_value();
+                    tailGate.wait();
+                }
+            });
+            const auto queue = service.GetReadQueue();
+            const auto first = queue->Submit([&](const auto&) {
+                enteredRead.set_value();
+                readGate.wait();
+            });
+            service.OnDisplayTick(image);
+            const bool reading = enteredRead.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+            expect(reading && !service.StartAsync(nullptr) && !service.StartView(makeRequest()) &&
+                first && !first->load(), "Analysis rejection must preserve the running read token.");
+            releaseRead.set_value();
+            const bool exiting = enteredTail.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+            auto secondRan = std::make_shared<std::promise<void>>();
+            auto secondComplete = secondRan->get_future();
+            const auto second = queue->Submit([secondRan](const auto& cancelled) {
+                if (!cancelled()) secondRan->set_value();
+            });
+            queue->SendPending();
+            {
+                const std::lock_guard<std::mutex> lock(wakeMutex);
+                pendingWake = false;
+            }
+            service.OnDisplayTick(image);
+            expect(exiting && second && secondComplete.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+                "Owner consumed the merged notification while the original thread was still in flight.");
+            releaseTail.set_value();
+            bool woke = false;
+            {
+                std::unique_lock<std::mutex> lock(wakeMutex);
+                woke = wakeCondition.wait_for(lock, std::chrono::seconds(2), [&] { return pendingWake; });
+            }
+            if (woke) service.OnDisplayTick(image);
+            expect(woke && secondComplete.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                "Worker exit must deliver a fresh owner wake and run the pending read without a periodic tick.");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!service.ClearView() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            expect(false, "Read handover fixture starts a committed display.");
+        }
     }
 
     expect(GetRejectedViewLeavesWorkerIdle(image),

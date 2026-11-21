@@ -289,6 +289,7 @@ private:
         const GapStatistics&);
     void StopWorker();
     bool JoinExitedWorker();
+    void ResetReadExitWake();
     void SetAnalysisState(GapAnalysisState state);
 
     bool SetOverlayOff() noexcept;
@@ -339,6 +340,8 @@ private:
     std::thread m_workerThread;
     const std::shared_ptr<FeatureInternal::ReadTaskQueue> m_reads=std::make_shared<FeatureInternal::ReadTaskQueue>();
     std::atomic<bool> m_isReading{false};
+    PTP_WAIT m_readExitWake = nullptr;
+    HANDLE m_readExitHandle = nullptr;
     // stopMutex 只线性化取消与终态发布；算法内部仍通过原子值协作式观察。
     mutable std::mutex m_stopMutex;
     // 取消请求轴：StopAsync 置位，下一次被接受的 StartAsync 清零。
@@ -591,6 +594,11 @@ GapAnalysisService::Impl::~Impl()
         }
     }
     StopAsync();
+    if (m_readExitWake) {
+        ResetReadExitWake();
+        WaitForThreadpoolWaitCallbacks(m_readExitWake, TRUE);
+        CloseThreadpoolWait(m_readExitWake);
+    }
     StopWorker();
 }
 
@@ -833,7 +841,6 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
     }
 
     // 2. 上一轮已结束线程在复用 std::thread 前必须 join；此处不会与新 worker 并行。
-    {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
     if (!JoinExitedWorker()) return false;
 
     // 回调先进入任务槽；输入校验失败时，若存在回调也按同一 pending 通道发布 false。
@@ -876,6 +883,11 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
         SetCallbackReady(false);
         return false;
     }
+    {
+        const std::lock_guard<std::mutex> lock(m_reads->mutex);
+        m_reads->CancelLocked();
+    }
+    ResetReadExitWake();
     return true;
 }
 
@@ -1058,7 +1070,6 @@ bool GapAnalysisService::Impl::StartView(
             return false;
         }
 
-        {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
         if (!JoinExitedWorker()) {
             if (!wasViewBound) ClearViewThread();
             return false;
@@ -1107,6 +1118,11 @@ bool GapAnalysisService::Impl::StartView(
             }
             return false;
         }
+        {
+            const std::lock_guard<std::mutex> lock(m_reads->mutex);
+            m_reads->CancelLocked();
+        }
+        ResetReadExitWake();
     }
 
     // worker 已被接纳；RemoveOverlay 的 noexcept 契约保证旧 overlay 清理不会重新
@@ -1675,14 +1691,43 @@ bool GapAnalysisService::Impl::GetWorkerExited()
     return JoinExitedWorker();
 }
 
+void GapAnalysisService::Impl::ResetReadExitWake()
+{
+    if (!m_readExitHandle) return;
+    SetThreadpoolWait(m_readExitWake, nullptr, nullptr);
+    CloseHandle(m_readExitHandle);
+    m_readExitHandle = nullptr;
+}
+
 void GapAnalysisService::Impl::PumpReads()
 {
     // 与检测复用同一个线程槽；检测优先，读取最多保留八个在途批次。
     if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending||m_isStopping.load())return;
-    const std::lock_guard<std::mutex> workerLock(m_workerMutex);
+    std::unique_lock<std::mutex> workerLock(m_workerMutex);
     if(m_isReading.load(std::memory_order_acquire))return;
     {const std::lock_guard<std::mutex> lock(m_reads->mutex);if(!m_reads->GetHasPendingLocked())return;}
-    if (!JoinExitedWorker()) return;
+    if (!JoinExitedWorker()) {
+        // The in-thread notification can be consumed before the native handle is signaled.
+        // Arm one notification on actual thread exit, even for hosts without periodic frames.
+        if (!m_readExitWake) {
+            m_readExitWake = CreateThreadpoolWait(
+                [](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+                    static_cast<FeatureInternal::ReadTaskQueue*>(context)->SendPending();
+                }, m_reads.get(), nullptr);
+        }
+        if (m_readExitHandle) return;
+        // The wait must survive a join by another consumer of the shared worker slot.
+        const auto process = GetCurrentProcess();
+        if (m_readExitWake && DuplicateHandle(process, m_workerThread.native_handle(),
+            process, &m_readExitHandle, SYNCHRONIZE, FALSE, 0)) {
+            SetThreadpoolWait(m_readExitWake, m_readExitHandle, nullptr);
+        } else {
+            workerLock.unlock();
+            m_reads->SendPending();
+        }
+        return;
+    }
+    ResetReadExitWake();
     m_isReading.store(true,std::memory_order_release);
     try {
         m_workerThread=std::thread([this,onWork=onWorkAvailable]{
