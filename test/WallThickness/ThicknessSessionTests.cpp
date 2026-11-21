@@ -823,10 +823,19 @@ void TestSession(Acceptance c, bool useRoi = false)
         && wall->GetState().appliedDisplay->rangeMode==aDisplay->rangeMode,"A to B to A must restore the complete color ramp and range intent.");
     Require(submitDisplay(ThicknessActivationRequest{b,{}}) == ThicknessStatus::Succeeded
         && wall->GetState().appliedDisplay->colorBand.aboveColor==bDisplay.colorBand.aboveColor,"B retains its own unbounded tail color.");
+    DataTransaction retainB;
+    retainB.bindings.push_back({"color-regression.keep-b",0,true,{},b});
+    Require(probe->context.data->SetDataCommit(std::move(retainB)).status==DataCommitStatus::Succeeded,
+        "Keep historical B for cancelled activation.");
     Require(submitDisplay(ThicknessActivationRequest{a,{}}) == ThicknessStatus::Succeeded
         && !displayFault->attached.empty(), "Displayed A is required for cancellation.");
+    auto freshDisplay = display;
+    freshDisplay.mode = ThicknessDisplayMode::Continuous;
+    freshDisplay.rangeMode = ThicknessRangeMode::Manual;
+    freshDisplay.range = {0, 2 * c.params.maxDistance};
+    freshDisplay.colorBand.mode = ThicknessColorMode::Constant;
     std::optional<ThicknessResult> cancelledDisplay;
-    const auto activateB = wall->SendRequest(ThicknessActivationRequest{b,{}},
+    const auto activateB = wall->SendRequest(ThicknessActivationRequest{b,freshDisplay},
         [&](auto result) { cancelledDisplay = std::move(result); });
     Require(activateB.status == ThicknessAdmissionStatus::Accepted && !cancelledDisplay,
         "Activation B must start an asynchronous display build.");
@@ -848,8 +857,10 @@ void TestSession(Acceptance c, bool useRoi = false)
         displayFault->attached.empty() && !displayMesh(),
         "Cancelling B must preserve its result binding with no A overlays.");
     const auto retained=probe->context.data->GetDataBinding(probe->context.data->GetDataGraph(),"color-regression.keep-a");
+    const auto retainedB=probe->context.data->GetDataBinding(probe->context.data->GetDataGraph(),"color-regression.keep-b");
     DataTransaction release;release.bindings.push_back({"color-regression.keep-a",retained->revision,true,retained->target,{}});
-    Require(probe->context.data->SetDataCommit(std::move(release)).status==DataCommitStatus::Succeeded,"Release test-owned A retention.");
+    release.bindings.push_back({"color-regression.keep-b",retainedB->revision,true,retainedB->target,{}});
+    Require(probe->context.data->SetDataCommit(std::move(release)).status==DataCommitStatus::Succeeded,"Release test-owned historical result bindings.");
     Require(session.DetachFeature(*wallMount) && session.DetachFeature(*surface) &&
                 session.DetachFeature(*part) && session.DetachFeature(*probe),
             "Public feature detach failed.");
