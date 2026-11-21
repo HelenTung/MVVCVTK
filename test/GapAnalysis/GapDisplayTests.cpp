@@ -1,4 +1,5 @@
 #include "FeatureSupport/ReadTaskQueue.h"
+#include <array>
 #include <condition_variable>
 #include <future>
 // 测试用途：验证孔隙结果显示、视图切换、退出清理、失败重试和回调边界。
@@ -988,10 +989,11 @@ int GapDisplaySuite::GetFailCount() const
         std::mutex wakeMutex;
         std::condition_variable wakeCondition;
         bool pendingWake = false;
-        std::atomic<int> notifications{0};
-        std::promise<void> enteredRead, releaseRead, enteredTail, releaseTail;
+        static thread_local int readBatch = -1;
+        std::promise<void> enteredRead, releaseRead;
+        std::array<std::promise<void>, 2> enteredTail, releaseTail;
         auto readGate = releaseRead.get_future().share();
-        auto tailGate = releaseTail.get_future().share();
+        const std::array tailGates{releaseTail[0].get_future().share(), releaseTail[1].get_future().share()};
         GapAnalysisService service;
         const auto makeRequest = [&] {
             GapViewRequest request;
@@ -1003,19 +1005,20 @@ int GapDisplaySuite::GetFailCount() const
         };
         if (StartDisplay(service, makeRequest(), image)) {
             service.SetWorkAvailable([&] {
-                const int call = ++notifications;
                 {
                     const std::lock_guard<std::mutex> lock(wakeMutex);
                     pendingWake = true;
                 }
                 wakeCondition.notify_one();
-                if (call == 2) {
-                    enteredTail.set_value();
-                    tailGate.wait();
+                static thread_local int readNotices = 0;
+                if (readBatch >= 0 && readBatch < 2 && ++readNotices == 2) {
+                    enteredTail[readBatch].set_value();
+                    tailGates[readBatch].wait();
                 }
             });
             const auto queue = service.GetReadQueue();
             const auto first = queue->Submit([&](const auto&) {
+                readBatch = 0;
                 enteredRead.set_value();
                 readGate.wait();
             });
@@ -1024,29 +1027,44 @@ int GapDisplaySuite::GetFailCount() const
             expect(reading && !service.StartAsync(nullptr) && !service.StartView(makeRequest()) &&
                 first && !first->load(), "Analysis rejection must preserve the running read token.");
             releaseRead.set_value();
-            const bool exiting = enteredTail.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
-            auto secondRan = std::make_shared<std::promise<void>>();
-            auto secondComplete = secondRan->get_future();
-            const auto second = queue->Submit([secondRan](const auto& cancelled) {
-                if (!cancelled()) secondRan->set_value();
-            });
-            queue->SendPending();
-            {
-                const std::lock_guard<std::mutex> lock(wakeMutex);
-                pendingWake = false;
+            for (int batch = 0; batch < 2; ++batch) {
+                const bool exiting = enteredTail[batch].get_future().wait_for(std::chrono::seconds(2))
+                    == std::future_status::ready;
+                auto nextRan = std::make_shared<std::promise<void>>();
+                auto nextComplete = nextRan->get_future();
+                const auto next = queue->Submit([batch, nextRan](const auto& cancelled) {
+                    readBatch = batch + 1;
+                    if (!cancelled()) nextRan->set_value();
+                });
+                queue->SendPending();
+                {
+                    const std::lock_guard<std::mutex> lock(wakeMutex);
+                    pendingWake = false;
+                }
+                service.OnDisplayTick(image);
+                expect(exiting && next && nextComplete.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+                    "Owner consumed the merged notification while the original thread was still in flight.");
+                releaseTail[batch].set_value();
+                const auto wakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                if (batch == 0) {
+                    // Collect the first native thread outside the display pump.
+                    bool joined = service.GetWorkerExited();
+                    while (!joined && std::chrono::steady_clock::now() < wakeDeadline) {
+                        std::this_thread::yield();
+                        joined = service.GetWorkerExited();
+                    }
+                    expect(joined, "GetWorkerExited collects the first read with an armed exit wait.");
+                }
+                bool woke;
+                {
+                    std::unique_lock<std::mutex> lock(wakeMutex);
+                    woke = wakeCondition.wait_until(lock, wakeDeadline, [&] { return pendingWake; });
+                }
+                if (woke) service.OnDisplayTick(image);
+                expect(woke && nextComplete.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                    batch == 0 ? "Worker retirement preserves a fresh wake without periodic ticks."
+                        : "The next read worker can arm a fresh exit wake after GetWorkerExited retires the previous one.");
             }
-            service.OnDisplayTick(image);
-            expect(exiting && second && secondComplete.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
-                "Owner consumed the merged notification while the original thread was still in flight.");
-            releaseTail.set_value();
-            bool woke = false;
-            {
-                std::unique_lock<std::mutex> lock(wakeMutex);
-                woke = wakeCondition.wait_for(lock, std::chrono::seconds(2), [&] { return pendingWake; });
-            }
-            if (woke) service.OnDisplayTick(image);
-            expect(woke && secondComplete.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
-                "Worker exit must deliver a fresh owner wake and run the pending read without a periodic tick.");
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (!service.ClearView() && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));

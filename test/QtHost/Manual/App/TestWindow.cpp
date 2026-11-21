@@ -21254,15 +21254,6 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
                 if (!popup) return;
                 menuAction.stop();
-                const auto* focus = QApplication::focusWidget();
-                const auto* active = QApplication::activeWindow();
-                std::cout << "R3B-P0-01 popup actions=" << popup->actions().size()
-                          << " focus=" << (focus ? focus->metaObject()->className() : "none")
-                          << " activeWindow=" << (active ? active->windowTitle().toUtf8().constData() : "none")
-                          << std::endl;
-                for (auto* action : popup->actions())
-                    std::cout << "R3B-P0-01 action=" << action->text().toUtf8().constData()
-                              << " enabled=" << action->isEnabled() << std::endl;
                 for (auto* action : popup->actions()) {
                     if (action->text() != title || !action->isEnabled()) continue;
                     selected = true;
