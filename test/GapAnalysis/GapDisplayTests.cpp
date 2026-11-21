@@ -66,7 +66,7 @@ public:
     bool AttachOverlay(
         std::shared_ptr<FeatureOverlay> overlay) override
     {
-        if (!overlay) {
+        if (!overlay || rejectsBeforeAttach) {
             return false;
         }
         m_overlay = std::move(overlay);
@@ -101,6 +101,7 @@ public:
     int GetRemoveCount() const { return m_removeCount; }
     int GetPropCount() const { return m_renderer->GetViewProps()->GetNumberOfItems(); }
     bool isAttachRejected = false;
+    bool rejectsBeforeAttach = false;
     std::shared_ptr<FeatureOverlay> GetOverlay() const { return m_overlay; }
     vtkDataObject* GetInput(const std::size_t index) const
     {
@@ -241,7 +242,7 @@ public:
                 tailEntered.set_value();
                 tailRelease.wait();
             }
-        } else if (!hasWake.exchange(true)) {
+        } else if (expectExitWake.load() && !hasWake.exchange(true)) {
             wakeEntered.set_value();
             wakeRelease.wait_for(std::chrono::seconds(5));
             wakeFinished.set_value();
@@ -257,6 +258,7 @@ public:
             == std::future_status::ready;
         const auto pending = queue->Submit([](const auto&) {});
         tick(); // Only arms the native wait because the original worker is still alive.
+        expectExitWake.store(true);
         releaseTail.set_value();
 
         const bool hostNotified = wakeEntered.get_future().wait_for(std::chrono::seconds(5))
@@ -266,14 +268,18 @@ public:
         const bool wakeStillBlocked = finished.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
         releaseWake.set_value();
         const bool drained = hostNotified && finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-        return active && pending && workerAtExit && retired && wakeStillBlocked && drained;
+        const bool ok = active && pending && workerAtExit && retired && wakeStillBlocked && drained;
+        if (!ok) std::cerr << "Read exit gate: workerAtExit=" << workerAtExit
+            << " hostNotified=" << hostNotified << " retired=" << retired
+            << " wakeStillBlocked=" << wakeStillBlocked << " drained=" << drained << '\n';
+        return ok;
     }
 
 private:
     inline static thread_local bool isReadWorker = false;
     const std::thread::id owner = std::this_thread::get_id();
     int readNotifications = 0;
-    std::atomic<bool> hasWake{false};
+    std::atomic<bool> expectExitWake{false}, hasWake{false};
     std::promise<void> tailEntered, releaseTail, wakeEntered, releaseWake, wakeFinished;
     std::future<void> tailRelease = releaseTail.get_future();
     std::future<void> wakeRelease = releaseWake.get_future();
@@ -1421,6 +1427,8 @@ bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
     auto data = std::make_shared<TestDataPort>();
     if (!data->SetPrimaryImage(image)) return false;
     auto views = std::make_shared<GapRealViews>();
+    // Leave the committed read lane active without scheduling any renderer batches.
+    views->overlay->rejectsBeforeAttach = true;
     auto control = std::make_shared<GapRealControl>();
     GapHostConfig config;
     config.inputViews.viewIds = {"gap-real"};
