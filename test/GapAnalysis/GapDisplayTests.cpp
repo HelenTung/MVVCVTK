@@ -1441,9 +1441,9 @@ bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
     GapHostRequest request;
     request.action = GapHostAction::Start;
     request.start = config.defaultStart;
-    std::optional<GapResultStatus> completion;
+    std::optional<GapHostResult> completion;
     const auto admission = feature->SendRequest(std::move(request),
-        [&](GapHostResult result) { completion = result.status; });
+        [&](GapHostResult result) { completion = std::move(result); });
     const auto tick = [&] { feature->OnHostTick(); control->Drain(); };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (admission.status == GapAdmissionStatus::Accepted && !completion &&
@@ -1452,7 +1452,10 @@ bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
         if (!completion) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto queue = GapInternal::GetHostDiagnostics(*feature).readQueue.lock();
-    if (completion != GapResultStatus::Succeeded || !queue) {
+    if (!completion || (completion->status != GapResultStatus::Succeeded
+        && completion->status != GapResultStatus::SucceededWithDisplayFailure) || !queue) {
+        std::cerr << "Gap Detach fixture did not reach a committed view: "
+            << (completion ? completion->message : "no completion") << '\n';
         feature->DetachHost();
         return false;
     }
