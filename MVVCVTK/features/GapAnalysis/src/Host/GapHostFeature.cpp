@@ -885,7 +885,7 @@ GapInternal::HostDiagnostics GapHostFeature::Impl::GetDiagnostics() const
 {
     if (!m_isAttached || !m_service || !GetOwnerThread()) return {};
     const auto display = m_service->GetDisplayLoadState();
-    return {m_isExitPending, display.requested, display.loaded};
+    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue()};
 }
 
 std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
@@ -1430,6 +1430,7 @@ bool GapHostFeature::Impl::ClearComplete()
 
 bool GapHostFeature::Impl::ClearBorrowed()
 {
+    m_service->SetWorkAvailable({});
     ClearComplete();
     if (m_host) {
         (void)m_host->SetActiveViews({});
@@ -1452,6 +1453,7 @@ bool GapHostFeature::Impl::ClearBorrowed()
 
 void GapHostFeature::Impl::RollbackFreshAttach() noexcept
 {
+    m_service->SetWorkAvailable({});
     // Fresh attach never published views or completions; do not call
     // ClearBorrowed() here because it emits host view callbacks. Revoke input
     // only when the attempt may have written (exception during/after the call);

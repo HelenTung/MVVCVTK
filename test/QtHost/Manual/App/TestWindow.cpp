@@ -20216,6 +20216,16 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         return F1F8TriggerMenu(this, tree, findById(id), action, {});
     };
 
+    const auto checkInlineReference = [&](ModulePanel& panel, const QString& action, const QJsonObject& params) {
+        for (const auto status : {AlignmentStatus::InternalError, AlignmentStatus::Cancelled}) {
+            panel.setProperty("alignmentInlineReferenceCompletion", static_cast<int>(status));
+            const auto record = panel.GetRecord(panel.SendAction(action, params));
+            if (!record["isTerminal"].toBool() || !record["admission"].toObject()["isAccepted"].toBool()
+                || record["status"] != (status == AlignmentStatus::Cancelled ? "Cancelled" : "Failed")) return false;
+        }
+        std::cout << "PASS Alignment.InlineCompletion." << action.toStdString() << std::endl;
+        return true;
+    };
     const auto runStl = [&](const QString& filePath, const QString& mesh) {
         if (!menu("published:" + mesh, QStringLiteral("进入计量对齐"))) return fail("R3B-P1-01-alignment-menu");
         auto* page = GetPageWidgetForTest("alignment");
@@ -20683,6 +20693,8 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         auto* alignment = GetModule("Alignment");
         auto nominalParameters = alignment->GetActionParameters("ImportNominalMesh");
         nominalParameters["filePath"] = nominalPath;
+        if (!checkInlineReference(*alignment, "ImportNominalMesh", nominalParameters))
+            return fail("inline-nominal-completion");
         const auto solveNominal = nextRecord();
         alignment->SendAction("ImportNominalMesh", nominalParameters);
         if (terminal(solveNominal, "Alignment", "ImportNominalMesh")["status"] != "FullyDetermined")
@@ -20725,8 +20737,10 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         const auto alignmentFeature = std::dynamic_pointer_cast<MetrologyAlignmentHostFeature>(
             GetTestFeature("metrology-alignment"));
         if (!panel || !alignmentFeature) return fail("alignment-reference-race-fixture");
-        const auto stlRead = panel->SendAction("ImportReference",
-            {{"filePath", stlPath}, {"source", "current"}, {"mesh", mesh}});
+        const QJsonObject stlParams{{"filePath", stlPath}, {"source", "current"}, {"mesh", mesh}};
+        if (!checkInlineReference(*panel, "ImportReference", stlParams))
+            return fail("inline-stl-completion");
+        const auto stlRead = panel->SendAction("ImportReference", stlParams);
         QElapsedTimer readStart;
         readStart.start();
         while (!panel->property("readTasksBusy").toBool() && readStart.elapsed() < 5000

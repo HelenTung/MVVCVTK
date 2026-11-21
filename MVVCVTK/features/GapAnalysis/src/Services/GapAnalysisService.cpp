@@ -85,25 +85,26 @@ private:
 
 vtkStandardNewMacro(KernelOwnedIntArray);
 
-// The wait owns a duplicate of exactly one worker handle. Its callback may
-// enter host code, so retire the wait after releasing the worker-slot lock.
+// The wait callback only submits work. Retirement drains that bounded handoff;
+// the independently owned work can still be inside the host notification.
 class ReadExitWait final {
 public:
     explicit ReadExitWait(std::shared_ptr<FeatureInternal::ReadTaskQueue> reads)
-        : m_reads(std::move(reads)) {}
+        : m_context(std::make_unique<QueueOwner>(std::move(reads))) {}
 
     bool Arm(HANDLE worker)
     {
+        m_notification = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+            const std::unique_ptr<QueueOwner> reads(static_cast<QueueOwner*>(context));
+            (*reads)->SendPendingIfNeeded();
+        }, m_context.get(), nullptr);
+        if (!m_notification) return false;
+
         const auto process = GetCurrentProcess();
         if (!DuplicateHandle(process, worker, process, &m_handle, SYNCHRONIZE, FALSE, 0))
             return false;
-        m_wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT wait, TP_WAIT_RESULT) {
-            auto& registration = *static_cast<ReadExitWait*>(context);
-            const auto reads = registration.m_reads;
-            const auto previous = std::exchange(s_notifying, wait);
-            registration.m_didNotify.store(true);
-            reads->SendPending();
-            s_notifying = previous;
+        m_wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+            static_cast<ReadExitWait*>(context)->Dispatch();
         }, this, nullptr);
         if (!m_wait) return false;
         SetThreadpoolWait(m_wait, m_handle, nullptr);
@@ -114,30 +115,33 @@ public:
     {
         if (m_wait) {
             SetThreadpoolWait(m_wait, nullptr, nullptr);
-            // A synchronous host notification can itself collect the exited
-            // worker. The callback already owns the queue in that case.
-            if (s_notifying != m_wait) WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
+            WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
             CloseThreadpoolWait(m_wait);
         }
         if (m_handle) CloseHandle(m_handle);
-        if (m_wait && !m_didNotify.load()) {
-            // A different consumer may join the worker before Windows dispatches
-            // the wait. Replay its wake if the read queue still needs service.
-            bool pending;
-            {
-                const std::lock_guard<std::mutex> lock(m_reads->mutex);
-                pending = m_reads->GetHasPendingLocked();
-            }
-            if (pending) m_reads->SendPending();
+        if (m_notification) {
+            // If retirement cancelled the wait before dispatch, replay its wake
+            // asynchronously. The queue checks pending/stopped state at delivery.
+            Dispatch();
+            CloseThreadpoolWork(m_notification);
         }
     }
 
 private:
-    inline static thread_local PTP_WAIT s_notifying = nullptr;
-    const std::shared_ptr<FeatureInternal::ReadTaskQueue> m_reads;
+    using QueueOwner = std::shared_ptr<FeatureInternal::ReadTaskQueue>;
+
+    void Dispatch() noexcept
+    {
+        if (!m_context) return;
+        // Exactly one dispatch, from the wait or after its callbacks drain.
+        (void)m_context.release();
+        SubmitThreadpoolWork(m_notification);
+    }
+
+    std::unique_ptr<QueueOwner> m_context;
     HANDLE m_handle = nullptr;
     PTP_WAIT m_wait = nullptr;
-    std::atomic<bool> m_didNotify{false};
+    PTP_WORK m_notification = nullptr;
 };
 }
 
@@ -1761,9 +1765,6 @@ void GapAnalysisService::Impl::PumpReads()
         retiredWake = std::make_unique<ReadExitWait>(m_reads);
         if (retiredWake->Arm(m_workerThread.native_handle())) {
             m_readExitWake = std::move(retiredWake);
-        } else {
-            workerLock.unlock();
-            m_reads->SendPending();
         }
         return;
     }

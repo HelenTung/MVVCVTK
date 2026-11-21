@@ -47,14 +47,8 @@ public:
         return token;
     }
     // Submit 返回后先提交调用方状态、释放调用方锁，再通知可能同步重入的宿主。
-    void SendPending() noexcept
-    {
-        try {
-            std::function<void()> notify;
-            {const std::lock_guard<std::mutex> lock(mutex);notify=onPending;}
-            if(notify)notify();
-        }catch(...){}
-    }
+    void SendPending() noexcept { NotifyPending(false); }
+    void SendPendingIfNeeded() noexcept { NotifyPending(true); }
     bool GetIsStopping() {const std::lock_guard<std::mutex> lock(mutex);return m_stopping;}
     // 以下方法由拥有 mutex 的 worker/接管点调用。
     bool GetHasPendingLocked() const noexcept {return !m_pendingHigh.empty()||!m_pendingLow.empty();}
@@ -74,6 +68,19 @@ public:
     }
     void StopLocked() noexcept {m_stopping=true;CancelLocked();onPending={};}
 private:
+    void NotifyPending(bool requirePending) noexcept
+    {
+        try {
+            std::function<void()> notify;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (m_stopping || (requirePending && !GetHasPendingLocked())) return;
+                notify = onPending;
+            }
+            if (notify) notify();
+        } catch (...) {}
+    }
+
     std::size_t TotalLocked() const noexcept {return m_pendingHigh.size()+m_pendingLow.size()+(m_active?1:0);}
     std::deque<Job> m_pendingHigh,m_pendingLow;
     std::shared_ptr<std::atomic<bool>> m_active;

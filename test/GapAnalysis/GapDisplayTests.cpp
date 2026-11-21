@@ -6,6 +6,7 @@
 #include "GapDisplayTests.h"
 #include "../TestDataPort.h"
 #include "Host/GapHostFeature.h"
+#include "../../MVVCVTK/features/GapAnalysis/src/Host/GapHostDiagnostics.h"
 
 #include "Services/GapAnalysisService.h"
 #include "Render/GapDisplayData.h"
@@ -226,7 +227,58 @@ bool StartDisplay(
 
 }
 
-namespace { bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image); }
+namespace {
+bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image);
+bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image);
+
+class ReadExitNotificationGate final {
+public:
+    void Notify()
+    {
+        if (std::this_thread::get_id() == owner) return;
+        if (isReadWorker) {
+            if (++readNotifications == 2) {
+                tailEntered.set_value();
+                tailRelease.wait();
+            }
+        } else if (!hasWake.exchange(true)) {
+            wakeEntered.set_value();
+            wakeRelease.wait_for(std::chrono::seconds(5));
+            wakeFinished.set_value();
+        }
+    }
+
+    template<class Tick, class Retire>
+    bool Verify(const std::shared_ptr<FeatureInternal::ReadTaskQueue>& queue, Tick tick, Retire retire)
+    {
+        const auto active = queue->Submit([](const auto&) { isReadWorker = true; });
+        tick();
+        const bool workerAtExit = tailEntered.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready;
+        const auto pending = queue->Submit([](const auto&) {});
+        tick(); // Only arms the native wait because the original worker is still alive.
+        releaseTail.set_value();
+
+        const bool hostNotified = wakeEntered.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready;
+        auto finished = wakeFinished.get_future();
+        const bool retired = hostNotified && retire();
+        const bool wakeStillBlocked = finished.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        releaseWake.set_value();
+        const bool drained = hostNotified && finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        return active && pending && workerAtExit && retired && wakeStillBlocked && drained;
+    }
+
+private:
+    inline static thread_local bool isReadWorker = false;
+    const std::thread::id owner = std::this_thread::get_id();
+    int readNotifications = 0;
+    std::atomic<bool> hasWake{false};
+    std::promise<void> tailEntered, releaseTail, wakeEntered, releaseWake, wakeFinished;
+    std::future<void> tailRelease = releaseTail.get_future();
+    std::future<void> wakeRelease = releaseWake.get_future();
+};
+}
 
 int GapDisplaySuite::GetFailCount() const
 {
@@ -1073,6 +1125,40 @@ int GapDisplaySuite::GetFailCount() const
         }
     }
 
+    for (const auto& operation : {std::string_view("OnDisplayTick"), std::string_view("GetWorkerExited"),
+                                 std::string_view("ClearView"), std::string_view("Destruction")}) {
+        auto service = std::make_unique<GapAnalysisService>();
+        GapViewRequest request;
+        request.inputImage = image;
+        request.surface = surfaceConfig;
+        request.voidParams = voidParams;
+        request.sliceTargets = sliceTargets;
+        if (!StartDisplay(*service, std::move(request), image)) {
+            expect(false, "Read exit notification fixture starts a committed display.");
+            continue;
+        }
+        const auto gate = std::make_shared<ReadExitNotificationGate>();
+        service->SetWorkAvailable([gate] { gate->Notify(); });
+        const auto queue = service->GetReadQueue();
+        const auto tick = [&] { service->OnDisplayTick(image); };
+        const bool ok = gate->Verify(queue, tick, [&] {
+            if (operation == "OnDisplayTick") { tick(); return true; }
+            if (operation == "GetWorkerExited") return service->GetWorkerExited();
+            if (operation == "ClearView") return service->ClearView();
+            service.reset();
+            return true;
+        });
+        std::cout << (ok ? "PASS" : "FAIL") << " GapDisplay.ReadExitNotification." << operation << '\n';
+        expect(ok, "A blocked read exit notification must not delay the owner.");
+        if (service) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!service->ClearView() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    expect(GetDetachReturnsDuringReadExitWake(image),
+        "GapHostFeature::DetachHost must return while the read exit notification is blocked.");
     expect(GetRejectedViewLeavesWorkerIdle(image),
         "Rejected view admission cannot start analysis or accept a completion.");
 
@@ -1307,7 +1393,12 @@ public:
         }
         return true;
     }
-    bool SendWorkAvailable() override { ++workAvailable; return true; }
+    bool SendWorkAvailable() override {
+        ++workAvailable;
+        if (onWork) onWork();
+        return true;
+    }
+    std::function<void()> onWork;
     bool rejectsViews = false;
     unsigned rejectedViews = 0;
     std::atomic<unsigned> workAvailable{0};
@@ -1325,6 +1416,56 @@ public:
 private:
     std::vector<std::function<void()>> pending;
 };
+bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
+{
+    auto data = std::make_shared<TestDataPort>();
+    if (!data->SetPrimaryImage(image)) return false;
+    auto views = std::make_shared<GapRealViews>();
+    auto control = std::make_shared<GapRealControl>();
+    GapHostConfig config;
+    config.inputViews.viewIds = {"gap-real"};
+    config.defaultStart.targetViews = config.inputViews;
+    config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+    config.defaultStart.surface.absoluteIsoValue = 50;
+    config.defaultStart.surface.backgroundMean = 0;
+    config.defaultStart.surface.materialMean = 100;
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    auto feature = std::make_shared<GapHostFeature>(config);
+    HostFeatureContext context;
+    context.data = data;
+    context.views = views;
+    context.host = control;
+    if (!feature->AttachHost(context)) return false;
+
+    GapHostRequest request;
+    request.action = GapHostAction::Start;
+    request.start = config.defaultStart;
+    std::optional<GapResultStatus> completion;
+    const auto admission = feature->SendRequest(std::move(request),
+        [&](GapHostResult result) { completion = result.status; });
+    const auto tick = [&] { feature->OnHostTick(); control->Drain(); };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (admission.status == GapAdmissionStatus::Accepted && !completion &&
+        std::chrono::steady_clock::now() < deadline) {
+        tick();
+        if (!completion) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto queue = GapInternal::GetHostDiagnostics(*feature).readQueue.lock();
+    if (completion != GapResultStatus::Succeeded || !queue) {
+        feature->DetachHost();
+        return false;
+    }
+    const auto gate = std::make_shared<ReadExitNotificationGate>();
+    control->onWork = [gate] { gate->Notify(); };
+    const bool ok = gate->Verify(queue, tick, [&] { return feature->DetachHost(); });
+    const auto cleanupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!feature->DetachHost() && std::chrono::steady_clock::now() < cleanupDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::cout << (ok ? "PASS" : "FAIL") << " GapDisplay.ReadExitNotification.DetachHost\n";
+    return ok;
+}
+
 bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image)
 {
     auto data = std::make_shared<TestDataPort>();
