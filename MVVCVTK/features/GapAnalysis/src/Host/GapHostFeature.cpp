@@ -196,6 +196,7 @@ private:
     bool SetActiveViews(
         const std::vector<std::string>& viewIds) const;
     bool ClearComplete();
+    bool ClearClosingView();
     bool ClearBorrowed();
     bool GetOwnerThread() const;
     bool GetLeaseReady(const std::string& viewId) const
@@ -678,17 +679,8 @@ bool GapHostFeature::Impl::DetachHost()
         }
     }
 
-    m_isClosing=true;
     ClearComplete();
-    if (m_service) {
-        // Retain the attachment while the analysis or read lane is exiting.
-        if (!m_service->ClearView()) return false;
-    }
-    m_requestSource.reset();
-    if (!SetActiveViews({}) || !ClearResultScopes()) return false;
-    m_requestResultBinding={};m_state={};m_isRequestPending=false;
-    m_isExitPending=false;
-    if (!isInputDetached) return false;
+    if (!ClearClosingView() || !isInputDetached) return false;
 
     m_isAttached = false;
     ClearBorrowed();
@@ -706,13 +698,9 @@ bool GapHostFeature::Impl::OnHostTick()
     }
 
     if (m_isClosing) {
-        if (m_service->ClearView()) {
-            m_requestSource.reset();
-            if (SetActiveViews({}) && ClearResultScopes()) {
-                m_state={};m_requestResultBinding={};m_isRequestPending=false;
-                if (auto exit = std::move(m_exitComplete))
-                    SendComplete(exit, BuildHostResult(m_state, GapResultStatus::Failed, "Gap exit cancelled while stopping."));
-            }
+        if (ClearClosingView()) {
+            if (auto exit = std::move(m_exitComplete))
+                SendComplete(exit, BuildHostResult(m_state, GapResultStatus::Failed, "Gap exit cancelled while stopping."));
         }
         // Only the registry's Detach retry revokes Host ports and ends the attachment.
         return true;
@@ -885,7 +873,7 @@ GapInternal::HostDiagnostics GapHostFeature::Impl::GetDiagnostics() const
 {
     if (!m_isAttached || !m_service || !GetOwnerThread()) return {};
     const auto display = m_service->GetDisplayLoadState();
-    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue()};
+    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue(), m_isClosing};
 }
 
 std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
@@ -1425,6 +1413,19 @@ bool GapHostFeature::Impl::ClearComplete()
             m_state, GapResultStatus::Failed, "Gap completion was cancelled before presentation.");
     }
     (void)QueueComplete(item);
+    return true;
+}
+
+bool GapHostFeature::Impl::ClearClosingView()
+{
+    // A pending ClearView keeps the host port attached for the exit wake.
+    if (m_service && !m_service->ClearView()) return false;
+    m_requestSource.reset();
+    if (!SetActiveViews({}) || !ClearResultScopes()) return false;
+    m_requestResultBinding = {};
+    m_state = {};
+    m_isRequestPending = false;
+    m_isExitPending = false;
     return true;
 }
 

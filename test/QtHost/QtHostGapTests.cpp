@@ -939,8 +939,16 @@ int GetGapFailCount()
             && session.GetLabelMapDescriptors().empty(),
         "Primary Binding change exits the stale Gap view without deleting history") ? 0 : 1;
 
-    const bool isFirstDetached =
-        session.DetachFeature(*feature);
+    const auto detachGap = [&](const GapHostFeature& gap) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            if (session.DetachFeature(gap)) return true;
+            SendTicks(*endpoint, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    const bool isFirstDetached = detachGap(*feature);
     auto pendingFeature =
         std::make_shared<GapHostFeature>(
             GetGapConfig());
@@ -958,11 +966,7 @@ int GetGapFailCount()
                 ++detachedCallbackCount;
                 isDetachedCallbackSucceeded = result.status == GapResultStatus::Succeeded;
             }).status == GapAdmissionStatus::Accepted);
-    bool isDetached = false;
-    for (int retry=0; !isDetached && retry<2000; ++retry) {
-        isDetached=session.DetachFeature(*pendingFeature);
-        if (!isDetached) {SendTicks(*endpoint,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
-    }
+    const bool isDetached = detachGap(*pendingFeature);
     const auto detachedState = pendingFeature->GetState();
     const auto detachedDiagnostics = GapInternal::GetHostDiagnostics(*pendingFeature);
     SendTicks(*endpoint, 2);
@@ -1016,7 +1020,7 @@ int GetGapFailCount()
             && abaResult->status == GapResultStatus::Failed
             && contextProbe->m_data->GetDataGraph().commitId == abaCommit,
         "Gap in-flight result binding ABA rejects publication and completes once") ? 0 : 1;
-    failureCount += GetCaseResult(session.DetachFeature(*abaFeature), "Gap ABA fixture detaches") ? 0 : 1;
+    failureCount += GetCaseResult(detachGap(*abaFeature), "Gap ABA fixture detaches") ? 0 : 1;
     failureCount += GetCaseResult(GetGapCrossSessionAttachProtection(),
         "A/B session conflict keeps the first mount and rejects the second") ? 0 : 1;
     return failureCount;

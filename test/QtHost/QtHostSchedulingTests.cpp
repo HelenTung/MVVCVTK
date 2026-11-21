@@ -8,6 +8,8 @@
 #if defined(MVVCVTK_TEST_GAP)
 #include "Host/GapHostFeature.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "FeatureSupport/ReadTaskQueue.h"
+#include "../../MVVCVTK/features/GapAnalysis/src/Host/GapHostDiagnostics.h"
 #endif
 #if defined(MVVCVTK_TEST_CROP)
 #include "Host/CropHostFeature.h"
@@ -38,10 +40,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -173,6 +179,172 @@ void DumpSchedulingState(
         std::cerr << "  session=<expired>\n";
     }
 }
+
+#if defined(MVVCVTK_TEST_GAP)
+GapHostConfig GetSchedulingGapConfig()
+{
+    GapHostConfig config;
+    config.defaultStart.targetViews.viewIds = {"a"};
+    config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+    config.defaultStart.surface.absoluteIsoValue = 50.0;
+    config.defaultStart.surface.backgroundMean = 0.0f;
+    config.defaultStart.surface.materialMean = 100.0f;
+    config.inputViews.viewIds = {"a"};
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    return config;
+}
+
+class GapOwnerTasks final {
+public:
+    void Post(std::function<void()> task)
+    {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_tasks.push_back(std::move(task));
+        }
+        m_ready.notify_one();
+    }
+
+    bool RunUntil(const std::function<bool()>& done)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done() && std::chrono::steady_clock::now() < deadline) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if (!m_ready.wait_until(lock, deadline, [&] { return !m_tasks.empty(); })) break;
+                task = std::move(m_tasks.front());
+                m_tasks.pop_front();
+            }
+            task();
+        }
+        return done();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_ready;
+    std::deque<std::function<void()>> m_tasks;
+};
+
+bool TestGapHostDrivenExit(bool stopSession)
+{
+    struct State {
+        std::weak_ptr<VtkAppHostSession> session;
+        std::shared_ptr<GapHostFeature> gap = std::make_shared<GapHostFeature>(GetSchedulingGapConfig());
+        bool loaded = false;
+        bool published = false;
+        bool nativeExitHeld = false;
+        bool retryDetach = false;
+        bool detached = false;
+    };
+    struct ExitGate {
+        unsigned workerNotices = 0;
+        std::promise<void> consumedFirst, release;
+        std::future<void> firstConsumed = consumedFirst.get_future();
+        std::future<void> released = release.get_future();
+    };
+    static thread_local ExitGate* notifyingWorker = nullptr;
+
+    auto state = std::make_shared<State>();
+    auto gate = std::make_shared<ExitGate>();
+    auto tasks = std::make_shared<GapOwnerTasks>();
+    const auto post = [weak = std::weak_ptr<GapOwnerTasks>(tasks)](std::function<void()> work) {
+        const auto owner = weak.lock();
+        if (!owner) return false;
+        owner->Post(std::move(work));
+        return true;
+    };
+    HostSessionConfig config;
+    config.driveMode = HostDriveMode::HostDriven;
+    HostRenderViewConfig view;
+    view.id = "a";
+    view.role = HostRenderViewRole::Primary3D;
+    config.renderViews.push_back(std::move(view));
+    config.sendOwnerTask = post;
+    config.onWorkAvailable = [post, gate, weak = std::weak_ptr<State>(state)] {
+        post([weak] {
+            const auto current = weak.lock();
+            const auto session = current ? current->session.lock() : nullptr;
+            if (!session) return;
+            HostInternal::UpdateFrame(*session);
+            if (current->retryDetach && !current->detached)
+                current->detached = session->DetachFeature(*current->gap);
+        });
+        if (notifyingWorker != gate.get()) return;
+        if (++gate->workerNotices == 1) {
+            // Let the owner consume this notification so the next one is
+            // admitted by the real HostWorkSignal coalescing gate.
+            post([gate] { gate->consumedFirst.set_value(); });
+            (void)gate->firstConsumed.wait_for(std::chrono::seconds(5));
+        } else if (gate->workerNotices == 2) {
+            // The final notification is queued, while the worker is still
+            // executing it and cannot yet signal its native handle.
+            post([weak] { if (const auto current = weak.lock()) current->nativeExitHeld = true; });
+            (void)gate->released.wait_for(std::chrono::seconds(15));
+        }
+    };
+    auto session = std::make_shared<VtkAppHostSession>(std::move(config));
+    state->session = session;
+    if (!Check(session->BuildSession() && session->AttachFeature(state->gap), "Gap exit host fixture")) return false;
+    HostReloadRequest reload;
+    reload.geometry.dimensions = {5, 5, 5};
+    reload.geometry.spacing = {1.0f, 1.0f, 1.0f};
+    reload.metadata.identity.datasetId = "gap-host-driven-exit";
+    reload.metadata.source.uri = "memory://gap-host-driven-exit";
+    reload.voxels.assign(125, 100.0f);
+    if (!Check(session->SendRequest(std::move(reload), [state](HostResult result) {
+            state->loaded = result.isSucceeded;
+        }).status == HostAdmissionStatus::Accepted && tasks->RunUntil([&] { return state->loaded; }),
+        "Gap exit input loaded from owner events")) return false;
+
+    GapHostRequest start;
+    start.action = GapHostAction::Start;
+    start.start = GetSchedulingGapConfig().defaultStart;
+    if (!Check(state->gap->SendRequest(std::move(start), [state](GapHostResult result) {
+            state->published = result.status == GapResultStatus::Succeeded
+                || result.status == GapResultStatus::SucceededWithDisplayFailure;
+        }).status == GapAdmissionStatus::Accepted && tasks->RunUntil([&] { return state->published; }),
+        "Gap exit display committed from owner events")) return false;
+
+    const auto reads = GapInternal::GetHostDiagnostics(*state->gap).readQueue.lock();
+    if (!Check(bool(reads), "Gap exit read lane available")) return false;
+    const auto job = reads->Submit([gate](const auto&) {
+        notifyingWorker = gate.get();
+    }, true);
+    reads->SendPending();
+    const bool held = job && tasks->RunUntil([&] { return state->nativeExitHeld; });
+    bool pending = false;
+    if (held) {
+        const bool completed = stopSession ? session->Stop() : session->DetachFeature(*state->gap);
+        const auto isClosing = [&] { return GapInternal::GetHostDiagnostics(*state->gap).isClosing; };
+        pending = !completed && tasks->RunUntil(isClosing);
+        {
+            const std::lock_guard<std::mutex> lock(reads->mutex);
+            pending = pending && !reads->GetHasPendingLocked();
+        }
+        // Consume any tasks already posted while the worker still cannot exit.
+        // The action after release can be driven only by a new owner task.
+        auto batchDrained = std::make_shared<bool>(false);
+        tasks->Post([batchDrained] { *batchDrained = true; });
+        pending = tasks->RunUntil([&] { return *batchDrained; }) && pending;
+        state->retryDetach = !stopSession;
+    }
+    gate->release.set_value();
+    const auto done = [&] { return stopSession ? session->GetIsStopped() : state->detached; };
+    const bool closedByWake = pending && tasks->RunUntil(done);
+    const bool completed = closedByWake && !GapInternal::GetHostDiagnostics(*state->gap).isClosing;
+    if (!session->GetIsStopped() && !session->Stop())
+        (void)tasks->RunUntil([&] { return session->GetIsStopped(); });
+    if (!completed)
+        std::cerr << "Gap exit: held=" << held << " pending=" << pending
+                  << " closedByWake=" << closedByWake << '\n';
+    std::cout << (completed ? "PASS" : "FAIL") << " Gap.HostDrivenWorkerExit."
+              << (stopSession ? "Stop" : "DetachFeature") << '\n';
+    return completed;
+}
+#endif
 
 bool TestScheduling()
 {
@@ -406,15 +578,7 @@ bool TestScheduling()
         "Qt resize wakes update");
 
 #if defined(MVVCVTK_TEST_GAP)
-    GapHostConfig gapConfig;
-    gapConfig.defaultStart.targetViews.viewIds = {"a"};
-    gapConfig.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
-    gapConfig.defaultStart.surface.absoluteIsoValue = 50.0;
-    gapConfig.defaultStart.surface.backgroundMean = 0.0f;
-    gapConfig.defaultStart.surface.materialMean = 100.0f;
-    gapConfig.inputViews.viewIds = {"a"};
-    gapConfig.keys.switchOverlay.keyCode = 'j';
-    gapConfig.keys.exit.keySym = "Escape";
+    const auto gapConfig = GetSchedulingGapConfig();
     auto gap = std::make_shared<GapHostFeature>(gapConfig);
     int gapCompletions = 0;
     int gapCallbacks = 0;
@@ -436,7 +600,11 @@ bool TestScheduling()
         for(const auto& operation:FeatureInternal::GetOperationStates(gap.get()))
             std::cerr<<"Gap operation status="<<int(operation.status)<<", revision="<<operation.stateRevision<<'\n';
     }
-    valid &= Check(session->DetachFeature(*gap), "Gap detach");
+    bool gapDetached = false;
+    valid &= Check(Wait([&] {
+        if (!gapDetached) gapDetached = session->DetachFeature(*gap);
+        return gapDetached;
+    }), "Gap detach");
 #endif
 #if defined(MVVCVTK_TEST_PART)
     auto part = std::make_shared<PartSegmentationHostFeature>();
@@ -687,7 +855,11 @@ static int Run(int argc, char* argv[])
 {
     QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
     QApplication app(argc, argv);
-    const bool valid = TestScheduling();
+    bool valid = TestScheduling();
+#if defined(MVVCVTK_TEST_GAP)
+    valid &= TestGapHostDrivenExit(false);
+    valid &= TestGapHostDrivenExit(true);
+#endif
     std::cout << (valid ? "PASS" : "FAIL") << ": Qt HostDriven scheduling\n";
     return valid ? 0 : 1;
 }

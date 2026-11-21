@@ -218,6 +218,7 @@ foreach(feature_spec IN ITEMS "GAP;GapAnalysis" "CROP;OrthogonalCrop" "PART;Part
 endforeach()
 
 if(MVVCVTK_BUILD_GAP_ANALYSIS)
+    target_link_libraries(mvvcvtk_qt_host_scheduling_tests PRIVATE MVVCVTKInternal::FeatureSupport)
     add_executable(
         mvvcvtk_qt_gap_smoke
         QtHostGapSmoke.cpp

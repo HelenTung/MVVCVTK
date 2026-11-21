@@ -87,16 +87,28 @@ vtkStandardNewMacro(KernelOwnedIntArray);
 
 // The wait callback only submits work. Retirement drains that bounded handoff;
 // the independently owned work can still be inside the host notification.
-class ReadExitWait final {
+class WorkerExitWait final {
 public:
-    explicit ReadExitWait(std::shared_ptr<FeatureInternal::ReadTaskQueue> reads)
-        : m_context(std::make_unique<QueueOwner>(std::move(reads))) {}
+    explicit WorkerExitWait(std::shared_ptr<FeatureInternal::ReadTaskQueue> reads,
+        std::function<void()> onClosingExit = {})
+        : m_state(std::make_shared<Notification>(std::move(reads), std::move(onClosingExit)))
+        , m_context(std::make_unique<NotificationOwner>(m_state)) {}
+
+    bool GetIsClosingWake() const noexcept { return bool(m_state->onClosingExit); }
 
     bool Arm(HANDLE worker)
     {
         m_notification = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
-            const std::unique_ptr<QueueOwner> reads(static_cast<QueueOwner*>(context));
-            (*reads)->SendPendingIfNeeded();
+            const std::unique_ptr<NotificationOwner> owner(static_cast<NotificationOwner*>(context));
+            const auto& state = **owner;
+            if (!state.onClosingExit) {
+                state.reads->SendPendingIfNeeded();
+                return;
+            }
+            try {
+                if (!state.reads->GetIsStopping() && !state.isRetired.load())
+                    state.onClosingExit();
+            } catch (...) {}
         }, m_context.get(), nullptr);
         if (!m_notification) return false;
 
@@ -104,15 +116,16 @@ public:
         if (!DuplicateHandle(process, worker, process, &m_handle, SYNCHRONIZE, FALSE, 0))
             return false;
         m_wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
-            static_cast<ReadExitWait*>(context)->Dispatch();
+            static_cast<WorkerExitWait*>(context)->Dispatch();
         }, this, nullptr);
         if (!m_wait) return false;
         SetThreadpoolWait(m_wait, m_handle, nullptr);
         return true;
     }
 
-    ~ReadExitWait()
+    ~WorkerExitWait()
     {
+        m_state->isRetired.store(true);
         if (m_wait) {
             SetThreadpoolWait(m_wait, nullptr, nullptr);
             WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
@@ -120,15 +133,24 @@ public:
         }
         if (m_handle) CloseHandle(m_handle);
         if (m_notification) {
-            // If retirement cancelled the wait before dispatch, replay its wake
-            // asynchronously. The queue checks pending/stopped state at delivery.
-            Dispatch();
+            // Collecting the worker settles its closing wake. Read work can
+            // still be pending, so keep its existing asynchronous replay.
+            if (!GetIsClosingWake()) Dispatch();
             CloseThreadpoolWork(m_notification);
         }
     }
 
 private:
-    using QueueOwner = std::shared_ptr<FeatureInternal::ReadTaskQueue>;
+    struct Notification {
+        Notification(std::shared_ptr<FeatureInternal::ReadTaskQueue> queue,
+            std::function<void()> notify)
+            : reads(std::move(queue)), onClosingExit(std::move(notify)) {}
+
+        const std::shared_ptr<FeatureInternal::ReadTaskQueue> reads;
+        const std::function<void()> onClosingExit;
+        std::atomic<bool> isRetired{false};
+    };
+    using NotificationOwner = std::shared_ptr<Notification>;
 
     void Dispatch() noexcept
     {
@@ -138,7 +160,8 @@ private:
         SubmitThreadpoolWork(m_notification);
     }
 
-    std::unique_ptr<QueueOwner> m_context;
+    const NotificationOwner m_state;
+    std::unique_ptr<NotificationOwner> m_context;
     HANDLE m_handle = nullptr;
     PTP_WAIT m_wait = nullptr;
     PTP_WORK m_notification = nullptr;
@@ -186,7 +209,7 @@ public:
     { return GetViewThread() && m_displayData ? m_displayData->params : GapDisplayParams{}; }
     bool ExitView();
     bool ClearView();
-    bool GetWorkerExited();
+    bool GetWorkerExited(bool wakeClosingOwner = false);
     bool GetViewOn() const;
     bool GetDisplayTickNeeded() const;
     void PumpReads();
@@ -347,7 +370,7 @@ private:
     static std::shared_ptr<const RecordTablePayload> CreateStatisticsTable(
         const GapStatistics&);
     void StopWorker();
-    bool JoinExitedWorker(std::unique_ptr<ReadExitWait>& retiredWake);
+    bool JoinExitedWorker(std::unique_ptr<WorkerExitWait>& retiredWake);
     void SetAnalysisState(GapAnalysisState state);
 
     bool SetOverlayOff() noexcept;
@@ -398,7 +421,7 @@ private:
     std::thread m_workerThread;
     const std::shared_ptr<FeatureInternal::ReadTaskQueue> m_reads=std::make_shared<FeatureInternal::ReadTaskQueue>();
     std::atomic<bool> m_isReading{false};
-    std::unique_ptr<ReadExitWait> m_readExitWake;
+    std::unique_ptr<WorkerExitWait> m_workerExitWake;
     // stopMutex 只线性化取消与终态发布；算法内部仍通过原子值协作式观察。
     mutable std::mutex m_stopMutex;
     // 取消请求轴：StopAsync 置位，下一次被接受的 StartAsync 清零。
@@ -878,7 +901,7 @@ void GapAnalysisService::Impl::SetVoid(const GapVoidParams& params) {
 }
 
 bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> onComplete) {
-    std::unique_ptr<ReadExitWait> retiredWake;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     // 1. workerMutex 串行化线程对象接管；Running 请求不替换当前任务或 callback。
     std::lock_guard<std::mutex> workerLock(m_workerMutex);
     if (GetAnalysisState() == GapAnalysisState::Running) {
@@ -1111,7 +1134,7 @@ bool GapAnalysisService::Impl::StartView(
     }
 
     GapAnalysisResult retiredResult;
-    std::unique_ptr<ReadExitWait> retiredWake;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     {
         std::lock_guard<std::mutex> workerLock(m_workerMutex);
         if (GetAnalysisState() == GapAnalysisState::Running
@@ -1347,7 +1370,7 @@ bool GapAnalysisService::Impl::ClearView()
     }
 
     StopAsync();
-    if (!GetWorkerExited()) return false;
+    if (!GetWorkerExited(true)) return false;
     SetOverlayOff();
     m_viewCallback = nullptr;
     {
@@ -1722,49 +1745,60 @@ void GapAnalysisService::Impl::StartWorker(
 }
 void GapAnalysisService::Impl::StopWorker()
 {
-    std::unique_ptr<ReadExitWait> retiredWake;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     std::thread worker;
     {
         const std::lock_guard<std::mutex> lock(m_workerMutex);
-        retiredWake = std::move(m_readExitWake);
+        retiredWake = std::move(m_workerExitWake);
         worker = std::move(m_workerThread);
     }
     if (worker.joinable()) worker.join();
 }
 
-bool GapAnalysisService::Impl::JoinExitedWorker(std::unique_ptr<ReadExitWait>& retiredWake)
+bool GapAnalysisService::Impl::JoinExitedWorker(std::unique_ptr<WorkerExitWait>& retiredWake)
 {
     if (!m_workerThread.joinable()) return true;
     // Terminal result publication and work notification precede thread exit.
     if (WaitForSingleObject(m_workerThread.native_handle(), 0) != WAIT_OBJECT_0)
         return false;
-    retiredWake = std::move(m_readExitWake);
+    retiredWake = std::move(m_workerExitWake);
     m_workerThread.join();
     return true;
 }
 
-bool GapAnalysisService::Impl::GetWorkerExited()
+bool GapAnalysisService::Impl::GetWorkerExited(bool wakeClosingOwner)
 {
-    std::unique_ptr<ReadExitWait> retiredWake;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     const std::lock_guard<std::mutex> lock(m_workerMutex);
-    return JoinExitedWorker(retiredWake);
+    if (JoinExitedWorker(retiredWake)) return true;
+    if (wakeClosingOwner && onWorkAvailable
+        && (!m_workerExitWake || !m_workerExitWake->GetIsClosingWake())) {
+        // Cancellation empties the read queue, but the closing owner still
+        // needs a notification after the native thread has actually exited.
+        auto closingWake = std::make_unique<WorkerExitWait>(m_reads, onWorkAvailable);
+        if (closingWake->Arm(m_workerThread.native_handle())) {
+            retiredWake = std::move(m_workerExitWake);
+            m_workerExitWake = std::move(closingWake);
+        }
+    }
+    return false;
 }
 
 void GapAnalysisService::Impl::PumpReads()
 {
     // 与检测复用同一个线程槽；检测优先，读取最多保留八个在途批次。
     if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending||m_isStopping.load())return;
-    std::unique_ptr<ReadExitWait> retiredWake;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     std::unique_lock<std::mutex> workerLock(m_workerMutex);
     if(m_isReading.load(std::memory_order_acquire))return;
     {const std::lock_guard<std::mutex> lock(m_reads->mutex);if(!m_reads->GetHasPendingLocked())return;}
     if (!JoinExitedWorker(retiredWake)) {
         // The in-thread notification can be consumed before the native handle is signaled.
         // Arm one notification on actual thread exit, even for hosts without periodic frames.
-        if (m_readExitWake) return;
-        retiredWake = std::make_unique<ReadExitWait>(m_reads);
+        if (m_workerExitWake) return;
+        retiredWake = std::make_unique<WorkerExitWait>(m_reads);
         if (retiredWake->Arm(m_workerThread.native_handle())) {
-            m_readExitWake = std::move(retiredWake);
+            m_workerExitWake = std::move(retiredWake);
         }
         return;
     }
