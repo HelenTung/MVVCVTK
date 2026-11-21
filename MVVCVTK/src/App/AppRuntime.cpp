@@ -11,9 +11,9 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <iostream>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <vector>
 
 namespace {
@@ -909,8 +909,6 @@ bool AppRuntime::DetachRenderEffect(const RenderEffect* effect)
 
 void AppRuntime::ClearStrategies()
 {
-    const bool stopping = !m_isAccepting.load() && (m_currentStrategy || !m_overlays.empty());
-    const auto started = std::chrono::steady_clock::now();
     // 当前 Strategy 从 renderer/effect 摘除后直接释放；每次重建使用全新候选，
     // 不再缓存带可变 VTK 状态的对象。
     if (m_currentStrategy && m_renderer) {
@@ -929,14 +927,7 @@ void AppRuntime::ClearStrategies()
     m_renderNeededProductRevision = 0;
     m_currentMode.reset();
 
-    const auto detached = std::chrono::steady_clock::now();
     ClearOverlays();
-    if (stopping) {
-        std::clog << "[AppRuntime] stop strategyUs="
-            << std::chrono::duration_cast<std::chrono::microseconds>(detached - started).count()
-            << " overlaysUs=" << std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - detached).count() << '\n';
-    }
 }
 
 bool AppRuntime::SetRenderContext(
@@ -4188,9 +4179,7 @@ bool AppRuntime::SetStrategyState()
     bool isVisualSet = true;
     try {
         if (strategyFlags != UpdateFlags::None) {
-            const auto started = std::chrono::steady_clock::now();
             params = GetRenderParams(strategyFlags);
-            const auto resolved = std::chrono::steady_clock::now();
             isVisualSet = m_currentStrategy->SetVisualState(
                 params, strategyFlags);
             if (isVisualSet
@@ -4203,13 +4192,6 @@ bool AppRuntime::SetStrategyState()
                 for (auto& overlay : m_overlays) {
                     overlay->SetOverlayState(overlayState);
                 }
-            }
-            if ((strategyFlags & UpdateFlags::Transform) != UpdateFlags::None) {
-                std::clog << "[AppRuntime] modelTransform paramsUs="
-                    << std::chrono::duration_cast<std::chrono::microseconds>(resolved - started).count()
-                    << " strategyAndOverlayUs=" << std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - resolved).count()
-                    << " accepted=" << isVisualSet << '\n';
             }
             // 等值面阈值更新后若相机仍停在退化尺度（历史空面适配），用体数据
             // 范围恢复；正常缩放不会触发。避免后到的 ISO 变化继续留下黑屏。

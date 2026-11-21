@@ -41,6 +41,8 @@ struct ReadTaskConfig final {
     std::optional<std::chrono::nanoseconds> preparationTime;
     // 只供私有确定性回归替换时钟，须线程安全；正式任务使用 steady_clock。
     std::function<std::chrono::steady_clock::time_point()> getNow;
+    // 所属线程在成功、失败或取消释放读槽后调用，先于终态发布。仅用于清理本地状态。
+    std::function<void()> onFinished;
 };
 struct ReadTaskContext final {
     ReportCheckpoint checkpoint;

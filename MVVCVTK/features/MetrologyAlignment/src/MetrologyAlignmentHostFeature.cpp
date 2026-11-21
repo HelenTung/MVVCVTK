@@ -22,7 +22,6 @@
 #include <vtkPolyData.h>
 #include <atomic>
 #include <limits>
-#include <iostream>
 #include <filesystem>
 #include <set>
 #include <stdexcept>
@@ -445,12 +444,10 @@ class MetrologyAlignmentHostFeature::Impl final {
                                 task->candidate.diagnostics.status = task->deviationData.status;
                                 task->candidate.diagnostics.message = task->deviationData.message;
                                 if (task->deviationData.status == AlignmentStatus::FullyDetermined) {
-                                    const auto begin = std::chrono::steady_clock::now();
                                     // The context owns request metadata; use the same cancellation token as evaluation.
                                     task->deviationContext->work.cancelled = task->work.cancelled;
                                     if (!AlignmentDeviationDataStore::ValidateFieldData(*task->deviationContext, task->deviationData))
                                         task->candidate.diagnostics.status = AlignmentStatus::InternalError;
-                                    task->fieldValidation = std::chrono::steady_clock::now() - begin;
                                 }
                             } else if (task->referenceRequest) {
                                 task->referenceData = AlignmentReferenceLoader::Load(*task->referenceRequest, task->work);
@@ -686,14 +683,8 @@ class MetrologyAlignmentHostFeature::Impl final {
             if (result.status==AlignmentStatus::FullyDetermined) SetInspection(*task,result);
         }
         else if (task->deviationContext) {
-            if (result.status == AlignmentStatus::FullyDetermined) {
-                const auto begin = std::chrono::steady_clock::now();
+            if (result.status == AlignmentStatus::FullyDetermined)
                 SetDeviation(*task, result);
-                std::clog << "[AlignmentTiming] evaluateSurface request=" << task->id
-                    << " fieldValidationUs=" << std::chrono::duration_cast<std::chrono::microseconds>(task->fieldValidation).count()
-                    << " ownerPublishUs=" << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count()
-                    << " status=" << static_cast<int>(result.status) << '\n';
-            }
         }
         else if (task->referenceRequest) {
             if (result.status == AlignmentStatus::FullyDetermined)
@@ -791,7 +782,6 @@ class MetrologyAlignmentHostFeature::Impl final {
         AlignmentReferenceData referenceData;
         std::optional<AlignmentDeviationDataStore::Context> deviationContext;
         AlignmentDeviationData deviationData;
-        std::chrono::steady_clock::duration fieldValidation{};
         std::optional<AlignmentInspectionData::Context> inspectionContext;
         InspectionData inspectionData;
         std::optional<AlignmentVoxelVolumeData::Context> volumeContext;

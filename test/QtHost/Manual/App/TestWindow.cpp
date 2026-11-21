@@ -19148,9 +19148,9 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
                 && std::abs(currentSize->text().toDouble() - 2. * std::hypot(matrix[0].toDouble(),
                     matrix[4].toDouble(), matrix[8].toDouble())) < 1e-4;
         }, 10000);
-        const auto draggedHead = state()["appliedHead"];
+        const auto draggedHead = state().value("appliedHead");
         pump(800);
-        const bool stable = state()["appliedHead"] == draggedHead && !isCropDebounceActive(page);
+        const bool stable = state().value("appliedHead") == draggedHead && !isCropDebounceActive(page);
         size = findSize();
         if (!size) {
             check(false, "close-visible-page-debounce-field-after-drag");

@@ -539,17 +539,9 @@ bool VtkAppHostSession::Impl::BuildSession()
             return status;
         };
         frameCallbacks.setCommit = [this](const std::uint64_t epoch) {
-            const auto started = std::chrono::steady_clock::now();
             if (!core.sharedState->SetTransformFrameCommit())
                 throw std::runtime_error("Model transform input changed before frame commit");
-            const auto committed = std::chrono::steady_clock::now();
             renderViews.SetFrameCommit(epoch);
-            if (core.sharedState->HasTransformRefreshPending()) {
-                std::clog << "[Host] modelTransform epoch=" << epoch
-                    << " barrierUs=" << std::chrono::duration_cast<std::chrono::microseconds>(committed - started).count()
-                    << " viewCommitUs=" << std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - committed).count() << '\n';
-            }
             // 同上：host-driven 显式排下一帧消费刷新；非 host-driven 由既有 Timer 驱动。
             if (core.sharedState->HasTransformRefreshPending()
                 && core.isHostDriven && workSignal)
@@ -1276,14 +1268,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
     }
     stopControl.SetState(HostInternal::StopState::Stopping);
     try {
-        auto checkpoint = std::chrono::steady_clock::now();
-        const auto timing = [&](const char* phase, bool ready) {
-            const auto now = std::chrono::steady_clock::now();
-            std::clog << "[Host] stop phase=" << phase
-                << " us=" << std::chrono::duration_cast<std::chrono::microseconds>(now - checkpoint).count()
-                << " ready=" << ready << '\n';
-            checkpoint = now;
-        };
         (void)RenderFrameLifetime::PollAll();
         // P0 首先关闭普通 frame admission 与输入 gate；清理失败时保持
         // StopPending，但不再恢复可交互状态。
@@ -1296,7 +1280,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         // No new frames may submit uploads. Drain providers before retiring
         // strategies or asking Features to release their source leases.
         StopSharedUploadContexts();
-        timing("input-and-uploads", true);
         if (!renderViews.SetDataTasksStopping()) {
             stopControl.SetState(HostInternal::StopState::StopPending);
             return false;
@@ -1315,7 +1298,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::now() + std::chrono::seconds(2);
         const bool render_tasksStopped = renderViews.StopRenderTasks(taskDeadline);
-        timing("render-tasks", render_tasksStopped);
         if (!render_tasksStopped) {
             SendDiagnostic("[Host] Stop pending at render tasks.");
             stopControl.SetState(HostInternal::StopState::StopPending);
@@ -1328,7 +1310,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         const bool areFeaturesDetached = DetachFeatures();
         const bool areRoisReleased = !core.sharedDataMgr
             || RoiService::ReleaseTransientScopes(*core.sharedDataMgr, roiReleasingScopes);
-        timing("feature-and-roi", areFeaturesDetached && areRoisReleased);
         if (!areFeaturesDetached || !areRoisReleased) {
             SendDiagnostic("[Host] Stop pending at data tasks / feature detach.");
             stopControl.SetState(HostInternal::StopState::StopPending);
@@ -1339,7 +1320,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
             return false;
         }
         const bool render_leaseStopped = renderViews.StopLease();
-        timing("render-lease", render_leaseStopped);
         if (!render_leaseStopped) {
             SendDiagnostic("[Host] Stop pending at render view lease.");
             stopControl.SetState(HostInternal::StopState::StopPending);
@@ -1378,7 +1358,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         isStarted = false;
         ownerThread = {};
         stopControl.SetState(HostInternal::StopState::Stopped);
-        timing("release", true);
         return true;
     }
     catch (...) {

@@ -188,7 +188,7 @@ class MeshBuilder final {
     }
   private:
     void CheckBytes(std::size_t extra) const {
-        constexpr std::size_t limit = std::size_t{2} * 1024 * 1024 * 1024;
+        const auto limit = std::numeric_limits<std::size_t>::max();
         std::size_t used = readBytes;
         if (used > limit) throw std::length_error("STL input buffer size accounting overflows.");
         for (const auto count : {m_vertices.capacity(), m_triangles.capacity(), m_slots.capacity()}) {

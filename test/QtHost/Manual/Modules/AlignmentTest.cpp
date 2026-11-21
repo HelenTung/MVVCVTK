@@ -45,6 +45,9 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
                 throw std::invalid_argument("已生成表面不属于选定源修订");
             const auto path = GetText(p, "filePath");
             if (QFileInfo(path).suffix().compare("stl", Qt::CaseInsensitive) == 0) {
+                if (panel->property("readTasksBusy").toBool())
+                    throw std::runtime_error("请等待当前读取任务完成或取消后重试");
+                state->referenceReadRequest = 0;
                 const auto frame = dataSource->GetMeshCoordinateFrame(mesh);
                 const auto spacing = *std::min_element(descriptor->spacing.begin(), descriptor->spacing.end());
                 const QString targetFrame = "nominal-frame";
@@ -68,6 +71,8 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
                             const auto metadata = feature->GetReference(result.referenceMesh);
                             if (!metadata) throw std::runtime_error("STL 参考元数据不可读");
                             auto prepared = std::make_shared<std::optional<ReferenceInput>>();
+                            ReadTaskConfig config;
+                            config.onFinished = [state] { state->referenceReadRequest = 0; };
                             owner->StartReadTask(id, "ReferencePublished",
                                 [prepared, work = dataSource->CreateMeshReferenceTask(source, mesh,
                                     result.referenceMesh, targetFrame, spacing), metadata = *metadata](const ReadTaskContext& context) {
@@ -98,7 +103,7 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
                                     state->reference = std::move(**prepared);
                                     state->recipe = {}; state->result = {}; state->savedParameters = {};
                                     state->startParameters = {}; state->isReviewed = false;
-                                });
+                                }, std::move(config));
                             state->referenceReadRequest = result.requestId;
                         } catch (const std::exception& error) {
                             owner->SetComplete(id, "Failed", {{"message", QString::fromUtf8(error.what())}});

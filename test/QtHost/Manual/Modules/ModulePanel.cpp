@@ -388,7 +388,9 @@ void ModulePanel::StartReadTask(std::uint64_t id, QString status,
             {"timeoutMs",QString::number(config.timeout.count())}};
         // timer 的信号回调仍在执行，延迟销毁 QObject。
         task.timer->stop();task.timer->deleteLater();task.timer=nullptr;m_readTasks.erase(found);
-        setProperty("readTasksBusy",!m_readTasks.empty());m_context.records.SetReadTaskTimings(id,measured);
+        setProperty("readTasksBusy",!m_readTasks.empty());
+        if (config.onFinished) config.onFinished();
+        m_context.records.SetReadTaskTimings(id,measured);
         SetComplete(id,terminal,std::move(result));
     });
     task->timer->start();m_readTasks.emplace(id,std::move(task));setProperty("readTasksBusy",true);

@@ -1,8 +1,6 @@
 #pragma once
-#include <chrono>
 #include "Host/MetrologyAlignmentHostTypes.h"
 #include "Host/FeatureModelTransformPort.h"
-#include <chrono>
 
 // 当前 Host 模型的姿态桥接；不拥有体素/网格，不更改计量结果或 active binding。
 class AlignmentModelPose final {
@@ -34,7 +32,6 @@ public:
 private:
   struct Pending {
     std::uint64_t id = 0, token = 0;
-    std::chrono::steady_clock::time_point started;
     ModelTransformSnapshot before;
     AlignmentCallback callback;
     DataRevisionRef transform;

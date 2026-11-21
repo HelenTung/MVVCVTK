@@ -2,7 +2,6 @@
 #include "AlignmentData.h"
 #include "AlignmentMath.h"
 #include "FeatureSupport/WorkLimit.h"
-#include <iostream>
 
 bool AlignmentModelPose::GetCurrent(const DataGraphSnapshot &graph) const {
   const auto result = AlignmentData::GetResult(graph, m_state.alignmentResult);
@@ -18,7 +17,6 @@ AlignmentAdmission AlignmentModelPose::Begin(const DataGraphSnapshot &graph,
     return {AlignmentAdmissionStatus::Unavailable, 0};
   if (m_pending)
     return {AlignmentAdmissionStatus::Busy, 0};
-  const auto started = std::chrono::steady_clock::now();
   const auto before = m_port->GetTransformState();
   if (!before)
     return {AlignmentAdmissionStatus::Unavailable, 0};
@@ -61,7 +59,6 @@ AlignmentAdmission AlignmentModelPose::Begin(const DataGraphSnapshot &graph,
   next.isPending = true;
   Pending pending;
   pending.id = id;
-  pending.started = started;
   pending.before = *before;
   pending.transform = result->record.transform;
 
@@ -132,11 +129,6 @@ AlignmentModelPose::Tick(const DataGraphSnapshot &graph) {
   value.transform = pending.transform;
   value.status = status;
   value.isModelPoseApplied = committed && current;
-  std::clog << "[AlignmentTiming] modelPose request=" << pending.id
-            << " admissionToFrameTerminalUs="
-            << std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - pending.started).count()
-            << " status=" << static_cast<int>(status) << '\n';
   return Completion{std::move(pending.callback), std::move(value)};
 }
 AlignmentModelPoseState
