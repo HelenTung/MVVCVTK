@@ -809,7 +809,9 @@ GapAdmission GapHostFeature::Impl::SendRequest(
     case GapHostAction::Evaluate:
         if (!request.start) return {};
         if (request.action==GapHostAction::Evaluate) request.start->isEvaluationOnly=true;
-        if (m_isRequestPending || m_isExitPending) return {GapAdmissionStatus::Busy, 0};
+        // The shared lane may still be serving the previous result's display reads.
+        if (m_isRequestPending || m_isExitPending || !m_service->GetWorkerExited())
+            return {GapAdmissionStatus::Busy, 0};
         {
             const auto parent=request.start->parentResult.value_or(m_state.resultSet);
             const auto inherited=request.action==GapHostAction::Evaluate ? GetDisplay(parent):std::nullopt;

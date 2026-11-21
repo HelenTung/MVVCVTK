@@ -5,6 +5,9 @@
 #include "Support/PrototypeLayout.h"
 #include "DatasetSessionManager.h"
 #include "Host/RoiEditingHostFeature.h"
+#ifdef MANUAL_GAP
+#include "Host/GapHostTypes.h"
+#endif
 #if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
 #include "../../../../MVVCVTK/features/RoiEditing/src/RoiSparseProjectionView.h"
 #include "SurfaceBench.h"
@@ -21093,9 +21096,21 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 || std::abs(ratio->text().toDouble() - expected / 14418.0) >= 1e-9
                 || !withinTolerance(displayedIso(), expected))
                 return fail("R2B-P1-01-form-and-marker");
-            const auto first = nextRecord();
-            if (!click(start)) return fail("R2B-P1-01-start");
-            const auto record = terminal(first, "Gap", "Start");
+            QElapsedTimer admissionDeadline;
+            admissionDeadline.start();
+            QJsonObject record;
+            for (;;) {
+                const auto first = nextRecord();
+                if (!click(start)) return fail("R2B-P1-01-start");
+                record = terminal(first, "Gap", "Start");
+                const auto admission = record["admission"].toObject();
+                if (record["status"] != "Rejected"
+                    || admission["status"].toInt(-1) != static_cast<int>(GapAdmissionStatus::Busy)
+                    || admissionDeadline.elapsed() >= 5000)
+                    break;
+                // The previous display read owns the shared worker until native exit.
+                F1F8Pump(100);
+            }
             const auto result = record["result"].toObject();
             if ((record["status"] != "Succeeded" && record["status"] != "SucceededWithDisplayFailure")
                 || result["source"] != GetRefText(masked) || result["resultSet"].toString().isEmpty()
