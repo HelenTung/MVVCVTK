@@ -681,10 +681,8 @@ bool GapHostFeature::Impl::DetachHost()
     m_isClosing=true;
     ClearComplete();
     if (m_service) {
-        m_service->StopAsync();
-        // DefX has no in-call cancellation. Retain the Feature and retry instead of blocking owner join.
-        if (m_service->GetAnalysisState()==GapAnalysisState::Running) return false;
-        m_service->ClearView();
+        // Retain the attachment while the analysis or read lane is exiting.
+        if (!m_service->ClearView()) return false;
     }
     m_requestSource.reset();
     if (!SetActiveViews({}) || !ClearResultScopes()) return false;
@@ -708,9 +706,8 @@ bool GapHostFeature::Impl::OnHostTick()
     }
 
     if (m_isClosing) {
-        m_service->StopAsync();
-        if (m_service->GetAnalysisState()!=GapAnalysisState::Running) {
-            m_service->ClearView();m_requestSource.reset();
+        if (m_service->ClearView()) {
+            m_requestSource.reset();
             if (SetActiveViews({}) && ClearResultScopes()) {
                 m_state={};m_requestResultBinding={};m_isRequestPending=false;
                 if (auto exit = std::move(m_exitComplete))
@@ -729,6 +726,10 @@ bool GapHostFeature::Impl::OnHostTick()
 
     if (m_isRequestPending) {
         const auto analysisState = m_service->GetAnalysisState();
+        if (analysisState != GapAnalysisState::Running && !m_service->GetWorkerExited()) {
+            if (m_host) (void)m_host->SendWorkAvailable();
+            return true;
+        }
         if (analysisState == GapAnalysisState::Succeeded) {
             GapAnalysisResult candidate;
             if (m_service->GetCompletedResult(candidate)) {
@@ -911,25 +912,12 @@ bool GapHostFeature::Impl::StartView(
     auto completeItem =
         std::make_shared<CompleteItem>();
     completeItem->onComplete = std::move(onComplete);
-    const bool isAccepted = m_service->StartView(
-        std::move(candidate->request));
-    if (!isAccepted) {
+    if (!SetActiveViews(candidate->activeViewIds)) return false;
+    if (!m_service->StartView(std::move(candidate->request))) {
+        (void)SetActiveViews(m_activeViewIds);
         return false;
     }
-    // 新请求已卸载旧显示；即使后续视图接纳失败，也必须撤销旧拾取权限。
-    m_state.isObjectPickingEnabled=false;
     (void)SetObjectPicking(false);
-    if (!SetActiveViews(candidate->activeViewIds)) {
-        m_service->ClearView();
-        ClearComplete();
-        m_requestSource.reset();
-        m_requestResultBinding = {};
-        m_isRequestPending = false;
-        m_isExitPending = false;
-        m_state={};m_state.analysisState=GapAnalysisState::Failed;
-        (void)SendSceneDelta(FeatureScenePriority::Overlay);
-        return false;
-    }
 
     ClearComplete();
     m_completeItem = std::move(completeItem);

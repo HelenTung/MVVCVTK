@@ -700,9 +700,16 @@ void TestSession(Acceptance c, bool useRoi = false)
     for(std::size_t i=0;i<oldProps.size();++i)
         oldProps[i]=probe->context.views->GetInputView({display.targetViews.viewIds[i]})->renderer->GetViewProps()->GetNumberOfItems();
     const auto graphCommit=probe->context.data->GetDataGraph().commitId;
+    const auto submitDisplay = [&](const ThicknessRequest& request) {
+        std::optional<ThicknessResult> settled;
+        const auto admission = wall->SendRequest(request, [&](const ThicknessResult& result) { settled = result; });
+        Require(admission.status == ThicknessAdmissionStatus::Accepted, "Display request was not admitted.");
+        wait([&] { return settled.has_value(); });
+        return settled->status;
+    };
     std::get<ThicknessDisplayRequest>(color).display.targetViews.viewIds.erase(std::get<ThicknessDisplayRequest>(color).display.targetViews.viewIds.begin());
     displayFault->isEnabled=true;
-    Require(wall->SendRequest(color).status != ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(color) == ThicknessStatus::DisplayFailed
         && displayFault->candidates.empty(),"Partially attached wall candidate was not fully removed.");
     for(std::size_t i=0;i<oldProps.size();++i)
         Require(probe->context.views->GetInputView({display.targetViews.viewIds[i]})->renderer->GetViewProps()->GetNumberOfItems()==oldProps[i],
@@ -711,7 +718,7 @@ void TestSession(Acceptance c, bool useRoi = false)
         && wall->GetResult(completed->result)->samples==before,"Failed display changed published numerical data.");
     displayFault->isEnabled=false;
     std::get<ThicknessDisplayRequest>(color).display.targetViews=display.targetViews;
-    Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted,
+    Require(submitDisplay(color) == ThicknessStatus::Succeeded,
             "Tolerance display rejected.");
     Require(displayMesh() && displayMesh()->GetPoints() == initialPoints,
             "Changing the palette and range keeps the published point buffer.");
@@ -722,7 +729,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             "Display changes numerical buffer.");
     auto& numericAxis=std::get<ThicknessDisplayRequest>(color).display;numericAxis.rangeMode=ThicknessRangeMode::Manual;
     numericAxis.range={*result->statistics.minimum-.01,*result->statistics.maximum+.01};
-    Require(wall->SendRequest(color).status==ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(color)==ThicknessStatus::Succeeded
         &&wall->GetState().displayRange==std::optional<std::array<double,2>>(numericAxis.range),
         "A manual numerical axis must not truncate the tolerance mapping domain.");
     for (const auto mode : {ThicknessColorMode::Constant, ThicknessColorMode::Gradient,
@@ -730,7 +737,7 @@ void TestSession(Acceptance c, bool useRoi = false)
         std::get<ThicknessDisplayRequest>(color).display.mode = ThicknessDisplayMode::Continuous;
         std::get<ThicknessDisplayRequest>(color).display.rangeMode = ThicknessRangeMode::Result;
         std::get<ThicknessDisplayRequest>(color).display.colorBand.mode = mode;
-        Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted,
+        Require(submitDisplay(color) == ThicknessStatus::Succeeded,
             "Color mode switch rejected.");
         const auto range = wall->GetState().displayRange;
         Require(range && (*range)[0] == *result->statistics.minimum
@@ -741,7 +748,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             "Color mode changed formal data or measurement identity.");
     }
     std::get<ThicknessDisplayRequest>(color).display.rangeMode = ThicknessRangeMode::Histogram;
-    Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(color) == ThicknessStatus::Succeeded
         && wall->GetState().displayRange == std::optional<std::array<double,2>>(c.evaluation.histogramRange),
         "Histogram legend range does not follow the current evaluation.");
     const auto previousRange = wall->GetState().displayRange;
@@ -762,18 +769,22 @@ void TestSession(Acceptance c, bool useRoi = false)
     const auto b=evaluated->result;auto bDisplay=*wall->GetResult(b)->appliedDisplay;
     bDisplay.rangeMode=ThicknessRangeMode::Manual;bDisplay.range={0,c.params.maxDistance};
     bDisplay.colorBand.belowColor={1,0,0};bDisplay.colorBand.aboveColor={0,1,1};
-    Require(wall->SendRequest(ThicknessDisplayRequest{bDisplay,b}).status==ThicknessAdmissionStatus::Accepted,"Result B color edit rejected.");
+    Require(submitDisplay(ThicknessDisplayRequest{bDisplay,b}) == ThicknessStatus::Succeeded,
+        "Result B color edit rejected.");
     Require(wall->SendRequest(ThicknessDisplayRequest{*aDisplay,a}).status==ThicknessAdmissionStatus::InvalidRequest
         && wall->GetState().result==b && wall->GetState().appliedDisplay->colorBand.aboveColor==bDisplay.colorBand.aboveColor,"Draft A must not overwrite newly active B.");
-    ThicknessResult activation;const auto activateA=wall->SendRequest(ThicknessActivationRequest{a,{}},[&](auto r){activation=r;});
+    std::optional<ThicknessResult> activation;
+    const auto activateA=wall->SendRequest(ThicknessActivationRequest{a,{}},[&](auto r){activation=r;});
+    Require(activateA.status == ThicknessAdmissionStatus::Accepted, "Activation A was not admitted.");
+    wait([&] { return activation.has_value(); });
     if(activateA.status!=ThicknessAdmissionStatus::Accepted || !wall->GetState().appliedDisplay
         || wall->GetState().appliedDisplay->colorBand.belowColor!=aDisplay->colorBand.belowColor)
-        std::cerr<<"activation A admission="<<int(activateA.status)<<" resultExists="<<bool(wall->GetResult(a))<<" status="<<int(activation.status)<<" ready="<<activation.isDisplayReady<<'\n';
+        std::cerr<<"activation A admission="<<int(activateA.status)<<" resultExists="<<bool(wall->GetResult(a))<<" status="<<int(activation->status)<<" ready="<<activation->isDisplayReady<<'\n';
     Require(activateA.status==ThicknessAdmissionStatus::Accepted
         && wall->GetState().appliedDisplay->colorBand.belowColor==aDisplay->colorBand.belowColor
         && wall->GetState().appliedDisplay->colorBand.aboveColor==aDisplay->colorBand.aboveColor
         && wall->GetState().appliedDisplay->rangeMode==aDisplay->rangeMode,"A to B to A must restore the complete color ramp and range intent.");
-    Require(wall->SendRequest(ThicknessActivationRequest{b,{}}).status==ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(ThicknessActivationRequest{b,{}}) == ThicknessStatus::Succeeded
         && wall->GetState().appliedDisplay->colorBand.aboveColor==bDisplay.colorBand.aboveColor,"B retains its own unbounded tail color.");
     const auto retained=probe->context.data->GetDataBinding(probe->context.data->GetDataGraph(),"color-regression.keep-a");
     DataTransaction release;release.bindings.push_back({"color-regression.keep-a",retained->revision,true,retained->target,{}});

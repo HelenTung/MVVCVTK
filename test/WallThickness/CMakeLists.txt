@@ -1,6 +1,19 @@
-# Boost 仅供冻结的 CPU 测试参照使用，生产 CUDA 引擎不依赖它。
-set(MVVCVTK_WALL_BOOST_ROOT "${MVVCVTK_DEPS_ROOT}/../third_party/boost" CACHE PATH
-    "Private Boost 1.88.0 header root for WallThickness test reference")
+# Boost is private to the frozen CPU reference. Keep the derived default
+# separate so an explicitly supplied cache entry always takes precedence.
+set(_wall_boost_default "${MVVCVTK_DEPS_ROOT}/../third_party/boost")
+cmake_path(NORMAL_PATH _wall_boost_default)
+get_property(_wall_boost_help CACHE MVVCVTK_WALL_BOOST_ROOT PROPERTY HELPSTRING)
+if(NOT DEFINED _MVVCVTK_WALL_BOOST_DEFAULT
+    AND _wall_boost_help STREQUAL "Private Boost 1.88.0 header root for WallThickness test reference"
+    AND MVVCVTK_WALL_BOOST_ROOT MATCHES "/official/\\.\\./third_party/boost$")
+    # Migrate the spelling used by the old cache default.
+    unset(MVVCVTK_WALL_BOOST_ROOT CACHE)
+endif()
+set(_MVVCVTK_WALL_BOOST_DEFAULT "${_wall_boost_default}" CACHE INTERNAL
+    "Derived WallThickness test Boost root")
+if(NOT DEFINED MVVCVTK_WALL_BOOST_ROOT)
+    set(MVVCVTK_WALL_BOOST_ROOT "${_MVVCVTK_WALL_BOOST_DEFAULT}")
+endif()
 if(NOT EXISTS "${MVVCVTK_WALL_BOOST_ROOT}/boost/version.hpp")
     message(FATAL_ERROR "WallThickness tests require private Boost 1.88.0 headers: MVVCVTK_WALL_BOOST_ROOT")
 endif()
@@ -64,6 +77,10 @@ foreach(_suite IN ITEMS algorithm evaluation lifecycle display)
     SetTestRuntime("WallThickness.${_suite}" wall_thickness_tests)
     set_tests_properties("WallThickness.${_suite}" PROPERTIES TIMEOUT 90)
 endforeach()
+if(NOT TARGET wall_thickness_cuda_backend)
+    add_test(NAME WallThickness.CudaDisabled COMMAND wall_thickness_tests cuda-disabled)
+    SetTestRuntime(WallThickness.CudaDisabled wall_thickness_tests)
+endif()
 add_executable(wall_thickness_cpu_path_tests ThicknessCpuPathTests.cpp)
 target_include_directories(wall_thickness_cpu_path_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/WallThickness/src")

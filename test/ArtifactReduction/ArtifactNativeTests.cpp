@@ -57,6 +57,17 @@ void TestNative()
         }
         else Require(status == MVVCVTK_TOMOPY_OK, "native success after all allocation sites");
     }
+    {
+        std::vector<float> values(64 * 64);
+        for (auto& value : values) value = 100 + noise(engine);
+        const auto original = values;
+        int checkpoints = 0;
+        const auto status = mvvcvtk_tomopy_remove_ring_interruptible(values.data(), 64, 64,
+            32, 32, 1000, -1000, 100, 30, 2, 0, nullptr,
+            [](void* context) { return ++*static_cast<int*>(context) == 24 ? 1 : 0; }, &checkpoints);
+        Require(status == MVVCVTK_TOMOPY_CANCELLED && checkpoints == 24 && values == original,
+            "in-flight native cancellation leaves the input plane unchanged");
+    }
     MvvcvtkTomoPyLayout layout{};
     // 合法最小半径及零角向半径仍与原核一致；mean的kernel=0无需拒绝。
     for (const int mode : { 0, 1 }) for (const int angular : { 1, 30, 89 }) {

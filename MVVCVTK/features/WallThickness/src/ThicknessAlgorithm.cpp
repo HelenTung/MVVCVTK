@@ -3,6 +3,7 @@
 #include "ThicknessMath.h"
 #include "ThicknessGrayField.h"
 #include "ThicknessProfile.h"
+#include <iostream>
 #include "ThicknessDisplaySampling.h"
 #include "PagedArray.h"
 #include "ThicknessCudaPath.h"
@@ -146,6 +147,8 @@ class Kernel final
         }
         m_measure=m_gpu?m_gpu.get():m_cpu.get();
         Profile(m_gpu?"cuda-ready":"cpu-ready");
+        if (m_profile && !gpuReason.empty())
+            std::clog << "[WallThickness] cpu-ready reason=" << gpuReason << '\n';
     }
     WorkLimit m_nodeBudget;
     std::size_t m_sourceCapacity = 0, m_workerCount = 1;

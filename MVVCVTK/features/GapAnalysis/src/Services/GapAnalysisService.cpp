@@ -126,7 +126,8 @@ public:
     GapDisplayParams GetDisplayParams() const
     { return GetViewThread() && m_displayData ? m_displayData->params : GapDisplayParams{}; }
     bool ExitView();
-    void ClearView();
+    bool ClearView();
+    bool GetWorkerExited();
     bool GetViewOn() const;
     bool GetDisplayTickNeeded() const;
     void PumpReads();
@@ -287,6 +288,7 @@ private:
     static std::shared_ptr<const RecordTablePayload> CreateStatisticsTable(
         const GapStatistics&);
     void StopWorker();
+    bool JoinExitedWorker();
     void SetAnalysisState(GapAnalysisState state);
 
     bool SetOverlayOff() noexcept;
@@ -703,9 +705,14 @@ bool GapAnalysisService::ExitView()
     return m_impl->ExitView();
 }
 
-void GapAnalysisService::ClearView()
+bool GapAnalysisService::ClearView()
 {
-    m_impl->ClearView();
+    return m_impl->ClearView();
+}
+
+bool GapAnalysisService::GetWorkerExited()
+{
+    return m_impl->GetWorkerExited();
 }
 
 bool GapAnalysisService::GetViewOn() const
@@ -827,9 +834,7 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
 
     // 2. 上一轮已结束线程在复用 std::thread 前必须 join；此处不会与新 worker 并行。
     {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
-    }
+    if (!JoinExitedWorker()) return false;
 
     // 回调先进入任务槽；输入校验失败时，若存在回调也按同一 pending 通道发布 false。
     SetCompletionCallback(std::move(onComplete));
@@ -1054,8 +1059,9 @@ bool GapAnalysisService::Impl::StartView(
         }
 
         {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
-        if (m_workerThread.joinable()) {
-            m_workerThread.join();
+        if (!JoinExitedWorker()) {
+            if (!wasViewBound) ClearViewThread();
+            return false;
         }
 
         {
@@ -1264,17 +1270,15 @@ std::optional<std::int32_t> GapAnalysisService::Impl::GetPickedRegion(const std:
     return id>0&&id<=INT_MAX&&std::trunc(id)==id?std::optional<std::int32_t>{static_cast<std::int32_t>(id)}:std::nullopt;
 }
 
-void GapAnalysisService::Impl::ClearView()
+bool GapAnalysisService::Impl::ClearView()
 {
     if (GetViewBound() && !GetViewThread()) {
         std::cerr << "[GapAnalysis] ClearView rejected: view thread mismatch." << std::endl;
-        return;
+        return false;
     }
 
-    // 清理顺序：先请求取消并 join worker，确认不再写结果后卸载 overlay；随后释放 callback、
-    // 输入快照、显示缓存和 view 线程绑定。调用方必须在已绑定的宿主线程协调活动显示会话。
     StopAsync();
-    StopWorker();
+    if (!GetWorkerExited()) return false;
     SetOverlayOff();
     m_viewCallback = nullptr;
     {
@@ -1298,6 +1302,7 @@ void GapAnalysisService::Impl::ClearView()
     if (GetViewBound()) {
         ClearViewThread();
     }
+    return true;
 }
 
 bool GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage) {
@@ -1326,7 +1331,10 @@ bool GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> input
     if (state == GapAnalysisState::Running) {
         return false;
     }
-    StopWorker();
+    if (!GetWorkerExited()) {
+        try { if (onWorkAvailable) onWorkAvailable(); } catch (...) {}
+        return false;
+    }
 
     if (m_isExitPending || state == GapAnalysisState::Idle) {
         auto callback = std::move(m_viewCallback);
@@ -1362,7 +1370,7 @@ bool GapAnalysisService::Impl::GetCompletedResult(
         || GetAnalysisState() != GapAnalysisState::Succeeded) {
         return false;
     }
-    StopWorker();
+    if (!GetWorkerExited()) return false;
     std::lock_guard<std::mutex> resultLock(m_resultMutex);
     if (!m_result.isSucceeded || !m_result.labelImage || !m_result.voidMesh) {
         return false;
@@ -1651,14 +1659,30 @@ void GapAnalysisService::Impl::StopWorker() {
     }
 }
 
+bool GapAnalysisService::Impl::JoinExitedWorker()
+{
+    if (!m_workerThread.joinable()) return true;
+    // Terminal result publication and work notification precede thread exit.
+    if (WaitForSingleObject(m_workerThread.native_handle(), 0) != WAIT_OBJECT_0)
+        return false;
+    m_workerThread.join();
+    return true;
+}
+
+bool GapAnalysisService::Impl::GetWorkerExited()
+{
+    const std::lock_guard<std::mutex> lock(m_workerMutex);
+    return JoinExitedWorker();
+}
+
 void GapAnalysisService::Impl::PumpReads()
 {
     // 与检测复用同一个线程槽；检测优先，读取最多保留八个在途批次。
-    if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending)return;
+    if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending||m_isStopping.load())return;
     const std::lock_guard<std::mutex> workerLock(m_workerMutex);
     if(m_isReading.load(std::memory_order_acquire))return;
     {const std::lock_guard<std::mutex> lock(m_reads->mutex);if(!m_reads->GetHasPendingLocked())return;}
-    if(m_workerThread.joinable())m_workerThread.join();
+    if (!JoinExitedWorker()) return;
     m_isReading.store(true,std::memory_order_release);
     try {
         m_workerThread=std::thread([this,onWork=onWorkAvailable]{

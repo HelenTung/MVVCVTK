@@ -88,6 +88,9 @@ public:
     QString lastSurfaceDefaultMesh;
     bool surfaceDefaultApplying = false;
     QString cropInputRevision;
+    QString closingCropOriginalRevision;
+    bool retirementCancellationSent = false;
+    QElapsedTimer retirementClock;
     QString colorModule;
     QJsonObject colorParameters;
 };

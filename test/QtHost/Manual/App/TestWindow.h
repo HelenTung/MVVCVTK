@@ -486,7 +486,9 @@ private:
     bool m_reportMode = false;
     bool m_grayDockWasVisible = true;
     bool m_grayCollapsed = false;
-    int m_graySavedHeight = 0;
+    int m_graySavedHeight = 240;
+    bool m_grayRestoreHeightOnShow = false;
+    void RestoreGrayExpandedHeight();
     bool m_rawActivating = false;
     bool m_stateReady = true;
     // F1 钩子：Part Remove 自动提交成功的时间戳，用于测 Commit 回调→树刷新时延。

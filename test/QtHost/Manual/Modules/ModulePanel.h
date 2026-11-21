@@ -53,6 +53,8 @@ struct ReadTaskContext final {
 struct AlgorithmActivity final {
     std::uint64_t operationId = 0;
     QString message;
+    QString action;
+    QString requestId;
     QString cancelAction;
     QJsonObject cancelParameters;
     std::optional<double> progress01;

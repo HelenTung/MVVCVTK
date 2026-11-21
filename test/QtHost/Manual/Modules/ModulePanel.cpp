@@ -1272,10 +1272,13 @@ std::optional<AlgorithmActivity> ModulePanel::GetAlgorithmActivity() const
     case AlgorithmVerb::Measure: activity.message += QStringLiteral("正在测定中…"); break;
     }
     const auto requestId = record["admission"].toObject()["requestId"].toString();
+    activity.action = action;
+    activity.requestId = requestId;
     const auto cancel = QString::fromLatin1(spec->cancel);
-    if (m_entries.count(cancel)) {
+    if (activity.operationId && m_entries.count(cancel)
+        && (!spec->targetRequest || (!requestId.isEmpty() && requestId != "0"))) {
         activity.cancelAction = cancel;
-        if (spec->targetRequest) activity.cancelParameters["targetRequestId"] = requestId.isEmpty() ? "0" : requestId;
+        if (spec->targetRequest) activity.cancelParameters["targetRequestId"] = requestId;
     }
     if (getAlgorithmProgress) activity.progress01 = getAlgorithmProgress(requestId);
     return activity;

@@ -1749,7 +1749,10 @@ void InspectionLifecycle(bool hasSectionMesh=false) {
     display.sceneDisplay->anchorAlignment=alignment.result;display.sceneDisplay->roiMarkerLimit=3;
     const std::string selectedItem=hasSectionMesh ? "section-diameter" : "center-x";
     display.sceneDisplay->parts={{"inspection",alignment.result,hasSectionMesh,false,reportRef,selectedItem}};
-    AlignmentResult shown;Check(f.feature->SendRequest(display,[&](AlignmentResult value){shown=std::move(value);}).status==AlignmentAdmissionStatus::Accepted && shown.isDisplayReady,
+    AlignmentResult shown;
+    const auto displayAdmission = f.feature->SendRequest(display,[&](AlignmentResult value){shown=std::move(value);});
+    f.Drain();
+    Check(displayAdmission.status==AlignmentAdmissionStatus::Accepted && shown.isDisplayReady,
         "inspection scene displays published geometry without fitting again");
     const auto selection=f.feature->GetSceneItem("inspection",selectedItem);
     Check(selection && report && selection->plan==report->plan && selection->report==report->report && selection->inspectionResult==reportRef &&
@@ -1830,7 +1833,12 @@ void SceneLifecycle() {
     save();const auto first=f.Solve();for(auto &c:f.recipe.constraints)c.nominalPoint[0]+=5;f.input.scope="part-2";save();const auto second=f.Solve();
     AlignmentRequest request;request.action=AlignmentAction::SetSceneDisplay;request.sceneDisplay=AlignmentSceneDisplay{};
     auto &scene=*request.sceneDisplay;scene.anchorAlignment=first.result;scene.parts={{"first",first.result},{"second",second.result}};
-    AlignmentResult result;const auto show=[&]{return f.feature->SendRequest(request,[&](AlignmentResult value){result=std::move(value);});};
+    AlignmentResult result;
+    const auto show = [&] {
+        const auto admission = f.feature->SendRequest(request,[&](AlignmentResult value){result=std::move(value);});
+        f.Drain();
+        return admission;
+    };
     const auto commit=f.data->GetDataGraph().commitId;Check(show().status==AlignmentAdmissionStatus::Accepted && result.isDisplayReady,"multi-part scene publishes display");
     const auto frozen=f.feature->GetState().sceneDisplay;const auto before=views->overlay->overlays;
     auto displayed=std::dynamic_pointer_cast<AlignmentSceneOverlay>(views->overlay->overlays.back());auto renderer=vtkSmartPointer<vtkRenderer>::New();
@@ -1847,8 +1855,28 @@ void SceneLifecycle() {
     f.recipe.targetFrameId="other-target";save();const auto otherFrame=f.Solve();scene.parts.push_back({"wrong-frame",otherFrame.result});
     Check(show().status==AlignmentAdmissionStatus::InvalidRequest && f.feature->GetState().sceneDisplay==frozen,"scene refuses mixed target frames without replacing current display");scene.parts.pop_back();
     AlignmentSceneDisplayController controller;AlignmentConfig config;
-    Check(controller.Set(*f.data,views.get(),config,scene).isDisplayReady,"scene has no resource admission quota");
-    scene.selectedPart="second";Check(controller.Set(*f.data,views.get(),config,scene).isDisplayReady,"scene replacement reuses source geometry without a byte quota");controller.Clear();
+    const auto prepare = [&] {
+        return AlignmentSceneDisplayController::Prepare(f.data->GetDataGraph(), config, scene,
+            views->GetViews(config.targetViews).size(), controller.GetWorkingBytes(), [] { return false; });
+    };
+    Check(controller.Set(*f.data, views.get(), config, scene, prepare()).isDisplayReady,
+        "scene attaches a prepared render product");
+    scene.selectedPart="second";
+    Check(controller.Set(*f.data, views.get(), config, scene, prepare()).isDisplayReady,
+        "scene replaces its prepared render product");
+    controller.Clear();
+    AlignmentResult cancelledScene;
+    const auto queued = f.feature->SendRequest(request, [&](AlignmentResult r) { cancelledScene = std::move(r); });
+    Check(queued.status == AlignmentAdmissionStatus::Accepted && f.feature->GetState().isBusy
+        && f.feature->GetState().sceneDisplay == frozen, "cold scene admits work before changing the renderer");
+    AlignmentRequest cancelScene;
+    cancelScene.action = AlignmentAction::Cancel;
+    cancelScene.targetRequestId = queued.requestId;
+    Check(f.feature->SendRequest(cancelScene).status == AlignmentAdmissionStatus::Accepted,
+        "scene cancellation targets the admitted prepare request");
+    f.Drain();
+    Check(cancelledScene.status == AlignmentStatus::Cancelled && f.feature->GetState().sceneDisplay == frozen,
+        "cancelled scene preparation preserves the previous overlay");
     views->overlay->onAttach=[&]{AlignmentRequest nested=request;Check(f.feature->SendRequest(nested).status==AlignmentAdmissionStatus::Busy,"scene attach callback cannot reenter feature mutation");};
     Check(show().status==AlignmentAdmissionStatus::Accepted && result.isDisplayReady,"scene selection switches");views->overlay->onAttach={};
     scene.isVisible=false;Check(show().status==AlignmentAdmissionStatus::Accepted && !f.feature->GetState().sceneDisplay,"scene hide removes only its overlay");scene.isVisible=true;
@@ -2130,6 +2158,7 @@ void AutomaticReferenceLifecycle() {
     const auto show = [&] {
         Check(f.feature->SendRequest(display,[&](AlignmentResult r) { displayed = std::move(r); }).status ==
               AlignmentAdmissionStatus::Accepted,"deviation display request accepted");
+        f.Drain();
     };
     show();
     Check(displayed.isDisplayReady && f.feature->GetState().isDeviationDisplayReady &&
@@ -2194,14 +2223,27 @@ void AutomaticReferenceLifecycle() {
     auto limitedDisplay = std::make_shared<MetrologyAlignmentHostFeature>(limitedConfig);
     HostFeatureContext limitedContext; limitedContext.data=f.data; limitedContext.views=views;
     Check(limitedDisplay->AttachHost(limitedContext),"bounded display consumer attaches to existing numerical results");
-    AlignmentResult limitedResult;
-    Check(limitedDisplay->SendRequest(display,[&](AlignmentResult r) { limitedResult=std::move(r); }).status ==
-          AlignmentAdmissionStatus::Accepted && limitedResult.isDisplayReady,"budget admits one set of display arrays");
-    auto replacement = display; replacement.deviationDisplay->range[1]=.2;
-    Check(limitedDisplay->SendRequest(replacement,[&](AlignmentResult r) { limitedResult=std::move(r); }).status ==
-          AlignmentAdmissionStatus::Accepted && limitedResult.status == AlignmentStatus::FullyDetermined &&
-          limitedDisplay->GetState().isDeviationDisplayReady,
-          "display replacement has no byte budget rejection");
+    const auto requestLimitedDisplay = [&](const AlignmentRequest& request) {
+        std::optional<AlignmentResult> result;
+        const auto admission = limitedDisplay->SendRequest(request,
+            [&](AlignmentResult value) { result = std::move(value); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (admission.status == AlignmentAdmissionStatus::Accepted && !result &&
+            std::chrono::steady_clock::now() < deadline) {
+            limitedDisplay->OnHostTick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (admission.status == AlignmentAdmissionStatus::Accepted && !result)
+            std::abort();
+        return result;
+    };
+    const auto firstLimited = requestLimitedDisplay(display);
+    Check(firstLimited && firstLimited->isDisplayReady, "budget admits one set of display arrays");
+    auto replacement = display;
+    replacement.deviationDisplay->range[1] = .2;
+    const auto secondLimited = requestLimitedDisplay(replacement);
+    Check(secondLimited && secondLimited->status == AlignmentStatus::FullyDetermined &&
+        limitedDisplay->GetState().isDeviationDisplayReady, "display replacement has no byte budget rejection");
     Check(limitedDisplay->DetachHost() && views->overlay->overlays.size()==2,"bounded consumer removes only its own display");
     std::thread otherThread([&] {
         Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Unavailable &&

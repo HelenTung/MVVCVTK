@@ -46,14 +46,15 @@ set_target_properties(
 )
 # build tree 与 SDK install tree 都让私有 kernel 和 DefX runtime 成对出现；
 # C++ 加载器据此解析唯一绝对路径，不修改外部供应商根中的原始工件。
-add_custom_command(
-    TARGET gap_kernel
-    POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "$<TARGET_FILE:DefX::Analysis>"
-        "$<TARGET_FILE_DIR:gap_kernel>"
-    VERBATIM
-)
+# The imported DLL can change independently of the kernel link inputs.
+foreach(_gap_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+    string(TOUPPER "${_gap_config}" _gap_import_config)
+    if(NOT _gap_import_config STREQUAL "DEBUG")
+        set(_gap_import_config RELEASE)
+    endif()
+    get_target_property(_gap_defx DefX::Analysis "IMPORTED_LOCATION_${_gap_import_config}")
+    configure_file("${_gap_defx}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_gap_config}/DefXAnalysis.dll" COPYONLY)
+endforeach()
 source_group(
     TREE "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES ${MVVCVTK_GAP_KERNEL_SOURCES}

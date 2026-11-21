@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
+#if defined(_WIN32) && MVVCVTK_WALL_CUDA_ENABLED
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -18,7 +18,7 @@ namespace ThicknessCudaBackendLoader
 {
 namespace
 {
-#ifdef _WIN32
+#if defined(_WIN32) && MVVCVTK_WALL_CUDA_ENABLED
 void SetError(char *error, std::size_t capacity, const char *message) noexcept
 {
     if (!error || !capacity) return;
@@ -134,7 +134,7 @@ public:
 std::unique_ptr<ThicknessCudaPath::Client> Create(const ThicknessCudaPath::Input &input,
     std::string &reason, const std::function<void()> &check)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && MVVCVTK_WALL_CUDA_ENABLED
     reason.clear();
     const auto directory = GetHostDirectory();
     if (directory.empty())
@@ -195,7 +195,11 @@ std::unique_ptr<ThicknessCudaPath::Client> Create(const ThicknessCudaPath::Input
 #else
     (void)input;
     (void)check;
+#if defined(_WIN32)
+    reason = "CUDA wall backend is disabled in this build";
+#else
     reason = "CUDA wall backend is only available on Windows";
+#endif
     return {};
 #endif
 }

@@ -151,6 +151,11 @@ if(MVVCVTK_SURFACE_CUDA)
         message(STATUS "Surface CUDA: Toolkit unavailable, CPU backend retained")
     endif()
 endif()
+if(NOT TARGET surface_cuda_backend)
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        file(REMOVE "${CMAKE_BINARY_DIR}/bin/${config}/SurfaceCudaBackend.dll")
+    endforeach()
+endif()
 set_target_properties(
     surface_determination
     PROPERTIES

@@ -640,7 +640,13 @@ void InspectionScenes(MetrologyAlignmentHostFeature &feature,TestDataPort &data,
         AlignmentRequest request;request.action=AlignmentAction::SetSceneDisplay;request.sceneDisplay=AlignmentSceneDisplay{};
         auto &display=*request.sceneDisplay;display.anchorAlignment=report->alignmentResult;display.roiMarkerLimit=256;
         display.parts={{"measured",report->alignmentResult,true,false,report->result,found->id}};
-        AlignmentResult shown;Require(feature.SendRequest(request,[&](AlignmentResult value){shown=std::move(value);}).status==AlignmentAdmissionStatus::Accepted && shown.isDisplayReady,"Real inspection scene did not attach.");
+        auto shown = std::make_shared<AlignmentCompletion>();
+        Require(feature.SendRequest(request, [shown](AlignmentResult value) {
+            shown->value = std::move(value);
+            shown->done = true;
+        }).status == AlignmentAdmissionStatus::Accepted, "Real inspection scene was not admitted.");
+        Wait(feature, shown, 120000);
+        Require(shown->value.isDisplayReady, "Real inspection scene did not attach.");
         const auto item=feature.GetSceneItem("measured",found->id);
         Require(item && item->isCurrent && item->isSelected && item->plan==report->plan && item->report==report->report,"Scene selection lost frozen report sharing.");
         auto *camera=views.port->renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(1,-1,1);camera->SetFocalPoint(0,0,0);views.port->renderer->ResetCamera();

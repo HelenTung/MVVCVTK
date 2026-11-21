@@ -27,8 +27,10 @@ public:
     bool DetachHost() override;
     bool OnHostTick() override { return true; }
     QString GetMeshCoordinateFrame(DataRevisionRef mesh) const;
-    ReferenceInput CreateMeshReference(DataRevisionRef source, DataRevisionRef mesh,
-        DataRevisionRef nominal, const QString& targetFrame, double voxelSpacing) const;
+    std::function<ReferenceInput(const ReadTaskContext&)> CreateMeshReferenceTask(
+        DataRevisionRef source, DataRevisionRef mesh, DataRevisionRef nominal,
+        const QString& targetFrame, double voxelSpacing) const;
+    bool GetMeshReferenceCurrent(const ReferenceInput& reference) const;
     ReferenceInput LoadReference(const QString& path, DataRevisionRef source, DataRevisionRef mesh);
     DataRevisionRef CreateMask(DataRevisionRef source, const QJsonObject& params);
     QJsonObject GetViewTransforms();

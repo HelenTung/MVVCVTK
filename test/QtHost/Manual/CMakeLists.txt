@@ -86,7 +86,10 @@ foreach(manual_git_ref IN ITEMS HEAD "${manual_head_ref}" packed-refs)
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" OUTPUT_VARIABLE manual_git_path
         OUTPUT_STRIP_TRAILING_WHITESPACE)
     cmake_path(ABSOLUTE_PATH manual_git_path BASE_DIRECTORY "${PROJECT_SOURCE_DIR}" NORMALIZE)
-    if(EXISTS "${manual_git_path}")
+    # A packed ref can acquire a loose file on the next commit. Monitor
+    # creation/removal through the generator's regular glob verification.
+    file(GLOB manual_git_files CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE "${manual_git_path}")
+    if(manual_git_files)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manual_git_path}")
     endif()
 endforeach()

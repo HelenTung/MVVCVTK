@@ -59,7 +59,13 @@ if(_wall_cuda_backend)
     add_dependencies(wall_thickness_cuda_backend wall_thickness_cuda_runtime)
     add_dependencies(wall_thickness wall_thickness_cuda_backend)
     unset(_wall_cudart)
+else()
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        file(REMOVE "${CMAKE_BINARY_DIR}/bin/${config}/WallThicknessCudaBackend.dll")
+    endforeach()
 endif()
+target_compile_definitions(wall_thickness PRIVATE
+    MVVCVTK_WALL_CUDA_ENABLED=$<BOOL:${_wall_cuda_backend}>)
 
 target_sources(wall_thickness PRIVATE
     src/ThicknessAlgorithm.h src/ThicknessAlgorithm.cpp

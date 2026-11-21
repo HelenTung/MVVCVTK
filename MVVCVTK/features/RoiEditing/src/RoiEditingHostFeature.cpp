@@ -1486,12 +1486,20 @@ public:
         const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),definition);
         if(preview.error!=RoiError::None || !preview.roi)
             return preview.error==RoiError::None?RoiError::Unavailable:preview.error;
-        m_request.definition=std::move(definition);m_state.draft=m_request.definition;m_state.preview=preview.roi;
+        auto draft = definition;
+        CommitDefinition(std::move(definition), std::move(draft), preview);
+        return RoiError::None;
+    }
+
+    void CommitDefinition(RoiDefinition definition, RoiDefinition draft, const RoiReadResult& preview)
+    {
+        m_request.definition = std::move(definition);
+        m_state.draft = std::move(draft);
+        m_state.preview = preview.roi;
         ++m_state.previewRevision;m_geometryDirty=true;
         if(m_displayRunning && !m_displayRunning->ref && !m_displayRunning->volume && !m_displayRunning->cap)CancelDisplay();
         m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& work){return !work.ref && !work.volume;}),m_displayQueue.end());
         try{if(!SetProjection()){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}}catch(...){m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}
-        return RoiError::None;
     }
     RoiError SetSelection(const RoiPrimitive& primitive,std::optional<RoiSelectionMode> drawingSelection=std::nullopt)
     {
@@ -1535,17 +1543,56 @@ public:
         bool sliceBrushApplied=false;
     };
     EditState GetEditState()const{return {m_request,m_tool,m_toolNodeIndex,m_selection,m_updateTarget,m_operation,m_state.operation,m_operationApplied,m_operationCandidate,m_sliceBrushApplied};}
-    RoiError SetEditState(const EditState& edit){
-        const auto preview=m_data->GetRoiPreview(m_data->GetDataGraph(),edit.request.definition);if(preview.error!=RoiError::None)return preview.error;
-        ++m_serial;if(m_cancel)m_cancel->store(true);m_pending.reset();m_state.isSaving=false;m_state.isComputing=false;
-        m_request=edit.request;m_tool=edit.tool;m_toolNodeIndex=edit.toolNodeIndex;m_selection=edit.selection;m_updateTarget=edit.updateTarget;m_operation=edit.operation;m_state.operation=edit.candidate;m_operationApplied=edit.operationApplied;
-        m_operationCandidate=edit.preparedCandidate;m_operationReaders.reset();
-        m_applied=edit.request.definition;m_sliceBrushApplied=edit.sliceBrushApplied;
-        const auto result=SetDefinition(edit.request.definition);
-        // Settle superseded records only after the new edit state is installed;
-        // reentrant callbacks must not be overwritten by this function.
+    RoiError SetEditState(EditState edit, std::optional<bool> historyDirection = {})
+    {
+        const auto preview = m_data->GetRoiPreview(m_data->GetDataGraph(), edit.request.definition);
+        if (preview.error != RoiError::None || !preview.roi)
+            return preview.error == RoiError::None ? RoiError::Unavailable : preview.error;
+
+        std::optional<EditState> undoEntry;
+        if (historyDirection) {
+            if (*historyDirection) {
+                undoEntry = m_history.back();
+                m_redo.reserve(m_redo.size() + 1);
+            } else {
+                m_history.reserve(m_history.size() + 1);
+            }
+        }
+        auto definition = edit.request.definition;
+        auto draft = definition;
+        if (historyDirection && m_controlDragActive) CancelControlGesture(false);
+        ++m_serial;
+        if (m_cancel) m_cancel->store(true);
+        m_pending.reset();
+        m_state.isSaving = false;
+        m_state.isComputing = false;
+        m_request = std::move(edit.request);
+        m_tool = std::move(edit.tool);
+        m_toolNodeIndex = edit.toolNodeIndex;
+        m_selection = edit.selection;
+        m_updateTarget = edit.updateTarget;
+        m_operation = std::move(edit.operation);
+        m_state.operation = std::move(edit.candidate);
+        m_operationApplied = edit.operationApplied;
+        m_operationCandidate = std::move(edit.preparedCandidate);
+        m_operationReaders.reset();
+        m_applied = std::move(definition);
+        m_sliceBrushApplied = edit.sliceBrushApplied;
+
+        if (historyDirection) {
+            if (*historyDirection) {
+                m_redo.push_back(std::move(*undoEntry));
+                m_history.pop_back();
+            } else {
+                m_history.push_back(std::move(m_redo.back()));
+                m_redo.pop_back();
+            }
+            m_state.undoCount = m_history.size() - 1;
+            m_state.redoCount = m_redo.size();
+        }
+        CommitDefinition(std::move(m_request.definition), std::move(draft), preview);
         CancelAsyncCompletions();
-        return result;
+        return RoiError::None;
     }
     // Per-accepted async record. Only one record per kind is live; replacement
     // settles the old record exactly once before installing the new one. Every
@@ -3894,15 +3941,13 @@ RoiResult RoiEditingHostFeature::SendRequest(const RoiEditingRequest& request)
             break;
         }
         case RoiEditingAction::Undo:
-            if(state.m_controlDragActive)state.CancelControlGesture(true);
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_history.size()<2) {result.error=RoiError::InvalidRequest;break;}
-            state.m_redo.push_back(state.m_history.back());state.m_history.pop_back();result.error=state.SetEditState(state.m_history.back());
-            state.m_state.undoCount=state.m_history.size()-1;state.m_state.redoCount=state.m_redo.size();break;
+            result.error = state.SetEditState(state.m_history[state.m_history.size() - 2], true);
+            break;
         case RoiEditingAction::Redo:
-            if(state.m_controlDragActive)state.CancelControlGesture(true);
             if (!state.m_state.hasDraft || state.m_state.isComputing || state.m_redo.empty()) {result.error=RoiError::InvalidRequest;break;}
-            result.error=state.SetEditState(state.m_redo.back());if(result.error==RoiError::None){state.m_history.push_back(state.m_redo.back());state.m_redo.pop_back();}
-            state.m_state.undoCount=state.m_history.size()-1;state.m_state.redoCount=state.m_redo.size();break;
+            result.error = state.SetEditState(state.m_redo.back(), false);
+            break;
         case RoiEditingAction::Cancel:
         {
             // Clear the draft before delivery: a reentrant Begin from the

@@ -62,7 +62,16 @@
 typedef struct RingContext {
     const MvvcvtkTomoPyAllocator* allocator;
     int status;
+    int (*is_cancelled)(void*);
+    void* cancellation_context;
 } RingContext;
+
+static int ring_cancelled(RingContext* context)
+{
+    if (!context->is_cancelled || !context->is_cancelled(context->cancellation_context)) return 0;
+    context->status = MVVCVTK_TOMOPY_CANCELLED;
+    return 1;
+}
 static void* ring_calloc(RingContext* context, size_t count, size_t size)
 {
     void* result;
@@ -131,6 +140,9 @@ polar_transform(RingContext* context, float** image, float center_x, float cente
     }
     for(int row = 0; row < pol_height; row++)
     {
+        if (ring_cancelled(context)) {
+            ring_free(context, polar_image[0]); ring_free(context, polar_image); return NULL;
+        }
         for(int r = 0; r <= pol_width - r_scale; r++)
         {
             float theta = (float) row * 2.0 * PI / (float) pol_height;
@@ -177,6 +189,9 @@ inverse_polar_transform(RingContext* context, float** polar_image, float center_
     }
     for(int row = 0; row < height; row++)
     {
+        if (ring_cancelled(context)) {
+            ring_free(context, cart_image[0]); ring_free(context, cart_image); return NULL;
+        }
         for(int col = 0; col < width; col++)
         {
             float theta = atan2((float) (row - center_y),
@@ -312,6 +327,9 @@ median_filter_fast_1D(RingContext* context, float*** filtered_image, float*** im
     {
         for(row = start_row; row <= end_row; row++)
         {
+            if (ring_cancelled(context)) {
+                ring_free(context, median_array); ring_free(context, position_array); return 0;
+            }
             col = start_col;
             for(int n = -kernel_rad; n < kernel_rad + 1; n++)
             {
@@ -426,8 +444,8 @@ median_filter_fast_1D(RingContext* context, float*** filtered_image, float*** im
  * causes errors on the order of 1E-10. Should be small enough error to not care
  * about, but be careful...
  */
-static void
-mean_filter_fast_1D(float*** filtered_image, float*** image, int start_row, int start_col,
+static int
+mean_filter_fast_1D(RingContext* context, float*** filtered_image, float*** image, int start_row, int start_col,
                     int end_row, int end_col, int int_mode, int kernel_rad, int width,
                     int height)
 {
@@ -439,6 +457,7 @@ mean_filter_fast_1D(float*** filtered_image, float*** image, int start_row, int 
         // iterate over each row of the image subset
         for(col = start_col; col <= end_col; col++)
         {
+            if (ring_cancelled(context)) return 0;
             sum = 0;
             // calculate average of first element of the column
             for(int n = -kernel_rad; n < (kernel_rad + 1); n++)
@@ -488,6 +507,7 @@ mean_filter_fast_1D(float*** filtered_image, float*** image, int start_row, int 
         // iterate over each column of the image subset
         for(col = start_col; col <= end_col; col++)
         {
+            if (ring_cancelled(context)) return 0;
             sum = 0;
             // calculate average of first element of the column
             for(int n = -kernel_rad; n < (kernel_rad + 1); n++)
@@ -575,7 +595,7 @@ mean_filter_fast_1D(float*** filtered_image, float*** image, int start_row, int 
             }
         }
     }
-    return;
+    return 1;
 }
 
 static int
@@ -608,6 +628,7 @@ ring_filter(RingContext* context, float*** polar_image, int pol_height, int pol_
 
     for(int row = 0; row < pol_height; row++)
     {
+        if (ring_cancelled(context)) goto failed;
         for(int col = 0; col < pol_width; col++)
         {
             polar_image[0][row][col] -= filtered_image[row][col];
@@ -628,18 +649,19 @@ ring_filter(RingContext* context, float*** polar_image, int pol_height, int pol_
      * (based on radius)
      */
 
-    mean_filter_fast_1D(&filtered_image, polar_image, 0, 0, pol_height - 1,
-                        pol_width / 3 - 1, int_mode, m_azi / 3, pol_width, pol_height);
-    mean_filter_fast_1D(&filtered_image, polar_image, 0, pol_width / 3, pol_height - 1,
+    if (!mean_filter_fast_1D(context, &filtered_image, polar_image, 0, 0, pol_height - 1,
+                        pol_width / 3 - 1, int_mode, m_azi / 3, pol_width, pol_height)) goto failed;
+    if (!mean_filter_fast_1D(context, &filtered_image, polar_image, 0, pol_width / 3, pol_height - 1,
                         2 * pol_width / 3 - 1, int_mode, 2 * m_azi / 3, pol_width,
-                        pol_height);
-    mean_filter_fast_1D(&filtered_image, polar_image, 0, 2 * pol_width / 3,
+                        pol_height)) goto failed;
+    if (!mean_filter_fast_1D(context, &filtered_image, polar_image, 0, 2 * pol_width / 3,
                         pol_height - 1, pol_width - 1, int_mode, m_azi, pol_width,
-                        pol_height);
+                        pol_height)) goto failed;
 
     // Set "polar_image" to the fully filtered data
     for(int row = 0; row < pol_height; row++)
     {
+        if (ring_cancelled(context)) goto failed;
         for(int col = 0; col < pol_width; col++)
         {
             polar_image[0][row][col] = filtered_image[row][col];
@@ -695,12 +717,13 @@ int mvvcvtk_tomopy_get_layout(int width, int height, float center_x, float cente
     return MVVCVTK_TOMOPY_OK;
 }
 
-int mvvcvtk_tomopy_remove_ring(float* data, int width, int height,
+int mvvcvtk_tomopy_remove_ring_interruptible(float* data, int width, int height,
     float center_x, float center_y, float thresh_max, float thresh_min, float threshold,
-    int angular_min, int ring_width, int int_mode, const MvvcvtkTomoPyAllocator* allocator)
+    int angular_min, int ring_width, int int_mode, const MvvcvtkTomoPyAllocator* allocator,
+    int (*is_cancelled)(void*), void* cancellation_context)
 {
     MvvcvtkTomoPyLayout layout;
-    RingContext context = { allocator, MVVCVTK_TOMOPY_OK };
+    RingContext context = { allocator, MVVCVTK_TOMOPY_OK, is_cancelled, cancellation_context };
     float** image = NULL;
     float** polar_image = NULL;
     float** ring_image = NULL;
@@ -711,6 +734,7 @@ int mvvcvtk_tomopy_remove_ring(float* data, int width, int height,
         || mvvcvtk_tomopy_get_layout(width, height, center_x, center_y, angular_min,
             ring_width, int_mode, &layout) != MVVCVTK_TOMOPY_OK) return MVVCVTK_TOMOPY_INVALID;
     for(size_t i = 0; i < (size_t)width * height; ++i) {
+        if ((i % 4096) == 0 && ring_cancelled(&context)) return context.status;
         if(!isfinite(data[i])) return MVVCVTK_TOMOPY_INVALID;
     }
     image = (float**)ring_calloc(&context, (size_t)height, sizeof(float*));
@@ -727,6 +751,7 @@ int mvvcvtk_tomopy_remove_ring(float* data, int width, int height,
     if(!ring_image) goto cleanup;
     // Validate the whole result before the first in-place write.
     for(int row = 0; row < height; ++row) {
+        if (ring_cancelled(&context)) goto cleanup;
         for(int col = 0; col < width; ++col) {
             if(!isfinite(image[row][col] - ring_image[row][col])) {
                 context.status = MVVCVTK_TOMOPY_NUMERICAL_FAILED;
@@ -734,6 +759,7 @@ int mvvcvtk_tomopy_remove_ring(float* data, int width, int height,
             }
         }
     }
+    if (ring_cancelled(&context)) goto cleanup;
     for(int row = 0; row < height; ++row)
         for(int col = 0; col < width; ++col) image[row][col] -= ring_image[row][col];
 cleanup:
@@ -741,4 +767,13 @@ cleanup:
     if(polar_image) { ring_free(&context, polar_image[0]); ring_free(&context, polar_image); }
     ring_free(&context, image);
     return context.status;
+}
+
+int mvvcvtk_tomopy_remove_ring(float* data, int width, int height,
+    float center_x, float center_y, float thresh_max, float thresh_min, float threshold,
+    int angular_min, int ring_width, int int_mode, const MvvcvtkTomoPyAllocator* allocator)
+{
+    return mvvcvtk_tomopy_remove_ring_interruptible(data, width, height,
+        center_x, center_y, thresh_max, thresh_min, threshold,
+        angular_min, ring_width, int_mode, allocator, NULL, NULL);
 }

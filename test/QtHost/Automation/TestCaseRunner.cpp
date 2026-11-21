@@ -2955,9 +2955,27 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 if(entry.contains("floating"))dock->setFloating(entry["floating"].toBool());
                 if(dock->isFloating()){dock->resize(700,400);dock->move(window.pos()+QPoint(40,40));}
                 if(entry.contains("visible"))dock->setVisible(entry["visible"].toBool());if(entry["raise"].toBool())dock->raise();
+                if (entry.contains("height")) {
+                    const int logicalHeight = entry["height"].toInt();
+                    if (dock->isFloating()) dock->resize(dock->width(), logicalHeight);
+                    else window.resizeDocks({dock}, {logicalHeight}, Qt::Vertical);
+                }
+            }
+            if (step.contains("navigate")) {
+                auto* action = window.findChild<QAction*>("nav-" + GetText(step, "navigate"));
+                Check(action, "layout navigation action exists");
+                action->trigger();
+            }
+            if (step["toggleCollapsed"].toBool()) {
+                auto* action = window.findChild<QAction*>("toggleGrayCollapsed");
+                Check(action, "histogram collapse action exists");
+                action->trigger();
             }
             QCoreApplication::processEvents();if(step["save"].toBool())window.SaveLayout();if(step["restore"].toBool())window.RestoreLayout();QCoreApplication::processEvents();
-            for(const auto item:step["check"].toArray()) {const auto entry=item.toObject();auto* dock=window.findChild<QDockWidget*>(GetText(entry,"name"));Check(dock,"checked dock exists");if(entry.contains("area"))Check(window.dockWidgetArea(dock)==area(GetText(entry,"area")),"dock restores its requested edge");if(entry.contains("floating"))Check(dock->isFloating()==entry["floating"].toBool(),"dock restores its floating state");if(entry.contains("visible"))Check(!dock->isHidden()==entry["visible"].toBool(),"dock restores explicit visibility");if(entry.contains("tabWith"))Check(window.tabifiedDockWidgets(dock).contains(window.findChild<QDockWidget*>(GetText(entry,"tabWith"))),"dock restores its tab group");}
+            for(const auto item:step["check"].toArray()) {const auto entry=item.toObject();auto* dock=window.findChild<QDockWidget*>(GetText(entry,"name"));Check(dock,"checked dock exists");if(entry.contains("area"))Check(window.dockWidgetArea(dock)==area(GetText(entry,"area")),"dock restores its requested edge");if(entry.contains("floating"))Check(dock->isFloating()==entry["floating"].toBool(),"dock restores its floating state");if(entry.contains("visible"))Check(!dock->isHidden()==entry["visible"].toBool(),"dock restores explicit visibility");if(entry.contains("tabWith"))Check(window.tabifiedDockWidgets(dock).contains(window.findChild<QDockWidget*>(GetText(entry,"tabWith"))),"dock restores its tab group");
+                if (entry.contains("height"))
+                    Check(std::abs(dock->height() - entry["height"].toInt()) <= 2, "dock restores its logical pixel height");
+            }
             Check(session==window.GetSession() && session->GetRenderViewStates().size()==beforeViews.size(),"layout preserves the live Session and all Host view identities");
             for(auto* view:window.findChildren<QVTKOpenGLNativeWidget*>())Check(windows.value(view->objectName())==view->renderWindow(),"floating and docking retain the original VTK render window");
             if(step.contains("screenshot"))Check(GrabWindow(window).save(GetText(step,"screenshot")),"dock layout captured from the actual window");
@@ -4860,6 +4878,69 @@ int CheckUiDatasetSessions(TestWindow& window)
         Check(Wait([&] { return datasetName() == aName && root(aName); }, timeoutMs)
             && window.GetSession().get() == original && tree->topLevelItemCount() == 1,
             "the first UI import uses the original empty session");
+        {
+            auto* dock = window.findChild<QDockWidget*>("grayHistogramDock");
+            auto* report = window.findChild<QAction*>("nav-results");
+            auto* data = window.findChild<QAction*>("nav-Data");
+            auto* collapse = window.findChild<QAction*>("toggleGrayCollapsed");
+            Check(dock && report && data && collapse, "histogram layout commands are present");
+            const auto processLayout = [] { QCoreApplication::processEvents(); };
+            window.ResetLayout();
+            window.resizeDocks({dock}, {315}, Qt::Vertical);
+            processLayout();
+            const int expanded = dock->height();
+            Check(expanded > 240, "histogram uses a non-default logical height");
+            report->trigger();
+            processLayout();
+            Check(dock->isHidden(), "report temporarily hides the histogram");
+            window.SaveLayout();
+            Check(Wait([&] {
+                const auto path = qApp->property("workbenchLayoutPath").toString();
+                QSettings saved(path, QSettings::IniFormat);
+                const auto layout = QJsonDocument::fromJson(saved.value("center/layout").toByteArray()).object();
+                const auto histogram = layout["histogram"].toObject();
+                return histogram["visible"].toBool() && !histogram["collapsed"].toBool()
+                    && std::abs(histogram["expandedHeight"].toInt() - expanded) <= 2;
+            }, timeoutMs), "saving while reporting persists the user's expanded height and visibility");
+            window.RestoreLayout();
+            Check(dock->isHidden(), "restoring a layout while reporting keeps the dock temporarily hidden");
+            data->trigger();
+            processLayout();
+            Check(!dock->isHidden() && std::abs(dock->height() - expanded) <= 2,
+                "report round trip restores the user histogram height");
+            collapse->trigger();
+            processLayout();
+            Check(dock->height() < 180, "collapse shows only the histogram title");
+            collapse->trigger();
+            processLayout();
+            Check(std::abs(dock->height() - expanded) <= 2, "expansion restores the previous logical height");
+            dock->hide();
+            report->trigger();
+            data->trigger();
+            processLayout();
+            Check(dock->isHidden(), "report round trip preserves explicit hidden state");
+            dock->show();
+            dock->setFloating(true);
+            dock->resize(600, 336);
+            processLayout();
+            const auto floatingHeight = dock->height();
+            report->trigger();
+            data->trigger();
+            processLayout();
+            Check(dock->isFloating() && std::abs(dock->height() - floatingHeight) <= 2,
+                "floating histogram restores its logical height");
+            auto* lock = window.findChild<QAction*>("lockWorkbenchLayout");
+            Check(lock, "histogram layout lock exists");
+            lock->setChecked(true);
+            window.ResetLayout();
+            Check(dock->isFloating(), "locked layout prevents reset");
+            lock->setChecked(false);
+            window.ResetLayout();
+            processLayout();
+            Check(!dock->isFloating() && std::abs(dock->height() - 240) <= 2,
+                "explicit reset restores the default logical height");
+            processLayout();
+        }
         CheckAtomicResultRetention(window,*tree);
 #if defined(MANUAL_ROI)
         const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(window.GetTestFeature("roi-editing"));
@@ -5306,7 +5387,66 @@ int CheckUiDatasetSessions(TestWindow& window)
         menuAction(aName, QStringLiteral("关闭数据集"), true);
         Check(Wait([&] { return !root(aName) && parked.expired(); }, timeoutMs)
             && datasetName() == bName && root(bName), "closing a parked session preserves the active one");
+#if defined(MANUAL_CROP)
+        {
+            const auto input = *window.GetSession()->GetImageDescriptor();
+            const auto original = GetRefText(input.dataRevision);
+            window.ShowPage("crop");
+            auto* crop = window.GetModule("Crop");
+            Check(crop && Wait([&] {
+                crop->Observe();
+                return crop->GetObservedState()["isActive"].toBool() &&
+                    GetCropFramesReady(crop->GetObservedState());
+            }, timeoutMs), "close retry fixture starts a crop preview");
+            QJsonArray matrix;
+            for (int row = 0; row < 4; ++row) {
+                for (int col = 0; col < 4; ++col) {
+                    double value = row == 3 && col == 3 ? 1.0 : 0.0;
+                    if (row < 3 && col < 3)
+                        value = input.direction[row * 3 + col] * input.spacing[col] * 2.0;
+                    if (row < 3 && col == 3) {
+                        value = input.origin[row];
+                        for (int axis = 0; axis < 3; ++axis)
+                            value += input.direction[row * 3 + axis] * input.spacing[axis] *
+                                (input.extent[2 * axis] + input.extent[2 * axis + 1]) * 0.5;
+                    }
+                    matrix.append(value);
+                }
+            }
+            GetComplete(window, Send(window, "Crop", "AppendExact", {{"matrix", matrix}}), "Succeeded", timeoutMs);
+            Check(Wait([&] { crop->Observe(); return GetCropFramesReady(crop->GetObservedState()); }, timeoutMs),
+                "close retry fixture presents the exact crop");
+            GetComplete(window, Send(window, "Crop", "FinishEditing", {}), "PreviewConfirmed", timeoutMs);
+            Check(Wait([&] { crop->Observe(); return GetCropFramesReady(crop->GetObservedState()); }, timeoutMs),
+                "close retry fixture settles confirmation");
+            const auto built = GetComplete(window, Send(window, "Crop", "BuildResult",
+                {{"nodeId", crop->GetObservedState()["appliedHead"]}}), "Published", timeoutMs);
+            const auto output = built["result"].toObject()["output"].toString();
+            Check(!output.isEmpty(), "close retry fixture publishes a derived input");
+            GetComplete(window, Send(window, "Data", "UseData", {{"graphRevision", output}}), "Succeeded", timeoutMs);
+            window.ShowPage("import");
+            window.SetViewsVisible(true);
+            auto* runtime = window.RuntimeForSource({});
+            Check(runtime, "the adopted dataset owns the close retry state");
+            const auto oldPending = runtime->workflow.getViewRenderPending;
+            const auto held = std::make_shared<bool>(true);
+            runtime->workflow.getViewRenderPending = [held, oldPending](const std::string& viewId) {
+                return *held || (oldPending && oldPending(viewId));
+            };
+            menuAction(bName, QStringLiteral("关闭当前数据"), true);
+            Check(Wait([&] {
+                return window.RuntimeForSource({}) == runtime &&
+                    runtime->closingCropOriginalRevision == original &&
+                    window.GetFeedback().contains(QStringLiteral("视图尚未就绪"));
+            }, timeoutMs), "first close times out after restoring the original input");
+            menuAction(bName, QStringLiteral("关闭当前数据"), true);
+            Check(!Wait([&] { return window.RuntimeForSource({}) != runtime || !root(bName); }, 250),
+                "retried close still waits for the original input's views");
+            *held = false;
+        }
+#else
         menuAction(bName, QStringLiteral("关闭当前数据"), true);
+#endif
         Check(Wait([&] { return datasetName().isEmpty() && !root(bName); }, timeoutMs),
             "closing the last dataset restores the empty workbench");
     } catch (const std::exception& error) {

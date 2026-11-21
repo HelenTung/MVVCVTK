@@ -1322,7 +1322,19 @@ void WaitOperation(RoiEditingHostFeature& editor){
     Require(!editor.GetState().isComputing,"operation did not finish");
 }
 void TestOutputIdentityAndDisplay(){
-    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
+    class HistoryData final : public TestDataPort {
+    public:
+        bool rejectsPreview = false;
+        RoiReadResult GetRoiPreview(const DataGraphSnapshot& graph, const RoiDefinition& definition) const override {
+            if (rejectsPreview) {
+                RoiReadResult result;
+                result.error = RoiError::Unavailable;
+                return result;
+            }
+            return TestDataPort::GetRoiPreview(graph, definition);
+        }
+    };
+    auto data=std::make_shared<HistoryData>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),125,1);
     const auto source=data->SetPrimaryImage(image)->data->self;auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};
     RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"identity editor attach failed");
     const auto make=[&]{RoiRequest request;request.metadata.name="A";RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={2,2,2};sphere.radius=.4;request.definition={source,{{RoiNodeKind::Primitive,sphere}}};const auto result=data->SetRoi(request);Require(result.roi.has_value(),"formal identity fixture failed");return *result.roi;};
@@ -1373,6 +1385,15 @@ void TestOutputIdentityAndDisplay(){
     subtract.selection=RoiSelectionMode::Add;Require(editor.SendRequest(subtract).error==RoiError::None && editor.GetState().preview->GetContains({3,2,2}),"selection-only addition used stale geometry");
     subtract.selection=RoiSelectionMode::Subtract;
     Require(editor.SendRequest(subtract).error==RoiError::None && editor.SendRequest({RoiEditingAction::ApplySelection}).error==RoiError::None,"edit after apply failed");
+    const auto beforeUndo = editor.GetState();
+    data->rejectsPreview = true;
+    Require(editor.SendRequest({RoiEditingAction::Undo}).error == RoiError::Unavailable,
+        "history preview failure rejects Undo");
+    const auto afterUndo = editor.GetState();
+    Require(afterUndo.preview == beforeUndo.preview && afterUndo.previewRevision == beforeUndo.previewRevision &&
+        afterUndo.undoCount == beforeUndo.undoCount && afterUndo.redoCount == beforeUndo.redoCount,
+        "history preview failure preserves edit state and both stacks");
+    data->rejectsPreview = false;
     Require(editor.SendRequest({RoiEditingAction::Undo}).error==RoiError::None && editor.GetState().output==RoiOutputMode::CreateNew && editor.GetState().preview->GetContains({2,2,2}),"undo lost the complete accepted edit state");
     Require(editor.SendRequest({RoiEditingAction::CancelOperation}).error==RoiError::InvalidRequest && editor.GetState().preview->GetContains({2,2,2}),"undo revived an already applied operation");
     Require(editor.SendRequest({RoiEditingAction::Redo}).error==RoiError::None && !editor.GetState().preview->GetContains({2,2,2}),"redo lost the subtraction");

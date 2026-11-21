@@ -562,6 +562,8 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
             }else{
                 dock->setMinimumSize(dock==m_grayDock?QSize(300,180):QSize(dock==m_parameterDock?260:180,80));
                 dock->setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+                if (dock == m_grayDock && m_grayCollapsed)
+                    dock->setFixedHeight(std::max(24, dock->fontMetrics().height() + 10));
             }
         }
         // 锁定布局同时禁用四视图分隔条拖动。
@@ -696,7 +698,16 @@ void TestWindow::BuildTopBar()
     m_histogramAction=m_histogramMenu->addAction("显示/关闭直方图");
     m_histogramAction->setObjectName("showGrayHistogram");m_histogramAction->setCheckable(true);m_histogramAction->setChecked(true);
     m_histogramAction->setShortcut(QKeySequence("Ctrl+Shift+H"));m_histogramAction->setToolTip("显示或关闭灰度直方图（Ctrl+Shift+H）。");
-    connect(m_histogramAction,&QAction::triggered,this,[this](bool shown){if(!m_grayDock)return;m_grayDock->setVisible(shown);if(shown)ShowHistogram();});
+    connect(m_histogramAction,&QAction::triggered,this,[this](bool shown){
+        if (!m_grayDock) return;
+        if (m_reportMode) {
+            m_grayDockWasVisible = shown;
+            m_layoutTimer.start();
+            return;
+        }
+        m_grayDock->setVisible(shown);
+        if (shown) ShowHistogram();
+    });
     {
         const QList<QPair<QString,QString>> histogramModes{{"iso","ISO"},{"window","切片 WW/WC"},{"transfer","体渲染节点"}};
         for(const auto& pair:histogramModes){
@@ -1531,12 +1542,23 @@ void TestWindow::BuildSceneDock()
                         || !m_retiringDatasetKey.isEmpty() || RuntimeForSource(requestedSource) != targetRuntime
                         || targetIsActive != (targetRuntime == m_activeRuntime)) return;
                 }
+                const auto session=targetRuntime->runtime.GetSession();
+                const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+                const auto pendingOriginal = targetRuntime->closingCropOriginalRevision;
+                if (input && !pendingOriginal.isEmpty() && GetRefText(input->dataRevision) == pendingOriginal) {
+                    QString error;
+                    if (!targetIsActive && !ActivateRuntime(datasetKey, &error)) {
+                        ShowMessage(error, "error");
+                        return;
+                    }
+                    CloseAdoptedDataset(datasetKey, pendingOriginal);
+                    return;
+                }
+                targetRuntime->closingCropOriginalRevision.clear();
                 if (multiple && !targetIsActive) {
                     RetireDatasetRuntime(datasetKey);
                     return;
                 }
-                const auto session=targetRuntime->runtime.GetSession();
-                const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
                 const auto graph=targetRuntime->workflow.getPublishedGraph
                     ? targetRuntime->workflow.getPublishedGraph() : QJsonObject{};
                 const auto original=input?FindOriginalVolume(graph,GetRefText(input->dataRevision)):QString();
@@ -2979,16 +3001,21 @@ void TestWindow::SyncNavigation()
     const bool reportMode=pageId=="results";
     if(m_center&&m_reportWorkspace&&m_viewGrid)
         m_center->setCurrentWidget(reportMode?m_reportWorkspace:m_viewGrid);
-    if(m_grayDock){
-        if(reportMode){
-            if(!m_reportMode)m_grayDockWasVisible=m_grayDock->isVisible();
+    if (m_grayDock && reportMode != m_reportMode) {
+        if (reportMode) {
+            m_grayDockWasVisible = !m_grayDock->isHidden();
+            if (m_grayDockWasVisible && !m_grayCollapsed && m_grayDock->height() >= 180)
+                m_graySavedHeight = m_grayDock->height();
+            m_reportMode = true;
             m_grayDock->hide();
-        }else if(m_reportMode){
+        } else {
             m_grayDock->setVisible(m_grayDockWasVisible);
-            if(m_grayDockWasVisible)ShowHistogram();
+            if (m_grayDockWasVisible && !m_grayCollapsed) RestoreGrayExpandedHeight();
+            m_reportMode = false;
+            if (m_grayDockWasVisible) ShowHistogram();
         }
     }
-    m_reportMode=reportMode;
+    m_reportMode = reportMode;
     if(reportMode && m_resultsPage){ RefreshReportEntries(); UpdateReportWorkspace(); UpdateReportExportState(); }
     RefreshTopBarAvailability();
     for(auto& mode:m_modes){
@@ -4708,8 +4735,11 @@ QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWi
     connect(dock,&QDockWidget::topLevelChanged,this,[floating](bool value){const QSignalBlocker blocker(floating);floating->setChecked(value);});
     connect(dock,&QDockWidget::visibilityChanged,this,[this,dock](bool visible){
         if(dock==m_grayDock){
-            if(m_histogramAction){const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(!dock->isHidden());}
-            if(m_histogramButton){const QSignalBlocker blocker(m_histogramButton);m_histogramButton->setChecked(!dock->isHidden());}
+            const bool userVisible = m_reportMode ? m_grayDockWasVisible : !dock->isHidden();
+            if(m_histogramAction){const QSignalBlocker blocker(m_histogramAction);m_histogramAction->setChecked(userVisible);}
+            if(m_histogramButton){const QSignalBlocker blocker(m_histogramButton);m_histogramButton->setChecked(userVisible);}
+            if (visible && !m_restoringLayout && m_grayRestoreHeightOnShow && !m_reportMode && !m_grayCollapsed)
+                RestoreGrayExpandedHeight();
             if(!visible)for(auto* page:GetRuntime().modules)page->GetGrayStatisticsWidget()->Cancel();
             else if(auto* page=ActivePanel())page->RefreshGrayStatistics();
         }
@@ -4958,7 +4988,14 @@ void TestWindow::SaveLayout()
         for (int size : splitter->sizes()) sizes.append(size);
         ratios.append(sizes);
     }
-    const auto centralLayout = QJsonDocument(QJsonObject{{"preset", m_viewLayout}, {"sizes", ratios}}).toJson(QJsonDocument::Compact);
+    const QJsonObject histogram{
+        {"visible", m_reportMode ? m_grayDockWasVisible : !m_grayDock->isHidden()},
+        {"collapsed", m_grayCollapsed},
+        {"expandedHeight", m_graySavedHeight}
+    };
+    const auto centralLayout = QJsonDocument(QJsonObject{
+        {"preset", m_viewLayout}, {"sizes", ratios}, {"histogram", histogram}
+    }).toJson(QJsonDocument::Compact);
     const auto previousState=m_savedLayoutState,previousGeometry=m_savedLayoutGeometry;
     const auto previousModule=m_savedLayoutModule;const int previousLocked=m_savedLayoutLocked;
     const bool changed=!m_hasSavedLayout||state!=previousState||geometry!=previousGeometry
@@ -5008,6 +5045,18 @@ void TestWindow::RestoreLayout()
     for(auto* dock:findChildren<QDockWidget*>(QString(),Qt::FindDirectChildrenOnly))if(dock->isFloating()&&!visible(dock->frameGeometry())){dock->setFloating(false);addDockWidget(Qt::BottomDockWidgetArea,dock);}
     m_restoringLayout = true;
     const auto central = QJsonDocument::fromJson(preferences.value("center/layout").toByteArray()).object();
+    const auto histogram = central.value("histogram").toObject();
+    if (m_grayDock && !histogram.isEmpty()) {
+        m_grayDockWasVisible = histogram.value("visible").toBool(!m_grayDock->isHidden());
+        const bool collapsed = histogram.value("collapsed").toBool();
+        ToggleGrayCollapsed(collapsed);
+        m_graySavedHeight = std::max(180, histogram.value("expandedHeight").toInt(240));
+        m_grayDock->setVisible(m_grayDockWasVisible && !m_reportMode);
+        if (!collapsed) {
+            if (m_grayDockWasVisible && !m_reportMode) RestoreGrayExpandedHeight();
+            else m_grayRestoreHeightOnShow = true;
+        }
+    }
     const int preset = central.value("preset").toInt(-1);
     if (preset >= 0 && preset <= 5) {
         SetViewLayout(preset);
@@ -5040,7 +5089,12 @@ void TestWindow::ResetLayout()
     addDockWidget(Qt::RightDockWidgetArea,m_parameterDock);
     addDockWidget(Qt::BottomDockWidgetArea,m_grayDock);
     resizeDocks({m_objectDock,m_parameterDock},{width()<1400?205:240,384},Qt::Horizontal);
-    resizeDocks({m_grayDock},{240},Qt::Vertical);
+    m_grayCollapsed = false;
+    m_grayOuter->show();
+    m_graySavedHeight = 240;
+    m_grayDockWasVisible = true;
+    RestoreGrayExpandedHeight();
+    if (m_reportMode) m_grayDock->hide();
     if(m_panelWidth>0)resizeDocks({m_parameterDock},{m_panelWidth},Qt::Horizontal);
     // 恢复默认布局：四视图回到默认四宫格。
     SetViewLayout(0);
@@ -5176,10 +5230,9 @@ void TestWindow::BindTransferHistogram()
 }
 void TestWindow::ShowHistogram()
 {
-    if(m_isClosing||!m_grayDock)return;
+    if(m_isClosing || m_reportMode || !m_grayDock)return;
     m_grayDock->show();m_grayDock->raise();
     if(auto* page=ActivePanel()){page->Observe();page->RefreshGrayStatistics();}
-    resizeDocks({m_grayDock},{std::max(280,height()/3)},Qt::Vertical);
 }
 void TestWindow::SetParameterDockWidth(int width)
 {
@@ -5189,21 +5242,44 @@ void TestWindow::SetParameterDockWidth(int width)
     if(m_pages)m_pages->setMinimumWidth(260);
     resizeDocks({m_parameterDock},{width},Qt::Horizontal);
 }
+void TestWindow::RestoreGrayExpandedHeight()
+{
+    m_grayRestoreHeightOnShow = true;
+    if (m_grayDock->isFloating()) {
+        const auto* screen = m_grayDock->screen();
+        const auto maxHeight = screen ? screen->availableGeometry().height() : height();
+        m_grayDock->resize(m_grayDock->width(),
+            std::clamp(m_graySavedHeight, 180, std::max(180, maxHeight)));
+    } else {
+        resizeDocks({m_grayDock}, {m_graySavedHeight}, Qt::Vertical);
+    }
+    m_grayRestoreHeightOnShow = false;
+}
+
 void TestWindow::ToggleGrayCollapsed(bool collapsed)
 {
     if(!m_grayDock || m_grayCollapsed==collapsed)return;
     m_grayCollapsed=collapsed;
     if(collapsed){
-        m_graySavedHeight=std::max(180,m_grayDock->height());
+        if (!m_reportMode && m_grayDock->isVisible() && m_grayDock->height() >= 180)
+            m_graySavedHeight = m_grayDock->height();
         m_grayOuter->hide();
         // 折叠只保留 dock 标题行，不重建 plot 或统计模型。
         m_grayDock->setFixedHeight(std::max(24,m_grayDock->fontMetrics().height()+10));
     }else{
+        m_grayRestoreHeightOnShow = true;
         m_grayDock->setMinimumHeight(180);m_grayDock->setMaximumHeight(QWIDGETSIZE_MAX);
         m_grayOuter->show();
-        resizeDocks({m_grayDock},{m_graySavedHeight},Qt::Vertical);
-        if(m_grayDock->isVisible())ShowHistogram();
+        if (!m_restoringLayout && !m_reportMode && m_grayDock->isVisible()) {
+            RestoreGrayExpandedHeight();
+            ShowHistogram();
+        } else {
+            m_grayRestoreHeightOnShow = true;
+        }
+        if (m_lockAction && m_lockAction->isChecked())
+            m_grayDock->setFixedHeight(m_graySavedHeight);
     }
+    if (!m_restoringLayout && !m_isClosing) m_layoutTimer.start();
 }
 void TestWindow::OpenRaw(const QString& path, const QJsonArray& dimensions, const QJsonArray& spacing,
     const QJsonArray& origin, const QJsonArray& direction, const QString& valueType)
@@ -8976,6 +9052,11 @@ bool TestWindow::eventFilter(QObject* watched, QEvent* event)
     }
     if(auto* dock=qobject_cast<QDockWidget*>(watched))
         if(event->type()==QEvent::Show||event->type()==QEvent::Polish)ConfigureDockTitleButtons(dock);
+    if (watched == m_grayDock && event->type() == QEvent::Resize && !m_restoringLayout
+        && !m_reportMode && !m_grayCollapsed && !m_grayRestoreHeightOnShow
+        && m_grayDock->isVisible() && m_grayDock->height() >= 180) {
+        m_graySavedHeight = m_grayDock->height();
+    }
     if(m_layoutReady&&!m_restoringLayout&&!m_isClosing&&(event->type()==QEvent::Move||event->type()==QEvent::Resize))m_layoutTimer.start();
     if (m_isReady && !m_isClosing && (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide)) {
         const auto session = GetRuntime().runtime.GetSession();
@@ -19019,6 +19100,13 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         check(ordinal,"B6a-09-crop-mode-ordinal-survives-document-retirement");
     }
 
+    const auto findCropDebounce = [](QWidget* page) {
+        return page ? page->findChild<QTimer*>("crop-auto-preview-timer") : nullptr;
+    };
+    const auto isCropDebounceActive = [&findCropDebounce](QWidget* page) {
+        const auto* timer = findCropDebounce(page);
+        return timer && timer->isActive();
+    };
     const auto verifyCloseWithDebounce = [&] {
         auto* page = dynamic_cast<PrototypePage*>(GetPageWidget("crop"));
         if (!page || !page->isVisible()) {
@@ -19027,49 +19115,55 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         }
         if (checked("crop-shape-Box")) click("crop-shape-Box");
         click("crop-shape-Box");
-        auto* size = page->findChild<QLineEdit*>("crop-grid-size-0");
-        auto* debounce = page->findChild<QTimer*>("crop-auto-preview-timer");
+        const auto findSize = [page] { return page->findChild<QLineEdit*>("crop-grid-size-0"); };
         // 文档切换后上一帧可能仍可读取；等待本轮工具及页面防抖都进入可交互状态。
         (void)InvokePageAction("crop", "crop-preview");
         if (!waitUntil([&] {
             return state()["isActive"].toBool() && previewSettled("Box", 1) && countCropProps() > 0
-                && IsPageActionEnabled("crop", "crop-confirm") && debounce && !debounce->isActive();
+                && IsPageActionEnabled("crop", "crop-confirm") && findCropDebounce(page) && !isCropDebounceActive(page);
         }, 15000)) {
             check(false, "close-visible-page-with-debounce-preview-ready");
             return;
         }
+        auto* size = findSize();
         bool sizeValid = false;
         const double oldSize = size ? size->text().toDouble(&sizeValid) : 0.0;
-        if (!size || !size->isVisible() || !sizeValid || oldSize <= 0.0 || !debounce) {
+        if (!size || !size->isVisible() || !sizeValid || oldSize <= 0.0 || !findCropDebounce(page)) {
             check(false, "close-visible-page-with-debounce-controls");
             return;
         }
         const bool toolsAttached = countCropProps() > 0;
         const bool unchangedFinish = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
-        const bool debounceWasIdle = unchangedFinish && !debounce->isActive();
+        const bool debounceWasIdle = unchangedFinish && !isCropDebounceActive(page);
         const auto beforeDrag = state();
         const auto anchor = beforeDrag["appliedPageDraftAnchor"];
         const bool readback = anchor.toString().toULongLong()
             && dragBox(beforeDrag["appliedHead"].toString().toULongLong(), "primary-3d", true) && waitUntil([&] {
             const auto observed = state();
+            const auto* currentSize = findSize();
             const auto matrix = observed["appliedOperation"].toObject()["matrix"].toArray();
             return previewSettled("Box", 1) && observed["appliedHead"] != beforeDrag["appliedHead"]
                 && observed["appliedPageDraftAnchor"] == anchor && matrix.size() == 16
-                && std::abs(size->text().toDouble() - oldSize) > .1
-                && std::abs(size->text().toDouble() - 2. * std::hypot(matrix[0].toDouble(),
+                && currentSize && std::abs(currentSize->text().toDouble() - oldSize) > .1
+                && std::abs(currentSize->text().toDouble() - 2. * std::hypot(matrix[0].toDouble(),
                     matrix[4].toDouble(), matrix[8].toDouble())) < 1e-4;
         }, 10000);
         const auto draggedHead = state()["appliedHead"];
         pump(800);
-        const bool stable = state()["appliedHead"] == draggedHead && !debounce->isActive();
+        const bool stable = state()["appliedHead"] == draggedHead && !isCropDebounceActive(page);
+        size = findSize();
+        if (!size) {
+            check(false, "close-visible-page-debounce-field-after-drag");
+            return;
+        }
         size->setText(QString::number(size->text().toDouble() * 0.9, 'g', 10));
         const bool edited = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
         note(QString("CROP DEBOUNCE tools=%1 idle=%2 readback=%3 stable=%4 edited=%5 armed=%6")
-            .arg(toolsAttached).arg(debounceWasIdle).arg(readback).arg(stable).arg(edited).arg(debounce->isActive()));
-        check(toolsAttached && debounceWasIdle && readback && stable && edited && debounce->isActive(),
+            .arg(toolsAttached).arg(debounceWasIdle).arg(readback).arg(stable).arg(edited).arg(isCropDebounceActive(page)));
+        check(toolsAttached && debounceWasIdle && readback && stable && edited && isCropDebounceActive(page),
             "close-visible-page-debounce-armed");
         const auto closing = panel->SendAction("CloseDocument", {});
-        check(!debounce->isActive() && countCropProps() == 0, "close-visible-page-debounce-cancelled");
+        check(!isCropDebounceActive(page) && countCropProps() == 0, "close-visible-page-debounce-cancelled");
         const bool closed = waitUntil([&] { return GetRecords().GetRecord(closing)["isTerminal"].toBool(); }, 120000)
             && completedOnce(closing, "Succeeded");
         check(closed && state()["documentId"].toString() == "0", "close-visible-page-debounce-terminal");
@@ -19084,7 +19178,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             pump(25);
             const auto value = state();
             remainsClosed = remainsClosed && page->isVisible() && value["documentId"].toString() == "0"
-                && !value["isActive"].toBool() && countCropProps() == 0 && !debounce->isActive();
+                && !value["isActive"].toBool() && countCropProps() == 0 && !isCropDebounceActive(page);
         }
         bool lateStart = false;
         for (const auto value : GetRecords().GetRecords()["records"].toArray()) {
@@ -19110,7 +19204,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         }
         auto* page = GetPageWidget("crop");
         auto* size = page ? page->findChild<QLineEdit*>("crop-grid-size-0") : nullptr;
-        auto* debounce = page ? page->findChild<QTimer*>("crop-auto-preview-timer") : nullptr;
+        const auto* debounce = findCropDebounce(page);
         bool sizeValid = false;
         const double width = size ? size->text().toDouble(&sizeValid) : 0.0;
         if (!page || !page->isVisible() || !size || !size->isVisible() || !sizeValid || width <= 0 || !debounce) {
@@ -19148,7 +19242,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         const auto record = GetRecords().GetRecord(start);
         note(QString("CROP OPENING name=%1 stage=%2 document=%3")
             .arg(label,beforeExit["openingStage"].toString(),beforeExit["openingDocumentId"].toString()));
-        check(edited && preview && debounce->isActive() && start && !record["isTerminal"].toBool()
+        check(edited && preview && isCropDebounceActive(page) && start && !record["isTerminal"].toBool()
             && record["admission"].toObject()["isAccepted"].toBool()
             && beforeExit["documentId"].toString() == "0" && countCropProps() == 0
             && beforeExit["openingStage"].toString() == stage
@@ -19174,7 +19268,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             break;
         }
         const bool cancelledImmediately = completedOnce(start, "Cancelled")
-            && !debounce->isActive() && countCropProps() == 0;
+            && !isCropDebounceActive(page) && countCropProps() == 0;
         const bool closed = waitUntil([&] {
             const auto value = state();
             return value["openingStage"].toString() == "None" && value["openingDocumentId"].toString() == "0"
@@ -19203,7 +19297,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             pageVisible = pageVisible && page->isVisible() == remainsVisible;
             documentAbsent = documentAbsent && value["documentId"].toString() == "0"
                 && value["openingDocumentId"].toString() == "0";
-            timersIdle = timersIdle && !debounce->isActive();
+            timersIdle = timersIdle && !isCropDebounceActive(page);
             toolsGone = toolsGone && !value["isActive"].toBool() && countCropProps() == 0;
         }
         bool quiet = true;
@@ -19304,7 +19398,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             return;
         }
         auto* size = page->findChild<QLineEdit*>("crop-grid-size-0");
-        auto* debounce = page->findChild<QTimer*>("crop-auto-preview-timer");
+        const auto* debounce = findCropDebounce(page);
         bool sizeValid = false;
         const double oldSize = size ? size->text().toDouble(&sizeValid) : 0.0;
         if (!size || !size->isVisible() || !sizeValid || oldSize <= 0 || !debounce) {
@@ -19312,10 +19406,10 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             return;
         }
         const auto before = state();
-        const auto isIdle = !debounce->isActive();
+        const auto isIdle = !isCropDebounceActive(page);
         size->setText(QString::number(oldSize * 0.9, 'g', 10));
         const auto edited = QMetaObject::invokeMethod(size, "editingFinished", Qt::DirectConnection);
-        check(countCropProps() > 0 && isIdle && edited && debounce->isActive(), label + "-debounce-armed");
+        check(countCropProps() > 0 && isIdle && edited && isCropDebounceActive(page), label + "-debounce-armed");
         std::uint64_t boundary = 0;
         for (const auto entry : GetRecords().GetRecords()["records"].toArray())
             boundary = std::max(boundary, static_cast<std::uint64_t>(entry.toObject()["operationId"].toString().toULongLong()));
@@ -19325,7 +19419,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             const auto exit = panel->SendAction("Exit", {});
             check(completedOnce(exit, "Exited"), label + "-completed-once");
         }
-        check(!debounce->isActive() && countCropProps() == 0, label + "-debounce-cancelled");
+        check(!isCropDebounceActive(page) && countCropProps() == 0, label + "-debounce-cancelled");
         QElapsedTimer observation;
         observation.start();
         bool remainsExited = true;
@@ -19333,7 +19427,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             pump(25);
             const auto value = state();
             remainsExited = remainsExited && page->isVisible() && value["documentId"] == before["documentId"]
-                && !value["isActive"].toBool() && countCropProps() == 0 && !debounce->isActive();
+                && !value["isActive"].toBool() && countCropProps() == 0 && !isCropDebounceActive(page);
         }
         bool lateStart = false;
         for (const auto entry : GetRecords().GetRecords()["records"].toArray()) {
@@ -21939,51 +22033,62 @@ void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original
         ShowMessage(message, "error");
         RefreshObjects();
     };
+    const auto awaitViews = [this, key, original, fail] {
+    // Keep the old Qt context attached until every view has released
+    // the adopted input. Stopping a parked view cannot draw the
+    // replacement frame that releases the prepared crop image.
+    auto* timer = new QTimer(this);
+    timer->setInterval(50);
+    const auto started = std::chrono::steady_clock::now();
+    connect(timer, &QTimer::timeout, this, [this, timer, key, original, started, fail] {
+        auto* owner = m_sessionManager.Find(key.toStdString());
+        if (m_isClosing || m_closingAdoptedDatasetKey != key || !owner || owner != m_activeRuntime) {
+            timer->stop();
+            timer->deleteLater();
+            if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
+            return;
+        }
+        const auto session = owner->runtime.GetSession();
+        const auto views = session ? session->GetRenderViewStates() : std::vector<HostRenderViewState>{};
+        const bool ready = !views.empty() && std::all_of(views.begin(), views.end(), [&](const auto& view) {
+            const bool isVisible = owner->pump.getVisible && owner->pump.getVisible(view.id);
+            return GetRefText(view.dataRevision) == original
+                && (!isVisible || !owner->workflow.getViewRenderPending
+                    || !owner->workflow.getViewRenderPending(view.id));
+        });
+        if (!ready && std::chrono::steady_clock::now() - started < std::chrono::seconds(10)) return;
+        timer->stop();
+        timer->deleteLater();
+        if (!ready) {
+            fail(QStringLiteral("原始输入的视图尚未就绪，数据集仍打开。"));
+            return;
+        }
+        QString error;
+        if (m_sessionManager.GetCount() == 1 && !CreateEmptyDatasetRuntime(&error)) {
+            fail(error);
+            return;
+        }
+        RetireDatasetRuntime(key);
+        // A failed activation can return before taking ownership of retirement.
+        if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
+    });
+    timer->start();
+    };
+    if (runtime->closingCropOriginalRevision == original) {
+        awaitViews();
+        return;
+    }
     data->SendAction("UseData", {{"graphRevision", original}},
-        [this, key, original, fail](const QString& status, const QJsonObject&) {
+        [this, key, original, fail, awaitViews](const QString& status, const QJsonObject&) {
             if (m_closingAdoptedDatasetKey != key) return;
-            if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+            auto* owner = m_sessionManager.Find(key.toStdString());
+            if (!owner || owner != m_activeRuntime
+                || (status != "Succeeded" && status != "SucceededWithDisplayFailure")) {
                 fail(QStringLiteral("无法恢复原始工作输入，数据集仍打开。"));
                 return;
             }
-            // Keep the old Qt context attached until every view has released
-            // the adopted input. Stopping a parked view cannot draw the
-            // replacement frame that releases the prepared crop image.
-            auto* timer = new QTimer(this);
-            timer->setInterval(50);
-            const auto started = std::chrono::steady_clock::now();
-            connect(timer, &QTimer::timeout, this, [this, timer, key, original, started, fail] {
-                auto* owner = m_sessionManager.Find(key.toStdString());
-                if (m_closingAdoptedDatasetKey != key || !owner || owner != m_activeRuntime) {
-                    timer->stop();
-                    timer->deleteLater();
-                    if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
-                    return;
-                }
-                const auto session = owner->runtime.GetSession();
-                const auto views = session ? session->GetRenderViewStates() : std::vector<HostRenderViewState>{};
-                const bool ready = !views.empty() && std::all_of(views.begin(), views.end(), [&](const auto& view) {
-                    const bool isVisible = owner->pump.getVisible && owner->pump.getVisible(view.id);
-                    return GetRefText(view.dataRevision) == original
-                        && (!isVisible || !owner->pump.GetIsViewPending(view.id));
-                });
-                if (!ready && std::chrono::steady_clock::now() - started < std::chrono::seconds(10)) return;
-                timer->stop();
-                timer->deleteLater();
-                if (!ready) {
-                    fail(QStringLiteral("原始输入的视图尚未就绪，数据集仍打开。"));
-                    return;
-                }
-                QString error;
-                if (m_sessionManager.GetCount() == 1 && !CreateEmptyDatasetRuntime(&error)) {
-                    fail(error);
-                    return;
-                }
-                RetireDatasetRuntime(key);
-                // A failed activation can return before taking ownership of retirement.
-                if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
-            });
-            timer->start();
+            owner->closingCropOriginalRevision = original;
+            awaitViews();
         });
 }
 
@@ -22006,6 +22111,7 @@ void TestWindow::RetireDatasetRuntime(const QString& key, std::function<void()> 
     m_retiringDatasetKey = key;
     if (m_closingAdoptedDatasetKey == key) m_closingAdoptedDatasetKey.clear();
     m_onDatasetRetired = std::move(onRetired);
+    retiring->retirementClock.start();
     retiring->workflow.Stop();
     retiring->pump.Stop();
     if (retiring->surfacePreviewDebounce) retiring->surfacePreviewDebounce->stop();
@@ -22018,24 +22124,43 @@ void TestWindow::FinishRetiringDatasetRuntime()
 {
     if (m_isClosing || m_retiringDatasetKey.isEmpty()) return;
     auto* retiring = m_sessionManager.Find(m_retiringDatasetKey.toStdString());
-    bool readsPending = false;
-    for (auto* module : retiring->modules) {
-        module->CancelReadTasks();
-        module->GetStatisticsWidget()->Cancel();
-        module->GetGrayStatisticsWidget()->Cancel();
-        if (module->onSessionClosing) module->onSessionClosing();
-        readsPending = readsPending || module->property("readTasksBusy").toBool();
+    if (!retiring) return;
+    QElapsedTimer attempt;
+    attempt.start();
+    if (!retiring->retirementCancellationSent) {
+        retiring->retirementCancellationSent = true;
+        for (auto* module : retiring->modules) {
+            module->CancelReadTasks();
+            module->GetStatisticsWidget()->Cancel();
+            module->GetGrayStatisticsWidget()->Cancel();
+            if (module->onSessionClosing) module->onSessionClosing();
+        }
+        std::clog << "[DatasetRetirement] cancelUs=" << attempt.nsecsElapsed() / 1000 << '\n';
     }
-    const auto session = retiring->runtime.GetSession();
-    const auto descriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
-    if (readsPending || !retiring->runtime.Stop()) {
+    const bool readsPending = std::any_of(retiring->modules.begin(), retiring->modules.end(),
+        [](const auto* module) { return module->property("readTasksBusy").toBool(); });
+    if (readsPending) {
         QTimer::singleShot(100, this, &TestWindow::FinishRetiringDatasetRuntime);
         return;
     }
+    const auto session = retiring->runtime.GetSession();
+    const auto descriptor = GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{});
+    attempt.restart();
+    const bool stopped = retiring->runtime.Stop();
+    std::clog << "[DatasetRetirement] hostStopUs=" << attempt.nsecsElapsed() / 1000
+              << " stopped=" << stopped << '\n';
+    if (!stopped) {
+        QTimer::singleShot(100, this, &TestWindow::FinishRetiringDatasetRuntime);
+        return;
+    }
+    attempt.restart();
+    const auto total = retiring->retirementClock.elapsed();
     retiring->records.StopPending(descriptor);
     DestroyRuntimePages(*retiring);
     m_runtimeKeys.remove(retiring);
     m_sessionManager.Remove(m_retiringDatasetKey.toStdString());
+    std::clog << "[DatasetRetirement] destroyPagesUs=" << attempt.nsecsElapsed() / 1000
+              << " totalBeforeReleaseMs=" << total << '\n';
     m_retiringDatasetKey.clear();
     RefreshObjects();
     if (const auto done = std::exchange(m_onDatasetRetired, {})) done();

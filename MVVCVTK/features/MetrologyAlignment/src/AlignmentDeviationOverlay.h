@@ -3,6 +3,7 @@
 #include "Host/TrustedDataPort.h"
 #include "Render/Support/FeatureOverlayBase.h"
 #include <chrono>
+#include <functional>
 #include "Render/Support/AnalysisLegend.h"
 class vtkActor;
 class vtkPolyDataMapper;
@@ -34,7 +35,8 @@ class AlignmentDeviationOverlay final : public FeatureOverlayBase {
     static std::shared_ptr<const AlignmentDeviationRenderData> Build(
         VtkSurfaceMeshSnapshot mesh, const AlignmentDeviationSnapshot &result,
         const AlignmentDeviationDisplay &display, const AlignmentDeviationRenderData* previous=nullptr,
-        std::optional<vtkSmartPointer<vtkPolyData>> previousMarker=std::nullopt);
+        std::optional<vtkSmartPointer<vtkPolyData>> previousMarker=std::nullopt,
+        const std::function<bool()>& cancelled={});
     static vtkSmartPointer<vtkPolyData> BuildMarker(VtkSurfaceMeshSnapshot mesh,
         const AlignmentDeviationSnapshot& result,std::optional<std::uint64_t> vertex);
     void SetProduct(std::shared_ptr<const AlignmentDeviationRenderData> product);

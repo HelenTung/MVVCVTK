@@ -8,11 +8,11 @@ struct Context final {
     AlignmentWork work;
     AlignmentDeviationSnapshot snapshot;
     std::vector<DataExpectation> expectations;
+    std::shared_ptr<const AlignmentDeviationField> validatedForward, validatedReverse;
 };
 class Payload final : public IDataPayload {
   public:
-    explicit Payload(AlignmentDeviationSnapshot value, std::vector<DataExpectation> dependencies)
-        : snapshot(std::move(value)), expectations(std::move(dependencies)) {}
+    static std::shared_ptr<const Payload> Create(const Context& context);
     DataTypeId GetDataType() const override { return resultType; }
     std::shared_ptr<const IDataPayload> CreateSnapshot() const override { return std::make_shared<const Payload>(*this); }
     std::vector<std::shared_ptr<const void>> GetDataResources() const override {
@@ -21,7 +21,11 @@ class Payload final : public IDataPayload {
     }
     const AlignmentDeviationSnapshot snapshot;
     const std::vector<DataExpectation> expectations;
+  private:
+    explicit Payload(AlignmentDeviationSnapshot value, std::vector<DataExpectation> dependencies)
+        : snapshot(std::move(value)), expectations(std::move(dependencies)) {}
 };
+bool ValidateFieldData(Context& context, const AlignmentDeviationData& result);
 bool SetType(TrustedDataPort &data);
 std::optional<Context> Prepare(const DataGraphSnapshot &graph, const AlignmentDeviationRequest &request,
                               const AlignmentConfig &config);

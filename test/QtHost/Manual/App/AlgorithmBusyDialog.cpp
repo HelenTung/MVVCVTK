@@ -6,6 +6,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <cmath>
+#include <utility>
 
 namespace Manual {
 class AlgorithmBusyDialog final : public QDialog {
@@ -58,6 +59,8 @@ public:
     }
 
     QPushButton* cancel = nullptr;
+    QPointer<ModulePanel> pressedPanel;
+    std::optional<AlgorithmActivity> pressedActivity;
 
 protected:
     void reject() override {} // Esc 不改变任务或进度提示。
@@ -94,11 +97,22 @@ void TestWindow::RefreshAlgorithmBusyDialog()
     m_algorithmBusyPanel = selected;
     if (!m_algorithmBusyDialog) {
         m_algorithmBusyDialog = new AlgorithmBusyDialog(this);
-        connect(m_algorithmBusyDialog->cancel, &QPushButton::clicked, this, [this] {
-            if (m_isClosing || !m_algorithmBusyPanel) return;
-            const auto activity = m_algorithmBusyPanel->GetAlgorithmActivity();
-            if (activity && !activity->cancelAction.isEmpty())
-                m_algorithmBusyPanel->SendAction(activity->cancelAction, activity->cancelParameters);
+        auto* dialog = m_algorithmBusyDialog.data();
+        connect(dialog->cancel, &QPushButton::pressed, this, [this, dialog] {
+            dialog->pressedPanel = m_algorithmBusyPanel;
+            dialog->pressedActivity = dialog->pressedPanel
+                ? dialog->pressedPanel->GetAlgorithmActivity() : std::nullopt;
+        });
+        connect(dialog->cancel, &QPushButton::clicked, this, [this, dialog] {
+            const auto panel = std::exchange(dialog->pressedPanel, QPointer<ModulePanel>{});
+            const auto pressed = std::exchange(dialog->pressedActivity, std::nullopt);
+            if (m_isClosing || !pressed || !panel || panel.data() != m_algorithmBusyPanel.data()) return;
+            const auto current = panel->GetAlgorithmActivity();
+            if (current && pressed->operationId == current->operationId
+                && pressed->requestId == current->requestId && pressed->action == current->action
+                && !pressed->cancelAction.isEmpty() && pressed->cancelAction == current->cancelAction) {
+                panel->SendAction(pressed->cancelAction, pressed->cancelParameters);
+            }
         });
     }
     m_algorithmBusyDialog->UpdateActivity(*activity);

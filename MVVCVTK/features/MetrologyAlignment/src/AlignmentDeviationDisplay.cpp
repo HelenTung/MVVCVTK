@@ -2,6 +2,7 @@
 #include "AlignmentDeviationData.h"
 #include "AlignmentDeviationColors.h"
 #include "AlignmentMath.h"
+#include "AlignmentResultSource.h"
 #include "App/Services/FeatureViewService.h"
 #include <stdexcept>
 
@@ -17,13 +18,44 @@ bool AlignmentDeviationDisplayController::GetReady(const DataGraphSnapshot &grap
 void AlignmentDeviationDisplayController::Refresh(const DataGraphSnapshot &graph) {
     if (m_request) { const auto result=AlignmentDeviationDataStore::GetResult(graph,m_request->result);if(!result || !result->isCurrent)Clear(); }
 }
+bool AlignmentDeviationDisplayController::CanReuse(
+    const AlignmentDeviationSnapshot& result, const AlignmentDeviationDisplay& request) const
+{
+    if (!m_product || !m_request || m_request->result != request.result ||
+        m_product->field != result.forward) return false;
+    const auto resolved = AlignmentDeviationColors::GetResolvedDisplay(request, result, &m_product->actualRange);
+    if (!resolved) throw std::invalid_argument("Invalid deviation display parameters.");
+    return resolved->range == m_product->display.range &&
+        AnalysisColorStyle::GetRampEqual(m_product->ramp,
+            AlignmentDeviationColors::GetRampParameters(*resolved, result.parameters->tolerance));
+}
+
+std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationDisplayController::Prepare(
+    const DataGraphSnapshot& graph, const AlignmentDeviationSnapshot& result,
+    const AlignmentDeviationDisplay& request, const std::function<bool()>& cancelled)
+{
+    const auto node = graph.view->GetData(result.sourceMesh);
+    const auto mesh = node ? std::dynamic_pointer_cast<const SurfaceMeshPayload>(node->payload) : nullptr;
+    auto view = mesh ? AlignmentResultSource::PrepareMesh(node, *mesh, cancelled) : nullptr;
+    if (!view || cancelled()) return {};
+    return AlignmentDeviationOverlay::Build(std::move(view), result, request, nullptr, std::nullopt, cancelled);
+}
+
 AlignmentResult AlignmentDeviationDisplayController::Set(TrustedDataPort &data, FeatureViewDirectory *views,
-    const AlignmentConfig &config, const AlignmentDeviationDisplay &request) {
+    const AlignmentConfig &config, const AlignmentDeviationDisplay &request,
+    std::shared_ptr<const AlignmentDeviationRenderData> prepared) {
     AlignmentResult result;
     const auto graph=data.GetDataGraph();
     const auto deviation=AlignmentDeviationDataStore::GetResult(graph,request.result);
     const bool sameResult=m_product && m_request && m_request->result==request.result && deviation && m_product->field==deviation->forward;
-    const auto resolved=deviation ? AlignmentDeviationColors::GetResolvedDisplay(request,*deviation,sameResult ? &m_product->actualRange:nullptr):std::nullopt;
+    const bool preparedCurrent = deviation && prepared && prepared->field == deviation->forward
+        && prepared->source->data->self == deviation->sourceMesh;
+    if (deviation && (!deviation->isCurrent || (!sameResult && !preparedCurrent))) {
+        result.status = AlignmentStatus::Stale;
+        return result;
+    }
+    const auto resolved = deviation ? AlignmentDeviationColors::GetResolvedDisplay(request, *deviation,
+        preparedCurrent ? &prepared->actualRange : &m_product->actualRange) : std::nullopt;
     if (!resolved)
         throw std::invalid_argument("Invalid deviation display parameters.");
     if (!deviation->isCurrent) { result.status=AlignmentStatus::Stale; return result; }
@@ -62,10 +94,12 @@ AlignmentResult AlignmentDeviationDisplayController::Set(TrustedDataPort &data, 
             m_marker=marker;commit();
             result.status=AlignmentStatus::FullyDetermined;result.deviationResult=request.result;result.isDisplayReady=request.isVisible;return result;
         }
-        const auto mesh=data.GetSurfaceMesh(graph,deviation->sourceMesh);
-        if(!mesh)throw std::runtime_error("Measured surface render view unavailable.");
-        const auto product=AlignmentDeviationOverlay::Build(mesh,*deviation,*resolved,sameViews ? m_product.get():nullptr,
-            sameViews && m_request->selectedVertex==request.selectedVertex ? std::optional<vtkSmartPointer<vtkPolyData>>(m_marker):std::nullopt);
+        auto product = preparedCurrent ? prepared : m_product;
+        if (!product || product->display.range != resolved->range ||
+            !AnalysisColorStyle::GetRampEqual(product->ramp, parameters)) {
+            result.status = AlignmentStatus::Stale;
+            return result;
+        }
         if(sameViews) {
             notify();
             for(std::size_t i=0;i<m_bindings.size();++i) { m_bindings[i].overlay->SetProduct(product);m_bindings[i].overlay->SetPresentation(appearances[i]); }
@@ -74,6 +108,8 @@ AlignmentResult AlignmentDeviationDisplayController::Set(TrustedDataPort &data, 
         }
         for (auto &binding:next) {
             binding.overlay=std::make_shared<AlignmentDeviationOverlay>(product);
+            if (product->display.selectedVertex != request.selectedVertex)
+                binding.overlay->SetSelection(AlignmentDeviationOverlay::BuildMarker(product->source, *deviation, request.selectedVertex));
             binding.overlay->SetPresentation(appearances[static_cast<std::size_t>(&binding-next.data())]);
             if (!binding.port->AttachOverlay(binding.overlay)) throw std::runtime_error("Deviation overlay attach failed.");
         }
@@ -84,7 +120,9 @@ AlignmentResult AlignmentDeviationDisplayController::Set(TrustedDataPort &data, 
             for (auto i=next.rbegin();i!=next.rend();++i) if (i->overlay) i->port->RemoveOverlay(i->overlay);
             return result;
         }
-        Clear(); m_bindings=std::move(next); m_product=product;m_marker=product->marker;commit();
+        const auto marker = product->display.selectedVertex == request.selectedVertex
+            ? product->marker : AlignmentDeviationOverlay::BuildMarker(product->source, *deviation, request.selectedVertex);
+        Clear(); m_bindings=std::move(next); m_product=product;m_marker=marker;commit();
         result.status=AlignmentStatus::FullyDetermined; result.deviationResult=request.result;result.isDisplayReady=request.isVisible;
         return result;
     } catch (const std::length_error &e) { result.status=AlignmentStatus::ResourceExhausted; result.message=e.what(); }

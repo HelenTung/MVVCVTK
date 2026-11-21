@@ -275,12 +275,26 @@ bool GetEffectTransitions()
     auto bad=request;bad.effects[1]->expected=newEffect;
     if(!Check(coordinator.SetLoadCommit(bad).status==LoadCommitStatus::Failed&&!coordinator.GetIsPending(),
         "effect compare-and-swap accepted a stale owner"))return false;
+    std::vector<AppViewState> oldQualities;
+    for (const auto& view : views) {
+        oldQualities.push_back(view.app.view->GetViewState());
+        AppViewUpdate quality;
+        quality.volumeQuality = oldQualities.back().volumeQuality == VolumeQuality::High
+            ? VolumeQuality::Low : VolumeQuality::High;
+        if (!view.app.view->SendViewUpdate(quality)) return false;
+    }
     if(coordinator.SetLoadCommit(request).status!=LoadCommitStatus::Preparing)return false;
     for(const auto& view:views)if(!Check(!view.interaction.model->GetPointVisible({0,0,0})
         &&!view.featureView->DetachRenderEffect(oldEffect.get()),"prepared effect changed current picks or allowed detach"))return false;
     auto result=coordinator.SetLoadCommit(request);
     if(!Check(result.status==LoadCommitStatus::Failed&&publications==1,"effect candidate did not reach publication failure"))return false;
     for(const auto& view:views)if(!Check(!view.interaction.model->GetPointVisible({0,0,0}),"rollback did not restore the old picking effect"))return false;
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        const auto state = views[i].app.view->GetViewState();
+        if (!Check(state.volumeQuality == oldQualities[i].volumeQuality &&
+            state.isoQuality == oldQualities[i].isoQuality, "publication failure restores applied view qualities"))
+            return false;
+    }
     ++request.transactionRevision;request.onPublish=[&]{++publications;return true;};
     if(coordinator.SetLoadCommit(request).status!=LoadCommitStatus::Preparing)return false;
     // View configuration changes must restart with the same frozen replacement.

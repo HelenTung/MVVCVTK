@@ -48,6 +48,14 @@ ArtifactError BuildRingCorrection(const GridGeometry3D& grid,
     TaskControl& control, ArtifactQuality& quality)
 {
     if (params.strength == 0.0) return control.GetError();
+    constexpr auto defaultRingBudget = std::chrono::minutes(5);
+    const auto deadline = control.deadline == std::chrono::steady_clock::time_point::max()
+        ? std::chrono::steady_clock::now() + defaultRingBudget : control.deadline;
+    const auto getError = [&] {
+        const auto error = control.GetError();
+        if (error != ArtifactError::None) return error;
+        return std::chrono::steady_clock::now() >= deadline ? ArtifactError::TimedOut : ArtifactError::None;
+    };
     RingLayout layout;
     if (const auto error = GetRingLayout(grid, params, layout); error != ArtifactError::None) return error;
     const int width = grid.dimensions[layout.planeAxes[0]];
@@ -76,23 +84,35 @@ ArtifactError BuildRingCorrection(const GridGeometry3D& grid,
                 worker.error = error;
                 stopped.store(true, std::memory_order_relaxed);
             };
+            const auto check = [&] {
+                if (const auto error = getError(); error != ArtifactError::None) {
+                    fail(error);
+                    return true;
+                }
+                return stopped.load(std::memory_order_relaxed);
+            };
+            auto cancellation = [&]() -> int { return check() ? 1 : 0; };
             try {
+                if (check()) continue;
                 std::vector<float> slice(static_cast<std::size_t>(width) * height);
                 for (int s = static_cast<int>(workerIndex); s < grid.dimensions[params.axis]; s += layout.workerCount) {
-                    if (stopped.load(std::memory_order_relaxed)) break;
-                    if (const auto error = control.GetError(); error != ArtifactError::None) { fail(error); break; }
-                    for (int y = 0; y < height; ++y)
+                    if (check()) break;
+                    for (int y = 0; y < height && !check(); ++y) {
                         for (int x = 0; x < width; ++x) slice[static_cast<std::size_t>(y) * width + x] = values[indexOf(x, y, s)];
-                    const auto status = mvvcvtk_tomopy_remove_ring(slice.data(), width, height, layout.center[0], layout.center[1],
+                    }
+                    if (check()) break;
+                    const auto status = mvvcvtk_tomopy_remove_ring_interruptible(slice.data(), width, height, layout.center[0], layout.center[1],
                         static_cast<float>(params.threshMax), static_cast<float>(params.threshMin), static_cast<float>(params.threshold),
-                        params.angularMin, params.ringWidth, static_cast<int>(params.mode), nullptr);
+                        params.angularMin, params.ringWidth, static_cast<int>(params.mode), nullptr,
+                        [](void* context) { return (*static_cast<decltype(cancellation)*>(context))(); },
+                        &cancellation);
+                    if (status == MVVCVTK_TOMOPY_CANCELLED || check()) break;
                     if (status != MVVCVTK_TOMOPY_OK) {
                         fail(status == MVVCVTK_TOMOPY_ALLOCATION_FAILED ? ArtifactError::TooLarge : ArtifactError::KernelFailed); break;
                     }
-                    if (const auto error = control.GetError(); error != ArtifactError::None) { fail(error); break; }
                     local.ringSampleCount += static_cast<std::size_t>(layout.native.polar_width) * layout.native.polar_height;
                     local.ringRadiusCount += layout.native.polar_width;
-                    for (int y = 0; y < height; ++y) {
+                    for (int y = 0; y < height && !check(); ++y) {
                         for (int x = 0; x < width; ++x) {
                             const auto index = indexOf(x, y, s);
                             const double oldValue = values[index];
@@ -116,6 +136,7 @@ ArtifactError BuildRingCorrection(const GridGeometry3D& grid,
                             }
                         }
                     }
+                    if (check()) break;
                     const auto done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
                     const auto progress = 10 + static_cast<unsigned int>(30.0 * done / grid.dimensions[params.axis]);
                     auto prior = control.progress.load(std::memory_order_relaxed);

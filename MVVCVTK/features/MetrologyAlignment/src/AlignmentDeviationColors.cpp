@@ -26,9 +26,12 @@ Color Ramp::ColorAt(double value) const {
   Color color{};for(int k=0;k<3;++k)color[k]=static_cast<std::uint8_t>(std::lround(255*mapped[k]));
   return color;
 }
-std::optional<std::array<double,2>> GetEffectiveRange(const AlignmentDeviationField &field) {
+std::optional<std::array<double,2>> GetEffectiveRange(const AlignmentDeviationField &field,
+    const std::function<bool()>& cancelled) {
   std::optional<std::array<double,2>> range;
-  for(const auto &sample:field.samples) {
+  for(std::size_t i = 0; i < field.samples.size(); ++i) {
+    if ((i % 4096) == 0 && cancelled && cancelled()) return {};
+    const auto& sample = field.samples[i];
     if(sample.state!=AlignmentDeviationState::Valid)continue;
     if(!std::isfinite(sample.value))continue;
     if(!range)range=std::array<double,2>{sample.value,sample.value};

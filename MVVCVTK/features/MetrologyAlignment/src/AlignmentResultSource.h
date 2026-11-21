@@ -8,6 +8,8 @@ struct AlignmentResultSource final {
     AlignmentMatrix sourceToTarget=alignmentIdentity;
     std::shared_ptr<const SurfaceMeshPayload> measuredMesh, referenceMesh;
     std::vector<DataExpectation> expectations;
+    static VtkSurfaceMeshSnapshot PrepareMesh(const DataSnapshot& node, const SurfaceMeshPayload& mesh,
+        const std::function<bool()>& cancelled);
     static std::optional<AlignmentResultSource> Read(const DataGraphSnapshot &graph,
         const DataRevisionRef &result,bool requiresReferenceSurface);
 };

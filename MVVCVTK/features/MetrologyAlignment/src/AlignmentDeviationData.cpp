@@ -10,7 +10,8 @@ std::vector<DataInputRef> Inputs(const AlignmentDeviationSnapshot &s) {
     std::vector<DataInputRef> result{{"alignment",s.alignmentResult},{"mesh",s.sourceMesh},{"nominal",s.referenceMesh},{"transform",s.transform}};
     if(s.parameters && s.parameters->evaluationRoi)result.push_back({"evaluation-roi",*s.parameters->evaluationRoi});return result;
 }
-bool FieldValid(const std::shared_ptr<const AlignmentDeviationField> &field) {
+bool FieldValid(const std::shared_ptr<const AlignmentDeviationField> &field,
+    const AlignmentWork& work) {
     if (!field || field->samples.empty() || !std::isfinite(field->statistics.selectedArea) ||
         field->statistics.selectedArea < 0) return false;
     const auto &stats = field->statistics;
@@ -20,7 +21,10 @@ bool FieldValid(const std::shared_ptr<const AlignmentDeviationField> &field) {
         !std::isfinite(stats.rms) || !std::isfinite(stats.absoluteP95)) return false;
     std::array<std::size_t,7> counts{};
     std::array<double,7> areas{};
-    for (const auto &sample : field->samples) {
+    for (std::size_t i = 0; i < field->samples.size(); ++i) {
+        if (i % 4096 == 0 && AlignmentGeometryFit::GetWorkStatus(work) != AlignmentStatus::FullyDetermined)
+            return false;
+        const auto& sample = field->samples[i];
         if (static_cast<unsigned>(sample.state) > 6 || !std::isfinite(sample.area) || sample.area < 0 ||
             !std::isfinite(sample.distance) || sample.distance < 0 || !std::isfinite(sample.value) ||
             (sample.state == AlignmentDeviationState::NotSelected ? sample.area != 0 : sample.area <= 0)) return false;
@@ -41,7 +45,7 @@ bool SetType(TrustedDataPort &data) {
                     GetDataRevisionRefValid(s.transform) && s.parameters && s.parameters->alignmentResult == s.alignmentResult &&
                     AlignmentDeviation::GetRequestValid(*s.parameters) && AlignmentMath::Rigid(s.sourceToTarget) &&
                     static_cast<unsigned>(s.unit) <= 2 && static_cast<unsigned>(s.verdict) <= 3 &&
-                    FieldValid(s.forward) && (s.parameters->reverseCoverage ? FieldValid(s.reverse) : !s.reverse)) return true;
+                    s.forward && (s.parameters->reverseCoverage == bool(s.reverse))) return true;
             }
             message = "Invalid surface deviation result."; return false;
         }};
@@ -65,6 +69,24 @@ std::optional<Context> Prepare(const DataGraphSnapshot &graph, const AlignmentDe
     context.expectations=source->expectations;
     return context;
 }
+bool ValidateFieldData(Context& context, const AlignmentDeviationData& result)
+{
+    if (!FieldValid(result.forward, context.work) ||
+        (context.snapshot.parameters->reverseCoverage ? !FieldValid(result.reverse, context.work) : bool(result.reverse)))
+        return false;
+    context.validatedForward = result.forward;
+    context.validatedReverse = result.reverse;
+    return true;
+}
+
+std::shared_ptr<const Payload> Payload::Create(const Context& context)
+{
+    if (!context.validatedForward || context.snapshot.forward != context.validatedForward ||
+        context.snapshot.reverse != context.validatedReverse)
+        throw std::invalid_argument("Deviation fields were not validated by the worker.");
+    return std::shared_ptr<const Payload>(new Payload(context.snapshot, context.expectations));
+}
+
 DataTransaction BuildTransaction(TrustedDataPort &data, Context &context, const AlignmentDeviationData &result,
                                  DataRevisionRef &resultRef) {
     auto &s = context.snapshot;
@@ -72,7 +94,7 @@ DataTransaction BuildTransaction(TrustedDataPort &data, Context &context, const 
     s.forward = result.forward; s.reverse = result.reverse; s.verdict = result.verdict;
     DataTransaction tx; tx.expectations = context.expectations;
     tx.outputs.push_back({resultRef.entityId,0,resultType,Inputs(s),
-        std::make_shared<const Payload>(s, context.expectations),
+        Payload::Create(context),
         DataProvenance{"metrology-alignment","evaluate-surface","surface-deviation-1","vertex area quadrature; fixed alignment result"}});
     return tx;
 }

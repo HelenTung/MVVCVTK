@@ -49,7 +49,13 @@ public:
   ~AlignmentSceneDisplayController() { Clear(); }
   AlignmentResult Set(TrustedDataPort &data, FeatureViewDirectory *views,
                       const AlignmentConfig &config,
-                      const AlignmentSceneDisplay &request);
+                      const AlignmentSceneDisplay &request,
+                      std::shared_ptr<const AlignmentSceneProduct> prepared = {});
+  bool CanReuse(const DataGraphSnapshot& graph, const AlignmentSceneDisplay& request) const;
+  static std::shared_ptr<const AlignmentSceneProduct> Prepare(
+      const DataGraphSnapshot& graph, const AlignmentConfig& config,
+      const AlignmentSceneDisplay& request, std::size_t targetCount,
+      std::size_t retained, const std::function<bool()>& cancelled);
   void Clear() noexcept;
   void Refresh(const DataGraphSnapshot &graph);
   bool GetReady(const DataGraphSnapshot &graph) const;

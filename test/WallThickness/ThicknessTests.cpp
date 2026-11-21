@@ -1032,7 +1032,14 @@ void Lifecycle()
         outcome = result;
     }).status == ThicknessAdmissionStatus::Accepted, "displayable request starts before detach");
     const auto detachStart = std::chrono::steady_clock::now();
-    Check(feature->DetachHost() && feature->DetachHost(), "detach idempotent");
+    bool detached = feature->DetachHost();
+    const auto firstDetach = std::chrono::steady_clock::now() - detachStart;
+    Check(firstDetach < std::chrono::milliseconds(100), "detach admission does not wait for live work");
+    while (!detached && std::chrono::steady_clock::now() - detachStart < std::chrono::seconds(5)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        detached = feature->DetachHost();
+    }
+    Check(detached && feature->DetachHost(), "detach retries until exit and stays idempotent");
     Check(std::chrono::steady_clock::now() - detachStart < std::chrono::seconds(5) &&
           completions == 1 && outcome.status == ThicknessStatus::Cancelled,
           "detach cancels and joins a displayable measurement within five seconds");
@@ -1503,6 +1510,15 @@ int main(int argc, char **argv)
     {
         TestExactSurfaceVolume();
         Lifecycle();
+    }
+    else if (suite == "cuda-disabled") {
+        std::string reason;
+        int checks = 0;
+        auto client = ThicknessCudaBackendLoader::Create({}, reason, [&] { ++checks; });
+        Check(!client && checks == 0 && reason == "CUDA wall backend is disabled in this build",
+            "OFF loader returns the compile-time reason without entering the backend");
+        Check(!GetModuleHandleW(L"WallThicknessCudaBackend.dll"), "OFF loader retains no backend module");
+        std::cout << "WallThickness cuda-disabled: " << reason << '\n';
     }
     else if (suite == "cuda-upload-checkpoints")
         TestCudaUploadCheckpoints();

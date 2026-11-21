@@ -256,6 +256,8 @@ private:
         std::shared_ptr<AbstractVisualStrategy> oldStrategy;
         std::shared_ptr<AbstractVisualStrategy> nextStrategy;
         std::optional<VizMode> oldMode;
+        VolumeQuality oldAppliedQuality = VolumeQuality::Auto;
+        VolumeQuality oldAppliedIsoQuality = VolumeQuality::Auto;
         CameraState oldCamera;
         DataReadyState readyState;
         RenderParams nextParams;

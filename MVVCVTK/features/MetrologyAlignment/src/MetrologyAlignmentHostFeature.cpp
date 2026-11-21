@@ -9,16 +9,20 @@
 #include "AlignmentReference.h"
 #include "AlignmentDeviationData.h"
 #include "AlignmentDeviationDisplay.h"
+#include "AlignmentDeviationColors.h"
 #include "AlignmentInspectionData.h"
 #include "AlignmentReport.h"
 #include "AlignmentVoxelVolumeData.h"
 #include "AlignmentModelPose.h"
 #include "MetrologyHostDiagnostics.h"
 #include "AlignmentSceneDisplay.h"
+#include "AlignmentResultSource.h"
+#include <tuple>
 #include "Render/Contracts/OverlayService.h"
 #include <vtkPolyData.h>
 #include <atomic>
 #include <limits>
+#include <iostream>
 #include <filesystem>
 #include <set>
 #include <stdexcept>
@@ -440,6 +444,14 @@ class MetrologyAlignmentHostFeature::Impl final {
                                     *task->deviationContext->snapshot.parameters, task->deviationContext->snapshot.sourceToTarget);
                                 task->candidate.diagnostics.status = task->deviationData.status;
                                 task->candidate.diagnostics.message = task->deviationData.message;
+                                if (task->deviationData.status == AlignmentStatus::FullyDetermined) {
+                                    const auto begin = std::chrono::steady_clock::now();
+                                    // The context owns request metadata; use the same cancellation token as evaluation.
+                                    task->deviationContext->work.cancelled = task->work.cancelled;
+                                    if (!AlignmentDeviationDataStore::ValidateFieldData(*task->deviationContext, task->deviationData))
+                                        task->candidate.diagnostics.status = AlignmentStatus::InternalError;
+                                    task->fieldValidation = std::chrono::steady_clock::now() - begin;
+                                }
                             } else if (task->referenceRequest) {
                                 task->referenceData = AlignmentReferenceLoader::Load(*task->referenceRequest, task->work);
                                 task->candidate.diagnostics.status = task->referenceData.status;
@@ -461,9 +473,19 @@ class MetrologyAlignmentHostFeature::Impl final {
             }
             if(request.action==AlignmentAction::SetSceneDisplay) {
                 if(!request.sceneDisplay || request.input || request.recipe || request.archive || request.isVisible)return {};
-                CommitGuard guard(m_isCommitting);result=m_sceneDisplay.Set(*m_data,m_views.get(),m_config,*request.sceneDisplay);result.requestId=id;
+                const auto graph = m_data->GetDataGraph();
+                if (request.sceneDisplay->isVisible && !m_sceneDisplay.CanReuse(graph, *request.sceneDisplay))
+                    return StartDisplay(id, graph, std::move(request), std::move(callback));
+                CommitGuard guard(m_isCommitting);
+                result = m_sceneDisplay.Set(*m_data, m_views.get(), m_config, *request.sceneDisplay);
+                result.requestId = id;
             } else if (request.action == AlignmentAction::SetDeviationDisplay) {
                 if (!request.deviationDisplay || request.input || request.recipe || request.archive || request.isVisible) return {};
+                const auto graph = m_data->GetDataGraph();
+                const auto deviation = AlignmentDeviationDataStore::GetResult(graph, request.deviationDisplay->result);
+                if (!deviation) return {};
+                if (deviation->isCurrent && !m_deviationDisplay.CanReuse(*deviation, *request.deviationDisplay))
+                    return StartDisplay(id, graph, std::move(request), std::move(callback), deviation);
                 CommitGuard guard(m_isCommitting);
                 result = m_deviationDisplay.Set(*m_data,m_views.get(),m_config,*request.deviationDisplay);
                 result.requestId = id;
@@ -634,6 +656,29 @@ class MetrologyAlignmentHostFeature::Impl final {
             result.status = AlignmentStatus::Stale;
         else if (task->work.cancelled->load() || m_isStopping)
             result.status = AlignmentStatus::Cancelled;
+        else if (task->sceneDisplay || task->deviationDisplay) {
+            if (result.status == AlignmentStatus::FullyDetermined) {
+                try {
+                    CommitGuard guard(m_isCommitting);
+                    if (GetDisplayTargets() != task->displayTargets) {
+                        result.status = AlignmentStatus::Stale;
+                    } else if (task->sceneDisplay) {
+                        result = m_sceneDisplay.Set(*m_data, m_views.get(), m_config,
+                            *task->sceneDisplay, std::move(task->sceneProduct));
+                    } else {
+                        result = m_deviationDisplay.Set(*m_data, m_views.get(), m_config,
+                            *task->deviationDisplay, std::move(task->deviationProduct));
+                    }
+                } catch (const std::invalid_argument& error) {
+                    result.status = AlignmentStatus::InvalidInput;
+                    result.diagnostics.message = error.what();
+                } catch (...) {
+                    result.status = AlignmentStatus::InternalError;
+                }
+                result.requestId = task->id;
+                if (result.diagnostics.message.empty()) result.diagnostics.message = result.message;
+            }
+        }
         else if(task->volumeContext) {
             if(result.status==AlignmentStatus::FullyDetermined)SetVoxelVolume(*task,result);
         }
@@ -641,7 +686,14 @@ class MetrologyAlignmentHostFeature::Impl final {
             if (result.status==AlignmentStatus::FullyDetermined) SetInspection(*task,result);
         }
         else if (task->deviationContext) {
-            if (result.status == AlignmentStatus::FullyDetermined) SetDeviation(*task, result);
+            if (result.status == AlignmentStatus::FullyDetermined) {
+                const auto begin = std::chrono::steady_clock::now();
+                SetDeviation(*task, result);
+                std::clog << "[AlignmentTiming] evaluateSurface request=" << task->id
+                    << " fieldValidationUs=" << std::chrono::duration_cast<std::chrono::microseconds>(task->fieldValidation).count()
+                    << " ownerPublishUs=" << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count()
+                    << " status=" << static_cast<int>(result.status) << '\n';
+            }
         }
         else if (task->referenceRequest) {
             if (result.status == AlignmentStatus::FullyDetermined)
@@ -710,6 +762,17 @@ class MetrologyAlignmentHostFeature::Impl final {
     }
 
   private:
+    using DisplayTarget = std::tuple<std::string, HostRenderViewRole, std::shared_ptr<OverlayService>>;
+
+    std::vector<DisplayTarget> GetDisplayTargets() const {
+        std::vector<DisplayTarget> targets;
+        if (m_views) {
+            for (const auto& view : m_views->GetViews(m_config.targetViews))
+                targets.emplace_back(view.id, view.role, m_views->GetOverlayPort(view.id));
+        }
+        return targets;
+    }
+
     struct Task final {
         std::uint64_t id = 0;
         AlignmentWork work;
@@ -719,10 +782,16 @@ class MetrologyAlignmentHostFeature::Impl final {
         DataBinding active;
         AlignmentCallback callback;
         AlignmentCandidate candidate;
+        std::optional<AlignmentSceneDisplay> sceneDisplay;
+        std::optional<AlignmentDeviationDisplay> deviationDisplay;
+        std::vector<DisplayTarget> displayTargets;
+        std::shared_ptr<const AlignmentSceneProduct> sceneProduct;
+        std::shared_ptr<const AlignmentDeviationRenderData> deviationProduct;
         std::optional<AlignmentReferenceRequest> referenceRequest;
         AlignmentReferenceData referenceData;
         std::optional<AlignmentDeviationDataStore::Context> deviationContext;
         AlignmentDeviationData deviationData;
+        std::chrono::steady_clock::duration fieldValidation{};
         std::optional<AlignmentInspectionData::Context> inspectionContext;
         InspectionData inspectionData;
         std::optional<AlignmentVoxelVolumeData::Context> volumeContext;
@@ -731,6 +800,106 @@ class MetrologyAlignmentHostFeature::Impl final {
         bool isStale = false, isActivationRequested = true;
         std::thread worker;
     };
+    AlignmentAdmission StartDisplay(std::uint64_t id, const DataGraphSnapshot& graph,
+        AlignmentRequest request, AlignmentCallback callback,
+        std::optional<AlignmentDeviationSnapshot> deviation = {})
+    {
+        auto task = std::make_shared<Task>();
+        task->id = id;
+        task->callback = std::move(callback);
+        task->work.cancelled = std::make_shared<std::atomic<bool>>(false);
+        task->displayTargets = GetDisplayTargets();
+        if (task->displayTargets.empty()) return {AlignmentAdmissionStatus::Unavailable, 0};
+        if (deviation) {
+            const auto node = graph.view->GetData(deviation->result);
+            const auto payload = node ? std::dynamic_pointer_cast<const AlignmentDeviationDataStore::Payload>(node->payload) : nullptr;
+            if (!payload) return {};
+            task->expectations = payload->expectations;
+            task->expectations.push_back({DataExpectationKind::EntityHead, DataExpectationUse::Required, deviation->result.entityId,
+                deviation->result.generation});
+            const auto& display = *request.deviationDisplay;
+            const std::optional<std::array<double, 2>> range = std::array<double, 2>{0, 0};
+            if (!AlignmentDeviationColors::GetResolvedDisplay(display, *deviation, &range)) return {};
+            task->deviationDisplay = std::move(request.deviationDisplay);
+        } else {
+            const auto& display = *request.sceneDisplay;
+            const auto anchor = AlignmentResultSource::Read(graph, display.anchorAlignment, false);
+            if (!anchor || display.parts.empty()) return {};
+            task->expectations = anchor->expectations;
+            const auto anchorTransform = std::dynamic_pointer_cast<const Transform3DPayload>(
+                graph.view->GetData(anchor->transform)->payload);
+            std::set<std::string> ids;
+            std::set<DataRevisionRef> alignments;
+            for (const auto& part : display.parts) {
+                if (part.id.empty() || !ids.insert(part.id).second || !alignments.insert(part.alignmentResult).second ||
+                    (!part.showMeasured && !part.showReference && !part.inspection) ||
+                    (part.selectedItem && !part.inspection)) return {};
+                const auto source = AlignmentResultSource::Read(graph, part.alignmentResult, part.showReference);
+                if (!source) return {};
+                const auto transform = std::dynamic_pointer_cast<const Transform3DPayload>(
+                    graph.view->GetData(source->transform)->payload);
+                if (source->input.unit != anchor->input.unit ||
+                    source->input.coordinateFrame != anchor->input.coordinateFrame ||
+                    transform->GetTargetFrame() != anchorTransform->GetTargetFrame()) return {};
+                task->expectations.insert(task->expectations.end(), source->expectations.begin(), source->expectations.end());
+                if (part.inspection) {
+                    const auto inspection = AlignmentInspectionData::GetResult(graph, *part.inspection);
+                    if (!inspection || !inspection->isCurrent || inspection->alignmentResult != part.alignmentResult ||
+                        (part.selectedItem && std::none_of(inspection->plan->items.begin(), inspection->plan->items.end(),
+                            [&](const auto& item) { return item.id == *part.selectedItem; }))) return {};
+                    const auto node = graph.view->GetData(*part.inspection);
+                    const auto payload = std::dynamic_pointer_cast<const AlignmentInspectionData::Payload>(node->payload);
+                    task->expectations.insert(task->expectations.end(), payload->expectations.begin(), payload->expectations.end());
+                    task->expectations.push_back({DataExpectationKind::EntityHead, DataExpectationUse::Required, part.inspection->entityId,
+                        part.inspection->generation});
+                }
+            }
+            if (display.selectedPart && !ids.count(*display.selectedPart)) return {};
+            task->sceneDisplay = std::move(request.sceneDisplay);
+        }
+        auto readers = FeatureInternal::StartInputReads(graph, task->expectations, "metrology-display-reader");
+        if (!readers) return {};
+        task->readers = std::move(*readers);
+        const auto retained = m_sceneDisplay.GetWorkingBytes();
+        try {
+            task->worker = std::thread([task, graph, deviation = std::move(deviation), config = m_config,
+                                       retained, host = std::weak_ptr<FeatureHostControl>(m_host)] {
+                auto& diagnostics = task->candidate.diagnostics;
+                const auto cancelled = [&] { return task->work.cancelled->load(std::memory_order_relaxed); };
+                try {
+                    if (task->sceneDisplay) {
+                        task->sceneProduct = AlignmentSceneDisplayController::Prepare(graph, config,
+                            *task->sceneDisplay, task->displayTargets.size(), retained, cancelled);
+                    } else {
+                        task->deviationProduct = AlignmentDeviationDisplayController::Prepare(graph, *deviation,
+                            *task->deviationDisplay, cancelled);
+                    }
+                    diagnostics.status = task->sceneProduct || task->deviationProduct
+                        ? AlignmentStatus::FullyDetermined : AlignmentStatus::Stale;
+                } catch (const std::invalid_argument& error) {
+                    diagnostics.status = AlignmentStatus::InvalidInput;
+                    diagnostics.message = error.what();
+                } catch (const std::length_error& error) {
+                    diagnostics.status = AlignmentStatus::ResourceExhausted;
+                    diagnostics.message = error.what();
+                } catch (const std::bad_alloc&) {
+                    diagnostics.status = AlignmentStatus::ResourceExhausted;
+                } catch (...) {
+                    diagnostics.status = AlignmentStatus::InternalError;
+                }
+                task->isDone.store(true, std::memory_order_release);
+                NotifyOwner(host);
+            });
+        } catch (...) {
+            return {AlignmentAdmissionStatus::Unavailable, 0};
+        }
+        m_task = std::move(task);
+        m_nextRequest = id;
+        m_state.requestId = id;
+        m_state.isBusy = true;
+        return {AlignmentAdmissionStatus::Accepted, id};
+    }
+
     void SetVoxelVolume(Task &task,AlignmentResult &result) {
         try {
             auto tx=AlignmentVoxelVolumeData::BuildTransaction(*m_data,*task.volumeContext,task.volumeData,result.voxelVolumeResult);

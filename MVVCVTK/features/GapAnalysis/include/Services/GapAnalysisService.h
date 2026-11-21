@@ -98,7 +98,8 @@ public:
     std::optional<std::array<double,2>> GetDisplayRange() const;
     // 清除显示会话与已挂载 overlay；若 worker 正在执行，仅发布停止请求。
     bool ExitView();
-    void ClearView();
+    bool ClearView();
+    bool GetWorkerExited();
     bool GetViewOn() const;
     bool GetDisplayTickNeeded() const;
     std::shared_ptr<FeatureInternal::ReadTaskQueue> GetReadQueue() const;

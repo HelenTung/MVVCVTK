@@ -190,6 +190,25 @@ bool TestWindow::RunAlgorithmBusyProbe()
         || !terminal(wall, cancelId, "Succeeded")
         || !terminal(wall, evaluationId, "Cancelled")
         || !check("d1-evaluation-hidden-after-cancel", hidden())) return false;
+
+    const auto previous = wall->SendAction("SetEvaluation", evaluation);
+    if (!running(wall, previous, QStringLiteral("壁厚分析正在计算中…"), false)) return false;
+    auto* held = cancel();
+    if (!check("stale-cancel-press-present", held && held->isEnabled())) return false;
+    const auto previousRequest = wall->GetRecord(previous)["admission"].toObject()["requestId"].toString();
+    QTest::mousePress(held, Qt::LeftButton);
+    const auto externalCancel = wall->SendAction("Cancel", {{"targetRequestId", previousRequest}});
+    if (!terminal(wall, externalCancel, "Succeeded") || !terminal(wall, previous, "Cancelled")) return false;
+
+    const auto next = wall->SendAction("SetEvaluation", evaluation);
+    if (!running(wall, next, QStringLiteral("壁厚分析正在计算中…"), false)) return false;
+    const auto recordCount = GetRecords().GetRecords()["records"].toArray().size();
+    QMetaObject::invokeMethod(held, "clicked", Qt::DirectConnection, Q_ARG(bool, false));
+    if (!check("stale-cancel-release-rejected", GetRecords().GetRecords()["records"].toArray().size() == recordCount))
+        return false;
+    held->setDown(false);
+    QTest::mouseClick(held, Qt::LeftButton);
+    if (!terminal(wall, next, "Cancelled")) return false;
 #else
     std::cout << "ALGO_BUSY_SKIP D-1 WallThickness disabled" << std::endl;
 #endif

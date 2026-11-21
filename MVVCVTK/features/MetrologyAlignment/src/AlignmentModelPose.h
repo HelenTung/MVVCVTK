@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include "Host/MetrologyAlignmentHostTypes.h"
 #include "Host/FeatureModelTransformPort.h"
 #include <chrono>
@@ -33,6 +34,7 @@ public:
 private:
   struct Pending {
     std::uint64_t id = 0, token = 0;
+    std::chrono::steady_clock::time_point started;
     ModelTransformSnapshot before;
     AlignmentCallback callback;
     DataRevisionRef transform;

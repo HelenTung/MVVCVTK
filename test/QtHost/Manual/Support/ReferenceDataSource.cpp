@@ -1,3 +1,4 @@
+#include "../../../../MVVCVTK/features/common/FeatureInputReads.h"
 // 测试用途：为功能测试受控发布名义参考和二值掩码，保持真实数据图修订链。
 #include "ReferenceDataSource.h"
 #include "Modules/ModulePanel.h"
@@ -298,6 +299,11 @@ std::function<QJsonObject(const ReadTaskContext&)> ReferenceDataSource::CreateRo
     };
 }
 #ifdef MANUAL_ALIGNMENT
+namespace {
+constexpr int referenceGridBins = 31;
+constexpr std::size_t referenceGridCells = std::size_t{referenceGridBins} * referenceGridBins * referenceGridBins;
+}
+
 QString ReferenceDataSource::GetMeshCoordinateFrame(DataRevisionRef ref) const
 {
     const auto node = m_data ? m_data->GetData(m_data->GetDataGraph(), ref) : nullptr;
@@ -306,8 +312,9 @@ QString ReferenceDataSource::GetMeshCoordinateFrame(DataRevisionRef ref) const
     return QString::fromStdString(mesh->GetCoordinateFrame());
 }
 
-ReferenceInput ReferenceDataSource::CreateMeshReference(DataRevisionRef source, DataRevisionRef mesh,
-    DataRevisionRef nominal, const QString& targetFrame, double voxelSpacing) const
+std::function<ReferenceInput(const ReadTaskContext&)> ReferenceDataSource::CreateMeshReferenceTask(
+    DataRevisionRef source, DataRevisionRef mesh, DataRevisionRef nominal,
+    const QString& targetFrame, double voxelSpacing) const
 {
     if (!m_data) throw std::runtime_error("可信输入适配器尚未挂载");
     const auto graph = m_data->GetDataGraph();
@@ -320,122 +327,151 @@ ReferenceInput ReferenceDataSource::CreateMeshReference(DataRevisionRef source, 
     };
     const auto sourceMesh = getMesh(mesh);
     const auto targetMesh = getMesh(nominal);
-    const auto bounds = [](const auto& points) {
-        std::array<double, 3> low{points[0], points[1], points[2]}, high = low;
-        for (std::size_t index = 0; index < points.size(); ++index) {
-            low[index % 3] = std::min(low[index % 3], points[index]);
-            high[index % 3] = std::max(high[index % 3], points[index]);
-        }
-        return std::make_pair(low, high);
-    };
-    const auto [sourceLow, sourceHigh] = bounds(sourceMesh->GetPointValues());
-    const auto [targetLow, targetHigh] = bounds(targetMesh->GetPointValues());
-    const double diagonal = std::hypot(targetHigh[0] - targetLow[0], targetHigh[1] - targetLow[1],
-        targetHigh[2] - targetLow[2]);
-    if (!(diagonal > 0) || !std::isfinite(diagonal) || !(voxelSpacing > 0) || !std::isfinite(voxelSpacing))
-        throw std::invalid_argument("参考尺寸或源体素间距无效");
-
-    // 求解器按总表面积检查覆盖率，测量无效的面仍计入分母。
-    // 从显式质量字段估计可用面积，再要求匹配其中的大部分。
-    const auto validity = [](const auto& fields) -> const MeshField* {
-        for (const auto& field : fields)
-            if (field.name == "measurement.valid" && field.componentCount == 1) return &field;
-        return nullptr;
-    };
-    const auto* faceValidity = validity(sourceMesh->GetCellFields());
-    const auto* pointValidity = validity(sourceMesh->GetPointFields());
-    double validAreaRatio = 1.;
-    if (faceValidity || pointValidity) {
-        const auto& vertices = sourceMesh->GetPointValues();
-        const auto& triangles = sourceMesh->GetTriangleIndices();
-        double totalArea = 0., validArea = 0.;
-        for (std::size_t i = 0; i < triangles.size(); i += 3) {
-            const auto a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
-            const auto x = vertices[3*b] - vertices[3*a], y = vertices[3*b + 1] - vertices[3*a + 1];
-            const auto z = vertices[3*b + 2] - vertices[3*a + 2];
-            const auto u = vertices[3*c] - vertices[3*a], v = vertices[3*c + 1] - vertices[3*a + 1];
-            const auto w = vertices[3*c + 2] - vertices[3*a + 2];
-            const double crossX = y*w - z*v, crossY = z*u - x*w, crossZ = x*v - y*u;
-            const double area = std::sqrt(crossX*crossX + crossY*crossY + crossZ*crossZ) * 0.5;
-            totalArea += area;
-            if ((!faceValidity || faceValidity->values[i / 3] != 0)
-                && (!pointValidity || (pointValidity->values[a] != 0 && pointValidity->values[b] != 0
-                    && pointValidity->values[c] != 0))) validArea += area;
-        }
-        if (!(validArea > 0) || !std::isfinite(totalArea))
-            throw std::invalid_argument("被测网格缺少有效测量表面");
-        validAreaRatio = validArea / totalArea;
-    }
-    // 保留体素分辨率下限，并按工件尺寸限制每级采样密度。
-    const double fine = std::max(diagonal / 160., std::min(voxelSpacing, diagonal / 24.));
-    AlignmentRecipe recipe;
-    recipe.id = "stl-surface-fit";
-    recipe.targetFrameId = targetFrame.toStdString();
-    recipe.method = AlignmentMethod::ConstrainedBestFit;
-    recipe.unit = AlignmentUnit::Millimeter;
-    recipe.nominalData = nominal;
-    recipe.exactMesh = mesh;
-    recipe.datumCount = 0;
-    recipe.lengthScale = diagonal;
-    recipe.solveTolerance = fine * 0.02;
-    recipe.maxPairDistance = fine * 16;
-    recipe.maxAlignmentRms = fine * 2;
-    recipe.minPairCoverage = validAreaRatio * 0.65;
-    recipe.huberDistance = fine;
-    recipe.surfaceFit = AlignmentSurfaceFit{};
-    recipe.surfaceFit->scales = {{fine * 4, fine * 16, 25}, {fine * 2, fine * 8, 20}, {fine, fine * 4, 20}};
-
-    // STL 不含坐标系声明。以粗网格重叠选择同轴的右手姿态，再交给 ICP 精配准。
-    // 在包围盒中心比较，允许 RAS 与反向坐标轴的场景导出共享同一流程。
-    constexpr int bins = 31;
-    constexpr int middle = bins / 2;
-    using Occupancy = std::array<bool, bins * bins * bins>;
-    const std::array<double, 3> sourceCenter{(sourceLow[0] + sourceHigh[0]) * 0.5,
-        (sourceLow[1] + sourceHigh[1]) * 0.5, (sourceLow[2] + sourceHigh[2]) * 0.5};
-    const std::array<double, 3> targetCenter{(targetLow[0] + targetHigh[0]) * 0.5,
-        (targetLow[1] + targetHigh[1]) * 0.5, (targetLow[2] + targetHigh[2]) * 0.5};
-    const auto occupy = [&](const auto& points, const std::array<double, 3>& center) {
-        Occupancy grid{};
-        for (std::size_t i = 0; i < points.size(); i += 3) {
-            std::array<int, 3> cell;
-            for (int axis = 0; axis < 3; ++axis) {
-                const double coordinate = (points[i + axis] - center[axis]) * (bins - 1) / diagonal;
-                cell[axis] = middle + static_cast<int>(std::round(std::clamp(coordinate, -double(middle), double(middle))));
+    const auto coordinateFrame = QString::fromStdString(sourceMesh->GetCoordinateFrame());
+    auto readers = FeatureInternal::StartInputReads(graph,
+        std::vector<DataRevisionRef>{source, mesh, nominal}, "manual-alignment-reference");
+    if (!readers) throw std::runtime_error("Unable to retain alignment reference revisions.");
+    return [source, mesh, nominal, targetFrame, voxelSpacing, sourceMesh, targetMesh,
+            coordinateFrame, readers = std::move(*readers)](const ReadTaskContext& context) -> ReferenceInput {
+        const auto bounds = [&](const auto& points) {
+            std::array<double, 3> low{points[0], points[1], points[2]}, high = low;
+            for (std::size_t index = 0; index < points.size(); ++index) {
+                if ((index % 4096) == 0) context.checkpoint();
+                low[index % 3] = std::min(low[index % 3], points[index]);
+                high[index % 3] = std::max(high[index % 3], points[index]);
             }
-            grid[cell[0] + bins * (cell[1] + bins * cell[2])] = true;
+            return std::make_pair(low, high);
+        };
+        const auto [sourceLow, sourceHigh] = bounds(sourceMesh->GetPointValues());
+        const auto [targetLow, targetHigh] = bounds(targetMesh->GetPointValues());
+        const double diagonal = std::hypot(targetHigh[0] - targetLow[0], targetHigh[1] - targetLow[1],
+            targetHigh[2] - targetLow[2]);
+        if (!(diagonal > 0) || !std::isfinite(diagonal) || !(voxelSpacing > 0) || !std::isfinite(voxelSpacing))
+            throw std::invalid_argument("参考尺寸或源体素间距无效");
+
+        // 求解器按总表面积检查覆盖率，测量无效的面仍计入分母。
+        // 从显式质量字段估计可用面积，再要求匹配其中的大部分。
+        const auto validity = [](const auto& fields) -> const MeshField* {
+            for (const auto& field : fields)
+                if (field.name == "measurement.valid" && field.componentCount == 1) return &field;
+            return nullptr;
+        };
+        const auto* faceValidity = validity(sourceMesh->GetCellFields());
+        const auto* pointValidity = validity(sourceMesh->GetPointFields());
+        double validAreaRatio = 1.;
+        if (faceValidity || pointValidity) {
+            const auto& vertices = sourceMesh->GetPointValues();
+            const auto& triangles = sourceMesh->GetTriangleIndices();
+            double totalArea = 0., validArea = 0.;
+            for (std::size_t i = 0; i < triangles.size(); i += 3) {
+                if ((i % 4096) == 0) context.checkpoint();
+                const auto a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
+                const auto x = vertices[3*b] - vertices[3*a], y = vertices[3*b + 1] - vertices[3*a + 1];
+                const auto z = vertices[3*b + 2] - vertices[3*a + 2];
+                const auto u = vertices[3*c] - vertices[3*a], v = vertices[3*c + 1] - vertices[3*a + 1];
+                const auto w = vertices[3*c + 2] - vertices[3*a + 2];
+                const double crossX = y*w - z*v, crossY = z*u - x*w, crossZ = x*v - y*u;
+                const double area = std::sqrt(crossX*crossX + crossY*crossY + crossZ*crossZ) * 0.5;
+                totalArea += area;
+                if ((!faceValidity || faceValidity->values[i / 3] != 0)
+                    && (!pointValidity || (pointValidity->values[a] != 0 && pointValidity->values[b] != 0
+                        && pointValidity->values[c] != 0))) validArea += area;
+            }
+            if (!(validArea > 0) || !std::isfinite(totalArea))
+                throw std::invalid_argument("被测网格缺少有效测量表面");
+            validAreaRatio = validArea / totalArea;
         }
-        return grid;
-    };
-    const auto sourceGrid = occupy(sourceMesh->GetPointValues(), sourceCenter);
-    const auto targetGrid = occupy(targetMesh->GetPointValues(), targetCenter);
-    const std::array<std::array<int, 3>, 4> rotations{{{1, 1, 1}, {-1, -1, 1}, {1, -1, -1}, {-1, 1, -1}}};
-    std::size_t bestOverlap = 0;
-    auto best = rotations.front();
-    for (const auto& signs : rotations) {
-        std::size_t overlap = 0;
-        for (int z = 0; z < bins; ++z)
-            for (int y = 0; y < bins; ++y)
-                for (int x = 0; x < bins; ++x) {
-                    if (!sourceGrid[x + bins * (y + bins * z)]) continue;
-                    const int tx = middle + signs[0] * (x - middle);
-                    const int ty = middle + signs[1] * (y - middle);
-                    const int tz = middle + signs[2] * (z - middle);
-                    overlap += targetGrid[tx + bins * (ty + bins * tz)];
+        // 保留体素分辨率下限，并按工件尺寸限制每级采样密度。
+        const double fine = std::max(diagonal / 160., std::min(voxelSpacing, diagonal / 24.));
+        AlignmentRecipe recipe;
+        recipe.id = "stl-surface-fit";
+        recipe.targetFrameId = targetFrame.toStdString();
+        recipe.method = AlignmentMethod::ConstrainedBestFit;
+        recipe.unit = AlignmentUnit::Millimeter;
+        recipe.nominalData = nominal;
+        recipe.exactMesh = mesh;
+        recipe.datumCount = 0;
+        recipe.lengthScale = diagonal;
+        recipe.solveTolerance = fine * 0.02;
+        recipe.maxPairDistance = fine * 16;
+        recipe.maxAlignmentRms = fine * 2;
+        recipe.minPairCoverage = validAreaRatio * 0.65;
+        recipe.huberDistance = fine;
+        recipe.surfaceFit = AlignmentSurfaceFit{};
+        recipe.surfaceFit->scales = {{fine * 4, fine * 16, 25}, {fine * 2, fine * 8, 20}, {fine, fine * 4, 20}};
+
+        // STL 不含坐标系声明。以粗网格重叠选择同轴的右手姿态，再交给 ICP 精配准。
+        // 在包围盒中心比较，允许 RAS 与反向坐标轴的场景导出共享同一流程。
+        constexpr int bins = referenceGridBins;
+        constexpr int middle = bins / 2;
+        const std::array<double, 3> sourceCenter{(sourceLow[0] + sourceHigh[0]) * 0.5,
+            (sourceLow[1] + sourceHigh[1]) * 0.5, (sourceLow[2] + sourceHigh[2]) * 0.5};
+        const std::array<double, 3> targetCenter{(targetLow[0] + targetHigh[0]) * 0.5,
+            (targetLow[1] + targetHigh[1]) * 0.5, (targetLow[2] + targetHigh[2]) * 0.5};
+        const auto occupy = [&](const auto& points, const std::array<double, 3>& center) {
+            std::vector<std::uint8_t> grid(referenceGridCells, 0);
+            for (std::size_t i = 0; i < points.size(); i += 3) {
+                if ((i % 4096) == 0) context.checkpoint();
+                std::array<int, 3> cell;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double coordinate = (points[i + axis] - center[axis]) * (bins - 1) / diagonal;
+                    cell[axis] = middle + static_cast<int>(std::round(std::clamp(coordinate, -double(middle), double(middle))));
                 }
-        if (overlap > bestOverlap) {
-            bestOverlap = overlap;
-            best = signs;
+                grid[cell[0] + bins * (cell[1] + bins * cell[2])] = true;
+            }
+            return grid;
+        };
+        const auto sourceGrid = occupy(sourceMesh->GetPointValues(), sourceCenter);
+        const auto targetGrid = occupy(targetMesh->GetPointValues(), targetCenter);
+        const std::array<std::array<int, 3>, 4> rotations{{{1, 1, 1}, {-1, -1, 1}, {1, -1, -1}, {-1, 1, -1}}};
+        std::size_t bestOverlap = 0;
+        auto best = rotations.front();
+        for (const auto& signs : rotations) {
+            context.checkpoint();
+            std::size_t overlap = 0;
+            for (int z = 0; z < bins; ++z)
+                for (int y = 0; y < bins; ++y)
+                    for (int x = 0; x < bins; ++x) {
+                        if (!sourceGrid[x + bins * (y + bins * z)]) continue;
+                        const int tx = middle + signs[0] * (x - middle);
+                        const int ty = middle + signs[1] * (y - middle);
+                        const int tz = middle + signs[2] * (z - middle);
+                        overlap += targetGrid[tx + bins * (ty + bins * tz)];
+                    }
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap;
+                best = signs;
+            }
         }
-    }
-    auto initial = alignmentIdentity;
-    for (int axis = 0; axis < 3; ++axis) {
-        initial[axis * 5] = best[axis];
-        initial[axis * 4 + 3] = targetCenter[axis] - best[axis] * sourceCenter[axis];
-    }
-    return {source, mesh, nominal, source, GetMeshCoordinateFrame(mesh),
-        {{"sourceFrameId", "scan-model"}, {"scope", "stl-surface-fit"}, {"unit", "Millimeter"},
-            {"evidenceKind", "stl-reference"}, {"recipe", GetRecipeJson(recipe)},
-            {"validAreaRatio", validAreaRatio}, {"initialPose", GetValues(initial)}}};
+        auto initial = alignmentIdentity;
+        for (int axis = 0; axis < 3; ++axis) {
+            initial[axis * 5] = best[axis];
+            initial[axis * 4 + 3] = targetCenter[axis] - best[axis] * sourceCenter[axis];
+        }
+        context.checkpoint();
+        return {source, mesh, nominal, source, coordinateFrame,
+            {{"sourceFrameId", "scan-model"}, {"scope", "stl-surface-fit"}, {"unit", "Millimeter"},
+                {"evidenceKind", "stl-reference"}, {"recipe", GetRecipeJson(recipe)},
+                {"validAreaRatio", validAreaRatio}, {"initialPose", GetValues(initial)}}};
+    };
+}
+
+bool ReferenceDataSource::GetMeshReferenceCurrent(const ReferenceInput& reference) const
+{
+    if (!m_data) return false;
+    const auto graph = m_data->GetDataGraph();
+    const auto isCurrentMesh = [&](const DataRevisionRef& revision) {
+        if (!m_data->GetData(graph, revision)) return false;
+        DataQuery query;
+        query.entityId = revision.entityId;
+        const auto candidates = graph.view->GetDataQuery(query);
+        return std::none_of(candidates.data.begin(), candidates.data.end(), [&](const auto& item) {
+            return item->self.generation > revision.generation;
+        });
+    };
+    return m_data->GetData(graph, reference.source) && isCurrentMesh(reference.mesh)
+        && isCurrentMesh(reference.nominal);
+
 }
 #endif
 
