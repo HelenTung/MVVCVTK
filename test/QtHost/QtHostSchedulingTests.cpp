@@ -222,14 +222,35 @@ public:
         return done();
     }
 
+    bool Drain()
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::function<void()> task;
+            {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_tasks.empty()) return true;
+                task = std::move(m_tasks.front());
+                m_tasks.pop_front();
+            }
+            task();
+        }
+        return false;
+    }
+
 private:
     std::mutex m_mutex;
     std::condition_variable m_ready;
     std::deque<std::function<void()>> m_tasks;
 };
 
-bool TestGapHostDrivenExit(bool stopSession)
+enum class GapExitAction { Stop, Detach, Read };
+
+bool TestGapHostDrivenExit(GapExitAction action,
+    const GapInternal::WorkerExitArmFailure* armFailure = nullptr)
 {
+    const bool stopSession = action == GapExitAction::Stop;
+    const bool resumeReads = action == GapExitAction::Read;
     struct State {
         std::weak_ptr<VtkAppHostSession> session;
         std::shared_ptr<GapHostFeature> gap = std::make_shared<GapHostFeature>(GetSchedulingGapConfig());
@@ -238,6 +259,7 @@ bool TestGapHostDrivenExit(bool stopSession)
         bool nativeExitHeld = false;
         bool retryDetach = false;
         bool detached = false;
+        std::atomic<int> completedReads{0};
     };
     struct ExitGate {
         unsigned workerNotices = 0;
@@ -262,7 +284,12 @@ bool TestGapHostDrivenExit(bool stopSession)
     view.id = "a";
     view.role = HostRenderViewRole::Primary3D;
     config.renderViews.push_back(std::move(view));
-    config.sendOwnerTask = post;
+    config.sendOwnerTask = [post, stopSession](std::function<void()> work) {
+        // Stop clears render inputs before checking the Gap worker. Reject
+        // those early retries so their coalescing cannot mask the Arm failure.
+        if (stopSession && GapInternal::workerExitArmFailureForTest) return false;
+        return post(std::move(work));
+    };
     config.onWorkAvailable = [post, gate, weak = std::weak_ptr<State>(state)] {
         post([weak] {
             const auto current = weak.lock();
@@ -308,40 +335,86 @@ bool TestGapHostDrivenExit(bool stopSession)
         }).status == GapAdmissionStatus::Accepted && tasks->RunUntil([&] { return state->published; }),
         "Gap exit display committed from owner events")) return false;
 
-    const auto reads = GapInternal::GetHostDiagnostics(*state->gap).readQueue.lock();
+    const auto diagnostics = GapInternal::GetHostDiagnostics(*state->gap);
+    const auto reads = diagnostics.readQueue.lock();
     if (!Check(bool(reads), "Gap exit read lane available")) return false;
     const auto job = reads->Submit([gate](const auto&) {
         notifyingWorker = gate.get();
     }, true);
     reads->SendPending();
-    const bool held = job && tasks->RunUntil([&] { return state->nativeExitHeld; });
-    bool pending = false;
-    if (held) {
-        const bool completed = stopSession ? session->Stop() : session->DetachFeature(*state->gap);
-        const auto isClosing = [&] { return GapInternal::GetHostDiagnostics(*state->gap).isClosing; };
-        pending = !completed && tasks->RunUntil(isClosing);
-        {
-            const std::lock_guard<std::mutex> lock(reads->mutex);
-            pending = pending && !reads->GetHasPendingLocked();
-        }
-        // Consume any tasks already posted while the worker still cannot exit.
-        // The action after release can be driven only by a new owner task.
-        auto batchDrained = std::make_shared<bool>(false);
-        tasks->Post([batchDrained] { *batchDrained = true; });
-        pending = tasks->RunUntil([&] { return *batchDrained; }) && pending;
-        state->retryDetach = !stopSession;
+    bool held = job && tasks->RunUntil([&] { return state->nativeExitHeld; });
+    if (held && armFailure && action == GapExitAction::Detach) {
+        // Consume the view dirty notifications before closing so they cannot
+        // accidentally supply the retry that the failure path must post.
+        const auto host = diagnostics.host.lock();
+        held = host && host->SetActiveViews({});
     }
+    held = held && tasks->Drain();
+    bool pending = false;
+    bool failureConsumed = !armFailure;
+    if (held) {
+        if (resumeReads) {
+            const auto read = [state](const auto& cancelled) {
+                if (!cancelled()) ++state->completedReads;
+            };
+            const auto first = reads->Submit(read, true);
+            const auto second = reads->Submit(read);
+            GapInternal::workerExitArmFailureForTest = armFailure;
+            HostInternal::UpdateFrame(*session);
+            failureConsumed = GapInternal::workerExitArmFailureForTest == nullptr;
+            GapInternal::workerExitArmFailureForTest = nullptr;
+            pending = first && second && tasks->Drain() && state->completedReads == 0;
+        } else {
+            // Exercise replacing an installed read wait with a closing wait.
+            std::shared_ptr<std::atomic<bool>> cancelledRead;
+            if (armFailure && action == GapExitAction::Detach) {
+                cancelledRead = reads->Submit([state](const auto&) { ++state->completedReads; });
+                HostInternal::UpdateFrame(*session);
+            }
+            GapInternal::workerExitArmFailureForTest = armFailure;
+            const auto isClosing = [&] { return GapInternal::GetHostDiagnostics(*state->gap).isClosing; };
+            bool enteredClosing = false;
+            if (stopSession) {
+                const bool pendingStop = !session->Stop()
+                    && HostInternal::GetHostSessionAccess(*session)->GetSessionStopState()
+                        == HostInternal::StopState::StopPending;
+                // Stop can return first at the render-lane shutdown gate.
+                // Retry only to reach Gap's first closing attempt, while the worker is held.
+                enteredClosing = pendingStop && Wait([&] {
+                    return isClosing() || (!session->Stop() && isClosing());
+                }, 1000);
+            } else {
+                enteredClosing = !session->DetachFeature(*state->gap) && isClosing();
+            }
+            failureConsumed = GapInternal::workerExitArmFailureForTest == nullptr;
+            GapInternal::workerExitArmFailureForTest = nullptr;
+            pending = enteredClosing;
+            {
+                const std::lock_guard<std::mutex> lock(reads->mutex);
+                pending = pending && !reads->GetHasPendingLocked();
+            }
+            if (armFailure && action == GapExitAction::Detach)
+                pending = pending && cancelledRead && cancelledRead->load() && state->completedReads == 0;
+            pending = tasks->Drain() && pending;
+            state->retryDetach = !stopSession;
+        }
+    }
+    // All queued owner tasks have been consumed with the native handle still held.
     gate->release.set_value();
-    const auto done = [&] { return stopSession ? session->GetIsStopped() : state->detached; };
-    const bool closedByWake = pending && tasks->RunUntil(done);
-    const bool completed = closedByWake && !GapInternal::GetHostDiagnostics(*state->gap).isClosing;
+    const auto done = [&] {
+        if (resumeReads) return state->completedReads == 2;
+        return stopSession ? session->GetIsStopped() : state->detached;
+    };
+    const bool finishedByWake = pending && failureConsumed && tasks->RunUntil(done);
+    const bool completed = finishedByWake && !GapInternal::GetHostDiagnostics(*state->gap).isClosing;
     if (!session->GetIsStopped() && !session->Stop())
         (void)tasks->RunUntil([&] { return session->GetIsStopped(); });
     if (!completed)
         std::cerr << "Gap exit: held=" << held << " pending=" << pending
-                  << " closedByWake=" << closedByWake << '\n';
-    std::cout << (completed ? "PASS" : "FAIL") << " Gap.HostDrivenWorkerExit."
-              << (stopSession ? "Stop" : "DetachFeature") << '\n';
+                  << " failureConsumed=" << failureConsumed << " finishedByWake=" << finishedByWake << '\n';
+    std::cout << (completed ? "PASS" : "FAIL")
+              << (armFailure ? " Gap.HostDrivenArmFailure." : " Gap.HostDrivenWorkerExit.")
+              << (resumeReads ? "PendingReads" : stopSession ? "Stop" : "DetachFeature") << '\n';
     return completed;
 }
 #endif
@@ -857,8 +930,15 @@ static int Run(int argc, char* argv[])
     QApplication app(argc, argv);
     bool valid = TestScheduling();
 #if defined(MVVCVTK_TEST_GAP)
-    valid &= TestGapHostDrivenExit(false);
-    valid &= TestGapHostDrivenExit(true);
+    using Failure = GapInternal::WorkerExitArmFailure;
+    constexpr auto stopFailure = Failure::CreateWait;
+    constexpr auto detachFailure = Failure::DuplicateHandle;
+    constexpr auto readFailure = Failure::CreateWork;
+    valid &= TestGapHostDrivenExit(GapExitAction::Detach);
+    valid &= TestGapHostDrivenExit(GapExitAction::Stop);
+    valid &= TestGapHostDrivenExit(GapExitAction::Stop, &stopFailure);
+    valid &= TestGapHostDrivenExit(GapExitAction::Detach, &detachFailure);
+    valid &= TestGapHostDrivenExit(GapExitAction::Read, &readFailure);
 #endif
     std::cout << (valid ? "PASS" : "FAIL") << ": Qt HostDriven scheduling\n";
     return valid ? 0 : 1;

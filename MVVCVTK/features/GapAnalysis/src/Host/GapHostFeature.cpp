@@ -873,7 +873,7 @@ GapInternal::HostDiagnostics GapHostFeature::Impl::GetDiagnostics() const
 {
     if (!m_isAttached || !m_service || !GetOwnerThread()) return {};
     const auto display = m_service->GetDisplayLoadState();
-    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue(), m_isClosing};
+    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue(), m_isClosing, m_host};
 }
 
 std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const

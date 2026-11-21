@@ -1,4 +1,5 @@
 #include "../GapParentRecord.h"
+#include "../Host/GapHostDiagnostics.h"
 #include "Services/GapAnalysisService.h"
 
 #include "Data/DataPayloads.h"
@@ -98,6 +99,12 @@ public:
 
     bool Arm(HANDLE worker)
     {
+        using Failure = GapInternal::WorkerExitArmFailure;
+        const auto failure = GapInternal::workerExitArmFailureForTest;
+        if (failure) {
+            GapInternal::workerExitArmFailureForTest = nullptr;
+            if (*failure == Failure::CreateWork) return false;
+        }
         m_notification = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
             const std::unique_ptr<NotificationOwner> owner(static_cast<NotificationOwner*>(context));
             const auto& state = **owner;
@@ -113,8 +120,10 @@ public:
         if (!m_notification) return false;
 
         const auto process = GetCurrentProcess();
+        if (failure && *failure == Failure::DuplicateHandle) return false;
         if (!DuplicateHandle(process, worker, process, &m_handle, SYNCHRONIZE, FALSE, 0))
             return false;
+        if (failure && *failure == Failure::CreateWait) return false;
         m_wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
             static_cast<WorkerExitWait*>(context)->Dispatch();
         }, this, nullptr);
@@ -130,14 +139,11 @@ public:
             SetThreadpoolWait(m_wait, nullptr, nullptr);
             WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
             CloseThreadpoolWait(m_wait);
+            // Only an installed wait can replay a retired read wake.
+            if (!GetIsClosingWake()) Dispatch();
         }
         if (m_handle) CloseHandle(m_handle);
-        if (m_notification) {
-            // Collecting the worker settles its closing wake. Read work can
-            // still be pending, so keep its existing asynchronous replay.
-            if (!GetIsClosingWake()) Dispatch();
-            CloseThreadpoolWork(m_notification);
-        }
+        if (m_notification) CloseThreadpoolWork(m_notification);
     }
 
 private:
@@ -1769,7 +1775,7 @@ bool GapAnalysisService::Impl::JoinExitedWorker(std::unique_ptr<WorkerExitWait>&
 bool GapAnalysisService::Impl::GetWorkerExited(bool wakeClosingOwner)
 {
     std::unique_ptr<WorkerExitWait> retiredWake;
-    const std::lock_guard<std::mutex> lock(m_workerMutex);
+    std::unique_lock<std::mutex> workerLock(m_workerMutex);
     if (JoinExitedWorker(retiredWake)) return true;
     if (wakeClosingOwner && onWorkAvailable
         && (!m_workerExitWake || !m_workerExitWake->GetIsClosingWake())) {
@@ -1779,6 +1785,15 @@ bool GapAnalysisService::Impl::GetWorkerExited(bool wakeClosingOwner)
         if (closingWake->Arm(m_workerThread.native_handle())) {
             retiredWake = std::move(m_workerExitWake);
             m_workerExitWake = std::move(closingWake);
+        } else {
+            closingWake.reset();
+            workerLock.unlock();
+            try {
+                if (!m_reads->GetIsStopping()) {
+                    const auto notify = onWorkAvailable;
+                    if (notify) notify();
+                }
+            } catch (...) {}
         }
     }
     return false;
@@ -1799,6 +1814,11 @@ void GapAnalysisService::Impl::PumpReads()
         retiredWake = std::make_unique<WorkerExitWait>(m_reads);
         if (retiredWake->Arm(m_workerThread.native_handle())) {
             m_workerExitWake = std::move(retiredWake);
+        } else {
+            retiredWake.reset();
+            workerLock.unlock();
+            const auto reads = m_reads;
+            if (!reads->GetIsStopping()) reads->SendPending();
         }
         return;
     }
