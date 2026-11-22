@@ -172,4 +172,95 @@ int RunRecordWriterReentry()
               << " records=" << records.size() << " failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;
 }
+
+int RunRecordWriterSurfaceSync()
+{
+    // R2-4：渐进显示批次在业务终态之后完成；增量合并只允许命中同一 requestId 的
+    // 成功 Surface 终态记录，不得改写 completeCount/isTerminal 或串写到旧/失败记录。
+    TestRecordWriter writer;
+    int failures = 0;
+    int callbacks = 0;
+    writer.onChanged = [&](QJsonObject record) {
+        if (record["operationId"].toString().isEmpty() || !record["isTerminal"].isBool()
+            || !record["completeCount"].isDouble()) ++failures;
+        ++callbacks;
+    };
+    const auto displayResult = [](const QString& requestId) {
+        return QJsonObject{{"requestId", requestId}, {"isDisplayComplete", false},
+            {"hasDisplayFailure", false}, {"displayLoadedBatches", "0"},
+            {"displayRequestedBatches", "0"}, {"displayMessage", ""},
+            {"hasDisplayGeometry", false}};
+    };
+    const auto makeRecord = [&](const QString& module, const QString& action, const QString& status,
+        const QString& requestId, bool terminal) {
+        const auto id = writer.StartRecord(module, action, {{"probe", true}}, {{"dataRevision", "1:0"}});
+        if (terminal) writer.SetComplete(id, status, displayResult(requestId), {});
+        return id;
+    };
+    const auto automaticId = makeRecord("Surface", "GlobalAutomatic", "Succeeded", "42", true);
+    const auto determineId = makeRecord("Surface", "Determine", "Succeeded", "42", true);
+    const auto oldRequestId = makeRecord("Surface", "GlobalAutomatic", "Succeeded", "41", true);
+    const auto failedId = makeRecord("Surface", "GlobalAutomatic", "Failed", "42", true);
+    const auto otherModuleId = makeRecord("Gap", "Start", "Succeeded", "42", true);
+    const auto pendingId = makeRecord("Surface", "GlobalAutomatic", "Succeeded", "42", false);
+    const auto numericRequestId = [&] {
+        const auto id = writer.StartRecord("Surface", "GlobalAutomatic", {}, {});
+        writer.SetComplete(id, "Succeeded", QJsonObject{{"requestId", 42}}, {});
+        return id;
+    }();
+
+    const QJsonObject ready{{"isDisplayComplete", true}, {"hasDisplayFailure", false},
+        {"displayLoadedBatches", "5"}, {"displayRequestedBatches", "5"},
+        {"displayMessage", ""}, {"hasDisplayGeometry", true}};
+    // 不同请求号：任何记录都不应变化。
+    writer.UpdateSurfaceDisplayState("43", ready);
+    const auto unchanged = writer.GetRecord(automaticId)["result"].toObject();
+    if (unchanged["isDisplayComplete"].toBool() != false
+        || unchanged["displayLoadedBatches"].toString() != QLatin1String("0"))
+        ++failures;
+    // 同一请求号：仅两条成功 Surface 终态记录与数字形态请求号匹配的第三条被合并。
+    const int callbacksBefore = callbacks;
+    writer.UpdateSurfaceDisplayState("42", ready);
+    if (callbacks - callbacksBefore != 3) {
+        std::cerr << "surface sync callback count mismatch: " << (callbacks - callbacksBefore) << '\n';
+        ++failures;
+    }
+    const auto expectMerged = [&](const std::uint64_t id, const bool merged) {
+        const auto record = writer.GetRecord(id);
+        const auto result = record["result"].toObject();
+        if (record["completeCount"].toInt() != 1 || record.contains("duplicateCompletion")
+            || result["isDisplayComplete"].toBool() != merged
+            || result["hasDisplayGeometry"].toBool() != merged
+            || result["displayLoadedBatches"].toString() != (merged ? "5" : "0")) {
+            std::cerr << "surface sync record mismatch id=" << id << " merged=" << merged << '\n';
+            ++failures;
+        }
+    };
+    expectMerged(automaticId, true);
+    expectMerged(determineId, true);
+    expectMerged(numericRequestId, true);
+    expectMerged(oldRequestId, false);
+    expectMerged(failedId, false);
+    expectMerged(otherModuleId, false);
+    const auto pending = writer.GetRecord(pendingId);
+    if (pending["isTerminal"].toBool() || pending["result"].toObject().contains("isDisplayComplete"))
+        ++failures;
+    // 重复同一状态不产生新回调，也不重复写入。
+    const int callbacksAfterFirst = callbacks;
+    writer.UpdateSurfaceDisplayState("42", ready);
+    if (callbacks != callbacksAfterFirst || writer.GetRecord(automaticId)["completeCount"].toInt() != 1)
+        ++failures;
+    // 渐进中间态可以覆盖已合并字段，但终态身份保持。
+    writer.UpdateSurfaceDisplayState("42", QJsonObject{{"displayLoadedBatches", "3"},
+        {"isDisplayComplete", false}});
+    const auto partial = writer.GetRecord(automaticId)["result"].toObject();
+    if (partial["displayLoadedBatches"].toString() != QLatin1String("3")
+        || partial["isDisplayComplete"].toBool()
+        || writer.GetRecord(automaticId)["completeCount"].toInt() != 1)
+        ++failures;
+    std::cout << "RECORD_WRITER_SURFACE_SYNC callbacks=" << callbacks
+              << " records=" << writer.GetRecords()["records"].toArray().size()
+              << " failures=" << failures << '\n';
+    return failures == 0 ? 0 : 1;
+}
 }

@@ -30,6 +30,9 @@ public:
     void SetReadTaskTimings(std::uint64_t id, const QJsonObject& timings);
     void SetComplete(std::uint64_t id, const QString& status,
         const QJsonObject& result, const QJsonObject& current);
+    // 渐进显示批次在业务终态之后才完成：只把显示字段合并进同一 requestId 的
+    // 成功 Surface 终态记录；不改写 completeCount/isTerminal/首终态，不跨请求/失败记录串写。
+    void UpdateSurfaceDisplayState(const QString& requestId, const QJsonObject& display);
     QJsonObject GetRecord(std::uint64_t id) const;
     QJsonObject GetRecords() const;
     QJsonObject GetMeasurements() const;

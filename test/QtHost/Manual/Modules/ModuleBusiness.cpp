@@ -59,7 +59,10 @@ void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput)
         if(!sourceAtCompletion || (!ownRestore && completedBinding!=binding) || !current
             || current->dataRevision!=source || current->bindingRevision!=completedBinding) {
             owner->m_executionMessage->setText("结果已发布；当前输入已变化，自动采用未执行。可查看结果并显式选择使用。");
-            owner->m_executionMessage->show(); owner->Observe(); return;
+            owner->m_executionMessage->show();
+            // 与 SetComplete 相同：提示可见后重算底栏高度，避免被 maximumHeight 裁剪。
+            owner->SetCommandHeight();
+            owner->Observe(); return;
         }
         owner->SendAction("UseData",{{"graphRevision",target}});
     });

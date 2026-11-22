@@ -21233,6 +21233,17 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         if (!ratio || !absolute || !start || !background || !material
             || !click(page->findChild<QAbstractButton*>("gap-tabs-detect")))
             return fail("R2B-P1-01-fields");
+        {
+            const auto rangeBefore = gap->GetGapScalarRange(*GetSession()->GetImageDescriptor());
+            std::cout << "R2B_P1_01_BEFORE absoluteText=" << absolute->text().toStdString()
+                      << " ratioText=" << ratio->text().toStdString()
+                      << " absoluteModified=" << (absolute->isModified() ? 1 : 0)
+                      << " ratioModified=" << (ratio->isModified() ? 1 : 0)
+                      << " range=" << (rangeBefore ? QStringLiteral("%1..%2").arg((*rangeBefore)[0]).arg((*rangeBefore)[1]) : QStringLiteral("none")).toStdString()
+                      << " start=" << QString::fromUtf8(QJsonDocument(
+                             gap->GetActionParameters("Start")).toJson(QJsonDocument::Compact)).toStdString()
+                      << std::endl;
+        }
         const auto edit = [](QLineEdit* field, const QString& text) {
             field->setFocus();
             field->selectAll();
@@ -21253,6 +21264,19 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         gap->SetParameterPatch("Start", {{"isoMode", "DataRangeRatio"}, {"dataRangeRatio", 0.5},
             {"absoluteIsoValue", QJsonValue()}});
         page->ReloadFromPanel();
+        const auto gapRangeNow = gap->GetGapScalarRange(*GetSession()->GetImageDescriptor());
+        std::cout << "R2B_P1_01_MASKED absoluteText=" << absolute->text().toStdString()
+                  << " ratioText=" << ratio->text().toStdString()
+                  << " absoluteModified=" << (absolute->isModified() ? 1 : 0)
+                  << " absoluteFocus=" << (absolute->hasFocus() ? 1 : 0)
+                  << " ratioModified=" << (ratio->isModified() ? 1 : 0)
+                  << " range=" << (gapRangeNow ? QStringLiteral("%1..%2").arg((*gapRangeNow)[0]).arg((*gapRangeNow)[1]) : QStringLiteral("none")).toStdString()
+                  << " displayedIso=" << QString::number(displayedIso(), 'g', 17).toStdString()
+                  << " start=" << QString::fromUtf8(QJsonDocument(
+                         gap->GetActionParameters("Start")).toJson(QJsonDocument::Compact)).toStdString()
+                  << " peak=" << QString::fromUtf8(QJsonDocument(
+                         page->GetGapPeakStateForTest()).toJson(QJsonDocument::Compact)).toStdString()
+                  << std::endl;
         if (!withinTolerance(absolute->text().toDouble(), 7209.0) || !withinTolerance(displayedIso(), 7209.0))
             return fail("R2B-P1-01-masked-default");
         // Isolate ISO mode conversion from the independently editable DefX means.
@@ -22001,6 +22025,10 @@ void TestWindow::BuildRuntimePages()
                 for(int index=0;index<static_cast<int>(GetRuntime().views.size());++index)
                     if(GetRuntime().views[index].id==viewId){SetViewFrameDisplayed(index,visible);break;}
                 GetRuntime().pump.SetVisible();
+                // 裁切页“恢复三维体显示”等页面动作也走本入口；同步“显示”页复选框，
+                // 否则两处显隐状态分叉。只回显，阻断信号避免再次下发。
+                if(auto* display=GetPageForRuntime(m_activeRuntime,"display"))
+                    display->SetViewVisibleCheckSilently(viewId,visible);
             };
             prototype->onSliceViewsVisible=[this](bool visible){
                 // 仅有三视图与三维两种状态：复用布局 1/0 的成熟路径（视图迁出/迁回，
@@ -22031,6 +22059,9 @@ void TestWindow::BuildRuntimePages()
                     if(m_isClosing || m_activeRuntime != runtimeAtTrigger) return;
                     if(auto* view=GetModule("View"))
                         view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                    // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
+                    if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
+                        display->SetCheckSilently("layer-content",visible);
                 });
             };
             prototype->onSurface3DVisible=[this](bool visible){
@@ -23670,6 +23701,143 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         auto* previewTimer = cropPage->findChild<QTimer*>(QStringLiteral("crop-auto-preview-timer"));
         check(hidden && restored && previewTimer && previewTimer->isActive(),
             "crop-restore-volume-visible-and-preview");
+    }
+
+    // 10b) R2-3：先在“显示”页取消“三维显示”折叠 3D 视口，再回裁切页一键恢复。
+    const auto viewFrame = [this](const QString& viewId) -> QWidget* {
+        for (const auto& view : GetRuntime().views)
+            if (view.id == viewId) return view.frame;
+        return nullptr;
+    };
+    ShowPage("display");
+    auto* displayPage = GetPageWidgetForTest("display");
+    auto* show3d = displayPage ? displayPage->findChild<QCheckBox*>(QStringLiteral("show-3d")) : nullptr;
+    auto* primaryFrame = viewFrame(QStringLiteral("primary-3d"));
+    check(show3d && show3d->isChecked() && primaryFrame && primaryFrame->isVisible(),
+        "crop-restore-show3d-initial",
+        show3d ? QStringLiteral("checked=%1 frame=%2").arg(show3d->isChecked() ? 1 : 0)
+            .arg(primaryFrame && primaryFrame->isVisible() ? 1 : 0) : QStringLiteral("missing"));
+    if (show3d && primaryFrame) {
+        show3d->click();
+        const bool collapsed = wait([&] { return !primaryFrame->isVisible(); }, 10000);
+        check(collapsed, "crop-restore-3d-frame-collapsed");
+        ShowPage("crop");
+        cropPage = GetPageWidgetForTest("crop");
+        restore = cropPage ? cropPage->findChild<QPushButton*>(QStringLiteral("crop-restore-volume")) : nullptr;
+        auto* cropConfirm = cropPage ? cropPage->findChild<QPushButton*>(QStringLiteral("crop-confirm")) : nullptr;
+        if (restore) {
+            restore->click();
+            const bool frameRestored = wait([&] { return primaryFrame->isVisible(); }, 15000);
+            const bool checkRestored = wait([&] { return show3d->isChecked(); }, 15000);
+            check(frameRestored && checkRestored, "crop-restore-3d-frame-and-checkbox");
+            const bool previewReady = wait([&] {
+                return cropConfirm && cropConfirm->isEnabled();
+            }, 60000);
+            auto* previewTimer = cropPage->findChild<QTimer*>(QStringLiteral("crop-auto-preview-timer"));
+            check(previewReady && previewTimer,
+                "crop-restore-confirm-enabled",
+                QStringLiteral("confirm=%1 timer=%2").arg(cropConfirm && cropConfirm->isEnabled() ? 1 : 0)
+                    .arg(previewTimer != nullptr ? 1 : 0));
+        }
+    }
+
+    // 11) R2-4：渐进显示批次完成后，Surface 终态记录与导出反映显示就绪与真实批次。
+    ShowPage("surface");
+    auto* surfacePanel = GetModule("Surface");
+    auto* surfaceRunPage = GetPageWidgetForTest("surface");
+    if (surfacePanel && surfaceRunPage) {
+        // 进入表面页会触发自动预览；等它收口，避免正式测定被 busy 拒绝。
+        const bool idle = wait([&] {
+            surfacePanel->Observe();
+            return !surfacePanel->GetObservedState().value("isBusy").toBool();
+        }, 60000);
+        check(idle, "surface-record-idle-before-run");
+        // TIFF 夹具只有 1/2/10/20 四级灰度，跳过自动峰估，按手动初值生成正式表面。
+        if (auto* manual = surfaceRunPage->findChild<QAbstractButton*>(QStringLiteral("surface-source-manual")))
+            if (!manual->isChecked()) manual->click();
+        QApplication::processEvents(QEventLoop::AllEvents, 30);
+        check(surfaceRunPage->SetFieldText(QStringLiteral("surface-iso"), QStringLiteral("5")),
+            "surface-record-manual-iso");
+        auto* run = surfaceRunPage->findChild<QPushButton*>(QStringLiteral("surface-run"));
+        const bool runEnabled = wait([&] { return run && run->isEnabled(); }, 60000);
+        check(runEnabled, "surface-record-run-enabled");
+        if (run && runEnabled) {
+            const int before = GetRuntime().records.GetRecords()["records"].toArray().size();
+            run->click();
+            QJsonObject terminal;
+            const bool settled = wait([&] {
+                const auto records = GetRuntime().records.GetRecords()["records"].toArray();
+                for (int index = before; index < records.size(); ++index) {
+                    const auto candidate = records[index].toObject();
+                    if (candidate["module"].toString() != QStringLiteral("Surface")) continue;
+                    if (candidate["action"].toString() != QStringLiteral("GlobalAutomatic")) continue;
+                    if (!candidate["isTerminal"].toBool()) continue;
+                    terminal = candidate;
+                    return true;
+                }
+                return false;
+            }, 120000);
+            check(settled && terminal["status"].toString() == QStringLiteral("Succeeded"),
+                "surface-record-run-succeeded",
+                terminal["status"].toString() + QStringLiteral(" · ")
+                    + terminal["result"].toObject()["message"].toString());
+            if (!terminal.isEmpty()) {
+                // 等显示批次完成并让页面观察一次：R2-4 的增量同步在此发生。
+                const bool displayReady = wait([&] {
+                    surfacePanel->Observe();
+                    const auto observed = surfacePanel->GetObservedState();
+                    return observed.value("isDisplayComplete").toBool()
+                        || observed.value("hasDisplayFailure").toBool();
+                }, 60000);
+                check(displayReady, "surface-record-display-ready");
+                const auto operationId = terminal["operationId"].toString().toULongLong();
+                const auto synced = GetRuntime().records.GetRecord(operationId);
+                const auto result = synced["result"].toObject();
+                const auto requestId = result["requestId"].toString();
+                check(!requestId.isEmpty() && result["isDisplayComplete"].toBool()
+                        && result["hasDisplayGeometry"].toBool()
+                        && result["displayLoadedBatches"].toString()
+                            == result["displayRequestedBatches"].toString()
+                        && synced["completeCount"].toInt() == 1,
+                    "surface-record-display-synced",
+                    QStringLiteral("requestId=%1 loaded=%2 requested=%3 complete=%4 geometry=%5 count=%6")
+                        .arg(requestId, result["displayLoadedBatches"].toString(),
+                            result["displayRequestedBatches"].toString())
+                        .arg(result["isDisplayComplete"].toBool() ? 1 : 0)
+                        .arg(result["hasDisplayGeometry"].toBool() ? 1 : 0)
+                        .arg(synced["completeCount"].toInt()));
+                // 导出 JSON 必须与内存记录一致（同一 requestId 的显示字段）。
+                const auto exportPath = QDir(outputDir).filePath(QStringLiteral("remediation3h-records.json"));
+                QString exportError;
+                const bool exported = ExportTestRecords(exportPath, QStringLiteral("json"), exportError);
+                check(exported, "surface-record-export", exportError);
+                QJsonObject exportedRecord;
+                if (exported) {
+                    QFile file(exportPath);
+                    if (file.open(QIODevice::ReadOnly)) {
+                        const auto document = QJsonDocument::fromJson(file.readAll());
+                        for (const auto& value : document.object()["records"].toArray()) {
+                            const auto candidate = value.toObject();
+                            if (candidate["operationId"].toString() == terminal["operationId"].toString()) {
+                                exportedRecord = candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto exportedResult = exportedRecord["result"].toObject();
+                check(!exportedRecord.isEmpty()
+                        && exportedResult["isDisplayComplete"].toBool()
+                        && exportedResult["hasDisplayGeometry"].toBool()
+                        && exportedResult["displayLoadedBatches"].toString()
+                            == result["displayLoadedBatches"].toString(),
+                    "surface-record-export-display-synced",
+                    QStringLiteral("records=%1 complete=%2 loaded=%3")
+                        .arg(exportedRecord.isEmpty() ? 0 : 1)
+                        .arg(exportedResult["isDisplayComplete"].toBool() ? 1 : 0)
+                        .arg(exportedResult["displayLoadedBatches"].toString()));
+            }
+        }
     }
 
     ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);

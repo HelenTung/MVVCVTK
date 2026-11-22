@@ -922,6 +922,25 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         }
         auto summary = GetSurface(feature,*formalStatistics);
         const auto state = feature->GetState();
+        // R2-4：渐进显示批次在业务终态之后才完成；把当前显示字段合并进同一 requestId
+        // 的成功终态记录，使导出记录与 UI 显示状态一致（不跨请求/失败记录串写）。
+        // 正式快照的请求号优先：后续轻量预览不应让正式记录的显示状态永远等不到同步。
+        const auto formalSnapshot = feature->GetSurfaceSnapshot();
+        const std::uint64_t displayRequestId = formalSnapshot
+            && formalSnapshot->purpose == SurfaceTaskPurpose::Determine
+            ? formalSnapshot->requestId : state.requestId;
+        if (displayRequestId != 0
+            && (state.hasDisplayFailure
+                || (state.isDisplayComplete && state.displayLoadedBatches > 0))) {
+            panel->GetContext().records.UpdateSurfaceDisplayState(
+                QString::number(displayRequestId),
+                QJsonObject{{"isDisplayComplete", state.isDisplayComplete},
+                    {"hasDisplayFailure", state.hasDisplayFailure},
+                    {"displayLoadedBatches", QString::number(state.displayLoadedBatches)},
+                    {"displayRequestedBatches", QString::number(state.displayRequestedBatches)},
+                    {"displayMessage", QString::fromStdString(state.displayMessage)},
+                    {"hasDisplayGeometry", state.displayLoadedBatches > 0}});
+        }
         const auto snapshot = feature->GetSurfaceSnapshot();
         const auto input = panel->GetSession()->GetImageDescriptor();
         const auto preview = feature->GetPreviewSnapshot();

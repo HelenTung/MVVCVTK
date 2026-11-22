@@ -131,6 +131,11 @@ add_test(NAME QtFeature.RecordWriterReentry COMMAND qt_feature_tests --record-wr
 SetTestRuntime(QtFeature.RecordWriterReentry qt_feature_tests)
 set_tests_properties(QtFeature.RecordWriterReentry PROPERTIES LABELS "unit" TIMEOUT 60)
 
+# 渐进显示增量合并：只命中同一 requestId 的成功 Surface 终态记录，不改写终态身份。
+add_test(NAME QtFeature.RecordWriterSurfaceSync COMMAND qt_feature_tests --record-writer-surface-sync)
+SetTestRuntime(QtFeature.RecordWriterSurfaceSync qt_feature_tests)
+set_tests_properties(QtFeature.RecordWriterSurfaceSync PROPERTIES LABELS "unit" TIMEOUT 60)
+
 
 if(WIN32 AND TARGET qt_feature_manual AND TARGET MVVCVTK::RoiEditing)
     if(TARGET MVVCVTK::MetrologyAlignment AND TARGET MVVCVTK::SurfaceDetermination)

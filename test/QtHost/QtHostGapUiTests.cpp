@@ -14,6 +14,7 @@
 #include "Modules/ModuleFactories.h"
 #include "Modules/ModulePanel.h"
 #include "GapHostDiagnostics.h"
+#include "Support/BusinessStatistics.h"
 #include "Support/JsonInput.h"
 #include "Support/PrototypePage.h"
 #include "Support/ReferenceDataSource.h"
@@ -24,11 +25,13 @@
 #include <QCheckBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSlider>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVTKOpenGLNativeWidget.h>
@@ -41,6 +44,7 @@
 #include <cstddef>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -738,6 +742,196 @@ void CheckPeakPrecision(Fixture& fixture)
     std::cout << "PASS GapUi.PeakPrecision" << '\n';
 }
 
+double MarkerValue(BusinessStatistics* statistics, const QString& key)
+{
+    if (!statistics) return std::numeric_limits<double>::quiet_NaN();
+    const auto markers = statistics->GetHistogram()["markers"].toArray();
+    for (const auto& value : markers) {
+        const auto marker = value.toObject();
+        if (marker["key"].toString() == key) return marker["value"].toDouble();
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+void CheckThresholdDefaults(Fixture& fixture)
+{
+    (void)fixture.Publish("gap-ui-threshold", BimodalVolume(32), 32);
+    auto gate = std::make_shared<PeakGate>();
+    PageRig rig(fixture, false);
+    rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+    rig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+        "threshold fixture requests the estimate");
+    auto* statistics = rig.panel->GetGrayStatisticsWidget();
+    Require(statistics != nullptr, "gap histogram statistics exist");
+    // 陈旧标线先占位；峰估完成后三条线必须换成真实值。
+    statistics->SetMarkers(QJsonArray{
+        QJsonObject{{"label", "背景"}, {"key", "backgroundMean"}, {"value", 0.0}},
+        QJsonObject{{"label", "材料"}, {"key", "materialMean"}, {"value", 0.0}},
+        QJsonObject{{"label", "检出阈值"}, {"key", "iso"}, {"value", 0.0}}});
+    constexpr double background = 12.3456789;
+    constexpr double material = 180.1234567;
+    ReleasePeakDefaults(fixture, rig, gate, 0, background, material);
+    const double peakIso = 0.5 * (background + material);
+    const auto range = rig.panel->GetGapScalarRange(*rig.panel->GetSession()->GetImageDescriptor());
+    Require(range.has_value(), "gap scalar range is readable");
+    const double low = (*range)[0], high = (*range)[1];
+    const double peakRatio = (peakIso - low) / (high - low);
+    bool isValid = false;
+    auto params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid, "threshold defaults collect valid Start parameters");
+    Require(params.value("isoMode").toString() == QLatin1String("DataRangeRatio"),
+        "in-range bimodal default keeps the range-ratio mode");
+    Require(std::abs(params.value("dataRangeRatio").toDouble(-1.0) - peakRatio) <= 1e-15,
+        "default ratio is the full-precision bimodal midpoint");
+    // 比例模式只提交比例口径；真实阈值在 feature 内按 min + ratio*(max-min) 还原。
+    Require(!params.contains("absoluteIsoValue")
+        && std::abs(low + params.value("dataRangeRatio").toDouble() * (high - low) - peakIso) <= 1e-12,
+        "default Start resolves to the bimodal midpoint threshold");
+    auto* ratio = rig.page->findChild<QLineEdit*>("gap-ratio");
+    auto* absolute = rig.page->findChild<QLineEdit*>("gap-absolute");
+    auto* slider = rig.page->findChild<QSlider*>("gap-threshold-slider-slider");
+    Require(ratio && absolute && slider, "threshold controls exist");
+    Require(std::abs(ratio->property("fullNumericValue").toDouble() - peakRatio) <= 1e-15
+        && std::abs(absolute->property("fullNumericValue").toDouble() - peakIso) <= 1e-15,
+        "threshold fields keep the full double behind the display text");
+    Require(std::abs(slider->value() - qRound(peakRatio * 10000.0)) <= 1,
+        "threshold slider follows the default ratio");
+    Require(std::abs(MarkerValue(statistics, "backgroundMean") - background) <= 1e-15
+        && std::abs(MarkerValue(statistics, "materialMean") - material) <= 1e-15
+        && std::abs(MarkerValue(statistics, "iso") - peakIso) <= 1e-15,
+        "histogram markers follow the estimated means and default threshold");
+    // 切换打开/草稿回填不得把未改默认值退回全量程 0.5 中点。
+    rig.page->ReloadFromPanel(true);
+    params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid && std::abs(params.value("dataRangeRatio").toDouble(-1.0) - peakRatio) <= 1e-15
+        && std::abs(absolute->property("fullNumericValue").toDouble() - peakIso) <= 1e-15,
+        "panel reload keeps the unimodified default threshold at full precision");
+    // 用户手改比例：后台回调已结束，回填也不得改写用户输入。
+    Require(rig.page->SetFieldText("gap-ratio", "0.3"), "ratio edit is accepted");
+    rig.page->ReloadFromPanel(true);
+    params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid && std::abs(params.value("dataRangeRatio").toDouble() - 0.3) <= 1e-15,
+        "user-edited ratio survives the panel reload");
+
+    // 单峰/新源：旧的双峰默认阈值必须干净回退到新范围中点，用户手改仍优先。
+    (void)fixture.Publish("gap-ui-threshold-two", BimodalVolume(32, 20.0f, 300.0f), 32);
+    rig.page->Refresh();
+    Require(fixture.WaitUntil([&] { return gate->GetCalls() >= 2; }, 15000),
+        "source switch requests a second estimate");
+    Require(rig.page->SetFieldText("gap-ratio", "0.3"), "ratio stays user-edited across the switch");
+    gate->SetResult(1, QJsonObject{{"isAvailable", false}, {"reason", "too-few-peaks"}});
+    gate->ReleaseThrough(2);
+    Require(fixture.WaitUntil([&] {
+        const auto state = rig.page->GetGapPeakStateForTest();
+        return !state.value("isRunning").toBool() && state.value("isCompleted").toBool();
+    }, 15000), "single-peak estimate completes after the switch");
+    params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid && std::abs(params.value("dataRangeRatio").toDouble() - 0.3) <= 1e-15,
+        "single-peak fallback never overwrites a user-edited threshold");
+
+    // 越界双峰：绝对值模式保真，不把比例夹到端点后失真。
+    (void)fixture.Publish("gap-ui-threshold-out", BimodalVolume(32), 32);
+    auto gateOut = std::make_shared<PeakGate>();
+    PageRig outRig(fixture, false);
+    outRig.page->SetGapPeakWorkForTest(MakeGateWork(gateOut));
+    outRig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gateOut->GetCalls() == 1; }, 15000),
+        "out-of-range fixture requests the estimate");
+    ReleasePeakDefaults(fixture, outRig, gateOut, 0, 3000.0, 4000.0);
+    params = outRig.page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("isoMode").toString() == QLatin1String("AbsoluteValue")
+        && std::abs(params.value("absoluteIsoValue").toDouble() - 3500.0) <= 1e-12
+        && !params.contains("dataRangeRatio"),
+        "out-of-range bimodal midpoint falls back to the absolute mode");
+    auto* outRatio = outRig.page->findChild<QLineEdit*>("gap-ratio");
+    Require(outRatio && std::abs(outRatio->text().toDouble() - 1.0) <= 1e-15,
+        "out-of-range ratio display stays clamped inside the valid domain");
+    std::cout << "PASS GapUi.ThresholdDefaults" << '\n';
+}
+
+void CheckThresholdTinyRange(Fixture& fixture)
+{
+    // 极小 float32 区间（1e-4 ~ 1e-2）：默认阈值必须保留完整 double，不能被显示量化。
+    constexpr int side = 16;
+    const auto count = static_cast<std::size_t>(side) * side * side;
+    std::vector<float> voxels(count, 9.1234567e-3f);
+    const std::size_t backgroundCount = count / 3;
+    for (std::size_t index = 0; index < backgroundCount; ++index) voxels[index] = 2.3456789e-4f;
+    voxels[count - 1] = 1.0e-4f;
+    voxels[count - 2] = 1.0e-2f;
+    (void)fixture.Publish("gap-ui-threshold-tiny", std::move(voxels), side);
+    auto gate = std::make_shared<PeakGate>();
+    PageRig rig(fixture, false);
+    rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+    rig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+        "tiny-range fixture requests the estimate");
+    constexpr double background = 2.3456789e-4;
+    constexpr double material = 9.1234567e-3;
+    ReleasePeakDefaults(fixture, rig, gate, 0, background, material);
+    const double peakIso = 0.5 * (background + material);
+    const auto range = rig.panel->GetGapScalarRange(*rig.panel->GetSession()->GetImageDescriptor());
+    Require(range.has_value() && (*range)[1] > (*range)[0], "tiny scalar range is readable");
+    const double low = (*range)[0], high = (*range)[1];
+    const double expectedRatio = (peakIso - low) / (high - low);
+    bool isValid = false;
+    const auto params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid, "tiny-range defaults collect valid Start parameters");
+    const double submittedRatio = params.value("dataRangeRatio").toDouble(-1.0);
+    Require(!params.contains("absoluteIsoValue")
+        && std::abs(submittedRatio - expectedRatio)
+            <= 1e-15 * std::max(1.0, std::abs(expectedRatio))
+        && std::abs(low + submittedRatio * (high - low) - peakIso)
+            <= 1e-15 * std::max(std::abs(peakIso), 1e-12),
+        "tiny-range default threshold keeps the full double instead of the 5-digit display");
+    auto* absolute = rig.page->findChild<QLineEdit*>("gap-absolute");
+    Require(absolute
+        && std::abs(absolute->property("fullNumericValue").toDouble() - peakIso)
+            <= 1e-15 * std::max(std::abs(peakIso), 1e-12),
+        "tiny-range absolute field keeps the full double");
+    std::cout << "PASS GapUi.ThresholdTinyRange" << '\n';
+}
+
+void CheckExecutionFailureBanner(Fixture& fixture)
+{
+    (void)fixture.Publish("gap-ui-banner", BimodalVolume(16), 16);
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(560, 720);
+    auto* panel = new ModulePanel(fixture.Context(), "Surface", &window);
+    panel->resize(560, 720);
+    auto* footer = panel->findChild<QWidget*>("businessCommandFooter");
+    auto* message = panel->findChild<QLabel*>("businessRecovery");
+    Require(footer && message, "execution banner and footer exist");
+    panel->AttachAction("Fail", {}, [panel](std::uint64_t id, const QJsonObject&) {
+        panel->SetComplete(id, "Failed",
+            {{"message", "Surface material range estimation could not identify two reliable peaks."},
+             {"failureReason", 6}});
+    }, TestPolicy::Compute, true);
+    panel->AttachAction("Ok", {}, [panel](std::uint64_t id, const QJsonObject&) {
+        panel->SetComplete(id, "Succeeded", {});
+    }, TestPolicy::Compute, true);
+    window.show();
+    fixture.Pump(120);
+    panel->SendAction("Fail", {});
+    fixture.Pump(200);
+    Require(message->isVisible(), "failure banner becomes visible");
+    Require(message->height() > 0, "failure banner gets a real height");
+    Require(message->text().contains(QStringLiteral("手动设置"))
+            && message->text().contains(QStringLiteral("双峰")),
+        "failure banner gives actionable Chinese guidance instead of the generic fallback");
+    Require(footer->height() >= message->geometry().bottom(),
+        "failure banner is not clipped by the footer height");
+    const int visibleMaximum = footer->maximumHeight();
+    panel->SendAction("Ok", {});
+    fixture.Pump(200);
+    Require(!message->isVisible(), "success hides the failure banner");
+    Require(footer->maximumHeight() < visibleMaximum,
+        "success shrinks the footer height back");
+    std::cout << "PASS GapUi.ExecutionFailureBanner" << '\n';
+}
+
 void CheckCancelledTerminalMapping(Fixture& fixture)
 {
     // 用大一点的体让分析在 Exit 到达前仍在运行；取消终态必须映射成 Cancelled。
@@ -813,9 +1007,12 @@ int Run()
     CheckDynamicScroll(fixture);
     CheckAsyncPeakDefaults(fixture);
     CheckPeakPrecision(fixture);
+    CheckThresholdDefaults(fixture);
+    CheckThresholdTinyRange(fixture);
+    CheckExecutionFailureBanner(fixture);
     CheckCancelledTerminalMapping(fixture);
-    std::cout << "PASS: Gap UI ROI contracts, dynamic scroll, async defaults and cancellation mapping"
-        << std::endl;
+    std::cout << "PASS: Gap UI ROI contracts, dynamic scroll, async defaults, threshold defaults,"
+        " failure banner and cancellation mapping" << std::endl;
     return 0;
 }
 
@@ -831,6 +1028,12 @@ int main(int argc, char* argv[])
         format.setAlphaBufferSize(8);
         QSurfaceFormat::setDefaultFormat(format);
         QApplication app(argc, argv);
-        return Run();
+        try {
+            return Run();
+        } catch (const std::exception& error) {
+            // 受控回归的 Require 失败必须带出具体断言文本；否则 MSVC 下只有 abort 退出码。
+            std::cerr << "FAIL: " << error.what() << std::endl;
+            return 1;
+        }
     });
 }

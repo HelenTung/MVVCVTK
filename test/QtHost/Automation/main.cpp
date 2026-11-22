@@ -137,6 +137,11 @@ int main(int argc, char* argv[])
         try{return Manual::RunRecordWriterReentry();}
         catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     }
+    // 渐进显示增量合并：只命中同一 requestId 的成功 Surface 终态记录。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--record-writer-surface-sync")==0){
+        try{return Manual::RunRecordWriterSurfaceSync();}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
     bool background=false;std::string childDesktop;
     for(int i=1;i<argc;++i){
         background=background || std::strcmp(argv[i],"--background")==0;

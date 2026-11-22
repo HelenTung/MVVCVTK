@@ -110,6 +110,51 @@ void TestRecordWriter::SetComplete(std::uint64_t id, const QString& status,
     }
     if (callback) callback(std::move(snapshot));
 }
+void TestRecordWriter::UpdateSurfaceDisplayState(const QString& requestId, const QJsonObject& display)
+{
+    if (requestId.isEmpty() || display.isEmpty()) return;
+    // 只看本模块定义过的显示字段，不让调用方的任意键覆盖记录结果。
+    static const char* const allowedKeys[] = {"isDisplayComplete", "hasDisplayFailure",
+        "displayLoadedBatches", "displayRequestedBatches", "displayMessage", "hasDisplayGeometry"};
+    std::vector<QJsonObject> snapshots;
+    std::function<void(QJsonObject)> callback;
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& entry : m_entries) {
+            auto& value = entry.value;
+            if (value["module"].toString() != QLatin1String("Surface")) continue;
+            const auto action = value["action"].toString();
+            if (action != QLatin1String("GlobalAutomatic") && action != QLatin1String("Determine"))
+                continue;
+            // 只更新成功终态记录：失败/取消/未终态记录保持原样，避免新任务显示状态串写。
+            if (!value["isTerminal"].toBool()) continue;
+            const auto status = value["status"].toString();
+            if (status != QLatin1String("Succeeded")
+                && status != QLatin1String("SucceededWithDisplayFailure")) continue;
+            auto result = value["result"].toObject();
+            const auto recordRequest = result["requestId"];
+            const auto recordRequestText = recordRequest.isString()
+                ? recordRequest.toString()
+                : QString::number(static_cast<qulonglong>(recordRequest.toDouble()));
+            if (recordRequestText != requestId) continue;
+            bool changed = false;
+            for (const auto* key : allowedKeys) {
+                if (!display.contains(key)) continue;
+                const auto next = display.value(key);
+                if (result.value(key) == next) continue;
+                result[key] = next;
+                changed = true;
+            }
+            if (!changed) continue;
+            value["result"] = result;
+            // completeCount/isTerminal 不动：增量合并不得触发 duplicateCompletion。
+            snapshots.push_back(value);
+            callback = onChanged;
+        }
+    }
+    if (callback)
+        for (const auto& snapshot : snapshots) callback(snapshot);
+}
 QJsonObject TestRecordWriter::GetRecord(std::uint64_t id) const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);

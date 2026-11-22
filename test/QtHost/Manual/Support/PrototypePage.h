@@ -282,6 +282,9 @@ public:
     void SyncCropPreviewState(const QJsonObject& state);
     void RefreshCropProjection();
     bool SetFieldChecked(const QString& fieldId, bool checked);
+    // 宿主恢复视图/图层显隐后只回显对应复选框，阻断信号避免再次下发。
+    bool SetCheckSilently(const QString& fieldId, bool checked);
+    bool SetViewVisibleCheckSilently(const QString& viewId, bool checked);
     // I-16 历史/当前切换：保存/恢复 modes 当前选中值（不写 Host）。
     QString GetModesCheckedValue(const QString& fieldId) const;
     bool SetSliceIndexValue(int axis, int index);
@@ -453,6 +456,9 @@ private:
     // gap 峰估/范围回退写入的 6 位显示文本；仅当控件文本仍等于它时采信 fullNumericValue。
     QString m_gapAutoBackgroundText;
     QString m_gapAutoMaterialText;
+    // 双峰中点默认阈值/范围回退写入的比例与绝对值显示文本；同样只为保留完整 double。
+    QString m_gapAutoRatioText;
+    QString m_gapAutoAbsoluteText;
     QSet<QString> m_userEdited;
     // 本轮编辑（自上次提交以来）的字段：只有用户真正改过才回发，失焦/回车/联动刷新不重发。
     QSet<QString> m_dirtyFields;
@@ -565,10 +571,17 @@ private:
     void RequestGapPeakEstimate();
     void FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result);
     void ApplyGapPeakDefaults(const QJsonObject& result);
+    // 双峰中点或范围中点作为默认检出阈值：仅在用户未改过比例/绝对值时联动，
+    // 同步比例/绝对值/滑杆/Start 参数与直方图标记，并保留完整 double。
+    void ApplyGapThresholdDefault(double peakIso);
+    void ApplyGapFallbackThresholdDefault();
+    // 默认阈值的完整值读取（自动文本未被用户修改时优先 fullNumericValue）。
+    std::optional<double> ReadGapThresholdValue(const QString& fieldId) const;
     // 清理指定 gap 均值字段的自动完整值属性与自动文本（用户/宿主写入时）。
     void ClearGapAutoMeanTracking(const QString& fieldId);
     // 换源/无输入：清掉仍为自动值的显示与全部自动记录，等待新源重新估算。
     void ResetGapAutoMeanTracking();
+    void ResetGapAutoThresholdTracking();
     void ResetGapPeakEstimate(bool cancelPendingStart);
     bool GapThresholdUserEdited() const;
     bool DeferGapStartUntilPeakEstimate();

@@ -116,6 +116,11 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
         auto* estimate=new QLabel("初始阈值尚未估计。",this);estimate->setObjectName("surfaceEstimateStatus");estimate->setWordWrap(true);layout->addWidget(estimate);
     }
     m_executionMessage = new QLabel(commandFooter); m_executionMessage->setObjectName("businessRecovery"); m_executionMessage->setWordWrap(true); m_executionMessage->hide(); footerLayout->addWidget(m_executionMessage);
+    // 与 m_feedback 相同的高度换行契约：SetCommandHeight 需要按宽度计算可见行高度，
+    // 否则长失败提示只按单行高度入账，底栏仍会把它裁掉。
+    m_executionMessage->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    auto executionPolicy=m_executionMessage->sizePolicy();executionPolicy.setHeightForWidth(true);
+    m_executionMessage->setSizePolicy(executionPolicy);
     m_viewReport=new QPushButton("查看结果明细",commandFooter);m_viewReport->setObjectName("viewBusinessReport");m_viewReport->hide();footerLayout->addWidget(m_viewReport);
     connect(m_viewReport,&QPushButton::clicked,this,[this]{if(m_context.workflow.onShowBusinessReport)m_context.workflow.onShowBusinessReport(m_name,m_viewReport->property("reportResult").toString());});
     // 保留动作的同一个按钮入口供菜单与自动化使用，不再把次要出口排成挤窄的按钮网格。
@@ -1468,11 +1473,30 @@ void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObje
     if(QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status)) {
         // 后端原文只进日志与诊断面板；界面只保留中文可读说明。
         auto detail=result["message"].toString();
-        bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
-        if(!hasCjk || detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive) || detail.contains("revision",Qt::CaseInsensitive))
-            detail="操作未完成，请检查输入与前置条件。";
+        // 表面峰估失败（ThresholdUnreliable=6）与英文峰估原文要变成可操作的中文引导，
+        // 不能吞成笼统兜底句。
+        const bool peakEstimateFailure = (m_name == "Surface" && result.value("failureReason").toInt(-1) == 6)
+            || detail.contains("could not identify two reliable peaks",Qt::CaseInsensitive)
+            || detail.contains("Material ISO threshold must lie strictly",Qt::CaseInsensitive)
+            || detail.contains("无法识别可靠双峰");
+        if(peakEstimateFailure) {
+            detail = m_name=="Surface"
+                ? QStringLiteral("表面材料灰度区间估计未能识别可靠的背景/材料双峰；请在“灰度模式”把阈值来源切换为“手动设置”，填写初始 ISO 或背景/材料灰度后重试。")
+                : QStringLiteral("灰度直方图未能识别可靠的背景/材料双峰；请手动填写背景/材料灰度或检出阈值后重试。");
+        } else {
+            bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
+            if(!hasCjk || detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive) || detail.contains("revision",Qt::CaseInsensitive))
+                detail="操作未完成，请检查输入与前置条件。";
+        }
         m_executionMessage->setText("上次操作 · "+detail); m_executionMessage->show();
-    } else if(status!="Observed" && status!="ParametersCopied") { m_executionMessage->clear(); m_executionMessage->hide(); }
+        // 底栏高度按可见行重算；否则 maximumHeight 仍锁在无消息高度，提示被裁剪。
+        SetCommandHeight();
+    } else if(status!="Observed" && status!="ParametersCopied") {
+        const bool wasVisible = m_executionMessage->isVisible();
+        m_executionMessage->clear(); m_executionMessage->hide();
+        // 成功/普通观察后收起提示，同时把底栏高度还给内容区。
+        if (wasVisible) SetCommandHeight();
+    }
     SetState(m_context.records.GetRecord(id));
     const auto found=m_completions.find(id);
     if(found!=m_completions.end()) {
