@@ -5241,12 +5241,51 @@ int CheckUiDatasetSessions(TestWindow& window)
             auto* page = window.GetPageWidgetForTest("import");
             auto* submit = page ? page->findChild<QPushButton*>("import-action") : nullptr;
             auto* hint = page ? page->findChild<QLabel*>("import-limit-hint") : nullptr;
-            Check(Wait([&] { return submit && !submit->isEnabled(); }, timeoutMs),
-                "dataset limit disables Import and Use footer");
+            // P3-C：先等页脚从“导入占用中”收口到数据集上限原因，避免读到瞬时提示。
+            Check(Wait([&] {
+                return submit && !submit->isEnabled() && hint && hint->isVisible()
+                    && hint->text().contains(QStringLiteral("最多同时打开"));
+            }, timeoutMs), "dataset limit disables Import and Use footer");
             Check(hint && hint->isVisible() && hint->text().contains(QStringLiteral("最多同时打开")),
                 "dataset limit shows the inline footer hint");
             Check(!QApplication::activeModalWidget(),
                 "dataset limit is presented inline instead of a blocking dialog");
+
+            // B1：页脚已阻断 UI 点击，这里直接调用页面公开导入回调，旁路触达宿主
+            // ImportDataset 的会话上限守卫，验证第三次导入仍被宿主拒绝且不替换任何源。
+            if (page && page->onImport) {
+                page->SetFieldText(QStringLiteral("import-file"), bPath);
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (auto* dimension = page->findChild<QLineEdit*>(
+                            QString("import-dimension-%1").arg(axis)))
+                        dimension->setText(QStringLiteral("8"));
+                    if (auto* spacing = page->findChild<QLineEdit*>(
+                            QString("import-spacing-%1").arg(axis)))
+                        spacing->setText(QStringLiteral("1"));
+                }
+                bool valid = false;
+                const auto thirdParams = page->CollectForTest(QStringLiteral("Load"), &valid);
+                Check(valid, "the third import form still collects valid parameters");
+                QString thirdStatus;
+                QJsonObject thirdResult;
+                bool thirdCompleted = false;
+                page->onImport(thirdParams, [&](const QString& status, const QJsonObject& result) {
+                    thirdStatus = status;
+                    thirdResult = result;
+                    thirdCompleted = true;
+                });
+                Check(thirdCompleted && thirdStatus == QStringLiteral("Rejected")
+                        && thirdResult["importFailureCategory"] == QStringLiteral("session")
+                        && thirdResult["message"].toString().contains(QStringLiteral("最多同时打开")),
+                    "the host rejects the third import with the session limit reason");
+                Check(tree->topLevelItemCount() == 2 && window.GetSession().get() != original
+                        && datasetName() == bName && root(aName) && root(bName),
+                    "the rejected third import creates no runtime and replaces no source");
+                Check(!QApplication::activeModalWidget(),
+                    "the host-level rejection stays inline without a blocking dialog");
+            } else {
+                Check(false, "the import page exposes the host import callback");
+            }
         }
         Check(datasetName() == bName && root(aName) && root(bName),
             "a third valid import is refused without replacing either source");

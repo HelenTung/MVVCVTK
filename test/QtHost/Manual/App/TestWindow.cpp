@@ -23339,8 +23339,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         evidence[QStringLiteral("export-ms-json-first")] = static_cast<int>(firstClock.elapsed());
     }
     for (const auto& format : {QStringLiteral("json"), QStringLiteral("csv")}) {
-        // 单次冷写会受目录/杀毒扫描影响；取 3 次同步写入的中位数判典型 Release 成本，
-        // 同时保留每次样本，真实回归（三次都超限）仍会失败。
+        // 取 3 次同步写入的最大值（max ≤ 100 ms），任一次超过即失败，同时保留全部分次样本。
         const auto path = tempPrefix + QStringLiteral(".") + format;
         QVector<qint64> samples;
         QString exportError;
@@ -23354,15 +23353,14 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             allVisible = allVisible && exported && QFileInfo::exists(path)
                 && QFileInfo(path).size() > 0;
         }
-        auto sorted = samples;
-        std::sort(sorted.begin(), sorted.end());
-        const auto medianMs = sorted.at(sorted.size() / 2);
-        evidence[QStringLiteral("export-ms-") + format] = static_cast<int>(medianMs);
+        const auto maxMs = *std::max_element(samples.cbegin(), samples.cend());
+        evidence[QStringLiteral("export-ms-") + format] = static_cast<int>(maxMs);
+        evidence[QStringLiteral("export-max-ms-") + format] = static_cast<int>(maxMs);
         QStringList sampleText;
         for (const auto sample : samples) sampleText << QString::number(sample);
         evidence[QStringLiteral("export-samples-") + format] = sampleText.join(',');
         check(allVisible, QStringLiteral("record-export-visible-") + format, exportError);
-        check(medianMs <= 100, QStringLiteral("record-export-le-100ms-") + format,
+        check(maxMs <= 100, QStringLiteral("record-export-le-100ms-") + format,
             sampleText.join(','));
         QFile::remove(path);
     }
