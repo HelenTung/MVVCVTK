@@ -682,8 +682,8 @@ void TestDiagnosticFlagVolumeValidity(Checks& checks)
     // 有效面积 < 50% 的闭合对象在当前材料流程中不可构造：非容忍标志要么来自有效域/数据
     // 边界（同点即置 isTruncated，GetVolumeValidity 先返回 Truncated），要么来自退化三角形
     // （先返回 NonManifold）；SharpCorner/MaterialJunction 已按本口径放行。因此端到端固定
-    // “≥50% 认证”（上方断言）和“截断优先”（下方断言）两个可观察分支，逐标志拒绝由
-    // ContractTests 表驱动覆盖。
+    // “≥50% 认证”（上方断言）和“截断优先”（下方断言）两个可观察分支，hasQuality=false
+    // 分支由 ContractTests 对 SurfaceValidityRules 共享规则直接覆盖，逐标志拒绝由表驱动覆盖。
 
     // 有效域裁切仍优先报告 Truncated，不被面积/体积口径放宽掩盖。
     const auto croppedBox = BuildSnapshot(

@@ -9,6 +9,7 @@
 #include "SurfaceCudaCompute.h"
 #include "SurfaceGpuFinalizer.h"
 #include "SurfaceBackendCost.h"
+#include "SurfaceValidityRules.h"
 #include <chrono>
 #include "Data/DataPayloads.h"
 
@@ -1563,19 +1564,12 @@ SurfaceMetricValidity GetVolumeValidity(
     const bool isTruncated,
     const bool hasQuality)
 {
-    if (topology.nonManifoldEdgeCount != 0) {
-        return SurfaceMetricValidity::NonManifold;
-    }
-    if (isTruncated) return SurfaceMetricValidity::Truncated;
-    if (topology.boundaryEdgeCount != 0) {
-        return SurfaceMetricValidity::OpenSurface;
-    }
-    if (!topology.isOrientationValid
-        || topology.degenerateTriangleCount != 0) {
-        return SurfaceMetricValidity::NonManifold;
-    }
-    if (!hasQuality || !std::isfinite(topology.signedVolume)) return SurfaceMetricValidity::InsufficientQuality;
-    return SurfaceMetricValidity::Valid;
+    // 规则实现放在内部头中由测试直接覆盖；此处只做字段投影，判定顺序不变。
+    const SurfaceTopologyGate gate{
+        topology.boundaryEdgeCount, topology.nonManifoldEdgeCount,
+        topology.degenerateTriangleCount, topology.isOrientationValid,
+        topology.signedVolume};
+    return GetVolumeValidityRule(gate, isTruncated, hasQuality);
 }
 
 SurfaceMetricValidity GetAreaValidity(

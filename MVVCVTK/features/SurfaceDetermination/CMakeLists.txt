@@ -16,6 +16,7 @@ set(MVVCVTK_SURFACE_SOURCES
     src/SurfaceRecipeCodec.cpp
     src/SurfaceContracts.h
     src/SurfaceContracts.cpp
+    src/SurfaceValidityRules.h
     src/SurfaceDeterminationAlgorithm.h
     src/SurfaceGeometryStorage.h
     src/SurfaceDeterminationAlgorithm.cpp

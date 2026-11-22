@@ -1,6 +1,7 @@
 #include "SurfaceDeterminationTestSupport.h"
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceContracts.h"
+#include "SurfaceValidityRules.h"
 
 #include <cstdint>
 #include <cstring>
@@ -107,6 +108,41 @@ void TestBaseQuality(Checks& checks)
     checks.Get(!SurfaceContract::GetPointValid(point,static_cast<SurfaceDeterminationMethod>(0)),"retired method is never measurement valid");
 }
 
+void TestVolumeValidityGate(Checks& checks)
+{
+    // DEF-3H-13：体积认证门控与对象写出共用同一规则；直接覆盖 hasQuality=false 分支
+    // （端到端材料流程中非容忍标志必然先置 Truncated/NonManifold，无法合成闭合夹具）。
+    SurfaceTopologyGate closed;
+    closed.isOrientationValid = true;
+    closed.signedVolume = 100.0;
+    checks.Get(GetVolumeValidityRule(closed, false, true) == SurfaceMetricValidity::Valid,
+        "closed manifold untruncated topology with quality is a certified volume");
+    checks.Get(GetVolumeValidityRule(closed, false, false) == SurfaceMetricValidity::InsufficientQuality,
+        "valid area below the quality gate yields InsufficientQuality, not Valid");
+    checks.Get(GetVolumeValidityRule(closed, true, true) == SurfaceMetricValidity::Truncated,
+        "truncation outranks the area-quality gate");
+    auto open = closed;
+    open.boundaryEdgeCount = 1;
+    checks.Get(GetVolumeValidityRule(open, false, true) == SurfaceMetricValidity::OpenSurface,
+        "open surfaces are never certified as volumes");
+    auto nonManifold = closed;
+    nonManifold.nonManifoldEdgeCount = 1;
+    checks.Get(GetVolumeValidityRule(nonManifold, false, true) == SurfaceMetricValidity::NonManifold,
+        "non-manifold edges outrank the area-quality gate");
+    auto degenerate = closed;
+    degenerate.degenerateTriangleCount = 1;
+    checks.Get(GetVolumeValidityRule(degenerate, false, true) == SurfaceMetricValidity::NonManifold,
+        "degenerate triangles are not certified even with full area quality");
+    auto flipped = closed;
+    flipped.isOrientationValid = false;
+    checks.Get(GetVolumeValidityRule(flipped, false, true) == SurfaceMetricValidity::NonManifold,
+        "inconsistent orientation is not certified");
+    auto infinite = closed;
+    infinite.signedVolume = std::numeric_limits<double>::infinity();
+    checks.Get(GetVolumeValidityRule(infinite, false, true) == SurfaceMetricValidity::InsufficientQuality,
+        "non-finite signed volume is never certified");
+}
+
 void TestAreaCoverage(Checks& checks)
 {
     const auto source=BuildSnapshot({32,32,32},{1,1,1},{0,0,0},{1,0,0,0,1,0,0,0,1},VTK_FLOAT,
@@ -144,5 +180,5 @@ void TestAreaCoverage(Checks& checks)
 
 int GetSurfaceContractFailCount()
 {
-    Checks checks;TestRecipeReplay(checks);TestRecipeThresholdBitRoundTrip(checks);TestBaseQuality(checks);TestAreaCoverage(checks);return checks.failureCount;
+    Checks checks;TestRecipeReplay(checks);TestRecipeThresholdBitRoundTrip(checks);TestBaseQuality(checks);TestVolumeValidityGate(checks);TestAreaCoverage(checks);return checks.failureCount;
 }
