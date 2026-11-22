@@ -208,10 +208,37 @@ int RunRecordWriterSurfaceSync()
         writer.SetComplete(id, "Succeeded", QJsonObject{{"requestId", 42}}, {});
         return id;
     }();
+    // 缺键/空键记录：toDouble() 的缺省 0 不能被当作请求号 "0"。
+    const auto missingRequestId = [&] {
+        const auto id = writer.StartRecord("Surface", "GlobalAutomatic", {}, {});
+        writer.SetComplete(id, "Succeeded",
+            QJsonObject{{"isDisplayComplete", false}, {"displayLoadedBatches", "0"},
+                {"hasDisplayGeometry", false}}, {});
+        return id;
+    }();
+    const auto nullRequestId = [&] {
+        const auto id = writer.StartRecord("Surface", "GlobalAutomatic", {}, {});
+        writer.SetComplete(id, "Succeeded", QJsonObject{{"requestId", QJsonValue()},
+            {"isDisplayComplete", false}, {"displayLoadedBatches", "0"},
+            {"hasDisplayGeometry", false}}, {});
+        return id;
+    }();
 
     const QJsonObject ready{{"isDisplayComplete", true}, {"hasDisplayFailure", false},
         {"displayLoadedBatches", "5"}, {"displayRequestedBatches", "5"},
         {"displayMessage", ""}, {"hasDisplayGeometry", true}};
+    // 缺失/空 requestId 不得被缺省 0 误匹配：更新 "0" 不产生任何回调或字段改写。
+    const int callbacksBeforeZero = callbacks;
+    writer.UpdateSurfaceDisplayState("0", ready);
+    if (callbacks != callbacksBeforeZero) ++failures;
+    for (const auto id : {missingRequestId, nullRequestId}) {
+        const auto record = writer.GetRecord(id);
+        const auto result = record["result"].toObject();
+        if (result["isDisplayComplete"].toBool() || result["hasDisplayGeometry"].toBool()
+            || result["displayLoadedBatches"].toString() != QLatin1String("0")
+            || record["completeCount"].toInt() != 1)
+            ++failures;
+    }
     // 不同请求号：任何记录都不应变化。
     writer.UpdateSurfaceDisplayState("43", ready);
     const auto unchanged = writer.GetRecord(automaticId)["result"].toObject();

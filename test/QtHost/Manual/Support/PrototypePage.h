@@ -572,9 +572,13 @@ private:
     void FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result);
     void ApplyGapPeakDefaults(const QJsonObject& result);
     // 双峰中点或范围中点作为默认检出阈值：仅在用户未改过比例/绝对值时联动，
-    // 同步比例/绝对值/滑杆/Start 参数与直方图标记，并保留完整 double。
-    void ApplyGapThresholdDefault(double peakIso);
+    // 同步比例/绝对值/滑杆/Start 草稿与直方图标记，并保留完整 double。
+    void ApplyGapThresholdDefault(double peakIso, double backgroundMean, double materialMean);
     void ApplyGapFallbackThresholdDefault();
+    // 默认均值的完整值读取：手改/聚焦/脏字段优先当前文本，其次 m_values，最后回退。
+    double ReadGapMeanValue(const QString& fieldId, double fallback) const;
+    // 直方图拖动回调：标记对应字段手改并回填完整值，阻止迟到的后台峰估覆盖。
+    void ApplyGapHistogramMarkerEdit(const QString& key, double value);
     // 默认阈值的完整值读取（自动文本未被用户修改时优先 fullNumericValue）。
     std::optional<double> ReadGapThresholdValue(const QString& fieldId) const;
     // 清理指定 gap 均值字段的自动完整值属性与自动文本（用户/宿主写入时）。

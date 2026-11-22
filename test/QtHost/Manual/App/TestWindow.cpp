@@ -21233,17 +21233,6 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         if (!ratio || !absolute || !start || !background || !material
             || !click(page->findChild<QAbstractButton*>("gap-tabs-detect")))
             return fail("R2B-P1-01-fields");
-        {
-            const auto rangeBefore = gap->GetGapScalarRange(*GetSession()->GetImageDescriptor());
-            std::cout << "R2B_P1_01_BEFORE absoluteText=" << absolute->text().toStdString()
-                      << " ratioText=" << ratio->text().toStdString()
-                      << " absoluteModified=" << (absolute->isModified() ? 1 : 0)
-                      << " ratioModified=" << (ratio->isModified() ? 1 : 0)
-                      << " range=" << (rangeBefore ? QStringLiteral("%1..%2").arg((*rangeBefore)[0]).arg((*rangeBefore)[1]) : QStringLiteral("none")).toStdString()
-                      << " start=" << QString::fromUtf8(QJsonDocument(
-                             gap->GetActionParameters("Start")).toJson(QJsonDocument::Compact)).toStdString()
-                      << std::endl;
-        }
         const auto edit = [](QLineEdit* field, const QString& text) {
             field->setFocus();
             field->selectAll();
@@ -21264,19 +21253,6 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         gap->SetParameterPatch("Start", {{"isoMode", "DataRangeRatio"}, {"dataRangeRatio", 0.5},
             {"absoluteIsoValue", QJsonValue()}});
         page->ReloadFromPanel();
-        const auto gapRangeNow = gap->GetGapScalarRange(*GetSession()->GetImageDescriptor());
-        std::cout << "R2B_P1_01_MASKED absoluteText=" << absolute->text().toStdString()
-                  << " ratioText=" << ratio->text().toStdString()
-                  << " absoluteModified=" << (absolute->isModified() ? 1 : 0)
-                  << " absoluteFocus=" << (absolute->hasFocus() ? 1 : 0)
-                  << " ratioModified=" << (ratio->isModified() ? 1 : 0)
-                  << " range=" << (gapRangeNow ? QStringLiteral("%1..%2").arg((*gapRangeNow)[0]).arg((*gapRangeNow)[1]) : QStringLiteral("none")).toStdString()
-                  << " displayedIso=" << QString::number(displayedIso(), 'g', 17).toStdString()
-                  << " start=" << QString::fromUtf8(QJsonDocument(
-                         gap->GetActionParameters("Start")).toJson(QJsonDocument::Compact)).toStdString()
-                  << " peak=" << QString::fromUtf8(QJsonDocument(
-                         page->GetGapPeakStateForTest()).toJson(QJsonDocument::Compact)).toStdString()
-                  << std::endl;
         if (!withinTolerance(absolute->text().toDouble(), 7209.0) || !withinTolerance(displayedIso(), 7209.0))
             return fail("R2B-P1-01-masked-default");
         // Isolate ISO mode conversion from the independently editable DefX means.
@@ -21980,6 +21956,11 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
 }
 void TestWindow::BuildRuntimePages()
 {
+        // 只读显示代查询：R2-4 记录同步必须确认没有历史表面显示覆盖。
+        SessionRuntime* const displayRuntime = m_activeRuntime;
+        GetRuntime().workflow.isHistoricalSurfaceDisplayed = [this, displayRuntime] {
+            return displayRuntime == m_activeRuntime && IsHistoricalSurfaceDisplayed();
+        };
         // 模块结果目录（m_nodes）与场景树双向镜像选择：只改选中，不触发 SetNode/业务动作。
         for (auto* module : GetRuntime().modules) {
             auto* tree = module ? module->GetCatalogTree() : nullptr;
@@ -23738,6 +23719,64 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                 "crop-restore-confirm-enabled",
                 QStringLiteral("confirm=%1 timer=%2").arg(cropConfirm && cropConfirm->isEnabled() ? 1 : 0)
                     .arg(previewTimer != nullptr ? 1 : 0));
+            // layer-content 同步：显示页开关被关掉后，恢复按钮也要回显并重新应用内容显隐。
+            auto* layerContent = displayPage
+                ? displayPage->findChild<QCheckBox*>(QStringLiteral("layer-content")) : nullptr;
+            bool layerSynced = false;
+            if (layerContent && GetModule("View")) {
+                ShowPage("display");
+                if (layerContent->isChecked()) layerContent->click();
+                const bool layerHidden = wait([&] {
+                    const auto view = GetSession() ? GetSession()->GetRenderViewState({"primary-3d"})
+                                                   : std::optional<HostRenderViewState>{};
+                    return view && view->material.opacity == 0.0;
+                }, 10000);
+                ShowPage("crop");
+                cropPage = GetPageWidgetForTest("crop");
+                if (auto* again = cropPage ? cropPage->findChild<QPushButton*>(
+                        QStringLiteral("crop-restore-volume")) : nullptr)
+                    again->click();
+                layerSynced = layerHidden && wait([&] { return layerContent->isChecked(); }, 10000)
+                    && wait([&] {
+                        const auto view = GetSession() ? GetSession()->GetRenderViewState({"primary-3d"})
+                                                       : std::optional<HostRenderViewState>{};
+                        return view && view->material.opacity > 0.0;
+                    }, 10000);
+            }
+            check(layerSynced, "crop-restore-layer-content-sync");
+            // 重复点击恢复必须安全且保持可见/可确认。
+            if (auto* again = cropPage ? cropPage->findChild<QPushButton*>(
+                    QStringLiteral("crop-restore-volume")) : nullptr)
+                again->click();
+            const bool repeatOnce = wait([&] {
+                return primaryFrame->isVisible() && show3d->isChecked();
+            }, 10000);
+            if (auto* again = cropPage ? cropPage->findChild<QPushButton*>(
+                    QStringLiteral("crop-restore-volume")) : nullptr)
+                again->click();
+            const bool repeatTwice = wait([&] {
+                return primaryFrame->isVisible() && show3d->isChecked()
+                    && cropConfirm && cropConfirm->isEnabled();
+            }, 15000);
+            check(repeatOnce && repeatTwice, "crop-restore-repeat-safe");
+            // 单 3D 布局下折叠/恢复也不能崩溃，并还原原布局。
+            const int layoutBefore = m_viewLayout;
+            SetViewLayout(1);
+            QApplication::processEvents(QEventLoop::AllEvents, 100);
+            ShowPage("display");
+            if (show3d->isChecked()) show3d->click();
+            const bool singleCollapsed = wait([&] { return !primaryFrame->isVisible(); }, 10000);
+            ShowPage("crop");
+            cropPage = GetPageWidgetForTest("crop");
+            if (auto* again = cropPage ? cropPage->findChild<QPushButton*>(
+                    QStringLiteral("crop-restore-volume")) : nullptr)
+                again->click();
+            const bool singleRestored = wait([&] {
+                return primaryFrame->isVisible() && show3d->isChecked();
+            }, 15000);
+            check(singleCollapsed && singleRestored, "crop-restore-single3d-layout-safe");
+            SetViewLayout(layoutBefore);
+            QApplication::processEvents(QEventLoop::AllEvents, 100);
         }
     }
 
@@ -23836,6 +23875,49 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                         .arg(exportedRecord.isEmpty() ? 0 : 1)
                         .arg(exportedResult["isDisplayComplete"].toBool() ? 1 : 0)
                         .arg(exportedResult["displayLoadedBatches"].toString()));
+                // 额外触发一次预览并反复 Observe：正式 Determine 记录不得跨请求/跨显示代串写。
+                bool previewSettled = false;
+                for (int attempt = 0; attempt < 2 && !previewSettled; ++attempt) {
+                    const int previewBefore = GetRuntime().records.GetRecords()["records"].toArray().size();
+                    if (auto* preview = surfacePanel->findChild<QPushButton*>(QStringLiteral("previewSurface")))
+                        preview->click();
+                    else
+                        surfacePanel->SendAction(QStringLiteral("Preview"), QJsonObject{});
+                    previewSettled = wait([&] {
+                        const auto records = GetRuntime().records.GetRecords()["records"].toArray();
+                        for (int index = previewBefore; index < records.size(); ++index) {
+                            const auto candidate = records[index].toObject();
+                            if (candidate["module"].toString() == QStringLiteral("Surface")
+                                && candidate["action"].toString() == QStringLiteral("Preview")
+                                && candidate["isTerminal"].toBool())
+                                return true;
+                        }
+                        return false;
+                    }, 60000);
+                    if (!previewSettled) {
+                        // 忙态被拒绝时等空闲后重试一次。
+                        wait([&] {
+                            surfacePanel->Observe();
+                            return !surfacePanel->GetObservedState().value("isBusy").toBool();
+                        }, 30000);
+                    }
+                }
+                check(previewSettled, "surface-preview-settled");
+                for (int observe = 0; observe < 5; ++observe) {
+                    surfacePanel->Observe();
+                    QApplication::processEvents(QEventLoop::AllEvents, 20);
+                }
+                const auto afterPreview = GetRuntime().records.GetRecord(operationId);
+                const auto afterResult = afterPreview["result"].toObject();
+                check(afterResult["isDisplayComplete"].toBool()
+                        && afterResult["displayLoadedBatches"].toString()
+                            == result["displayLoadedBatches"].toString()
+                        && afterPreview["completeCount"].toInt() == 1,
+                    "surface-record-preview-no-crosstalk",
+                    QStringLiteral("complete=%1 loaded=%2 count=%3")
+                        .arg(afterResult["isDisplayComplete"].toBool() ? 1 : 0)
+                        .arg(afterResult["displayLoadedBatches"].toString())
+                        .arg(afterPreview["completeCount"].toInt()));
             }
         }
     }

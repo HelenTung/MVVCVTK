@@ -764,6 +764,12 @@ void CheckThresholdDefaults(Fixture& fixture)
         "threshold fixture requests the estimate");
     auto* statistics = rig.panel->GetGrayStatisticsWidget();
     Require(statistics != nullptr, "gap histogram statistics exist");
+    // 直方图刷新需要可读样本入口；本用例只验证标线来源，不依赖分布内容。
+    fixture.Context().workflow.readGraySamples = [](
+        DataRevisionRef, DataRevisionRef, std::size_t, GrayPointFilter) {
+        StatisticsSamples samples;
+        return samples;
+    };
     // 陈旧标线先占位；峰估完成后三条线必须换成真实值。
     statistics->SetMarkers(QJsonArray{
         QJsonObject{{"label", "背景"}, {"key", "backgroundMean"}, {"value", 0.0}},
@@ -807,6 +813,13 @@ void CheckThresholdDefaults(Fixture& fixture)
     Require(isValid && std::abs(params.value("dataRangeRatio").toDouble(-1.0) - peakRatio) <= 1e-15
         && std::abs(absolute->property("fullNumericValue").toDouble() - peakIso) <= 1e-15,
         "panel reload keeps the unimodified default threshold at full precision");
+    // 切页回来触发 RefreshGrayStatistics 时，标线必须仍取 Start 草稿里的双峰均值。
+    statistics->show();
+    rig.panel->RefreshGrayStatistics();
+    Require(std::abs(MarkerValue(statistics, "backgroundMean") - background) <= 1e-12
+        && std::abs(MarkerValue(statistics, "materialMean") - material) <= 1e-12
+        && std::abs(MarkerValue(statistics, "iso") - peakIso) <= 1e-12,
+        "histogram markers keep the bimodal values after a panel reload");
     // 用户手改比例：后台回调已结束，回填也不得改写用户输入。
     Require(rig.page->SetFieldText("gap-ratio", "0.3"), "ratio edit is accepted");
     rig.page->ReloadFromPanel(true);
@@ -847,6 +860,127 @@ void CheckThresholdDefaults(Fixture& fixture)
     auto* outRatio = outRig.page->findChild<QLineEdit*>("gap-ratio");
     Require(outRatio && std::abs(outRatio->text().toDouble() - 1.0) <= 1e-15,
         "out-of-range ratio display stays clamped inside the valid domain");
+
+    // 用户停在 Evaluate 页签时峰估完成：Start 草稿静默更新，动作/焦点不得被抢回。
+    auto gateEval = std::make_shared<PeakGate>();
+    PageRig evalRig(fixture, false);
+    evalRig.page->SetGapPeakWorkForTest(MakeGateWork(gateEval));
+    evalRig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gateEval->GetCalls() == 1; }, 15000),
+        "evaluate fixture requests the estimate");
+    evalRig.panel->SelectAction(QStringLiteral("Evaluate"));
+    Require(evalRig.panel->GetCurrentAction() == QLatin1String("Evaluate")
+        && evalRig.panel->GetParameterAction() == QLatin1String("Evaluate"),
+        "evaluate action is active before the estimate completes");
+    ReleasePeakDefaults(fixture, evalRig, gateEval, 0, background, material);
+    Require(evalRig.panel->GetCurrentAction() == QLatin1String("Evaluate")
+        && evalRig.panel->GetParameterAction() == QLatin1String("Evaluate"),
+        "late gap defaults never steal the Start action or focus");
+    const auto evalRange = evalRig.panel->GetGapScalarRange(
+        *evalRig.panel->GetSession()->GetImageDescriptor());
+    Require(evalRange.has_value() && (*evalRange)[1] > (*evalRange)[0],
+        "evaluate fixture range is readable");
+    const double evalRatio = (peakIso - (*evalRange)[0]) / ((*evalRange)[1] - (*evalRange)[0]);
+    const auto evalStart = evalRig.panel->GetActionParameters("Start");
+    Require(std::abs(evalStart.value("dataRangeRatio").toDouble(-1.0) - evalRatio) <= 1e-15
+        && std::abs(evalStart.value("backgroundMean").toDouble(-1.0) - background) <= 1e-15
+        && std::abs(evalStart.value("materialMean").toDouble(-1.0) - material) <= 1e-15,
+        "late gap defaults are written silently into the Start draft");
+
+    // 峰估在途时拖动直方图背景：完成后的后台结果不得覆盖用户拖动。
+    auto gateDrag = std::make_shared<PeakGate>();
+    PageRig dragRig(fixture, false);
+    dragRig.page->SetGapPeakWorkForTest(MakeGateWork(gateDrag));
+    dragRig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gateDrag->GetCalls() == 1; }, 15000),
+        "drag fixture requests the estimate");
+    auto* dragStatistics = dragRig.panel->GetGrayStatisticsWidget();
+    Require(dragStatistics != nullptr, "drag histogram statistics exist");
+    dragStatistics->show();
+    dragRig.panel->RefreshGrayStatistics();
+    Require(dragStatistics->onMarker != nullptr, "gap histogram marker editing is wired");
+    dragStatistics->onMarker(QStringLiteral("backgroundMean"), 123.0);
+    ReleasePeakDefaults(fixture, dragRig, gateDrag, 0, background, material);
+    auto* dragBackground = dragRig.page->findChild<QLineEdit*>("gap-background");
+    Require(dragBackground && std::abs(dragBackground->text().toDouble() - 123.0) <= 1e-12,
+        "histogram drag survives the late peak estimate");
+    const auto dragStart = dragRig.panel->GetActionParameters("Start");
+    Require(std::abs(dragStart.value("backgroundMean").toDouble(-1.0) - 123.0) <= 1e-12
+        && std::abs(dragStart.value("materialMean").toDouble(-1.0) - material) <= 1e-12,
+        "dragged background mean is kept in the Start draft");
+
+    // 峰估在途点击开始：恢复后实际提交的比例必须等于双峰中点。
+    auto gateDefer = std::make_shared<PeakGate>();
+    PageRig deferRig(fixture, false);
+    deferRig.page->SetGapPeakWorkForTest(MakeGateWork(gateDefer));
+    deferRig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gateDefer->GetCalls() == 1; }, 15000),
+        "deferred fixture requests the estimate");
+    const int startsBefore = CountRecords(fixture.Context().records, "Start");
+    deferRig.page->findChild<QPushButton*>("gap-start")->click();
+    fixture.Pump(80);
+    Require(deferRig.page->GetGapPeakStateForTest().value("isAwaitingStart").toBool(),
+        "deferred Start waits for the estimate");
+    ReleasePeakDefaults(fixture, deferRig, gateDefer, 0, background, material);
+    Require(fixture.WaitUntil([&] {
+        return CountRecords(fixture.Context().records, "Start") == startsBefore + 1;
+    }, 15000), "deferred Start fires after the estimate");
+    const auto deferredParams = deferRig.LastStart();
+    const auto deferredRange = deferRig.panel->GetGapScalarRange(
+        *deferRig.panel->GetSession()->GetImageDescriptor());
+    Require(deferredRange.has_value() && (*deferredRange)[1] > (*deferredRange)[0],
+        "deferred fixture range is readable");
+    const double deferredRatio = (peakIso - (*deferredRange)[0])
+        / ((*deferredRange)[1] - (*deferredRange)[0]);
+    Require(std::abs(deferredParams.value("dataRangeRatio").toDouble(-1.0) - deferredRatio) <= 1e-12
+        && std::abs(deferredParams.value("backgroundMean").toDouble(-1.0) - background) <= 1e-12
+        && std::abs(deferredParams.value("materialMean").toDouble(-1.0) - material) <= 1e-12,
+        "deferred Start submits the bimodal midpoint threshold");
+
+    // 未手改的单峰回退：先有双峰默认，再切到单峰结果，比例必须干净回到 0.5。
+    auto gateFallback = std::make_shared<PeakGate>();
+    PageRig fallbackRig(fixture, false);
+    fallbackRig.page->SetGapPeakWorkForTest(MakeGateWork(gateFallback));
+    fallbackRig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gateFallback->GetCalls() == 1; }, 15000),
+        "fallback fixture requests the estimate");
+    ReleasePeakDefaults(fixture, fallbackRig, gateFallback, 0, 10.0, 200.0);
+    auto* fallbackRatio = fallbackRig.page->findChild<QLineEdit*>("gap-ratio");
+    Require(fallbackRatio && std::abs(fallbackRatio->text().toDouble() - 0.105) <= 1e-12,
+        "bimodal default is applied before the single-peak source");
+    (void)fixture.Publish("gap-ui-threshold-fallback", BimodalVolume(32, 20.0f, 300.0f), 32);
+    fallbackRig.page->Refresh();
+    Require(fixture.WaitUntil([&] { return gateFallback->GetCalls() >= 2; }, 15000),
+        "fallback source switch requests a new estimate");
+    gateFallback->SetResult(1, QJsonObject{{"isAvailable", false}, {"reason", "too-few-peaks"}});
+    gateFallback->ReleaseThrough(2);
+    Require(fixture.WaitUntil([&] {
+        const auto state = fallbackRig.page->GetGapPeakStateForTest();
+        return !state.value("isRunning").toBool() && state.value("isCompleted").toBool();
+    }, 15000), "single-peak fallback completes");
+    fallbackRatio = fallbackRig.page->findChild<QLineEdit*>("gap-ratio");
+    Require(fallbackRatio && std::abs(fallbackRatio->text().toDouble() - 0.5) <= 1e-15,
+        "unedited single-peak fallback resets the ratio display to 0.5");
+    bool fallbackValid = false;
+    const auto fallbackParams = fallbackRig.page->CollectForTest("Start", &fallbackValid);
+    const auto fallbackRange = fallbackRig.panel->GetGapScalarRange(
+        *fallbackRig.panel->GetSession()->GetImageDescriptor());
+    Require(fallbackValid && fallbackRange.has_value()
+        && std::abs(fallbackParams.value("dataRangeRatio").toDouble(-1.0) - 0.5) <= 1e-15,
+        "unedited single-peak fallback submits the range midpoint ratio");
+    auto* fallbackAbsolute = fallbackRig.page->findChild<QLineEdit*>("gap-absolute");
+    const double fallbackMid = (*fallbackRange)[0]
+        + 0.5 * ((*fallbackRange)[1] - (*fallbackRange)[0]);
+    Require(fallbackAbsolute
+        && std::abs(fallbackAbsolute->property("fullNumericValue").toDouble() - fallbackMid)
+            <= 1e-15 * std::max(std::abs(fallbackMid), 1e-12),
+        "unedited single-peak fallback keeps the midpoint absolute threshold");
+    const auto fallbackStart = fallbackRig.panel->GetActionParameters("Start");
+    Require(std::abs(fallbackStart.value("backgroundMean").toDouble(-1.0) - (*fallbackRange)[0])
+            <= 1e-15
+        && std::abs(fallbackStart.value("materialMean").toDouble(-1.0) - (*fallbackRange)[1])
+            <= 1e-15,
+        "single-peak fallback backfills range means into the Start draft");
     std::cout << "PASS GapUi.ThresholdDefaults" << '\n';
 }
 
@@ -890,6 +1024,46 @@ void CheckThresholdTinyRange(Fixture& fixture)
         && std::abs(absolute->property("fullNumericValue").toDouble() - peakIso)
             <= 1e-15 * std::max(std::abs(peakIso), 1e-12),
         "tiny-range absolute field keeps the full double");
+
+    // 负数跨 0 的极小 float32 区间：比例/绝对值仍须保留完整 double。
+    const auto signedCount = static_cast<std::size_t>(side) * side * side;
+    std::vector<float> signedVoxels(signedCount, 4.0e-3f);
+    const std::size_t signedBackgroundCount = signedCount / 3;
+    for (std::size_t index = 0; index < signedBackgroundCount; ++index)
+        signedVoxels[index] = -3.0e-3f;
+    signedVoxels[signedCount - 1] = -3.45e-3f;
+    signedVoxels[signedCount - 2] = 4.56e-3f;
+    (void)fixture.Publish("gap-ui-threshold-tiny-signed", std::move(signedVoxels), side);
+    auto signedGate = std::make_shared<PeakGate>();
+    PageRig signedRig(fixture, false);
+    signedRig.page->SetGapPeakWorkForTest(MakeGateWork(signedGate));
+    signedRig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return signedGate->GetCalls() == 1; }, 15000),
+        "signed tiny-range fixture requests the estimate");
+    constexpr double signedBackground = -3.0e-3;
+    constexpr double signedMaterial = 4.0e-3;
+    ReleasePeakDefaults(fixture, signedRig, signedGate, 0, signedBackground, signedMaterial);
+    const double signedPeakIso = 0.5 * (signedBackground + signedMaterial);
+    const auto signedRange = signedRig.panel->GetGapScalarRange(
+        *signedRig.panel->GetSession()->GetImageDescriptor());
+    Require(signedRange.has_value() && (*signedRange)[1] > (*signedRange)[0],
+        "signed tiny scalar range is readable");
+    const double signedLow = (*signedRange)[0], signedHigh = (*signedRange)[1];
+    const double signedRatio = (signedPeakIso - signedLow) / (signedHigh - signedLow);
+    bool signedValid = false;
+    const auto signedParams = signedRig.page->CollectForTest("Start", &signedValid);
+    const double signedSubmitted = signedParams.value("dataRangeRatio").toDouble(-1.0);
+    Require(signedValid && !signedParams.contains("absoluteIsoValue")
+        && std::abs(signedSubmitted - signedRatio)
+            <= 1e-15 * std::max(1.0, std::abs(signedRatio))
+        && std::abs(signedLow + signedSubmitted * (signedHigh - signedLow) - signedPeakIso)
+            <= 1e-15 * std::max(std::abs(signedPeakIso), 1e-12),
+        "signed tiny-range default threshold keeps the full double");
+    auto* signedAbsolute = signedRig.page->findChild<QLineEdit*>("gap-absolute");
+    Require(signedAbsolute
+        && std::abs(signedAbsolute->property("fullNumericValue").toDouble() - signedPeakIso)
+            <= 1e-15 * std::max(std::abs(signedPeakIso), 1e-12),
+        "signed tiny-range absolute field keeps the full double");
     std::cout << "PASS GapUi.ThresholdTinyRange" << '\n';
 }
 

@@ -133,6 +133,8 @@ void TestRecordWriter::UpdateSurfaceDisplayState(const QString& requestId, const
                 && status != QLatin1String("SucceededWithDisplayFailure")) continue;
             auto result = value["result"].toObject();
             const auto recordRequest = result["requestId"];
+            // 缺失/空请求号绝不参与匹配：toDouble() 的缺省 0 不能把无键记录误并到 "0"。
+            if (recordRequest.isUndefined() || recordRequest.isNull()) continue;
             const auto recordRequestText = recordRequest.isString()
                 ? recordRequest.toString()
                 : QString::number(static_cast<qulonglong>(recordRequest.toDouble()));

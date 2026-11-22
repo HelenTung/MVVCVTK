@@ -106,6 +106,9 @@ public:
     void SetInput(std::uint64_t id, const DataRevisionRef& revision);
     void SetParameters(const QString& action, const QJsonObject& values);
     void SetParameterPatch(const QString& action, const QJsonObject& patch);
+    // 只写参数编辑器草稿：不改当前动作/参数页，不观察、不刷新、不抢焦点。
+    // GetActionParameters/Collect 直接读 form 值，供页面的默认值投影使用。
+    void UpdateActionDraftSilently(const QString& action, const QJsonObject& patch);
     QJsonObject GetParameters() const;
     ParameterEditor* GetParameterEditor(const QString& action) const;
     QJsonObject GetObservedState() const { return m_observed; }
@@ -179,6 +182,9 @@ public:
     // 直方图标线等非表单途径改了草稿后，通知当前原型页把草稿值回填到可见字段。
     std::function<void()> onDraftChanged;
     void NotifyDraftChanged() { if (onDraftChanged) onDraftChanged(); }
+    // 孔隙直方图拖动（背景/材料/检出阈值）：同步通知原型页标记用户手改并回填字段，
+    // 只用于 onMarker 交互；参数表单/导航的 SetParameterPatch 不触发。
+    std::function<void(const QString& key, double value)> onGapHistogramMarkerEdit;
     // 最后一个在途请求结束时通知一次；接收方走既有观察队列合并，不在此同步刷新。
     std::function<void()> onPendingDrained;
     std::function<QString(const QString&, const QJsonObject&)> validateAction;

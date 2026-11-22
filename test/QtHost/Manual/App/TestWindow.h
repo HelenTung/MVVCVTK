@@ -357,6 +357,11 @@ private:
         const QString& active,const QString& purpose);
     void InvalidateSurfaceDisplayTracking(const QString& reason);
     void SyncSurfaceDisplayTracking(const QJsonObject& state);
+    // 只读：当前显示被历史表面代覆盖（已知显示代 != 当时的活跃正式代）。
+    bool IsHistoricalSurfaceDisplayed() const
+    {
+        return m_surfaceDisplayedKnown && m_surfaceDisplayedGeneration != m_surfaceTrackingActive;
+    }
     void LogSurfaceDeleteSettled(const QString& mesh,const QString& scope);
     // 视图显隐：隐藏时把窗口收缩到 0 尺寸而不是 hide，避免 QOpenGLWidget 释放 GL 上下文后
     // 重新显示时重传整卷纹理（整卷实测单次可达 9 s/视窗）。

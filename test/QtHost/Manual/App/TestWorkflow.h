@@ -77,6 +77,8 @@ public:
     std::function<QJsonObject()> getPublishedGraph;
     // I-04：产品表面序号查询（发布节点标题用）；空表示未启用。
     std::function<std::optional<std::uint64_t>(const QString&)> getSurfaceOrdinal;
+    // 只读：当前显示是否被“历史表面代”覆盖（显示代 != 活跃正式代）。供 R2-4 记录同步守门。
+    std::function<bool()> isHistoricalSurfaceDisplayed;
     std::function<bool(DataRevisionRef)> getResultRetained;
     std::function<DataCommitResult(DataRevisionRef,bool)> setResultRetained;
     std::function<DataCommitResult(DataRevisionRef, bool)> unloadResult;

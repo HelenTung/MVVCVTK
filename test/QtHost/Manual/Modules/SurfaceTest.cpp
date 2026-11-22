@@ -908,7 +908,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     },TestPolicy::Read);
 #endif
     panel->observeInBackground = true;
-    panel->onObserve = [panel, feature,requestedParameters,formalStatistics,getEstimateSnapshot,describeSelection] {
+    panel->onObserve = [panel, feature,requestedParameters,formalStatistics,selectedPinned,getEstimateSnapshot,describeSelection] {
         const auto image = panel->GetSession()->GetImageDescriptor();
         if (image) {
             auto* form = panel->GetParameterEditor("GlobalAutomatic");
@@ -922,18 +922,24 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         }
         auto summary = GetSurface(feature,*formalStatistics);
         const auto state = feature->GetState();
-        // R2-4：渐进显示批次在业务终态之后才完成；把当前显示字段合并进同一 requestId
-        // 的成功终态记录，使导出记录与 UI 显示状态一致（不跨请求/失败记录串写）。
-        // 正式快照的请求号优先：后续轻量预览不应让正式记录的显示状态永远等不到同步。
+        // R2-4：渐进显示批次在业务终态之后才完成；仅当当前显示字段确实属于同一次
+        // 正式 Determine（无预览接管、无历史显示代覆盖、未被显式钉住）时才合并。
+        // 预览/新请求/历史显示代会让 state 显示字段归属别的视域，严禁串写旧记录。
         const auto formalSnapshot = feature->GetSurfaceSnapshot();
-        const std::uint64_t displayRequestId = formalSnapshot
+        const auto workflowHistorical = panel->GetContext().workflow.isHistoricalSurfaceDisplayed;
+        const bool historicalDisplayed = workflowHistorical && workflowHistorical();
+        const bool displayOwnedByFormal = formalSnapshot
             && formalSnapshot->purpose == SurfaceTaskPurpose::Determine
-            ? formalSnapshot->requestId : state.requestId;
-        if (displayRequestId != 0
+            && !feature->GetPreviewSnapshot()
+            && state.purpose == SurfaceTaskPurpose::Determine
+            && state.requestId == formalSnapshot->requestId
+            && !*selectedPinned
+            && !historicalDisplayed;
+        if (displayOwnedByFormal
             && (state.hasDisplayFailure
                 || (state.isDisplayComplete && state.displayLoadedBatches > 0))) {
             panel->GetContext().records.UpdateSurfaceDisplayState(
-                QString::number(displayRequestId),
+                QString::number(formalSnapshot->requestId),
                 QJsonObject{{"isDisplayComplete", state.isDisplayComplete},
                     {"hasDisplayFailure", state.hasDisplayFailure},
                     {"displayLoadedBatches", QString::number(state.displayLoadedBatches)},
@@ -941,7 +947,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                     {"displayMessage", QString::fromStdString(state.displayMessage)},
                     {"hasDisplayGeometry", state.displayLoadedBatches > 0}});
         }
-        const auto snapshot = feature->GetSurfaceSnapshot();
+        const auto snapshot = formalSnapshot;
         const auto input = panel->GetSession()->GetImageDescriptor();
         const auto preview = feature->GetPreviewSnapshot();
         const bool current = input && snapshot && snapshot->sourceRevision == input->dataRevision;

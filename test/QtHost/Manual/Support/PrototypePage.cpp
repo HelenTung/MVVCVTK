@@ -434,6 +434,12 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
             if (page) page->OnCropToolsExited();
         };
     }
+    if (m_spec.id == "gap" && m_panel) {
+        // 直方图拖动回调：仅 onMarker 交互走这里，把拖动结果落成页面对应用户手改。
+        m_panel->onGapHistogramMarkerEdit = [page=QPointer<PrototypePage>(this)](const QString& key, double value) {
+            if (page) page->ApplyGapHistogramMarkerEdit(key, value);
+        };
+    }
     m_outer = new QVBoxLayout(this);
     // 原型 .page padding: 8px 10px；右参数栏逻辑宽 384。
     m_outer->setContentsMargins(10, 8, 10, 8);
@@ -4399,18 +4405,26 @@ void PrototypePage::SyncGapThreshold(const QString& sourceField, bool readback)
         return edit && !autoText.isEmpty() && edit->text() == autoText
             && !m_userEdited.contains(id) && !m_dirtyFields.contains(id);
     };
+    QSlider* slider = nullptr;
+    if (sliderField && !sliderField->inputs.isEmpty())
+        slider = qobject_cast<QSlider*>(sliderField->inputs.first());
     // 自动默认阈值由同一完整值同时写入比例与绝对值；回读时无需再从显示文本推导，
-    // 否则 6 位显示会把默认值截断/量化。
-    if (readback && autoActive("gap-ratio", ratio->text) && autoActive("gap-absolute", absolute->text))
+    // 否则 6 位显示会把默认值截断/量化。滑杆仍按完整比例同步，避免停在旧位置。
+    if (readback && autoActive("gap-ratio", ratio->text) && autoActive("gap-absolute", absolute->text)) {
+        if (slider) {
+            double valueRatio = 0.0;
+            if (const auto value = ReadGapThresholdValue("gap-ratio"); value && *value >= 0.0 && *value <= 1.0)
+                valueRatio = *value;
+            const QSignalBlocker blocker(slider);
+            slider->setValue(qBound(0, qRound(valueRatio * 10000.0), 10000));
+        }
         return;
+    }
     // Readback only overwrites the derived field, and leaves an in-progress edit there alone.
     // 空文本不是进行中的编辑：旧的 modified 标记不能阻止按完整值回填默认阈值。
     const auto* derived = sourceField == "gap-ratio" ? absolute->text : ratio->text;
     if (readback && (derived->hasFocus()
         || (!derived->text().trimmed().isEmpty() && derived->isModified()))) return;
-    QSlider* slider = nullptr;
-    if (sliderField && !sliderField->inputs.isEmpty())
-        slider = qobject_cast<QSlider*>(sliderField->inputs.first());
     double valueRatio = 0.0;
     double iso = 0.0;
     if (sourceField == "gap-ratio") {
@@ -4563,6 +4577,13 @@ void PrototypePage::ResetGapAutoMeanTracking()
                 // 清理不是用户编辑：旧的 modified 标记不得再阻止默认值回填/回读。
                 widgets->text->setModified(false);
                 m_values.remove(fieldId);
+                // 旧源的自动均值不得留在 Start 草稿里；新值由峰估/回退静默回填。
+                if (m_panel) {
+                    const auto key = fieldId == QLatin1String("gap-background")
+                        ? QStringLiteral("backgroundMean") : QStringLiteral("materialMean");
+                    m_panel->UpdateActionDraftSilently(QStringLiteral("Start"),
+                        {{key, QJsonValue()}});
+                }
             }
         }
         if (autoText) autoText->clear();
@@ -4589,24 +4610,48 @@ void PrototypePage::ResetGapAutoThresholdTracking()
         if (autoText) autoText->clear();
     }
 }
-void PrototypePage::ApplyGapThresholdDefault(double peakIso)
+double PrototypePage::ReadGapMeanValue(const QString& fieldId, double fallback) const
+{
+    for (const auto& widgets : m_fields) {
+        if (widgets.fieldId != fieldId || !widgets.text) continue;
+        // 手改/聚焦/脏字段以当前控件文本为准；解析失败才退回已提交的完整值。
+        const bool edited = m_userEdited.contains(fieldId) || m_dirtyFields.contains(fieldId)
+            || widgets.text->hasFocus();
+        if (edited) {
+            double parsed = 0.0;
+            if (ToNumber(widgets.text->text(), parsed) && std::isfinite(parsed)) return parsed;
+        }
+        break;
+    }
+    const auto stored = m_values.value(fieldId);
+    if (stored.isDouble() && std::isfinite(stored.toDouble())) return stored.toDouble();
+    return fallback;
+}
+void PrototypePage::ApplyGapThresholdDefault(double peakIso, double backgroundMean, double materialMean)
 {
     if (m_spec.id != "gap" || !m_panel || !std::isfinite(peakIso)) return;
-    // 用户已手改比例/绝对值（或正在编辑）时，后台默认值绝不覆盖用户输入。
+    // 均值与阈值一起写入 Start 草稿：切页/刷新后的直方图标线不再退回 scalarRange 端点，
+    // 且用户正在浏览其它动作时不会被强行切回 Start 或抢走焦点。
+    QJsonObject draft{{"backgroundMean", backgroundMean}, {"materialMean", materialMean}};
+    // 用户已手改比例/绝对值（或正在编辑）时，后台默认阈值绝不覆盖用户输入。
     // 非空的非自动文本（含直方图拖动回填）同样视为用户输入。
+    bool thresholdEditable = true;
     for (const auto* id : {"gap-ratio", "gap-absolute"}) {
         const QString field = QString::fromLatin1(id);
-        if (m_userEdited.contains(field) || m_dirtyFields.contains(field)) return;
+        if (m_userEdited.contains(field) || m_dirtyFields.contains(field)) { thresholdEditable = false; break; }
         auto* widgets = FindFieldWidgets(field);
         if (!widgets || !widgets->text) continue;
         if (widgets->text->hasFocus()
-            || (!widgets->text->text().trimmed().isEmpty() && widgets->text->isModified())) return;
+            || (!widgets->text->text().trimmed().isEmpty() && widgets->text->isModified())) {
+            thresholdEditable = false;
+            break;
+        }
         const auto& autoText = id == QLatin1String("gap-ratio")
             ? m_gapAutoRatioText : m_gapAutoAbsoluteText;
         const bool ours = autoText.isEmpty()
             ? widgets->text->text().trimmed().isEmpty()
             : widgets->text->text() == autoText;
-        if (!widgets->text->text().trimmed().isEmpty() && !ours) return;
+        if (!widgets->text->text().trimmed().isEmpty() && !ours) { thresholdEditable = false; break; }
     }
     auto* ratio = FindFieldWidgets("gap-ratio");
     auto* absolute = FindFieldWidgets("gap-absolute");
@@ -4614,6 +4659,11 @@ void PrototypePage::ApplyGapThresholdDefault(double peakIso)
     const auto session = m_panel->GetSession();
     const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!descriptor) return;
+    if (!thresholdEditable) {
+        // 阈值保持用户输入；只把生效均值静默补进草稿（不切换动作、不抢焦点）。
+        m_panel->UpdateActionDraftSilently(QStringLiteral("Start"), draft);
+        return;
+    }
     // 比例的有效域与直方图横轴/提交校验同源；适配器缺省时退回标量范围。
     double low = descriptor->scalarRange[0];
     double high = descriptor->scalarRange[1];
@@ -4657,8 +4707,10 @@ void PrototypePage::ApplyGapThresholdDefault(double peakIso)
         }
     }
     // 默认发起的 Start 必须真实使用该阈值：完整 double 同时落到比例与绝对值口径。
-    m_panel->SetParameterPatch("Start", {{"isoMode", m_gapThresholdMode},
-        {"dataRangeRatio", ratioForField}, {"absoluteIsoValue", peakIso}});
+    draft["isoMode"] = m_gapThresholdMode;
+    draft["dataRangeRatio"] = ratioForField;
+    draft["absoluteIsoValue"] = peakIso;
+    m_panel->UpdateActionDraftSilently(QStringLiteral("Start"), draft);
     if (auto* statistics = m_panel->GetGrayStatisticsWidget())
         statistics->UpdateMarkerValue("iso", peakIso);
 }
@@ -4676,7 +4728,65 @@ void PrototypePage::ApplyGapFallbackThresholdDefault()
         high = (*range)[1];
     }
     if (!std::isfinite(low) || !std::isfinite(high) || !(high > low)) return;
-    ApplyGapThresholdDefault(low + 0.5 * (high - low));
+    // 生效均值以字段当前值为准（手改优先）；未改时与预填/已应用估算一致。
+    const double background = ReadGapMeanValue(QStringLiteral("gap-background"),
+        descriptor->scalarRange[0]);
+    const double material = ReadGapMeanValue(QStringLiteral("gap-material"),
+        descriptor->scalarRange[1]);
+    ApplyGapThresholdDefault(low + 0.5 * (high - low), background, material);
+}
+void PrototypePage::ApplyGapHistogramMarkerEdit(const QString& key, double value)
+{
+    if (m_spec.id != "gap" || !std::isfinite(value)) return;
+    const auto setField = [this](const QString& id, double number) {
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != id || !widgets.text) continue;
+            // 拖动等效手改：17 位文本可往返完整 double，并同步 fullNumericValue。
+            const QSignalBlocker blocker(widgets.text);
+            widgets.text->setText(QString::number(number, 'g', 17));
+            widgets.text->setProperty("fullNumericValue", number);
+            widgets.text->setModified(false);
+            m_values.insert(id, number);
+            return;
+        }
+    };
+    const auto markEdited = [this](const QString& id) {
+        m_userEdited.insert(id);
+        m_dirtyFields.remove(id);
+    };
+    if (key == QLatin1String("backgroundMean") || key == QLatin1String("materialMean")) {
+        const auto fieldId = key == QLatin1String("backgroundMean")
+            ? QStringLiteral("gap-background") : QStringLiteral("gap-material");
+        ClearGapAutoMeanTracking(fieldId);
+        markEdited(fieldId);
+        setField(fieldId, value);
+        return;
+    }
+    if (key != QLatin1String("iso")) return;
+    const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
+    const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    double low = descriptor ? descriptor->scalarRange[0] : 0.0;
+    double high = descriptor ? descriptor->scalarRange[1] : 0.0;
+    if (descriptor)
+        if (const auto range = m_panel->GetGapScalarRange(*descriptor)) {
+            low = (*range)[0];
+            high = (*range)[1];
+        }
+    const double ratio = std::isfinite(low) && std::isfinite(high) && high > low
+        ? (value - low) / (high - low) : 0.5;
+    m_gapAutoRatioText.clear();
+    m_gapAutoAbsoluteText.clear();
+    markEdited(QStringLiteral("gap-ratio"));
+    markEdited(QStringLiteral("gap-absolute"));
+    setField(QStringLiteral("gap-ratio"), qBound(0.0, ratio, 1.0));
+    setField(QStringLiteral("gap-absolute"), value);
+    if (auto* sliderField = FindFieldWidgets("gap-threshold-slider");
+        sliderField && !sliderField->inputs.isEmpty()) {
+        if (auto* slider = qobject_cast<QSlider*>(sliderField->inputs.first())) {
+            const QSignalBlocker blocker(slider);
+            slider->setValue(qBound(0, qRound(qBound(0.0, ratio, 1.0) * 10000.0), 10000));
+        }
+    }
 }
 void PrototypePage::ApplyGapPeakDefaults(const QJsonObject& result)
 {
@@ -4706,28 +4816,18 @@ void PrototypePage::ApplyGapPeakDefaults(const QJsonObject& result)
     };
     apply(QStringLiteral("gap-background"), background, m_gapAutoBackgroundText);
     apply(QStringLiteral("gap-material"), material, m_gapAutoMaterialText);
-    // 双峰中点作为默认检出阈值；用户手改的均值按当前完整值参与，表单与提交保持一致。
-    const auto effectiveMean = [this](const QString& id, double fallback) -> double {
-        if (m_userEdited.contains(id) || m_dirtyFields.contains(id)) {
-            const auto stored = m_values.value(id);
-            if (stored.isDouble() && std::isfinite(stored.toDouble())) return stored.toDouble();
-            double parsed = 0.0;
-            if (auto* widgets = FindFieldWidgets(id); widgets && widgets->text
-                && ToNumber(widgets->text->text(), parsed) && std::isfinite(parsed))
-                return parsed;
-        }
-        return fallback;
-    };
-    const double effectiveBackground = effectiveMean(QStringLiteral("gap-background"), background);
-    const double effectiveMaterial = effectiveMean(QStringLiteral("gap-material"), material);
+    // 双峰中点作为默认检出阈值；用户手改的均值以当前控件文本为准，表单与提交保持一致。
+    const double effectiveBackground = ReadGapMeanValue(QStringLiteral("gap-background"), background);
+    const double effectiveMaterial = ReadGapMeanValue(QStringLiteral("gap-material"), material);
     if (std::isfinite(effectiveBackground) && std::isfinite(effectiveMaterial)
         && effectiveMaterial > effectiveBackground) {
-        // 直方图标线：均值用生效值（手改优先），阈值线在下方的默认阈值写入中同步。
+        // 直方图标线：均值用生效值（手改优先），阈值线与 Start 草稿在下方默认阈值写入中同步。
         if (auto* statistics = m_panel->GetGrayStatisticsWidget()) {
             statistics->UpdateMarkerValue("backgroundMean", effectiveBackground);
             statistics->UpdateMarkerValue("materialMean", effectiveMaterial);
         }
-        ApplyGapThresholdDefault(0.5 * (effectiveBackground + effectiveMaterial));
+        ApplyGapThresholdDefault(0.5 * (effectiveBackground + effectiveMaterial),
+            effectiveBackground, effectiveMaterial);
     }
 }
 void PrototypePage::FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result)

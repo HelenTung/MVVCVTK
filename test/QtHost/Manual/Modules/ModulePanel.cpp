@@ -667,6 +667,18 @@ std::optional<std::array<float, 2>> ModulePanel::GetGapScalarRange(const ImageDe
         m_context.runtime.GetTestFeature("manual.reference-input"));
     return reference ? reference->ReadGapScalarRange(input.dataRevision) : std::nullopt;
 }
+void ModulePanel::UpdateActionDraftSilently(const QString& action, const QJsonObject& patch)
+{
+    if (patch.isEmpty()) return;
+    // 只更新参数编辑器草稿：不改 m_currentAction/m_parameterAction，不 Observe、
+    // 不 RefreshWorkflow、不 QueueParameterFocus，避免后台默认值抢走用户当前页签/焦点。
+    // GetActionParameters/Collect 直接读 form 值，因此静默补丁对提交与直方图立即可见。
+    try {
+        if (auto* form = GetParameterEditor(action)) form->SetPatch(patch);
+    } catch (const std::exception&) {
+        // 默认值投影失败不能中断业务状态刷新；提交时仍由表单校验兜底。
+    }
+}
 void ModulePanel::SelectAction(const QString& action)
 {
     if (action.isEmpty()) return;

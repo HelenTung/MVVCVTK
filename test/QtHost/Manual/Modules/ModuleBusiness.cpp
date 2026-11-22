@@ -258,7 +258,10 @@ void ModulePanel::RefreshGrayStatistics()
         m_grayStatistics->onMarker=[owner](const QString& key,double value){
             if(!owner || owner->m_context.workflow.GetIsClosing())return;
             if(key=="backgroundMean" || key=="materialMean"){
-                owner->SetParameterPatch("Start",{{key,value}});owner->m_grayStatistics->UpdateMarkerValue(key,value);owner->NotifyDraftChanged();return;
+                owner->SetParameterPatch("Start",{{key,value}});owner->m_grayStatistics->UpdateMarkerValue(key,value);owner->NotifyDraftChanged();
+                // 直方图拖动等效用户手改：通知原型页锁定对应字段，异步峰估不得覆盖。
+                if(owner->onGapHistogramMarkerEdit)owner->onGapHistogramMarkerEdit(key,value);
+                return;
             }
             if(key!="iso")return;
             const auto input=owner->GetSession()?owner->GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
@@ -269,7 +272,9 @@ void ModulePanel::RefreshGrayStatistics()
             // 等值线与比例/绝对值是同一阈值：两个字段同时回填，提交口径沿用当前 isoMode。
             owner->SetParameterPatch("Start",{{"dataRangeRatio",(value-low)/(high-low)},{"absoluteIsoValue",value}});
             owner->m_grayStatistics->UpdateMarkerValue(key,value);
-            owner->NotifyDraftChanged();};
+            owner->NotifyDraftChanged();
+            // 拖动后的阈值同样视为用户输入，避免迟到的峰估默认覆盖比例/绝对值。
+            if(owner->onGapHistogramMarkerEdit)owner->onGapHistogramMarkerEdit(key,value);};
     }
     // 数据已载入时，未自带阈值线的页面统一显示同一条可拖动“显示 ISO”。
     // 值取显示页当前视图的已应用阈值，拖动仍走显示页的 Set 链，不另建提交入口。
