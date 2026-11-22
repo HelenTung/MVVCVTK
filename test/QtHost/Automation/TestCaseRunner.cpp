@@ -5523,4 +5523,52 @@ void CheckImportFooterGate()
     QApplication::processEvents();
     std::cout<<"SEC216 import footer gate: empty=disabled, cancel=unchanged, browse fill=enabled\n";
 }
+
+int CheckRemediation3hUi(TestWindow& window, const QString& outputDir)
+{
+    // 合成 8³ 小体数据只用于 UI/协议回归，不构成真实数据业务验收。
+    QTemporaryDir fixture;
+    if (!fixture.isValid()) {
+        std::cerr << "REMED3H_UI fixture directory unavailable\n";
+        return 1;
+    }
+    const auto rawPath = fixture.filePath(QStringLiteral("remediation3h-8cube.raw"));
+    QFile raw(rawPath);
+    if (!raw.open(QIODevice::WriteOnly)) {
+        std::cerr << "REMED3H_UI cannot create fixture raw\n";
+        return 1;
+    }
+    QByteArray bytes(8 * 8 * 8 * static_cast<int>(sizeof(float)), '\0');
+    auto* values = reinterpret_cast<float*>(bytes.data());
+    for (int index = 0; index < 8 * 8 * 8; ++index) values[index] = static_cast<float>(index);
+    const bool written = raw.write(bytes) == bytes.size();
+    raw.close();
+    if (!written) {
+        std::cerr << "REMED3H_UI cannot write fixture raw\n";
+        return 1;
+    }
+    if (!Wait([&] { return window.GetIsReady(); }, 60000)) {
+        std::cerr << "REMED3H_UI window did not become ready\n";
+        return 1;
+    }
+    window.OpenRaw(rawPath, QJsonArray{8, 8, 8}, QJsonArray{1, 1, 1}, {}, {}, QStringLiteral("Float32"));
+    QString readyReason;
+    const bool ready = Wait([&] {
+        return window.GetIsDataEvidenceReady(&readyReason);
+    }, 120000);
+    if (!ready) {
+        std::cerr << "REMED3H_UI fixture data not ready: " << readyReason.toStdString() << '\n';
+        window.close();
+        Wait([&] { return window.IsShutdownSettled(); }, 60000);
+        return 1;
+    }
+    const bool probe = window.RunRemediationUiProbe(outputDir);
+    window.close();
+    const bool stopped = Wait([&] { return window.IsShutdownSettled(); }, 60000);
+    const bool shutdownOk = stopped && window.GetShutdownExitCode() == 0;
+    std::cout << "REMED3H_UI_SHUTDOWN probe=" << (probe ? 1 : 0)
+              << " stopped=" << (stopped ? 1 : 0)
+              << " exit=" << window.GetShutdownExitCode() << '\n';
+    return probe && shutdownOk ? 0 : 1;
+}
 }

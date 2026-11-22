@@ -114,23 +114,33 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
 #else
     (void)editor;
 #endif
-    panel->AttachAction("Load", GetJson(R"({"filePath":"","datasetId":"","dimensions":null,"spacingLPS":[1,1,1],"originLPS":[0,0,0],"directionLPS":[1,0,0,0,1,0,0,0,1],"sourceDigest":"","evidenceKind":"unconfigured"})"),
+    panel->AttachAction("Load", GetJson(R"({"filePath":"","datasetId":"","importMode":"RawFile","dimensions":null,"spacingLPS":[1,1,1],"originLPS":[0,0,0],"directionLPS":[1,0,0,0,1,0,0,0,1],"sourceDigest":"","evidenceKind":"unconfigured"})"),
         [panel,activation,loadStage,loadStagePoll](auto id, const auto& params) {
             activation->event=id;activation->target={};
             const auto before=HostInternal::GetSessionSnapshot(*panel->GetSession());activation->acceptedBeforeLoad=before?before->load.acceptedRevision:DataRevisionRef{};
             const auto input=panel->GetSession()->GetImageDescriptor();activation->binding=input?input->bindingRevision:0;
             FeatureTestOptions options;
             const auto path = GetText(params, "filePath");
-            if (!QFileInfo::exists(path)) throw std::invalid_argument("输入文件不存在");
+            const auto importMode = params.value("importMode").toString("RawFile");
+            const bool tiffSeries = importMode == "TiffFolder";
+            if (!tiffSeries && !QFileInfo::exists(path)) throw std::invalid_argument("输入文件不存在");
+            QJsonArray scanDimensions;
+            if (tiffSeries) {
+                // 序列尺寸只认 TIFF 文件本身；手工 mm 间距继续沿用页面字段。
+                const auto scan = ScanTiffSeriesFolder(path);
+                scanDimensions = QJsonArray{scan.width, scan.height, scan.files};
+            }
             QString format = GetText(params, "valueType").trimmed().toLower();
-            if (format == "float32") format = "float32-le-xfastest";
+            if (tiffSeries) format = "tiff-series";
+            else if (format == "float32") format = "float32-le-xfastest";
             else if (format == "uint16") format = "uint16-le-xfastest";
             else if (format == "float16") format = "float16-le-xfastest";
             if (format.isEmpty()) format = "float32-le-xfastest";
             const int valueBytes = format.startsWith("uint16") || format.startsWith("float16") ? 2 : 4;
             options.inputPath = path.toUtf8().toStdString();
             options.hasDimensions = true;
-            options.dimensions = GetInputDimensions(path,params["dimensions"],valueBytes);
+            options.dimensions = tiffSeries ? GetArray<int, 3>(scanDimensions)
+                : GetInputDimensions(path,params["dimensions"],valueBytes);
             options.spacing = GetArray<double, 3>(params["spacingLPS"]);
             options.origin = GetArray<double, 3>(params["originLPS"]);
             options.direction = GetDirectionMatrix(params["directionLPS"]);
@@ -142,6 +152,7 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
             options.inputFormat = format.toStdString();
             auto request = GetFeatureLoadRequest(options, false);
             request.metadata.attributes.push_back({"manual.evidence", GetText(params, "evidenceKind").toStdString()});
+            request.metadata.attributes.push_back({"manual.import-mode", importMode.toStdString()});
             loadStage->Show(panel, "读取文件", QFileInfo(path).fileName());
             loadStagePoll->start();
             panel->SendHost(id, std::move(request));
@@ -250,9 +261,16 @@ ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSo
         auto* load = panel->GetParameterEditor("Load");
         try {
             const auto path = load->GetField("filePath")->GetValue().toString();
+            const auto* modeField = load->GetField("importMode");
+            const bool tiffSeries = modeField && modeField->GetValue().toString() == "TiffFolder";
             std::array<int, 3> dims{};
-            try { dims = GetInputDimensions(path, QJsonValue(), 4); }
-            catch (const std::exception&) { dims = GetInputDimensions(path, QJsonValue(), 2); }
+            if (tiffSeries) {
+                const auto scan = ScanTiffSeriesFolder(path);
+                dims = {scan.width, scan.height, scan.files};
+            } else {
+                try { dims = GetInputDimensions(path, QJsonValue(), 4); }
+                catch (const std::exception&) { dims = GetInputDimensions(path, QJsonValue(), 2); }
+            }
             load->GetField("dimensions")->SetDefaultValue(GetValues(dims));
         }
         catch (const std::exception&) { load->GetField("dimensions")->SetDefaultValue(QJsonArray{0,0,0}); }

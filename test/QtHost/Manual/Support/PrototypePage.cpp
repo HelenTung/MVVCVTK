@@ -475,8 +475,30 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     for (const auto& group : m_spec.groups) BuildGroup(m_bodyLayout, group);
     QHash<QString, QHBoxLayout*> footerRows;
     for (const auto& button : m_spec.footer) {
-        // 页脚只保留操作按钮与用户触发后的状态行；前置条件不再常驻显示，改由按钮 tooltip 说明。
-        if (button.type == "label") continue;
+        // 页脚 label 是常驻提示（当前唯一用途为导入限流原因）；按钮仍走原提交链。
+        // 其余 label 继续按 requires 空态提示，由 UpdateFooterState 统一显隐。
+        if (button.type == "label") {
+            auto* label = new QLabel(button.label.isEmpty() ? button.errorText : button.label, m_footer);
+            label->setObjectName(button.id);
+            label->setWordWrap(true);
+            label->hide();
+            m_footerLabels.insert(button.id, label);
+            if (button.row.isEmpty()) {
+                m_footerLayout->addWidget(label);
+            } else {
+                auto* row = footerRows.value(button.row);
+                if (!row) {
+                    row = new QHBoxLayout;
+                    row->setContentsMargins(0, 0, 0, 0);
+                    row->setSpacing(6);
+                    row->addStretch(1);
+                    footerRows.insert(button.row, row);
+                    m_footerLayout->addLayout(row);
+                }
+                row->addWidget(label, 0);
+            }
+            continue;
+        }
         auto* push = new QPushButton(button.label, m_footer);
         push->setObjectName(button.id);
         push->setProperty("uiPrimary", button.primary);
@@ -509,6 +531,7 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     m_building = false;
     // 图册中显示页没有 footer；仅在需要反馈时临时显示状态行。
     if (m_spec.footer.isEmpty()) m_footer->hide();
+    if (m_spec.id == "import") UpdateImportModeUi();
     if (m_spec.id == "crop") {
         RefreshCropGrid();
         RefreshCropProjection();
@@ -691,6 +714,9 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
     auto* button = new QPushButton(label, parent);
     button->setObjectName("prototypeTrailingButton");
     button->setProperty("uiCompact", true);
+    // 拾取目标常量便于 UI 测试按字段精确定位按钮；运行时行为仍由闭包参数决定。
+    button->setProperty("trailingAction", action);
+    button->setProperty("trailingConstant", constant);
     // 按钮同时写中心和全尺寸；说明只放 tooltip，不新增界面小字。
     if (action == "dataRangeCenter")
         button->setToolTip("按当前体数据的体素范围和间距设置中心与全尺寸。");
@@ -1007,11 +1033,17 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         button->setProperty("uiCompact", true);
         column->addWidget(button);
         connect(button, &QPushButton::clicked, this, [this, edit] {
-            const auto path = QFileDialog::getOpenFileName(this, "选择数据文件", QString(),
-                "原始数据 (*.raw *.bin *.tif *.tiff);;所有文件 (*)");
+            // RAW 仍走原单文件对话框；TIFF 模式改为选择序列文件夹，两类选择都保留手工输入入口。
+            const bool tiffMode = m_spec.id == "import"
+                && m_values.value("import-mode").toString() == "TiffFolder";
+            const auto path = tiffMode
+                ? QFileDialog::getExistingDirectory(this, "选择 TIFF 序列文件夹", QString())
+                : QFileDialog::getOpenFileName(this, "选择数据文件", QString(),
+                    "原始数据 (*.raw *.bin *.tif *.tiff);;所有文件 (*)");
             if (path.isEmpty()) return;
             edit->setText(path);
             m_values.insert(edit->objectName(), path);
+            if (tiffMode) ApplyTiffSeriesSelection(path);
             // 浏览是用户选择，但程序化 setText 不产生 textEdited，不会进入
             // CommitField 的 dirty 提交链；必须在回填处显式重算页脚，
             // 否则“导入并使用”保持浏览前的禁用态。
@@ -2595,6 +2627,14 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     }
     m_values.insert(field.id, value);
     if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
+    if (m_spec.id == "import") {
+        // 切换导入方式只改可见文案与可选路径；RAW 的参数、校验与下发链保持不变。
+        if (field.id == "import-mode") UpdateImportModeUi();
+        // 手工输入 TIFF 文件夹路径后同样按首张/序列自动填尺寸。
+        if (field.id == "import-file" && m_values.value("import-mode").toString() == "TiffFolder"
+            && !value.toString().trimmed().isEmpty())
+            ApplyTiffSeriesSelection(value.toString().trimmed());
+    }
     UpdateConditions();
     UpdateFooterState();
     if (m_spec.id == "pose") { UpdatePoseScalarRange(); UpdatePosePreview(); }
@@ -2982,6 +3022,14 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 }
                 return;
             }
+            if (field.bindKind == "cropRestoreVolume") {
+                // 只恢复三维体内容显隐并重建当前裁切预览，不删除正式裁切结果或文档。
+                if (onContentVisible) onContentVisible(true);
+                if (CropInputsReady()) m_cropEntered = true;
+                ScheduleCropPreview();
+                SetStatus(QStringLiteral("已请求恢复三维体显示。"), false);
+                return;
+            }
             if (field.bindKind == "localIdentity") {
                 for (auto& other : m_fields) {
                     if (other.fieldId != field.bindConstant.toString() || !other.matrix) continue;
@@ -3235,6 +3283,86 @@ void PrototypePage::UpdateImportGeometry(const std::shared_ptr<VtkAppHostSession
     setValue("import-spacing", spacing);
     setValue("import-origin", origin);
     setValue("import-direction", direction);
+}
+QString PrototypePage::GetImportBlockedReason() const
+{
+    if (m_spec.id != "import" || !m_panel) return {};
+    // checkRequirements=false：只取忙/关闭/会话原因，不用“尚未选择文件”占位，
+    // 避免把页脚必填条件混成限流提示。
+    return m_panel->GetUiActionDisabledReason("Load", false);
+}
+void PrototypePage::UpdateImportModeUi()
+{
+    if (m_spec.id != "import") return;
+    const bool tiff = m_values.value("import-mode").toString() == "TiffFolder";
+    for (auto& widgets : m_fields) {
+        if (widgets.fieldId == "import-file" && widgets.text)
+            widgets.text->setPlaceholderText(tiff ? QStringLiteral("选择或输入 TIFF 序列文件夹")
+                                                  : QStringLiteral("选择或输入 RAW 数据文件"));
+        if (widgets.fieldId == "import-value-type" && widgets.row) {
+            // TIFF 的存储类型由文件头决定；下拉只作提示，RAW 模式仍保留原类型声明语义。
+            widgets.row->setToolTip(tiff
+                ? QStringLiteral("TIFF 标量类型以文件头为准；此处仅同步显示可识别的类型。")
+                : QString());
+        }
+    }
+    if (auto* choose = findChild<QAbstractButton*>(QStringLiteral("import-file-choose")))
+        choose->setText(tiff ? QStringLiteral("选择文件夹…") : QStringLiteral("选择…"));
+    if (auto* label = findChild<QLabel*>(QStringLiteral("import-tiff-summary"))) {
+        label->setText(m_importTiffSummary.isEmpty()
+            ? QStringLiteral("尚未选择 TIFF 序列文件夹。") : m_importTiffSummary);
+        label->setVisible(tiff);
+    }
+}
+void PrototypePage::ApplyTiffSeriesSelection(const QString& folder)
+{
+    if (m_spec.id != "import") return;
+    try {
+        const auto scan = ScanTiffSeriesFolder(folder);
+        const auto setValue = [this](const QString& id, const QJsonValue& value) {
+            for (const auto& group : m_spec.groups) {
+                for (const auto& field : group.fields) {
+                    if (field.id != id) continue;
+                    for (auto& widgets : m_fields) {
+                        if (widgets.fieldId != id) continue;
+                        SetFieldValue(field, widgets, value);
+                        m_values.insert(id, value);
+                    }
+                    return;
+                }
+            }
+        };
+        setValue(QStringLiteral("import-dimension"),
+            QJsonArray{scan.width, scan.height, scan.files});
+        if (scan.valueTypeText == QStringLiteral("Float32")
+            || scan.valueTypeText == QStringLiteral("UInt16")
+            || scan.valueTypeText == QStringLiteral("Float16"))
+            setValue(QStringLiteral("import-value-type"), scan.valueTypeText);
+        m_importTiffSummary = QStringLiteral("TIFF 序列：%1 张，首张 %2 × %3，%4；Z = %5")
+            .arg(scan.files).arg(scan.width).arg(scan.height)
+            .arg(scan.sourceTypeText).arg(scan.files);
+        SetLabelText(QStringLiteral("import-tiff-summary"), m_importTiffSummary);
+    } catch (const std::exception& error) {
+        m_importTiffSummary.clear();
+        SetLabelText(QStringLiteral("import-tiff-summary"), QStringLiteral("TIFF 序列扫描失败。"));
+        SetStatus(QStringLiteral("TIFF 序列文件夹无效：") + QString::fromUtf8(error.what()), true);
+    }
+    UpdateFooterState();
+}
+bool PrototypePage::HasExportableDeviation() const
+{
+    if (!m_panel) return false;
+    const auto records = m_panel->GetContext().records.GetRecords()["records"].toArray();
+    for (int index = records.size() - 1; index >= 0; --index) {
+        const auto record = records[index].toObject();
+        if (record["module"] != "Alignment" || record["action"] != "EvaluateSurface"
+            || !record["isTerminal"].toBool() || record["status"] != "FullyDetermined")
+            continue;
+        const auto deviation = record["result"].toObject()["surfaceDeviation"].toObject();
+        if (deviation.isEmpty()) continue;
+        if (!deviation.contains("hasValues") || deviation["hasValues"].toBool()) return true;
+    }
+    return false;
 }
 void PrototypePage::UpdateDynamicRanges()
 {
@@ -3726,7 +3854,10 @@ void PrototypePage::UpdateFooterState()
                 const auto mode = m_values.value(button.extra.value("__fromField").toString()).toString();
                 action = button.extra.value("__map").toObject().value(mode).toString(mode);
             }
-            if (reason.isEmpty() && m_panel && !action.isEmpty() && action != "report"
+            if (reason.isEmpty() && button.id == "import-action") {
+                // 导入页唯一真值：忙/会话阻断只约束页脚动作；顶栏“打开”仍可浏览选择。
+                reason = GetImportBlockedReason();
+            } else if (reason.isEmpty() && m_panel && !action.isEmpty() && action != "report"
                 && m_spec.id != "alignment" && m_spec.id != "artifact") {
                 reason = m_panel->GetUiActionDisabledReason(action);
             }
@@ -3735,6 +3866,15 @@ void PrototypePage::UpdateFooterState()
             it.value()->setEnabled(reason.isEmpty());
             it.value()->setToolTip(reason.isEmpty() ? button.tooltip : reason);
             break;
+        }
+    }
+    if (m_spec.id == "import") {
+        // 限流提示常驻在页脚，不写入临时状态行；原因消失即隐藏，不保留旧文案。
+        const auto blocked = GetImportBlockedReason();
+        if (auto* hint = m_footerLabels.value("import-limit-hint")) {
+            hint->setText(blocked.isEmpty() ? QString() : QStringLiteral("导入暂不可用：%1").arg(blocked));
+            hint->setVisible(!blocked.isEmpty());
+            if (!blocked.isEmpty() && m_footer) m_footer->setVisible(true);
         }
     }
     if (m_spec.id == "pose") {
@@ -3774,6 +3914,14 @@ void PrototypePage::UpdateFooterState()
                 const auto reason = m_panel->validateAction
                     ? m_panel->validateAction("EvaluateVoxelVolume", parameters) : QString();
                 enable("alignment-volume", "EvaluateVoxelVolume", reason);
+            }
+            // 偏差导出只依赖最近一次成功测量记录，不新增业务请求或结果来源。
+            if (auto* exportDeviation = m_footerButtons.value("alignment-export-deviation")) {
+                const bool exportable = HasExportableDeviation();
+                const bool idle = !m_panel->GetHasPending();
+                exportDeviation->setEnabled(exportable && idle);
+                exportDeviation->setToolTip(exportable ? QString()
+                    : QStringLiteral("请先计算表面偏差。"));
             }
         } else {
             const auto method = m_values.value("artifact-methods").toString();
@@ -4411,6 +4559,16 @@ QJsonObject PrototypePage::CollectForTest(const QString& action, bool* isValid) 
     auto params = Collect(action, true);
     if (isValid) *isValid = !m_collectInvalid;
     return params;
+}
+QJsonObject PrototypePage::GetFieldConfigForTest(const QString& fieldId) const
+{
+    for (const auto& group : m_spec.groups)
+        for (const auto& field : group.fields)
+            if (field.id == fieldId)
+                return {{"kinds", field.kinds}, {"trailingButton", field.trailingButton},
+                    {"trailingAction", field.trailingAction},
+                    {"trailingConstant", field.trailingConstant}};
+    return {};
 }
 void PrototypePage::SetGapPeakWorkForTest(std::function<QJsonObject(const ReadTaskContext&)> work)
 {
@@ -5238,6 +5396,12 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             return;
         }
     }
+    if (button.id == "alignment-export-deviation") {
+        if (!HasExportableDeviation()) { SetStatus(QStringLiteral("请先计算表面偏差。"), true); return; }
+        if (onExportDeviationReport) onExportDeviationReport();
+        else SetStatus(QStringLiteral("偏差报告导出入口未连接。"), true);
+        return;
+    }
     if (button.action.isEmpty()) { SetStatus("该操作当前未接入。", true); return; }
     // 对齐：一个“开始对齐”串接既有公共动作——导入参考文档 → 保存配方 → 按初始姿态求解。
     if (button.id == "alignment-run" && m_panel) {
@@ -6043,11 +6207,36 @@ void PrototypePage::SendImportAction()
     auto params = Collect("Load", true);
     if (m_collectInvalid) return;
     const auto path = params.value("filePath").toString().trimmed();
+    const bool tiffMode = params.value("importMode").toString() == "TiffFolder";
     const QFileInfo file(path);
     // 读取失败先于几何判定：路径不可读时后端的尺寸/类型错误没有意义。
-    if (path.isEmpty() || !file.exists() || !file.isFile() || !file.isReadable()) {
+    // RAW 沿用单文件契约；TIFF 序列要求文件夹可读，尺寸由扫描自动填充。
+    const bool pathValid = tiffMode
+        ? (file.exists() && file.isDir() && file.isReadable())
+        : (file.exists() && file.isFile() && file.isReadable());
+    if (path.isEmpty() || !pathValid) {
         ShowImportFailure(QStringLiteral("read"));
         return;
+    }
+    if (tiffMode) {
+        try {
+            const auto scan = ScanTiffSeriesFolder(path);
+            // 序列尺寸由 TIFF 本身决定；手工 mm 间距仍由下面既有校验与参数链路保留。
+            params["dimensions"] = QJsonArray{scan.width, scan.height, scan.files};
+            for (const auto& group : m_spec.groups) {
+                for (const auto& field : group.fields) {
+                    if (field.id != "import-dimension") continue;
+                    for (auto& widgets : m_fields) {
+                        if (widgets.fieldId != "import-dimension") continue;
+                        SetFieldValue(field, widgets, params["dimensions"]);
+                        m_values.insert(field.id, params["dimensions"]);
+                    }
+                }
+            }
+        } catch (const std::exception& error) {
+            SetStatus(QStringLiteral("TIFF 序列文件夹无效：") + QString::fromUtf8(error.what()), true);
+            return;
+        }
     }
     const auto finiteTriple = [](const QJsonValue& value, bool positive) {
         const auto array = value.toArray();
@@ -8665,6 +8854,10 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
                     SyncGapThreshold(fieldId);
                 UpdateConditions();
                 UpdateFooterState();
+                // 证据钩子与手工输入一致：TIFF 模式下路径写入后立即扫描并填充尺寸。
+                if (m_spec.id == "import" && fieldId == "import-file"
+                    && m_values.value("import-mode").toString() == "TiffFolder" && !text.trimmed().isEmpty())
+                    ApplyTiffSeriesSelection(text.trimmed());
                 // 证据钩子只对“改值即提交”的字段走同一提交路径；普通字段等页脚主按钮。
                 if(m_spec.id=="roi" && m_roiDraftOpen && field.bindAction=="SetDraft")ApplyRoiDraftField(field);
                 else if (field.applyOnChange) ApplyField(field, true);

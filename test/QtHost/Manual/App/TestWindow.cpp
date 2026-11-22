@@ -44,11 +44,16 @@
 #include "Support/ProcessMeasurements.h"
 #include "Support/ParameterEditor.h"
 #include "Support/PrototypePage.h"
+#include "Support/SurfaceProperties.h"
 #include "Support/TransferEditor.h"
+#include <vtkImageData.h>
+#include <vtkSmartPointer.h>
+#include <vtkTIFFWriter.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <utility>
@@ -626,15 +631,14 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "JSON (*.json)");
         if (path.isEmpty()) return;
         QString error;
-        if(ExportTestRecords(path,"json",error))AppendLog("已提交导出：" + path);
-        else AppendLog("导出失败：" + error);
+        // 同步导出：返回即已落盘；成功/失败由 FinishExport 统一写日志。
+        ExportTestRecords(path,"json",error);
     });
     if(auto* exportRecordsCsv=findChild<QAction*>("exportTestRecordsCsv"))connect(exportRecordsCsv, &QAction::triggered, this, [this] {
         const auto path = QFileDialog::getSaveFileName(this, "导出测试记录", {}, "CSV (*.csv)");
         if (path.isEmpty()) return;
         QString error;
-        if(ExportTestRecords(path,"csv",error))AppendLog("已提交导出：" + path);
-        else AppendLog("导出失败：" + error);
+        ExportTestRecords(path,"csv",error);
     });
     m_layoutReady=true;
     RestoreLayout();
@@ -1305,9 +1309,15 @@ void TestWindow::BuildReportWorkspace()
     planLayout->setContentsMargins(12,4,0,4);
     planBody->hide();
     connect(planToggle,&QToolButton::toggled,this,[planToggle,planBody](bool open){
-        planBody->setVisible(open);
+        // 没有真实关联方案文件时不显示空盒子；截图探针仍可切换 checked 状态。
+        const bool hasContent = planBody->layout() && planBody->layout()->count() > 0;
+        planBody->setVisible(open && hasContent);
         planToggle->setText((open?QString("▾ "):QString("▸ "))+"对齐方案文件");});
     layout->addWidget(planBody);
+    // 当前没有向 planBody 提供任何真实关联方案文件；空占位会误导成“可展开内容”，
+    // 默认隐藏但保留对象名与行为，兼容既有 report-collapse 截图探针。
+    planToggle->hide();
+    planBody->hide();
     layout->addStretch(1);
 }
 namespace {
@@ -2448,12 +2458,45 @@ static QString LocalizedReportValue(const QString& key,const QJsonValue& value)
     if(enums.contains(key) && enums[key].contains(text))return enums[key][text];
     return text;
 }
-static QVector<QPair<QString, double>> GetAlignmentReportMeasurements(const QJsonObject& result)
+// 报告明细的唯一行模型：界面表、HTML 与 CSV 都从 GetReportDetailRows 取同一份行，
+// 不再各维护一套字段表。最小/最大列始终成对给出，文本行放在最小列。
+struct ReportDetailRow final {
+    QString label;
+    QString minimum;
+    QString maximum;
+};
+static bool GetReportValueText(const QJsonValue& raw, QString& text)
 {
+    if (raw.isDouble()) {
+        text = QString::number(raw.toDouble(), 'g', 12);
+        return true;
+    }
+    if (!raw.isString()) return false;
+    const auto value = raw.toString();
+    bool number = false;
+    value.toDouble(&number);
+    if (!number) return false;
+    // 64 位计数保持十进制原文，避免经 double 丢精度；其余数值统一 12 位有效数字。
+    static const QRegularExpression integerText(QStringLiteral("^-?[0-9]+$"));
+    text = integerText.match(value).hasMatch() ? value : QString::number(value.toDouble(), 'g', 12);
+    return true;
+}
+static void AppendReportNumberRow(QVector<ReportDetailRow>& rows, QSet<QString>& written,
+    const QString& label, const QJsonValue& raw)
+{
+    if (label.isEmpty() || written.contains(label)) return;
+    QString text;
+    if (!GetReportValueText(raw, text)) return;
+    written.insert(label);
+    rows.append({label, text, QString()});
+}
+static QVector<ReportDetailRow> GetAlignmentReportRows(const QJsonObject& result)
+{
+    QVector<ReportDetailRow> rows;
     const auto matrix = result.value("sourceToTarget").toArray();
-    QVector<QPair<QString, double>> measurements;
-    const auto append = [&](const QString& label, const QJsonValue& value) {
-        if (value.isDouble()) measurements.append({label, value.toDouble()});
+    const auto append = [&rows](const QString& label, const QJsonValue& value) {
+        QString text;
+        if (GetReportValueText(value, text)) rows.append({label, text, QString()});
     };
     if (matrix.size() == 16) {
         const auto diagnostics = result.value("diagnostics").toObject();
@@ -2464,30 +2507,91 @@ static QVector<QPair<QString, double>> GetAlignmentReportMeasurements(const QJso
         append(QStringLiteral("最大残差"), diagnostics.value("maximum"));
     }
     const auto deviation = result.value("surfaceDeviation").toObject();
-    append(QStringLiteral("表面偏差最小值 / mm"), deviation.value("minimum"));
-    append(QStringLiteral("表面偏差最大值 / mm"), deviation.value("maximum"));
-    append(QStringLiteral("表面偏差平均值 / mm"), deviation.value("mean"));
-    append(QStringLiteral("表面偏差均方根 / mm"), deviation.value("rms"));
-    append(QStringLiteral("表面偏差计算面积 / mm²"), deviation.value("evaluatedArea"));
-    return measurements;
+    if (!deviation.isEmpty()) {
+        // 表面偏差的最小/最大同台成对，避免两行在不同滚动位置被误读成两个量。
+        QString low, high;
+        const bool hasLow = GetReportValueText(deviation.value("minimum"), low);
+        const bool hasHigh = GetReportValueText(deviation.value("maximum"), high);
+        if (hasLow || hasHigh)
+            rows.append({QStringLiteral("表面偏差范围 / mm"),
+                hasLow ? low : QString(), hasHigh ? high : QString()});
+        append(QStringLiteral("表面偏差平均值 / mm"), deviation.value("mean"));
+        append(QStringLiteral("表面偏差均方根 / mm"), deviation.value("rms"));
+        append(QStringLiteral("表面偏差计算面积 / mm²"), deviation.value("evaluatedArea"));
+    }
+    return rows;
 }
-static QVector<QPair<QString, QString>> GetVoxelVolumeReportRows(const QJsonObject& record)
+static QVector<ReportDetailRow> GetVoxelVolumeReportRows(const QJsonObject& record)
 {
     if (record["module"] != "Alignment"
         || (record["action"] != "EvaluateVoxelVolume" && record["action"] != "VoxelVolumeResult")) return {};
     const auto result = record["result"].toObject();
-    QVector<QPair<QString, QString>> rows;
+    QVector<ReportDetailRow> rows;
     const QVector<QPair<QString, QString>> fields{
         {"selected", "选中体素数"}, {"total", "统计体素数"}, {"volumeMm3", "体素体积 / mm³"},
         {"observedVolumeMm3", "观测体积 / mm³"}, {"cellVolumeMm3", "单体素体积 / mm³"}};
     for (const auto& field : fields) {
-        const auto value = result.value(field.first);
-        if (value.isString()) rows.append({field.second, value.toString()});
-        if (value.isDouble()) rows.append({field.second, QString::number(value.toDouble(), 'g', 12)});
+        QString text;
+        if (GetReportValueText(result.value(field.first), text))
+            rows.append({field.second, text, QString()});
     }
     const auto boundary = result.value("touchesRegionBoundary");
     if (boundary.isBool())
-        rows.append({QStringLiteral("接触统计范围边界"), boundary.toBool() ? QStringLiteral("是") : QStringLiteral("否")});
+        rows.append({QStringLiteral("接触统计范围边界"), boundary.toBool() ? QStringLiteral("是") : QStringLiteral("否"), QString()});
+    return rows;
+}
+static QVector<ReportDetailRow> GetReportDetailRows(const QJsonObject& record)
+{
+    const auto result = record["result"].toObject();
+    QVector<ReportDetailRow> rows;
+    QSet<QString> written;
+    // 认证口径与全量几何同表：总面积/总体积后面紧跟“有效面积(认证)/有效体积(认证)”，
+    // 有效对象数保留为独立行，原有效状态说明不删除。
+    const QVector<QPair<QString, QString>> fields{
+        {"mean", "平均值"}, {"coverage", "覆盖率"},
+        {"partCount", "零件数"}, {"pointCount", "网格点数"}, {"points", "网格点数"},
+        {"objectCount", "对象数"}, {"sampleCount", "样本数"},
+        {"validCount", "有效采样数"}, {"unmeasuredCount", "未测量采样数"}, {"regionCount", "区域数"},
+        {"surfaceAreaMM2", "表面积 / mm²"}, {"surfaceVolumeMM3", "体积 / mm³"},
+        {"totalSurfaceAreaMM2", "总面积 / mm²"}, {"validSurfaceAreaMM2", "有效面积(认证) / mm²"},
+        {"totalSurfaceVolumeMM3", "总体积 / mm³"}, {"validSurfaceVolumeMM3", "有效体积(认证) / mm³"},
+        {"surfaceAreaObjectCount", "面积对象数"}, {"surfaceVolumeObjectCount", "体积对象数"},
+        {"validSurfaceAreaObjectCount", "面积有效对象数"}, {"validSurfaceVolumeObjectCount", "体积有效对象数"},
+        {"truncatedSurfaceObjectCount", "截断表面对象数"},
+        {"closedSurfaceVolumeObjectCount", "闭合体积对象数"},
+        {"closedVoxelSignedMaxRelDiff", "闭合体素/带符号最大相对差"},
+        {"selectedAreaMM2", "选区面积 / mm²"}, {"selectionToleranceMM", "选区容差 / mm"},
+        {"acceptedPoints", "有效测量点"}, {"rejectedPoints", "无效点"},
+        {"lowContrastPoints", "低对比度点"}, {"truncatedPoints", "截断点"},
+        {"belowRegionCount", "低于下限区域数"}, {"aboveRegionCount", "高于上限区域数"},
+        {"belowRegionArea", "低于下限面积 / mm²"}, {"aboveRegionArea", "高于上限面积 / mm²"},
+        {"voidVolumeMM3", "孔隙体积 / mm³"}, {"porosityRatio", "孔隙率"}, {"volumeMM3", "体积 / mm³"},
+        {"objectVoxels", "对象体素数"}, {"voidVoxels", "孔隙体素数"},
+        {"objectVolumeMM3", "对象体积 / mm³"}, {"evaluationVoxels", "评估体素数"},
+        {"actualSupportVoxels", "实际支持体素数"}, {"voidCount", "孔隙数"},
+        {"boundaryUncertainCount", "边界不确定对象数"},
+        {"boundaryUncertainVoxels", "边界不确定体素数"},
+        {"boundaryUncertainVolumeMM3", "边界不确定体积 / mm³"},
+        {"radius", "半径 / mm"}, {"fitRms", "拟合均方根 / mm"}, {"fitMax", "拟合最大值 / mm"}};
+    // 成对范围：厚度/偏差等极值必须同行给出最小与最大，单侧缺失时只填存在的一侧。
+    QString rangeLabel = QStringLiteral("数值范围");
+    if (record["module"] == "Wall") rangeLabel = QStringLiteral("厚度范围 / mm");
+    QString rangeLow, rangeHigh;
+    const bool hasRangeLow = GetReportValueText(result.value("minimum"), rangeLow);
+    const bool hasRangeHigh = GetReportValueText(result.value("maximum"), rangeHigh);
+    if (hasRangeLow || hasRangeHigh) {
+        rows.append({rangeLabel, hasRangeLow ? rangeLow : QString(), hasRangeHigh ? rangeHigh : QString()});
+        written.insert(rangeLabel);
+    }
+    for (const auto& field : fields)
+        AppendReportNumberRow(rows, written, field.second, result.value(field.first));
+    for (const auto& row : GetAlignmentReportRows(result))
+        if (!written.contains(row.label)) { written.insert(row.label); rows.append(row); }
+    for (const auto& row : GetVoxelVolumeReportRows(record))
+        if (!written.contains(row.label)) { written.insert(row.label); rows.append(row); }
+    const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
+    if (!matrix.isEmpty() && !written.contains(QStringLiteral("源到目标矩阵")))
+        rows.append({QStringLiteral("源到目标矩阵"), matrix, QString()});
     return rows;
 }
 void TestWindow::RefreshReportEntries(){
@@ -2496,22 +2600,32 @@ void TestWindow::RefreshReportEntries(){
     if(!combo)return;
     const QSignalBlocker blocker(combo);
     combo->clear();
+    combo->setMaxVisibleItems(20);
     combo->addItem("（未选择结果）", QString());
+    // 只列真实测量动作：导入参考、保存配方、显隐、读取/导出等非测量记录不进入报告下拉；
+    // 操作 id 仍保留在 itemData，探针可用 findData(operationId) 精确选择。
+    static const QHash<QString, QSet<QString>> measurementActions{
+        {"Alignment", {"Start", "EvaluateSurface", "EvaluateVoxelVolume", "InspectGeometry"}},
+        {"Wall", {"Start"}},
+        {"Gap", {"Start", "Evaluate"}},
+        {"Surface", {"GlobalAutomatic", "Determine"}},
+        {"Part", {"Start"}}};
     const auto records=GetRuntime().records.GetRecords()["records"].toArray();
     for(const auto& value:records){
         const auto record=value.toObject();
         if(!record["isTerminal"].toBool())continue;
         const auto module=record["module"].toString();
-        if(!QStringList{"Alignment","Wall","Gap","Surface","Part"}.contains(module))continue;
-        if (module == "Alignment" && (record["action"] == "SaveRecipe" || record["action"] == "ApplyModelPose")) continue;
-        if(!QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Published","Observed"}.contains(record["status"].toString()))continue;
+        const auto action=record["action"].toString();
+        if(!measurementActions.value(module).contains(action))continue;
+        if(!QStringList{"Succeeded","SucceededWithDisplayFailure","FullyDetermined","Published"}.contains(record["status"].toString()))continue;
         const auto result=record["result"].toObject();
         if(result.isEmpty())continue;
-        // 下拉只显示结果类型与数据名，不拼接内部操作号。
+        // 下拉显示模块、中文测量动作与数据名，不拼接内部操作号。
         QString dataset;
         if(record["source"].toObject()["datasetId"].isString())dataset=record["source"].toObject()["datasetId"].toString();
         if(dataset.isEmpty() && record["current"].toObject()["datasetId"].isString())dataset=record["current"].toObject()["datasetId"].toString();
-        const auto label=GetModuleText(module)+(dataset.isEmpty()?QString():" · "+dataset);
+        const auto label=GetModuleText(module)+" · "+GetActionText(module,action)
+            +(dataset.isEmpty()?QString():" · "+dataset);
         combo->addItem(label, record["operationId"].toString());
     }
     int index=m_reportSelection.isEmpty()?-1:combo->findData(m_reportSelection);
@@ -2543,62 +2657,17 @@ void TestWindow::UpdateReportWorkspace()
     const auto heading=GetModuleText(record["module"].toString())
         +(dataset.isEmpty()?QString():" · "+dataset);
     m_reportResult->setText(heading);
-    const QVector<QPair<QString,QString>> fields{
-        {"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
-        {"partCount","零件数"},{"pointCount","网格点数"},{"objectCount","对象数"},
-        {"sampleCount","样本数"},
-        {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
-        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
-        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
-        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
-        {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
-        {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
-        {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
-    struct Row { QString label; double minimum=0, maximum=0; bool hasMinimum=false, hasMaximum=false; };
-    QVector<Row> rows;
-    const auto toNumber=[&result](const QString& key,double& value){
-        const auto raw=result[key];
-        if(raw.isDouble()){value=raw.toDouble();return true;}
-        if(raw.isString()){bool ok=false;value=raw.toString().toDouble(&ok);return ok;}
-        return false;};
-    for(const auto& field:fields){
-        double value=0;
-        if(!toNumber(field.first,value))continue;
-        Row row; row.label=field.second; row.minimum=value; row.hasMinimum=true;
-        rows.append(row);
-    }
-    for (const auto& measurement : GetAlignmentReportMeasurements(result))
-        rows.append({measurement.first, measurement.second, 0, true, false});
-    // minimum/maximum 成对显示在同一行的最小/最大列。
-    int minRow=-1,maxRow=-1;
-    for(int index=0;index<rows.size();++index){
-        if(rows[index].label=="最小值")minRow=index;
-        if(rows[index].label=="最大值")maxRow=index;
-    }
-    if(minRow>=0 && maxRow>=0 && minRow!=maxRow){
-        rows[minRow].label="数值范围";rows[minRow].maximum=rows[maxRow].minimum;rows[minRow].hasMaximum=true;
-        rows.removeAt(maxRow);
-    }
-    const auto voxelRows = GetVoxelVolumeReportRows(record);
-    m_reportTable->setRowCount(rows.size() + voxelRows.size());
-    for(int row=0;row<rows.size();++row){
-        const auto& value=rows[row];
-        m_reportTable->setItem(row,0,new QTableWidgetItem(value.label));
-        m_reportTable->setItem(row,1,new QTableWidgetItem(value.hasMinimum?QString::number(value.minimum,'g',8):QString()));
-        m_reportTable->setItem(row,2,new QTableWidgetItem(value.hasMaximum?QString::number(value.maximum,'g',8):QString()));
-    }
-    QStringList labels,ranges;
-    for(const auto& row:rows){
-        labels << row.label;
-        ranges << (row.hasMaximum?QString::number(row.minimum,'g',6)+" – "+QString::number(row.maximum,'g',6):QString::number(row.minimum,'g',6));
-    }
-    for (int index = 0; index < voxelRows.size(); ++index) {
-        const auto& row = voxelRows[index];
-        m_reportTable->setItem(rows.size() + index, 0, new QTableWidgetItem(row.first));
-        m_reportTable->setItem(rows.size() + index, 1, new QTableWidgetItem(row.second));
-        m_reportTable->setItem(rows.size() + index, 2, new QTableWidgetItem);
-        labels << row.first;
-        ranges << row.second;
+    // 界面表与导出共用 GetReportDetailRows，字段/顺序/格式不再各写一套。
+    const auto rows = GetReportDetailRows(record);
+    m_reportTable->setRowCount(rows.size());
+    QStringList labels, ranges;
+    for (int row = 0; row < rows.size(); ++row) {
+        const auto& value = rows[row];
+        m_reportTable->setItem(row, 0, new QTableWidgetItem(value.label));
+        m_reportTable->setItem(row, 1, new QTableWidgetItem(value.minimum));
+        m_reportTable->setItem(row, 2, new QTableWidgetItem(value.maximum));
+        labels << value.label;
+        ranges << (value.maximum.isEmpty() ? value.minimum : value.minimum + " – " + value.maximum);
     }
     m_reportSummary->setText("结果："+heading+"\n量值："+labels.join("、")
         +(ranges.isEmpty()?QString():"\n数值范围："+ranges.join("；")));
@@ -2631,7 +2700,6 @@ QPushButton* TestWindow::PrepareReportExport(const QString& path)
 }
 QString TestWindow::BuildReportHtml(const QJsonObject& record) const
 {
-    const auto result=record["result"].toObject();
     // 导出标题与界面标题一致：结果类型 · 数据集名，不含操作名与内部操作号。
     QString dataset;
     if(record["source"].toObject()["datasetId"].isString())dataset=record["source"].toObject()["datasetId"].toString();
@@ -2646,32 +2714,11 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
     const auto included=[this](const char* id){auto* check=m_resultsPage?m_resultsPage->findChild<QCheckBox*>(id):nullptr;return !check||check->isChecked();};
     if(included("report-include-results")){
         html+="<h2>结果明细表</h2><table><tr><th>量值</th><th>最小</th><th>最大</th></tr>";
-        const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
-            {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
-            {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
-        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
-        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
-        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
-            {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
-            {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
-            {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
-        QSet<QString> written;
-        for(const auto& field:fields){
-            if(written.contains(field.second))continue;
-            const auto raw=result[field.first];
-            double number=0; bool hasNumber=false;
-            if(raw.isDouble()){number=raw.toDouble();hasNumber=true;}
-            else if(raw.isString()){bool ok=false;number=raw.toString().toDouble(&ok);hasNumber=ok;}
-            if(hasNumber){written.insert(field.second);html+="<tr><td>"+field.second.toHtmlEscaped()+"</td><td>"+QString::number(number,'g',8)+"</td><td></td></tr>";}
-        }
-        for (const auto& measurement : GetAlignmentReportMeasurements(result))
-            html += "<tr><td>" + measurement.first.toHtmlEscaped() + "</td><td>"
-                + QString::number(measurement.second, 'g', 12) + "</td><td></td></tr>";
-        for (const auto& row : GetVoxelVolumeReportRows(record))
-            html += "<tr><td>" + row.first.toHtmlEscaped() + "</td><td>" + row.second.toHtmlEscaped() + "</td><td></td></tr>";
-        const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
-        if (!matrix.isEmpty()) html += "<tr><td>源到目标矩阵</td><td>"
-            + matrix.toHtmlEscaped() + "</td><td></td></tr>";
+        // 与界面/CSV 同源的明细行；认证字段和成对极值在三种输出中保持同一名称与顺序。
+        for (const auto& row : GetReportDetailRows(record))
+            html += "<tr><td>" + row.label.toHtmlEscaped() + "</td><td>"
+                + row.minimum.toHtmlEscaped() + "</td><td>"
+                + row.maximum.toHtmlEscaped() + "</td></tr>";
         html+="</table>";
     }
     if(included("report-include-parameters")){
@@ -2698,35 +2745,12 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
 }
 QString TestWindow::BuildReportCsv(const QJsonObject& record) const
 {
-    const auto result=record["result"].toObject();
     const auto included=[this](const char* id){auto* check=m_resultsPage?m_resultsPage->findChild<QCheckBox*>(id):nullptr;return !check||check->isChecked();};
     QString csv;
     if(included("report-include-results")){
         csv+=Csv::Line({"量值","最小","最大"});
-        const QVector<QPair<QString,QString>> fields{{"minimum","最小值"},{"maximum","最大值"},{"mean","平均值"},{"coverage","覆盖率"},
-            {"partCount","零件数"},{"pointCount","网格点数"},{"points","网格点数"},{"objectCount","对象数"},{"sampleCount","样本数"},
-            {"surfaceAreaMM2","表面积 / mm²"},{"surfaceVolumeMM3","体积 / mm³"},
-        {"totalSurfaceAreaMM2","总面积 / mm²"},{"validSurfaceAreaMM2","有效面积 / mm²"},
-        {"totalSurfaceVolumeMM3","总体积 / mm³"},{"validSurfaceVolumeMM3","有效体积 / mm³"},
-        {"validSurfaceAreaObjectCount","面积有效对象数"},{"validSurfaceVolumeObjectCount","体积有效对象数"},
-            {"belowRegionCount","低于下限区域数"},{"aboveRegionCount","高于上限区域数"},
-            {"belowRegionArea","低于下限面积 / mm²"},{"aboveRegionArea","高于上限面积 / mm²"},
-            {"voidVolumeMM3","孔隙体积 / mm³"},{"porosityRatio","孔隙率"},{"volumeMM3","体积 / mm³"}};
-        QSet<QString> written;
-        for(const auto& field:fields){
-            if(written.contains(field.second))continue;
-            const auto raw=result[field.first];
-            double number=0; bool hasNumber=false;
-            if(raw.isDouble()){number=raw.toDouble();hasNumber=true;}
-            else if(raw.isString()){bool ok=false;number=raw.toString().toDouble(&ok);hasNumber=ok;}
-            if(hasNumber){written.insert(field.second);csv+=Csv::Line({field.second,QString::number(number,'g',8),QString()});}
-        }
-        for (const auto& measurement : GetAlignmentReportMeasurements(result))
-            csv += Csv::Line({measurement.first, QString::number(measurement.second, 'g', 12), QString()});
-        for (const auto& row : GetVoxelVolumeReportRows(record))
-            csv += Csv::Line({row.first, row.second, QString()});
-        const auto matrix = LocalizedReportValue("transform", result.value("sourceToTarget"));
-        if (!matrix.isEmpty()) csv += Csv::Line({QStringLiteral("源到目标矩阵"), matrix, QString()});
+        for (const auto& row : GetReportDetailRows(record))
+            csv += Csv::Line({row.label, row.minimum, row.maximum});
     }
     if(included("report-include-parameters")){
         csv+=Csv::Line({"参数","值"});
@@ -2752,6 +2776,12 @@ bool TestWindow::ExportSelectedReport(const QString& path, const QString& format
 {
     const auto record=SelectedReportRecord();
     if(record["result"].toObject().isEmpty()){error="请先选择结果。";return false;}
+    return ExportReportRecord(record,path,format,error);
+}
+bool TestWindow::ExportReportRecord(const QJsonObject& record, const QString& path,
+    const QString& format, QString& error)
+{
+    if(record["result"].toObject().isEmpty()){error="没有可导出的测量结果。";return false;}
     if(path.trimmed().isEmpty()){error="报告保存路径为空。";return false;}
     QFile file(path);
     if(!file.open(QIODevice::WriteOnly|QIODevice::Truncate)){error="无法写入报告文件："+file.errorString();return false;}
@@ -2760,53 +2790,106 @@ bool TestWindow::ExportSelectedReport(const QString& path, const QString& format
         const QByteArray bom("\xEF\xBB\xBF",3);
         const auto body=BuildReportCsv(record).toUtf8();
         if(file.write(bom)!=bom.size() || file.write(body)!=body.size()){error="报告文件写入失败。";return false;}
-    }else{
+    }else if(format=="html"){
         QTextStream stream(&file);
         stream.setCodec("UTF-8");
         stream<<BuildReportHtml(record);
         stream.flush();
+    }else{
+        error="不支持的报告格式："+format;return false;
     }
     file.close();
     const QFileInfo info(path);
     if(!info.exists() || info.size()<=0){error="报告文件未生成或为空。";return false;}
     std::cout<<"REPORTEXPORT path="<<path.toStdString()<<" format="<<format.toStdString()
              <<" bytes="<<info.size()
-             <<" exists="<<(info.exists()?1:0)<<" selection="<<m_reportSelection.toStdString()<<'\n';
+             <<" exists="<<(info.exists()?1:0)
+             <<" operation="<<record["operationId"].toString().toStdString()<<'\n';
     // 原始键值与英文枚举只进日志，供追溯；报告正文只保留中文名称。
     std::cout<<"REPORTRAW parameters="<<QJsonDocument(record["parameters"].toObject()).toJson(QJsonDocument::Compact).toStdString()
              <<" source="<<QJsonDocument(record["source"].toObject()).toJson(QJsonDocument::Compact).toStdString()<<'\n';
     return true;
 }
+QJsonObject TestWindow::FindLatestDeviationRecord() const
+{
+    const auto records=GetRuntime().records.GetRecords()["records"].toArray();
+    for(int index=records.size()-1;index>=0;--index){
+        const auto record=records[index].toObject();
+        if(record["module"]!="Alignment" || record["action"]!="EvaluateSurface"
+            || !record["isTerminal"].toBool() || record["status"]!="FullyDetermined")continue;
+        const auto deviation=record["result"].toObject()["surfaceDeviation"].toObject();
+        if(deviation.isEmpty())continue;
+        if(deviation.contains("hasValues") && !deviation["hasValues"].toBool())continue;
+        return record;
+    }
+    return {};
+}
+bool TestWindow::ExportLatestDeviationReport(const QString& path, QString& error)
+{
+    error.clear();
+    const auto record=FindLatestDeviationRecord();
+    if(record.isEmpty()){error="没有可导出的表面偏差结果。";return false;}
+    if(path.trimmed().isEmpty()){error="报告保存路径为空。";return false;}
+    const auto suffix=QFileInfo(path).suffix().toLower();
+    if(suffix!="html" && suffix!="csv"){error="偏差报告只支持 .html 或 .csv。";return false;}
+    return ExportReportRecord(record,path,suffix,error);
+}
+void TestWindow::ShowDeviationExportDialog()
+{
+    if(FindLatestDeviationRecord().isEmpty()){
+        const auto message=QStringLiteral("没有可导出的表面偏差结果。");
+        AppendLog("导出偏差报告失败："+message);ShowMessage(message,"error");return;
+    }
+    // 非模态保存对话框：不阻塞工作台事件循环；测试通过 deviationExportPath 属性注入路径。
+    auto* dialog=new QFileDialog(this,QStringLiteral("导出偏差报告"),QString(),
+        QStringLiteral("HTML (*.html);;CSV (*.csv)"));
+    dialog->setObjectName("exportDeviationReportDialog");
+    dialog->setAcceptMode(QFileDialog::AcceptSave);
+    dialog->setDefaultSuffix("html");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog,&QFileDialog::fileSelected,this,[this](const QString& path){
+        QString error;
+        if(ExportLatestDeviationReport(path,error))AppendLog("偏差报告已导出："+path);
+        else{AppendLog("导出偏差报告失败："+error);ShowMessage(QStringLiteral("导出偏差报告失败：")+error,"error");}
+    });
+    dialog->open();
+}
 bool TestWindow::ExportTestRecords(const QString& path, const QString& format, QString& error)
 {
     if(path.trimmed().isEmpty()){error="导出路径为空。";return false;}
     try{
-        // 界面线程只做记录快照；序列化与 QSaveFile commit 在日志写线程完成。
+        // 调用线程同步写盘：记录快照、JSON/CSV 序列化与 QSaveFile commit 全部在返回前完成，
+        // 自动化调用返回后即可读取文件；原子提交仍由 QSaveFile 保证。
         QJsonObject records=GetRuntime().records.GetRecords();
         records["resources"]=GetRuntime().workflow.resources.GetJson();
         records["hostDiagnostics"]=GetDiagnostics();
-        bool startWriter=false;
         {
             const std::lock_guard<std::mutex> lock(m_logMutex);
-            if(m_exportInProgress||m_exportPending){error="已有导出任务正在进行。";return false;}
+            if(m_exportInProgress){error="已有导出任务正在进行。";return false;}
             if(m_logWriterDone){error="正在关闭，无法导出。";return false;}
-            m_exportInProgress=true;m_exportPending=true;
-            m_exportPath=path;m_exportFormat=format;m_exportRecords=records;
-            if(!m_logWriterRunning){m_logWriterRunning=true;startWriter=true;}
+            m_exportInProgress=true;
         }
-        if(startWriter)StartLogWriter(); else m_logCondition.notify_one();
-        // 导出期间禁用入口，完成后由 FinishExport 在界面线程恢复。
+        // 导出期间禁用入口，完成后由 FinishExport 恢复。
         if(auto* action=findChild<QAction*>("exportTestRecords"))action->setEnabled(false);
         if(auto* action=findChild<QAction*>("exportTestRecordsCsv"))action->setEnabled(false);
-        return true;
-    }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
+        const bool ok=WriteExportNow(path,format,records,error);
+        FinishExport(ok,path,error);
+        return ok;
+    }catch(const std::exception& e){
+        m_exportInProgress=false;
+        if(auto* action=findChild<QAction*>("exportTestRecords"))action->setEnabled(true);
+        if(auto* action=findChild<QAction*>("exportTestRecordsCsv"))action->setEnabled(true);
+        error=QString::fromUtf8(e.what());return false;
+    }
 }
-void TestWindow::WriteExportNow(const QString& path,const QString& format,QJsonObject records)
+bool TestWindow::WriteExportNow(const QString& path,const QString& format,QJsonObject records,QString& error)
 {
-    QString error;
+    error.clear();
     try{
         if(format!="csv"){
             ExportJson(path,records);
+            std::cout<<"RECORDEXPORT format=json records="<<records["records"].toArray().size()
+                     <<" path="<<path.toStdString()<<'\n';
         }else{
             // JSON 记录由前端扁平化为 分组/字段/类型/值 四列，便于表格工具直接读取。
             QVector<Csv::Row> rows;
@@ -2823,8 +2906,8 @@ void TestWindow::WriteExportNow(const QString& path,const QString& format,QJsonO
                 throw std::runtime_error("测试记录 CSV 保存失败。");
             std::cout<<"RECORDEXPORT format=csv rows="<<rows.size()<<" path="<<path.toStdString()<<'\n';
         }
-    }catch(const std::exception& e){error=QString::fromUtf8(e.what());}
-    QMetaObject::invokeMethod(this,[this,path,error]{FinishExport(error.isEmpty(),path,error);},Qt::QueuedConnection);
+        return true;
+    }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
 }
 void TestWindow::FinishExport(bool ok,const QString& path,const QString& error)
 {
@@ -2972,10 +3055,10 @@ void TestWindow::ShowPage(const QString& pageId)
 void TestWindow::RefreshTopBarAvailability()
 {
     if (!m_isReady || m_isClosing) return;
-    const auto openReason = GetModule("Data")->GetUiActionDisabledReason("Load");
-    m_openVolume->setEnabled(openReason.isEmpty());
-    m_openVolume->setToolTip(openReason.isEmpty()
-        ? QStringLiteral("选择体数据，核对尺寸和间距后导入（Ctrl+O）。") : openReason);
+    // 顶栏“打开”始终允许浏览与挑选文件/文件夹；导入是否可提交只由页脚
+    // import-action 与 import-limit-hint 表达，避免限流把选择入口一并锁死。
+    m_openVolume->setEnabled(true);
+    m_openVolume->setToolTip(QStringLiteral("选择体数据，核对尺寸和间距后导入（Ctrl+O）。"));
     const QHash<QString, QString> pageActions{{"Data", "Load"}, {"View", "Set"},
         {"Rotation", "Rotate"}, {"Artifact", "Ring"}, {"Surface", "GlobalAutomatic"},
         {"Roi", "Begin"}, {"Crop", "Start"}, {"Part", "Start"}, {"Alignment", "ImportReference"},
@@ -4618,15 +4701,14 @@ void TestWindow::StartLogWriter()
     m_logWriter=std::thread([this] {
         for(;;) {
             std::vector<QByteArray> batch;
-            bool hasLayout=false,layoutFirst=false,hasExport=false;
+            bool hasLayout=false,layoutFirst=false;
             QString layoutPath,layoutModule; QByteArray layoutState,layoutGeometry,centralLayout; int layoutLocked=-1;
-            QString exportPath,exportFormat; QJsonObject exportRecords;
             {
                 std::unique_lock<std::mutex> lock(m_logMutex);
-                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列、待写布局与导出。
-                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty()||m_layoutWritePending||m_exportPending;});
-                // 在持锁状态下确认队列、待写布局与导出都为空再置 done，避免收尾与入队竞态。
-                if(m_logQueue.empty()&&!m_layoutWritePending&&!m_exportPending&&m_logWriterStop){
+                // 短延时合并同批日志，减少写盘次数；停止时立即处理剩余队列与待写布局。
+                m_logCondition.wait_for(lock,std::chrono::milliseconds(50),[this] {return m_logWriterStop||!m_logQueue.empty()||m_layoutWritePending;});
+                // 在持锁状态下确认队列与待写布局都为空再置 done，避免收尾与入队竞态。
+                if(m_logQueue.empty()&&!m_layoutWritePending&&m_logWriterStop){
                     m_logWriterRunning=false;
                     m_logWriterDone=true;
                     lock.unlock();
@@ -4641,15 +4723,9 @@ void TestWindow::StartLogWriter()
                     layoutModule=m_layoutWriteModule;layoutLocked=m_layoutWriteLocked;layoutFirst=m_layoutWriteFirst;
                     m_layoutWritePending=false;
                 }
-                if(m_exportPending){
-                    hasExport=true;
-                    exportPath=m_exportPath;exportFormat=m_exportFormat;exportRecords=m_exportRecords;
-                    m_exportPending=false;m_exportRecords=QJsonObject();
-                }
             }
             if(hasLayout)WriteLayoutNow(layoutPath,layoutState,layoutGeometry,layoutModule,layoutLocked,layoutFirst,centralLayout);
             if(!batch.empty())WriteLogBatch(std::move(batch));
-            if(hasExport)WriteExportNow(exportPath,exportFormat,exportRecords);
         }
     });
 }
@@ -20504,8 +20580,9 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             return fail("B6b-09-prepare-busy");
         RefreshTopBarAvailability();
         gapPage->Refresh();
-        const bool busyBlocked = gapStart && !gapStart->isEnabled() && !m_openVolume->isEnabled()
-            && gapStart->toolTip() == m_openVolume->toolTip();
+        // DEF-3H-17：忙时限流只禁用页脚业务动作，顶栏“打开”仍可继续浏览选择。
+        const bool busyBlocked = gapStart && !gapStart->isEnabled() && !gapStart->toolTip().isEmpty()
+            && m_openVolume->isEnabled();
         GetRuntime().workflow.SetComplete(busyProbe);
         GetRuntime().records.SetComplete(busyProbe, "Observed", {}, {});
         RefreshTopBarAvailability();
@@ -21778,6 +21855,13 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
     else if(!selectedActive)status=QStringLiteral("历史表面（只读）");
     else status=QStringLiteral("当前正式表面");
     page->SetLabelText(QStringLiteral("surface-result-state"),status);
+    // 显示完成态独立于业务状态：SurfaceBench 也以同一组字段等待显示就绪，
+    // 工作台在此显式呈现“分批载入中/完整显示就绪/载入失败”，不改业务状态文字。
+    const bool hasDisplayTarget = hasFormal || hasActive;
+    const auto displayStatus = hasDisplayTarget
+        ? QStringLiteral("显示：") + SurfaceDisplayStatusText(state)
+        : QStringLiteral("显示：—");
+    page->SetLabelText(QStringLiteral("surface-display-state"), displayStatus);
 }
 } // namespace
 
@@ -21971,6 +22055,22 @@ void TestWindow::BuildRuntimePages()
                 page->onStateChanged = [observedPage](const QJsonObject&) {
                     if (observedPage) observedPage->Refresh();
                 };
+                if (pageId == QStringLiteral("alignment")) {
+                    // 偏差导出复用报告记录导出路径；测试可用页面属性注入路径，跳过非模态对话框。
+                    QPointer<PrototypePage> alignmentPage(prototype);
+                    prototype->onExportDeviationReport = [this, alignmentPage] {
+                        if (!alignmentPage) return;
+                        const auto injectedPath = alignmentPage->property("deviationExportPath").toString();
+                        if (injectedPath.isEmpty()) { ShowDeviationExportDialog(); return; }
+                        QString error;
+                        if (ExportLatestDeviationReport(injectedPath, error))
+                            AppendLog("偏差报告已导出：" + injectedPath);
+                        else {
+                            AppendLog("导出偏差报告失败：" + error);
+                            ShowMessage(QStringLiteral("导出偏差报告失败：") + error, "error");
+                        }
+                    };
+                }
             } else if (pageId == QStringLiteral("crop")) {
                 const QPointer<PrototypePage> cropPage(prototype);
                 page->onStateChanged = [cropPage](const QJsonObject& state) {
@@ -22977,6 +23077,500 @@ void TestWindow::RunDatasetSessionMatrix(const QString& dir, const QString& bRaw
 #else
     (void)dir;(void)bRaw;(void)bDims;(void)bSpacing;(void)bType;
 #endif
+}
+
+bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
+{
+    QDir().mkpath(outputDir);
+    QJsonObject evidence;
+    bool pass = true;
+    const auto check = [&](bool condition, const QString& name, const QString& detail = {}) {
+        std::cout << "REMED3H_UI " << (condition ? "PASS" : "FAIL") << " " << name.toStdString();
+        if (!detail.isEmpty()) std::cout << " detail=" << detail.toStdString();
+        std::cout << '\n';
+        evidence[name] = condition;
+        if (!condition) pass = false;
+    };
+    const auto wait = [](const std::function<bool()>& predicate, int timeoutMs = 30000) {
+        return F1F8Wait(predicate, timeoutMs);
+    };
+    auto& records = GetRuntime().records;
+    const auto source = QJsonObject{{"datasetId", "remediation3h-probe"}};
+    const auto makeRecord = [&](const QString& module, const QString& action, const QString& status,
+        const QJsonObject& result) {
+        const auto id = records.StartRecord(module, action, QJsonObject{{"probe", true}}, source);
+        records.SetComplete(id, status, result, source);
+        return id;
+    };
+
+    // 1) DEF-3H-04：报告下拉只列真实测量，标签含中文动作，空“对齐方案文件”不占位。
+    const auto surfaceResult = QJsonObject{
+        {"totalSurfaceAreaMM2", 123.5}, {"validSurfaceAreaMM2", 100.25},
+        {"totalSurfaceVolumeMM3", 456.75}, {"validSurfaceVolumeMM3", 400.5},
+        {"surfaceAreaMM2", 100.25}, {"surfaceVolumeMM3", 400.5},
+        {"surfaceAreaObjectCount", "5"}, {"surfaceVolumeObjectCount", "4"},
+        {"validSurfaceAreaObjectCount", "3"}, {"validSurfaceVolumeObjectCount", "2"},
+        {"objectCount", "5"}, {"points", "1000"}};
+    const auto surfaceId = makeRecord("Surface", "GlobalAutomatic", "Succeeded", surfaceResult);
+    const auto importRefId = makeRecord("Alignment", "ImportReference", "ReferencePublished",
+        {{"evidenceKind", "probe"}});
+    const auto saveRecipeId = makeRecord("Alignment", "SaveRecipe", "FullyDetermined",
+        {{"recipe", "probe"}});
+    const auto visibilityId = makeRecord("Surface", "Visibility", "Succeeded",
+        {{"isVisible", true}});
+    ShowPage("results");
+    auto* combo = m_resultsPage ? m_resultsPage->findChild<QComboBox*>("right-show-results") : nullptr;
+    check(combo != nullptr, "report-combo-exists");
+    if (combo) {
+        check(combo->maxVisibleItems() == 20, "report-combo-max-visible-20");
+        const auto surfaceIndex = combo->findData(QString::number(surfaceId));
+        check(surfaceIndex > 0, "measurement-record-listed");
+        check(surfaceIndex > 0
+                && combo->itemText(surfaceIndex).contains(QStringLiteral("全局自动表面测定")),
+            "measurement-label-action-text",
+            surfaceIndex > 0 ? combo->itemText(surfaceIndex) : QString());
+        check(combo->findData(QString::number(importRefId)) < 0
+                && combo->findData(QString::number(saveRecipeId)) < 0
+                && combo->findData(QString::number(visibilityId)) < 0,
+            "non-measurement-records-excluded");
+        auto* planToggle = findChild<QToolButton*>(QStringLiteral("reportWorkspacePlan"));
+        check(planToggle != nullptr && planToggle->isHidden(), "empty-report-plan-hidden");
+    }
+
+    // 2) DEF-3H-13-A / DEF-3H-05：界面明细、HTML、CSV 共用字段且认证口径同表。
+    if (combo) {
+        const auto surfaceIndex = combo->findData(QString::number(surfaceId));
+        if (surfaceIndex >= 0) combo->setCurrentIndex(surfaceIndex);
+        QApplication::processEvents();
+        const auto surfaceRecord = records.GetRecord(surfaceId);
+        auto* table = m_reportWorkspace
+            ? m_reportWorkspace->findChild<QTableWidget*>("reportWorkspaceTable") : nullptr;
+        const auto findRow = [table](const QString& label) {
+            if (!table) return -1;
+            for (int row = 0; row < table->rowCount(); ++row)
+                if (table->item(row, 0) && table->item(row, 0)->text() == label) return row;
+            return -1;
+        };
+        const auto cell = [table](int row, int column) {
+            return table && row >= 0 && table->item(row, column) ? table->item(row, column)->text() : QString();
+        };
+        const int totalArea = findRow(QStringLiteral("总面积 / mm²"));
+        const int validArea = findRow(QStringLiteral("有效面积(认证) / mm²"));
+        const int totalVolume = findRow(QStringLiteral("总体积 / mm³"));
+        const int validVolume = findRow(QStringLiteral("有效体积(认证) / mm³"));
+        check(totalArea >= 0 && validArea >= 0 && totalVolume >= 0 && validVolume >= 0,
+            "report-certification-labels");
+        check(cell(totalArea, 1) == QStringLiteral("123.5")
+                && cell(validArea, 1) == QStringLiteral("100.25")
+                && cell(totalVolume, 1) == QStringLiteral("456.75")
+                && cell(validVolume, 1) == QStringLiteral("400.5"),
+            "report-certification-values");
+        const auto html = BuildReportHtml(surfaceRecord);
+        const auto csv = BuildReportCsv(surfaceRecord);
+        check(html.contains(QStringLiteral("有效面积(认证) / mm²"))
+                && html.contains(QStringLiteral("100.25"))
+                && html.contains(QStringLiteral("有效体积(认证) / mm³"))
+                && html.contains(QStringLiteral("400.5")),
+            "report-html-certification");
+        check(csv.contains(QStringLiteral("有效面积(认证) / mm²"))
+                && csv.contains(QStringLiteral("100.25"))
+                && csv.contains(QStringLiteral("有效体积(认证) / mm³"))
+                && csv.contains(QStringLiteral("400.5")),
+            "report-csv-certification");
+    }
+
+    // 3) DEF-3H-05 负例：无偏差时明确报错，不生成空文件。
+    QString deviationError;
+    const auto missingDeviationPath = QDir(outputDir).filePath("deviation-missing.html");
+    QFile::remove(missingDeviationPath);
+    check(!ExportLatestDeviationReport(missingDeviationPath, deviationError)
+            && deviationError.contains(QStringLiteral("表面偏差"))
+            && !QFileInfo::exists(missingDeviationPath),
+        "deviation-export-missing-error", deviationError);
+
+    // 4) 表面偏差最小/最大成对，经唯一“导出偏差报告…”按钮导出 HTML/CSV。
+    const auto deviationResult = QJsonObject{
+        {"surfaceDeviation", QJsonObject{{"minimum", -0.25}, {"maximum", 0.75},
+            {"mean", 0.1}, {"rms", 0.2}, {"evaluatedArea", 12.5}, {"hasValues", true}}},
+        {"sourceToTarget", QJsonArray{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}}};
+    const auto deviationId = makeRecord("Alignment", "EvaluateSurface", "FullyDetermined", deviationResult);
+    RefreshReportEntries();
+    if (combo) {
+        combo->setCurrentIndex(combo->findData(QString::number(deviationId)));
+        QApplication::processEvents();
+    }
+    auto* reportTable = m_reportWorkspace
+        ? m_reportWorkspace->findChild<QTableWidget*>("reportWorkspaceTable") : nullptr;
+    int deviationRow = -1;
+    if (reportTable) {
+        for (int row = 0; row < reportTable->rowCount(); ++row)
+            if (reportTable->item(row, 0)
+                && reportTable->item(row, 0)->text() == QStringLiteral("表面偏差范围 / mm"))
+                deviationRow = row;
+    }
+    check(deviationRow >= 0
+            && reportTable->item(deviationRow, 1)->text() == QStringLiteral("-0.25")
+            && reportTable->item(deviationRow, 2)->text() == QStringLiteral("0.75"),
+        "deviation-min-max-paired");
+    ShowPage("alignment");
+    auto* alignmentPage = GetPageWidgetForTest("alignment");
+    if (alignmentPage) {
+        if (auto* deviationTab = alignmentPage->findChild<QAbstractButton*>(
+                QStringLiteral("alignment-tabs-deviation"))) deviationTab->click();
+        QApplication::processEvents();
+        alignmentPage->UpdateFooterState();
+        auto* exportButton = alignmentPage->findChild<QPushButton*>(
+            QStringLiteral("alignment-export-deviation"));
+        check(exportButton != nullptr && exportButton->isEnabled(), "deviation-export-button");
+        for (const auto& format : {QStringLiteral("html"), QStringLiteral("csv")}) {
+            const auto path = QDir(outputDir).filePath(QStringLiteral("deviation-report.") + format);
+            QFile::remove(path);
+            alignmentPage->setProperty("deviationExportPath", path);
+            if (exportButton) exportButton->click();
+            QApplication::processEvents();
+            QFile file(path);
+            const bool exists = QFileInfo::exists(path) && file.open(QIODevice::ReadOnly);
+            const auto content = exists ? QString::fromUtf8(file.readAll()) : QString();
+            check(exists && content.contains(QStringLiteral("表面偏差范围 / mm"))
+                    && content.contains(QStringLiteral("-0.25"))
+                    && content.contains(QStringLiteral("0.75")),
+                QStringLiteral("deviation-export-") + format);
+        }
+        alignmentPage->setProperty("deviationExportPath", QString());
+    }
+
+    // 5) DEF-3H-16-A：显示状态文案与属性页同源，分批/就绪/失败三态都显式消费透传字段。
+    const QJsonObject displayLoading{{"isDisplayComplete", false}, {"hasDisplayFailure", false},
+        {"displayLoadedBatches", "2"}, {"displayRequestedBatches", "5"}};
+    const QJsonObject displayReady{{"isDisplayComplete", true}, {"hasDisplayFailure", false},
+        {"displayLoadedBatches", "5"}, {"displayRequestedBatches", "5"}};
+    const QJsonObject displayFailed{{"isDisplayComplete", false}, {"hasDisplayFailure", true},
+        {"displayLoadedBatches", "1"}, {"displayRequestedBatches", "5"}};
+    check(SurfaceDisplayStatusText(displayLoading) == QStringLiteral("分批载入中（2/5）")
+            && SurfaceDisplayStatusText(displayReady) == QStringLiteral("完整显示就绪")
+            && SurfaceDisplayStatusText(displayFailed) == QStringLiteral("显示载入失败"),
+        "surface-display-status-text");
+    auto* surfacePage = GetPageWidgetForTest("surface");
+    check(surfacePage && surfacePage->findChild<QLabel*>(QStringLiteral("surface-display-state")) != nullptr,
+        "surface-display-state-label");
+    {
+        SurfacePropertiesDialog dialog;
+        QJsonObject summary = displayLoading;
+        summary["objectCount"] = QStringLiteral("0");
+        dialog.ShowProperties([&summary](std::uint64_t, std::size_t) { return summary; });
+        auto* tree = dialog.findChild<QTreeWidget*>(QStringLiteral("surfacePropertySummary"));
+        const auto readRow = [tree](const QString& name) {
+            if (!tree) return QString();
+            for (int index = 0; index < tree->topLevelItemCount(); ++index)
+                if (tree->topLevelItem(index)->text(0) == name)
+                    return tree->topLevelItem(index)->text(1);
+            return QString();
+        };
+        check(readRow(QStringLiteral("显示状态")) == QStringLiteral("分批载入中（2/5）"),
+            "surface-properties-display-loading");
+        summary = displayFailed;
+        summary["objectCount"] = QStringLiteral("0");
+        dialog.ShowProperties([&summary](std::uint64_t, std::size_t) { return summary; });
+        check(readRow(QStringLiteral("显示状态")) == QStringLiteral("显示载入失败"),
+            "surface-properties-display-failure");
+        dialog.hide();
+    }
+
+    // 6) DEF-3H-14(③)：同步原子导出，返回即可见；典型规模 Release 写入 ≤100 ms。
+    // 先补一批非测量记录，使本次导出接近一次短会话的典型记录规模。
+    for (int index = 0; index < 40; ++index)
+        makeRecord("Data", "Load", "Succeeded", {{"message", QStringLiteral("probe-load-%1").arg(index)}});
+    {
+        // 首次写盘包含目录/杀毒扫描等一次性开销；单独记录，不混入稳态写入断言。
+        const auto warmPath = QDir(outputDir).filePath(QStringLiteral("test-records-warm.json"));
+        QFile::remove(warmPath);
+        QElapsedTimer firstClock;
+        QString firstError;
+        firstClock.start();
+        ExportTestRecords(warmPath, QStringLiteral("json"), firstError);
+        evidence[QStringLiteral("export-ms-json-first")] = static_cast<int>(firstClock.elapsed());
+    }
+    for (const auto& format : {QStringLiteral("json"), QStringLiteral("csv")}) {
+        const auto path = QDir(outputDir).filePath(QStringLiteral("test-records.") + format);
+        QFile::remove(path);
+        QElapsedTimer exportClock;
+        QString exportError;
+        exportClock.start();
+        const bool exported = ExportTestRecords(path, format, exportError);
+        const auto elapsedMs = exportClock.elapsed();
+        evidence[QStringLiteral("export-ms-") + format] = static_cast<int>(elapsedMs);
+        check(exported && QFileInfo::exists(path) && QFileInfo(path).size() > 0,
+            QStringLiteral("record-export-visible-") + format, exportError);
+        check(elapsedMs <= 100, QStringLiteral("record-export-le-100ms-") + format,
+            QString::number(elapsedMs));
+    }
+
+    // 7) DEF-3H-15：TIFF 序列文件夹经真实导入链加载；自然排序使 1/2/10/20 按数值顺序入卷。
+    const auto tiffDir = QDir(outputDir).filePath("tiff-series");
+    QDir().mkpath(tiffDir);
+    bool tiffFixture = true;
+    for (const auto& slice : std::array<std::pair<const char*, unsigned short>, 4>{{
+            {"scan_1.tif", 1}, {"scan_2.tif", 2}, {"scan_10.tif", 10}, {"scan_20.tif", 20}}}) {
+        auto image = vtkSmartPointer<vtkImageData>::New();
+        image->SetDimensions(8, 6, 1);
+        image->AllocateScalars(VTK_UNSIGNED_SHORT, 1);
+        auto* pixels = static_cast<unsigned short*>(image->GetScalarPointer());
+        if (!pixels) { tiffFixture = false; break; }
+        const auto count = 8 * 6;
+        for (int index = 0; index < count; ++index) pixels[index] = slice.second;
+        auto writer = vtkSmartPointer<vtkTIFFWriter>::New();
+        const auto path = QDir(tiffDir).filePath(QString::fromLatin1(slice.first)).toUtf8().toStdString();
+        writer->SetFileName(path.c_str());
+        writer->SetInputData(image);
+        writer->Write();
+        if (!QFileInfo(QString::fromStdString(path)).exists()
+            || QFileInfo(QString::fromStdString(path)).size() <= 0) tiffFixture = false;
+    }
+    check(tiffFixture, "tiff-fixture-written");
+    ShowPage("import");
+    auto* importPage = GetPageWidgetForTest("import");
+    if (importPage && tiffFixture) {
+        if (auto* tiffMode = importPage->findChild<QAbstractButton*>(
+                QStringLiteral("import-mode-TiffFolder"))) tiffMode->click();
+        QApplication::processEvents();
+        check(importPage->SetFieldText(QStringLiteral("import-file"), tiffDir),
+            "tiff-folder-path-accepted");
+        const auto params = importPage->CollectForTest("Load");
+        const auto dimensions = params.value("dimensions").toArray();
+        check(dimensions == QJsonArray{8, 6, 4}, "tiff-dimensions-autofilled",
+            QString::fromUtf8(QJsonDocument(dimensions).toJson(QJsonDocument::Compact)));
+        auto* hint = importPage->findChild<QLabel*>(QStringLiteral("import-tiff-summary"));
+        check(hint && hint->text().contains(QStringLiteral("4 张"))
+                && hint->text().contains(QStringLiteral("UInt16")),
+            "tiff-summary-text", hint ? hint->text() : QString());
+        importPage->UpdateFooterState();
+        auto* importAction = importPage->findChild<QPushButton*>(QStringLiteral("import-action"));
+        check(importAction && importAction->isEnabled(), "tiff-import-action-enabled");
+        if (importAction) importAction->click();
+        const bool loaded = wait([&] {
+            const auto session = GetSession();
+            const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+            return descriptor && descriptor->dims == std::array<int, 3>{8, 6, 4}
+                && descriptor->metadata.source.kind == ImageSourceKind::TiffSeries;
+        }, 60000);
+        check(loaded, "tiff-loaded");
+        double sliceValues[4] = {-1, -1, -1, -1};
+        if (loaded) {
+            const auto read = GetSession()->GetImageReadResult();
+            if (read.error == ImageReadError::None && read.state && read.state->values) {
+                const auto& bytes = *read.state->values;
+                const auto pixelBytes = read.state->componentCount * read.state->componentBytes;
+                const auto* raw = bytes.data();
+                const auto readVoxel = [&](std::size_t voxel) -> double {
+                    const auto offset = voxel * pixelBytes;
+                    if (!pixelBytes || offset + read.state->componentBytes > bytes.size()) return -1.0;
+                    switch (read.state->valueType) {
+                    case ImageValueType::UInt8: return static_cast<double>(raw[offset]);
+                    case ImageValueType::UInt16: { std::uint16_t value = 0; std::memcpy(&value, raw + offset, 2); return value; }
+                    case ImageValueType::Int16: { std::int16_t value = 0; std::memcpy(&value, raw + offset, 2); return value; }
+                    case ImageValueType::Float32: { float value = 0; std::memcpy(&value, raw + offset, 4); return value; }
+                    case ImageValueType::Float64: { double value = 0; std::memcpy(&value, raw + offset, 8); return value; }
+                    default: return -1.0;
+                    }
+                };
+                for (int z = 0; z < 4; ++z)
+                    sliceValues[z] = readVoxel(static_cast<std::size_t>(z) * 8 * 6);
+            }
+        }
+        check(sliceValues[0] == 1.0 && sliceValues[1] == 2.0
+                && sliceValues[2] == 10.0 && sliceValues[3] == 20.0,
+            "tiff-natural-sort-values",
+            QStringLiteral("%1,%2,%3,%4").arg(sliceValues[0]).arg(sliceValues[1])
+                .arg(sliceValues[2]).arg(sliceValues[3]));
+    }
+
+    // 8) DEF-3H-17：忙时限流只关页脚导入，顶栏“打开”保持可用；解除后页脚恢复。
+    // TIFF 导入会创建并激活新数据集运行时：此处必须重新取活动运行时的页面与记录。
+    ShowPage("import");
+    importPage = GetPageWidgetForTest("import");
+    if (importPage) {
+        // 新数据集页面可能是在导入完成后才构建的；限流用例只关心“必填已满足”态，
+        // 因此重新写入同一 TIFF 文件夹，避免把页面恢复时机混入本条断言。
+        if (auto* tiffMode = importPage->findChild<QAbstractButton*>(
+                QStringLiteral("import-mode-TiffFolder")))
+            if (!tiffMode->isChecked()) tiffMode->click();
+        importPage->SetFieldText(QStringLiteral("import-file"), tiffDir);
+        const auto busyId = GetRuntime().records.StartRecord("Part", "Start", QJsonObject{{"probe", true}}, {});
+        GetRuntime().workflow.StartOperation(busyId, TestPolicy::Compute, false, "Part");
+        RefreshTopBarAvailability();
+        importPage->UpdateFooterState();
+        auto* open = findChild<QToolButton*>(QStringLiteral("openVolume"));
+        auto* importAction = importPage->findChild<QPushButton*>(QStringLiteral("import-action"));
+        auto* limitHint = importPage->findChild<QLabel*>(QStringLiteral("import-limit-hint"));
+        check(open && open->isEnabled(), "top-open-enabled-while-import-blocked");
+        check(importAction && !importAction->isEnabled(), "import-action-disabled-while-busy");
+        check(limitHint && limitHint->isVisible()
+                && limitHint->text().contains(QStringLiteral("导入暂不可用")),
+            "import-limit-hint-visible", limitHint ? limitHint->text() : QString());
+        GetRuntime().workflow.SetComplete(busyId);
+        GetRuntime().records.SetComplete(busyId, "Observed", {}, {});
+        RefreshTopBarAvailability();
+        importPage->UpdateFooterState();
+        check(open && open->isEnabled() && importAction && importAction->isEnabled(),
+            "import-footer-recovers",
+            importAction ? importAction->toolTip() : QStringLiteral("missing"));
+    }
+
+    // 9) DEF-3H-01：Gap 两个 ROI 参考字段必须具备 ROI kinds 和“从场景选取”，
+    // 选择后分别落到 Start.detectionRoi 与 Evaluate.evaluationRoi。
+    ShowPage("gap");
+    auto* gapPage = GetPageWidgetForTest("gap");
+    if (gapPage) {
+        const auto detectionConfig = gapPage->GetFieldConfigForTest(QStringLiteral("gap-detection-roi"));
+        const auto evaluationConfig = gapPage->GetFieldConfigForTest(QStringLiteral("gap-evaluation-roi"));
+        check(detectionConfig.value("kinds").toString() == "roi"
+                && detectionConfig.value("trailingButton").toString() == QStringLiteral("从场景选取")
+                && detectionConfig.value("trailingAction").toString() == "pickReference"
+                && detectionConfig.value("trailingConstant").toString() == QStringLiteral("gap-detection-roi"),
+            "gap-detection-roi-config");
+        check(evaluationConfig.value("kinds").toString() == "roi"
+                && evaluationConfig.value("trailingButton").toString() == QStringLiteral("从场景选取")
+                && evaluationConfig.value("trailingAction").toString() == "pickReference"
+                && evaluationConfig.value("trailingConstant").toString() == QStringLiteral("gap-evaluation-roi"),
+            "gap-evaluation-roi-config");
+        bool roisSeeded = false;
+        if (auto* roi = GetModule("Roi")) {
+            // 走与用户相同的 Begin/Commit 协议；Begin 只建草稿，不能等 ROI 目录先出现。
+            const auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+                GetTestFeature("roi-editing"));
+            roi->SendAction("Begin", {{"shape", "Box"}, {"name", QStringLiteral("REMED3H-ROI")},
+                {"group", "probe"}, {"description", ""}, {"isArchived", false}});
+            const bool draftStarted = wait([&] {
+                return editor && editor->GetState().hasDraft;
+            }, 15000);
+            if (draftStarted) {
+                roi->SendAction("Commit", QJsonObject{});
+                roisSeeded = wait([&] {
+                    if (!GetSession() || GetSession()->GetRoiDescriptors().empty()) return false;
+                    return !editor || !editor->GetState().hasDraft;
+                }, 60000);
+            }
+        }
+        check(roisSeeded, "gap-roi-seeded");
+        // 菜单选择在离屏测试中通过定时器驱动活跃 QMenu；不依赖阻塞式手工点击。
+        const auto pickReference = [this](PrototypePage* page, const QString& fieldId) {
+            QJsonObject diag{{"field", fieldId}};
+            auto* edit = page ? page->findChild<QLineEdit*>(fieldId) : nullptr;
+            QPushButton* trailing = nullptr;
+            int trailingCount = 0;
+            if (page) {
+                for (auto* candidate : page->findChildren<QPushButton*>(
+                        QStringLiteral("prototypeTrailingButton"))) {
+                    ++trailingCount;
+                    if (candidate->property("trailingConstant").toString() == fieldId) {
+                        trailing = candidate;
+                        break;
+                    }
+                }
+            }
+            diag["edit"] = edit != nullptr;
+            diag["trailingCount"] = trailingCount;
+            diag["trailing"] = trailing != nullptr;
+            diag["visible"] = trailing && trailing->isVisible();
+            diag["enabled"] = trailing && trailing->isEnabled();
+            diag["buttonText"] = trailing ? trailing->text() : QString();
+            if (!edit || !trailing || !trailing->isVisible() || !trailing->isEnabled()) return diag;
+            if (const auto session = GetSession()) {
+                const auto descriptor = session->GetImageDescriptor();
+                const auto source = descriptor ? descriptor->dataRevision : DataRevisionRef{};
+                int matching = 0;
+                const auto rois = session->GetRoiDescriptors();
+                for (const auto& roi : rois) if (roi.definition.source == source) ++matching;
+                diag["sessionRois"] = static_cast<int>(rois.size());
+                diag["matchingRois"] = matching;
+            }
+            auto menuSeen = std::make_shared<bool>(false);
+            auto actionCount = std::make_shared<int>(0);
+            QTimer::singleShot(50, this, [menuSeen, actionCount] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu) return;
+                *menuSeen = true;
+                const auto actions = menu->actions();
+                *actionCount = actions.size();
+                if (actions.isEmpty()) { menu->close(); return; }
+                auto* action = actions.first();
+                menu->setActiveAction(action);
+                // QAction::trigger() 不保证 menu.exec() 返回该 action；按菜单项几何真实点击。
+                const auto geometry = menu->actionGeometry(action);
+                QTest::mouseClick(menu, Qt::LeftButton, {}, geometry.center());
+                if (menu->isVisible()) {
+                    menu->setActiveAction(action);
+                    QTest::keyClick(menu, Qt::Key_Return);
+                }
+            });
+            // 程序化点击真实按钮：避免 QTest 的 release 落到刚弹出的菜单上抢先选中；
+            // 菜单仍由 50 ms 定时器内的真实菜单项点击/回车选择。
+            trailing->click();
+            diag["menuSeen"] = *menuSeen;
+            diag["actionCount"] = *actionCount;
+            diag["refId"] = edit->property("refId").toString();
+            if (auto* status = page->findChild<QLabel*>(QStringLiteral("prototypeStatus")))
+                diag["status"] = status->text();
+            return diag;
+        };
+        if (roisSeeded) {
+            gapPage->SetFieldChecked(QStringLiteral("gap-use-detection-region"), true);
+            QApplication::processEvents();
+            const auto detection = pickReference(gapPage, QStringLiteral("gap-detection-roi"));
+            const auto detectionRef = detection.value("refId").toString();
+            check(!detectionRef.isEmpty()
+                    && gapPage->CollectForTest("Start").value("detectionRoi").toString() == detectionRef,
+                "gap-detection-roi-start-binding",
+                QString::fromUtf8(QJsonDocument(detection).toJson(QJsonDocument::Compact)));
+            if (auto* resultsTab = gapPage->findChild<QAbstractButton*>(QStringLiteral("gap-tabs-results")))
+                resultsTab->click();
+            if (auto* scopeRoi = gapPage->findChild<QAbstractButton*>(QStringLiteral("gap-scope-roi")))
+                scopeRoi->click();
+            QApplication::processEvents();
+            const auto evaluation = pickReference(gapPage, QStringLiteral("gap-evaluation-roi"));
+            const auto evaluationRef = evaluation.value("refId").toString();
+            check(!evaluationRef.isEmpty()
+                    && gapPage->CollectForTest("Evaluate").value("evaluationRoi").toString() == evaluationRef,
+                "gap-evaluation-roi-evaluate-binding",
+                QString::fromUtf8(QJsonDocument(evaluation).toJson(QJsonDocument::Compact)));
+            const auto rois = GetSession() ? GetSession()->GetRoiDescriptors()
+                                           : std::vector<RoiDescriptor>{};
+            const auto exists = [&rois](const QString& ref) {
+                return !ref.isEmpty() && std::any_of(rois.cbegin(), rois.cend(), [&ref](const auto& roi) {
+                    return GetRefText(roi.revision) == ref;
+                });
+            };
+            check(exists(detectionRef) && exists(evaluationRef),
+                "gap-roi-refs-exist-in-session");
+        }
+    }
+
+    // 10) DEF-3H-11：裁切页“恢复三维体显示”恢复内容并重新调度预览。
+    ShowPage("crop");
+    auto* cropPage = GetPageWidgetForTest("crop");
+    auto* restore = cropPage ? cropPage->findChild<QPushButton*>(QStringLiteral("crop-restore-volume")) : nullptr;
+    check(restore != nullptr, "crop-restore-volume-exists");
+    if (restore && GetModule("View")) {
+        GetModule("View")->SendAction(QStringLiteral("SetContentVisible"), {{"isVisible", false}});
+        const bool hidden = wait([&] {
+            const auto view = GetSession() ? GetSession()->GetRenderViewState({"primary-3d"})
+                                           : std::optional<HostRenderViewState>{};
+            return view && view->material.opacity == 0.0;
+        }, 10000);
+        restore->click();
+        const bool restored = wait([&] {
+            const auto view = GetSession() ? GetSession()->GetRenderViewState({"primary-3d"})
+                                           : std::optional<HostRenderViewState>{};
+            return view && view->material.opacity > 0.0;
+        }, 10000);
+        auto* previewTimer = cropPage->findChild<QTimer*>(QStringLiteral("crop-auto-preview-timer"));
+        check(hidden && restored && previewTimer && previewTimer->isActive(),
+            "crop-restore-volume-visible-and-preview");
+    }
+
+    ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);
+    std::cout << "REMED3H_UI_RESULT " << (pass ? "PASS" : "FAIL") << '\n';
+    return pass;
 }
 
 

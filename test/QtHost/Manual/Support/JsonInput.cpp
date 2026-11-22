@@ -1,5 +1,6 @@
 // 测试用途：校验功能测试的 JSON 参数、数值和精确数据修订引用，并支持参数文件读写。
 #include "JsonInput.h"
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <algorithm>
@@ -7,6 +8,11 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <vector>
+#include <vtkImageData.h>
+#include <vtkTIFFReader.h>
+#include <vtkSmartPointer.h>
+#include "../../../Host/FeatureInput.h"
 
 namespace Manual {
 QJsonObject GetJson(const QString& text)
@@ -89,6 +95,68 @@ void CheckLinearMatrix(const std::array<double, 9>& matrix, bool rigid)
         if (std::abs(dot) > 1e-6) throw std::invalid_argument("方向或刚体矩阵的三个轴必须相互正交");
     }
 }
+}
+
+TiffSeriesScan ScanTiffSeriesFolder(const QString& folder)
+{
+    const QFileInfo directoryInfo(folder);
+    if (!directoryInfo.exists() || !directoryInfo.isDir() || !directoryInfo.isReadable())
+        throw std::invalid_argument("TIFF 序列路径不是可读文件夹");
+    QDir directory(folder);
+    std::vector<std::string> paths;
+    std::uint64_t sourceBytes = 0;
+    // 与 DataManager 的过滤一致：普通文件、扩展名小写后为 .tif/.tiff、文件非空。
+    // DataManager 的 directory_iterator 不排除隐藏/系统文件；这里保持同一枚举范围。
+    for (const auto& entry : directory.entryInfoList(
+            QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) {
+        const auto suffix = entry.suffix().toLower();
+        if (suffix != QStringLiteral("tif") && suffix != QStringLiteral("tiff")) continue;
+        const auto size = static_cast<std::uint64_t>(entry.size());
+        if (size == 0 || size > std::numeric_limits<std::uint64_t>::max() - sourceBytes)
+            throw std::invalid_argument("TIFF 序列包含空文件或总字节数溢出");
+        sourceBytes += size;
+        paths.push_back(entry.absoluteFilePath().toUtf8().toStdString());
+    }
+    if (paths.empty()) throw std::invalid_argument("文件夹中没有 .tif/.tiff 文件");
+    // 自然排序与 DataManager.cpp:2885-2935 完全共用同一比较器。
+    std::sort(paths.begin(), paths.end(), GetTiffSeriesPathLess);
+    TiffSeriesScan scan;
+    scan.files = static_cast<int>(paths.size());
+    scan.sourceBytes = sourceBytes;
+    scan.firstPath = QString::fromUtf8(paths.front().c_str(), static_cast<int>(paths.front().size()));
+    for (const auto& path : paths)
+        scan.paths.append(QString::fromUtf8(path.c_str(), static_cast<int>(path.size())));
+    auto reader = vtkSmartPointer<vtkTIFFReader>::New();
+    reader->SetFileName(paths.front().c_str());
+    if (!reader->CanReadFile(paths.front().c_str()))
+        throw std::invalid_argument("首张 TIFF 不可读");
+    reader->Update();
+    auto* image = reader->GetOutput();
+    if (reader->GetErrorCode() != 0 || !image
+        || image->GetDimensions()[0] <= 0 || image->GetDimensions()[1] <= 0
+        || image->GetDimensions()[2] != 1)
+        throw std::invalid_argument("首张 TIFF 不是单层二维图像");
+    if (image->GetNumberOfScalarComponents() != 1)
+        throw std::invalid_argument("TIFF 序列必须为单分量灰度图像");
+    scan.width = image->GetDimensions()[0];
+    scan.height = image->GetDimensions()[1];
+    switch (image->GetScalarType()) {
+    case VTK_UNSIGNED_CHAR: scan.sourceTypeText = QStringLiteral("UInt8"); break;
+    case VTK_SIGNED_CHAR: scan.sourceTypeText = QStringLiteral("Int8"); break;
+    case VTK_UNSIGNED_SHORT: scan.sourceTypeText = QStringLiteral("UInt16"); break;
+    case VTK_SHORT: scan.sourceTypeText = QStringLiteral("Int16"); break;
+    case VTK_UNSIGNED_INT: scan.sourceTypeText = QStringLiteral("UInt32"); break;
+    case VTK_INT: scan.sourceTypeText = QStringLiteral("Int32"); break;
+    case VTK_FLOAT: scan.sourceTypeText = QStringLiteral("Float32"); break;
+    case VTK_DOUBLE: scan.sourceTypeText = QStringLiteral("Float64"); break;
+    default: scan.sourceTypeText = QStringLiteral("VTK 类型 %1").arg(image->GetScalarType()); break;
+    }
+    // 页面类型下拉只含 RAW 支持的三项；TIFF 仅在同名项存在时自动选择，否则保留原值。
+    if (scan.sourceTypeText == QStringLiteral("Float32")
+        || scan.sourceTypeText == QStringLiteral("UInt16")
+        || scan.sourceTypeText == QStringLiteral("Float16"))
+        scan.valueTypeText = scan.sourceTypeText;
+    return scan;
 }
 
 std::array<double, 9> GetDirectionMatrix(const QJsonValue& value)

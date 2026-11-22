@@ -268,6 +268,9 @@ public:
     void ScrollToField(const QString& fieldId);
     // 受控测试：按当前控件状态收集参数，并回报本地校验是否拦截。
     QJsonObject CollectForTest(const QString& action, bool* isValid = nullptr) const;
+    // 受控测试：读取参考字段声明（kinds/trailingButton/trailingAction/trailingConstant），
+    // 用于断言 DEF-3H-01 的 ROI 拾取配置，不改变页面状态。
+    QJsonObject GetFieldConfigForTest(const QString& fieldId) const;
     // 受控测试：替换孔隙峰估工作，确定性验证异步状态机；空函数恢复真实估算。
     void SetGapPeakWorkForTest(std::function<QJsonObject(const ReadTaskContext&)> work);
     // 受控测试：最近一次 ScrollToField 的字段序列与当前峰估状态。
@@ -292,6 +295,11 @@ public:
     std::function<void(bool)> onSurfaceSliceVisible;
     std::function<void()> onOpenReport;
     std::function<void(const QJsonObject&, ModulePanel::Completion)> onImport;
+    // 偏差报告导出由宿主 TestWindow 复用报告记录导出；页面只判断可导出性并发出意图。
+    std::function<void()> onExportDeviationReport;
+    // 单一真值：导入阻断原因（忙/会话状态），不含“尚未选择文件”的页脚必填判断。
+    // 顶栏“打开”不得消费本方法；只有页脚 import-action 与 import-limit-hint 使用。
+    QString GetImportBlockedReason() const;
     void UpdateFooterState();
     // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
     void SetFooterButtonVisible(const QString& id, bool visible);
@@ -431,6 +439,8 @@ private:
     QString m_sliceFieldIds[3];
     // 导入页几何与显示页灰度默认值只在数据变化时重写，避免覆盖用户的本次编辑。
     QString m_importSignature;
+    // TIFF 序列扫描摘要；只写可见文本，不参与业务结果判定。
+    QString m_importTiffSummary;
     QString m_scalarSignature;
     // 显示页 ISO/窗宽窗位与后端已应用值同步；后端默认值晚到时也要刷新字段。
     QString m_appliedDisplaySignature;
@@ -649,6 +659,10 @@ private:
     bool m_grayRowsBound = false;
     void UpdateSliceGeometry(const std::shared_ptr<VtkAppHostSession>& sessionOverride = {});
     void UpdateImportGeometry(const std::shared_ptr<VtkAppHostSession>& sessionOverride = {});
+    // TIFF 序列模式：切换占位/摘要并按 DataManager 同源自然排序扫描文件夹。
+    void UpdateImportModeUi();
+    void ApplyTiffSeriesSelection(const QString& folder);
+    bool HasExportableDeviation() const;
     void SetSliceIndex(int axis, int index);
     void SetSliceWorld(int axis, const QString& text);
     void DispatchSlice(int axis);

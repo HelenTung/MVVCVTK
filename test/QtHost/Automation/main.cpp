@@ -178,6 +178,8 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"report-csv", "复用已保存的完整 CSV 验证生产配对", "path"});
     parser.addOption({"volume-mode-pixels", "验证显示页切换体渲染后的实际三维像素"});
     parser.addOption({"ui-dataset-sessions", "验证正式 UI 导入、切换与关闭独立数据集"});
+    parser.addOption({"remediation3h-ui", "执行 Stage 2C 报告/导入/TIFF/裁切/表面显示 UI 回归"});
+    parser.addOption({"remediation3h-output", "Stage 2C UI 回归输出目录", "path"});
     parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
     parser.addOption({"part-catalog-pedal", "在真实 pedal RAW 上运行大目录回归", "path"});
     parser.addOption({"wall-pedal", "在真实 pedal RAW 上验证默认测厚和 owner tick 耗时", "path"});
@@ -249,6 +251,15 @@ static int RunWorkbench(int argc, char* argv[])
         if (parser.isSet("ui-dataset-sessions")) {
             app.setQuitOnLastWindowClosed(false);
             app.exit(Manual::CheckUiDatasetSessions(window));
+            return;
+        }
+        if (parser.isSet("remediation3h-ui")) {
+            const auto output = parser.isSet("remediation3h-output")
+                ? parser.value("remediation3h-output")
+                : QDir(QDir::tempPath()).filePath(QStringLiteral("remediation3h-ui"));
+            QDir().mkpath(output);
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckRemediation3hUi(window, output));
             return;
         }
         if(parser.isSet("capture-consistency-only")) {

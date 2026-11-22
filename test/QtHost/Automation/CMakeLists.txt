@@ -24,6 +24,11 @@ set_tests_properties(QtFeature.CaptureConsistency PROPERTIES RUN_SERIAL TRUE TIM
 add_test(NAME QtFeature.UiDatasetSessions COMMAND qt_feature_tests --background --ui-dataset-sessions)
 SetTestRuntime(QtFeature.UiDatasetSessions qt_feature_tests)
 set_tests_properties(QtFeature.UiDatasetSessions PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+# Stage 2C UI/报告/导入回归：合成 8³ 小数据只证明 UI/协议闭环，不冒充真实数据验收。
+add_test(NAME QtFeature.Remediation3hUi COMMAND qt_feature_tests --background --remediation3h-ui
+    --remediation3h-output "${CMAKE_CURRENT_BINARY_DIR}/remediation3h-ui-$<CONFIG>")
+SetTestRuntime(QtFeature.Remediation3hUi qt_feature_tests)
+set_tests_properties(QtFeature.Remediation3hUi PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 add_test(NAME QtFeature.VolumeModePixels COMMAND qt_feature_tests --background --volume-mode-pixels)
 SetTestRuntime(QtFeature.VolumeModePixels qt_feature_tests)
 set_tests_properties(QtFeature.VolumeModePixels PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)

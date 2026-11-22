@@ -228,6 +228,12 @@ public:
     std::uint64_t GetRenderCount() const { return GetRuntime().pump.GetRenderCount(); }
     QJsonObject GetDiagnostics() const;
     void SetSynchronousSpan(const QString& phase,qint64 ns);
+    // 测试记录导出为同步原子写盘：返回 true 时文件已提交，可直接读取。
+    bool ExportTestRecords(const QString& path, const QString& format, QString& error);
+    // 最近一次成功表面偏差记录的 HTML/CSV 导出；path 为空时由调用方打开非模态文件选择。
+    bool ExportLatestDeviationReport(const QString& path, QString& error);
+    // REMED-3H Stage 2C 的 UI/报告/导入低成本回归；不依赖真实 CT 数据。
+    bool RunRemediationUiProbe(const QString& outputDir);
     // 测试钩子：固定参数停靠面板宽度，用于窄面板布局取证。
     void SetParameterDockWidth(int width);
 protected:
@@ -255,7 +261,7 @@ private:
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
     void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first,const QByteArray& centralLayout);
-    void WriteExportNow(const QString& path,const QString& format,QJsonObject records);
+    bool WriteExportNow(const QString& path,const QString& format,QJsonObject records,QString& error);
     void FinishExport(bool ok,const QString& path,const QString& error);
     void StartLogWriter();
     void StopLogWriter(bool waitForever = false);
@@ -464,7 +470,10 @@ private:
     void UpdateReportWorkspace();
     void UpdateReportExportState();
     bool ExportSelectedReport(const QString& path, const QString& format, QString& error);
-    bool ExportTestRecords(const QString& path, const QString& format, QString& error);
+    // 界面表、HTML 与 CSV 共用的导出路径：调用方传入已选/已定位的测量记录。
+    bool ExportReportRecord(const QJsonObject& record, const QString& path, const QString& format, QString& error);
+    QJsonObject FindLatestDeviationRecord() const;
+    void ShowDeviationExportDialog();
     QString BuildReportHtml(const QJsonObject& record) const;
     QString BuildReportCsv(const QJsonObject& record) const;
     void WireReportPage();
@@ -539,10 +548,6 @@ private:
     bool m_layoutWriteFirst = false;
     // 测试记录导出：界面线程只做快照，写盘在日志写线程，完成后排队回界面线程。
     bool m_exportInProgress = false;
-    bool m_exportPending = false;
-    QString m_exportPath;
-    QString m_exportFormat;
-    QJsonObject m_exportRecords;
     // 布局缓存：只在值变化时写盘；关闭路径不做同步 sync。
     QByteArray m_savedLayoutState;
     QByteArray m_savedLayoutGeometry;

@@ -199,7 +199,13 @@ void SurfacePropertiesDialog::FillSummary(const QJsonObject& summary)
         inputs.append(QStringLiteral("%1=%2").arg(input["role"].toString(), input["revision"].toString()));
     }
     add(QStringLiteral("输入"), inputs.isEmpty() ? QStringLiteral("—") : inputs.join(QStringLiteral("; ")), inputs.join(QStringLiteral("; ")));
+    // 显示完成态与业务成功分开：失败/分批载入/完整就绪直接给出可核对文字，
+    // 原始字段仍保留在同一摘要里，便于与 SurfaceBench 的探针口径对照。
+    const auto displayMessage = FormatValue(summary["displayMessage"]);
+    add(QStringLiteral("显示状态"), SurfaceDisplayStatusText(summary),
+        displayMessage == QStringLiteral("—") ? QString() : displayMessage);
     add(QStringLiteral("显示完整性"), FormatValue(summary["isDisplayComplete"]));
+    add(QStringLiteral("显示失败"), FormatValue(summary["hasDisplayFailure"]));
     add(QStringLiteral("显示批次"), QStringLiteral("%1 / %2")
         .arg(FormatValue(summary["displayLoadedBatches"]), FormatValue(summary["displayRequestedBatches"])));
 }

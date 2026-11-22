@@ -108,6 +108,15 @@ ProtoPageSpec BuildImportSpec()
     spec.title = "数据导入";
     auto& input = AddGroup(spec.groups, {});
     // 参考实现：文件输入、选择…按钮、数据类型、字节序同属一个无标题分组。
+    // 导入方式只增加测试端入口：RAW 仍走原有单文件契约与全部校验；
+    // TIFF 模式按 DataManager 的同一自然排序读取序列文件夹。
+    auto& mode = AddField(input, "import-mode", "导入方式", "modes", "RawFile");
+    Options(mode, {{"RawFile", "RAW 文件"}, {"TiffFolder", "TIFF 序列文件夹"}});
+    mode.columns = 2;
+    mode.fixedColumns = true;
+    mode.checkMark = true;
+    auto& tiffSummary = AddField(input, "import-tiff-summary", "", "label", "尚未选择 TIFF 序列文件夹。");
+    tiffSummary.when = WhenIs("import-mode", "TiffFolder");
     AddField(input, "import-file", "输入文件", "file", "", {}).placeholder = "选择或输入 RAW 数据文件";
     // 宿主支持 float32/uint16/float16 小端 X 最快；未实现的类型不展示。
     Options(AddField(input, "import-value-type", "数据类型", "combo", "Float32"),
@@ -139,6 +148,7 @@ ProtoPageSpec BuildImportSpec()
     reset.bindConstant = "import-direction";
     // 字段接入既有 Load 请求；类型写入 valueType，值类型已隐含小端，字节序不重复下发。
     auto& groups = spec.groups;
+    Bind(groups, "import-mode", "Load", "importMode");
     Bind(groups, "import-file", "Load", "filePath");
     Bind(groups, "import-value-type", "Load", "valueType");
     Bind(groups, "import-dimension", "Load", "dimensions", "numbers3");
@@ -152,6 +162,13 @@ ProtoPageSpec BuildImportSpec()
     run.business = false;
     run.requires = QStringList{"import-file"};
     run.tooltip = "请先选择输入文件。";
+    // 限流提示是常驻页脚 label：只在 Data.Load 被忙/会话状态阻断时显示；
+    // 顶栏“打开”不在页面内禁用，用户仍可继续挑选文件或文件夹。
+    ProtoFooter limitHint;
+    limitHint.id = "import-limit-hint";
+    limitHint.type = "label";
+    limitHint.row = QString();
+    spec.footer.append(limitHint);
     return spec;
 }
 ProtoPageSpec BuildDisplaySpec()
@@ -1194,6 +1211,10 @@ ProtoPageSpec BuildCropSpec()
     spec.title = "裁切";
     auto& scopeGroup = AddGroup(spec.groups, "裁切范围");
     AddField(scopeGroup, "crop-input", "", "crop-input-volume");
+    // 裁切预览可能把三维体内容压到透明；提供显式恢复入口，避免用户只能切页找回。
+    auto& restoreVolume = AddField(scopeGroup, "crop-restore-volume", "恢复三维体显示", "button");
+    restoreVolume.bindKind = "cropRestoreVolume";
+    restoreVolume.alignLeft = true;
     auto& keep = AddField(scopeGroup, "crop-keep", "", "modes", "KeepInside");
     Options(keep, {{"KeepInside", "保留内部"}, {"RemoveInside", "保留外部"}});
     keep.columns = 2;
@@ -1279,6 +1300,8 @@ ProtoPageSpec BuildSurfaceSpec()
     // 选择身份用 dataRevision，历史选择只读，不改变 active 绑定。
     auto& resultGroup = AddGroup(spec.groups, "表面结果");
     AddField(resultGroup, "surface-result-state", "", "label", "尚未生成正式表面");
+    // 显示完成态单独一行：分批渐进载入/完整显示就绪/显示失败与业务结果状态分开呈现。
+    AddField(resultGroup, "surface-display-state", "", "label", "显示：—");
     auto& gray = AddGroup(spec.groups, "灰度模式");
     AddField(gray, "surface-source-label", "阈值来源", "label");
     AddField(gray, "surface-preview-contour", "预览阈值截线", "check", "false");
@@ -1569,6 +1592,12 @@ ProtoPageSpec BuildGapSpec()
     auto& detectionRoi = AddField(input, "gap-detection-roi", "孔隙筛选 ROI", "reference");
     detectionRoi.placeholder = "可选 ROI ID";
     detectionRoi.when = WhenIs("gap-use-detection-region", "true");
+    // 与 surface-region 同源：kinds=roi 才会在 RefreshReferences 填充会话 ROI；
+    // 缺 trailing* 时页面上没有“从场景选取”，只能手输引用（DEF-3H-01）。
+    detectionRoi.kinds = "roi";
+    detectionRoi.trailingButton = "从场景选取";
+    detectionRoi.trailingAction = "pickReference";
+    detectionRoi.trailingConstant = "gap-detection-roi";
     auto& thresholdGroup = AddGroup(spec.groups, "检测阈值", WhenIs("gap-tabs", "detect"));
     auto& threshold = AddField(thresholdGroup, "gap-threshold-slider", "阈值", "slider");
     threshold.row = "gap-threshold-row";
@@ -1625,6 +1654,10 @@ ProtoPageSpec BuildGapSpec()
     auto& evaluationRoi = AddField(scope, "gap-evaluation-roi", "统计范围 ROI", "reference");
     evaluationRoi.placeholder = "可选 ROI ID";
     evaluationRoi.when = WhenIs("gap-scope", "roi");
+    evaluationRoi.kinds = "roi";
+    evaluationRoi.trailingButton = "从场景选取";
+    evaluationRoi.trailingAction = "pickReference";
+    evaluationRoi.trailingConstant = "gap-evaluation-roi";
     // 提交值必须是后端枚举名（GapTest.cpp:45、GapHostTypes.h），显示文案保持中文。
     auto& policy = AddField(scope, "gap-policy", "统计口径", "combo", "WholeIfIntersects");
     Options(policy, {{"WholeIfIntersects", "相交则整个孔隙"}, {"InsideOnly", "仅计算 ROI 内交集"}});
@@ -1780,6 +1813,11 @@ ProtoPageSpec BuildAlignmentSpec()
         measurement.business = false;
         measurement.when = WhenIs("alignment-tabs", method[3]);
     }
+    // 表面偏差页签只增加一个导出入口，复用报告记录导出路径；不新增 JSON 按钮。
+    auto& exportDeviation = AddFooter(spec.footer, "alignment-export-deviation",
+        "导出偏差报告…", false);
+    exportDeviation.when = WhenIs("alignment-tabs", "deviation");
+    exportDeviation.tooltip = "将最近一次表面偏差测量导出为 HTML 或 CSV。";
     return spec;
 }
 ProtoPageSpec BuildResultsSpec()

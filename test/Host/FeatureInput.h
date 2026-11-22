@@ -34,3 +34,7 @@ struct FeatureTestOptions final {
 FeatureTestOptions GetFeatureTestOptions(int argc, char* argv[]);
 HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool isAudit);
 bool GetFeatureInputValid(const HostLoadRequest& request, const ImageDescriptor& descriptor);
+// TIFF 序列文件名的自然排序：规则与 MVVCVTK/src/Data/DataManager.cpp:2885-2935
+// 逐字符一致（数字段忽略前导零、先比有效长度再比数字、其余按 ASCII、前缀短者先）。
+// 测试端目录扫描必须复用本函数，不能另写一套近似排序。
+bool GetTiffSeriesPathLess(const std::string& left, const std::string& right);
