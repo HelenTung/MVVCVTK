@@ -79,6 +79,25 @@ void TestBaseQuality(Checks& checks)
         checks.Get(!SurfaceContract::GetPointValid(rejected,SurfaceDeterminationMethod::GlobalAutomatic),
             "each rejected point flag blocks base measurement validity");
     }
+    // 诊断/几何信息类标志不再否定定位与法向证据；其余采样失败、种子回退、边界类标志继续拒绝。
+    for(const auto flags:{SurfacePointFlags::SharpCorner,SurfacePointFlags::MaterialJunction,
+        static_cast<SurfacePointFlags>(static_cast<std::uint32_t>(SurfacePointFlags::SharpCorner)
+            | static_cast<std::uint32_t>(SurfacePointFlags::MaterialJunction))}) {
+        auto tolerated=point;tolerated.flags=flags;
+        checks.Get(SurfaceContract::GetPointValid(tolerated,SurfaceDeterminationMethod::GlobalAutomatic),
+            "sharp-corner and material-junction diagnostics retain measurement validity");
+    }
+    for(unsigned bit=7;bit<15;++bit){
+        if(bit==9||bit==10)continue;
+        auto rejected=point;rejected.flags=static_cast<SurfacePointFlags>(1U<<bit);
+        checks.Get(!SurfaceContract::GetPointValid(rejected,SurfaceDeterminationMethod::GlobalAutomatic),
+            "every non-geometric point flag still blocks measurement validity");
+    }
+    // 诊断标志只影响标志口径，不绕过几何质量检查。
+    auto toleratedInvalid=point;toleratedInvalid.flags=SurfacePointFlags::SharpCorner;
+    toleratedInvalid.normalModel={0,0,0};
+    checks.Get(!SurfaceContract::GetPointValid(toleratedInvalid,SurfaceDeterminationMethod::GlobalAutomatic),
+        "tolerated diagnostics cannot bypass geometric quality checks");
     auto invalid=point;invalid.normalModel={0,0,0};
     checks.Get(!SurfaceContract::GetPointValid(invalid,SurfaceDeterminationMethod::GlobalAutomatic),"zero normal rejected");
     invalid=point;invalid.positionModel[0]=std::numeric_limits<double>::infinity();

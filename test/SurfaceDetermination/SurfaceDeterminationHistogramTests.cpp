@@ -119,9 +119,17 @@ int GetSurfaceHistogramFailCount()
     const auto unimodalValues=buildValues(0);
     const SurfaceHistogramInput unimodal{{128,128,128},unimodalValues.data(),overlapInput.readScalar,nullptr};
     auto unimodalEstimate=overlapEstimate;
+    std::string unimodalMessage;
     checks.Get(SurfaceHistogramEstimator::BuildEstimate(unimodal,
-        []{return false;},unimodalEstimate,message)==SurfaceFailureReason::ThresholdUnreliable && !unimodalEstimate,
+        []{return false;},unimodalEstimate,unimodalMessage)==SurfaceFailureReason::ThresholdUnreliable && !unimodalEstimate,
         "a smooth single population is not split merely because its sample count is large");
+    // DEF-3H-12：单峰失败保留冻结英文前缀，并给出峰/群数量与手动阈值提示（零数值变化）。
+    checks.Get(unimodalMessage.rfind(
+            "Surface material range estimation could not identify two reliable peaks.",0)==0
+        && unimodalMessage.find("peaks=")!=std::string::npos
+        && unimodalMessage.find("groups=")!=std::string::npos
+        && unimodalMessage.find("manually")!=std::string::npos,
+        "unimodal failure keeps the frozen prefix and reports peak/group diagnostics");
     auto parallelInput=overlapInput; parallelInput.allowParallel=true;
     std::optional<SurfaceIsoEstimate> parallelEstimate;
     SurfaceHistogramStats parallelStats;

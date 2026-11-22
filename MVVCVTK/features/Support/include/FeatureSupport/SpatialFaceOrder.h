@@ -20,7 +20,7 @@ namespace FeatureInternal {
 class SpatialFaceOrder final {
 public:
     using Cancel=std::function<bool()>;
-    static constexpr std::size_t pageFaces=16384;
+    static constexpr std::size_t pageFaces=65536;
     static constexpr bool GetUses32BitForCount(std::uint64_t count) noexcept {return count==0||count-1<=UINT32_MAX;}
     static SpatialFaceOrder Build(const SurfaceMeshPayload& mesh,const Cancel& cancel,std::size_t page=pageFaces)
     {

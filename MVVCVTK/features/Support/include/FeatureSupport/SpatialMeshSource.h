@@ -65,25 +65,39 @@ public:
         result->m_ranges.reserve(static_cast<std::size_t>(batches));
         const auto& faces=result->m_mesh->GetTriangleIndices();
         const auto& points=result->m_mesh->GetPointValues();
+        // 每批只建立本批的排序/缓冲工作区；同一向量跨批复用，不随批数增长。
+        std::vector<std::uint64_t> batchFaces,batchPoints,faceWorkspace;
+        std::vector<double> pointWorkspace;
         for(std::uint64_t batch=0;batch<batches;++batch) {
             Check(cancel);Bounds bounds=EmptyBounds();std::array<std::uint64_t,2> range{UINT64_MAX,0};
             const auto end=std::min(count,(batch+1)*page);
+            batchFaces.clear();
             for(auto spatial=batch*page;spatial<end;++spatial) {
                 if(!(spatial%4096))Check(cancel);
                 const auto face=result->m_order.GetFace(static_cast<std::size_t>(spatial));
                 range[0]=std::min(range[0],face);range[1]=std::max(range[1],face);
-                std::array<std::uint64_t,3> triangle{};
-                MeshPayloadBuilder::CopyValues(faces,static_cast<std::size_t>(face)*3,3,triangle.data());
-                for(unsigned corner=0;corner<3;++corner) {
-                    std::array<double,3> position{};
-                    MeshPayloadBuilder::CopyValues(points,static_cast<std::size_t>(triangle[corner])*3,3,position.data());
+                batchFaces.push_back(face);
+            }
+            // 面索引先排序去重再按连续跨度批量读取；包围盒只依赖集合，结果与逐点读取逐位一致。
+            std::sort(batchFaces.begin(),batchFaces.end());
+            batchFaces.erase(std::unique(batchFaces.begin(),batchFaces.end()),batchFaces.end());
+            batchPoints.clear();batchPoints.reserve(batchFaces.size()*3);
+            ForEachRecordRun(faces,batchFaces,3,cancel,faceWorkspace,
+                [&](std::uint64_t,const std::uint64_t* triangle){
+                    batchPoints.push_back(triangle[0]);batchPoints.push_back(triangle[1]);batchPoints.push_back(triangle[2]);
+                });
+            std::sort(batchPoints.begin(),batchPoints.end());
+            batchPoints.erase(std::unique(batchPoints.begin(),batchPoints.end()),batchPoints.end());
+            std::size_t visited=0;
+            ForEachRecordRun(points,batchPoints,3,cancel,pointWorkspace,
+                [&](std::uint64_t,const double* position){
+                    if(!(visited++%4096))Check(cancel);
                     for(unsigned axis=0;axis<3;++axis) {
                         const double value=position[axis];
                         bounds[2*axis]=std::min(bounds[2*axis],value);
                         bounds[2*axis+1]=std::max(bounds[2*axis+1],value);
                     }
-                }
-            }
+                });
             result->m_bounds.push_back(bounds);
             result->m_ranges.push_back(range);
         }
@@ -143,25 +157,39 @@ public:
         const auto count=selected.size();
         const auto& faces=m_mesh->GetTriangleIndices();const auto& points=m_mesh->GetPointValues();
         // 只保存当前显示页拓扑，坐标和连接复用同一页，避免再次随机读取正式面数组。
+        // 面记录按全局面号升序批量读取，再按本页空间顺序回填，拓扑逐位不变。
+        std::vector<std::pair<std::uint64_t,std::size_t>> faceOrder;
+        faceOrder.reserve(count);
+        std::vector<std::uint64_t> sortedFaces;sortedFaces.reserve(count);
+        for(std::size_t face=0;face<count;++face)faceOrder.emplace_back(selected[face],face);
+        std::sort(faceOrder.begin(),faceOrder.end());
+        for(const auto& item:faceOrder)sortedFaces.push_back(item.first);
         std::vector<std::uint64_t> topology(count*3);
-        std::size_t visited=0;
-        for(const auto face:selected) {
-            if(!(visited%4096))Check(cancel);
-            MeshPayloadBuilder::CopyValues(faces,static_cast<std::size_t>(face)*3,3,topology.data()+visited*3);
-            ++visited;
-        }
+        std::vector<std::uint64_t> faceWorkspace;
+        std::size_t faceCursor=0;
+        ForEachRecordRun(faces,sortedFaces,3,cancel,faceWorkspace,
+            [&](std::uint64_t face,const std::uint64_t* triangle){
+                while(faceCursor<faceOrder.size()&&faceOrder[faceCursor].first==face) {
+                    const auto position=faceOrder[faceCursor].second;
+                    topology[position*3]=triangle[0];topology[position*3+1]=triangle[1];topology[position*3+2]=triangle[2];
+                    ++faceCursor;
+                }
+            });
+        if(faceCursor!=faceOrder.size())throw std::runtime_error("Display face record is outside the spatial page.");
         auto globals=topology;
         std::sort(globals.begin(),globals.end());globals.erase(std::unique(globals.begin(),globals.end()),globals.end());
         vtkNew<vtkDoubleArray> coordinates;coordinates->SetNumberOfComponents(3);coordinates->SetNumberOfTuples(static_cast<vtkIdType>(globals.size()));
         vtkNew<vtkIdTypeArray> globalPoints;globalPoints->SetName(pointIds);globalPoints->SetNumberOfValues(static_cast<vtkIdType>(globals.size()));
-        for(std::size_t i=0;i<globals.size();++i) {
-            if(!(i%4096))Check(cancel);
-            if(globals[i]>static_cast<std::uint64_t>(std::numeric_limits<vtkIdType>::max()))throw std::length_error("Display point identity overflows VTK id.");
-            const auto base=static_cast<std::size_t>(3*globals[i]);double position[3]{};
-            MeshPayloadBuilder::CopyValues(points,base,3,position);
-            coordinates->SetTypedTuple(static_cast<vtkIdType>(i),position);
-            globalPoints->SetValue(static_cast<vtkIdType>(i),static_cast<vtkIdType>(globals[i]));
-        }
+        std::vector<double> pointWorkspace;
+        std::size_t pointIndex=0;
+        ForEachRecordRun(points,globals,3,cancel,pointWorkspace,
+            [&](std::uint64_t id,const double* position){
+                if(!(pointIndex%4096))Check(cancel);
+                if(id>static_cast<std::uint64_t>(std::numeric_limits<vtkIdType>::max()))throw std::length_error("Display point identity overflows VTK id.");
+                coordinates->SetTypedTuple(static_cast<vtkIdType>(pointIndex),position);
+                globalPoints->SetValue(static_cast<vtkIdType>(pointIndex),static_cast<vtkIdType>(id));
+                ++pointIndex;
+            });
         vtkNew<vtkIntArray> offsets,connectivity;
         offsets->SetNumberOfValues(static_cast<vtkIdType>(count+1));connectivity->SetNumberOfValues(static_cast<vtkIdType>(count*3));
         vtkNew<vtkIdTypeArray> globalFaces;globalFaces->SetName(faceIds);globalFaces->SetNumberOfValues(static_cast<vtkIdType>(count));
@@ -187,6 +215,31 @@ private:
     struct Node final {Bounds bounds;std::uint64_t firstFace=0,lastFace=0,left=0,right=0,batch=UINT64_MAX;};
     explicit SpatialMeshSource(std::shared_ptr<const SurfaceMeshPayload> mesh,std::size_t page):m_mesh(std::move(mesh)),m_page(page){}
     static void Check(const Cancel& cancel){if(cancel&&cancel())throw std::runtime_error("Display preparation cancelled.");}
+    // 批内记录按全局编号升序合并为连续跨度后一次读入可复用工作区；单次跨度上限
+    // 保持临时缓冲有界。ids 必须升序且唯一，emit(id,values) 的 values 仅在回调内有效。
+    static constexpr std::size_t gatherRecords=32768;
+    template<class Value,class Emit>
+    static void ForEachRecordRun(const MeshReadArray<Value>& source,const std::vector<std::uint64_t>& ids,
+        std::size_t width,const Cancel& cancel,std::vector<Value>& buffer,Emit&& emit)
+    {
+        const auto count=ids.size();
+        for(std::size_t begin=0;begin<count;) {
+            Check(cancel);
+            std::size_t end=begin+1;
+            while(end<count&&end-begin<gatherRecords&&ids[end]==ids[end-1]+1)++end;
+            const auto length=end-begin;
+            if(!width||ids[begin]>static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())/width)
+                throw std::length_error("Display record span overflows the mesh range.");
+            const auto offset=static_cast<std::size_t>(ids[begin])*width;
+            if(length>std::numeric_limits<std::size_t>::max()/width
+                ||length*width>std::numeric_limits<std::size_t>::max()-offset)
+                throw std::length_error("Display record span overflows the mesh range.");
+            buffer.resize(length*width);
+            MeshPayloadBuilder::CopyValues(source,offset,length*width,buffer.data());
+            for(std::size_t i=0;i<length;++i)emit(ids[begin+i],buffer.data()+i*width);
+            begin=end;
+        }
+    }
     static Bounds EmptyBounds(){const auto inf=std::numeric_limits<double>::infinity();return {inf,-inf,inf,-inf,inf,-inf};}
     static void Include(Bounds& target,const Bounds& value){for(unsigned a=0;a<3;++a){target[a*2]=std::min(target[a*2],value[a*2]);target[a*2+1]=std::max(target[a*2+1],value[a*2+1]);}}
     std::uint64_t BuildNode(DataArray<std::uint64_t>& order,std::size_t begin,std::size_t end,const Cancel& cancel)

@@ -94,12 +94,49 @@ void CheckPendingNotificationReentry()
     Require(cache->Get({0}).mesh!=nullptr&&cache->GetCounters().batchesRead==1,
         "reentry neither resubmits nor loses the prepared page");
 }
+// 多批次并发推进：3 个读取线程同时消费同一队列，批次内容与串行约定逐位一致。
+void CheckConcurrentDisplayWorkers()
+{
+    const auto queue=std::make_shared<FeatureInternal::ReadTaskQueue>();
+    constexpr unsigned batches=6;
+    const auto source=Build(0,batches);
+    auto cache=std::make_shared<Cache>(source,queue,batches);
+    for(std::uint64_t batch=0;batch<batches;++batch)
+        Require(cache->Get({batch}).isPending,"concurrent fixture admits every batch");
+    const auto drain=[queue] {
+        for(;;) {
+            std::optional<FeatureInternal::ReadTaskQueue::Job> job;
+            {const std::lock_guard<std::mutex> lock(queue->mutex);job=queue->TakeLocked();}
+            if(!job)break;
+            job->task([token=job->cancelled]{return token->load();});
+            {const std::lock_guard<std::mutex> lock(queue->mutex);queue->FinishLocked();}
+        }
+    };
+    {
+        std::vector<std::thread> workers;
+        for(unsigned worker=0;worker<3;++worker)workers.emplace_back(drain);
+        for(auto& worker:workers)worker.join();
+    }
+    Require(cache->GetCounters().batchesRead==batches,"concurrent workers decode each batch exactly once");
+    for(std::uint64_t batch=0;batch<batches;++batch) {
+        const auto read=cache->Get({batch});
+        Require(read.mesh&&read.mesh->GetNumberOfCells()==static_cast<vtkIdType>(Source::facesPerBatch),
+            "concurrent workers publish complete bounded batches");
+        auto* faceIds=vtkIdTypeArray::SafeDownCast(read.mesh->GetCellData()->GetArray(Source::faceIds));
+        Require(faceIds&&faceIds->GetNumberOfValues()==static_cast<vtkIdType>(Source::facesPerBatch),
+            "concurrent batches keep formal face identities");
+        for(vtkIdType i=0;i<faceIds->GetNumberOfValues();++i)
+            Require(faceIds->GetValue(i)==static_cast<vtkIdType>(batch*Source::facesPerBatch+i),
+                "concurrent batch face order matches the serial contract");
+    }
+}
 }
 static int Run(int argc, char** argv)
 {
     try {
         if(argc==2&&std::string(argv[1])=="pending-reentry") {CheckPendingNotificationReentry();return 0;}
         CheckPendingNotificationReentry();
+        CheckConcurrentDisplayWorkers();
         CheckSoftCacheProgress();
         const auto queue=std::make_shared<FeatureInternal::ReadTaskQueue>();
         const auto source=Build();auto cache=std::make_shared<Cache>(source,queue);

@@ -1171,6 +1171,7 @@ int GapDisplaySuite::GetFailCount() const
     // 掩膜结果已采用边界不确定契约；原有“等同最小值填充”的循环不再是正确预期。
     // 以独立整数几何覆盖有效域、边界、统计和显示，All 与路径回归共同执行。
     failureCount += GetGapMaskGeometryFailCount();
+    failureCount += GetGapCancellationTerminalFailCount();
     return failureCount;
 }
 
@@ -1511,6 +1512,130 @@ bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image)
     return admission.status != GapAdmissionStatus::Accepted && control->rejectedViews == 1
         && control->workAvailable.load() == wakes && completions == 0 && detached;
 }
+}
+
+// DEF-3H-08 方案 A：取消终态由内部诊断标记，公开结果枚举保持兼容；
+// ClearComplete 不得覆盖 ExitView 已写入的终态消息；非取消失败不得误标取消。
+int GetGapCancellationTerminalFailCount()
+{
+    int failures = 0;
+    const auto expect = [&](const bool value, const char* message) {
+        if (!value) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+        return value;
+    };
+    const auto makeImage = [] {
+        auto image = vtkSmartPointer<vtkImageData>::New();
+        image->SetDimensions(48, 48, 48);
+        image->SetSpacing(1, 1, 1);
+        image->AllocateScalars(VTK_FLOAT, 1);
+        auto* values = static_cast<float*>(image->GetScalarPointer());
+        std::fill_n(values, 48 * 48 * 48, 100.0f);
+        values[24 + 48 * (24 + 48 * 24)] = 0.0f;
+        return image;
+    };
+    const auto makeConfig = [] {
+        GapHostConfig config;
+        config.inputViews.viewIds = { "gap-real" };
+        config.defaultStart.targetViews = config.inputViews;
+        config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+        config.defaultStart.surface.absoluteIsoValue = 50;
+        config.defaultStart.surface.backgroundMean = 0;
+        config.defaultStart.surface.materialMean = 100;
+        config.keys.switchOverlay.keyCode = 'j';
+        config.keys.exit.keySym = "Escape";
+        return config;
+    };
+    {
+        const auto config = makeConfig();
+        auto data = std::make_shared<TestDataPort>();
+        const auto image = makeImage();
+        if (!expect(bool(data->SetPrimaryImage(image)), "cancellation fixture accepts the primary image")) return failures;
+        auto views = std::make_shared<GapRealViews>();
+        auto control = std::make_shared<GapRealControl>();
+        auto feature = std::make_shared<GapHostFeature>(config);
+        HostFeatureContext context;
+        context.data = data;
+        context.views = views;
+        context.host = control;
+        if (!expect(feature->AttachHost(context), "cancellation fixture attaches")) return failures;
+        std::optional<GapHostResult> completion;
+        bool cancelledAtCallback = false;
+        GapHostRequest start;
+        start.action = GapHostAction::Start;
+        start.start = config.defaultStart;
+        const auto admission = feature->SendRequest(std::move(start), [&](GapHostResult result) {
+            cancelledAtCallback = GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal;
+            completion = std::move(result);
+        });
+        GapHostRequest exit;
+        exit.action = GapHostAction::Exit;
+        const auto exitAdmission = feature->SendRequest(std::move(exit));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!completion && std::chrono::steady_clock::now() < deadline) {
+            feature->OnHostTick();
+            control->Drain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(admission.status == GapAdmissionStatus::Accepted
+                && exitAdmission.status == GapAdmissionStatus::Accepted,
+            "cancellation fixture admits Start and Exit");
+        expect(completion && completion->status == GapResultStatus::Failed,
+            "cancelled analysis keeps the legacy Failed result enum for publications compatibility");
+        expect(completion && completion->message == "Gap analysis was cancelled before publication.",
+            "ClearComplete never overwrites the ExitView cancellation terminal message");
+        expect(cancelledAtCallback,
+            "GetHostDiagnostics marks the cancelled terminal inside the completion callback");
+        expect(GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal,
+            "cancelled terminal stays observable after the completion callback");
+        const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!feature->DetachHost() && std::chrono::steady_clock::now() < detachDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        expect(!feature->GetState().isViewActive, "cancelled fixture detaches cleanly");
+    }
+    {
+        // 源在结果发布前变化：终态是 SourceChanged，操作状态不是 Cancelled。
+        const auto config = makeConfig();
+        auto data = std::make_shared<TestDataPort>();
+        const auto image = makeImage();
+        if (!expect(bool(data->SetPrimaryImage(image)), "source-change fixture accepts the primary image")) return failures;
+        auto views = std::make_shared<GapRealViews>();
+        auto control = std::make_shared<GapRealControl>();
+        auto feature = std::make_shared<GapHostFeature>(config);
+        HostFeatureContext context;
+        context.data = data;
+        context.views = views;
+        context.host = control;
+        if (!expect(feature->AttachHost(context), "source-change fixture attaches")) return failures;
+        std::optional<GapHostResult> completion;
+        bool cancelledAtCallback = true;
+        GapHostRequest start;
+        start.action = GapHostAction::Start;
+        start.start = config.defaultStart;
+        const auto admission = feature->SendRequest(std::move(start), [&](GapHostResult result) {
+            cancelledAtCallback = GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal;
+            completion = std::move(result);
+        });
+        const auto replacement = makeImage();
+        if (!expect(bool(data->SetPrimaryImage(replacement)), "source-change fixture replaces the primary image"))
+            return failures;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!completion && std::chrono::steady_clock::now() < deadline) {
+            feature->OnHostTick();
+            control->Drain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(admission.status == GapAdmissionStatus::Accepted,
+            "source-change fixture admits the analysis");
+        expect(completion && completion->status == GapResultStatus::SourceChanged,
+            "source change before publication publishes SourceChanged");
+        expect(!cancelledAtCallback && !GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal,
+            "a non-cancelled failure is never reported as cancelled");
+        const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!feature->DetachHost() && std::chrono::steady_clock::now() < detachDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::cout << (failures == 0 ? "PASS" : "FAIL") << " GapDisplay.CancellationTerminal\n";
+    return failures;
 }
 
 // 输入规格来自 integration-20261011/host/consumer-real-input.json；只验证真实小样本公共请求链。

@@ -873,7 +873,8 @@ GapInternal::HostDiagnostics GapHostFeature::Impl::GetDiagnostics() const
 {
     if (!m_isAttached || !m_service || !GetOwnerThread()) return {};
     const auto display = m_service->GetDisplayLoadState();
-    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue(), m_isClosing, m_host};
+    return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue(), m_isClosing, m_host,
+        m_operation.status == HostInternal::FeatureRunStatus::Cancelled};
 }
 
 std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const
@@ -1409,8 +1410,16 @@ bool GapHostFeature::Impl::ClearComplete()
     const auto item = std::move(m_completeItem);
     {
         const std::lock_guard<std::mutex> lock(item->mutex);
-        if (!item->isSent) item->result = BuildHostResult(
-            m_state, GapResultStatus::Failed, "Gap completion was cancelled before presentation.");
+        // 已由 ExitView/SetFailedResult 写入的终态不可被兜底文案覆盖。
+        if (!item->isSent && !item->result) {
+            // 无预设结果的取消兜底：把操作状态收敛为取消终态，供记录层映射。
+            if (m_isRequestPending) {
+                m_operation.status = HostInternal::FeatureRunStatus::Cancelled;
+                ++m_operation.stateRevision;
+            }
+            item->result = BuildHostResult(
+                m_state, GapResultStatus::Failed, "Gap completion was cancelled before presentation.");
+        }
     }
     (void)QueueComplete(item);
     return true;

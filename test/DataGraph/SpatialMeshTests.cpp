@@ -3,6 +3,7 @@
 #include <iostream>
 #include <exception>
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include <chrono>
 #include <Psapi.h>
@@ -71,6 +72,129 @@ void CheckPagedMeshCache()
     Require(std::all_of(seen.begin(),seen.end(),[](bool value){return value;})
         &&cache->GetCounters().facesRead==faces,"file-backed cache lost formal faces at a page boundary");
 }
+// 非连续/大跨度索引下的批量 gather：每批顶点/面编号、坐标、范围与包围盒
+// 必须与逐面/逐点读取逐位一致；越界与取消保持原语义；并发读取结果一致。
+void CheckBatchGather()
+{
+    Require(Source::facesPerBatch==65536,"display page size keeps the approved 65536 faces");
+    constexpr std::size_t page=Source::facesPerBatch;
+    const std::size_t facesCount=2*page+37;
+    // layout 0：紧凑索引（长连续跨度）；layout 1：隔点索引（全部单点跨度）。
+    for(const unsigned layout:{0u,1u}) {
+        const std::size_t pointCount=layout==0?facesCount*3:facesCount*6+8;
+        const auto pointOf=[layout](std::size_t face,unsigned corner)->std::size_t {
+            const auto compact=face*3+corner;
+            return layout==0?compact:compact*2;
+        };
+        const auto coordinate=[](std::size_t point,unsigned axis)->double {
+            if(axis==0)return double(point%97)*0.5;
+            if(axis==1)return double(point/97)*0.25;
+            return -double(point%13);
+        };
+        ResultArrayScope storage;
+        DataArray<double> vertices(pointCount*3);
+        DataArray<std::uint64_t> faces(facesCount*3);
+        for(std::size_t point=0;point<pointCount;++point)
+            for(unsigned axis=0;axis<3;++axis)vertices[point*3+axis]=coordinate(point,axis);
+        for(std::size_t face=0;face<facesCount;++face)
+            for(unsigned corner=0;corner<3;++corner)faces[face*3+corner]=pointOf(face,corner);
+        auto mesh=std::make_shared<const SurfaceMeshPayload>(std::move(vertices),std::move(faces));
+        storage.Finish();
+        const auto source=Source::Build(mesh);
+        Require(source->GetBatchCount()==3,"batch directory covers every display page");
+        std::vector<bool> seen(facesCount,false);
+        for(std::uint64_t batch=0;batch<source->GetBatchCount();++batch) {
+            const auto chunk=source->Read(batch);
+            auto* faceIds=vtkIdTypeArray::SafeDownCast(chunk.mesh->GetCellData()->GetArray(Source::faceIds));
+            auto* pointIds=vtkIdTypeArray::SafeDownCast(chunk.mesh->GetPointData()->GetArray(Source::pointIds));
+            Require(faceIds&&pointIds&&faceIds->GetNumberOfValues()>0,"batch gather keeps formal identities");
+            Require(chunk.sourceFacesRead==static_cast<std::uint64_t>(faceIds->GetNumberOfValues())
+                &&chunk.sourcePointsRead==static_cast<std::uint64_t>(pointIds->GetNumberOfValues())
+                &&chunk.mesh->GetNumberOfPoints()==pointIds->GetNumberOfValues(),
+                "batch gather reports exact read counts");
+            std::array<double,6> bounds{std::numeric_limits<double>::infinity(),-std::numeric_limits<double>::infinity(),
+                std::numeric_limits<double>::infinity(),-std::numeric_limits<double>::infinity(),
+                std::numeric_limits<double>::infinity(),-std::numeric_limits<double>::infinity()};
+            for(vtkIdType i=0;i<faceIds->GetNumberOfValues();++i) {
+                const auto face=static_cast<std::size_t>(faceIds->GetValue(i));
+                Require(face<facesCount&&!seen[face],"batch gather keeps unique formal face identity");
+                seen[face]=true;
+                vtkIdType cornerCount=0;const vtkIdType* corners=nullptr;
+                chunk.mesh->GetPolys()->GetCellAtId(i,cornerCount,corners);
+                Require(cornerCount==3,"batch gather keeps triangles");
+                for(unsigned corner=0;corner<3;++corner) {
+                    const auto local=corners[corner];
+                    Require(local>=0&&local<pointIds->GetNumberOfValues(),"batch gather keeps local connectivity bounds");
+                    const auto point=static_cast<std::size_t>(pointIds->GetValue(local));
+                    Require(point==pointOf(face,corner),"batch gather restores exact formal corner identity");
+                    double position[3]{};
+                    chunk.mesh->GetPoint(local,position);
+                    for(unsigned axis=0;axis<3;++axis) {
+                        Require(position[axis]==coordinate(point,axis),"batch gather restores exact formal coordinates");
+                        bounds[2*axis]=std::min(bounds[2*axis],position[axis]);
+                        bounds[2*axis+1]=std::max(bounds[2*axis+1],position[axis]);
+                    }
+                }
+            }
+            for(unsigned axis=0;axis<3;++axis)
+                Require(source->GetBatchBounds(batch)[2*axis]==bounds[2*axis]
+                    &&source->GetBatchBounds(batch)[2*axis+1]==bounds[2*axis+1],
+                    "batch bounds equal an independent scan over the same faces");
+        }
+        Require(std::all_of(seen.begin(),seen.end(),[](bool value){return value;}),
+            "batch gather publishes every formal face exactly once");
+        bool outOfRange=false;
+        try{source->Read(source->GetBatchCount());}catch(const std::out_of_range&){outOfRange=true;}
+        Require(outOfRange,"out-of-range display batch is rejected before reading");
+        Require(source->Read(0,{},0,0).sourceFacesRead==0
+            &&source->Read(0,{},0,0).mesh->GetNumberOfCells()==0,
+            "empty display range reads no topology");
+        unsigned calls=0;bool cancelled=false;
+        try{source->Read(0,[&]{return ++calls>11;});}catch(const std::runtime_error&){cancelled=true;}
+        Require(cancelled&&calls>11,"large batch gather keeps cancellation checkpoints");
+        // 3 个读线程并发解码；结果与串行逐批读取逐字节一致（含坐标位型）。
+        const auto gather=[&](std::uint64_t batch) {
+            const auto chunk=source->Read(batch);
+            auto* faceIds=vtkIdTypeArray::SafeDownCast(chunk.mesh->GetCellData()->GetArray(Source::faceIds));
+            auto* pointIds=vtkIdTypeArray::SafeDownCast(chunk.mesh->GetPointData()->GetArray(Source::pointIds));
+            std::vector<std::uint64_t> values{chunk.sourceFacesRead,chunk.sourcePointsRead,chunk.firstFace};
+            for(vtkIdType i=0;i<faceIds->GetNumberOfValues();++i)values.push_back(static_cast<std::uint64_t>(faceIds->GetValue(i)));
+            values.push_back(std::numeric_limits<std::uint64_t>::max());
+            for(vtkIdType i=0;i<pointIds->GetNumberOfValues();++i)values.push_back(static_cast<std::uint64_t>(pointIds->GetValue(i)));
+            for(vtkIdType i=0;i<chunk.mesh->GetNumberOfPoints();++i) {
+                double position[3]{};chunk.mesh->GetPoint(i,position);
+                for(unsigned axis=0;axis<3;++axis) {
+                    std::uint64_t bits=0;std::memcpy(&bits,&position[axis],sizeof(bits));values.push_back(bits);
+                }
+            }
+            return values;
+        };
+        std::vector<std::vector<std::uint64_t>> serial;
+        for(std::uint64_t batch=0;batch<source->GetBatchCount();++batch)serial.push_back(gather(batch));
+        std::vector<std::vector<std::uint64_t>> parallel(source->GetBatchCount());
+        std::vector<std::exception_ptr> failures(3);
+        const auto run=[&](unsigned worker,std::vector<std::vector<std::uint64_t>>& output) {
+            try{for(std::uint64_t batch=worker;batch<source->GetBatchCount();batch+=3)output[batch]=gather(batch);}
+            catch(...){failures[worker]=std::current_exception();}
+        };
+        {
+            std::vector<std::thread> workers;
+            for(unsigned worker=0;worker<3;++worker)workers.emplace_back(run,worker,std::ref(parallel));
+            for(auto& worker:workers)worker.join();
+        }
+        for(const auto& failure:failures)if(failure)std::rethrow_exception(failure);
+        Require(parallel==serial,"concurrent batch gathers match serial decoding bit for bit");
+        for(std::uint64_t batch=0;batch<source->GetBatchCount();++batch) {
+            std::array<std::vector<std::uint64_t>,3> sameBatch;
+            std::vector<std::thread> workers;
+            for(unsigned worker=0;worker<3;++worker)
+                workers.emplace_back([&sameBatch,&gather,batch,worker]{sameBatch[worker]=gather(batch);});
+            for(auto& worker:workers)worker.join();
+            Require(sameBatch[0]==serial[batch]&&sameBatch[1]==serial[batch]&&sameBatch[2]==serial[batch],
+                "simultaneous reads of one batch stay deterministic");
+        }
+    }
+}
 }
 // 显式大规模存储/访问验证；不把合成几何冒充供应商检测或真实 CT 全链验证。
 int CheckLargeAccess(std::uint64_t count)
@@ -113,6 +237,7 @@ int main(int argc,char** argv)
         if(argc==3&&std::string(argv[1])=="--large-points")return CheckLargeAccess(std::stoull(argv[2]));
         if(argc!=1)throw std::invalid_argument("use --large-points <count> for explicit large-result validation");
         CheckPagedMeshCache();
+        CheckBatchGather();
         Require(FeatureInternal::SpatialFaceOrder::GetUses32BitForCount(0)
             &&FeatureInternal::SpatialFaceOrder::GetUses32BitForCount(std::uint64_t{UINT32_MAX}+1)
             &&!FeatureInternal::SpatialFaceOrder::GetUses32BitForCount(std::uint64_t{UINT32_MAX}+2),"index width changes only when an actual face ID exceeds 32 bits");
@@ -191,9 +316,12 @@ int main(int argc,char** argv)
         cache->SetDecoration({});cache->Get(key);
         {const std::lock_guard<std::mutex> lock(queue->mutex);queue->CancelLocked();}
         Require(cache->Get(key).isPending&&Drain(queue)&&cache->Get(key).mesh,"abandoned queued read can be requested again");
-        cache->Clear();for(std::uint64_t i=0;i<16;++i){const auto read=cache->Get({i});Require(i<8?read.isPending:(!read.isPending&&read.isThrottled),"backpressure is distinct from an admitted pending read");}
+        cache->Clear();
+        const auto inFlightLimit=FeatureInternal::ReadTaskQueue::maxInFlight;
+        Require(inFlightLimit==16,"display read queue keeps the approved in-flight bound");
+        for(std::uint64_t i=0;i<inFlightLimit+1;++i){const auto read=cache->Get({i});Require(i<inFlightLimit?read.isPending:(!read.isPending&&read.isThrottled),"backpressure is distinct from an admitted pending read");}
         unsigned inFlight=0;while(Drain(queue))++inFlight;
-        Require(inFlight==8&&cache->GetCounters().entries<=16,"in-flight decoding queue and decoded directory are bounded");
+        Require(inFlight==inFlightLimit&&cache->GetCounters().entries<=inFlightLimit,"in-flight decoding queue and decoded directory are bounded");
         cache->Get({30});cache->Clear();const auto before=cache->GetCounters().batchesRead;
         while(Drain(queue)){}
         Require(cache->GetCounters().batchesRead==before,"expired display request cannot republish old geometry");

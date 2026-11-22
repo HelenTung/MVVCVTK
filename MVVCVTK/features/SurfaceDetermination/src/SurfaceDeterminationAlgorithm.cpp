@@ -1310,6 +1310,17 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
         if (score(left) != score(right)) return score(left) > score(right);
         return components[left].minimumPointId < components[right].minimumPointId;
     };
+    // Largest 的主键是三角形数（最大连通面片的面积代理），体积只作次键：
+    // 开放截断主体没有可信体积，不能因此让闭合小碎片胜出。
+    const auto largestScore = [&components](const std::size_t index) {
+        const MeshComponent& component = components[index];
+        return std::make_pair(static_cast<std::uint64_t>(component.triangles.size()),
+                              component.estimatedVoxelCount);
+    };
+    const auto largestOrder = [&components, &largestScore](const std::size_t left,const std::size_t right) {
+        if (largestScore(left) != largestScore(right)) return largestScore(left) > largestScore(right);
+        return components[left].minimumPointId < components[right].minimumPointId;
+    };
     std::optional<std::size_t> best;
     double bestDistance = 0;
     bool distanceKnown = false;
@@ -1325,8 +1336,8 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
         }
         if (!best) { best = index; continue; }
         if (params.componentSelection == SurfaceComponentSelection::Largest) {
-            // 与原 sort 的首项比较器相同；只输出一项时不存储、排序其余候选。
-            if (stableOrder(index,*best)) best=index;
+            // 只输出一项时不存储、排序其余候选；开放大组件按面数胜过闭合小碎片。
+            if (largestOrder(index,*best)) best=index;
             continue;
         }
         // 仅一个候选时无需计算距离；存在竞争时，每件组件至多扫描一次。
@@ -1881,7 +1892,6 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
     }
     double validArea = 0.0;
     double totalArea = 0.0;
-    bool hasCompleteSupport = !triangles.empty();
     // 无体积输出的对象不再累加体积；面积、质量判定和有效体积的顺序保持原样。
     const bool calculateVolume = topology.nonManifoldEdgeCount == 0 && !isTruncated &&
         topology.boundaryEdgeCount == 0 && topology.isOrientationValid && topology.degenerateTriangleCount == 0;
@@ -1893,7 +1903,9 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
         const auto edgeB = Subtract(records[ids[2]].positionModel, records[ids[0]].positionModel);
         const double doubleArea=GetLength(Cross(edgeA,edgeB));
         const double area = 0.5 * doubleArea;
-        if(calculateVolume && hasCompleteSupport && std::isfinite(doubleArea)&&doubleArea>geometryEpsilon)
+        // 体积按全体三角形完整累加，不再被“所有顶点通过质量检查”的前缀门控截断；
+        // 有效性仍由 GetVolumeValidity 的拓扑与质量条件统一判定。
+        if(calculateVolume && std::isfinite(doubleArea)&&doubleArea>geometryEpsilon)
             topology.signedVolume+=Dot(refinedPoints[ids[0]],Cross(refinedPoints[ids[1]],refinedPoints[ids[2]]))/6.0;
         bool isValid = std::isfinite(area) && area > geometryEpsilon;
         for (const auto id : ids) {
@@ -1901,12 +1913,10 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
             isValid = isValid && classifications[id][0]!=0 && classifications[id][1]==0 && classifications[id][2]==0;
         }
         if (std::isfinite(area)) { totalArea += area; if (isValid) validArea += area; }
-        hasCompleteSupport = hasCompleteSupport && isValid;
         result.triangleValidity[std::size_t(firstTriangle)+triangleIndex++]=isValid ? 1 : 0;
     }
     const bool hasFiniteArea = std::isfinite(totalArea) && std::isfinite(validArea);
     const double validAreaRatio = hasFiniteArea && totalArea > 0.0 ? validArea / totalArea : 0.0;
-    hasCompleteSupport = hasCompleteSupport && hasFiniteArea;
     const bool hasQuality = hasFiniteArea && validAreaRatio >= qualityRatioThreshold;
 
     SurfaceObjectRecord object;
@@ -1930,7 +1940,7 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
         object.areaModelUnit2 = validArea;
     }
     object.volumeValidity = GetVolumeValidity(
-        topology, isTruncated, hasCompleteSupport);
+        topology, isTruncated, hasQuality);
     const auto voxelVolume = GetObjectVoxelVolume(volume, params, records, cancelled);
     if (voxelVolume) object.voxelVolumeModelUnit3 = *voxelVolume;
     if (object.volumeValidity == SurfaceMetricValidity::Valid) {

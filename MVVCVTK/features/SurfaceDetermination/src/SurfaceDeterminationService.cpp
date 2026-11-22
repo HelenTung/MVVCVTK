@@ -17,7 +17,23 @@ SurfaceDeterminationService::SurfaceDeterminationService(std::function<void()> o
 {
     // 所有成员就绪后才启动线程；完成槽位由 Start 在接纳前预留。
     m_activeScope.reserve(128);
-    m_worker = std::thread([this] { WorkerLoop(); });
+    try {
+        m_readWorkers.reserve(readWorkerCount);
+        for (std::size_t worker = 0; worker < readWorkerCount; ++worker)
+            m_readWorkers.emplace_back([this] { ReadWorkerLoop(); });
+        m_worker = std::thread([this] { WorkerLoop(); });
+    }
+    catch (...) {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_isStopping = true;
+            m_reads->StopLocked();
+        }
+        m_workReady.notify_all();
+        if (m_worker.joinable()) m_worker.join();
+        for (auto& worker : m_readWorkers) if (worker.joinable()) worker.join();
+        throw;
+    }
 }
 
 SurfaceDeterminationService::~SurfaceDeterminationService() noexcept
@@ -37,6 +53,7 @@ SurfaceDeterminationService::~SurfaceDeterminationService() noexcept
         }
         m_workReady.notify_all();
         if (m_worker.joinable()) m_worker.join();
+        for (auto& worker : m_readWorkers) if (worker.joinable()) worker.join();
     }
 }
 
@@ -111,7 +128,8 @@ SurfaceAdmissionStatus SurfaceDeterminationService::Start(VtkImageGridSnapshot s
         static_cast<std::uint8_t>(SurfaceDeterminationStage::Preparing),
         std::memory_order_relaxed);
     m_progressRequestId.store(requestId, std::memory_order_release);
-    m_workReady.notify_one();
+    // 读取 worker 与计算 worker 共用同一条件变量；唤醒全部，避免只唤醒读取侧而遗漏新作业。
+    m_workReady.notify_all();
     ++m_executionRevision;
     return SurfaceAdmissionStatus::Accepted;
 }
@@ -228,11 +246,14 @@ bool SurfaceDeterminationService::Stop(
 
     std::unique_lock<std::mutex> lock(m_mutex);
     if (!m_workerExited.wait_until(
-            lock, deadline, [this] { return m_hasExited; })) {
+            lock, deadline, [this] {
+                return m_hasExited && m_readersExited == m_readWorkers.size();
+            })) {
         return false;
     }
     lock.unlock();
     if (m_worker.joinable()) m_worker.join();
+    for (auto& worker : m_readWorkers) if (worker.joinable()) worker.join();
     return true;
 }
 
@@ -275,6 +296,35 @@ void SurfaceDeterminationService::SetProgress(
             std::memory_order_relaxed)) {
     }
     if (current < target || previousStage != static_cast<std::uint8_t>(stage)) ++m_executionRevision;
+}
+
+void SurfaceDeterminationService::ReadWorkerLoop() noexcept
+{
+    // 只读 worker 仅消费显示批次/查询任务；正式计算作业始终由唯一的计算 worker 执行。
+    for (;;) {
+        std::optional<FeatureInternal::ReadTaskQueue::Job> read;
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_workReady.wait(lock, [this] {
+                return m_isStopping || m_reads->GetHasPendingLocked();
+            });
+            if (m_isStopping) break;
+            read = m_reads->TakeLocked();
+        }
+        if (!read) continue;
+        try { read->task([token = read->cancelled] { return token->load(std::memory_order_acquire); }); }
+        catch (...) {}
+        // 读取任务自身持有视图查询的在途票据；先退票再唤醒 owner，owner 可立即重试。
+        read.reset();
+        { const std::lock_guard<std::mutex> lock(m_mutex); m_reads->FinishLocked(); }
+        try { if (m_onWorkAvailable) m_onWorkAvailable(); }
+        catch (...) {}
+    }
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_readersExited;
+    }
+    m_workerExited.notify_all();
 }
 
 void SurfaceDeterminationService::WorkerLoop() noexcept

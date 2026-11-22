@@ -467,7 +467,11 @@ public:
             diag.peakCount = peaks.size();
             diag.groupCount = groups.size();
             diag.reason = groups.size() < 2 ? ImagePeakReason::TooFewPeaks : ImagePeakReason::NoMaterialGroup;
-            message = "Surface material range estimation could not identify two reliable peaks.";
+            // 保留冻结英文前缀供既有文案/诊断匹配；追加峰群数量与可操作提示，不改任何数值。
+            message = "Surface material range estimation could not identify two reliable peaks."
+                " (peaks=" + std::to_string(peaks.size())
+                + ", groups=" + std::to_string(groups.size())
+                + "; set the ISO threshold manually.)";
             return ImagePeakFailure::ThresholdUnreliable;
         }
 

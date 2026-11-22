@@ -20,6 +20,8 @@ struct HostDiagnostics final {
     std::weak_ptr<FeatureInternal::ReadTaskQueue> readQueue;
     bool isClosing = false;
     std::weak_ptr<FeatureHostControl> host;
+    // 取消终态：操作状态已被取消且没有正常结果发布；只用于记录/诊断映射，不改公开结果枚举。
+    bool isCancelledTerminal = false;
 };
 
 HostDiagnostics GetHostDiagnostics(const GapHostFeature& feature);

@@ -2523,6 +2523,47 @@ void TestBusinessInputLifecycle(Checks &checks)
 }
 
 
+// 显示读取 worker 并发消费与 Stop/析构周期：有界退出、无悬空任务、无死锁。
+void TestConcurrentReadWorkersStop(Checks& checks)
+{
+    for(unsigned cycle=0;cycle<3;++cycle) {
+        std::atomic<unsigned> executed{0};
+        {
+            SurfaceDeterminationService service;
+            const auto queue=service.GetReadQueue();
+            constexpr unsigned quickTasks=12;
+            for(unsigned i=0;i<quickTasks;++i)
+                checks.Get(bool(queue->Submit([&executed](const FeatureInternal::ReadTaskQueue::Cancel& cancel){
+                    for(unsigned step=0;step<16&&!cancel();++step)std::this_thread::yield();
+                    ++executed;
+                })),"surface read workers admit concurrent quick tasks");
+            const auto quickDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while(executed.load()<quickTasks&&std::chrono::steady_clock::now()<quickDeadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            checks.Get(executed.load()==quickTasks,"three read workers consume every quick task");
+            // 长任务只由 Stop 的活动票据取消：停止必须按期限完成，之后不再接纳新读取。
+            constexpr unsigned longTasks=24;
+            unsigned admitted=0;
+            for(unsigned i=0;i<longTasks;++i) {
+                const auto token=queue->Submit([](const FeatureInternal::ReadTaskQueue::Cancel& cancel){
+                    const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                    while(!cancel()&&std::chrono::steady_clock::now()<limit)std::this_thread::yield();
+                });
+                if(token)++admitted;
+            }
+            checks.Get(admitted<=FeatureInternal::ReadTaskQueue::maxInFlight,
+                "read queue admission stays bounded under concurrent workers");
+            const auto before=executed.load();
+            checks.Get(service.Stop(std::chrono::steady_clock::now()+std::chrono::seconds(5)),
+                "service stops read workers within the deadline");
+            checks.Get(executed.load()==before,"stopped read workers run no further tasks");
+            checks.Get(!queue->Submit([](const FeatureInternal::ReadTaskQueue::Cancel&){}),
+                "stopped service queue rejects new read work");
+        }
+        checks.Get(executed.load()==12,"service destruction leaves no late read completion");
+    }
+}
+
 } // namespace
 
 int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double iso,
@@ -2588,6 +2629,7 @@ int GetSurfaceLifecycleFailCount()
 {
     Checks checks;
     TestReadQueryRetiresBeforeOwnerWake(checks);
+    TestConcurrentReadWorkersStop(checks);
     TestBusinessInputLifecycle(checks);
     TestAttachAndOwnerThread(checks);
     TestSuccessVisibilityAndClear(checks);

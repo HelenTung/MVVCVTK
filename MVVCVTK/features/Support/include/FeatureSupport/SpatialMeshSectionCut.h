@@ -22,7 +22,7 @@
 namespace FeatureInternal {
 // 切片截线：先把批次裁剪到跨越切面的单元，再交给 vtkCutter。
 // vtkCutter 仍负责生成截线并把正式面 ID 透传到输出单元；这里不替换切割器，
-// 只避免每个切片都对整页 16384 个面做一次隐函数求值。
+// 只避免每个切片都对整页显示面做一次隐函数求值。
 inline vtkSmartPointer<vtkPolyData> CutSpatialMeshBySection(
     vtkPolyData* mesh,const std::array<double,4>& section,
     const std::function<bool()>& cancel={})

@@ -629,6 +629,132 @@ void TestSeedEdgeTableFallbackMatches(Checks& checks)
               << " pagedMs=" << paged.execution.seedMs << std::endl;
 }
 
+// DEF-3H-13：诊断类标志（锐边/材料交界）不应使闭合对象失去体积认证；
+// 体积必须按全体三角形完整累加，面积比例低于 50% 仍为 InsufficientQuality，截断仍为 Truncated。
+void TestDiagnosticFlagVolumeValidity(Checks& checks)
+{
+    constexpr double halfExtent = 10.0;
+    const auto box = BuildSnapshot(
+        { 32, 32, 32 }, { 1, 1, 1 }, { 0, 0, 0 },
+        { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, VTK_FLOAT,
+        [halfExtent](const Point3& point) {
+            const auto distance = std::max({
+                std::abs(point[0] - 15.5),
+                std::abs(point[1] - 15.5),
+                std::abs(point[2] - 15.5) }) - halfExtent;
+            return GetSmoothInside(distance);
+        });
+    const auto result = Build(box, GetParams());
+    checks.Get(result.status == SurfaceResultStatus::Succeeded && result.objects.size() == 1,
+        "closed sharp-edged box produces one object");
+    if (result.objects.empty()) return;
+    const auto& object = result.objects.front();
+    std::size_t sharpCorners = 0;
+    for (const auto& point : result.points)
+        if ((static_cast<std::uint32_t>(point.flags)
+                & static_cast<std::uint32_t>(SurfacePointFlags::SharpCorner)) != 0) ++sharpCorners;
+    checks.Get(sharpCorners > 0, "sharp-edged fixture actually carries SharpCorner diagnostics");
+    checks.Get(object.isClosed && object.isManifold && object.isOrientationValid && !object.isTruncated,
+        "sharp-edged box is closed, manifold, oriented and untruncated");
+    checks.Get(object.validAreaRatio >= 0.5,
+        "sharp-corner diagnostics keep at least half of the measured area valid");
+    checks.Get(object.volumeValidity == SurfaceMetricValidity::Valid
+            && object.volumeMethod == SurfaceVolumeMethod::Signed,
+        "closed box with tolerated diagnostics keeps certified signed volume");
+    double signedSum = 0.0;
+    for (std::size_t triangle = 0; triangle < object.triangleCount; ++triangle) {
+        const auto& a = result.points[result.triangleIndices[(object.firstTriangle + triangle) * 3]].positionModel;
+        const auto& b = result.points[result.triangleIndices[(object.firstTriangle + triangle) * 3 + 1]].positionModel;
+        const auto& c = result.points[result.triangleIndices[(object.firstTriangle + triangle) * 3 + 2]].positionModel;
+        signedSum += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+    }
+    checks.Get(object.volumeModelUnit3
+            && std::abs(*object.volumeModelUnit3 - std::abs(signedSum))
+                <= 1e-9 * std::max(1.0, std::abs(signedSum)),
+        "certified volume accumulates every triangle instead of a flagged prefix");
+    checks.Get(object.voxelVolumeModelUnit3 && object.volumeModelUnit3
+            && std::abs(*object.voxelVolumeModelUnit3 - *object.volumeModelUnit3)
+                <= 0.15 * std::max(*object.volumeModelUnit3, 1e-12),
+        "signed and voxel volumes agree for the untruncated box");
+
+    // 有效面积 < 50% 的闭合对象在当前材料流程中不可构造：非容忍标志要么来自有效域/数据
+    // 边界（同点即置 isTruncated，GetVolumeValidity 先返回 Truncated），要么来自退化三角形
+    // （先返回 NonManifold）；SharpCorner/MaterialJunction 已按本口径放行。因此端到端固定
+    // “≥50% 认证”（上方断言）和“截断优先”（下方断言）两个可观察分支，逐标志拒绝由
+    // ContractTests 表驱动覆盖。
+
+    // 有效域裁切仍优先报告 Truncated，不被面积/体积口径放宽掩盖。
+    const auto croppedBox = BuildSnapshot(
+        { 32, 32, 32 }, { 1, 1, 1 }, { 0, 0, 0 },
+        { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, VTK_FLOAT,
+        [halfExtent](const Point3& point) {
+            const auto distance = std::max({
+                std::abs(point[0] - 15.5),
+                std::abs(point[1] - 15.5),
+                std::abs(point[2] - 15.5) }) - halfExtent;
+            return GetSmoothInside(distance);
+        },
+        [](const Point3& point) { return point[0] <= 15.5; });
+    const auto truncated = Build(croppedBox, GetParams());
+    checks.Get(truncated.status == SurfaceResultStatus::Succeeded && !truncated.objects.empty(),
+        "cropped-validity box produces a surface");
+    if (!truncated.objects.empty()) {
+        const auto& truncatedObject = truncated.objects.front();
+        checks.Get(truncatedObject.isTruncated
+                && truncatedObject.volumeValidity == SurfaceMetricValidity::Truncated
+                && truncatedObject.volumeMethod != SurfaceVolumeMethod::Signed,
+            "truncated box keeps the Truncated volume verdict");
+    }
+}
+
+// DEF-3H-07：Largest 以三角形数为主键，开放截断主体必须胜过闭合小碎片；
+// All 仍按原体积优先键发布，minimumObjectVoxels 仍只过滤闭合组件。
+void TestLargestPrefersOpenMainBody(Checks& checks)
+{
+    constexpr Point3 sphereCenter{ 6.0, 6.0, 6.0 };
+    const auto source = BuildSnapshot(
+        { 32, 32, 32 }, { 1, 1, 1 }, { 0, 0, 0 },
+        { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, VTK_FLOAT,
+        [sphereCenter](const Point3& point) {
+            const double dx = point[0] - sphereCenter[0];
+            const double dy = point[1] - sphereCenter[1];
+            const double dz = point[2] - sphereCenter[2];
+            const auto sphere = std::sqrt(dx * dx + dy * dy + dz * dz) - 3.0;
+            // 厚 2.4 体素的平面片跨越整个体积边界：开放大组件与闭合小球彼此分离。
+            const auto sheet = std::abs(point[2] - 22.5) - 1.2;
+            return GetSmoothInside(std::min(sphere, sheet));
+        });
+    auto allParams = GetParams();
+    allParams.componentSelection = SurfaceComponentSelection::All;
+    const auto all = Build(source, allParams);
+    checks.Get(all.objects.size() >= 2 && all.objects.front().isClosed,
+        "open sheets and closed sphere form separate components");
+    if (all.objects.size() >= 2) {
+        checks.Get(!all.objects[1].isClosed,
+            "All publishes the closed volume-first component before open sheets");
+        checks.Get(all.objects.front().triangleCount < all.objects[1].triangleCount,
+            "open main body has more triangles than the closed fragment");
+        checks.Get(all.objects[1].volumeValidity != SurfaceMetricValidity::Valid,
+            "open sheet is never certified as a closed volume");
+    }
+    auto largestParams = GetParams();
+    largestParams.componentSelection = SurfaceComponentSelection::Largest;
+    const auto largest = Build(source, largestParams);
+    checks.Get(largest.objects.size() == 1, "Largest selects exactly one component");
+    if (!largest.objects.empty() && all.objects.size() >= 2) {
+        checks.Get(!largest.objects[0].isClosed
+                && largest.objects[0].triangleCount == all.objects[1].triangleCount,
+            "Largest keeps the open main body instead of the closed fragment");
+    }
+    // minimumObjectVoxels 只过滤闭合小碎片；开放主体不受该阈值影响。
+    largestParams.minimumObjectVoxels = 1000000;
+    const auto filtered = Build(source, largestParams);
+    checks.Get(filtered.objects.size() == 1 && !filtered.objects[0].isClosed,
+        "minimum object voxels filters only the closed fragment");
+}
+
 } // namespace
 
 int GetSurfaceGeometryFailCount()
@@ -638,6 +764,8 @@ int GetSurfaceGeometryFailCount()
     TestLargeSpherePartialVolume(checks);
     TestCylinderDiameter(checks);
     TestComponentSelection(checks);
+    TestLargestPrefersOpenMainBody(checks);
+    TestDiagnosticFlagVolumeValidity(checks);
     TestRoiAndInvalidGeometry(checks);
     TestDirectionExtentAndDeterminism(checks);
     TestPreparedGeometryPathsAgree(checks);

@@ -186,8 +186,8 @@ public:
         return false;
     }
 private:
-    static constexpr std::size_t adoptBlockLimit=64;
-    static constexpr std::size_t requestLimit=32;
+    static constexpr std::size_t adoptBlockLimit=128;
+    static constexpr std::size_t requestLimit=128;
     // worker 产出的不可变帧；meshes/tickets 只读，UI 在锁外挂接。
     struct Snapshot final {
         std::uint64_t revision=0,styleVersion=0,generation=0;
@@ -342,7 +342,7 @@ private:
     {
         try {
             if(cancel&&cancel())return;
-            // 复用同一 query identity 的已发布快照，累计已就绪页；只对缺页限 32。
+            // 复用同一 query identity 的已发布快照，累计已就绪页；只对缺页限 requestLimit。
             std::shared_ptr<const Snapshot> previous;
             {
                 const std::lock_guard<std::mutex> lock(state->mutex);
