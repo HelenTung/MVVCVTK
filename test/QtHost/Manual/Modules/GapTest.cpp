@@ -52,7 +52,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             start.roiPolicy=GetEnum<GapRoiPolicy>(params,"roiPolicy",{{"InsideOnly",GapRoiPolicy::InsideOnly},{"WholeIfIntersects",GapRoiPolicy::WholeIfIntersects}});
             GapHostRequest request; request.action = action=="Evaluate"?GapHostAction::Evaluate:GapHostAction::Start; request.start = start;
             const QPointer<ModulePanel> owner(panel);
-            const auto admission = feature->SendRequest(std::move(request), [owner, id, requestedSurface,runParameters,params,batchNames,batchCounters](GapHostResult result) {
+            const auto admission = feature->SendRequest(std::move(request), [owner, feature, id, requestedSurface,runParameters,params,batchNames,batchCounters](GapHostResult result) {
                 if (!owner) return;
                 if(result.status==GapResultStatus::Succeeded || result.status==GapResultStatus::SucceededWithDisplayFailure)*runParameters=params;
                 // 每个新结果集一个批次名；同一来源按运行顺序递增。
@@ -73,9 +73,14 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
                 summary["voidTable"] = GetRefText(result.voidTable);
                 summary["resultSet"] = GetRefText(result.resultSet);
                 summary["commitId"] = QString::number(result.commitId);
+                // 取消终态由内部诊断单独标记：公开结果枚举仍是兼容的 Failed，
+                // 但记录必须显示 Cancelled，不能与真正的分析失败混为一谈。
+                const bool isCancelledTerminal = result.status == GapResultStatus::Failed
+                    && GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal;
                 const auto status = result.status == GapResultStatus::Succeeded ? "Succeeded"
                     : result.status == GapResultStatus::SucceededWithDisplayFailure ? "SucceededWithDisplayFailure"
-                    : result.status == GapResultStatus::SourceChanged ? "SourceChanged" : "Failed";
+                    : result.status == GapResultStatus::SourceChanged ? "SourceChanged"
+                    : isCancelledTerminal ? "Cancelled" : "Failed";
                 owner->SetComplete(id, status, summary);
             });
             panel->SetAdmission(id, admission.status == GapAdmissionStatus::Accepted,

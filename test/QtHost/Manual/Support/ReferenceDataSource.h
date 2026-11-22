@@ -12,6 +12,7 @@
 class VtkAppHostSession;
 namespace Manual {
 struct ReadTaskContext;
+struct GapPeakCache;
 struct ReferenceInput {
     DataRevisionRef source;
     DataRevisionRef mesh;
@@ -22,6 +23,7 @@ struct ReferenceInput {
 };
 class ReferenceDataSource final : public HostFeature {
 public:
+    ~ReferenceDataSource() override;
     std::string_view GetFeatureId() const noexcept override { return "manual.reference-input"; }
     bool AttachHost(const HostFeatureContext& context) override;
     bool DetachHost() override;
@@ -38,6 +40,9 @@ public:
     // 在所属线程冻结读取视图；返回的工作只访问不可变数据和线程私有的文件/哈希。
     std::function<QJsonObject(const ReadTaskContext&)> CreateRoiReadTask(
         DataRevisionRef roi, DataRevisionRef source, const QString& maskPath = {});
+    // 孔隙默认阈值：冻结源修订后在后台只读估算双峰；结果按修订和值缓冲缓存。
+    // 工作函数只访问调用时冻结的不可变数据，不访问 Host 或界面。
+    std::function<QJsonObject(const ReadTaskContext&)> CreateGapPeakEstimateTask(DataRevisionRef source);
     QJsonObject ReadImageEvidence(DataRevisionRef source, const QString& maskPath, bool compareScalars);
     std::optional<std::array<float, 2>> ReadGapScalarRange(DataRevisionRef source);
 #ifdef MANUAL_GAP
@@ -58,6 +63,7 @@ private:
     std::shared_ptr<TrustedDataPort> m_data;
     DataRevisionRef m_gapRangeSource;
     std::optional<std::array<float, 2>> m_gapRange;
+    std::shared_ptr<GapPeakCache> m_gapPeakCache;
     FeatureInternal::ResultScopes m_resultScopes;
     std::shared_ptr<FeatureViewDirectory> m_views;
 };

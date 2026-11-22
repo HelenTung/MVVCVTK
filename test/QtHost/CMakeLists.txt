@@ -260,6 +260,39 @@ if(MVVCVTK_BUILD_GAP_ANALYSIS)
     )
     SetTestRuntime(QtHost.GapSmoke mvvcvtk_qt_gap_smoke)
     set_tests_properties(QtHost.GapSmoke PROPERTIES TIMEOUT 45)
+
+    if(TARGET qt_feature_test_support)
+        # 孔隙页受控回归：ROI 契约、动态滚动、异步峰估状态机与取消终态记录映射。
+        add_executable(mvvcvtk_qt_gap_ui_tests QtHostGapUiTests.cpp)
+        set_target_properties(
+            mvvcvtk_qt_gap_ui_tests
+            PROPERTIES
+                OUTPUT_NAME QtHostGapUiTests
+                PROJECT_LABEL QtGapUiTests
+                FOLDER "MVVCVTK/test/Automation"
+        )
+        target_include_directories(mvvcvtk_qt_gap_ui_tests PRIVATE
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/src/Host")
+        target_link_libraries(
+            mvvcvtk_qt_gap_ui_tests
+            PRIVATE
+                qt_feature_test_support
+                mvvcvtk_host_test_internal
+                MVVCVTK::Host
+                MVVCVTK::GapAnalysis
+                Qt5::Core
+                Qt5::Gui
+                Qt5::Widgets
+                Qt5::OpenGL
+                VTK::GUISupportQt
+                ${MVVCVTK_VTK_TARGETS}
+        )
+        SetQtTargetDefaults(mvvcvtk_qt_gap_ui_tests)
+        vtk_module_autoinit(TARGETS mvvcvtk_qt_gap_ui_tests MODULES ${MVVCVTK_QT_VTK_TARGETS})
+        add_test(NAME QtHost.GapUi COMMAND mvvcvtk_qt_gap_ui_tests)
+        SetTestRuntime(QtHost.GapUi mvvcvtk_qt_gap_ui_tests)
+        set_tests_properties(QtHost.GapUi PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+    endif()
 endif()
 
 add_executable(

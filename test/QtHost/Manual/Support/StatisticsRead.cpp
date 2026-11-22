@@ -1,14 +1,20 @@
 // 仓内可信输入适配器把不可变数据投影成有界统计样本，不扩大 Host 或 Gap SDK。
 #include "ReferenceDataSource.h"
+#include "Modules/ModulePanel.h"
 #include "Data/DataPayloads.h"
 #include "App/Services/FeatureViewService.h"
 #include "JsonInput.h"
+#include "Data/Support/ImagePeakEstimator.h"
+#include "Data/Support/ImagePeakParallelDispatch.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <type_traits>
+#include <vector>
 namespace Manual {
 namespace {
 template<class T> double Scalar(const std::uint8_t* bytes){T value;std::memcpy(&value,bytes,sizeof(value));return static_cast<double>(value);}
@@ -24,7 +30,41 @@ double Scalar(const std::uint8_t* bytes,ImageValueType type)
 }
 const RecordColumn* Column(const RecordTablePayload& table,const std::string& name)
 {for(const auto& column:table.GetColumns())if(column.name==name)return &column;return nullptr;}
+// ImagePeakEstimator 只接受函数指针读取标量；按载荷类型选择同一字节序的读取器。
+template<class ScalarType> double ReadPeakScalar(const void* values, const std::size_t index)
+{
+    ScalarType value;
+    std::memcpy(&value, static_cast<const std::uint8_t*>(values) + index * sizeof(ScalarType), sizeof(value));
+    return static_cast<double>(value);
 }
+double (*GetPeakReader(const ImageValueType type))(const void*, std::size_t)
+{
+    switch (type) {
+    case ImageValueType::Int8: return ReadPeakScalar<std::int8_t>;
+    case ImageValueType::UInt8: return ReadPeakScalar<std::uint8_t>;
+    case ImageValueType::Int16: return ReadPeakScalar<std::int16_t>;
+    case ImageValueType::UInt16: return ReadPeakScalar<std::uint16_t>;
+    case ImageValueType::Int32: return ReadPeakScalar<std::int32_t>;
+    case ImageValueType::UInt32: return ReadPeakScalar<std::uint32_t>;
+    case ImageValueType::Int64: return ReadPeakScalar<std::int64_t>;
+    case ImageValueType::UInt64: return ReadPeakScalar<std::uint64_t>;
+    case ImageValueType::Float32: return ReadPeakScalar<float>;
+    case ImageValueType::Float64: return ReadPeakScalar<double>;
+    }
+    return nullptr;
+}
+}
+// 孔隙峰估缓存：修订 + 实际值缓冲同一身份才复用；弱引用保证旧数据释放后不会误命中。
+struct GapPeakCacheEntry final {
+    DataRevisionRef source;
+    std::weak_ptr<const ImageScalarStorage> values;
+    QJsonObject result;
+};
+struct GapPeakCache final {
+    std::mutex mutex;
+    std::vector<GapPeakCacheEntry> entries;
+};
+ReferenceDataSource::~ReferenceDataSource() = default;
 std::optional<std::array<float, 2>> ReferenceDataSource::ReadGapScalarRange(DataRevisionRef source)
 {
     if (!m_data || !GetDataRevisionRefValid(source)) return std::nullopt;
@@ -62,6 +102,71 @@ std::optional<std::array<float, 2>> ReferenceDataSource::ReadGapScalarRange(Data
     }
     if (low <= high) m_gapRange = std::array<float, 2>{low, high};
     return m_gapRange;
+}
+std::function<QJsonObject(const ReadTaskContext&)> ReferenceDataSource::CreateGapPeakEstimateTask(DataRevisionRef source)
+{
+    if (!m_data) throw std::invalid_argument("可信输入适配器尚未挂载");
+    const auto data = m_data->GetData(m_data->GetDataGraph(), source);
+    const auto image = data ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(data->payload) : nullptr;
+    if (!image || !image->GetValid() || image->GetComponentCount() != 1 || !image->GetValues())
+        throw std::invalid_argument("孔隙峰估需要可读的单分量图像");
+    // 只冻结不可变载荷与几何；工作线程不持有适配器或 Host 端口。
+    const auto values = image->GetValues();
+    const auto validity = image->GetValidityMask();
+    const auto valueType = image->GetValueType();
+    const auto dimensions = image->GetGeometry().dimensions;
+    if (!m_gapPeakCache) m_gapPeakCache = std::make_shared<GapPeakCache>();
+    const auto cache = m_gapPeakCache;
+    {
+        const std::lock_guard<std::mutex> lock(cache->mutex);
+        for (const auto& entry : cache->entries) {
+            if (!(entry.source == source)) continue;
+            const auto cachedValues = entry.values.lock();
+            if (!cachedValues || cachedValues != values) continue;
+            auto result = entry.result;
+            result["isCached"] = true;
+            return [result](const ReadTaskContext& context) { context.checkpoint(); return result; };
+        }
+    }
+    return [source, values, validity, valueType, dimensions, cache](const ReadTaskContext& context) {
+        context.checkpoint();
+        QJsonObject result{{"source", GetRefText(source)}, {"isCached", false}};
+        std::optional<ImagePeakEstimate> estimate;
+        std::string message;
+        ImagePeakDiagnostics diagnostics;
+        ImagePeakInput input;
+        input.dimensions = dimensions;
+        input.values = values->data();
+        input.readScalar = GetPeakReader(valueType);
+        input.validity = validity ? validity->data() : nullptr;
+        // 复用与显示自动 ISO 相同的默认峰估参数；并行分派只缩短到达时间，不改变桶值。
+        const auto failure = ImagePeakEstimator::BuildEstimate(input, context.getCancelled,
+            estimate, message, nullptr, 1, GetImagePeakDispatch(),
+            [] { return GetImagePeakThreadLimit(); }, &diagnostics);
+        // 取消/期限：让读取任务以自身终态收口，不把半成品当作单峰结果。
+        context.checkpoint();
+        result["reason"] = QString::fromLatin1(GetImagePeakReasonName(diagnostics.reason));
+        result["message"] = QString::fromStdString(message);
+        result["sampleCount"] = QString::number(diagnostics.validSamples);
+        result["excludedSampleCount"] = QString::number(diagnostics.excludedSamples);
+        if (failure != ImagePeakFailure::None || !estimate) {
+            result["isAvailable"] = false;
+            return result;
+        }
+        result["isAvailable"] = true;
+        result["backgroundMean"] = estimate->backgroundValue;
+        result["materialMean"] = estimate->materialValue;
+        result["isoValue"] = estimate->isoValue;
+        result["separationRatio"] = estimate->separationRatio;
+        {
+            const std::lock_guard<std::mutex> lock(cache->mutex);
+            cache->entries.erase(std::remove_if(cache->entries.begin(), cache->entries.end(),
+                [](const auto& entry) { return entry.values.expired(); }), cache->entries.end());
+            if (cache->entries.size() >= 8) cache->entries.erase(cache->entries.begin());
+            cache->entries.push_back({source, values, result});
+        }
+        return result;
+    };
 }
 std::size_t ReferenceDataSource::GetGraySampleStride(std::size_t total,const std::array<int,3>& dimensions)
 {

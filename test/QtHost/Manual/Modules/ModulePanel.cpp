@@ -320,7 +320,7 @@ void ModulePanel::SetFeedback(const QString& text,const char* tone)
     SetCommandHeight();
 }
 QString ModulePanel::GetFeedback() const { return m_feedbackText; }
-ModulePanel::~ModulePanel(){if(m_colorEditor)m_colorEditor->close();CancelReadTasks();m_readTasks.clear();m_statistics->Cancel();m_grayStatistics->Cancel();delete m_statistics;delete m_grayStatistics;}
+ModulePanel::~ModulePanel(){if(m_colorEditor)m_colorEditor->close();CancelReadTasks();m_readTasks.clear();CancelBackgroundReadTask();m_backgroundTasks.clear();m_statistics->Cancel();m_grayStatistics->Cancel();delete m_statistics;delete m_grayStatistics;}
 void ModulePanel::StartReadTask(std::uint64_t id, QString status,
     std::function<QJsonObject(const ReadTaskContext&)> work, std::function<void()> onSucceeded, ReadTaskConfig config)
 {
@@ -396,6 +396,80 @@ void ModulePanel::StartReadTask(std::uint64_t id, QString status,
     task->timer->start();m_readTasks.emplace(id,std::move(task));setProperty("readTasksBusy",true);
 }
 std::size_t ModulePanel::CancelReadTasks(){std::size_t accepted=0;for(auto& item:m_readTasks){int running=0;if(item.second->phase->compare_exchange_strong(running,1))++accepted;}return accepted;}
+
+void ModulePanel::StartBackgroundReadTask(std::function<QJsonObject(const ReadTaskContext&)> work,
+    BackgroundReadCompletion onFinished, ReadTaskConfig config)
+{
+    if (!work) throw std::invalid_argument("后台读取任务缺少工作函数");
+    using Clock=ReadTask::Clock;
+    if(config.timeout.count()<=0 || config.timeout>std::chrono::duration_cast<std::chrono::milliseconds>(Clock::duration::max())
+        || (config.preparationTime && config.preparationTime->count()<0))throw std::invalid_argument("读取任务需要有效的有限期限");
+    const auto budget=std::chrono::duration_cast<Clock::duration>(config.timeout);
+    const auto now=config.getNow?config.getNow():Clock::now();
+    if(now>Clock::time_point::max()-budget)throw std::invalid_argument("读取任务期限超出时钟范围");
+    const auto deadline=now+budget;
+    // 新任务取代旧任务：先请求取消，旧任务在各自定时器里等到 worker 退出后再回收。
+    for(auto& item:m_backgroundTasks){int running=0;item.second->phase->compare_exchange_strong(running,1);}
+    const auto serial=++m_backgroundSerial;
+    auto task=std::make_unique<ReadTask>();const auto phase=task->phase;const auto timings=task->timings;
+    task->future=std::async(std::launch::async,[work=std::move(work),phase,timings,deadline,getNow=config.getNow] {
+        timings->started=Clock::now();
+        struct FinishTiming {ReadTask::Timings& values;~FinishTiming(){values.finished=Clock::now();}} finish{*timings};
+        ReadTaskContext context;
+        context.getCancelled=[phase,deadline,getNow] {
+            auto state=phase->load();
+            if(state==0 && (getNow?getNow():Clock::now())>=deadline) {
+                int running=0;phase->compare_exchange_strong(running,3);state=phase->load();
+            }
+            return state==1 || state==3;
+        };
+        context.checkpoint=[phase,getCancelled=context.getCancelled] {
+            if(getCancelled()) {if(phase->load()==3)throw ReadTaskExpired{};throw ReadTaskCancelled{};}
+        };
+        context.commit=[phase,checkpoint=context.checkpoint](const std::function<void()>& publish){
+            checkpoint();
+            int running=0;
+            if(!phase->compare_exchange_strong(running,2)){
+                if(running==1)throw ReadTaskCancelled{};
+                if(running==3)throw ReadTaskExpired{};
+                throw std::logic_error("读取任务不能重复提交");
+            }
+            publish();
+        };
+        context.checkpoint();auto result=work(context);
+        context.checkpoint();
+        int running=0;
+        if(!phase->compare_exchange_strong(running,2)) {
+            if(running==1)throw ReadTaskCancelled{};
+            if(running==3)throw ReadTaskExpired{};
+        }
+        return result;
+    });
+    task->timer=new QTimer(this);task->timer->setTimerType(Qt::CoarseTimer);task->timer->setInterval(20);
+    connect(task->timer,&QTimer::timeout,this,[this,serial,onFinished=std::move(onFinished),config] {
+        auto found=m_backgroundTasks.find(serial);if(found==m_backgroundTasks.end())return;
+        auto& task=*found->second;
+        if(task.future.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
+        QJsonObject result;bool succeeded=true;
+        try {result=task.future.get();}
+        catch(const ReadTaskCancelled&){succeeded=false;result={{"message","读取任务已取消"}};}
+        catch(const ReadTaskExpired&){succeeded=false;result={{"message","读取任务已达到配置期限"},{"failureReason","DeadlineExceeded"}};}
+        catch(const std::exception& error){succeeded=false;result={{"message",QString::fromUtf8(error.what())}};}
+        task.timer->stop();task.timer->deleteLater();task.timer=nullptr;m_backgroundTasks.erase(found);
+        if(config.onFinished) config.onFinished();
+        // 已被新任务取代或显式取消：旧代次不再改变页面状态。
+        if(serial!=m_backgroundSerial) return;
+        if(onFinished) onFinished(succeeded,result);
+    });
+    task->timer->start();m_backgroundTasks.emplace(serial,std::move(task));
+}
+void ModulePanel::CancelBackgroundReadTask()
+{
+    if(m_backgroundTasks.empty())return;
+    // 代次先失效：即使工作函数不响应取消，其完成结果也不会回调到页面。
+    ++m_backgroundSerial;
+    for(auto& item:m_backgroundTasks){int running=0;item.second->phase->compare_exchange_strong(running,1);}
+}
 
 void ModulePanel::SelectSceneItem(QTreeWidgetItem* item)
 {

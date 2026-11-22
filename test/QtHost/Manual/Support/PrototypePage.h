@@ -266,6 +266,13 @@ public:
     void SetPanelFeedback(const QString& text, bool error);
     // 截图钩子：把参数区滚动到指定字段，或展开折叠分组。
     void ScrollToField(const QString& fieldId);
+    // 受控测试：按当前控件状态收集参数，并回报本地校验是否拦截。
+    QJsonObject CollectForTest(const QString& action, bool* isValid = nullptr) const;
+    // 受控测试：替换孔隙峰估工作，确定性验证异步状态机；空函数恢复真实估算。
+    void SetGapPeakWorkForTest(std::function<QJsonObject(const ReadTaskContext&)> work);
+    // 受控测试：最近一次 ScrollToField 的字段序列与当前峰估状态。
+    QStringList GetScrollHistoryForTest() const { return m_scrollHistory; }
+    QJsonObject GetGapPeakStateForTest() const;
     void SetGroupExpanded(const QString& title, bool expanded);
     // 截图钩子：按用户输入路径写入字段并走同一提交/分派逻辑。
     bool SetFieldText(const QString& fieldId, const QString& text);
@@ -539,6 +546,24 @@ private:
     QString m_gapThresholdMode = "DataRangeRatio";
     void SyncGapThreshold(const QString& sourceField, bool readback = false);
     void SyncGapThresholdFromSlider(int position);
+    // 孔隙默认阈值：后台双峰估算；手改保护、在途开始等待与切源取消。
+    void RequestGapPeakEstimate();
+    void FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result);
+    void ApplyGapPeakDefaults(const QJsonObject& result);
+    void ResetGapPeakEstimate(bool cancelPendingStart);
+    bool GapThresholdUserEdited() const;
+    bool DeferGapStartUntilPeakEstimate();
+    void ResumeGapStartAfterPeakEstimate();
+    void SetGapEstimateFeedback(const QString& text);
+    DataRevisionRef m_gapPeakSource;
+    quint64 m_gapPeakSerial = 0;
+    bool m_gapPeakRunning = false;
+    bool m_gapPeakCompleted = false;
+    bool m_gapPeakAvailable = false;
+    QString m_gapPeakMessage;
+    bool m_gapStartPendingEstimate = false;
+    std::function<QJsonObject(const ReadTaskContext&)> m_gapPeakWorkOverride;
+    QStringList m_scrollHistory;
     // 孔隙结果目录：正式结果集引用、当前分页偏移与目录总对象数。
     QString m_gapResultRef;
     int m_gapPageOffset = 0;

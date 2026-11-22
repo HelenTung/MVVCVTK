@@ -1,0 +1,791 @@
+// 测试用途：在真实 Host 会话上验证孔隙页 ROI 契约、动态滚动、异步峰估状态机
+// 与取消终态记录映射；全部断言走页面/模块的实际提交链，不放宽既有探针。
+#include "../TestDataPort.h"
+#include "../TestTimer.h"
+#include "../VtkTestDiagnostics.h"
+
+#include "App/PrototypePages.h"
+#include "App/TestSession.h"
+#include "App/TestWorkflow.h"
+#include "Host/GapHostFeature.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Types/HostRequestTypes.h"
+#include "Host/VtkAppHostSession.h"
+#include "Modules/ModuleFactories.h"
+#include "Modules/ModulePanel.h"
+#include "GapHostDiagnostics.h"
+#include "Support/JsonInput.h"
+#include "Support/PrototypePage.h"
+#include "Support/ReferenceDataSource.h"
+#include "Support/TestRecordWriter.h"
+
+#include <QAbstractButton>
+#include <QApplication>
+#include <QCheckBox>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSurfaceFormat>
+#include <QTimer>
+#include <QVTKOpenGLNativeWidget.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <vtkCommand.h>
+#include <vtkImageData.h>
+#include <vtkNew.h>
+#include <vtkRenderWindow.h>
+#include <vtkRenderWindowInteractor.h>
+#include <vtkSmartPointer.h>
+
+namespace {
+
+using namespace Manual;
+
+void Require(const bool value, const char* message)
+{
+    if (!value) throw std::runtime_error(message);
+}
+
+QString RefOf(const std::optional<ImageDescriptor>& input)
+{
+    return input ? GetRefText(input->dataRevision) : QString();
+}
+
+struct ActionLog final {
+    std::atomic<int> startCount{0};
+    std::atomic<int> evaluateCount{0};
+    std::mutex mutex;
+    QJsonObject lastStart;
+    QJsonObject lastEvaluate;
+};
+
+struct PeakGate final {
+    std::mutex mutex;
+    int calls = 0;
+    int releaseCount = 0;
+    bool cancelSeen = false;
+    std::map<int, QJsonObject> results;
+
+    int GetCalls()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return calls;
+    }
+    void SetResult(const int index, QJsonObject result)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        results[index] = std::move(result);
+    }
+    void ReleaseThrough(const int count)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        releaseCount = std::max(releaseCount, count);
+    }
+};
+
+std::function<QJsonObject(const ReadTaskContext&)> MakeGateWork(std::shared_ptr<PeakGate> gate)
+{
+    return [gate](const ReadTaskContext& context) {
+        int index = 0;
+        {
+            const std::lock_guard<std::mutex> lock(gate->mutex);
+            index = gate->calls++;
+        }
+        for (;;) {
+            {
+                const std::lock_guard<std::mutex> lock(gate->mutex);
+                if (gate->releaseCount > index) {
+                    const auto found = gate->results.find(index);
+                    return found != gate->results.end()
+                        ? found->second : QJsonObject{{"isAvailable", false}};
+                }
+            }
+            if (context.getCancelled && context.getCancelled()) {
+                const std::lock_guard<std::mutex> lock(gate->mutex);
+                gate->cancelSeen = true;
+                return QJsonObject{{"isAvailable", false}};
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+    };
+}
+
+QJsonObject PeakResult(const double background, const double material)
+{
+    return {{"isAvailable", true}, {"backgroundMean", background},
+        {"materialMean", material}, {"isoValue", 0.5 * background + 0.5 * material},
+        {"reason", "succeeded"}};
+}
+
+GapHostConfig BuildGapConfig()
+{
+    GapHostConfig config;
+    config.defaultStart.targetViews = GetAllViews();
+    config.inputViews = GetAllViews();
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    return config;
+}
+
+class Fixture final {
+public:
+    Fixture()
+    {
+        HostSessionConfig config;
+        struct ViewSpec final {
+            const char* id;
+            HostRenderViewRole role;
+            HostRenderMode mode;
+        };
+        const std::array<ViewSpec, 4> views{{
+            {"primary-3d", HostRenderViewRole::Primary3D, HostRenderMode::CompositeIsoSurface},
+            {"slice-top-down", HostRenderViewRole::TopDownSlice, HostRenderMode::SliceTopDown},
+            {"slice-front-back", HostRenderViewRole::FrontBackSlice, HostRenderMode::SliceFrontBack},
+            {"slice-left-right", HostRenderViewRole::LeftRightSlice, HostRenderMode::SliceLeftRight}}};
+        for (const auto& spec : views) {
+            HostRenderViewConfig view;
+            view.id = spec.id;
+            view.role = spec.role;
+            view.window.title = spec.id;
+            // 无可见窗口：测试只走宿主事件与 VTK 计时器，不弹原生窗。
+            view.window.width = 32;
+            view.window.height = 32;
+            view.window.posX = -4000;
+            view.window.posY = -4000;
+            view.window.viewInit.viewMode = spec.mode;
+            if (spec.role == HostRenderViewRole::Primary3D) {
+                view.window.viewInit.hasIso = true;
+                view.window.viewInit.isoThreshold = 0.5;
+            }
+            config.renderViews.push_back(std::move(view));
+        }
+        config.sendOwnerTask = [](std::function<void()> task) {
+            if (!task || !QCoreApplication::instance()) return false;
+            QTimer::singleShot(0, QCoreApplication::instance(),
+                [task = std::move(task)]() mutable { task(); });
+            return true;
+        };
+        m_session = std::make_shared<VtkAppHostSession>(std::move(config));
+        Require(m_session->BuildSession(), "Host session builds");
+        for (const auto& endpoint : m_session->GetRenderViewEndpoints())
+            if (endpoint.renderWindow) endpoint.renderWindow->SetOffScreenRendering(1);
+        Require(m_runtime.AdoptSession(m_session), "session is adopted by the test runtime");
+        m_reference = std::make_shared<ReferenceDataSource>();
+        Require(m_runtime.AttachFeature(m_reference), "reference data source attaches");
+        m_gap = std::make_shared<GapHostFeature>(BuildGapConfig());
+        Require(m_runtime.AttachFeature(m_gap), "Gap feature attaches");
+        HostInternal::TimerConfig timer;
+        timer.isTimerEnabled = true;
+        timer.targetView.viewId = "primary-3d";
+        Require(HostInternal::SetSessionTimer(*m_session, timer), "session timer attaches");
+        Require(m_session->Start(), "session starts");
+        Pump(50);
+    }
+    ~Fixture()
+    {
+        if (m_session) {
+            (void)m_session->Stop();
+            for (int attempt = 0; attempt < 500 && !m_session->GetIsStopped(); ++attempt) Pump(10);
+        }
+        (void)m_runtime.Stop();
+    }
+    Fixture(const Fixture&) = delete;
+    Fixture& operator=(const Fixture&) = delete;
+
+    TestContext Context() { return TestContext{m_runtime, m_workflow, m_records}; }
+    std::shared_ptr<GapHostFeature> Gap() const { return m_gap; }
+
+    void Pump(const int milliseconds)
+    {
+        QElapsedTimer clock;
+        clock.start();
+        do {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            if (m_session) {
+                for (const auto& endpoint : m_session->GetRenderViewEndpoints()) {
+                    if (!endpoint.interactor) continue;
+                    int timerId = GetTestTimerId(endpoint.interactor);
+                    if (timerId) endpoint.interactor->InvokeEvent(vtkCommand::TimerEvent, &timerId);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (clock.elapsed() < milliseconds);
+    }
+
+    template <class Predicate>
+    bool WaitUntil(Predicate predicate, const int timeoutMs)
+    {
+        QElapsedTimer clock;
+        clock.start();
+        do {
+            if (predicate()) return true;
+            Pump(10);
+        } while (clock.elapsed() < timeoutMs);
+        return predicate();
+    }
+
+    DataRevisionRef Publish(const std::string& datasetId, std::vector<float> voxels, const int side)
+    {
+        Require(voxels.size() == static_cast<std::size_t>(side) * side * side,
+            "published voxel count matches geometry");
+        const auto before = RefOf(m_session->GetImageDescriptor());
+        HostReloadRequest reload;
+        reload.voxels = std::move(voxels);
+        reload.geometry.dimensions = {side, side, side};
+        reload.geometry.spacing = {1.0, 1.0, 1.0};
+        reload.geometry.origin = {0.0, 0.0, 0.0};
+        reload.metadata.identity.datasetId = datasetId;
+        reload.metadata.source.kind = ImageSourceKind::Memory;
+        reload.metadata.source.uri = "memory://" + datasetId;
+        bool isDone = false;
+        bool isSucceeded = false;
+        const auto admission = m_session->SendRequest(std::move(reload), [&](HostResult result) {
+            isDone = true;
+            isSucceeded = result.isSucceeded && result.errorCode == HostErrorCode::None;
+        });
+        Require(admission.status == HostAdmissionStatus::Accepted, "Reload is admitted");
+        Require(WaitUntil([&] { return isDone; }, 30000), "Reload completes");
+        Require(isSucceeded, "Reload succeeds");
+        Require(WaitUntil([&] { return RefOf(m_session->GetImageDescriptor()) != before; }, 30000),
+            "descriptor follows the new revision");
+        return m_session->GetImageDescriptor()->dataRevision;
+    }
+
+private:
+    std::shared_ptr<VtkAppHostSession> m_session;
+    TestSession m_runtime;
+    TestWorkflow m_workflow;
+    TestRecordWriter m_records;
+    std::shared_ptr<ReferenceDataSource> m_reference;
+    std::shared_ptr<GapHostFeature> m_gap;
+};
+
+// 典型双峰体：10/200 两个峰，另有少量 0/1000 极值被峰估的健壮裁剪丢弃，
+// 因此标量范围是 [0,1000]，而双峰均值应回填 10/200。
+std::vector<float> BimodalVolume(const int side, const float background = 10.0f,
+    const float material = 200.0f)
+{
+    const auto count = static_cast<std::size_t>(side) * side * side;
+    std::vector<float> values(count, material);
+    const std::size_t backgroundCount = count * 3 / 10;
+    for (std::size_t index = 0; index < backgroundCount; ++index) values[index] = background;
+    const std::array<float, 4> specks{0.0f, 0.0f, 1000.0f, 1000.0f};
+    for (std::size_t index = 0; index < specks.size(); ++index) values[count - 1 - index] = specks[index];
+    return values;
+}
+
+void AttachStubActions(ModulePanel* panel, const std::shared_ptr<ActionLog>& log)
+{
+    const auto defaults = GetJson(R"({"isoMode":"DataRangeRatio","dataRangeRatio":0.5,"absoluteIsoValue":null,
+        "backgroundMean":null,"materialMean":null,"filter":false,"minVolumeMM3":0,"parentResult":"",
+        "evaluationRoi":"","detectionRoi":"","roiPolicy":"WholeIfIntersects"})");
+    for (const auto& action : {QStringLiteral("Start"), QStringLiteral("Evaluate")}) {
+        panel->AttachAction(action, defaults,
+            [panel, log, action](std::uint64_t id, const QJsonObject& params) {
+                {
+                    const std::lock_guard<std::mutex> lock(log->mutex);
+                    if (action == QLatin1String("Start")) log->lastStart = params;
+                    else log->lastEvaluate = params;
+                }
+                if (action == QLatin1String("Start")) ++log->startCount;
+                else ++log->evaluateCount;
+                panel->SetComplete(id, "Succeeded", {});
+            }, TestPolicy::Compute, true);
+    }
+}
+
+struct PageRig final {
+    QWidget window;
+    ModulePanel* panel = nullptr;
+    PrototypePage* page = nullptr;
+    std::shared_ptr<ActionLog> log = std::make_shared<ActionLog>();
+
+    PageRig(Fixture& fixture, const bool isShown = true, const QSize& size = QSize(420, 420))
+    {
+        window.setAttribute(Qt::WA_DontShowOnScreen, true);
+        window.resize(size);
+        panel = new ModulePanel(fixture.Context(), "Gap", &window);
+        AttachStubActions(panel, log);
+        page = BuildPrototypePage("gap", panel, &window);
+        page->resize(size);
+        page->move(0, 0);
+        if (isShown) {
+            window.show();
+            page->show();
+            fixture.Pump(80);
+        }
+    }
+    void Show(Fixture& fixture)
+    {
+        window.show();
+        if (page) page->show();
+        fixture.Pump(80);
+    }
+    QJsonObject LastStart()
+    {
+        const std::lock_guard<std::mutex> lock(log->mutex);
+        return log->lastStart;
+    }
+};
+
+int CountRecords(TestRecordWriter& records, const QString& action)
+{
+    int count = 0;
+    for (const auto& value : records.GetRecords()["records"].toArray())
+        if (value.toObject()["module"].toString() == QLatin1String("Gap")
+            && value.toObject()["action"].toString() == action)
+            ++count;
+    return count;
+}
+
+void CheckRoiContracts(Fixture& fixture)
+{
+    const auto revision = fixture.Publish("gap-ui-roi", BimodalVolume(32), 32);
+    (void)revision;
+    PageRig rig(fixture);
+    auto* page = rig.page;
+    auto* panel = rig.panel;
+    Require(page->isVisible(), "gap page is visible for parameter collection");
+    // 手改任一阈值即可立即发送；本用例只验证 ROI 契约，不等待峰估。
+    Require(page->SetFieldText("gap-ratio", "0.5"), "gap ratio is editable");
+
+    // Start：未勾选必须显式清掉面板草稿里遗留的 ROI，不能沿用历史选择。
+    panel->SetParameterPatch("Start", {{"detectionRoi", "stale-detection"}});
+    bool isValid = false;
+    auto params = page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("detectionRoi").toString().isEmpty(),
+        "unchecked detection ROI is explicitly cleared");
+
+    // 勾选但为空：本地拦截，不能静默退化为全卷检测。
+    Require(page->SetFieldChecked("gap-use-detection-region", true), "detection ROI checkbox toggles");
+    fixture.Pump(40);
+    const int startsBefore = rig.log->startCount.load();
+    auto* start = page->findChild<QPushButton*>("gap-start");
+    auto* status = page->findChild<QLabel*>("prototypeStatus");
+    Require(start && status, "gap footer and status exist");
+    start->click();
+    fixture.Pump(80);
+    Require(rig.log->startCount.load() == startsBefore, "empty detection ROI blocks Start submission");
+    Require(status->text().contains(QStringLiteral("按 ROI")), "blocked Start explains the detection ROI");
+
+    // 选择有效 ROI 后放行。
+    Require(page->SetFieldText("gap-detection-roi", "roi-current"), "detection ROI accepts a reference");
+    params = page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("detectionRoi").toString() == QLatin1String("roi-current"),
+        "selected detection ROI is submitted");
+
+    // 取消勾选再次清零，覆盖历史选中。
+    Require(page->SetFieldChecked("gap-use-detection-region", false), "detection ROI checkbox clears");
+    fixture.Pump(30);
+    params = page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("detectionRoi").toString().isEmpty(),
+        "unchecking clears the previously selected detection ROI");
+
+    // 导航只传参数：Start 不得清掉 evaluationRoi。
+    panel->SetParameterPatch("Start", {{"evaluationRoi", "roi-nav"}});
+    params = page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("evaluationRoi").toString() == QLatin1String("roi-nav"),
+        "Start keeps an evaluation ROI delivered by navigation");
+
+    // Evaluate：全部范围显式清零，指定 ROI 为空则拦截。
+    panel->SetParameterPatch("Evaluate", {{"evaluationRoi", "stale-evaluation"}});
+    params = page->CollectForTest("Evaluate", &isValid);
+    Require(isValid && params.value("evaluationRoi").toString().isEmpty(),
+        "scope all explicitly clears the evaluation ROI");
+
+    auto* resultsTab = page->findChild<QAbstractButton*>("gap-tabs-results");
+    auto* scopeRoi = page->findChild<QAbstractButton*>("gap-scope-roi");
+    auto* evaluate = page->findChild<QPushButton*>("gap-evaluate");
+    Require(resultsTab && scopeRoi && evaluate, "results tab, scope and Evaluate exist");
+    resultsTab->click();
+    scopeRoi->click();
+    fixture.Pump(60);
+    const int evaluationsBefore = rig.log->evaluateCount.load();
+    evaluate->click();
+    fixture.Pump(80);
+    Require(rig.log->evaluateCount.load() == evaluationsBefore,
+        "empty evaluation ROI blocks Evaluate submission");
+    Require(status->text().contains(QStringLiteral("统计范围")),
+        "blocked Evaluate explains the evaluation ROI");
+    Require(page->SetFieldText("gap-evaluation-roi", "roi-eval"), "evaluation ROI accepts a reference");
+    params = page->CollectForTest("Evaluate", &isValid);
+    Require(isValid && params.value("evaluationRoi").toString() == QLatin1String("roi-eval"),
+        "selected evaluation ROI is submitted");
+    std::cout << "PASS GapUi.RoiContracts" << '\n';
+}
+
+void CheckDynamicScroll(Fixture& fixture)
+{
+    (void)fixture.Publish("gap-ui-scroll", BimodalVolume(32), 32);
+    PageRig rig(fixture);
+    auto* page = rig.page;
+    Require(page->isVisible(), "gap page is visible for scroll probes");
+    Require(page->SetFieldText("gap-ratio", "0.5"), "gap ratio is editable");
+    auto* scroll = page->findChild<QScrollArea*>("prototypeScroll_gap");
+    Require(scroll && scroll->verticalScrollBar() && scroll->verticalScrollBar()->maximum() > 0,
+        "gap page is tall enough to scroll");
+
+    // 勾选“按 ROI 筛选孔隙”后焦点滚到 ROI 字段。
+    Require(page->SetFieldChecked("gap-use-detection-region", true), "detection ROI toggles on");
+    fixture.Pump(120);
+    Require(page->GetScrollHistoryForTest().contains(QStringLiteral("gap-detection-roi")),
+        "detection ROI checkbox scrolls to its field");
+
+    // 勾选“按最小体积过滤”后焦点滚到最小体积字段。
+    Require(page->SetFieldChecked("gap-filter", true), "minimum filter toggles on");
+    fixture.Pump(120);
+    Require(page->GetScrollHistoryForTest().contains(QStringLiteral("gap-minimum")),
+        "minimum filter checkbox scrolls to its field");
+    Require(scroll->verticalScrollBar()->value() > 0, "minimum filter really moves the viewport");
+    Require(!scroll->horizontalScrollBar() || scroll->horizontalScrollBar()->value() == 0,
+        "vertical scroll does not leave a horizontal offset");
+
+    // 切到结果页与指定 ROI 范围时，把统计范围/ROI 字段带入可视区。
+    auto* resultsTab = page->findChild<QAbstractButton*>("gap-tabs-results");
+    Require(resultsTab, "results tab button exists");
+    resultsTab->click();
+    fixture.Pump(120);
+    Require(page->GetScrollHistoryForTest().contains(QStringLiteral("gap-scope")),
+        "results tab scrolls to the statistics scope");
+    auto* scopeRoi = page->findChild<QAbstractButton*>("gap-scope-roi");
+    Require(scopeRoi, "scope ROI button exists");
+    scopeRoi->click();
+    fixture.Pump(120);
+    Require(page->GetScrollHistoryForTest().contains(QStringLiteral("gap-evaluation-roi")),
+        "scope ROI scrolls to the evaluation ROI field");
+    Require(scroll->verticalScrollBar()->value() > 0, "results scope really moves the viewport");
+    std::cout << "PASS GapUi.DynamicScroll" << '\n';
+}
+
+void ReleasePeakDefaults(Fixture& fixture, PageRig& rig, const std::shared_ptr<PeakGate>& gate,
+    const int callIndex, const double background, const double material)
+{
+    gate->SetResult(callIndex, PeakResult(background, material));
+    gate->ReleaseThrough(callIndex + 1);
+    Require(fixture.WaitUntil([&] {
+        const auto state = rig.page->GetGapPeakStateForTest();
+        return !state.value("isRunning").toBool() && state.value("isCompleted").toBool();
+    }, 15000), "peak estimate completes");
+}
+
+void CheckAsyncPeakDefaults(Fixture& fixture)
+{
+    (void)fixture.Publish("gap-ui-async", BimodalVolume(32), 32);
+
+    // 1) 在途等待：后台峰估未完成时点击开始检测不能带未定默认值发请求。
+    {
+        auto gate = std::make_shared<PeakGate>();
+        PageRig rig(fixture, false);
+        rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+        rig.Show(fixture);
+        Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+            "page requests a non-blocking peak estimate");
+        const auto state = rig.page->GetGapPeakStateForTest();
+        Require(state.value("isRunning").toBool(), "peak estimate is running off the UI thread");
+        const int startsBefore = CountRecords(fixture.Context().records, "Start");
+        auto* start = rig.page->findChild<QPushButton*>("gap-start");
+        Require(start && start->isEnabled(), "Start stays clickable while estimating");
+        start->click();
+        fixture.Pump(80);
+        // 重入点击：仍停在等待态，不重复排队也不重复发请求。
+        start->click();
+        fixture.Pump(80);
+        Require(CountRecords(fixture.Context().records, "Start") == startsBefore,
+            "Start does not fire with undetermined defaults");
+        Require(rig.page->GetGapPeakStateForTest().value("isAwaitingStart").toBool(),
+            "Start is queued behind the estimate");
+        Require(rig.panel->GetFeedback().contains(QStringLiteral("估算")),
+            "queued Start explains the estimate in progress");
+        // 页面在估算期间保持响应：再取一次参数应立即返回。
+        QElapsedTimer responsive;
+        responsive.start();
+        bool isValid = false;
+        (void)rig.page->CollectForTest("Start", &isValid);
+        Require(isValid && responsive.elapsed() < 500,
+            "parameter collection stays responsive during estimation");
+        ReleasePeakDefaults(fixture, rig, gate, 0, 10.0, 200.0);
+        Require(fixture.WaitUntil([&] {
+            return CountRecords(fixture.Context().records, "Start") == startsBefore + 1;
+        }, 15000), "Start fires automatically after the estimate completes");
+        const auto params = rig.LastStart();
+        Require(std::abs(params.value("backgroundMean").toDouble() - 10.0) < 1e-9
+            && std::abs(params.value("materialMean").toDouble() - 200.0) < 1e-9,
+            "auto Start carries the estimated means");
+        const auto* background = rig.page->findChild<QLineEdit*>("gap-background");
+        const auto* material = rig.page->findChild<QLineEdit*>("gap-material");
+        Require(background && material && background->text() == QLatin1String("10")
+            && material->text() == QLatin1String("200"),
+            "estimated means are projected into the form before Start");
+    }
+
+    // 2) 手改优先：后台结果不得覆盖用户已编辑的字段。
+    {
+        auto gate = std::make_shared<PeakGate>();
+        PageRig rig(fixture, false);
+        rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+        rig.Show(fixture);
+        Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+            "manual-edit fixture requests the estimate");
+        Require(rig.page->SetFieldText("gap-material", "777"), "material mean is edited by the user");
+        // 手改后立即发送：不等仍在运行的后台估算。
+        const int startsBefore = CountRecords(fixture.Context().records, "Start");
+        rig.page->findChild<QPushButton*>("gap-start")->click();
+        fixture.Pump(80);
+        Require(CountRecords(fixture.Context().records, "Start") == startsBefore + 1,
+            "manual edit is sent immediately without waiting for the estimate");
+        Require(std::abs(rig.LastStart().value("materialMean").toDouble() - 777.0) < 1e-9,
+            "manual material mean reaches the request");
+        ReleasePeakDefaults(fixture, rig, gate, 0, 10.0, 200.0);
+        const auto* background = rig.page->findChild<QLineEdit*>("gap-background");
+        const auto* material = rig.page->findChild<QLineEdit*>("gap-material");
+        Require(background && material && background->text() == QLatin1String("10")
+            && material->text() == QLatin1String("777"),
+            "background fills but the manually edited material is preserved");
+    }
+
+    // 3) 单峰失败：沿用既有范围默认值，不伪造双峰均值，也不卡住开始检测。
+    {
+        auto gate = std::make_shared<PeakGate>();
+        PageRig rig(fixture, false);
+        rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+        rig.Show(fixture);
+        Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+            "single-peak fixture requests the estimate");
+        gate->SetResult(0, QJsonObject{{"isAvailable", false},
+            {"reason", "too-few-peaks"}, {"message", "could not identify two reliable peaks"}});
+        gate->ReleaseThrough(1);
+        Require(fixture.WaitUntil([&] {
+            const auto state = rig.page->GetGapPeakStateForTest();
+            return !state.value("isRunning").toBool() && state.value("isCompleted").toBool();
+        }, 15000), "single-peak estimate completes");
+        const auto* background = rig.page->findChild<QLineEdit*>("gap-background");
+        const auto* material = rig.page->findChild<QLineEdit*>("gap-material");
+        Require(background && material && background->text() == QLatin1String("0")
+            && material->text() == QLatin1String("1000"),
+            "single-peak fallback keeps the existing scalar-range defaults");
+        auto* status = rig.page->findChild<QLabel*>("prototypeStatus");
+        Require(status && status->text().contains(QStringLiteral("双峰")),
+            "single-peak fallback explains why manual adjustment may be needed");
+        const int startsBefore = CountRecords(fixture.Context().records, "Start");
+        rig.page->findChild<QPushButton*>("gap-start")->click();
+        fixture.Pump(80);
+        Require(CountRecords(fixture.Context().records, "Start") == startsBefore + 1,
+            "Start is not blocked by an unreliable estimate");
+    }
+
+    // 4) 切源取消：旧源的在途估算被取消，排队的开始检测作废，新源结果才生效。
+    {
+        auto gate = std::make_shared<PeakGate>();
+        PageRig rig(fixture, false);
+        rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+        rig.Show(fixture);
+        Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+            "source-switch fixture requests the first estimate");
+        const int startsBefore = CountRecords(fixture.Context().records, "Start");
+        rig.page->findChild<QPushButton*>("gap-start")->click();
+        fixture.Pump(120);
+        Require(rig.page->GetGapPeakStateForTest().value("isAwaitingStart").toBool(),
+            "first source queues Start behind its estimate");
+
+        (void)fixture.Publish("gap-ui-async-two", BimodalVolume(32, 20.0f, 300.0f), 32);
+        rig.page->Refresh();
+        Require(fixture.WaitUntil([&] { return gate->GetCalls() >= 2; }, 15000),
+            "source switch starts a second estimate");
+        Require(fixture.WaitUntil([&] {
+            const std::lock_guard<std::mutex> lock(gate->mutex);
+            return gate->cancelSeen;
+        }, 15000), "source switch cancels the old estimate");
+        const auto switched = rig.page->GetGapPeakStateForTest();
+        Require(!switched.value("isAwaitingStart").toBool(),
+            "source switch drops the queued Start");
+        Require(!rig.panel->GetFeedback().contains(QStringLiteral("估算")),
+            "source switch clears the estimate feedback");
+        gate->SetResult(0, PeakResult(10.0, 200.0));
+        gate->SetResult(1, PeakResult(20.0, 300.0));
+        gate->ReleaseThrough(2);
+        Require(fixture.WaitUntil([&] {
+            const auto state = rig.page->GetGapPeakStateForTest();
+            return !state.value("isRunning").toBool() && state.value("isCompleted").toBool();
+        }, 15000), "second estimate completes");
+        const auto* background = rig.page->findChild<QLineEdit*>("gap-background");
+        const auto* material = rig.page->findChild<QLineEdit*>("gap-material");
+        Require(background && material && background->text() == QLatin1String("20")
+            && material->text() == QLatin1String("300"),
+            "only the current source defaults are applied");
+        Require(CountRecords(fixture.Context().records, "Start") == startsBefore,
+            "cancelled queued Start is never sent");
+    }
+
+    // 5) 缓存：同一修订第二次取任务直接复用结果，不再扫描直方图。
+    {
+        auto data = std::make_shared<TestDataPort>();
+        auto image = vtkSmartPointer<vtkImageData>::New();
+        constexpr int side = 24;
+        image->SetDimensions(side, side, side);
+        image->SetSpacing(1.0, 1.0, 1.0);
+        image->AllocateScalars(VTK_FLOAT, 1);
+        const auto volume = BimodalVolume(side);
+        std::copy(volume.begin(), volume.end(), static_cast<float*>(image->GetScalarPointer()));
+        const auto snapshot = data->SetPrimaryImage(image);
+        Require(bool(snapshot), "peak cache fixture publishes an image");
+        auto reference = std::make_shared<ReferenceDataSource>();
+        HostFeatureContext context;
+        context.data = data;
+        Require(reference->AttachHost(context), "peak cache reference attaches");
+        const auto source = snapshot->data->self;
+        ReadTaskContext taskContext;
+        taskContext.getCancelled = [] { return false; };
+        taskContext.checkpoint = [] {};
+        taskContext.commit = [](const std::function<void()>&) {};
+        const auto first = reference->CreateGapPeakEstimateTask(source)(taskContext);
+        Require(first.value("isAvailable").toBool() && !first.value("isCached").toBool(),
+            "first peak estimate scans and succeeds");
+        Require(std::abs(first.value("backgroundMean").toDouble() - 10.0) < 1e-6
+            && std::abs(first.value("materialMean").toDouble() - 200.0) < 1e-6,
+            "peak estimate reuses the estimator's bimodal means");
+        const auto second = reference->CreateGapPeakEstimateTask(source)(taskContext);
+        Require(second.value("isCached").toBool()
+            && second.value("backgroundMean").toDouble() == first.value("backgroundMean").toDouble()
+            && second.value("materialMean").toDouble() == first.value("materialMean").toDouble(),
+            "second request for the same revision is served from the cache");
+
+        // 真实单峰：ImagePeakEstimator 返回不可用，页面据此回退而非伪造双峰均值。
+        auto flat = std::make_shared<TestDataPort>();
+        auto flatImage = vtkSmartPointer<vtkImageData>::New();
+        flatImage->SetDimensions(side, side, side);
+        flatImage->SetSpacing(1.0, 1.0, 1.0);
+        flatImage->AllocateScalars(VTK_FLOAT, 1);
+        std::fill_n(static_cast<float*>(flatImage->GetScalarPointer()),
+            static_cast<std::size_t>(side) * side * side, 100.0f);
+        const auto flatSnapshot = flat->SetPrimaryImage(flatImage);
+        Require(bool(flatSnapshot), "single-peak fixture publishes an image");
+        auto flatReference = std::make_shared<ReferenceDataSource>();
+        HostFeatureContext flatContext;
+        flatContext.data = flat;
+        Require(flatReference->AttachHost(flatContext), "single-peak reference attaches");
+        const auto single = flatReference->CreateGapPeakEstimateTask(
+            flatSnapshot->data->self)(taskContext);
+        Require(!single.value("isAvailable").toBool(),
+            "uniform volumes are reported as unreliable instead of two peaks");
+        (void)reference->DetachHost();
+        (void)flatReference->DetachHost();
+    }
+    std::cout << "PASS GapUi.AsyncPeakDefaults" << '\n';
+}
+
+void CheckCancelledTerminalMapping(Fixture& fixture)
+{
+    // 用大一点的体让分析在 Exit 到达前仍在运行；取消终态必须映射成 Cancelled。
+    constexpr int side = 128;
+    std::vector<float> voxels(static_cast<std::size_t>(side) * side * side, 200.0f);
+    const std::size_t hole = static_cast<std::size_t>(side) * side * (side / 2)
+        + static_cast<std::size_t>(side) * (side / 2) + side / 2;
+    voxels[hole - 1] = 0.0f;
+    voxels[hole] = 0.0f;
+    (void)fixture.Publish("gap-ui-cancel", std::move(voxels), side);
+
+    QWidget host;
+    host.setAttribute(Qt::WA_DontShowOnScreen, true);
+    auto* panel = CreateGapTest(fixture.Context(), fixture.Gap(), &host);
+    Require(panel, "Gap test module builds");
+    panel->Observe();
+    // ISO 必须低于材料灰度，否则 128^3 体没有对象体素，成功路径无从验证。
+    const auto prepareStart = [&] {
+        panel->SetParameterPatch("Start", {{"isoMode", "DataRangeRatio"},
+            {"dataRangeRatio", 0.1}, {"absoluteIsoValue", QJsonValue()},
+            {"backgroundMean", 0.0}, {"materialMean", 200.0}});
+        return panel->GetActionParameters("Start");
+    };
+    const auto startRecord = panel->SendAction("Start", prepareStart());
+    GapHostRequest exit;
+    exit.action = GapHostAction::Exit;
+    Require(fixture.Gap()->SendRequest(std::move(exit)).status == GapAdmissionStatus::Accepted,
+        "Exit is admitted while Start is in flight");
+    Require(fixture.WaitUntil([&] {
+        const auto record = fixture.Context().records.GetRecord(startRecord);
+        return record.value("isTerminal").toBool();
+    }, 30000), "cancelled Start record reaches a terminal state");
+    const auto cancelled = fixture.Context().records.GetRecord(startRecord);
+    Require(cancelled.value("status").toString() == QLatin1String("Cancelled"),
+        "a cancelled analysis is recorded as Cancelled, not Failed");
+    std::cout << "GAPUI_CANCELLED status=" << cancelled.value("status").toString().toStdString()
+        << " message=" << cancelled.value("result").toObject().value("message").toString().toStdString()
+        << '\n';
+
+    // 真正的非取消失败仍映射为 Failed；正常完成仍映射为成功，不被误标取消。
+    Require(fixture.WaitUntil([&] {
+        return !fixture.Gap()->GetState().isViewActive
+            && fixture.Gap()->GetState().analysisState != GapAnalysisState::Running
+            && !GapInternal::GetHostDiagnostics(*fixture.Gap()).isExitPending;
+    }, 30000), "cancelled host state settles before the next Start");
+    QJsonObject normal;
+    QElapsedTimer retryClock;
+    retryClock.start();
+    for (;;) {
+        const auto normalRecord = panel->SendAction("Start", prepareStart());
+        Require(fixture.WaitUntil([&] {
+            const auto record = fixture.Context().records.GetRecord(normalRecord);
+            return record.value("isTerminal").toBool();
+        }, 60000), "normal Start record reaches a terminal state");
+        normal = fixture.Context().records.GetRecord(normalRecord);
+        // 显示读取可能仍占用共享 worker；只重试 Busy/会话占用的明确拒绝。
+        if (normal.value("status").toString() != QLatin1String("Rejected")
+            || retryClock.elapsed() >= 30000)
+            break;
+        fixture.Pump(200);
+    }
+    const auto normalStatus = normal.value("status").toString();
+    Require(normalStatus == QLatin1String("Succeeded")
+        || normalStatus == QLatin1String("SucceededWithDisplayFailure"),
+        "a non-cancelled Start is never recorded as Cancelled");
+    std::cout << "PASS GapUi.CancelledTerminal status=" << normalStatus.toStdString() << '\n';
+}
+
+int Run()
+{
+    Fixture fixture;
+    CheckRoiContracts(fixture);
+    CheckDynamicScroll(fixture);
+    CheckAsyncPeakDefaults(fixture);
+    CheckCancelledTerminalMapping(fixture);
+    std::cout << "PASS: Gap UI ROI contracts, dynamic scroll, async defaults and cancellation mapping"
+        << std::endl;
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] {
+        QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        auto format = QVTKOpenGLNativeWidget::defaultFormat();
+        format.setSamples(0);
+        format.setAlphaBufferSize(8);
+        QSurfaceFormat::setDefaultFormat(format);
+        QApplication app(argc, argv);
+        return Run();
+    });
+}

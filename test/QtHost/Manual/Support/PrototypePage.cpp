@@ -8,6 +8,7 @@
 #include "JsonInput.h"
 #include "ActionPolicy.h"
 #include "RoiSelection.h"
+#include "ReferenceDataSource.h"
 #include "Host/VtkAppHostSession.h"
 #include "Data/DataGraphTypes.h"
 #include "Data/RoiTypes.h"
@@ -48,7 +49,9 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <functional>
 #include <map>
 #include <memory>
@@ -66,6 +69,11 @@ const QStringList& RoiTiers()
 {
     static const QStringList tiers{"basic", "intermediate", "expert"};
     return tiers;
+}
+// 峰估等待中的统一提示；只清理由本页写入的同一条文案。
+QString GapEstimateFeedbackText()
+{
+    return QStringLiteral("正在估算背景/材料灰度峰值，完成后自动开始检测…");
 }
 
 QSettings& RoiTierSettings()
@@ -2749,6 +2757,11 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 && (m_roiTool == "DrawBrush2D" || m_roiTool == "DrawBrush3D"))
                 ApplyRoiBrushParameters();
             UpdateConditions();
+            // 孔隙动态显隐：勾选后把新出现的字段带入可视区，避免用户误以为没有响应。
+            if (m_spec.id == "gap" && checked) {
+                if (field.id == "gap-use-detection-region") ScrollToField("gap-detection-roi");
+                else if (field.id == "gap-filter") ScrollToField("gap-minimum");
+            }
             Q_UNUSED(commit);
         });
     } else if (field.type == "combo" && widgets.combo) {
@@ -2789,6 +2802,12 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                     if (button && button->property("fieldValue").toString() == m_values.value(field.id).toString()) return;
                 }
                 commit();
+                // 孔隙切页/切换统计范围后，把新展开的范围控件带入可视区。
+                if (m_spec.id == "gap") {
+                    const auto value = m_values.value(field.id).toString();
+                    if (field.id == "gap-tabs" && value == "results") ScrollToField("gap-scope");
+                    else if (field.id == "gap-scope" && value == "roi") ScrollToField("gap-evaluation-roi");
+                }
             });
         }
         // 内部模式字段仍可被既有测试钩子点击；点击后把统一模式表刷新到同一状态。
@@ -4231,6 +4250,179 @@ void PrototypePage::SyncGapThresholdFromSlider(int position)
     }
     SyncGapThreshold("gap-ratio");
 }
+void PrototypePage::SetGapEstimateFeedback(const QString& text)
+{
+    if (!m_panel) return;
+    if (!text.isEmpty()) {
+        m_panel->SetFeedback(text);
+        return;
+    }
+    // 只清理本页写入的等待文案，不覆盖业务步骤/其它模块的反馈。
+    if (m_panel->GetFeedback() == GapEstimateFeedbackText()) m_panel->SetFeedback(QString());
+}
+void PrototypePage::ResetGapPeakEstimate(bool cancelPendingStart)
+{
+    if (cancelPendingStart && m_gapStartPendingEstimate) {
+        m_gapStartPendingEstimate = false;
+        SetGapEstimateFeedback(QString());
+    }
+    if (m_gapPeakRunning && m_panel) {
+        try { m_panel->CancelBackgroundReadTask(); }
+        catch (const std::exception&) {}
+    }
+    // 代次失效：即使工作函数不响应取消，稍后到达的结果也不会再匹配当前页。
+    ++m_gapPeakSerial;
+    m_gapPeakRunning = false;
+    m_gapPeakCompleted = false;
+    m_gapPeakAvailable = false;
+    m_gapPeakMessage.clear();
+    m_gapPeakSource = DataRevisionRef{};
+}
+void PrototypePage::RequestGapPeakEstimate()
+{
+    if (m_spec.id != "gap" || !m_panel) return;
+    if (m_gapPeakRunning || m_gapPeakCompleted) return;
+    const auto session = m_panel->GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!input) return;
+    std::function<QJsonObject(const ReadTaskContext&)> work;
+    if (m_gapPeakWorkOverride) {
+        work = m_gapPeakWorkOverride;
+    } else {
+        const auto reference = std::dynamic_pointer_cast<ReferenceDataSource>(
+            m_panel->GetContext().runtime.GetTestFeature("manual.reference-input"));
+        if (!reference) {
+            // 没有可信读取入口时保持既有范围默认值，开始检测不等待不存在的任务。
+            m_gapPeakCompleted = true;
+            return;
+        }
+        try { work = reference->CreateGapPeakEstimateTask(input->dataRevision); }
+        catch (const std::exception& error) {
+            m_gapPeakCompleted = true;
+            m_gapPeakMessage = QString::fromUtf8(error.what());
+            return;
+        }
+    }
+    const auto serial = ++m_gapPeakSerial;
+    m_gapPeakRunning = true;
+    m_gapPeakCompleted = false;
+    m_gapPeakAvailable = false;
+    m_gapPeakMessage.clear();
+    const QPointer<PrototypePage> page(this);
+    try {
+        ReadTaskConfig config;
+        // 峰估只影响默认值；超时/失败都回退到既有范围默认，不阻塞开始检测。
+        config.timeout = std::chrono::minutes(5);
+        m_panel->StartBackgroundReadTask(std::move(work),
+            [page, serial](bool succeeded, const QJsonObject& result) {
+                if (page) page->FinishGapPeakEstimate(serial, succeeded, result);
+            }, config);
+    } catch (const std::exception& error) {
+        m_gapPeakRunning = false;
+        m_gapPeakCompleted = true;
+        m_gapPeakMessage = QString::fromUtf8(error.what());
+    }
+}
+void PrototypePage::ApplyGapPeakDefaults(const QJsonObject& result)
+{
+    const double background = result.value("backgroundMean").toDouble(
+        std::numeric_limits<double>::quiet_NaN());
+    const double material = result.value("materialMean").toDouble(
+        std::numeric_limits<double>::quiet_NaN());
+    if (!std::isfinite(background) || !std::isfinite(material) || !(material > background)) return;
+    const auto apply = [this](const QString& id, double value) {
+        // 手改优先：用户已经改过的字段永不被后台结果覆盖。
+        if (m_userEdited.contains(id) || m_dirtyFields.contains(id)) return;
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != id || !widgets.text || widgets.text->hasFocus()) continue;
+            const QSignalBlocker blocker(widgets.text);
+            const auto text = QString::number(value, 'g', 6);
+            widgets.text->setText(text);
+            // 显示 6 位，提交仍取 FieldValue 解析后的完整 double。
+            widgets.text->setProperty("fullNumericValue", value);
+            m_values.insert(id, text);
+            return;
+        }
+    };
+    apply("gap-background", background);
+    apply("gap-material", material);
+}
+void PrototypePage::FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result)
+{
+    if (serial != m_gapPeakSerial || !m_gapPeakRunning) return;
+    m_gapPeakRunning = false;
+    m_gapPeakCompleted = true;
+    // 结果源必须仍是当前输入；切源后旧回调已由代次抑制，这里再核一次修订。
+    const auto session = m_panel ? m_panel->GetSession() : std::shared_ptr<VtkAppHostSession>{};
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    const auto resultSource = result.value("source").toString();
+    if (!input || (!resultSource.isEmpty() && resultSource != GetRefText(input->dataRevision))) {
+        m_gapPeakAvailable = false;
+        return;
+    }
+    m_gapPeakAvailable = succeeded && result.value("isAvailable").toBool();
+    m_gapPeakMessage = result.value("message").toString();
+    if (m_gapPeakAvailable) {
+        ApplyGapPeakDefaults(result);
+    } else if (succeeded) {
+        SetStatus(QStringLiteral("峰估未辨别双峰，已沿用范围默认值；请酌情手动调整背景/材料灰度均值。"), true);
+    }
+    if (m_gapStartPendingEstimate) ResumeGapStartAfterPeakEstimate();
+}
+bool PrototypePage::GapThresholdUserEdited() const
+{
+    for (const auto* id : {"gap-ratio", "gap-absolute", "gap-background", "gap-material"}) {
+        const QString field = QString::fromLatin1(id);
+        if (m_userEdited.contains(field) || m_dirtyFields.contains(field)) return true;
+    }
+    return false;
+}
+bool PrototypePage::DeferGapStartUntilPeakEstimate()
+{
+    // 用户已经手改阈值：立即按用户输入发送，不等待后台默认值。
+    if (GapThresholdUserEdited()) return false;
+    if (m_gapPeakCompleted) return false;
+    if (m_gapStartPendingEstimate) {
+        // 重复点击不重复排队；提示保持可见。
+        SetGapEstimateFeedback(GapEstimateFeedbackText());
+        return true;
+    }
+    if (!m_gapPeakRunning) RequestGapPeakEstimate();
+    if (!m_gapPeakRunning) return false;
+    m_gapStartPendingEstimate = true;
+    SetGapEstimateFeedback(GapEstimateFeedbackText());
+    return true;
+}
+void PrototypePage::ResumeGapStartAfterPeakEstimate()
+{
+    if (!m_gapStartPendingEstimate || m_gapPeakRunning) return;
+    m_gapStartPendingEstimate = false;
+    SetGapEstimateFeedback(QString());
+    if (!m_panel || m_panel->GetContext().workflow.GetIsClosing()) return;
+    // 默认值投影先落屏，再走与页脚按钮相同的提交链。
+    QTimer::singleShot(0, this, [this] {
+        if (!m_panel || m_gapStartPendingEstimate) return;
+        if (!isVisible()) return;
+        SendAction("Start", true);
+    });
+}
+QJsonObject PrototypePage::CollectForTest(const QString& action, bool* isValid) const
+{
+    auto params = Collect(action, true);
+    if (isValid) *isValid = !m_collectInvalid;
+    return params;
+}
+void PrototypePage::SetGapPeakWorkForTest(std::function<QJsonObject(const ReadTaskContext&)> work)
+{
+    m_gapPeakWorkOverride = std::move(work);
+}
+QJsonObject PrototypePage::GetGapPeakStateForTest() const
+{
+    return {{"source", GetRefText(m_gapPeakSource)},
+        {"isRunning", m_gapPeakRunning}, {"isCompleted", m_gapPeakCompleted},
+        {"isAvailable", m_gapPeakAvailable}, {"isAwaitingStart", m_gapStartPendingEstimate},
+        {"message", m_gapPeakMessage}};
+}
 bool PrototypePage::HasLiveCropRetryCallbacksForTest() const
 {
     return std::any_of(m_cropRetryCallbacks.begin(), m_cropRetryCallbacks.end(),
@@ -5289,6 +5481,9 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     }
     // 导入页主按钮：失败必须把可处理的原因呈现给用户，而不是只留在行内状态。
     if (m_spec.id == "import" && button.id == "import-action") { SendImportAction(); return; }
+    // 孔隙开始检测：默认阈值仍在后台估算时先停在等待态，完成后自动发射；
+    // 用户已手改阈值则直接按输入发送。
+    if (m_spec.id == "gap" && action == "Start" && DeferGapStartUntilPeakEstimate()) return;
     SendAction(action, button.business, extra);
 
 }
@@ -5763,6 +5958,45 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
         params["isoMode"] = m_gapThresholdMode;
         if (m_gapThresholdMode == "AbsoluteValue") params.remove("dataRangeRatio");
         else params.remove("absoluteIsoValue");
+    }
+    // 孔隙 ROI 范围必须与勾选状态一致：未勾选显式清零，勾选却为空则拦截，
+    // 绝不静默退化为全卷检测/全部统计范围。只做整单收集，避免拦住单字段提交。
+    if (m_spec.id == "gap" && onlyField.isEmpty()) {
+        const auto isChecked = [this](const QString& id) {
+            for (const auto& widgets : m_fields)
+                if (widgets.fieldId == id && widgets.check) return widgets.check->isChecked();
+            return m_values.value(id).toBool();
+        };
+        const auto modesValue = [this](const QString& id) {
+            for (const auto& widgets : m_fields) {
+                if (widgets.fieldId != id || !widgets.modes) continue;
+                for (auto* button : widgets.modes->buttons())
+                    if (button && button->isChecked()) return button->property("fieldValue").toString();
+                return QString();
+            }
+            return m_values.value(id).toString();
+        };
+        if (action == "Start") {
+            if (isChecked("gap-use-detection-region")) {
+                if (params.value("detectionRoi").toString().trimmed().isEmpty()) {
+                    SetStatus("已勾选“按 ROI 筛选孔隙”，请选择孔隙筛选 ROI；不会退化为全卷检测。", true);
+                    m_collectInvalid = true;
+                }
+            } else {
+                // 历史选中或跳转补丁可能仍留在面板草稿里，必须显式清除。
+                params["detectionRoi"] = QString();
+            }
+        }
+        if (action == "Evaluate") {
+            if (modesValue("gap-scope") == "roi") {
+                if (params.value("evaluationRoi").toString().trimmed().isEmpty()) {
+                    SetStatus("统计范围选择“指定 ROI”时必须选择统计范围 ROI。", true);
+                    m_collectInvalid = true;
+                }
+            } else {
+                params["evaluationRoi"] = QString();
+            }
+        }
     }
     return params;
 }
@@ -8352,14 +8586,20 @@ void PrototypePage::ScrollToField(const QString& fieldId)
     if (!m_scroll) return;
     for (const auto& widgets : m_fields) {
         if (widgets.fieldId != fieldId || !widgets.row) continue;
-        QTimer::singleShot(30, this, [this, row = widgets.row] {
+        // 记录调用顺序供受控回归核对；实际滚动仍由定时器在布局更新后完成。
+        m_scrollHistory.append(fieldId);
+        while (m_scrollHistory.size() > 32) m_scrollHistory.removeFirst();
+        const auto apply = [this, row = widgets.row] {
             if (!m_scroll || !row) return;
+            // 条件显隐刚改变行高与布局；先激活布局，再保证整行连同上/下边距可见。
             if (m_body && m_body->layout()) m_body->layout()->activate();
-            m_scroll->ensureWidgetVisible(row, 0, 8);
+            m_scroll->ensureWidgetVisible(row, 0, 12);
             // ensureWidgetVisible 可能在隐藏横向滚动条上留下偏移；归零保证左标签不被裁。
             if (m_scroll->horizontalScrollBar())
                 m_scroll->horizontalScrollBar()->setValue(0);
-        });
+        };
+        QTimer::singleShot(0, this, apply);
+        QTimer::singleShot(30, this, apply);
         return;
     }
 }
@@ -9095,6 +9335,23 @@ void PrototypePage::Refresh()
     // 阈值使用 Gap 当前有效域，背景和材料均值沿用原输入默认值。
     if (m_spec.id == "gap") {
         const auto input = m_panel->GetSession() ? m_panel->GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        // 峰估以数据修订为键：换源先取消旧任务并清空等待，再为非阻塞估算排一次请求。
+        if (!input) {
+            if (m_gapPeakRunning || m_gapPeakCompleted || GetDataRevisionRefValid(m_gapPeakSource))
+                ResetGapPeakEstimate(true);
+        } else if (!(m_gapPeakSource == input->dataRevision)) {
+            ResetGapPeakEstimate(true);
+            m_gapPeakSource = input->dataRevision;
+            const auto source = input->dataRevision;
+            QTimer::singleShot(0, this, [this, source] {
+                if (m_panel && m_gapPeakSource == source) RequestGapPeakEstimate();
+            });
+        } else if (!m_gapPeakRunning && !m_gapPeakCompleted) {
+            const auto source = input->dataRevision;
+            QTimer::singleShot(0, this, [this, source] {
+                if (m_panel && m_gapPeakSource == source) RequestGapPeakEstimate();
+            });
+        }
         if (input && input->scalarRange[1] > input->scalarRange[0]) {
             const double low = input->scalarRange[0], high = input->scalarRange[1];
             const auto setIfEmpty = [this](const QString& id, const QString& text) {
@@ -9358,6 +9615,12 @@ void PrototypePage::LeaveRoiSession()
 }
 void PrototypePage::hideEvent(QHideEvent* event)
 {
+    // 离开孔隙页：取消“等峰估后自动开始”的排队，避免用户在别的页面时后台自动发起检测。
+    // 峰估本身是只读任务，继续完成可复用其缓存；换源/销毁由 Refresh 与面板析构取消。
+    if (m_spec.id == "gap" && m_gapStartPendingEstimate) {
+        m_gapStartPendingEstimate = false;
+        SetGapEstimateFeedback(QString());
+    }
     // 离开裁切页：结束交互工具并清理本轮未确认预览；确认节点与历史结果保留。
     if (m_spec.id == "crop" && (m_cropEntered || m_cropPreviewing || m_cropConfirming || m_cropPreviewWarmPending
         || (m_cropWarmed && !m_cropWarmDone))) {

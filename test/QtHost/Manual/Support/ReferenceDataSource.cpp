@@ -36,6 +36,8 @@ bool ReferenceDataSource::DetachHost()
     if (m_data && !m_resultScopes.Clear(*m_data)) return false;
     m_gapRangeSource = {};
     m_gapRange.reset();
+    // 缓存只在本次挂载期有效；在途任务持有自己的缓存快照，不受影响。
+    m_gapPeakCache.reset();
     m_data.reset(); m_views.reset();
     return true;
 }

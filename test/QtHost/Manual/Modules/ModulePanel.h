@@ -88,6 +88,13 @@ public:
         std::function<QJsonObject(const ReadTaskContext&)> work,
         std::function<void()> onSucceeded = {}, ReadTaskConfig config = {});
     std::size_t CancelReadTasks();
+    // 页面级后台只读任务：不写动作记录、不占用业务动作读槽；新任务会安全取消旧任务。
+    // 完成回调在所属线程执行，只有仍是当前任务时才会调用；被取代/取消的任务不再回调。
+    using BackgroundReadCompletion = std::function<void(bool isSucceeded, const QJsonObject& result)>;
+    void StartBackgroundReadTask(std::function<QJsonObject(const ReadTaskContext&)> work,
+        BackgroundReadCompletion onFinished, ReadTaskConfig config = {});
+    void CancelBackgroundReadTask();
+    bool GetHasBackgroundReadTask() const { return !m_backgroundTasks.empty(); }
     void SetState(const QJsonObject& value);
     void SetNotice(const QString& text);
     void SetFeedback(const QString& text, const char* tone = "neutral");
@@ -186,6 +193,9 @@ private:
     bool m_focusOrderQueued=false;
     class ReadTask;
     std::map<std::uint64_t, std::unique_ptr<ReadTask>> m_readTasks;
+    // 页面级后台只读任务按代次保存；被取代的任务先取消，待 worker 退出后由定时器回收。
+    std::map<std::uint64_t, std::unique_ptr<ReadTask>> m_backgroundTasks;
+    std::uint64_t m_backgroundSerial = 0;
     struct Entry { QJsonObject defaults; Action action; TestPolicy policy; bool exitTools = false; };
     QString m_name;
     QString m_notice;
