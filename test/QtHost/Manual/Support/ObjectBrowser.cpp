@@ -1519,6 +1519,16 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             if (category["kind"].toString() != "category") { kept.append(category); continue; }
             category["children"] = GroupsFirst(category["children"].toArray());
             category["count"] = CountCategoryItems(category);
+            if (category["parentKey"] == "wall") {
+                const auto leaves = category["children"].toArray();
+                const auto primary = std::find_if(leaves.begin(), leaves.end(), [](const QJsonValue& value) {
+                    return !value.toObject()["wallPublication"].toString().isEmpty();
+                });
+                if (primary != leaves.end()) {
+                    const auto identity = (*primary).toObject()["wallPublication"].toString();
+                    category["title"] = category["title"].toString() + QStringLiteral(" ") + identity;
+                }
+            }
             // 算法目录仅在“有真实产出或有用户显式分组”时生成；空算法目录仍回收。
             bool hasOutput = false;
             bool hasExplicitGroup = false;

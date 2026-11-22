@@ -11,12 +11,17 @@
 #include "FeatureSupport/WorkLimit.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
+#include "Render/Support/SliceContourPlane.h"
+#include <vtkCutter.h>
+#include <vtkNew.h>
 #include <vtkActorCollection.h>
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <vtkCamera.h>
 #include <vtkCell.h>
 #include <vtkIdTypeArray.h>
+#include <vtkImageData.h>
+#include <vtkUnsignedCharArray.h>
 #include <vtkLegendBoxActor.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkCellData.h>
@@ -33,6 +38,8 @@
 #include <vtkSphereSource.h>
 #include <vtkIdList.h>
 #include <vtkCellArray.h>
+#include <vtkCellArrayIterator.h>
+#include <map>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1493,6 +1500,224 @@ void Display()
     Check(!hasVisibleStaleQueries,"replacement display mesh retires prior query markers");
     slice->DetachRenderer(renderer);
 }
+void LargeDisplay()
+{
+    constexpr int side = 480;
+    std::vector<double> vertices;
+    std::vector<std::uint64_t> triangles;
+    auto samples = std::make_shared<std::vector<ThicknessSample>>();
+    for (int y = 0; y <= side; ++y)
+        for (int x = 0; x <= side; ++x)
+            vertices.insert(vertices.end(), {double(x), double(y), double((x + 2 * y) % 8) / 8});
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const auto first = static_cast<std::uint64_t>(y * (side + 1) + x);
+            const auto nextRow = first + side + 1;
+            triangles.insert(triangles.end(), {first, first + 1, nextRow, nextRow, first + 1, nextRow + 1});
+            for (int half = 0; half < 2; ++half) {
+                ThicknessSample sample;
+                sample.sourceTriangle = samples->size();
+                sample.barycentricCorners = {{{1,0,0}, {0,1,0}, {0,0,1}}};
+                sample.thickness = (x % 16) + 1;
+                sample.validity = x % 5 ? ThicknessValidity::Valid : ThicknessValidity::LowSurfaceQuality;
+                samples->push_back(sample);
+            }
+        }
+    const SurfaceMeshPayload mesh(std::move(vertices), std::move(triangles), {});
+    ThicknessData::Record record;
+    record.field.samples = samples;
+    record.statistics.validCount = samples->size();
+    ThicknessDisplay display;
+    display.range = {0, 16};
+    display.hasLegend = false;
+
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const auto buildStart = Clock::now();
+    const auto displayData = ThicknessOverlay::BuildData(record, mesh, display);
+    const auto buildMs = elapsed(buildStart);
+    Check(displayData.mesh->GetNumberOfPoints() == (side + 1) * (side + 1), "triangle corners use a shared point index");
+    Check(displayData.mesh->GetNumberOfPolys() == samples->size(), "sharing does not change input cell order or count");
+
+    // Reference replicates the original one-point-per-corner topology independently of the new index.
+    vtkNew<vtkPolyData> unshared;
+    vtkNew<vtkPoints> points;
+    points->SetDataTypeToDouble();
+    points->Allocate(3 * samples->size());
+    vtkNew<vtkCellArray> cells;
+    cells->AllocateExact(samples->size(), 3 * samples->size());
+    const auto unsharedStart = Clock::now();
+    for (const auto& sample : *samples) {
+        vtkIdType ids[3];
+        for (std::size_t k = 0; k < 3; ++k)
+            ids[k] = points->InsertNextPoint(ThicknessAlgorithm::GetSampleCorner(mesh, sample, k).data());
+        cells->InsertNextCell(3, ids);
+    }
+    unshared->SetPoints(points);
+    unshared->SetPolys(cells);
+    unshared->GetCellData()->ShallowCopy(displayData.mesh->GetCellData());
+    const auto unsharedGeometryMs = elapsed(unsharedStart);
+
+    struct Segment {
+        std::array<ThicknessPoint, 2> endpoints;
+        std::array<double, 3> rgb;
+    };
+    const auto collect = [](vtkPolyData& cut) {
+        std::map<vtkIdType, Segment> segments;
+        auto* ids = vtkIdTypeArray::SafeDownCast(cut.GetCellData()->GetArray("thickness.sample"));
+        auto* colors = cut.GetCellData()->GetScalars();
+        Check(ids && colors && cut.GetNumberOfCells() == cut.GetNumberOfLines(), "colored cut preserves sample and RGB arrays");
+        if (!ids || !colors) return segments;
+        auto lines = vtk::TakeSmartPointer(cut.GetLines()->NewIterator());
+        for (lines->GoToFirstCell(); !lines->IsDoneWithTraversal(); lines->GoToNextCell()) {
+            vtkIdType count;
+            const vtkIdType* points;
+            lines->GetCurrentCell(count, points);
+            if (count != 2) { Check(false, "cut cell is a two-point segment"); continue; }
+            Segment segment{};
+            cut.GetPoint(points[0], segment.endpoints[0].data());
+            cut.GetPoint(points[1], segment.endpoints[1].data());
+            if (segment.endpoints[1] < segment.endpoints[0])
+                std::swap(segment.endpoints[0], segment.endpoints[1]);
+            const auto cell = lines->GetCurrentCellId();
+            colors->GetTuple(cell, segment.rgb.data());
+            Check(segments.emplace(ids->GetValue(cell), segment).second, "sample appears at most once in the slice");
+        }
+        return segments;
+    };
+    vtkNew<vtkRenderer> renderer;
+    const auto overlayStart = Clock::now();
+    ThicknessOverlay slice(displayData, display, ThicknessUnit::Millimeter, HostRenderViewRole::LeftRightSlice);
+    slice.AttachRenderer(renderer);
+    const auto attachMs = elapsed(overlayStart);
+    auto* actors = renderer->GetActors();
+    actors->InitTraversal();
+    auto* contour = vtkPolyDataMapper::SafeDownCast(actors->GetNextActor()->GetMapper());
+    auto* mapper = vtkPolyDataMapper::SafeDownCast(actors->GetNextActor()->GetMapper());
+    double totalReference = 0;
+    double totalIndexed = 0;
+    double firstReference = 0, firstIndexed = 0;
+    for (int i = 0; i < 5; ++i) {
+        FeatureOverlayState state;
+        // Affine transform with translation, anisotropic scale and a sheared axis.
+        state.modelToWorld = {1.25, .05, 0, 20, 0, .75, 0, -5, 0, 0, 2, 9, 0,0,0,1};
+        state.cursor = {250.375 + i * 17, 66, 9.5};
+        vtkNew<vtkPlane> plane;
+        Check(SliceContourPlane::SetPlane(*plane, state.cursor, {1, 0, 0}, state.modelToWorld), "affine slice plane is valid");
+        vtkNew<vtkCutter> cutter;
+        cutter->SetCutFunction(plane);
+        cutter->SetInputData(unshared);
+        cutter->GenerateTrianglesOff();
+        const auto referenceStart = Clock::now();
+        cutter->Update();
+        totalReference += elapsed(referenceStart);
+        const auto indexedStart = Clock::now();
+        slice.SetOverlayState(state);
+        mapper->Update();
+        contour->Update();
+        totalIndexed += elapsed(indexedStart);
+        if (i == 0) {
+            firstReference = totalReference;
+            firstIndexed = totalIndexed;
+        }
+        auto* cut = mapper->GetInput();
+        auto* reference = cutter->GetOutput();
+        Check(cut == contour->GetInput() && !contour->GetScalarVisibility(), "white outline uses the same slice");
+        Check(cut->GetNumberOfLines() == reference->GetNumberOfLines() && cut->GetNumberOfLines() > 0,
+            "indexed and full cutters return equal nonempty line counts");
+        const auto expected = collect(*reference);
+        const auto actual = collect(*cut);
+        bool same = expected.size() == actual.size();
+        constexpr double tolerance = 1e-10;
+        for (const auto& [id, segment] : expected) {
+            const auto it = actual.find(id);
+            if (it == actual.end() || it->second.rgb != segment.rgb) { same = false; break; }
+            for (std::size_t endpoint = 0; endpoint < 2; ++endpoint)
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    same &= std::abs(it->second.endpoints[endpoint][axis] - segment.endpoints[endpoint][axis]) <= tolerance;
+        }
+        Check(same, "indexed contours preserve endpoint coordinates, sample IDs and cell RGB");
+        double actualBounds[6], expectedBounds[6];
+        cut->GetBounds(actualBounds);
+        reference->GetBounds(expectedBounds);
+        Check(std::equal(actualBounds, actualBounds + 6, expectedBounds,
+            [&](double a, double b) { return std::abs(a - b) <= tolerance; }), "cut bounds match for transformed planes");
+        if (i == 0 && !actual.empty()) {
+            const auto& [id, segment] = *actual.begin();
+            double model[4]{0, 0, 0, 1};
+            for (int axis = 0; axis < 3; ++axis)
+                model[axis] = (segment.endpoints[0][axis] + segment.endpoints[1][axis]) * 0.5;
+            vtkNew<vtkMatrix4x4> matrix;
+            matrix->DeepCopy(state.modelToWorld.data());
+            double center[4]{};
+            matrix->MultiplyPoint(model, center);
+            vtkNew<vtkRenderWindow> window;
+            window->SetOffScreenRendering(1);
+            window->SetSize(400, 400);
+            window->AddRenderer(renderer);
+            auto* camera = renderer->GetActiveCamera();
+            camera->ParallelProjectionOn();
+            camera->SetParallelScale(0.2);
+            camera->SetViewUp(0, 0, 1);
+            camera->SetFocalPoint(center[0], center[1], center[2]);
+            camera->SetPosition(center[0] + 10, center[1], center[2]);
+            renderer->ResetCameraClippingRange();
+            window->Render();
+            renderer->SetWorldPoint(center);
+            renderer->WorldToDisplay();
+            const auto* pixel = renderer->GetDisplayPoint();
+            Check(slice.GetPickedSample(static_cast<int>(std::lround(pixel[0])),
+                      static_cast<int>(std::lround(pixel[1])), renderer) == static_cast<std::size_t>(id),
+                "the transformed indexed slice picks the original sample");
+            window->RemoveRenderer(renderer);
+            renderer->SetActiveCamera(nullptr);
+        }
+    }
+    slice.DetachRenderer(renderer);
+
+    const auto firstRender = [&](const ThicknessDisplayData& data) {
+        vtkNew<vtkRenderWindow> window;
+        window->SetOffScreenRendering(1);
+        window->SetSize(320, 320);
+        window->SetMultiSamples(0);
+        window->AddRenderer(renderer);
+        // Prime the context separately from the overlay's first draw.
+        window->Render();
+        ThicknessOverlay overlay(data, display, ThicknessUnit::Millimeter, HostRenderViewRole::Primary3D);
+        overlay.AttachRenderer(renderer);
+        renderer->ResetCamera();
+        const auto started = Clock::now();
+        window->Render();
+        window->WaitForCompletion();
+        const auto ms = elapsed(started);
+        vtkNew<vtkWindowToImageFilter> capture;
+        capture->SetInput(window);
+        capture->ReadFrontBufferOff();
+        capture->ShouldRerenderOff();
+        capture->Update();
+        auto* pixels = vtkUnsignedCharArray::SafeDownCast(capture->GetOutput()->GetPointData()->GetScalars());
+        std::vector<unsigned char> rgb(pixels->GetPointer(0), pixels->GetPointer(0) + pixels->GetNumberOfValues());
+        overlay.DetachRenderer(renderer);
+        window->RemoveRenderer(renderer);
+        return std::make_pair(ms, std::move(rgb));
+    };
+    auto reference = displayData;
+    reference.mesh = unshared;
+    reference.hasDirectTriangleBuffers = false;
+    const auto [legacyRender, legacyPixels] = firstRender(reference);
+    const auto [sharedRender, sharedPixels] = firstRender(displayData);
+    const auto shades = std::minmax_element(legacyPixels.begin(), legacyPixels.end());
+    Check(!legacyPixels.empty() && *shades.first != *shades.second, "reference draw contains colored geometry");
+    Check(legacyPixels == sharedPixels, "prepared triangle and RGBA buffers render the original pixels");
+    std::cout << "WALL_DISPLAY_TIMING triangles=" << samples->size() << " points_before=" << points->GetNumberOfPoints()
+        << " points_after=" << displayData.mesh->GetNumberOfPoints() << " legacy_geometry_ms=" << unsharedGeometryMs
+        << " build_and_index_ms=" << buildMs << " attach_ms=" << attachMs << " reference_5_cuts_ms=" << totalReference
+        << " indexed_5_cuts_ms=" << totalIndexed << " reference_first_cut_ms=" << firstReference
+        << " indexed_first_cut_ms=" << firstIndexed << " first_render_legacy_ms=" << legacyRender
+        << " first_render_shared_ms=" << sharedRender << '\n';
+}
 } // namespace
 int main(int argc, char **argv)
 {
@@ -1528,6 +1753,8 @@ int main(int argc, char **argv)
         TestRealCudaUploadAndAllocationFailure();
     else if (suite == "display")
         Display();
+    else if (suite == "large-display")
+        LargeDisplay();
     else
         return 2;
     std::cout << "WallThickness " << suite << ": " << failures

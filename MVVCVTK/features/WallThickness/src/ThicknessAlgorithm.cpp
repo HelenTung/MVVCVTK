@@ -979,23 +979,43 @@ Candidate BuildField(const Work &w) noexcept
         return {ThicknessStatus::InternalError, {}, {}, {}, "Unexpected thickness failure."};
     }
 }
-ThicknessPoint GetSampleCorner(const SurfaceMeshPayload &mesh, const ThicknessSample &sample,
-                               std::size_t corner)
+std::array<ThicknessPoint, 3> GetSampleCorners(const SurfaceMeshPayload& mesh, const ThicknessSample& sample)
 {
     // 先减局部参考再加回，避免大原点重心和的放大误差。
     if(sample.sourceTriangle>=mesh.GetTriangleIndices().size()/3)throw std::out_of_range("Sample triangle is outside the mesh.");
     std::array<std::uint64_t,3> vertices{};
     MeshPayloadBuilder::CopyValues(mesh.GetTriangleIndices(),static_cast<std::size_t>(sample.sourceTriangle)*3,3,vertices.data());
     const auto& values=mesh.GetPointValues();
+    std::array<ThicknessPoint, 3> source{};
+    for (std::size_t k = 0; k < source.size(); ++k)
+        MeshPayloadBuilder::CopyValues(values, static_cast<std::size_t>(vertices[k]) * 3, 3, source[k].data());
+    const auto& origin = source.front();
+    auto corners = std::array<ThicknessPoint, 3>{origin, origin, origin};
+    for (std::size_t k = 0; k < source.size(); ++k)
+        for (std::size_t a = 0; a < 3; ++a) {
+            const auto offset = source[k][a] - origin[a];
+            for (std::size_t c = 0; c < corners.size(); ++c)
+                corners[c][a] += offset * sample.barycentricCorners[c][k];
+        }
+    return corners;
+}
+ThicknessPoint GetSampleCorner(const SurfaceMeshPayload& mesh, const ThicknessSample& sample, std::size_t corner)
+{
+    // Use the legacy evaluation order as the scalar reference for display geometry.
+    if (sample.sourceTriangle >= mesh.GetTriangleIndices().size() / 3)
+        throw std::out_of_range("Sample triangle is outside the mesh.");
+    std::array<std::uint64_t, 3> vertices{};
+    MeshPayloadBuilder::CopyValues(mesh.GetTriangleIndices(), static_cast<std::size_t>(sample.sourceTriangle) * 3,
+        3, vertices.data());
+    const auto& values = mesh.GetPointValues();
     ThicknessPoint origin{};
-    MeshPayloadBuilder::CopyValues(values,static_cast<std::size_t>(vertices[0])*3,3,origin.data());
-    ThicknessPoint point{origin[0], origin[1], origin[2]};
-    for (std::size_t k = 0; k < 3; ++k)
-    {
+    MeshPayloadBuilder::CopyValues(values, static_cast<std::size_t>(vertices[0]) * 3, 3, origin.data());
+    auto point = origin;
+    for (std::size_t k = 0; k < vertices.size(); ++k) {
         ThicknessPoint vertex{};
-        MeshPayloadBuilder::CopyValues(values,static_cast<std::size_t>(vertices[k])*3,3,vertex.data());
-        for (std::size_t a = 0; a < 3; ++a)
-            point[a] += (vertex[a] - origin[a]) * sample.barycentricCorners.at(corner)[k];
+        MeshPayloadBuilder::CopyValues(values, static_cast<std::size_t>(vertices[k]) * 3, 3, vertex.data());
+        for (std::size_t axis = 0; axis < point.size(); ++axis)
+            point[axis] += (vertex[axis] - origin[axis]) * sample.barycentricCorners.at(corner)[k];
     }
     return point;
 }

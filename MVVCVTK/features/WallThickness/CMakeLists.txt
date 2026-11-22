@@ -86,7 +86,7 @@ target_include_directories(wall_thickness
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(wall_thickness PUBLIC MVVCVTK::FeatureSPI MVVCVTK::HostAPI
     PRIVATE MVVCVTKInternal::FeatureSupport VTK::CommonCore VTK::CommonDataModel
-        VTK::FiltersCore VTK::FiltersGeneral VTK::RenderingCore VTK::RenderingAnnotation)
+        VTK::FiltersCore VTK::FiltersGeneral VTK::RenderingCore VTK::RenderingAnnotation VTK::RenderingOpenGL2)
 SetTargetDefaults(wall_thickness)
 target_compile_options(wall_thickness PRIVATE /fp:strict)
 set_target_properties(wall_thickness PROPERTIES OUTPUT_NAME WallThickness

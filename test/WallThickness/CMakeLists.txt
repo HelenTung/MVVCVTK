@@ -72,7 +72,7 @@ SetTargetDefaults(wall_thickness_tests)
 set_target_properties(wall_thickness_tests PROPERTIES
     OUTPUT_NAME WallThicknessTests PROJECT_LABEL WallThicknessTests FOLDER "MVVCVTK/test/Automation")
 vtk_module_autoinit(TARGETS wall_thickness_tests MODULES ${MVVCVTK_VTK_TARGETS})
-foreach(_suite IN ITEMS algorithm evaluation lifecycle display)
+foreach(_suite IN ITEMS algorithm evaluation lifecycle display large-display)
     add_test(NAME "WallThickness.${_suite}" COMMAND wall_thickness_tests ${_suite})
     SetTestRuntime("WallThickness.${_suite}" wall_thickness_tests)
     set_tests_properties("WallThickness.${_suite}" PROPERTIES TIMEOUT 90)

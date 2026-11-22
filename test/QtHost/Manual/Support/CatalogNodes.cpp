@@ -499,17 +499,32 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
     }
     if (module == "Gap" && s["hasResult"].toBool()) children.append(Node("gap-result:" + Ref(s["resultSet"]), s["gapBatchName"].toString().isEmpty()?QString("孔隙分析结果"):s["gapBatchName"].toString(), s["isCurrent"].toBool() ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", {"Overlay", "SetDisplay", "Exit", "Start"}, {},
         {Node("gap-volume", "孔隙体积（mm³）", QString::number(s["voidVolumeMM3"].toDouble(), 'g', 7)), Node("gap-object-volume", "对象体积（mm³）", QString::number(s["objectVolumeMM3"].toDouble(), 'g', 7)), Node("gap-voxels", "孔隙体素", s["voidVoxels"].toString())}));
-    if (module == "Wall" && s["hasResult"].toBool()) {
-        const auto ref = s["result"].toString();
+    if (module == "Wall" && !s["activeResult"].toString().isEmpty()) {
+        const auto ref = s["activeResult"].toString();
         const QJsonObject patch{{"result", ref}};
-        const auto value = [&](const char* key) { return s[key].isDouble() ? QString::number(s[key].toDouble(), 'g', 7) : QString("无有效值"); };
-        children.append(Node("wall-result:" + ref, "壁厚结果", s["isCurrent"].toBool() ? "当前结果" : "已过期",
+        const auto order = s["activeResultOrder"].toString();
+        const auto label = order.isEmpty() ? QString() : QStringLiteral("#") + order;
+        const auto spacing = s["activeSampleSpacing"];
+        const auto identity = spacing.isDouble() && !label.isEmpty()
+            ? QStringLiteral("%1 · %2 %3").arg(label, QString::number(spacing.toDouble(), 'g', 12),
+                s["activeSampleUnit"].toString()) : label;
+        QJsonArray details;
+        if (s["viewedResult"] == ref) {
+            const auto value = [&](const char* key) {
+                return s[key].isDouble() ? QString::number(s[key].toDouble(), 'g', 7) : QStringLiteral("无有效值");
+            };
+            details = {Node("wall-valid", "有效采样", s["validCount"].toString() + " / " + s["sampleCount"].toString()),
+                Node("wall-coverage", "覆盖率", QString::number(s["coverage"].toDouble() * 100., 'f', 1) + "%"),
+                Node("wall-minimum", "最小壁厚", value("minimum")), Node("wall-maximum", "最大壁厚", value("maximum")),
+                Node("wall-mean", "平均壁厚", value("mean"))};
+        }
+        auto node = Node("wall-result:" + ref, identity.isEmpty() ? QStringLiteral("壁厚结果")
+                : QStringLiteral("壁厚结果 ") + identity,
+            s["activeResultIsCurrent"].toBool() ? "当前结果" : "已过期",
             {"Result", "SetEvaluation", "SetDisplay", "SetActive", "SelectSample", "Clear"},
-            {{"Result", patch}, {"SetActive", patch}},
-            {Node("wall-valid", "有效采样", s["validCount"].toString() + " / " + s["sampleCount"].toString()),
-             Node("wall-coverage", "覆盖率", QString::number(s["coverage"].toDouble() * 100., 'f', 1) + "%"),
-             Node("wall-minimum", "最小壁厚", value("minimum")), Node("wall-maximum", "最大壁厚", value("maximum")),
-             Node("wall-mean", "平均壁厚", value("mean"))}));
+            {{"Result", patch}, {"SetActive", patch}}, details);
+        node["wallPublication"] = identity;
+        children.append(node);
     }
     if (module == "Rotation") children.append(Node("rotation", "模型变换", "可撤销 " + s["undoCount"].toString("0") + " 次", {"Rotate", "Undo", "SetEnabled", "Cancel"}));
     if (s["isBusy"].toBool()) children.append(Node("running", "正在处理", s.contains("progress") ? QString::number(s["progress"].toDouble()*100., 'f', 0) + "%" : "等待结果", {"Stop", "Cancel", "Exit"}));

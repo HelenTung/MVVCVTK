@@ -13,6 +13,7 @@ class vtkLookupTable;
 class vtkScalarBarActor;
 class vtkLegendBoxActor;
 class vtkPolyData;
+class ThicknessSliceIndex;
 
 struct ThicknessDisplayData final
 {
@@ -22,6 +23,8 @@ struct ThicknessDisplayData final
     std::array<double,2> range{};
     bool hasValues=false;
     std::string resultLabel;
+    std::shared_ptr<const ThicknessSliceIndex> sliceIndex;
+    bool hasDirectTriangleBuffers = false;
 };
 class ThicknessOverlay final : public FeatureOverlayBase
 {
@@ -47,6 +50,10 @@ class ThicknessOverlay final : public FeatureOverlayBase
     vtkSmartPointer<vtkPolyDataMapper> m_mapper, m_selectionMapper;
     vtkSmartPointer<AnalysisLegend> m_legend;
     vtkSmartPointer<vtkCutter> m_cutter;
+    vtkSmartPointer<vtkPolyData> m_mesh;
+    std::shared_ptr<const ThicknessSliceIndex> m_sliceIndex;
+    void SetMesh(vtkPolyData* mesh, std::shared_ptr<const ThicknessSliceIndex> sliceIndex, bool hasDirectTriangleBuffers);
+    void UpdateSlice();
     vtkSmartPointer<vtkPlane> m_plane;
     std::array<double, 3> m_normal{};
     bool m_isSlice = false;

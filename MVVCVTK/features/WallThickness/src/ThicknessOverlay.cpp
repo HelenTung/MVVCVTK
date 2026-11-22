@@ -4,13 +4,22 @@
 #include "Render/Support/SliceContourPlane.h"
 #include <vtkActor.h>
 #include <vtkCellArray.h>
+#include <vtkCellArrayIterator.h>
+#include <vtkNew.h>
 #include <vtkCellData.h>
 #include <vtkCellPicker.h>
 #include <vtkCutter.h>
 #include <vtkIdTypeArray.h>
 #include <vtkLookupTable.h>
 #include <vtkLegendBoxActor.h>
+#include <vtkObjectFactory.h>
+#include <vtkOpenGLIndexBufferObject.h>
+#include <vtkOpenGLPolyDataMapper.h>
+#include <vtkOpenGLRenderWindow.h>
+#include <vtkPointData.h>
 #include <vtkPlane.h>
+#include <vtkRenderer.h>
+#include <vtkTextureObject.h>
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
@@ -22,8 +31,245 @@
 #include <cmath>
 #include <limits>
 #include <new>
+#include <unordered_map>
+#include <utility>
+
+// Immutable model-space index built with the display mesh on the worker. The
+// GUI queries only the leaves meeting the current plane and keeps VTK's
+// intersection and cell-data interpolation for their original triangles.
+class ThicknessSliceIndex final
+{
+    using Bounds = std::array<double, 6>;
+    struct Node {
+        Bounds bounds;
+        std::size_t begin, end, right = 0;
+    };
+    struct Cell {
+        Bounds bounds;
+        vtkIdType id;
+        double Center(std::size_t axis) const {
+            return bounds[2 * axis] * 0.5 + bounds[2 * axis + 1] * 0.5;
+        }
+    };
+
+public:
+    explicit ThicknessSliceIndex(vtkPolyData& mesh, const std::function<bool()>& isCancelled)
+    {
+        constexpr vtkIdType leafSize = 32;
+        if (mesh.GetNumberOfPolys() <= leafSize) return;
+        std::vector<Cell> cells;
+        cells.reserve(static_cast<std::size_t>(mesh.GetNumberOfPolys()));
+        auto iterator = vtk::TakeSmartPointer(mesh.GetPolys()->NewIterator());
+        for (iterator->GoToFirstCell(); !iterator->IsDoneWithTraversal(); iterator->GoToNextCell()) {
+            const auto id = iterator->GetCurrentCellId();
+            if (id % 4096 == 0 && isCancelled && isCancelled()) return;
+            vtkIdType count;
+            const vtkIdType* points;
+            iterator->GetCurrentCell(count, points);
+            double point[3];
+            mesh.GetPoint(points[0], point);
+            Cell cell{{point[0], point[0], point[1], point[1], point[2], point[2]}, id};
+            for (vtkIdType k = 1; k < count; ++k) {
+                mesh.GetPoint(points[k], point);
+                for (std::size_t j = 0; j < 3; ++j) {
+                    cell.bounds[2 * j] = std::min(cell.bounds[2 * j], point[j]);
+                    cell.bounds[2 * j + 1] = std::max(cell.bounds[2 * j + 1], point[j]);
+                }
+            }
+            cells.push_back(cell);
+        }
+
+        const auto partition = [&](const auto& build, std::size_t begin, std::size_t end) -> bool {
+            if (end - begin >= 4096 && isCancelled && isCancelled()) return false;
+            auto bounds = cells[begin].bounds;
+            for (auto i = begin + 1; i < end; ++i)
+                for (std::size_t j = 0; j < 6; j += 2) {
+                    bounds[j] = std::min(bounds[j], cells[i].bounds[j]);
+                    bounds[j + 1] = std::max(bounds[j + 1], cells[i].bounds[j + 1]);
+                }
+            auto node = m_nodes.size();
+            m_nodes.push_back({bounds, begin, end});
+            if (end - begin <= leafSize) return true;
+            std::size_t axis = 0;
+            for (std::size_t j = 1; j < 3; ++j)
+                if (bounds[2 * j + 1] - bounds[2 * j] > bounds[2 * axis + 1] - bounds[2 * axis])
+                    axis = j;
+            const auto middle = begin + (end - begin) / 2;
+            std::nth_element(cells.begin() + begin, cells.begin() + middle, cells.begin() + end,
+                [axis](const Cell& a, const Cell& b) { return a.Center(axis) < b.Center(axis); });
+            if (!build(build, begin, middle)) return false;
+            m_nodes[node].right = m_nodes.size();
+            return build(build, middle, end);
+        };
+        if (!partition(partition, 0, cells.size())) {
+            m_nodes.clear();
+            return;
+        }
+        m_ids.reserve(cells.size());
+        for (const auto& cell : cells) m_ids.push_back(cell.id);
+    }
+
+    vtkSmartPointer<vtkPolyData> Extract(vtkPolyData* mesh, vtkPlane& plane) const
+    {
+        if (m_nodes.empty()) return mesh;
+        std::vector<vtkIdType> candidates;
+        const auto* origin = plane.GetOrigin();
+        const auto* normal = plane.GetNormal();
+        const auto select = [&](const auto& visit, std::size_t i) -> void {
+            const auto& node = m_nodes[i];
+            double minimum = 0, maximum = 0, magnitude = 0;
+            for (std::size_t j = 0; j < 3; ++j) {
+                const double a = (node.bounds[2 * j] - origin[j]) * normal[j];
+                const double b = (node.bounds[2 * j + 1] - origin[j]) * normal[j];
+                minimum += std::min(a, b);
+                maximum += std::max(a, b);
+                magnitude += std::max(std::abs(a), std::abs(b));
+            }
+            // Retain boundary and numerically uncertain nodes for the cutter.
+            const double error = magnitude * (16 * std::numeric_limits<double>::epsilon());
+            if (minimum > error || maximum < -error) return;
+            if (node.right) {
+                visit(visit, i + 1);
+                visit(visit, node.right);
+                return;
+            }
+            candidates.insert(candidates.end(), m_ids.begin() + node.begin, m_ids.begin() + node.end);
+        };
+        select(select, 0);
+        if (candidates.size() >= m_ids.size() / 2) return mesh;
+        std::sort(candidates.begin(), candidates.end());
+
+        auto subset = vtkSmartPointer<vtkPolyData>::New();
+        vtkNew<vtkPoints> points;
+        points->SetDataTypeToDouble();
+        vtkNew<vtkCellArray> polygons;
+        const auto count = static_cast<vtkIdType>(candidates.size());
+        if (!points->Allocate(count * 3) || !polygons->AllocateExact(count, count * 3))
+            throw std::bad_alloc{};
+        auto* sourceData = mesh->GetCellData();
+        auto* targetData = subset->GetCellData();
+        targetData->CopyAllocate(sourceData, count);
+        std::unordered_map<vtkIdType, vtkIdType> remap;
+        remap.reserve(candidates.size());
+        auto iterator = vtk::TakeSmartPointer(mesh->GetPolys()->NewIterator());
+        for (const auto id : candidates) {
+            vtkIdType size;
+            const vtkIdType* oldIds;
+            iterator->GetCellAtId(id, size, oldIds);
+            vtkIdType triangle[3];
+            for (vtkIdType k = 0; k < size; ++k) {
+                const auto point = remap.try_emplace(oldIds[k], points->GetNumberOfPoints());
+                if (point.second) {
+                    double xyz[3];
+                    mesh->GetPoint(oldIds[k], xyz);
+                    points->InsertNextPoint(xyz);
+                }
+                triangle[k] = point.first->second;
+            }
+            targetData->CopyData(sourceData, id, polygons->InsertNextCell(size, triangle));
+        }
+        subset->SetPoints(points);
+        subset->SetPolys(polygons);
+        return subset;
+    }
+
+private:
+    std::vector<Node> m_nodes;
+    std::vector<vtkIdType> m_ids;
+};
 
 namespace {
+// The worker certifies this topology before publication: each polygon is a
+// single OpenGL triangle. Primitive order is also the RGBA tuple order.
+// All other representations and uncertified inputs stay on VTK's mapper path.
+class ThicknessSurfaceMapper final : public vtkOpenGLPolyDataMapper {
+public:
+    static ThicknessSurfaceMapper* New();
+    vtkTypeMacro(ThicknessSurfaceMapper, vtkOpenGLPolyDataMapper);
+
+    void SetThicknessInput(vtkPolyData* mesh, bool hasDirectTriangleBuffers)
+    {
+        m_preparedAt = hasDirectTriangleBuffers ? mesh->GetMeshMTime() : 0;
+        this->SetInputData(mesh);
+    }
+
+protected:
+    void BuildCellTextures(vtkRenderer* renderer, vtkActor* actor, vtkCellArray* prims[4], int representation) override
+    {
+        auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
+        auto* colors = this->Colors;
+        if (context && CanUseTriangles(renderer, actor, this->CurrentInput)
+            && this->HaveCellScalars && !this->HaveCellNormals && colors
+            && colors->GetNumberOfComponents() == 4
+            && colors->GetNumberOfTuples() == prims[2]->GetNumberOfCells()) {
+            if (!this->CellScalarTexture) {
+                this->CellScalarTexture = vtkTextureObject::New();
+                this->CellScalarBuffer = vtkOpenGLBufferObject::New();
+                this->CellScalarBuffer->SetType(vtkOpenGLBufferObject::TextureBuffer);
+            }
+            this->CellScalarTexture->SetContext(context);
+            if (this->CellScalarBuffer->Upload(colors->GetPointer(0), colors->GetNumberOfValues(),
+                    vtkOpenGLBufferObject::TextureBuffer)
+                && this->CellScalarTexture->CreateTextureBuffer(static_cast<unsigned int>(colors->GetNumberOfTuples()),
+                    4, VTK_UNSIGNED_CHAR, this->CellScalarBuffer))
+                return;
+        }
+        this->Superclass::BuildCellTextures(renderer, actor, prims, representation);
+    }
+
+    void BuildIBO(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* mesh) override
+    {
+        if (CanUseTriangles(renderer, actor, mesh)) {
+            auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
+            auto* connectivity = mesh->GetPolys()->GetConnectivityArray32();
+            auto* indices = this->Primitives[PrimitiveTris].IBO;
+            const auto count = static_cast<std::size_t>(connectivity->GetNumberOfValues());
+            const auto fastIndexReady = context && m_context == context
+                && m_contextCreation == context->GetContextCreationTime()
+                && m_connectivity == connectivity && m_connectivityTime == connectivity->GetMTime()
+                && indices->IsReady() && indices->IndexCount == count;
+            if (context && (fastIndexReady || indices->Upload(connectivity->GetPointer(0), count,
+                    vtkOpenGLBufferObject::ElementArrayBuffer))) {
+                for (int i = PrimitiveStart; i < PrimitiveEnd; ++i)
+                    this->Primitives[i].IBO->IndexCount = i == PrimitiveTris ? count : 0;
+                this->EdgeValues.clear();
+                this->IBOBuildState.Clear();
+                m_context = context;
+                m_contextCreation = context->GetContextCreationTime();
+                m_connectivity = connectivity;
+                m_connectivityTime = connectivity->GetMTime();
+                return;
+            }
+        }
+        m_connectivity = nullptr;
+        this->Superclass::BuildIBO(renderer, actor, mesh);
+    }
+
+private:
+    bool CanUseTriangles(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* mesh) const
+    {
+        auto* property = actor->GetProperty();
+        return m_preparedAt && mesh && mesh->GetMeshMTime() == m_preparedAt
+            && mesh->GetNumberOfPolys() > 0 && !mesh->GetPolys()->IsStorage64Bit()
+            && property->GetRepresentation() == VTK_SURFACE && !property->GetEdgeVisibility()
+            && !property->GetVertexVisibility() && !renderer->GetSelector();
+    }
+    vtkMTimeType m_preparedAt = 0;
+    vtkWeakPointer<vtkOpenGLRenderWindow> m_context;
+    vtkMTimeType m_contextCreation = 0;
+    vtkWeakPointer<vtkDataArray> m_connectivity;
+    vtkMTimeType m_connectivityTime = 0;
+};
+vtkStandardNewMacro(ThicknessSurfaceMapper);
+
+struct PointHash {
+    std::size_t operator()(const ThicknessPoint& point) const noexcept {
+        std::size_t seed = 0;
+        for (const auto coordinate : point)
+            seed ^= std::hash<double>{}(coordinate) + 0x9e3779b9U + (seed << 6) + (seed >> 2);
+        return seed;
+    }
+};
 void SetThicknessLegend(AnalysisLegend& legend, const char* title)
 {
     AnalysisColorStyle::SetLegend(legend, title);
@@ -116,7 +362,7 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
     const bool hasAlpha = display.style == ThicknessDisplayStyle::Inclined ||
                           display.style == ThicknessDisplayStyle::InverseInclined;
     const int components = hasAlpha ? 4 : 3;
-    // vtkPoints stores three coordinates for each of the three vertices per sample.
+    // Worst case: each corner is unique and stores three coordinates.
     const auto maxId = static_cast<std::size_t>(std::numeric_limits<vtkIdType>::max());
     if (count > maxId / (previous ? components : 9) || samples.size() > maxId)
         throw std::bad_alloc{};
@@ -128,6 +374,8 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
         points = vtkSmartPointer<vtkPoints>::New();
         points->SetDataTypeToDouble();
         cells = vtkSmartPointer<vtkCellArray>::New();
+        if (activeCount <= std::numeric_limits<std::int32_t>::max() / 3)
+            cells->Use32BitStorage();
         ids = vtkSmartPointer<vtkIdTypeArray>::New();
         ids->SetName("thickness.sample");
         if (!points->Allocate(activeCount * 3) ||
@@ -141,6 +389,12 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
     if (!colors->Allocate(activeCount * components))
         throw std::bad_alloc{};
     auto lookup = AnalysisColorStyle::BuildRamp(display.range, ramp);
+    // Use the original evaluated coordinates as the key, preserving even
+    // small rounding differences between different source triangles.
+    std::unordered_map<ThicknessPoint, vtkIdType, PointHash> pointIds;
+    if (!previous) pointIds.reserve(count / 2);
+    bool canIndex = true;
+    bool hasDirectTriangleBuffers = previous ? previous->hasDirectTriangleBuffers : !cells->IsStorage64Bit();
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
         if (cancelledAt(i)) return {};
@@ -149,7 +403,20 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
             continue;
         if(!previous) {
             vtkIdType triangle[3]{};
-            for(std::size_t k=0;k<3;++k)triangle[k]=points->InsertNextPoint(ThicknessAlgorithm::GetSampleCorner(mesh,sample,k).data());
+            const auto corners = ThicknessAlgorithm::GetSampleCorners(mesh, sample);
+            for (std::size_t k = 0; k < corners.size(); ++k) {
+                const auto& corner = corners[k];
+                if (!std::all_of(corner.begin(), corner.end(), [](double value) { return std::isfinite(value); })) {
+                    canIndex = false;
+                    triangle[k] = points->InsertNextPoint(corner.data());
+                    continue;
+                }
+                const auto vertex = pointIds.try_emplace(corner, points->GetNumberOfPoints());
+                if (vertex.second) points->InsertNextPoint(corner.data());
+                triangle[k] = vertex.first->second;
+            }
+            hasDirectTriangleBuffers &= triangle[0] != triangle[1] && triangle[0] != triangle[2]
+                && triangle[1] != triangle[2];
             cells->InsertNextCell(3,triangle);ids->InsertNextValue(static_cast<vtkIdType>(i));
         }
         unsigned char rgb[4]{128, 128, 128,255};
@@ -167,14 +434,27 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
     else { output->SetPoints(points);output->SetPolys(cells);output->GetCellData()->AddArray(ids); }
     // Cell RGB 不在有效样本与无效零占位之间插值。
     output->GetCellData()->SetScalars(colors);
-    return {output,lookup,ramp,display.range,record.statistics.validCount>0};
+    // Drop the interning table before allocating the spatial index.
+    decltype(pointIds){}.swap(pointIds);
+    auto sliceIndex = previous ? previous->sliceIndex : nullptr;
+    if (!previous && canIndex)
+        sliceIndex = std::make_shared<const ThicknessSliceIndex>(*output, isCancelled);
+    if (isCancelled && isCancelled()) return {};
+    // The default mapper asks for cell bounds and per-coordinate ranges on
+    // its first draw. Seed the VTK caches before handing the mesh to the GUI.
+    double bounds[6];
+    output->GetCellsBounds(bounds);
+    if (auto* vertices = output->GetPoints())
+        for (int axis = 0; axis < 3; ++axis) vertices->GetData()->GetRange(bounds, axis);
+    if (isCancelled && isCancelled()) return {};
+    return {output, lookup, ramp, display.range, record.statistics.validCount > 0, {},
+        std::move(sliceIndex), hasDirectTriangleBuffers && canIndex};
 }
 ThicknessOverlay::ThicknessOverlay(ThicknessDisplayData data, const ThicknessDisplay &display,
                                    ThicknessUnit unit, HostRenderViewRole role)
 {
     m_unit=unit;m_resultLabel=data.resultLabel;
     m_actor = vtkSmartPointer<vtkActor>::New();
-    m_mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
     m_selectionActor = vtkSmartPointer<vtkActor>::New();
     m_selectionMapper = vtkSmartPointer<vtkPolyDataMapper>::New();
     m_selectionMapper->SetInputData(vtkSmartPointer<vtkPolyData>::New());
@@ -184,6 +464,7 @@ ThicknessOverlay::ThicknessOverlay(ThicknessDisplayData data, const ThicknessDis
                 role == HostRenderViewRole::LeftRightSlice;
     if (m_isSlice)
     {
+        m_mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
         const auto orientation = role == HostRenderViewRole::TopDownSlice ? Orientation::Top_down
                                  : role == HostRenderViewRole::FrontBackSlice
                                      ? Orientation::Front_back
@@ -193,12 +474,12 @@ ThicknessOverlay::ThicknessOverlay(ThicknessDisplayData data, const ThicknessDis
         m_plane->SetNormal(m_normal.data());
         m_cutter = vtkSmartPointer<vtkCutter>::New();
         m_cutter->SetCutFunction(m_plane);
-        m_cutter->SetInputData(data.mesh);
         m_cutter->GenerateTrianglesOff();
         m_mapper->SetInputConnection(m_cutter->GetOutputPort());
     }
     else
-        m_mapper->SetInputData(data.mesh);
+        m_mapper = vtkSmartPointer<ThicknessSurfaceMapper>::New();
+    SetMesh(data.mesh, std::move(data.sliceIndex), data.hasDirectTriangleBuffers);
     m_mapper->ScalarVisibilityOn();
     m_mapper->SetScalarModeToUseCellData();
     m_mapper->SetColorModeToDirectScalars();
@@ -244,7 +525,7 @@ ThicknessOverlay::ThicknessOverlay(ThicknessDisplayData data, const ThicknessDis
 }
 void ThicknessOverlay::SetDisplayData(const ThicknessDisplayData& data,const ThicknessDisplay& display)
 {
-    SetInputData(data.mesh);m_actor->GetProperty()->SetOpacity(display.opacity);m_actor->SetVisibility(display.isVisible);
+    SetMesh(data.mesh, data.sliceIndex, data.hasDirectTriangleBuffers);m_actor->GetProperty()->SetOpacity(display.opacity);m_actor->SetVisibility(display.isVisible);
     if(m_contourActor)m_contourActor->SetVisibility(display.isVisible);
     SetThicknessLegend(*m_legend,(std::string(display.mode==ThicknessDisplayMode::Tolerance ? u8"壁厚公差":u8"壁厚")
         +(m_unit==ThicknessUnit::Millimeter ? " [mm]":" [m]")).c_str());
@@ -255,21 +536,37 @@ void ThicknessOverlay::SetDisplayData(const ThicknessDisplayData& data,const Thi
 }
 void ThicknessOverlay::SetInputData(vtkSmartPointer<vtkDataObject> data)
 {
-    auto *mesh = vtkPolyData::SafeDownCast(data);
-    if (!mesh)
-        return;
-    auto* previous = m_cutter ? vtkPolyData::SafeDownCast(m_cutter->GetInput()) : m_mapper->GetInput();
-    if(!previous || mesh->GetPoints()!=previous->GetPoints() || mesh->GetPolys()!=previous->GetPolys())m_selectionActor->VisibilityOff();
+    if (auto* mesh = vtkPolyData::SafeDownCast(data)) {
+        auto index = mesh == m_mesh ? m_sliceIndex : nullptr;
+        SetMesh(mesh, std::move(index), false);
+    }
+}
+void ThicknessOverlay::SetMesh(vtkPolyData* mesh, std::shared_ptr<const ThicknessSliceIndex> sliceIndex,
+                               bool hasDirectTriangleBuffers)
+{
+    if (!mesh || (mesh == m_mesh && sliceIndex == m_sliceIndex)) return;
+    if (!m_mesh || mesh->GetPoints() != m_mesh->GetPoints() || mesh->GetPolys() != m_mesh->GetPolys())
+        m_selectionActor->VisibilityOff();
+    m_mesh = mesh;
+    m_sliceIndex = std::move(sliceIndex);
     if (m_cutter)
-        m_cutter->SetInputData(mesh);
+        UpdateSlice();
     else
-        m_mapper->SetInputData(mesh);
+        ThicknessSurfaceMapper::SafeDownCast(m_mapper)->SetThicknessInput(mesh, hasDirectTriangleBuffers);
+}
+void ThicknessOverlay::UpdateSlice()
+{
+    auto input = m_mesh;
+    if (m_sliceIndex) input = m_sliceIndex->Extract(m_mesh, *m_plane);
+    m_cutter->SetInputData(input);
 }
 void ThicknessOverlay::SetOverlayState(const FeatureOverlayState &state)
 {
-    if (m_plane)
-    {
-        (void)SliceContourPlane::SetPlane(*m_plane,state.cursor,m_normal,state.modelToWorld);
+    if (m_plane) {
+        const auto before = m_plane->GetMTime();
+        if (SliceContourPlane::SetPlane(*m_plane, state.cursor, m_normal, state.modelToWorld)
+            && m_plane->GetMTime() != before)
+            UpdateSlice();
     }
     Set3DPropsTransform(state.modelToWorld);
 }

@@ -253,7 +253,10 @@ QPixmap CaptureWindowPixmap(QWidget* widget)
 #include <cstdlib>
 #include <set>
 namespace Manual {
-namespace { QString FindOriginalVolume(const QJsonObject& graph, const QString& ref); }
+namespace {
+QString FindOriginalVolume(const QJsonObject& graph, const QString& ref);
+QTreeWidgetItem* F1F8FindItem(QTreeWidget* tree, const std::function<bool(const QJsonObject&)>& predicate);
+}
 // 测试钩子：程序写入文本后按“用户编辑”提交（textEdited + editingFinished）。
 // 统一提交链只接受用户真正改过的字段；证据钩子必须模拟 textEdited，否则会被脏字段门挡掉。
 void EmitEditingFinished(QLineEdit* edit)
@@ -4879,6 +4882,30 @@ bool TestWindow::ApplyPerfAction(const QString& action)
         if (!m_objects) return false;
         m_objects->SetNodeChecked(parts.value(1), parts.value(2) != "0");
         return true;
+    }
+    if (kind == "wall-publication") {
+        auto* wall = GetModule("Wall");
+        if (!wall || !m_objects) return false;
+        wall->Observe();
+        RefreshObjects();
+        const auto records = GetRecords().GetRecords();
+        const auto actions = records["records"].toArray();
+        for (auto it = actions.constEnd(); it != actions.constBegin();) {
+            const auto record = (*--it).toObject();
+            if (record["module"] != "Wall" || record["action"] != "Start" || !record["isTerminal"].toBool())
+                continue;
+            const auto ref = record["result"].toObject()["result"].toString();
+            const auto tree = m_objects->findChild<QTreeWidget*>("workbenchObjects");
+            auto* leaf = F1F8FindItem(tree, [&](const auto& node) { return node["id"] == "published:" + ref; });
+            if (!leaf || !leaf->parent()) return false;
+            auto* category = leaf->parent();
+            const QJsonObject report{{"codeHead", records["codeHead"]}, {"publication", record},
+                {"category", category->text(0)}, {"count", category->text(1)},
+                {"collapsed", !category->isExpanded()}, {"leaf", leaf->text(0)}};
+            std::cout << "WALL_PUBLICATION " << QJsonDocument(report).toJson(QJsonDocument::Compact).constData() << std::endl;
+            return record["status"] == "Succeeded";
+        }
+        return false;
     }
     if (kind == "tree-expand") {
         if (!m_objects) return false;
@@ -20867,9 +20894,46 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         auto parameters = wall->GetActionParameters("Start");
         parameters["maxDistance"] = 40.0;
         parameters["sampleSpacing"] = 4.0;
+        const auto originalView = GetSession()->GetRenderViewState({"primary-3d"});
         wall->SendAction("Start", parameters);
-        if (terminal(thickness, "Wall", "Start")["status"] != "Succeeded")
+        const auto initial = terminal(thickness, "Wall", "Start");
+        if (initial["status"] != "Succeeded")
             return fail("B6b-07-wall-result-fixture");
+        const auto wallResult = [](const QJsonObject& record) {
+            return record["result"].toObject()["result"].toString();
+        };
+        const auto initialResult = wallResult(initial);
+        QTreeWidgetItem* collapsed = nullptr;
+        if (initialResult.isEmpty() || !F1F8Wait([&] {
+                RefreshObjects();
+                const auto* first = findById("published:" + initialResult);
+                if (!first) return false;
+                collapsed = first->parent();
+                return collapsed && collapsed->text(1) == "1" && collapsed->text(0).contains("#");
+            }, 5000)) return fail("wall-initial-tree-result");
+        collapsed->setExpanded(false);
+        const auto title = collapsed->text(0);
+        bool yielded = false;
+        const auto repeat = nextRecord();
+        const auto action = wall->SendAction("Start", parameters);
+        QTimer::singleShot(0, wall, [&] { yielded = !wall->GetRecord(action)["isTerminal"].toBool(); });
+        const auto rerun = terminal(repeat, "Wall", "Start");
+        const auto rerunResult = wallResult(rerun);
+        if (!yielded || rerun["status"] != "Succeeded" || rerunResult.isEmpty()
+            || rerunResult == initialResult || !rerun["result"].toObject()["viewRestoreSucceeded"].toBool())
+            return fail("wall-rerun-async-completion");
+        if (!F1F8Wait([&] {
+                RefreshObjects();
+                const auto* second = findById("published:" + rerunResult);
+                return second && second->parent() == collapsed && !collapsed->isExpanded()
+                    && collapsed->text(1) == "1" && collapsed->text(0) != title;
+            }, 5000)) return fail("wall-rerun-collapsed-tree-identity");
+        const auto restoredView = GetSession()->GetRenderViewState({"primary-3d"});
+        if (!originalView || !restoredView || restoredView->viewMode != originalView->viewMode
+            || restoredView->dataRevision != originalView->dataRevision)
+            return fail("wall-rerun-restored-view");
+        std::cout << "PASS Wall.Rerun distinct revision and collapsed tree label, queued completion, original view restored"
+                  << std::endl;
         if (!click(wallPage->findChild<QAbstractButton*>("wall-tabs-evaluate")))
             return fail("B6b-07-wall-evaluation-tab");
         wallPage->SetGroupExpanded(QStringLiteral("统计条件"), true);

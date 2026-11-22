@@ -1248,6 +1248,12 @@ class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationSt
                                      return {};
                                  }()};
     }
+    std::optional<ThicknessArchive> GetArchive(const DataRevisionRef& ref) const
+    {
+        if (!GetOwner()) return {};
+        const auto payload = ThicknessData::GetResult(m_context.data->GetDataGraph(), ref);
+        return payload ? std::optional<ThicknessArchive>(payload->GetRecord().archive) : std::nullopt;
+    }
     std::vector<HostInternal::FeatureOperationState> GetOperations() const
     {
         return m_operation.operation.requestId
@@ -1394,6 +1400,5 @@ WallThicknessHostFeature::GetResult(const DataRevisionRef &ref) const
 std::optional<ThicknessArchive>
 WallThicknessHostFeature::GetArchive(const DataRevisionRef &ref) const
 {
-    const auto result = GetResult(ref);
-    return result ? std::optional<ThicknessArchive>(result->archive) : std::nullopt;
+    return m_impl->GetArchive(ref);
 }
