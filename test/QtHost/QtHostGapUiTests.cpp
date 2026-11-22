@@ -694,6 +694,50 @@ void CheckAsyncPeakDefaults(Fixture& fixture)
     std::cout << "PASS GapUi.AsyncPeakDefaults" << '\n';
 }
 
+void CheckPeakPrecision(Fixture& fixture)
+{
+    (void)fixture.Publish("gap-ui-precision", BimodalVolume(32), 32);
+    auto gate = std::make_shared<PeakGate>();
+    PageRig rig(fixture, false);
+    rig.page->SetGapPeakWorkForTest(MakeGateWork(gate));
+    rig.Show(fixture);
+    Require(fixture.WaitUntil([&] { return gate->GetCalls() == 1; }, 15000),
+        "precision fixture requests the estimate");
+    constexpr double backgroundValue = 12.3456789;
+    constexpr double materialValue = 180.1234567;
+    ReleasePeakDefaults(fixture, rig, gate, 0, backgroundValue, materialValue);
+    auto* background = rig.page->findChild<QLineEdit*>("gap-background");
+    auto* material = rig.page->findChild<QLineEdit*>("gap-material");
+    Require(background && material, "precision mean fields exist");
+    Require(background->text() == QString::number(backgroundValue, 'g', 6)
+        && material->text() == QString::number(materialValue, 'g', 6),
+        "estimated means keep the 6-digit display projection");
+    bool isValid = false;
+    auto params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid
+        && std::abs(params.value("backgroundMean").toDouble() - backgroundValue) < 1e-15
+        && std::abs(params.value("materialMean").toDouble() - materialValue) < 1e-15,
+        "auto peak means submit the full precision double");
+
+    // 只手改背景：材料仍须保留自动写入的完整 double，不能被背景显示文本量化。
+    Require(rig.page->SetFieldText("gap-background", "50"), "background mean is edited by the user");
+    params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("backgroundMean").toDouble() == 50.0
+        && std::abs(params.value("materialMean").toDouble() - materialValue) < 1e-15,
+        "editing background keeps the other auto mean at full precision");
+
+    // 宿主回填材料：旧 auto fullNumericValue 必须被清理，不能覆盖新值。
+    rig.page->ApplyHostModelValue("gap-material", QJsonValue(210.25));
+    params = rig.page->CollectForTest("Start", &isValid);
+    Require(isValid && params.value("backgroundMean").toDouble() == 50.0
+        && params.value("materialMean").toDouble() == 210.25,
+        "host backfill replaces the stale auto mean");
+    const auto full = material->property("fullNumericValue");
+    Require(!full.isValid() || full.toDouble() != materialValue,
+        "host backfill clears the stale fullNumericValue");
+    std::cout << "PASS GapUi.PeakPrecision" << '\n';
+}
+
 void CheckCancelledTerminalMapping(Fixture& fixture)
 {
     // 用大一点的体让分析在 Exit 到达前仍在运行；取消终态必须映射成 Cancelled。
@@ -768,6 +812,7 @@ int Run()
     CheckRoiContracts(fixture);
     CheckDynamicScroll(fixture);
     CheckAsyncPeakDefaults(fixture);
+    CheckPeakPrecision(fixture);
     CheckCancelledTerminalMapping(fixture);
     std::cout << "PASS: Gap UI ROI contracts, dynamic scroll, async defaults and cancellation mapping"
         << std::endl;

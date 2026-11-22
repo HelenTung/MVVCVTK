@@ -5236,7 +5236,18 @@ int CheckUiDatasetSessions(TestWindow& window)
             "the second UI import has a distinct runtime and both source roots");
         Check(Wait([&] { return importPath() == bPath; }, timeoutMs),
             "the new runtime receives the accepted import file");
-        expectFailure(8, QStringLiteral("最多同时打开"));
+        {
+            // DEF-3H-17：达到 2 数据集上限时页脚内联提示并禁用动作，不再等点击后弹窗。
+            auto* page = window.GetPageWidgetForTest("import");
+            auto* submit = page ? page->findChild<QPushButton*>("import-action") : nullptr;
+            auto* hint = page ? page->findChild<QLabel*>("import-limit-hint") : nullptr;
+            Check(Wait([&] { return submit && !submit->isEnabled(); }, timeoutMs),
+                "dataset limit disables Import and Use footer");
+            Check(hint && hint->isVisible() && hint->text().contains(QStringLiteral("最多同时打开")),
+                "dataset limit shows the inline footer hint");
+            Check(!QApplication::activeModalWidget(),
+                "dataset limit is presented inline instead of a blocking dialog");
+        }
         Check(datasetName() == bName && root(aName) && root(bName),
             "a third valid import is refused without replacing either source");
 

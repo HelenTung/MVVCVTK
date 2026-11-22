@@ -297,9 +297,11 @@ public:
     std::function<void(const QJsonObject&, ModulePanel::Completion)> onImport;
     // 偏差报告导出由宿主 TestWindow 复用报告记录导出；页面只判断可导出性并发出意图。
     std::function<void()> onExportDeviationReport;
-    // 单一真值：导入阻断原因（忙/会话状态），不含“尚未选择文件”的页脚必填判断。
+    // 单一真值：导入阻断原因（忙/会话状态与宿主数据集上限），不含“尚未选择文件”的页脚必填判断。
     // 顶栏“打开”不得消费本方法；只有页脚 import-action 与 import-limit-hint 使用。
     QString GetImportBlockedReason() const;
+    // 宿主（TestWindow）补充的数据集上限/占用原因；面板原因为空时才采用。
+    std::function<QString()> getImportHostBlockedReason;
     void UpdateFooterState();
     // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
     void SetFooterButtonVisible(const QString& id, bool visible);
@@ -448,6 +450,9 @@ private:
     QString m_dataDefaultsSignature;
     // part-threshold 上次自动 ISO 写入的显示文本；数据签名变化时重置，用户编辑后不再写。
     QString m_partAutoIsoText;
+    // gap 峰估/范围回退写入的 6 位显示文本；仅当控件文本仍等于它时采信 fullNumericValue。
+    QString m_gapAutoBackgroundText;
+    QString m_gapAutoMaterialText;
     QSet<QString> m_userEdited;
     // 本轮编辑（自上次提交以来）的字段：只有用户真正改过才回发，失焦/回车/联动刷新不重发。
     QSet<QString> m_dirtyFields;
@@ -560,6 +565,10 @@ private:
     void RequestGapPeakEstimate();
     void FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result);
     void ApplyGapPeakDefaults(const QJsonObject& result);
+    // 清理指定 gap 均值字段的自动完整值属性与自动文本（用户/宿主写入时）。
+    void ClearGapAutoMeanTracking(const QString& fieldId);
+    // 换源/无输入：清掉仍为自动值的显示与全部自动记录，等待新源重新估算。
+    void ResetGapAutoMeanTracking();
     void ResetGapPeakEstimate(bool cancelPendingStart);
     bool GapThresholdUserEdited() const;
     bool DeferGapStartUntilPeakEstimate();

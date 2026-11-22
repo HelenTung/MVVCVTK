@@ -1,6 +1,8 @@
 #include <iostream>
 #include <cstdio>
 #include <string>
+#include <array>
+#include <utility>
 #include "PrototypePage.h"
 #include "PrototypeLayout.h"
 #include "BusinessStatistics.h"
@@ -2423,12 +2425,15 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
         // 中文显示状态（如“未选择/零件名”）对应固定协议哨兵；用户改写字面后按输入提交。
         const auto protocol = widgets.text->property("protocolValue").toString();
         if (!protocol.isEmpty()) return protocol;
-        // part-threshold 自动 ISO：显示保持 5 位，提交取写入时的完整 double；
-        // 只有文本仍是上次自动文本才采信属性，用户改写/清空后回退到文本。
-        if (field.id == QLatin1String("part-threshold")
-            && widgets.text->text() == m_partAutoIsoText
-            && !m_userEdited.contains(QStringLiteral("part-threshold"))
-            && !m_dirtyFields.contains(QStringLiteral("part-threshold"))) {
+        // 自动写入的显示值可能只有 5/6 位有效数字；Part ISO 与 Gap 峰估均值共用
+        // fullNumericValue：仅当文本仍是本 helper 写入的自动文本且用户未编辑时采信。
+        static const QHash<QString, QString PrototypePage::*> autoTextFields{
+            {QStringLiteral("part-threshold"), &PrototypePage::m_partAutoIsoText},
+            {QStringLiteral("gap-background"), &PrototypePage::m_gapAutoBackgroundText},
+            {QStringLiteral("gap-material"), &PrototypePage::m_gapAutoMaterialText}};
+        const auto autoField = autoTextFields.constFind(field.id);
+        if (autoField != autoTextFields.cend() && widgets.text->text() == this->*(autoField.value())
+            && !m_userEdited.contains(field.id) && !m_dirtyFields.contains(field.id)) {
             const auto full = widgets.text->property("fullNumericValue");
             bool ok = false;
             const double value = full.toDouble(&ok);
@@ -2529,11 +2534,14 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         // 统一按字段格式回填：普通数值固定 5 位小数，整数类控件保留整数。
         if (value.isDouble()) widgets.text->setText(FormatFieldNumber(value.toDouble(), field.isIntegerValue));
         else widgets.text->setText(value.isString() ? value.toString() : value.toVariant().toString());
-        // part-threshold 走 Host/草稿回填时清除自动 ISO 的完整值属性与自动记录，
-        // 避免旧精度/旧自动文本被复用；自动值只由 ApplyPartAutoIsoThreshold 直接 setText 写入。
+        // Part ISO / Gap 均值走 Host/草稿回填时清除自动值的完整属性与自动记录，
+        // 避免旧精度/旧自动文本被复用；自动值只由各自的 helper 直接 setText 写入。
         if (field.id == QLatin1String("part-threshold")) {
             widgets.text->setProperty("fullNumericValue", QVariant());
             m_partAutoIsoText.clear();
+        } else if (field.id == QLatin1String("gap-background")
+            || field.id == QLatin1String("gap-material")) {
+            ClearGapAutoMeanTracking(field.id);
         }
         widgets.text->setMinimumWidth(qMin(180, widgets.text->fontMetrics().horizontalAdvance(widgets.text->text()) + 20));
         widgets.text->setToolTip(widgets.text->text());
@@ -2732,6 +2740,9 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         if (m_spec.id=="crop" && (id=="crop-center" || id=="crop-size" || id=="crop-radius"
             || id=="crop-height" || id=="crop-angles" || id=="crop-normal" || id=="crop-axis"))
             InvalidateCropStage();
+        // Gap 均值被用户改写后，旧的自动完整值/自动文本不得再参与提交。
+        if (id == QLatin1String("gap-background") || id == QLatin1String("gap-material"))
+            ClearGapAutoMeanTracking(id);
         m_userEdited.insert(id);
         // 只有用户真正改写过的字段才允许提交；联动回填不进入此集合。
         m_dirtyFields.insert(id);
@@ -3286,10 +3297,13 @@ void PrototypePage::UpdateImportGeometry(const std::shared_ptr<VtkAppHostSession
 }
 QString PrototypePage::GetImportBlockedReason() const
 {
-    if (m_spec.id != "import" || !m_panel) return {};
+    if (m_spec.id != "import") return {};
     // checkRequirements=false：只取忙/关闭/会话原因，不用“尚未选择文件”占位，
     // 避免把页脚必填条件混成限流提示。
-    return m_panel->GetUiActionDisabledReason("Load", false);
+    auto reason = m_panel ? m_panel->GetUiActionDisabledReason("Load", false) : QString();
+    // 宿主层的数据集上限/占用不是模块动作状态，面板原因为空时补充。
+    if (reason.isEmpty() && getImportHostBlockedReason) reason = getImportHostBlockedReason();
+    return reason;
 }
 void PrototypePage::UpdateImportModeUi()
 {
@@ -4471,6 +4485,33 @@ void PrototypePage::RequestGapPeakEstimate()
         m_gapPeakMessage = QString::fromUtf8(error.what());
     }
 }
+void PrototypePage::ClearGapAutoMeanTracking(const QString& fieldId)
+{
+    if (fieldId == QLatin1String("gap-background")) m_gapAutoBackgroundText.clear();
+    else if (fieldId == QLatin1String("gap-material")) m_gapAutoMaterialText.clear();
+    else return;
+    if (auto* widgets = FindFieldWidgets(fieldId); widgets && widgets->text)
+        widgets->text->setProperty("fullNumericValue", QVariant());
+}
+void PrototypePage::ResetGapAutoMeanTracking()
+{
+    const std::array<std::pair<const char*, QString*>, 2> fields{{
+        {"gap-background", &m_gapAutoBackgroundText},
+        {"gap-material", &m_gapAutoMaterialText}}};
+    for (const auto& [id, autoText] : fields) {
+        const auto fieldId = QString::fromLatin1(id);
+        if (auto* widgets = FindFieldWidgets(fieldId); widgets && widgets->text) {
+            widgets->text->setProperty("fullNumericValue", QVariant());
+            if (!m_userEdited.contains(fieldId) && !m_dirtyFields.contains(fieldId)
+                && autoText && !autoText->isEmpty() && widgets->text->text() == *autoText) {
+                const QSignalBlocker blocker(widgets->text);
+                widgets->text->clear();
+                m_values.remove(fieldId);
+            }
+        }
+        if (autoText) autoText->clear();
+    }
+}
 void PrototypePage::ApplyGapPeakDefaults(const QJsonObject& result)
 {
     const double background = result.value("backgroundMean").toDouble(
@@ -4478,7 +4519,7 @@ void PrototypePage::ApplyGapPeakDefaults(const QJsonObject& result)
     const double material = result.value("materialMean").toDouble(
         std::numeric_limits<double>::quiet_NaN());
     if (!std::isfinite(background) || !std::isfinite(material) || !(material > background)) return;
-    const auto apply = [this](const QString& id, double value) {
+    const auto apply = [this](const QString& id, double value, QString& autoText) {
         // 手改优先：用户已经改过的字段永不被后台结果覆盖。
         if (m_userEdited.contains(id) || m_dirtyFields.contains(id)) return;
         for (auto& widgets : m_fields) {
@@ -4486,14 +4527,15 @@ void PrototypePage::ApplyGapPeakDefaults(const QJsonObject& result)
             const QSignalBlocker blocker(widgets.text);
             const auto text = QString::number(value, 'g', 6);
             widgets.text->setText(text);
-            // 显示 6 位，提交仍取 FieldValue 解析后的完整 double。
+            // 显示 6 位，提交取 fullNumericValue 的完整 double；m_values 同步存完整值。
             widgets.text->setProperty("fullNumericValue", value);
-            m_values.insert(id, text);
+            m_values.insert(id, value);
+            autoText = text;
             return;
         }
     };
-    apply("gap-background", background);
-    apply("gap-material", material);
+    apply(QStringLiteral("gap-background"), background, m_gapAutoBackgroundText);
+    apply(QStringLiteral("gap-material"), material, m_gapAutoMaterialText);
 }
 void PrototypePage::FinishGapPeakEstimate(quint64 serial, bool succeeded, const QJsonObject& result)
 {
@@ -8841,6 +8883,9 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
             return true;
         }
         if (!widgets.text) continue;
+        // 程序化写入等同用户输入：先清掉 Gap 均值的旧自动完整值/自动文本。
+        if (fieldId == QLatin1String("gap-background") || fieldId == QLatin1String("gap-material"))
+            ClearGapAutoMeanTracking(fieldId);
         // 保留 textChanged：滑杆投影、ISO 域外提示等可见状态与手工输入一致。
         for (const auto& group : m_spec.groups) {
             for (const auto& field : group.fields) {
@@ -9365,7 +9410,13 @@ void PrototypePage::RefreshDataDefaults()
     if (!m_panel) return;
     const auto session = m_panel->GetSession();
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-    if (!input) { m_dataDefaultsSignature.clear(); if (m_spec.id == "crop") ResetCropTracking(); return; }
+    if (!input) {
+        m_dataDefaultsSignature.clear();
+        if (m_spec.id == "crop") ResetCropTracking();
+        // 无输入时旧源的自动均值不再有效。
+        if (m_spec.id == "gap") ResetGapAutoMeanTracking();
+        return;
+    }
     QString signature = GetRefText(input->dataRevision);
     for (int axis = 0; axis < 3; ++axis)
         signature += QString("|%1,%2,%3").arg(input->dims[axis])
@@ -9393,6 +9444,8 @@ void PrototypePage::RefreshDataDefaults()
         }
         m_partAutoIsoText.clear();
     }
+    // 换源：旧 Gap 自动均值/完整值不得跨源复用；用户手写值保留。
+    if (m_spec.id == "gap") ResetGapAutoMeanTracking();
 
     std::array<double, 3> extent{};
     for (int axis = 0; axis < 3; ++axis)
@@ -9562,8 +9615,22 @@ void PrototypePage::Refresh()
                 const auto [gapLow, gapHigh] = *range;
                 setIfEmpty("gap-absolute", QString::number(gapLow + 0.5 * (gapHigh - gapLow), 'g', 16));
             }
-            setIfEmpty("gap-background", QString::number(low, 'g', 6));
-            setIfEmpty("gap-material", QString::number(high, 'g', 6));
+            // 范围回退同样保留完整 double：显示 6 位，提交由 fullNumericValue 提供。
+            const auto setIfEmptyFull = [this](const QString& id, double value, QString& autoText) {
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != id || !widgets.text || widgets.text->hasFocus()
+                        || widgets.text->isModified() || !widgets.text->text().trimmed().isEmpty()) continue;
+                    const QSignalBlocker blocker(widgets.text);
+                    const auto text = QString::number(value, 'g', 6);
+                    widgets.text->setText(text);
+                    widgets.text->setProperty("fullNumericValue", value);
+                    m_values.insert(id, value);
+                    autoText = text;
+                    break;
+                }
+            };
+            setIfEmptyFull(QStringLiteral("gap-background"), low, m_gapAutoBackgroundText);
+            setIfEmptyFull(QStringLiteral("gap-material"), high, m_gapAutoMaterialText);
             SyncGapThreshold(m_gapThresholdMode == "AbsoluteValue" ? "gap-absolute" : "gap-ratio", true);
         }
         RefreshGapCatalog();

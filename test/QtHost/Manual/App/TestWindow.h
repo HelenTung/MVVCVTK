@@ -298,6 +298,8 @@ private:
     void PumpBackgroundRuntimes();
     void NavigateTo(const QString& pageId);
     void RefreshTopBarAvailability();
+    // 立即刷新活动运行时导入页页脚：数据集上限/占用变化不等待 200 ms 观察周期。
+    void RefreshImportFooterState();
     void SyncNavigation();
     // 表面测定模式：进入异步预览当前阈值，离开停止在途预览并清理显示。
     void EnterSurfaceMode();
@@ -546,7 +548,7 @@ private:
     QString m_layoutWriteModule;
     int m_layoutWriteLocked = -1;
     bool m_layoutWriteFirst = false;
-    // 测试记录导出：界面线程只做快照，写盘在日志写线程，完成后排队回界面线程。
+    // 测试记录导出：调用线程同步快照并 QSaveFile 原子写盘，返回时文件已提交。
     bool m_exportInProgress = false;
     // 布局缓存：只在值变化时写盘；关闭路径不做同步 sync。
     QByteArray m_savedLayoutState;
