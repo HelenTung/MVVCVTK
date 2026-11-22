@@ -1500,6 +1500,76 @@ void Display()
     Check(!hasVisibleStaleQueries,"replacement display mesh retires prior query markers");
     slice->DetachRenderer(renderer);
 }
+void CheckCellTextureCache()
+{
+    const SurfaceMeshPayload mesh({-1., -1., 0., 1., -1., 0., 1., 1., 0., -1., 1., 0.},
+        {0, 1, 2, 0, 2, 3}, {});
+    auto samples = std::make_shared<std::vector<ThicknessSample>>(2);
+    for (std::size_t i = 0; i < samples->size(); ++i) {
+        auto& sample = (*samples)[i];
+        sample.sourceTriangle = i;
+        sample.barycentricCorners = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+        sample.thickness = .5;
+        sample.validity = ThicknessValidity::Valid;
+    }
+    ThicknessData::Record record{};
+    record.field.samples = samples;
+    record.statistics.validCount = samples->size();
+    ThicknessDisplay red;
+    red.hasLegend = false;
+    red.colorBand.mode = ThicknessColorMode::Constant;
+    red.colorBand.constantColor = {1., 0., 0.};
+    auto blue = red;
+    blue.colorBand.constantColor = {0., 0., 1.};
+    auto fallback = ThicknessOverlay::BuildData(record, mesh, red);
+    const auto prepared = ThicknessOverlay::BuildData(record, mesh, blue);
+    Check(prepared.hasDirectTriangleBuffers, "blue fixture qualifies for the direct buffer path");
+    fallback.hasDirectTriangleBuffers = false;
+
+    vtkNew<vtkRenderer> renderer;
+    vtkNew<vtkRenderWindow> window;
+    window->SetOffScreenRendering(1);
+    window->SetSize(128, 128);
+    window->SetMultiSamples(0);
+    window->SwapBuffersOff();
+    window->AddRenderer(renderer);
+    ThicknessOverlay overlay(fallback, red, ThicknessUnit::Millimeter, HostRenderViewRole::Primary3D);
+    overlay.AttachRenderer(renderer);
+    renderer->ResetCamera();
+    const auto render = [&] {
+        window->Render();
+        vtkNew<vtkWindowToImageFilter> capture;
+        capture->SetInput(window);
+        capture->ReadFrontBufferOff();
+        capture->ShouldRerenderOff();
+        capture->Update();
+        auto* rgba = vtkUnsignedCharArray::SafeDownCast(capture->GetOutput()->GetPointData()->GetScalars());
+        return std::vector<unsigned char>(rgba->GetPointer(0), rgba->GetPointer(0) + rgba->GetNumberOfValues());
+    };
+    const auto firstRed = render();
+    overlay.SetDisplayData(prepared, blue);
+    const auto firstBlue = render();
+    overlay.SetDisplayData(fallback, red);
+    const auto restoredRed = render();
+    const auto getDominantPixels = [](const std::vector<unsigned char>& image) {
+        std::array<std::size_t, 2> counts{};
+        for (std::size_t i = 0; i + 2 < image.size(); i += 3) {
+            counts[0] += image[i] > 200 && image[i + 1] < 20 && image[i + 2] < 20;
+            counts[1] += image[i] < 20 && image[i + 1] < 20 && image[i + 2] > 200;
+        }
+        return counts;
+    };
+    const auto before = getDominantPixels(firstRed);
+    const auto during = getDominantPixels(firstBlue);
+    const auto after = getDominantPixels(restoredRed);
+    Check(before[0] > 0 && before[1] == 0 && during[0] == 0 && during[1] > 0,
+        "fallback A renders red and direct B renders blue");
+    Check(restoredRed == firstRed, "fallback A restores its exact pixels after the direct B upload");
+    std::cout << "WALL_COLOR_CACHE pixels_A=" << before[0] << "," << before[1]
+        << " pixels_B=" << during[0] << "," << during[1] << " pixels_A_again=" << after[0] << "," << after[1] << '\n';
+    overlay.DetachRenderer(renderer);
+}
+
 void LargeDisplay()
 {
     constexpr int side = 480;
@@ -1717,6 +1787,7 @@ void LargeDisplay()
         << " indexed_5_cuts_ms=" << totalIndexed << " reference_first_cut_ms=" << firstReference
         << " indexed_first_cut_ms=" << firstIndexed << " first_render_legacy_ms=" << legacyRender
         << " first_render_shared_ms=" << sharedRender << '\n';
+    CheckCellTextureCache();
 }
 } // namespace
 int main(int argc, char **argv)

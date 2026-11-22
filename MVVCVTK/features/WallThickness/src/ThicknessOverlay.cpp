@@ -13,6 +13,7 @@
 #include <vtkLookupTable.h>
 #include <vtkLegendBoxActor.h>
 #include <vtkObjectFactory.h>
+#include <vtkOpenGLCellToVTKCellMap.h>
 #include <vtkOpenGLIndexBufferObject.h>
 #include <vtkOpenGLPolyDataMapper.h>
 #include <vtkOpenGLRenderWindow.h>
@@ -28,7 +29,10 @@
 #include <vtkTextProperty.h>
 #include <vtkUnsignedCharArray.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <unordered_map>
@@ -179,6 +183,19 @@ private:
 };
 
 namespace {
+bool IsDisplayProfileEnabled()
+{
+    static const bool enabled = [] {
+        char* value = nullptr;
+        std::size_t length = 0;
+        const auto status = _dupenv_s(&value, &length, "MVVCVTK_WALL_DISPLAY_PROFILE");
+        const bool isEnabled = status == 0 && length == 2 && value && value[0] == '1';
+        std::free(value);
+        return isEnabled;
+    }();
+    return enabled;
+}
+
 // The worker certifies this topology before publication: each polygon is a
 // single OpenGL triangle. Primitive order is also the RGBA tuple order.
 // All other representations and uncertified inputs stay on VTK's mapper path.
@@ -198,12 +215,15 @@ protected:
     {
         auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
         auto* colors = this->Colors;
-        if (context && CanUseTriangles(renderer, actor, this->CurrentInput)
+        auto* mesh = this->CurrentInput;
+        const bool eligible = CanUseTriangles(renderer, actor, mesh);
+        if (context && eligible
             && this->HaveCellScalars && !this->HaveCellNormals && colors
             && colors->GetNumberOfComponents() == 4
             && colors->GetNumberOfTuples() == prims[2]->GetNumberOfCells()) {
-            if (!this->CellScalarTexture) {
+            if (!this->CellScalarTexture)
                 this->CellScalarTexture = vtkTextureObject::New();
+            if (!this->CellScalarBuffer) {
                 this->CellScalarBuffer = vtkOpenGLBufferObject::New();
                 this->CellScalarBuffer->SetType(vtkOpenGLBufferObject::TextureBuffer);
             }
@@ -211,15 +231,24 @@ protected:
             if (this->CellScalarBuffer->Upload(colors->GetPointer(0), colors->GetNumberOfValues(),
                     vtkOpenGLBufferObject::TextureBuffer)
                 && this->CellScalarTexture->CreateTextureBuffer(static_cast<unsigned int>(colors->GetNumberOfTuples()),
-                    4, VTK_UNSIGNED_CHAR, this->CellScalarBuffer))
+                    4, VTK_UNSIGNED_CHAR, this->CellScalarBuffer)) {
+                // VTK can drop the old map's entries when it computes offsets for the
+                // direct mesh while retaining the old map's build key. Reset both here
+                // so revisiting a fallback mesh rebuilds its map and uploads its colors.
+                this->CellCellMap = vtkNew<vtkOpenGLCellToVTKCellMap>();
+                this->CellTextureBuildState.Clear();
+                ProfilePath("BuildCellTextures", mesh, eligible, "direct");
                 return;
+            }
         }
+        ProfilePath("BuildCellTextures", mesh, eligible, "vtk");
         this->Superclass::BuildCellTextures(renderer, actor, prims, representation);
     }
 
     void BuildIBO(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* mesh) override
     {
-        if (CanUseTriangles(renderer, actor, mesh)) {
+        const bool eligible = CanUseTriangles(renderer, actor, mesh);
+        if (eligible) {
             auto* context = vtkOpenGLRenderWindow::SafeDownCast(renderer->GetRenderWindow());
             auto* connectivity = mesh->GetPolys()->GetConnectivityArray32();
             auto* indices = this->Primitives[PrimitiveTris].IBO;
@@ -238,14 +267,25 @@ protected:
                 m_contextCreation = context->GetContextCreationTime();
                 m_connectivity = connectivity;
                 m_connectivityTime = connectivity->GetMTime();
+                ProfilePath("BuildIBO", mesh, eligible, fastIndexReady ? "reused" : "direct");
                 return;
             }
         }
         m_connectivity = nullptr;
+        ProfilePath("BuildIBO", mesh, eligible, "vtk");
         this->Superclass::BuildIBO(renderer, actor, mesh);
     }
 
 private:
+    void ProfilePath(const char* stage, vtkPolyData* mesh, bool eligible, const char* path) const
+    {
+        if (!IsDisplayProfileEnabled()) return;
+        const auto* input = mesh ? mesh->GetCellData()->GetScalars() : nullptr;
+        std::fprintf(stderr, "WallDisplay stage=%s mesh=%p certified=%d eligible=%d path=%s inputComponents=%d mappedComponents=%d\n",
+            stage, static_cast<void*>(mesh), m_preparedAt != 0, eligible, path,
+            input ? input->GetNumberOfComponents() : 0, this->Colors ? this->Colors->GetNumberOfComponents() : 0);
+    }
+
     bool CanUseTriangles(vtkRenderer* renderer, vtkActor* actor, vtkPolyData* mesh) const
     {
         auto* property = actor->GetProperty();
@@ -347,6 +387,8 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
                                                  const std::function<bool()>& isCancelled)
 {
     if (isCancelled && isCancelled()) return {};
+    const bool profile = IsDisplayProfileEnabled();
+    const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto ramp = GetDisplayRamp(record, display);
     if (previous && previous->range == display.range && AnalysisColorStyle::GetRampEqual(previous->ramp, ramp))
         return *previous;
@@ -394,7 +436,7 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
     std::unordered_map<ThicknessPoint, vtkIdType, PointHash> pointIds;
     if (!previous) pointIds.reserve(count / 2);
     bool canIndex = true;
-    bool hasDirectTriangleBuffers = previous ? previous->hasDirectTriangleBuffers : !cells->IsStorage64Bit();
+    vtkIdType coincidentCorners = 0;
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
         if (cancelledAt(i)) return {};
@@ -415,8 +457,8 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
                 if (vertex.second) points->InsertNextPoint(corner.data());
                 triangle[k] = vertex.first->second;
             }
-            hasDirectTriangleBuffers &= triangle[0] != triangle[1] && triangle[0] != triangle[2]
-                && triangle[1] != triangle[2];
+            coincidentCorners += triangle[0] == triangle[1] || triangle[0] == triangle[2]
+                || triangle[1] == triangle[2];
             cells->InsertNextCell(3,triangle);ids->InsertNextValue(static_cast<vtkIdType>(i));
         }
         unsigned char rgb[4]{128, 128, 128,255};
@@ -447,8 +489,20 @@ ThicknessDisplayData ThicknessOverlay::BuildData(const ThicknessData::Record &re
     if (auto* vertices = output->GetPoints())
         for (int axis = 0; axis < 3; ++axis) vertices->GetData()->GetRange(bounds, axis);
     if (isCancelled && isCancelled()) return {};
+    const bool hasDirectTriangleBuffers = canIndex && (previous ? previous->hasDirectTriangleBuffers
+        : !cells->IsStorage64Bit() && coincidentCorners == 0);
+    if (profile) {
+        const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "WallDisplay stage=BuildData mesh=%p hasDirectTriangleBuffers=%d inputComponents=%d style=%u "
+            "cells=%lld points=%lld coincidentCornerTriangles=%lld elapsedUs=%lld\n",
+            static_cast<void*>(output.GetPointer()), hasDirectTriangleBuffers, components,
+            static_cast<unsigned>(display.style), static_cast<long long>(activeCount),
+            static_cast<long long>(output->GetNumberOfPoints()), static_cast<long long>(coincidentCorners),
+            static_cast<long long>(elapsedUs));
+    }
     return {output, lookup, ramp, display.range, record.statistics.validCount > 0, {},
-        std::move(sliceIndex), hasDirectTriangleBuffers && canIndex};
+        std::move(sliceIndex), hasDirectTriangleBuffers};
 }
 ThicknessOverlay::ThicknessOverlay(ThicknessDisplayData data, const ThicknessDisplay &display,
                                    ThicknessUnit unit, HostRenderViewRole role)
