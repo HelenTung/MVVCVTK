@@ -39,6 +39,8 @@ class QVBoxLayout;
 class QSplitter;
 class QMenu;
 class QPushButton;
+class QScrollArea;
+class QOpenGLWidget;
 class QTabWidget;
 class QTableWidget;
 class QTimer;
@@ -468,7 +470,11 @@ private:
     QWidget* m_reportWorkspace = nullptr;
     QLabel* m_reportResult = nullptr;
     QLabel* m_reportSummary = nullptr;
+    // Wave R4.1：摘要卡片限高滚动容器；表格不再被多行摘要挤成矮盒。
+    QScrollArea* m_reportSummaryScroll = nullptr;
     QTableWidget* m_reportTable = nullptr;
+    // Wave R4.1：报告页可见 1x1 GL 保活控件，防止 Qt 退回报废的 GDI 刷新路径。
+    QOpenGLWidget* m_reportKeeper = nullptr;
     QDialog* m_reportWindow = nullptr;
     QDialog* m_statisticsWindow = nullptr;
     QTabWidget* m_statisticsTabs = nullptr;

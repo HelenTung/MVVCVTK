@@ -1925,6 +1925,11 @@ void CheckWaveR4DialogCompatibility()
         "workbench style covers progress bars");
     Require(globalStyle.contains(QStringLiteral("QTableWidget#reportWorkspaceTable")),
         "workbench style covers the report workspace table");
+    // Wave R4.1：表角按钮与摘要滚动卡片样式必须存在，且颜色仍只经 token/audit 派生。
+    Require(globalStyle.contains(QStringLiteral("QTableCornerButton::section")),
+        "workbench style paints the table corner button");
+    Require(globalStyle.contains(QStringLiteral("QScrollArea#reportWorkspaceSummaryScroll")),
+        "workbench style bounds the report summary card");
 
     // 弹框专用样式覆盖进度/加载浮窗，且灰度审计下只输出灰阶颜色。
     const auto dialogStyle = GetWorkbenchDialogStyle();
@@ -1950,7 +1955,21 @@ void CheckWaveR4DialogCompatibility()
             "audit grayscale dialog style emits gray colors only");
     }
     Require(colorCount > 0, "dialog style derives colors from theme tokens");
-    std::cout << "PASS WaveR4.DialogCompatibility styles=" << colorCount << '\n';
+    // Wave R4.1：全局样式（含表角按钮与摘要卡片）在 audit 灰度下同样只输出灰阶。
+    qApp->setProperty("uiAuditGrayscale", true);
+    const auto auditGlobalStyle = GetWorkbenchStyle();
+    qApp->setProperty("uiAuditGrayscale", previousAudit);
+    auto globalMatches = colorValue.globalMatch(auditGlobalStyle);
+    int globalColorCount = 0;
+    while (globalMatches.hasNext()) {
+        const auto hex = globalMatches.next().captured(1);
+        ++globalColorCount;
+        Require(hex.mid(0, 2) == hex.mid(2, 2) && hex.mid(2, 2) == hex.mid(4, 2),
+            "audit grayscale workbench style emits gray colors only");
+    }
+    Require(globalColorCount > 0, "workbench style derives colors from theme tokens");
+    std::cout << "PASS WaveR4.DialogCompatibility styles=" << colorCount
+              << " globalColors=" << globalColorCount << '\n';
 }
 
 int Run()

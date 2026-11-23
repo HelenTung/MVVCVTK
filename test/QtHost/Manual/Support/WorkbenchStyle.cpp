@@ -255,9 +255,14 @@ QLabel#reportWorkspaceTitle { font-size: @pageTitlePtpt; font-weight: @pageTitle
 /* Wave R4：报告工作区分层卡片；表格让出硬高限制后成为主体。 */
 QLabel#reportWorkspaceResult { color: @text; font-weight: 600; padding: 2px 0; }
 QLabel#reportWorkspaceSummaryTitle { color: @muted; font-weight: 600; padding-top: 2px; }
+/* Wave R4.1：摘要卡片限高滚动，卡片样式落在滚动框，标签只负责文本。 */
+QScrollArea#reportWorkspaceSummaryScroll {
+    background: @inputSurface; border: 1px solid @divider;
+    border-radius: @dialogRadiuspx;
+}
+QScrollArea#reportWorkspaceSummaryScroll > QWidget > QWidget { background: transparent; }
 QLabel#reportWorkspaceSummary {
-    background: @inputSurface; color: @text; border: 1px solid @divider;
-    border-radius: @dialogRadiuspx; padding: 10px 12px;
+    background: transparent; color: @text; border: 0; padding: 10px 12px;
 }
 QTableWidget#reportWorkspaceTable {
     background: @surface; alternate-background-color: @canvas;
@@ -314,6 +319,11 @@ QTreeWidget::item { padding: 5px 3px; }
 QTreeWidget::item:selected, QTableView::item:selected, QTreeView::item:selected { background: @selected; color: @text; }
 QHeaderView::section {
     background: @surface; color: @muted; border: 0; border-bottom: 1px solid @divider; padding: 5px;
+}
+/* Wave R4.1：表格左上角表角按钮跟随暗色表头，去掉系统默认纯白块。 */
+QTableCornerButton::section {
+    background: @surface; border: 0;
+    border-right: 1px solid @divider; border-bottom: 1px solid @divider;
 }
 QPushButton, QToolButton {
     background: @inputSurface; color: @text; border: 1px solid @controlLine;

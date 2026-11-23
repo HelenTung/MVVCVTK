@@ -174,6 +174,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QOpenGLWidget>
+#include <QOpenGLFunctions>
 #include <QPlainTextEdit>
 #include <QSlider>
 #include <QSet>
@@ -312,6 +313,32 @@ protected:
             && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton && onPrimaryPress)
             onPrimaryPress();
         return handled;
+    }
+};
+// Wave R4.1：报告页收起全部 QVTK 视图后，窗口仍需至少一个可见 QOpenGLWidget，
+// 否则 Qt 5 的后备存储从 GL 组合退回 GDI flush，最大化 WGL 窗口整屏不再刷新。
+// 只保留组合链路：1x1、无原生句柄、不接 VTK 流水线，清屏色来自主题 token。
+class ReportGlKeeper final : public QOpenGLWidget, protected QOpenGLFunctions {
+public:
+    explicit ReportGlKeeper(QWidget* parent) : QOpenGLWidget(parent)
+    {
+        setObjectName(QStringLiteral("reportGlKeeper"));
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setFocusPolicy(Qt::NoFocus);
+        setAccessibleName(QString());
+        setAccessibleDescription(QString());
+        setFixedSize(1, 1);
+        move(0, 0);
+    }
+
+protected:
+    void initializeGL() override { initializeOpenGLFunctions(); }
+    void paintGL() override
+    {
+        const auto color = GetWorkbenchPlotColors().surface;
+        glClearColor(static_cast<GLfloat>(color.redF()), static_cast<GLfloat>(color.greenF()),
+            static_cast<GLfloat>(color.blueF()), 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
     }
 };
 }  // namespace
@@ -856,6 +883,8 @@ void TestWindow::BuildViewGrid()
     BuildReportWorkspace();
     m_center->addWidget(m_reportWorkspace);
     setCentralWidget(m_center);
+    // Wave R4.1：把报告页保活控件并入合成链路，报告模式下仍有 frameSwapped 来源。
+    if(m_reportKeeper)presentationViews.push_back(m_reportKeeper);
     InstallWorkbenchPresentation(*this, presentationViews);
 }
 void TestWindow::SetViewFrameDisplayed(int index, bool displayed)
@@ -1321,12 +1350,24 @@ void TestWindow::BuildReportWorkspace()
     layout->addWidget(m_reportTable,1);
     auto* summaryTitle=new QLabel("设置摘要",m_reportWorkspace);summaryTitle->setObjectName("reportWorkspaceSummaryTitle");
     layout->addWidget(summaryTitle);
-    m_reportSummary=new QLabel(m_reportWorkspace);
+    // Wave R4.1：摘要卡片限高滚动，多行量值时不再把明细表挤成 228px 矮盒。
+    m_reportSummaryScroll=new QScrollArea(m_reportWorkspace);
+    m_reportSummaryScroll->setObjectName("reportWorkspaceSummaryScroll");
+    m_reportSummaryScroll->setWidgetResizable(true);
+    m_reportSummaryScroll->setFrameShape(QFrame::NoFrame);
+    m_reportSummaryScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_reportSummaryScroll->setMaximumHeight(152);
+    m_reportSummaryScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Maximum);
+    m_reportSummaryScroll->viewport()->setAutoFillBackground(false);
+    m_reportSummary=new QLabel(m_reportSummaryScroll);
     m_reportSummary->setObjectName("reportWorkspaceSummary");m_reportSummary->setWordWrap(true);
     m_reportSummary->setTextFormat(Qt::PlainText);
     m_reportSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_reportSummary->setAlignment(Qt::AlignLeft|Qt::AlignTop);
     m_reportSummary->hide();
-    layout->addWidget(m_reportSummary);
+    m_reportSummaryScroll->setWidget(m_reportSummary);
+    m_reportSummaryScroll->hide();
+    layout->addWidget(m_reportSummaryScroll);
     auto* planToggle=new QToolButton(m_reportWorkspace);planToggle->setObjectName("reportWorkspacePlan");
     planToggle->setProperty("prototypeGroupHeader",true);
     planToggle->setText("▸ 对齐方案文件");planToggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -1345,6 +1386,8 @@ void TestWindow::BuildReportWorkspace()
     // 默认隐藏但保留对象名与行为，兼容既有 report-collapse 截图探针。
     planToggle->hide();
     planBody->hide();
+    // 报告页 GL 保活控件：只属于本工作区，位于 20x16 空边距左上角，不进入布局。
+    m_reportKeeper=new ReportGlKeeper(m_reportWorkspace);
 }
 namespace {
 QString GetDeleteMemoryText()
@@ -2684,6 +2727,7 @@ void TestWindow::UpdateReportWorkspace()
         m_reportTable->setRowCount(0);
         m_reportSummary->clear();
         m_reportSummary->hide();
+        if(m_reportSummaryScroll)m_reportSummaryScroll->hide();
         return;
     }
     QString dataset;
@@ -2721,6 +2765,18 @@ void TestWindow::UpdateReportWorkspace()
     summary.append(summaryLines);
     m_reportSummary->setText(summary.join('\n'));
     m_reportSummary->setVisible(!labels.isEmpty());
+    if(m_reportSummaryScroll){
+        // Wave R4.1：卡片按内容行高限高 64..152px；多行量值改为卡片内滚动，
+        // 明细表保持报告区主体（1920×1080 最大化时实测 >= 450px）。
+        m_reportSummaryScroll->setVisible(!labels.isEmpty());
+        if(!labels.isEmpty()){
+            const int lineHeight=m_reportSummary->fontMetrics().lineSpacing();
+            const int wanted=static_cast<int>(summary.size())*lineHeight+26;
+            m_reportSummaryScroll->setFixedHeight(qBound(64,wanted,152));
+            // 标签高度覆盖全部文本行（含 QSS 上下内边距），保证卡片内可滚动阅读而非裁切。
+            m_reportSummary->setMinimumHeight(static_cast<int>(summary.size())*lineHeight+20);
+        }
+    }
 }
 void TestWindow::UpdateReportExportState()
 {
@@ -3154,6 +3210,9 @@ void TestWindow::SyncNavigation()
     const bool reportMode=pageId=="results";
     if(m_center&&m_reportWorkspace&&m_viewGrid)
         m_center->setCurrentWidget(reportMode?m_reportWorkspace:m_viewGrid);
+    // Wave R4.1：报告页没有可见 QVTK 视图时，保活控件必须立即进入组合链路，
+    // 否则最大化 WGL 窗口的后续重绘不落到屏幕上（整窗冻结）。
+    if(reportMode&&m_reportKeeper)m_reportKeeper->update();
     if (m_grayDock && reportMode != m_reportMode) {
         if (reportMode) {
             m_grayDockWasVisible = !m_grayDock->isHidden();
@@ -23445,6 +23504,43 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         if (table && workspace && workspace->isVisible())
             check(table->height() > 150, "wave-r4-report-table-visible-height",
                 QString::number(table->height()));
+
+        // Wave R4.1：报告页 GL 保活控件与摘要限高滚动卡片的不变量。
+        auto* keeper = workspace
+            ? workspace->findChild<QOpenGLWidget*>(QStringLiteral("reportGlKeeper")) : nullptr;
+        auto* summaryScroll = workspace
+            ? workspace->findChild<QScrollArea*>(QStringLiteral("reportWorkspaceSummaryScroll")) : nullptr;
+        check(keeper && keeper->objectName() == QStringLiteral("reportGlKeeper")
+                && keeper->internalWinId() == 0 && keeper->size() == QSize(1, 1)
+                && keeper->testAttribute(Qt::WA_TransparentForMouseEvents)
+                && keeper->focusPolicy() == Qt::NoFocus
+                && keeper->accessibleName().isEmpty()
+                && keeper->accessibleDescription().isEmpty(),
+            "wave-r4-1-report-gl-keeper-contract",
+            keeper ? QStringLiteral("winId=%1 size=%2x%3 focus=%4")
+                .arg(QString::number(static_cast<qulonglong>(keeper->internalWinId())))
+                .arg(keeper->width()).arg(keeper->height())
+                .arg(static_cast<int>(keeper->focusPolicy())) : QString());
+        if (workspace && workspace->isVisible())
+            check(keeper && keeper->isVisible() && m_viewGrid && m_viewGrid->isHidden(),
+                "wave-r4-1-report-gl-keeper-visible-in-report");
+        check(summaryScroll && summaryScroll->maximumHeight() <= 160
+                && summaryScroll->widget() == summary,
+            "wave-r4-1-report-summary-scroll-bounded",
+            summaryScroll ? QStringLiteral("max=%1 height=%2")
+                .arg(summaryScroll->maximumHeight()).arg(summaryScroll->height()) : QString());
+        if (summaryScroll && summaryScroll->isVisible() && table)
+            check(summaryScroll->height() <= 160 && table->height() > summaryScroll->height(),
+                "wave-r4-1-report-table-dominates",
+                QStringLiteral("table=%1 summary=%2")
+                    .arg(table->height()).arg(summaryScroll->height()));
+        // 离开报告页：保活控件随报告工作区隐藏，视图网格恢复。
+        ShowPage("surface");
+        QApplication::processEvents();
+        check(keeper && !keeper->isVisible() && m_viewGrid && !m_viewGrid->isHidden(),
+            "wave-r4-1-report-gl-keeper-hidden-outside-report");
+        ShowPage("results");
+        QApplication::processEvents();
 
         auto* reportWidget = m_reportWindow
             ? m_reportWindow->findChild<QWidget*>(QStringLiteral("resultReport")) : nullptr;
