@@ -1875,9 +1875,22 @@ void CheckWaveR4DialogCompatibility()
     ApplyDarkTitleBar(&dialog);
     Require(dialog.windowTitle() == QStringLiteral("wave-r4-titlebar"),
         "dark titlebar helper keeps the window title");
+    // 未显示的 dialog 不得被 helper 强造原生句柄（避免拉升非原生兄弟控件）。
+    Require(dialog.internalWinId() == 0,
+        "dark titlebar helper does not force a native handle");
     // 第二次调用幂等，且不改变对象类型。
     ApplyDarkTitleBar(&dialog);
     Require(qobject_cast<QDialog*>(&dialog) != nullptr, "dark titlebar helper keeps the dialog type");
+    Require(dialog.internalWinId() == 0,
+        "repeated dark titlebar calls still do not force a native handle");
+    // 真实显示路径：Show/WinIdChange 过滤器下拿到非零顶层句柄且安全套用。
+    InstallWorkbenchWindowTheme();
+    dialog.resize(320, 160);
+    dialog.show();
+    QCoreApplication::processEvents();
+    Require(dialog.internalWinId() != 0, "shown dialog receives a native top-level handle");
+    ApplyDarkTitleBar(&dialog);
+    dialog.hide();
 
     // QMessageBox 保持真实类型与标准按钮角色；套用工作台样式后几何不退化。
     QMessageBox box(QMessageBox::Warning, QStringLiteral("标题"), QStringLiteral("内容"),
@@ -1895,6 +1908,12 @@ void CheckWaveR4DialogCompatibility()
     Require(boxHint.width() > 0 && boxHint.height() > 0,
         "styled message box keeps a non-zero size hint");
     Require(box.windowTitle() == QStringLiteral("标题"), "styled message box keeps its window title");
+    // 消息框真实显示后同样拿到非零顶层句柄，过滤器安全生效。
+    box.show();
+    QCoreApplication::processEvents();
+    Require(box.internalWinId() != 0, "shown message box receives a native top-level handle");
+    ApplyDarkTitleBar(&box);
+    box.hide();
 
     // 全局样式集中覆盖消息框/按钮盒/进度条/报告表格；不再依赖各弹窗分散硬编码。
     const auto globalStyle = GetWorkbenchStyle();

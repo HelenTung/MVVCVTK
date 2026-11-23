@@ -105,7 +105,8 @@ protected:
     void showEvent(QShowEvent* event) override
     {
         QDialog::showEvent(event);
-        ApplyDarkTitleBar(this);
+        // 基类 showEvent 之后原生顶层句柄已存在；只读 internalWinId() 套用深色标题栏。
+        if (internalWinId()) ApplyDarkTitleBar(this);
     }
 
 private:

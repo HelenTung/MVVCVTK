@@ -23481,6 +23481,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                 && busy->objectName() == QStringLiteral("algoBusyDialog")
                 && busyHeading && busyLabel && busyProgress && busyCancel
                 && busy->minimumWidth() >= 380 && busy->width() >= 380 && busy->height() > 80
+                && busy->internalWinId() != 0
                 && busyLabel->wordWrap() && busyProgress->height() <= 10,
             "wave-r4-busy-dialog-shell",
             busy ? QStringLiteral("%1x%2").arg(busy->width()).arg(busy->height()) : QString());
@@ -23502,6 +23503,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                 && load->objectName() == QStringLiteral("loadStageDialog")
                 && loadHeading && loadLabel && loadBar
                 && load->minimumWidth() >= 380 && load->width() >= 380 && load->height() > 80
+                && load->internalWinId() != 0
                 && loadLabel->wordWrap() && loadBar->maximum() == 0 && loadBar->height() <= 10,
             "wave-r4-load-dialog-shell",
             load ? QStringLiteral("%1x%2").arg(load->width()).arg(load->height()) : QString());

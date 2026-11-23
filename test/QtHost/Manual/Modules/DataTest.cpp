@@ -38,7 +38,9 @@ struct LoadStageDialog final {
     void Build(QWidget* owner)
     {
         if (dialog) return;
-        dialog = new QDialog(owner);
+        // 以顶层工作台窗口为父对象，避免把非原生面板/停靠区兄弟控件拉升为原生子窗。
+        QWidget* const hostWindow = owner ? owner->window() : nullptr;
+        dialog = new QDialog(hostWindow);
         dialog->setObjectName("loadStageDialog");
         dialog->setWindowTitle("文件加载");
         dialog->setWindowModality(Qt::WindowModal);
@@ -72,7 +74,6 @@ struct LoadStageDialog final {
         bar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         layout->addWidget(bar);
         dialog->adjustSize();
-        ApplyDarkTitleBar(dialog);
     }
     void Show(QWidget* owner, const QString& stage, const QString& detail)
     {
@@ -82,6 +83,8 @@ struct LoadStageDialog final {
         importButton = owner->window()->findChild<QAbstractButton*>("import-action");
         if (importButton) importButton->setEnabled(false);
         if (!dialog->isVisible()) dialog->show();
+        // show() 之后才有原生顶层句柄；内部只读 internalWinId()，不强造句柄。
+        if (dialog->internalWinId()) ApplyDarkTitleBar(dialog);
         dialog->raise();
         dialog->repaint();
         // repaint() 已同步绘制一帧；此处不得泵事件：操作已标记忙但尚未 dispatch，

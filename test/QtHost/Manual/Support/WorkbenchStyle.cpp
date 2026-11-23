@@ -99,10 +99,10 @@ public:
 protected:
     bool eventFilter(QObject* watched,QEvent* event) override
     {
-        if(event->type()==QEvent::Show){
+        if(event->type()==QEvent::Show || event->type()==QEvent::WinIdChange){
             if(auto* widget=qobject_cast<QWidget*>(watched))
-                if(widget->isWindow() && (qobject_cast<QDialog*>(widget)
-                    || qobject_cast<QMessageBox*>(widget)))
+                if(widget->isWindow() && widget->internalWinId()
+                    && (qobject_cast<QDialog*>(widget) || qobject_cast<QMessageBox*>(widget)))
                     ApplyDarkTitleBar(widget);
         }
         return QObject::eventFilter(watched,event);
@@ -451,9 +451,13 @@ void ApplyDarkTitleBar(QWidget* window)
 #ifdef _WIN32
     // headless/offscreen 平台没有原生 HWND，直接跳过，避免任何 DWM 调用。
     if(QGuiApplication::platformName()!=QStringLiteral("windows"))return;
+    // 只读查询已存在的原生句柄；绝不在此处 winId() 强造句柄，
+    // 否则会把主窗口的非原生兄弟控件批量提升为 alpha 原生子窗。
+    const WId id=window->internalWinId();
+    if(!id)return;
     const auto setAttribute=ResolveDwmSetWindowAttribute();
     if(!setAttribute)return;
-    const HWND handle=reinterpret_cast<HWND>(window->winId());
+    const HWND handle=reinterpret_cast<HWND>(id);
     if(!handle)return;
     const BOOL enabled=TRUE;
     // DWMWA_USE_IMMERSIVE_DARK_MODE=20（Win10 2004+），旧版本使用 19。
@@ -470,7 +474,10 @@ void InstallWorkbenchWindowTheme()
     if(!app || app->property("workbenchWindowTheme").toBool())return;
     app->setProperty("workbenchWindowTheme",true);
     app->installEventFilter(new DarkTitleBarFilter(app));
-    for(auto* widget:QApplication::topLevelWidgets())ApplyDarkTitleBar(widget);
+    for(auto* widget:QApplication::topLevelWidgets())
+        if(widget->isWindow() && widget->internalWinId()
+            && (qobject_cast<QDialog*>(widget) || qobject_cast<QMessageBox*>(widget)))
+            ApplyDarkTitleBar(widget);
 }
 
 QString GetWorkbenchDialogStyle()
