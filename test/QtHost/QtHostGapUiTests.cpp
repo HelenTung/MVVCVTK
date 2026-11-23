@@ -1312,6 +1312,8 @@ void CheckPrototypePageTerminalFailures(Fixture& fixture)
         "diffusion":{"iterations":4,"threshold":1,"factor":0.25,"slabDepth":8}})");
     panel->AttachAction("Ring", artifactDefaults, terminal, TestPolicy::Compute, true);
     panel->AttachAction("Commit", {{"requestId", ""}}, terminal, TestPolicy::Compute, true);
+    // 丢弃走同一终态映射；与发布共用 terminal 桩，单独覆盖失败横幅。
+    panel->AttachAction("Discard", {}, terminal, TestPolicy::Compute, true);
     auto* page = BuildPrototypePage("artifact", panel, &window);
     Require(page, "artifact prototype page builds");
     page->resize(520, 760);
@@ -1351,6 +1353,40 @@ void CheckPrototypePageTerminalFailures(Fixture& fixture)
     publish->click();
     Require(fixture.WaitUntil([&] { return !status->isVisible(); }, 5000),
         "artifact publish success clears the banner");
+
+    // 丢弃候选与发布共用同一终态映射：失败必须显示本地化横幅，成功清除。
+    *shouldFail = true;
+    auto* discard = page->findChild<QPushButton*>("artifact-discard");
+    Require(discard && discard->isVisible() && discard->isEnabled(),
+        "artifact discard is visible and enabled with a current candidate");
+    discard->click();
+    Require(fixture.WaitUntil([&] { return status->isVisible() && !status->text().isEmpty(); }, 10000),
+        "artifact discard failure banner becomes visible");
+    Require(!status->text().contains(QStringLiteral("could not")),
+        "artifact discard failure is localized");
+    *shouldFail = false;
+    discard->click();
+    Require(fixture.WaitUntil([&] { return !status->isVisible(); }, 5000),
+        "artifact discard success clears the banner");
+    // 丢弃成功后候选消失；桩面板没有真实业务状态，这里显式同步后生成按钮才恢复。
+    panel->SetState({{"hasCandidate", false}, {"isCandidateCurrent", false}, {"requestId", ""}});
+    page->Refresh();
+    fixture.Pump(120);
+    Require(generate->isEnabled(), "artifact generate is enabled again after the discard");
+
+    // SetStatus 契约：错误常驻到切换数据源。同源刷新不得清除，真实换源必须清除。
+    *shouldFail = true;
+    generate->click();
+    Require(fixture.WaitUntil([&] { return status->isVisible() && !status->text().isEmpty(); }, 10000),
+        "error banner is visible before the refresh checks");
+    page->Refresh();
+    fixture.Pump(150);
+    Require(status->isVisible() && !status->text().isEmpty(),
+        "same-source refresh keeps the error banner");
+    (void)fixture.Publish("r3-artifact-switch", BimodalVolume(24), 24);
+    page->Refresh();
+    fixture.Pump(150);
+    Require(!status->isVisible(), "real data-source switch clears the stale error banner");
     std::cout << "PASS PrototypePage.TerminalFailures" << '\n';
 }
 
@@ -1362,6 +1398,8 @@ struct SyntheticSceneGraph final {
     QString gapVoidSurface;
     QString gapResult;
     QString partLabel;
+    // 交互编辑操作名 -> 该次编辑提交的 labelMap3D 修订；全部应识别为 part-labels。
+    QJsonObject partEditLabels;
     QString partResult;
     QString alignmentReference;
     QString alignmentMesh;
@@ -1404,6 +1442,13 @@ SyntheticSceneGraph BuildSyntheticSceneGraph(TestWorkflow& workflow)
         {{"source-volume", base}, {"labels", gapLabel}, {"void-regions", gapVoids}, {"void-surface", gapVoidSurface}},
         "GapAnalysis", "collect-results");
     add(partLabel, DataTypes::labelMap3D, {{"source-volume", base}}, "part-segmentation", "segment:1:2");
+    // 交互编辑提交的标签修订用操作名作为 provenance，而不是 segment: 前缀；
+    // 操作名与上游 PartSegmentationHostFeature 的提交白名单一一对应。
+    const QStringList partEditOperations{"brush", "erase", "fill", "remove-islands",
+        "grow", "split", "merge", "remove", "undo", "redo"};
+    for (int index = 0; index < partEditOperations.size(); ++index)
+        add(GetTestDataRef(9020 + index), DataTypes::labelMap3D, {{"source-volume", base}},
+            "part-segmentation", partEditOperations.at(index).toStdString());
     add(partResult, DataTypeId{"org.mvvcvtk.part-segmentation.result-set", 1},
         {{"source-volume", base}, {"labels", partLabel}}, "part-segmentation", "segment:1:2");
     add(alignmentReference, DataTypeId{"org.mvvcvtk.metrology-alignment.reference", 1},
@@ -1430,6 +1475,9 @@ SyntheticSceneGraph BuildSyntheticSceneGraph(TestWorkflow& workflow)
     result.gapVoidSurface = GetRefText(gapVoidSurface);
     result.gapResult = GetRefText(gapResult);
     result.partLabel = GetRefText(partLabel);
+    for (int index = 0; index < partEditOperations.size(); ++index)
+        result.partEditLabels.insert(partEditOperations.at(index),
+            GetRefText(GetTestDataRef(9020 + index)));
     result.partResult = GetRefText(partResult);
     result.alignmentReference = GetRefText(alignmentReference);
     result.alignmentMesh = GetRefText(alignmentMesh);
@@ -1458,6 +1506,15 @@ void CheckSceneTreeAuxiliaryProjection()
         "gap parent labels are marked internal auxiliary");
     Require(graphNode(synthetic.partLabel)["auxiliaryKind"].toString() == "part-labels",
         "part labels are marked internal auxiliary");
+    // R3-2 阻断项：交互编辑（brush/erase/fill/remove-islands/grow/split/merge/remove/
+    // undo/redo）提交的 labelMap3D 与 segment: 结果同属结果集，必须整体收编。
+    for (auto it = synthetic.partEditLabels.begin(); it != synthetic.partEditLabels.end(); ++it) {
+        const auto node = graphNode(it.value().toString());
+        if (!(node["isInternalAuxiliary"].toBool()
+            && node["auxiliaryKind"].toString() == QStringLiteral("part-labels")))
+            throw std::runtime_error(QStringLiteral("part edit operation %1 is not part-labels")
+                .arg(it.key()).toStdString());
+    }
     Require(graphNode(synthetic.alignmentMesh)["auxiliaryKind"].toString() == "alignment-reference-mesh",
         "alignment reference mesh is marked internal auxiliary");
     Require(graphNode(synthetic.cropMesh)["auxiliaryKind"].toString() == "crop-mesh-input",
@@ -1497,6 +1554,20 @@ void CheckSceneTreeAuxiliaryProjection()
     Require(kinds.value(QStringLiteral("labels")) == 0, "no label directory nodes are projected");
     Require(kinds.value(QStringLiteral("surface")) == 1,
         "only the formal surface is projected; auxiliary meshes are hidden");
+    // 全部交互编辑标签既不能带 labels kind，也不能以“标签 N”标题泄漏到任意层级。
+    const std::function<bool(QTreeWidgetItem*)> leaksLabelNode = [&](QTreeWidgetItem* item) {
+        if (!item) return false;
+        const auto node = item->data(0, Qt::UserRole).toJsonObject();
+        if (node["kind"].toString() == QStringLiteral("labels")
+            || item->text(0).startsWith(QStringLiteral("标签"))) return true;
+        for (int index = 0; index < item->childCount(); ++index)
+            if (leaksLabelNode(item->child(index))) return true;
+        return false;
+    };
+    bool labelLeaked = false;
+    for (int index = 0; index < tree->topLevelItemCount(); ++index)
+        labelLeaked = labelLeaked || leaksLabelNode(tree->topLevelItem(index));
+    Require(!labelLeaked, "no auxiliary part edit label leaks as a top-level 标签 node");
 
     auto* gapCategory = FindTreeItemByTitle(tree, QStringLiteral("孔隙"));
     Require(gapCategory && gapCategory->childCount() == 1,
@@ -1512,9 +1583,22 @@ void CheckSceneTreeAuxiliaryProjection()
         "gap result carries GraphInfo/KeepResult/UnloadResult");
     Require(!gapActions.contains(QStringLiteral("ActivateResult")),
         "gap result never gets Part-only ActivateResult");
-    Require(gapNodeJson["patches"].toObject().value("UnloadResult").toObject()
-            ["graphRevision"].toString() == synthetic.gapResult,
+    const auto gapUnload = gapNodeJson["patches"].toObject()
+        .value("UnloadResult").toObject();
+    Require(gapUnload["graphRevision"].toString() == synthetic.gapResult,
         "gap result unload targets the whole result-set revision");
+    // 与 TestWindow 的“删除结果”分支同构：缺 isResult 会绕过确认与原子释放。
+    Require(gapUnload["isResult"].toBool() && gapUnload.contains("isRetained")
+        && !gapUnload["isRetained"].toBool(),
+        "gap result unload patch is a deletable result with the retention state");
+    Require(gapNodeJson["kind"].toString() == QStringLiteral("result"),
+        "gap result node kind selects the 删除结果 menu text");
+    Require(gapNodeJson["dataActions"].toArray().contains(QStringLiteral("UnloadResult")),
+        "gap result unload is delivered through the Data module");
+    const auto gapKeepPatch = gapNodeJson["patches"].toObject()
+        .value("KeepResult").toObject();
+    Require(gapKeepPatch.contains(QStringLiteral("graphRevision")) && gapKeepPatch.size() == 1,
+        "gap KeepResult patch stays graphRevision-only");
 
     auto* partItem = FindTreeItemByRef(tree, synthetic.partResult);
     Require(partItem && partItem->text(0).startsWith(QStringLiteral("零件分割结果")),
@@ -1596,6 +1680,15 @@ void CheckGapSceneTreeRealCatalog(Fixture& fixture)
         && gapActions.contains(QStringLiteral("UnloadResult"))
         && !gapActions.contains(QStringLiteral("ActivateResult")),
         "real gap result carries the whole-group actions and no ActivateResult");
+    // 真实节点的卸载补丁必须带 isResult/isRetained，测试宿主才会进入“删除结果”确认
+    // 并在同一事务释放保留绑定；kind 决定右键文案为“删除结果”。
+    const auto realUnload = gapNodeJson["patches"].toObject()
+        .value("UnloadResult").toObject();
+    Require(realUnload["graphRevision"].toString() == resultSet
+        && realUnload["isResult"].toBool() && realUnload.contains("isRetained")
+        && !realUnload["isRetained"].toBool()
+        && gapNodeJson["kind"].toString() == QStringLiteral("result"),
+        "real gap result unload patch is a deletable, non-retained result");
 
     // 保留/释放：真实绑定切换，场景节点的 isRetained 依据同一查询。
     const auto keepId = panel->SendAction("KeepResult", {{"graphRevision", resultSet}});
@@ -1632,6 +1725,68 @@ void CheckGapSceneTreeRealCatalog(Fixture& fixture)
     for (const auto& data : catalog->data)
         if (data.provenance && data.provenance->producerId == "GapAnalysis") groupSurvives = true;
     Require(!groupSurvives, "all GapAnalysis revisions are retired as one group");
+
+    // —— 长期保留结果的一次性删除：模拟 TestWindow “删除结果”的 releaseRetained 语义。
+    // 不带 releaseRetained 时保留绑定必须阻断退役；带上则退役与解绑同一事务原子完成。
+    panel->SetParameterPatch("Start", {{"isoMode","DataRangeRatio"},{"dataRangeRatio",0.1},
+        {"absoluteIsoValue",QJsonValue()},{"backgroundMean",0.0},{"materialMean",200.0}});
+    const auto restartId = panel->SendAction("Start", panel->GetActionParameters("Start"));
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(restartId)["isTerminal"].toBool();
+    }, 30000), "second Gap Start reaches a terminal state");
+    const auto restartRecord = fixture.Context().records.GetRecord(restartId);
+    Require(restartRecord["status"].toString() == "Succeeded",
+        "second Gap Start succeeds after the first group was retired");
+    const auto retainedSet = restartRecord["result"].toObject()["resultSet"].toString();
+    Require(!retainedSet.isEmpty(), "second Gap result-set is published");
+    const auto keepRetainedId = panel->SendAction("KeepResult", {{"graphRevision", retainedSet}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(keepRetainedId)["isTerminal"].toBool();
+    }, 10000), "KeepResult on the second result reaches a terminal state");
+    Require(fixture.Context().records.GetRecord(keepRetainedId)["status"].toString() == "Succeeded"
+        && workflow.getResultRetained(GetRef(retainedSet)), "second result-set is retained");
+    // 场景图按最新保留态下发 isRetained，卸载补丁随图刷新拿到 true。
+    const auto retainedGraph = workflow.GetPublishedGraph(*fixture.Session());
+    bool retainedNodeFound = false;
+    for (const auto& value : retainedGraph["nodes"].toArray()) {
+        const auto node = value.toObject();
+        if (node["ref"].toString() != retainedSet) continue;
+        retainedNodeFound = node["isRetained"].toBool();
+    }
+    Require(retainedNodeFound, "published graph reflects the retained binding");
+    const auto exitRetainedId = panel->SendAction("Exit", {});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(exitRetainedId)["isTerminal"].toBool()
+            && !fixture.Gap()->GetState().isViewActive
+            && !GapInternal::GetHostDiagnostics(*fixture.Gap()).isExitPending;
+    }, 20000), "second Gap Exit completes");
+    const auto blockedUnloadId = panel->SendAction("UnloadResult",
+        {{"graphRevision", retainedSet}, {"releaseRetained", false}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(blockedUnloadId)["isTerminal"].toBool();
+    }, 15000), "retained unload without release reaches a terminal state");
+    const auto blockedRecord = fixture.Context().records.GetRecord(blockedUnloadId);
+    bool retentionBlocker = false;
+    for (const auto& value : blockedRecord["result"].toObject()["blockers"].toArray())
+        if (value.toString().startsWith(QStringLiteral("manual.retained."))) retentionBlocker = true;
+    Require(blockedRecord["status"].toString() != "Succeeded" && retentionBlocker,
+        "retained result unload is blocked by its retention binding");
+    Require(workflow.getResultRetained(GetRef(retainedSet)),
+        "blocked unload keeps the retention binding and the result");
+    const auto atomicUnloadId = panel->SendAction("UnloadResult",
+        {{"graphRevision", retainedSet}, {"releaseRetained", true}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(atomicUnloadId)["isTerminal"].toBool();
+    }, 15000), "retained unload with release reaches a terminal state");
+    Require(fixture.Context().records.GetRecord(atomicUnloadId)["status"].toString() == "Succeeded",
+        "releaseRetained unload retires the result and its binding atomically");
+    Require(!workflow.getResultRetained(GetRef(retainedSet)),
+        "atomic unload clears the retention binding in the same transaction");
+    const auto retainedCatalog = fixture.Session()->GetDataCatalog();
+    Require(retainedCatalog.has_value(), "catalog remains readable after retained unload");
+    for (const auto& data : retainedCatalog->data)
+        Require(!(data.provenance && data.provenance->producerId == "GapAnalysis"),
+            "retained unload retires every GapAnalysis revision");
     std::cout << "PASS SceneTree.RealGapGroup" << '\n';
 }
 

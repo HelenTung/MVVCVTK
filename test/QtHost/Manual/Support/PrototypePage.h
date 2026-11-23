@@ -451,6 +451,9 @@ private:
     QString m_appliedDisplaySignature;
     // 数据派生初值随几何更新；用户编辑的字段保留其值。
     QString m_dataDefaultsSignature;
+    // 上一次非空输入的数据修订：区分真实换源与 artifact-axis 等同源签名变化，
+    // 只有换源才清除旧源残留的错误横幅。
+    QString m_dataDefaultsRevision;
     // part-threshold 上次自动 ISO 写入的显示文本；数据签名变化时重置，用户编辑后不再写。
     QString m_partAutoIsoText;
     // gap 峰估/范围回退写入的 6 位显示文本；仅当控件文本仍等于它时采信 fullNumericValue。

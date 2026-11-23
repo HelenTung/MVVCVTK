@@ -35,8 +35,16 @@ QString InternalAuxiliaryKind(const HostDataDescriptor& data)
         if (producer == "GapAnalysis"
             && (operation == "analyze-labels" || operation == "retain-parent-labels"))
             return QString::fromLatin1(operation == "analyze-labels" ? "gap-labels" : "gap-parent-labels");
+        // 零件交互编辑提交的标签修订同样从属于结果集，不能平铺成独立标签目录。
+        // 操作名来自上游 Host 的 provenance 白名单；新增编辑类型时在此登记并补投影回归。
+        static const QSet<QString> partEditOperations{
+            QStringLiteral("brush"), QStringLiteral("erase"), QStringLiteral("fill"),
+            QStringLiteral("remove-islands"), QStringLiteral("grow"), QStringLiteral("split"),
+            QStringLiteral("merge"), QStringLiteral("remove"), QStringLiteral("undo"),
+            QStringLiteral("redo")};
         if (producer == "part-segmentation"
-            && (operation == "edit-catalog" || operation.rfind("segment:", 0) == 0))
+            && (operation == "edit-catalog" || operation.rfind("segment:", 0) == 0
+                || partEditOperations.contains(QString::fromStdString(operation))))
             return QStringLiteral("part-labels");
     }
     return {};

@@ -1018,17 +1018,24 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                         auto actions = node["actions"].toArray();
                         auto patches = node["patches"].toObject();
                         const QJsonObject target{{"graphRevision", ref}};
+                        // 卸载补丁与标签/零件结果集同构：宿主据 isResult 进入“删除结果”
+                        // 确认并原子释放保留绑定；缺字段会被当成普通卸载跳过该路径。
+                        const QJsonObject unloadPatch{{"graphRevision", ref},
+                            {"isRetained", data["isRetained"].toBool()}, {"isResult", true}};
                         const QJsonArray dataActions{"GraphInfo",
                             data["isRetained"].toBool() ? "ReleaseResult" : "KeepResult", "UnloadResult"};
                         for (const auto& value : dataActions) {
                             const auto action = value.toString();
                             actions.append(action);
-                            patches[action] = target;
+                            patches[action] = action == QStringLiteral("UnloadResult") ? unloadPatch : target;
                         }
                         node["actions"] = actions;
                         node["patches"] = patches;
                         node["dataActions"] = dataActions;
                         node["isRetained"] = data["isRetained"];
+                        // 树端文案按 kind 分流；为空时补 result，使右键显示“删除结果”
+                        // 而不是通用“卸载数据或结果”。其它分支不依赖空 kind。
+                        if (node["kind"].toString().isEmpty()) node["kind"] = QStringLiteral("result");
                     }
                 }
                 categoryChildren["分析结果"].append(node);

@@ -9791,6 +9791,7 @@ void PrototypePage::RefreshDataDefaults()
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!input) {
         m_dataDefaultsSignature.clear();
+        m_dataDefaultsRevision.clear();
         if (m_spec.id == "crop") ResetCropTracking();
         // 无输入时旧源的自动均值不再有效。
         if (m_spec.id == "gap") ResetGapAutoMeanTracking();
@@ -9804,6 +9805,14 @@ void PrototypePage::RefreshDataDefaults()
     // 环中心的截面随网格轴改变；已手工输入的 U/V 仍保留。
     if (m_spec.id == "artifact") signature += "|" + m_values.value("artifact-axis").toString();
     if (signature == m_dataDefaultsSignature) return;
+    // 真实换源（而非 artifact-axis 等同源签名变化）后旧源的错误横幅不得残留：
+    // SetStatus 契约声明错误常驻到“切换数据源”，这里补上该出口；
+    // 同源刷新、成功/进度提示与其它来源的提示保持不变。
+    const auto revision = GetRefText(input->dataRevision);
+    if (!m_dataDefaultsRevision.isEmpty() && m_dataDefaultsRevision != revision
+        && m_status && m_status->property("feedbackTone").toString() == QStringLiteral("error"))
+        SetStatus(QString(), false);
+    m_dataDefaultsRevision = revision;
     // 非首次换源：裁切物理几何属于源体，不得把旧源的控件位置/尺寸继承到新源。
     // 旧源手工值仍留在 m_userEdited 时，下面的 setDefault 会跳过新源中心与包围盒，
     // 使 KeepInside 平面落在新源有效体素之外；这里只清物理几何，不碰方向/角度。

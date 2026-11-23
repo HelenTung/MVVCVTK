@@ -5248,6 +5248,10 @@ int CheckUiDatasetSessions(TestWindow& window)
             }, timeoutMs), "dataset limit disables Import and Use footer");
             Check(hint && hint->isVisible() && hint->text().contains(QStringLiteral("最多同时打开")),
                 "dataset limit shows the inline footer hint");
+            // 导入阶段弹窗由 150ms 轮询收口；先等它释放工作台，再断言“无阻塞弹窗”，
+            // 与下方菜单动作前的同一等待一致，避免把收口中的进度窗误判为阻塞对话框。
+            Check(Wait([] { return !QApplication::activeModalWidget(); }, timeoutMs),
+                "the load progress window has released the workbench before the dataset limit check");
             Check(!QApplication::activeModalWidget(),
                 "dataset limit is presented inline instead of a blocking dialog");
 
