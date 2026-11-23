@@ -1,9 +1,13 @@
 // 工作台前端：展示活动会话中已接纳的算法任务。
 #include "TestWindow.h"
-#include "Support/ThemeTokens.h"
+#include "Support/WorkbenchStyle.h"
 #include <QDialog>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QVBoxLayout>
 #include <cmath>
 #include <utility>
@@ -19,29 +23,58 @@ public:
         setModal(false);
         setAttribute(Qt::WA_ShowWithoutActivating);
         setAttribute(Qt::WA_StyledBackground);
-        const auto& tokens = IndustrialDarkTokens();
-        setStyleSheet(QStringLiteral(
-            "QDialog#algoBusyDialog{background:%1;} QLabel{color:%2;}"
-            "QProgressBar{border:1px solid %3;border-radius:2px;background:%4;min-height:18px;}"
-            "QProgressBar::chunk{background:%5;}")
-            .arg(tokens.surface.name(), tokens.text.name(), tokens.controlLine.name(),
-                tokens.inputSurface.name(), tokens.primary.name()));
+        // Wave R4：卡片式暗色浮窗；颜色全部经 WorkbenchStyle 的主题/audit 灰度链路派生。
+        setStyleSheet(GetWorkbenchDialogStyle());
 
         auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(18, 16, 18, 16);
-        layout->setSpacing(10);
+        layout->setContentsMargins(22, 20, 22, 20);
+        layout->setSpacing(0);
+        // 主标题固定为“算法进度”，活动文本只做次级说明，层级不再混成一行。
+        auto* heading = new QLabel(QStringLiteral("算法进度"), this);
+        heading->setObjectName("algoBusyHeading");
+        layout->addWidget(heading);
+        layout->addSpacing(10);
+        auto* rule = new QFrame(this);
+        rule->setObjectName("algoBusyRule");
+        rule->setFrameShape(QFrame::NoFrame);
+        layout->addWidget(rule);
+        layout->addSpacing(12);
         m_label = new QLabel(this);
         m_label->setObjectName("algoBusyLabel");
+        m_label->setWordWrap(true);
+        m_label->setMinimumWidth(0);
         layout->addWidget(m_label);
+        layout->addSpacing(10);
+        auto* progressRow = new QHBoxLayout;
+        progressRow->setContentsMargins(0, 0, 0, 0);
+        progressRow->setSpacing(10);
         m_progress = new QProgressBar(this);
         m_progress->setObjectName("algoBusyProgress");
         m_progress->setAccessibleName(QStringLiteral("算法进度"));
-        m_progress->setMinimumWidth(300);
-        layout->addWidget(m_progress);
+        m_progress->setFixedHeight(8);
+        m_progress->setTextVisible(false);
+        m_progress->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        progressRow->addWidget(m_progress, 1);
+        // 纤细进度条内不塞文字；确定态的百分比读数放在右侧独立标签。
+        m_percent = new QLabel(this);
+        m_percent->setObjectName("algoBusyPercent");
+        m_percent->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_percent->setMinimumWidth(38);
+        m_percent->hide();
+        progressRow->addWidget(m_percent, 0);
+        layout->addLayout(progressRow);
+        layout->addSpacing(18);
+        auto* actions = new QHBoxLayout;
+        actions->setContentsMargins(0, 0, 0, 0);
+        actions->addStretch(1);
         cancel = new QPushButton(QStringLiteral("取消"), this);
         cancel->setObjectName("algoBusyCancel");
         cancel->setAutoDefault(false);
-        layout->addWidget(cancel, 0, Qt::AlignRight);
+        cancel->setMinimumWidth(84);
+        cancel->setMinimumHeight(28);
+        actions->addWidget(cancel, 0);
+        layout->addLayout(actions);
+        setMinimumWidth(400);
         adjustSize();
     }
 
@@ -52,9 +85,14 @@ public:
         const bool isDeterminate = std::isfinite(progress) && progress >= 0 && progress <= 1;
         if (m_progress->maximum() != (isDeterminate ? 100 : 0)) {
             m_progress->setRange(0, isDeterminate ? 100 : 0);
-            m_progress->setTextVisible(isDeterminate);
+            m_progress->setTextVisible(false);
         }
-        if (isDeterminate) m_progress->setValue(static_cast<int>(std::lround(progress * 100)));
+        if (isDeterminate) {
+            const int percent = static_cast<int>(std::lround(progress * 100));
+            m_progress->setValue(percent);
+            m_percent->setText(QString::number(percent) + QLatin1Char('%'));
+        }
+        m_percent->setVisible(isDeterminate);
         cancel->setEnabled(!activity.cancelAction.isEmpty());
     }
 
@@ -64,11 +102,23 @@ public:
 
 protected:
     void reject() override {} // Esc 不改变任务或进度提示。
+    void showEvent(QShowEvent* event) override
+    {
+        QDialog::showEvent(event);
+        ApplyDarkTitleBar(this);
+    }
 
 private:
     QLabel* m_label = nullptr;
+    QLabel* m_percent = nullptr;
     QProgressBar* m_progress = nullptr;
 };
+
+QDialog* TestWindow::CreateAlgorithmBusyDialogForTest(TestWindow* owner)
+{
+    // Wave R4 探针：按真实构造路径创建浮窗，只读检查标题/对象名/几何不变量。
+    return new AlgorithmBusyDialog(owner);
+}
 
 void TestWindow::RefreshAlgorithmBusyDialog()
 {

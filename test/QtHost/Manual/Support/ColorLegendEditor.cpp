@@ -1,8 +1,10 @@
 #include "ColorLegendEditor.h"
 #include "ParameterEditor.h"
 #include <QLabel>
+#include <QHBoxLayout>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QVariant>
 #include <QVBoxLayout>
 namespace Manual {
 ColorLegendEditor::ColorLegendEditor(QString module, QString action, QJsonObject parameters,
@@ -13,18 +15,24 @@ ColorLegendEditor::ColorLegendEditor(QString module, QString action, QJsonObject
     setAttribute(Qt::WA_DeleteOnClose);
     resize(390, 570);
     auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(14, 12, 14, 12);
+    layout->setSpacing(10);
     m_applied = new QLabel(this);
     m_applied->setWordWrap(true);
+    m_applied->setProperty("mutedText", true);
     layout->addWidget(m_applied);
     auto *scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
-    layout->addWidget(scroll);
+    layout->addWidget(scroll, 1);
     m_editor = new ParameterEditor(module, action, {}, parameters, parameters, this);
     m_editor->setObjectName("colorLegendParameters");
     scroll->setWidget(m_editor);
     auto *apply = new QPushButton("应用到此结果", this);
     apply->setObjectName("applyColorLegend");
-    layout->addWidget(apply);
+    auto *actions = new QHBoxLayout;
+    actions->addStretch(1);
+    actions->addWidget(apply);
+    layout->addLayout(actions);
     connect(apply, &QPushButton::clicked, this, [this, submit] {
         try {
             submit(m_editor->GetValue().toObject());

@@ -571,10 +571,15 @@ private:
 };
 BusinessStatistics::BusinessStatistics(QWidget* parent):QWidget(parent)
 {
-    setObjectName("businessStatistics");auto* layout=new QVBoxLayout(this);layout->setContentsMargins(8,4,8,4);layout->setSpacing(4);
-    m_title=new QLabel(this);m_title->setObjectName("statisticsTitle");m_description=new QLabel(this);m_description->setWordWrap(false);m_description->setObjectName("statisticsProvenance");
+    setObjectName("businessStatistics");auto* layout=new QVBoxLayout(this);layout->setContentsMargins(14,10,14,10);layout->setSpacing(8);
+    // Wave R4：标题与来源收进暗色卡片，分析结果显示为清晰的两级层次。
+    auto* headingCard=new QWidget(this);headingCard->setObjectName("statisticsHeadingCard");
+    headingCard->setProperty("statisticsCard",true);
+    auto* headingLayout=new QVBoxLayout(headingCard);headingLayout->setContentsMargins(10,8,10,8);headingLayout->setSpacing(4);
+    m_title=new QLabel(headingCard);m_title->setObjectName("statisticsTitle");m_description=new QLabel(headingCard);m_description->setWordWrap(false);m_description->setObjectName("statisticsProvenance");
     m_description->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
-    layout->addWidget(m_title);layout->addWidget(m_description);
+    headingLayout->addWidget(m_title);headingLayout->addWidget(m_description);
+    layout->addWidget(headingCard);
     m_tabs=new QTabWidget(this);m_tabs->setObjectName("statisticsContentTabs");m_tabs->setTabBarAutoHide(true);layout->addWidget(m_tabs,1);
     auto* chart=new QWidget(m_tabs);auto* chartLayout=new QVBoxLayout(chart);chartLayout->setContentsMargins(0,0,0,0);chartLayout->setSpacing(2);
     m_controlsRow=new QWidget(chart);m_controlsRow->setObjectName("histogramControls");
@@ -595,7 +600,8 @@ BusinessStatistics::BusinessStatistics(QWidget* parent):QWidget(parent)
     });
     connect(m_markerValue,&QLineEdit::returnPressed,m_applyMarker,&QPushButton::click);
     connect(reset,&QToolButton::clicked,this,[this]{m_plot->ResetRange();});m_tabs->addTab(chart,"直方图");
-    m_table=new QTreeWidget(this);m_table->setObjectName("businessResultTable");m_table->setRootIsDecorated(false);m_table->hide();
+    m_table=new QTreeWidget(this);m_table->setObjectName("businessResultTable");m_table->setRootIsDecorated(false);
+    m_table->setAlternatingRowColors(true);m_table->setUniformRowHeights(true);m_table->hide();
     connect(m_table,&QTreeWidget::itemClicked,this,[this](QTreeWidgetItem* item,int){if(onRow)onRow(item->data(0,Qt::UserRole).toInt());});
     m_timer.setSingleShot(true);connect(&m_timer,&QTimer::timeout,this,[this]{ReadBlock();});
 }
@@ -634,7 +640,7 @@ void BusinessStatistics::StopRead(){++m_generation;m_timer.stop();m_read={};}
 void BusinessStatistics::Cancel(){StopRead();CancelInteraction();onInterval={};onRow={};onMarker={};if(m_state==State::Loading){m_state=State::Cancelled;m_data["status"]="Cancelled";m_key.clear();}}
 void BusinessStatistics::SetCompact(bool compact)
 {
-    m_compact=compact;m_title->setVisible(!compact);m_description->setVisible(!compact);m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
+    m_compact=compact;if(auto* card=findChild<QWidget*>("statisticsHeadingCard"))card->setVisible(!compact);m_title->setVisible(!compact);m_description->setVisible(!compact);m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
     // 图册主图没有查看分布/适配坐标/信息工具行；完整统计窗口保留这些控件。
     m_controlsRow->setVisible(!compact);
     if(compact)m_markerRow->hide();

@@ -954,6 +954,7 @@ static int RunWorkbench(int argc, char* argv[])
     // 原型字体由 token 决定；先设置 QFont，QSS 只负责尺寸/颜色/粗细。
     app.setFont(Manual::GetWorkbenchFont());
     app.setStyleSheet(Manual::GetWorkbenchStyle());
+    Manual::InstallWorkbenchWindowTheme();
     QCommandLineParser parser;
     parser.setApplicationDescription("全功能手动测试；结构化参数支持 JSON 导入。");
     parser.addHelpOption();

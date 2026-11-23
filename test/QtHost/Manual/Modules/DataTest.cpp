@@ -1,14 +1,17 @@
 // 测试用途：通过数据页面测试体数据加载、精确输入选择、导出、标签读取和掩码准备。
 #include "ModuleFactories.h"
+#include "App/TestWindow.h"
 #include "Host/Internal/HostSessionAccess.h"
 #include "Host/Internal/HostLoadActivationRequest.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/ParameterEditor.h"
-#include "Support/ThemeTokens.h"
+#include "Support/WorkbenchStyle.h"
 #include <QAbstractButton>
 #include <QCoreApplication>
 #include <QDialog>
 #include <QFileInfo>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <array>
 #include <QElapsedTimer>
 #include <QLabel>
@@ -32,36 +35,48 @@ struct LoadStageDialog final {
     QPointer<QProgressBar> bar;
     QPointer<QAbstractButton> importButton;
 
+    void Build(QWidget* owner)
+    {
+        if (dialog) return;
+        dialog = new QDialog(owner);
+        dialog->setObjectName("loadStageDialog");
+        dialog->setWindowTitle("文件加载");
+        dialog->setWindowModality(Qt::WindowModal);
+        dialog->setAttribute(Qt::WA_StyledBackground, true);
+        // Wave R4：卡片式暗色浮窗；颜色经 WorkbenchStyle 的主题/audit 灰度链路派生。
+        dialog->setStyleSheet(GetWorkbenchDialogStyle());
+        dialog->setMinimumWidth(400);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(22, 20, 22, 20);
+        layout->setSpacing(0);
+        auto* heading = new QLabel(QStringLiteral("文件加载"), dialog);
+        heading->setObjectName("loadStageHeading");
+        layout->addWidget(heading);
+        layout->addSpacing(10);
+        auto* rule = new QFrame(dialog);
+        rule->setObjectName("loadStageRule");
+        rule->setFrameShape(QFrame::NoFrame);
+        layout->addWidget(rule);
+        layout->addSpacing(12);
+        label = new QLabel(dialog);
+        label->setObjectName("loadStageLabel");
+        label->setWordWrap(true);
+        label->setMinimumWidth(0);
+        layout->addWidget(label);
+        layout->addSpacing(14);
+        bar = new QProgressBar(dialog);
+        bar->setObjectName("loadStageBar");
+        bar->setRange(0, 0);
+        bar->setTextVisible(false);
+        bar->setFixedHeight(8);
+        bar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        layout->addWidget(bar);
+        dialog->adjustSize();
+        ApplyDarkTitleBar(dialog);
+    }
     void Show(QWidget* owner, const QString& stage, const QString& detail)
     {
-        if (!dialog) {
-            const auto& tokens = IndustrialDarkTokens();
-            dialog = new QDialog(owner);
-            dialog->setObjectName("loadStageDialog");
-            dialog->setWindowTitle("文件加载");
-            dialog->setWindowModality(Qt::WindowModal);
-            dialog->setAttribute(Qt::WA_StyledBackground, true);
-            dialog->setStyleSheet(QString(
-                "QDialog#loadStageDialog{background:%1;} QLabel{color:%2;}"
-                "QProgressBar{border:1px solid %3;border-radius:2px;background:%4;min-height:10px;max-height:10px;}"
-                "QProgressBar::chunk{background:%5;}")
-                .arg(tokens.surface.name(), tokens.text.name(), tokens.controlLine.name(),
-                    tokens.inputSurface.name(), tokens.primary.name()));
-            auto* layout = new QVBoxLayout(dialog);
-            layout->setContentsMargins(18, 16, 18, 16);
-            layout->setSpacing(10);
-            label = new QLabel(dialog);
-            label->setObjectName("loadStageLabel");
-            label->setWordWrap(true);
-            layout->addWidget(label);
-            bar = new QProgressBar(dialog);
-            bar->setObjectName("loadStageBar");
-            bar->setRange(0, 0);
-            bar->setTextVisible(false);
-            bar->setMinimumWidth(320);
-            layout->addWidget(bar);
-            dialog->adjustSize();
-        }
+        Build(owner);
         label->setText(detail.isEmpty() ? stage : stage + "\n" + detail);
         bar->setRange(0, 0);
         importButton = owner->window()->findChild<QAbstractButton*>("import-action");
@@ -80,6 +95,13 @@ struct LoadStageDialog final {
     }
     bool GetIsVisible() const { return dialog && dialog->isVisible(); }
 };
+}
+QDialog* TestWindow::CreateLoadStageDialogForTest(QWidget* owner)
+{
+    // Wave R4 探针：走真实 Build 路径创建加载浮窗，只读检查标题/对象名/几何不变量。
+    LoadStageDialog stage;
+    stage.Build(owner);
+    return stage.dialog.data();
 }
 ModulePanel* CreateDataTest(TestContext context, std::shared_ptr<ReferenceDataSource> reference, QWidget* parent,
     std::shared_ptr<RoiEditingHostFeature> editor)

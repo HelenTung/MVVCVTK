@@ -296,6 +296,8 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
 {
     setObjectName("resultReport");
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(14,12,14,12);
+    layout->setSpacing(10);
     auto* toolbar = new QHBoxLayout;
     auto* import = new QPushButton("导入 CSV…",this); import->setObjectName("importReportCsv"); toolbar->addWidget(import);
     m_export = new QPushButton("导出全部…",this); m_export->setObjectName("exportReportCsv"); m_export->setProperty("primaryCommand",true); toolbar->addWidget(m_export);
@@ -359,7 +361,7 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
     m_follow=new QCheckBox("跟随最新结果",list);m_follow->setObjectName("followLatestReport");choices->addWidget(m_follow);
     m_baselineLabel=new ReportLineLabel("尚未选择基准",list);choices->addWidget(m_baselineLabel);
     auto* content = new QWidget(split); auto* body = new QVBoxLayout(content); body->setContentsMargins(0,0,0,0);
-    m_summary = new ReportLineLabel("可直接导入并查看报告，无需加载体数据。",content);body->addWidget(m_summary);
+    m_summary = new ReportLineLabel("可直接导入并查看报告，无需加载体数据。",content);m_summary->setObjectName("reportSummary");body->addWidget(m_summary);
     auto* filters = new QHBoxLayout;
     m_search = new QLineEdit(content); m_search->setObjectName("reportSearch"); m_search->setPlaceholderText("搜索整个报告"); m_search->setClearButtonEnabled(true);m_search->setMinimumWidth(60);filters->addWidget(m_search,1);
     m_filterColumn = new QComboBox(content); m_filterColumn->setObjectName("reportFilterColumn");m_filterColumn->setMinimumContentsLength(8);m_filterColumn->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);filters->addWidget(m_filterColumn);
@@ -371,6 +373,7 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
     connect(m_cancelScan,&QPushButton::clicked,this,[this]{CancelRows();m_range->setText("筛选 / 排序已停止");});
     auto* tabs = new QTabWidget(content); body->addWidget(tabs,1);
     m_table = new ReportTableView(tabs); m_table->setObjectName("reportTable"); m_table->setAlternatingRowColors(true);
+    m_table->verticalHeader()->setDefaultSectionSize(28);m_table->setShowGrid(false);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows); m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers); m_table->horizontalHeader()->setSectionsClickable(true);
     m_table->horizontalHeader()->setSortIndicatorShown(true); tabs->addTab(m_table,"明细 / 比较");
@@ -1022,7 +1025,8 @@ void ResultReport::CompareSelected()
         if(m_acceptingRequests&&isVisible()&&!m_task&&!m_pendingReports.isEmpty())m_buildTimer->start(0);
     });
     m_buildTimer->stop();
-    QDialog dialog(this);dialog.setWindowTitle("核对比较指标、单位与匹配依据");auto* layout=new QVBoxLayout(&dialog);
+    QDialog dialog(this);dialog.setWindowTitle("核对比较指标、单位与匹配依据");dialog.setObjectName("reportCompareDialog");auto* layout=new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18,16,18,16);layout->setSpacing(10);
     auto* mappingIntro=new QLabel("A · "+a.title+"\nB · "+b.title,&dialog);
     mappingIntro->setToolTip("编号只有在确认为同一业务对象时才能配对；空间匹配需要同一坐标系。");
     layout->addWidget(mappingIntro);

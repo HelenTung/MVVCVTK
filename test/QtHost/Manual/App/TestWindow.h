@@ -139,6 +139,9 @@ public:
     // I-16：两次正式结果 + 真实 combo 选择，断言历史只读/切回恢复；返回 false 表示 VERDICT=FAIL。
     bool RunSurfaceHistoryProbe(const QString& outputDir);
     bool RunAlgorithmBusyProbe();
+    // Wave R4：按真实构造路径创建进度/加载浮窗，供 UI 不变量探针检查标题/对象名/几何。
+    static QDialog* CreateAlgorithmBusyDialogForTest(TestWindow* owner);
+    static QDialog* CreateLoadStageDialogForTest(QWidget* owner);
     // 业务期 UI 卡顿测试专用六步总链：monitor-ready 后由 main 调用，六步+一致性+最终截图后退出。
     bool RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
         const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,

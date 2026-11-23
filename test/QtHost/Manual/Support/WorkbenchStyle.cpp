@@ -1,11 +1,22 @@
 #include "WorkbenchStyle.h"
 #include "ThemeTokens.h"
 #include <QApplication>
+#include <QDialog>
+#include <QEvent>
 #include <QFont>
 #include <QFontDatabase>
+#include <QGuiApplication>
+#include <QMessageBox>
 #include <QPalette>
 #include <QSet>
+#include <QWidget>
 #include <algorithm>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 namespace Manual {
 namespace {
 QColor AuditColor(const QColor& color)
@@ -33,6 +44,70 @@ const ThemeTokens& Tokens()
     // 原型默认工业深色；浅色切换在后续外观阶段接入。
     return IndustrialDarkTokens();
 }
+// 公共 token 替换表：全局工作台样式与弹框专用样式共用，保证颜色来源唯一。
+void ApplyTokenValues(QString& qss)
+{
+    const auto& t=Tokens();
+    const std::pair<const char*, QString> values[]{
+        {"@canvas", C(t.canvas)},
+        {"@surface", C(t.surface)},
+        {"@inputSurface", C(t.inputSurface)},
+        {"@line", C(t.line)},
+        {"@divider", C(t.divider)},
+        {"@text", C(t.text)},
+        {"@muted", C(t.muted)},
+        {"@primary", C(t.primary)},
+        {"@selected", C(t.selected)},
+        {"@controlLine", C(t.controlLine)},
+        {"@hoverSurface", C(t.hoverSurface)},
+        {"@disabledSurface", C(t.disabledSurface)},
+        {"@disabledText", C(t.disabledText)},
+        {"@disabledLine", C(t.disabledLine)},
+        {"@focus", C(t.focus)},
+        {"@error", C(t.error)},
+        {"@warning", C(t.warning)},
+        {"@panelSoft", C(t.panelSoft)},
+        {"@bodyPt", QString::number(t.bodyPt,'f',1)},
+        {"@pageTitlePt", QString::number(t.pageTitlePt,'f',1)},
+        {"@dockTitlePt", QString::number(t.dockTitlePt,'f',1)},
+        {"@bodyWeight", QString::number(t.bodyWeight)},
+        {"@pageTitleWeight", QString::number(t.pageTitleWeight)},
+        {"@dockTitleWeight", QString::number(t.dockTitleWeight)},
+        {"@groupTitleWeight", QString::number(t.groupTitleWeight)},
+        {"@buttonRadius", N(t.buttonRadius)},
+        {"@inputRadius", N(t.inputRadius)},
+        {"@containerRadius", N(t.containerRadius)},
+        {"@dialogRadius", N(t.dialogRadius)}};
+    for(const auto& value:values)qss.replace(value.first,value.second);
+}
+#ifdef _WIN32
+using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+DwmSetWindowAttributeFn ResolveDwmSetWindowAttribute()
+{
+    // 只做一次动态解析：不新增 CMake 链接依赖，缺失时整体降级为无操作。
+    static const auto function=[]() -> DwmSetWindowAttributeFn {
+        const HMODULE module=::LoadLibraryW(L"dwmapi.dll");
+        return module?reinterpret_cast<DwmSetWindowAttributeFn>(
+            ::GetProcAddress(module,"DwmSetWindowAttribute")):nullptr;
+    }();
+    return function;
+}
+#endif
+class DarkTitleBarFilter final : public QObject {
+public:
+    explicit DarkTitleBarFilter(QObject* parent):QObject(parent){}
+protected:
+    bool eventFilter(QObject* watched,QEvent* event) override
+    {
+        if(event->type()==QEvent::Show){
+            if(auto* widget=qobject_cast<QWidget*>(watched))
+                if(widget->isWindow() && (qobject_cast<QDialog*>(widget)
+                    || qobject_cast<QMessageBox*>(widget)))
+                    ApplyDarkTitleBar(widget);
+        }
+        return QObject::eventFilter(watched,event);
+    }
+};
 }
 WorkbenchPlotColors GetWorkbenchPlotColors()
 {
@@ -79,6 +154,16 @@ QWidget {
     font-weight: @bodyWeight;
 }
 QMainWindow, QWidget#workbench, QDialog { background: @surface; }
+/* Wave R4：消息框、按钮盒与进度条统一暗色质感，标准按钮角色与类本身不动。 */
+QMessageBox { background: @surface; }
+QMessageBox QLabel { color: @text; }
+QDialogButtonBox QPushButton { min-width: 64px; padding: 4px 14px; }
+QProgressBar {
+    background: @inputSurface; color: @text; border: 1px solid @divider;
+    border-radius: 2px; text-align: center;
+}
+QProgressBar::chunk { background: @primary; border-radius: 1px; }
+QProgressBar:disabled { background: @disabledSurface; border-color: @disabledLine; }
 QToolBar, QWidget#workbenchTopbar {
     background: @surface; border: 0; spacing: 4px; padding: 4px 7px;
 }
@@ -167,6 +252,43 @@ QLabel[feedbackTone="success"], QLabel#sceneStatus[feedbackTone="success"] {
 QLabel#prototypeGroupTitle { font-weight: @bodyWeight; min-height: 26px; padding: 0; }
 /* 报告工作区标题按 design-spec 页面标题规格渲染。 */
 QLabel#reportWorkspaceTitle { font-size: @pageTitlePtpt; font-weight: @pageTitleWeight; }
+/* Wave R4：报告工作区分层卡片；表格让出硬高限制后成为主体。 */
+QLabel#reportWorkspaceResult { color: @text; font-weight: 600; padding: 2px 0; }
+QLabel#reportWorkspaceSummaryTitle { color: @muted; font-weight: 600; padding-top: 2px; }
+QLabel#reportWorkspaceSummary {
+    background: @inputSurface; color: @text; border: 1px solid @divider;
+    border-radius: @dialogRadiuspx; padding: 10px 12px;
+}
+QTableWidget#reportWorkspaceTable {
+    background: @surface; alternate-background-color: @canvas;
+    border: 1px solid @divider; gridline-color: @divider;
+}
+QTableWidget#reportWorkspaceTable::item { padding: 2px 8px; }
+/* 分析结果窗口：标题/来源卡片与结果表格。 */
+QLabel#statisticsTitle { font-size: @pageTitlePtpt; font-weight: @pageTitleWeight; }
+QLabel#statisticsProvenance { color: @muted; }
+QWidget[statisticsCard="true"] {
+    background: @inputSurface; border: 1px solid @divider;
+    border-radius: @containerRadiuspx;
+}
+QLabel#diagnosticsTitle, QLabel#inputDetailsTitle { font-weight: 600; }
+QLabel#surfacePropertiesTitle {
+    font-size: @pageTitlePtpt; font-weight: @pageTitleWeight; min-height: 0; padding-bottom: 2px;
+}
+QLabel#diagnosticsHint { color: @muted; }
+QLabel#inputDetailsBody {
+    background: @inputSurface; border: 1px solid @divider;
+    border-radius: @dialogRadiuspx; padding: 10px 12px;
+}
+QLabel#businessMeasurements {
+    color: @text; background: @inputSurface; border: 1px solid @divider;
+    border-radius: @dialogRadiuspx; padding: 10px 12px;
+}
+QTreeWidget#businessResultTable { alternate-background-color: @canvas; }
+QLabel#reportSummary {
+    background: @inputSurface; color: @text; border: 1px solid @divider;
+    border-radius: @dialogRadiuspx; padding: 8px 10px;
+}
 QLabel[prototypeGroupTitle="true"] { font-weight: @bodyWeight; min-height: 26px; padding: 0; }
 /* batch-11/09：只读引用、折叠矩阵、裁切批次卡与 3×3 输入表。 */
 QLineEdit[readonlyRefValue="true"] { background: @inputSurface; border: 1px solid @divider; }
@@ -318,38 +440,73 @@ QSplitter::handle:hover { background: @controlLine; }
 QToolTip { background: @surface; color: @text; border: 1px solid @controlLine; padding: 4px; }
 QStatusBar { background: @surface; color: @muted; }
 )");
-    const std::pair<const char*, QString> values[]{
-        {"@canvas", C(t.canvas)},
-        {"@surface", C(t.surface)},
-        {"@inputSurface", C(t.inputSurface)},
-        {"@line", C(t.line)},
-        {"@divider", C(t.divider)},
-        {"@text", C(t.text)},
-        {"@muted", C(t.muted)},
-        {"@primary", C(t.primary)},
-        {"@selected", C(t.selected)},
-        {"@controlLine", C(t.controlLine)},
-        {"@hoverSurface", C(t.hoverSurface)},
-        {"@disabledSurface", C(t.disabledSurface)},
-        {"@disabledText", C(t.disabledText)},
-        {"@disabledLine", C(t.disabledLine)},
-        {"@focus", C(t.focus)},
-        {"@error", C(t.error)},
-        {"@warning", C(t.warning)},
-        {"@panelSoft", C(t.panelSoft)},
-        {"@bodyPt", QString::number(t.bodyPt,'f',1)},
-        {"@pageTitlePt", QString::number(t.pageTitlePt,'f',1)},
-        {"@dockTitlePt", QString::number(t.dockTitlePt,'f',1)},
-        {"@bodyWeight", QString::number(t.bodyWeight)},
-        {"@pageTitleWeight", QString::number(t.pageTitleWeight)},
-        {"@dockTitleWeight", QString::number(t.dockTitleWeight)},
-        {"@groupTitleWeight", QString::number(t.groupTitleWeight)},
-        {"@buttonRadius", N(t.buttonRadius)},
-        {"@inputRadius", N(t.inputRadius)},
-        {"@containerRadius", N(t.containerRadius)},
-        {"@dialogRadius", N(t.dialogRadius)}};
-    for(const auto& value:values)qss.replace(value.first,value.second);
+    ApplyTokenValues(qss);
     qss.replace("@bodyPx",bodyPx());
+    return qss;
+}
+
+void ApplyDarkTitleBar(QWidget* window)
+{
+    if(!window || !window->isWindow())return;
+#ifdef _WIN32
+    // headless/offscreen 平台没有原生 HWND，直接跳过，避免任何 DWM 调用。
+    if(QGuiApplication::platformName()!=QStringLiteral("windows"))return;
+    const auto setAttribute=ResolveDwmSetWindowAttribute();
+    if(!setAttribute)return;
+    const HWND handle=reinterpret_cast<HWND>(window->winId());
+    if(!handle)return;
+    const BOOL enabled=TRUE;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE=20（Win10 2004+），旧版本使用 19。
+    if(FAILED(setAttribute(handle,20,&enabled,sizeof(enabled))))
+        (void)setAttribute(handle,19,&enabled,sizeof(enabled));
+#else
+    Q_UNUSED(window);
+#endif
+}
+
+void InstallWorkbenchWindowTheme()
+{
+    auto* app=qApp;
+    if(!app || app->property("workbenchWindowTheme").toBool())return;
+    app->setProperty("workbenchWindowTheme",true);
+    app->installEventFilter(new DarkTitleBarFilter(app));
+    for(auto* widget:QApplication::topLevelWidgets())ApplyDarkTitleBar(widget);
+}
+
+QString GetWorkbenchDialogStyle()
+{
+    QString qss=QStringLiteral(R"(
+QDialog#algoBusyDialog, QDialog#loadStageDialog {
+    background: @surface;
+    border: 1px solid @controlLine;
+}
+QDialog#algoBusyDialog QLabel, QDialog#loadStageDialog QLabel { background: transparent; }
+QLabel#algoBusyHeading, QLabel#loadStageHeading {
+    color: @text; font-size: @pageTitlePtpt; font-weight: 600;
+}
+QLabel#algoBusyLabel, QLabel#loadStageLabel { color: @muted; }
+QLabel#algoBusyPercent { color: @text; font-weight: 600; }
+QFrame#algoBusyRule, QFrame#loadStageRule {
+    background: @divider; border: 0; min-height: 1px; max-height: 1px;
+}
+QDialog#algoBusyDialog QProgressBar, QDialog#loadStageDialog QProgressBar {
+    background: @inputSurface; border: 0; border-radius: 3px;
+    min-height: 8px; max-height: 8px;
+}
+QDialog#algoBusyDialog QProgressBar::chunk, QDialog#loadStageDialog QProgressBar::chunk {
+    background: @primary; border-radius: 3px;
+}
+QPushButton#algoBusyCancel {
+    background: @inputSurface; color: @text; border: 1px solid @controlLine;
+    border-radius: 2px; padding: 4px 18px; min-height: 24px; min-width: 72px;
+}
+QPushButton#algoBusyCancel:hover { background: @hoverSurface; }
+QPushButton#algoBusyCancel:pressed { background: @selected; }
+QPushButton#algoBusyCancel:disabled {
+    background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
+}
+)");
+    ApplyTokenValues(qss);
     return qss;
 }
 }

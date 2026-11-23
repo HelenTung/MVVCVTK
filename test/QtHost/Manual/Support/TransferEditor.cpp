@@ -114,8 +114,8 @@ TransferEditor::TransferEditor(QWidget* parent)
 void TransferEditor::BuildUi()
 {
     auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(12, 10, 12, 10);
-    outer->setSpacing(8);
+    outer->setContentsMargins(14, 12, 14, 12);
+    outer->setSpacing(10);
     auto* headerRow = new QHBoxLayout;
     m_header = new QLabel(this);
     m_header->setObjectName("tf-title");

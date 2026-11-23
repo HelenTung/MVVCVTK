@@ -22,17 +22,22 @@
 #include "Support/ReferenceDataSource.h"
 #include "Support/ResultRetention.h"
 #include "Support/TestRecordWriter.h"
+#include "Support/WorkbenchStyle.h"
 
 #include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
+#include <QDialog>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPointer>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSlider>
@@ -1858,6 +1863,77 @@ void CheckCancelledTerminalMapping(Fixture& fixture)
     std::cout << "PASS GapUi.CancelledTerminal status=" << normalStatus.toStdString() << '\n';
 }
 
+// Wave R4：弹框美化不变量——深色标题栏 helper、消息框类型/角色、样式覆盖与灰度一致。
+void CheckWaveR4DialogCompatibility()
+{
+    // 空指针与非顶级窗口必须安全忽略；Windows 下真实顶级 QDialog 可执行不崩溃。
+    ApplyDarkTitleBar(nullptr);
+    QWidget plain;
+    ApplyDarkTitleBar(&plain);
+    QDialog dialog;
+    dialog.setWindowTitle(QStringLiteral("wave-r4-titlebar"));
+    ApplyDarkTitleBar(&dialog);
+    Require(dialog.windowTitle() == QStringLiteral("wave-r4-titlebar"),
+        "dark titlebar helper keeps the window title");
+    // 第二次调用幂等，且不改变对象类型。
+    ApplyDarkTitleBar(&dialog);
+    Require(qobject_cast<QDialog*>(&dialog) != nullptr, "dark titlebar helper keeps the dialog type");
+
+    // QMessageBox 保持真实类型与标准按钮角色；套用工作台样式后几何不退化。
+    QMessageBox box(QMessageBox::Warning, QStringLiteral("标题"), QStringLiteral("内容"),
+        QMessageBox::Yes | QMessageBox::No);
+    Require(qobject_cast<QMessageBox*>(&box) != nullptr, "message box keeps its concrete type");
+    auto* yes = box.button(QMessageBox::Yes);
+    auto* no = box.button(QMessageBox::No);
+    Require(yes && no && qobject_cast<QPushButton*>(yes) && qobject_cast<QPushButton*>(no),
+        "message box keeps standard push-button roles");
+    Require(box.standardButton(yes) == QMessageBox::Yes
+            && box.standardButton(no) == QMessageBox::No,
+        "message box keeps standard button identity");
+    box.setStyleSheet(GetWorkbenchStyle());
+    const auto boxHint = box.sizeHint();
+    Require(boxHint.width() > 0 && boxHint.height() > 0,
+        "styled message box keeps a non-zero size hint");
+    Require(box.windowTitle() == QStringLiteral("标题"), "styled message box keeps its window title");
+
+    // 全局样式集中覆盖消息框/按钮盒/进度条/报告表格；不再依赖各弹窗分散硬编码。
+    const auto globalStyle = GetWorkbenchStyle();
+    Require(globalStyle.contains(QStringLiteral("QMessageBox")),
+        "workbench style covers message boxes");
+    Require(globalStyle.contains(QStringLiteral("QDialogButtonBox QPushButton")),
+        "workbench style covers dialog button boxes");
+    Require(globalStyle.contains(QStringLiteral("QProgressBar::chunk")),
+        "workbench style covers progress bars");
+    Require(globalStyle.contains(QStringLiteral("QTableWidget#reportWorkspaceTable")),
+        "workbench style covers the report workspace table");
+
+    // 弹框专用样式覆盖进度/加载浮窗，且灰度审计下只输出灰阶颜色。
+    const auto dialogStyle = GetWorkbenchDialogStyle();
+    for (const auto& selector : {QStringLiteral("QDialog#algoBusyDialog"),
+             QStringLiteral("QDialog#loadStageDialog"),
+             QStringLiteral("QLabel#algoBusyHeading"),
+             QStringLiteral("QLabel#loadStageHeading"),
+             QStringLiteral("QPushButton#algoBusyCancel")}) {
+        Require(dialogStyle.contains(selector),
+            "dialog style covers the Wave R4 busy/load selectors");
+    }
+    const auto previousAudit = qApp->property("uiAuditGrayscale");
+    qApp->setProperty("uiAuditGrayscale", true);
+    const auto auditStyle = GetWorkbenchDialogStyle();
+    qApp->setProperty("uiAuditGrayscale", previousAudit);
+    const QRegularExpression colorValue(QStringLiteral("#([0-9a-fA-F]{6})"));
+    auto matches = colorValue.globalMatch(auditStyle);
+    int colorCount = 0;
+    while (matches.hasNext()) {
+        const auto hex = matches.next().captured(1);
+        ++colorCount;
+        Require(hex.mid(0, 2) == hex.mid(2, 2) && hex.mid(2, 2) == hex.mid(4, 2),
+            "audit grayscale dialog style emits gray colors only");
+    }
+    Require(colorCount > 0, "dialog style derives colors from theme tokens");
+    std::cout << "PASS WaveR4.DialogCompatibility styles=" << colorCount << '\n';
+}
+
 int Run()
 {
     Fixture fixture;
@@ -1873,6 +1949,7 @@ int Run()
     CheckSceneTreeAuxiliaryProjection();
     CheckGapSceneTreeRealCatalog(fixture);
     CheckCancelledTerminalMapping(fixture);
+    CheckWaveR4DialogCompatibility();
     std::cout << "PASS: Gap UI ROI contracts, dynamic scroll, async defaults, threshold defaults,"
         " failure banner and cancellation mapping" << std::endl;
     return 0;

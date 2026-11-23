@@ -125,7 +125,9 @@
 #include <QSplitter>
 #include <QSplitterHandle>
 #include <QTableWidget>
+#include <QTableView>
 #include <QHeaderView>
+#include <QProgressBar>
 #include <QTabWidget>
 #include <QToolBar>
 #include <QToolButton>
@@ -766,12 +768,18 @@ void TestWindow::BuildTopBar()
     m_sourceAction=new QAction("查看来源关系",this);m_sourceAction->setObjectName("showInputSources");m_sourceAction->setEnabled(false);
     m_originalInputAction=new QAction("返回原始输入",this);m_originalInputAction->setObjectName("useOriginalInput");m_originalInputAction->setEnabled(false);
     inputDetails->addAction(m_sourceAction);inputDetails->addAction(m_originalInputAction);
-    inputDetails->addAction("查看几何与来源",this,[this]{
-        QDialog details(this);details.setWindowTitle("当前输入详情");auto* fields=new QVBoxLayout(&details);
+    auto* showInputDetailsAction=inputDetails->addAction("查看几何与来源",this,[this]{
+        QDialog details(this);details.setWindowTitle("当前输入详情");details.setObjectName("inputDetailsDialog");auto* fields=new QVBoxLayout(&details);
+        fields->setContentsMargins(18,16,18,16);fields->setSpacing(12);
+        auto* detailsTitle=new QLabel("当前输入几何与来源",&details);detailsTitle->setObjectName("inputDetailsTitle");
+        fields->addWidget(detailsTitle);
         auto* identity=new QLabel(m_inputIdentity->toolTip()+"\n\n"+m_inputGeometry->text(),&details);
         identity->setWordWrap(true);identity->setTextFormat(Qt::PlainText);identity->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
-        fields->addWidget(identity);auto* close=new QPushButton("关闭",&details);fields->addWidget(close);
+        identity->setObjectName("inputDetailsBody");
+        fields->addWidget(identity,1);auto* detailsActions=new QHBoxLayout;detailsActions->addStretch(1);
+        auto* close=new QPushButton("关闭",&details);close->setObjectName("inputDetailsClose");close->setMinimumWidth(84);detailsActions->addWidget(close);fields->addLayout(detailsActions);
         connect(close,&QPushButton::clicked,&details,&QDialog::accept);details.resize(600,280);details.exec();});
+    showInputDetailsAction->setObjectName("showInputDetails");
     connect(m_originalInputAction, &QAction::triggered, this, [this] {
         if (m_isClosing || !m_closingAdoptedDatasetKey.isEmpty() || m_originalRevision.isEmpty()) return;
         if (auto* page = GetModule("Data")) page->SendAction("UseData", {{"graphRevision", m_originalRevision}});
@@ -1275,9 +1283,12 @@ void TestWindow::BuildReportWorkspace()
 {
     // 图册报告工作区：标题、结果明细 tab、空态结果表、设置摘要与折叠的对齐方案文件。
     m_reportWorkspace=new QWidget(this);m_reportWorkspace->setObjectName("reportWorkspace");
-    auto* layout=new QVBoxLayout(m_reportWorkspace);layout->setContentsMargins(14,10,14,10);layout->setSpacing(10);
+    auto* layout=new QVBoxLayout(m_reportWorkspace);layout->setContentsMargins(20,16,20,16);layout->setSpacing(12);
     auto* title=new QLabel("报告",m_reportWorkspace);title->setObjectName("reportWorkspaceTitle");
     layout->addWidget(title);
+    auto* hint=new QLabel("选择测量结果，查看明细量值与本次设置摘要。",m_reportWorkspace);
+    hint->setObjectName("reportWorkspaceHint");hint->setProperty("mutedText",true);hint->setWordWrap(true);
+    layout->addWidget(hint);
     auto* tabs=new QWidget(m_reportWorkspace);auto* tabsLayout=new QHBoxLayout(tabs);
     tabsLayout->setContentsMargins(0,0,0,0);tabsLayout->setSpacing(6);
     auto* tab=new QPushButton("结果明细",tabs);tab->setObjectName("reportWorkspaceTab");
@@ -1285,19 +1296,35 @@ void TestWindow::BuildReportWorkspace()
     tabsLayout->addWidget(tab,0);tabsLayout->addStretch(1);
     layout->addWidget(tabs);
     m_reportResult=new QLabel("（未选择结果）",m_reportWorkspace);
-    m_reportResult->setObjectName("reportWorkspaceResult");
+    m_reportResult->setObjectName("reportWorkspaceResult");m_reportResult->setWordWrap(true);
     layout->addWidget(m_reportResult);
+    // Wave R4：明细表改为报告区主体，不再用 150px 硬上限压成矮盒并留下大块空白。
     m_reportTable=new QTableWidget(0,3,m_reportWorkspace);m_reportTable->setObjectName("reportWorkspaceTable");
-    m_reportTable->setHorizontalHeaderLabels({"量值","最小 / 单位未声明","最大 / 单位未声明"});
-    m_reportTable->verticalHeader()->hide();m_reportTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_reportTable->setHorizontalHeaderLabels({"量值","数值 / 最小值","最大值"});
+    m_reportTable->verticalHeader()->hide();m_reportTable->verticalHeader()->setDefaultSectionSize(30);
+    m_reportTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_reportTable->setSelectionMode(QAbstractItemView::NoSelection);m_reportTable->setFocusPolicy(Qt::NoFocus);
-    m_reportTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    m_reportTable->setMaximumHeight(150);m_reportTable->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    layout->addWidget(m_reportTable);
+    m_reportTable->setAlternatingRowColors(true);m_reportTable->setShowGrid(false);
+    m_reportTable->setWordWrap(false);m_reportTable->setTextElideMode(Qt::ElideRight);
+    m_reportTable->setMinimumHeight(220);
+    m_reportTable->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+    m_reportTable->horizontalHeader()->setMinimumHeight(30);
+    m_reportTable->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft|Qt::AlignVCenter);
+    m_reportTable->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    m_reportTable->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
+    m_reportTable->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
+    if(auto* numericHeader=m_reportTable->horizontalHeaderItem(1))
+        numericHeader->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
+    if(auto* maximumHeader=m_reportTable->horizontalHeaderItem(2))
+        maximumHeader->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
+    m_reportTable->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    layout->addWidget(m_reportTable,1);
     auto* summaryTitle=new QLabel("设置摘要",m_reportWorkspace);summaryTitle->setObjectName("reportWorkspaceSummaryTitle");
     layout->addWidget(summaryTitle);
     m_reportSummary=new QLabel(m_reportWorkspace);
     m_reportSummary->setObjectName("reportWorkspaceSummary");m_reportSummary->setWordWrap(true);
+    m_reportSummary->setTextFormat(Qt::PlainText);
+    m_reportSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_reportSummary->hide();
     layout->addWidget(m_reportSummary);
     auto* planToggle=new QToolButton(m_reportWorkspace);planToggle->setObjectName("reportWorkspacePlan");
@@ -1318,7 +1345,6 @@ void TestWindow::BuildReportWorkspace()
     // 默认隐藏但保留对象名与行为，兼容既有 report-collapse 截图探针。
     planToggle->hide();
     planBody->hide();
-    layout->addStretch(1);
 }
 namespace {
 QString GetDeleteMemoryText()
@@ -2327,19 +2353,29 @@ void TestWindow::BuildReportWindows()
     // 报告明细与分析结果保留既有能力，但改用独立窗口，不再占用底部 dock 或 tabify。
     m_reportWindow=new QDialog(this,Qt::Tool);m_reportWindow->setObjectName("reportWindow");m_reportWindow->setWindowTitle("报告与归档");
     m_reportWindow->resize(1180,720);
-    auto* reportLayout=new QVBoxLayout(m_reportWindow);reportLayout->setContentsMargins(8,8,8,8);
+    auto* reportLayout=new QVBoxLayout(m_reportWindow);reportLayout->setContentsMargins(12,12,12,12);reportLayout->setSpacing(10);
     m_report=new ResultReport(m_reportWindow);reportLayout->addWidget(m_report);
     m_statisticsWindow=new QDialog(this,Qt::Tool);m_statisticsWindow->setObjectName("statisticsWindow");m_statisticsWindow->setWindowTitle("分析结果与诊断");
     m_statisticsWindow->resize(960,680);
-    auto* statisticsLayout=new QVBoxLayout(m_statisticsWindow);statisticsLayout->setContentsMargins(8,8,8,8);
+    auto* statisticsLayout=new QVBoxLayout(m_statisticsWindow);statisticsLayout->setContentsMargins(12,12,12,12);statisticsLayout->setSpacing(10);
     m_statisticsTabs=new QTabWidget(m_statisticsWindow);m_statisticsTabs->setObjectName("workbenchResultTabs");
     m_statisticsOuter=new QStackedWidget(m_statisticsTabs);m_statisticsOuter->setObjectName("businessStatisticsOuter");
     GetRuntime().statisticsPages=new QStackedWidget(m_statisticsOuter);GetRuntime().statisticsPages->setObjectName("businessStatisticsPages");
     m_statisticsOuter->addWidget(GetRuntime().statisticsPages);
     m_statisticsPages=GetRuntime().statisticsPages;
     m_statisticsTabs->addTab(m_statisticsOuter,"分析结果");
-    auto* diagnosticDetails=new QWidget(m_statisticsTabs);auto* diagnosticLayout=new QVBoxLayout(diagnosticDetails);diagnosticLayout->setContentsMargins(0,0,0,0);
+    // Wave R4：诊断页改为结构化暗色卡片，不再是左上角孤立灰字。
+    auto* diagnosticDetails=new QWidget(m_statisticsTabs);
+    auto* diagnosticLayout=new QVBoxLayout(diagnosticDetails);
+    diagnosticLayout->setContentsMargins(16,14,16,14);diagnosticLayout->setSpacing(10);
+    auto* diagnosticTitle=new QLabel("诊断与性能",diagnosticDetails);
+    diagnosticTitle->setObjectName("diagnosticsTitle");
+    diagnosticLayout->addWidget(diagnosticTitle);
+    auto* diagnosticHint=new QLabel("内存与逐帧耗时为当前测试进程的 OS/VTK 实测值，仅用于诊断。",diagnosticDetails);
+    diagnosticHint->setObjectName("diagnosticsHint");diagnosticHint->setWordWrap(true);
+    diagnosticLayout->addWidget(diagnosticHint);
     m_measurements=new QLabel(diagnosticDetails);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
+    m_measurements->setTextFormat(Qt::PlainText);m_measurements->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
     diagnosticLayout->addWidget(m_measurements);
     diagnosticLayout->addStretch();
@@ -2660,17 +2696,30 @@ void TestWindow::UpdateReportWorkspace()
     // 界面表与导出共用 GetReportDetailRows，字段/顺序/格式不再各写一套。
     const auto rows = GetReportDetailRows(record);
     m_reportTable->setRowCount(rows.size());
-    QStringList labels, ranges;
+    QStringList labels, ranges, summaryLines;
     for (int row = 0; row < rows.size(); ++row) {
         const auto& value = rows[row];
-        m_reportTable->setItem(row, 0, new QTableWidgetItem(value.label));
-        m_reportTable->setItem(row, 1, new QTableWidgetItem(value.minimum));
-        m_reportTable->setItem(row, 2, new QTableWidgetItem(value.maximum));
+        auto* labelItem = new QTableWidgetItem(value.label);
+        labelItem->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        auto* minimumItem = new QTableWidgetItem(value.minimum);
+        minimumItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        auto* maximumItem = new QTableWidgetItem(value.maximum);
+        maximumItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_reportTable->setItem(row, 0, labelItem);
+        m_reportTable->setItem(row, 1, minimumItem);
+        m_reportTable->setItem(row, 2, maximumItem);
+        const auto range = value.maximum.isEmpty() || value.maximum == value.minimum
+            ? value.minimum : value.minimum + " – " + value.maximum;
         labels << value.label;
-        ranges << (value.maximum.isEmpty() ? value.minimum : value.minimum + " – " + value.maximum);
+        ranges << range;
+        summaryLines << QStringLiteral("• %1：%2").arg(value.label, range);
     }
-    m_reportSummary->setText("结果："+heading+"\n量值："+labels.join("、")
-        +(ranges.isEmpty()?QString():"\n数值范围："+ranges.join("；")));
+    // Wave R4：摘要改为多行键值卡片，不再把分号裸串堆成一行难以阅读。
+    QStringList summary;
+    summary << QStringLiteral("结果 · ") + heading;
+    summary << QStringLiteral("量值 · 共 %1 项").arg(labels.size());
+    summary.append(summaryLines);
+    m_reportSummary->setText(summary.join('\n'));
     m_reportSummary->setVisible(!labels.isEmpty());
 }
 void TestWindow::UpdateReportExportState()
@@ -23333,7 +23382,157 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         dialog.hide();
     }
 
-    // 6) DEF-3H-14(③)：同步原子导出，返回即可见；典型规模 Release 写入 ≤100 ms。
+    // 6) Wave R4：弹框与结果界面统一美化的不变量与兼容性。
+    {
+        auto* reportWindow = findChild<QDialog*>(QStringLiteral("reportWindow"));
+        auto* statisticsWindow = findChild<QDialog*>(QStringLiteral("statisticsWindow"));
+        check(reportWindow && reportWindow->windowTitle() == QStringLiteral("报告与归档")
+                && reportWindow->layout()
+                && reportWindow->layout()->contentsMargins().left() >= 12,
+            "wave-r4-report-window-shell");
+        check(statisticsWindow && statisticsWindow->windowTitle() == QStringLiteral("分析结果与诊断")
+                && statisticsWindow->layout()
+                && statisticsWindow->layout()->contentsMargins().left() >= 12,
+            "wave-r4-statistics-window-shell");
+        ApplyDarkTitleBar(reportWindow);
+        ApplyDarkTitleBar(statisticsWindow);
+        InstallWorkbenchWindowTheme();
+        check(reportWindow && statisticsWindow, "wave-r4-dark-titlebar-safe");
+        auto* workspace = findChild<QWidget*>(QStringLiteral("reportWorkspace"));
+        auto* table = workspace
+            ? workspace->findChild<QTableWidget*>(QStringLiteral("reportWorkspaceTable")) : nullptr;
+        auto* summary = workspace
+            ? workspace->findChild<QLabel*>(QStringLiteral("reportWorkspaceSummary")) : nullptr;
+        check(workspace
+                && workspace->findChild<QLabel*>(QStringLiteral("reportWorkspaceTitle"))
+                && workspace->findChild<QPushButton*>(QStringLiteral("reportWorkspaceTab"))
+                && workspace->findChild<QLabel*>(QStringLiteral("reportWorkspaceResult"))
+                && workspace->findChild<QLabel*>(QStringLiteral("reportWorkspaceSummaryTitle"))
+                && workspace->findChild<QToolButton*>(QStringLiteral("reportWorkspacePlan")),
+            "wave-r4-report-workspace-object-names");
+        check(table && table->columnCount() == 3 && table->rowCount() >= 2
+                && table->maximumHeight() > 150 && table->minimumHeight() >= 150
+                && table->alternatingRowColors() && table->verticalHeader()->isHidden()
+                && table->verticalHeader()->defaultSectionSize() >= 28,
+            "wave-r4-report-table-expands",
+            table ? QStringLiteral("rows=%1 max=%2 min=%3").arg(table->rowCount())
+                .arg(table->maximumHeight()).arg(table->minimumHeight()) : QString());
+        bool cellsIntact = table && table->rowCount() > 0;
+        if (table) {
+            for (int row = 0; row < table->rowCount(); ++row) {
+                for (int column = 0; column < 3; ++column)
+                    cellsIntact = cellsIntact && table->item(row, column) != nullptr;
+            }
+            // 量值名左对齐、数值列右对齐；与 (row,0)/(row,1)/(row,2) 的数据契约不变。
+            cellsIntact = cellsIntact
+                && (table->item(0, 0)->textAlignment() & Qt::AlignLeft)
+                && (table->item(0, 1)->textAlignment() & Qt::AlignRight)
+                && (table->item(0, 2)->textAlignment() & Qt::AlignRight);
+        }
+        check(cellsIntact, "wave-r4-report-table-cells-intact");
+        check(table && table->horizontalHeaderItem(1)
+                && table->horizontalHeaderItem(1)->text() == QStringLiteral("数值 / 最小值")
+                && table->horizontalHeaderItem(2)
+                && table->horizontalHeaderItem(2)->text() == QStringLiteral("最大值"),
+            "wave-r4-report-table-headers");
+        check(summary && !summary->isHidden() && summary->wordWrap()
+                && summary->text().contains(QStringLiteral("结果 · "))
+                && summary->text().contains(QStringLiteral("• ")),
+            "wave-r4-report-summary-readable");
+        // 实际展示高度必须超过旧的 150px 硬上限；报告页显示后读取真实几何。
+        ShowPage("results");
+        QApplication::processEvents();
+        if (table && workspace && workspace->isVisible())
+            check(table->height() > 150, "wave-r4-report-table-visible-height",
+                QString::number(table->height()));
+
+        auto* reportWidget = m_reportWindow
+            ? m_reportWindow->findChild<QWidget*>(QStringLiteral("resultReport")) : nullptr;
+        auto* reportTable = m_reportWindow
+            ? m_reportWindow->findChild<QTableView*>(QStringLiteral("reportTable")) : nullptr;
+        check(reportWidget && reportTable && reportTable->alternatingRowColors()
+                && reportTable->verticalHeader()->defaultSectionSize() >= 26,
+            "wave-r4-report-window-table-polish");
+        auto* statistics = m_statisticsWindow
+            ? m_statisticsWindow->findChild<QWidget*>(QStringLiteral("businessStatistics")) : nullptr;
+        auto* statisticsTable = m_statisticsWindow
+            ? m_statisticsWindow->findChild<QTreeWidget*>(QStringLiteral("businessResultTable")) : nullptr;
+        auto* measurements = m_statisticsWindow
+            ? m_statisticsWindow->findChild<QLabel*>(QStringLiteral("businessMeasurements")) : nullptr;
+        check(statistics && statisticsTable && statisticsTable->alternatingRowColors()
+                && measurements && measurements->wordWrap()
+                && measurements->parentWidget() && measurements->parentWidget()->layout()
+                && measurements->parentWidget()->layout()->contentsMargins().left() >= 12,
+            "wave-r4-statistics-polish");
+        check(m_statisticsWindow
+                && m_statisticsWindow->findChild<QLabel*>(QStringLiteral("statisticsTitle"))
+                && m_statisticsWindow->findChild<QLabel*>(QStringLiteral("statisticsProvenance")),
+            "wave-r4-statistics-object-names");
+
+        // AlgorithmBusyDialog：真实构造路径，标题/对象名/非模态语义/最小几何保持不变。
+        QDialog* busy = CreateAlgorithmBusyDialogForTest(this);
+        auto* busyHeading = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyHeading")) : nullptr;
+        auto* busyLabel = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyLabel")) : nullptr;
+        auto* busyProgress = busy ? busy->findChild<QProgressBar*>(QStringLiteral("algoBusyProgress")) : nullptr;
+        auto* busyCancel = busy ? busy->findChild<QPushButton*>(QStringLiteral("algoBusyCancel")) : nullptr;
+        if (busy) busy->show();
+        QApplication::processEvents();
+        check(busy && busy->windowTitle() == QStringLiteral("算法进度")
+                && busy->objectName() == QStringLiteral("algoBusyDialog")
+                && busyHeading && busyLabel && busyProgress && busyCancel
+                && busy->minimumWidth() >= 380 && busy->width() >= 380 && busy->height() > 80
+                && busyLabel->wordWrap() && busyProgress->height() <= 10,
+            "wave-r4-busy-dialog-shell",
+            busy ? QStringLiteral("%1x%2").arg(busy->width()).arg(busy->height()) : QString());
+        check(busy && busy->parentWidget() == this && !busy->isModal()
+                && busy->windowModality() == Qt::NonModal
+                && busy->testAttribute(Qt::WA_ShowWithoutActivating)
+                && busyProgress->minimum() == 0,
+            "wave-r4-busy-dialog-contracts");
+        if (busy) { busy->hide(); delete busy; }
+
+        // LoadStageDialog：真实构造路径，阶段文本/对象名/窗口模态与最小几何保持不变。
+        QDialog* load = CreateLoadStageDialogForTest(this);
+        auto* loadHeading = load ? load->findChild<QLabel*>(QStringLiteral("loadStageHeading")) : nullptr;
+        auto* loadLabel = load ? load->findChild<QLabel*>(QStringLiteral("loadStageLabel")) : nullptr;
+        auto* loadBar = load ? load->findChild<QProgressBar*>(QStringLiteral("loadStageBar")) : nullptr;
+        if (load) load->show();
+        QApplication::processEvents();
+        check(load && load->windowTitle() == QStringLiteral("文件加载")
+                && load->objectName() == QStringLiteral("loadStageDialog")
+                && loadHeading && loadLabel && loadBar
+                && load->minimumWidth() >= 380 && load->width() >= 380 && load->height() > 80
+                && loadLabel->wordWrap() && loadBar->maximum() == 0 && loadBar->height() <= 10,
+            "wave-r4-load-dialog-shell",
+            load ? QStringLiteral("%1x%2").arg(load->width()).arg(load->height()) : QString());
+        check(load && load->windowModality() == Qt::WindowModal,
+            "wave-r4-load-dialog-modality");
+        if (load) { load->hide(); delete load; }
+
+        // “当前输入详情”仍是真实 QDialog，关闭按钮保持标准 QPushButton，几何不退化。
+        auto* detailsAction = findChild<QAction*>(QStringLiteral("showInputDetails"));
+        const auto detailsState = std::make_shared<std::pair<bool, QString>>(false, QString());
+        if (detailsAction) {
+            QTimer::singleShot(0, this, [detailsState] {
+                auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!modal) { detailsState->second = QStringLiteral("no-modal"); return; }
+                const auto* fields = modal->findChild<QLabel*>(QStringLiteral("inputDetailsBody"));
+                const auto* close = modal->findChild<QPushButton*>(QStringLiteral("inputDetailsClose"));
+                detailsState->first = modal->objectName() == QStringLiteral("inputDetailsDialog")
+                    && modal->windowTitle() == QStringLiteral("当前输入详情")
+                    && modal->width() > 0 && modal->height() > 0
+                    && fields && fields->wordWrap() && close;
+                if (!detailsState->first) detailsState->second = QStringLiteral("geometry-or-content");
+                modal->accept();
+            });
+            detailsAction->trigger();
+            check(detailsState->first, "wave-r4-input-details-dialog", detailsState->second);
+        } else {
+            check(false, "wave-r4-input-details-dialog", QStringLiteral("action-missing"));
+        }
+    }
+
+    // 7) DEF-3H-14(③)：同步原子导出，返回即可见；典型规模 Release 写入 ≤100 ms。
     // 先补一批非测量记录，使本次导出接近一次短会话的典型记录规模。
     for (int index = 0; index < 40; ++index)
         makeRecord("Data", "Load", "Succeeded", {{"message", QStringLiteral("probe-load-%1").arg(index)}});

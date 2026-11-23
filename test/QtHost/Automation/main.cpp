@@ -171,6 +171,7 @@ static int RunWorkbench(int argc, char* argv[])
     QSurfaceFormat::setDefaultFormat(format);
     QApplication app(argc, argv);
     app.setStyleSheet(Manual::GetWorkbenchStyle());
+    Manual::InstallWorkbenchWindowTheme();
     QCommandLineParser parser;
     parser.setApplicationDescription("功能自动化测试；默认执行合成数据、界面分派和生命周期回归。");
     parser.addHelpOption();

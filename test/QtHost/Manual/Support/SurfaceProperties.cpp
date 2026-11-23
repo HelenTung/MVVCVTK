@@ -66,6 +66,12 @@ SurfacePropertiesDialog::SurfacePropertiesDialog(QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose);
     resize(780, 600);
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(10);
+    auto* title = new QLabel(QStringLiteral("表面属性"), this);
+    title->setObjectName("surfacePropertiesTitle");
+    title->setProperty("prototypeGroupTitle", true);
+    layout->addWidget(title);
     auto* description = new QLabel(QStringLiteral("正式表面网格的测量点、对象状态、面积体积与来源修订；对象明细按页读取，不改变业务结果。"), this);
     description->setObjectName("operationDescription");
     description->setWordWrap(true);
