@@ -113,7 +113,7 @@ public:
     ParameterEditor* GetParameterEditor(const QString& action) const;
     QJsonObject GetObservedState() const { return m_observed; }
     QJsonObject GetActionParameters(const QString& action) const;
-    void SendBusinessAction(const QString& action, bool usesOutput = false);
+    void SendBusinessAction(const QString& action, bool usesOutput = false, Completion onComplete = {});
     BusinessStatistics* GetStatisticsWidget() const { return m_statistics; }
     BusinessStatistics* GetGrayStatisticsWidget() const { return m_grayStatistics; }
     void RefreshStatistics();
@@ -125,6 +125,10 @@ public:
     QString GetName() const { return m_name; }
     QString GetDisplayName() const;
     QString GetUiActionDisabledReason(const QString& action, bool checkRequirements = true) const;
+    // 执行失败对用户可见的唯一中文说明：原始英文/技术串留在记录与诊断，页面只显示
+    // 可操作引导；失败横幅与业务回执共用同一份判定，避免两处话术漂移。
+    static QString GetExecutionFailureText(const QString& moduleName, const QString& status,
+        const QJsonObject& result);
     void ShowColorEditor(const QPoint& position,const QString& viewId={});
     std::function<QJsonObject()> getColorParameters;
     std::function<QString()> getColorDescription;

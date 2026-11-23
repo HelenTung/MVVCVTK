@@ -15,9 +15,12 @@
 #include "Modules/ModulePanel.h"
 #include "GapHostDiagnostics.h"
 #include "Support/BusinessStatistics.h"
+#include "Support/CatalogNodes.h"
 #include "Support/JsonInput.h"
+#include "Support/ObjectBrowser.h"
 #include "Support/PrototypePage.h"
 #include "Support/ReferenceDataSource.h"
+#include "Support/ResultRetention.h"
 #include "Support/TestRecordWriter.h"
 
 #include <QAbstractButton>
@@ -28,12 +31,15 @@
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSlider>
 #include <QSurfaceFormat>
 #include <QTimer>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
 #include <QVTKOpenGLNativeWidget.h>
 
 #include <algorithm>
@@ -197,8 +203,25 @@ public:
         Require(m_runtime.AdoptSession(m_session), "session is adopted by the test runtime");
         m_reference = std::make_shared<ReferenceDataSource>();
         Require(m_runtime.AttachFeature(m_reference), "reference data source attaches");
+        m_retention = std::make_shared<ResultRetention>();
+        Require(m_runtime.AttachFeature(m_retention), "result retention attaches");
         m_gap = std::make_shared<GapHostFeature>(BuildGapConfig());
         Require(m_runtime.AttachFeature(m_gap), "Gap feature attaches");
+        // 场景树回归走与工作台相同的只读查询与整组保留/卸载入口。
+        m_workflow.getPublishedGraph = [session = std::weak_ptr<VtkAppHostSession>(m_session),
+            &workflow = m_workflow] {
+            const auto host = session.lock();
+            return host ? workflow.GetPublishedGraph(*host) : QJsonObject{};
+        };
+        m_workflow.getResultRetained = [retention = m_retention](DataRevisionRef ref) {
+            return retention->GetRetained(ref);
+        };
+        m_workflow.setResultRetained = [retention = m_retention](DataRevisionRef ref, bool retained) {
+            return retention->SetRetained(ref, retained);
+        };
+        m_workflow.unloadResult = [retention = m_retention](DataRevisionRef ref, bool releaseRetained) {
+            return retention->UnloadResult(ref, releaseRetained);
+        };
         HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView.viewId = "primary-3d";
@@ -219,6 +242,7 @@ public:
 
     TestContext Context() { return TestContext{m_runtime, m_workflow, m_records}; }
     std::shared_ptr<GapHostFeature> Gap() const { return m_gap; }
+    std::shared_ptr<VtkAppHostSession> Session() const { return m_session; }
 
     void Pump(const int milliseconds)
     {
@@ -282,6 +306,7 @@ private:
     TestWorkflow m_workflow;
     TestRecordWriter m_records;
     std::shared_ptr<ReferenceDataSource> m_reference;
+    std::shared_ptr<ResultRetention> m_retention;
     std::shared_ptr<GapHostFeature> m_gap;
 };
 
@@ -442,7 +467,10 @@ void CheckRoiContracts(Fixture& fixture)
 void CheckDynamicScroll(Fixture& fixture)
 {
     (void)fixture.Publish("gap-ui-scroll", BimodalVolume(32), 32);
-    PageRig rig(fixture);
+    // 滚动探针用较矮的视口：96 DPI 下 420 高的窗口里“检测”页内容会整页放下，
+    // 原断言会把“内容刚好装得下”误判为滚动失效。视口高度与字体 DPI 解耦后，
+    // 后续滚动/焦点断言仍按同一真实页面执行。
+    PageRig rig(fixture, true, QSize(420, 300));
     auto* page = rig.page;
     Require(page->isVisible(), "gap page is visible for scroll probes");
     Require(page->SetFieldText("gap-ratio", "0.5"), "gap ratio is editable");
@@ -1106,6 +1134,498 @@ void CheckExecutionFailureBanner(Fixture& fixture)
     std::cout << "PASS GapUi.ExecutionFailureBanner" << '\n';
 }
 
+QTreeWidgetItem* FindTreeItem(QTreeWidget* tree, const std::function<bool(QTreeWidgetItem*)>& match)
+{
+    if (!tree) return nullptr;
+    std::function<QTreeWidgetItem*(QTreeWidgetItem*)> visit = [&](QTreeWidgetItem* item) -> QTreeWidgetItem* {
+        if (!item) return nullptr;
+        if (match(item)) return item;
+        for (int index = 0; index < item->childCount(); ++index)
+            if (auto* found = visit(item->child(index))) return found;
+        return nullptr;
+    };
+    for (int index = 0; index < tree->topLevelItemCount(); ++index)
+        if (auto* found = visit(tree->topLevelItem(index))) return found;
+    return nullptr;
+}
+QTreeWidgetItem* FindTreeItemByTitle(QTreeWidget* tree, const QString& title)
+{
+    return FindTreeItem(tree, [&title](QTreeWidgetItem* item) { return item->text(0) == title; });
+}
+QTreeWidgetItem* FindTreeItemByRef(QTreeWidget* tree, const QString& ref)
+{
+    return FindTreeItem(tree, [&ref](QTreeWidgetItem* item) {
+        return item->data(0, Qt::UserRole).toJsonObject()["ref"].toString() == ref;
+    });
+}
+void CountTreeKinds(QTreeWidgetItem* item, QHash<QString, int>& counts)
+{
+    if (!item) return;
+    ++counts[item->data(0, Qt::UserRole).toJsonObject()["kind"].toString()];
+    for (int index = 0; index < item->childCount(); ++index)
+        CountTreeKinds(item->child(index), counts);
+}
+QHash<QString, int> TreeKinds(QTreeWidget* tree)
+{
+    QHash<QString, int> counts;
+    if (tree)
+        for (int index = 0; index < tree->topLevelItemCount(); ++index)
+            CountTreeKinds(tree->topLevelItem(index), counts);
+    return counts;
+}
+QJsonArray FlattenModuleNodes(const QJsonArray& values, const QString& module)
+{
+    QJsonArray flat;
+    std::function<void(const QJsonArray&)> append = [&](const QJsonArray& list) {
+        for (const auto& value : list) {
+            auto node = value.toObject();
+            const auto children = node.take("children").toArray();
+            if (node["module"].toString().isEmpty()) node["module"] = module;
+            flat.append(node);
+            append(children);
+        }
+    };
+    append(values);
+    return flat;
+}
+
+// R3-1：真实 PrototypePage 表面测定页的失败横幅必须可见、常驻、可操作且不遮挡生成按钮。
+void CheckPrototypePageSurfaceFailure(Fixture& fixture)
+{
+    (void)fixture.Publish("r3-surface-failure", BimodalVolume(16), 16);
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(520, 760);
+    auto* panel = new ModulePanel(fixture.Context(), "Surface", &window);
+    const auto defaults = GetJson(R"({"componentSelection":"All","initialIsoValue":null,
+        "materialRange":null,"seedModelPoint":null,"analysisRoi":"","parentGeneration":"",
+        "minimumObjectVoxels":"0"})");
+    auto attempts = std::make_shared<int>(0);
+    auto statusAtSubmit = std::make_shared<QVector<bool>>();
+    auto statusPointer = std::make_shared<QPointer<QLabel>>();
+    panel->AttachAction("GlobalAutomatic", defaults,
+        [panel, attempts, statusAtSubmit, statusPointer](std::uint64_t id, const QJsonObject& params) {
+            ++*attempts;
+            statusAtSubmit->append(*statusPointer && (*statusPointer)->isVisible());
+            const bool hasRoi = !params.value("analysisRoi").toString().isEmpty();
+            if (hasRoi || *attempts == 1) {
+                panel->SetComplete(id, "Failed",
+                    {{"message", "Surface material range estimation could not identify two reliable peaks."},
+                     {"failureReason", 6}});
+            } else {
+                panel->SetComplete(id, "Succeeded", {});
+            }
+        }, TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("surface", panel, &window);
+    Require(page, "surface prototype page builds");
+    page->resize(520, 760);
+    *statusPointer = page->findChild<QLabel*>("prototypeStatus");
+    auto* run = page->findChild<QPushButton*>("surface-run");
+    auto* status = page->findChild<QLabel*>("prototypeStatus");
+    auto* footer = page->findChild<QWidget*>("prototypePageFooter");
+    Require(run && status && footer, "surface-run, status label and footer exist");
+    window.show();
+    page->show();
+    fixture.Pump(150);
+    Require(run->isEnabled(), "surface-run is enabled with an input");
+
+    const auto checkBanner = [&](const char* stage) {
+        Require(status->isVisible(), stage);
+        Require(status->height() > 0 && status->width() > 0, "banner has a real size");
+        const auto text = status->text();
+        Require(text.contains(QStringLiteral("双峰"))
+            && text.contains(QStringLiteral("手动设置"))
+            && text.contains(QStringLiteral("初始 ISO")),
+            "banner gives actionable Chinese guidance");
+        Require(!text.contains(QStringLiteral("操作未完成")), "banner is not the generic fallback");
+        Require(!text.contains(QStringLiteral("bytes="))
+            && !text.contains(QStringLiteral("could not identify")),
+            "banner has no raw technical string");
+        Require(run->isVisible() && run->height() > 0, "surface-run stays visible");
+        const QRect statusRect(status->mapTo(footer, QPoint(0, 0)), status->size());
+        const QRect runRect(run->mapTo(footer, QPoint(0, 0)), run->size());
+        Require(statusRect.bottom() < runRect.top(), "banner does not overlap surface-run");
+        Require(statusRect.left() >= 0 && statusRect.right() <= footer->width(),
+            "banner is not horizontally clipped");
+        Require(runRect.bottom() <= footer->height() && footer->isVisible(),
+            "surface-run is not clipped by the footer");
+        Require(footer->height() <= page->height(), "footer fits inside the page");
+    };
+
+    // 无 ROI：走页脚真实“生成表面”按钮，失败必须落在真实页面状态区。
+    run->click();
+    Require(fixture.WaitUntil([&] { return status->isVisible() && !status->text().isEmpty(); }, 10000),
+        "no-ROI failure banner becomes visible");
+    checkBanner("no-ROI failure banner is visible");
+    // 错误态不得 6 秒自动消失；这里真实等待超过原定时器。
+    fixture.Pump(6500);
+    Require(status->isVisible() && status->text().contains(QStringLiteral("双峰")),
+        "error banner survives past the old 6s auto-hide window");
+
+    // 下一次提交开始即清除旧错误，成功完成保持清除。
+    run->click();
+    Require(fixture.WaitUntil([&] { return !status->isVisible(); }, 5000),
+        "success clears the error banner");
+    Require(statusAtSubmit->size() >= 2 && !statusAtSubmit->at(1),
+        "a new submission clears the previous banner before sending");
+
+    // 有 ROI：同页另一条真实提交路径也必须显示同样的中文引导。
+    Require(page->SetFieldText("surface-region", GetRefText(GetTestDataRef(777))),
+        "surface region reference can be set");
+    fixture.Pump(80);
+    run->click();
+    Require(fixture.WaitUntil([&] { return status->isVisible() && !status->text().isEmpty(); }, 10000),
+        "ROI failure banner becomes visible");
+    checkBanner("ROI failure banner is visible");
+    std::cout << "PASS PrototypePage.SurfaceFailureBanner" << '\n';
+}
+
+// 非 business 动作与校正发布/丢弃的失败终态也必须落到真实 PrototypePage 状态区。
+void CheckPrototypePageTerminalFailures(Fixture& fixture)
+{
+    (void)fixture.Publish("r3-artifact-terminal", BimodalVolume(16), 16);
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(520, 760);
+    auto* panel = new ModulePanel(fixture.Context(), "Artifact", &window);
+    auto shouldFail = std::make_shared<bool>(true);
+    const auto terminal = [panel, shouldFail](std::uint64_t id, const QJsonObject&) {
+        if (*shouldFail)
+            panel->SetComplete(id, "Failed",
+                {{"message", "Artifact candidate publish could not complete."}});
+        else
+            panel->SetComplete(id, "Succeeded", {});
+    };
+    const auto artifactDefaults = GetJson(R"({"source":"current","processingRoi":"",
+        "protectionRoi":"","qualityRoi":"","timeoutMs":null,
+        "ring":{"axis":2,"centerIndex":null,"threshMin":0,"threshMax":1,"threshold":1,
+            "angularMin":30,"ringWidth":3,"mode":"Wrap","strength":1,"maxCorrection":1},
+        "diffusion":{"iterations":4,"threshold":1,"factor":0.25,"slabDepth":8}})");
+    panel->AttachAction("Ring", artifactDefaults, terminal, TestPolicy::Compute, true);
+    panel->AttachAction("Commit", {{"requestId", ""}}, terminal, TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("artifact", panel, &window);
+    Require(page, "artifact prototype page builds");
+    page->resize(520, 760);
+    window.show();
+    page->show();
+    fixture.Pump(150);
+    auto* status = page->findChild<QLabel*>("prototypeStatus");
+    auto* generate = page->findChild<QPushButton*>("artifact-generate");
+    Require(status && generate, "artifact generate button and status exist");
+    Require(generate->isEnabled(), "artifact generate is enabled without a candidate");
+
+    // business=false 分支：参数/输入失败显示中文终态，成功清除。
+    generate->click();
+    Require(fixture.WaitUntil([&] { return status->isVisible() && !status->text().isEmpty(); }, 10000),
+        "non-business failure banner becomes visible");
+    Require(!status->text().contains(QStringLiteral("could not")),
+        "non-business failure is localized");
+    *shouldFail = false;
+    generate->click();
+    Require(fixture.WaitUntil([&] { return !status->isVisible(); }, 5000),
+        "non-business success clears the banner");
+
+    // 发布/丢弃专用分支：有当前候选时发布失败同样可见，成功清除。
+    *shouldFail = true;
+    panel->SetState({{"hasCandidate", true}, {"isCandidateCurrent", true}, {"requestId", "1"}});
+    page->Refresh();
+    fixture.Pump(120);
+    auto* publish = page->findChild<QPushButton*>("artifact-publish");
+    Require(publish && publish->isVisible() && publish->isEnabled(),
+        "artifact publish is visible and enabled with a current candidate");
+    publish->click();
+    Require(fixture.WaitUntil([&] { return status->isVisible() && !status->text().isEmpty(); }, 10000),
+        "artifact publish failure banner becomes visible");
+    Require(!status->text().contains(QStringLiteral("could not")),
+        "artifact publish failure is localized");
+    *shouldFail = false;
+    publish->click();
+    Require(fixture.WaitUntil([&] { return !status->isVisible(); }, 5000),
+        "artifact publish success clears the banner");
+    std::cout << "PASS PrototypePage.TerminalFailures" << '\n';
+}
+
+struct SyntheticSceneGraph final {
+    QJsonObject graph;
+    QString base;
+    QString gapLabel;
+    QString gapParentLabel;
+    QString gapVoidSurface;
+    QString gapResult;
+    QString partLabel;
+    QString partResult;
+    QString alignmentReference;
+    QString alignmentMesh;
+    QString cropMesh;
+    QString cropVolume;
+    QString surfaceGeneration;
+    QString surfaceMesh;
+};
+
+SyntheticSceneGraph BuildSyntheticSceneGraph(TestWorkflow& workflow)
+{
+    const auto base = GetTestDataRef(9001);
+    const auto gapLabel = GetTestDataRef(9002);
+    const auto gapParentLabel = GetTestDataRef(9003);
+    const auto gapVoidSurface = GetTestDataRef(9004);
+    const auto gapVoids = GetTestDataRef(9005);
+    const auto gapResult = GetTestDataRef(9006);
+    const auto partLabel = GetTestDataRef(9007);
+    const auto partResult = GetTestDataRef(9008);
+    const auto alignmentReference = GetTestDataRef(9009);
+    const auto alignmentMesh = GetTestDataRef(9010);
+    const auto cropMesh = GetTestDataRef(9011);
+    const auto cropVolume = GetTestDataRef(9012);
+    const auto surfaceGeneration = GetTestDataRef(9013);
+    const auto surfaceMesh = GetTestDataRef(9014);
+    HostDataCatalog catalog;
+    const auto add = [&catalog](const DataRevisionRef& revision, const DataTypeId& type,
+        std::vector<DataInputRef> inputs, const std::string& producer, const std::string& operation) {
+        catalog.data.push_back(HostDataDescriptor{revision, type, std::move(inputs),
+            DataProvenance{producer, operation, "1", {}}});
+    };
+    add(base, DataTypes::imageGrid3D, {}, "org.mvvcvtk.host", "load");
+    add(gapLabel, DataTypes::labelMap3D, {{"source-volume", base}}, "GapAnalysis", "analyze-labels");
+    add(gapParentLabel, DataTypes::labelMap3D, {{"source-volume", base}}, "GapAnalysis", "retain-parent-labels");
+    add(gapVoidSurface, DataTypes::surfaceMesh,
+        {{"source-volume", base}, {"labels", gapLabel}}, "GapAnalysis", "extract-void-surface");
+    add(gapVoids, DataTypeId{"org.mvvcvtk.gap-analysis.void-table", 1},
+        {{"source-volume", base}, {"labels", gapLabel}}, "GapAnalysis", "project-void-regions");
+    add(gapResult, DataTypeId{"org.mvvcvtk.gap-analysis.result-set", 1},
+        {{"source-volume", base}, {"labels", gapLabel}, {"void-regions", gapVoids}, {"void-surface", gapVoidSurface}},
+        "GapAnalysis", "collect-results");
+    add(partLabel, DataTypes::labelMap3D, {{"source-volume", base}}, "part-segmentation", "segment:1:2");
+    add(partResult, DataTypeId{"org.mvvcvtk.part-segmentation.result-set", 1},
+        {{"source-volume", base}, {"labels", partLabel}}, "part-segmentation", "segment:1:2");
+    add(alignmentReference, DataTypeId{"org.mvvcvtk.metrology-alignment.reference", 1},
+        {}, "metrology-alignment", "import-stl");
+    add(alignmentMesh, DataTypes::surfaceMesh,
+        {{"reference-source", alignmentReference}}, "metrology-alignment", "import-stl");
+    add(cropMesh, DataTypes::surfaceMesh, {}, "OrthogonalCrop", "register-mesh-input");
+    add(cropVolume, DataTypes::imageGrid3D, {{"source-data", base}}, "OrthogonalCrop", "materialize-crop");
+    add(surfaceMesh, DataTypes::surfaceMesh, {{"source-volume", base}},
+        "surface-determination", "global-automatic-surface:1");
+    add(surfaceGeneration, DataTypeId{"org.mvvcvtk.surface-determination.generation", 1},
+        {{"source-volume", base}, {"mesh", surfaceMesh}},
+        "surface-determination", "global-automatic-surface:1");
+    workflow.getSurfaceOrdinal = [generation = GetRefText(surfaceGeneration)](
+        const QString& ref) -> std::optional<std::uint64_t> {
+        return ref == generation ? std::optional<std::uint64_t>(1) : std::nullopt;
+    };
+    workflow.getResultRetained = [](DataRevisionRef) { return false; };
+    SyntheticSceneGraph result;
+    result.graph = workflow.BuildPublishedGraph(catalog);
+    result.base = GetRefText(base);
+    result.gapLabel = GetRefText(gapLabel);
+    result.gapParentLabel = GetRefText(gapParentLabel);
+    result.gapVoidSurface = GetRefText(gapVoidSurface);
+    result.gapResult = GetRefText(gapResult);
+    result.partLabel = GetRefText(partLabel);
+    result.partResult = GetRefText(partResult);
+    result.alignmentReference = GetRefText(alignmentReference);
+    result.alignmentMesh = GetRefText(alignmentMesh);
+    result.cropMesh = GetRefText(cropMesh);
+    result.cropVolume = GetRefText(cropVolume);
+    result.surfaceGeneration = GetRefText(surfaceGeneration);
+    result.surfaceMesh = GetRefText(surfaceMesh);
+    return result;
+}
+
+// R3-2：四类内部辅助子产物都必须收编到结果集节点，不再平铺成标签/表面网格。
+void CheckSceneTreeAuxiliaryProjection()
+{
+    TestWorkflow workflow;
+    const auto synthetic = BuildSyntheticSceneGraph(workflow);
+    const auto graphNode = [&](const QString& ref) {
+        for (const auto& value : synthetic.graph["nodes"].toArray())
+            if (value.toObject()["ref"].toString() == ref) return value.toObject();
+        return QJsonObject{};
+    };
+    Require(graphNode(synthetic.gapVoidSurface)["auxiliaryKind"].toString() == "gap-void-surface",
+        "gap void surface is marked internal auxiliary");
+    Require(graphNode(synthetic.gapLabel)["auxiliaryKind"].toString() == "gap-labels",
+        "gap labels are marked internal auxiliary");
+    Require(graphNode(synthetic.gapParentLabel)["auxiliaryKind"].toString() == "gap-parent-labels",
+        "gap parent labels are marked internal auxiliary");
+    Require(graphNode(synthetic.partLabel)["auxiliaryKind"].toString() == "part-labels",
+        "part labels are marked internal auxiliary");
+    Require(graphNode(synthetic.alignmentMesh)["auxiliaryKind"].toString() == "alignment-reference-mesh",
+        "alignment reference mesh is marked internal auxiliary");
+    Require(graphNode(synthetic.cropMesh)["auxiliaryKind"].toString() == "crop-mesh-input",
+        "crop mesh input is marked internal auxiliary");
+    Require(!graphNode(synthetic.gapResult)["isInternalAuxiliary"].toBool()
+        && !graphNode(synthetic.partResult)["isInternalAuxiliary"].toBool()
+        && !graphNode(synthetic.surfaceMesh)["isInternalAuxiliary"].toBool()
+        && !graphNode(synthetic.cropVolume)["isInternalAuxiliary"].toBool(),
+        "result sets, formal surface and crop output stay first class");
+
+    QJsonArray moduleNodes{
+        QJsonObject{{"id","gap-result:"+synthetic.gapResult},{"title","孔隙分析结果1"},
+            {"status","孔隙率 5%"},{"module","Gap"},
+            {"actions",QJsonArray{"Overlay","SetDisplay","Exit","Start"}},
+            {"patches",QJsonObject{}},{"children",QJsonArray{}}},
+        QJsonObject{{"id","alignment-reference:"+synthetic.alignmentReference},{"title","名义参考"},
+            {"status","当前输入"},{"module","Alignment"},
+            {"actions",QJsonArray{"ImportReference","SaveRecipe","Restore"}},
+            {"patches",QJsonObject{}},{"children",QJsonArray{}}},
+        QJsonObject{{"id","parts-all"},{"title","全部零件 · 2"},{"status","当前目录与来源"},
+            {"module","Part"},{"actions",QJsonArray{"Start"}},{"patches",QJsonObject{}},
+            {"childCount",2},{"children",QJsonArray{
+                QJsonObject{{"id","part:p1"},{"title","零件 1"},{"status","1 mm³"},
+                    {"actions",QJsonArray{"Highlight"}},{"children",QJsonArray{}}},
+                QJsonObject{{"id","part:p2"},{"title","零件 2"},{"status","1 mm³"},
+                    {"actions",QJsonArray{"Highlight"}},{"children",QJsonArray{}}}}}}};
+    QJsonObject graph = synthetic.graph;
+    graph["sources"] = QJsonArray{QJsonObject{{"datasetId","fixture-source"},
+        {"displayName","fixture-source"},{"isCurrent",true},
+        {"volume",QJsonObject{{"ref",synthetic.base},{"status","当前输入"}}}}};
+    ObjectBrowser browser;
+    browser.resize(480, 700);
+    browser.SetObjects(graph, {}, moduleNodes, synthetic.base, {});
+    auto* tree = browser.findChild<QTreeWidget*>("workbenchObjects");
+    Require(tree, "scene tree exists");
+    const auto kinds = TreeKinds(tree);
+    Require(kinds.value(QStringLiteral("labels")) == 0, "no label directory nodes are projected");
+    Require(kinds.value(QStringLiteral("surface")) == 1,
+        "only the formal surface is projected; auxiliary meshes are hidden");
+
+    auto* gapCategory = FindTreeItemByTitle(tree, QStringLiteral("孔隙"));
+    Require(gapCategory && gapCategory->childCount() == 1,
+        "孔隙 category shows exactly one result entry");
+    Require(gapCategory->text(1) == QStringLiteral("1"), "孔隙 category count is 1");
+    auto* gapItem = gapCategory->child(0);
+    Require(gapItem->text(0) == QStringLiteral("孔隙分析结果1"), "gap batch title is preserved");
+    const auto gapNodeJson = gapItem->data(0, Qt::UserRole).toJsonObject();
+    const auto gapActions = gapNodeJson["actions"].toArray();
+    Require(gapActions.contains(QStringLiteral("GraphInfo"))
+        && gapActions.contains(QStringLiteral("KeepResult"))
+        && gapActions.contains(QStringLiteral("UnloadResult")),
+        "gap result carries GraphInfo/KeepResult/UnloadResult");
+    Require(!gapActions.contains(QStringLiteral("ActivateResult")),
+        "gap result never gets Part-only ActivateResult");
+    Require(gapNodeJson["patches"].toObject().value("UnloadResult").toObject()
+            ["graphRevision"].toString() == synthetic.gapResult,
+        "gap result unload targets the whole result-set revision");
+
+    auto* partItem = FindTreeItemByRef(tree, synthetic.partResult);
+    Require(partItem && partItem->text(0).startsWith(QStringLiteral("零件分割结果")),
+        "part result-set stays under 分析结果");
+    const auto partActions = partItem->data(0, Qt::UserRole).toJsonObject()["actions"].toArray();
+    Require(partActions.contains(QStringLiteral("ActivateResult"))
+        && partActions.contains(QStringLiteral("KeepResult"))
+        && partActions.contains(QStringLiteral("UnloadResult")),
+        "part result-set keeps its activate/keep/unload contract");
+    auto* partsAll = FindTreeItemByTitle(tree, QStringLiteral("全部零件 · 2"));
+    Require(partsAll && partsAll->data(0, Qt::UserRole).toJsonObject()["kind"].toString()
+            == QStringLiteral("part-directory") && partsAll->childCount() == 2,
+        "全部零件 directory and members stay intact");
+    Require(FindTreeItemByTitle(tree, QStringLiteral("名义参考")) != nullptr,
+        "alignment nominal reference stays visible");
+    auto* cropItem = FindTreeItemByRef(tree, synthetic.cropVolume);
+    Require(cropItem && cropItem->data(0, Qt::UserRole).toJsonObject()["baseTitle"].toString()
+            == QStringLiteral("裁切体"),
+        "materialize-crop output is still projected as 裁切体");
+    auto* surfaceItem = FindTreeItemByRef(tree, synthetic.surfaceMesh);
+    Require(surfaceItem && surfaceItem->text(0) == QStringLiteral("表面1"),
+        "formal surface keeps its ordinal title");
+    std::cout << "PASS SceneTree.InternalAuxiliaryProjection" << '\n';
+}
+
+// R3-2 集成：真实 Gap 事务提交后，场景树只保留一个孔隙结果，整组保留/释放/卸载可执行。
+void CheckGapSceneTreeRealCatalog(Fixture& fixture)
+{
+    const auto inputRef = fixture.Publish("r3-gap-tree", BimodalVolume(16), 16);
+    QWidget host;
+    host.setAttribute(Qt::WA_DontShowOnScreen, true);
+    auto* panel = CreateGapTest(fixture.Context(), fixture.Gap(), &host);
+    Require(panel, "Gap test module builds");
+    panel->Observe();
+    panel->SetParameterPatch("Start", {{"isoMode","DataRangeRatio"},{"dataRangeRatio",0.1},
+        {"absoluteIsoValue",QJsonValue()},{"backgroundMean",0.0},{"materialMean",200.0}});
+    const auto startId = panel->SendAction("Start", panel->GetActionParameters("Start"));
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(startId)["isTerminal"].toBool();
+    }, 30000), "Gap Start reaches a terminal state");
+    const auto startRecord = fixture.Context().records.GetRecord(startId);
+    Require(startRecord["status"].toString() == "Succeeded",
+        "Gap Start succeeds on the synthetic bimodal volume");
+    const auto resultSet = startRecord["result"].toObject()["resultSet"].toString();
+    Require(!resultSet.isEmpty(), "Gap result-set is published");
+
+    panel->Observe();
+    auto& workflow = fixture.Context().workflow;
+    auto graph = workflow.GetPublishedGraph(*fixture.Session());
+    graph["sources"] = QJsonArray{QJsonObject{{"datasetId","fixture-source"},
+        {"displayName","fixture-source"},{"isCurrent",true},
+        {"volume",QJsonObject{{"ref",GetRefText(inputRef)},{"status","当前输入"}}}}};
+    const auto flatNodes = FlattenModuleNodes(panel->GetObjectNodes(), "Gap");
+    bool hasGapNode = false;
+    for (const auto& value : flatNodes)
+        if (value.toObject()["id"].toString().startsWith(QStringLiteral("gap-result:")))
+            hasGapNode = true;
+    Require(hasGapNode, "Gap module projects its result node");
+    ObjectBrowser browser;
+    browser.resize(480, 700);
+    browser.SetObjects(graph, {}, flatNodes, GetRefText(inputRef), {});
+    auto* tree = browser.findChild<QTreeWidget*>("workbenchObjects");
+    Require(tree, "scene tree exists");
+    const auto kinds = TreeKinds(tree);
+    Require(kinds.value(QStringLiteral("labels")) == 0
+        && kinds.value(QStringLiteral("surface")) == 0,
+        "real gap transaction leaks no label or surface mesh nodes");
+    auto* gapCategory = FindTreeItemByTitle(tree, QStringLiteral("孔隙"));
+    Require(gapCategory && gapCategory->childCount() == 1 && gapCategory->text(1) == QStringLiteral("1"),
+        "real gap transaction shows exactly one 孔隙 result");
+    auto* gapItem = gapCategory->child(0);
+    Require(gapItem->text(0) == QStringLiteral("孔隙分析结果1"),
+        "real gap batch name is preserved");
+    const auto gapNodeJson = gapItem->data(0, Qt::UserRole).toJsonObject();
+    Require(gapNodeJson["ref"].toString() == resultSet, "tree node targets the result-set revision");
+    const auto gapActions = gapNodeJson["actions"].toArray();
+    Require(gapActions.contains(QStringLiteral("GraphInfo"))
+        && gapActions.contains(QStringLiteral("KeepResult"))
+        && gapActions.contains(QStringLiteral("UnloadResult"))
+        && !gapActions.contains(QStringLiteral("ActivateResult")),
+        "real gap result carries the whole-group actions and no ActivateResult");
+
+    // 保留/释放：真实绑定切换，场景节点的 isRetained 依据同一查询。
+    const auto keepId = panel->SendAction("KeepResult", {{"graphRevision", resultSet}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(keepId)["isTerminal"].toBool();
+    }, 10000), "KeepResult reaches a terminal state");
+    Require(fixture.Context().records.GetRecord(keepId)["status"].toString() == "Succeeded",
+        "KeepResult succeeds");
+    Require(workflow.getResultRetained(GetRef(resultSet)), "result-set is retained after KeepResult");
+    const auto releaseId = panel->SendAction("ReleaseResult", {{"graphRevision", resultSet}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(releaseId)["isTerminal"].toBool();
+    }, 10000), "ReleaseResult reaches a terminal state");
+    Require(fixture.Context().records.GetRecord(releaseId)["status"].toString() == "Succeeded",
+        "ReleaseResult succeeds");
+    Require(!workflow.getResultRetained(GetRef(resultSet)), "result-set is released after ReleaseResult");
+
+    // 退出当前结果显示后卸载整组：作用域退役应删除全部孔隙修订且不留辅助节点。
+    const auto exitId = panel->SendAction("Exit", {});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(exitId)["isTerminal"].toBool()
+            && !fixture.Gap()->GetState().isViewActive
+            && !GapInternal::GetHostDiagnostics(*fixture.Gap()).isExitPending;
+    }, 20000), "Gap Exit completes");
+    const auto unloadId = panel->SendAction("UnloadResult", {{"graphRevision", resultSet}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(unloadId)["isTerminal"].toBool();
+    }, 15000), "UnloadResult reaches a terminal state");
+    Require(fixture.Context().records.GetRecord(unloadId)["status"].toString() == "Succeeded",
+        "UnloadResult succeeds and retires the whole group");
+    const auto catalog = fixture.Session()->GetDataCatalog();
+    Require(catalog.has_value(), "catalog remains readable after unload");
+    bool groupSurvives = false;
+    for (const auto& data : catalog->data)
+        if (data.provenance && data.provenance->producerId == "GapAnalysis") groupSurvives = true;
+    Require(!groupSurvives, "all GapAnalysis revisions are retired as one group");
+    std::cout << "PASS SceneTree.RealGapGroup" << '\n';
+}
+
 void CheckCancelledTerminalMapping(Fixture& fixture)
 {
     // 用大一点的体让分析在 Exit 到达前仍在运行；取消终态必须映射成 Cancelled。
@@ -1184,6 +1704,10 @@ int Run()
     CheckThresholdDefaults(fixture);
     CheckThresholdTinyRange(fixture);
     CheckExecutionFailureBanner(fixture);
+    CheckPrototypePageSurfaceFailure(fixture);
+    CheckPrototypePageTerminalFailures(fixture);
+    CheckSceneTreeAuxiliaryProjection();
+    CheckGapSceneTreeRealCatalog(fixture);
     CheckCancelledTerminalMapping(fixture);
     std::cout << "PASS: Gap UI ROI contracts, dynamic scroll, async defaults, threshold defaults,"
         " failure banner and cancellation mapping" << std::endl;

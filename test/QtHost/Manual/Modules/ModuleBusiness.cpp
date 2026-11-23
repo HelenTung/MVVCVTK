@@ -18,7 +18,7 @@ QJsonObject ModulePanel::GetActionParameters(const QString& action) const
     const auto* form=GetParameterEditor(action);
     return form ? form->GetValue().toObject() : QJsonObject{};
 }
-void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput)
+void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput, Completion onComplete)
 {
     try {
     if (action.startsWith("Open") && !m_entries.count(action)) {
@@ -35,7 +35,7 @@ void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput)
     if(m_name=="Surface" && (action=="Preview" || action=="Determine")) params=GetActionParameters("GlobalAutomatic");
     if(!usesOutput) {
         // 参数切换只打开草稿；无参数命令立即发出。阶段主动作始终使用该动作自己的表单。
-        SendAction(action,params);
+        SendAction(action,params,std::move(onComplete));
         if(QStringList{"Result","Defects","InspectionResult","DeviationResult","VoxelVolumeResult"}.contains(action) && m_context.workflow.onShowStatistics)m_context.workflow.onShowStatistics(m_name);
         return;
     }
@@ -43,7 +43,10 @@ void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput)
     if(!input) return;
     const auto owner=QPointer<ModulePanel>(this);
     const auto operation=std::make_shared<std::uint64_t>(0);
-    *operation=SendAction(action,params,[owner,operation,action,source=input->dataRevision,binding=input->bindingRevision](const QString& status,const QJsonObject& result) {
+    *operation=SendAction(action,params,[owner,operation,action,source=input->dataRevision,binding=input->bindingRevision,
+        onComplete=std::move(onComplete)](const QString& status,const QJsonObject& result) {
+        // 页面/调用者的终态回执先到，输出自动采用失败也不吞掉失败原因。
+        if(onComplete)onComplete(status,result);
         if(!owner || owner->m_context.workflow.GetIsClosing() || status!="Published") return;
         const auto target=result["output"].isString() ? result["output"].toString() : result["correctedVolume"].toString();
         if(target.isEmpty()) return;

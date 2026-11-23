@@ -45,6 +45,7 @@
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QStyle>
 #include <QTimer>
 #include <QHideEvent>
@@ -5454,8 +5455,14 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             if (!state["isCandidateCurrent"].toBool()) return;
             params["requestId"]=state["requestId"];
         }
-        m_panel->SendAction(button.action,params,[page=QPointer<PrototypePage>(this)](const QString&,const QJsonObject&){
-            if (page) page->Refresh();
+        m_panel->SendAction(button.action,params,[page=QPointer<PrototypePage>(this)](const QString& status,const QJsonObject& result){
+            if (!page) return;
+            // 发布/丢弃也是业务终态：失败必须在真实页面可见且常驻，成功才清错并刷新。
+            if (QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status))
+                page->SetStatus(ModulePanel::GetExecutionFailureText("Artifact", status, result), true);
+            else
+                page->SetStatus(QString(), false);
+            page->Refresh();
         });
         return;
     }
@@ -5888,6 +5895,8 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     // 表面测定：选区 ROI 的结果是完整表面上的选片（selectedAreaMM2/selectionMesh），
     // 选中 ROI 后单独显示选区摘要；网格点数仍是完整表面点数。
     if (button.id == "surface-run" && m_panel) {
+        // 新一次提交开始：清掉上一次失败/校验提示；随后两条路径各自显示终态。
+        SetStatus(QString(), false);
         const auto observed = m_panel->GetObservedState();
         const auto selectedParameters = observed.value("selectedParameters").toObject();
         // 无 active 的历史重算：以所选正式代的规范参数构造完整请求快照，不继承面板旧草稿。
@@ -5939,10 +5948,10 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             m_panel->SendAction("GlobalAutomatic", params, [self, roi](const QString& status, const QJsonObject& result) {
                 if (!self) return;
                 if (status != "Succeeded") {
-                    const auto message = result.value("message").toString();
-                    self->SetPanelFeedback(message.isEmpty() ? QStringLiteral("表面测定未完成") : message, true);
+                    self->SetPanelFeedback(ModulePanel::GetExecutionFailureText("Surface", status, result), true);
                     return;
                 }
+                self->SetStatus(QString(), false);
                 const auto mesh = result.value("selectionMesh").toString();
                 const auto area = result.value("selectedAreaMM2").toVariant().toDouble();
                 const auto text = mesh.isEmpty()
@@ -6504,6 +6513,8 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
 void PrototypePage::SendAction(const QString& action, bool business, const QJsonObject& extra)
 {
     if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    // 新一次提交开始：上一次错误/校验提示到这里结束，不等超时也不跨提交残留。
+    SetStatus(QString(), false);
     auto params = Collect(action, true);
     // 参数收集已判非法时整次请求不发送（例如方向矩阵维度或数值不符）。
     if (m_collectInvalid) return;
@@ -6519,8 +6530,33 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
         return;
     }
     try {
-        if (business) m_panel->SendBusinessAction(action, true);
-        else m_panel->SendAction(action, params);
+        if (business) {
+            // 业务动作的失败原先只落在隐藏的 ModulePanel 底栏；页面必须得到同一终态回执，
+            // 用与后端一致的判定显示可见、常驻、可操作的中文引导。
+            QPointer<PrototypePage> self(this);
+            const auto module = m_panel->GetName();
+            m_panel->SendBusinessAction(action, true,
+                [self, module](const QString& status, const QJsonObject& result) {
+                    if (!self) return;
+                    if (QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status))
+                        self->SetStatus(ModulePanel::GetExecutionFailureText(module, status, result), true);
+                    else if (QStringList{"Succeeded","SucceededWithDisplayFailure","Published","FullyDetermined"}.contains(status))
+                        self->SetStatus(QString(), false);
+                });
+        }
+        else {
+            // 非业务动作同样有失败终态（参数拒绝/输入失效等）；页面统一显示同一份中文引导。
+            QPointer<PrototypePage> self(this);
+            const auto module = m_panel->GetName();
+            m_panel->SendAction(action, params,
+                [self, module](const QString& status, const QJsonObject& result) {
+                    if (!self) return;
+                    if (QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status))
+                        self->SetStatus(ModulePanel::GetExecutionFailureText(module, status, result), true);
+                    else if (status != "Observed" && status != "ParametersCopied")
+                        self->SetStatus(QString(), false);
+                });
+        }
         for (const auto& group : m_spec.groups)
             for (const auto& field : group.fields)
                 if (field.bindAction.split('|').contains(action))
@@ -9000,7 +9036,8 @@ void PrototypePage::ClearGuardStatus(const QString& guardText)
 void PrototypePage::SetStatus(const QString& text, bool error) const
 {
     if (!m_status) return;
-    // 成功/进度/已接纳等状态不再常驻；只有错误与校验失败短暂显示，随后自动消失。
+    // 成功/进度/已接纳等状态不再常驻；错误与校验失败必须常驻到下一次提交、
+    // 成功完成、切页/清除或切换数据源，不能 6 秒后自己消失。
     if (!error || text.isEmpty()) {
         m_status->clear();
         m_status->hide();
@@ -9012,13 +9049,13 @@ void PrototypePage::SetStatus(const QString& text, bool error) const
     m_status->setProperty("feedbackTone", "error");
     m_status->style()->unpolish(m_status);
     m_status->style()->polish(m_status);
+    // 长中文引导自动换行时按内容撑开页脚；按钮在状态行之后，不能被裁剪或重叠。
+    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_status->setVisible(true);
     // 无页脚按钮的页（报告）默认隐藏 footer；错误仍需可见。
     if (m_footer) m_footer->setVisible(true);
-    const int generation = ++const_cast<PrototypePage*>(this)->m_statusGeneration;
-    QTimer::singleShot(6000, const_cast<PrototypePage*>(this), [this, generation] {
-        if (m_status && generation == m_statusGeneration) { m_status->clear(); m_status->hide(); }
-    });
+    // 只让早先的成功提示定时器失效，不为错误态安排自动清除。
+    const_cast<PrototypePage*>(this)->m_statusGeneration++;
 }
 void PrototypePage::ShowFeedback(const QString& text) const
 {
@@ -9767,6 +9804,16 @@ void PrototypePage::RefreshDataDefaults()
     // 环中心的截面随网格轴改变；已手工输入的 U/V 仍保留。
     if (m_spec.id == "artifact") signature += "|" + m_values.value("artifact-axis").toString();
     if (signature == m_dataDefaultsSignature) return;
+    // 非首次换源：裁切物理几何属于源体，不得把旧源的控件位置/尺寸继承到新源。
+    // 旧源手工值仍留在 m_userEdited 时，下面的 setDefault 会跳过新源中心与包围盒，
+    // 使 KeepInside 平面落在新源有效体素之外；这里只清物理几何，不碰方向/角度。
+    if (m_spec.id == "crop" && !m_dataDefaultsSignature.isEmpty()) {
+        for (const auto* field : {"crop-center", "crop-size", "crop-radius", "crop-height"}) {
+            const QString id = QString::fromLatin1(field);
+            m_userEdited.remove(id);
+            m_dirtyFields.remove(id);
+        }
+    }
     m_dataDefaultsSignature = signature;
     // 换源/换数据：裁切文档随源重建，本轮预览跟踪失效；确认结果属于旧源，不再作为增量基线。
     if (m_spec.id == "crop") ResetCropTracking();

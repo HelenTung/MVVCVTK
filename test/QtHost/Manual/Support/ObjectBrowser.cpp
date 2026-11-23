@@ -848,8 +848,10 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         QJsonArray roiRows;
         QSet<QString> represented;
         QHash<QString, QJsonObject> graphByCropKey;
+        QHash<QString, QJsonObject> graphByRef;
         for (const auto& value : graph["nodes"].toArray()) {
             auto data = value.toObject();
+            graphByRef.insert(data["ref"].toString(), data);
             data["id"] = "crop:" + data["ref"].toString();
             graphByCropKey.insert(NodeTreeKey(data), data);
         }
@@ -926,7 +928,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         for(const auto value:graph["nodes"].toArray()) {
             const auto data=value.toObject();
             if(data["type"].toString()!=QStringLiteral("org.mvvcvtk.surface-mesh")
-                || data["isSurfaceSelectionMesh"].toBool()) continue;
+                || data["isSurfaceSelectionMesh"].toBool()
+                || data["isInternalAuxiliary"].toBool()) continue;
             surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
         std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
@@ -1005,7 +1008,31 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 surfaceResults.emplace_back(order,node);
             }else if(reference)categoryChildren["表面与参考"].append(node);
             else if(part)categoryChildren["零件目录"].append(node);
-            else categoryChildren["分析结果"].append(node);
+            else {
+                // 孔隙结果的整组管理能力（图信息/长期保留/释放/卸载）挂到结果集节点；
+                // 内部辅助标签/孔洞表面已由 isInternalAuxiliary 过滤，不再平铺。
+                // 历史结果切换 ActivateResult 只属于 Part，不挂到孔隙。
+                if (id.startsWith(QStringLiteral("gap-result:"))) {
+                    const auto data = graphByRef.value(ref);
+                    if (!data.isEmpty()) {
+                        auto actions = node["actions"].toArray();
+                        auto patches = node["patches"].toObject();
+                        const QJsonObject target{{"graphRevision", ref}};
+                        const QJsonArray dataActions{"GraphInfo",
+                            data["isRetained"].toBool() ? "ReleaseResult" : "KeepResult", "UnloadResult"};
+                        for (const auto& value : dataActions) {
+                            const auto action = value.toString();
+                            actions.append(action);
+                            patches[action] = target;
+                        }
+                        node["actions"] = actions;
+                        node["patches"] = patches;
+                        node["dataActions"] = dataActions;
+                        node["isRetained"] = data["isRetained"];
+                    }
+                }
+                categoryChildren["分析结果"].append(node);
+            }
         }
         // 树节点显示“类型 + 组内业务序号”：按发布顺序在各分类内从 1 连续编号。
         // 序号只进显示名，节点身份、选中与操作仍用原 ref。
@@ -1015,7 +1042,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool volume=data["isVolume"].toBool();
             const bool labelResult=type.contains("label",Qt::CaseInsensitive);
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
-            if (data["isSurfaceSelectionMesh"].toBool()) continue;
+            if (data["isSurfaceSelectionMesh"].toBool()
+                || data["isInternalAuxiliary"].toBool()) continue;
             const bool surfaceMesh=type==QStringLiteral("org.mvvcvtk.surface-mesh");
             auto cropKey = data;
             cropKey["id"] = "crop:" + ref;
@@ -1033,7 +1061,9 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
                 actions.append("UnloadResult");
             }
-            if(labelResult || partResult) actions.append("ActivateResult");
+            // 历史结果切换只属于零件分割结果集；标签（孔隙/零件内部辅助）和其它结果
+            // 不得挂 ActivateResult，避免把“显示此结果”落到无该动作的模块上。
+            if(partResult) actions.append("ActivateResult");
             QJsonObject unloadPatch{{"graphRevision",ref}};
             if(labelResult || partResult){
                 // 显式删除在同一退役事务中处理保留绑定与依赖阻断。

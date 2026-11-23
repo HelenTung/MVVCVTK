@@ -51,6 +51,8 @@ public:
     std::optional<MeasurementSurface> GetMeasurementSurface() const
     { return getMeasurementSurface ? getMeasurementSurface() : std::nullopt; }
     QJsonObject GetPublishedGraph(VtkAppHostSession& session);
+    // 纯投影入口：测试可直接用合成目录验证内部辅助子产物收编，不依赖会话。
+    QJsonObject BuildPublishedGraph(const HostDataCatalog& catalog);
 #if defined(MANUAL_WALL)
     ThicknessStartRequest BuildThicknessRequest(VtkAppHostSession& session,
         const ThicknessInputSelection& selection, ThicknessParams params) const;

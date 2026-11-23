@@ -1437,6 +1437,35 @@ bool ModulePanel::ExportParameters(const QString& action, const QString& path, c
               << rows.size() << " path=" << path.toStdString() << '\n';
     return true;
 }
+QString ModulePanel::GetExecutionFailureText(const QString& moduleName, const QString& status,
+    const QJsonObject& result)
+{
+    Q_UNUSED(status)
+    const auto detail = result.value("message").toString();
+    // 表面峰估失败（ThresholdUnreliable=6）与英文峰估原文要变成可操作的中文引导，
+    // 不能吞成笼统兜底句；其它模块只给对应业务的简明中文。
+    const bool peakEstimateFailure = (moduleName == "Surface" && result.value("failureReason").toInt(-1) == 6)
+        || detail.contains("could not identify two reliable peaks",Qt::CaseInsensitive)
+        || detail.contains("Material ISO threshold must lie strictly",Qt::CaseInsensitive)
+        || detail.contains("无法识别可靠双峰");
+    if(peakEstimateFailure) {
+        return moduleName=="Surface"
+            ? QStringLiteral("表面材料灰度区间估计未能识别可靠的背景/材料双峰；请在“灰度模式”把阈值来源切换为“手动设置”，填写初始 ISO 或背景/材料灰度后重试。")
+            : QStringLiteral("灰度直方图未能识别可靠的背景/材料双峰；请手动填写背景/材料灰度或检出阈值后重试。");
+    }
+    bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
+    const bool technical=detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive)
+        || detail.contains("revision",Qt::CaseInsensitive);
+    if(moduleName=="Surface") {
+        // 表面页的失败必须落到可执行的下一步，不能显示通用“操作未完成”。
+        if(hasCjk && !technical && !detail.trimmed().isEmpty())
+            return QStringLiteral("表面测定未完成：") + detail;
+        return QStringLiteral("表面测定未完成；请检查当前输入与参数后重试；若使用自动阈值，可在“灰度模式”切换为“手动设置”并填写初始 ISO 或背景/材料灰度。");
+    }
+    if(!hasCjk || technical)
+        return QStringLiteral("操作未完成，请检查输入与前置条件。");
+    return detail;
+}
 void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){
     if (m_name == "View") {
         auto& workflow = m_context.workflow;
@@ -1484,22 +1513,7 @@ void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObje
     }
     if(QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status)) {
         // 后端原文只进日志与诊断面板；界面只保留中文可读说明。
-        auto detail=result["message"].toString();
-        // 表面峰估失败（ThresholdUnreliable=6）与英文峰估原文要变成可操作的中文引导，
-        // 不能吞成笼统兜底句。
-        const bool peakEstimateFailure = (m_name == "Surface" && result.value("failureReason").toInt(-1) == 6)
-            || detail.contains("could not identify two reliable peaks",Qt::CaseInsensitive)
-            || detail.contains("Material ISO threshold must lie strictly",Qt::CaseInsensitive)
-            || detail.contains("无法识别可靠双峰");
-        if(peakEstimateFailure) {
-            detail = m_name=="Surface"
-                ? QStringLiteral("表面材料灰度区间估计未能识别可靠的背景/材料双峰；请在“灰度模式”把阈值来源切换为“手动设置”，填写初始 ISO 或背景/材料灰度后重试。")
-                : QStringLiteral("灰度直方图未能识别可靠的背景/材料双峰；请手动填写背景/材料灰度或检出阈值后重试。");
-        } else {
-            bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
-            if(!hasCjk || detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive) || detail.contains("revision",Qt::CaseInsensitive))
-                detail="操作未完成，请检查输入与前置条件。";
-        }
+        const auto detail = GetExecutionFailureText(m_name, status, result);
         m_executionMessage->setText("上次操作 · "+detail); m_executionMessage->show();
         // 底栏高度按可见行重算；否则 maximumHeight 仍锁在无消息高度，提示被裁剪。
         SetCommandHeight();

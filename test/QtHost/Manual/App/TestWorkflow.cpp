@@ -6,6 +6,42 @@
 #include <stdexcept>
 #include <algorithm>
 namespace Manual {
+namespace {
+// 结果集内部辅助子产物：一次业务事务随结果提交的标签/网格/中间记录，
+// 不是可单独显示或单独管理的正式结果。按 producer+operation+type 精确识别，
+// 不按路径/名称猜测；新增同类输出时在此登记并补对应投影回归。
+QString InternalAuxiliaryKind(const HostDataDescriptor& data)
+{
+    if (!data.provenance) return {};
+    const auto& producer = data.provenance->producerId;
+    const auto& operation = data.provenance->operationId;
+    const auto hasInputRole = [&data](const char* role) {
+        return std::any_of(data.inputs.begin(), data.inputs.end(),
+            [role](const auto& input) { return input.role == role; });
+    };
+    if (data.type == DataTypes::surfaceMesh) {
+        // 孔隙孔洞表面属于孔隙结果集；裁切网格输入与对齐名义参考网格只服务各自输入。
+        if (producer == "GapAnalysis" && operation == "extract-void-surface")
+            return QStringLiteral("gap-void-surface");
+        if (producer == "OrthogonalCrop" && operation == "register-mesh-input")
+            return QStringLiteral("crop-mesh-input");
+        if (producer == "metrology-alignment" && operation == "import-stl"
+            && hasInputRole("reference-source"))
+            return QStringLiteral("alignment-reference-mesh");
+        return {};
+    }
+    if (data.type == DataTypes::labelMap3D) {
+        // 孔隙与零件分割的标签都随结果集提交，不是独立标签目录；正式切换走结果集节点。
+        if (producer == "GapAnalysis"
+            && (operation == "analyze-labels" || operation == "retain-parent-labels"))
+            return QString::fromLatin1(operation == "analyze-labels" ? "gap-labels" : "gap-parent-labels");
+        if (producer == "part-segmentation"
+            && (operation == "edit-catalog" || operation.rfind("segment:", 0) == 0))
+            return QStringLiteral("part-labels");
+    }
+    return {};
+}
+}
 bool TestWorkflow::StartOperation(std::uint64_t id, TestPolicy policy, bool exitTools, const QString& module)
 {
     if (m_isClosing) return false;
@@ -24,10 +60,14 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
 {
     const auto catalog = session.GetDataCatalog();
     if (!catalog) return {};
+    return BuildPublishedGraph(*catalog);
+}
+QJsonObject TestWorkflow::BuildPublishedGraph(const HostDataCatalog& catalog)
+{
     QSet<QString> selectionMeshes;
     QHash<QString,QString> formalMeshes;
     QHash<QString,qint64> generationOrdinals, meshOrdinals;
-    for (const auto& data : catalog->data) {
+    for (const auto& data : catalog.data) {
         const auto ref = GetRefText(data.revision);
         if (data.type == DataTypes::surfaceMesh &&
             std::any_of(data.inputs.begin(), data.inputs.end(),
@@ -47,7 +87,7 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
         }
     }
     QJsonArray nodes;
-    for (const auto& data : catalog->data) {
+    for (const auto& data : catalog.data) {
         const auto ref = GetRefText(data.revision);
         if (!m_catalogOrder.count(ref)) m_catalogOrder[ref] = m_catalogOrder.size() + 1;
         QJsonArray parents;
@@ -70,12 +110,17 @@ QJsonObject TestWorkflow::GetPublishedGraph(VtkAppHostSession& session)
             }
         }
         if (formalMeshes.contains(ref)) node["surfaceMesh"] = formalMeshes.value(ref);
+        // 内部辅助子产物随结果集提交，不进入用户场景树；整组管理由结果集节点承担。
+        if (const auto auxiliary = InternalAuxiliaryKind(data); !auxiliary.isEmpty()) {
+            node["isInternalAuxiliary"] = true;
+            node["auxiliaryKind"] = auxiliary;
+        }
         // I-04：产品序号随图节点下发；mesh 节点用所属 generation 的序号。
         if(generationOrdinals.contains(ref)) node["surfaceOrdinal"]=generationOrdinals.value(ref);
         else if(meshOrdinals.contains(ref)) node["surfaceOrdinal"]=meshOrdinals.value(ref);
         nodes.append(node);
     }
-    return {{"commitId", QString::number(catalog->commitId)}, {"nodes", nodes}};
+    return {{"commitId", QString::number(catalog.commitId)}, {"nodes", nodes}};
 }
 #if defined(MANUAL_WALL)
 ThicknessStartRequest TestWorkflow::BuildThicknessRequest(VtkAppHostSession& session,
