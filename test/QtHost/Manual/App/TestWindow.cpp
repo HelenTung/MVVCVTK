@@ -2424,6 +2424,12 @@ void TestWindow::BuildReportWindows()
     diagnosticLayout->addStretch();
     m_statisticsTabs->addTab(diagnosticDetails,"诊断");
     statisticsLayout->addWidget(m_statisticsTabs);
+    // 从“诊断”切回“分析结果”时补刷当前页：停留在诊断页期间统计控件不可见，
+    // SyncNavigation 的刷新会早退，不补刷会把上一页的陈旧内容带回第 0 页。
+    connect(m_statisticsTabs,&QTabWidget::currentChanged,this,[this](int index){
+        if(index!=0 || m_isClosing || !m_statisticsWindow || !m_statisticsWindow->isVisible())return;
+        if(auto* page=ActivePanel())page->RefreshStatistics();
+    });
     connect(m_statisticsWindow,&QDialog::finished,this,[this]{
         if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(false);}
         for(auto* module:GetRuntime().modules)module->GetStatisticsWidget()->Cancel();
@@ -3123,12 +3129,18 @@ void TestWindow::ShowReportWindow()
 void TestWindow::ShowStatisticsWindow()
 {
     if(m_isClosing)return;
-    if(auto* page=ActivePanel()){
-        m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());page->RefreshStatistics();
+    // 打开统计窗口即回到“分析结果”页；窗口已可见且原停留在“诊断”页时，
+    // 这里的切页由阻断器吞掉，避免与下方唯一一次刷新重复构建统计。
+    {
+        const QSignalBlocker tabBlocker(m_statisticsTabs);
+        m_statisticsTabs->setCurrentIndex(0);
     }
-    m_statisticsTabs->setCurrentIndex(0);
+    if(auto* page=ActivePanel())m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());
     if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(true);}
     m_statisticsWindow->show();m_statisticsWindow->raise();m_statisticsWindow->activateWindow();
+    // RefreshStatistics 以统计控件可见为前提（隐藏时直接早退）；必须先显窗并切回
+    // 第 0 页再刷新，否则首次打开必然停留在“暂无可用分布数据”的空态。
+    if(auto* page=ActivePanel())page->RefreshStatistics();
 }
 PrototypePage* TestWindow::ActivePage() const
 {
@@ -23564,6 +23576,55 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                 && m_statisticsWindow->findChild<QLabel*>(QStringLiteral("statisticsTitle"))
                 && m_statisticsWindow->findChild<QLabel*>(QStringLiteral("statisticsProvenance")),
             "wave-r4-statistics-object-names");
+
+        // Wave R4.2：统计窗口首次打开必须先显窗再刷新；关闭时停留在“诊断”页，
+        // 再次打开以及从“诊断”切回“分析结果”都不得显示空态或上一页内容。
+        {
+            const auto statisticsTitle = [](QWidget* widget) -> QLabel* {
+                return widget ? widget->findChild<QLabel*>(QStringLiteral("statisticsTitle")) : nullptr;
+            };
+            const auto statisticsRows = [](QWidget* widget) -> QTreeWidget* {
+                return widget ? widget->findChild<QTreeWidget*>(QStringLiteral("businessResultTable")) : nullptr;
+            };
+            if (m_statisticsWindow && m_statisticsTabs && m_statisticsPages) {
+                m_statisticsWindow->hide();
+                m_statisticsTabs->setCurrentIndex(1);
+                // Rotation 页的 RefreshStatistics 同步填充标题与两行业务表，不依赖数据业务结果。
+                ShowPage("Rotation");
+                QApplication::processEvents();
+                ShowStatisticsWindow();
+                QApplication::processEvents();
+                auto* activeStatistics = m_statisticsPages->currentWidget();
+                auto* activeTitle = statisticsTitle(activeStatistics);
+                auto* activeRows = statisticsRows(activeStatistics);
+                check(m_statisticsWindow->isVisible() && m_statisticsTabs->currentIndex() == 0
+                        && activeTitle && activeTitle->text() == QStringLiteral("模型姿态与变换历史")
+                        && activeRows && activeRows->topLevelItemCount() >= 2,
+                    "wave-r4-2-statistics-show-refreshes-from-hidden",
+                    activeTitle ? activeTitle->text() : QString());
+
+                m_statisticsTabs->setCurrentIndex(1);
+                ShowPage("gap");
+                QApplication::processEvents();
+                m_statisticsTabs->setCurrentIndex(0);
+                QApplication::processEvents();
+                auto* gapPanel = GetModule(QStringLiteral("Gap"));
+                auto* gapStatistics = gapPanel ? gapPanel->GetStatisticsWidget() : nullptr;
+                auto* gapTitle = statisticsTitle(gapStatistics);
+                check(gapTitle && gapTitle->text() == QStringLiteral("分析结果"),
+                    "wave-r4-2-statistics-tab-return-refreshes",
+                    gapTitle ? gapTitle->text() : QString());
+
+                m_statisticsWindow->hide();
+                ShowPage("results");
+                QApplication::processEvents();
+            } else {
+                check(false, "wave-r4-2-statistics-show-refreshes-from-hidden",
+                    QStringLiteral("statistics-widgets-missing"));
+                check(false, "wave-r4-2-statistics-tab-return-refreshes",
+                    QStringLiteral("statistics-widgets-missing"));
+            }
+        }
 
         // AlgorithmBusyDialog：真实构造路径，标题/对象名/非模态语义/最小几何保持不变。
         QDialog* busy = CreateAlgorithmBusyDialogForTest(this);
