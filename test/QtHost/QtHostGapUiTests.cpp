@@ -507,6 +507,15 @@ void CheckDynamicScroll(Fixture& fixture)
     Require(page->GetScrollHistoryForTest().contains(QStringLiteral("gap-evaluation-roi")),
         "scope ROI scrolls to the evaluation ROI field");
     Require(scroll->verticalScrollBar()->value() > 0, "results scope really moves the viewport");
+    const int resultsMaximum = scroll->verticalScrollBar()->maximum();
+    // 动态回缩：切回“检测”页后内容变短，滚动范围必须随之收缩，而不是保留旧页最大值。
+    auto* detectTab = page->findChild<QAbstractButton*>("gap-tabs-detect");
+    Require(detectTab, "detect tab button exists");
+    detectTab->click();
+    fixture.Pump(120);
+    const int detectMaximum = scroll->verticalScrollBar()->maximum();
+    Require(detectMaximum > 0 && detectMaximum < resultsMaximum,
+        "switching back to detect shrinks the scroll range");
     std::cout << "PASS GapUi.DynamicScroll" << '\n';
 }
 
