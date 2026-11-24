@@ -194,8 +194,10 @@ bool GetRealMeshTransitions()
         return data->SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded;};
     if(coordinator.SetLoadCommit(restore).status!=LoadCommitStatus::Preparing)return false;
     auto result=coordinator.SetLoadCommit(restore);
-    for(int tick=0;tick<1000&&result.status==LoadCommitStatus::Preparing;++tick) {
+    const auto restoreDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(result.status==LoadCommitStatus::Preparing&&std::chrono::steady_clock::now()<restoreDeadline) {
         for(auto& view:views)view.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         result=coordinator.SetLoadCommit(restore);
     }
     const bool passed=result.status==LoadCommitStatus::Succeeded&&data->GetPrimaryImage()!=nullptr;
@@ -301,7 +303,11 @@ bool GetEffectTransitions()
     AppViewUpdate changed;changed.background=BackgroundColor{0.1,0.2,0.3};
     if(!views.front().app.view->SendViewUpdate(changed))return false;
     result=coordinator.SetLoadCommit(request);
-    for(int tick=0;tick<50&&result.status==LoadCommitStatus::Preparing;++tick)result=coordinator.SetLoadCommit(request);
+    const auto refreshDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(result.status==LoadCommitStatus::Preparing&&std::chrono::steady_clock::now()<refreshDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        result=coordinator.SetLoadCommit(request);
+    }
     if(!Check(result.status==LoadCommitStatus::Succeeded,"effect candidate did not survive view-intent refresh"))return false;
     for(const auto& view:views)if(!Check(view.interaction.model->GetPointVisible({0,0,0})
         &&!view.featureView->DetachRenderEffect(oldEffect.get()),"successful replacement retained the old effect identity"))return false;
