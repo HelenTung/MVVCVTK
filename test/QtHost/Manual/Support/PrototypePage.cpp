@@ -782,7 +782,7 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
             // 标题行右侧的“打开参考文件…”：写入对应输入框，不额外新增字段。
             const bool isAlignmentReference = m_spec.id == "alignment" && constant == "align-target";
             const auto path = QFileDialog::getOpenFileName(this, "选择文件", QString(), isAlignmentReference
-                ? QStringLiteral("参考文件 (*.stl *.json);;所有文件 (*)")
+                ? QStringLiteral("参考文件 (*.stl *.json);;STL 网格 (*.stl);;参考文档 (*.json);;所有文件 (*)")
                 : QStringLiteral("数据文件 (*.raw *.bin *.tif *.tiff *.dcm);;所有文件 (*)"));
             if (path.isEmpty()) return;
             if (isAlignmentReference) {
@@ -4072,12 +4072,20 @@ void PrototypePage::RefreshReferences()
         const auto ref = node["ref"].toString();
         if (ref.isEmpty()) continue;
         const auto type = node["type"].toString();
+        // 内部辅助表面（含孔隙 void-surface）与表面选区网格不是用户可选正式表面，
+        // 不能进入引用下拉或结果候选。
+        if (type == "org.mvvcvtk.surface-mesh"
+            && (node["isSurfaceSelectionMesh"].toBool() || node["isInternalAuxiliary"].toBool()))
+            continue;
         // 引用下拉只显示可读名称；不拼接内部序号与修订哈希。
         const auto producer = node["producer"].toString();
+        const auto surfaceOrdinal = node["surfaceOrdinal"].toInt();
         const auto label = node["isVolume"].toBool()
             ? (producer.contains("crop", Qt::CaseInsensitive) ? QStringLiteral("裁切体")
                 : producer.contains("artifact", Qt::CaseInsensitive) ? QStringLiteral("校正体") : QStringLiteral("原始体"))
-            : type == "org.mvvcvtk.surface-mesh" ? QStringLiteral("正式表面")
+            : type == "org.mvvcvtk.surface-mesh"
+                ? (surfaceOrdinal > 0 ? QStringLiteral("正式表面%1").arg(surfaceOrdinal)
+                                      : QStringLiteral("正式表面"))
             : type.contains("label", Qt::CaseInsensitive) ? QStringLiteral("标签") : QStringLiteral("结果");
         // 掩膜引用的真实输入是标签图或二值掩膜；区域几何只是范围，不是掩膜。
         if (type == "org.mvvcvtk.label-map-3d" || type == "org.mvvcvtk.binary-mask-3d")
@@ -5485,6 +5493,9 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         else if (!OperationFamily().isEmpty()) RunRoiOperation();
         else if (m_values.value("roi-task").toString() == "operation")
             SetStatus(QStringLiteral("请选择 ROI 运算。"), true);
+        else if (m_values.value("roi-output-mode").toString() == QLatin1String("UpdateTarget")
+            && RoiFieldRef("roi-edit-target").isEmpty() && m_selectedRoiRef.isEmpty())
+            SetStatus(QStringLiteral("请先在场景树选择要更新的 ROI。"), true);
         else SaveRoiDraft();
         return;
     }
@@ -5954,9 +5965,10 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 self->SetStatus(QString(), false);
                 const auto mesh = result.value("selectionMesh").toString();
                 const auto area = result.value("selectedAreaMM2").toVariant().toDouble();
+                // 状态行不显示修订哈希；网格存在只说明已生成选区网格。
                 const auto text = mesh.isEmpty()
                     ? QStringLiteral("选区未生成（面积 %1 mm²）").arg(area)
-                    : QStringLiteral("选区面积 %1 mm² ｜ 选区网格 %2").arg(area).arg(mesh);
+                    : QStringLiteral("选区面积 %1 mm² ｜ 已生成选区网格").arg(area);
                 self->SetLabelText("surface-selection-summary", text);
                 std::cout<<"SURFACE_SELECTION roi="<<roi.toStdString()
                          <<" mesh="<<mesh.toStdString()
@@ -6667,6 +6679,19 @@ QString PrototypePage::ReferenceDisplayName(const QString& fieldId, const QStrin
     if (fieldId == "roi-mask-reference" && !ref.isEmpty()) return QStringLiteral("掩膜");
     if (fieldId == "roi-edit-target" && !ref.isEmpty() && ref == m_selectedRoiRef && !m_selectedRoiName.isEmpty())
         return m_selectedRoiName;
+    // 缓存未命中时再查 ROI 目录；仍解析不到也不能把 32 位修订哈希直接显示给用户。
+    static const QRegularExpression revisionPattern(QStringLiteral("^[0-9a-fA-F]{32}:[0-9]+$"));
+    if (!ref.isEmpty() && revisionPattern.match(ref).hasMatch()) {
+        try {
+            if (m_panel)
+                if (const auto session = m_panel->GetSession())
+                    if (const auto roi = session->GetRoiDescriptor(GetRef(ref))) {
+                        const auto name = QString::fromStdString(roi->metadata.name);
+                        return name.isEmpty() ? QStringLiteral("区域（已选）") : name;
+                    }
+        } catch (...) {}
+        return QStringLiteral("已选对象");
+    }
     return ref;
 }
 QString PrototypePage::RoiFieldRef(const QString& id) const
@@ -6963,7 +6988,38 @@ void PrototypePage::StartRoiShapeDraft()
             }
         }
     }
-    params["outputMode"]="CreateNew";
+    // 输出方式跟随用户当前选择；UpdateTarget 必须带目标修订，Host 才能在提交时就地更新。
+    const auto outputMode=m_values.value("roi-output-mode").toString("CreateNew");
+    if(outputMode=="UpdateTarget"){
+        QString target=RoiFieldRef("roi-edit-target");
+        if(target.isEmpty())target=m_selectedRoiRef;
+        if(target.isEmpty()){
+            SetStatus(QStringLiteral("请先在场景树选择要更新的 ROI。"),true);
+            return;
+        }
+        params["roi"]=target;
+    }
+    // 圆角矩形直接消费平面矩阵；仍是未编辑的单位阵时按当前体数据方向与物理中心生成，
+    // 避免图元落在源原点导致直方图为空。
+    if(shape=="RoundedRectangle" && !m_userEdited.contains(QStringLiteral("roi-plane-to-source"))){
+        const auto plane=params.value("planeToSource").toArray();
+        bool identity=plane.size()==16;
+        for(int index=0;identity && index<16;++index){
+            const double expected=(index%5==0)?1.0:0.0;
+            if(std::abs(plane[index].toDouble()-expected)>1e-12)identity=false;
+        }
+        if(identity){
+            const auto center=RoiDataCenter(*input);
+            QJsonArray defaultPlane;
+            for(int row=0;row<3;++row){
+                for(int axis=0;axis<3;++axis)defaultPlane.append(input->direction[row*3+axis]);
+                defaultPlane.append(center.at(row));
+            }
+            defaultPlane.append(0);defaultPlane.append(0);defaultPlane.append(0);defaultPlane.append(1);
+            params["planeToSource"]=defaultPlane;
+        }
+    }
+    params["outputMode"]=outputMode;
     const auto serial=BeginRoiDraftIntent();
     m_roiShapePending=true;
     QPointer<PrototypePage> self(this);
@@ -7064,6 +7120,19 @@ void PrototypePage::SetRoiTool(const QString& tool)
         auto params=m_panel->GetActionParameters("Begin");
         params["name"] = RoiDraftNameText();
         params["__emptyDrawing"]=true;
+        // 工具草稿同样尊重“更新目标”：Begin 时带上目标修订，提交才能就地更新。
+        const auto outputMode=m_values.value("roi-output-mode").toString("CreateNew");
+        if(outputMode=="UpdateTarget"){
+            QString target=RoiFieldRef("roi-edit-target");
+            if(target.isEmpty())target=m_selectedRoiRef;
+            if(target.isEmpty()){
+                SetStatus(QStringLiteral("请先在场景树选择要更新的 ROI。"),true);
+                m_roiToolPending=false;m_roiTool.clear();SyncRoiToolField();UpdateFooterState();
+                return;
+            }
+            params["roi"]=target;
+        }
+        params["outputMode"]=outputMode;
         try {
             QPointer<PrototypePage> self(this);
             m_panel->SendAction("Begin", params,
@@ -7835,6 +7904,17 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     } else if (kind == "grow") {
         m_values.insert("roi-grow-mode", value);
         m_values.insert("roi-family", QStringLiteral("grow"));
+        // Adaptive 依赖参考灰度生长；选它时同步勾选，避免静默按闭区间灰度退化。
+        if (value == QLatin1String("Adaptive"))
+            for (auto& widgets : m_fields) {
+                if (widgets.fieldId != "roi-grow-use-vg" || !widgets.check) continue;
+                if (!widgets.check->isChecked()) {
+                    const QSignalBlocker blocker(widgets.check);
+                    widgets.check->setChecked(true);
+                }
+                m_values.insert("roi-grow-use-vg", true);
+                break;
+            }
     } else if (kind == "family") {
         m_values.insert("roi-family", value);
         m_values.insert("roi-grow-mode", QString());
@@ -8166,6 +8246,41 @@ void PrototypePage::SaveRoiDraft()
     if (params["direction3D"].isNull())
         params["direction3D"] = QJsonArray{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     if (m_collectInvalid) return;
+    // 更新目标：Begin 必须携带目标修订，Commit 才能就地更新而不是新建。
+    // 该参数只属于 Begin 请求，不能写进 SetDraft 的已知参数集合。
+    QString beginTarget;
+    const auto outputMode = m_values.value("roi-output-mode").toString("CreateNew");
+    if (outputMode == QLatin1String("UpdateTarget")) {
+        beginTarget = RoiFieldRef("roi-edit-target");
+        if (beginTarget.isEmpty()) beginTarget = m_selectedRoiRef;
+        if (beginTarget.isEmpty()) {
+            SetStatus(QStringLiteral("请先在场景树选择要更新的 ROI。"), true);
+            return;
+        }
+    }
+    // 圆角矩形平面仍未编辑成单位阵时，按当前体数据方向与物理中心补齐（同 StartRoiShapeDraft）。
+    if (params.value("shape").toString() == QLatin1String("RoundedRectangle")
+        && !m_userEdited.contains(QStringLiteral("roi-plane-to-source"))) {
+        const auto plane = params.value("planeToSource").toArray();
+        bool identity = plane.size() == 16;
+        for (int index = 0; identity && index < 16; ++index) {
+            const double expected = (index % 5 == 0) ? 1.0 : 0.0;
+            if (std::abs(plane[index].toDouble() - expected) > 1e-12) identity = false;
+        }
+        if (identity) {
+            if (const auto session = m_panel->GetSession())
+                if (const auto input = session->GetImageDescriptor()) {
+                    const auto center = RoiDataCenter(*input);
+                    QJsonArray defaultPlane;
+                    for (int row = 0; row < 3; ++row) {
+                        for (int axis = 0; axis < 3; ++axis) defaultPlane.append(input->direction[row * 3 + axis]);
+                        defaultPlane.append(center.at(row));
+                    }
+                    defaultPlane.append(0); defaultPlane.append(0); defaultPlane.append(0); defaultPlane.append(1);
+                    params["planeToSource"] = defaultPlane;
+                }
+        }
+    }
     QString draftName;
     for (const auto& widgets : m_fields)
         if (widgets.fieldId == "roi-name" && widgets.text)
@@ -8173,6 +8288,7 @@ void PrototypePage::SaveRoiDraft()
     try {
         m_panel->SetParameters("SetDraft", params);
         params = m_panel->GetActionParameters("SetDraft");
+        if (!beginTarget.isEmpty()) params["roi"] = beginTarget;
         QPointer<PrototypePage> self(this);
         m_panel->SendAction("Begin", params, [self, attempt, formSerial](const QString& status, const QJsonObject& result) {
             if (!self || !self->m_panel) return;
@@ -9607,16 +9723,28 @@ void PrototypePage::RefreshCropProjection()
         signature.push_back("r" + value.toObject().value("output").toString());
     if (signature == m_cropProjectionSignature) return;
     m_cropProjectionSignature = std::move(signature);
+    // 裁切结果不显示修订哈希：按结果账本的节点号给出可读定位。
+    const auto outputLabelFor = [&results](const QString& ref) -> QString {
+        if (ref.isEmpty()) return QStringLiteral("—");
+        for (const auto& value : results) {
+            const auto result = value.toObject();
+            if (result.value("output").toString() != ref) continue;
+            const auto node = result.value("node").toString();
+            return node.isEmpty() ? QStringLiteral("裁切结果")
+                                  : QStringLiteral("裁切结果 · 节点 %1").arg(node);
+        }
+        return QStringLiteral("裁切结果");
+    };
 
     if (m_selectionSummary && !m_cropSelectionFromContext) {
         // 唯一场景树上下文未提供选中时的只读回退；提供后由 SetCropSelection 保持。
         QString text = QStringLiteral("当前选中：—");
         if (!viewedOutput.isEmpty())
-            text = QStringLiteral("当前选中：裁切结果 %1").arg(viewedOutput.right(8));
+            text = QStringLiteral("当前选中：%1").arg(outputLabelFor(viewedOutput));
         else if (!appliedHead.isEmpty() && appliedHead != QLatin1String("0"))
             text = QStringLiteral("当前选中：裁切节点 %1").arg(appliedHead);
         else if (!output.isEmpty())
-            text = QStringLiteral("当前选中：裁切结果 %1").arg(output.right(8));
+            text = QStringLiteral("当前选中：%1").arg(outputLabelFor(output));
         m_selectionSummary->setText(text);
     }
     if (m_cropInputChip) {
@@ -9690,7 +9818,7 @@ void PrototypePage::RefreshCropProjection()
     }
     const auto outputRef = !viewedOutput.isEmpty() ? viewedOutput : output;
     if (m_cropOutputValue)
-        m_cropOutputValue->setText(outputRef.isEmpty() ? QStringLiteral("—") : outputRef.right(12));
+        m_cropOutputValue->setText(outputLabelFor(outputRef));
     bool descriptorFound = false;
     if (!outputRef.isEmpty()) {
         try {

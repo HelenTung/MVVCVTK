@@ -640,6 +640,26 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 edit->setEnabled(false);
                 edit->setToolTip(QStringLiteral("当前 ROI 不支持编辑动作。"));
             }
+            if (singleRoi && node["actions"].toArray().contains(QStringLiteral("Copy"))) {
+                // 复制需要可读名称；节点补丁里已有元信息，副本名由当前名派生。
+                auto* copy = menu.addAction(QStringLiteral("复制区域"), this, [this, id, sourceId, node] {
+                    const auto metadata = node["patches"].toObject()[QStringLiteral("SetMetadata")].toObject();
+                    auto name = metadata[QStringLiteral("name")].toString();
+                    if (name.isEmpty()) name = QStringLiteral("区域");
+                    SendObjectAction(sourceId, id, QStringLiteral("Copy"),
+                        {{QStringLiteral("name"), name + QStringLiteral(" 副本")}});
+                });
+                limitToActive(copy);
+            }
+            if (singleRoi && node["actions"].toArray().contains(QStringLiteral("SetMetadata"))) {
+                const bool archived = node["isArchived"].toBool();
+                auto* archive = menu.addAction(archived ? QStringLiteral("取消归档") : QStringLiteral("归档"),
+                    this, [this, id, sourceId, archived] {
+                        SendObjectAction(sourceId, id, QStringLiteral("SetMetadata"),
+                            {{QStringLiteral("isArchived"), !archived}});
+                    });
+                limitToActive(archive);
+            }
             if(!leaves.isEmpty())
                 menu.addAction(QStringLiteral("删除"),this,[this,item,isGroup,leaves,showTreeStatus]{
                     if(isGroup){
@@ -816,9 +836,12 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
     const auto sources = graph["sources"].toArray();
     m_lastSources = sources;
     m_knownSourceIds.clear();
+    QString activeSourceId;
     for (const auto value : sources) {
-        const auto datasetId = value.toObject()["datasetId"].toString();
+        const auto source = value.toObject();
+        const auto datasetId = source["datasetId"].toString();
         if (!datasetId.isEmpty()) m_knownSourceIds.insert(datasetId);
+        if (source["isCurrent"].toBool() && activeSourceId.isEmpty()) activeSourceId = datasetId;
     }
     // 保存最近输入：本地新建/删除分组后按同一目录输入重建，不读取业务数据。
     m_lastGraph=graph;m_lastRegions=regions;m_lastModuleNodes=moduleNodes;m_lastCurrent=current;
@@ -863,6 +886,12 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
         }
         for(const auto value:regions) {
             const auto roi=value.toObject(); const auto ref=roi["roi"].toString();
+            // 回切工作输入后，当前数据集里属于旧修订的活动 ROI 不再投影（例如 D1 上的 ROI 1）；
+            // 归档 ROI 是历史目录，其它数据源的 ROI 仍保留在各自源根下。
+            if (!activeSourceId.isEmpty() && !current.isEmpty()
+                && !roi["isArchived"].toBool()
+                && roi["sourceDatasetId"].toString() == activeSourceId
+                && roi["source"].toString() != current) continue;
             represented.insert(TreeRefKey(roi["sourceDatasetId"].toString(), ref));
             QJsonArray actions;
             for(const auto* action:{"Edit","Visibility","Copy","SetMetadata","Remove","OpenCrop","OpenGap"}) {
@@ -984,6 +1013,17 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     node["actions"] = actions;
                     node["patches"] = patches;
                     node["dataActions"] = dataActions;
+                }
+                // 裁切输出节点补齐“保存为区域”入口；模块默认参数已含 name=crop-roi。
+                {
+                    auto actions = node["actions"].toArray();
+                    auto patches = node["patches"].toObject();
+                    if (!actions.contains(QJsonValue(QStringLiteral("SaveRoi")))) {
+                        actions.append(QStringLiteral("SaveRoi"));
+                        patches[QStringLiteral("SaveRoi")] = QJsonObject{{QStringLiteral("name"), QStringLiteral("crop-roi")}};
+                        node["actions"] = actions;
+                        node["patches"] = patches;
+                    }
                 }
                 cropResults.append(node);
                 continue;
@@ -1303,6 +1343,17 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
         if (!volumeRef.isEmpty()) volumeToSource.insert(volumeRef, id);
         if (source["isCurrent"].toBool()) currentSource = id;
     }
+    // 同名数据集（例如同时打开两份 array-a.raw）在源根标题追加实例序号，
+    // 让多源树可区分；只有一份时保持原名。
+    QHash<QString,int> displayNameTotals;
+    for (auto it = displayNames.cbegin(); it != displayNames.cend(); ++it)
+        ++displayNameTotals[it.value()];
+    QHash<QString,int> displayNameOrdinals;
+    for (const auto& id : sourceOrder) {
+        const auto base = displayNames.value(id);
+        if (displayNameTotals.value(base) <= 1) continue;
+        displayNames[id] = QStringLiteral("%1 (%2)").arg(base).arg(++displayNameOrdinals[base]);
+    }
     if (currentSource.isEmpty() && !current.isEmpty())
         currentSource = volumeToSource.value(current);
     if (currentSource.isEmpty() && sourceOrder.size() == 1)
@@ -1573,8 +1624,10 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             for (const auto value : children) {
                 auto child = value.toObject();
                 if (child["kind"].toString() == QStringLiteral("surface")) {
-                    // 不同源可能出现同名“表面N”，用来源数据集显示名区分。
+                    // 不同源可能出现同名“表面N”：来源数据集显示名同时写进可见标题，
+                    // 不能只放 status/tooltip（树列不显示状态，UIA 读标题会吞掉来源）。
                     const auto displayName = displayNames.value(sourceId, sourceId);
+                    child["title"] = child["title"].toString() + QStringLiteral(" · ") + displayName;
                     const auto status = child["status"].toString();
                     child["status"] = status.isEmpty() ? displayName
                         : status + QStringLiteral(" · ") + displayName;
@@ -1629,16 +1682,8 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             if (category["kind"].toString() != "category") { kept.append(category); continue; }
             category["children"] = GroupsFirst(category["children"].toArray());
             category["count"] = CountCategoryItems(category);
-            if (category["parentKey"] == "wall") {
-                const auto leaves = category["children"].toArray();
-                const auto primary = std::find_if(leaves.begin(), leaves.end(), [](const QJsonValue& value) {
-                    return !value.toObject()["wallPublication"].toString().isEmpty();
-                });
-                if (primary != leaves.end()) {
-                    const auto identity = (*primary).toObject()["wallPublication"].toString();
-                    category["title"] = category["title"].toString() + QStringLiteral(" ") + identity;
-                }
-            }
+            // 分类标题固定为算法名（如“壁厚”）；发布身份只留在叶节点状态/提示中，
+            // 不把内部发布标识拼进分类名。
             // 算法目录仅在“有真实产出或有用户显式分组”时生成；空算法目录仍回收。
             bool hasOutput = false;
             bool hasExplicitGroup = false;

@@ -497,6 +497,8 @@ private:
     void ShowDeviationExportDialog();
     QString BuildReportHtml(const QJsonObject& record) const;
     QString BuildReportCsv(const QJsonObject& record) const;
+    // 报告引用参数（ROI/表面/父结果）转可读名称；无法解析时给类别占位，绝不回显修订哈希。
+    QString ReportReferenceText(const QString& key, const QString& text) const;
     void WireReportPage();
     QTimer m_layoutTimer;
     QTimer m_responseTimer;

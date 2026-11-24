@@ -86,7 +86,8 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             panel->SetAdmission(id, admission.status == GapAdmissionStatus::Accepted,
                 {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
         }, TestPolicy::Compute, true);
-    panel->AttachAction("SetDisplay", GetJson(R"({"result":"current","isReversed":false,"hasLegend":true,"legendPosition":[0.025,0.20],"opacity":1,"palette":"Rainbow","rangeMode":"Result","range":[0,1],
+    // 默认色标停靠位置与壁厚页错开（壁厚 0.20），避免两页色标重叠。
+    panel->AttachAction("SetDisplay", GetJson(R"({"result":"current","isReversed":false,"hasLegend":true,"legendPosition":[0.025,0.08],"opacity":1,"palette":"Rainbow","rangeMode":"Result","range":[0,1],
         "constantColor":null,"lowColor":null,"highColor":null,"belowColor":null,"aboveColor":null,
         "segments":[],"displayStyle":"Constant","opacityRange":[0.15,1]})"),
         [panel, feature](auto id, const auto& p) {

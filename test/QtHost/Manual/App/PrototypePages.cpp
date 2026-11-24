@@ -2,6 +2,8 @@
 #include "PrototypePages.h"
 #include <QJsonArray>
 #include <QJsonObject>
+#include <utility>
+#include <vector>
 namespace Manual {
 namespace {
 ProtoField* FindField(QVector<ProtoGroup>& groups, const QString& id)
@@ -362,7 +364,7 @@ ProtoPageSpec BuildPoseSpec()
         field->bindKind = "axis";
     }
     Bind(groups, "pose-center", "Rotate", "worldCenter", "numbers3");
-    // 参考实现的平移模式没有对应后端动作：姿态只支持绕世界轴旋转，平移无法提交。
+    // 平移与旋转都在页面内合成为目标姿态；模式只决定输入方式，确认时统一按 4×4 矩阵提交。
     if (auto* field = FindField(groups, "pose-mode")) field->bindKind = "localPoseMode";
     // 姿态通过 4×4 绝对 modelToWorld 提交（ModelRotationAction::SetMatrix）；两份矩阵只读显示，
     // 目标矩阵即在身份/当前姿态上合成后的提交值。
@@ -405,9 +407,18 @@ ProtoPageSpec BuildArtifactSpec()
     auto& methods = AddField(operation, "artifact-methods", "", "modes", "ring");
     Options(methods, {{"ring", "环校正"}, {"diffusion", "扩散"}, {"smooth", "组合"}});
     methods.columns = 3;
-    AddField(operation, "artifact-processing", "处理范围 ROI", "reference").placeholder = "可选 ROI ID";
-    AddField(operation, "artifact-protection", "保护范围 ROI", "reference").placeholder = "可选 ROI ID";
-    AddField(operation, "artifact-quality", "质量采样 ROI", "reference").placeholder = "可选 ROI ID";
+    // 三个 ROI 引用都补齐“从场景选取”入口与友好占位，不再让用户输入内部 ID。
+    for (const auto& entry : std::vector<std::pair<QString, QString>>{
+             {"artifact-processing", QStringLiteral("处理范围 ROI")},
+             {"artifact-protection", QStringLiteral("保护范围 ROI")},
+             {"artifact-quality", QStringLiteral("质量采样 ROI")}}) {
+        auto& roiField = AddField(operation, entry.first, entry.second, "reference");
+        roiField.kinds = "roi";
+        roiField.placeholder = QStringLiteral("未选择（点击从场景选取）");
+        roiField.trailingButton = QStringLiteral("从场景选取");
+        roiField.trailingAction = QStringLiteral("pickReference");
+        roiField.trailingConstant = entry.first;
+    }
     auto& ring = AddGroup(spec.groups, {});
     ring.when = WhenAny("artifact-methods", {"ring", "smooth"});
     AddField(ring, "artifact-axis-title", "网格轴", "label");
@@ -1289,6 +1300,9 @@ ProtoPageSpec BuildCropSpec()
     confirm.tooltip = "确认当前裁切预览并生成结果。";
     auto& cancel = AddFooter(spec.footer, "crop-cancel", "取消", false, "crop-draft-row");
     cancel.tooltip = "取消当前未确认的裁切预览。";
+    // 结果发布后把当前裁切结果保存为 ROI；入口此前只在后端存在，页面上不可见。
+    auto& saveRoi = AddFooter(spec.footer, "crop-save-roi", "保存为区域", false, "crop-draft-row");
+    saveRoi.tooltip = "把已确认的裁切结果保存为区域（ROI）。";
     return spec;
 }
 ProtoPageSpec BuildSurfaceSpec()
@@ -1433,9 +1447,15 @@ ProtoPageSpec BuildPartSpec()
     AddField(mergeGroup, "part-merge-parts", "待合并零件", "multiparts");
     auto& scope = AddGroup(spec.groups, "修改范围", WhenIs("part-tabs", "edit"));
     auto& editRoi = AddField(scope, "part-edit-roi", "编辑范围 ROI", "reference");
-    editRoi.kinds = "roi";editRoi.placeholder = "可选 ROI ID";
+    editRoi.kinds = "roi";editRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    editRoi.trailingButton = QStringLiteral("从场景选取");
+    editRoi.trailingAction = QStringLiteral("pickReference");
+    editRoi.trailingConstant = QStringLiteral("part-edit-roi");
     auto& protectRoi = AddField(scope, "part-protection-roi", "保护范围 ROI", "reference");
-    protectRoi.kinds = "roi";protectRoi.placeholder = "可选 ROI ID";
+    protectRoi.kinds = "roi";protectRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    protectRoi.trailingButton = QStringLiteral("从场景选取");
+    protectRoi.trailingAction = QStringLiteral("pickReference");
+    protectRoi.trailingConstant = QStringLiteral("part-protection-roi");
     AddField(scope, "part-protected-parts", "保护零件", "multiparts");
     AddField(scope, "part-background-allowed", "允许覆盖背景", "check", "true");
     AddField(scope, "part-overwrite-parts", "允许覆盖的零件", "multiparts");
@@ -1717,8 +1737,11 @@ ProtoPageSpec BuildAlignmentSpec()
     inputTitle.trailingAction = "openFile";
     inputTitle.trailingConstant = "align-target";
     auto& source = AddField(input, "align-source", "被测表面", "reference");
-    source.placeholder = "可选表面结果 ID";
+    source.placeholder = QStringLiteral("未选择（点击从场景选取）");
     source.kinds = "mesh";
+    source.trailingButton = QStringLiteral("从场景选取");
+    source.trailingAction = QStringLiteral("pickReference");
+    source.trailingConstant = QStringLiteral("align-source");
     auto& target = AddField(input, "align-target", "参考表面", "reference");
     target.placeholder = "未选择";
     target.kinds = "mesh";
@@ -1728,15 +1751,18 @@ ProtoPageSpec BuildAlignmentSpec()
         {"Rps", "RPS 约束"}, {"ConstrainedBestFit", "带基准的最佳拟合"}});
     methods.columns = 2;
     auto& datum = AddGroup(spec.groups, "基准平面", WhenIs("alignment-tabs", "align"));
-    auto& datumA = AddField(datum, "align-datum-a", "第一基准平面", "reference");
-    datumA.placeholder = "可选 ROI ID";
-    datumA.indent = true;
-    auto& datumB = AddField(datum, "align-datum-b", "第二基准平面", "reference");
-    datumB.placeholder = "可选 ROI ID";
-    datumB.indent = true;
-    auto& datumC = AddField(datum, "align-datum-c", "第三基准平面", "reference");
-    datumC.placeholder = "可选 ROI ID";
-    datumC.indent = true;
+    for (const auto& entry : std::vector<std::pair<QString, QString>>{
+             {"align-datum-a", QStringLiteral("第一基准平面")},
+             {"align-datum-b", QStringLiteral("第二基准平面")},
+             {"align-datum-c", QStringLiteral("第三基准平面")}}) {
+        auto& datumField = AddField(datum, entry.first, entry.second, "reference");
+        datumField.placeholder = QStringLiteral("未选择（点击从场景选取）");
+        datumField.kinds = "roi";
+        datumField.trailingButton = QStringLiteral("从场景选取");
+        datumField.trailingAction = QStringLiteral("pickReference");
+        datumField.trailingConstant = entry.first;
+        datumField.indent = true;
+    }
     auto& initial = AddGroup(spec.groups, "初始变换矩阵", WhenIs("alignment-tabs", "align"), true);
     auto& initialMatrix = AddField(initial, "m-initial", "4 × 4 刚体矩阵", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     initialMatrix.matrixCount = 16;

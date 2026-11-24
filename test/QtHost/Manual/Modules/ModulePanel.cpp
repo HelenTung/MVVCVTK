@@ -825,7 +825,8 @@ void ModulePanel::RefreshWorkflow()
     ParameterChoices sources, labels, meshes;
     for (const auto value : graph["nodes"].toArray()) {
         const auto node = value.toObject(); const auto ref = node["ref"].toString();
-        const auto label = QString("%1 · #%2 · %3").arg(node["producer"].toString("数据"), node["order"].toString(), ref.right(10));
+        // 引用下拉只显示可读名称；不拼接内部序号与修订哈希。
+        const auto label = QString("%1 · #%2").arg(node["producer"].toString("数据"), node["order"].toString());
         if (node["isVolume"].toBool()) sources.append({ref,label});
         if (node["type"].toString().contains("label",Qt::CaseInsensitive)) labels.append({ref,label});
         if (node["type"] == "org.mvvcvtk.surface-mesh") meshes.append({ref,label});

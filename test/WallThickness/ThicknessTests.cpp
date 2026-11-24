@@ -517,8 +517,11 @@ void Algorithm()
         vertices[i + 2] = 30 + 3 * z;
     }
     rotated.labels = std::make_shared<const LabelMap3DPayload>(g, rotated.labels->GetValues());
-    rotated.source = std::make_shared<const ImageGrid3DPayload>(g, ImageValueType::UInt8, 1,
-                                                                rotated.source->GetValues());
+    // 冻结存储路径：values 已是 SPI 冻结存储，不能再走 DataBytes 构造（会触发重拷贝/类型不匹配）。
+    rotated.source = ImageGrid3DPayload::CreateFromFrozen(
+        g, rotated.source->GetValueType(), rotated.source->GetComponentCount(),
+        rotated.source->GetValues(), rotated.source->GetValidityMask(),
+        rotated.source->GetScalarRange(), rotated.source->GetMetadata());
     rotated.mesh = std::make_shared<const SurfaceMeshPayload>(
         MeshReadArray<double>(std::move(vertices)), rotated.mesh->GetTriangleIndices(),
         rotated.mesh->GetPointFields(), rotated.mesh->GetCoordinateFrame());

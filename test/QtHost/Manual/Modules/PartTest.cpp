@@ -59,6 +59,9 @@ struct PartPreviewDisplay : std::enable_shared_from_this<PartPreviewDisplay> {
                 // 显示结果可能晚于标签发布。按请求先后判断，保留同源更晚的显隐操作。
                 if (opacityIntent > previewIntent) continue;
                 if (!view.savedOpacity) {
+                    // 表面自动显示可能已将体内容压到 0；隐藏值不是可恢复基线，
+                    // 保存后退出预览会把体内容永久留在 0（D0 回切不可见）。
+                    if (current->material.opacity <= 0) continue;
                     view.savedOpacity = current->material.opacity;
                     view.savedOpacityIntent = opacityIntent;
                 }

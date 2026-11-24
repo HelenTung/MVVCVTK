@@ -9,8 +9,9 @@ ParameterChoices GetRoiChoices(VtkAppHostSession& session, DataRevisionRef sourc
         const auto ref = GetRefText(roi.revision);
         const auto name = QString::fromStdString(roi.metadata.name);
         const auto group = QString::fromStdString(roi.metadata.group);
+        // 下拉只呈现可读名称；修订哈希不进界面（需要时由 Host 修订字段单独取证）。
         choices.append({ref, (group.isEmpty() ? QString() : group + " / ")
-            + (name.isEmpty() ? "未命名区域" : name) + (roi.metadata.isArchived ? "（已归档）" : "") + " · " + ref.right(12)});
+            + (name.isEmpty() ? "未命名区域" : name) + (roi.metadata.isArchived ? "（已归档）" : "")});
     }
     return choices;
 }

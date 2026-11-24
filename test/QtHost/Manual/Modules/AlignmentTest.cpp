@@ -94,7 +94,12 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             if (GetText(p, "mesh") == "surface" && (!surface || surface->source != source))
                 throw std::invalid_argument("已生成表面不属于选定源修订");
             const auto path = GetText(p, "filePath");
-            if (QFileInfo(path).suffix().compare("stl", Qt::CaseInsensitive) == 0) {
+            if (path.isEmpty()) throw std::invalid_argument("请先选择参考文件");
+            const auto suffix = QFileInfo(path).suffix().toLower();
+            // 明确拒绝 VTP 等其它格式，避免被当成 JSON 解析后只报“JSON 对象无效”。
+            if (suffix != QLatin1String("stl") && suffix != QLatin1String("json"))
+                throw std::invalid_argument("参考文件只支持 STL 网格或 JSON 参考文档；VTP 等格式请先转换为 STL。");
+            if (suffix == QLatin1String("stl")) {
                 const auto frame = dataSource->GetMeshCoordinateFrame(mesh);
                 const auto spacing = *std::min_element(descriptor->spacing.begin(), descriptor->spacing.end());
                 const QString targetFrame = "nominal-frame";

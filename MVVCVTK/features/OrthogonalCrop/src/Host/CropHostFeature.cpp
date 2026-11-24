@@ -476,6 +476,8 @@ private:
     bool m_isPublishing = false;
     bool m_isAttached = false;
     bool m_isEditingDocument=true;
+    // 仅 DetachHost 停机路径置真：允许清理已不可读的 DerivedRevision 账本，正常交互仍按 ResultInUse 等待。
+    bool m_isStopping=false;
     bool m_isVisible=true;
     bool m_allowInputRestore=false;
 };
@@ -553,6 +555,10 @@ bool CropInternal::HostFeatureImpl::Document::DetachHost()
     if (!GetOwnerReady() || m_isPublishing) {
         return false;
     }
+    // 停机路径：首次仍按原语义排队关闭；已有待处理关闭请求（重试）时不再要求
+    // 恢复编辑视图，并允许清理已不可读的 DerivedRevision 账本。
+    m_isStopping = true;
+    if (m_pendingDocumentRequest) m_isEditingDocument = false;
 
     if (m_bridge && m_bridge->GetCropHistory().documentId) {
         if (!m_pendingDocumentRequest) {
@@ -578,6 +584,10 @@ bool CropInternal::HostFeatureImpl::Document::DetachHost()
         }
         // Detach/Stop retries pump the same close transaction even when ordinary frames are stopped.
         (void)OnHostTick();
+        // 第一拍可能只完成源提交（retireScopes）并返回；停机路径没有后续帧，
+        // 这里再补一拍让同一关闭事务执行 ClearDocument，避免 Document detach pending。
+        if (m_bridge->GetCropHistory().documentId && m_documentSourceCommitted && !m_sourceTransition)
+            (void)OnHostTick();
         if (m_bridge->GetCropHistory().documentId) {
             std::cerr << "[Crop] Document detach pending"
                 << " editing=" << m_isEditingDocument
@@ -2038,11 +2048,36 @@ bool CropInternal::HostFeatureImpl::Document::SendDocumentRequest()
         return true;
     }
     (void)SendResultReleases();
-    const auto history=m_bridge->GetHistory(0,1);
+    auto history=m_bridge->GetHistory(0,1);
     m_dataState.blockers.clear();
     for (const auto& record:history.results) {
         const auto state=FeatureInternal::GetLifetimeState(*m_data, record.scopeId);
         m_dataState.blockers.insert(m_dataState.blockers.end(),state.blockers.begin(),state.blockers.end());
+    }
+    // 停机路径：只清理“阻塞项全部是已从宿主图消失的 DerivedRevision”的账本记录；
+    // 仍可读的 DerivedRevision 与其它占用者继续按 ResultInUse 等待，不破坏正常交互语义。
+    if (!history.results.empty() && m_isStopping) {
+        const auto graph=m_data->GetDataGraph();
+        auto records=history.results;
+        const auto removed=std::remove_if(records.begin(),records.end(),[&](const auto& record) {
+            const auto state=FeatureInternal::GetLifetimeState(*m_data, record.scopeId);
+            if (state.blockers.empty()) return false;
+            for (const auto& blocker:state.blockers) {
+                if (blocker.owner!="DerivedRevision") return false;
+                if (graph.view->GetData(blocker.revision)) return false;
+            }
+            return true;
+        });
+        if (removed!=records.end()) {
+            records.erase(removed,records.end());
+            m_bridge->SetResults(std::move(records));
+            history=m_bridge->GetHistory(0,1);
+            m_dataState.blockers.clear();
+            for (const auto& record:history.results) {
+                const auto state=FeatureInternal::GetLifetimeState(*m_data, record.scopeId);
+                m_dataState.blockers.insert(m_dataState.blockers.end(),state.blockers.begin(),state.blockers.end());
+            }
+        }
     }
     if (!history.results.empty()) return false;
     const bool closing=m_documentCommands.at(m_pendingDocumentRequest).request.action==CropDocumentAction::CloseDocument;

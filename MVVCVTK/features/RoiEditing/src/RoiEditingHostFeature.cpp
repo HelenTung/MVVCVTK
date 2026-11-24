@@ -22,6 +22,8 @@
 #include "RoiSliceControls.h"
 #include "Interaction/RoiEditingTheme.h"
 
+#include <iostream>
+
 #include <vtkActor.h>
 #include <vtkActor2D.h>
 #include <vtkPolyDataMapper2D.h>
@@ -3067,15 +3069,28 @@ public:
                     point=MapPoint(inverse,{position[0],position[1],position[2]});
                 }
             }
-            if(!point)return {true,true,false};
+            if(!point){
+                // 拾取未命中时留下显式诊断，不再与“没有点击”混淆。
+                m_state.error=RoiError::InvalidGeometry;
+                std::cout << "ROI_PICK_SEED status=OutsideView view=" << event.viewId << std::endl;
+                return {true,true,false};
+            }
             const auto source=m_data->GetData(m_data->GetDataGraph(),m_request.definition.source);
-            if(!source || !dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()))return {true,true,false};
+            if(!source || !dynamic_cast<const ImageGrid3DPayload*>(source->payload.get())){
+                m_state.error=RoiError::MissingInput;
+                std::cout << "ROI_PICK_SEED status=SourceUnavailable" << std::endl;
+                return {true,true,false};
+            }
             const auto domain=GetSparseDomain(source);
             auto index=RoiSparse::Map(domain.sourceToIndex,*point);
             for(int a=0;a<3;++a){
                 index[a]=std::round(index[a]);
-                if(!std::isfinite(index[a]) || index[a]<domain.extent[2*a] || index[a]>domain.extent[2*a+1])
+                if(!std::isfinite(index[a]) || index[a]<domain.extent[2*a] || index[a]>domain.extent[2*a+1]){
+                    m_state.error=RoiError::InvalidGeometry;
+                    std::cout << "ROI_PICK_SEED status=OutsideSource index="
+                              << index[0] << ',' << index[1] << ',' << index[2] << std::endl;
                     return {true,true,false};
+                }
             }
             m_state.pickedSeed=RoiSparse::Map(domain.indexToSource,index);
             ++m_state.pickedSeedRevision;

@@ -290,10 +290,32 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     panel->AttachAction("Begin",beginParameters,[panel,feature,remember,editTarget](auto id,const auto& p) {
         const auto source=panel->GetSession()->GetImageDescriptor();if(!source)throw std::invalid_argument("没有当前体数据");
         RoiRequest draft;draft.definition.source=source->dataRevision;draft.metadata=GetRoiMetadata(p);
+        // 输出方式在 Begin 阶段就决定基础请求：UpdateTarget 必须携带目标修订，
+        // 否则 Host 没有 m_updateTarget，后续提交会退化成新建并产生第二个区域。
+        // Begin 的默认调用不携带 outputMode；缺省按新建处理，不能因空值抛参数错误。
+        const auto outputMode = p.value("outputMode").toString().isEmpty()
+            ? RoiOutputMode::CreateNew
+            : GetEnum<RoiOutputMode>(p,"outputMode",{{"CreateNew",RoiOutputMode::CreateNew},{"UpdateTarget",RoiOutputMode::UpdateTarget}});
+        std::optional<DataRevisionRef> updateTarget;
+        if(outputMode==RoiOutputMode::UpdateTarget){
+            updateTarget=GetSelectedRoi(*panel->GetSession(),p["roi"],source->dataRevision);
+            if(!updateTarget)throw std::invalid_argument("请先在场景树选择要更新的区域");
+            draft.action=RoiAction::SetGeometry;draft.expectedRoi=updateTarget;
+        }
         RoiNode node;auto values=p;
         if(!values.contains("centerMM") || values["centerMM"].isNull()){
             const auto matrix=GetRoiBox({},*source);
             values["centerMM"]=QJsonArray{matrix[3],matrix[7],matrix[11]};
+        }
+        // 更新目标沿用目标区域名称/分组，避免无意重命名；用户显式改名仍按表单提交。
+        if(updateTarget){
+            if(const auto previous=panel->GetSession()->GetRoiDescriptor(*updateTarget)){
+                values["name"]=QString::fromStdString(previous->metadata.name);
+                values["group"]=QString::fromStdString(previous->metadata.group);
+                values["description"]=QString::fromStdString(previous->metadata.description);
+                values["isArchived"]=previous->metadata.isArchived;
+                draft.metadata=GetRoiMetadata(values);
+            }
         }
         // 新建工具没有已有几何；按源范围初始化，不能把单位矩阵当成 2 mm 盒。
         if(p.value("__emptyDrawing").toBool())node.kind=RoiNodeKind::Empty;
@@ -302,9 +324,9 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto reference=panel->GetSession()->GetRenderViewState({"primary-3d"});
         RoiEditingRequest request;request.action=RoiEditingAction::Begin;request.draft=std::move(draft);const auto result=feature->SendRequest(request);
         if(result.error==RoiError::None){
-            editTarget->reset();
-            if(node.kind==RoiNodeKind::Primitive)remember(node.primitive,RoiMetadataParameters(p));
-            else panel->SetParameterPatch("SetDraft",{{"outputMode","CreateNew"}});
+            *editTarget=updateTarget;
+            if(node.kind==RoiNodeKind::Primitive)remember(node.primitive,updateTarget?RoiMetadataParameters(values):RoiMetadataParameters(p));
+            else panel->SetParameterPatch("SetDraft",{{"outputMode",outputMode==RoiOutputMode::UpdateTarget?"UpdateTarget":"CreateNew"}});
         }
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)},
             {"requestedSource",GetRefText(source->dataRevision)},{"referenceSource",reference?GetRefText(reference->dataRevision):QString()},
@@ -511,6 +533,31 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         }, entry.second == RoiEditingAction::CancelOperation ? TestPolicy::Stop : TestPolicy::Change);
     for(const auto& entry:std::vector<std::pair<QString,RoiDrawingMode>>{{"DrawRectangle2D",RoiDrawingMode::SliceRectangle},{"DrawCircle2D",RoiDrawingMode::SliceCircle},{"DrawEllipse2D",RoiDrawingMode::SliceEllipse},{"DrawContour2D",RoiDrawingMode::SliceContour},{"DrawBrush2D",RoiDrawingMode::SliceBrush},{"DrawContour3D",RoiDrawingMode::ProjectedContour},{"DrawBrush3D",RoiDrawingMode::VisibleBrush},{"PickSeed",RoiDrawingMode::Seed},{"EditControlPoint",RoiDrawingMode::EditControlPoint}})
         panel->AttachAction(entry.first,{},[panel,feature,entry](auto id,const auto& p){
+            // PickSeed 无活跃草稿时安全起稿：以当前输入（或所选正式区域）建立草稿后再进入拾取，
+            // 失败给出可行动提示，不再静默丢弃种子工具。
+            if(entry.second==RoiDrawingMode::Seed && !feature->GetState().hasDraft){
+                const auto input=panel->GetSession()->GetImageDescriptor();
+                if(!input){
+                    panel->SetComplete(id,"Failed",{{"error",int(RoiError::MissingInput)},
+                        {"message","请先选择源数据后再拾取种子"}});
+                    return;
+                }
+                RoiRequest draft;draft.definition.source=input->dataRevision;draft.metadata.name="区域";
+                const auto selected=GetSelectedRoi(*panel->GetSession(),p["roi"],input->dataRevision);
+                if(selected){
+                    if(const auto previous=panel->GetSession()->GetRoiDescriptor(*selected)){
+                        draft.action=RoiAction::SetGeometry;draft.expectedRoi=selected;
+                        draft.definition=previous->definition;draft.metadata=previous->metadata;
+                    }
+                }else draft.definition.nodes={{RoiNodeKind::SourceDomain}};
+                RoiEditingRequest begin;begin.action=RoiEditingAction::Begin;begin.draft=draft;
+                const auto ready=feature->SendRequest(begin);
+                if(ready.error!=RoiError::None){
+                    panel->SetComplete(id,"Failed",{{"error",int(ready.error)},
+                        {"message",ready.message.empty()?QString("无法创建拾取草稿"):QString::fromStdString(ready.message)}});
+                    return;
+                }
+            }
             RoiEditingRequest request;request.action=RoiEditingAction::BeginDrawing;request.drawing=entry.second;
             if(p.contains("selectionMode"))
                 request.selection=GetEnum<RoiSelectionMode>(p,"selectionMode",{{"Replace",RoiSelectionMode::Replace},

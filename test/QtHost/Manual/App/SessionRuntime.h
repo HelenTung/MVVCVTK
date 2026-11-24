@@ -87,6 +87,8 @@ public:
     QElapsedTimer surfaceContourFrameClock;
     QString lastSurfaceDefaultMesh;
     bool surfaceDefaultApplying = false;
+    // 表面完成自动把 3D 体内容压到 0 时记录的源修订；工作输入切离该源时恢复 layer-content。
+    QString surfaceDefaultHiddenSource;
     QString cropInputRevision;
     QString closingCropOriginalRevision;
     bool retirementCancellationSent = false;

@@ -11,7 +11,9 @@ ColorLegendEditor::ColorLegendEditor(QString module, QString action, QJsonObject
                                      std::function<void(QJsonObject)> submit, QWidget *parent)
     : QDialog(parent, Qt::Tool) {
     const auto ref = parameters[module == "Alignment" ? "deviation" : "result"].toString();
-    setWindowTitle("完整色环 · " + ref.section(':', 0, 0).right(8));
+    // 标题不显示修订哈希；用结果类别说明当前编辑对象。
+    setWindowTitle(ref.isEmpty() ? QStringLiteral("完整色环")
+                                 : QStringLiteral("完整色环 · 当前结果"));
     setAttribute(Qt::WA_DeleteOnClose);
     resize(390, 570);
     auto *layout = new QVBoxLayout(this);
