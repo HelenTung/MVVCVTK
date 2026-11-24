@@ -1615,7 +1615,13 @@ void TestRobustRangeOffUI(int& failures)
     Check(fixture.WaitForDefaultTransfer(source->data->self, robustFirst, 4),
         "late robust range replaces the default transfer function", failures);
     const auto applied = fixture.ports.app.view->GetViewState();
-    Check(applied.volumeTransferFunction.opacityNodes.back().scalar == robustLast
+    // H051：峰值结果先应用时，默认传递函数顶部对齐材料峰 1000.0；峰值未就绪时
+    // 顶部仍是稳健上界。两种调度先后都合法，但顶部必须与 autoMaterialValue 来源一致。
+    const bool isTransferTopExpected = applied.autoMaterialValue.has_value()
+        ? (*applied.autoMaterialValue == 1000.0
+            && applied.volumeTransferFunction.opacityNodes.back().scalar == 1000.0)
+        : applied.volumeTransferFunction.opacityNodes.back().scalar == robustLast;
+    Check(isTransferTopExpected
         && applied.volumeTransferFunction.colorNodes.size() == 4
         && applied.isTransferAuto,
         "applied robust range keeps the automatic transfer source", failures);
