@@ -319,7 +319,6 @@ void TestSession(Acceptance c, bool useRoi = false)
         view.id = "thickness-" + std::to_string(i);
         view.role = roles[i];
         view.inputMode = HostInputMode::HostInjected;
-        view.isEventLoopEnabled = i == 0;
         view.window.width = 256;
         view.window.height = 256;
         view.window.viewInit.viewMode = modes[i];
@@ -348,7 +347,6 @@ void TestSession(Acceptance c, bool useRoi = false)
     Require(session.AttachFeature(probe) && session.AttachFeature(part) &&
                 session.AttachFeature(surface) && session.AttachFeature(wallMount),
             "Attach public features failed.");
-    Require(!session.Start(), "HostDriven must reject the native event-loop entry.");
     const auto wait = [&](const auto &ready)
     {
         const auto start = std::chrono::steady_clock::now();

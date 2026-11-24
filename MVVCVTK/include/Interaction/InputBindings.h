@@ -63,6 +63,16 @@ struct BindingScope final {
     static BindingScope View(std::string id) { BindingScope s; s.viewId=std::move(id); return s; }
     static BindingScope Slices() { BindingScope s; s.viewClass=InteractionViewClass::Slice; return s; }
 };
+// 所有 Feature 共用一份输入基元；具体 Feature 的按键集合留在各自模块。
+// 该值类型位于 API 交互头，SPI HostFeature.h 为兼容外部插件仍包含本头。
+struct HostKeyChord {
+    char keyCode = 0;
+    std::string keySym;
+    bool isCtrlDown = false;
+    bool isAltDown = false;
+    bool isShiftDown = false;
+};
+
 struct BindingChange final {
     std::string bindingKey;
     InputBindingOverride choice = InputBindingOverride::UseDefault;

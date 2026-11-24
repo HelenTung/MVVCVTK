@@ -70,7 +70,6 @@ struct ApplicationAction final {
     // owner thread 同步调用；异步动作返回 Accepted，沿用原业务完成链。
     std::function<ActionTriggerResult(const ActionContext&)> execute;
 };
-class InteractionControllerAccess;
 // Session 统一配置句柄；调度和捕获规则不能继承重写。
 class InteractionController final {
 public:
@@ -78,6 +77,8 @@ public:
     ~InteractionController();
     InteractionController(const InteractionController&)=delete;
     InteractionController& operator=(const InteractionController&)=delete;
+    InteractionController(InteractionController&&) noexcept;
+    InteractionController& operator=(InteractionController&&) noexcept;
     BindingUpdateResult ApplyBindings(const BindingPatch& patch);
     BindingUpdateResult ImportBindings(const IInputBindings& source,const BindingScope& scope={});
     std::vector<EffectiveBinding> GetBindings(const BindingScope& scope={}) const;
@@ -90,7 +91,6 @@ public:
     InteractionSettings GetSettings() const;
     BindingUpdateResult LoadSettings(const InteractionSettings& settings);
 private:
-    friend class InteractionControllerAccess;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

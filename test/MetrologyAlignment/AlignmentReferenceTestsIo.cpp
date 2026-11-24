@@ -1,6 +1,7 @@
 #include "AlignmentReference.h"
 #include "AlignmentData.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "../TestDataPort.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -160,7 +161,7 @@ void Drain(const std::shared_ptr<MetrologyAlignmentHostFeature> &feature) {
     // 沿用 AlignmentLifecycleTests 的五秒测试调度上界，不是产品性能承诺。
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (feature->GetState().isBusy && std::chrono::steady_clock::now() < deadline) {
-        feature->OnHostTick(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        HostTestSupport::Tick(feature); std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Check(!feature->GetState().isBusy, "import owner completion bounded");
 }
@@ -171,7 +172,7 @@ void PublicImport(const std::filesystem::path &folder) {
     auto feature = std::make_shared<MetrologyAlignmentHostFeature>();
     HostFeatureContext context;
     context.data = data;
-    Check(feature->AttachHost(context), "import feature attaches without view or source volume");
+    Check(HostTestSupport::Attach(feature, context), "import feature attaches without view or source volume");
     AlignmentRequest request;
     request.action = AlignmentAction::ImportReference;
     request.reference = Request(path);
@@ -222,7 +223,7 @@ void PublicImport(const std::filesystem::path &folder) {
     request.action = AlignmentAction::SetVisibility; request.isVisible = true;
     Check(feature->SendRequest(request, callback).status == AlignmentAdmissionStatus::InvalidRequest && calls == 1,
           "reference fields rejected by other actions without callback retention");
-    Check(feature->DetachHost(), "import feature detaches");
+    Check(HostTestSupport::Detach(feature), "import feature detaches");
 }
 
 int Audit(const std::filesystem::path &path, std::size_t budgetMiB,
@@ -235,7 +236,7 @@ int Audit(const std::filesystem::path &path, std::size_t budgetMiB,
     auto data = std::make_shared<TestDataPort>();
     auto feature = std::make_shared<MetrologyAlignmentHostFeature>(config);
     HostFeatureContext context; context.data = data;
-    if (!feature->AttachHost(context)) throw std::runtime_error("Audit attach failed.");
+    if (!HostTestSupport::Attach(feature, context)) throw std::runtime_error("Audit attach failed.");
     AlignmentRequest request; request.action = AlignmentAction::ImportReference;
     // 导入审计只检查文件几何/资源；不推测该实测导出文件的物理单位或名义身份。
     request.reference = AlignmentReferenceRequest{path.u8string(), "audit-reference", "STL",
@@ -251,7 +252,7 @@ int Audit(const std::filesystem::path &path, std::size_t budgetMiB,
     });
     if (admission.status != AlignmentAdmissionStatus::Accepted) throw std::runtime_error("Audit request rejected.");
     while (feature->GetState().isBusy) {
-        feature->OnHostTick();
+        HostTestSupport::Tick(feature);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(timeoutMs) + std::chrono::seconds(5)) {
             std::ofstream failed(output);
@@ -283,7 +284,7 @@ int Audit(const std::filesystem::path &path, std::size_t budgetMiB,
            << "  \"sourceBytes\": " << (reference ? reference->sourceBytes : 0) << ",\n"
            << "  \"pointCount\": " << (reference ? reference->pointCount : 0) << ",\n"
            << "  \"triangleCount\": " << (reference ? reference->triangleCount : 0) << "\n}\n";
-    if (!feature->DetachHost()) throw std::runtime_error("Audit detach failed.");
+    if (!HostTestSupport::Detach(feature)) throw std::runtime_error("Audit detach failed.");
     return passed ? 0 : 1;
 }
 } // namespace

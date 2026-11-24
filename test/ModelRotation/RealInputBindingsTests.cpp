@@ -2,6 +2,7 @@
 // 数据来源、父/子 SHA-256 与几何假设记录在本工作树 out/real-input-bindings/roi-evidence.json。
 #include "Host/VtkAppHostSession.h"
 #include "Host/ModelRotationHostFeature.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Interaction/InteractionControllerAccess.h"
 
 #include <vtkCommand.h>
@@ -80,7 +81,6 @@ void TestRealInputBindings(const std::string& rawPath)
         view.window.viewInit.viewMode = index == 0
             ? HostRenderMode::Volume : HostRenderMode::SliceTopDown;
         view.renderWindow = window;
-        view.isEventLoopEnabled = index == 0;
         view.inputMode = HostInputMode::HostInjected;
         config.renderViews.push_back(std::move(view));
     }
@@ -89,7 +89,7 @@ void TestRealInputBindings(const std::string& rawPath)
     Expect(session.BuildSession(), "Real binding Session build failed");
     const auto rotation = std::make_shared<ModelRotationHostFeature>();
     Expect(session.AttachFeature(rotation), "Real binding rotation attach failed");
-    Expect(session.Start(), "Real binding Session start failed");
+    Expect(HostInternal::ActivateSession(session), "Real binding Session start failed");
     const auto tick = [&] {
         int id = interactors[0]->timerId;
         Expect(id != 0, "Real binding timer unavailable");

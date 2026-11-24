@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Host/HostFeature.h"
+#include "Host/HostFeatureEntry.h"
 #include "Host/MetrologyAlignmentHostTypes.h"
 #include "Host/MetrologyReport.h"
 #include <memory>
@@ -9,8 +9,9 @@
 // Attach、请求、查询、Detach 和已挂接对象析构均由 owner thread 驱动。
 // 宿主须在 DetachHost 成功后释放对象。
 
+// SDK 公开面只暴露身份基类；宿主行为由 .cpp 内私有 Impl 的 SPI 适配器承接。
 class MetrologyAlignmentHostFeature final
-    : public HostFeature,
+    : public HostFeatureEntry,
       public std::enable_shared_from_this<MetrologyAlignmentHostFeature> {
   public:
     explicit MetrologyAlignmentHostFeature(AlignmentConfig config = {});
@@ -20,11 +21,6 @@ class MetrologyAlignmentHostFeature final
     MetrologyAlignmentHostFeature(MetrologyAlignmentHostFeature &&) = delete;
     MetrologyAlignmentHostFeature &operator=(MetrologyAlignmentHostFeature &&) = delete;
     std::string_view GetFeatureId() const noexcept override;
-    FeatureDataContract GetDataContract() const override;
-    bool AttachHost(const HostFeatureContext &context) override;
-    // 返回 false 时继续驱动 OnHostTick，再重试 DetachHost。
-    bool DetachHost() override;
-    bool OnHostTick() override;
     AlignmentAdmission SendRequest(AlignmentRequest request, AlignmentCallback onComplete = {});
     std::optional<AlignmentDeviationDisplay> GetDeviationDisplay(const DataRevisionRef& result) const;
     std::optional<AlignmentDeviationSnapshot> GetDeviation(const DataRevisionRef &result) const;

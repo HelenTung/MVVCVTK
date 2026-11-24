@@ -2,6 +2,7 @@
 
 #include "Data/ImageReadTypes.h"
 #include "Data/RoiTypes.h"
+#include "Host/HostFeatureEntry.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/Types/HostSessionTypes.h"
 #include "Interaction/InteractionController.h"
@@ -11,10 +12,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include <vtkSmartPointer.h>
-
-class HostFeature;
-namespace HostInternal { class HostSessionAccess; }
 
 // 一次 VTK 宿主会话的顶层 owner：惰性组装共享数据/状态服务、窗口拓扑、feature 注册、
 // 命令路由和 standalone 输入适配。外部只通过 HostRequest/Endpoint 交互，不直接依赖 AppService。
@@ -33,10 +30,13 @@ public:
     bool BuildSession();
     std::shared_ptr<InteractionController> GetInteractionController();
     // HostDriven 的更新/绘制回调期间拒绝 Attach/Detach，避免改变正在遍历的拓扑。
-    bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
-    bool DetachFeature(const HostFeature& feature);
-    // 仅用于 standalone VTK 事件循环；Qt host 已有外部事件循环时不调用。
-    bool Start();
+    bool AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature);
+    bool DetachFeature(const HostFeatureEntry& feature);
+    // owner thread 的有界等待：每次迭代泵送 SendUpdates，再检查完成/取消/超时。
+    // isDone 只做无阻塞查询，不得调用会话或 Feature；timeout 必须有限。
+    HostWaitStatus WaitUntil(
+        const std::function<bool()>& isDone,
+        const HostWaitParams& params = {});
     // owner thread 显式停止；幂等且失败后保留未完成阶段，可修复后重试。
     bool Stop() noexcept;
     bool GetIsStopped() const noexcept;
@@ -117,5 +117,4 @@ public:
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
-    friend class HostInternal::HostSessionAccess;
 };

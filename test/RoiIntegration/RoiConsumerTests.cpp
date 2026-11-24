@@ -5,6 +5,7 @@
 #include "Geometry/RoiEvaluator.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/GapHostFeature.h"
+#include "Host/HostFeature.h"
 #include "MVVCVTK/features/OrthogonalCrop/include/Algorithms/CropAlgorithm.h"
 #include "MVVCVTK/features/GapAnalysis/src/GapParentRecord.h"
 #include <vtkRenderWindow.h>

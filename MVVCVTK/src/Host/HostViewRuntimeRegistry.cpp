@@ -89,7 +89,6 @@ public:
     std::vector<HostInputRoute> GetInputRouteValues(
         const HostViewTargets& targets) const;
     const HostRenderViewRuntime* GetPrimaryView() const;
-    const HostRenderViewRuntime* GetStandaloneStartView() const;
     std::vector<const HostRenderViewRuntime*> GetViewsByTargets(
         const HostViewTargets& targets) const;
     std::vector<HostFeatureView> GetFeatureViews(
@@ -140,7 +139,6 @@ public:
         const HostViewTarget& target,
         const std::array<double, 16>& modelToWorld) const;
     bool SendViewUpdates(const HostViewTarget& target) const;
-    bool StartStandaloneView() const;
     std::shared_ptr<AppTaskExecutor> GetTaskExecutor() const;
     bool SetDataTasksStopping();
     bool StopRenderTasks(std::chrono::steady_clock::time_point deadline);
@@ -1481,18 +1479,6 @@ HostViewRuntimeRegistry::Impl::GetPrimaryView() const
     return nullptr;
 }
 
-const HostRenderViewRuntime*
-HostViewRuntimeRegistry::Impl::GetStandaloneStartView() const
-{
-    for (const auto& view : m_views) {
-        if (view.isAvailable
-            && view.config.isEventLoopEnabled) {
-            return &view;
-        }
-    }
-    return nullptr;
-}
-
 std::vector<const HostRenderViewRuntime*>
 HostViewRuntimeRegistry::Impl::GetViewsByTargets(
     const HostViewTargets& targets) const
@@ -2028,18 +2014,6 @@ bool HostViewRuntimeRegistry::Impl::SendViewUpdates(
     const auto* view = GetViewBySelector(target);
     return view && view->isAvailable && view->interaction.update
         && view->interaction.update->SendUpdates();
-}
-
-bool HostViewRuntimeRegistry::Impl::StartStandaloneView() const
-{
-    if (!m_lease || !m_lease->GetIsActive()
-        || !m_lease->GetIsOwnerThread()) {
-        return false;
-    }
-    const auto* view = GetStandaloneStartView();
-    if (!view) return true;
-    const auto context = view->context;
-    return context && context->Start();
 }
 
 std::shared_ptr<AppTaskExecutor>
@@ -2585,11 +2559,6 @@ bool HostViewRuntimeRegistry::SendViewUpdates(
     const HostViewTarget& target) const
 {
     return m_impl && m_impl->SendViewUpdates(target);
-}
-
-bool HostViewRuntimeRegistry::StartStandaloneView() const
-{
-    return m_impl && m_impl->StartStandaloneView();
 }
 
 std::shared_ptr<AppTaskExecutor>

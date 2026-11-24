@@ -1,6 +1,7 @@
 // 测试用途：验证 Qt 与 VTK OpenGL 窗口的创建、会话接入和基础渲染。
 #include "../VtkTestDiagnostics.h"
 #include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "App/Services/FeatureViewService.h"
 #include "Host/HostFeature.h"
 #include "Host/VtkAppHostSession.h"
@@ -309,7 +310,7 @@ static int Run(int argc, char* argv[])
                 && functions->glGetError() != GL_NO_ERROR) {
             }
         }
-        const bool isStarted = session->Start();
+        const bool isStarted = HostInternal::ActivateSession(*session);
         widget.doneCurrent();
         if (!isStarted) {
             sendExit(false, "Start");

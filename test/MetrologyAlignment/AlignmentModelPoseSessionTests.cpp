@@ -1,6 +1,9 @@
 #include "Host/MetrologyAlignmentHostFeature.h"
+#include "Host/HostFeature.h"
+#include "Data/DataPayloads.h"
 #include "Host/FeatureModelTransformPort.h"
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/FeatureOverlay.h"
@@ -44,11 +47,11 @@ void Run() {
         auto window=vtkSmartPointer<vtkRenderWindow>::New();window->SetOffScreenRendering(1);
         auto interactor=vtkSmartPointer<PoseInteractor>::New();window->SetInteractor(interactor);interactor->SetRenderWindow(window);interactors.push_back(interactor);
         HostRenderViewConfig view;view.id="pose-"+std::to_string(i);view.role=roles[i];view.window.width=128;view.window.height=128;
-        view.window.viewInit.viewMode=modes[i];view.renderWindow=window;view.isEventLoopEnabled=i==0;view.inputMode=HostInputMode::HostInjected;config.renderViews.push_back(view);
+        view.window.viewInit.viewMode=modes[i];view.renderWindow=window;view.inputMode=HostInputMode::HostInjected;config.renderViews.push_back(view);
     }
     VtkAppHostSession session(std::move(config));CHECK(session.BuildSession());
     auto probe=std::make_shared<PoseProbe>();auto feature=std::make_shared<MetrologyAlignmentHostFeature>();
-    CHECK(session.AttachFeature(probe));CHECK(session.AttachFeature(feature));CHECK(session.Start());
+    CHECK(session.AttachFeature(probe));CHECK(session.AttachFeature(feature));CHECK(HostInternal::ActivateSession(session));
     const auto tick=[&]{int id=interactors[0]->timerId;CHECK(id);interactors[0]->InvokeEvent(vtkCommand::TimerEvent,&id);};
     const auto wait=[&](const auto &ready){const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         do{tick();if(ready())return;std::this_thread::sleep_for(std::chrono::milliseconds(1));}while(std::chrono::steady_clock::now()<limit);throw std::runtime_error("pose session timeout");};

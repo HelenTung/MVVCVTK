@@ -1,4 +1,5 @@
 #include "Host/MetrologyReport.h"
+#include "Data/DataPayloads.h"
 #include "MetrologyReportFileInternal.h"
 #include "AlignmentDeviationColors.h"
 #include <filesystem>
@@ -24,8 +25,11 @@ MetrologyReport Fixture() {
     a.initialPoses=std::make_shared<const std::vector<AlignmentMatrix>>(1,alignmentIdentity);
     auto diagnostics=std::make_shared<AlignmentDiagnostics>();diagnostics->status=AlignmentStatus::FullyDetermined;
     diagnostics->isQualityPassed=true;a.diagnostics=diagnostics;
-    a.residuals=std::make_shared<const RecordTablePayload>(DataTypes::recordTable,"test-residuals",
-        std::vector<RecordColumn>{{"value",std::vector<double>{.25}},{"index",std::vector<std::uint64_t>{18446744073709551615ULL}}});
+    MetrologyRecordTable residuals;
+    residuals.type=DataTypes::recordTable;
+    residuals.schemaName="test-residuals";
+    residuals.columns={{"value",std::vector<double>{.25}},{"index",std::vector<std::uint64_t>{18446744073709551615ULL}}};
+    a.residuals=std::make_shared<const MetrologyRecordTable>(std::move(residuals));
     a.wasCurrentAtCapture=false;r.alignments.push_back(a);r.wereInputsCurrentAtCapture=false;
     auto under=a;under.result=Ref(11);under.transform=Ref(12);under.recipeRevision=Ref(13);
     auto underDiagnostics=std::make_shared<AlignmentDiagnostics>();underDiagnostics->status=AlignmentStatus::Underconstrained;

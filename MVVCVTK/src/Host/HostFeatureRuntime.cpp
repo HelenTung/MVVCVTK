@@ -1,4 +1,6 @@
 #include "Host/Internal/HostFeatureRuntime.h"
+#include "Host/HostFeature.h"
+#include "Host/Internal/SdkFeatureAdapterRegistry.h"
 #include "Data/DataManager.h"
 #include "Data/Internal/DataLifetimeAccess.h"
 #include "Host/Internal/FeatureDataPortAccess.h"
@@ -79,6 +81,9 @@ public:
 
     struct FeatureEntry final {
         std::string id;
+        // 公开身份对象属于调用方；alias 共享其所有权，保证 SDK Feature 的
+        // 私有适配器在挂接期间仍然存活。
+        std::shared_ptr<HostFeatureEntry> owner;
         // attached Feature 属于 Session aggregate；只有 Detach/Stop 成功后才释放，
         // 从而保证 Feature 内的 VTK 绑定始终在 owner thread 上确定性清理。
         std::shared_ptr<HostFeature> feature;
@@ -985,8 +990,8 @@ public:
 
     static std::atomic<std::uint64_t> s_nextAttachmentId;
     std::optional<std::vector<HostInternal::FeatureOperationState>> GetOperationStates() const;
-    bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
-    DetachResult DetachFeature(const HostFeature& feature);
+    bool AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature);
+    DetachResult DetachFeature(const HostFeatureEntry& feature);
     bool DetachFeatures();
     void SendFeatureTicks() noexcept;
     class MutationGuard final {
@@ -1076,15 +1081,25 @@ void HostFeatureRuntime::Impl::SendFeatureTicks() noexcept
 }
 
 bool HostFeatureRuntime::Impl::AttachFeature(
-    const std::shared_ptr<HostFeature>& feature)
+    const std::shared_ptr<HostFeatureEntry>& owner)
 {
     if (m_isChanging) return false;
     const MutationGuard mutation(m_isChanging);
     if (!featureBridge
         || m_ports.ownerThread != std::this_thread::get_id()
-        || !feature
+        || !owner
         || !m_ports.input) {
         return false;
+    }
+
+    // 外部 SPI 插件直接公有继承 HostFeature；SDK Feature 的公开对象只继承
+    // HostFeatureEntry，由 .cpp 内私有适配器承接 SPI 端口。
+    std::shared_ptr<HostFeature> feature =
+        std::dynamic_pointer_cast<HostFeature>(owner);
+    if (!feature) {
+        auto* const adapter = HostInternal::GetSdkFeatureAdapter(owner.get());
+        if (!adapter) return false;
+        feature = std::shared_ptr<HostFeature>(owner, adapter);
     }
 
     std::string id;
@@ -1100,6 +1115,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
     for (const auto& entry : features) {
         const auto& current = entry.feature;
         if (entry.id == id
+            || (entry.owner && entry.owner.get() == owner.get())
             || (current && current.get() == feature.get())) {
             return false;
         }
@@ -1193,7 +1209,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
             [](const FeatureEntry& entry, const std::string& value) {
                 return entry.id < value;
             });
-        features.insert(insertAt, FeatureEntry{ id, feature, false, lifetime });
+        features.insert(insertAt, FeatureEntry{ id, owner, feature, false, lifetime });
     }
     catch (...) {
         clearRejectedAttach();
@@ -1203,7 +1219,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
 }
 
 HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
-    const HostFeature& feature)
+    const HostFeatureEntry& feature)
 {
     if (m_isChanging) return DetachResult::Rejected;
     const MutationGuard mutation(m_isChanging);
@@ -1215,8 +1231,7 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         features.begin(),
         features.end(),
         [&feature](const FeatureEntry& current) {
-            const auto& value = current.feature;
-            return value && value.get() == &feature;
+            return current.owner && current.owner.get() == &feature;
         });
     if (entry == features.end()) {
         return DetachResult::Rejected;
@@ -1230,7 +1245,7 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         }
         bool isDetached = false;
         try {
-            isDetached = const_cast<HostFeature&>(feature).DetachHost();
+            isDetached = entry->feature->DetachHost();
         }
         catch (...) {
             isDetached = false;
@@ -1327,9 +1342,9 @@ bool HostFeatureRuntime::StopOwner()
     m_impl->m_ports = {};
     return true;
 }
-bool HostFeatureRuntime::AttachFeature(const std::shared_ptr<HostFeature>& feature)
+bool HostFeatureRuntime::AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature)
 { return m_impl->AttachFeature(feature); }
-HostFeatureRuntime::DetachResult HostFeatureRuntime::DetachFeature(const HostFeature& feature)
+HostFeatureRuntime::DetachResult HostFeatureRuntime::DetachFeature(const HostFeatureEntry& feature)
 { return m_impl->DetachFeature(feature); }
 bool HostFeatureRuntime::DetachFeatures() { return m_impl->DetachFeatures(); }
 void HostFeatureRuntime::SendFeatureTicks() noexcept { m_impl->SendFeatureTicks(); }

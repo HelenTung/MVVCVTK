@@ -1,5 +1,6 @@
 // 测试用途：验证视图状态、直方图、重采样、显示质量、GPU 准入和渲染契约。
 #include "../TestTimer.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "QtHostMethodCases.h"
 
 #include "App/AppState.h"
@@ -3405,7 +3406,7 @@ int GetViewFailCount()
         "linked-view", false, HostRenderViewRole::Composite3D };
     const bool isSceneSessionBuilt = session.BuildSession();
     const bool isSceneSessionStarted =
-        isSceneSessionBuilt && session.Start();
+        isSceneSessionBuilt && HostInternal::ActivateSession(session);
     const auto initialScene = session.GetSceneViewState(stateTarget);
     const auto linkedSceneByRole = session.GetSceneViewState(
         HostViewTarget{

@@ -102,6 +102,7 @@ endfunction()
 
 SetSdkHeaderMap(
     "include/Host/VtkAppHostSession.h|MVVCVTK/API/Host/VtkAppHostSession.h"
+    "include/Host/HostFeatureEntry.h|MVVCVTK/API/Host/HostFeatureEntry.h"
     "include/Interaction/InputBindings.h|MVVCVTK/API/Interaction/InputBindings.h"
     "include/Interaction/InteractionController.h|MVVCVTK/API/Interaction/InteractionController.h"
     "include/Interaction/ViewNavigation.h|MVVCVTK/API/Interaction/ViewNavigation.h"
@@ -416,6 +417,7 @@ set(MVVCVTK_HOST_SOURCES
     src/App/Services/PrimaryDataActivation.cpp
     src/Host/HostCoreServices.cpp
     include/Host/Internal/HostFeatureRuntime.h
+    include/Host/Internal/SdkFeatureAdapterRegistry.h
     src/Host/HostFeatureRuntime.cpp
     include/Host/Internal/HostImageReadRuntime.h
     src/Host/HostImageReadRuntime.cpp
@@ -572,6 +574,7 @@ SetHeaderSurface(
     MVVCVTK_HOST_PUBLIC_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     include/Host/VtkAppHostSession.h
+    include/Host/HostFeatureEntry.h
     include/Interaction/InputBindings.h
     include/Interaction/InteractionController.h
     include/Interaction/ViewNavigation.h
@@ -614,6 +617,7 @@ SetHeaderSurface(
     include/Data/GridGeometryTypes.h
     include/Data/ImageReadTypes.h
     include/Data/RoiTypes.h
+    include/Host/HostFeatureEntry.h
     include/Host/Types/HostViewTypes.h
     include/Interaction/InputBindings.h
     include/Interaction/InteractionController.h
@@ -698,6 +702,7 @@ BuildSourceHeaders(
     include/Data/Internal/VtkPreparedDataView.h
     include/Host/Internal/FeatureDataPortAccess.h
     include/Host/Internal/FeatureDataTransition.h
+    include/Host/Internal/SdkFeatureAdapterRegistry.h
     include/Host/Internal/FeatureOperationState.h
     include/Host/Internal/FeatureRenderResourcePoll.h
     include/Host/Internal/FeatureViewLease.h

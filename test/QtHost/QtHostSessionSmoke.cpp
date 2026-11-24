@@ -697,7 +697,7 @@ bool BuildTickStopTest()
     };
     if (!session.BuildSession() || !session.AttachFeature(feature)) return false;
     // Start 中的第一个 tick 停止会话，不能继续启用输入或访问已释放的帧协调器。
-    return !session.Start() && wasDeferred && session.GetIsStopped()
+    return !HostInternal::ActivateSession(session) && wasDeferred && session.GetIsStopped()
         && feature->detachCount == 1 && session.Stop();
 }
 
@@ -872,7 +872,7 @@ bool BuildSessionInputEndpointTest()
     const auto beforeStart = endpoint->SendInput(key);
     const bool isStartGateClosed = !beforeStart.isSucceeded
         && feature->GetEvents().empty();
-    if (!session.Start()) return false;
+    if (!HostInternal::ActivateSession(session)) return false;
     const auto keyResult = endpoint->SendInput(key);
     const auto keyEventCount = feature->GetEvents().size();
     injectedInteractor->SetEventInformation(1, 2, 0, 0, 'R', 0, "R");
@@ -973,7 +973,7 @@ bool BuildSessionInputEndpointTest()
     auto* rebuiltEndpoint = session.GetInputEndpoint();
     auto stopFeature = std::make_shared<SessionInputFeatureProbe>();
     const bool isStopFeatureAttached = isRebuilt && rebuiltEndpoint
-        && session.AttachFeature(stopFeature) && session.Start();
+        && session.AttachFeature(stopFeature) && HostInternal::ActivateSession(session);
     const auto stopPress = isStopFeatureAttached
         ? rebuiltEndpoint->SendInput(press) : HostInputResult{};
     const bool secondStop = isStopFeatureAttached
@@ -1274,25 +1274,6 @@ bool BuildRenderSourceTest()
     const bool hasViewSetRender =
         setWindow->GetRenderCount() == 1;
 
-    auto startWindow =
-        vtkSmartPointer<RenderProbeWindow>::New();
-    auto startInteractor =
-        vtkSmartPointer<RenderProbeInteractor>::New();
-    startWindow->SetInteractor(startInteractor);
-    startInteractor->SetRenderWindow(startWindow);
-    HostRenderViewConfig startView;
-    startView.id = "context-start-source";
-    startView.role = HostRenderViewRole::Primary3D;
-    startView.isEventLoopEnabled = true;
-    startView.renderWindow = startWindow;
-    HostViewRuntimeRegistry startViews;
-    const bool isStartBuilt = startViews.Build(
-        core, std::vector<HostRenderViewConfig>{ startView });
-    const bool hasStartRender = isStartBuilt
-        && startViews.StartStandaloneView()
-        && startWindow->GetRenderCount() == 0
-        && startInteractor->GetStartCount() == 1;
-
     auto sessionWindow =
         vtkSmartPointer<RenderProbeWindow>::New();
     auto sessionInteractor =
@@ -1309,22 +1290,19 @@ bool BuildRenderSourceTest()
     VtkAppHostSession session(
         std::move(sessionConfig));
     const bool hasSessionStart =
-        session.Start()
+        HostInternal::ActivateSession(session)
         && sessionWindow->GetRenderCount() == 1
         && sessionInteractor->GetStartCount() == 0;
 
     std::cout
         << "DIAG_RENDER_SOURCE: send_all="
         << setWindow->GetRenderCount()
-        << " std_start=" << startWindow->GetRenderCount()
         << " session_start="
         << sessionWindow->GetRenderCount()
         << " interactor_start="
         << sessionInteractor->GetStartCount()
         << '\n';
-    return hasViewSetRender
-        && hasStartRender
-        && hasSessionStart;
+    return hasViewSetRender && hasSessionStart;
 }
 
 bool BuildCompletionRetryTest()
@@ -1343,7 +1321,7 @@ bool BuildCompletionRetryTest()
     HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = view.id;
-    if (!session.BuildSession() || !HostInternal::SetSessionTimer(session, timer) || !session.Start()) return false;
+    if (!session.BuildSession() || !HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) return false;
     std::vector<int> completes;
     const auto send = [&](int id) {
         HostViewSetRequest request;
@@ -1422,7 +1400,7 @@ bool BuildCoordinatedFrameProtocolTest()
     HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "frame-peer";
-    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) return false;
 
     const auto initialScenes = HostInternal::GetFrameScenes(session);
     const bool isAttachOrderStable = tickOrder.size() >= 2
@@ -2608,7 +2586,7 @@ bool BuildDefaultRenderTest()
     timer.targetView = {
         "render-probe", false, HostRenderViewRole::Primary3D
     };
-    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) {
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) {
         return false;
     }
     const std::size_t startedRenderCount =
@@ -2673,7 +2651,7 @@ bool BuildZoomRenderTest()
     timer.targetView = {
         "zoom-probe", false, HostRenderViewRole::TopDownSlice
     };
-    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) {
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) {
         return false;
     }
     const auto* endpoint =
@@ -2790,7 +2768,7 @@ public:
                 && functions->glGetError() != GL_NO_ERROR) {
             }
         }
-        const bool isStarted = isTimerAttached && m_session->Start();
+        const bool isStarted = isTimerAttached && HostInternal::ActivateSession(*m_session);
         m_widget->doneCurrent();
         const bool hasInitialRender =
             m_renderStartCount != renderStartCount;

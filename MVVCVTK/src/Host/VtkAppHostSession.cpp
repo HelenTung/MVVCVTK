@@ -49,6 +49,102 @@
 #include <utility>
 #include <vector>
 
+namespace {
+
+// 会话访问注册表：公开头不再暴露友元；以 owner 地址映射存活实现。
+// 函数内 static 单例避免跨 TU 静态析构顺序问题；移动在单锁内完成切换。
+struct SessionAccessRegistry final {
+    std::mutex mutex;
+    std::map<const VtkAppHostSession*, HostInternal::HostSessionAccess*>
+        entries;
+};
+
+SessionAccessRegistry& GetSessionAccessRegistry() noexcept
+{
+    static SessionAccessRegistry registry;
+    return registry;
+}
+
+void RegisterSessionAccess(
+    const VtkAppHostSession* owner,
+    HostInternal::HostSessionAccess* access) noexcept
+{
+    if (!owner || !access) return;
+    try {
+        auto& registry = GetSessionAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries.insert_or_assign(owner, access);
+    }
+    catch (...) {
+    }
+}
+
+// 单锁切换：remove（移动赋值旧 this）→ from（moved-from owner）→ to。
+void MoveSessionAccess(
+    const VtkAppHostSession* from,
+    const VtkAppHostSession* to,
+    HostInternal::HostSessionAccess* access,
+    const VtkAppHostSession* remove) noexcept
+{
+    try {
+        auto& registry = GetSessionAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        if (remove) registry.entries.erase(remove);
+        if (from) registry.entries.erase(from);
+        if (to && access) registry.entries.insert_or_assign(to, access);
+    }
+    catch (...) {
+    }
+}
+
+void UnregisterSessionAccess(const VtkAppHostSession* owner) noexcept
+{
+    if (!owner) return;
+    try {
+        auto& registry = GetSessionAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries.erase(owner);
+    }
+    catch (...) {
+    }
+}
+
+HostInternal::HostSessionAccess* FindSessionAccess(
+    const VtkAppHostSession* owner) noexcept
+{
+    if (!owner) return nullptr;
+    try {
+        auto& registry = GetSessionAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto found = registry.entries.find(owner);
+        return found == registry.entries.end() ? nullptr : found->second;
+    }
+    catch (...) {
+        return nullptr;
+    }
+}
+
+std::size_t GetSessionAccessCount() noexcept
+{
+    try {
+        auto& registry = GetSessionAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        return registry.entries.size();
+    }
+    catch (...) {
+        return 0;
+    }
+}
+
+// 全局停止回收器属于私有 Impl 的静态成员；公开访问头通过函数指针桥接，
+// 不向公开头暴露实现类型，也不保留友元。
+using DrainPendingStopsFn = bool (*)() noexcept;
+using PendingSessionStopCountFn = std::size_t (*)() noexcept;
+std::atomic<DrainPendingStopsFn> g_drainPendingStops{nullptr};
+std::atomic<PendingSessionStopCountFn> g_pendingSessionStopCount{nullptr};
+
+} // namespace
+
 bool RoiService::ReleaseTransientScopes(AbstractDataManager& data,
     std::vector<DataEntityId>& releasingScopes)
 {
@@ -222,6 +318,10 @@ public:
         , ownerCompleteState(
             std::make_shared<OwnerCompleteState>())
     {
+        g_drainPendingStops.store(
+            &Impl::DrainPendingStops, std::memory_order_relaxed);
+        g_pendingSessionStopCount.store(
+            &Impl::GetPendingSessionStopCount, std::memory_order_relaxed);
     }
 
     ~Impl();
@@ -232,7 +332,11 @@ public:
     HostInternal::RenderResult RenderFrame(const HostInternal::RenderRequest& request) override;
     bool DispatchRequest(
         HostRequest&& request,
-        HostCompleteCallback onComplete);
+        HostCompleteCallback onComplete,
+        DataRevisionRef* publishedRevision = nullptr);
+    bool ImportMesh(
+        HostMeshImportRequest request,
+        DataRevisionRef& publishedRevision);
     HostAdmission SendRequest(
         HostRequest&& request,
         HostResultCallback onComplete);
@@ -271,9 +375,10 @@ public:
         ImageReadRequest request,
         ImageReadCallback onComplete);
     bool SetSessionTimer(const HostInternal::TimerConfig& timerConfig) override;
-    bool RunNativeFrame(bool viewTimer, bool starting);
-    bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
-    bool DetachFeature(const HostFeature& feature);
+    bool ActivateSession() override;
+    bool RunNativeFrame(bool viewTimer);
+    bool AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature);
+    bool DetachFeature(const HostFeatureEntry& feature);
     bool Stop() noexcept;
     static void SendStopRetry(std::weak_ptr<OwnerCompleteState> weak,
         const std::function<bool(std::function<void()>)>& dispatch, Impl* owner) noexcept;
@@ -306,7 +411,6 @@ public:
     std::thread::id ownerThread;
     std::uint64_t nextSessionGeneration = 1;
     bool isBuilt = false;
-    bool isStarted = false;
     bool isFrameExecuting = false;
     std::unique_ptr<Impl>* nativeFrameRetirement = nullptr;
     bool isRendering = false;
@@ -463,7 +567,6 @@ bool VtkAppHostSession::Impl::BuildSession()
         stoppedSharedUploads.clear();
         core = {};
         isBuilt = false;
-        isStarted = false;
         ownerThread = {};
         stopControl.SetState(HostInternal::StopState::Stopped);
         return true;
@@ -632,15 +735,102 @@ bool VtkAppHostSession::Impl::BuildSession()
     }
 }
 
+bool VtkAppHostSession::Impl::ImportMesh(
+    HostMeshImportRequest request, DataRevisionRef& publishedRevision)
+{
+    // 同步校验：几何形状、索引范围与属性长度都在发布前拒绝。
+    if (request.vertices.empty() || request.vertices.size() % 3 != 0
+        || request.triangles.size() % 3 != 0
+        || request.coordinateFrame.empty()) return false;
+    const auto pointCount = request.vertices.size() / 3;
+    const auto faceCount = request.triangles.size() / 3;
+    for (const auto index : request.triangles) {
+        if (index >= pointCount) return false;
+    }
+    const auto getAttributesValid = [](const auto& attributes,
+                                       const std::size_t rowCount) {
+        std::vector<std::string> names;
+        names.reserve(attributes.size());
+        for (const auto& attribute : attributes) {
+            if (attribute.name.empty() || attribute.componentCount == 0
+                || rowCount > std::numeric_limits<std::size_t>::max()
+                    / attribute.componentCount
+                || attribute.values.size()
+                    != rowCount * attribute.componentCount
+                || std::find(names.begin(), names.end(), attribute.name)
+                    != names.end()) {
+                return false;
+            }
+            names.push_back(attribute.name);
+        }
+        return true;
+    };
+    if (!getAttributesValid(request.pointAttributes, pointCount)
+        || !getAttributesValid(request.cellAttributes, faceCount)) {
+        return false;
+    }
+    const auto data = core.sharedDataMgr;
+    if (!data) return false;
+
+    const auto getMeshAttributes = [](const auto& attributes) {
+        std::vector<MeshAttribute> output;
+        output.reserve(attributes.size());
+        for (const auto& attribute : attributes) {
+            MeshAttribute value;
+            value.name = attribute.name;
+            value.componentCount = attribute.componentCount;
+            value.activeRoles = attribute.activeRoles;
+            value.values = MeshAttributeValues(attribute.values);
+            output.push_back(std::move(value));
+        }
+        return output;
+    };
+    auto payload = std::make_shared<const SurfaceMeshPayload>(
+        DataArray<double>(std::move(request.vertices)),
+        DataArray<std::uint64_t>(std::move(request.triangles)),
+        getMeshAttributes(request.pointAttributes),
+        std::move(request.coordinateFrame),
+        getMeshAttributes(request.cellAttributes));
+    if (!payload->GetValid()) return false;
+
+    DataProvenance provenance;
+    provenance.producerId = request.datasetId.value_or("host-mesh-import");
+    provenance.operationId = request.sourceUri.value_or("mesh-import");
+    provenance.algorithmVersion = "1";
+    provenance.canonicalParameters = request.digest.value_or("");
+    DataTransaction transaction;
+    transaction.outputs.push_back({ data->CreateDataEntityId(), 0,
+        DataTypes::surfaceMesh, {}, payload, std::move(provenance) });
+    const auto result = data->SetDataCommit(std::move(transaction));
+    if (result.status == DataCommitStatus::Rejected
+        || result.published.empty()) {
+        return false;
+    }
+    publishedRevision = result.published.front()->self;
+    return true;
+}
+
 bool VtkAppHostSession::Impl::DispatchRequest(
     HostRequest&& request,
-    HostCompleteCallback onComplete)
+    HostCompleteCallback onComplete,
+    DataRevisionRef* publishedRevision)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     if (!BuildSession() || isRendering
         || ownerThread != std::this_thread::get_id()
         || !commandRouter) {
         return false;
+    }
+    // 公开网格导入直接写入同一数据管理器；失败按同步拒绝处理。
+    if (auto* value = dynamic_cast<HostMeshImportRequest*>(&request)) {
+        DataRevisionRef revision;
+        if (!ImportMesh(std::move(*value), revision)) return false;
+        if (publishedRevision) *publishedRevision = revision;
+        if (onComplete) {
+            try { onComplete(true); }
+            catch (...) {}
+        }
+        return true;
     }
 
     HostCompleteCallback renderedComplete;
@@ -703,7 +893,9 @@ HostAdmission VtkAppHostSession::Impl::SendRequest(
     };
     auto completion = std::make_shared<Completion>();
     completion->callback = std::move(onComplete);
-    const HostCompleteCallback sendComplete = [completion](bool succeeded) {
+    // 发布型请求（网格导入）在同步分发阶段写入正式修订；完成回调可能排队。
+    auto publishedRevision = std::make_shared<DataRevisionRef>();
+    const HostCompleteCallback sendComplete = [completion, publishedRevision](bool succeeded) {
         HostResultCallback callback;
         {
             const std::lock_guard<std::mutex> guard(completion->mutex);
@@ -717,16 +909,22 @@ HostAdmission VtkAppHostSession::Impl::SendRequest(
             callback = std::move(completion->callback);
         }
         if (callback) {
-            try { callback({ succeeded, succeeded ? HostErrorCode::None
-                : HostErrorCode::OperationFailed, succeeded ? std::string{}
-                : "The accepted host operation failed." }); }
+            HostResult result;
+            result.isSucceeded = succeeded;
+            result.errorCode = succeeded ? HostErrorCode::None
+                : HostErrorCode::OperationFailed;
+            result.message = succeeded ? std::string{}
+                : "The accepted host operation failed.";
+            result.dataRevision = *publishedRevision;
+            try { callback(std::move(result)); }
             catch (...) {}
         }
     };
     bool accepted = false;
     try {
         accepted = DispatchRequest(std::move(request),
-            completion->callback ? sendComplete : HostCompleteCallback{});
+            completion->callback ? sendComplete : HostCompleteCallback{},
+            publishedRevision.get());
     }
     catch (...) {
         const std::lock_guard<std::mutex> guard(completion->mutex);
@@ -1110,65 +1308,77 @@ void VtkAppHostSession::Impl::SendOwnerCompletions(const bool isStopping) noexce
 
 void VtkAppHostSession::Impl::OnViewTimer()
 {
-    (void)RunNativeFrame(true, false);
+    (void)RunNativeFrame(true);
 }
 
 void VtkAppHostSession::Impl::OnHostTimer()
 {
-    (void)RunNativeFrame(false, false);
+    (void)RunNativeFrame(false);
 }
 
-bool VtkAppHostSession::Impl::RunNativeFrame(bool viewTimer, bool starting)
+bool VtkAppHostSession::Impl::RunNativeFrame(bool viewTimer)
 {
     struct Retirement {
         std::unique_ptr<Impl> owner;
         ~Retirement() { (void)Impl::SendOwnerStop(owner); }
     } retirement;
-    {
-        const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-        if (config.driveMode == HostDriveMode::HostDriven || ownerThread != std::this_thread::get_id()
-            || !frameCoordinator || !GetIsReady() || isFrameExecuting
-            || (viewTimer && !timerTargets.empty()) || (starting && isStarted)) return false;
-        const auto frames = frameCoordinator;
-        const auto enclosingRetirement = nativeFrameRetirement;
-        if (!enclosingRetirement) nativeFrameRetirement = &retirement.owner;
-        isFrameExecuting = true;
-        bool ready = false;
-        try {
-            const auto status = frames->FlushOnOwnerTick(true);
-            if (starting && status == HostFrameCoordinator::FlushStatus::Completed
-                && frameCoordinator == frames && GetIsReady()) {
-                ready = renderViews.SetInputsEnabled(true) && GetIsReady();
-                if (!ready && GetIsReady()) (void)renderViews.SetInputsEnabled(false);
-            }
-        } catch (...) {}
-        isFrameExecuting = false;
-        nativeFrameRetirement = enclosingRetirement;
-        if (retirement.owner) return false;
-        if (stopControl.GetState() == HostInternal::StopState::StopRequested
-            || (enclosingRetirement && *enclosingRetirement)) {
-            (void)Stop();
-            return false;
-        }
-        if (!ready) return false;
-        isStarted = true;
-        nativeFrameRetirement = &retirement.owner;
+    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+    if (config.driveMode == HostDriveMode::HostDriven || ownerThread != std::this_thread::get_id()
+        || !frameCoordinator || !GetIsReady() || isFrameExecuting
+        || (viewTimer && !timerTargets.empty())) return false;
+    const auto frames = frameCoordinator;
+    const auto enclosingRetirement = nativeFrameRetirement;
+    if (!enclosingRetirement) nativeFrameRetirement = &retirement.owner;
+    isFrameExecuting = true;
+    bool ready = false;
+    try {
+        ready = frames->FlushOnOwnerTick(true)
+            == HostFrameCoordinator::FlushStatus::Completed;
+    } catch (...) {}
+    isFrameExecuting = false;
+    nativeFrameRetirement = enclosingRetirement;
+    if (retirement.owner) return false;
+    if (stopControl.GetState() == HostInternal::StopState::StopRequested
+        || (enclosingRetirement && *enclosingRetirement)) {
+        (void)Stop();
+        return false;
     }
-    // A native window owns its event loop. Do not hold the session lock while it
-    // dispatches timers or user code.
-    bool started = false;
-    try { started = renderViews.StartStandaloneView(); }
-    catch (...) {}
-    {
-        const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
-        if (!started && GetIsReady()) {
-            try { (void)renderViews.SetInputsEnabled(false); }
-            catch (...) {}
-            isStarted = false;
+    return ready;
+}
+
+bool VtkAppHostSession::Impl::ActivateSession()
+{
+    struct Retirement {
+        std::unique_ptr<Impl> owner;
+        ~Retirement() { (void)Impl::SendOwnerStop(owner); }
+    } retirement;
+    const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
+    if (config.driveMode != HostDriveMode::Native
+        || ownerThread != std::this_thread::get_id()
+        || !frameCoordinator || !GetIsReady() || isFrameExecuting) return false;
+    const auto frames = frameCoordinator;
+    const auto enclosingRetirement = nativeFrameRetirement;
+    if (!enclosingRetirement) nativeFrameRetirement = &retirement.owner;
+    isFrameExecuting = true;
+    bool ready = false;
+    try {
+        const auto status = frames->FlushOnOwnerTick(true);
+        if (status == HostFrameCoordinator::FlushStatus::Completed
+            && frameCoordinator == frames && GetIsReady()) {
+            ready = renderViews.SetInputsEnabled(true) && GetIsReady();
+            if (!ready && GetIsReady()) (void)renderViews.SetInputsEnabled(false);
         }
-        nativeFrameRetirement = nullptr;
+    } catch (...) {}
+    SendPendingFrameWork();
+    isFrameExecuting = false;
+    nativeFrameRetirement = enclosingRetirement;
+    if (retirement.owner) return false;
+    if (stopControl.GetState() == HostInternal::StopState::StopRequested
+        || (enclosingRetirement && *enclosingRetirement)) {
+        (void)Stop();
+        return false;
     }
-    return started && !retirement.owner;
+    return ready;
 }
 
 void VtkAppHostSession::Impl::SendImageReadComplete(const bool isStopping) noexcept
@@ -1178,7 +1388,7 @@ void VtkAppHostSession::Impl::SendImageReadComplete(const bool isStopping) noexc
     if (runtime) runtime->SendComplete(isStopping);
 }
 
-bool VtkAppHostSession::Impl::AttachFeature(const std::shared_ptr<HostFeature>& feature)
+bool VtkAppHostSession::Impl::AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     const bool canChange = !isFrameExecuting || config.driveMode==HostDriveMode::Native;
@@ -1186,7 +1396,7 @@ bool VtkAppHostSession::Impl::AttachFeature(const std::shared_ptr<HostFeature>& 
         && featureRuntime.AttachFeature(feature);
 }
 
-bool VtkAppHostSession::Impl::DetachFeature(const HostFeature& feature)
+bool VtkAppHostSession::Impl::DetachFeature(const HostFeatureEntry& feature)
 {
     const std::lock_guard<std::recursive_mutex> lock(m_sessionMutex);
     // Native frame callbacks have always supported unsubscribing observers
@@ -1355,7 +1565,6 @@ bool VtkAppHostSession::Impl::Stop() noexcept
         imageReadRuntime.reset();
         core = {};
         isBuilt = false;
-        isStarted = false;
         ownerThread = {};
         stopControl.SetState(HostInternal::StopState::Stopped);
         return true;
@@ -1581,36 +1790,52 @@ bool VtkAppHostSession::Impl::SendOwnerStop(
 VtkAppHostSession::VtkAppHostSession(HostSessionConfig config)
     : m_impl(std::make_unique<Impl>(std::move(config)))
 {
+    RegisterSessionAccess(this, static_cast<HostInternal::HostSessionAccess*>(m_impl.get()));
 }
 
 VtkAppHostSession::~VtkAppHostSession()
 {
+    // 先移除公开 owner 地址索引，再停止/转移实现，避免析构期间残留悬垂映射。
+    UnregisterSessionAccess(this);
     (void)Impl::SendOwnerStop(m_impl);
 }
 VtkAppHostSession::VtkAppHostSession(
     VtkAppHostSession&& other) noexcept
     : m_impl(std::move(other.m_impl))
 {
+    MoveSessionAccess(&other, this,
+        static_cast<HostInternal::HostSessionAccess*>(m_impl.get()), nullptr);
 }
 VtkAppHostSession& VtkAppHostSession::operator=(
     VtkAppHostSession&& other) noexcept
 {
     if (this == &other) return *this;
-    (void)Impl::SendOwnerStop(m_impl);
+    // 先摘除索引并移出旧实现，旧实现停止回调期间不会经 this 拿到垂死对象。
+    auto oldImpl = std::move(m_impl);
+    UnregisterSessionAccess(this);
+    (void)Impl::SendOwnerStop(oldImpl);
     m_impl = std::move(other.m_impl);
+    // 同一把锁内清 moved-from 并登记新映射，消除短暂空窗。
+    MoveSessionAccess(&other, this,
+        static_cast<HostInternal::HostSessionAccess*>(m_impl.get()), nullptr);
     return *this;
 }
 
 HostInternal::HostSessionAccess* HostInternal::HostSessionAccess::Get(
     VtkAppHostSession& session) noexcept
 {
-    return session.m_impl.get();
+    return FindSessionAccess(&session);
 }
 
 const HostInternal::HostSessionAccess* HostInternal::HostSessionAccess::Get(
     const VtkAppHostSession& session) noexcept
 {
-    return session.m_impl.get();
+    return FindSessionAccess(&session);
+}
+
+std::size_t HostInternal::HostSessionAccess::GetSessionAccessRegistrySize() noexcept
+{
+    return GetSessionAccessCount();
 }
 
 HostInternal::HostSessionAccess* HostInternal::GetHostSessionAccess(
@@ -1636,20 +1861,54 @@ std::shared_ptr<InteractionController> VtkAppHostSession::GetInteractionControll
 }
 
 bool VtkAppHostSession::AttachFeature(
-    const std::shared_ptr<HostFeature>& feature)
+    const std::shared_ptr<HostFeatureEntry>& feature)
 {
     return m_impl && m_impl->AttachFeature(feature);
 }
 
 bool VtkAppHostSession::DetachFeature(
-    const HostFeature& feature)
+    const HostFeatureEntry& feature)
 {
     return m_impl && m_impl->DetachFeature(feature);
 }
 
-bool VtkAppHostSession::Start()
+HostWaitStatus VtkAppHostSession::WaitUntil(
+    const std::function<bool()>& isDone,
+    const HostWaitParams& params)
 {
-    return m_impl && BuildSession() && m_impl->RunNativeFrame(false, true);
+    if (!m_impl || !isDone) return HostWaitStatus::NotReady;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(m_impl->m_sessionMutex);
+        if (!m_impl->BuildSession()
+            || m_impl->ownerThread != std::this_thread::get_id()) {
+            return HostWaitStatus::NotReady;
+        }
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto poll = params.pollInterval > std::chrono::milliseconds::zero()
+        ? params.pollInterval : std::chrono::milliseconds(1);
+    for (;;) {
+        (void)SendUpdates();
+        bool isComplete = false;
+        try { isComplete = isDone(); }
+        catch (...) { return HostWaitStatus::NotReady; }
+        if (isComplete) return HostWaitStatus::Completed;
+        if (GetIsStopped()) return HostWaitStatus::NotReady;
+        bool isCancelled = false;
+        if (params.getCancelled) {
+            try { isCancelled = params.getCancelled(); }
+            catch (...) { isCancelled = true; }
+        }
+        if (isCancelled) return HostWaitStatus::Cancelled;
+        if (params.timeout <= std::chrono::milliseconds::zero()) {
+            return HostWaitStatus::Timeout;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+        if (elapsed >= params.timeout) return HostWaitStatus::Timeout;
+        const auto remaining = params.timeout - elapsed;
+        std::this_thread::sleep_for(std::min(poll, remaining));
+    }
 }
 
 HostAdmission VtkAppHostSession::SendRequest(
@@ -1733,12 +1992,14 @@ bool VtkAppHostSession::GetIsStopped() const noexcept
 
 bool HostInternal::HostSessionAccess::DrainPendingStops() noexcept
 {
-    return VtkAppHostSession::Impl::DrainPendingStops();
+    const auto drain = g_drainPendingStops.load(std::memory_order_acquire);
+    return drain ? drain() : true;
 }
 
 std::size_t HostInternal::HostSessionAccess::GetPendingSessionStopCount() noexcept
 {
-    return VtkAppHostSession::Impl::GetPendingSessionStopCount();
+    const auto count = g_pendingSessionStopCount.load(std::memory_order_acquire);
+    return count ? count() : 0;
 }
 
 std::optional<HostRenderViewState>
@@ -2063,6 +2324,13 @@ UpdateResult UpdateFrame(VtkAppHostSession& session)
 {
     if (auto* access = GetHostSessionAccess(session)) return access->UpdateFrame();
     return {UpdateStatus::Stopped};
+}
+
+bool ActivateSession(VtkAppHostSession& session)
+{
+    if (!session.BuildSession()) return false;
+    auto* access = GetHostSessionAccess(session);
+    return access && access->ActivateSession();
 }
 
 RenderResult RenderFrame(VtkAppHostSession& session, const RenderRequest& request)

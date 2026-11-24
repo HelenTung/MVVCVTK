@@ -12,6 +12,7 @@
 #include "Data/DataPayloads.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/SdkFeatureAdapterRegistry.h"
 #include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Services/GapAnalysisService.h"
 
@@ -72,14 +73,30 @@ GapHostResult BuildHostResult(
 
 } // namespace
 
-class GapHostFeature::Impl final : public FeatureInternal::OperationStateProvider {
+class GapHostFeature::Impl final : public FeatureInternal::OperationStateProvider
+    , public HostFeature {
 public:
     ~Impl()
     {
+        HostInternal::UnregisterSdkFeatureAdapter(m_entryOwner);
         if (m_registeredFeature && m_attachmentId != 0) {
             FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
         }
     }
+    // SDK 适配器登记：只做一次，先于任何宿主挂接。
+    bool RegisterOwner(GapHostFeature& owner)
+    {
+        m_entryOwner = &owner;
+        return HostInternal::RegisterSdkFeatureAdapter(&owner, this);
+    }
+    std::string_view GetFeatureId() const noexcept override;
+    FeatureDataContract GetDataContract() const override;
+    bool AttachHost(const HostFeatureContext& context) override;
+    bool DetachHost() override;
+    bool OnHostTick() override;
+    bool AttachHostCore(GapHostFeature& owner,const HostFeatureContext& context);
+    bool DetachHostCore();
+    bool OnHostTickCore();
     struct CompleteItem final {
         std::mutex mutex;
         GapHostCallback onComplete;
@@ -105,14 +122,9 @@ public:
     {
     }
 
-    bool AttachHost(
-        GapHostFeature& owner,
-        const HostFeatureContext& context);
-    bool DetachHost();
     // Fresh-attach failure rollback: clears attach-side state without host view
     // callbacks or completion delivery; the caller owns the provider reservation.
     void RollbackFreshAttach() noexcept;
-    bool OnHostTick();
     GapAdmission SendRequest(
         GapHostRequest request,
         GapHostCallback onComplete);
@@ -151,6 +163,9 @@ public:
     }
     const HostFeature* m_registeredFeature = nullptr;
     std::uint64_t m_attachmentId = 0;
+    // 公开 entry 恒等指针；不随 Detach 清空，供适配器注销与保活使用。
+    // 构造期不能取 weak_from_this()（shared_ptr 尚未建立），保活在每次调用内取。
+    GapHostFeature* m_entryOwner = nullptr;
     bool GetIsAttached() const noexcept { return m_isAttached; }
 
     static constexpr std::string_view FeatureId =
@@ -557,7 +572,7 @@ GapHostFeature::Impl::GetViewCandidate(
     return candidate;
 }
 
-bool GapHostFeature::Impl::AttachHost(
+bool GapHostFeature::Impl::AttachHostCore(
     GapHostFeature& owner,
     const HostFeatureContext& context)
 {
@@ -653,7 +668,7 @@ bool GapHostFeature::Impl::AttachHost(
     return true;
 }
 
-bool GapHostFeature::Impl::DetachHost()
+bool GapHostFeature::Impl::DetachHostCore()
 {
     if (!m_isAttached) {
         return true;
@@ -689,7 +704,7 @@ bool GapHostFeature::Impl::DetachHost()
     return true;
 }
 
-bool GapHostFeature::Impl::OnHostTick()
+bool GapHostFeature::Impl::OnHostTickCore()
 {
     if (!m_isAttached
         || !m_service
@@ -1504,6 +1519,7 @@ GapHostFeature::GapHostFeature(GapHostConfig config)
     : m_impl(std::make_unique<Impl>(
         std::move(config)))
 {
+    if (!m_impl->RegisterOwner(*this)) throw std::bad_alloc();
     diagnosticsReader.store([](const GapHostFeature& feature) { return feature.m_impl->GetDiagnostics(); },
         std::memory_order_relaxed);
 }
@@ -1520,7 +1536,12 @@ std::string_view GapHostFeature::GetFeatureId() const noexcept
     return Impl::FeatureId;
 }
 
-FeatureDataContract GapHostFeature::GetDataContract() const
+std::string_view GapHostFeature::Impl::GetFeatureId() const noexcept
+{
+    return FeatureId;
+}
+
+FeatureDataContract GapHostFeature::Impl::GetDataContract() const
 {
     return FeatureDataContract{
         { DataInputSpec{
@@ -1545,11 +1566,12 @@ FeatureDataContract GapHostFeature::GetDataContract() const
         } };
 }
 
-bool GapHostFeature::AttachHost(
+bool GapHostFeature::Impl::AttachHost(
     const HostFeatureContext& context)
 {
-    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
-    if (!m_impl) return false;
+    [[maybe_unused]] const auto keepAlive = m_entryOwner
+        ? m_entryOwner->weak_from_this().lock()
+        : std::shared_ptr<GapHostFeature>{};
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
     // B5 attach transaction: zero id is rejected before any attach-side effect.
     if (attachmentId == 0) {
@@ -1559,11 +1581,11 @@ bool GapHostFeature::AttachHost(
     // An active mount owns the provider/input/business state. Only the same
     // attachment may follow the reentry contract; a different ID is rejected
     // before reserving B or rolling back A.
-    if (m_impl->GetIsAttached()
-        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
-        if (m_impl->m_registeredFeature == this
-            && m_impl->m_attachmentId == attachmentId) {
-            return m_impl->AttachHost(*this, context);
+    if (GetIsAttached()
+        || (m_registeredFeature == this && m_attachmentId != 0)) {
+        if (m_registeredFeature == this
+            && m_attachmentId == attachmentId) {
+            return m_entryOwner && AttachHostCore(*m_entryOwner, context);
         }
         return false;
     }
@@ -1579,49 +1601,52 @@ bool GapHostFeature::AttachHost(
             FeatureInternal::UnregisterOperationStateProvider(feature, id);
         }
     } reservation{this, attachmentId};
-    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, this)) {
         std::cerr << "[GapAnalysis] Attach rejected: operation-state provider registration failed.\n";
         return false;
     }
     reservation.hasProvider = true;
     bool isAttached = false;
     try {
-        isAttached = m_impl->AttachHost(*this, context);
+        isAttached = m_entryOwner && AttachHostCore(*m_entryOwner, context);
     }
     catch (...) {
         std::cerr << "[GapAnalysis] Attach rejected: exception during fresh attach; rolled back.\n";
         isAttached = false;
     }
     if (!isAttached) {
-        m_impl->RollbackFreshAttach();
+        RollbackFreshAttach();
         return false;
     }
-    m_impl->m_registeredFeature = this;
-    m_impl->m_attachmentId = attachmentId;
+    m_registeredFeature = this;
+    m_attachmentId = attachmentId;
     reservation.committed = true;
     return true;
 }
 
-bool GapHostFeature::DetachHost()
+bool GapHostFeature::Impl::DetachHost()
 {
-    const auto keepAlive=weak_from_this().lock();
-    if (!m_impl) return true;
-    const bool result = m_impl->DetachHost();
+    [[maybe_unused]] const auto keepAlive = m_entryOwner
+        ? m_entryOwner->weak_from_this().lock()
+        : std::shared_ptr<GapHostFeature>{};
+    const bool result = DetachHostCore();
     if (result) {
-        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+        if (m_registeredFeature && m_attachmentId != 0) {
             FeatureInternal::UnregisterOperationStateProvider(
-                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+                m_registeredFeature, m_attachmentId);
         }
-        m_impl->m_registeredFeature = nullptr;
-        m_impl->m_attachmentId = 0;
+        m_registeredFeature = nullptr;
+        m_attachmentId = 0;
     }
     return result;
 }
 
-bool GapHostFeature::OnHostTick()
+bool GapHostFeature::Impl::OnHostTick()
 {
-    const auto keepAlive=weak_from_this().lock();
-    return m_impl && m_impl->OnHostTick();
+    [[maybe_unused]] const auto keepAlive = m_entryOwner
+        ? m_entryOwner->weak_from_this().lock()
+        : std::shared_ptr<GapHostFeature>{};
+    return OnHostTickCore();
 }
 
 GapAdmission GapHostFeature::SendRequest(

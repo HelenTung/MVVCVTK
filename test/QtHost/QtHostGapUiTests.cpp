@@ -2,6 +2,7 @@
 // 与取消终态记录映射；全部断言走页面/模块的实际提交链，不放宽既有探针。
 #include "../TestDataPort.h"
 #include "../TestTimer.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "../VtkTestDiagnostics.h"
 
 #include "App/PrototypePages.h"
@@ -231,7 +232,7 @@ public:
         timer.isTimerEnabled = true;
         timer.targetView.viewId = "primary-3d";
         Require(HostInternal::SetSessionTimer(*m_session, timer), "session timer attaches");
-        Require(m_session->Start(), "session starts");
+        Require(HostInternal::ActivateSession(*m_session), "session starts");
         Pump(50);
     }
     ~Fixture()

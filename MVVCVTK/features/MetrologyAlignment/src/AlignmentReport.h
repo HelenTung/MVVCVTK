@@ -1,5 +1,6 @@
 #pragma once
 #include "Host/MetrologyReport.h"
+#include "Data/DataTransactionTypes.h"
 
 namespace AlignmentReport {
 struct CurrentDisplay final {

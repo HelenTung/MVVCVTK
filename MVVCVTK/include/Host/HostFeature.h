@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Data/ImageReadTypes.h"
+#include "Host/HostFeatureEntry.h"
 #include "Host/TrustedDataPort.h"
 #include "Host/Types/HostViewTypes.h"
+#include "Interaction/InputBindings.h"
 #include "Interaction/InteractionTypes.h"
 #include "Interaction/InteractionController.h"
 #include "Render/Contracts/RenderEffect.h"
@@ -30,15 +32,6 @@ struct HostInputView final {
     HostFeatureView view;
     vtkRenderer* renderer = nullptr;
     vtkRenderWindowInteractor* interactor = nullptr;
-};
-
-// 所有 Feature 共用一份输入基元；具体 Feature 的按键集合留在各自模块。
-struct HostKeyChord {
-    char keyCode = 0;
-    std::string keySym;
-    bool isCtrlDown = false;
-    bool isAltDown = false;
-    bool isShiftDown = false;
 };
 
 struct HostInputBinding final {
@@ -159,11 +152,12 @@ struct HostFeatureContext final {
     std::shared_ptr<FeatureHostControl> host;
 };
 
-class HostFeature {
+// SPI 扩展基类：恒等身份来自公开 HostFeatureEntry，上下文/数据契约/渲染端口
+// 仍是可信 Feature 扩展契约；外部插件可直接继承本类。
+class HostFeature : public HostFeatureEntry {
 public:
-    virtual ~HostFeature() noexcept = default;
+    ~HostFeature() noexcept override = default;
 
-    virtual std::string_view GetFeatureId() const noexcept = 0;
     // 纯控制/展示 Feature 可以没有数据契约；产生或消费正式数据的 Feature 显式覆盖。
     virtual FeatureDataContract GetDataContract() const { return {}; }
     // 只投影实际执行事实；不得 tick、发布数据、执行回调或修改 VTK。

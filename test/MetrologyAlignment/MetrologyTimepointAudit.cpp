@@ -8,6 +8,7 @@
 #include "../TestDataPort.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "MetrologyHostDiagnostics.h"
 #include <vtkImageData.h>
 #include <vtkMatrix3x3.h>
@@ -175,10 +176,16 @@ DataRevisionRef Load(TestDataPort &data,const Scan &scan,std::size_t inputLimit)
         DataProvenance{"timepoint-audit","native-raw-roi","1",provenance.str()}});
     Require(data.SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded,"ROI publication failed."); return ref;
 }
+inline bool TickFeature(MetrologyAlignmentHostFeature &feature) {
+    return HostTestSupport::Tick(feature);
+}
+template<class Feature> bool TickFeature(Feature &feature) {
+    return feature.OnHostTick();
+}
 template<class Feature,class Completion> void Wait(Feature &feature,const std::shared_ptr<Completion> &completion,std::size_t milliseconds) {
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(milliseconds);
     while (!completion->done && std::chrono::steady_clock::now()<deadline) {
-        Require(feature.OnHostTick(),"Owner tick failed."); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(TickFeature(feature),"Owner tick failed."); std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(completion->done,"Audit operation deadline exceeded.");
 }
@@ -737,7 +744,7 @@ int wmain(int argc,wchar_t **argv) {
         SurfaceDeterminationHostFeature surfaceFeature(surfaceConfig); Require(surfaceFeature.AttachHost(context),"Surface attach failed.");
         AlignmentConfig alignmentConfig;   alignmentConfig.isOverlayVisible=false;
         auto inspectionViews=std::make_shared<InspectionViews>();auto alignmentContext=context;alignmentContext.views=inspectionViews;
-        MetrologyAlignmentHostFeature alignmentFeature(alignmentConfig); Require(alignmentFeature.AttachHost(alignmentContext),"Metrology attach failed.");
+        MetrologyAlignmentHostFeature alignmentFeature(alignmentConfig); Require(HostTestSupport::Attach(alignmentFeature,alignmentContext),"Metrology attach failed.");
         std::vector<Surface> surfaces;
         for (std::size_t i=0;i<manifest.scans.size();++i) { if (i) out<<','; surfaces.push_back(Determine(*data,surfaceFeature,manifest.scans[i],manifest,out,folder)); }
         out<<"],\"arrayAlignment\":";
@@ -749,7 +756,7 @@ int wmain(int argc,wchar_t **argv) {
             const auto memory=ReadMemory();out<<",\"pipelineChecksPassed\":"<<(controlPassed ? "true" : "false")
                 <<",\"processPeakWorkingSetBytes\":"<<memory.peak<<",\"processPeakCommitBytes\":"<<memory.peakCommit<<"}\n";
             out.close();Require(bool(out),"Observation report write failed.");
-            Require(alignmentFeature.DetachHost() && surfaceFeature.DetachHost(),"Audit feature detach failed.");
+            Require(HostTestSupport::Detach(alignmentFeature) && surfaceFeature.DetachHost(),"Audit feature detach failed.");
             std::cout<<"OBSERVATIONS "<<(folder/"observations.json").u8string()<<'\n';return controlPassed ? 0 : 2;
         }
         std::vector<DataRevisionRef> reports;
@@ -765,7 +772,7 @@ int wmain(int argc,wchar_t **argv) {
         const auto memory=ReadMemory(); out<<",\"pipelineChecksPassed\":"<<(pipelinePassed ? "true" : "false")<<",\"processPeakWorkingSetBytes\":"<<memory.peak<<",\"processPeakCommitBytes\":"<<memory.peakCommit<<"}\n";
         out.close();
         Require(bool(out),"Observation report write failed.");
-        Require(alignmentFeature.DetachHost() && surfaceFeature.DetachHost(),"Audit feature detach failed.");
+        Require(HostTestSupport::Detach(alignmentFeature) && surfaceFeature.DetachHost(),"Audit feature detach failed.");
         std::cout<<"OBSERVATIONS "<<(folder/"observations.json").u8string()<<'\n'; return pipelinePassed ? 0 : 2;
     } catch (const std::exception &e) { std::cerr<<"AUDIT_ERROR: "<<e.what()<<'\n'; return 1; }
 }

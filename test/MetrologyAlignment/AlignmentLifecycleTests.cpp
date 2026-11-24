@@ -5,6 +5,7 @@
 #include "../TestDataPort.h"
 #include "../../MVVCVTK/features/common/FeatureResultScopes.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "AlignmentData.h"
 #include "AlignmentInspectionData.h"
 #include "AlignmentReport.h"
@@ -340,8 +341,8 @@ struct Fixture final {
         context.data = data;
         context.views = views;
         context.host = std::move(host);
-        Check(feature->AttachHost(context), "attach data-only feature");
-        Check(!feature->AttachHost(context), "duplicate attach rejected");
+        Check(HostTestSupport::Attach(feature, context), "attach data-only feature");
+        Check(!HostTestSupport::Attach(feature, context), "duplicate attach rejected");
         AlignmentRequest save;
         save.action = AlignmentAction::SaveRecipe;
         save.recipe = recipe;
@@ -360,7 +361,7 @@ struct Fixture final {
     void Drain() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (feature->GetState().isBusy && std::chrono::steady_clock::now() < deadline) {
-            feature->OnHostTick();
+            HostTestSupport::Tick(feature);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (feature->GetState().isBusy) {
@@ -385,8 +386,8 @@ struct Fixture final {
     }
     ~Fixture() {
         Drain();
-        Check(feature->DetachHost(), "detach succeeds");
-        Check(feature->DetachHost(), "detach idempotent");
+        Check(HostTestSupport::Detach(feature), "detach succeeds");
+        Check(HostTestSupport::Detach(feature), "detach idempotent");
     }
 };
 // d0d0660b 引入的旧累计门槛为 1024；首个越界请求和真实存活账本均须覆盖。
@@ -939,7 +940,7 @@ void ScopeBindingAndUnscopedRecovery() {
         Check(f.feature->SendRequest(deactivate,[&](AlignmentResult value){deactivated=std::move(value);++deactivations;}).status==AlignmentAdmissionStatus::Accepted
               &&deactivations==1&&deactivated.status==AlignmentStatus::FullyDetermined&&!f.feature->GetScopeState(f.input.scope).isCurrent,
               "real Alignment normally deactivates after the recovered first activation");
-        f.feature->OnHostTick();
+        HostTestSupport::Tick(f.feature);
         Check(FeatureInternal::GetLifetimeState(*f.data, scope).status==DataLifetimeStatus::Released,
               "real Alignment releases the previously unbound owned result after exceptional activation and normal deactivation");
     }
@@ -1353,12 +1354,12 @@ void OwnerScopedRepeatedAlignment() {
               << " first_failure=" << firstFailure << '\n';
     Check(succeeded == 1025 && firstFailure == 0,
           "temporary source must not impose an undocumented cumulative request limit");
-    Check(f.feature->DetachHost(), "detach clears scoped alignment publications");
+    Check(HostTestSupport::Detach(f.feature), "detach clears scoped alignment publications");
     for (const auto& scope : scopes)
         Check(FeatureInternal::GetLifetimeState(*f.data, scope).status == DataLifetimeStatus::Released,
               "every replaced public alignment scope releases after detach");
     HostFeatureContext context; context.data = f.data;
-    Check(f.feature->AttachHost(context), "same feature can reattach after scope cleanup");
+    Check(HostTestSupport::Attach(f.feature, context), "same feature can reattach after scope cleanup");
     const auto recovered = f.Solve();
     Check(recovered.status == AlignmentStatus::FullyDetermined && GetDataRevisionRefValid(recovered.result),
           "same input publishes again after explicit detach cleanup");
@@ -1380,7 +1381,7 @@ void DeepSourceGraph() {
 
 void Lifecycle() {
     Fixture f;
-    const auto contract = f.feature->GetDataContract();
+    const auto contract = HostTestSupport::GetDataContract(f.feature);
     Check(contract.inputs.size() == 4 && contract.outputs.size() == 10,
         "feature declares recipe/mesh inputs and all formal output roles");
     const auto result = f.Solve();
@@ -1424,9 +1425,9 @@ void Lifecycle() {
         ++detachedCount;
         Check(r.status == AlignmentStatus::Cancelled, "detach cancellation");
     });
-    Check(!f.feature->DetachHost(), "detach pending worker preserves lifetime");
+    Check(!HostTestSupport::Detach(f.feature), "detach pending worker preserves lifetime");
     f.Drain();
-    Check(detachedCount == 1 && f.feature->DetachHost(), "detach retries after terminal callback");
+    Check(detachedCount == 1 && HostTestSupport::Detach(f.feature), "detach retries after terminal callback");
 }
 void Currentness() {
     Fixture f;
@@ -1519,7 +1520,7 @@ void Reentry() {
     bool rejected = false, detachRejected = false;
     f.data->onCommit = [&] {
         rejected = f.feature->SendRequest(f.Request()).status == AlignmentAdmissionStatus::Busy;
-        detachRejected = !f.feature->DetachHost();
+        detachRejected = !HostTestSupport::Detach(f.feature);
     };
     auto r = f.Solve();
     Check(rejected && detachRejected && r.isActivated,
@@ -1563,7 +1564,7 @@ void ScopeRestoreAndCommitFault() {
     advanceScope.outputs.push_back(
         {f.input.scopeData.entityId, 1, oldScope->type, {}, oldScope->payload, {}});
     f.data->SetDataCommit(std::move(advanceScope));
-    f.feature->OnHostTick();
+    HostTestSupport::Tick(f.feature);
     Check(!f.feature->GetScopeState("part-1").isCurrent &&
               f.feature->GetScopeState("part-2").isCurrent,
           "one stale scope does not invalidate another");
@@ -1623,7 +1624,7 @@ void ScopeRestoreAndCommitFault() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     bool detached = false;
     while (!detached && std::chrono::steady_clock::now() < deadline) {
-        detached = f.feature->DetachHost();
+        detached = HostTestSupport::Detach(f.feature);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Check(detached && completions == 1,
@@ -1872,15 +1873,15 @@ void DisplayWorkerExit() {
         releaseNotification.set_value();
         return returnedBeforeRelease;
     });
-    const bool ticked = f.feature->OnHostTick();
+    const bool ticked = HostTestSupport::Tick(f.feature);
     const bool retained = f.feature->GetState().isBusy && !terminal;
-    const bool detached = f.feature->DetachHost();
+    const bool detached = HostTestSupport::Detach(f.feature);
     const bool stillAttached = f.feature->GetState().isAttached && f.feature->GetState().isBusy && !terminal;
     ownerReturned.set_value();
     Check(watchdog.get() && ticked && retained && !detached && stillAttached,
         "tick and detach return while notification is blocked and retain the task");
     f.Drain();
-    Check(terminal && terminal->status == AlignmentStatus::Cancelled && f.feature->DetachHost(),
+    Check(terminal && terminal->status == AlignmentStatus::Cancelled && HostTestSupport::Detach(f.feature),
         "native worker exit allows cancellation completion and detach");
 }
 
@@ -1945,7 +1946,7 @@ void SceneLifecycle() {
     views->overlay->onAttach=[&]{DataTransaction changed;changed.outputs.push_back({nominal.entityId,1,DataTypes::surfaceMesh,{},f.mesh,{}});
         Check(f.data->SetDataCommit(std::move(changed)).status==DataCommitStatus::Succeeded,"scene dependency changes during attach");};
     scene.selectedPart="first";Check(show().status==AlignmentAdmissionStatus::Accepted && result.status==AlignmentStatus::Stale && !result.isDisplayReady,"scene refuses stale attach result");
-    views->overlay->onAttach={};f.feature->OnHostTick();Check(!f.feature->GetState().isSceneDisplayReady && !f.feature->GetState().sceneDisplay,"stale scene is retired on owner tick");
+    views->overlay->onAttach={};HostTestSupport::Tick(f.feature);Check(!f.feature->GetState().isSceneDisplayReady && !f.feature->GetState().sceneDisplay,"stale scene is retired on owner tick");
 }
 void ModelPoseLifecycle() {
     {
@@ -1965,9 +1966,9 @@ void ModelPoseLifecycle() {
     Check(fault.status==AlignmentAdmissionStatus::Accepted && faultCalls==1,"pre-token exception preserves exactly-once callback ownership");host->throwStart=false;
     const auto admitted=start();Check(admitted.status==AlignmentAdmissionStatus::Accepted && calls==0 && f.feature->GetState().isBusy,
         "model pose remains pending until Host frame acknowledgement");
-    f.feature->OnHostTick();Check(calls==0 && host->state.modelToWorld==alignmentIdentity,"queued pose is not reported as applied");
+    HostTestSupport::Tick(f.feature);Check(calls==0 && host->state.modelToWorld==alignmentIdentity,"queued pose is not reported as applied");
     Check(start().status==AlignmentAdmissionStatus::Busy,"pending pose serializes feature work");
-    host->Frame();f.feature->OnHostTick();
+    host->Frame();HostTestSupport::Tick(f.feature);
     Check(calls==1 && completed.status==AlignmentStatus::FullyDetermined && completed.isModelPoseApplied && archive &&
         host->state.modelToWorld==archive->sourceToTarget && f.feature->GetState().modelPose.isCurrent,"acknowledged absolute pose matches formal result");
     Check(f.feature->GetState().activeResult==active && f.data->GetDataGraph().commitId==graphBefore && &f.mesh->GetPointValues()==vertices,
@@ -1977,23 +1978,23 @@ void ModelPoseLifecycle() {
     Check(!f.feature->GetState().modelPose.isCurrent,"external visual edit invalidates pose-current claim");
     const auto previous=host->state.modelToWorld;
     auto requestId=start().requestId;AlignmentRequest cancel;cancel.action=AlignmentAction::Cancel;cancel.targetRequestId=requestId;
-    host->rejectStopOnce=true;Check(f.feature->SendRequest(cancel).status==AlignmentAdmissionStatus::Accepted,"transient stop rejection still accepts queued cancellation");f.feature->OnHostTick();host->Frame();f.feature->OnHostTick();
+    host->rejectStopOnce=true;Check(f.feature->SendRequest(cancel).status==AlignmentAdmissionStatus::Accepted,"transient stop rejection still accepts queued cancellation");HostTestSupport::Tick(f.feature);host->Frame();HostTestSupport::Tick(f.feature);
     Check(calls==2 && completed.status==AlignmentStatus::Cancelled && host->state.modelToWorld==previous,"transient stop rejection retains ownership until cancellation frame commits");
-    host->rejectCommit=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"commit failure retains accepted completion");host->Frame();f.feature->OnHostTick();host->rejectCommit=false;
+    host->rejectCommit=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"commit failure retains accepted completion");host->Frame();HostTestSupport::Tick(f.feature);host->rejectCommit=false;
     Check(calls==3 && completed.status==AlignmentStatus::InternalError && !completed.isModelPoseApplied,"failed pose commit completes without fabricated application");
-    host->throwAfterQueue=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"exception after queue keeps token and callback");host->Frame();f.feature->OnHostTick();host->throwAfterQueue=false;
+    host->throwAfterQueue=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"exception after queue keeps token and callback");host->Frame();HostTestSupport::Tick(f.feature);host->throwAfterQueue=false;
     Check(calls==4 && completed.status==AlignmentStatus::InternalError && !host->state.editToken,"queued exception cancellation releases pose token");
     Check(start().status==AlignmentAdmissionStatus::Accepted,"stale pose case starts");DataTransaction changed;
     changed.outputs.push_back({f.input.mesh.entityId,1,DataTypes::surfaceMesh,{{"source",f.input.source}},f.mesh,{}});
     Check(f.data->SetDataCommit(std::move(changed)).status==DataCommitStatus::Succeeded,"pose dependency changes before frame");
-    f.feature->OnHostTick();host->Frame();f.feature->OnHostTick();
+    HostTestSupport::Tick(f.feature);host->Frame();HostTestSupport::Tick(f.feature);
     Check(calls==5 && completed.status==AlignmentStatus::Stale && !completed.isModelPoseApplied,"stale candidate cancels before application");
     {
         auto otherHost=std::make_shared<PoseControl>();Fixture other({},otherHost);otherHost->state.dataRevision=other.input.mesh;
         apply.resultRef=other.Solve().result;int detachedCalls=0;
         Check(other.feature->SendRequest(apply,[&](AlignmentResult r){++detachedCalls;Check(r.status==AlignmentStatus::Cancelled,"detach cancels pose");}).status==AlignmentAdmissionStatus::Accepted,"detach pose starts");
-        Check(!other.feature->DetachHost(),"detach waits for pose token retirement");otherHost->Frame();other.feature->OnHostTick();
-        Check(detachedCalls==1 && other.feature->DetachHost(),"pose completion occurs exactly once before detach releases port");
+        Check(!HostTestSupport::Detach(other.feature),"detach waits for pose token retirement");otherHost->Frame();HostTestSupport::Tick(other.feature);
+        Check(detachedCalls==1 && HostTestSupport::Detach(other.feature),"pose completion occurs exactly once before detach releases port");
     }
 }
 void VoxelVolumeLifecycle() {
@@ -2259,7 +2260,7 @@ void AutomaticReferenceLifecycle() {
           f.data->GetDataGraph().commitId == displayCommit,"hiding deviation releases overlay without changing detection data");
     display.deviationDisplay->isVisible = true;
     views->overlay->onAttach = [&] {
-        Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Busy && !f.feature->DetachHost(),
+        Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Busy && !HostTestSupport::Detach(f.feature),
               "display attachment blocks reentrant mutation and detach until atomic replacement ends");
     };
     show(); views->overlay->onAttach = {};
@@ -2283,7 +2284,7 @@ void AutomaticReferenceLifecycle() {
     AlignmentConfig limitedConfig;
     auto limitedDisplay = std::make_shared<MetrologyAlignmentHostFeature>(limitedConfig);
     HostFeatureContext limitedContext; limitedContext.data=f.data; limitedContext.views=views;
-    Check(limitedDisplay->AttachHost(limitedContext),"bounded display consumer attaches to existing numerical results");
+    Check(HostTestSupport::Attach(limitedDisplay, limitedContext),"bounded display consumer attaches to existing numerical results");
     const auto requestLimitedDisplay = [&](const AlignmentRequest& request) {
         std::optional<AlignmentResult> result;
         const auto admission = limitedDisplay->SendRequest(request,
@@ -2291,7 +2292,7 @@ void AutomaticReferenceLifecycle() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (admission.status == AlignmentAdmissionStatus::Accepted && !result &&
             std::chrono::steady_clock::now() < deadline) {
-            limitedDisplay->OnHostTick();
+            HostTestSupport::Tick(limitedDisplay);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (admission.status == AlignmentAdmissionStatus::Accepted && !result)
@@ -2305,7 +2306,7 @@ void AutomaticReferenceLifecycle() {
     const auto secondLimited = requestLimitedDisplay(replacement);
     Check(secondLimited && secondLimited->status == AlignmentStatus::FullyDetermined &&
         limitedDisplay->GetState().isDeviationDisplayReady, "display replacement has no byte budget rejection");
-    Check(limitedDisplay->DetachHost() && views->overlay->overlays.size()==2,"bounded consumer removes only its own display");
+    Check(HostTestSupport::Detach(limitedDisplay) && views->overlay->overlays.size()==2,"bounded consumer removes only its own display");
     std::thread otherThread([&] {
         Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Unavailable &&
               !f.feature->GetDeviationSample(deviationRef,0),"display and selection reject non-owner calls");
@@ -2341,7 +2342,7 @@ void AutomaticReferenceLifecycle() {
           "measurement revision advances while evaluation is pending");
     views->overlay->onRemove = [&] {
         AlignmentRequest hide = display; hide.deviationDisplay->isVisible = false;
-        Check(f.feature->SendRequest(hide).status == AlignmentAdmissionStatus::Busy && !f.feature->DetachHost(),
+        Check(f.feature->SendRequest(hide).status == AlignmentAdmissionStatus::Busy && !HostTestSupport::Detach(f.feature),
               "stale display removal prevents recursive clear or detach through port callback");
     };
     f.Drain();

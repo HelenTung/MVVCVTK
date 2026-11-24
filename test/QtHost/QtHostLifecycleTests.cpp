@@ -731,7 +731,7 @@ int GetLifecycleFailCount()
         "Scene getters reject an unbuilt Session") ? 0 : 1;
     const bool isLifecycleBuilt = session->BuildSession();
     const bool isLifecycleStarted =
-        isLifecycleBuilt && session->Start();
+        isLifecycleBuilt && HostInternal::ActivateSession(*session);
     failureCount += GetCaseResult(
         isLifecycleBuilt && isLifecycleStarted,
         "Lifecycle fixture builds a Session") ? 0 : 1;

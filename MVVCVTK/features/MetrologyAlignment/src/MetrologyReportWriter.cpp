@@ -376,13 +376,6 @@ template <class T> struct Codec<std::vector<T>> {
     j.End();
   }
 };
-template <class T> struct Codec<DataArray<T>> {
-  static void Write(Json &j, const DataArray<T> &v) {
-    j.Array();
-    for (const auto &x : v) j.Value(x);
-    j.End();
-  }
-};
 template <class T, std::size_t N> struct Codec<std::array<T, N>> {
   static void Write(Json &j, const std::array<T, N> &v) {
     j.Array();
@@ -722,8 +715,8 @@ template <> struct Codec<AlignmentReferenceSnapshot> {
     j.End();
   }
 };
-template <> struct Codec<RecordColumn> {
-  static void Write(Json &j, const RecordColumn &v) {
+template <> struct Codec<MetrologyRecordColumn> {
+  static void Write(Json &j, const MetrologyRecordColumn &v) {
     j.Object();
     j.Field("name", v.name);
     j.Field("variantIndex", v.values.index());
@@ -731,13 +724,13 @@ template <> struct Codec<RecordColumn> {
     j.End();
   }
 };
-template <> struct Codec<RecordTablePayload> {
-  static void Write(Json &j, const RecordTablePayload &v) {
+template <> struct Codec<MetrologyRecordTable> {
+  static void Write(Json &j, const MetrologyRecordTable &v) {
     j.Object();
-    j.Field("type", v.GetDataType());
+    j.Field("type", v.type);
     j.Field("rowCount", v.GetRowCount());
-    j.Field("schema", v.GetSchemaName());
-    j.Field("columns", v.GetColumns());
+    j.Field("schema", v.schemaName);
+    j.Field("columns", v.columns);
     j.End();
   }
 };

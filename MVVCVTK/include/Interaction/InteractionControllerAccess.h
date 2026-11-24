@@ -3,6 +3,7 @@
 #include "Interaction/InteractionTypes.h"
 #include "Interaction/Internal/BindingDiagnostics.h"
 #include "Interaction/Internal/InteractionRoutingTypes.h"
+#include <cstddef>
 
 struct InteractionView final {
     std::string id;
@@ -44,4 +45,6 @@ public:
     static bool Matches(const InteractionController&,std::string_view key,const InteractionEvent&);
     static std::vector<std::string> GetMatchedActions(const InteractionController&,const InteractionEvent&);
     static bool GetCancelMatched(const InteractionController&,const InteractionEvent&);
+    // 仅供单测观察注册一致性；不是运行时契约。
+    static std::size_t GetRegisteredCount() noexcept;
 };

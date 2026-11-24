@@ -1,6 +1,7 @@
 // 测试用途：按任务书原型重建工作台外壳；中央 2×2 视图、左场景、右参数、底部直方图。
 #include "TestWindow.h"
 #include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "Support/WorkbenchPresentation.h"
 #include "Support/PrototypeLayout.h"
 #include "DatasetSessionManager.h"
@@ -20985,7 +20986,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         readStart.start();
         while (!panel->property("readTasksBusy").toBool() && readStart.elapsed() < 5000
             && !panel->GetRecord(stlRead)["isTerminal"].toBool()) {
-            alignmentFeature->OnHostTick();
+            HostTestSupport::Tick(alignmentFeature);
             if (!panel->property("readTasksBusy").toBool()) QThread::msleep(1);
         }
         if (!panel->property("readTasksBusy").toBool()) return fail("alignment-reference-race-read");

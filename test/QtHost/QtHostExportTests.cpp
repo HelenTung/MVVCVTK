@@ -1,6 +1,7 @@
 // 测试用途：验证视图和体数据导出流程、失败处理及中文路径。
 #include "../TestTimer.h"
 #include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "QtHostMethodCases.h"
 
 #include "Host/VtkAppHostSession.h"
@@ -53,7 +54,7 @@ int GetExportFailCount()
             }).status == HostAdmissionStatus::Accepted);
     const bool isTimerSet = isReloadSent
         && HostInternal::SetSessionTimer(unicodeSession, timer);
-    const bool isStarted = isTimerSet && unicodeSession.Start();
+    const bool isStarted = isTimerSet && HostInternal::ActivateSession(unicodeSession);
     const auto* endpoint = unicodeSession.GetPrimaryEndpoint();
     const auto sendTimer = [endpoint]() {
         if (!endpoint || !endpoint->interactor) return false;

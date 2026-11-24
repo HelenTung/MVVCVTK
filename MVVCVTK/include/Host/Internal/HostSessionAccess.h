@@ -33,9 +33,14 @@ public:
     virtual std::optional<StateSnapshot> GetInternalSnapshot() const = 0;
     virtual std::optional<FrameSceneState> GetFrameScene(const HostViewTarget& target) const = 0;
     virtual std::vector<FrameSceneState> GetFrameScenes() const = 0;
+    // 仅 Native 会话的仓内测试驱动：执行首帧刷写并启用输入，不进入事件循环。
+    virtual bool ActivateSession() = 0;
 
+    // 进程内指针注册表：公开头不再暴露友元或嵌套 Access。
     static HostSessionAccess* Get(VtkAppHostSession& session) noexcept;
     static const HostSessionAccess* Get(const VtkAppHostSession& session) noexcept;
+    // 仅供单测观察注册一致性；不是运行时契约。
+    static std::size_t GetSessionAccessRegistrySize() noexcept;
     // owner thread 可重试 dispatcher 或 Stop 失败后滞留的会话。
     static bool DrainPendingStops() noexcept;
     static std::size_t GetPendingSessionStopCount() noexcept;
@@ -46,6 +51,7 @@ HostSessionAccess* GetHostSessionAccess(VtkAppHostSession& session) noexcept;
 const HostSessionAccess* GetHostSessionAccess(const VtkAppHostSession& session) noexcept;
 
 UpdateResult UpdateFrame(VtkAppHostSession& session);
+bool ActivateSession(VtkAppHostSession& session);
 RenderResult RenderFrame(VtkAppHostSession& session, const RenderRequest& request);
 std::optional<StateSnapshot> GetSessionSnapshot(const VtkAppHostSession& session);
 std::optional<FrameSceneState> GetFrameScene(const VtkAppHostSession& session,

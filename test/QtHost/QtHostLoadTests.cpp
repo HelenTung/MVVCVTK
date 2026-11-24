@@ -2529,7 +2529,7 @@ bool GetHostResultValid()
     HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "load-primary";
-    if (!HostInternal::SetSessionTimer(session, timer) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) return false;
     const auto sendTimer = [&]() {
         int timerId = GetTestTimerId(endpoint->interactor);
         if (timerId == 0) return false;

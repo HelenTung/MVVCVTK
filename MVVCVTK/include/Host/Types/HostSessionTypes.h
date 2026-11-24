@@ -5,16 +5,17 @@
 #include "Host/Types/HostValueTypes.h"
 #include "Host/Types/HostViewTypes.h"
 
-#include <vtkRenderWindow.h>
 #include <vtkSmartPointer.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
+class vtkRenderWindow;
 class vtkRenderer;
 class vtkRenderWindowInteractor;
 
@@ -52,7 +53,6 @@ struct HostRenderViewConfig {
     HostRenderViewRole role = HostRenderViewRole::Auxiliary; // 允许同 role 多窗口，集合查询按拓扑顺序返回。
     HostWindowConfig window; // 窗口尺寸、位置与初始渲染状态。
     vtkSmartPointer<vtkRenderWindow> renderWindow; // 可选外部窗口；为空时 session 自建并拥有窗口。
-    bool isEventLoopEnabled = false; // standalone Start 候选；一个会话必须能解析出唯一启动窗口。
     HostInputMode inputMode = HostInputMode::NativeInteractor; // 构建时冻结；默认由 VTK interactor 接收原生输入。
     // 空组沿用默认同源组；不同组分别核验，不能据此放宽组内来源约束。
     std::string synchronizationGroup;
@@ -137,6 +137,23 @@ struct HostRenderViewEndpoint {
 };
 
 enum class HostDriveMode : std::uint8_t { Native, HostDriven };
+
+// 有界等待结果；NotReady 表示会话不可用或调用线程不是 owner。
+enum class HostWaitStatus : std::uint8_t {
+    Completed,
+    Timeout,
+    Cancelled,
+    NotReady
+};
+
+// WaitUntil 的参数：timeout 必须有限；0 表示单次泵送后立即判定。
+// pollInterval 是每次 SendUpdates 后的休眠上限，不忙等空转。
+struct HostWaitParams final {
+    std::chrono::milliseconds timeout{30000};
+    std::chrono::milliseconds pollInterval{1};
+    // 仅作无阻塞查询；异常按已取消处理。
+    std::function<bool()> getCancelled;
+};
 
 struct HostSessionConfig {
     std::vector<HostRenderViewConfig> renderViews; // 声明顺序即 topology 顺序，也决定多目标返回与首选窗口顺序。

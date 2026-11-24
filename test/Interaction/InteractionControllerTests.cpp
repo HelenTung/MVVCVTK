@@ -4,6 +4,7 @@
 #include "Host/HostRoutes.h"
 #include "ViewContext.h"
 #include "Interaction/InteractionControllerAccess.h"
+#include "Interaction/NavigationAccess.h"
 #include "Interaction/NavigationBindings.h"
 #include <iostream>
 #include <memory>
@@ -298,5 +299,63 @@ int InteractionControllerSuite::GetFailCount() const {
     check(!finalBinding.GetIsSucceeded()&&!finalBinding.GetMessage().empty(),"绑定失败访问器失败");
     finalBinding={true,{}};
     check(finalBinding.GetIsSucceeded()&&finalBinding.GetMessage().empty(),"绑定成功访问器失败");
+    // 指针注册表所有权：移动构造/移动赋值/自移动/析构与 moved-from 安全返回。
+    {
+        const auto before=InteractionControllerAccess::GetRegisteredCount();
+        {
+            InteractionController source;
+            check(InteractionControllerAccess::GetRegisteredCount()==before+1,"控制器构造未登记");
+            check(InteractionControllerAccess::GetIsValid(source),"新控制器无效");
+            InteractionController movedController(std::move(source));
+            check(InteractionControllerAccess::GetRegisteredCount()==before+1,"控制器移动构造登记数错误");
+            check(!InteractionControllerAccess::GetIsValid(source),"moved-from 控制器仍有效");
+            check(source.GetActions().empty()&&source.GetBindings({}).empty()
+                &&source.GetSettings().bindings.empty()
+                &&!source.RemoveAction("interaction.cancel")
+                &&!source.RegisterAction({})
+                &&!source.ApplyBindings({}).GetIsSucceeded()
+                &&source.Trigger("interaction.cancel",context).GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!source.GetNavigation("missing")&&source.RemoveAction("interaction.cancel")==false
+                &&source.LoadSettings({}).GetIsSucceeded()==false
+                &&source.GetActions().empty(),
+                "moved-from 控制器公开方法不安全");
+            movedController=std::move(movedController);
+            check(InteractionControllerAccess::GetRegisteredCount()==before+1
+                &&InteractionControllerAccess::GetIsValid(movedController),"控制器自移动破坏登记");
+            InteractionController target;
+            target=std::move(movedController);
+            check(InteractionControllerAccess::GetRegisteredCount()==before+1,"控制器移动赋值登记数错误");
+            check(!InteractionControllerAccess::GetIsValid(movedController)
+                &&InteractionControllerAccess::GetIsValid(target),"控制器移动赋值状态错误");
+        }
+        check(InteractionControllerAccess::GetRegisteredCount()==before,"控制器析构未注销");
+    }
+    {
+        const auto before=NavigationAccess::GetRegisteredCount();
+        {
+            ViewNavigation source;
+            check(NavigationAccess::GetRegisteredCount()==before+1,"导航构造未登记");
+            ViewNavigation movedNavigation(std::move(source));
+            check(NavigationAccess::GetRegisteredCount()==before+1,"导航移动构造登记数错误");
+            check(source.SetOptions(NavigationOptions{})==NavigationStatus::Unbound
+                &&!source.GetState()
+                &&source.ZoomBy(2.0)==NavigationStatus::Unbound
+                &&source.PanByPixels(1,1)==NavigationStatus::Unbound
+                &&source.RotateBy(1,1,1)==NavigationStatus::Unbound
+                &&source.ScrollSlices(1)==NavigationStatus::Unbound
+                &&source.SetWindowLevel(1,1)==NavigationStatus::Unbound
+                &&source.FitToView()==NavigationStatus::Unbound,
+                "moved-from 导航公开方法不安全");
+            movedNavigation=std::move(movedNavigation);
+            check(NavigationAccess::GetRegisteredCount()==before+1,"导航自移动破坏登记");
+            ViewNavigation target;
+            target=std::move(movedNavigation);
+            check(NavigationAccess::GetRegisteredCount()==before+1,"导航移动赋值登记数错误");
+            check(movedNavigation.SetOptions(NavigationOptions{})==NavigationStatus::Unbound
+                &&target.SetOptions(NavigationOptions{})==NavigationStatus::Applied,
+                "导航移动赋值状态错误");
+        }
+        check(NavigationAccess::GetRegisteredCount()==before,"导航析构未注销");
+    }
     return failures;
 }

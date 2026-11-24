@@ -8,6 +8,7 @@
 #if defined(MVVCVTK_TEST_GAP)
 #include "Host/GapHostFeature.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "FeatureSupport/ReadTaskQueue.h"
 #include "../../MVVCVTK/features/GapAnalysis/src/Host/GapHostDiagnostics.h"
 #endif
@@ -529,7 +530,7 @@ bool TestScheduling()
         && std::string(windowA->GetWindowName()) == "external-title", "external layout retained");
     HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
-    valid &= Check(!HostInternal::SetSessionTimer(*session, timer) && !session->Start(), "mixed drive rejected");
+    valid &= Check(!HostInternal::SetSessionTimer(*session, timer), "native timer rejected on HostDriven");
 
     int reloads = 0;
     auto sendReload = [&] {
@@ -670,7 +671,7 @@ bool TestScheduling()
     if(gapCallbacks==0) {
         std::cerr<<"Gap timeout: notifications="<<state->notifications<<", updates="<<state->updates
             <<", hostStatus="<<int(state->lastUpdate.status)<<", deferred="<<state->deferredUpdates<<'\n';
-        for(const auto& operation:FeatureInternal::GetOperationStates(gap.get()))
+        for(const auto& operation:FeatureInternal::GetOperationStates(HostTestSupport::GetAdapter(gap)))
             std::cerr<<"Gap operation status="<<int(operation.status)<<", revision="<<operation.stateRevision<<'\n';
     }
     bool gapDetached = false;

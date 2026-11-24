@@ -1,6 +1,8 @@
 #pragma once
 
-#include "Host/HostFeature.h"
+#include "Data/RoiTypes.h"
+#include "Host/HostFeatureEntry.h"
+#include "Host/Types/HostViewTypes.h"
 #include "OrthogonalCropTypes.h"
 
 #include <cstddef>
@@ -13,8 +15,6 @@
 #include <vtkSmartPointer.h>
 
 class vtkPolyData;
-
-namespace CropInternal { class HostFeatureImpl; }
 
 enum class CropHostAction {
     None,
@@ -138,8 +138,9 @@ struct CropHostState final {
     bool isPublishing = false;
 };
 
+// SDK 公开面只暴露身份基类；宿主行为由 .cpp 内私有 Impl 的 SPI 适配器承接。
 class CropHostFeature final
-    : public HostFeature
+    : public HostFeatureEntry
     , public std::enable_shared_from_this<CropHostFeature> {
 public:
     CropHostFeature();
@@ -151,10 +152,6 @@ public:
     CropHostFeature& operator=(CropHostFeature&&) = delete;
 
     std::string_view GetFeatureId() const noexcept override;
-    FeatureDataContract GetDataContract() const override;
-    bool AttachHost(const HostFeatureContext& context) override;
-    bool DetachHost() override;
-    bool OnHostTick() override;
 
     // SaveRoi 的已接纳请求同步回调。BuildResult 在 owner thread 完成后回调。
     bool SendRequest(
@@ -181,5 +178,6 @@ public:
     CropPruneImpact GetPruneImpact(CropDocumentId documentId,const CropPruneRequest& request) const;
 
 private:
-    std::unique_ptr<CropInternal::HostFeatureImpl> m_impl;
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
 };

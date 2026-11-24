@@ -6,6 +6,7 @@
 #include "GapDisplayTests.h"
 #include "../TestDataPort.h"
 #include "Host/GapHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "../../MVVCVTK/features/GapAnalysis/src/Host/GapHostDiagnostics.h"
 
 #include "Services/GapAnalysisService.h"
@@ -231,6 +232,7 @@ bool StartDisplay(
 namespace {
 bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image);
 bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image);
+bool GetKeepAliveOnCompletionRelease(vtkSmartPointer<vtkImageData> image);
 
 class ReadExitNotificationGate final {
 public:
@@ -1167,6 +1169,8 @@ int GapDisplaySuite::GetFailCount() const
         "GapHostFeature::DetachHost must return while the read exit notification is blocked.");
     expect(GetRejectedViewLeavesWorkerIdle(image),
         "Rejected view admission cannot start analysis or accept a completion.");
+    expect(GetKeepAliveOnCompletionRelease(image),
+        "SDK adapter keepAlive survives a completion releasing the last external owner.");
 
     // 掩膜结果已采用边界不确定契约；原有“等同最小值填充”的循环不再是正确预期。
     // 以独立整数几何覆盖有效域、边界、统计和显示，All 与路径回归共同执行。
@@ -1445,7 +1449,7 @@ bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
     context.data = data;
     context.views = views;
     context.host = control;
-    if (!feature->AttachHost(context)) return false;
+    if (!HostTestSupport::Attach(feature, context)) return false;
 
     GapHostRequest request;
     request.action = GapHostAction::Start;
@@ -1453,7 +1457,7 @@ bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
     std::optional<GapHostResult> completion;
     const auto admission = feature->SendRequest(std::move(request),
         [&](GapHostResult result) { completion = std::move(result); });
-    const auto tick = [&] { feature->OnHostTick(); control->Drain(); };
+    const auto tick = [&] { HostTestSupport::Tick(feature); control->Drain(); };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (admission.status == GapAdmissionStatus::Accepted && !completion &&
         std::chrono::steady_clock::now() < deadline) {
@@ -1465,14 +1469,14 @@ bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
         && completion->status != GapResultStatus::SucceededWithDisplayFailure) || !queue) {
         std::cerr << "Gap Detach fixture did not reach a committed view: "
             << (completion ? completion->message : "no completion") << '\n';
-        feature->DetachHost();
+        HostTestSupport::Detach(feature);
         return false;
     }
     const auto gate = std::make_shared<ReadExitNotificationGate>();
     control->onWork = [gate] { gate->Notify(); };
-    const bool ok = gate->Verify(queue, tick, [&] { return feature->DetachHost(); });
+    const bool ok = gate->Verify(queue, tick, [&] { return HostTestSupport::Detach(feature); });
     const auto cleanupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!feature->DetachHost() && std::chrono::steady_clock::now() < cleanupDeadline)
+    while (!HostTestSupport::Detach(feature) && std::chrono::steady_clock::now() < cleanupDeadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::cout << (ok ? "PASS" : "FAIL") << " GapDisplay.ReadExitNotification.DetachHost\n";
     return ok;
@@ -1498,7 +1502,7 @@ bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image)
     context.data = data;
     context.views = views;
     context.host = control;
-    if (!feature->AttachHost(context)) return false;
+    if (!HostTestSupport::Attach(feature, context)) return false;
     control->rejectsViews = true;
     const auto wakes = control->workAvailable.load();
     GapHostRequest request;
@@ -1508,9 +1512,54 @@ bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image)
     const auto admission = feature->SendRequest(std::move(request),
         [&](GapHostResult) { ++completions; });
     control->Drain();
-    const bool detached = feature->DetachHost();
+    const bool detached = HostTestSupport::Detach(feature);
     return admission.status != GapAdmissionStatus::Accepted && control->rejectedViews == 1
         && control->workAvailable.load() == wakes && completions == 0 && detached;
+}
+
+// SDK 适配器保活：完成回调释放最后一个外部 shared_ptr 时，Impl 必须在本次
+// OnHostTick 返回前保持 owner 存活；否则回调返回后即 UAF。
+bool GetKeepAliveOnCompletionRelease(vtkSmartPointer<vtkImageData> image)
+{
+    auto data = std::make_shared<TestDataPort>();
+    if (!data->SetPrimaryImage(image)) return false;
+    auto views = std::make_shared<GapRealViews>();
+    auto control = std::make_shared<GapRealControl>();
+    GapHostConfig config;
+    config.inputViews.viewIds = {"gap-real"};
+    config.defaultStart.targetViews = config.inputViews;
+    config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+    config.defaultStart.surface.absoluteIsoValue = 50;
+    config.defaultStart.surface.backgroundMean = 0;
+    config.defaultStart.surface.materialMean = 100;
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    auto feature = std::make_shared<GapHostFeature>(config);
+    HostFeatureContext context;
+    context.data = data;
+    context.views = views;
+    context.host = control;
+    if (!HostTestSupport::Attach(feature, context)) return false;
+    auto* const adapter = HostTestSupport::GetAdapter(feature);
+    if (!adapter) return false;
+    GapHostRequest request;
+    request.action = GapHostAction::Start;
+    request.start = config.defaultStart;
+    bool callbackRan = false;
+    const auto admission = feature->SendRequest(std::move(request),
+        [&feature, &callbackRan](GapHostResult) {
+            callbackRan = true;
+            feature.reset();
+        });
+    if (admission.status != GapAdmissionStatus::Accepted) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!callbackRan && std::chrono::steady_clock::now() < deadline) {
+        adapter->OnHostTick();
+        if (!callbackRan) control->Drain();
+        else break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return callbackRan && !feature;
 }
 }
 
@@ -1557,7 +1606,7 @@ int GetGapCancellationTerminalFailCount()
         context.data = data;
         context.views = views;
         context.host = control;
-        if (!expect(feature->AttachHost(context), "cancellation fixture attaches")) return failures;
+        if (!expect(HostTestSupport::Attach(feature, context), "cancellation fixture attaches")) return failures;
         std::optional<GapHostResult> completion;
         bool cancelledAtCallback = false;
         GapHostRequest start;
@@ -1572,7 +1621,7 @@ int GetGapCancellationTerminalFailCount()
         const auto exitAdmission = feature->SendRequest(std::move(exit));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!completion && std::chrono::steady_clock::now() < deadline) {
-            feature->OnHostTick();
+            HostTestSupport::Tick(feature);
             control->Drain();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -1588,7 +1637,7 @@ int GetGapCancellationTerminalFailCount()
         expect(GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal,
             "cancelled terminal stays observable after the completion callback");
         const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!feature->DetachHost() && std::chrono::steady_clock::now() < detachDeadline)
+        while (!HostTestSupport::Detach(feature) && std::chrono::steady_clock::now() < detachDeadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         expect(!feature->GetState().isViewActive, "cancelled fixture detaches cleanly");
     }
@@ -1605,7 +1654,7 @@ int GetGapCancellationTerminalFailCount()
         context.data = data;
         context.views = views;
         context.host = control;
-        if (!expect(feature->AttachHost(context), "source-change fixture attaches")) return failures;
+        if (!expect(HostTestSupport::Attach(feature, context), "source-change fixture attaches")) return failures;
         std::optional<GapHostResult> completion;
         bool cancelledAtCallback = true;
         GapHostRequest start;
@@ -1620,7 +1669,7 @@ int GetGapCancellationTerminalFailCount()
             return failures;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         while (!completion && std::chrono::steady_clock::now() < deadline) {
-            feature->OnHostTick();
+            HostTestSupport::Tick(feature);
             control->Drain();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -1631,7 +1680,7 @@ int GetGapCancellationTerminalFailCount()
         expect(!cancelledAtCallback && !GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal,
             "a non-cancelled failure is never reported as cancelled");
         const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!feature->DetachHost() && std::chrono::steady_clock::now() < detachDeadline)
+        while (!HostTestSupport::Detach(feature) && std::chrono::steady_clock::now() < detachDeadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " GapDisplay.CancellationTerminal\n";
@@ -1682,7 +1731,7 @@ int GetGapRealSmallFailCount(const char* rawPath, const char* referencePath, boo
         context.views = std::make_shared<GapRealViews>();
         auto control = std::make_shared<GapRealControl>();
         context.host = control;
-        if (!expect(feature->AttachHost(context), "real ROI feature attaches through existing SPI")) continue;
+        if (!expect(HostTestSupport::Attach(feature, context), "real ROI feature attaches through existing SPI")) continue;
         GapHostRequest request; request.action=GapHostAction::Start; request.start=config.defaultStart;
         GapHostResult completed;
         int callbacks = 0;
@@ -1692,7 +1741,7 @@ int GetGapRealSmallFailCount(const char* rawPath, const char* referencePath, boo
         expect(accepted, "real ROI public Gap Start is accepted");
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         while (accepted && callbacks==0 && std::chrono::steady_clock::now()<deadline) {
-            feature->OnHostTick();
+            HostTestSupport::Tick(feature);
             control->Drain();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -1786,13 +1835,13 @@ int GetGapRealSmallFailCount(const char* rawPath, const char* referencePath, boo
             expect(exitAccepted, "real ROI public Exit is accepted");
             const auto exitDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
             while (exitAccepted && exitCallbacks==0 && std::chrono::steady_clock::now()<exitDeadline) {
-                feature->OnHostTick(); control->Drain();
+                HostTestSupport::Tick(feature); control->Drain();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             if (exitAccepted && exitCallbacks==0) { expect(false,"real ROI Exit timed out"); std::abort(); }
             expect(exitCallbacks==1 && !feature->GetState().isViewActive, "real ROI Exit clears the view exactly once");
         }
-        expect(feature->DetachHost(),"real ROI feature detaches after completion");
+        expect(HostTestSupport::Detach(feature),"real ROI feature detaches after completion");
     }
     return failures;
 }

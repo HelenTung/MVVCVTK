@@ -10,6 +10,7 @@
 #include "Support/ResultReport.h"
 
 #include "Host/GapHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "Render/Contracts/FeatureOverlay.h"
 #include "Render/Contracts/OverlayService.h"
 
@@ -177,7 +178,7 @@ bool RunGap(const std::shared_ptr<GapHostFeature>& feature, const GapHostStartPa
     if (admission.status != GapAdmissionStatus::Accepted) return false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     while (callbacks == 0 && std::chrono::steady_clock::now() < deadline) {
-        feature->OnHostTick();
+        HostTestSupport::Tick(feature);
         control.Drain();
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -385,7 +386,7 @@ void CheckSyntheticScenario(const bool mixed)
     // 报告只用到数据端口；视图和控制桩用于满足 HostFeature 挂载契约。
     context.views = views;
     context.host = control;
-    Require(feature->AttachHost(context), "Gap feature attaches through existing SPI");
+    Require(HostTestSupport::Attach(feature, context), "Gap feature attaches through existing SPI");
 
     auto reference = std::make_shared<ReferenceDataSource>();
     HostFeatureContext referenceContext;
@@ -469,7 +470,7 @@ void CheckSyntheticScenario(const bool mixed)
     }).status == GapAdmissionStatus::Accepted;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (exitAccepted && exitCallbacks == 0 && std::chrono::steady_clock::now() < deadline) {
-        feature->OnHostTick();
+        HostTestSupport::Tick(feature);
         control->Drain();
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -477,7 +478,7 @@ void CheckSyntheticScenario(const bool mixed)
     Require(exitAccepted && exitCallbacks == 1 && exitStatus == GapResultStatus::Succeeded
         && !feature->GetState().isViewActive,
         "Gap Exit clears the view exactly once");
-    Require(feature->DetachHost(), "Gap feature detaches after completion");
+    Require(HostTestSupport::Detach(feature), "Gap feature detaches after completion");
     reference->DetachHost();
 }
 
@@ -506,7 +507,7 @@ void CheckRealInput(const GapRealReportInput& params)
     context.data = data;
     context.views = views;
     context.host = control;
-    Require(feature->AttachHost(context), "real ROI feature attaches through existing SPI");
+    Require(HostTestSupport::Attach(feature, context), "real ROI feature attaches through existing SPI");
     auto reference = std::make_shared<ReferenceDataSource>();
     HostFeatureContext referenceContext;
     referenceContext.data = context.data;
@@ -558,13 +559,13 @@ void CheckRealInput(const GapRealReportInput& params)
     feature->SendRequest(std::move(exit), [&](GapHostResult) { ++callbacks; });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (callbacks == 0 && std::chrono::steady_clock::now() < deadline) {
-        feature->OnHostTick();
+        HostTestSupport::Tick(feature);
         control->Drain();
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(callbacks == 1, "real ROI Gap Exit completes exactly once");
-    feature->DetachHost();
+    HostTestSupport::Detach(feature);
     reference->DetachHost();
 }
 

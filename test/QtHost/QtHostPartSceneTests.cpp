@@ -335,7 +335,7 @@ int GetPartSceneFailCount()
     if (!isTimerAttached) {
         std::cerr << "Part timer diagnostic: attach failed\n";
     }
-    const bool isStarted = isTimerAttached && session.Start();
+    const bool isStarted = isTimerAttached && HostInternal::ActivateSession(session);
     const bool isLoaded = isStarted
         && Reload(session, *primary, *timer, GetReload());
     const auto firstResult = isLoaded

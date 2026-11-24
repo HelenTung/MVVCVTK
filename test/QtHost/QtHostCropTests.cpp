@@ -1,7 +1,9 @@
 #include "../TestTimer.h"
 #include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "Data/Internal/DataLifetimeAccess.h"
 #include "Host/Internal/FeatureDataPortAccess.h"
+#include "Host/Internal/HostSessionAccess.h"
 // 测试用途：验证宿主会话的正交裁剪请求、状态、结果发布和视图集成。
 #include "QtHostMethodCases.h"
 #include "../TestDataPort.h"
@@ -88,11 +90,11 @@ public:
     std::string_view GetFeatureId() const noexcept override
     { return m_feature->GetFeatureId(); }
     FeatureDataContract GetDataContract() const override
-    { return m_feature->GetDataContract(); }
+    { return HostTestSupport::GetDataContract(m_feature); }
     bool AttachHost(const HostFeatureContext& context) override
-    { return m_feature->AttachHost(context); }
-    bool DetachHost() override { return m_feature->DetachHost(); }
-    bool OnHostTick() override { return isPaused || m_feature->OnHostTick(); }
+    { return HostTestSupport::Attach(m_feature, context); }
+    bool DetachHost() override { return HostTestSupport::Detach(m_feature); }
+    bool OnHostTick() override { return isPaused || HostTestSupport::Tick(m_feature); }
     bool isPaused = false;
 private:
     std::shared_ptr<CropHostFeature> m_feature;
@@ -318,12 +320,12 @@ public:
     explicit DocumentFeatureGate(std::shared_ptr<CropHostFeature> value):feature(std::move(value)){}
     std::shared_ptr<DocumentControlGate> control;
     std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
-    FeatureDataContract GetDataContract() const override {return feature->GetDataContract();}
+    FeatureDataContract GetDataContract() const override {return HostTestSupport::GetDataContract(feature);}
     bool AttachHost(const HostFeatureContext& value) override {
-        auto context=value;control=std::make_shared<DocumentControlGate>(context.host);context.host=control;return feature->AttachHost(context);
+        auto context=value;control=std::make_shared<DocumentControlGate>(context.host);context.host=control;return HostTestSupport::Attach(feature, context);
     }
-    bool DetachHost() override {return feature->DetachHost();}
-    bool OnHostTick() override {return feature->OnHostTick();}
+    bool DetachHost() override {return HostTestSupport::Detach(feature);}
+    bool OnHostTick() override {return HostTestSupport::Tick(feature);}
 private:
     std::shared_ptr<CropHostFeature> feature;
 };
@@ -376,12 +378,12 @@ public:
     explicit NoPortFeatureGate(std::shared_ptr<CropHostFeature> value):feature(std::move(value)){}
     std::shared_ptr<NoPortControlGate> control;
     std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
-    FeatureDataContract GetDataContract() const override {return feature->GetDataContract();}
+    FeatureDataContract GetDataContract() const override {return HostTestSupport::GetDataContract(feature);}
     bool AttachHost(const HostFeatureContext& value) override {
-        auto context=value;control=std::make_shared<NoPortControlGate>(context.host);context.host=control;return feature->AttachHost(context);
+        auto context=value;control=std::make_shared<NoPortControlGate>(context.host);context.host=control;return HostTestSupport::Attach(feature, context);
     }
-    bool DetachHost() override {return feature->DetachHost();}
-    bool OnHostTick() override {return feature->OnHostTick();}
+    bool DetachHost() override {return HostTestSupport::Detach(feature);}
+    bool OnHostTick() override {return HostTestSupport::Tick(feature);}
 private:
     std::shared_ptr<CropHostFeature> feature;
 };
@@ -653,7 +655,7 @@ struct CropTriggerHarness final {
         if(!primary||!timer)return;
         for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
         HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-        if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return;
+        if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return;
         bool loaded=false,loadOk=false;
         if(!SendReload(session,loaded,loadOk))return;
         ready=Wait([&]{return loaded;})&&loadOk;
@@ -799,7 +801,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=
     primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
     timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
     HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<1500;++poll) {
             if(done())return true;
@@ -1183,7 +1185,7 @@ bool GetEmptyBuildStopRetryValid()
     HostInternal::TimerConfig timerConfig;
     timerConfig.isTimerEnabled = true;
     timerConfig.targetView = {"crop-timer", false, HostRenderViewRole::Auxiliary};
-    if (!HostInternal::SetSessionTimer(session, timerConfig) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timerConfig) || !HostInternal::ActivateSession(session)) return false;
     // 沿用 QtHostCropRealTests.cpp::Fixture::Stop 的 30 秒进程保护，不作为性能门限。
     const auto retryTimeout = std::chrono::seconds(30);
     const auto wait = [&](const std::function<bool()>& done) {
@@ -1309,7 +1311,7 @@ bool GetMeshRootLifecycle()
     if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(120,120);}
     HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<2000;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         return done();
@@ -1405,7 +1407,7 @@ bool GetPendingCropCancelRouting()
         HostInternal::TimerConfig config;
         config.isTimerEnabled = true;
         config.targetView = {"crop-timer",false,HostRenderViewRole::Auxiliary};
-        if (!HostInternal::SetSessionTimer(session, config) || !session.Start()) return false;
+        if (!HostInternal::SetSessionTimer(session, config) || !HostInternal::ActivateSession(session)) return false;
         bool loaded=false, loadOk=false;
         if (!SendReload(session,loaded,loadOk)) return false;
         for (int poll=0; poll<1500 && !loaded; ++poll) {
@@ -1593,7 +1595,7 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
     if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
     HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         return done();
@@ -1735,7 +1737,7 @@ bool GetArchiveRestoreCase(bool meshCase)
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
     HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!HostInternal::SetSessionTimer(session, config)||!session.Start())return false;
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done){for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}return done();};
     const auto check=[](bool value,const char* text){return GetCaseResult(value,text);};
     bool loaded=false,loadOk=false;if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return false;
@@ -1918,7 +1920,7 @@ int GetCropLifecycleFailCount()
     timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(180,180);
     HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
     timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if (!HostInternal::SetSessionTimer(session, timerConfig) || !session.Start()) return 1;
+    if (!HostInternal::SetSessionTimer(session, timerConfig) || !HostInternal::ActivateSession(session)) return 1;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<1500;++poll) {
             if(done())return true;
@@ -2245,27 +2247,27 @@ int GetCropFailCount()
         std::make_shared<HostControlProbe>();
     CropHostFeature standaloneFeature;
     const bool isStandaloneRejected =
-        !standaloneFeature.AttachHost(standaloneContext);
+        !HostTestSupport::Attach(standaloneFeature, standaloneContext);
     const auto narrowFeature = std::make_shared<CropHostFeature>();
     const auto controlProbe = std::dynamic_pointer_cast<HostControlProbe>(standaloneContext.host);
     if (controlProbe) controlProbe->attachmentId = 77;
-    const bool isNarrowAccepted = narrowFeature->AttachHost(standaloneContext)
-        && narrowFeature->AttachHost(standaloneContext)
+    const bool isNarrowAccepted = HostTestSupport::Attach(narrowFeature, standaloneContext)
+        && HostTestSupport::Attach(narrowFeature, standaloneContext)
         && controlProbe && controlProbe->inputCalls == 1;
     auto otherHost = std::make_shared<HostControlProbe>();
     otherHost->attachmentId = 78;
     HostFeatureContext otherContext = standaloneContext;
     otherContext.host = otherHost;
     const bool isActiveMountProtected =
-        !narrowFeature->AttachHost(otherContext)
+        !HostTestSupport::Attach(narrowFeature, otherContext)
         && controlProbe && controlProbe->inputCalls == 1
         && otherHost->inputCalls == 0
-        && FeatureInternal::GetOperationStateProvider(narrowFeature.get(), 77) != nullptr;
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(narrowFeature), 77) != nullptr;
     const bool isInputIndependent = isNarrowAccepted
-        && narrowFeature->DetachHost() && narrowFeature->DetachHost()
+        && HostTestSupport::Detach(narrowFeature) && HostTestSupport::Detach(narrowFeature)
         && controlProbe && controlProbe->inputCalls == 2
         && controlProbe->statusCalls == 0
-        && FeatureInternal::GetOperationStateProvider(narrowFeature.get(), 77) == nullptr;
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(narrowFeature), 77) == nullptr;
     failureCount += GetCaseResult(
         isUnattachedRejected
             && unattachedCallbackCount == 0
@@ -2280,7 +2282,7 @@ int GetCropFailCount()
     zeroIdControl->attachmentId = 0;
     zeroIdContext.host = zeroIdControl;
     auto zeroIdFeature = std::make_shared<CropHostFeature>();
-    const bool isZeroIdRejected = !zeroIdFeature->AttachHost(zeroIdContext)
+    const bool isZeroIdRejected = !HostTestSupport::Attach(zeroIdFeature, zeroIdContext)
         && zeroIdControl->inputCalls == 0;
     auto conflictFeature = std::make_shared<CropHostFeature>();
     auto conflictControl = std::make_shared<HostControlProbe>();
@@ -2289,11 +2291,11 @@ int GetCropFailCount()
     conflictContext.host = conflictControl;
     StateProviderProbe providerProbe;
     const bool isSlotReserved = FeatureInternal::RegisterOperationStateProvider(
-        conflictFeature.get(), 88, &providerProbe);
+        HostTestSupport::GetAdapter(conflictFeature), 88, &providerProbe);
     const bool isConflictRejected = isSlotReserved
-        && !conflictFeature->AttachHost(conflictContext)
+        && !HostTestSupport::Attach(conflictFeature, conflictContext)
         && conflictControl->inputCalls == 0;
-    FeatureInternal::UnregisterOperationStateProvider(conflictFeature.get(), 88);
+    FeatureInternal::UnregisterOperationStateProvider(HostTestSupport::GetAdapter(conflictFeature), 88);
     auto failingControl = std::make_shared<HostControlProbe>();
     failingControl->attachmentId = 89;
     failingControl->rejectAttach = true;
@@ -2301,20 +2303,20 @@ int GetCropFailCount()
     HostFeatureContext failingContext = standaloneContext;
     failingContext.host = failingControl;
     auto failingFeature = std::make_shared<CropHostFeature>();
-    const bool isFreshFailureClean = !failingFeature->AttachHost(failingContext)
+    const bool isFreshFailureClean = !HostTestSupport::Attach(failingFeature, failingContext)
         && failingControl->inputCalls == 1
         && failingControl->detachCalls == 0
         && failingControl->boundFeatureId == "crop.preexisting"
         && failingControl->activeViewCalls == 0
         && failingControl->completeCalls == 0
-        && FeatureInternal::GetOperationStateProvider(failingFeature.get(), 89) == nullptr;
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(failingFeature), 89) == nullptr;
     auto retryControl = std::make_shared<HostControlProbe>();
     retryControl->attachmentId = 90;
     HostFeatureContext retryContext = standaloneContext;
     retryContext.host = retryControl;
-    const bool isFreshRetryAccepted = failingFeature->AttachHost(retryContext)
+    const bool isFreshRetryAccepted = HostTestSupport::Attach(failingFeature, retryContext)
         && retryControl->inputCalls == 1;
-    (void)failingFeature->DetachHost();
+    (void)HostTestSupport::Detach(failingFeature);
     failureCount += GetCaseResult(
         isZeroIdRejected && isConflictRejected
             && isFreshFailureClean && isFreshRetryAccepted,
@@ -2398,7 +2400,7 @@ int GetCropFailCount()
         "crop-timer", false,
         HostRenderViewRole::Auxiliary };
     const bool isTimerAttached = HostInternal::SetSessionTimer(session, timer);
-    const bool isSessionStarted = isTimerAttached && session.Start();
+    const bool isSessionStarted = isTimerAttached && HostInternal::ActivateSession(session);
     bool isReloadComplete = false;
     bool isReloadSucceeded = false;
     const bool isReloadSent = SendReload(
@@ -3087,7 +3089,7 @@ int GetCropFailCount()
     const auto primaryAfterBuild =
         contextProbe->m_data->GetPrimaryImage();
     const auto resultGraph = contextProbe->m_data->GetDataGraph();
-    const auto cropOperations = FeatureInternal::GetOperationStates(feature.get());
+    const auto cropOperations = FeatureInternal::GetOperationStates(HostTestSupport::GetAdapter(feature));
     const auto publishedOperation=std::find_if(cropOperations.begin(),cropOperations.end(),[&](const auto& operation) {
         return operation.outputs==std::vector<DataRevisionRef>{publishResult.recipeRevision,publishResult.outputRevision};
     });

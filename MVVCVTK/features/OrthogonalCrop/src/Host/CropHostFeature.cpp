@@ -10,6 +10,7 @@
 #include "Data/Internal/VtkPreparedDataView.h"
 #include "Host/Internal/FeatureOperationState.h"
 #include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/SdkFeatureAdapterRegistry.h"
 #include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Interaction/CropBridge.h"
 
@@ -137,32 +138,37 @@ bool GetDocumentRequestsSame(const CropDocumentRequest& a,const CropDocumentRequ
 }
 }
 
-namespace {
-// The constructor binds this accessor before a feature can reach the in-tree bridge.
-using CropImplMember = std::unique_ptr<CropInternal::HostFeatureImpl> CropHostFeature::*;
-std::atomic<CropImplMember> cropImplMember{nullptr};
+// 公开头不再携带实现类型；本 TU 独占声明并定义私有实现。
+namespace CropInternal { class HostFeatureImpl; }
 
-CropInternal::HostFeatureImpl* GetCropImpl(const CropHostFeature& feature) noexcept
-{
-    return (feature.*cropImplMember.load(std::memory_order_relaxed)).get();
-}
-}
-
-class CropInternal::HostFeatureImpl final : public FeatureInternal::OperationStateProvider {
+class CropInternal::HostFeatureImpl : public FeatureInternal::OperationStateProvider
+    , public HostFeature {
 public:
     ~HostFeatureImpl()
     {
+        HostInternal::UnregisterSdkFeatureAdapter(m_entryOwner);
         if (m_registeredFeature && m_attachmentId != 0) {
             FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
         }
     }
     class Document;
+    // SDK 适配器登记：只做一次，先于任何宿主挂接。
+    bool RegisterOwner(CropHostFeature& owner)
+    {
+        m_entryOwner = &owner;
+        return HostInternal::RegisterSdkFeatureAdapter(&owner, this);
+    }
+    std::string_view GetFeatureId() const noexcept override;
+    FeatureDataContract GetDataContract() const override;
+    bool AttachHost(const HostFeatureContext& context) override;
+    bool DetachHost() override;
+    bool OnHostTick() override;
     bool AttachHost(CropHostFeature& owner,const HostFeatureContext& context);
-    bool DetachHost();
+    bool DetachHostCore();
     // Fresh-attach failure rollback: clears attach-side documents/context
     // without host view callbacks or business completion delivery.
     void RollbackFreshAttach() noexcept;
-    bool OnHostTick();
+    bool OnHostTickCore();
     bool SendRequest(CropHostRequest request,CropBuildCallback callback);
     bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSource() const;
@@ -217,6 +223,9 @@ private:
     // D-14 dispatch-boundary lease capability shared by managed documents.
     FeatureInternal::ViewLeasePort* m_leasePort = nullptr;
     CropHostFeature* m_owner=nullptr;
+    // 公开 entry 恒等指针；不随 Detach 清空，供适配器注销与保活使用。
+    // 构造期不能取 weak_from_this()（shared_ptr 尚未建立），保活在每次调用内取。
+    CropHostFeature* m_entryOwner=nullptr;
     std::shared_ptr<const std::thread::id> m_ownerThread;
     bool m_isAttached=false;
     // True only while this attach attempt may own the registered input binding;
@@ -224,6 +233,18 @@ private:
     bool m_hasInput=false;
     bool m_isStopping=false,m_isDetaching=false;
 };
+
+// 公开头声明的私有 Impl：只作为 SPI 适配器的具体载体。
+class CropHostFeature::Impl final : public CropInternal::HostFeatureImpl {};
+
+namespace {
+// SDK 公开头只暴露 HostFeatureEntry；仓内实现经适配器注册表取回 SPI 适配器。
+CropInternal::HostFeatureImpl* GetCropImpl(const CropHostFeature& feature) noexcept
+{
+    return static_cast<CropInternal::HostFeatureImpl*>(
+        HostInternal::GetSdkFeatureAdapter(&feature));
+}
+}
 
 class CropInternal::HostFeatureImpl::Document final {
     friend class CropInternal::HostFeatureImpl;
@@ -2046,9 +2067,11 @@ bool CropInternal::HostFeatureImpl::Document::OnHostTick()
 }
 
 CropHostFeature::CropHostFeature()
-    : m_impl(std::make_unique<CropInternal::HostFeatureImpl>())
+    : m_impl(std::make_unique<CropHostFeature::Impl>())
 {
-    cropImplMember.store(&CropHostFeature::m_impl, std::memory_order_relaxed);
+    if (!m_impl->RegisterOwner(*this)) {
+        throw std::bad_alloc();
+    }
 }
 
 CropHostFeature::~CropHostFeature() noexcept = default;
@@ -2058,7 +2081,12 @@ std::string_view CropHostFeature::GetFeatureId() const noexcept
     return kFeatureId;
 }
 
-FeatureDataContract CropHostFeature::GetDataContract() const
+std::string_view CropInternal::HostFeatureImpl::GetFeatureId() const noexcept
+{
+    return kFeatureId;
+}
+
+FeatureDataContract CropInternal::HostFeatureImpl::GetDataContract() const
 {
     return FeatureDataContract{
         {
@@ -2080,11 +2108,12 @@ FeatureDataContract CropHostFeature::GetDataContract() const
         } };
 }
 
-bool CropHostFeature::AttachHost(
+bool CropInternal::HostFeatureImpl::AttachHost(
     const HostFeatureContext& context)
 {
-    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
-    if (!m_impl) return false;
+    [[maybe_unused]] const auto keepAlive = m_entryOwner
+        ? m_entryOwner->weak_from_this().lock()
+        : std::shared_ptr<CropHostFeature>{};
     const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
     // B5 attach transaction: zero id is rejected before any attach-side effect.
     if (attachmentId == 0) {
@@ -2094,11 +2123,11 @@ bool CropHostFeature::AttachHost(
     // An active mount owns the provider/input/business state. Only the same
     // attachment may follow the reentry contract; a different ID is rejected
     // before reserving B or rolling back A.
-    if (m_impl->GetIsAttached()
-        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
-        if (m_impl->m_registeredFeature == this
-            && m_impl->m_attachmentId == attachmentId) {
-            return m_impl->AttachHost(*this, context);
+    if (GetIsAttached()
+        || (m_registeredFeature == this && m_attachmentId != 0)) {
+        if (m_registeredFeature == this
+            && m_attachmentId == attachmentId) {
+            return m_entryOwner && AttachHost(*m_entryOwner, context);
         }
         return false;
     }
@@ -2114,49 +2143,52 @@ bool CropHostFeature::AttachHost(
             FeatureInternal::UnregisterOperationStateProvider(feature, id);
         }
     } reservation{this, attachmentId};
-    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, this)) {
         std::cerr << "[OrthogonalCrop] Attach rejected: operation-state provider registration failed.\n";
         return false;
     }
     reservation.hasProvider = true;
     bool isAttached = false;
     try {
-        isAttached = m_impl->AttachHost(*this, context);
+        isAttached = m_entryOwner && AttachHost(*m_entryOwner, context);
     }
     catch (...) {
         std::cerr << "[OrthogonalCrop] Attach rejected: exception during fresh attach; rolled back.\n";
         isAttached = false;
     }
     if (!isAttached) {
-        m_impl->RollbackFreshAttach();
+        RollbackFreshAttach();
         return false;
     }
-    m_impl->m_registeredFeature = this;
-    m_impl->m_attachmentId = attachmentId;
+    m_registeredFeature = this;
+    m_attachmentId = attachmentId;
     reservation.committed = true;
     return true;
 }
 
-bool CropHostFeature::DetachHost()
+bool CropInternal::HostFeatureImpl::DetachHost()
 {
-    const auto keepAlive=weak_from_this().lock();
-    if (!m_impl) return true;
-    const bool result = m_impl->DetachHost();
+    [[maybe_unused]] const auto keepAlive = m_entryOwner
+        ? m_entryOwner->weak_from_this().lock()
+        : std::shared_ptr<CropHostFeature>{};
+    const bool result = DetachHostCore();
     if (result) {
-        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+        if (m_registeredFeature && m_attachmentId != 0) {
             FeatureInternal::UnregisterOperationStateProvider(
-                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+                m_registeredFeature, m_attachmentId);
         }
-        m_impl->m_registeredFeature = nullptr;
-        m_impl->m_attachmentId = 0;
+        m_registeredFeature = nullptr;
+        m_attachmentId = 0;
     }
     return result;
 }
 
-bool CropHostFeature::OnHostTick()
+bool CropInternal::HostFeatureImpl::OnHostTick()
 {
-    const auto keepAlive=weak_from_this().lock();
-    return m_impl && m_impl->OnHostTick();
+    [[maybe_unused]] const auto keepAlive = m_entryOwner
+        ? m_entryOwner->weak_from_this().lock()
+        : std::shared_ptr<CropHostFeature>{};
+    return OnHostTickCore();
 }
 
 bool CropHostFeature::SendRequest(
@@ -2728,7 +2760,7 @@ void CropInternal::HostFeatureImpl::RollbackFreshAttach() noexcept
     m_isPublishing = false;
     m_isDetaching = false;
 }
-bool CropInternal::HostFeatureImpl::DetachHost() {
+bool CropInternal::HostFeatureImpl::DetachHostCore() {
     if(!GetOwnerReady())return !std::atomic_load(&m_ownerThread);
     if(!m_isAttached)return true;
     if(m_isPublishing||m_isDetaching)return false;
@@ -2740,7 +2772,7 @@ bool CropInternal::HostFeatureImpl::DetachHost() {
     if(m_context.host&&!m_context.host->DetachInput(kFeatureId))return false;
     m_inputDocument.reset();m_documents.clear();m_current.reset();m_context={};m_leasePort=nullptr;m_owner=nullptr;m_isAttached=false;m_hasInput=false;return true;
 }
-bool CropInternal::HostFeatureImpl::OnHostTick() {
+bool CropInternal::HostFeatureImpl::OnHostTickCore() {
     if(!GetOwnerReady()||!m_isAttached)return false;
     if(m_isPublishing)return false;
     if(m_open){(void)SendDocumentOpen();if(m_open)return true;}

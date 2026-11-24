@@ -12,7 +12,7 @@ bool TestSession::AdoptSession(std::shared_ptr<VtkAppHostSession> session)
     m_session = std::move(session);
     return true;
 }
-bool TestSession::AttachFeature(const std::shared_ptr<HostFeature>& feature)
+bool TestSession::AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature)
 {
     if (!m_session || !m_session->AttachFeature(feature)) return false;
     m_features.push_back(feature);

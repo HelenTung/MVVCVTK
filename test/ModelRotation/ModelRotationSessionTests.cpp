@@ -89,7 +89,6 @@ void TestRotationSession()
         view.window.viewInit.viewMode = modes[index];
         view.window.viewInit.hasIso = true; view.window.viewInit.isoThreshold = 50;
         view.renderWindow = window;
-        view.isEventLoopEnabled = index == 0;
         view.inputMode = index == 0 ? HostInputMode::HostInjected : HostInputMode::NativeInteractor;
         config.renderViews.push_back(view);
     }
@@ -104,7 +103,7 @@ void TestRotationSession()
     VERIFY(session.AttachFeature(probe));
     VERIFY(session.AttachFeature(feature));
     VERIFY(!session.AttachFeature(feature));
-    VERIFY(session.Start());
+    VERIFY(HostInternal::ActivateSession(session));
     const auto port = std::dynamic_pointer_cast<FeatureModelTransformPort>(probe->context.host);
     VERIFY(port);
     const auto tick = [&] {
@@ -414,7 +413,7 @@ void TestRotationSession()
     VERIFY(session.BuildSession());
     VERIFY(session.AttachFeature(probe));
     VERIFY(session.AttachFeature(feature));
-    VERIFY(session.Start());
+    VERIFY(HostInternal::ActivateSession(session));
     const auto rebuiltPort = std::dynamic_pointer_cast<FeatureModelTransformPort>(probe->context.host);
     VERIFY(rebuiltPort && rebuiltPort->GetTransformState());
     VERIFY(rebuiltPort->GetTransformState()->sessionGeneration != initial.sessionGeneration);

@@ -19,6 +19,28 @@ struct Budget final {
     }
     void Text(const std::string &text) { Add(text.size(),4); }
 };
+// SPI 记录表 -> 纯值报告残差表；列顺序、variant 序号与数值逐项保持。
+std::shared_ptr<const MetrologyRecordTable> ToMetrologyRecordTable(
+    const RecordTablePayload &payload)
+{
+    auto table=std::make_shared<MetrologyRecordTable>();
+    table->type=payload.GetDataType();
+    table->schemaName=payload.GetSchemaName();
+    table->columns.reserve(payload.GetColumns().size());
+    for (const auto &column:payload.GetColumns()) {
+        MetrologyRecordColumn converted;
+        converted.name=column.name;
+        converted.values=std::visit([](const auto &values) {
+            using Value=typename std::decay_t<decltype(values)>::value_type;
+            std::vector<Value> copy;
+            copy.reserve(values.size());
+            for (std::size_t index=0;index<values.size();++index) copy.push_back(values[index]);
+            return MetrologyRecordValue{std::move(copy)};
+        },column.values);
+        table->columns.push_back(std::move(converted));
+    }
+    return table;
+}
 void MetadataBudget(Budget &budget,const ImageMetadata &m) {
     budget.Text(m.identity.datasetId);
     for (const auto *v:{&m.identity.inspectionId,&m.identity.objectId,&m.identity.batchId,&m.source.digest}) if (*v) budget.Text(**v);
@@ -107,7 +129,7 @@ MetrologyReportResult AlignmentReport::Capture(const DataGraphSnapshot &graph,co
             entry.input=r.input; entry.sourceToTarget=transform->GetSourceToTarget(); entry.algorithmVersion=r.algorithmVersion;
             entry.recipe=std::shared_ptr<const AlignmentRecipe>(recipe,&recipe->recipe);
             entry.geometries=std::shared_ptr<const std::vector<AlignmentGeometry>>(geometry,&geometry->geometries);
-            entry.residuals=residuals;
+            entry.residuals=ToMetrologyRecordTable(*residuals);
             entry.diagnostics=std::shared_ptr<const AlignmentDiagnostics>(result,&r.diagnostics);
             entry.initialPoses=std::shared_ptr<const std::vector<AlignmentMatrix>>(result,&r.initialPoses);
             entry.reference=AlignmentData::GetReferenceShared(graph,recipe->recipe.nominalData);

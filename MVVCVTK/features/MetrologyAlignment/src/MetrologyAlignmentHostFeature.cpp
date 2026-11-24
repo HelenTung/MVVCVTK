@@ -17,6 +17,7 @@
 #include "MetrologyHostDiagnostics.h"
 #include "AlignmentSceneDisplay.h"
 #include "AlignmentResultSource.h"
+#include "Host/Internal/SdkFeatureAdapterRegistry.h"
 #include <tuple>
 #include "Render/Contracts/OverlayService.h"
 #include <vtkPolyData.h>
@@ -77,8 +78,17 @@ bool GetSourceRelated(const DataGraphSnapshot &graph, const DataRevisionRef &mes
 }
 } // namespace
 
-class MetrologyAlignmentHostFeature::Impl final {
+class MetrologyAlignmentHostFeature::Impl final : public HostFeature {
   public:
+    // SDK 适配器登记：只做一次，先于任何宿主挂接。
+    bool RegisterOwner(MetrologyAlignmentHostFeature& owner) {
+        m_entryOwner = &owner;
+        return HostInternal::RegisterSdkFeatureAdapter(&owner, this);
+    }
+    std::string_view GetFeatureId() const noexcept override {
+        return "metrology-alignment";
+    }
+    FeatureDataContract GetDataContract() const override;
     explicit Impl(AlignmentConfig config) : m_config(std::move(config)) {
         if (!std::isfinite(m_config.axisLength) ||
             m_config.axisLength <= 0)
@@ -86,6 +96,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         m_state.isOverlayVisible = m_config.isOverlayVisible;
     }
     ~Impl() {
+        HostInternal::UnregisterSdkFeatureAdapter(m_entryOwner);
         if (m_task) {
             m_task->work.cancelled->store(true);
             if (m_task->worker.joinable())
@@ -102,7 +113,10 @@ class MetrologyAlignmentHostFeature::Impl final {
     bool GetIsOwner() const {
         return m_owner == std::this_thread::get_id();
     }
-    bool AttachHost(const HostFeatureContext &context) {
+    bool AttachHost(const HostFeatureContext &context) override {
+        [[maybe_unused]] const auto keepAlive = m_entryOwner
+            ? m_entryOwner->weak_from_this().lock()
+            : std::shared_ptr<MetrologyAlignmentHostFeature>{};
         if (m_state.isAttached || !context.data)
             return false;
         m_owner = std::this_thread::get_id();
@@ -129,7 +143,10 @@ class MetrologyAlignmentHostFeature::Impl final {
             return false;
         }
     }
-    bool DetachHost() {
+    bool DetachHost() override {
+        [[maybe_unused]] const auto keepAlive = m_entryOwner
+            ? m_entryOwner->weak_from_this().lock()
+            : std::shared_ptr<MetrologyAlignmentHostFeature>{};
         if (!m_state.isAttached)
             return true;
         if (!GetIsOwner() || m_isCommitting)
@@ -614,7 +631,10 @@ class MetrologyAlignmentHostFeature::Impl final {
         SendComplete(std::move(callback), std::move(result));
         return {AlignmentAdmissionStatus::Accepted, id};
     }
-    bool OnHostTick() {
+    bool OnHostTick() override {
+        [[maybe_unused]] const auto keepAlive = m_entryOwner
+            ? m_entryOwner->weak_from_this().lock()
+            : std::shared_ptr<MetrologyAlignmentHostFeature>{};
         if (!GetIsOwner() || !m_state.isAttached || m_isCommitting)
             return false;
         if (m_dirty && m_dirty->exchange(false, std::memory_order_acq_rel)) {
@@ -1207,6 +1227,9 @@ class MetrologyAlignmentHostFeature::Impl final {
     AlignmentState m_state;
     bool m_isStopping = false;
     std::thread::id m_owner;
+    // 公开 entry 恒等指针；不随 Detach 清空，供适配器注销与保活使用。
+    // 构造期不能取 weak_from_this()（shared_ptr 尚未建立），保活在每次调用内取。
+    MetrologyAlignmentHostFeature* m_entryOwner = nullptr;
     std::shared_ptr<TrustedDataPort> m_data;
     FeatureInternal::ResultScopes m_resultScopes;
     std::shared_ptr<FeatureViewDirectory> m_views;
@@ -1225,6 +1248,7 @@ class MetrologyAlignmentHostFeature::Impl final {
 
 MetrologyAlignmentHostFeature::MetrologyAlignmentHostFeature(AlignmentConfig config)
     : m_impl(std::make_unique<Impl>(std::move(config))) {
+    if (!m_impl->RegisterOwner(*this)) throw std::bad_alloc();
     sceneBytesReader.store([](const MetrologyAlignmentHostFeature& feature) {
         return feature.m_impl->GetSceneWorkingBytes();
     }, std::memory_order_relaxed);
@@ -1236,7 +1260,7 @@ MetrologyAlignmentHostFeature::~MetrologyAlignmentHostFeature() noexcept = defau
 std::string_view MetrologyAlignmentHostFeature::GetFeatureId() const noexcept {
     return "metrology-alignment";
 }
-FeatureDataContract MetrologyAlignmentHostFeature::GetDataContract() const {
+FeatureDataContract MetrologyAlignmentHostFeature::Impl::GetDataContract() const {
     return {{{"mesh", DataFacets::surfaceMesh, true},
              {"recipe", {"org.mvvcvtk.metrology-alignment.recipe"}, true},
              {"volume", DataFacets::scalarGrid3D, false},
@@ -1251,17 +1275,6 @@ FeatureDataContract MetrologyAlignmentHostFeature::GetDataContract() const {
              {"deviation", AlignmentDeviationDataStore::resultType, {{"org.mvvcvtk.metrology-alignment.deviation"}}},
              {"inspection", AlignmentInspectionData::resultType, {{"org.mvvcvtk.metrology-alignment.inspection"}}},
              {"voxel-volume", AlignmentVoxelVolumeData::resultType, {{"org.mvvcvtk.metrology-alignment.voxel-volume"}}}}};
-}
-bool MetrologyAlignmentHostFeature::AttachHost(const HostFeatureContext &context) {
-    return m_impl->AttachHost(context);
-}
-bool MetrologyAlignmentHostFeature::DetachHost() {
-    const auto keepAlive = weak_from_this().lock();
-    return m_impl->DetachHost();
-}
-bool MetrologyAlignmentHostFeature::OnHostTick() {
-    const auto keepAlive = weak_from_this().lock();
-    return m_impl->OnHostTick();
 }
 AlignmentAdmission MetrologyAlignmentHostFeature::SendRequest(AlignmentRequest request,
                                                               AlignmentCallback onComplete) {

@@ -3,6 +3,7 @@
 #include "Interaction/InputBindingMatch.h"
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -82,7 +83,8 @@ bool Applies(const BindingScope& scope,const BindingScope& view) {
 int Rank(const BindingScope& s) { return !s.viewId.empty()?3:s.viewClass!=InteractionViewClass::Any?2:1; }
 bool IsSlice(VizMode m) { return m==VizMode::SliceTop_down||m==VizMode::SliceFront_back||m==VizMode::SliceLeft_right; }
 }
-class InteractionController::Impl final {
+// 文件内实现核心：内部 Access 头经指针注册表取得它，公开头不暴露友元。
+class InteractionControllerCore {
 public:
     struct Entry final {
         InteractionActionInfo info;
@@ -113,12 +115,12 @@ public:
     std::function<NavigationStatus(const std::string&,std::shared_ptr<ViewNavigation>)> setNavigation;
     bool Valid() const { return isValid&&owner==std::this_thread::get_id(); }
     struct CallScope final {
-        Impl& impl;
+        InteractionControllerCore& impl;
         const ActionContext& context;
         // cancel/fallback/execute 三条回调路径共用本守卫：isTriggering 覆盖整个
         // 回调期，回调内同步重入 TriggerDetailed 必须在 Busy 早退，不得建立第二个
         // CallScope 清掉外层的 activeContext/marker/slot；正常与异常退出同样复位。
-        CallScope(Impl& value,const ActionContext& current)
+        CallScope(InteractionControllerCore& value,const ActionContext& current)
             : impl(value),context(current)
         {
             impl.isTriggering=true;
@@ -247,8 +249,92 @@ public:
     InteractionInternal::BindingUpdateResult LoadSettingsDetailed(
         const InteractionSettings& settings);
 };
+
+class InteractionController::Impl final : public InteractionControllerCore {};
+
+namespace {
+
+// 函数内 static 单例避免跨 TU 静态析构顺序问题；移动在单锁内完成切换。
+struct ControllerAccessRegistry final {
+    std::mutex mutex;
+    std::map<const InteractionController*, InteractionControllerCore*> entries;
+};
+
+ControllerAccessRegistry& GetControllerAccessRegistry() noexcept
+{
+    static ControllerAccessRegistry registry;
+    return registry;
+}
+
+void RegisterControllerCore(
+    const InteractionController* owner, InteractionControllerCore* core) noexcept
+{
+    if (!owner || !core) return;
+    try {
+        auto& registry = GetControllerAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries.insert_or_assign(owner, core);
+    }
+    catch (...) {}
+}
+
+// 单锁切换：remove（移动赋值旧 this）→ from（moved-from owner）→ to。
+void MoveControllerCore(
+    const InteractionController* from, const InteractionController* to,
+    InteractionControllerCore* core,
+    const InteractionController* remove) noexcept
+{
+    try {
+        auto& registry = GetControllerAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        if (remove) registry.entries.erase(remove);
+        if (from) registry.entries.erase(from);
+        if (to && core) registry.entries.insert_or_assign(to, core);
+    }
+    catch (...) {}
+}
+
+void UnregisterControllerCore(const InteractionController* owner) noexcept
+{
+    if (!owner) return;
+    try {
+        auto& registry = GetControllerAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries.erase(owner);
+    }
+    catch (...) {}
+}
+
+InteractionControllerCore* FindControllerCore(
+    const InteractionController& owner) noexcept
+{
+    try {
+        auto& registry = GetControllerAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto found = registry.entries.find(&owner);
+        return found == registry.entries.end() ? nullptr : found->second;
+    }
+    catch (...) {
+        return nullptr;
+    }
+}
+
+std::size_t GetControllerAccessCount() noexcept
+{
+    try {
+        auto& registry = GetControllerAccessRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        return registry.entries.size();
+    }
+    catch (...) {
+        return 0;
+    }
+}
+
+} // namespace
+
 InteractionInternal::BindingUpdateResult
-InteractionController::Impl::ApplyBindingsDetailed(const BindingPatch& patch)
+InteractionControllerCore::ApplyBindingsDetailed(const BindingPatch& patch)
 {
     using InteractionInternal::BindingStatus;
     if(!Valid()) return {BindingStatus::Failed,{}};
@@ -270,7 +356,7 @@ InteractionController::Impl::ApplyBindingsDetailed(const BindingPatch& patch)
     return result;
 }
 InteractionInternal::BindingUpdateResult
-InteractionController::Impl::ImportBindingsDetailed(
+InteractionControllerCore::ImportBindingsDetailed(
     const IInputBindings& source,const BindingScope& scope)
 {
     using InteractionInternal::BindingStatus;
@@ -293,7 +379,7 @@ InteractionController::Impl::ImportBindingsDetailed(
     return ApplyBindingsDetailed(patch);
 }
 InteractionInternal::BindingUpdateResult
-InteractionController::Impl::LoadSettingsDetailed(const InteractionSettings& settings)
+InteractionControllerCore::LoadSettingsDetailed(const InteractionSettings& settings)
 {
     using InteractionInternal::BindingStatus;
     if(!Valid()||isTriggering||isApplying||isImporting) return {BindingStatus::Failed,{}};
@@ -313,7 +399,7 @@ InteractionController::Impl::LoadSettingsDetailed(const InteractionSettings& set
     }
     changes=settings.bindings;cache.clear();if(onBindingsChanged)onBindingsChanged();return result;
 }
-InteractionInternal::ActionTriggerOutcome InteractionController::Impl::TriggerDetailed(
+InteractionInternal::ActionTriggerOutcome InteractionControllerCore::TriggerDetailed(
     const std::string_view id,const ActionContext& context)
 {
     using InteractionInternal::ActionTriggerDisposition;
@@ -390,7 +476,7 @@ InteractionInternal::ActionTriggerOutcome InteractionController::Impl::TriggerDe
     return outcome;
 }
 InteractionInternal::TriggerDispositionDelivery
-InteractionController::Impl::SetBoundaryDisposition(
+InteractionControllerCore::SetBoundaryDisposition(
     const ActionContext& context,
     const InteractionInternal::ActionTriggerDisposition disposition) noexcept
 {
@@ -399,7 +485,7 @@ InteractionController::Impl::SetBoundaryDisposition(
     m_boundaryDisposition=disposition;
     return InteractionInternal::TriggerDispositionDelivery::Delivered;
 }
-bool InteractionController::Impl::MarkTriggerFailed(
+bool InteractionControllerCore::MarkTriggerFailed(
     const ActionContext& context) noexcept
 {
     if(m_activeContext!=&context) return false;
@@ -407,6 +493,7 @@ bool InteractionController::Impl::MarkTriggerFailed(
     return true;
 }
 InteractionController::InteractionController():m_impl(std::make_unique<Impl>()) {
+    RegisterControllerCore(this, m_impl.get());
     const std::pair<const char*,InputBinding> commands[]{
         {"interaction.confirm",{InputTriggerKind::KeyPress,InputMouseButton::None,0,7,13}},
         {"interaction.cancel",{InputTriggerKind::KeyPress,InputMouseButton::None,0,7,27}},
@@ -418,14 +505,34 @@ InteractionController::InteractionController():m_impl(std::make_unique<Impl>()) 
         m_impl->actions.push_back(std::make_shared<Impl::Entry>(Impl::Entry{std::move(info),{},{},false}));
     }
 }
-InteractionController::~InteractionController()=default;
+InteractionController::~InteractionController() {
+    UnregisterControllerCore(this);
+}
+InteractionController::InteractionController(
+    InteractionController&& other) noexcept
+    : m_impl(std::move(other.m_impl))
+{
+    MoveControllerCore(&other, this, m_impl.get(), nullptr);
+}
+InteractionController& InteractionController::operator=(
+    InteractionController&& other) noexcept
+{
+    if (this == &other) return *this;
+    m_impl = std::move(other.m_impl);
+    // 同一把锁内清旧 this、清 moved-from，并登记新映射，消除短暂空窗。
+    MoveControllerCore(&other, this, m_impl.get(), this);
+    return *this;
+}
 BindingUpdateResult InteractionController::ApplyBindings(const BindingPatch& patch) {
+    if(!m_impl) return {};
     return ToPublicBindingResult(m_impl->ApplyBindingsDetailed(patch));
 }
 BindingUpdateResult InteractionController::ImportBindings(const IInputBindings& source,const BindingScope& scope) {
+    if(!m_impl) return {};
     return ToPublicBindingResult(m_impl->ImportBindingsDetailed(source,scope));
 }
 std::vector<EffectiveBinding> InteractionController::GetBindings(const BindingScope& scope) const {
+    if(!m_impl) return {};
     if(!m_impl->Valid()) return {};
     if(!scope.viewId.empty()||scope.viewClass!=InteractionViewClass::Any)return m_impl->Bindings(scope.viewId.empty()?scope:m_impl->Scope(scope.viewId,scope.area),m_impl->changes);
     std::vector<EffectiveBinding> out;
@@ -436,21 +543,26 @@ std::vector<EffectiveBinding> InteractionController::GetBindings(const BindingSc
     return out;
 }
 std::vector<InteractionActionInfo> InteractionController::GetActions() const {
+    if(!m_impl) return {};
     std::vector<InteractionActionInfo> out;if(!m_impl->Valid()) return out;
     for(const auto& e:m_impl->actions) out.push_back(e->info);return out;
 }
 std::shared_ptr<ViewNavigation> InteractionController::GetNavigation(const std::string& id) {
+    if(!m_impl) return {};
     if(id.empty()||std::none_of(m_impl->views.begin(),m_impl->views.end(),[&](const auto& v){return v.id==id;}))return {};
     return m_impl->Valid()&&m_impl->getNavigation?m_impl->getNavigation(id):nullptr;
 }
 NavigationStatus InteractionController::SetNavigation(const std::string& id,std::shared_ptr<ViewNavigation> n) {
+    if(!m_impl) return NavigationStatus::Unbound;
     if(id.empty()||std::none_of(m_impl->views.begin(),m_impl->views.end(),[&](const auto& v){return v.id==id;}))return NavigationStatus::Invalid;
     return m_impl->Valid()&&m_impl->setNavigation?m_impl->setNavigation(id,std::move(n)):NavigationStatus::Unbound;
 }
 ActionTriggerResult InteractionController::Trigger(std::string_view id,const ActionContext& context) {
+    if(!m_impl) return {};
     return ToPublicTriggerResult(m_impl->TriggerDetailed(id,context));
 }
 bool InteractionController::RegisterAction(ApplicationAction a) {
+    if(!m_impl) return false;
     if(!m_impl->Valid()||m_impl->isTriggering||m_impl->isApplying||m_impl->isImporting||!a.execute||a.info.actionId.empty()||a.info.ownerId.empty()) return false;
     if(std::any_of(m_impl->actions.begin(),m_impl->actions.end(),[&](const auto& e){return e->info.actionId==a.info.actionId&&e->info.ownerId==a.info.ownerId;})) return false;
     if(!m_impl->ValidKeys(a.info))return false;
@@ -462,113 +574,130 @@ bool InteractionController::RegisterAction(ApplicationAction a) {
     m_impl->actions.push_back(std::make_shared<Impl::Entry>(Impl::Entry{std::move(a.info),{},std::move(a.execute),true}));m_impl->cache.clear();m_impl->NotifyBindingsChanged();return true;
 }
 bool InteractionController::RemoveAction(std::string_view id) {
+    if(!m_impl) return false;
     if(!m_impl->Valid()||m_impl->isTriggering||m_impl->isApplying||m_impl->isImporting) return false;
     m_impl->actions.erase(std::remove_if(m_impl->actions.begin(),m_impl->actions.end(),[&](const auto& e){return e->isApplication&&e->info.actionId==id;}),m_impl->actions.end());m_impl->cache.clear();m_impl->NotifyBindingsChanged();return true;
 }
 InteractionSettings InteractionController::GetSettings() const {
+    if(!m_impl) return {};
     InteractionSettings out;if(!m_impl->Valid()) return out;out.bindings=m_impl->changes;
     if(m_impl->getNavigation) for(const auto& v:m_impl->views) if(const auto n=m_impl->getNavigation(v.id)) out.navigation.push_back({v.id,n->GetOptions()});
     return out;
 }
 BindingUpdateResult InteractionController::LoadSettings(const InteractionSettings& settings) {
+    if(!m_impl) return {};
     return ToPublicBindingResult(m_impl->LoadSettingsDetailed(settings));
 }
 void InteractionControllerAccess::Start(InteractionController& c,std::vector<InteractionView> views,
     std::function<std::shared_ptr<ViewNavigation>(const std::string&)> get,
     std::function<NavigationStatus(const std::string&,std::shared_ptr<ViewNavigation>)> set) {
-    c.m_impl->cache.clear();c.m_impl->isValid=true;c.m_impl->views=std::move(views);c.m_impl->getNavigation=std::move(get);c.m_impl->setNavigation=std::move(set);
+    auto* core=FindControllerCore(c);if(!core)return;
+    core->cache.clear();core->isValid=true;core->views=std::move(views);core->getNavigation=std::move(get);core->setNavigation=std::move(set);
 }
 bool InteractionControllerAccess::PrepareKeyEvent(InteractionController& c,InteractionEvent& event) {
-    if(!c.m_impl->Valid())return false;
+    auto* core=FindControllerCore(c);if(!core||!core->Valid())return false;
     const auto key=InputBindingMatch::GetKey(event);if(!key)return false;
     if(event.eventKind==InteractionEventKind::KeyPress) {
-        if(!c.m_impl->pressedKeys.emplace(key,InteractionController::Impl::KeyOwner{event.viewId,false}).second)event.isAutoRepeat=true;
+        if(!core->pressedKeys.emplace(key,InteractionControllerCore::KeyOwner{event.viewId,false}).second)event.isAutoRepeat=true;
     } else if(event.eventKind==InteractionEventKind::KeyRelease) {
-        const auto found=c.m_impl->pressedKeys.find(key);if(found==c.m_impl->pressedKeys.end())return false;
-        const bool handled=found->second.isHandled;c.m_impl->pressedKeys.erase(found);return handled;
+        const auto found=core->pressedKeys.find(key);if(found==core->pressedKeys.end())return false;
+        const bool handled=found->second.isHandled;core->pressedKeys.erase(found);return handled;
     }
     if(event.eventKind==InteractionEventKind::TextInput) {
-        const auto found=c.m_impl->pressedKeys.find(key);return found!=c.m_impl->pressedKeys.end()&&found->second.isHandled;
+        const auto found=core->pressedKeys.find(key);return found!=core->pressedKeys.end()&&found->second.isHandled;
     }
     return false;
 }
 void InteractionControllerAccess::SetKeyHandled(InteractionController& c,const InteractionEvent& event,bool handled) {
+    auto* core=FindControllerCore(c);if(!core)return;
     if(event.eventKind!=InteractionEventKind::KeyPress)return;
-    const auto found=c.m_impl->pressedKeys.find(InputBindingMatch::GetKey(event));
-    if(found!=c.m_impl->pressedKeys.end())found->second.isHandled=found->second.isHandled||handled;
+    const auto found=core->pressedKeys.find(InputBindingMatch::GetKey(event));
+    if(found!=core->pressedKeys.end())found->second.isHandled=found->second.isHandled||handled;
 }
 void InteractionControllerAccess::ClearKeys(InteractionController& c,const std::string& viewId) {
-    for(auto it=c.m_impl->pressedKeys.begin();it!=c.m_impl->pressedKeys.end();)if(it->second.viewId==viewId)it=c.m_impl->pressedKeys.erase(it);else ++it;
+    auto* core=FindControllerCore(c);if(!core)return;
+    for(auto it=core->pressedKeys.begin();it!=core->pressedKeys.end();)if(it->second.viewId==viewId)it=core->pressedKeys.erase(it);else ++it;
 }
-void InteractionControllerAccess::SetFallbackAction(InteractionController& c,std::function<ActionTriggerResult(std::string_view,const ActionContext&)> callback){c.m_impl->fallback=std::move(callback);}
-void InteractionControllerAccess::SetCaptureCancel(InteractionController& c,std::function<ActionTriggerResult(const ActionContext&)> callback){c.m_impl->cancelCapture=std::move(callback);}
-void InteractionControllerAccess::SetBindingsChanged(InteractionController& c,std::function<void()> callback){c.m_impl->onBindingsChanged=std::move(callback);}
-bool InteractionControllerAccess::GetIsValid(const InteractionController& c){return c.m_impl->Valid();}
+void InteractionControllerAccess::SetFallbackAction(InteractionController& c,std::function<ActionTriggerResult(std::string_view,const ActionContext&)> callback){auto* core=FindControllerCore(c);if(core)core->fallback=std::move(callback);}
+void InteractionControllerAccess::SetCaptureCancel(InteractionController& c,std::function<ActionTriggerResult(const ActionContext&)> callback){auto* core=FindControllerCore(c);if(core)core->cancelCapture=std::move(callback);}
+void InteractionControllerAccess::SetBindingsChanged(InteractionController& c,std::function<void()> callback){auto* core=FindControllerCore(c);if(core)core->onBindingsChanged=std::move(callback);}
+bool InteractionControllerAccess::GetIsValid(const InteractionController& c){auto* core=FindControllerCore(c);return core&&core->Valid();}
 void InteractionControllerAccess::Stop(InteractionController& c) {
-    c.m_impl->cache.clear();c.m_impl->isValid=false;c.m_impl->fallback={};c.m_impl->cancelCapture={};c.m_impl->onBindingsChanged={};c.m_impl->getNavigation={};c.m_impl->setNavigation={};c.m_impl->actions.clear();c.m_impl->owners.clear();c.m_impl->pressedKeys.clear();
+    auto* core=FindControllerCore(c);if(!core)return;
+    core->cache.clear();core->isValid=false;core->fallback={};core->cancelCapture={};core->onBindingsChanged={};core->getNavigation={};core->setNavigation={};core->actions.clear();core->owners.clear();core->pressedKeys.clear();
 }
 bool InteractionControllerAccess::Register(InteractionController& c,InteractionActionInfo info,std::vector<std::string> ids,
     std::function<ActionTriggerResult(const ActionContext&)> execute) {
-    if(!c.m_impl->Valid()||info.actionId.empty()||info.ownerId.empty()) return false;
-    for(const auto& e:c.m_impl->actions) if(e->info.actionId==info.actionId&&e->info.ownerId==info.ownerId) return false;
-    if(!c.m_impl->ValidKeys(info))return false;
-    c.m_impl->actions.push_back(std::make_shared<InteractionController::Impl::Entry>(InteractionController::Impl::Entry{std::move(info),std::move(ids),std::move(execute),false}));c.m_impl->cache.clear();return true;
+    auto* core=FindControllerCore(c);if(!core)return false;
+    if(!core->Valid()||info.actionId.empty()||info.ownerId.empty()) return false;
+    for(const auto& e:core->actions) if(e->info.actionId==info.actionId&&e->info.ownerId==info.ownerId) return false;
+    if(!core->ValidKeys(info))return false;
+    core->actions.push_back(std::make_shared<InteractionControllerCore::Entry>(InteractionControllerCore::Entry{std::move(info),std::move(ids),std::move(execute),false}));core->cache.clear();return true;
 }
 void InteractionControllerAccess::RemoveOwner(InteractionController& c,std::string_view id) {
-    c.m_impl->actions.erase(std::remove_if(c.m_impl->actions.begin(),c.m_impl->actions.end(),[&](const auto& e){return e->info.ownerId==id;}),c.m_impl->actions.end());
-    c.m_impl->cache.clear();for(auto& p:c.m_impl->owners) if(p.second==id) p.second.clear();
+    auto* core=FindControllerCore(c);if(!core)return;
+    core->actions.erase(std::remove_if(core->actions.begin(),core->actions.end(),[&](const auto& e){return e->info.ownerId==id;}),core->actions.end());
+    core->cache.clear();for(auto& p:core->owners) if(p.second==id) p.second.clear();
 }
-void InteractionControllerAccess::NotifyBindingsChanged(InteractionController& c){if(c.m_impl->Valid()&&c.m_impl->onBindingsChanged)c.m_impl->onBindingsChanged();}
+void InteractionControllerAccess::NotifyBindingsChanged(InteractionController& c){auto* core=FindControllerCore(c);if(core&&core->Valid()&&core->onBindingsChanged)core->onBindingsChanged();}
 void InteractionControllerAccess::SetViewClass(InteractionController& c,const std::string& id,InteractionViewClass kind) {
-    if(!c.m_impl->Valid())return;
-    for(auto& view:c.m_impl->views)if(view.id==id&&view.viewClass!=kind){view.viewClass=kind;c.m_impl->cache.clear();NotifyBindingsChanged(c);return;}
+    auto* core=FindControllerCore(c);if(!core||!core->Valid())return;
+    for(auto& view:core->views)if(view.id==id&&view.viewClass!=kind){view.viewClass=kind;core->cache.clear();NotifyBindingsChanged(c);return;}
 }
 bool InteractionControllerAccess::SetOwner(InteractionController& c,const std::string& view,std::string owner) {
-    if(!c.m_impl->Valid()||std::none_of(c.m_impl->views.begin(),c.m_impl->views.end(),[&](const auto& v){return v.id==view;})) return false;
-    c.m_impl->owners[view]=std::move(owner);return true;
+    auto* core=FindControllerCore(c);if(!core)return false;
+    if(!core->Valid()||std::none_of(core->views.begin(),core->views.end(),[&](const auto& v){return v.id==view;})) return false;
+    core->owners[view]=std::move(owner);return true;
 }
 std::string InteractionControllerAccess::GetOwner(const InteractionController& c,const std::string& view) {
-    const auto found=c.m_impl->owners.find(view);return found==c.m_impl->owners.end()?std::string{}:found->second;
+    auto* core=FindControllerCore(c);if(!core)return {};
+    const auto found=core->owners.find(view);return found==core->owners.end()?std::string{}:found->second;
 }
 InteractionInternal::ActionTriggerOutcome InteractionControllerAccess::TriggerDetailed(
     InteractionController& c,std::string_view id,const ActionContext& context)
 {
-    return c.m_impl->TriggerDetailed(id,context);
+    auto* core=FindControllerCore(c);if(!core)return {};
+    return core->TriggerDetailed(id,context);
 }
 InteractionInternal::BindingUpdateResult InteractionControllerAccess::ApplyBindingsDetailed(
     InteractionController& c,const BindingPatch& patch)
 {
-    return c.m_impl->ApplyBindingsDetailed(patch);
+    auto* core=FindControllerCore(c);if(!core)return {InteractionInternal::BindingStatus::Failed,{}};
+    return core->ApplyBindingsDetailed(patch);
 }
 InteractionInternal::BindingUpdateResult InteractionControllerAccess::ImportBindingsDetailed(
     InteractionController& c,const IInputBindings& source,const BindingScope& scope)
 {
-    return c.m_impl->ImportBindingsDetailed(source,scope);
+    auto* core=FindControllerCore(c);if(!core)return {InteractionInternal::BindingStatus::Failed,{}};
+    return core->ImportBindingsDetailed(source,scope);
 }
 InteractionInternal::BindingUpdateResult InteractionControllerAccess::LoadSettingsDetailed(
     InteractionController& c,const InteractionSettings& settings)
 {
-    return c.m_impl->LoadSettingsDetailed(settings);
+    auto* core=FindControllerCore(c);if(!core)return {InteractionInternal::BindingStatus::Failed,{}};
+    return core->LoadSettingsDetailed(settings);
 }
 InteractionInternal::TriggerDispositionDelivery
 InteractionControllerAccess::SetBoundaryDisposition(
     InteractionController& c,const ActionContext& context,
     const InteractionInternal::ActionTriggerDisposition disposition)
 {
-    return c.m_impl->SetBoundaryDisposition(context,disposition);
+    auto* core=FindControllerCore(c);if(!core)return InteractionInternal::TriggerDispositionDelivery::Delivered;
+    return core->SetBoundaryDisposition(context,disposition);
 }
 bool InteractionControllerAccess::MarkTriggerFailed(
     InteractionController& c,const ActionContext& context)
 {
-    return c.m_impl->MarkTriggerFailed(context);
+    auto* core=FindControllerCore(c);if(!core)return false;
+    return core->MarkTriggerFailed(context);
 }
 bool InteractionControllerAccess::Matches(const InteractionController& c,std::string_view key,const InteractionEvent& event) {
-    if(!c.m_impl->Valid()) return false;
-    auto scope=c.m_impl->Scope(event.viewId,event.area);
+    auto* core=FindControllerCore(c);if(!core||!core->Valid()) return false;
+    auto scope=core->Scope(event.viewId,event.area);
     if(scope.viewClass==InteractionViewClass::Any) scope.viewClass=IsSlice(event.vizMode)?InteractionViewClass::Slice:InteractionViewClass::ThreeD;
-    const auto& values=c.m_impl->CurrentBindings(scope);
+    const auto& values=core->CurrentBindings(scope);
     const auto owner=GetOwner(c,event.viewId);
-    for(const auto& e:c.m_impl->actions) for(const auto& b:e->info.bindings) if(b.bindingKey==key) {
+    for(const auto& e:core->actions) for(const auto& b:e->info.bindings) if(b.bindingKey==key) {
         if(e->info.isCurrentToolCommand&&e->info.ownerId!=owner) return false;
         if(!b.scene.empty()&&b.scene!="editing"&&b.scene!="navigation"&&b.scene!="modelTransform"&&b.scene!="plane"&&b.scene.substr(0,7)!="target:"&&b.scene.substr(0,7)!="widget:"&&b.scene!=owner) return false;
         if(b.scene=="modelTransform"&&event.toolMode!=ToolMode::ModelTransform) return false;
@@ -579,10 +708,14 @@ bool InteractionControllerAccess::Matches(const InteractionController& c,std::st
 }
 std::vector<std::string> InteractionControllerAccess::GetMatchedActions(const InteractionController& c,const InteractionEvent& e) {
     std::vector<std::string> out;
-    for(const auto& a:c.m_impl->actions) for(const auto& b:a->info.bindings) if(Matches(c,b.bindingKey,e)
+    auto* core=FindControllerCore(c);if(!core)return out;
+    for(const auto& a:core->actions) for(const auto& b:a->info.bindings) if(Matches(c,b.bindingKey,e)
         &&std::find(out.begin(),out.end(),a->info.actionId)==out.end()) out.push_back(a->info.actionId);
     return out;
 }
 bool InteractionControllerAccess::GetCancelMatched(const InteractionController& c,const InteractionEvent& e) {
     const auto actions=GetMatchedActions(c,e);return std::find(actions.begin(),actions.end(),"interaction.cancel")!=actions.end();
+}
+std::size_t InteractionControllerAccess::GetRegisteredCount() noexcept {
+    return GetControllerAccessCount();
 }

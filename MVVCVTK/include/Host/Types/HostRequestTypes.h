@@ -7,6 +7,7 @@
 #include "Host/Types/HostViewTypes.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -25,6 +26,8 @@ struct HostResult final {
     bool isSucceeded = false;
     HostErrorCode errorCode = HostErrorCode::OperationFailed;
     std::string message;
+    // 网格导入等发布型请求成功时的正式修订；零值表示本次请求不发布数据。
+    DataRevisionRef dataRevision{};
 };
 
 // 拒绝原因只从接纳结果读取；拒绝请求不取得完成回调。
@@ -104,6 +107,28 @@ struct HostReloadRequest final : HostRequest {
     std::vector<float> voxels; // X 最快、随后 Y/Z 的连续 float32 标量；请求对象拥有其存储。
     HostVolumeGeometry geometry; // dimensions 的乘积必须与 voxels.size() 一致。
     ImageMetadata metadata;
+};
+
+// 值语义网格属性；每顶点/每单元的分量数必须与 values 长度一致。
+struct HostMeshAttributeData final {
+    std::string name;
+    std::size_t componentCount = 0;
+    std::uint32_t activeRoles = 0;
+    std::vector<double> values;
+};
+
+// 公开网格导入：不携带 VTK identity 或可写指针。vertices 为 x-fast 的 3D 点，
+// triangles 为 3 索引/三角形；成功时一次数据提交发布 surfaceMesh 修订，
+// 失败不发布、不改动旧绑定，也不产生派生结果。
+struct HostMeshImportRequest final : HostRequest {
+    std::vector<double> vertices;
+    std::vector<std::uint64_t> triangles;
+    std::vector<HostMeshAttributeData> pointAttributes;
+    std::vector<HostMeshAttributeData> cellAttributes;
+    std::string coordinateFrame = "RAS";
+    std::optional<std::string> datasetId;
+    std::optional<std::string> sourceUri;
+    std::optional<std::string> digest;
 };
 
 // 选择已发布的精确图像修订；只修改 primary 绑定，不生成新数据或裁切历史。

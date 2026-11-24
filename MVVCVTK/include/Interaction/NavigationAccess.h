@@ -1,5 +1,6 @@
 #pragma once
 #include "Interaction/ViewNavigation.h"
+#include <cstddef>
 #include <functional>
 #include <thread>
 
@@ -22,4 +23,6 @@ public:
     static NavigationStatus Bind(ViewNavigation&,const std::shared_ptr<NavigationEndpoint>&);
     static void Unbind(ViewNavigation&);
     static void SetCalculating(ViewNavigation&,bool);
+    // 仅供单测观察注册一致性；不是运行时契约。
+    static std::size_t GetRegisteredCount() noexcept;
 };

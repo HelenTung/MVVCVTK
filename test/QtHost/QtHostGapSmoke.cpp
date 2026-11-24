@@ -1,6 +1,7 @@
 // 测试用途：验证 Qt、VTK 和孔隙分析在图形会话中的基础集成。
 #include "../VtkTestDiagnostics.h"
 #include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/GapHostFeature.h"
 #include "GapHostDiagnostics.h"
 #include "Host/Types/HostRequestTypes.h"
@@ -292,7 +293,7 @@ static int Run(int argc, char* argv[])
                 && functions->glGetError() != GL_NO_ERROR) {
             }
         }
-        const bool isStarted = session->Start();
+        const bool isStarted = HostInternal::ActivateSession(*session);
         widget.doneCurrent();
         if (!isStarted) {
             sendExit(false, "Start");

@@ -32,6 +32,10 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
+
 int GetAutoDisplayDefaultsFailCount();
 int GetRoiSourceFailCount();
 
@@ -1081,7 +1085,7 @@ bool GetNativeFrameReleaseValid(bool firstFrame, bool explicitTimer=false)
     endpoint->renderWindow->SetOffScreenRendering(1);
     endpoint->renderWindow->SetSize(64,64);
     if (explicitTimer && !HostInternal::SetSessionTimer(*session, {true,{"detach",false,HostRenderViewRole::Primary3D}})) return false;
-    if (!firstFrame && !session->Start()) {
+    if (!firstFrame && !HostInternal::ActivateSession(*session)) {
         std::cerr << "Native release fixture could not start.\n";
         return false;
     }
@@ -1094,8 +1098,8 @@ bool GetNativeFrameReleaseValid(bool firstFrame, bool explicitTimer=false)
         detachedInsideCallback=feature->detaches!=0;
     })) return false;
     if (firstFrame) {
-        auto* starting=session.get();
-        if (starting->Start()) return false;
+        // 首帧激活期间执行排队的 owner 完成；回调释放会话后激活必须返回 false。
+        if (HostInternal::ActivateSession(*session)) return false;
     } else {
         int timer=GetTestTimerId(interactor);
         if (!timer) return false;
@@ -1556,11 +1560,161 @@ bool GetInternalRegistryBridgeTests()
     return ok;
 }
 }
+bool GetSessionAccessMoveTests()
+{
+    bool ok = true;
+    const auto expect = [&ok](const bool value) { if (!value) ok = false; };
+    using HostInternal::HostSessionAccess;
+    const auto before = HostSessionAccess::GetSessionAccessRegistrySize();
+    {
+        VtkAppHostSession source(HostSessionConfig{});
+        expect(HostSessionAccess::GetSessionAccessRegistrySize() == before + 1);
+        expect(HostSessionAccess::Get(source) != nullptr);
+        VtkAppHostSession moved(std::move(source));
+        expect(HostSessionAccess::GetSessionAccessRegistrySize() == before + 1);
+        expect(HostSessionAccess::Get(source) == nullptr);
+        expect(HostSessionAccess::Get(moved) != nullptr);
+        // moved-from 公开方法只返回安全状态，不访问实现。
+        expect(!source.BuildSession());
+        expect(source.GetInputEndpoint() == nullptr);
+        expect(!source.SendUpdates());
+        expect(!source.SendRender({}));
+        expect(source.GetRenderViewEndpoints().empty());
+        expect(!source.GetImageDescriptor().has_value());
+        expect(source.GetRenderViewStates().empty());
+        expect(source.GetSceneViewStates().empty());
+        expect(source.GetRoiDescriptors().empty());
+        expect(!source.GetInteractionController());
+        expect(source.SendRequest(HostDataSelectRequest{}).status
+            == HostAdmissionStatus::Rejected);
+        expect(source.WaitUntil([] { return true; }) == HostWaitStatus::NotReady);
+        expect(source.Stop());
+        expect(source.GetIsStopped());
+        moved = std::move(moved);
+        expect(HostSessionAccess::GetSessionAccessRegistrySize() == before + 1);
+        expect(HostSessionAccess::Get(moved) != nullptr);
+        VtkAppHostSession target(HostSessionConfig{});
+        expect(HostSessionAccess::GetSessionAccessRegistrySize() == before + 2);
+        target = std::move(moved);
+        expect(HostSessionAccess::GetSessionAccessRegistrySize() == before + 1);
+        expect(HostSessionAccess::Get(moved) == nullptr);
+        expect(HostSessionAccess::Get(target) != nullptr);
+    }
+    expect(HostSessionAccess::GetSessionAccessRegistrySize() == before);
+    return ok;
+}
+bool GetWaitUntilAndMeshImportTests()
+{
+    bool ok = true;
+    const auto expect = [&ok](const bool value) { if (!value) ok = false; };
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    HostRenderViewConfig view;
+    view.id = "wait-mesh";
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = window;
+    view.inputMode = HostInputMode::HostInjected;
+    HostSessionConfig config;
+    config.driveMode = HostDriveMode::HostDriven;
+    config.renderViews = { view };
+    VtkAppHostSession session(std::move(config));
+    struct StopSession final {
+        VtkAppHostSession& session;
+        ~StopSession() { (void)session.Stop(); }
+    } stop{ session };
+    if (!session.BuildSession()) return false;
+
+    // WaitUntil: Completed / Timeout / Cancelled 及未构建会话的 NotReady。
+    expect(session.WaitUntil([] { return true; },
+        HostWaitParams{ std::chrono::milliseconds(100) })
+        == HostWaitStatus::Completed);
+    expect(session.WaitUntil([] { return false; },
+        HostWaitParams{ std::chrono::milliseconds(0) })
+        == HostWaitStatus::Timeout);
+    HostWaitParams cancelled;
+    cancelled.timeout = std::chrono::milliseconds(100);
+    cancelled.getCancelled = [] { return true; };
+    expect(session.WaitUntil([] { return false; }, cancelled)
+        == HostWaitStatus::Cancelled);
+    {
+        VtkAppHostSession unbuilt(HostSessionConfig{});
+        expect(unbuilt.WaitUntil([] { return false; })
+            == HostWaitStatus::NotReady);
+    }
+
+    // 合法网格导入：一次提交发布 surfaceMesh，并返回正式修订。
+    HostMeshImportRequest mesh;
+    mesh.vertices = { 0,0,0, 1,0,0, 0,1,0, 0,0,1 };
+    mesh.triangles = { 0,1,2, 0,1,3 };
+    HostMeshAttributeData validity;
+    validity.name = "measurement.valid";
+    validity.componentCount = 1;
+    validity.values = { 1,1,1,1 };
+    mesh.pointAttributes = { validity };
+    bool isDone = false;
+    HostResult importResult;
+    const auto admission = session.SendRequest(std::move(mesh),
+        [&](HostResult result) { importResult = std::move(result); isDone = true; });
+    expect(admission.status == HostAdmissionStatus::Accepted);
+    for (int pump = 0; pump < 200 && !isDone; ++pump) (void)session.SendUpdates();
+    expect(isDone && importResult.isSucceeded
+        && GetDataRevisionRefValid(importResult.dataRevision));
+    const auto catalogAfterValid = session.GetDataCatalog();
+    expect(catalogAfterValid && !catalogAfterValid->data.empty());
+
+    // 非法几何/索引/属性：同步拒绝、不回调、不新增发布。
+    const auto isRejectedWithoutPublish = [&session](
+        HostMeshImportRequest request) {
+        bool isCalled = false;
+        const auto result = session.SendRequest(std::move(request),
+            [&isCalled](HostResult) { isCalled = true; });
+        return result.status == HostAdmissionStatus::Rejected && !isCalled;
+    };
+    HostMeshImportRequest badVertices;
+    badVertices.vertices = { 0,0 };
+    expect(isRejectedWithoutPublish(std::move(badVertices)));
+    HostMeshImportRequest badIndex;
+    badIndex.vertices = { 0,0,0, 1,0,0, 0,1,0 };
+    badIndex.triangles = { 0,1,9 };
+    expect(isRejectedWithoutPublish(std::move(badIndex)));
+    HostMeshImportRequest badAttribute;
+    badAttribute.vertices = { 0,0,0, 1,0,0, 0,1,0 };
+    badAttribute.triangles = { 0,1,2 };
+    HostMeshAttributeData mismatch;
+    mismatch.name = "quality";
+    mismatch.componentCount = 2;
+    mismatch.values = { 1,2,3 };
+    badAttribute.pointAttributes = { mismatch };
+    expect(isRejectedWithoutPublish(std::move(badAttribute)));
+    const auto catalogAfterInvalid = session.GetDataCatalog();
+    expect(catalogAfterValid && catalogAfterInvalid
+        && catalogAfterInvalid->data.size() == catalogAfterValid->data.size());
+
+    // 白盒：谓词模拟会话中途停止，只验证 NotReady 分支。
+    HostWaitParams stopping;
+    stopping.timeout = std::chrono::milliseconds(500);
+    expect(session.WaitUntil([&] { (void)session.Stop(); return false; }, stopping)
+        == HostWaitStatus::NotReady);
+    return ok;
+}
 bool GetDataTransitionTests();
 bool GetResourceLifetimeTests();
 bool GetStopRetryTests();
 int main(int argc, char** argv)
 {
+#ifdef _MSC_VER
+    // Debug CRT 断言/错误只写 stderr，不弹前台对话框。
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+#if defined(_MSC_VER) && defined(_DEBUG)
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+#endif
     if (argc == 2 && std::string(argv[1]) == "transition") return GetDataTransitionTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "resources") return GetResourceLifetimeTests() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "stop-retry") return GetStopRetryTests() ? 0 : 1;
@@ -1606,6 +1760,10 @@ int main(int argc, char** argv)
     check(GetAutoDisplayDefaultsFailCount() == 0, "automatic display defaults and asynchronous fallback lifecycle");
     check(GetInternalRegistryBridgeTests(),
         "internal registration bridges fail closed and isolate owner threads");
+    check(GetSessionAccessMoveTests(),
+        "session access registry tolerates move, self-move, destruction and moved-from calls");
+    check(GetWaitUntilAndMeshImportTests(),
+        "WaitUntil statuses and mesh import publish/reject contracts");
     check(GetRuntimePartCaptureDirectoryValid(),
         "runtime installs, routes and removes the attach-scoped Part capture guard");
     return failures;

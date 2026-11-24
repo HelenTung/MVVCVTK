@@ -114,7 +114,7 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         auto* page = new ModulePanel(context, name, parent);
         page->SetNotice("当前构建未启用此功能。"); modules.push_back(page);
     };
-    const auto attach = [&](const std::shared_ptr<HostFeature>& feature) {
+    const auto attach = [&](const std::shared_ptr<HostFeatureEntry>& feature) {
         if (!context.runtime.AttachFeature(feature)) throw std::runtime_error("功能挂载失败：" + std::string(feature->GetFeatureId()));
     };
 #if defined(MANUAL_CROP)

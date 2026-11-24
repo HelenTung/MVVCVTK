@@ -1,7 +1,9 @@
 #pragma once
 
-#include "Host/HostFeature.h"
+#include "Host/HostFeatureEntry.h"
 #include "Host/GapHostTypes.h"
+#include "Host/Types/HostViewTypes.h"
+#include "Interaction/InputBindings.h"
 
 #include <functional>
 #include <memory>
@@ -51,8 +53,9 @@ struct GapHostConfig {
 using GapHostCallback =
     std::function<void(GapHostResult result)>;
 
+// SDK 公开面只暴露身份基类；宿主行为由 .cpp 内私有 Impl 的 SPI 适配器承接。
 class GapHostFeature final
-    : public HostFeature
+    : public HostFeatureEntry
     , public std::enable_shared_from_this<GapHostFeature> {
 public:
     explicit GapHostFeature(GapHostConfig config);
@@ -64,10 +67,6 @@ public:
     GapHostFeature& operator=(GapHostFeature&&) = delete;
 
     std::string_view GetFeatureId() const noexcept override;
-    FeatureDataContract GetDataContract() const override;
-    bool AttachHost(const HostFeatureContext& context) override;
-    bool DetachHost() override;
-    bool OnHostTick() override;
 
     // 拒绝不回调；Accepted 恰好一次 owner 回调，短命令可同步完成。
     // Exit 在视图解绑完成后兑现；Stop/Detach 使未完成退出以失败终态收口。
