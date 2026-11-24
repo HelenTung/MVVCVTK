@@ -5,6 +5,7 @@
 #include "Host/Types/HostValueTypes.h"
 #include "Host/Types/HostViewTypes.h"
 
+#include <vtkRenderWindow.h>
 #include <vtkSmartPointer.h>
 
 #include <array>
@@ -15,7 +16,6 @@
 #include <string>
 #include <vector>
 
-class vtkRenderWindow;
 class vtkRenderer;
 class vtkRenderWindowInteractor;
 

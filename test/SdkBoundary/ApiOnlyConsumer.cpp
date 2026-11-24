@@ -67,6 +67,19 @@ int main()
     auto gap = MakeGapEntry();
     auto metrology = MakeMetrologyEntry();
     if (!crop || !gap || !metrology) return 1;
+    // 公开值类型必须支持普通上位机的拷贝赋值；renderWindow 为按值 vtkSmartPointer，
+    // 该实例化还验证 HostSessionTypes.h 对消费者自足（D11 回退口径）。
+    HostSessionConfig config;
+    HostRenderViewConfig view;
+    view.id = "api-only";
+    config.renderViews = { view };
+    const HostSessionConfig copiedConfig = config;
+    const HostRenderViewConfig copiedView = view;
+    if (copiedConfig.renderViews.size() != 1
+        || copiedConfig.renderViews.front().id != "api-only"
+        || copiedView.id != "api-only") {
+        return 3;
+    }
     VtkAppHostSession session{ HostSessionConfig{} };
     const auto controller = session.GetInteractionController();
     (void)AttachAndDetach(session, crop);
