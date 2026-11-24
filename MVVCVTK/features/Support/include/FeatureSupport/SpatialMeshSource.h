@@ -55,8 +55,8 @@ public:
     {
         if(!mesh||!mesh->GetValid())throw std::invalid_argument("Invalid display source mesh.");
         if(!page||page>facesPerBatch)throw std::invalid_argument("Invalid display batch size.");
-        ResultArrayScope storage;
-        auto result=std::shared_ptr<SpatialMeshSource>(new SpatialMeshSource(std::move(mesh),page));
+        ResultArrayStorage storage;
+        auto result=std::shared_ptr<SpatialMeshSource>(new SpatialMeshSource(std::move(mesh),page,storage.GetStorage()));
         const auto count=result->GetFaceCount();
         result->m_order=SpatialFaceOrder::Build(*result->m_mesh,cancel,page);
         const auto batches=count/page+(count%page!=0);
@@ -101,7 +101,8 @@ public:
             result->m_bounds.push_back(bounds);
             result->m_ranges.push_back(range);
         }
-        DataArray<std::uint64_t> order(static_cast<std::size_t>(batches));
+        DataArray<std::uint64_t> order(storage.GetStorage());
+        order.resize(static_cast<std::size_t>(batches));
         std::iota(order.begin(),order.end(),0);
         result->m_nodes.reserve(static_cast<std::size_t>(batches)*2);
         if(batches)result->BuildNode(order,0,order.size(),cancel);
@@ -213,7 +214,9 @@ public:
     }
 private:
     struct Node final {Bounds bounds;std::uint64_t firstFace=0,lastFace=0,left=0,right=0,batch=UINT64_MAX;};
-    explicit SpatialMeshSource(std::shared_ptr<const SurfaceMeshPayload> mesh,std::size_t page):m_mesh(std::move(mesh)),m_page(page){}
+    SpatialMeshSource(std::shared_ptr<const SurfaceMeshPayload> mesh,std::size_t page,
+        std::shared_ptr<DataArrayStorage> storage):m_mesh(std::move(mesh)),m_page(page),
+        m_bounds(storage),m_ranges(storage),m_nodes(std::move(storage)){}
     static void Check(const Cancel& cancel){if(cancel&&cancel())throw std::runtime_error("Display preparation cancelled.");}
     // 批内记录按全局编号升序合并为连续跨度后一次读入可复用工作区；单次跨度上限
     // 保持临时缓冲有界。ids 必须升序且唯一，emit(id,values) 的 values 仅在回调内有效。

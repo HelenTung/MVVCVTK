@@ -77,7 +77,6 @@ class RowRange final:public MeshValueSource<ReportRowId> {
 public:
     explicit RowRange(ReportRowId count):m_count(count){if(count<0)throw std::invalid_argument("报告行数无效");}
     std::size_t GetCount()const noexcept override{return static_cast<std::size_t>(m_count);}
-    std::size_t GetResidentBytes()const noexcept override{return sizeof(*this);}
     void ReadValues(std::size_t offset,std::size_t count,ReportRowId* target)const override {
         if(offset>GetCount() || count>GetCount()-offset)throw std::out_of_range("报告区间无效");
         for(std::size_t i=0;i<count;++i)target[i]=static_cast<ReportRowId>(offset+i);

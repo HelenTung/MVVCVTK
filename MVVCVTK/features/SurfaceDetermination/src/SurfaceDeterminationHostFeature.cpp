@@ -9,6 +9,7 @@
 #include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "MappedArrayStorage.h"
+#include "MeshStorageUsage.h"
 #include "App/Services/FeatureViewService.h"
 
 #include "Render/Contracts/OverlayService.h"
@@ -1276,15 +1277,16 @@ std::size_t SurfaceDeterminationHostFeature::Impl::GetRetainedBytes() const
                 }
                 bytes += count * width;
             };
+            // 驻留字节由仓内源类型精确核算；未知源按逻辑字节保守估计。
             if (generation->points)
-                add(generation->points->GetResidentBytes(),1);
+                add(FeatureInternal::GetResidentBytes(*generation->points),1);
             if (generation->triangleIndices)
-                add(generation->triangleIndices->GetResidentBytes(),1);
+                add(FeatureInternal::GetResidentBytes(*generation->triangleIndices),1);
             if (generation->triangleValidity)
-                add(generation->triangleValidity->GetResidentBytes(),1);
+                add(FeatureInternal::GetResidentBytes(*generation->triangleValidity),1);
             if (generation->objects)
-                add(generation->objects->GetResidentBytes(),1);
-            if(generation->selection)add(generation->selection->GetResidentBytes(),1);
+                add(FeatureInternal::GetResidentBytes(*generation->objects),1);
+            if(generation->selection)add(FeatureInternal::GetResidentBytes(*generation->selection),1);
             // VTK 连接数组另计固定映射窗口，属性与点共享正式文件来源。
             add(8*1024*1024,1);
         }
@@ -3794,7 +3796,9 @@ void SurfaceDeterminationHostFeature::Impl::SetTransientResult(const RequestEntr
 DataSnapshot SurfaceDeterminationHostFeature::Impl::SetRequestSucceeded(
     const RequestEntry& request, SurfaceAlgorithmResult result, const std::uint64_t requestId,SurfacePreparedMeshes prepared)
 {
-    ResultArrayScope publicationStorage(WorkLimit(m_config.maxWorkingBytes).GetBound(8 * 1024 * 1024));
+    // 本路径的正式几何全部走 PagedArray 文件后备，不再有依赖隐式上下文的 DataArray；
+    // 显式存储 owner 仍覆盖本作用域内的候选构建，离开作用域只影响新分配。
+    ResultArrayStorage publicationStorage(WorkLimit(m_config.maxWorkingBytes).GetBound(8 * 1024 * 1024));
     if (!GetRequestInputsSame(request) || m_resultRevision == std::numeric_limits<std::uint64_t>::max())
         return {};
     const auto publicationStarted = std::chrono::steady_clock::now();

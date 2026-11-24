@@ -127,6 +127,12 @@ inline bool GetDataRevisionRefValid(
         && value.generation != 0;
 }
 
+// 退役/释放被仍在使用的读取或渲染资源阻塞时的诊断项；纯值，不持有资源。
+struct DataLifetimeBlocker final {
+    DataRevisionRef revision;
+    std::string owner;
+};
+
 struct DataTypeId final {
     std::string name;
     std::uint32_t schemaVersion = 1;

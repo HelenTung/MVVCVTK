@@ -1,6 +1,5 @@
 // 测试用途：为功能测试界面提供中文业务名称、操作和参数说明，并格式化业务流程日志。
 #include "UiText.h"
-#include "Data/RoiSourceTypes.h"
 #include "Data/RoiTypes.h"
 #include <QHash>
 #include <QJsonArray>

@@ -111,9 +111,9 @@ SetSdkHeaderMap(
     "include/Host/Types/HostValueTypes.h|MVVCVTK/API/Host/Types/HostValueTypes.h"
     "include/Host/Types/HostViewTypes.h|MVVCVTK/API/Host/Types/HostViewTypes.h"
     "include/Data/DataGraphTypes.h|MVVCVTK/API/Data/DataGraphTypes.h"
+    "include/Data/GridGeometryTypes.h|MVVCVTK/API/Data/GridGeometryTypes.h"
     "include/Data/ImageReadTypes.h|MVVCVTK/API/Data/ImageReadTypes.h"
     "include/Data/RoiTypes.h|MVVCVTK/API/Data/RoiTypes.h"
-    "include/Data/RoiSourceTypes.h|MVVCVTK/API/Data/RoiSourceTypes.h"
     "include/Host/RoiReadTypes.h|MVVCVTK/SPI/Host/RoiReadTypes.h"
     "include/Host/HostFeature.h|MVVCVTK/SPI/Host/HostFeature.h"
     "include/App/Services/FeatureViewService.h|MVVCVTK/SPI/App/Services/FeatureViewService.h"
@@ -444,10 +444,8 @@ set(MVVCVTK_HOST_SOURCES
     include/Data/Internal/DataLifetimeAccess.h
     include/Data/Internal/DataLoadState.h
     include/Data/Internal/DataTransactionResources.h
-    include/Data/Internal/ImageScalarStorageImpl.h
     include/Data/Internal/PayloadFactories.h
     include/Data/Internal/RoiPreparedCandidate.h
-    include/Data/Internal/SurfaceMeshPayloadImpl.h
     include/Data/Internal/VtkPreparedDataView.h
     include/Render/Internal/RenderEffectStateInternal.h
     include/Interaction/Internal/BindingDiagnostics.h
@@ -585,9 +583,9 @@ SetHeaderSurface(
     MVVCVTK_HOST_CLOSURE_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     include/Data/DataGraphTypes.h
+    include/Data/GridGeometryTypes.h
     include/Data/ImageReadTypes.h
     include/Data/RoiTypes.h
-    include/Data/RoiSourceTypes.h
     include/Host/Types/HostSessionTypes.h
     include/Host/Types/HostViewTypes.h
     include/Host/Types/HostValueTypes.h
@@ -613,6 +611,7 @@ SetHeaderSurface(
     include/App/ViewTypes.h
     include/Data/DataGraphTypes.h
     include/Data/DataPayloads.h
+    include/Data/GridGeometryTypes.h
     include/Data/ImageReadTypes.h
     include/Data/RoiTypes.h
     include/Host/Types/HostViewTypes.h
@@ -692,7 +691,6 @@ BuildSourceHeaders(
     ${_mvvcvtk_spi_stage_headers}
     include/Host/FeatureModelTransformPort.h
     include/Render/Contracts/SlicePlaneState.h
-    include/Data/Internal/DataArrayStorageAccess.h
     include/Data/Internal/DataLifetimeAccess.h
     include/Data/Internal/DataTransactionResources.h
     include/Data/Internal/PayloadFactories.h

@@ -1,5 +1,4 @@
 #include "Data/DataPayloads.h"
-#include "Data/Internal/DataArrayStorageAccess.h"
 #include "MappedArrayStorage.h"
 #include "PagedArray.h"
 #include <Windows.h>
@@ -20,14 +19,19 @@ bool GetDataArrayTests()
 #ifdef _DEBUG
     _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);
     _CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR,_CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR,_CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_WARN,_CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN,_CRTDBG_FILE_STDERR);
+    _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
 #endif
     try {
         std::weak_ptr<DataArrayStorage> storage;
         std::shared_ptr<const SurfaceMeshPayload> mesh;
         std::vector<std::shared_ptr<const void>> resources;
         {
-            ResultArrayScope scope(0);
-            DataArray<std::uint64_t> values;
+            ResultArrayStorage scope(0);
+            DataArray<std::uint64_t> values(scope.GetStorage());
             constexpr std::size_t count = 1024 * 1024;
             for (std::size_t i = 0; i < count; ++i) values.push_back(i ^ 0x12345678U);
             for (std::size_t i = 0; i < count; ++i)
@@ -38,7 +42,7 @@ bool GetDataArrayTests()
             auto copy = values;
             copy[0] = 7;
             Require(values[0] != 7 && copy.data() != values.data(), "mutable array copies alias their elements");
-            DataArray<AlignedRecord> aligned(16);
+            DataArray<AlignedRecord> aligned(scope.GetStorage());aligned.resize(16);
             Require(reinterpret_cast<std::uintptr_t>(aligned.data()) % alignof(AlignedRecord) == 0,
                 "mapped result does not satisfy element alignment");
             const auto allocator = aligned.get_allocator().storage;
@@ -46,8 +50,10 @@ bool GetDataArrayTests()
             const bool isAligned = reinterpret_cast<std::uintptr_t>(overAligned) % 131072 == 0;
             allocator->Deallocate(overAligned,131072,131072);
             Require(isAligned,"backing allocation alignment depends on the mapping base address");
-            DataArray<double> points{0,0,0, 1,0,0, 0,1,0};
-            DataArray<std::uint64_t> triangles{0,1,2};
+            DataArray<double> points(scope.GetStorage());
+            points.assign({0,0,0, 1,0,0, 0,1,0});
+            DataArray<std::uint64_t> triangles(scope.GetStorage());
+            triangles.assign({0,1,2});
             storage = points.get_allocator().storage;
             mesh = MeshPayloadBuilder::Build(std::make_shared<const DataArray<double>>(std::move(points)),
                 std::make_shared<const DataArray<std::uint64_t>>(std::move(triangles)));
@@ -63,8 +69,10 @@ bool GetDataArrayTests()
         snapshot.reset();resources.clear();
         Require(storage.expired(), "backing store outlived its final result reader");
         {
-            ResultArrayScope scope(0);std::size_t checks=0;
-            auto points=std::make_shared<const DataArray<double>>(3*65536,0.0);
+            ResultArrayStorage scope(0);std::size_t checks=0;
+            auto ownedPoints=std::make_shared<DataArray<double>>(scope.GetStorage());
+            ownedPoints->resize(3*65536,0.0);
+            auto points=std::shared_ptr<const DataArray<double>>(ownedPoints);
             auto faces=std::make_shared<const DataArray<std::uint64_t>>();
             const auto cancelled=MeshPayloadBuilder::Build(points,faces,{},"RAS",{},[&]{return ++checks>=2;});
             Require(!cancelled&&checks==2,"freezing a large candidate ignored cancellation during validation");
@@ -92,7 +100,8 @@ bool GetDataArrayTests()
         std::weak_ptr<DataArrayStorage> transferred;
         {
         DataArray<std::uint64_t> shared;
-        {ResultArrayScope scope(0);DataArray<std::uint64_t> candidate(4096,19);
+        {ResultArrayStorage scope(0);DataArray<std::uint64_t> candidate(scope.GetStorage());
+            candidate.assign(4096,19);
             transferred=candidate.get_allocator().storage;shared=std::move(candidate);scope.Finish();}
         std::thread consumer([values=std::move(shared)]()mutable{
             if(values.at(4095)!=19)std::terminate();
@@ -113,7 +122,7 @@ bool GetDataArrayTests()
             Require(GetFileAttributesW(missing.c_str())==INVALID_FILE_ATTRIBUTES,"test failure path unexpectedly exists");
             Require(SetEnvironmentVariableW(L"TMP",missing.c_str())!=0,"test cannot set a missing temporary storage location");
             bool failed=false;std::weak_ptr<DataArrayStorage> failedOwner;
-            try{ResultArrayScope scope(0);failedOwner=DataInternal::DataArrayStorageAccess::GetCurrent();DataArray<std::uint64_t> values(4096,7);scope.Finish();}
+            try{ResultArrayStorage scope(0);failedOwner=scope.GetStorage();DataArray<std::uint64_t> values(scope.GetStorage());values.assign(4096,7);scope.Finish();}
             catch(const std::runtime_error&){failed=true;}
             Require(failed&&failedOwner.expired(),"backing I/O failure fell back to a heap result or leaked the candidate owner");
         }

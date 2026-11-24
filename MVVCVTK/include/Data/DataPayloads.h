@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Data/DataTransactionTypes.h"
+#include "Data/GridGeometryTypes.h"
 #include "Data/ImageReadTypes.h"
 #include "Data/RoiTypes.h"
 
@@ -23,34 +24,37 @@
 #include <variant>
 #include <vector>
 
-namespace DataInternal { class DataArrayStorageAccess; }
-
 // 数组的存储 owner 不要求元素始终驻留 RAM。实现可以由仓内生产者提供文件后备，
 // 读取者继续使用只读连续范围；allocator owner 保活后备存储而不锁定物理页。
+// 存储选择完全显式：默认构造没有后备文件，需要文件后备的数组由 owner 在构造时传入。
 class DataArrayStorage {
 public:
     virtual ~DataArrayStorage() noexcept = default;
     virtual void* Allocate(std::size_t bytes, std::size_t alignment) = 0;
     virtual void Deallocate(void* data, std::size_t bytes, std::size_t alignment) noexcept = 0;
-private:
-    template<class T> friend class DataArrayAllocator;
-    friend class DataInternal::DataArrayStorageAccess;
-
-    static std::shared_ptr<DataArrayStorage>& GetCurrent() {
-        thread_local std::shared_ptr<DataArrayStorage> storage;
-        return storage;
-    }
 };
 
 template<class T> class DataArrayAllocator {
+    // MSVC Debug STL（_ITERATOR_DEBUG_LEVEL != 0）为每个容器分配 16 字节
+    // std::_Container_proxy，并通过重绑定后的本 allocator 完成该分配/释放；
+    // 它发生在 noexcept 的 allocator 扩展构造与析构中，不能送入可能失败的文件
+    // 后备存储。代理对象与元素存储无关，固定走标准分配；真实元素仍按 storage 分配，
+    // 失败时从非 noexcept 的 vector 操作正常抛出。
+    static constexpr bool kIsMsvcDebugProxy =
+#if defined(_MSVC_STL_VERSION) && defined(_ITERATOR_DEBUG_LEVEL) && (_ITERATOR_DEBUG_LEVEL != 0)
+        std::is_same_v<T, std::_Container_proxy>;
+#else
+        false;
+#endif
 public:
     using value_type = T;
     using propagate_on_container_move_assignment = std::true_type;
     using propagate_on_container_swap = std::true_type;
     std::shared_ptr<DataArrayStorage> storage;
-    DataArrayAllocator() noexcept : storage(DataArrayStorage::GetCurrent()) {}
+    DataArrayAllocator() noexcept = default;
     explicit DataArrayAllocator(std::shared_ptr<DataArrayStorage> owner) noexcept
         : storage(std::move(owner)) {}
+    const std::shared_ptr<DataArrayStorage>& GetStorage() const noexcept { return storage; }
     DataArrayAllocator(const DataArrayAllocator&) noexcept = default;
     DataArrayAllocator& operator=(const DataArrayAllocator&) noexcept = default;
     // 移动 allocator 仍保留源 owner；MSVC 的空容器调试 proxy 也需要原分配器释放。
@@ -58,11 +62,13 @@ public:
     DataArrayAllocator& operator=(DataArrayAllocator&& source) noexcept { storage=source.storage;return *this; }
     template<class U> DataArrayAllocator(const DataArrayAllocator<U>& source) noexcept : storage(source.storage) {}
     T* allocate(std::size_t count) {
+        if constexpr (kIsMsvcDebugProxy) return std::allocator<T>{}.allocate(count);
         if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) throw std::bad_array_new_length();
         return storage ? static_cast<T*>(storage->Allocate(count * sizeof(T), alignof(T)))
             : std::allocator<T>{}.allocate(count);
     }
     void deallocate(T* data, std::size_t count) noexcept {
+        if constexpr (kIsMsvcDebugProxy) { std::allocator<T>{}.deallocate(data, count); return; }
         if (storage) storage->Deallocate(data, count * sizeof(T), alignof(T));
         else std::allocator<T>{}.deallocate(data, count);
     }
@@ -76,6 +82,9 @@ public:
     using Base::Base;
     using Base::operator=;
     DataArray() = default;
+    // 显式选择结果后备存储；元素分配沿用该 owner，直到最后一个数组读者释放。
+    explicit DataArray(std::shared_ptr<DataArrayStorage> storage)
+        : Base(DataArrayAllocator<T>(std::move(storage))) {}
     DataArray(const std::vector<T>& source) : Base(source.begin(), source.end()) {}
     DataArray(std::vector<T>&& source)
         : Base(std::make_move_iterator(source.begin()), std::make_move_iterator(source.end())) {}
@@ -123,97 +132,47 @@ inline DataBytes GetDataBytesSnapshot(const DataBytes& values)
         : DataBytes{};
 }
 
-// SDK 统一空间长度为 mm，direction 无量纲；origin 对应连续索引 0，非 extent 起点。
-// 无已确认长度单位的数据不能作为物理几何发布；输入方须先换算 spacing/origin。
-struct GridGeometry3D final {
-    std::array<int, 6> extent = { 0, -1, 0, -1, 0, -1 };
-    std::array<int, 3> dimensions = { 0, 0, 0 };
-    std::array<double, 3> spacing = { 1.0, 1.0, 1.0 };
-    std::array<double, 3> origin = { 0.0, 0.0, 0.0 };
-    std::array<double, 9> direction = {
-        1.0, 0.0, 0.0,
-        0.0, 1.0, 0.0,
-        0.0, 0.0, 1.0
-    };
-    std::string coordinateFrame = "RAS";
-};
-
-inline std::optional<std::size_t> GetGridVoxelCount(
-    const GridGeometry3D& geometry) noexcept
-{
-    std::size_t count = 1;
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const auto minIndex = static_cast<std::int64_t>(
-            geometry.extent[axis * 2]);
-        const auto maxIndex = static_cast<std::int64_t>(
-            geometry.extent[axis * 2 + 1]);
-        const auto extentSize = maxIndex - minIndex + 1;
-        if (geometry.dimensions[axis] <= 0
-            || extentSize != geometry.dimensions[axis]
-            || count > std::numeric_limits<std::size_t>::max()
-                / static_cast<std::size_t>(geometry.dimensions[axis])) {
-            return std::nullopt;
-        }
-        count *= static_cast<std::size_t>(geometry.dimensions[axis]);
-    }
-    return count;
-}
-
-inline bool GetGridGeometryValid(
-    const GridGeometry3D& geometry) noexcept
-{
-    if (!GetGridVoxelCount(geometry)
-        || geometry.coordinateFrame.empty()) {
-        return false;
-    }
-    const auto isFinite = [](const double value) {
-        return std::isfinite(value);
-    };
-    return std::all_of(
-            geometry.spacing.begin(), geometry.spacing.end(),
-            [isFinite](const double value) {
-                return isFinite(value) && value > 0.0;
-            })
-        && std::all_of(
-            geometry.origin.begin(), geometry.origin.end(), isFinite)
-        && std::all_of(
-            geometry.direction.begin(), geometry.direction.end(), isFinite);
-}
-
-namespace DataInternal {
-struct ImageScalarStorageImpl;
-struct SurfaceMeshPayloadImpl;
-class ImageGridPayloadFactory;
-}
-
 // 已冻结且保持对齐的标量存储；共享外部字节输入仍复制隔离。
 // 标准容器访问语法只暴露只读字节，底层 owner 一直存活到最后一个读者释放。
 class ImageScalarStorage final {
-    friend class DataInternal::ImageGridPayloadFactory;
 public:
+    struct ScalarRange final {
+        ImageValueType valueType = ImageValueType::Unknown;
+        std::vector<std::array<double, 2>> components;
+    };
+    // 受信 SPI 构造：owner 必须保活 data/size 对应存储，数据在发布后不得修改；
+    // 已验证的分量范围只在构造期一次标定，发布后跨线程只读，不提供可变 setter。
+    static std::shared_ptr<const ImageScalarStorage> Create(
+        std::shared_ptr<const void> owner, void* data, std::size_t size,
+        std::optional<ScalarRange> verifiedRange = std::nullopt)
+    {
+        auto storage = std::shared_ptr<ImageScalarStorage>(
+            new ImageScalarStorage(std::move(owner), data, size));
+        storage->m_verifiedRange = std::move(verifiedRange);
+        return storage;
+    }
     const std::uint8_t* data() const noexcept { return static_cast<const std::uint8_t*>(m_data); }
     std::size_t size() const noexcept { return m_size; }
     const std::uint8_t* begin() const noexcept { return data(); }
     const std::uint8_t* end() const noexcept { return data() + m_size; }
     const std::uint8_t& operator[](std::size_t i) const noexcept { return data()[i]; }
+    // 仅由构造方在冻结前计算的可信分量范围；外部声明的范围不是可信缓存键。
+    const std::optional<ScalarRange>& GetVerifiedRange() const noexcept { return m_verifiedRange; }
     friend bool operator==(const ImageScalarStorage& a, const ImageScalarStorage& b) {
         return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
     }
     friend bool operator!=(const ImageScalarStorage& a, const ImageScalarStorage& b) { return !(a == b); }
 private:
-    friend class ImageGrid3DPayload;
-    friend class VtkDataBridge;
     ImageScalarStorage(std::shared_ptr<const void> owner, void* data, std::size_t size)
         : m_owner(std::move(owner)), m_data(data), m_size(size) {}
     std::shared_ptr<const void> m_owner;
     void* m_data = nullptr;
     std::size_t m_size = 0;
-    mutable std::shared_ptr<DataInternal::ImageScalarStorageImpl> m_impl;
+    std::optional<ScalarRange> m_verifiedRange;
 };
 using ImageScalarBytes = std::shared_ptr<const ImageScalarStorage>;
 
 class ImageGrid3DPayload final : public IDataPayload {
-    friend class DataInternal::ImageGridPayloadFactory;
 public:
     ImageGrid3DPayload(
         GridGeometry3D geometry,
@@ -233,12 +192,18 @@ public:
     {
     }
 
-    // 已冻结存储可以安全共享；外部 mask 仍须形成独立快照。
-    ImageGrid3DPayload(GridGeometry3D geometry, ImageValueType type, std::size_t components,
-        ImageScalarBytes values, DataBytes mask = {}, std::array<double, 2> range = {0, 0},
-        ImageMetadata metadata = {})
-        : ImageGrid3DPayload(std::move(geometry), type, components, std::move(values),
-            GetDataBytesSnapshot(mask), range, std::move(metadata), SnapshotUse{}) {}
+    // 受信 SPI：values 必须是已冻结、对齐且与 geometry/type/components 一致的存储，
+    // validityMask 必须已是独立快照；构造只保活输入，不再复制标量或 mask。
+    // 与旧构造路径一致，分配失败按异常向调用方传播，不在此吞掉。
+    static std::shared_ptr<const ImageGrid3DPayload> CreateFromFrozen(
+        GridGeometry3D geometry, ImageValueType valueType, std::size_t componentCount,
+        ImageScalarBytes values, DataBytes validityMask = {},
+        std::array<double, 2> scalarRange = { 0.0, 0.0 }, ImageMetadata metadata = {})
+    {
+        return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
+            std::move(geometry), valueType, componentCount, std::move(values),
+            std::move(validityMask), scalarRange, std::move(metadata), FrozenUse{}));
+    }
 
     DataTypeId GetDataType() const override { return DataTypes::imageGrid3D; }
     std::shared_ptr<const IDataPayload> CreateSnapshot() const override
@@ -290,13 +255,12 @@ public:
     }
 
 private:
-    friend class VtkDataBridge;
     static ImageScalarBytes CreateValuesSnapshot(const DataBytes& values) {
         if (!values) return {};
         auto owned = std::make_shared<std::vector<std::uint8_t>>(*values);
-        return ImageScalarBytes(new ImageScalarStorage(owned, owned->data(), owned->size()));
+        return ImageScalarStorage::Create(owned, owned->data(), owned->size());
     }
-    struct SnapshotUse final {};
+    struct FrozenUse final {};
 
     ImageGrid3DPayload(
         GridGeometry3D geometry,
@@ -306,7 +270,7 @@ private:
         DataBytes validityMask,
         const std::array<double, 2> scalarRange,
         ImageMetadata metadata,
-        SnapshotUse)
+        FrozenUse)
         : m_geometry(std::move(geometry))
         , m_valueType(valueType)
         , m_componentCount(componentCount)
@@ -365,6 +329,45 @@ public:
             return std::array<double, 2>{static_cast<double>(*bounds.first), static_cast<double>(*bounds.second)};
         }, m_labels))
     {
+    }
+
+    // 受信 SPI：labels 为独占存储时只转移 owner，不复制数组，也不保留生产者的可写别名；
+    // 标量范围在接纳时一次计算，取消只丢弃尚未发布的候选。
+    // 取消回调抛出的异常按旧路径原样传播（不做兜底转换）；空返回只表示输入无效或已取消。
+    template<class Value>
+    static std::shared_ptr<const LabelMap3DPayload> CreateFromOwned(
+        GridGeometry3D geometry, std::unique_ptr<std::vector<Value>> labels,
+        const std::function<bool()>& getStopRequested = nullptr,
+        std::string id = {}, std::string displayName = {})
+    {
+        const auto count = GetGridVoxelCount(geometry);
+        if (!count || !GetGridGeometryValid(geometry) || !labels
+            || labels->size() != *count || labels->empty()) return {};
+        Value minimum = labels->front(), maximum = minimum;
+        for (std::size_t index = 0; index < labels->size(); ++index) {
+            if (index % 4096 == 0 && getStopRequested && getStopRequested()) return {};
+            minimum = std::min(minimum, (*labels)[index]);
+            maximum = std::max(maximum, (*labels)[index]);
+        }
+        auto payload = std::shared_ptr<LabelMap3DPayload>(new LabelMap3DPayload(
+            std::move(geometry), LabelMapValues{}, std::vector<LabelDefinition>{},
+            std::move(id), std::move(displayName)));
+        payload->m_labels = std::shared_ptr<const std::vector<Value>>(std::move(labels));
+        payload->m_scalarRange = {
+            static_cast<double>(minimum), static_cast<double>(maximum) };
+        return payload->GetValid() ? payload : nullptr;
+    }
+
+    // 受信 SPI：已冻结存储按快照共享，不同图节点只改写各自的标签标识与显示名。
+    static std::shared_ptr<const LabelMap3DPayload> CreateShared(
+        const std::shared_ptr<const LabelMap3DPayload>& source,
+        std::string id, std::string displayName)
+    {
+        if (!source || !source->GetValid()) return {};
+        auto payload = std::shared_ptr<LabelMap3DPayload>(new LabelMap3DPayload(*source));
+        payload->m_id = std::move(id);
+        payload->m_displayName = std::move(displayName);
+        return payload->GetValid() ? payload : nullptr;
     }
 
     DataTypeId GetDataType() const override { return DataTypes::labelMap3D; }
@@ -442,9 +445,6 @@ public:
     }
 
 private:
-    // 仅仓内候选构建器可消耗独占存储；公开输入仍执行防御复制。
-    friend class LabelMapBuilder;
-
     GridGeometry3D m_geometry;
     LabelMapValues m_labels;
     std::vector<LabelDefinition> m_definitions;
@@ -518,11 +518,6 @@ public:
         return values;
     }
     std::size_t size()const noexcept {return m_runs?m_count:m_integers?m_integers->size():m_values.size();}
-    std::size_t GetResidentBytes()const noexcept {
-        if(m_runs)return m_runs->get_allocator().storage?0:m_runs->capacity()*sizeof(MeshValueRun);
-        if(m_integers)return m_integers->get_allocator().storage?0:m_integers->capacity()*sizeof(std::int32_t);
-        return m_values.get_allocator().storage?0:m_values.capacity()*sizeof(double);
-    }
     bool empty()const noexcept {return !size();}
     friend bool operator==(const MeshAttributeValues& left,const MeshAttributeValues& right) {
         return left.size()==right.size()&&std::equal(left.begin(),left.end(),right.begin());
@@ -594,11 +589,11 @@ template<class Value> struct MeshReadChunk final {
 };
 
 // 可信 SPI 的只读值源。实现必须保证深层不可变、并发读取和 owner 有效期；不得返回借用指针。
+// 驻留字节不是公开契约：仓内精确核算由 FeatureSupport 的内部接口按源类型提供。
 template<class Value> class MeshValueSource {
 public:
     virtual ~MeshValueSource() = default;
     virtual std::size_t GetCount() const noexcept = 0;
-    virtual std::size_t GetResidentBytes()const noexcept {return GetCount()>SIZE_MAX/sizeof(Value)?SIZE_MAX:GetCount()*sizeof(Value);}
     virtual void ReadValues(std::size_t offset,std::size_t count,Value* destination) const = 0;
 };
 
@@ -607,10 +602,6 @@ template<class Value> class MeshReadArray final {
     public:
         explicit Owned(Container input):values(std::move(input)){}
         std::size_t GetCount()const noexcept override{return values.size();}
-        std::size_t GetResidentBytes()const noexcept override {
-            if constexpr(std::is_same_v<Container,MeshAttributeValues>)return values.GetResidentBytes();
-            else return values.get_allocator().storage?0:values.capacity()*sizeof(Value);
-        }
         void ReadValues(std::size_t offset,std::size_t count,Value* target)const override {
             if(offset>values.size() || count>values.size()-offset)throw std::out_of_range("Mesh read range is invalid.");
             std::copy_n(values.begin()+offset,count,target);
@@ -621,7 +612,6 @@ template<class Value> class MeshReadArray final {
     public:
         explicit Memory(std::vector<Value> input):values(std::move(input)){}
         std::size_t GetCount()const noexcept override{return values.size();}
-        std::size_t GetResidentBytes()const noexcept override{return values.capacity()*sizeof(Value);}
         void ReadValues(std::size_t offset,std::size_t count,Value* out)const override {
             if(offset>values.size() || count>values.size()-offset)throw std::out_of_range("Mesh read range is invalid.");
             std::copy_n(values.begin()+offset,count,out);
@@ -636,7 +626,8 @@ public:
     explicit MeshReadArray(MeshAttributeValues values):m_source(std::make_shared<const Owned<MeshAttributeValues>>(std::move(values))){}
     explicit MeshReadArray(std::shared_ptr<const MeshValueSource<Value>> source):m_source(std::move(source)){}
     std::size_t GetCount()const noexcept{return m_source?m_source->GetCount():0;}
-    std::size_t GetResidentBytes()const noexcept{return m_source?m_source->GetResidentBytes():0;}
+    // 只读源指针仅供仓内诊断/驻留核算；不转移所有权，也不暴露可写数据。
+    std::shared_ptr<const MeshValueSource<Value>> GetValueSource()const noexcept{return m_source;}
     // STL 范围协议只逐值读取；没有 data()、完整 vector 或可写别名。
     std::size_t size()const noexcept{return GetCount();}
     bool empty()const noexcept{return !GetCount();}
@@ -700,7 +691,6 @@ public:
     bool operator==(const MeshReadArray& other)const{return size()==other.size() && std::equal(begin(),end(),other.begin());}
     bool operator!=(const MeshReadArray& other)const{return !(*this==other);}
 private:
-    friend class MeshPayloadBuilder;
     std::shared_ptr<const MeshValueSource<Value>> m_source;
 };
 
@@ -712,9 +702,6 @@ struct MeshField final {
 };
 
 class SurfaceMeshPayload final : public IDataPayload {
-    friend class RoiService;
-    friend class MeshPayloadBuilder;
-    class RoiMeshIndex;
     struct MeshData final {
         MeshData(MeshReadArray<double> points,MeshReadArray<std::uint64_t> faces,
             std::vector<MeshField> pointData,std::vector<MeshField> cellData)
@@ -731,13 +718,26 @@ class SurfaceMeshPayload final : public IDataPayload {
         MeshReadArray<std::uint64_t> triangles;
         std::vector<MeshField> pointAttributes;
         std::vector<MeshField> cellAttributes;
-        mutable std::shared_ptr<DataInternal::SurfaceMeshPayloadImpl> impl;
     };
 public:
     SurfaceMeshPayload(MeshReadArray<double> vertices,MeshReadArray<std::uint64_t> triangles,
         std::vector<MeshField> pointFields,std::string coordinateFrame,std::vector<MeshField> cellFields={})
         :SurfaceMeshPayload(std::move(vertices),std::move(triangles),std::move(pointFields),
-            std::move(coordinateFrame),std::move(cellFields),ReadUse{}){}
+            std::move(coordinateFrame),std::move(cellFields),std::function<bool()>{}){}
+    // 受信 SPI：points/faces/fields 必须已冻结且 owner 有效；校验在调用线程执行，
+    // cancelled 可协作取消；返回空表示校验失败或已取消。
+    // 取消回调抛出的异常与分配失败按旧构建路径原样传播；空返回只表示校验失败。
+    static std::shared_ptr<const SurfaceMeshPayload> CreateValidated(
+        MeshReadArray<double> vertices, MeshReadArray<std::uint64_t> triangles,
+        std::vector<MeshField> pointFields, std::string coordinateFrame,
+        std::vector<MeshField> cellFields = {},
+        const std::function<bool()>& cancelled = {})
+    {
+        auto value = std::shared_ptr<const SurfaceMeshPayload>(new SurfaceMeshPayload(
+            std::move(vertices), std::move(triangles), std::move(pointFields),
+            std::move(coordinateFrame), std::move(cellFields), cancelled));
+        return value->GetValid() ? value : nullptr;
+    }
     SurfaceMeshPayload(
         DataArray<double> vertices,
         DataArray<std::uint64_t> triangles,
@@ -784,11 +784,11 @@ public:
     }
 
 private:
-    struct ReadUse final {std::function<bool()> cancelled;};
     SurfaceMeshPayload(MeshReadArray<double> points,MeshReadArray<std::uint64_t> faces,
-        std::vector<MeshField> pointData,std::string frame,std::vector<MeshField> cellData,ReadUse use)
+        std::vector<MeshField> pointData,std::string frame,std::vector<MeshField> cellData,
+        const std::function<bool()>& cancelled)
         :m_mesh(MeshData::Create(std::move(points),std::move(faces),std::move(pointData),std::move(cellData))),
-         m_coordinateFrame(std::move(frame)),m_isValid(GetMeshValid(use.cancelled)){}
+         m_coordinateFrame(std::move(frame)),m_isValid(GetMeshValid(cancelled)){}
     static std::vector<MeshField> GetFields(std::vector<MeshAttribute> input) {
         std::vector<MeshField> fields;fields.reserve(input.size());
         for(auto& field:input)fields.push_back({std::move(field.name),field.componentCount,MeshReadArray<double>(std::move(field.values)),field.activeRoles});

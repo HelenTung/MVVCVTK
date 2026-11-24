@@ -3546,8 +3546,10 @@ static int Run(int argc,char** argv)
     // 生命周期负例失败时向 CTest 返回错误，不弹出阻塞自动化的 CRT 对话框。
     _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
     _set_error_mode(_OUT_TO_STDERR);
-    _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);
-    _CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
+    for(const auto mode:{_CRT_WARN,_CRT_ERROR,_CRT_ASSERT}) {
+        _CrtSetReportMode(mode,_CRTDBG_MODE_FILE);
+        _CrtSetReportFile(mode,_CRTDBG_FILE_STDERR);
+    }
 #endif
     try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();TestVolumeEffectAllowsIsoDataStage();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}

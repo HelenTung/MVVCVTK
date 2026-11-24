@@ -646,6 +646,7 @@ DataInternal::DataLifetimeState DataGraphStore::GetLifetimeState(const DataEntit
 DataInternal::DataLifetimeState DataGraphStore::CompleteRelease(const DataEntityId& scopeId)
 {
     DataInternal::DataLifetimeState result;
+    std::vector<DataRevisionRef> releasedRevisions;
     {
         const std::lock_guard<std::mutex> stateLock(m_impl->m_stateMutex);
         const auto found = m_impl->m_state->lifetimes.find(scopeId);
@@ -660,9 +661,13 @@ DataInternal::DataLifetimeState DataGraphStore::CompleteRelease(const DataEntity
         const std::lock_guard<std::mutex> changeLock(m_impl->m_changeMutex);
         m_impl->m_changes.push_back({ std::move(change), true });
         scope->status = result.status = DataLifetimeStatus::Released;
+        releasedRevisions = scope->revisions;
         scope->probes.clear();
         scope->uses.clear();
     }
+    // 观察者回调必须在全部 Store 锁释放后执行，避免与缓存/注册表形成锁序反转。
+    for (const auto& revision : releasedRevisions)
+        DataInternal::RevisionLifetime::Erase(revision);
     m_impl->DrainChanges();
     return result;
 }
@@ -1231,7 +1236,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
             auto value = std::make_shared<DataRevision>(
                 ref, draft.type, draft.inputs, draft.payload, draft.provenance,
                 scope ? scope->id : DataEntityId{}, draft.lifetimePolicy);
-            DataInternal::RevisionLifetime::Set(*value, scope);
+            DataInternal::RevisionLifetime::Set(value->self, scope);
             DataSnapshot snapshot = std::move(value);
             RevisionEntry entry{ snapshot, {}, scope, {} };
             for (const auto& resource : draft.resources) entry.resources.push_back(resource);
@@ -1304,6 +1309,11 @@ DataCommitResult DataGraphStore::SetDataCommit(
             }
         }
         next->SetResultRetirements(result.published, isActivated, retiring, scopeLocks);
+        // 采集必须在本调用之后：自动退休的作用域也会追加进 retiring。
+        std::vector<DataRevisionRef> retiringRevisions;
+        for (const auto& retirement : retiring)
+            retiringRevisions.insert(retiringRevisions.end(),
+                retirement.second->revisions.begin(), retirement.second->revisions.end());
         for (const auto& retirement : retiring) change.retiredScopes.push_back(retirement.first);
         std::vector<std::vector<DataSnapshot>> retiredOwners(retiring.size());
         next->commitId = change.commitId;
@@ -1342,6 +1352,10 @@ DataCommitResult DataGraphStore::SetDataCommit(
         }
         // 最后一个 payload owner 的析构可能重入，必须在全部内部锁外释放。
         retiredOwners.clear();
+        // 退休通知在全部 Store 锁释放后发出；缓存按修订立即释放大对象，
+        // 使后续 ReleaseData 的 Releasing 阻塞检查能观察到已清空的资源。
+        for (const auto& revision : retiringRevisions)
+            DataInternal::RevisionLifetime::NotifyRetiring(revision);
         m_impl->DrainChanges();
         return result;
     }

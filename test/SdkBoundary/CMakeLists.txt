@@ -617,7 +617,6 @@ set(_b5_private_headers
     MVVCVTK/API/Render/Contracts/SharedUploadContext.h
     Host/Internal/SharedUploadContext.h
     Host/Internal/HostLoadActivationRequest.h
-    Data/Internal/DataArrayStorageAccess.h
     Host/Internal/FeatureDataPortAccess.h
     Host/Internal/FeatureRenderResourcePoll.h
     Interaction/Internal/InteractionPalette.h

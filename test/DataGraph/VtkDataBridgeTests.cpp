@@ -174,12 +174,12 @@ bool GetScalarRangeReuseValid()
             if (!Check(checkUntrusted(std::make_shared<const ImageGrid3DPayload>(payload->GetGeometry(),
                 ImageValueType::Float32, 1, bytes, DataBytes{}, std::array<double,2>{100,200})),
                 "caller-declared range was installed as verified cache")) return false;
-            if (!Check(checkUntrusted(std::make_shared<const ImageGrid3DPayload>(payload->GetGeometry(),
+            if (!Check(checkUntrusted(ImageGrid3DPayload::CreateFromFrozen(payload->GetGeometry(),
                 ImageValueType::Int32, 1, payload->GetValues(), DataBytes{}, std::array<double,2>{100,200})),
                 "range survived scalar type reinterpretation")) return false;
             auto geometry = payload->GetGeometry();
             geometry.dimensions[0] = 2; geometry.extent[1] = 1;
-            if (!Check(checkUntrusted(std::make_shared<const ImageGrid3DPayload>(geometry,
+            if (!Check(checkUntrusted(ImageGrid3DPayload::CreateFromFrozen(geometry,
                 ImageValueType::Float32, 2, payload->GetValues(), DataBytes{}, std::array<double,2>{100,200})),
                 "range survived component layout reinterpretation")) return false;
         }
@@ -569,8 +569,9 @@ bool GetBackedArrayShallowCopyValid()
     std::weak_ptr<DataArrayStorage> owner;
     auto alias=vtkSmartPointer<vtkIntArray>::New();
     {
-        ResultArrayScope scope(0);
-        DataArray<std::int32_t> values{33554433,17,INT32_MAX};
+        ResultArrayStorage scope(0);
+        DataArray<std::int32_t> values(scope.GetStorage());
+        values.assign({33554433,17,INT32_MAX});
         owner=values.get_allocator().storage;
         auto original=vtkSmartPointer<BackedVtkArray<std::int32_t,vtkIntArray>>::New();
         original->SetValues(std::move(values));alias->ShallowCopy(original);
@@ -588,8 +589,9 @@ bool GetBackedCellsValid()
     std::weak_ptr<DataArrayStorage> owner;
     auto cells=vtkSmartPointer<vtkCellArray>::New();
     {
-        ResultArrayScope scope(0);
-        DataArray<std::uint64_t> faces{0,1,2},offsets{0,3};owner=faces.get_allocator().storage;
+        ResultArrayStorage scope(0);
+        DataArray<std::uint64_t> faces(scope.GetStorage()),offsets(scope.GetStorage());
+        faces.assign({0,1,2});offsets.assign({0,3});owner=faces.get_allocator().storage;
         auto vertices=vtkSmartPointer<BackedVtkArray<std::uint64_t,vtkTypeInt64Array>>::New();
         auto ends=vtkSmartPointer<BackedVtkArray<std::uint64_t,vtkTypeInt64Array>>::New();
         vertices->SetValues(std::move(faces));ends->SetValues(std::move(offsets));

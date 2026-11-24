@@ -2,8 +2,8 @@
 #include "Support/RoiOperationDiagnostics.h"
 #include "Support/RoiGridRoundTrip.h"
 #include "Data/RoiService.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/Internal/RoiPreparedCandidate.h"
-#include "Data/Internal/SurfaceMeshPayloadImpl.h"
 #include "Geometry/RoiEvaluator.h"
 
 #include <algorithm>
@@ -3286,34 +3286,12 @@ int RoiOperationDiagnostics::RunParallelWaitProbe(int scenario){
 }
 #endif
 
-class SurfaceMeshPayload::RoiMeshIndex final {
+namespace {
+class RoiMeshIndex final {
     struct Node final {std::array<double,6> bounds;std::size_t first=0,count=0,left=0,right=0;};
     // 4 叉距离 QBVH：float AABB（向外取整）只为保守下界剪枝，三角形距离仍用原函数。
     struct Quad final {float minimum[3][4];float maximum[3][4];std::uint32_t child[4]{};std::uint32_t count[4]{};};
 public:
-    static std::shared_ptr<const RoiMeshIndex> Get(const DataSnapshot& data,const RoiMeshParams& params,const RoiOperationRequest& request){
-        const auto& mesh=dynamic_cast<const SurfaceMeshPayload&>(*data->payload);
-        const auto& owner=*mesh.m_mesh;
-        // Source-only cache state is created on first use so data-only
-        // consumers can construct MeshData without an implementation TU.
-        // shared_ptr access is atomic: two workers may race on the same
-        // immutable mesh, and a plain double-check would race the member.
-        auto stateHolder=std::atomic_load(&owner.impl);
-        if(!stateHolder){
-            auto created=std::make_shared<DataInternal::SurfaceMeshPayloadImpl>();
-            if(std::atomic_compare_exchange_strong(&owner.impl,&stateHolder,created)){
-                stateHolder=std::move(created);
-            }
-        }
-        auto& state=*stateHolder;
-        {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
-            if(state.roiIndex && state.roiIndexTransform==params.meshToSource)
-                return std::static_pointer_cast<const RoiMeshIndex>(state.roiIndex);}
-        auto prepared=std::make_shared<const RoiMeshIndex>(mesh,params.meshToSource,request);
-        {const std::lock_guard<std::mutex> lock(state.roiIndexMutex);
-            state.roiIndexTransform=params.meshToSource;state.roiIndex=prepared;}
-        return prepared;
-    }
     RoiMeshIndex(const SurfaceMeshPayload& mesh,const Matrix& matrix,const RoiOperationRequest& request)
         :m_triangles(mesh.GetTriangleIndices()){
         m_bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
@@ -3673,6 +3651,164 @@ private:
     mutable std::once_flag m_topologyOnce,m_binaryOnce;
     mutable std::vector<Quad> m_quads;mutable std::vector<std::size_t> m_quadOrder;mutable std::atomic<std::uint32_t> m_quadRoot{std::numeric_limits<std::uint32_t>::max()};mutable std::mutex m_quadMutex;
 };
+
+// ROI 网格索引的有界缓存：网格发布后不可变，同一 payload 与变换可复用。
+// 键只持 weak payload，不延长图数据寿命；容量 4 按最近使用淘汰，索引由缓存
+// 强持有，重复查询不再重建大网格结构。修订释放（DataGraphStore 退休/卸载）
+// 通过生命周期注册表即时清槽，索引及其文件后备存储不再滞留到 LRU 淘汰。
+class RoiMeshIndexCache final {
+    class Observer final : public DataInternal::RevisionLifetime::ReleaseObserver {
+    public:
+        explicit Observer(RoiMeshIndexCache& cache) : m_cache(cache) {}
+        void OnRevisionRetired(const DataRevisionRef& revision) noexcept override
+        {
+            m_cache.EraseRevision(revision);
+        }
+    private:
+        RoiMeshIndexCache& m_cache;
+    };
+public:
+    RoiMeshIndexCache()
+        : m_observer(std::make_shared<Observer>(*this))
+    {
+        DataInternal::RevisionLifetime::AddReleaseObserver(m_observer);
+    }
+    ~RoiMeshIndexCache()
+    {
+        // 先注销再清槽：静态析构顺序下注册表可能先/后销毁，注销保证不再回调。
+        DataInternal::RevisionLifetime::RemoveReleaseObserver(m_observer.get());
+        Clear();
+    }
+    RoiMeshIndexCache(const RoiMeshIndexCache&) = delete;
+    RoiMeshIndexCache& operator=(const RoiMeshIndexCache&) = delete;
+
+    std::shared_ptr<const RoiMeshIndex> Get(const DataSnapshot& data,
+        const RoiMeshParams& params, const RoiOperationRequest& request)
+    {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& entry : m_entries) {
+                if (!GetLiveLocked(entry)) { ResetEntry(entry); continue; }
+                if (entry.transform != params.meshToSource) continue;
+                const auto payload = entry.payload.lock();
+                if (!payload || payload.get() != data->payload.get()) continue;
+                entry.stamp = ++m_clock;
+                return entry.index;
+            }
+        }
+        // 构建不使用缓存锁；并发重复构建结果等价，回写时就地归并同键条目。
+        const auto& mesh = dynamic_cast<const SurfaceMeshPayload&>(*data->payload);
+        auto prepared = std::make_shared<const RoiMeshIndex>(
+            mesh, params.meshToSource, request);
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            // 作用域修订在构建期间退休/释放时不回写；若通知发生在本检查之后，
+            // 观察者会阻塞在本锁上并在插入后立即清槽。
+            if (GetDataEntityIdValid(data->lifetimeScope)) {
+                const auto lifetime = DataInternal::RevisionLifetime::Get(data);
+                if (!lifetime || !lifetime->GetIsPublished()) return prepared;
+            }
+            // 同 (payload, meshToSource) 的并发插入就地覆写，避免同键占多个槽。
+            for (auto& entry : m_entries) {
+                if (!GetLiveLocked(entry)) continue;
+                if (entry.transform != params.meshToSource) continue;
+                const auto payload = entry.payload.lock();
+                if (!payload || payload.get() != data->payload.get()) continue;
+                entry.revision = data->self;
+                entry.index = prepared;
+                entry.stamp = ++m_clock;
+                return prepared;
+            }
+            auto* slot = static_cast<Entry*>(nullptr);
+            for (auto& entry : m_entries) {
+                if (!GetLiveLocked(entry)) { ResetEntry(entry); slot = &entry; break; }
+            }
+            if (!slot) {
+                slot = &m_entries[0];
+                for (auto& entry : m_entries)
+                    if (entry.stamp < slot->stamp) slot = &entry;
+            }
+            slot->payload = data->payload;
+            slot->revision = data->self;
+            slot->transform = params.meshToSource;
+            slot->index = prepared;
+            slot->stamp = ++m_clock;
+        }
+        return prepared;
+    }
+
+    // 当前有效缓存条目数；仅供仓内诊断/单测核对释放时机。
+    std::size_t GetCount() const noexcept
+    {
+        try {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            std::size_t count = 0;
+            for (const auto& entry : m_entries)
+                if (GetLiveLocked(entry)) ++count;
+            return count;
+        }
+        catch (...) {
+            return 0;
+        }
+    }
+private:
+    struct Entry final {
+        std::weak_ptr<const IDataPayload> payload;
+        DataRevisionRef revision{};
+        std::array<double,16> transform{};
+        std::shared_ptr<const RoiMeshIndex> index;
+        std::uint64_t stamp = 0;
+    };
+    static bool GetLiveLocked(const Entry& entry) noexcept
+    {
+        return entry.index && !entry.payload.expired();
+    }
+    static void ResetEntry(Entry& entry) noexcept
+    {
+        entry.index.reset();
+        entry.payload.reset();
+        entry.revision = {};
+        entry.transform = {};
+        entry.stamp = 0;
+    }
+    void EraseRevision(const DataRevisionRef& revision) noexcept
+    {
+        try {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& entry : m_entries)
+                if (entry.revision == revision || entry.payload.expired())
+                    ResetEntry(entry);
+        }
+        catch (...) {
+        }
+    }
+    void Clear() noexcept
+    {
+        try {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& entry : m_entries) ResetEntry(entry);
+        }
+        catch (...) {
+        }
+    }
+    std::shared_ptr<Observer> m_observer;
+    mutable std::mutex m_mutex;
+    std::array<Entry,4> m_entries{};
+    std::uint64_t m_clock = 0;
+};
+RoiMeshIndexCache& GetRoiMeshIndexCache()
+{
+    static RoiMeshIndexCache cache;
+    return cache;
+}
+} // namespace
+
+#if defined(MVVCVTK_ROI_DIAGNOSTICS)
+std::size_t RoiOperationDiagnostics::GetMeshIndexCacheCount()
+{
+    return GetRoiMeshIndexCache().GetCount();
+}
+#endif
 
 namespace {
 std::string RevisionText(const DataRevisionRef& ref){std::ostringstream text;text<<std::hex<<std::setfill('0');for(auto byte:ref.entityId.bytes)text<<std::setw(2)<<unsigned(byte);text<<':'<<std::dec<<ref.generation;return text.str();}
@@ -4048,7 +4184,7 @@ RoiOperationResult RoiService::GetOperation(const DataGraphSnapshot& graph,const
                     Require(std::isfinite(params.inward) && std::isfinite(params.outward) && params.inward>=0 && params.outward>=0,RoiError::InvalidRequest,"Invalid ROI surface layer thickness.");
                     const auto data=graph.view->GetData(params.mesh);const auto* mesh=data ? dynamic_cast<const SurfaceMeshPayload*>(data->payload.get()):nullptr;
                     Require(mesh && mesh->GetValid(),RoiError::MissingInput,"ROI surface mesh is missing.");(void)Invert(params.meshToSource);
-                    const auto spatial=SurfaceMeshPayload::RoiMeshIndex::Get(data,params,request);auto bounds=spatial->GetBounds();
+                    const auto spatial=GetRoiMeshIndexCache().Get(data,params,request);auto bounds=spatial->GetBounds();
                     const double margin=params.mode==RoiMeshMode::Layer?std::max(params.inward,params.outward):0;for(int a=0;a<3;++a){bounds[a*2]-=margin;bounds[a*2+1]+=margin;}
                     const bool needsClosed=params.mode==RoiMeshMode::Interior || params.hasOrientation;
                     const bool closed=needsClosed?spatial->GetClosed(request):true;

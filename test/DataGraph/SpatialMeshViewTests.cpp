@@ -52,7 +52,7 @@ void Drive(FeatureInternal::SpatialMeshView& view,const std::shared_ptr<FeatureI
 }
 std::shared_ptr<const Source> Build(double shift=0,unsigned batches=3)
 {
-    ResultArrayScope storage;DataArray<double> points;DataArray<std::uint64_t> faces;
+    ResultArrayStorage storage;DataArray<double> points(storage.GetStorage());DataArray<std::uint64_t> faces(storage.GetStorage());
     for(unsigned batch=0;batch<batches;++batch){const double x=shift+5*static_cast<double>(batch)-5;for(auto value:{x,0.,0.,x+1,0.,0.,x,1.,0.})points.push_back(value);for(std::size_t face=0;face<Source::facesPerBatch;++face)for(unsigned corner=0;corner<3;++corner)faces.push_back(batch*3+corner);}
     auto mesh=std::make_shared<const SurfaceMeshPayload>(std::move(points),std::move(faces));storage.Finish();return Source::Build(std::move(mesh));
 }

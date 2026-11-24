@@ -91,9 +91,9 @@ void CheckBatchGather()
             if(axis==1)return double(point/97)*0.25;
             return -double(point%13);
         };
-        ResultArrayScope storage;
-        DataArray<double> vertices(pointCount*3);
-        DataArray<std::uint64_t> faces(facesCount*3);
+        ResultArrayStorage storage;
+        DataArray<double> vertices(storage.GetStorage());vertices.resize(pointCount*3);
+        DataArray<std::uint64_t> faces(storage.GetStorage());faces.resize(facesCount*3);
         for(std::size_t point=0;point<pointCount;++point)
             for(unsigned axis=0;axis<3;++axis)vertices[point*3+axis]=coordinate(point,axis);
         for(std::size_t face=0;face<facesCount;++face)
@@ -203,9 +203,9 @@ int CheckLargeAccess(std::uint64_t count)
     using Clock=std::chrono::steady_clock;const auto start=Clock::now();
     const auto elapsed=[&]{return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();};
     IO_COUNTERS before{};GetProcessIoCounters(GetCurrentProcess(),&before);
-    ResultArrayScope storage(0);
-    DataArray<double> vertices(static_cast<std::size_t>(count)*3);
-    DataArray<std::uint64_t> faces(static_cast<std::size_t>(count/3)*3);
+    ResultArrayStorage storage(0);
+    DataArray<double> vertices(storage.GetStorage());vertices.resize(static_cast<std::size_t>(count)*3);
+    DataArray<std::uint64_t> faces(storage.GetStorage());faces.resize(static_cast<std::size_t>(count/3)*3);
     for(std::uint64_t point=0;point<count;++point){const auto face=point/3,corner=point%3;
         vertices[3*point]=double(face%8192)*2+(corner==1);vertices[3*point+1]=double(face/8192)*2+(corner==2);vertices[3*point+2]=0;
         if(point<faces.size())faces[point]=point;
@@ -242,8 +242,8 @@ int main(int argc,char** argv)
             &&FeatureInternal::SpatialFaceOrder::GetUses32BitForCount(std::uint64_t{UINT32_MAX}+1)
             &&!FeatureInternal::SpatialFaceOrder::GetUses32BitForCount(std::uint64_t{UINT32_MAX}+2),"index width changes only when an actual face ID exceeds 32 bits");
         constexpr std::size_t batches=128,selected=73;
-        ResultArrayScope storage;
-        DataArray<double> vertices;DataArray<std::uint64_t> faces;
+        ResultArrayStorage storage;
+        DataArray<double> vertices(storage.GetStorage());DataArray<std::uint64_t> faces(storage.GetStorage());
         vertices.reserve(batches*9);faces.reserve(batches*Source::facesPerBatch*3);
         for(std::size_t batch=0;batch<batches;++batch) {
             const double x=static_cast<double>(batch*10);

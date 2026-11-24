@@ -22,10 +22,8 @@
 #include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/Internal/DataLoadState.h"
 #include "Data/Internal/DataTransactionResources.h"
-#include "Data/Internal/ImageScalarStorageImpl.h"
 #include "Data/Internal/PayloadFactories.h"
 #include "Data/Internal/RoiPreparedCandidate.h"
-#include "Data/Internal/SurfaceMeshPayloadImpl.h"
 #include "Data/Internal/VtkPreparedDataView.h"
 
 #include "Render/Internal/RenderEffectStateInternal.h"

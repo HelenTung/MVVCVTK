@@ -353,8 +353,10 @@ private:
         KernelBatch& batch,
         vtkImageData* inputImage,
         const GapVoidParams& voidParams,
-        GapAnalysisResult& result) const;
-    bool SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result) const;
+        GapAnalysisResult& result,
+        const std::shared_ptr<DataArrayStorage>& storage) const;
+    bool SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result,
+        const std::shared_ptr<DataArrayStorage>& storage) const;
     bool GetRequestValid(
         const GapSurfaceConfig& surface,
         const GapVoidParams& voidParams) const;
@@ -1589,11 +1591,12 @@ void GapAnalysisService::Impl::StartWorker(
 
     try {
         bool hasPayload = false;
-        ResultArrayScope summariesStorage;
-        result.voids=DataArray<VoidRegion>{};
+        ResultArrayStorage summariesStorage;
+        result.voids=DataArray<VoidRegion>(summariesStorage.GetStorage());
         if(params.parentVoids) {
             auto parent=std::make_shared<GapAnalysisResult>(*params.parent);
-            parent->voids=DataArray<VoidRegion>(params.parentVoids->begin(),params.parentVoids->end());
+            parent->voids=DataArray<VoidRegion>(summariesStorage.GetStorage());
+            parent->voids.assign(params.parentVoids->begin(),params.parentVoids->end());
             params.parent=std::move(parent);
         }
         if (params.parent) {result=*params.parent;result.display.reset();result.displayError.clear();result.payloads.reset();hasPayload=true;}
@@ -1624,27 +1627,28 @@ void GapAnalysisService::Impl::StartWorker(
                     batch,
                     kernelImage,
                     GapVoidParams{},
-                    result)
+                    result,
+                    summariesStorage.GetStorage())
                 && !m_isStopping.load();
             if (hasPayload) {result.sourceRevision=inputSnapshot->graphOwner ? inputSnapshot->graphOwner->data->self:DataRevisionRef{};result.detectionParameters=params.surfParams;}
         }
         if (hasPayload) {
             stage = "roi-evaluation";
-            hasPayload=SetRoiEvaluation(params,inputSnapshot->validityMask,result) && !m_isStopping.load();
+            hasPayload=SetRoiEvaluation(params,inputSnapshot->validityMask,result,summariesStorage.GetStorage()) && !m_isStopping.load();
         }
 
         // KernelBatch 在进入全分辨率 mesh 构建前已释放，避免 region 中间量继续叠加峰值。
         if (hasPayload) {
             stage = "void-mesh";
             // SurfaceMesh 是正式输出；无 3D target 也必须在 worker 内构建候选。
-            DataArray<GapSurfaceRange> geometryRanges;
+            DataArray<GapSurfaceRange> geometryRanges(summariesStorage.GetStorage());
             std::shared_ptr<const SurfaceMeshPayload> surfacePayload;
             try {
                 const bool clipped=params.evaluationRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly&&result.parent;
                 const auto* grid=inputSnapshot->graphOwner?dynamic_cast<const ImageGrid3DPayload*>(inputSnapshot->graphOwner->data->payload.get()):nullptr;
                 surfacePayload=GapSurfaceBuilder::BuildPayload(clipped?result.parent->labelImage:result.labelImage,
                     result.voids,m_isStopping,clipped?params.evaluationRoi:RoiReadSnapshot{},clipped?&result.parent->voids:nullptr,
-                    grid?grid->GetGeometry().coordinateFrame:"RAS",&geometryRanges);
+                    grid?grid->GetGeometry().coordinateFrame:"RAS",&geometryRanges,true,summariesStorage.GetStorage());
                 std::sort(geometryRanges.begin(),geometryRanges.end(),[&](const auto& a,const auto& b){
                     if(m_isStopping.load())throw std::runtime_error("Gap result preparation cancelled.");return a.id<b.id;});
                 result.voidMesh=surfacePayload?MeshVtkStorage::Build(*surfacePayload,[&]{return m_isStopping.load();}):nullptr;
@@ -1681,7 +1685,7 @@ void GapAnalysisService::Impl::StartWorker(
                                     "GapAnalysis.parent-labels", "Gap parent detection")
                                 : CreateLabelPayload(result.parent->labelImage,source->GetGeometry(),m_isStopping,"GapAnalysis.parent-labels");
                             payloads->parentVoids=CreateVoidTable(result.parent->voids,m_isStopping);
-                            auto parent=std::make_shared<GapParentRecord>();parent->source=result.parent->sourceRevision;parent->parameters=result.parent->detectionParameters;parent->statistics=result.parent->statistics;parent->labels=payloads->parentLabels;parent->voids=std::make_shared<const DataArray<VoidRegion>>(result.parent->voids.begin(),result.parent->voids.end());if(parent->GetValid())payloads->parentRecord=std::move(parent);
+                            auto parent=std::make_shared<GapParentRecord>();parent->source=result.parent->sourceRevision;parent->parameters=result.parent->detectionParameters;parent->statistics=result.parent->statistics;parent->labels=payloads->parentLabels;auto parentVoids=std::make_shared<DataArray<VoidRegion>>(summariesStorage.GetStorage());parentVoids->assign(result.parent->voids.begin(),result.parent->voids.end());parent->voids=std::move(parentVoids);if(parent->GetValid())payloads->parentRecord=std::move(parent);
                         }
                     }
                 }
@@ -2404,7 +2408,8 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     KernelBatch& batch,
     vtkImageData* inputImage,
     const GapVoidParams& voidParams,
-    GapAnalysisResult& result) const
+    GapAnalysisResult& result,
+    const std::shared_ptr<DataArrayStorage>& storage) const
 {
     result = {};
     if (!inputImage
@@ -2478,8 +2483,9 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     }
 
     GapAnalysisResult candidate;
+    candidate.voids=DataArray<VoidRegion>(storage);
     candidate.voids.reserve(batch.regions.size());
-    std::unordered_set<std::int32_t,std::hash<std::int32_t>,std::equal_to<std::int32_t>,DataArrayAllocator<std::int32_t>> regionIds;
+    std::unordered_set<std::int32_t,std::hash<std::int32_t>,std::equal_to<std::int32_t>,DataArrayAllocator<std::int32_t>> regionIds(0,std::hash<std::int32_t>{},std::equal_to<std::int32_t>{},DataArrayAllocator<std::int32_t>(storage));
     std::uint64_t voidVoxelCount = 0;
     for (const auto& source : batch.regions) {
         if (m_isStopping.load()) {
@@ -2696,7 +2702,8 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     return true;
 }
 
-bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result) const
+bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result,
+    const std::shared_ptr<DataArrayStorage>& storage) const
 {
     if (!result.labelImage) return false;
     const auto* labels=static_cast<const int*>(result.labelImage->GetScalarPointer());
@@ -2709,9 +2716,11 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
     result.statistics.actualSupportVoxelCount=validity ? static_cast<std::size_t>(std::count_if(validity,validity+count,[](auto value){return value!=0;})):count;
     result.parent=params.parent ? params.parent:std::make_shared<const GapAnalysisResult>(result);
     struct Intersection {std::size_t count=0;std::array<int,6> bounds{INT_MAX,INT_MIN,INT_MAX,INT_MIN,INT_MAX,INT_MIN};};
-    std::unordered_map<int,Intersection,std::hash<int>,std::equal_to<int>,DataArrayAllocator<std::pair<const int,Intersection>>> intersections;
+    using IntersectionMap=std::unordered_map<int,Intersection,std::hash<int>,std::equal_to<int>,DataArrayAllocator<std::pair<const int,Intersection>>>;
+    IntersectionMap intersections(0,std::hash<int>{},std::equal_to<int>{},
+        DataArrayAllocator<std::pair<const int,Intersection>>(storage));
     using RegionSet=std::unordered_set<int,std::hash<int>,std::equal_to<int>,DataArrayAllocator<int>>;
-    RegionSet detected;
+    RegionSet detected(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
     std::size_t evaluated=0;int extent[6];result.labelImage->GetExtent(extent);
     auto evaluation=params.evaluationRoi?params.evaluationRoi->GetQuery():RoiQueryResult{};
     auto detection=params.detectionRoi?params.detectionRoi->GetQuery():RoiQueryResult{};
@@ -2733,7 +2742,8 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
     }
     double spacing[3];result.labelImage->GetSpacing(spacing);
     const double voxelVolume=spacing[0]*spacing[1]*spacing[2]*std::abs(result.labelImage->GetDirectionMatrix()->Determinant());
-    RegionSet kept;DataArray<VoidRegion> selectedRegions;std::size_t selectedVoxels=0,formalCount=0,boundaryCount=0,boundaryVoxels=0;double selectedVolume=0,boundaryVolume=0;
+    RegionSet kept(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
+    DataArray<VoidRegion> selectedRegions(storage);std::size_t selectedVoxels=0,formalCount=0,boundaryCount=0,boundaryVoxels=0;double selectedVolume=0,boundaryVolume=0;
     for (auto region:result.voids) {
         if (params.detectionRoi && !detected.count(region.id)) continue;
         const auto found=intersections.find(region.id);if (params.evaluationRoi && found==intersections.end()) continue;
@@ -3033,35 +3043,36 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
     const DataArray<VoidRegion>& regions,
     const std::atomic<bool>& isStopping,const DataArray<GapSurfaceRange>* ranges)
 {
-    ResultArrayScope columnsStorage;
+    ResultArrayStorage columnsStorage;
+    const auto storage=columnsStorage.GetStorage();
 
-    DataArray<std::int64_t> ids;
-    DataArray<std::int64_t> voxelCounts;
-    DataArray<double> volumes;
-    DataArray<double> equivalentDiameters;
-    DataArray<double> radii;
-    DataArray<double> diameters;
-    DataArray<std::array<double, 3>> centers;
-    DataArray<std::array<std::int64_t, 3>> centroids;
-    DataArray<std::array<std::int64_t, 6>> boxes;
-    DataArray<std::array<std::int64_t, 3>> seeds;
-    DataArray<double> minimumGrayValues;
-    DataArray<double> maximumGrayValues;
-    DataArray<double> meanGrayValues;
-    DataArray<double> grayStandardDeviations;
-    DataArray<double> grayDeviations;
-    DataArray<double> gaps;
-    DataArray<double> compactnessValues;
-    DataArray<double> surfaceAreas;
-    DataArray<double> sphericityValues;
-    DataArray<std::array<double, 3>> pcaDeviations;
-    DataArray<double> pcaMaximumDeviationRatios;
-    DataArray<double> pcaMinimumDeviationRatios;
-    DataArray<double> projectedAreasX;
-    DataArray<double> projectedAreasY;
-    DataArray<double> projectedAreasZ;
-    DataArray<std::array<double, 3>> projectedSizes;
-    DataArray<double> probabilities;
+    DataArray<std::int64_t> ids(storage);
+    DataArray<std::int64_t> voxelCounts(storage);
+    DataArray<double> volumes(storage);
+    DataArray<double> equivalentDiameters(storage);
+    DataArray<double> radii(storage);
+    DataArray<double> diameters(storage);
+    DataArray<std::array<double, 3>> centers(storage);
+    DataArray<std::array<std::int64_t, 3>> centroids(storage);
+    DataArray<std::array<std::int64_t, 6>> boxes(storage);
+    DataArray<std::array<std::int64_t, 3>> seeds(storage);
+    DataArray<double> minimumGrayValues(storage);
+    DataArray<double> maximumGrayValues(storage);
+    DataArray<double> meanGrayValues(storage);
+    DataArray<double> grayStandardDeviations(storage);
+    DataArray<double> grayDeviations(storage);
+    DataArray<double> gaps(storage);
+    DataArray<double> compactnessValues(storage);
+    DataArray<double> surfaceAreas(storage);
+    DataArray<double> sphericityValues(storage);
+    DataArray<std::array<double, 3>> pcaDeviations(storage);
+    DataArray<double> pcaMaximumDeviationRatios(storage);
+    DataArray<double> pcaMinimumDeviationRatios(storage);
+    DataArray<double> projectedAreasX(storage);
+    DataArray<double> projectedAreasY(storage);
+    DataArray<double> projectedAreasZ(storage);
+    DataArray<std::array<double, 3>> projectedSizes(storage);
+    DataArray<double> probabilities(storage);
     ids.reserve(regions.size());
     voxelCounts.reserve(regions.size());
     volumes.reserve(regions.size());
@@ -3146,11 +3157,11 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
             static_cast<double>(region.projectedSize[2]) });
         probabilities.push_back(region.defectProbability);
     }
-    DataArray<std::uint64_t> sortedRows(regions.size());std::iota(sortedRows.begin(),sortedRows.end(),0);
+    DataArray<std::uint64_t> sortedRows(storage);sortedRows.resize(regions.size());std::iota(sortedRows.begin(),sortedRows.end(),0);
     std::sort(sortedRows.begin(),sortedRows.end(),[&](auto a,auto b){
         if(isStopping.load())throw std::runtime_error("Gap object indexing cancelled.");return regions[a].id<regions[b].id;});
-    DataArray<std::uint64_t> pointFirst,pointCounts,triangleFirst,triangleCounts;
-    DataArray<std::uint8_t> hasGeometry;
+    DataArray<std::uint64_t> pointFirst(storage),pointCounts(storage),triangleFirst(storage),triangleCounts(storage);
+    DataArray<std::uint8_t> hasGeometry(storage);
     for(const auto& region:regions) {
         if(isStopping.load())return {};
         const GapSurfaceRange* range=nullptr;
@@ -3165,7 +3176,7 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
         "gap-analysis.void-regions",
         std::vector<RecordColumn>{
             { "void-id", std::move(ids) },
-            { "boundary-status",[&]{DataArray<std::uint64_t> v;for(const auto& r:regions)v.push_back(static_cast<std::uint64_t>(r.boundaryStatus));return v;}() },
+            { "boundary-status",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(static_cast<std::uint64_t>(r.boundaryStatus));return v;}() },
             { "voxel-count", std::move(voxelCounts) },
             { "volume-mm3", std::move(volumes) },
             { "equivalent-diameter-mm", std::move(equivalentDiameters) },
@@ -3195,12 +3206,12 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
             { "projected-area-z-mm2", std::move(projectedAreasZ) },
             { "projected-size-voxel", std::move(projectedSizes) },
             { "defect-probability", std::move(probabilities) },
-            { "parent-voxel-count",[&]{DataArray<std::int64_t> v;for(const auto& r:regions)v.push_back(r.parentVoxelCount);return v;}() },
-            { "intersection-voxel-count",[&]{DataArray<std::int64_t> v;for(const auto& r:regions)v.push_back(r.intersectionVoxelCount);return v;}() },
-            { "parent-volume-mm3",[&]{DataArray<double> v;for(const auto& r:regions)v.push_back(r.parentVolumeMM3);return v;}() },
-            { "intersection-volume-mm3",[&]{DataArray<double> v;for(const auto& r:regions)v.push_back(r.intersectionVolumeMM3);return v;}() },
-            { "roi-partial",[&]{DataArray<std::uint64_t> v;for(const auto& r:regions)v.push_back(r.isRoiPartial?1:0);return v;}() },
-            { "whole-object-geometry",[&]{DataArray<std::uint64_t> v;for(const auto& r:regions)v.push_back(r.hasWholeObjectGeometry?1:0);return v;}() },
+            { "parent-voxel-count",[&]{DataArray<std::int64_t> v(storage);for(const auto& r:regions)v.push_back(r.parentVoxelCount);return v;}() },
+            { "intersection-voxel-count",[&]{DataArray<std::int64_t> v(storage);for(const auto& r:regions)v.push_back(r.intersectionVoxelCount);return v;}() },
+            { "parent-volume-mm3",[&]{DataArray<double> v(storage);for(const auto& r:regions)v.push_back(r.parentVolumeMM3);return v;}() },
+            { "intersection-volume-mm3",[&]{DataArray<double> v(storage);for(const auto& r:regions)v.push_back(r.intersectionVolumeMM3);return v;}() },
+            { "roi-partial",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(r.isRoiPartial?1:0);return v;}() },
+            { "whole-object-geometry",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(r.hasWholeObjectGeometry?1:0);return v;}() },
             { "object-row-by-id",std::move(sortedRows) },
             { "mesh-first-point",std::move(pointFirst) },{ "mesh-point-count",std::move(pointCounts) },
             { "mesh-first-triangle",std::move(triangleFirst) },{ "mesh-triangle-count",std::move(triangleCounts) },

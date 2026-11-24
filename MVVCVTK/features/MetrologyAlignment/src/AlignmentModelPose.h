@@ -1,4 +1,5 @@
 #pragma once
+#include "Data/DataTransactionTypes.h"
 #include "Host/MetrologyAlignmentHostTypes.h"
 #include "Host/FeatureModelTransformPort.h"
 

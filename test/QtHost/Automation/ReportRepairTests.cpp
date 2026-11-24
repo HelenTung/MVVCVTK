@@ -578,7 +578,6 @@ void CheckPageReadFailures() {
     public:
         ReportRows original;std::atomic<bool> fail{true};
         std::size_t GetCount()const noexcept override{return original.size();}
-        std::size_t GetResidentBytes()const noexcept override{return original.GetResidentBytes();}
         void ReadValues(std::size_t offset,std::size_t count,ReportRowId* target)const override {
             if(fail.load() && offset+count>1024)throw std::runtime_error("索引短读");
             for(std::size_t i=0;i<count;++i)target[i]=original[offset+i];

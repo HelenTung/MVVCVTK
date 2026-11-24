@@ -1,5 +1,6 @@
 #pragma once
-#include "Data/DataPayloads.h"
+#include "Data/DataGraphTypes.h"
+#include "Data/GridGeometryTypes.h"
 
 #include <array>
 #include <cstddef>

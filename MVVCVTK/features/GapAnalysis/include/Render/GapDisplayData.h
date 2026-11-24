@@ -109,9 +109,9 @@ struct GapDisplayData final {
         auto result = std::make_shared<GapDisplayData>();
         std::array<double, 2> range{std::numeric_limits<double>::max(),
             std::numeric_limits<double>::lowest()};
-        ResultArrayScope directoryStorage;
-        auto directory=std::make_shared<GapRegionVolumes>();
-        auto boundaryRegions=std::make_shared<DataArray<std::int32_t>>();
+        ResultArrayStorage directoryStorage;
+        auto directory=std::make_shared<GapRegionVolumes>(directoryStorage.GetStorage());
+        auto boundaryRegions=std::make_shared<DataArray<std::int32_t>>(directoryStorage.GetStorage());
         directory->reserve(regions.size());
         boundaryRegions->reserve(regions.size());
         for (const auto& region : regions) {
@@ -143,7 +143,7 @@ struct GapDisplayData final {
         labels->SetRegions(result->regionVolumes,range,GetColorRamp(result->params),result->volumes);
         labels->SetBoundaryRegions(result->boundaryRegions);
         result->labels=labels;
-        auto geometry=preparedMesh?vtkSmartPointer<vtkPolyData>(preparedMesh):GapSurfaceBuilder::Build(image,regions,isStopping,evaluationRoi,parentRegions);
+        auto geometry=preparedMesh?vtkSmartPointer<vtkPolyData>(preparedMesh):GapSurfaceBuilder::Build(image,regions,isStopping,evaluationRoi,parentRegions,nullptr,true,directoryStorage.GetStorage());
         if(!geometry)return fail("Gap surface construction failed or was cancelled.");
         result->mesh=vtkSmartPointer<vtkPolyData>::New();result->mesh->ShallowCopy(geometry);
         auto* regionIds=vtkDataArray::SafeDownCast(geometry->GetCellData()->GetArray("gap.region.id"));

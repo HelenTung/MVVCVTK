@@ -20,11 +20,15 @@ struct GapBlockDirectory final {
     DataArray<GapOccupiedBlock> blocks;
 };
 // 仅改变标签访问计划：同一个二值提面核心仍按原 z/y/x 顺序处理所有非空采样块。
+// storage 为空时退回标准分配；调用方需要文件后备时显式传入结果存储。
 inline std::optional<GapBlockDirectory> GetGapOccupiedBlocks(vtkImageData* image,
     const DataArray<VoidRegion>& regions,const GapRegionIndex& parents,bool useParents,
-    const std::atomic<bool>& cancelled,bool allowIndex=true)
+    const std::atomic<bool>& cancelled,bool allowIndex=true,
+    const std::shared_ptr<DataArrayStorage>& storage={})
 {
-    GapBlockDirectory directory;GapRegionIndex requested;
+    GapBlockDirectory directory;directory.blocks=DataArray<GapOccupiedBlock>(storage);
+    GapRegionIndex requested{std::less<std::int32_t>{},
+        DataArrayAllocator<std::pair<const std::int32_t,const VoidRegion*>>(storage)};
     int extent[6];image->GetExtent(extent);
     long double work=0;
     for(const auto& region:regions) {
@@ -53,7 +57,8 @@ inline std::optional<GapBlockDirectory> GetGapOccupiedBlocks(vtkImageData* image
     for(std::int64_t z=extent[4];z<=extent[5];z+=tile)
     for(std::int64_t y=extent[2];y<=extent[3];y+=tile)
     for(std::int64_t x=extent[0];x<=extent[1];x+=tile) {
-        TileIndex occupied;
+        TileIndex occupied{std::less<std::int32_t>{},
+            DataArrayAllocator<std::pair<const std::int32_t,Bounds>>(storage)};
         const auto endX=(std::min)(x+tile-1,std::int64_t(extent[1]));
         const auto endY=(std::min)(y+tile-1,std::int64_t(extent[3]));
         const auto endZ=(std::min)(z+tile-1,std::int64_t(extent[5]));

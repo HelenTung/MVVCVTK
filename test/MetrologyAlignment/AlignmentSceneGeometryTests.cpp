@@ -1,4 +1,5 @@
 #include "AlignmentSceneGeometry.h"
+#include "Data/DataPayloads.h"
 #include <vtkActorCollection.h>
 #include <vtkCamera.h>
 #include <vtkCellArray.h>

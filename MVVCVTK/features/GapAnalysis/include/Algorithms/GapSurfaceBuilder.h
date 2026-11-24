@@ -33,7 +33,8 @@ class GapSurfaceBuilder final {
 public:
     static std::shared_ptr<const SurfaceMeshPayload> BuildPayload(vtkImageData* image,
         const DataArray<VoidRegion>& regions,const std::atomic<bool>& stopping,
-        const RoiReadSnapshot& roi={},const DataArray<VoidRegion>* parents=nullptr,const std::string& frame="RAS",DataArray<GapSurfaceRange>* ranges=nullptr,bool useOccupancyIndex=true) {
+        const RoiReadSnapshot& roi={},const DataArray<VoidRegion>* parents=nullptr,const std::string& frame="RAS",DataArray<GapSurfaceRange>* ranges=nullptr,bool useOccupancyIndex=true,
+        const std::shared_ptr<DataArrayStorage>& storage={}) {
         if(!image||image->GetScalarType()!=VTK_INT||image->GetNumberOfScalarComponents()!=1)return {};
         PagedArray<double> points,labels;PagedArray<std::uint64_t> cells;
         if(ranges)ranges->clear();
@@ -46,9 +47,10 @@ public:
         }
         auto* scalars=image->GetPointData()->GetScalars();
         if(!scalars||scalars->GetNumberOfTuples()!=expected||!scalars->GetVoidPointer(0))return {};
-        GapRegionIndex parentIndex;
+        GapRegionIndex parentIndex{std::less<std::int32_t>{},
+            DataArrayAllocator<std::pair<const std::int32_t,const VoidRegion*>>(storage)};
         if(parents)for(const auto& region:*parents)if(!parentIndex.emplace(region.id,&region).second)return {};
-        const auto directory=GetGapOccupiedBlocks(image,regions,parentIndex,parents!=nullptr,stopping,useOccupancyIndex);
+        const auto directory=GetGapOccupiedBlocks(image,regions,parentIndex,parents!=nullptr,stopping,useOccupancyIndex,storage);
         if(!directory)return {};
         vtkNew<vtkImageData> mask;vtkNew<vtkFlyingEdges3D> filter;
         filter->SetInputData(mask);filter->SetValue(0,.5);filter->ComputeNormalsOff();filter->ComputeScalarsOff();
@@ -151,8 +153,9 @@ public:
     }
     static vtkSmartPointer<vtkPolyData> Build(vtkImageData* image,const DataArray<VoidRegion>& regions,
         const std::atomic<bool>& stopping,const RoiReadSnapshot& roi={},const DataArray<VoidRegion>* parents=nullptr,
-        DataArray<GapSurfaceRange>* ranges=nullptr,bool useOccupancyIndex=true){
-        const auto payload=BuildPayload(image,regions,stopping,roi,parents,"RAS",ranges,useOccupancyIndex);
+        DataArray<GapSurfaceRange>* ranges=nullptr,bool useOccupancyIndex=true,
+        const std::shared_ptr<DataArrayStorage>& storage={}){
+        const auto payload=BuildPayload(image,regions,stopping,roi,parents,"RAS",ranges,useOccupancyIndex,storage);
         return payload?MeshVtkStorage::Build(*payload,[&]{return stopping.load();}):nullptr;
     }
 };

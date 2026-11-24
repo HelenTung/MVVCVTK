@@ -226,8 +226,9 @@ private:
             offset=chunk.nextOffset;
         }
         {
-            ResultArrayScope workspace(0);
-            DataArray<Entry<Index>> keys(count),scratch(count);
+            ResultArrayStorage workspace(0);
+            DataArray<Entry<Index>> keys(workspace.GetStorage()),scratch(workspace.GetStorage());
+            keys.resize(count);scratch.resize(count);
             for(std::size_t first=0;first<count;) {
               Check(cancel);const auto chunk=faces.GetChunk(first*3,3*std::min(std::size_t(4096),count-first),cancel);
               if(chunk.error!=MeshReadError::None || chunk.values.empty())throw std::runtime_error("Display topology block read failed.");

@@ -1,5 +1,13 @@
 #pragma once
-#include "Data/DataPayloads.h"
+#include "Data/DataGraphTypes.h"
+#include "Data/GridGeometryTypes.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 enum class VoxelVolumeMethod : std::uint8_t { StoredValueRange, Labels };
 enum class VoxelVolumeValidity : std::uint8_t { Complete, IncompleteSamples, TouchesBoundary, EmptySelection };

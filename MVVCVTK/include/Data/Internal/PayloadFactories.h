@@ -11,7 +11,7 @@
 
 // Source-only payload factories. Definitions stay inline in this non-installed
 // header so pure-value targets (no VtkDataBridge.cpp/Host link) share the same
-// implementation as the VTK path.
+// implementation as the VTK path. 构造走 SPI 公开受信入口，不依赖友元。
 namespace DataInternal {
 
 class ImageGridPayloadFactory final {
@@ -21,10 +21,10 @@ public:
     {
         auto mask = std::make_shared<const std::vector<std::uint8_t>>(
             std::move(validityMask));
-        return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-            source.m_geometry, source.m_valueType, source.m_componentCount,
-            source.m_values, std::move(mask), source.m_scalarRange,
-            source.m_metadata, ImageGrid3DPayload::SnapshotUse{}));
+        return ImageGrid3DPayload::CreateFromFrozen(
+            source.GetGeometry(), source.GetValueType(), source.GetComponentCount(),
+            source.GetValues(), std::move(mask), source.GetScalarRange(),
+            source.GetMetadata());
     }
     static std::shared_ptr<const ImageGrid3DPayload> CreateFloatSnapshot(
         const ImageGrid3DPayload& source, std::unique_ptr<std::vector<float>> values,
@@ -35,22 +35,21 @@ public:
             return {};
         }
         auto owner = std::shared_ptr<std::vector<float>>(std::move(values));
-        auto storage = ImageScalarBytes(new ImageScalarStorage(
-            owner, owner->data(), owner->size() * sizeof(float)));
-        auto result = std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-            source.m_geometry, ImageValueType::Float32, 1, std::move(storage),
-            source.m_validityMask, scalarRange, std::move(metadata),
-            ImageGrid3DPayload::SnapshotUse{}));
-        return result->GetValid() ? result : nullptr;
+        auto storage = ImageScalarStorage::Create(
+            owner, owner->data(), owner->size() * sizeof(float));
+        auto result = ImageGrid3DPayload::CreateFromFrozen(
+            source.GetGeometry(), ImageValueType::Float32, 1, std::move(storage),
+            source.GetValidityMask(), scalarRange, std::move(metadata));
+        return result && result->GetValid() ? result : nullptr;
     }
     static std::shared_ptr<const ImageGrid3DPayload> CreateGeometrySnapshot(
         const ImageGrid3DPayload& source, GridGeometry3D geometry)
     {
         try {
-            return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-                std::move(geometry), source.m_valueType, source.m_componentCount,
-                source.m_values, source.m_validityMask, source.m_scalarRange,
-                source.m_metadata, ImageGrid3DPayload::SnapshotUse{}));
+            return ImageGrid3DPayload::CreateFromFrozen(
+                std::move(geometry), source.GetValueType(), source.GetComponentCount(),
+                source.GetValues(), source.GetValidityMask(), source.GetScalarRange(),
+                source.GetMetadata());
         }
         catch (...) {
             return {};
@@ -60,11 +59,10 @@ public:
         const ImageGrid3DPayload& source, DataBytes validityMask)
     {
         try {
-            return std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
-                source.m_geometry, source.m_valueType, source.m_componentCount,
-                source.m_values, GetDataBytesSnapshot(validityMask),
-                source.m_scalarRange, source.m_metadata,
-                ImageGrid3DPayload::SnapshotUse{}));
+            return ImageGrid3DPayload::CreateFromFrozen(
+                source.GetGeometry(), source.GetValueType(), source.GetComponentCount(),
+                source.GetValues(), GetDataBytesSnapshot(validityMask),
+                source.GetScalarRange(), source.GetMetadata());
         }
         catch (...) {
             return {};

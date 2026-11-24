@@ -32,10 +32,12 @@ std::shared_ptr<const SurfaceMeasurementSelection> ReadSurfaceMeasurement(
     const auto& points=*snapshot.points;const auto& triangles=*snapshot.triangleIndices;
     if(triangles.size()%3 || snapshot.triangleValidity->size()!=triangles.size()/3)
         throw std::invalid_argument("三角形质量信息与拓扑不一致");
-    ResultArrayScope storage;auto result=std::make_shared<SurfaceMeasurementSelection>();
+    ResultArrayStorage storage;auto result=std::make_shared<SurfaceMeasurementSelection>();
     result->generation=snapshot.dataRevision;result->source=snapshot.sourceRevision;result->mesh=snapshot.meshRevision;
+    result->vertices=DataArray<std::uint64_t>(storage.GetStorage());
+    result->triangles=DataArray<std::uint64_t>(storage.GetStorage());
     result->totalVertices=points.size();result->totalTriangles=triangles.size()/3;
-    DataArray<std::uint8_t> used(points.size(),0);
+    DataArray<std::uint8_t> used(storage.GetStorage());used.resize(points.size(),0);
     const auto valid=[&](std::uint32_t id){const auto& point=points[id];return static_cast<int>(point.flags)==0
         &&point.validSupportRatio>=criteria.support&&point.estimatedLocalizationSigma<=criteria.sigma&&point.fitResidual<=criteria.residual;};
     for(std::size_t i=0;i<result->totalTriangles;++i) {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Data/ImageReadTypes.h"
-#include "Data/RoiSourceTypes.h"
 #include "Data/RoiTypes.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/Types/HostSessionTypes.h"

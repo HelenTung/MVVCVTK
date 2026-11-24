@@ -6,21 +6,11 @@
 #include <memory>
 #include <utility>
 
-namespace DataInternal {
-class DataLifetimeAccess;
-class RevisionLifetime;
-}
-
 using DataObserverId = std::uint64_t;
 
 // 作用域只约束可撤销数据的读取和资源持有，不包含具体 Feature 业务。
 enum class DataLifetimeStatus : std::uint8_t {
     Unknown, Published, Releasing, Released
-};
-
-struct DataLifetimeBlocker final {
-    DataRevisionRef revision;
-    std::string owner;
 };
 
 class DataChangeBatch {
@@ -69,10 +59,6 @@ struct DataRevision final {
     std::optional<DataProvenance> provenance;
     DataEntityId lifetimeScope;
     DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
-
-private:
-    friend class DataInternal::RevisionLifetime;
-    std::weak_ptr<DataInternal::DataLifetimeAccess> m_lifetimeAccess;
 };
 
 using DataSnapshot = std::shared_ptr<const DataRevision>;

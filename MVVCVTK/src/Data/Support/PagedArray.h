@@ -1,5 +1,6 @@
 #pragma once
 #include "Data/DataPayloads.h"
+#include "MeshStorageUsage.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -103,7 +104,7 @@ private:
     void* m_data=nullptr;std::size_t m_capacity=0;bool m_frozen=false;
 };
 
-template<class Value> class Source final : public MeshValueSource<Value> {
+template<class Value> class Source final : public FeatureInternal::ResidentBytesSource<Value> {
 public:
     Source(std::shared_ptr<const File> file,std::size_t count):m_file(std::move(file)),m_count(count){
         if(!m_file || count>m_file->GetCapacity()/sizeof(Value))throw std::out_of_range("Mesh source count is outside the file.");
@@ -333,7 +334,7 @@ template<class Value,class Less> void SortPagedArray(PagedArray<Value>& values,L
 }
 
 class MeshPayloadBuilder final {
-    template<class Value> class ArraySource final:public MeshValueSource<Value> {
+    template<class Value> class ArraySource final:public FeatureInternal::ResidentBytesSource<Value> {
     public:
         explicit ArraySource(std::shared_ptr<const DataArray<Value>> source):m_source(std::move(source)){}
         std::size_t GetCount()const noexcept override{return m_source->size();}
@@ -349,7 +350,13 @@ public:
     template<class Value> static void CopyValues(const MeshReadArray<Value>& source,
         std::size_t offset,std::size_t count,Value* target) {
         if(offset>source.size() || count>source.size()-offset)throw std::out_of_range("Mesh working range is invalid.");
-        if(count)source.m_source->ReadValues(offset,count,target);
+        if(count)source.GetValueSource()->ReadValues(offset,count,target);
+    }
+    static std::vector<MeshField> GetFields(std::vector<MeshAttribute> input) {
+        std::vector<MeshField> fields;fields.reserve(input.size());
+        for(auto& field:input)fields.push_back({std::move(field.name),field.componentCount,
+            MeshReadArray<double>(std::move(field.values)),field.activeRoles});
+        return fields;
     }
     static std::shared_ptr<const SurfaceMeshPayload> Build(
         std::shared_ptr<const DataArray<double>> points,std::shared_ptr<const DataArray<std::uint64_t>> faces,
@@ -358,10 +365,10 @@ public:
         if(!points||!faces)return {};
         return Build(MeshReadArray<double>(std::make_shared<const ArraySource<double>>(std::move(points))),
             MeshReadArray<std::uint64_t>(std::make_shared<const ArraySource<std::uint64_t>>(std::move(faces))),
-            SurfaceMeshPayload::GetFields(std::move(pointData)),std::move(frame),SurfaceMeshPayload::GetFields(std::move(cellData)),cancelled);
+            GetFields(std::move(pointData)),std::move(frame),GetFields(std::move(cellData)),cancelled);
     }
     template<class Value> static PagedArray<Value> ShareFrozen(const MeshReadArray<Value>& input,const std::function<bool()>& cancelled={}){
-        if(auto file=std::dynamic_pointer_cast<const MeshStorage::Source<Value>>(input.m_source))return PagedArray<Value>::ShareFile(file->GetFile(),input.size());
+        if(auto file=std::dynamic_pointer_cast<const MeshStorage::Source<Value>>(input.GetValueSource()))return PagedArray<Value>::ShareFile(file->GetFile(),input.size());
         PagedArray<Value> values;values.reserve(input.size());
         for(std::size_t offset=0;offset<input.size();){auto chunk=input.GetChunk(offset,65536/sizeof(Value)+1,cancelled);
             if(chunk.error!=MeshReadError::None)throw std::runtime_error("Parent mesh source read failed.");values.insert(values.end(),chunk.values.begin(),chunk.values.end());offset=chunk.nextOffset;}
@@ -369,20 +376,19 @@ public:
     }
     static std::shared_ptr<const SurfaceMeshPayload> Build(MeshReadArray<double> points,MeshReadArray<std::uint64_t> triangles,
         std::vector<MeshField> pointFields={},std::string frame="RAS",std::vector<MeshField> cellFields={},const std::function<bool()>& cancelled={}) {
-        auto value=std::shared_ptr<const SurfaceMeshPayload>(new SurfaceMeshPayload(std::move(points),std::move(triangles),
-            std::move(pointFields),std::move(frame),std::move(cellFields),SurfaceMeshPayload::ReadUse{cancelled}));
-        return value->GetValid()?value:nullptr;
+        return SurfaceMeshPayload::CreateValidated(std::move(points),std::move(triangles),
+            std::move(pointFields),std::move(frame),std::move(cellFields),cancelled);
     }
 };
 
-template<class Value> class MeshRangeSource final:public MeshValueSource<Value> {
+template<class Value> class MeshRangeSource final:public FeatureInternal::ResidentBytesSource<Value> {
 public:
     MeshRangeSource(MeshReadArray<Value> source,std::size_t offset,std::size_t count)
         :m_source(std::move(source)),m_offset(offset),m_count(count){
         if(offset>m_source.size() || count>m_source.size()-offset)throw std::out_of_range("Mesh range is invalid.");
     }
     std::size_t GetCount()const noexcept override{return m_count;}
-    std::size_t GetResidentBytes()const noexcept override{return m_source.GetResidentBytes();}
+    std::size_t GetResidentBytes()const noexcept override{return FeatureInternal::GetResidentBytes(m_source);}
     void ReadValues(std::size_t offset,std::size_t count,Value* target)const override {
         if(offset>m_count || count>m_count-offset)throw std::out_of_range("Mesh range block is invalid.");
         while(count){const auto chunk=m_source.GetChunk(m_offset+offset,count);
@@ -403,14 +409,14 @@ inline std::vector<MeshField> FinishMeshFields(std::vector<MeshFieldWriter> writ
     std::vector<MeshField> fields;fields.reserve(writers.size());for(auto& writer:writers)fields.push_back(writer.Finish());return fields;
 }
 
-template<class Input,class Value,class Convert> class MeshConvertedSource final:public MeshValueSource<Value> {
+template<class Input,class Value,class Convert> class MeshConvertedSource final:public FeatureInternal::ResidentBytesSource<Value> {
 public:
     MeshConvertedSource(MeshReadArray<Input> source,std::size_t components,Convert convert)
         :m_source(std::move(source)),m_components(components),m_convert(std::move(convert)) {
         if(!components || m_source.size()>SIZE_MAX/components)throw std::length_error("Mesh field count overflows.");
     }
     std::size_t GetCount()const noexcept override{return m_source.size()*m_components;}
-    std::size_t GetResidentBytes()const noexcept override{return m_source.GetResidentBytes();}
+    std::size_t GetResidentBytes()const noexcept override{return FeatureInternal::GetResidentBytes(m_source);}
     void ReadValues(std::size_t offset,std::size_t count,Value* target)const override {
         if(offset>GetCount() || count>GetCount()-offset)throw std::out_of_range("Converted mesh block is invalid.");
         if(count==1){const auto value=m_source[offset/m_components];*target=m_convert(value,offset%m_components);return;}

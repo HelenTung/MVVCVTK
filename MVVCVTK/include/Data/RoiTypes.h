@@ -170,6 +170,14 @@ enum class RoiError : std::uint8_t {
     DeadlineExceeded
 };
 
+struct RoiSourceInfo final {
+    // Source revision referenced by the ROI definition, if available.
+    DataRevisionRef sourceRevision{};
+    // Source provenance; empty when unavailable.
+    std::string producerId;
+    std::string operationId;
+};
+
 enum class RoiAction : std::uint8_t { Create, SetGeometry, SetMetadata, Copy, Remove };
 
 struct RoiRequest final {

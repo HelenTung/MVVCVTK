@@ -82,7 +82,6 @@ public:
         std::shared_ptr<Gate> gate, std::shared_ptr<ObjectNoticeProbe> notices)
         : m_points(std::move(points)), m_gate(std::move(gate)), m_notices(std::move(notices)), m_owner(std::this_thread::get_id()) {}
     std::size_t GetCount() const noexcept override { return m_points->size(); }
-    std::size_t GetResidentBytes() const noexcept override { return m_points->GetResidentBytes(); }
     void ReadValues(std::size_t offset, std::size_t count, SurfacePointRecord* output) const override
     {
         if (std::this_thread::get_id() != m_owner) { m_notices->RememberWorker(); m_gate->Hold(); }
@@ -1270,8 +1269,10 @@ int GetSurfaceObjectRetirementFailCount()
 {
     // 故障注入的失败必须进入测试日志/退出码，不能停在交互式 CRT 错误窗口。
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
-    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    for (const auto mode : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+        _CrtSetReportMode(mode, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(mode, _CRTDBG_FILE_STDERR);
+    }
     const auto previousTerminate = std::set_terminate([] {
         std::fputs("object-probe terminate: ", stderr);
         SurfaceObjectAllocationProbe::Stop();

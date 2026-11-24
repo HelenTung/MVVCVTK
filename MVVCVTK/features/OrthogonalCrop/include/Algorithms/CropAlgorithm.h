@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Internal/CropPipelineTypes.h"
+#include "Data/DataPayloads.h"
 #include "Data/Internal/VtkPreparedDataView.h"
 
 #include <cstddef>

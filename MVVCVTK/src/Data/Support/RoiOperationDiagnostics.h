@@ -28,6 +28,8 @@ void SetParallelThreadCreateFailureSite(int site);
 void SetParallelWorkerCountForTesting(std::size_t value);
 // 受控并行段探针：0=尾项取消、1=线程创建失败；返回 1=符合预期、2=跳过、0=不符合。
 int RunParallelWaitProbe(int scenario);
+// 当前进程 ROI 网格索引缓存中的有效条目数；用于验证作用域释放后即时清空。
+std::size_t GetMeshIndexCacheCount();
 inline thread_local Counters counters;
 inline void Reset(){counters={};}
 inline Counters Get(){return counters;}
