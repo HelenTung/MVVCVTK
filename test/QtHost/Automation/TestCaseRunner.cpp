@@ -4736,6 +4736,15 @@ void CheckSurfaceSingleParent()
         leafSources.sort();
         require(leafSources.join(QLatin1Char('|'))==QStringLiteral("A|B"),
             "S1 leaves keep their own dataset sources",leafSources.join('|'));
+        for(int index=0;index<category->childCount();++index){
+            const auto leaf=nodeOf(category->child(index));
+            const auto sourceId=leaf["sourceDatasetId"].toString();
+            require(leaf["status"].toString().contains(sourceId)
+                &&leaf["tooltip"].toString().contains(sourceId),
+                "S1 merged surface leaf names its source dataset to distinguish 表面N",
+                sourceId+QStringLiteral("/")+leaf["status"].toString()+QStringLiteral("/")
+                    +leaf["tooltip"].toString());
+        }
         QString routedSource,routedAction,routedObject;
         browser.onAction=[&](const QString&,const QString& action,const QJsonObject& params){
             routedSource=params.value(QStringLiteral("$sourceDatasetId")).toString();
