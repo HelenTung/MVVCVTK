@@ -11,47 +11,13 @@
 #include <memory>
 #include <optional>
 #include <string>
-
-#include <vtkSmartPointer.h>
-
-class vtkPolyData;
-
-enum class CropHostAction {
-    None,
-    Start,
-    Box,
-    Plane,
-    Mode,
-    Previous,
-    Next,
-    BuildResult = 8,
-    SetPolyData = 10,
-    ClearPolyData,
-    Exit = 13,
-    Cylinder = 14,
-    Sphere = 15,
-    SaveRoi = 16
-};
+#include <vector>
 
 struct CropHostTarget {
     // 应用选择输入角色和视图；空绑定、空 selector 或空目标集合均拒绝。
     std::string inputBinding;
     HostViewTarget referenceView;
     HostViewTargets targetViews;
-};
-
-// Widget actions resume an established target with Root already displayed.
-// Use Create/Activate for source/view changes and Select for preview changes.
-struct CropHostRequest {
-    CropHostAction action = CropHostAction::None;
-    std::optional<CropHostTarget> target;
-    std::optional<CropRemovalMode> removalMode;
-    vtkSmartPointer<vtkPolyData> polyData;
-    // BuildResult 可显式采用公共 ROI；此时不消费裁切历史。
-    std::optional<DataRevisionRef> inputRoi;
-    // SaveRoi 独占字段；只保存当前历史，不生成派生图像/网格。
-    std::optional<RoiMetadata> roiMetadata;
-    DataBindingRevision expectedCatalogRevision = 0;
 };
 
 using CropBuildCallback =
@@ -84,7 +50,7 @@ struct CropBuildOutcome final {
     CropBuildResult result;
 };
 
-enum class CropDocumentAction : std::uint8_t { ReturnToSource, CloseDocument, CreateDocument, ActivateDocument, RestoreDocument };
+enum class CropDocumentAction : std::uint8_t { ReturnToSource, CloseDocument, CreateDocument, ActivateDocument, RestoreDocument, SaveRoi };
 struct CropDocumentRequest final {
     CropDocumentAction action=CropDocumentAction::ReturnToSource;
     CropDocumentId documentId=0;
@@ -98,6 +64,10 @@ struct CropDocumentRequest final {
     bool restoreResult=true;
     // Restore only: 0 selects current available system RAM; nonzero limits restore work.
     std::size_t availableRamBytes=0;
+    // SaveRoi 独占字段：只把当前裁切历史保存为公共 ROI，不物化、不改主绑定。
+    // 其它动作必须保持 roiMetadata 为空且 expectedCatalogRevision 为 0。
+    std::optional<RoiMetadata> roiMetadata;
+    DataBindingRevision expectedCatalogRevision=0;
 };
 enum class CropRestoreStatus : std::uint8_t { None, HistoryOnly, ResultRestored };
 struct CropDocumentOutcome final {
@@ -111,6 +81,13 @@ struct CropDocumentOutcome final {
     std::vector<DataLifetimeBlocker> blockers;
     CropRestoreStatus restoreStatus=CropRestoreStatus::None;
     std::vector<CropNodeMapping> nodeMappings;
+    // SaveRoi 保存结果；其它动作保持空修订/0 提交。
+    DataRevisionRef sourceRevision;
+    DataRevisionRef recipeRevision;
+    DataRevisionRef roiRevision;
+    DataCommitId commitId=0;
+    std::size_t nodeCount=0;
+    std::string message;
 };
 struct CropDocumentAdmission final {
     explicit operator bool() const noexcept { return isAccepted; }
@@ -153,10 +130,6 @@ public:
 
     std::string_view GetFeatureId() const noexcept override;
 
-    // SaveRoi 的已接纳请求同步回调。BuildResult 在 owner thread 完成后回调。
-    bool SendRequest(
-        CropHostRequest request,
-        CropBuildCallback onComplete = nullptr);
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback onComplete={});
     std::optional<CropBuildOutcome> GetBuildOutcome(CropDocumentId documentId,CropRequestId requestId) const;
     CropDocumentAdmission SendRequest(CropDocumentRequest request,CropDocumentCallback onComplete={});

@@ -315,6 +315,9 @@ int InteractionControllerSuite::GetFailCount() const {
                 &&!source.RegisterAction({})
                 &&!source.ApplyBindings({}).GetIsSucceeded()
                 &&source.Trigger("interaction.cancel",context).GetAdmission()==ActionAdmissionStatus::Rejected
+                &&InteractionControllerAccess::SetBoundaryDisposition(source,context,
+                    InteractionInternal::ActionTriggerDisposition::Invalid)
+                    ==InteractionInternal::TriggerDispositionDelivery::ContextRejected
                 &&!source.GetNavigation("missing")&&source.RemoveAction("interaction.cancel")==false
                 &&source.LoadSettings({}).GetIsSucceeded()==false
                 &&source.GetActions().empty(),

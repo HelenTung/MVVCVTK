@@ -162,7 +162,7 @@ QString GetActionText(const QString& module, const QString& action)
         {"CreateDocument", "新建裁剪文档"}, {"ActivateDocument", "切换裁剪文档"}, {"CloseDocument", "关闭裁剪文档"},
         {"PruneSubtree", "删除此子树"}, {"PruneDescendants", "删除后续分支"}, {"PruneOutsidePaths", "保留指定路径"}, {"SaveRoi", "保存为区域"},
         {"NextHistoryPage", "下一页裁剪历史"}, {"FirstHistoryPage", "回到历史首页"}, {"Mode", "设置裁剪保留模式"}, {"Node", "切换裁剪历史节点"},
-        {"ClearPolyData", "清除裁剪网格"}, {"SetPolyData", "导入裁剪网格"}, {"BuildResult", "发布裁剪结果"},
+        {"ClearMeshInput", "清除裁剪网格"}, {"SetMeshInput", "导入裁剪网格"}, {"BuildResult", "发布裁剪结果"},
         {"RestoreSource", "恢复源数据"}, {"FinishEditing", "确认裁剪预览"}, {"ResetPreview", "撤销全部裁剪"},
         {"EditSelected", "编辑选定零件"}, {"OpenAlignment", "进入计量对齐"},
         {"KeepInside", "保留内部"}, {"RemoveInside", "移除内部"}, {"PositionOnly", "仅定位"},

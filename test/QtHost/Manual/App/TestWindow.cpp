@@ -19478,7 +19478,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         if (stage == "Active") {
             // One owner tick starts the real view transition without pumping a
             // render or allowing the next owner tick to commit the candidate.
-            if (const auto feature = GetTestFeature("OrthogonalCrop")) feature->OnHostTick();
+            if (const auto feature = GetTestFeature("OrthogonalCrop")) (void)HostTestSupport::Tick(feature);
         }
         const auto beforeExit = state();
         const auto record = GetRecords().GetRecord(start);

@@ -216,6 +216,11 @@ foreach(feature_spec IN ITEMS "GAP;GapAnalysis" "CROP;OrthogonalCrop" "PART;Part
         target_compile_definitions(mvvcvtk_qt_host_scheduling_tests PRIVATE MVVCVTK_TEST_${test_key})
     endif()
 endforeach()
+if(TARGET MVVCVTK::OrthogonalCrop)
+    # 仓内工作台 seam：CropPreviewInternal.h 不进入 SDK 公开闭包。
+    target_include_directories(mvvcvtk_qt_host_scheduling_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/MVVCVTK/features/OrthogonalCrop/include")
+endif()
 
 if(MVVCVTK_BUILD_GAP_ANALYSIS)
     target_link_libraries(mvvcvtk_qt_host_scheduling_tests PRIVATE MVVCVTKInternal::FeatureSupport)

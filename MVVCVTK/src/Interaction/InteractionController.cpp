@@ -682,7 +682,7 @@ InteractionControllerAccess::SetBoundaryDisposition(
     InteractionController& c,const ActionContext& context,
     const InteractionInternal::ActionTriggerDisposition disposition)
 {
-    auto* core=FindControllerCore(c);if(!core)return InteractionInternal::TriggerDispositionDelivery::Delivered;
+    auto* core=FindControllerCore(c);if(!core)return InteractionInternal::TriggerDispositionDelivery::ContextRejected;
     return core->SetBoundaryDisposition(context,disposition);
 }
 bool InteractionControllerAccess::MarkTriggerFailed(

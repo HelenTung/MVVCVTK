@@ -9,9 +9,11 @@
 #include <vector>
 
 class CropHostFeature;
+class vtkPolyData;
 struct CropDocumentAdmission;
 struct CropDocumentOutcome;
 struct CropDocumentRequest;
+struct CropHostTarget;
 
 // Source-only preview state used by in-tree tests/Manual. This header is not
 // part of the installed/SDK header closure; CropBridge.h may include it for
@@ -59,4 +61,16 @@ public:
     // rewrites test-constructed document state and never runs in production.
     static bool ForceAmbiguousViewForTest(
         CropHostFeature& feature, const std::string& viewId);
+    // 仓内工作台控件：进入/恢复裁切 widget，可同时选择形状或移除模式。
+    // 不是 SDK 请求面；文档创建/激活仍走公开 CropDocumentRequest。
+    static bool StartWidget(CropHostFeature& feature, const CropHostTarget& target,
+        std::optional<CropShape> shape = std::nullopt,
+        std::optional<CropRemovalMode> removalMode = std::nullopt);
+    static bool ExitWidget(CropHostFeature& feature);
+    static bool SelectPreviousNode(CropHostFeature& feature);
+    static bool SelectNextNode(CropHostFeature& feature);
+    // 仓内工作台网格输入：只发布隔离网格修订并维护 feature.crop.input 绑定。
+    // 公开 SDK 消费者使用 HostMeshImportRequest 导入网格数据。
+    static bool SetMeshInput(CropHostFeature& feature, vtkPolyData* mesh);
+    static bool ClearMeshInput(CropHostFeature& feature);
 };

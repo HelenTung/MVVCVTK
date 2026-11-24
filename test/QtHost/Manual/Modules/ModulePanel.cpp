@@ -1150,7 +1150,7 @@ QString ModulePanel::GetActionGroup(const QString& action) const
     }
     if (m_name == "Crop") {
         if (QStringList{"Start", "FinishEditing", "BuildResult", "SelectOutput", "Exit", "ResetPreview"}.contains(action)) return "预览与发布";
-        if (QStringList{"Mode", "AppendExact", "Box", "Plane", "Sphere", "Cylinder", "KeepInside", "RemoveInside", "PositionOnly", "SetPolyData", "ClearPolyData"}.contains(action)) return "裁剪工具";
+        if (QStringList{"Mode", "AppendExact", "Box", "Plane", "Sphere", "Cylinder", "KeepInside", "RemoveInside", "PositionOnly", "SetMeshInput", "ClearMeshInput"}.contains(action)) return "裁剪工具";
         if (action == "SaveRoi") return "数据与导出";
         if (action != "GraphInfo" && action != "UseData" && action != "KeepResult" && action != "ReleaseResult" && action != "UnloadResult") return "文档与历史";
     }
@@ -1197,7 +1197,7 @@ void ModulePanel::SetDroppedPath(const QString& path)
             input->setText(QString(key) == "outputDir" && file.isFile() ? file.absolutePath() : file.absoluteFilePath());
             if (onMessage) onMessage("已填入路径：" + input->text()); return;
         }
-        QString action = m_name == "Data" ? "Load" : m_name == "Crop" ? "SetPolyData" : m_name == "Alignment" ? "ImportReference" : QString();
+        QString action = m_name == "Data" ? "Load" : m_name == "Crop" ? "SetMeshInput" : m_name == "Alignment" ? "ImportReference" : QString();
         if (!action.isEmpty() && m_entries.count(action)) {
             SetParameterPatch(action, {{m_name == "Crop" ? "plyPath" : "filePath", file.absoluteFilePath()}});
             if (onMessage) onMessage("已填入路径：" + file.absoluteFilePath() + "，请核对参数后点击对应业务按钮。");

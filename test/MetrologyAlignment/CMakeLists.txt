@@ -1,7 +1,7 @@
 add_executable(mvvcvtk_alignment_tests AlignmentAlgorithmTests.cpp AlignmentConstraintTests.cpp AlignmentSupportTests.cpp)
 target_include_directories(mvvcvtk_alignment_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_alignment_tests PRIVATE MVVCVTK::MetrologyAlignment opencv_world)
+target_link_libraries(mvvcvtk_alignment_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world)
 SetTargetDefaults(mvvcvtk_alignment_tests)
 set_target_properties(mvvcvtk_alignment_tests PROPERTIES PROJECT_LABEL MetrologyAlignmentTests FOLDER "MVVCVTK/test/Automation")
 add_test(NAME MetrologyAlignment.Algorithm COMMAND mvvcvtk_alignment_tests)
@@ -18,7 +18,7 @@ SetTestRuntime(MetrologyAlignment.Surface mvvcvtk_alignment_surface_tests)
 add_executable(mvvcvtk_alignment_prealign_tests AlignmentPrealignTests.cpp AlignmentPrealignTestSupport.h)
 target_include_directories(mvvcvtk_alignment_prealign_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_alignment_prealign_tests PRIVATE MVVCVTK::MetrologyAlignment opencv_world)
+target_link_libraries(mvvcvtk_alignment_prealign_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world)
 SetTargetDefaults(mvvcvtk_alignment_prealign_tests)
 set_target_properties(mvvcvtk_alignment_prealign_tests PROPERTIES
     PROJECT_LABEL AlignmentPrealignTests FOLDER "MVVCVTK/test/Automation")
@@ -28,7 +28,7 @@ add_executable(mvvcvtk_alignment_reference_io_tests AlignmentReferenceTestsIo.cp
 target_include_directories(mvvcvtk_alignment_reference_io_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
 target_link_libraries(mvvcvtk_alignment_reference_io_tests PRIVATE mvvcvtk_host_test_internal
-    MVVCVTK::Host MVVCVTK::MetrologyAlignment opencv_world psapi ${MVVCVTK_VTK_TARGETS})
+    MVVCVTK::Host MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world psapi ${MVVCVTK_VTK_TARGETS})
 SetTargetDefaults(mvvcvtk_alignment_reference_io_tests)
 set_target_properties(mvvcvtk_alignment_reference_io_tests PROPERTIES
     PROJECT_LABEL AlignmentReferenceIoTests FOLDER "MVVCVTK/test/Automation")
@@ -57,7 +57,7 @@ set_tests_properties(MetrologyAlignment.OwnerScopeLimit PROPERTIES TIMEOUT 300)
 add_executable(mvvcvtk_alignment_reference_tests AlignmentReferenceTests.cpp)
 target_include_directories(mvvcvtk_alignment_reference_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_alignment_reference_tests PRIVATE MVVCVTK::MetrologyAlignment opencv_world)
+target_link_libraries(mvvcvtk_alignment_reference_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world)
 SetTargetDefaults(mvvcvtk_alignment_reference_tests)
 set_target_properties(mvvcvtk_alignment_reference_tests PROPERTIES PROJECT_LABEL AlignmentReferenceTests FOLDER "MVVCVTK/test/Automation/Reference")
 set(MVVCVTK_ALIGNMENT_REFERENCE_ROOT "" CACHE PATH "Optional external NIST practice data for repository tests")
@@ -69,7 +69,7 @@ endif()
 add_executable(mvvcvtk_alignment_deviation_tests AlignmentDeviationTests.cpp)
 target_include_directories(mvvcvtk_alignment_deviation_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_alignment_deviation_tests PRIVATE MVVCVTK::MetrologyAlignment opencv_world)
+target_link_libraries(mvvcvtk_alignment_deviation_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world)
 SetTargetDefaults(mvvcvtk_alignment_deviation_tests)
 set_target_properties(mvvcvtk_alignment_deviation_tests PROPERTIES
     PROJECT_LABEL AlignmentDeviationTests FOLDER "MVVCVTK/test/Automation")
@@ -128,7 +128,7 @@ vtk_module_autoinit(TARGETS mvvcvtk_alignment_deviation_render_audit MODULES ${M
 add_executable(mvvcvtk_alignment_inspection_tests AlignmentInspectionTests.cpp)
 target_include_directories(mvvcvtk_alignment_inspection_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_alignment_inspection_tests PRIVATE MVVCVTK::MetrologyAlignment opencv_world)
+target_link_libraries(mvvcvtk_alignment_inspection_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world)
 SetTargetDefaults(mvvcvtk_alignment_inspection_tests)
 set_target_properties(mvvcvtk_alignment_inspection_tests PROPERTIES
     PROJECT_LABEL AlignmentInspectionTests FOLDER "MVVCVTK/test/Automation")
@@ -139,7 +139,7 @@ add_executable(mvvcvtk_alignment_publication_tests AlignmentPublicationTests.cpp
 target_include_directories(mvvcvtk_alignment_publication_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
 target_link_libraries(mvvcvtk_alignment_publication_tests PRIVATE mvvcvtk_host_test_internal
-    MVVCVTK::Host MVVCVTK::MetrologyAlignment opencv_world psapi ${MVVCVTK_VTK_TARGETS})
+    MVVCVTK::Host MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world psapi ${MVVCVTK_VTK_TARGETS})
 SetTargetDefaults(mvvcvtk_alignment_publication_tests)
 set_target_properties(mvvcvtk_alignment_publication_tests PROPERTIES
     PROJECT_LABEL AlignmentPublicationTests FOLDER "MVVCVTK/test/Automation")
@@ -149,7 +149,7 @@ SetTestRuntime(MetrologyAlignment.Publication mvvcvtk_alignment_publication_test
 add_executable(mvvcvtk_alignment_section_tests AlignmentSectionTests.cpp)
 target_include_directories(mvvcvtk_alignment_section_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/MetrologyAlignment/src")
-target_link_libraries(mvvcvtk_alignment_section_tests PRIVATE MVVCVTK::MetrologyAlignment opencv_world)
+target_link_libraries(mvvcvtk_alignment_section_tests PRIVATE MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport opencv_world)
 SetTargetDefaults(mvvcvtk_alignment_section_tests)
 set_target_properties(mvvcvtk_alignment_section_tests PROPERTIES
     PROJECT_LABEL AlignmentSectionTests FOLDER "MVVCVTK/test/Automation")
@@ -214,7 +214,7 @@ if(MVVCVTK_BUILD_SURFACE_DETERMINATION)
 endif()
 
 add_executable(mvvcvtk_alignment_model_pose_tests AlignmentModelPoseSessionTests.cpp)
-target_link_libraries(mvvcvtk_alignment_model_pose_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::MetrologyAlignment ${MVVCVTK_VTK_TARGETS})
+target_link_libraries(mvvcvtk_alignment_model_pose_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::MetrologyAlignment MVVCVTKInternal::FeatureSupport ${MVVCVTK_VTK_TARGETS})
 SetTargetDefaults(mvvcvtk_alignment_model_pose_tests)
 vtk_module_autoinit(TARGETS mvvcvtk_alignment_model_pose_tests MODULES ${MVVCVTK_VTK_TARGETS})
 set_target_properties(mvvcvtk_alignment_model_pose_tests PROPERTIES PROJECT_LABEL AlignmentModelPoseTests FOLDER "MVVCVTK/test/Automation")

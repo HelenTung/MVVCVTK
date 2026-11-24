@@ -110,9 +110,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         if (history) owner->SetComplete(history, "Cancelled");
     };
     const auto sendExit = [feature] {
-        CropHostRequest request;
-        request.action = CropHostAction::Exit;
-        return feature->SendRequest(request);
+        return CropHostTestAccess::ExitWidget(*feature);
     };
     const auto exitCrop = [sendExit,finishExit] {
         if (!sendExit()) return false;
@@ -189,10 +187,9 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         }
         if(id&&!panel->GetContext().workflow.GetIsClosing())panel->SetComplete(id,"Failed",{{"message","历史已接纳，但等待视图完成超时，请检查隐藏视图。"},{"views",views},{"framesReady",GetFramesReady(panel)}});
     });
-    const auto startWidget=[panel,feature,flow](std::uint64_t id,CropHostAction shape,CropRemovalMode mode) {
-        CropHostRequest request;request.action=shape;request.target=GetCropTarget();
-        bool accepted=feature->SendRequest(request);
-        if(accepted){request={};request.action=CropHostAction::Mode;request.target=GetCropTarget();request.removalMode=mode;accepted=feature->SendRequest(request);}
+    const auto startWidget=[panel,feature,flow](std::uint64_t id,CropShape shape,CropRemovalMode mode) {
+        bool accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),shape);
+        if(accepted)accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,mode);
         flow->pending=0;flow->preferredMode=mode;flow->isConfirmed=false;flow->viewedOutput={};flow->roiOnly=false;
         panel->SetParameterPatch("BuildResult",{{"inputRoi",""}});
         panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted?"裁剪工具已启用":"未启用"}});
@@ -223,7 +220,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         panel->SetAdmission(id,admission.isAccepted);
     };
     panel->AttachAction("Start",{{"shape","Box"},{"removalMode","KeepInside"},{"prepareOnly",false}},[panel,feature,flow,startWidget,openDocument](auto id,const auto& p) {
-        const auto shape=GetEnum<CropHostAction>(p,"shape",{{"Box",CropHostAction::Box},{"Plane",CropHostAction::Plane},{"Sphere",CropHostAction::Sphere},{"Cylinder",CropHostAction::Cylinder}});
+        const auto shape=GetEnum<CropShape>(p,"shape",{{"Box",CropShape::Box},{"Plane",CropShape::Plane},{"Sphere",CropShape::Sphere},{"Cylinder",CropShape::Cylinder}});
         const auto mode=GetEnum<CropRemovalMode>(p,"removalMode",{{"None",CropRemovalMode::None},{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside}});
         const auto input=panel->GetSession()->GetImageDescriptor();
         if(!input){panel->SetComplete(id,"Rejected");return;}
@@ -289,12 +286,12 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             if(!owner)return;flow->pending=0;owner->SetComplete(id,outcome.status==CropEditStatus::Succeeded?"ParametersCopied":"Failed",{{"documentId",QString::number(outcome.documentId)}});
         });if(!admission)flow->pending=0;panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute,true);
-    for(const auto& action:std::vector<std::pair<QString,CropHostAction>>{{"Box",CropHostAction::Box},{"Plane",CropHostAction::Plane},{"Sphere",CropHostAction::Sphere},{"Cylinder",CropHostAction::Cylinder}})
+    for(const auto& action:std::vector<std::pair<QString,CropShape>>{{"Box",CropShape::Box},{"Plane",CropShape::Plane},{"Sphere",CropShape::Sphere},{"Cylinder",CropShape::Cylinder}})
         panel->AttachAction(action.first,{},[startWidget,flow,action](auto id,const auto&){startWidget(id,action.second,flow->preferredMode);},TestPolicy::Interaction,true);
     panel->AttachAction("Mode",{{"removalMode","KeepInside"}},[panel,feature,flow](auto id,const auto& p){
-        CropHostRequest request;request.action=CropHostAction::Mode;request.target=GetCropTarget();
-        request.removalMode=GetEnum<CropRemovalMode>(p,"removalMode",{{"None",CropRemovalMode::None},{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside}});
-        const auto accepted=feature->SendRequest(request);if(accepted){flow->preferredMode=*request.removalMode;flow->isConfirmed=false;flow->viewedOutput={};}
+        const auto removalMode=GetEnum<CropRemovalMode>(p,"removalMode",{{"None",CropRemovalMode::None},{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside}});
+        const auto accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,removalMode);
+        if(accepted){flow->preferredMode=removalMode;flow->isConfirmed=false;flow->viewedOutput={};}
         panel->SetComplete(id,accepted?"Succeeded":"Rejected");
     },TestPolicy::Interaction,true);
     panel->AttachAction("AppendExact",GetJson(R"({"parentNodeId":"Root","shape":"Box","removalMode":"KeepInside","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"center":[0,0,0],"axis":[0,0,1],"radius":1,"height":1})"),[panel,feature,flow](auto id,const auto& p){
@@ -327,8 +324,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     },TestPolicy::Compute);
     for(const auto& mode:std::vector<std::pair<QString,CropRemovalMode>>{{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside},{"PositionOnly",CropRemovalMode::None}})
         panel->AttachAction(mode.first,{},[panel,feature,flow,mode](auto id,const auto&){
-            CropHostRequest request;request.action=CropHostAction::Mode;request.target=GetCropTarget();request.removalMode=mode.second;
-            const bool accepted=feature->SendRequest(request);if(accepted){flow->preferredMode=mode.second;flow->isConfirmed=false;flow->viewedOutput={};}
+            const bool accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,mode.second);
+            if(accepted){flow->preferredMode=mode.second;flow->isConfirmed=false;flow->viewedOutput={};}
             panel->SetComplete(id,accepted?"Succeeded":"Rejected");
         },TestPolicy::Interaction,true);
     for(const auto& action:std::vector<std::pair<QString,CropEditKind>>{{"Previous",CropEditKind::Select},{"Next",CropEditKind::Select},{"Node",CropEditKind::Select},{"ResetPreview",CropEditKind::Select},{"PruneSubtree",CropEditKind::Prune},{"PruneDescendants",CropEditKind::Prune},{"PruneOutsidePaths",CropEditKind::Prune}}) {
@@ -469,8 +466,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         panel->SetComplete(id, exited ? "Exited" : "Rejected");
     },TestPolicy::Stop);
     panel->AttachAction("FinishEditing",{},[panel,feature,flow](auto id,const auto&){
-        CropHostRequest request;request.action=CropHostAction::Exit;
-        const bool accepted=!feature->GetState().isActive || feature->SendRequest(request);
+        const bool accepted=!feature->GetState().isActive || CropHostTestAccess::ExitWidget(*feature);
         if(accepted) {
             const auto history=feature->GetHistory();
             const auto roiText=panel->GetActionParameters("BuildResult")["inputRoi"].toString();
@@ -499,10 +495,14 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         if(!admission)flow->pending=0;panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute);
     panel->AttachAction("SaveRoi",{{"name","crop-roi"}},[panel,feature](auto id,const auto& p){
-        CropHostRequest request;request.action=CropHostAction::SaveRoi;request.target=GetCropTarget();request.roiMetadata=RoiMetadata{GetText(p,"name").toStdString()};
+        const auto history=feature->GetHistory();
+        CropDocumentRequest request;request.action=CropDocumentAction::SaveRoi;request.documentId=history.documentId;
+        request.requestId=CropHostFeature::CreateRequestId();request.target=GetCropTarget();
+        request.roiMetadata=RoiMetadata{GetText(p,"name").toStdString()};
         const auto catalog=panel->GetSession()->GetRoiDescriptors(true);request.expectedCatalogRevision=catalog.empty()?0:catalog.front().catalogRevision;
-        const bool accepted=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropBuildResult result){if(owner)owner->SetComplete(id,result.isSucceeded?"Succeeded":"Failed",{{"recipe",GetRefText(result.recipeRevision)}});});
-        if(!accepted)panel->SetComplete(id,"Rejected");
+        const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropDocumentOutcome result){
+            if(owner)owner->SetComplete(id,result.status==CropEditStatus::Succeeded?"Succeeded":"Failed",{{"recipe",GetRefText(result.recipeRevision)},{"failureReason",int(result.failureReason)},{"message",QString::fromStdString(result.message)}});});
+        panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute);
     for (const bool reset : {false, true}) {
         QJsonObject defaults{{"documentId","0"}};
@@ -519,17 +519,15 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     }
     panel->AttachAction("ViewOutput",{{"revision",""}},[panel,flow](auto id,const auto& p){const auto ref=GetRef(p["revision"]);if(!panel->GetSession()->GetImageDescriptor(ref))throw std::invalid_argument("所选裁剪结果已不可读");flow->viewedOutput=ref;panel->SetComplete(id,"Observed",{{"output",GetRefText(ref)}});},TestPolicy::Read);
     panel->AttachAction("SelectOutput",{{"revision",""}},[panel,feature,flow](auto id,const auto& p){const auto explicitRef=GetText(p,"revision");panel->SetInput(id,!explicitRef.isEmpty()?GetRef(p["revision"]):GetDataRevisionRefValid(flow->viewedOutput)?flow->viewedOutput:feature->GetState().outputRevision);},TestPolicy::Input,true);
-    panel->AttachAction("SetPolyData", {{"plyPath", ""}}, [panel, feature, flow](auto id, const auto& p) {
+    panel->AttachAction("SetMeshInput", {{"plyPath", ""}}, [panel, feature, flow](auto id, const auto& p) {
         vtkNew<vtkPLYReader> reader; const auto path = GetText(p, "plyPath").toUtf8(); reader->SetFileName(path.constData()); reader->Update();
         if (!reader->GetOutput() || !reader->GetOutput()->GetNumberOfPoints()) throw std::invalid_argument("PLY 网格为空");
-        CropHostRequest request; request.action = CropHostAction::SetPolyData; request.polyData = reader->GetOutput();
-        const auto accepted = feature->SendRequest(std::move(request));
+        const auto accepted = CropHostTestAccess::SetMeshInput(*feature, reader->GetOutput());
         if (accepted) { flow->isConfirmed=false; }
         panel->SetComplete(id, accepted ? "Succeeded" : "Rejected", {{"message", "网格接口输入已设置；体数据引导流程请重新开始裁剪"}});
     });
-    panel->AttachAction("ClearPolyData", {}, [panel, feature, flow](auto id, const auto&) {
-        CropHostRequest request; request.action = CropHostAction::ClearPolyData;
-        const auto accepted = feature->SendRequest(std::move(request));
+    panel->AttachAction("ClearMeshInput", {}, [panel, feature, flow](auto id, const auto&) {
+        const auto accepted = CropHostTestAccess::ClearMeshInput(*feature);
         if (accepted) { flow->isConfirmed=false; }
         panel->SetComplete(id, accepted ? "Succeeded" : "Rejected");
     });

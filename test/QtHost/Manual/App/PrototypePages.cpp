@@ -1262,7 +1262,7 @@ ProtoPageSpec BuildCropSpec()
     axis.axisLabels = QStringList{"X", "Y", "Z"};
     axis.when = WhenIs("crop-shape", "Cylinder");
     // 显式 ROI 约束：BuildResult 携带 inputRoi 时从文档 Root 按该 ROI 构建，
-    // 不消费上面的精确裁切历史（CropHostFeature.h: CropHostRequest::inputRoi）。
+    // 不消费上面的精确裁切历史（CropBuildRequest::inputRoi 显式采用公共 ROI）。
     // 73b 以只读引用呈现；树端“用作裁切范围”仍是同一入口。
     auto& regionGroup = AddGroup(spec.groups, {});
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");

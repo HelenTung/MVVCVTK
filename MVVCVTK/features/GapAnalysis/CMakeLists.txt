@@ -177,9 +177,10 @@ SetApiDefaults(gap_analysis)
 target_link_libraries(
     gap_analysis
     PUBLIC
-        MVVCVTK::FeatureSPI
+        MVVCVTK::HostAPI
         ${MVVCVTK_VTK_PUBLIC_TARGETS}
     PRIVATE
+        MVVCVTK::FeatureSPI
         "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>"
         ${MVVCVTK_VTK_TARGETS}
 )

@@ -125,9 +125,10 @@ SetApiDefaults(orthogonal_crop)
 target_link_libraries(
     orthogonal_crop
     PUBLIC
-        MVVCVTK::FeatureSPI
+        MVVCVTK::HostAPI
         ${MVVCVTK_VTK_PUBLIC_TARGETS}
     PRIVATE
+        MVVCVTK::FeatureSPI
         "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>"
         ${MVVCVTK_VTK_TARGETS}
 )

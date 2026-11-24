@@ -14,6 +14,7 @@
 #endif
 #if defined(MVVCVTK_TEST_CROP)
 #include "Host/CropHostFeature.h"
+#include "Interaction/CropPreviewInternal.h"
 #endif
 #if defined(MVVCVTK_TEST_PART)
 #include "Host/PartSegmentationHostFeature.h"
@@ -722,16 +723,10 @@ bool TestScheduling()
     cropTarget.referenceView.viewId = "a";
     cropTarget.targetViews.viewIds = {"a"};
     auto crop = std::make_shared<CropHostFeature>();
-    CropHostRequest box;
-    box.action = CropHostAction::Box;
-    box.target = cropTarget;
     valid &= Check(session->AttachFeature(crop)
-        && crop->SendRequest(std::move(box)), "Crop box");
-    CropHostRequest mode;
-    mode.action = CropHostAction::Mode;
-    mode.target = cropTarget;
-    mode.removalMode = CropRemovalMode::KeepInside;
-    valid &= Check(crop->SendRequest(std::move(mode)), "Crop mode");
+        && CropHostTestAccess::StartWidget(*crop, cropTarget, CropShape::Box), "Crop box");
+    valid &= Check(CropHostTestAccess::StartWidget(*crop, cropTarget, std::nullopt,
+        CropRemovalMode::KeepInside), "Crop mode");
     // 先建立真实 widget 操作；本测试只通过公开输入制造候选，后台等待不画帧。
     vtkSmartPointer<vtkInteractorObserver> previousStyle = endpointA->interactor->GetInteractorStyle();
     endpointA->interactor->SetInteractorStyle(nullptr);
@@ -761,9 +756,12 @@ bool TestScheduling()
     }
     endpointA->interactor->SetInteractorStyle(previousStyle);
     valid &= Check(crop->GetState().history.nodeCount > 0, "Crop input commits shader");
-    CropHostRequest materialize;
-    materialize.action = CropHostAction::BuildResult;
-    materialize.target = cropTarget;
+    const auto cropHistory = crop->GetHistory();
+    CropBuildRequest materialize;
+    materialize.documentId = cropHistory.documentId;
+    materialize.nodeId = cropHistory.appliedHead;
+    materialize.requestId = CropHostFeature::CreateRequestId();
+    materialize.expectedRevision = crop->GetState().history.stateRevision;
     int cropCompletions = 0;
     valid &= Check(crop->SendRequest(std::move(materialize), [&](CropBuildResult result) {
         if (result.isSucceeded) ++cropCompletions;

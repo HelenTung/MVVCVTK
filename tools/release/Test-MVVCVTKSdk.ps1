@@ -194,6 +194,19 @@ if (-not $toolsMatch.Success -or
 
 $headerSurface = @(Get-HeaderSurface $BuildRoot $stageRoot)
 $expectedHeaders = @($headerSurface.path | Sort-Object -Unique)
+# 终局公开头面固定为 22 个 API + 12 个 SPI；任何漂移都必须重新评审发布契约。
+$apiHeaderCount = @(
+    $expectedHeaders | Where-Object { $_ -like 'MVVCVTK/API/*' }
+).Count
+$spiHeaderCount = @(
+    $expectedHeaders | Where-Object { $_ -like 'MVVCVTK/SPI/*' }
+).Count
+if ($expectedHeaders.Count -ne 34 -or $apiHeaderCount -ne 22 -or
+    $spiHeaderCount -ne 12) {
+    throw ('SDK public header surface must be 34 headers (22 API + 12 SPI); ' +
+        "actual total=$($expectedHeaders.Count) api=$apiHeaderCount " +
+        "spi=$spiHeaderCount.")
+}
 $includeRoot = Join-Path $stageRoot 'include'
 Set-SdkIncludeLayout $includeRoot
 $actualHeaders = @(
@@ -246,6 +259,17 @@ $actualTopLevel = @(
 )
 if (@(Compare-Object ($expectedTopLevel | Sort-Object) $actualTopLevel).Count -ne 0) {
     throw 'SDK root contains an undeclared compatibility directory or file.'
+}
+
+$cmakeMetadataRoot = Join-Path $libraryRoot 'cmake'
+if (-not [IO.Directory]::Exists($cmakeMetadataRoot)) {
+    throw "Installed CMake metadata directory is missing: $cmakeMetadataRoot"
+}
+$cmakeMetadata = @(
+    Get-ChildItem -LiteralPath $cmakeMetadataRoot -Recurse -File -Force
+)
+if ($cmakeMetadata.Count -eq 0) {
+    throw 'Installed CMake metadata is empty.'
 }
 
 $forbiddenRoots = @(
