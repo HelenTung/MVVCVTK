@@ -3353,6 +3353,35 @@ void TestWindow::SyncNavigation()
             LeaveModeSession(previousPageId, true);
         if (isSurface && !wasSurface) EnterSurfaceMode();
         else if (wasSurface && !isSurface) LeaveSurfaceMode();
+        // 离开壁厚/孔隙页会收起该页色标；回到该页且页内“显示图例”仍勾选时补发一次，
+        // 只恢复 hasLegend，不覆盖页内其它显示参数。基于页切换判定，每回页只发一次。
+        if (prototype && (currentPageId == QStringLiteral("wall") || currentPageId == QStringLiteral("gap"))) {
+            const bool wall = currentPageId == QStringLiteral("wall");
+            auto* module = GetModule(wall ? QStringLiteral("Wall") : QStringLiteral("Gap"));
+            auto* check = prototype->findChild<QCheckBox*>(wall ? QStringLiteral("wall-has-legend")
+                                                                 : QStringLiteral("gap-has-legend"));
+            if (module && check && check->isChecked()
+                && module->GetActions().contains(QStringLiteral("SetDisplay"))) {
+                module->Observe();
+                const auto state = module->GetObservedState();
+                const bool hasResult = wall ? state.value(QStringLiteral("hasResult")).toBool()
+                    : !state.value(QStringLiteral("resultSet")).toString().isEmpty();
+                if (hasResult) {
+                    QJsonObject params;
+                    try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
+                    catch (const std::exception&) { params = QJsonObject{}; }
+                    if (!params.isEmpty()) {
+                        params[QStringLiteral("hasLegend")] = true;
+                        module->SendAction(QStringLiteral("SetDisplay"), params,
+                            [pageId = currentPageId](const QString& status, const QJsonObject& result) {
+                                std::cout << "PAGEENTER " << pageId.toStdString() << " SetDisplay status="
+                                          << status.toStdString() << " message="
+                                          << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
+                            });
+                    }
+                }
+            }
+        }
     }
 }
 void TestWindow::MaybeRequestContourForSliceChange()
@@ -22291,6 +22320,8 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
             }
             // 主工作输入切离旧表面源后，撤下旧正式表面的 3D/2D 主动叠层，避免残留在新视口。
             if (auto* surface = GetModule(QStringLiteral("Surface"))) {
+                // 输入切换后先刷新观察：旧源缓存会让 formalSource 仍是切走前的值，漏隐藏旧叠层。
+                surface->Observe();
                 const auto surfaceState = surface->GetObservedState();
                 const auto activeGeneration = surfaceState["activeGeneration"].toString();
                 const auto formalSource = surfaceState["formalSource"].toString();
@@ -22386,8 +22417,12 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
     const bool selectedActive=state.value("selectedIsActive").toBool();
     const bool hasActive=!state.value("activeGeneration").toString().isEmpty();
     const bool stale=state.value("selectedIsStale").toBool();
+    // 只有属于当前工作输入的 active 才锁只读；回切 D0 后图上仍可能残留 D1 的 active 代，
+    // 此时 hasActive=true 但 isFormalCurrent=false，不能据此把当前输入的新计算锁死。
+    const bool hasCurrentActive=hasActive&&state.value(QStringLiteral("isFormalCurrent")).toBool();
     const bool displayReady=hasFormal&&!stale&&!busy;
-    const bool paramsReady=hasInput&&!busy&&!stale&&(!hasFormal||selectedActive);
+    const bool paramsReady=hasInput&&!busy&&(!stale||!hasCurrentActive)
+        &&(!hasFormal||selectedActive||(stale&&!hasCurrentActive));
     const bool readReady=hasFormal&&!busy;
     // I-16 树点击：下拉框已移除，选择入口只在 workbenchObjects 表面节点。
     // 历史选择：参数编辑器显示所选 revision 的正式参数并只读；切回当前时恢复面板草稿。
@@ -22482,7 +22517,7 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-visible")},displayReady,displayReason);
     SetSurfaceWidgetsEnabled(display,{QStringLiteral("layer-surface-3d"),QStringLiteral("layer-surface-slice")},displayReady,displayReason);
     const QString paramsReason=busy?QStringLiteral("表面计算进行中")
-        :(stale?QStringLiteral("源输入已变化，参数仅可查看"):QStringLiteral("历史表面参数只读"));
+        :(stale&&hasCurrentActive?QStringLiteral("源输入已变化，参数仅可查看"):QStringLiteral("历史表面参数只读"));
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),
         QStringLiteral("surface-low"),QStringLiteral("surface-high"),QStringLiteral("surface-components"),
         QStringLiteral("surface-minimum"),QStringLiteral("surface-region")},paramsReady,paramsReason);
@@ -22492,14 +22527,15 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
         QStringLiteral("surface-export")},readReady,readReason);
     if(auto* run=page->findChild<QAbstractButton*>(QStringLiteral("surface-run"))){
         // L3：清除正式表面后没有 active 代，历史选择只读但可按历史参数重新生成；
-        // 回切 D0 后当前输入同样可能没有 active 代（只剩旧 D1 选区），此时也必须解除只读锁死，
-        // 否则“生成表面”永久禁用。仍有 active 的普通历史切换保持只读。
-        const bool runReady=hasInput&&!busy&&(!stale||!hasActive)&&(!hasFormal||selectedActive||!hasActive);
+        // 回切 D0 后旧源 D1 的 active 代仍在图里，hasActive 仍为真但 isFormalCurrent 为假，
+        // 只有当前输入自身的 active 才触发只读锁，否则“生成表面”被旧代永久禁用。
+        const bool runReady=hasInput&&!busy&&(!stale||!hasCurrentActive)
+            &&(!hasFormal||selectedActive||!hasCurrentActive);
         run->setEnabled(runReady);
         run->setToolTip(!hasInput?QStringLiteral("请先载入体数据")
             :busy?QStringLiteral("表面计算进行中")
-            :(stale&&hasActive)?QStringLiteral("源输入已变化，不能按历史参数重算")
-            :(hasFormal&&!selectedActive&&hasActive)?QStringLiteral("历史表面只读，不能按历史参数重算")
+            :(stale&&hasCurrentActive)?QStringLiteral("源输入已变化，不能按历史参数重算")
+            :(hasFormal&&!selectedActive&&hasCurrentActive)?QStringLiteral("历史表面只读，不能按历史参数重算")
             :(hasFormal&&!selectedActive&&!hasActive)?QStringLiteral("按所选历史表面的只读参数重新生成"):QString());
     }
     QString status;

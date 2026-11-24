@@ -401,7 +401,7 @@ ProtoPageSpec BuildArtifactSpec()
     auto& input = AddGroup(spec.groups, "输入");
     AddField(input, "artifact-source-label", "灰度数据", "label");
     auto& sourceField = AddField(input, "artifact-source", "", "reference");
-    sourceField.placeholder = "可选数据 ID";
+    sourceField.placeholder = QStringLiteral("未选择（点击从场景选取）");
     sourceField.kinds = "data";
     auto& operation = AddGroup(spec.groups, "校正操作");
     auto& methods = AddField(operation, "artifact-methods", "", "modes", "ring");
@@ -763,7 +763,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& growLocalRadius = AddField(operation, "roi-grow-local-radius", "自适应局部半径 / 体素", "text", "1");
     growLocalRadius.when = growWhen;
     auto& growStay = AddField(operation, "roi-grow-stay-roi", "限制在已有区域", "reference");
-    growStay.placeholder = "可选 ROI";
+    growStay.placeholder = QStringLiteral("未选择（点击从场景选取）");
     growStay.kinds = "roi";
     growStay.trailingButton = "从场景选取";
     growStay.trailingAction = "pickReference";
@@ -827,7 +827,7 @@ ProtoPageSpec BuildRoiSpec()
         "索引框 [minX,maxX,minY,maxY,minZ,maxZ]", "vector", "", {"0", "1", "0", "1", "0", "1"});
     crackBounds.when = crackWhen;
     auto& crackSeedRoi = AddField(operation, "roi-crack-seed-roi", "裂纹种子区域", "reference");
-    crackSeedRoi.placeholder = "可选 ROI";
+    crackSeedRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
     crackSeedRoi.kinds = "roi";
     crackSeedRoi.trailingButton = "从场景选取";
     crackSeedRoi.trailingAction = "pickReference";
@@ -867,7 +867,7 @@ ProtoPageSpec BuildRoiSpec()
     invertInput.trailingConstant = "roi-invert-input";
     invertInput.when = invertWhen;
     auto& invertDomain = AddField(operation, "roi-invert-domain", "允许域 ROI", "reference");
-    invertDomain.placeholder = "可选 ROI";
+    invertDomain.placeholder = QStringLiteral("未选择（点击从场景选取）");
     invertDomain.kinds = "roi";
     invertDomain.trailingButton = "从场景选取";
     invertDomain.trailingAction = "pickReference";
@@ -1277,7 +1277,7 @@ ProtoPageSpec BuildCropSpec()
     // 73b 以只读引用呈现；树端“用作裁切范围”仍是同一入口。
     auto& regionGroup = AddGroup(spec.groups, {});
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
-    region.placeholder = "可选 ROI ID";
+    region.placeholder = QStringLiteral("未选择（点击从场景选取）");
     region.kinds = "roi";
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
@@ -1348,7 +1348,7 @@ ProtoPageSpec BuildSurfaceSpec()
     pick.when = WhenIs("surface-components", "Seeded");
     auto& regionGroup = AddGroup(spec.groups, "表面选区");
     auto& region = AddField(regionGroup, "surface-region", "表面选区 ROI", "reference");
-    region.placeholder = "可选 ROI ID";
+    region.placeholder = QStringLiteral("未选择（点击从场景选取）");
     region.kinds = "roi";
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
@@ -1610,7 +1610,7 @@ ProtoPageSpec BuildGapSpec()
     source.kinds = "data";
     AddField(input, "gap-use-detection-region", "按 ROI 筛选孔隙", "check", "false");
     auto& detectionRoi = AddField(input, "gap-detection-roi", "孔隙筛选 ROI", "reference");
-    detectionRoi.placeholder = "可选 ROI ID";
+    detectionRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
     detectionRoi.when = WhenIs("gap-use-detection-region", "true");
     // 与 surface-region 同源：kinds=roi 才会在 RefreshReferences 填充会话 ROI；
     // 缺 trailing* 时页面上没有“从场景选取”，只能手输引用（DEF-3H-01）。
@@ -1672,7 +1672,7 @@ ProtoPageSpec BuildGapSpec()
     Options(scopeMode, {{"all", "全部检测范围"}, {"roi", "指定 ROI"}});
     scopeMode.columns = 2;
     auto& evaluationRoi = AddField(scope, "gap-evaluation-roi", "统计范围 ROI", "reference");
-    evaluationRoi.placeholder = "可选 ROI ID";
+    evaluationRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
     evaluationRoi.when = WhenIs("gap-scope", "roi");
     evaluationRoi.kinds = "roi";
     evaluationRoi.trailingButton = "从场景选取";
