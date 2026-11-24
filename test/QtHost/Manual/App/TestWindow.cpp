@@ -13227,6 +13227,384 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     std::cout<<"SURFACE_HISTORY_PROBE_DONE pass="<<(pass?1:0)<<'\n';
     return pass;
 }
+// 多次表面测定“单一级父节点”端到端探针：同一 TestWindow/真实数据下依次覆盖
+// ①全量/ROI/Clear 重测 ②裁切发布采用与切回原始体后再测 ③双运行时各自测定。
+// 每次关键步骤都落盘 DumpTree()，供修复前后逐行对照。
+bool TestWindow::RunSurfaceParentProbe(const QString& outputDir, const QString& rawPath,
+    const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QJsonArray& rawOrigin,
+    const QJsonArray& rawDirection, const QString& rawType)
+{
+    QDir dir(outputDir);
+    const bool isDirReady=QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note=[&](const QString& text){
+        lines.append(text);
+        std::cout<<"SURFACE_PARENT "<<text.toStdString()<<'\n';
+        std::cout.flush();
+    };
+    const auto pump=[](int ms){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<ms){QCoreApplication::processEvents(QEventLoop::AllEvents,20);QThread::msleep(5);}
+    };
+    const auto waitUntil=[&](const std::function<bool()>& predicate,int timeoutMs){
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<timeoutMs){if(predicate())return true;pump(100);}
+        return predicate();
+    };
+    bool pass=true;
+    const auto check=[&](const QString& name,bool ok,const QString& detail){
+        note(QString("CHECK name=%1 ok=%2 detail=%3").arg(name).arg(ok?1:0).arg(detail));
+        if(!ok)pass=false;
+        return ok;
+    };
+    const auto flush=[&]{
+        QFile file(dir.filePath(QStringLiteral("surface-parent.log")));
+        if(!file.open(QIODevice::WriteOnly|QIODevice::Truncate))return false;
+        QTextStream stream(&file);stream.setCodec("UTF-8");
+        stream<<lines.join('\n')<<'\n';stream.flush();
+        const bool ok=stream.status()==QTextStream::Ok;
+        file.close();
+        return ok;
+    };
+    QString exeSha;
+    {
+        QFile exe(QCoreApplication::applicationFilePath());
+        if(exe.open(QIODevice::ReadOnly)){
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if(hash.addData(&exe))exeSha=QString::fromLatin1(hash.result().toHex());
+        }
+    }
+    note(QString("START dir=%1 exe=%2 exeSha256=%3 sourceHead=%4 data=%5")
+        .arg(outputDir).arg(QCoreApplication::applicationFilePath()).arg(exeSha)
+        .arg(qEnvironmentVariable("MVVCVTK_SOURCE_HEAD",QStringLiteral("UNSET")))
+        .arg(HasActiveData()?1:0));
+    note(QString("COMMAND %1").arg(QCoreApplication::arguments().join(' ')));
+    if(!isDirReady){note("RESULT status=fail reason=evidence-dir-unwritable");flush();return false;}
+    if(!HasActiveData()){note("RESULT status=fail reason=no-active-data");flush();return false;}
+    auto* surface=GetModule(QStringLiteral("Surface"));
+    if(!surface||!surface->GetActions().contains(QStringLiteral("GlobalAutomatic"))){
+        note("RESULT status=fail reason=no-surface");flush();return false;
+    }
+    auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+    if(!tree){note("RESULT status=fail reason=no-tree");flush();return false;}
+    const auto nodeOf=[](QTreeWidgetItem* item){
+        return item?item->data(0,Qt::UserRole).toJsonObject():QJsonObject{};
+    };
+    // 统计全树 parentKey==surface 的分类及其直属正式表面叶；多源时按来源分组。
+    const auto surfaceStats=[&](int* categories,int* leaves,QHash<QString,int>* perSource){
+        int categoryCount=0,leafCount=0;
+        QHash<QString,int> bySource;
+        std::function<void(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item){
+            if(!item)return;
+            const auto node=nodeOf(item);
+            if(node["kind"].toString()==QStringLiteral("category")
+                &&node["parentKey"].toString()==QStringLiteral("surface")){
+                ++categoryCount;
+                for(int index=0;index<item->childCount();++index){
+                    const auto child=nodeOf(item->child(index));
+                    if(child["kind"].toString()!=QStringLiteral("surface"))continue;
+                    ++leafCount;
+                    bySource[child["sourceDatasetId"].toString()]+=1;
+                }
+            }
+            for(int index=0;index<item->childCount();++index)walk(item->child(index));
+        };
+        for(int index=0;index<tree->topLevelItemCount();++index)walk(tree->topLevelItem(index));
+        if(categories)*categories=categoryCount;
+        if(leaves)*leaves=leafCount;
+        if(perSource)*perSource=bySource;
+    };
+    const auto dump=[&](const QString& tag){
+        note(QString("TREE_DUMP tag=%1\n%2").arg(tag,GetObjectTreeDump()));
+    };
+    // 目录刷新是事件驱动的：结果终态后要等场景树真实出现新的表面叶，避免把上一轮
+    // 的树当成本轮证据（也会把“刷新时序”误判成产品缺陷）。
+    const auto waitTree=[&](int minLeaves,bool atLeast){
+        const bool ok=waitUntil([&]{
+            int treeCategories=0,treeLeaves=0;
+            surfaceStats(&treeCategories,&treeLeaves,nullptr);
+            return atLeast?treeLeaves>=minLeaves:treeLeaves==minLeaves;
+        },15000);
+        pump(400);
+        return ok;
+    };
+    const auto generations=[&](ModulePanel* panel){
+        panel->Observe(false);
+        QSet<QString> result;
+        for(const auto& value:panel->GetObservedState().value(QStringLiteral("surfaceResults")).toArray()){
+            const auto id=value.toObject().value(QStringLiteral("generation")).toString();
+            if(!id.isEmpty())result.insert(id);
+        }
+        return result;
+    };
+    // 以“新增 generation + stage 7”判定完成；同 mesh 复测（模块树用 generation 作 treeRef）
+    // 也能正确识别，不依赖 mesh 修订变化。
+    const auto runFormal=[&](ModulePanel* panel,const QString& tag,const QJsonObject& overrides,
+        int* resultCount){
+        panel->Observe(false);
+        const auto before=generations(panel);
+        const int countBefore=static_cast<int>(
+            panel->GetObservedState().value(QStringLiteral("surfaceResults")).toArray().size());
+        auto params=panel->GetActionParameters(QStringLiteral("GlobalAutomatic"));
+        for(auto it=overrides.begin();it!=overrides.end();++it)params[it.key()]=it.value();
+        panel->SendAction(QStringLiteral("GlobalAutomatic"),params);
+        QElapsedTimer wait;wait.start();
+        QString mesh;int stage=-1;bool ready=false;QString reason=QStringLiteral("timeout");
+        while(wait.elapsed()<900000){
+            pump(200);panel->Observe(false);
+            const auto state=panel->GetObservedState();
+            stage=state.value(QStringLiteral("stage")).toInt(-1);
+            bool added=false;
+            for(const auto& value:state.value(QStringLiteral("surfaceResults")).toArray()){
+                const auto id=value.toObject().value(QStringLiteral("generation")).toString();
+                if(!id.isEmpty()&&!before.contains(id)){added=true;break;}
+            }
+            if(stage==7&&added){ready=true;mesh=state.value(QStringLiteral("mesh")).toString();reason=QStringLiteral("ready");break;}
+            if(stage==8||stage==10){reason=QStringLiteral("failed");break;}
+        }
+        panel->Observe(false);
+        const int countAfter=static_cast<int>(
+            panel->GetObservedState().value(QStringLiteral("surfaceResults")).toArray().size());
+        note(QString("RUN tag=%1 stage=%2 mesh=%3 results=%4->%5 ms=%6 ok=%7 reason=%8")
+            .arg(tag).arg(stage).arg(mesh).arg(countBefore).arg(countAfter)
+            .arg(wait.elapsed()).arg(ready?1:0).arg(reason));
+        if(resultCount)*resultCount=countAfter;
+        // 新代落地即成功：切换输入后旧代可能被回收，结果总数不一定增加。
+        return ready;
+    };
+    const auto createCoveringRoi=[&](const QString& name)->QString{
+        const auto session=GetSession();
+        const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
+        if(!input)return {};
+        double halfExtent=1.0;
+        for(int axis=0;axis<3;++axis)halfExtent+=input->dims[axis]*input->spacing[axis];
+        RoiPrimitive box;
+        box.shape=RoiShape::Box;
+        box.localToSource={halfExtent,0,0,input->origin[0],
+            0,halfExtent,0,input->origin[1],0,0,halfExtent,input->origin[2],0,0,0,1};
+        RoiRequest request;
+        request.action=RoiAction::Create;
+        request.metadata.name=name.toStdString();
+        request.definition={input->dataRevision,{{RoiNodeKind::Primitive,box}}};
+        const auto roi=session->SetRoi(request);
+        return roi.roi?GetRefText(roi.roi->revision):QString();
+    };
+    int categories=0,leafCount=0;
+    QHash<QString,int> perSource;
+    QStringList refs;
+
+    // —— 场景 1：单一数据源内非衔接多次测定：全量 → ROI → Clear 后再测定。
+    note("SCENARIO 1 full -> roi -> clear -> re-measure");
+    int measuredCount=0;
+    ShowPage(QStringLiteral("surface"));pump(900);
+    const bool s1Full=runFormal(surface,QStringLiteral("s1-full"),
+        QJsonObject{{"analysisRoi",QString()}},&measuredCount);
+    check(QStringLiteral("s1-full-completed"),s1Full,QString());
+    waitTree(measuredCount,false);
+    dump(QStringLiteral("s1-full"));
+    surfaceStats(&categories,&leafCount,nullptr);
+    check(QStringLiteral("s1-full-single-parent"),categories==1&&leafCount==measuredCount,
+        QStringLiteral("categories=%1 leaves=%2 results=%3")
+            .arg(categories).arg(leafCount).arg(measuredCount));
+    const auto roiRef=createCoveringRoi(QStringLiteral("surface-parent-probe-roi"));
+    check(QStringLiteral("s1-roi-created"),!roiRef.isEmpty(),roiRef);
+    const bool s1Roi=!roiRef.isEmpty()
+        &&runFormal(surface,QStringLiteral("s1-roi"),QJsonObject{{"analysisRoi",roiRef}},&measuredCount);
+    check(QStringLiteral("s1-roi-completed"),s1Roi,QString());
+    waitTree(measuredCount,false);
+    dump(QStringLiteral("s1-roi"));
+    surfaceStats(&categories,&leafCount,nullptr);
+    check(QStringLiteral("s1-roi-single-parent"),categories==1&&leafCount==measuredCount,
+        QStringLiteral("categories=%1 leaves=%2 results=%3")
+            .arg(categories).arg(leafCount).arg(measuredCount));
+    {
+        const auto clearOperation=surface->SendAction(QStringLiteral("Clear"),QJsonObject{});
+        const bool clearTerminal=waitUntil([&]{
+            return surface->GetRecord(clearOperation).value(QStringLiteral("isTerminal")).toBool();},120000);
+        const auto clearRecord=surface->GetRecord(clearOperation);
+        check(QStringLiteral("s1-clear-terminal"),clearTerminal
+            &&clearRecord.value(QStringLiteral("status")).toString()==QStringLiteral("Succeeded"),
+            clearRecord.value(QStringLiteral("status")).toString());
+    }
+    pump(900);
+    waitTree(measuredCount,false);
+    dump(QStringLiteral("s1-clear"));
+    const bool s1Again=runFormal(surface,QStringLiteral("s1-after-clear"),
+        QJsonObject{{"analysisRoi",QString()}},&measuredCount);
+    check(QStringLiteral("s1-after-clear-completed"),s1Again,QString());
+    waitTree(measuredCount,false);
+    dump(QStringLiteral("s1-after-clear"));
+    surfaceStats(&categories,&leafCount,&perSource);
+    check(QStringLiteral("s1-single-parent"),categories==1&&leafCount==measuredCount
+        &&measuredCount>=3,
+        QStringLiteral("categories=%1 leaves=%2 results=%3 perSource=%4")
+            .arg(categories).arg(leafCount).arg(measuredCount)
+            .arg([&]{QStringList parts;for(auto it=perSource.cbegin();it!=perSource.cend();++it)
+                parts<<it.key()+QStringLiteral(":%1").arg(it.value());return parts.join('|');}()));
+
+    // —— 场景 2：同一运行时裁切发布体数据 → UseData 采用 → 测定 → 切回原始体 → 再测定。
+    note("SCENARIO 2 crop publish -> adopt -> measure -> switch back -> measure");
+    const auto originalDescriptor=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+    const auto originalRef=originalDescriptor?GetRefText(originalDescriptor->dataRevision):QString();
+    check(QStringLiteral("s2-original-input"),!originalRef.isEmpty(),originalRef);
+    auto* crop=GetModule(QStringLiteral("Crop"));
+    check(QStringLiteral("s2-crop-module"),crop!=nullptr,QString());
+    ShowPage(QStringLiteral("crop"));pump(1000);
+    // 正式表面显示后主三维可能停在隐藏的等值面；裁切预览要求可见灰度体，显式切体渲染。
+    if(auto* view=GetModule(QStringLiteral("View"))){
+        view->SendAction(QStringLiteral("Set"),QJsonObject{{"viewId","primary-3d"},{"mode","Volume"}});
+        waitUntil([&]{
+            const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"})
+                :std::optional<HostRenderViewState>{};
+            return state&&state->viewMode==HostRenderMode::Volume;},30000);
+        view->SendAction(QStringLiteral("Set"),QJsonObject{{"viewId","primary-3d"},{"opacity",1.0}});
+        waitUntil([&]{
+            const auto state=GetSession()?GetSession()->GetRenderViewState({"primary-3d"})
+                :std::optional<HostRenderViewState>{};
+            return state&&state->material.opacity==1.0;},30000);
+    }
+    pump(600);
+    const bool previewInvoked=InvokePageAction(QStringLiteral("crop"),QStringLiteral("crop-preview"));
+    note(QStringLiteral("CROP_PREVIEW invoked=%1").arg(previewInvoked?1:0));
+    const bool cropPreview=waitUntil([&]{
+        return IsPageActionEnabled(QStringLiteral("crop"),QStringLiteral("crop-build"));},180000);
+    if(!cropPreview&&crop){
+        crop->Observe(false);
+        note(QStringLiteral("CROP_STATE ")+QString::fromUtf8(
+            QJsonDocument(crop->GetObservedState()).toJson(QJsonDocument::Compact)));
+    }
+    check(QStringLiteral("s2-crop-preview"),cropPreview,QString());
+    // 预览确认与 BuildResult 可点状态由异步帧驱动；按“确认→构建”重试，避免单次竞态。
+    bool cropBuilt=false;
+    for(int attempt=0;attempt<3&&!cropBuilt;++attempt){
+        // 确认动作按面板已观察到的 documentId/appliedPageDraftAnchor 校验；先 Observe
+        // 再点，避免“按钮已可点但面板状态还停在上一帧”导致静默不提交。
+        if(crop)crop->Observe(false);
+        pump(400);
+        if(!IsPageActionEnabled(QStringLiteral("crop"),QStringLiteral("crop-build"))){
+            InvokePageAction(QStringLiteral("crop"),QStringLiteral("crop-preview"));
+            waitUntil([&]{return IsPageActionEnabled(QStringLiteral("crop"),QStringLiteral("crop-build"));},180000);
+            if(crop)crop->Observe(false);
+            pump(400);
+        }
+        if(IsPageActionEnabled(QStringLiteral("crop"),QStringLiteral("crop-build")))
+            InvokePageAction(QStringLiteral("crop"),QStringLiteral("crop-build"));
+        cropBuilt=waitUntil([&]{
+            return IsPageActionEnabled(QStringLiteral("crop"),QStringLiteral("crop-save-roi"));},120000);
+        note(QStringLiteral("CROP_BUILD attempt=%1 built=%2").arg(attempt+1).arg(cropBuilt?1:0));
+    }
+    QString cropOutput;
+    if(crop){crop->Observe(false);cropOutput=crop->GetObservedState().value(QStringLiteral("output")).toString();}
+    if(!cropBuilt&&crop){
+        note(QStringLiteral("CROP_STATE ")+QString::fromUtf8(
+            QJsonDocument(crop->GetObservedState()).toJson(QJsonDocument::Compact)));
+    }
+    check(QStringLiteral("s2-crop-published"),cropBuilt&&!cropOutput.isEmpty(),cropOutput);
+    auto* data=GetModule(QStringLiteral("Data"));
+    check(QStringLiteral("s2-data-module"),data!=nullptr,QString());
+    bool cropAdopted=false;
+    if(!cropOutput.isEmpty()&&data){
+        data->SendAction(QStringLiteral("UseData"),QJsonObject{{QStringLiteral("graphRevision"),cropOutput}});
+        cropAdopted=waitUntil([&]{
+            const auto descriptor=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+            return descriptor&&GetRefText(descriptor->dataRevision)==cropOutput;},180000);
+        check(QStringLiteral("s2-adopt-crop"),cropAdopted,cropOutput);
+    }
+    if(cropAdopted){
+        pump(1000);
+        ShowPage(QStringLiteral("surface"));pump(800);
+        const bool s2AdoptSurface=runFormal(surface,QStringLiteral("s2-crop-adopted"),
+            QJsonObject{{"analysisRoi",QString()}},&measuredCount);
+        check(QStringLiteral("s2-adopt-surface-completed"),s2AdoptSurface,QString());
+        waitTree(measuredCount,false);
+        dump(QStringLiteral("s2-crop-adopted"));
+        surfaceStats(&categories,&leafCount,nullptr);
+        check(QStringLiteral("s2-adopt-single-parent"),categories==1&&leafCount==measuredCount,
+            QStringLiteral("categories=%1 leaves=%2 results=%3")
+                .arg(categories).arg(leafCount).arg(measuredCount));
+        data->SendAction(QStringLiteral("UseData"),QJsonObject{{QStringLiteral("graphRevision"),originalRef}});
+        check(QStringLiteral("s2-switch-back"),waitUntil([&]{
+            const auto descriptor=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+            return descriptor&&GetRefText(descriptor->dataRevision)==originalRef;},180000),originalRef);
+        pump(1000);
+        ShowPage(QStringLiteral("surface"));pump(800);
+        const bool s2BackSurface=runFormal(surface,QStringLiteral("s2-original-back"),
+            QJsonObject{{"analysisRoi",QString()}},&measuredCount);
+        check(QStringLiteral("s2-switch-back-surface-completed"),s2BackSurface,QString());
+        waitTree(measuredCount,false);
+        dump(QStringLiteral("s2-original-back"));
+        surfaceStats(&categories,&leafCount,nullptr);
+        check(QStringLiteral("s2-single-parent"),categories==1&&leafCount==measuredCount
+            &&measuredCount>=2,
+            QStringLiteral("categories=%1 leaves=%2 results=%3")
+                .arg(categories).arg(leafCount).arg(measuredCount));
+    }else{
+        note("GAP residual=s2-crop-adopt reason=裁切结果未发布或未被采用，本场景不计通过");
+    }
+
+    // —— 场景 3：同文件再次打开形成双运行时，各自独立测定。
+    note("SCENARIO 3 dual runtime independent determinations");
+    surfaceStats(&categories,&leafCount,&perSource);
+    const auto aSource=SourceIdForRuntime(m_activeRuntime);
+    const int aLeaves=perSource.value(aSource);
+    note(QString("S3 source-a=%1 leaves=%2").arg(aSource).arg(aLeaves));
+    QString error;
+    auto* bRuntime=CreateRuntime(QStringLiteral("surface-parent-b"),&error);
+    check(QStringLiteral("s3-create-runtime"),bRuntime!=nullptr,error);
+    if(bRuntime){
+        check(QStringLiteral("s3-activate-b"),ActivateRuntime(QStringLiteral("surface-parent-b"),&error),error);
+        OpenRaw(rawPath,rawDims,rawSpacing,rawOrigin,rawDirection,rawType);
+        bool bReady=waitUntil([&]{return GetIsDataEvidenceReady();},420000);
+        QString readyReason;
+        if(!bReady)GetIsDataEvidenceReady(&readyReason);
+        check(QStringLiteral("s3-b-ready"),bReady,readyReason);
+        if(bReady){
+            const auto bSource=SourceIdForRuntime(m_activeRuntime);
+            RefreshObjects();pump(800);
+            ShowPage(QStringLiteral("surface"));pump(900);
+            auto* bSurface=GetModule(QStringLiteral("Surface"));
+            int bMeasured=0;
+            const bool s3B=bSurface!=nullptr
+                &&runFormal(bSurface,QStringLiteral("s3-b-formal"),
+                    QJsonObject{{"analysisRoi",QString()}},&bMeasured);
+            check(QStringLiteral("s3-b-surface-completed"),s3B,bSource);
+            const int expectedTotal=aLeaves+bMeasured;
+            if(s3B)waitTree(expectedTotal,false);
+            dump(QStringLiteral("s3-dual-active-b"));
+            int dualCategories=0,dualLeaves=0;QHash<QString,int> dualPerSource;
+            surfaceStats(&dualCategories,&dualLeaves,&dualPerSource);
+            const bool distinct=aSource!=bSource&&!aSource.isEmpty()&&!bSource.isEmpty()
+                &&dualPerSource.value(aSource)>=aLeaves&&dualPerSource.value(bSource)>=1;
+            check(QStringLiteral("s3-single-global-parent"),
+                dualCategories==1&&dualLeaves==expectedTotal&&distinct,
+                QStringLiteral("categories=%1 leaves=%2 expected=%3 a=%4 b=%5 sources=%6")
+                    .arg(dualCategories).arg(dualLeaves).arg(expectedTotal)
+                    .arg(dualPerSource.value(aSource)).arg(dualPerSource.value(bSource))
+                    .arg(aSource+QStringLiteral("|")+bSource));
+            check(QStringLiteral("s3-activate-a"),ActivateRuntime(QStringLiteral("default"),&error),error);
+            RefreshObjects();pump(800);
+            dump(QStringLiteral("s3-dual-active-a"));
+            surfaceStats(&dualCategories,&dualLeaves,&dualPerSource);
+            check(QStringLiteral("s3-parent-stable-from-a"),dualCategories==1,
+                QStringLiteral("categories=%1 leaves=%2").arg(dualCategories).arg(dualLeaves));
+        }
+    }
+    note(QString("RESULT status=%1").arg(pass?QStringLiteral("pass"):QStringLiteral("fail")));
+    const bool logOk=flush();
+    if(!logOk){pass=false;std::cout<<"SURFACE_PARENT EVIDENCE_FAIL reason=log-open-or-write"<<'\n';}
+    {
+        QFile file(dir.filePath(QStringLiteral("surface-parent.log")));
+        if(file.open(QIODevice::WriteOnly|QIODevice::Append)){
+            QTextStream stream(&file);stream.setCodec("UTF-8");
+            stream<<"VERDICT="<<(pass?QStringLiteral("PASS"):QStringLiteral("FAIL"))<<'\n';
+            stream.flush();
+            if(stream.status()!=QTextStream::Ok)pass=false;
+        }else pass=false;
+    }
+    std::cout<<"SURFACE_PARENT VERDICT="<<(pass?"PASS":"FAIL")<<'\n';
+    std::cout<<"SURFACE_PARENT_PROBE_DONE pass="<<(pass?1:0)<<'\n';
+    return pass;
+}
 bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& runNonce,
     const QString& consistencyDir, const QString& screenshotPath, const QString& rawPath,
     const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QString& rawType,

@@ -70,6 +70,11 @@ public:
     // 测试钩子：双 runtime 源根/归属、选择镜像、未知/空源拒绝与跨源动作路由证据。
     void RunTreeSourcesMatrix(const QString& dir, const QString& bRaw,
         const QJsonArray& bDims, const QJsonArray& bSpacing, const QString& bType);
+    // 测试钩子：多次表面测定的“表面”父节点定位端到端证据（全量/ROI/Clear 重测、
+    // 裁切采用与切回、双运行时各自测定）。
+    bool RunSurfaceParentProbe(const QString& dir, const QString& rawPath,
+        const QJsonArray& rawDims, const QJsonArray& rawSpacing, const QJsonArray& rawOrigin,
+        const QJsonArray& rawDirection, const QString& rawType);
     ModulePanel* GetModule(const QString& name) const;
     // 树端动作按 $sourceDatasetId 精确路由；空 ID 才走活动运行时。
     SessionRuntime* RuntimeForSource(const QString& sourceDatasetId) const;

@@ -220,6 +220,12 @@ QString NodeTreeKey(const QJsonObject& node)
     const auto id = node["id"].toString();
     return source.isEmpty() ? id : source + QChar(ushort(0x1F)) + id;
 }
+// 去重身份同样按来源限定：两个运行时可能恰好发布相同修订号（如 0:1），
+// 裸 ref 去重会静默吞掉第二个源的正式表面叶。无来源的旧单根树仍等于裸 ref。
+QString TreeRefKey(const QString& source, const QString& ref)
+{
+    return source.isEmpty() ? ref : source + QChar(ushort(0x1F)) + ref;
+}
 }
 ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
 {
@@ -856,7 +862,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             graphByCropKey.insert(NodeTreeKey(data), data);
         }
         for(const auto value:regions) {
-            const auto roi=value.toObject(); const auto ref=roi["roi"].toString(); represented.insert(ref);
+            const auto roi=value.toObject(); const auto ref=roi["roi"].toString();
+            represented.insert(TreeRefKey(roi["sourceDatasetId"].toString(), ref));
             QJsonArray actions;
             for(const auto* action:{"Edit","Visibility","Copy","SetMetadata","Remove","OpenCrop","OpenGap"}) {
                 if(!roiActions.contains(action))continue;
@@ -996,13 +1003,15 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 categoryChildren["零件目录"].append(node);
                 continue;
             }
-            const auto ref=id.section(':',1);represented.insert(ref);node["ref"]=ref;
+            const auto ref=id.section(':',1);
+            represented.insert(TreeRefKey(node["sourceDatasetId"].toString(), ref));
+            node["ref"]=ref;
             node["id"]="published:"+ref;
             if(node["actions"].toArray().contains("Visibility") && !node["isVisible"].isBool())
                 node["isVisible"] = node["status"] != "隐藏";
             if(surface){
                 const auto mesh = node["mesh"].toString();
-                represented.insert(mesh);
+                represented.insert(TreeRefKey(node["sourceDatasetId"].toString(), mesh));
                 node["kind"] = "surface";
                 const auto order = surfaceOrder.value(mesh, std::numeric_limits<qulonglong>::max());
                 surfaceResults.emplace_back(order,node);
@@ -1055,7 +1064,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             auto cropKey = data;
             cropKey["id"] = "crop:" + ref;
             if (cropResultKeys.contains(NodeTreeKey(cropKey))) continue;
-            if(!volume && (represented.contains(ref) || (!surfaceMesh && !labelResult && !partResult))) continue;
+            if(!volume && (represented.contains(TreeRefKey(data["sourceDatasetId"].toString(), ref))
+                || (!surfaceMesh && !labelResult && !partResult))) continue;
             if(volume && ref==current) continue;
             const auto producer=data["producer"].toString();
             QString title=volume?(producer.contains("crop",Qt::CaseInsensitive)?"裁切体":producer.contains("artifact",Qt::CaseInsensitive)?"校正体":"原始体"):
@@ -1357,6 +1367,8 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
         if (id.startsWith("roi:")) return QStringLiteral("roi");
         return {};
     };
+    // 多源时正式表面只有一个顶层“表面”父节点；单源保持数据集根 → 表面 → 表面N。
+    const bool mergeSurfaceParents = sources.size() >= 2;
     // 每源根：体数据行 + 八类父节点（用户裁决顺序：ROI 在裁切前）。
     QJsonArray roots;
     QHash<QString, QString> displayedVolumeRefs;
@@ -1404,7 +1416,11 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             root["patches"] = datasetPatches;
         }
         QJsonArray children; children.append(volume);
-        for (const auto& key : AlgorithmParentOrder()) children.append(SourceCategoryNode(id, key));
+        for (const auto& key : AlgorithmParentOrder()) {
+            // 多源表面统一收进顶层 category:surface，各源根不再各建一个“表面”。
+            if (mergeSurfaceParents && key == QStringLiteral("surface")) continue;
+            children.append(SourceCategoryNode(id, key));
+        }
         root["children"] = children;
         roots.append(root);
     }
@@ -1546,6 +1562,63 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
         root["children"] = children;
         roots[rootIndex] = root;
     }
+    // 多源：全部源的正式表面与本地表面分组合并到唯一顶层“表面”，与数据集根同级；
+    // 叶节点自身 sourceDatasetId/parentKey/NodeTreeKey 不变，跨源动作仍精确回各自运行时。
+    if (mergeSurfaceParents) {
+        QJsonArray surfaceChildren;
+        for (const auto& sourceId : sourceOrder) {
+            QJsonArray children = sourceChildren[sourceId].take(QStringLiteral("surface"));
+            for (const auto value : buildLocalGroups(sourceId, QStringLiteral("surface"), QString()))
+                children.append(value);
+            for (const auto value : children) {
+                auto child = value.toObject();
+                if (child["kind"].toString() == QStringLiteral("surface")) {
+                    // 不同源可能出现同名“表面N”，用来源数据集显示名区分。
+                    const auto displayName = displayNames.value(sourceId, sourceId);
+                    const auto status = child["status"].toString();
+                    child["status"] = status.isEmpty() ? displayName
+                        : status + QStringLiteral(" · ") + displayName;
+                    auto tooltip = child["tooltip"].toString();
+                    if (tooltip.isEmpty()) {
+                        tooltip = child["title"].toString();
+                        if (!child["ref"].toString().isEmpty())
+                            tooltip += QStringLiteral("\n修订：") + child["ref"].toString();
+                        tooltip += QStringLiteral("\n") + child["status"].toString();
+                    } else {
+                        tooltip += QStringLiteral("\n") + displayName;
+                    }
+                    child["tooltip"] = tooltip;
+                }
+                surfaceChildren.append(child);
+            }
+        }
+        QJsonObject surfaceCategory{{"id", QStringLiteral("category:surface")},
+            {"title", AlgorithmParentTitle(QStringLiteral("surface"))},
+            {"kind", QStringLiteral("category")},
+            {"parentKey", QStringLiteral("surface")},
+            {"selectable", false},
+            {"children", GroupsFirst(surfaceChildren)}};
+        surfaceCategory["count"] = CountCategoryItems(surfaceCategory);
+        // 与算法目录相同的空目录回收：无正式表面且无用户显式分组时不生成。
+        bool hasOutput = false;
+        bool hasExplicitGroup = false;
+        for (const auto value : surfaceCategory["children"].toArray()) {
+            const auto child = value.toObject();
+            const auto kind = child["kind"].toString();
+            if (kind == QStringLiteral("group")) {
+                if (child["isLocal"].toBool()) hasExplicitGroup = true;
+                for (const auto member : child["children"].toArray())
+                    if (member.toObject()["kind"].toString() != QStringLiteral("roi-draft")) {
+                        hasOutput = true; break;
+                    }
+            } else if (kind != QStringLiteral("category") && kind != QStringLiteral("root")
+                && kind != QStringLiteral("roi-draft")) {
+                hasOutput = true;
+            }
+            if (hasOutput) break;
+        }
+        if (hasOutput || hasExplicitGroup) roots.append(surfaceCategory);
+    }
     // 分类收尾：组在前、对象在后；仅保留有真实产出的算法目录（空目录回收），计数不含草稿。
     for (int rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
         auto root = roots[rootIndex].toObject();
@@ -1596,17 +1669,15 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
 void ObjectBrowser::AddLocalGroup()
 {
     if(m_lastCurrent.isEmpty() && m_lastRegions.isEmpty() && m_lastModuleNodes.isEmpty()) return;
-    const auto sourceId=CurrentSourceId();
-    // 多源且无法唯一确定归属时不创建，避免把本地组投影到猜出来的源。
-    if(!m_lastSources.isEmpty() && sourceId.isEmpty()){
-        ShowTreeStatus(QStringLiteral("无法确定新分组所属数据源，未创建。"));
-        return;
-    }
+    QString sourceId=CurrentSourceId();
     // 选中分组时建子组；选中分类时挂到该算法；否则默认 ROI。空组也保留其算法路径。
+    // 多源顶层“表面”分类本身没有来源：新组挂当前源；选中的组/分类带来源时优先用该源。
     QString parentKey = QStringLiteral("roi");
     QString parentId;
     if(auto* current=m_tree->currentItem()){
         const auto node=current->data(0,Qt::UserRole).toJsonObject();
+        const auto nodeSource=node["sourceDatasetId"].toString();
+        if(!nodeSource.isEmpty()) sourceId=nodeSource;
         const auto kind=node["kind"].toString();
         if(kind=="group" && node["isLocal"].toBool()){
             parentKey=node["parentKey"].toString(QStringLiteral("roi"));
@@ -1616,6 +1687,11 @@ void ObjectBrowser::AddLocalGroup()
             const auto key=node["parentKey"].toString();
             if(!key.isEmpty()) parentKey=key;
         }
+    }
+    // 多源且无法唯一确定归属时不创建，避免把本地组投影到猜出来的源。
+    if(!m_lastSources.isEmpty() && sourceId.isEmpty()){
+        ShowTreeStatus(QStringLiteral("无法确定新分组所属数据源，未创建。"));
+        return;
     }
     LocalGroupRecord record;
     ++m_localGroupSerial;

@@ -4645,6 +4645,316 @@ void CheckSceneContextSelection()
     Check(reports.GetReportIds().size()==2,"B6a-07 reports from separate sources were not both generated");
 }
 
+// 多次表面测定的“单一级父节点”回归（S1–S6）：直接驱动真实 ObjectBrowser 投影，
+// 不依赖 OpenGL，可随 QtFeatureTests --background 在 CTest 中实际执行。
+void CheckSurfaceSingleParent()
+{
+    const auto nodeOf=[](QTreeWidgetItem* item){
+        return item?item->data(0,Qt::UserRole).toJsonObject():QJsonObject{};
+    };
+    const auto findItems=[&](QTreeWidget* tree,const std::function<bool(const QJsonObject&)>& match){
+        QList<QTreeWidgetItem*> hits;
+        std::function<void(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item){
+            if(!item)return;
+            if(match(nodeOf(item)))hits.append(item);
+            for(int index=0;index<item->childCount();++index)walk(item->child(index));
+        };
+        for(int index=0;index<tree->topLevelItemCount();++index)walk(tree->topLevelItem(index));
+        return hits;
+    };
+    const auto surfaceCategories=[&](QTreeWidget* tree){
+        return findItems(tree,[](const QJsonObject& node){
+            return node["kind"].toString()==QStringLiteral("category")
+                &&node["parentKey"].toString()==QStringLiteral("surface");});
+    };
+    const auto sourcesOf=[](const QList<QTreeWidgetItem*>& categories){
+        QStringList result;
+        for(auto* category:categories)
+            for(int index=0;index<category->childCount();++index){
+                const auto child=category->child(index)->data(0,Qt::UserRole).toJsonObject();
+                if(child["kind"].toString()==QStringLiteral("surface"))
+                    result<<child["sourceDatasetId"].toString()+QStringLiteral(":")
+                        +child["ref"].toString()+QStringLiteral(":")
+                        +category->child(index)->text(0);
+            }
+        return result;
+    };
+    const auto require=[&](bool ok,const char* message,const QString& detail){
+        if(!ok)std::cerr<<"SURFACE_PARENT_TEST "<<message<<" detail="<<detail.toStdString()<<std::endl;
+        Check(ok,message);
+    };
+    const auto source=[&](const QString& id,const QString& volumeRef,bool current){
+        return QJsonObject{{"datasetId",id},{"displayName",id},{"isCurrent",current},
+            {"volume",QJsonObject{{"ref",volumeRef},{"status",current?"当前输入":"其他体数据"}}}};
+    };
+    const auto surfaceNode=[&](const QString& sourceId,const QString& treeRef,
+        const QString& mesh,int ordinal){
+        return QJsonObject{{"id","surface:"+treeRef},{"module","Surface"},
+            {"sourceDatasetId",sourceId},{"isVisible",true},{"mesh",mesh},
+            {"surfaceOrdinal",ordinal},
+            {"actions",QJsonArray{"Visibility","CreateRoiFromSurface","UnloadResult"}},
+            {"patches",QJsonObject{{"Visibility",QJsonObject{{"generation",treeRef}}},
+                {"CreateRoiFromSurface",QJsonObject{{"mesh",mesh},{"generation","gen:"+treeRef}}},
+                {"UnloadResult",QJsonObject{{"graphRevision",mesh},{"isResult",true},
+                    {"resultKind","surface"}}}}}};
+    };
+    const auto meshNode=[&](const QString& sourceId,const QString& mesh,const QString& order){
+        return QJsonObject{{"ref",mesh},{"type","org.mvvcvtk.surface-mesh"},
+            {"order",order},{"parents",QJsonArray{}},
+            {"producer","surface-determination"},{"isVolume",false},
+            {"isRetained",false},{"sourceDatasetId",sourceId}};
+    };
+    const auto graphOf=[&](const QJsonArray& sources,const QJsonArray& nodes){
+        return QJsonObject{{"sources",sources},{"nodes",nodes}};
+    };
+
+    // S1：双源双表面 → 全树 parentKey==surface 分类恰为 1、子项 2，跨源动作精确路由。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("B","1:1","1")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("B","1:1","1:1",1)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        Check(tree!=nullptr,"S1 scene tree exists");
+        const auto categories=surfaceCategories(tree);
+        require(categories.size()==1,"S1 exactly one 表面 category across two sources",sourcesOf(categories).join('|'));
+        auto* category=categories.value(0);
+        require(nodeOf(category)["id"].toString()==QStringLiteral("category:surface")
+            &&category->parent()==nullptr,
+            "S1 merged 表面 category is a unique top-level node",nodeOf(category)["id"].toString());
+        require(category->childCount()==2,"S1 merged category shows both source leaves",sourcesOf(categories).join('|'));
+        QStringList leafSources;
+        for(int index=0;index<category->childCount();++index){
+            const auto leaf=nodeOf(category->child(index));
+            leafSources<<leaf["sourceDatasetId"].toString();
+            require(category->child(index)->parent()==category,
+                "S1 surface leaf stays under the merged category",leaf["id"].toString());
+        }
+        leafSources.sort();
+        require(leafSources.join(QLatin1Char('|'))==QStringLiteral("A|B"),
+            "S1 leaves keep their own dataset sources",leafSources.join('|'));
+        QString routedSource,routedAction,routedObject;
+        browser.onAction=[&](const QString&,const QString& action,const QJsonObject& params){
+            routedSource=params.value(QStringLiteral("$sourceDatasetId")).toString();
+            routedAction=action;
+            routedObject=params.value(QStringLiteral("$objectId")).toString();
+        };
+        browser.SetNodeChecked(QStringLiteral("表面1"),false,QStringLiteral("A"));
+        require(routedSource==QStringLiteral("A")&&routedAction==QStringLiteral("Visibility")
+            &&routedObject==QStringLiteral("published:0:1"),
+            "S1 visibility routes to source A only",
+            routedSource+QStringLiteral("/")+routedAction+QStringLiteral("/")+routedObject);
+        routedSource.clear();routedAction.clear();routedObject.clear();
+        browser.SetNodeChecked(QStringLiteral("表面1"),false,QStringLiteral("B"));
+        require(routedSource==QStringLiteral("B")&&routedAction==QStringLiteral("Visibility")
+            &&routedObject==QStringLiteral("published:1:1"),
+            "S1 visibility routes to source B only",
+            routedSource+QStringLiteral("/")+routedAction+QStringLiteral("/")+routedObject);
+        QString reportSource,reportRef;bool reportVolume=true;
+        browser.onReport=[&](const QString& sourceId,const QString& ref,bool volume){
+            reportSource=sourceId;reportRef=ref;reportVolume=volume;
+        };
+        const auto clickMenu=[&](QTreeWidgetItem* item,const QString& text){
+            bool hit=false;
+            tree->scrollToItem(item);
+            const auto point=tree->visualItemRect(item).center();
+            DrivePopupInteraction([&]{QMetaObject::invokeMethod(tree,"customContextMenuRequested",Q_ARG(QPoint,point));},
+                [&]{
+                    auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                    if(!menu)return false;
+                    for(auto* action:menu->actions())
+                        if(action->text()==text){action->trigger();hit=true;break;}
+                    menu->close();
+                    return true;
+                },"S1 scene context menu did not open");
+            return hit;
+        };
+        const auto leafItem=[&](const QString& sourceId)->QTreeWidgetItem*{
+            for(int index=0;index<category->childCount();++index)
+                if(nodeOf(category->child(index))["sourceDatasetId"].toString()==sourceId)
+                    return category->child(index);
+            return nullptr;
+        };
+        auto* leafA=leafItem(QStringLiteral("A"));
+        auto* leafB=leafItem(QStringLiteral("B"));
+        require(leafA&&leafB,"S1 both source leaves are addressable",QString());
+        const auto unloadText=GetActionText(QStringLiteral("Surface"),QStringLiteral("UnloadResult"));
+        require(clickMenu(leafA,QStringLiteral("查看报告")),
+            "S1 report menu entry exists on source A surface",QString());
+        require(reportSource==QStringLiteral("A")&&reportRef==QStringLiteral("0:1")&&!reportVolume,
+            "S1 report routes to source A mesh",reportSource+QStringLiteral("/")+reportRef);
+        routedSource.clear();routedAction.clear();routedObject.clear();
+        require(clickMenu(leafA,unloadText),"S1 unload menu entry exists on source A surface",unloadText);
+        require(routedSource==QStringLiteral("A")&&routedAction==QStringLiteral("UnloadResult"),
+            "S1 unload routes to source A",routedSource+QStringLiteral("/")+routedAction);
+        reportSource.clear();reportRef.clear();
+        require(clickMenu(leafB,QStringLiteral("查看报告")),
+            "S1 report menu entry exists on source B surface",QString());
+        require(reportSource==QStringLiteral("B")&&reportRef==QStringLiteral("1:1")&&!reportVolume,
+            "S1 report routes to source B mesh",reportSource+QStringLiteral("/")+reportRef);
+        routedSource.clear();routedAction.clear();routedObject.clear();
+        require(clickMenu(leafB,unloadText),"S1 unload menu entry exists on source B surface",unloadText);
+        require(routedSource==QStringLiteral("B")&&routedAction==QStringLiteral("UnloadResult"),
+            "S1 unload routes to source B",routedSource+QStringLiteral("/")+routedAction);
+    }
+
+    // S2：单源非衔接 3 代（第二个复用同一 mesh → treeRef 改用 generation）仍在唯一“表面”下。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("A","0:2","2")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("A","gen:2","0:1",2),surfaceNode("A","0:2","0:2",3)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        const auto categories=surfaceCategories(tree);
+        require(categories.size()==1,"S2 single source keeps one 表面 category",sourcesOf(categories).join('|'));
+        auto* category=categories.value(0);
+        require(category->parent()!=nullptr
+            &&nodeOf(category->parent())["kind"].toString()==QStringLiteral("root"),
+            "S2 single-source 表面 stays under the dataset root",nodeOf(category).value("id").toString());
+        require(category->childCount()==3,"S2 three generations stay in the same parent",sourcesOf(categories).join('|'));
+        QStringList titles;
+        for(int index=0;index<category->childCount();++index)titles<<category->child(index)->text(0);
+        require(titles.join(QLatin1Char('|'))==QStringLiteral("表面1|表面2|表面3"),
+            "S2 generation titles keep product ordinals",titles.join('|'));
+    }
+
+    // S3：单源 UseData 裁切采用/切回原始体并重测，表面分类恒为 1。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray adoptedSources{source("A","crop:1",true)};
+        const QJsonArray adoptedNodes{meshNode("A","0:1","1"),meshNode("A","0:2","2")};
+        const QJsonArray adoptedModules{surfaceNode("A","0:1","0:1",1),surfaceNode("A","gen:2","0:2",2)};
+        browser.SetObjects(graphOf(adoptedSources,adoptedNodes),{},adoptedModules,"crop:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        auto categories=surfaceCategories(tree);
+        require(categories.size()==1&&categories.value(0)->childCount()==2,
+            "S3 adopting a crop keeps one 表面 category",sourcesOf(categories).join('|'));
+        const QJsonArray originalSources{source("A","root-A:1",true)};
+        const QJsonArray originalNodes{meshNode("A","0:1","1"),meshNode("A","0:2","2"),meshNode("A","0:3","3")};
+        const QJsonArray originalModules{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("A","gen:2","0:2",2),surfaceNode("A","0:3","0:3",3)};
+        browser.SetObjects(graphOf(originalSources,originalNodes),{},originalModules,"root-A:1",{});
+        categories=surfaceCategories(tree);
+        require(categories.size()==1&&categories.value(0)->childCount()==3,
+            "S3 switching back to the original volume keeps one 表面 category",sourcesOf(categories).join('|'));
+    }
+
+    // S4：无正式表面 → 不生成“表面”分类（单源/双源都一样）。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray dualSources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        browser.SetObjects(graphOf(dualSources,{}),{},{},"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        require(surfaceCategories(tree).isEmpty(),"S4 dual-source without surfaces shows no 表面 category",
+            sourcesOf(surfaceCategories(tree)).join('|'));
+        const QJsonArray singleSources{source("A","root-A:1",true)};
+        browser.SetObjects(graphOf(singleSources,{}),{},{},"root-A:1",{});
+        require(surfaceCategories(tree).isEmpty(),"S4 single-source without surfaces shows no 表面 category",
+            sourcesOf(surfaceCategories(tree)).join('|'));
+    }
+
+    // S5：双源同裸 ref（如 0:1）→ represented 源限定，第二源的图节点不被吞。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("B","0:1","1")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        const auto categories=surfaceCategories(tree);
+        require(categories.size()==1,"S5 same bare refs still merge into one 表面 category",sourcesOf(categories).join('|'));
+        QStringList leafSources;
+        for(int index=0;index<categories.value(0)->childCount();++index)
+            leafSources<<nodeOf(categories.value(0)->child(index))["sourceDatasetId"].toString();
+        leafSources.sort();
+        require(categories.value(0)->childCount()==2
+            &&leafSources.join(QLatin1Char('|'))==QStringLiteral("A|B"),
+            "S5 source-qualified represented keeps both source leaves",leafSources.join('|'));
+    }
+
+    // S6：顶层“表面”上新建分组/拖拽/跨源拒绝，双源退回单源后唯一分类归位且无悬空选中。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        const QJsonArray sourcesB{source("A","root-A:1",false),source("B","root-B:1",true)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("B","1:1","1")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("B","1:1","1:1",1)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        auto categories=surfaceCategories(tree);
+        require(categories.size()==1&&categories.value(0)->childCount()==2,
+            "S6 dual-source fixture starts with one 表面 category",sourcesOf(categories).join('|'));
+        auto* globalCategory=categories.value(0);
+        tree->setCurrentItem(globalCategory);globalCategory->setSelected(true);
+        browser.AddLocalGroup();
+        auto groups=findItems(tree,[](const QJsonObject& node){
+            return node["kind"].toString()==QStringLiteral("group")&&node["isLocal"].toBool()
+                &&node["parentKey"].toString()==QStringLiteral("surface");});
+        require(groups.size()==1
+            &&nodeOf(groups.value(0))["sourceDatasetId"].toString()==QStringLiteral("A")
+            &&groups.value(0)->parent()&&nodeOf(groups.value(0)->parent())["id"].toString()
+                ==QStringLiteral("category:surface"),
+            "S6 new group under the merged 表面 belongs to the current source A",
+            groups.isEmpty()?QString():nodeOf(groups.value(0))["id"].toString());
+        auto* groupA=groups.value(0);
+        tree->setCurrentItem(groupA);groupA->setSelected(true);
+        browser.AddLocalGroup();
+        groups=findItems(tree,[](const QJsonObject& node){
+            return node["kind"].toString()==QStringLiteral("group")&&node["isLocal"].toBool()
+                &&node["parentKey"].toString()==QStringLiteral("surface");});
+        require(groups.size()==2&&groupA->childCount()==1,
+            "S6 selected surface group accepts a nested group",QStringLiteral("groups=%1")
+                .arg(groups.size()));
+        browser.SetObjects(graphOf(sourcesB,nodes),{},moduleNodes,"root-B:1",{});
+        categories=surfaceCategories(tree);
+        require(categories.size()==1,"S6 switching the current source keeps one 表面 category",sourcesOf(categories).join('|'));
+        globalCategory=categories.value(0);
+        tree->setCurrentItem(globalCategory);globalCategory->setSelected(true);
+        browser.AddLocalGroup();
+        QTreeWidgetItem* groupB=nullptr;
+        for(auto* item:findItems(tree,[](const QJsonObject& node){
+                return node["kind"].toString()==QStringLiteral("group")&&node["isLocal"].toBool()
+                    &&node["parentKey"].toString()==QStringLiteral("surface")
+                    &&node["sourceDatasetId"].toString()==QStringLiteral("B");}))
+            groupB=item;
+        require(groupB!=nullptr,"S6 current source B also creates its own surface group",
+            QStringLiteral("source=B"));
+        require(!browser.SimulateRoiDrop(groupB,groupA),
+            "S6 cross-source group drop into another source's group is rejected",QString());
+        require(browser.SimulateRoiDrop(groupB,globalCategory),
+            "S6 dropping a group back onto the merged 表面 category is allowed",QString());
+        QCoreApplication::processEvents();
+        tree->setCurrentItem(groupB);groupB->setSelected(true);
+        const QJsonArray singleNodes{meshNode("A","0:1","1")};
+        const QJsonArray singleModules{surfaceNode("A","0:1","0:1",1)};
+        browser.SetObjects(graphOf(QJsonArray{source("A","root-A:1",true)},singleNodes),{},
+            singleModules,"root-A:1",{});
+        categories=surfaceCategories(tree);
+        require(categories.size()==1,"S6 falling back to a single source keeps one 表面 category",
+            sourcesOf(categories).join('|'));
+        auto* singleCategory=categories.value(0);
+        require(nodeOf(singleCategory)["id"].toString()==QStringLiteral("category:A:surface")
+            &&singleCategory->parent()!=nullptr
+            &&nodeOf(singleCategory->parent())["kind"].toString()==QStringLiteral("root"),
+            "S6 single-source 表面 returns under the dataset root",nodeOf(singleCategory)["id"].toString());
+        require(browser.GetSelectionContext().count==0,
+            "S6 vanished source-B selection leaves no dangling current row",
+            QStringLiteral("count=%1").arg(browser.GetSelectionContext().count));
+    }
+    std::cout<<"PASS: SurfaceSingleParent.S1-S6 merged parent, source-qualified routing and groups"<<std::endl;
+}
+
 void CheckAtomicResultRetention(TestWindow& window,QTreeWidget& tree)
 {
     class RetentionFixture final : public HostFeature {
@@ -4797,6 +5107,7 @@ int CheckUiDatasetSessions(TestWindow& window)
     try {
         CheckSceneCheckboxProjection();
         CheckSceneContextSelection();
+        CheckSurfaceSingleParent();
         Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
             && window.GetIsReady(), "UI dataset workbench is ready");
         QTemporaryDir files;
