@@ -2180,6 +2180,25 @@ void TestWindow::BuildSceneDock()
                 RefreshObjects();
                 if (auto* active = ActivePage(); active && active->GetPanel() == owner) active->Refresh();
             });
+        }else if((module=="Roi" && action=="Copy") || (module=="Crop" && action=="SaveRoi")){
+            // 目录的“复制区域/保存为区域”都会生成新 ROI 节点；通用兜底只填参数不发送。
+            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            page->SendAction(action,params,[this,page,module,action,objectId](const QString& status,const QJsonObject& result){
+                const auto message=result["message"].toString();
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()
+                         <<" roi="<<result["roi"].toString().toStdString()
+                         <<" recipe="<<result["recipe"].toString().toStdString()
+                         <<" message="<<message.toStdString()<<'\n';
+                if(m_isClosing)return;
+                if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
+                    ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);
+                    return;
+                }
+                // 新 ROI 节点立即进目录；活跃 ROI 页同步观察新对象。
+                RefreshObjects();
+                if(auto* active=ActivePage();active && active->GetPanel()==page)active->Refresh();
+            });
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
             // 只填参数不发送会让分组在下次刷新时原样回来。
@@ -3367,9 +3386,14 @@ void TestWindow::SyncNavigation()
                 const bool hasResult = wall ? state.value(QStringLiteral("hasResult")).toBool()
                     : !state.value(QStringLiteral("resultSet")).toString().isEmpty();
                 if (hasResult) {
+                    // 回页恢复图例只改 hasLegend：优先实时色带参数，表单默认值不能覆盖已生效显示。
                     QJsonObject params;
-                    try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
+                    try { params = module->getColorParameters ? module->getColorParameters() : QJsonObject{}; }
                     catch (const std::exception&) { params = QJsonObject{}; }
+                    if (params.isEmpty()) {
+                        try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
+                        catch (const std::exception&) { params = QJsonObject{}; }
+                    }
                     if (!params.isEmpty()) {
                         params[QStringLiteral("hasLegend")] = true;
                         module->SendAction(QStringLiteral("SetDisplay"), params,
@@ -3469,14 +3493,23 @@ void TestWindow::LeaveModeSession(const QString& pageId, bool changingPage)
         // 离开壁厚/孔隙页时收起该页的色标，避免其它页面的结果被残留色标遮挡。
         auto* module = GetModule(pageId == QStringLiteral("wall") ? QStringLiteral("Wall") : QStringLiteral("Gap"));
         if (!module || !module->GetActions().contains(QStringLiteral("SetDisplay"))) return;
+        // 先用实时观察刷新快照：沉默/过期状态会把“有结果”误判成无结果，色标留在页面上。
+        module->Observe();
         const auto state = module->GetObservedState();
         const bool hasResult = pageId == QStringLiteral("wall")
             ? state.value(QStringLiteral("hasResult")).toBool()
             : !state.value(QStringLiteral("resultSet")).toString().isEmpty();
         if (!hasResult) return;
+        // 实时色带参数优先：表单默认值可能落后于当前显示（范围/调色板/停靠位置），
+        // 直接回填只改 hasLegend，避免用旧参数覆盖生效中的色带。
         QJsonObject params;
-        try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
-        catch (const std::exception&) { return; }
+        try { params = module->getColorParameters ? module->getColorParameters() : QJsonObject{}; }
+        catch (const std::exception&) { params = QJsonObject{}; }
+        if (params.isEmpty()) {
+            try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
+            catch (const std::exception&) { return; }
+        }
+        if (params.isEmpty()) return;
         params[QStringLiteral("hasLegend")] = false;
         module->SendAction(QStringLiteral("SetDisplay"), params,
             [pageId](const QString& status, const QJsonObject& result) {

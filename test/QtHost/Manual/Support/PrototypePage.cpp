@@ -2714,7 +2714,28 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
             // Qt 合并本工作台配置的延迟写入。
             RoiTierSettings().setValue("roi/tier", m_values.value(field.id).toString());
         }
-        if (field.id == "roi-output-mode") m_roiOutputExplicit = true;
+        if (field.id == "roi-output-mode") {
+            m_roiOutputExplicit = true;
+            // 从“更新目标”切回“新建区域”：结束可能残留的编辑会话/目标，并复位被目标名
+            // 污染的名称草稿（Begin 会把目标名写回 SetDraft），否则确认会落进旧编辑态，
+            // 或按目标名（如 ROI_TMP）再建一个同名副本。用户显式输入的新名称不受影响。
+            if (value.toString() == QLatin1String("CreateNew")) {
+                LeaveRoiEditForModeSwitch();
+                m_roiEditTarget.clear();
+                ClearInheritedRoiEditName();
+                // 新建表单不得沿用更新目标/上次保存留下的名称：未由用户显式输入的名称
+                // 一律回到默认值，再由自动命名按当前创建模式接管（显式输入的名保留）。
+                if (!m_userEdited.contains(QStringLiteral("roi-name"))
+                    && !m_dirtyFields.contains(QStringLiteral("roi-name")))
+                    SetRoiDraftNameText(QStringLiteral("区域"));
+                AssignRoiCreationName(CurrentRoiCreationModeLabel());
+                // 已有草稿时提交走 __draftOnly，元信息取面板 SetDraft 表单；
+                // 同步干净名称，避免把更新目标名写进随后的新建提交。
+                if (m_roiDraftOpen && m_panel)
+                    m_panel->SetParameterPatch(QStringLiteral("SetDraft"),
+                        QJsonObject{{QStringLiteral("name"), RoiDraftNameText()}});
+            }
+        }
         if (field.id == "roi-shape" || field.id == "roi-tool") {
             // 记录用户取消状态：归一化期间不得自动勾回。
             const bool cleared = value.toString().isEmpty() || value.toString() == field.emptyValue;
@@ -5445,7 +5466,12 @@ void PrototypePage::SendCropSaveRoi()
                 if (status != "Succeeded") {
                     const auto message = result.value("message").toString();
                     SetStatus(message.isEmpty() ? QStringLiteral("保存 ROI 失败") : message, true);
+                    return;
                 }
+                // 成功必须给可见回执；对象目录由本次在途请求清空后的统一观察
+                // （onPendingDrained→QueueObserve→RefreshObjects）及时刷新。
+                ShowFeedback(QStringLiteral("已保存为区域"));
+                Refresh();
             });
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);

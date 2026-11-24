@@ -86,8 +86,9 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             panel->SetAdmission(id, admission.status == GapAdmissionStatus::Accepted,
                 {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
         }, TestPolicy::Compute, true);
-    // 默认色标停靠位置与壁厚页错开（壁厚 0.20），避免两页色标重叠。
-    panel->AttachAction("SetDisplay", GetJson(R"({"result":"current","isReversed":false,"hasLegend":true,"legendPosition":[0.025,0.08],"opacity":1,"palette":"Rainbow","rangeMode":"Result","range":[0,1],
+    // 默认色标停靠位置与壁厚页水平错开一个槽位（壁厚 0.025,0.20 → 孔隙 0.275,0.20）；
+    // 布局校验要求 y ∈ [0.1,0.8]，0.08 会被整条 SetDisplay 拒绝。
+    panel->AttachAction("SetDisplay", GetJson(R"({"result":"current","isReversed":false,"hasLegend":true,"legendPosition":[0.275,0.20],"opacity":1,"palette":"Rainbow","rangeMode":"Result","range":[0,1],
         "constantColor":null,"lowColor":null,"highColor":null,"belowColor":null,"aboveColor":null,
         "segments":[],"displayStyle":"Constant","opacityRange":[0.15,1]})"),
         [panel, feature](auto id, const auto& p) {
@@ -138,7 +139,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
     panel->setViewLegend=[feature](const QString& id,bool visible,int slot) {
         const auto state=feature->GetState();if(!GetDataRevisionRefValid(state.resultSet))return;
         auto d=state.display;const auto view=id.toStdString();
-        if(visible){d.hasLegend=true;if(slot>=0)d.legendPositions[id.toStdString()]={.025+.25*slot,.08};}
+        if(visible){d.hasLegend=true;if(slot>=0)d.legendPositions[id.toStdString()]={.025+.25*slot,.20};}
         auto& hidden=d.hiddenLegendViews;hidden.erase(std::remove(hidden.begin(),hidden.end(),view),hidden.end());if(!visible)hidden.push_back(view);
         GapHostRequest request;request.action=GapHostAction::SetDisplay;request.display=d;request.displayResult=state.resultSet;feature->SendRequest(request);
     };
