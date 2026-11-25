@@ -1859,6 +1859,12 @@ bool CropInternal::HostFeatureImpl::Document::SendSourcePreview()
     const PublishGuard guard(m_isPublishing);
     const auto state=SetHostDataTransition(m_host.get(), participant->requestId);
     if (state.status==HostInternal::FeatureRunStatus::Preparing || state.status==HostInternal::FeatureRunStatus::Running) return false;
+    // SetDocumentComplete 会清空 m_pendingDocumentRequest，失败后
+    // m_sourceTransition 也会释放；先固定本次请求动作与提交失败原因。
+    const bool isCloseDocument=participant->isDocument&&!participant->isCommitted
+        &&m_pendingDocumentRequest
+        &&m_documentCommands.at(m_pendingDocumentRequest).request.action==CropDocumentAction::CloseDocument;
+    const bool isResultInUse=state.commitFailure==DataCommitFailure::ResultInUse;
     if (!participant->isCommitted)
         m_bridge->SetSourceCommitFailed(std::move(participant->prepared),
             state.status==HostInternal::FeatureRunStatus::Cancelled?CropFailure::Cancelled:GetCropPreviewFailure(state.effectFailure));
@@ -1873,6 +1879,26 @@ bool CropInternal::HostFeatureImpl::Document::SendSourcePreview()
         SetBuildFailed(publication.completeState, publication.completeItem, std::move(publication.result));
     }
     m_sourceTransition.reset();
+    // 关闭文档因 ResultInUse 失败、且 primary 已脱离本文件的裁切输出（例如
+    // Data.UseData 已切回 D0）时，旧 CropShaderEffect 仍绑定在视口上并继续
+    // 裁剪 D0。CloseDocument 契约仍返回 Failed+ResultInUse 且保留 D1，但必须
+    // 立即解绑交互/着色器与已激活视图；读者释放后由重试关闭完成释放。
+    if (isCloseDocument&&isResultInUse) {
+        const auto graph=m_data->GetDataGraph();
+        const auto binding=m_data->GetDataBinding(graph,primaryVolumeBinding);
+        const auto history=m_bridge->GetHistory(0,1);
+        const bool keepsPublishedPrimary=binding&&std::any_of(history.results.begin(),history.results.end(),
+            [&](const auto& record) {
+                return record.status==CropResultStatus::Published
+                    &&binding->target==std::optional<DataRevisionRef>{record.outputRevision};
+            });
+        if (!keepsPublishedPrimary) {
+            // 此时 sourceGate 已不再 pending，ClearBindings 能实际解绑目标视口。
+            (void)m_bridge->ClearBindings();
+            if (m_host) (void)m_host->SetActiveViews({});
+            m_activeViewIds.clear();
+        }
+    }
     if (participant->isCommitted) (void)SendSceneDelta(FeatureScenePriority::Scene);
     return true;
 }

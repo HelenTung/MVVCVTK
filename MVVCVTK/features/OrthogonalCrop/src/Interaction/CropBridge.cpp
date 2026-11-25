@@ -2016,6 +2016,8 @@ void CropBridge::Impl::ClearTargets()
         if (target.service && target.effect) {
             (void)target.service->DetachRenderEffect(
                 target.effect.get());
+            // 解绑后立刻请求一帧，避免旧裁剪效果残留到视口下一次重绘。
+            (void)target.service->SetRenderNeeded();
         }
     }
     m_targets.clear();
