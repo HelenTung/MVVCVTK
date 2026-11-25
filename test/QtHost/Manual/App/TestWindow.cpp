@@ -25426,6 +25426,208 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(false, "roi-matrix-typing-page");
     }
 
+    // 14) 组合方式（替换/并入/扣除/相交）必须是创建/编辑/运算三态的真实可见控件：
+    //     首屏免滚动可达、三档常显、真实鼠标点击互斥切换，并作为草稿参数真实下发。
+    ShowPage("roi");
+    if (auto* combinePage = GetPageWidgetForTest("roi")) {
+        const auto combineStatus = [combinePage] {
+            auto* label = combinePage->findChild<QLabel*>(QStringLiteral("prototypeStatus"));
+            return label ? label->text() : QString();
+        };
+        const auto combineEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+            GetTestFeature("roi-editing"));
+        if (combineEditor && combineEditor->GetState().hasDraft) combinePage->DiscardRoiDraft(false);
+        check(wait([&] { return !combineEditor || !combineEditor->GetState().hasDraft; }, 15000),
+            "roi-selection-mode-draft-clean", combineStatus());
+        auto* combineCreate = combinePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-task-create"));
+        if (combineCreate && !combineCreate->isChecked()) combineCreate->click();
+        auto* combineBasic = combinePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-tier-basic"));
+        if (combineBasic && !combineBasic->isChecked()) combineBasic->click();
+        if (auto* top = combinePage->window()) {
+            top->raise();
+            top->activateWindow();
+            QApplication::setActiveWindow(top);
+        }
+        F1F8Pump(300);
+        const QStringList selectionModes{"Replace", "Add", "Subtract", "Intersect"};
+        const QStringList selectionLabels{QStringLiteral("替换"), QStringLiteral("并入"),
+            QStringLiteral("扣除"), QStringLiteral("相交")};
+        const auto selectionButton = [combinePage](const QString& mode) {
+            return combinePage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-selection-mode-") + mode);
+        };
+        QVector<QAbstractButton*> selectionButtons;
+        for (const auto& mode : selectionModes) selectionButtons << selectionButton(mode);
+        // 4 个按钮必须存在、可见、可用、有真实几何；默认替换选中。
+        bool selectionPresent = true;
+        QStringList selectionDetail;
+        for (int index = 0; index < selectionButtons.size(); ++index) {
+            auto* button = selectionButtons.at(index);
+            selectionPresent = selectionPresent && button != nullptr;
+            selectionDetail << QStringLiteral("%1=%2").arg(selectionModes.at(index))
+                .arg(button ? QStringLiteral("v%1/e%2/%3x%4/%5")
+                        .arg(button->isVisible() ? 1 : 0).arg(button->isEnabled() ? 1 : 0)
+                        .arg(button->width()).arg(button->height())
+                        .arg(button->property("displayLabel").toString())
+                    : QStringLiteral("null"));
+        }
+        bool buttonsVisible = selectionPresent;
+        for (auto* button : selectionButtons)
+            buttonsVisible = buttonsVisible && button && button->isVisible()
+                && button->isEnabled() && button->width() > 0 && button->height() > 0;
+        auto* replaceButton = selectionButton(QStringLiteral("Replace"));
+        check(buttonsVisible && replaceButton && replaceButton->isChecked(),
+            "roi-selection-mode-buttons-visible", selectionDetail.join(','));
+        // 首屏免滚动：先滚回页面顶部，再测 4 个按钮完整落在滚动视口内且文字未被省略，
+        // 并通过命中测试证明按钮中心无遮挡（可交互窗口用原生 widgetAt，后台 harness 用
+        // 窗口内控件栈 childAt，见下）。
+        auto* combineScroll = combinePage->findChild<QScrollArea*>();
+        auto* combineViewport = combineScroll ? combineScroll->viewport() : nullptr;
+        if (combineScroll && combineScroll->verticalScrollBar())
+            combineScroll->verticalScrollBar()->setValue(0);
+        F1F8Pump(120);
+        bool inViewport = selectionPresent && combineViewport != nullptr;
+        QStringList viewportDetail;
+        if (combineViewport) viewportDetail << QStringLiteral("viewport=%1x%2")
+            .arg(combineViewport->width()).arg(combineViewport->height());
+        for (int index = 0; index < selectionButtons.size(); ++index) {
+            auto* button = selectionButtons.at(index);
+            if (!button || !combineViewport) { inViewport = false; continue; }
+            const QRect placed(button->mapTo(combineViewport, QPoint(0, 0)), button->size());
+            const bool contained = button->width() > 0 && button->height() > 0
+                && combineViewport->rect().contains(placed);
+            const auto shown = button->property("displayLabel").toString();
+            const bool untruncated = shown == selectionLabels.at(index);
+            inViewport = inViewport && contained && untruncated;
+            viewportDetail << QStringLiteral("%1=%2,%3 %4x%5 contained=%6 text=%7")
+                .arg(selectionModes.at(index)).arg(placed.x()).arg(placed.y())
+                .arg(placed.width()).arg(placed.height()).arg(contained ? 1 : 0).arg(shown);
+        }
+        // 无遮挡：可交互窗口用原生 widgetAt 证明中心命中自身；后台桌面 harness 的窗口
+        // 按设计 WindowTransparentForInput，原生命中会跳过自身（必然 <null>，不代表被遮挡），
+        // 此时改用窗口内真实控件栈 childAt 命中证明按钮中心没有被其它控件覆盖。
+        const auto* combineWindow = combinePage->window();
+        const bool interactiveWindow = combineWindow
+            && !combineWindow->testAttribute(Qt::WA_ShowWithoutActivating)
+            && !combineWindow->windowFlags().testFlag(Qt::WindowTransparentForInput);
+        bool uncovered = selectionPresent;
+        QStringList hitDetail;
+        for (auto* button : selectionButtons) {
+            if (!button) { uncovered = false; continue; }
+            const auto center = button->mapToGlobal(button->rect().center());
+            QWidget* hit = nullptr;
+            if (interactiveWindow) {
+                hit = QApplication::widgetAt(center);
+            } else if (combineWindow) {
+                hit = combineWindow->childAt(combineWindow->mapFromGlobal(center));
+            }
+            const bool self = hit && (hit == button || button->isAncestorOf(hit));
+            uncovered = uncovered && self;
+            hitDetail << QStringLiteral("%1=%2%3").arg(button->objectName())
+                .arg(interactiveWindow ? QStringLiteral("native:") : QStringLiteral("qt:"))
+                .arg(hit ? (hit->objectName().isEmpty()
+                    ? QString::fromLatin1(hit->metaObject()->className()) : hit->objectName())
+                    : QStringLiteral("<null>"));
+        }
+        check(inViewport && uncovered, "roi-selection-mode-in-viewport",
+            viewportDetail.join(' ') + QStringLiteral(" hits=") + hitDetail.join(','));
+        // 三档切换（进阶→高级→基础）时组合方式必须始终可见可用。
+        bool tiersVisible = true;
+        QStringList tierDetail;
+        for (const auto& tier : {QStringLiteral("intermediate"), QStringLiteral("expert"),
+                 QStringLiteral("basic")}) {
+            auto* tierButton = combinePage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-tier-") + tier);
+            if (tierButton && !tierButton->isChecked()) tierButton->click();
+            F1F8Pump(200);
+            bool tierOk = tierButton && tierButton->isChecked();
+            for (auto* button : selectionButtons)
+                tierOk = tierOk && button && button->isVisible() && button->isEnabled();
+            tiersVisible = tiersVisible && tierOk;
+            tierDetail << QStringLiteral("%1=%2").arg(tier).arg(tierOk ? 1 : 0);
+        }
+        check(tiersVisible, "roi-selection-mode-tiers-visible", tierDetail.join(','));
+        // 真实鼠标点击互斥切换：并入 → 扣除 → 替换；严禁对隐藏控件调用 click()。
+        const auto mouseClickMode = [](QAbstractButton* button) {
+            if (!button || !button->isVisible() || !button->isEnabled()) return false;
+            QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            F1F8Pump(200);
+            return true;
+        };
+        const auto checkedModes = [&] {
+            QStringList checked;
+            for (const auto& mode : selectionModes) {
+                auto* button = selectionButton(mode);
+                if (button && button->isChecked()) checked << mode;
+            }
+            return checked;
+        };
+        bool switchOk = selectionPresent;
+        QStringList switchDetail;
+        for (const auto& mode : {QStringLiteral("Add"), QStringLiteral("Subtract"),
+                 QStringLiteral("Replace")}) {
+            const bool clicked = mouseClickMode(selectionButton(mode));
+            const auto checked = checkedModes();
+            const bool exclusive = clicked && checked.size() == 1 && checked.first() == mode;
+            switchOk = switchOk && exclusive;
+            switchDetail << QStringLiteral("%1=%2(%3)").arg(mode).arg(exclusive ? 1 : 0)
+                .arg(checked.join('+'));
+        }
+        check(switchOk, "roi-selection-mode-click-switch", switchDetail.join(','));
+        // 草稿真实下发：基础档点 Box 建草稿，再真实点击“并入”；
+        // 面板 SetDraft 参数与 Host 草稿选择必须同步变为 Add（失败路径会回滚，不会假通过）。
+        auto* boxButton = combinePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-mode-shape-Box"));
+        bool draftReady = false;
+        if (boxButton && boxButton->isVisible() && boxButton->isEnabled()) {
+            QTest::mouseClick(boxButton, Qt::LeftButton, Qt::NoModifier, boxButton->rect().center());
+            draftReady = wait([&] {
+                return combinePage->HasRoiDraft()
+                    && combinePage->IsPageActionEnabled(QStringLiteral("roi-save"));
+            }, 30000);
+        }
+        const bool addClicked = draftReady && mouseClickMode(selectionButton(QStringLiteral("Add")));
+        bool addApplied = false;
+        if (addClicked) {
+            addApplied = wait([&] {
+                const auto params = combinePage->GetPanel()
+                    ? combinePage->GetPanel()->GetActionParameters(QStringLiteral("SetDraft"))
+                    : QJsonObject{};
+                return combineEditor
+                    && combineEditor->GetState().selection == RoiSelectionMode::Add
+                    && params.value(QStringLiteral("selectionMode")).toString()
+                        == QStringLiteral("Add");
+            }, 15000);
+        }
+        check(draftReady && addClicked && addApplied, "roi-selection-mode-draft-add",
+            QStringLiteral("draft=%1 click=%2 apply=%3 status=%4")
+                .arg(draftReady ? 1 : 0).arg(addClicked ? 1 : 0).arg(addApplied ? 1 : 0)
+                .arg(combineStatus()));
+        // 收口：恢复替换选择并丢弃草稿，页面不得残留草稿节点。
+        mouseClickMode(replaceButton);
+        const bool replaceRestored = wait([&] {
+            const auto params = combinePage->GetPanel()
+                ? combinePage->GetPanel()->GetActionParameters(QStringLiteral("SetDraft"))
+                : QJsonObject{};
+            return (!combineEditor || combineEditor->GetState().selection == RoiSelectionMode::Replace)
+                && params.value(QStringLiteral("selectionMode")).toString()
+                    == QStringLiteral("Replace");
+        }, 15000);
+        if (combinePage->HasRoiDraft() || (combineEditor && combineEditor->GetState().hasDraft))
+            combinePage->DiscardRoiDraft(false);
+        const bool draftCleaned = wait([&] {
+            return !combinePage->HasRoiDraft()
+                && (!combineEditor || !combineEditor->GetState().hasDraft);
+        }, 15000);
+        check(replaceRestored && draftCleaned, "roi-selection-mode-draft-cleaned",
+            QStringLiteral("restore=%1 clean=%2 status=%3")
+                .arg(replaceRestored ? 1 : 0).arg(draftCleaned ? 1 : 0).arg(combineStatus()));
+    } else {
+        check(false, "roi-selection-mode-buttons-visible", QStringLiteral("roi-page-missing"));
+    }
+
     ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);
     std::cout << "REMED3H_UI_RESULT " << (pass ? "PASS" : "FAIL") << '\n';
     return pass;

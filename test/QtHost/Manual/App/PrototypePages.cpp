@@ -1068,6 +1068,14 @@ ProtoPageSpec BuildRoiSpec()
     editTargetField.trailingAction.clear();
     editTargetField.trailingConstant.clear();
     editTargetField.row = "roi-target-row";
+    // 组合方式（替换/并入/扣除/相交）是草稿提交的必填参数，恢复为可见 4 列分段；
+    // 创建/编辑/运算三态常显，默认替换。字段级 when 与原分组 when 等价。
+    auto combineField = takeField("roi-selection-mode");
+    combineField.hidden = false;
+    combineField.checkMark = true;
+    combineField.when = WhenAny("roi-task", {"create", "edit", "operation"});
+    ProtoGroup combineGroupVisible;
+    combineGroupVisible.fields << combineField;
 
     ProtoGroup tierGroupCopy, worldGroup, toolParamsGroup;
     for (const auto& group : spec.groups) {
@@ -1168,7 +1176,7 @@ ProtoPageSpec BuildRoiSpec()
         leftovers << hiddenGroup;
     }
     spec.groups.clear();
-    spec.groups << tierGroupCopy << modeGrid << creationGroup
+    spec.groups << tierGroupCopy << modeGrid << combineGroupVisible << creationGroup
                 << operationGrid << outputGroup << targetGroup << worldGroup;
     if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
     spec.groups << leftovers;
