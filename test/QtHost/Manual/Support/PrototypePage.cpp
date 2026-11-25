@@ -2530,8 +2530,8 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         }
         QStringList rows, current;
         const auto values = value.toArray();
-        // 4×4 姿态矩阵每行 4 项，3×3 方向矩阵每行 3 项。
-        const int perRow = values.size() == 16 ? 4 : 3;
+        // 4×4 姿态矩阵每行 4 项，3×3 方向矩阵每行 3 项；轮廓点对每行 2 项。
+        const int perRow = field.bindKind == QLatin1String("contour") ? 2 : (values.size() == 16 ? 4 : 3);
         for (int index = 0; index < values.size(); ++index) {
             current.append(FormatFieldNumber(values[index].toDouble(), field.isIntegerValue));
             if ((index + 1) % perRow == 0 || index + 1 == values.size()) {
@@ -2539,6 +2539,8 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
                 current.clear();
             }
         }
+        // 程序化回填不得触发 textChanged 提交，避免把显示精度写回 Host。
+        const QSignalBlocker blocker(widgets.matrix);
         widgets.matrix->setPlainText(rows.join('\n'));
         return;
     }
@@ -6966,6 +6968,11 @@ void PrototypePage::ApplyRoiDraftGeometry(const QJsonObject& geometry,const QStr
             || m_dirtyFields.contains(field.id) || m_roiRejectedFields.contains(field.id)))continue;
         auto* widgets=FindFieldWidgets(field.id);
         if(!widgets)continue;
+        // 聚焦中的多行矩阵正在被用户键入：实时回填不得改写文本与光标。
+        if (field.id != correctedField && !previous.isEmpty()
+            && widgets->matrix && !widgets->matrixState
+            && !widgets->matrix->isReadOnly() && widgets->matrix->hasFocus())
+            continue;
         if(field.id=="roi-shape"){
             SetModesValueIgnoringEnabled(field,*widgets,value);
             m_roiModeCleared.remove(field.id);
@@ -9489,10 +9496,23 @@ void PrototypePage::ReloadFromPanel(bool preserveDraft)
             const auto value = GetPath(drafts.value(bindAction), field.bindPath);
             // 面板里的空值表示尚未设置：保留原型默认值，不把输入框清空。
             if (value.isUndefined() || value.isNull()) continue;
+            // Host 草稿的轮廓是“环的数组”，页面只编辑第一环；回填前摊平为点坐标。
+            auto fieldValue = value;
+            if (m_spec.id == "roi" && field.bindKind == QLatin1String("contour")) {
+                const auto rings = value.toArray();
+                QJsonArray flat;
+                if (!rings.isEmpty())
+                    for (const auto& point : rings.at(0).toArray())
+                        for (const auto& coordinate : point.toArray()) flat.append(coordinate);
+                fieldValue = flat;
+            }
             for (auto& widgets : m_fields) {
                 if (widgets.fieldId != field.id) continue;
-                if (preserveDraft && widgets.text && !widgets.text->isReadOnly()
-                    && (widgets.text->hasFocus() || widgets.text->isModified())) continue;
+                const bool keepFocusedText = widgets.text && !widgets.text->isReadOnly()
+                    && (widgets.text->hasFocus() || widgets.text->isModified());
+                const bool keepFocusedMatrix = widgets.matrix && !widgets.matrixState
+                    && !widgets.matrix->isReadOnly() && widgets.matrix->hasFocus();
+                if (preserveDraft && (keepFocusedText || keepFocusedMatrix)) continue;
                 if (m_spec.id == "gap" && bindAction == QLatin1String("Start")
                     && (field.bindPath == QLatin1String("dataRangeRatio")
                         || field.bindPath == QLatin1String("absoluteIsoValue")
@@ -9507,8 +9527,8 @@ void PrototypePage::ReloadFromPanel(bool preserveDraft)
                     && (field.id == QLatin1String("surface-source")
                         || field.id == QLatin1String("surface-components")))
                     SetModesValueIgnoringEnabled(field, widgets, value);
-                else SetFieldValue(field, widgets, value);
-                m_values.insert(field.id, value);
+                else SetFieldValue(field, widgets, fieldValue);
+                m_values.insert(field.id, fieldValue);
                 break;
             }
         }

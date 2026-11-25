@@ -25245,6 +25245,187 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(false, "roi-update-target-page");
     }
 
+    // 13) ROI 轮廓矩阵聚焦编辑：实时回填不得改写正在键入的文本与光标，
+    //     保存后必须得到精确 4 点轮廓；草稿重载对聚焦矩阵保留草稿，
+    //     非保留重载按轮廓“每行 2 项”的规范格式刷新。
+    ShowPage("roi");
+    if (auto* roiPage = GetPageWidgetForTest("roi")) {
+        const auto statusText = [roiPage] {
+            auto* label = roiPage->findChild<QLabel*>(QStringLiteral("prototypeStatus"));
+            return label ? label->text() : QString();
+        };
+        const auto roiEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        if (roiEditor && roiEditor->GetState().hasDraft) roiPage->DiscardRoiDraft(false);
+        check(wait([&] { return !roiEditor || !roiEditor->GetState().hasDraft; }, 15000),
+            "roi-matrix-typing-draft-clean", statusText());
+        F1F8Pump(300);
+        auto* createMode = roiPage->findChild<QAbstractButton*>(QStringLiteral("roi-task-create"));
+        if (createMode && !createMode->isChecked()) createMode->click();
+        QApplication::processEvents();
+        // 上一节可能留有非法平面文本：先恢复单位平面并把平移放到数据物理中心。
+        std::array<double, 3> center{0.0, 0.0, 0.0};
+        const auto session = GetSession();
+        const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (input) {
+            for (int row = 0; row < 3; ++row) {
+                double value = input->origin[row];
+                for (int axis = 0; axis < 3; ++axis)
+                    value += input->direction[row * 3 + axis] * input->spacing[axis]
+                        * (static_cast<double>(input->dims[axis]) - 1.0) * 0.5;
+                center[row] = value;
+            }
+        }
+        const bool planeReset = roiPage->SetFieldText(QStringLiteral("roi-plane-to-source"),
+            QStringLiteral("1 0 0 %1\n0 1 0 %2\n0 0 1 %3\n0 0 0 1")
+                .arg(center[0], 0, 'g', 17).arg(center[1], 0, 'g', 17).arg(center[2], 0, 'g', 17));
+        check(planeReset, "roi-matrix-typing-plane-reset");
+        for (int index = 0; index < 2; ++index) {
+            if (auto* depth = roiPage->findChild<QLineEdit*>(
+                    QStringLiteral("roi-depth-%1").arg(index)))
+                depth->setText(index == 0 ? QStringLiteral("-2") : QStringLiteral("2"));
+        }
+        auto* contourMode = roiPage->findChild<QAbstractButton*>(QStringLiteral("roi-mode-shape-Contour"));
+        check(contourMode != nullptr, "roi-matrix-typing-mode");
+        if (contourMode) {
+            const auto openDraft = [&] {
+                contourMode->click();
+                return wait([&] {
+                    return roiPage->HasRoiDraft() && roiPage->IsPageActionEnabled(QStringLiteral("roi-save"));
+                }, 30000);
+            };
+            const bool draftReady = openDraft();
+            check(draftReady, "roi-matrix-typing-draft", statusText());
+            auto* contourEdit = roiPage->findChild<QPlainTextEdit*>(QStringLiteral("roi-contour"));
+            check(contourEdit != nullptr, "roi-matrix-typing-editor");
+            auto focusContour = [&] {
+                if (!contourEdit) return;
+                // 后台桌面没有前台激活，需同时设置 Qt 活动窗口，hasFocus 才成立。
+                for (int attempt = 0; attempt < 20; ++attempt) {
+                    if (auto* top = roiPage->window()) {
+                        top->raise();
+                        top->activateWindow();
+                        QApplication::setActiveWindow(top);
+                    }
+                    contourEdit->setFocus(Qt::MouseFocusReason);
+                    if (contourEdit->hasFocus()) return;
+                    F1F8Pump(100);
+                }
+            };
+            if (contourEdit) focusContour();
+            const bool focused = contourEdit && contourEdit->hasFocus();
+            check(focused, "roi-contour-typing-has-focus",
+                QStringLiteral("active=%1 focusWidget=%2 visible=%3")
+                    .arg(contourEdit && contourEdit->window()->isActiveWindow() ? 1 : 0)
+                    .arg(QApplication::focusWidget()
+                        ? QApplication::focusWidget()->objectName() : QStringLiteral("<none>"))
+                    .arg(contourEdit && contourEdit->isVisible() ? 1 : 0));
+            if (draftReady && contourEdit && focused) {
+                const auto typeChunk = [contourEdit](const QString& chunk) {
+                    const auto lines = chunk.split(QLatin1Char('\n'));
+                    for (int index = 0; index < lines.size(); ++index) {
+                        if (index > 0) QTest::keyClick(contourEdit, Qt::Key_Return);
+                        if (!lines.at(index).isEmpty()) QTest::keyClicks(contourEdit, lines.at(index));
+                    }
+                    F1F8Pump(80);
+                };
+                contourEdit->selectAll();
+                QTest::keyClick(contourEdit, Qt::Key_Delete);
+                F1F8Pump(80);
+                typeChunk(QStringLiteral("-6.0 -4.0"));
+                typeChunk(QStringLiteral("\n6.0 -4.0"));
+                typeChunk(QStringLiteral("\n6.0 4"));
+                typeChunk(QStringLiteral(".0"));
+                typeChunk(QStringLiteral("\n-6.0 4.0"));
+                const QString typedText = QStringLiteral("-6.0 -4.0\n6.0 -4.0\n6.0 4.0\n-6.0 4.0");
+                check(contourEdit->toPlainText() == typedText, "roi-contour-typing-preserves-text",
+                    contourEdit->toPlainText());
+                check(contourEdit->textCursor().position()
+                        == contourEdit->document()->characterCount() - 1,
+                    "roi-contour-typing-caret-at-end",
+                    QStringLiteral("position=%1 characters=%2")
+                        .arg(contourEdit->textCursor().position())
+                        .arg(contourEdit->document()->characterCount()));
+                QSet<QString> refsBefore;
+                if (const auto currentSession = GetSession())
+                    for (const auto& roi : currentSession->GetRoiDescriptors(true))
+                        refsBefore.insert(GetRefText(roi.revision));
+                roiPage->SaveRoiDraft();
+                std::optional<RoiDescriptor> saved;
+                const bool savedOk = wait([&] {
+                    if (!GetSession()) return false;
+                    for (const auto& roi : GetSession()->GetRoiDescriptors(true))
+                        if (!refsBefore.contains(GetRefText(roi.revision))) { saved = roi; return true; }
+                    return false;
+                }, 30000);
+                bool exact4 = false;
+                if (savedOk && saved && saved->definition.nodes.size() == 1
+                    && saved->definition.nodes.front().kind == RoiNodeKind::Primitive) {
+                    const auto& primitive = saved->definition.nodes.front().primitive;
+                    exact4 = primitive.shape == RoiShape::Contour && primitive.contours.size() == 1
+                        && primitive.contours.front().size() == 4;
+                    const std::array<std::array<double, 2>, 4> expected{{
+                        {-6.0, -4.0}, {6.0, -4.0}, {6.0, 4.0}, {-6.0, 4.0}}};
+                    for (int index = 0; exact4 && index < 4; ++index)
+                        exact4 = std::abs(primitive.contours.front()[index][0] - expected[index][0]) < 1e-9
+                            && std::abs(primitive.contours.front()[index][1] - expected[index][1]) < 1e-9;
+                }
+                check(savedOk && exact4 && !statusText().contains(QStringLiteral("数组长度")),
+                    "roi-contour-typing-saved-4pts",
+                    QStringLiteral("saved=%1 status=%2").arg(savedOk ? 1 : 0).arg(statusText()));
+                check(wait([&] {
+                        return !roiPage->HasRoiDraft()
+                            && (!roiEditor || !roiEditor->GetState().hasDraft);
+                    }, 15000),
+                    "roi-contour-typing-draft-cleared", statusText());
+            }
+            // 重载对比：新草稿聚焦自定义环；保留式重载不得改写，非保留重载按 2 项/行刷新。
+            const bool secondReady = contourEdit ? openDraft() : false;
+            check(secondReady, "roi-matrix-reload-draft", statusText());
+            if (secondReady && contourEdit) {
+                focusContour();
+                const QString customText = QStringLiteral("-5 -5\n5 -5\n5 5\n-5 5");
+                const bool customSet = roiPage->SetFieldText(QStringLiteral("roi-contour"), customText);
+                focusContour();
+                const bool focusedBeforeReload = contourEdit->hasFocus();
+                roiPage->ReloadFromPanel(true);
+                F1F8Pump(120);
+                check(customSet && focusedBeforeReload && contourEdit->toPlainText() == customText,
+                    "roi-matrix-reload-preserves-focused",
+                    QStringLiteral("set=%1 focus=%2 text=%3").arg(customSet ? 1 : 0)
+                        .arg(focusedBeforeReload ? 1 : 0).arg(contourEdit->toPlainText()));
+                roiPage->ReloadFromPanel(false);
+                F1F8Pump(120);
+                const auto reloaded = contourEdit->toPlainText();
+                const QString expectedReload = QStringLiteral(
+                    "-5.00000 -5.00000\n5.00000 -5.00000\n5.00000 5.00000\n-5.00000 5.00000");
+                bool perRow2 = true;
+                const auto lines = reloaded.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                perRow2 = lines.size() == 4;
+                for (const auto& line : lines) {
+                    const auto tokens = line.split(QRegularExpression(QStringLiteral("\\s+")),
+                        Qt::SkipEmptyParts);
+                    bool numeric = tokens.size() == 2;
+                    for (const auto& token : tokens) {
+                        bool ok = false;
+                        token.toDouble(&ok);
+                        numeric = numeric && ok;
+                    }
+                    perRow2 = perRow2 && numeric;
+                }
+                check(perRow2 && reloaded != customText && reloaded == expectedReload,
+                    "roi-matrix-reload-unpreserve-syncs-perrow2", reloaded);
+                roiPage->DiscardRoiDraft(false);
+                check(wait([&] {
+                        return !roiPage->HasRoiDraft()
+                            && (!roiEditor || !roiEditor->GetState().hasDraft);
+                    }, 15000),
+                    "roi-matrix-reload-draft-discarded", statusText());
+            }
+        }
+    } else {
+        check(false, "roi-matrix-typing-page");
+    }
+
     ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);
     std::cout << "REMED3H_UI_RESULT " << (pass ? "PASS" : "FAIL") << '\n';
     return pass;
