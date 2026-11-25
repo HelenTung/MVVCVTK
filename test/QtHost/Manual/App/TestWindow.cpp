@@ -24871,6 +24871,184 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         }
     }
 
+    // 9) ROI Contour 表单保存契约：深度与平面矩阵必须真实写入发布定义。
+    //    走真实页面入口（模式按钮 → StartRoiShapeDraft → SaveRoiDraft），
+    //    同时检查 Host 草稿与正式 ROI，不绕过页面/模块协议。
+    ShowPage("roi");
+    if (auto* roiPage = GetPageWidgetForTest("roi")) {
+        const auto centerValue = [&] {
+            std::array<double, 3> center{0.0, 0.0, 0.0};
+            const auto session = GetSession();
+            const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+            if (!input) return center;
+            for (int row = 0; row < 3; ++row) {
+                double value = input->origin[row];
+                for (int axis = 0; axis < 3; ++axis)
+                    value += input->direction[row * 3 + axis] * input->spacing[axis]
+                        * (static_cast<double>(input->dims[axis]) - 1.0) * 0.5;
+                center[row] = value;
+            }
+            return center;
+        }();
+        const auto closeTo = [](double a, double b, double tolerance = 1e-6) {
+            return std::abs(a - b) <= tolerance;
+        };
+        const auto setDepth = [&](double low, double high) {
+            bool ok = true;
+            const double values[2]{low, high};
+            for (int index = 0; index < 2; ++index) {
+                auto* edit = roiPage->findChild<QLineEdit*>(QStringLiteral("roi-depth-%1").arg(index));
+                if (!edit) { ok = false; continue; }
+                edit->setText(QString::number(values[index], 'g', 17));
+            }
+            return ok;
+        };
+        const auto matchesContour = [&](const RoiPrimitive& primitive,
+                const std::array<double, 3>& origin, double low, double high,
+                bool fullMatrix, const QJsonArray& matrix) {
+            if (primitive.shape != RoiShape::Contour) return false;
+            if (!closeTo(primitive.depth[0], low) || !closeTo(primitive.depth[1], high)) return false;
+            if (fullMatrix) {
+                for (int index = 0; index < 16; ++index)
+                    if (!closeTo(primitive.localToSource[index], matrix.at(index).toDouble())) return false;
+                return true;
+            }
+            return closeTo(primitive.localToSource[3], origin[0])
+                && closeTo(primitive.localToSource[7], origin[1])
+                && closeTo(primitive.localToSource[11], origin[2]);
+        };
+        const auto statusText = [&] {
+            auto* label = roiPage->findChild<QLabel*>(QStringLiteral("prototypeStatus"));
+            return label ? label->text() : QString();
+        };
+        const auto refsNow = [&] {
+            QSet<QString> refs;
+            if (const auto session = GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true))
+                    refs.insert(GetRefText(roi.revision));
+            return refs;
+        };
+        auto* createMode = roiPage->findChild<QAbstractButton*>(QStringLiteral("roi-task-create"));
+        if (createMode && !createMode->isChecked()) createMode->click();
+        auto* replaceMode = roiPage->findChild<QAbstractButton*>(QStringLiteral("roi-selection-mode-Replace"));
+        if (replaceMode && !replaceMode->isChecked()) replaceMode->click();
+        QApplication::processEvents(QEventLoop::AllEvents, 20);
+        auto* contourMode = roiPage->findChild<QAbstractButton*>(QStringLiteral("roi-mode-shape-Contour"));
+        check(contourMode != nullptr, "roi-contour-mode-button");
+        if (contourMode) {
+            // A) 未编辑单位阵：草稿平面自动平移到物理中心；深度 -2..2 必须保留。
+            check(setDepth(-2.0, 2.0), "roi-contour-default-depth-input");
+            const auto beforeA = refsNow();
+            contourMode->click();
+            const bool draftA = wait([&] {
+                return roiPage->HasRoiDraft() && roiPage->IsPageActionEnabled("roi-save");
+            }, 30000);
+            check(draftA, "roi-contour-default-draft", statusText());
+            auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+            if (draftA && editor) {
+                const auto state = editor->GetState();
+                check(state.hasDraft && state.tool
+                        && matchesContour(*state.tool, centerValue, -2.0, 2.0, false, {}),
+                    "roi-contour-default-draft-geometry",
+                    QStringLiteral("shape=%1 origin=%2,%3,%4 depth=%5,%6")
+                        .arg(state.tool ? static_cast<int>(state.tool->shape) : -1)
+                        .arg(state.tool ? state.tool->localToSource[3] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->localToSource[7] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->localToSource[11] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->depth[0] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->depth[1] : 0.0, 0, 'g', 8));
+                roiPage->SaveRoiDraft();
+                std::optional<RoiDescriptor> savedA;
+                const bool okA = wait([&] {
+                    if (!GetSession()) return false;
+                    for (const auto& roi : GetSession()->GetRoiDescriptors(true))
+                        if (!beforeA.contains(GetRefText(roi.revision))) { savedA = roi; return true; }
+                    return false;
+                }, 30000);
+                check(okA && savedA && savedA->definition.nodes.size() == 1
+                        && savedA->definition.nodes.front().kind == RoiNodeKind::Primitive
+                        && matchesContour(savedA->definition.nodes.front().primitive,
+                            centerValue, -2.0, 2.0, false, {}),
+                    "roi-contour-default-saved-geometry", statusText());
+            } else {
+                check(false, "roi-contour-default-editor");
+            }
+            check(wait([&] { return !roiPage->HasRoiDraft(); }, 15000),
+                "roi-contour-default-draft-cleared", statusText());
+            if (roiPage->HasRoiDraft()) roiPage->DiscardRoiDraft(false);
+            F1F8Pump(400);
+            // B) 用户编辑的有效 planeToSource 必须原样保留（不被中心/原点覆写）。
+            const QJsonArray customPlane{
+                1.0, 0.0, 0.0, centerValue[0] + 0.5,
+                0.0, 1.0, 0.0, centerValue[1] - 0.5,
+                0.0, 0.0, 1.0, centerValue[2] + 0.5,
+                0.0, 0.0, 0.0, 1.0};
+            QStringList rows;
+            for (int row = 0; row < 4; ++row) {
+                QStringList values;
+                for (int column = 0; column < 4; ++column)
+                    values << QString::number(customPlane.at(row * 4 + column).toDouble(), 'g', 17);
+                rows << values.join(QLatin1Char(' '));
+            }
+            check(roiPage->SetFieldText(QStringLiteral("roi-plane-to-source"),
+                    rows.join(QLatin1Char('\n'))), "roi-contour-custom-plane-input");
+            check(setDepth(-1.5, 2.5), "roi-contour-custom-depth-input");
+            const auto beforeB = refsNow();
+            contourMode->click();
+            const bool draftB = wait([&] {
+                return roiPage->HasRoiDraft() && roiPage->IsPageActionEnabled("roi-save");
+            }, 30000);
+            check(draftB, "roi-contour-custom-draft", statusText());
+            if (draftB && editor) {
+                const auto state = editor->GetState();
+                check(state.hasDraft && state.tool
+                        && matchesContour(*state.tool, centerValue, -1.5, 2.5, true, customPlane),
+                    "roi-contour-custom-draft-geometry",
+                    QStringLiteral("origin=%1,%2,%3 depth=%4,%5")
+                        .arg(state.tool ? state.tool->localToSource[3] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->localToSource[7] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->localToSource[11] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->depth[0] : 0.0, 0, 'g', 8)
+                        .arg(state.tool ? state.tool->depth[1] : 0.0, 0, 'g', 8));
+                roiPage->SaveRoiDraft();
+                std::optional<RoiDescriptor> savedB;
+                const bool okB = wait([&] {
+                    if (!GetSession()) return false;
+                    for (const auto& roi : GetSession()->GetRoiDescriptors(true))
+                        if (!beforeB.contains(GetRefText(roi.revision))) { savedB = roi; return true; }
+                    return false;
+                }, 30000);
+                check(okB && savedB && savedB->definition.nodes.size() == 1
+                        && savedB->definition.nodes.front().kind == RoiNodeKind::Primitive
+                        && matchesContour(savedB->definition.nodes.front().primitive,
+                            centerValue, -1.5, 2.5, true, customPlane),
+                    "roi-contour-custom-saved-geometry", statusText());
+            } else {
+                check(false, "roi-contour-custom-editor");
+            }
+            // B 的 Commit 回调清理页面草稿标志可能晚于 ROI 发布；等页面完全空闲，
+            // 否则紧接着的形状按钮点击会被 m_roiDraftOpen/m_roiToolDraft 早退吞掉。
+            check(wait([&] { return !roiPage->HasRoiDraft(); }, 15000),
+                "roi-contour-custom-draft-cleared", statusText());
+            if (roiPage->HasRoiDraft()) roiPage->DiscardRoiDraft(false);
+            F1F8Pump(400);
+            // C) 非法平面矩阵文本必须拒绝，不得静默回退到中心或旧矩阵。
+            check(roiPage->SetFieldText(QStringLiteral("roi-plane-to-source"),
+                    QStringLiteral("1 0 0 0\n0 1 0 0\n0 0 0 0\n0 0 0 1")),
+                "roi-contour-invalid-plane-input");
+            const auto beforeC = refsNow();
+            contourMode->click();
+            F1F8Pump(800);
+            const bool noNewC = refsNow() == beforeC;
+            const bool noDraftC = editor && !editor->GetState().hasDraft;
+            check(noNewC && noDraftC && statusText().contains(QStringLiteral("矩阵")),
+                "roi-contour-invalid-plane-rejected",
+                QStringLiteral("status=%1").arg(statusText()));
+        }
+    } else {
+        check(false, "roi-contour-page");
+    }
+
     ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);
     std::cout << "REMED3H_UI_RESULT " << (pass ? "PASS" : "FAIL") << '\n';
     return pass;

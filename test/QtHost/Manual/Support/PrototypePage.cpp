@@ -1939,6 +1939,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     // 输入时只更新该项的完整精度；非法值保留上一有效值，红框由校验函数标记。
                     connect(cell, &QLineEdit::textEdited, this, [this, field, state, index](const QString& text) {
                         double value = 0.0;
+                        m_userEdited.insert(field.id);
                         if (ToNumber(text, value) && index < state->values.size())
                             state->values[index] = value;
                         UpdateMatrixSummary(state);
@@ -6544,8 +6545,59 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                              <<" sourceToView="<<QString::fromUtf8(QJsonDocument(sourceToView).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
                 }
             } else {
-                params["planeToSource"] = planeMatrix(1.0, 1.0, {0.0, 0.0, 0.0});
-                params["depthMM"] = depth;
+                // Contour 实际消费平面矩阵与深度：用户编辑的矩阵逐值校验后保留；
+                // 未编辑时一律按当前数据物理中心重建，避免上一形状/上一草稿/切数据残留。
+                // 基准基向量与 StartRoiShapeDraft 的 Contour 默认保持一致（同一 u/v 基）。
+                const bool planeEdited = m_userEdited.contains(QStringLiteral("roi-plane-to-source"));
+                if (planeEdited) {
+                    QVector<double> planeValues;
+                    bool hasEditor = false;
+                    QString matrixMessage;
+                    for (const auto& widgets : m_fields) {
+                        if (widgets.fieldId != QLatin1String("roi-plane-to-source")) continue;
+                        hasEditor = true;
+                        if (widgets.matrix)
+                            planeValues = ParseMatrixValues(widgets.matrix->toPlainText());
+                        if (widgets.matrixState && !widgets.matrixState->lastValid)
+                            matrixMessage = widgets.matrixState->lastMessage;
+                        break;
+                    }
+                    if (!hasEditor)
+                        for (const auto& element : params.value("planeToSource").toArray())
+                            if (element.isDouble()) planeValues.append(element.toDouble());
+                    const auto validation = CheckAffineMatrix(planeValues);
+                    if (!validation.valid || !matrixMessage.isEmpty()) {
+                        const auto message = matrixMessage.isEmpty() ? validation.message : matrixMessage;
+                        SetStatus(message.isEmpty() ? QStringLiteral("平面到源矩阵无效。") : message, true);
+                        m_collectInvalid = true;
+                    } else {
+                        QJsonArray planeArray;
+                        for (const double value : planeValues) planeArray.append(value);
+                        params["planeToSource"] = planeArray;
+                    }
+                } else {
+                    std::array<double,3> centerValue{0.0, 0.0, 0.0};
+                    if (descriptor) {
+                        const auto center = RoiDataCenter(*descriptor);
+                        for (int axis = 0; axis < 3; ++axis)
+                            centerValue[axis] = center.at(axis).toDouble();
+                    }
+                    params["planeToSource"] = planeMatrix(1.0, 1.0, centerValue);
+                }
+                // 有效的非默认深度区间原样保留；仅缺失、非有限或 low>=high 时回退。
+                const auto depthArray = params.value("depthMM").toArray();
+                bool depthValid = depthArray.size() == 2;
+                double depthLow = 0.0, depthHigh = 0.0;
+                for (int index = 0; depthValid && index < 2; ++index) {
+                    const auto element = depthArray.at(index);
+                    if (!element.isDouble() || !std::isfinite(element.toDouble())) {
+                        depthValid = false;
+                        break;
+                    }
+                    (index == 0 ? depthLow : depthHigh) = element.toDouble();
+                }
+                depthValid = depthValid && depthLow < depthHigh;
+                params["depthMM"] = depthValid ? depthArray : depth;
             }
         } else if (shape == "Brush") {
             params["planeToSource"] = planeMatrix(1.0, 1.0, center);
@@ -6599,8 +6651,8 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                 m_collectInvalid = true;
             }
         }
-        // 圆角矩形实际消费用户编辑的 planeToSource；此时才把矩阵校验并入提交判定。
-        // EllipticCylinder/Contour/Brush 由下面的页内推导覆盖矩阵，不能用残留矩阵拦住请求。
+        // 圆角矩形与轮廓实际消费 planeToSource；两者都纳入仿射/可逆矩阵校验。
+        // EllipticCylinder/Brush 仍由下面的页内推导覆盖矩阵，不能用残留矩阵拦住请求。
         if (shape == "RoundedRectangle") {
             bool valid = true;
             QString message;
@@ -7138,11 +7190,15 @@ void PrototypePage::StartRoiShapeDraft()
             for(const auto& p:{QJsonArray{-halfWidth,-halfWidth},QJsonArray{halfWidth,-halfWidth},
                               QJsonArray{halfWidth,halfWidth},QJsonArray{-halfWidth,halfWidth}})ring.append(p);
             params["contours"]=QJsonArray{QJsonValue(ring)};
-            if(shape=="Contour"){
+            if(shape=="Contour" && !m_userEdited.contains(QStringLiteral("roi-plane-to-source"))){
+                // 未编辑的默认平面由 Collect 平移到数据中心；用户明确编辑的有效矩阵
+                // 不得在这一步被中心平移覆盖。
                 auto plane=params.value("planeToSource").toArray();
-                const auto center=RoiDataCenter(*input);
-                for(int r=0;r<3;++r)plane[4*r+3]=center.at(r);
-                params["planeToSource"]=plane;
+                if(plane.size()==16){
+                    const auto center=RoiDataCenter(*input);
+                    for(int r=0;r<3;++r)plane[4*r+3]=center.at(r);
+                    params["planeToSource"]=plane;
+                }
             }
         }
     }
