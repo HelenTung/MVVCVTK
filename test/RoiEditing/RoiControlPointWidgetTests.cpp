@@ -5,10 +5,13 @@
 #include <vtkCommand.h>
 #include <vtkHandleRepresentation.h>
 #include <vtkHandleWidget.h>
+#include <vtkImageData.h>
+#include <vtkNew.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSmartPointer.h>
+#include <vtkWindowToImageFilter.h>
 
 #include <algorithm>
 #include <array>
@@ -189,6 +192,70 @@ int GetRoiControlPointWidgetFailures()
     }
     window->Render();
     check(renderer->GetActors()->GetNumberOfItems()==beforeCleanup,"destroyed widget removes its handle actors");
+
+    // 样式回归（纯追加）：3D 控制点为紧凑加粗点，核心约 6 px、深炭灰描边
+    // 约 8 px，激活态核心约 8 px；禁用/销毁后 halo+point 的 actor 零残留。
+    // 屏幕像素取景：平行投影 200 px / 20 世界单位 = 10 px/world，单手柄放在原点。
+    {
+        const auto capture=[&]{
+            vtkNew<vtkWindowToImageFilter> filter;
+            filter->SetInput(window);
+            filter->SetInputBufferTypeToRGBA();
+            filter->ReadFrontBufferOff();
+            filter->Update();
+            auto* image=filter->GetOutput();
+            int dims[3]{};
+            image->GetDimensions(dims);
+            const int width=dims[0],height=dims[1];
+            std::vector<unsigned char> pixels(static_cast<std::size_t>(width)*height*4,0);
+            std::copy_n(static_cast<const unsigned char*>(image->GetScalarPointer()),pixels.size(),pixels.begin());
+            return std::make_pair(std::move(pixels),std::make_pair(width,height));
+        };
+        // 描边（0.10/0.12/0.16）RGB 合计 98，与黑色/0.2 灰背景都可区分；
+        // 核心点无光照平色合计 ≥ 500。按亮度区间量取最大屏幕跨度。
+        const auto extent=[&](const std::vector<unsigned char>& pixels,int width,int height,int minimum,int maximum){
+            int minX=width,minY=height,maxX=-1,maxY=-1;
+            for(int y=0;y<height;++y)for(int x=0;x<width;++x){
+                const auto at=(static_cast<std::size_t>(y)*width+x)*4;
+                const int sum=int(pixels[at])+int(pixels[at+1])+int(pixels[at+2]);
+                if(sum<minimum || sum>maximum)continue;
+                minX=std::min(minX,x);maxX=std::max(maxX,x);
+                minY=std::min(minY,y);maxY=std::max(maxY,y);
+            }
+            return maxX<0?0:std::max(maxX-minX+1,maxY-minY+1);
+        };
+        const int styleBase=renderer->GetActors()->GetNumberOfItems();
+        {
+            RoiControlPointWidget styled;
+            styled.SetContext(interactor,renderer);
+            check(styled.SetGeometry(std::vector<Point>{{0,0,0}},identity),"styled geometry accepted");
+            check(styled.SetEnabled(true)&&styled.GetEnabled(),"styled widget enabled");
+            window->Render();
+            check(renderer->GetActors()->GetNumberOfItems()>=styleBase+2,"styled widget registers halo and core actors");
+            auto shot=capture();
+            const int core=extent(shot.first,shot.second.first,shot.second.second,251,100000);
+            const int halo=extent(shot.first,shot.second.first,shot.second.second,30,140);
+            check(core>=4&&core<=7,"inactive 3D handle core renders about 6 px");
+            check(halo>=core+1,"halo point extends beyond the core point");
+            auto* styledHandle=styled.GetHandle(0);
+            check(styledHandle!=nullptr,"styled handle is addressable");
+            if(styledHandle) {
+                styledHandle->InvokeEvent(vtkCommand::StartInteractionEvent);
+                window->Render();
+                auto activeShot=capture();
+                const int activeCore=extent(activeShot.first,activeShot.second.first,activeShot.second.second,251,100000);
+                check(activeCore>=6&&activeCore<=9,"active 3D handle grows to about 8 px");
+                check(activeCore>=core+1,"active handle is visibly larger than inactive");
+                styledHandle->InvokeEvent(vtkCommand::EndInteractionEvent);
+                window->Render();
+            }
+            styled.SetEnabled(false);
+            window->Render();
+            check(renderer->GetActors()->GetNumberOfItems()==styleBase,"disabled styled widget releases halo and core actors");
+        }
+        window->Render();
+        check(renderer->GetActors()->GetNumberOfItems()==styleBase,"destroyed styled widget leaves no actors");
+    }
     (void)interactor;
     (void)baselineActors;
     return failures;

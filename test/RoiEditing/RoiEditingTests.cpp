@@ -2776,7 +2776,7 @@ void TestControlPointEditing()
             actors->InitTraversal();
             auto* actor = vtkActor::SafeDownCast(actors->GetNextProp());
             auto* mesh = actor && actor->GetMapper() ? vtkPolyData::SafeDownCast(actor->GetMapper()->GetInput()) : nullptr;
-            movedHandleVisible = actor && actor->GetVisibility() && mesh && mesh->GetNumberOfPolys() > 0;
+            movedHandleVisible = actor && actor->GetVisibility() && mesh && mesh->GetNumberOfVerts() > 0;
             if (movedHandleVisible) break;
         }
         Require(movedHandleVisible, "the held 3D handle must remain visible at the edited radius");

@@ -7,6 +7,7 @@
 #include "FeatureSupport/WidgetBindings.h"
 
 #include <vtkCallbackCommand.h>
+#include <vtkCellArray.h>
 #include <vtkCommand.h>
 #include <vtkHandleRepresentation.h>
 #include <vtkHandleWidget.h>
@@ -14,9 +15,10 @@
 #include <vtkNew.h>
 #include <vtkObjectFactory.h>
 #include <vtkPointHandleRepresentation3D.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkPropCollection.h>
-#include <vtkSphereSource.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindowInteractor.h>
@@ -36,46 +38,81 @@ public:
 
     int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
 
+    // ApplyStyle() 同步：激活/拖拽态放大并切换到 active 配色。
+    void SetActiveVisual(bool value)
+    {
+        if (m_activeVisual == value) return;
+        m_activeVisual = value;
+        Modified();
+    }
+
     int RenderOverlay(vtkViewport* viewport) override
     {
         if (!GetVisibility() || !GetRenderer()) return 0;
         BuildRepresentation();
         double center[3]{};
         GetWorldPosition(center);
-        m_sphereActor->SetPosition(center);
-        m_sphereActor->SetScale(SizeHandlesInPixels(RoiHandleStyle::size / GetHandleSize(), center));
-        m_sphereActor->SetProperty(Actor->GetProperty());
+        const float pointSize = m_activeVisual ? RoiHandleStyle::activePointSize3D
+                                               : RoiHandleStyle::pointSize3D;
+        const float haloSize = m_activeVisual ? RoiHandleStyle::activePointHaloSize3D
+                                              : RoiHandleStyle::pointHaloSize3D;
+        const auto& colour = m_activeVisual ? RoiHandleStyle::active : RoiHandleStyle::normal;
+        RoiHandleStyle::ApplyPointMaterial(m_pointActor->GetProperty(), pointSize, colour);
+        m_haloActor->GetProperty()->SetPointSize(haloSize);
+        m_pointActor->SetPosition(center);
+        m_haloActor->SetPosition(center);
         return RoiHandleStyle::RenderOnTop(viewport, [&] {
-            return m_sphereActor->RenderOpaqueGeometry(viewport);
+            // 先暗边后核心：覆盖阶段深度关闭，按绘制顺序覆盖出细轮廓。
+            int rendered = m_haloActor->RenderOpaqueGeometry(viewport);
+            rendered += m_pointActor->RenderOpaqueGeometry(viewport);
+            return rendered;
         });
     }
 
     void GetActors(vtkPropCollection* actors) override
     {
-        if (actors) actors->AddItem(m_sphereActor);
+        if (!actors) return;
+        actors->AddItem(m_haloActor);
+        actors->AddItem(m_pointActor);
     }
 
     void ReleaseGraphicsResources(vtkWindow* window) override
     {
-        m_sphereActor->ReleaseGraphicsResources(window);
+        m_haloActor->ReleaseGraphicsResources(window);
+        m_pointActor->ReleaseGraphicsResources(window);
         Superclass::ReleaseGraphicsResources(window);
     }
 
 protected:
     RoiSphereHandleRepresentation()
     {
-        m_sphere->SetRadius(1.0);
-        m_sphere->SetThetaResolution(16);
-        m_sphere->SetPhiResolution(12);
-        m_sphereMapper->SetInputConnection(m_sphere->GetOutputPort());
-        m_sphereActor->SetMapper(m_sphereMapper);
-        m_sphereActor->PickableOff();
+        // 屏幕空间加粗点：单个原点顶点，actor 平移即控制点位置，零球体网格。
+        vtkNew<vtkPoints> points;
+        points->InsertNextPoint(0., 0., 0.);
+        vtkNew<vtkCellArray> verts;
+        verts->InsertNextCell(1);
+        verts->InsertCellPoint(0);
+        m_marker->SetPoints(points);
+        m_marker->SetVerts(verts);
+        m_pointMapper->SetInputData(m_marker);
+        m_pointActor->SetMapper(m_pointMapper);
+        m_pointActor->PickableOff();
+        RoiHandleStyle::ApplyPointMaterial(m_pointActor->GetProperty(),
+            RoiHandleStyle::pointSize3D, RoiHandleStyle::normal);
+        m_haloMapper->SetInputData(m_marker);
+        m_haloActor->SetMapper(m_haloMapper);
+        m_haloActor->PickableOff();
+        RoiHandleStyle::ApplyPointMaterial(m_haloActor->GetProperty(),
+            RoiHandleStyle::pointHaloSize3D, RoiHandleStyle::halo);
     }
 
 private:
-    vtkNew<vtkSphereSource> m_sphere;
-    vtkNew<vtkPolyDataMapper> m_sphereMapper;
-    vtkNew<vtkActor> m_sphereActor;
+    vtkNew<vtkPolyData> m_marker;
+    vtkNew<vtkPolyDataMapper> m_pointMapper;
+    vtkNew<vtkActor> m_pointActor;
+    vtkNew<vtkPolyDataMapper> m_haloMapper;
+    vtkNew<vtkActor> m_haloActor;
+    bool m_activeVisual = false;
 };
 vtkStandardNewMacro(RoiSphereHandleRepresentation);
 
@@ -288,12 +325,10 @@ public:
             handle->representation->AllOff();
             handle->representation->TranslationModeOn();
             handle->representation->SetHandleSize(7);
-            auto* normal = handle->representation->GetProperty();
-            auto* selected = handle->representation->GetSelectedProperty();
-            normal->SetColor(RoiHandleStyle::normal[0], RoiHandleStyle::normal[1], RoiHandleStyle::normal[2]);
-            selected->SetColor(RoiHandleStyle::active[0], RoiHandleStyle::active[1], RoiHandleStyle::active[2]);
-            normal->BackfaceCullingOn();
-            selected->BackfaceCullingOn();
+            RoiHandleStyle::ApplyPointMaterial(handle->representation->GetProperty(),
+                RoiHandleStyle::pointSize3D, RoiHandleStyle::normal);
+            RoiHandleStyle::ApplyPointMaterial(handle->representation->GetSelectedProperty(),
+                RoiHandleStyle::activePointSize3D, RoiHandleStyle::active);
             handle->widget->AllowHandleResizeOff();
             handle->widget->EnableAxisConstraintOff();
             handle->widget->SetRepresentation(handle->representation);
@@ -350,6 +385,7 @@ public:
                 || (activeControlIndex!=kNoIndex && handle->controlIndex==activeControlIndex);
             const auto& colour = isActive ? RoiHandleStyle::active : RoiHandleStyle::normal;
             handle->representation->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
+            handle->representation->SetActiveVisual(isActive);
         }
     }
 

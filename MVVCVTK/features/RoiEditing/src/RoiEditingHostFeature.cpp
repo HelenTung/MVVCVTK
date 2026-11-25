@@ -669,15 +669,40 @@ public:
     static RoiBoxRepresentation* New();
     vtkTypeMacro(RoiBoxRepresentation, vtkBoxRepresentation);
 
+    // 基础实现会在深度阶段用拾取半径的大球画全部句柄；视觉改由 RenderOverlay
+    // 的“暗边 + 加粗点”两遍绘制，这里只屏蔽底层球的不透明遍。
+    int RenderOpaqueGeometry(vtkViewport* viewport) override
+    {
+        if (!GetVisibility()) return 0;
+        const auto visibility = HidePickHandles();
+        const int rendered = Superclass::RenderOpaqueGeometry(viewport);
+        RestorePickHandles(visibility);
+        return rendered;
+    }
+
+    // 面属性透明时基础实现会在半透明遍再次画全部可见句柄，同样需要屏蔽。
+    int RenderTranslucentPolygonalGeometry(vtkViewport* viewport) override
+    {
+        if (!GetVisibility()) return 0;
+        const auto visibility = HidePickHandles();
+        const int rendered = Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        RestorePickHandles(visibility);
+        return rendered;
+    }
+
     int RenderOverlay(vtkViewport* viewport) override
     {
         if (!GetVisibility()) return 0;
         BuildRepresentation();
+        UpdateVisualHandles();
         const int outline = m_xrayOutline->RenderOverlay(viewport);
         return outline + RoiHandleStyle::RenderOnTop(viewport, [&] {
+            // 先 7 个可见点暗边、后 7 个可见点核心，核心覆盖出细轮廓。
             int rendered = 0;
             for (int i = 0; i < 7; ++i)
-                if (Handle[i]->GetVisibility()) rendered += Handle[i]->RenderOpaqueGeometry(viewport);
+                if (m_haloActors[i]->GetVisibility()) rendered += m_haloActors[i]->RenderOpaqueGeometry(viewport);
+            for (int i = 0; i < 7; ++i)
+                if (m_pointActors[i]->GetVisibility()) rendered += m_pointActors[i]->RenderOpaqueGeometry(viewport);
             return rendered;
         });
     }
@@ -685,27 +710,98 @@ public:
     void ReleaseGraphicsResources(vtkWindow* window) override
     {
         m_xrayOutline->ReleaseGraphicsResources(window);
+        for (int i = 0; i < 7; ++i) {
+            m_haloActors[i]->ReleaseGraphicsResources(window);
+            m_pointActors[i]->ReleaseGraphicsResources(window);
+        }
         Superclass::ReleaseGraphicsResources(window);
     }
 
 protected:
     RoiBoxRepresentation()
     {
-        SetHandleSize(RoiHandleStyle::size);
+        // 底层球只承担拾取：1.5 × HandleSize × √2/2 ≈ 7.4 px 半径，完整覆盖视觉点。
+        SetHandleSize(7);
         GetHandleProperty()->SetColor(RoiHandleStyle::normal[0], RoiHandleStyle::normal[1], RoiHandleStyle::normal[2]);
         GetSelectedHandleProperty()->SetColor(RoiHandleStyle::active[0], RoiHandleStyle::active[1], RoiHandleStyle::active[2]);
-        GetHandleProperty()->BackfaceCullingOn();
-        GetSelectedHandleProperty()->BackfaceCullingOn();
         m_xrayOutline->source = HexOutline;
         m_xrayOutline->SetMapper(OutlineMapper);
         m_xrayOutline->PickableOff();
         m_xrayOutline->GetProperty()->LightingOff();
         m_xrayOutline->GetProperty()->SetColor(.94, .72, .25);
         SetXrayDashStyle(m_xrayOutline);
+        // 屏幕空间加粗点：单个原点顶点共享给 7 组核心/暗边 actor，零球体网格。
+        vtkNew<vtkPoints> points;
+        points->InsertNextPoint(0., 0., 0.);
+        vtkNew<vtkCellArray> verts;
+        verts->InsertNextCell(1);
+        verts->InsertCellPoint(0);
+        m_marker->SetPoints(points);
+        m_marker->SetVerts(verts);
+        for (int i = 0; i < 7; ++i) {
+            m_pointMappers[i]->SetInputData(m_marker);
+            m_pointActors[i]->SetMapper(m_pointMappers[i]);
+            m_pointActors[i]->PickableOff();
+            RoiHandleStyle::ApplyPointMaterial(m_pointActors[i]->GetProperty(),
+                i == 6 ? RoiHandleStyle::centerPointSize3D : RoiHandleStyle::pointSize3D,
+                i == 6 ? RoiHandleStyle::centerNormal : RoiHandleStyle::normal);
+            m_haloMappers[i]->SetInputData(m_marker);
+            m_haloActors[i]->SetMapper(m_haloMappers[i]);
+            m_haloActors[i]->PickableOff();
+            RoiHandleStyle::ApplyPointMaterial(m_haloActors[i]->GetProperty(),
+                i == 6 ? RoiHandleStyle::centerPointHaloSize3D : RoiHandleStyle::pointHaloSize3D,
+                RoiHandleStyle::halo);
+        }
     }
 
 private:
+    using HandleVisibility = std::array<bool, 7>;
+
+    HandleVisibility HidePickHandles()
+    {
+        HandleVisibility visibility{};
+        for (int i = 0; i < 7; ++i) {
+            visibility[i] = Handle[i]->GetVisibility() != 0;
+            Handle[i]->SetVisibility(0);
+        }
+        return visibility;
+    }
+
+    void RestorePickHandles(const HandleVisibility& visibility)
+    {
+        for (int i = 0; i < 7; ++i) Handle[i]->SetVisibility(visibility[i] ? 1 : 0);
+    }
+
+    void UpdateVisualHandles()
+    {
+        for (int i = 0; i < 7; ++i) {
+            const bool visible = Handle[i]->GetVisibility() != 0;
+            m_pointActors[i]->SetVisibility(visible ? 1 : 0);
+            m_haloActors[i]->SetVisibility(visible ? 1 : 0);
+            if (!visible) continue;
+            const bool selected = Handle[i]->GetProperty() == GetSelectedHandleProperty();
+            const auto& colour = selected ? RoiHandleStyle::active
+                : (i == 6 ? RoiHandleStyle::centerNormal : RoiHandleStyle::normal);
+            const float pointSize = selected ? RoiHandleStyle::activePointSize3D
+                : (i == 6 ? RoiHandleStyle::centerPointSize3D : RoiHandleStyle::pointSize3D);
+            const float haloSize = selected ? RoiHandleStyle::activePointHaloSize3D
+                : (i == 6 ? RoiHandleStyle::centerPointHaloSize3D : RoiHandleStyle::pointHaloSize3D);
+            m_pointActors[i]->GetProperty()->SetColor(colour[0], colour[1], colour[2]);
+            m_pointActors[i]->GetProperty()->SetPointSize(pointSize);
+            m_haloActors[i]->GetProperty()->SetPointSize(haloSize);
+            double center[3]{};
+            HandleGeometry[i]->GetCenter(center);
+            m_pointActors[i]->SetPosition(center);
+            m_haloActors[i]->SetPosition(center);
+        }
+    }
+
     vtkNew<RoiXrayActor> m_xrayOutline;
+    vtkNew<vtkPolyData> m_marker;
+    std::array<vtkNew<vtkPolyDataMapper>, 7> m_pointMappers;
+    std::array<vtkNew<vtkActor>, 7> m_pointActors;
+    std::array<vtkNew<vtkPolyDataMapper>, 7> m_haloMappers;
+    std::array<vtkNew<vtkActor>, 7> m_haloActors;
 };
 vtkStandardNewMacro(RoiBoxRepresentation);
 
@@ -740,7 +836,7 @@ public:
         m_regionActor->PickableOff();m_regionActor->SetVisibility(false);m_regionActor->GetProperty()->SetRepresentationToWireframe();
         m_regionActor->GetProperty()->SetLighting(false);m_regionActor->GetProperty()->SetLineWidth(2);
         if(axis<0){m_regionActor->pin=m_projection.GetAuxiliaryFramePin();AttachProp(m_regionActor);}
-        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetPointSize(RoiHandleStyle::size);m_handleActor->GetProperty()->SetRenderPointsAsSpheres(true);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
+        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetPointSize(RoiHandleStyle::size2D);m_handleActor->GetProperty()->SetRenderPointsAsSpheres(true);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
         if(axis<0){
             AttachProp(m_projection.GetOwnedProp());
             for(std::size_t i=0;i<m_sectionActors.size();++i){
@@ -762,7 +858,7 @@ public:
                 actor->GetProperty()->SetOpacity(1.0);
                 if (dashed) SetXrayDashStyle(actor);
                 else {
-                    actor->GetProperty()->SetPointSize(RoiHandleStyle::size);
+                    actor->GetProperty()->SetPointSize(RoiHandleStyle::size2D);
                     actor->GetProperty()->SetRenderPointsAsSpheres(true);
                 }
                 AttachProp(actor);
