@@ -2705,7 +2705,13 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // 图册要求控件可切换但后端尚未提供对应能力时，明确说明而不是静默吞掉。
     if (field.bindKind == "unsupported" && !field.disabledReason.isEmpty()) SetStatus(field.disabledReason, true);
     if (m_spec.id == "surface") SyncSurfaceParametersToPanel();
-    if (m_spec.id == "roi" && field.bindAction == "SetDraft" && m_roiDraftOpen)
+    // 更新目标未选时不得把 outputMode=UpdateTarget 写进已打开的 CreateNew 草稿：
+    // Host 会以 MissingInput 拒绝整条 SetDraft，并把后续合法提交锁在拒绝名单里。
+    const bool roiOutputTargetMissing = m_spec.id == "roi" && field.id == "roi-output-mode"
+        && value.toString() == QLatin1String("UpdateTarget")
+        && RoiFieldRef("roi-edit-target").isEmpty() && m_selectedRoiRef.isEmpty();
+    if (m_spec.id == "roi" && field.bindAction == "SetDraft" && m_roiDraftOpen
+        && !roiOutputTargetMissing)
         ApplyRoiDraftField(field);
     else if (field.applyOnChange) ApplyField(field, true);
     // ROI 编辑/运算：切页签清理草稿，选目标后建立后端编辑会话，参数变化同步表达式。
@@ -2716,13 +2722,70 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
         }
         if (field.id == "roi-output-mode") {
             m_roiOutputExplicit = true;
+            if (value.toString() == QLatin1String("UpdateTarget")) {
+                QString target = RoiFieldRef("roi-edit-target");
+                if (target.isEmpty()) target = m_selectedRoiRef;
+                if (target.isEmpty()) {
+                    // 无目标：回退为新建，已打开草稿的输出方式保持 CreateNew，
+                    // 不能把“缺少运算输入”的拒绝态留给下一次合法提交。
+                    m_values.insert(field.id, QStringLiteral("CreateNew"));
+                    SyncRoiModeFieldButton(field.id, QStringLiteral("CreateNew"));
+                    m_roiOutputExplicit = false;
+                    if (m_roiDraftOpen && m_panel)
+                        m_panel->SetParameterPatch(QStringLiteral("SetDraft"),
+                            QJsonObject{{QStringLiteral("outputMode"), QStringLiteral("CreateNew")}});
+                    SetStatus(QStringLiteral("请先在场景树选择要更新的 ROI。"), true);
+                    UpdateFooterState();
+                } else if (!m_roiEditActive) {
+                    // 旧 CreateNew 草稿 Begin 时没有目标，Host 不会为它建立 m_updateTarget；
+                    // 直接改草稿输出方式会以 MissingInput 拒绝全部 SetDraft。先结束旧草稿，
+                    // 等 Host Cancel 完成回调后再按当前形状与目标重建：既不撞 hasDraft，
+                    // 也不会因 m_roiDraftOpen/m_roiShapePending 未复位而让重建早退。
+                    m_roiRejectedFields.clear();
+                    SetStatus(QString(), false);
+                    const bool hadDraft = m_roiDraftOpen || m_roiShapePending || m_roiToolPending
+                        || m_panel->GetObservedState().value("hasDraft").toBool();
+                    if (hadDraft) {
+                        const bool hadTool = m_roiToolPending || m_roiToolDraft || !m_roiTool.isEmpty();
+                        // 先推进表单代际：在途 Begin/Shape 回调不得再改本轮状态。
+                        BeginRoiDraftIntent();
+                        m_roiDraftOpen = false;
+                        m_roiToolDraft = false;
+                        m_roiShapePending = false;
+                        m_roiDraftGeometry = {};
+                        if (hadTool) {
+                            m_roiTool.clear();
+                            SyncRoiToolField();
+                        }
+                        const quint64 serial = m_roiFormSerial;
+                        QPointer<PrototypePage> self(this);
+                        try {
+                            m_panel->SendAction(QStringLiteral("Cancel"), QJsonObject{},
+                                [self, serial](const QString& status, const QJsonObject&) {
+                                    if (!self || !self->IsRoiDraftIntentCurrent(serial)) return;
+                                    if (status != QLatin1String("Succeeded")
+                                        && status != QLatin1String("SucceededWithDisplayFailure")) return;
+                                    self->StartRoiShapeDraft();
+                                    self->UpdateFooterState();
+                                });
+                        } catch (const std::exception&) {
+                            StartRoiShapeDraft();
+                        }
+                    } else {
+                        StartRoiShapeDraft();
+                    }
+                    UpdateFooterState();
+                }
             // 从“更新目标”切回“新建区域”：结束可能残留的编辑会话/目标，并复位被目标名
             // 污染的名称草稿（Begin 会把目标名写回 SetDraft），否则确认会落进旧编辑态，
             // 或按目标名（如 ROI_TMP）再建一个同名副本。用户显式输入的新名称不受影响。
-            if (value.toString() == QLatin1String("CreateNew")) {
+            } else if (value.toString() == QLatin1String("CreateNew")) {
                 LeaveRoiEditForModeSwitch();
                 m_roiEditTarget.clear();
                 ClearInheritedRoiEditName();
+                // 切回新建同时清掉更新目标留下的拒绝字段与常驻错误横幅。
+                m_roiRejectedFields.clear();
+                SetStatus(QString(), false);
                 // 新建表单不得沿用更新目标/上次保存留下的名称：未由用户显式输入的名称
                 // 一律回到默认值，再由自动命名按当前创建模式接管（显式输入的名保留）。
                 if (!m_userEdited.contains(QStringLiteral("roi-name"))
@@ -2730,10 +2793,11 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
                     SetRoiDraftNameText(QStringLiteral("区域"));
                 AssignRoiCreationName(CurrentRoiCreationModeLabel());
                 // 已有草稿时提交走 __draftOnly，元信息取面板 SetDraft 表单；
-                // 同步干净名称，避免把更新目标名写进随后的新建提交。
+                // 同步干净名称与输出方式，避免把更新目标名/更新意图写进随后的新建提交。
                 if (m_roiDraftOpen && m_panel)
                     m_panel->SetParameterPatch(QStringLiteral("SetDraft"),
-                        QJsonObject{{QStringLiteral("name"), RoiDraftNameText()}});
+                        QJsonObject{{QStringLiteral("name"), RoiDraftNameText()},
+                            {QStringLiteral("outputMode"), QStringLiteral("CreateNew")}});
             }
         }
         if (field.id == "roi-shape" || field.id == "roi-tool") {
@@ -6837,7 +6901,6 @@ void PrototypePage::ApplyRoiDraftField(const ProtoField& field)
             if(state.value("isDragging").toBool())return;
             ApplyRoiDraftGeometry(state.value("geometry").toObject());
         }
-        m_dirtyFields.remove(field.id);
         const auto current=m_panel->GetActionParameters("SetDraft");
         auto params=Collect("SetDraft",false,field.id);
         const auto reject=[&]{
@@ -6854,6 +6917,8 @@ void PrototypePage::ApplyRoiDraftField(const ProtoField& field)
         if(path=="name" || path=="description" || path=="isArchived" || path=="outputMode"){
             m_panel->SetParameterPatch("SetDraft",QJsonObject{{path,params.value(path)}});
             m_roiRejectedFields.remove(field.id);
+            m_dirtyFields.remove(field.id);
+            if(m_roiRejectedFields.isEmpty())SetStatus(QString(),false);
             return;
         }
         if(!m_panel->applyRoiDraftParameters || m_roiDraftGeometry.isEmpty())return;
@@ -6960,6 +7025,10 @@ void PrototypePage::ApplyRoiDraftField(const ProtoField& field)
             }
         }
         m_roiRejectedFields.remove(field.id);
+        // 只有真正成功（含无差异的幂等提交）才离开脏集合；被拒绝的字段必须保留，
+        // 否则 FlushRoiDraftFields 既不会重试、又因拒绝名单非空而永久锁死“确认”。
+        m_dirtyFields.remove(field.id);
+        if(m_roiRejectedFields.isEmpty())SetStatus(QString(),false);
         if(m_panel->getRoiDraftGeometry){
             const auto geometry=m_panel->getRoiDraftGeometry().value("geometry").toObject();
             // The plane may project the requested translation to zero.

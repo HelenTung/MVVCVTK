@@ -1775,11 +1775,23 @@ bool CropInternal::HostFeatureImpl::Document::StartSourcePreview(bool isDocument
             const auto stamp=port?port->GetRenderInputStamp():std::optional<RenderInputStamp>{};
             return stamp && !GetDataRevisionRefValid(stamp->dataRevision);
         });
-    const bool offline=isDocument&&(!m_isEditingDocument||(closesDocument&&!ownsPrimary)||closesClearedViews);
+    // 仅 DiscardPreview（discardDraft=true 的排队编辑）按“脱离 primary”收口：页面
+    // 切走时只提交桥内 predicate/指令，不把 Data.UseData 采纳的 primary 改回文档
+    // source、不替换视口输入，也不触发后续文档级释放。Select 等普通预览仍保留
+    // “恢复文档 Root”的既有契约。
+    const auto queuedEdit=std::find_if(m_editCommands.begin(),m_editCommands.end(),
+        [](const auto& item){return !item.second.delivered;});
+    const bool discardPreviewPending=queuedEdit!=m_editCommands.end()&&queuedEdit->second.discardDraft;
+    const bool previewDetachedFromPrimary=!isDocument&&!isActivation&&discardPreviewPending
+        &&binding.target!=std::optional<DataRevisionRef>{source.data->self};
+    const bool offline=previewDetachedFromPrimary
+        ||(isDocument&&(!m_isEditingDocument||(closesDocument&&!ownsPrimary)||closesClearedViews));
     // During Feature/Session shutdown an already closed consumer document may
     // leave this producer's result as the primary input. Restore its Root through
     // the real view transaction; a still-live consumer Root Reader blocks it.
-    const bool restoreViews=offline&&m_allowInputRestore&&std::any_of(history.results.begin(),history.results.end(),
+    // 该恢复只属于文档级关闭：预览脱离 primary 时 D1 恰好是 Published，不能据此
+    // 重新压入 D1 -> D0 的绑定事务。
+    const bool restoreViews=isDocument&&offline&&m_allowInputRestore&&std::any_of(history.results.begin(),history.results.end(),
         [&](const auto& record){return record.status==CropResultStatus::Published&&binding.target==std::optional<DataRevisionRef>{record.outputRevision};});
     if (history.stateRevision >= std::numeric_limits<std::uint64_t>::max()-1) return false;
     auto prepared=m_bridge->BuildSourceCommit(isDocument?history.rootNodeId:history.appliedHead,!isDocument&&!isActivation);

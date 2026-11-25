@@ -1899,6 +1899,125 @@ int GetCropArchiveFailCount() {
         +(GetCaseResult(GetArchiveRestoreCase(true),"Mesh archive restore preserves topology and independent resource ownership")?0:1);
 }
 
+// Data.UseData 采纳裁切输出 D1 后，页面切走时 DiscardPreview 只收口草稿指令；
+// 不能把 primary binding 切回文档 Root，更不能让 D1 随后被文档级释放。
+bool GetDetachedPreviewKeepsPrimaryValid()
+{
+    const auto fail=[&](const char* step){std::cerr<<"Crop detached preview: "<<step<<'\n';return false;};
+    VtkAppHostSession session(GetCropSessionConfig());
+    auto feature=std::make_shared<CropHostFeature>();
+    auto probe=std::make_shared<ContextProbeFeature>();
+    if(!session.BuildSession()||!session.AttachFeature(feature)||!session.AttachFeature(probe))return fail("fixture");
+    const auto* primary=session.GetPrimaryEndpoint();
+    const auto* timer=session.GetRenderViewEndpoint("crop-timer");
+    if(!primary||!timer)return fail("endpoints");
+    primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
+    timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session,timerConfig)||!HostInternal::ActivateSession(session))return fail("activate");
+    const auto wait=[&](const std::function<bool()>& done) {
+        for(int poll=0;poll<1500;++poll) {
+            if(done())return true;
+            SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    bool loaded=false,loadOk=false;
+    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return fail("reload");
+    auto root=probe->m_data->GetPrimaryImage();
+    const auto target=GetCropTarget();
+    if(!root||!CropHostTestAccess::StartWidget(*feature,target))return fail("start");
+    const auto history=feature->GetHistory();
+    double bounds[6]={};root->image->GetBounds(bounds);
+    CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
+    append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
+    append.operation.geometryType=CropShape::Plane;append.operation.planeNormalInInputModel={1,0,0};
+    append.operation.planeCenterInInputModel={(bounds[0]+bounds[1])*.5,(bounds[2]+bounds[3])*.5,(bounds[4]+bounds[5])*.5};
+    if(!feature->SendRequest(append)||!wait([&]{
+        const auto out=feature->GetOutcome(append.documentId,append.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("append");
+    CropBuildResult built;int completed=0;
+    if(!SendBuild(*feature,[&](CropBuildResult value){built=std::move(value);++completed;})
+        ||!wait([&]{return completed!=0;})||!built.isSucceeded)return fail("build");
+    // 打开预览草稿（仍挂在 Root 上），随后由 Data.Select 采用 D1 作为 primary。
+    CropEditRequest draft=append;draft.requestId=CropHostFeature::CreateRequestId();
+    draft.expectedRevision=feature->GetState().history.stateRevision;
+    draft.operation.planeCenterInInputModel[0]=(bounds[0]+3*bounds[1])*.25;
+    const auto draftAdmission=feature->SendRequest(draft);
+    if(!draftAdmission||!wait([&]{
+        const auto out=feature->GetOutcome(draft.documentId,draft.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("draft");
+    if(!SetSelectedData(session,built.outputRevision)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        const auto binding=probe->m_data->GetDataBinding(probe->m_data->GetDataGraph(),primaryVolumeBinding);
+        const auto service=probe->GetViewService("crop-primary");
+        const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
+        // 采纳必须已传到视口输入：否则 Discard 会先走着色器预演并以
+        // SourceMismatch 结束，而不是本文要覆盖的“脱离 primary 的源收口”。
+        return descriptor&&descriptor->dataRevision==built.outputRevision
+            &&binding&&binding->target==std::optional<DataRevisionRef>{built.outputRevision}
+            &&stamp&&stamp->dataRevision==built.outputRevision;
+    }))return fail("select-d1");
+    if(!wait([&]{
+        const auto state=feature->GetState();
+        return !state.history.hasPendingEdits&&!state.isPublishing;
+    }))return fail("settle-before-discard");
+    int discardCount=0;CropEditOutcome discarded;
+    CropFailure discardRejection=CropFailure::None;
+    for(int attempt=0;attempt<500&&!discardCount;++attempt) {
+        const auto admission=CropHostTestAccess::DiscardPreview(*feature,draft.documentId,draftAdmission.nodeId,
+            [&](CropEditOutcome value){discarded=std::move(value);++discardCount;});
+        if(admission.failureReason!=CropFailure::Busy) {
+            if(!admission.isAccepted){discardRejection=admission.failureReason;break;}
+            if(!wait([&]{return discardCount!=0;}))return fail("discard-callback");
+            break;
+        }
+        SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if(discardCount!=1||discarded.status!=CropEditStatus::Succeeded) {
+        std::cerr<<"Crop detached preview: discard status="<<static_cast<int>(discarded.status)
+            <<" failure="<<static_cast<int>(discarded.failureReason)
+            <<" rejection="<<static_cast<int>(discardRejection)<<'\n';
+        return false;
+    }
+    const bool isSettled=wait([&]{
+        const auto state=feature->GetState();
+        return state.history.appliedHead==history.rootNodeId&&!state.history.hasPendingEdits&&!state.isPublishing;
+    });
+    const auto graph=probe->m_data->GetDataGraph();
+    const auto binding=probe->m_data->GetDataBinding(graph,primaryVolumeBinding);
+    const auto descriptor=session.GetImageDescriptor();
+    const bool keepsPrimary=isSettled&&binding&&binding->target==std::optional<DataRevisionRef>{built.outputRevision}
+        &&descriptor&&descriptor->dataRevision==built.outputRevision;
+    const bool keepsResult=probe->m_data->GetData(graph,built.outputRevision)!=nullptr
+        &&probe->m_data->GetImageGrid(graph,built.outputRevision)!=nullptr;
+    if(!keepsPrimary||!keepsResult)
+        std::cerr<<"Crop detached preview: settled="<<(isSettled?1:0)
+            <<" bindingGeneration="<<(binding&&binding->target?binding->target->generation:0)
+            <<" descriptorGeneration="<<(descriptor?descriptor->dataRevision.generation:0)
+            <<" expectedGeneration="<<built.outputRevision.generation
+            <<" bindingMatches="<<(binding&&binding->target&&*binding->target==built.outputRevision?1:0)
+            <<" readable="<<(keepsResult?1:0)
+            <<" appliedHead="<<feature->GetState().history.appliedHead
+            <<" root="<<history.rootNodeId<<'\n';
+    if(!GetCaseResult(keepsPrimary&&keepsResult,
+        "Discarding a preview keeps a Data.UseData adopted primary binding and its readable result"))return false;
+    // 断言后再回到 Root 并正常关闭文档，证明外部采纳不留下占用的结果。
+    if(!SetSelectedData(session,root->data->self)||!wait([&]{
+        const auto current=session.GetImageDescriptor();
+        return current&&current->dataRevision==root->data->self;
+    }))return fail("restore-root");
+    CropDocumentRequest closing;closing.action=CropDocumentAction::CloseDocument;
+    closing.documentId=history.documentId;closing.requestId=CropHostFeature::CreateRequestId();
+    closing.expectedRevision=feature->GetState().history.stateRevision;
+    if(!feature->SendRequest(closing)||!wait([&]{
+        const auto out=feature->GetDocumentOutcome(history.documentId,closing.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;
+    }))return fail("close");
+    return wait([&]{return session.DetachFeature(*feature);})&&session.DetachFeature(*probe)&&session.Stop();
+}
+
 int GetCropLifecycleFailCount()
 {
     char* emptyStopFlag = nullptr;
@@ -2094,6 +2213,8 @@ int GetCropLifecycleFailCount()
     failures+=GetCaseResult(GetCropCloseRetryValid(true,6),"Explicit ReturnToSource still restores Root after an external primary selection")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(false),"Detach cancels Building exactly once and retries the same close before releasing ports")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true),"Session Stop keeps Crop owned while a bare result array prevents release")?0:1;
+    failures+=GetCaseResult(GetDetachedPreviewKeepsPrimaryValid(),
+        "Discarding a preview keeps a Data.UseData adopted primary binding and its readable result")?0:1;
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
     failures+=GetCaseResult(GetCropCloseRetryValid(true,1),"Gap retires its eight controlled outputs before the dependent Crop can finish Session Stop")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,1,true),
