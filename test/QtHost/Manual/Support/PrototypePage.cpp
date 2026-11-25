@@ -54,6 +54,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <functional>
 #include <map>
@@ -2436,6 +2437,7 @@ QJsonValue PrototypePage::FieldValue(const ProtoField& field, const FieldWidgets
         // fullNumericValue：仅当文本仍是本 helper 写入的自动文本且用户未编辑时采信。
         static const QHash<QString, QString PrototypePage::*> autoTextFields{
             {QStringLiteral("part-threshold"), &PrototypePage::m_partAutoIsoText},
+            {QStringLiteral("wall-threshold"), &PrototypePage::m_wallAutoThresholdText},
             {QStringLiteral("gap-background"), &PrototypePage::m_gapAutoBackgroundText},
             {QStringLiteral("gap-material"), &PrototypePage::m_gapAutoMaterialText},
             {QStringLiteral("gap-ratio"), &PrototypePage::m_gapAutoRatioText},
@@ -2548,6 +2550,18 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         if (field.id == QLatin1String("part-threshold")) {
             widgets.text->setProperty("fullNumericValue", QVariant());
             m_partAutoIsoText.clear();
+        } else if (field.id == QLatin1String("wall-threshold")) {
+            // 面板草稿/回填与上次自动写入的完整值一致时保留自动记录，避免一次
+            // Start 后的回填把默认值固化成“宿主值”而不再跟随测厚表面切换。
+            bool ok = false;
+            const double autoValue = widgets.text->property("fullNumericValue").toDouble(&ok);
+            const bool keepAuto = ok && std::isfinite(autoValue)
+                && !m_wallAutoThresholdText.isEmpty() && value.isDouble()
+                && value.toDouble() == autoValue;
+            if (!keepAuto) {
+                widgets.text->setProperty("fullNumericValue", QVariant());
+                m_wallAutoThresholdText.clear();
+            }
         } else if (field.id == QLatin1String("gap-background")
             || field.id == QLatin1String("gap-material")) {
             ClearGapAutoMeanTracking(field.id);
@@ -2650,6 +2664,9 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     }
     m_values.insert(field.id, value);
     if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
+    // 壁厚数据源/测厚表面变化后，阈值默认值跟随新选择（用户手改/脏输入保留）。
+    if (m_spec.id == "wall" && (field.id == "wall-source" || field.id == "wall-mesh"))
+        ApplyWallDefaultThreshold();
     if (m_spec.id == "import") {
         // 切换导入方式只改可见文案与可选路径；RAW 的参数、校验与下发链保持不变。
         if (field.id == "import-mode") UpdateImportModeUi();
@@ -4152,10 +4169,12 @@ void PrototypePage::RefreshReferences()
     const auto graph = m_panel->GetContext().workflow.getPublishedGraph
         ? m_panel->GetContext().workflow.getPublishedGraph() : QJsonObject{};
     ParameterChoices sources, labels, meshes, results, masks;
+    QHash<QString, QJsonObject> nodes;
     for (const auto& value : graph["nodes"].toArray()) {
         const auto node = value.toObject();
         const auto ref = node["ref"].toString();
         if (ref.isEmpty()) continue;
+        nodes.insert(ref, node);
         const auto type = node["type"].toString();
         // 内部辅助表面（含孔隙 void-surface）与表面选区网格不是用户可选正式表面，
         // 不能进入引用下拉或结果候选。
@@ -4179,6 +4198,22 @@ void PrototypePage::RefreshReferences()
         else if (type.contains("label", Qt::CaseInsensitive)) labels.append({ref, label});
         else if (type == "org.mvvcvtk.surface-mesh") meshes.append({ref, label});
         else results.append({ref, label});
+    }
+    // 正式表面的来源体数据：真实图边是 generation -> mesh / generation -> volume
+    // （generation 的 inputs 同时含网格与源体），不能从 mesh.parents 反推。
+    QHash<QString, QString> meshSources;
+    for (auto it = nodes.cbegin(); it != nodes.cend(); ++it) {
+        if (it.value()["type"].toString()
+            != QStringLiteral("org.mvvcvtk.surface-determination.generation")) continue;
+        QString meshRef, sourceRef;
+        for (const auto& parent : it.value()["parents"].toArray()) {
+            const auto parentRef = parent.toString();
+            const auto parentNode = nodes.value(parentRef);
+            if (parentNode["isVolume"].toBool() && sourceRef.isEmpty()) sourceRef = parentRef;
+            else if (parentNode["type"].toString() == QStringLiteral("org.mvvcvtk.surface-mesh")
+                && meshRef.isEmpty()) meshRef = parentRef;
+        }
+        if (!meshRef.isEmpty() && !sourceRef.isEmpty()) meshSources.insert(meshRef, sourceRef);
     }
     ParameterChoices regions;
     if (session) {
@@ -4206,6 +4241,34 @@ void PrototypePage::RefreshReferences()
             else if (kind == "mask") options = masks;
             else if (kind == "analysis" || kind == "result") { options = results; options.prepend({"current", "当前业务结果"}); }
             else continue;
+            // 测厚表面只列当前 wall-source 对应体数据的同源正式表面：D1 产出的
+            // 正式表面3 不得泄露进 D0 的下拉；alignment-source/target 与 ROI 表面
+            // 仍保持全量网格（跨体对齐/选区能力不变）。
+            if (m_spec.id == "wall" && spec.id == "wall-mesh" && !meshSources.isEmpty()) {
+                DataRevisionRef sourceRef = descriptor ? descriptor->dataRevision : DataRevisionRef{};
+                const auto sourceChoice = m_values.value("wall-source").toString();
+                if (!sourceChoice.isEmpty() && sourceChoice != QStringLiteral("current")) {
+                    try { sourceRef = GetRef(sourceChoice); }
+                    catch (const std::exception&) { sourceRef = DataRevisionRef{}; }
+                }
+                if (GetDataRevisionRefValid(sourceRef)) {
+                    const auto sourceText = GetRefText(sourceRef);
+                    ParameterChoices filtered;
+                    for (const auto& option : options)
+                        if (option.first == QStringLiteral("surface")
+                            || meshSources.value(option.first) == sourceText)
+                            filtered.append(option);
+                    options = filtered;
+                    // 原选中项已被同源过滤淘汰时回落到默认的当前有效测量表面。
+                    if (widgets && widgets->text) {
+                        const auto selected = widgets->text->property("refId").toString();
+                        if (!selected.isEmpty() && selected != QStringLiteral("surface")
+                            && std::none_of(options.cbegin(), options.cend(),
+                                [&](const auto& option) { return option.first == selected; }))
+                            widgets->text->setProperty("refId", QStringLiteral("surface"));
+                    }
+                }
+            }
             // 引用字段不再铺候选下拉，只保存候选供“从场景选取”使用并翻译显示名。
             QVector<QPair<QString, QString>> cached;
             cached.reserve(options.size());
@@ -10007,6 +10070,60 @@ void PrototypePage::ApplyPartAutoIsoThreshold()
     m_values.insert(QStringLiteral("part-threshold"), value);
     m_partAutoIsoText = display;
 }
+void PrototypePage::ApplyWallDefaultThreshold()
+{
+    if (m_building || m_spec.id != "wall" || !m_panel) return;
+    // 用户一旦编辑/未失焦输入就永久停写；自动值只接管空字段或本 helper 上次写入的文本。
+    if (m_userEdited.contains(QStringLiteral("wall-threshold"))
+        || m_dirtyFields.contains(QStringLiteral("wall-threshold")))
+        return;
+    auto* widgets = FindFieldWidgets(QStringLiteral("wall-threshold"));
+    if (!widgets || !widgets->text || widgets->text->hasFocus()) return;
+    const auto current = widgets->text->text().trimmed();
+    if (!current.isEmpty() && current != m_wallAutoThresholdText) return;
+    auto& workflow = m_panel->GetContext().workflow;
+    const auto session = m_panel->GetSession();
+    if (!session) return;
+    // 所选灰度数据（"current" 即当前输入）；阈值默认值始终跟随该体数据。
+    const auto sourceText = m_values.value("wall-source").toString();
+    auto image = session->GetImageDescriptor();
+    if (!sourceText.isEmpty() && sourceText != QStringLiteral("current") && workflow.getImageInput) {
+        try { image = workflow.getImageInput(GetRef(sourceText)); }
+        catch (const std::exception&) { image.reset(); }
+    }
+    if (!image) return;
+    std::optional<double> value;
+    // 与 WallTest 的 Start 默认一致：只有所选测厚表面是同源正式测量表面时，
+    // 才采用表面阈值；显式选了其它网格或跨源时回退输入灰度中值。
+    QString meshRef = m_values.value(QStringLiteral("wall-mesh")).toString();
+    if (auto* meshWidgets = FindFieldWidgets(QStringLiteral("wall-mesh"));
+        meshWidgets && meshWidgets->text) {
+        const auto widgetRef = meshWidgets->text->property("refId").toString();
+        if (!widgetRef.isEmpty()) meshRef = widgetRef;
+    }
+    const auto surface = workflow.GetMeasurementSurface();
+    if (surface && surface->threshold && std::isfinite(*surface->threshold)
+        && surface->source == image->dataRevision) {
+        bool matchesSurface = meshRef.isEmpty() || meshRef == QStringLiteral("surface");
+        if (!matchesSurface) {
+            try { matchesSurface = GetRef(meshRef) == surface->mesh; }
+            catch (const std::exception&) { matchesSurface = false; }
+        }
+        if (matchesSurface) value = *surface->threshold;
+    }
+    if (!value) {
+        try { value = GetScalarMidpoint(*image); }
+        catch (const std::exception&) { return; }
+    }
+    if (!value || !std::isfinite(*value)) return;
+    const QSignalBlocker blocker(widgets->text);
+    const auto display = FormatFieldNumber(*value, false);
+    widgets->text->setText(display);
+    // 显示保持 5 位；提交走 FieldValue 的完整 double，不做显示值量化。
+    widgets->text->setProperty("fullNumericValue", *value);
+    m_values.insert(QStringLiteral("wall-threshold"), *value);
+    m_wallAutoThresholdText = display;
+}
 void PrototypePage::RefreshDataDefaults()
 {
     if (!m_panel) return;
@@ -10064,6 +10181,22 @@ void PrototypePage::RefreshDataDefaults()
             }
         }
         m_partAutoIsoText.clear();
+    }
+    // 换源：wall-threshold 若仍是自动写入文本且用户未编辑，清空等待按新源重算；
+    // 用户手写值/未提交 dirty 保留，只重置自动记录。
+    if (m_spec.id == "wall") {
+        if (!m_userEdited.contains(QStringLiteral("wall-threshold"))
+            && !m_dirtyFields.contains(QStringLiteral("wall-threshold"))
+            && !m_wallAutoThresholdText.isEmpty()) {
+            auto* widgets = FindFieldWidgets(QStringLiteral("wall-threshold"));
+            if (widgets && widgets->text && widgets->text->text() == m_wallAutoThresholdText) {
+                const QSignalBlocker blocker(widgets->text);
+                widgets->text->clear();
+                widgets->text->setProperty("fullNumericValue", QVariant());
+                m_values.remove(QStringLiteral("wall-threshold"));
+            }
+        }
+        m_wallAutoThresholdText.clear();
     }
     // 换源：旧 Gap 自动均值/完整值不得跨源复用；用户手写值保留。
     if (m_spec.id == "gap") ResetGapAutoMeanTracking();
@@ -10133,6 +10266,20 @@ void PrototypePage::RefreshDataDefaults()
     setDefault("crop-angles", QJsonArray{0.0, 0.0, 0.0});
     setDefault("part-brush-radius", std::min(4 * voxel, span / 2));
     setDefault("part-brush-point", center);
+    // 最小零件体素数：纯物理体素尺度默认（总体素 / 250000，夹在 1..1000）。
+    // 900×314×967 与 792×331×1001 等整卷 CT 自然到 1000，小体数据自然为 1；
+    // 不含任何测试夹具或小体积特判。用户手改/未提交输入优先保留。
+    if (m_spec.id == "part" && !m_userEdited.contains(QStringLiteral("part-minimum"))
+        && !m_dirtyFields.contains(QStringLiteral("part-minimum"))) {
+        const std::uint64_t totalVoxels = static_cast<std::uint64_t>(input->dims[0])
+            * static_cast<std::uint64_t>(input->dims[1])
+            * static_cast<std::uint64_t>(input->dims[2]);
+        const std::uint64_t defaultMinVoxels = std::clamp<std::uint64_t>(
+            totalVoxels / 250000ULL, 1ULL, 1000ULL);
+        setDefault("part-minimum", QString::number(defaultMinVoxels));
+    }
+    // 壁厚材料阈值：换源/进页后按同源正式测量表面或当前输入灰度中值补默认。
+    if (m_spec.id == "wall") ApplyWallDefaultThreshold();
     setDefault("part-fill-seed", QJsonArray{(input->dims[0] - 1) / 2,
         (input->dims[1] - 1) / 2, (input->dims[2] - 1) / 2});
     const auto seedIndex = QString("%1,%2,%3").arg((input->dims[0] - 1) / 2)
@@ -10262,6 +10409,8 @@ void PrototypePage::Refresh()
     UpdateDynamicRanges();
     if (m_spec.id == "crop") RefreshCropRegion();
     RefreshReferences();
+    // 参考下拉刷新后 wall-mesh 可能被同源过滤/回落，阈值默认按最新同源表面重算。
+    if (m_spec.id == "wall") ApplyWallDefaultThreshold();
     if (m_spec.id == "crop") {
         const auto observed = m_panel->GetObservedState();
         if (m_cropDraft && m_cropDraft->document != observed["documentId"].toString()) m_cropDraft.reset();

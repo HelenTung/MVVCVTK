@@ -2116,6 +2116,103 @@ bool GetCropDetachedCloseKeepsSourceVisible()
     return wait([&]{return session.DetachFeature(*feature);})&&session.DetachFeature(*probe)&&session.Stop();
 }
 
+// 停机重试回归：文档已因 ResultInUse 关闭失败而解绑视口（20da1573）后，Stop 必须
+// 走离线源提交，而不是向已停用的数据阶段发起在线转场。读者占用期间关闭只能以
+// ResultInUse 保留；读者释放后 Stop 必须在绝对期限内完全停止，且全程不得出现
+// PreviewNotReady（failure=23）死循环。
+bool GetCropDetachedCloseExitsOnStopWhilePublished()
+{
+    const auto fail=[&](const char* step){std::cerr<<"Crop detached stop: "<<step<<'\n';return false;};
+    VtkAppHostSession session(GetCropSessionConfig());
+    auto feature=std::make_shared<CropHostFeature>();
+    auto probe=std::make_shared<ContextProbeFeature>();
+    if(!session.BuildSession()||!session.AttachFeature(feature)||!session.AttachFeature(probe))return fail("fixture");
+    const auto* primary=session.GetPrimaryEndpoint();
+    const auto* timer=session.GetRenderViewEndpoint("crop-timer");
+    if(!primary||!timer)return fail("endpoints");
+    primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
+    timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session,timerConfig)||!HostInternal::ActivateSession(session))return fail("activate");
+    const auto wait=[&](const std::function<bool()>& done) {
+        for(int poll=0;poll<1500;++poll) {
+            if(done())return true;
+            SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    bool loaded=false,loadOk=false;
+    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return fail("reload");
+    auto root=probe->m_data->GetPrimaryImage();
+    if(!root||!CropHostTestAccess::StartWidget(*feature,GetCropTarget()))return fail("start");
+    const auto history=feature->GetHistory();
+    double bounds[6]={};root->image->GetBounds(bounds);
+    CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
+    append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
+    append.operation.geometryType=CropShape::Plane;
+    append.operation.planeNormalInInputModel={1,0,0};
+    append.operation.planeCenterInInputModel={(bounds[0]+bounds[1])*.5,(bounds[2]+bounds[3])*.5,(bounds[4]+bounds[5])*.5};
+    if(!feature->SendRequest(append)||!wait([&]{
+        const auto out=feature->GetOutcome(append.documentId,append.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("append");
+    CropBuildResult built;int completed=0;
+    if(!SendBuild(*feature,[&](CropBuildResult value){built=std::move(value);++completed;})
+        ||!wait([&]{return completed!=0;})||!built.isSucceeded)return fail("build");
+    const auto graph=probe->m_data->GetDataGraph();
+    auto issued=probe->m_data->GetData(graph,built.outputRevision);
+    if(!issued)return fail("issued");
+    auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"detached-stop-reader");
+    issued.reset();
+    if(!reader)return fail("reader");
+    if(!SetSelectedData(session,built.outputRevision)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        return descriptor&&descriptor->dataRevision==built.outputRevision;
+    }))return fail("select-d1");
+    if(!SetSelectedData(session,root->data->self)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        const auto service=probe->GetViewService("crop-primary");
+        const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
+        return descriptor&&descriptor->dataRevision==root->data->self&&stamp&&stamp->dataRevision==root->data->self;
+    }))return fail("select-d0");
+    // 先复现 20da1573：关闭因读者 ResultInUse 失败，且旧裁切绑定与已激活视图被解绑。
+    CropDocumentRequest closing;closing.action=CropDocumentAction::CloseDocument;
+    closing.documentId=history.documentId;closing.requestId=CropHostFeature::CreateRequestId();
+    closing.expectedRevision=feature->GetState().history.stateRevision;
+    int closedCount=0;CropDocumentOutcome closed;
+    if(!feature->SendRequest(closing,[&](CropDocumentOutcome value){closed=std::move(value);++closedCount;})
+        ||!wait([&]{return closedCount!=0;}))return fail("close-blocked");
+    if(!GetCaseResult(closedCount==1&&closed.status==CropEditStatus::Failed
+        &&closed.failureReason==CropFailure::ResultInUse,
+        "Detached CloseDocument reports ResultInUse before the stop retry"))return false;
+    if(!GetCaseResult(CropHostTestAccess::GetViewPreviews(*feature).empty()
+        &&!feature->GetState().isActive,
+        "Detached CloseDocument has already unbound the restored D0 viewport"))return false;
+    // probe 只读状态，先分离避免它的清理推进 Crop；此后只重试 Stop。
+    if(!session.DetachFeature(*probe))return fail("detach-probe");
+    // 30 秒进程保护（非性能门限）：前若干次 Stop 读者仍在，关闭必须按 ResultInUse
+    // 保留；随后释放读者，Stop 必须在期限内完全停止。
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    bool stopped=false,observedPreviewNotReady=false;
+    int stopAttempts=0,heldAttempts=6;
+    while(std::chrono::steady_clock::now()<deadline) {
+        stopped=session.Stop();
+        ++stopAttempts;
+        const auto state=feature->GetState();
+        if(state.failureReason==CropFailure::PreviewNotReady)observedPreviewNotReady=true;
+        if(stopped)break;
+        if(stopAttempts>=heldAttempts)reader.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if(!stopped)reader.reset();
+    const bool converged=stopped&&session.GetIsStopped()&&feature->GetDocuments().empty();
+    if(!converged||observedPreviewNotReady)std::cerr<<"Crop detached stop: attempts="<<stopAttempts
+        <<" stopped="<<(stopped?1:0)<<" previewNotReady="<<(observedPreviewNotReady?1:0)
+        <<" documents="<<feature->GetDocuments().size()<<'\n';
+    return GetCaseResult(converged&&!observedPreviewNotReady,
+        "Detached close exits the stop retry through the offline result-in-use path without PreviewNotReady");
+}
+
 int GetCropLifecycleFailCount()
 {
     char* emptyStopFlag = nullptr;
@@ -2315,6 +2412,8 @@ int GetCropLifecycleFailCount()
         "Discarding a preview keeps a Data.UseData adopted primary binding and its readable result")?0:1;
     failures+=GetCaseResult(GetCropDetachedCloseKeepsSourceVisible(),
         "Detached CloseDocument keeps the blocked result while unbinding the restored D0 viewport")?0:1;
+    failures+=GetCaseResult(GetCropDetachedCloseExitsOnStopWhilePublished(),
+        "Detached CloseDocument exits the stop retry through the offline ResultInUse path")?0:1;
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
     failures+=GetCaseResult(GetCropCloseRetryValid(true,1),"Gap retires its eight controlled outputs before the dependent Crop can finish Session Stop")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,1,true),

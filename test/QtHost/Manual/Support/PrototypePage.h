@@ -218,6 +218,9 @@ public:
     // 零件分割页：优先用 HostRenderViewState.autoIsoThreshold 填 part-threshold；
     // 只填空字段或上次自动文本，且用户未编辑/未 dirty；78 从 QueueObserve 周期触发。
     void ApplyPartAutoIsoThreshold();
+    // 壁厚页默认材料阈值：优先当前同源正式测量表面阈值，否则当前输入灰度中值；
+    // 只填空字段或上次自动文本，且用户未编辑/未 dirty、控件无焦点。
+    void ApplyWallDefaultThreshold();
     // 树端原子选择上下文：refs 为展开后的实际 ROI，primaryRef 为显式主 ROI（差集 base）。
     // 旧两参调用按“无 primary”处理，不默认取 refs.first。
     void SetRoiInputs(const QStringList& names, const QStringList& refs,
@@ -456,6 +459,8 @@ private:
     QString m_dataDefaultsRevision;
     // part-threshold 上次自动 ISO 写入的显示文本；数据签名变化时重置，用户编辑后不再写。
     QString m_partAutoIsoText;
+    // wall-threshold 上次自动默认值（同源测量表面阈值/灰度中值）的显示文本。
+    QString m_wallAutoThresholdText;
     // gap 峰估/范围回退写入的 6 位显示文本；仅当控件文本仍等于它时采信 fullNumericValue。
     QString m_gapAutoBackgroundText;
     QString m_gapAutoMaterialText;

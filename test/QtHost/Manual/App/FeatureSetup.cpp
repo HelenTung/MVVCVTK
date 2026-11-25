@@ -8,6 +8,7 @@
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
+#include <cstdint>
 #include <limits>
 #include <optional>
 #if defined(MANUAL_CROP)
@@ -164,13 +165,40 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         try { return surface->GetSurfaceDisplayOrdinal(GetRef(ref)); }
         catch(const std::exception&) { return std::optional<std::uint64_t>{}; }
     };
-    context.workflow.getMeasurementSurface = [surface]() -> std::optional<MeasurementSurface> {
-        const auto snapshot = surface->GetSurfaceSnapshot();
-        if (!snapshot || snapshot->purpose != SurfaceTaskPurpose::Determine
-            || !GetDataRevisionRefValid(snapshot->meshRevision)
-            || !surface->GetResultValidity(snapshot->dataRevision).canMeasure) return {};
-        return MeasurementSurface{snapshot->sourceRevision, snapshot->meshRevision,
-            snapshot->resolvedParams.initialIsoValue};
+    context.workflow.getMeasurementSurface = [surface, session]() -> std::optional<MeasurementSurface> {
+        const auto isMeasureable = [&surface](const std::shared_ptr<const SurfaceGenerationSnapshot>& snapshot) {
+            return snapshot && snapshot->purpose == SurfaceTaskPurpose::Determine
+                && GetDataRevisionRefValid(snapshot->meshRevision)
+                && surface->GetResultValidity(snapshot->dataRevision).canMeasure;
+        };
+        const auto describe = [](const std::shared_ptr<const SurfaceGenerationSnapshot>& snapshot) {
+            return MeasurementSurface{snapshot->sourceRevision, snapshot->meshRevision,
+                snapshot->resolvedParams.initialIsoValue};
+        };
+        const auto host = session.lock();
+        const auto image = host ? host->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        // 活跃表面仍是当前体数据的有效正式表面时直接采用（原契约）。
+        const auto active = surface->GetSurfaceSnapshot();
+        if (isMeasureable(active) && (!image || active->sourceRevision == image->dataRevision))
+            return describe(active);
+        // Data.UseData 切回旧体数据后，活跃表面仍可能属于上一代数据：按目录取
+        // 当前体数据的最新有效同源正式测量表面，避免壁厚页误取另一代的正式表面。
+        if (!host || !image) return std::nullopt;
+        const auto catalog = host->GetDataCatalog();
+        if (!catalog) return std::nullopt;
+        std::shared_ptr<const SurfaceGenerationSnapshot> best;
+        std::optional<std::uint64_t> bestOrdinal;
+        for (const auto& data : catalog->data) {
+            if (data.type.name != "org.mvvcvtk.surface-determination.generation") continue;
+            const auto snapshot = surface->GetSurfaceSnapshot(data.revision);
+            if (!isMeasureable(snapshot) || snapshot->sourceRevision != image->dataRevision) continue;
+            const auto ordinal = surface->GetSurfaceDisplayOrdinal(data.revision);
+            if (!best || (ordinal && (!bestOrdinal || *ordinal > *bestOrdinal))) {
+                best = snapshot;
+                bestOrdinal = ordinal;
+            }
+        }
+        return best ? std::optional<MeasurementSurface>{describe(best)} : std::nullopt;
     };
     modules.push_back(CreateSurfaceTest(context, surface, parent));
 #else

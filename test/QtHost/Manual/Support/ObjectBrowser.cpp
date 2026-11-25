@@ -182,6 +182,8 @@ int CountGroupLeaves(const QJsonArray& children)
         const auto node = value.toObject();
         const auto kind = node["kind"].toString();
         // 批次仍以批次为计数单位；裁切父结果和各子结果都属于正式产出。
+        // 「显示更多」是分页动作行，不是业务叶子，不能计入零件/分组总数。
+        if (node["id"].toString() == "parts-show-more") continue;
         if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft" && kind != "part-directory") ++count;
         if (kind == "group" || kind == "crop-result" || kind == "part-directory") count += CountGroupLeaves(node["children"].toArray());
     }
@@ -1476,6 +1478,13 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
         roots.append(root);
     }
     QHash<QString, QHash<QString, QJsonArray>> sourceChildren;
+    // 结果序号按 (来源数据集, 基础标题) 各自从 1 递增；全局目录 order 只表示
+    // 发布先后，直接当可见序号会出现“零件分割结果 36”这类跨类别跳号。
+    QHash<QString,int> resultTitleOrdinals;
+    const auto nextResultTitle = [&resultTitleOrdinals](const QString& sourceId, const QString& base) {
+        const QString key = sourceId + QStringLiteral("\x1F") + base;
+        return base + " " + QString::number(++resultTitleOrdinals[key]);
+    };
     // 把 legacy 分类里的叶/组/批次按来源与 parentKey 归位；不伪造未知来源。
     for (const auto value : legacyRoot["children"].toArray()) {
         const auto category = value.toObject();
@@ -1559,7 +1568,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                         if (cropResult) {
                             nested["parentKey"] = key;
                             if (!nested["baseTitle"].toString().isEmpty() && !nested["order"].toString().isEmpty())
-                                nested["title"] = nested["baseTitle"].toString() + " " + nested["order"].toString();
+                                nested["title"] = nextResultTitle(sourceId, nested["baseTitle"].toString());
                         }
                         inheritSource(nested);
                         children.append(nested);
@@ -1574,7 +1583,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                     :QStringLiteral("表面网格");
             }
             else if (!child["baseTitle"].toString().isEmpty() && !child["order"].toString().isEmpty())
-                child["title"] = child["baseTitle"].toString() + " " + child["order"].toString();
+                child["title"] = nextResultTitle(sourceId, child["baseTitle"].toString());
             sourceChildren[sourceId][key].append(child);
         }
     }

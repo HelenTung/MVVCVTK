@@ -558,7 +558,11 @@ bool CropInternal::HostFeatureImpl::Document::DetachHost()
     // 停机路径：首次仍按原语义排队关闭；已有待处理关闭请求（重试）时不再要求
     // 恢复编辑视图，并允许清理已不可读的 DerivedRevision 账本。
     m_isStopping = true;
-    if (m_pendingDocumentRequest) m_isEditingDocument = false;
+    // 离线源提交失败（典型为停机期间数据阶段已停用）会在 SetDocumentComplete 中
+    // 清空待处理关闭请求；此时仍需退出编辑模式，否则后续 Stop 重试永远回到
+    // 在线转场并卡在 PreviewNotReady，文档无法释放。
+    if (m_pendingDocumentRequest || m_dataState.failureReason == CropFailure::PreviewNotReady)
+        m_isEditingDocument = false;
 
     if (m_bridge && m_bridge->GetCropHistory().documentId) {
         if (!m_pendingDocumentRequest) {
@@ -1775,6 +1779,12 @@ bool CropInternal::HostFeatureImpl::Document::StartSourcePreview(bool isDocument
             const auto stamp=port?port->GetRenderInputStamp():std::optional<RenderInputStamp>{};
             return stamp && !GetDataRevisionRefValid(stamp->dataRevision);
         });
+    // 20da1573 的关闭失败解绑已清空裁切绑定与已激活视图；停机重试时已无
+    // 可恢复的视图镜像，同样必须按离线收口，避免向已停用的数据阶段发起
+    // 在线转场而在 Stop 中反复得到 PreviewNotReady。
+    const bool closesDetachedDocument=closesDocument && m_allowInputRestore
+        && binding.target==std::optional<DataRevisionRef>{source.data->self}
+        && m_views && !m_bridge->GetCropBound() && m_activeViewIds.empty();
     // 仅 DiscardPreview（discardDraft=true 的排队编辑）按“脱离 primary”收口：页面
     // 切走时只提交桥内 predicate/指令，不把 Data.UseData 采纳的 primary 改回文档
     // source、不替换视口输入，也不触发后续文档级释放。Select 等普通预览仍保留
@@ -1785,7 +1795,8 @@ bool CropInternal::HostFeatureImpl::Document::StartSourcePreview(bool isDocument
     const bool previewDetachedFromPrimary=!isDocument&&!isActivation&&discardPreviewPending
         &&binding.target!=std::optional<DataRevisionRef>{source.data->self};
     const bool offline=previewDetachedFromPrimary
-        ||(isDocument&&(!m_isEditingDocument||(closesDocument&&!ownsPrimary)||closesClearedViews));
+        ||(isDocument&&(!m_isEditingDocument||(closesDocument&&!ownsPrimary)||closesClearedViews
+            ||closesDetachedDocument));
     // During Feature/Session shutdown an already closed consumer document may
     // leave this producer's result as the primary input. Restore its Root through
     // the real view transaction; a still-live consumer Root Reader blocks it.
