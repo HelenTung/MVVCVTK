@@ -532,7 +532,9 @@ private:
     // startDraft 为 false 时直接发送运算动作，由适配层按源域隐式建立草稿。
     void StartRoiOperation(const QString& action, const QJsonObject& params,
         const QString& nameBase, const QString& editRef, bool startDraft = true);
-    void CommitRoiOperation(const QString& nameBase, quint64 operationSerial, quint64 formSerial);
+    // outputMode/editRef 取运算启动时固定值：异步执行期间 UI 切换不得改变提交语义。
+    void CommitRoiOperation(const QString& nameBase, quint64 operationSerial, quint64 formSerial,
+        const QString& outputMode, const QString& editRef);
     // 仅当 operationSerial 仍是当前运算代际时清 pending；返回 false 表示已有新运算接管。
     bool EndRoiOperation(quint64 operationSerial);
     bool RunRoiOperation(bool previewOnly = false);

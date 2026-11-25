@@ -25049,6 +25049,202 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(false, "roi-contour-page");
     }
 
+    // 12) ROI 运算“更新目标”保名回归：形态学 Erode 与集合 Union 走页面真实提交链，
+    //     必须原地更新原实体、ROI 总数不变、名称不被派生名覆盖，
+    //     且不占用后续 CreateNew 同类运算的自动序号（新建仍从 1 起算）。
+    ShowPage("roi");
+    if (auto* roiPage = GetPageWidgetForTest("roi")) {
+        const auto roiList = [this]() {
+            const auto session = GetSession();
+            return session ? session->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
+        };
+        const auto roiName = [](const RoiDescriptor& roi) {
+            return QString::fromStdString(roi.metadata.name);
+        };
+        const auto roiEntity = [](const RoiDescriptor& roi) {
+            return GetRefText(roi.revision).section(':', 0, 0);
+        };
+        const auto findRoiByName = [&](const QString& name) -> std::optional<RoiDescriptor> {
+            for (const auto& roi : roiList())
+                if (roiName(roi) == name) return roi;
+            return std::nullopt;
+        };
+        const auto findRoiByEntity = [&](const QString& entity) -> std::optional<RoiDescriptor> {
+            for (const auto& roi : roiList())
+                if (roiEntity(roi) == entity) return roi;
+            return std::nullopt;
+        };
+        const auto statusText = [roiPage] {
+            auto* label = roiPage->findChild<QLabel*>(QStringLiteral("prototypeStatus"));
+            return label ? label->text() : QString();
+        };
+        const auto selectMode = [roiPage](const QString& objectName) {
+            auto* button = roiPage->findChild<QAbstractButton*>(objectName);
+            if (button && !button->isChecked()) button->click();
+            QApplication::processEvents();
+            return button && button->isChecked();
+        };
+        auto* roiModule = GetModule(QStringLiteral("Roi"));
+        const auto roiEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+            GetTestFeature("roi-editing"));
+        // 走与用户相同的 Begin/Commit 协议创建两个固定名称的 ROI 作为运算夹具；
+        // 先结束可能残留的旧草稿，避免 Commit 落到上一轮对象上。
+        if (roiEditor && roiEditor->GetState().hasDraft && roiModule) {
+            roiModule->SendAction("Cancel", QJsonObject{});
+            wait([&] { return !roiEditor->GetState().hasDraft; }, 15000);
+        }
+        const auto createRoi = [&](const QString& name) -> QString {
+            if (!roiModule || !roiEditor) return {};
+            if (const auto existing = findRoiByName(name)) return GetRefText(existing->revision);
+            roiModule->SendAction("Begin", QJsonObject{{"shape", "Box"}, {"name", name},
+                {"group", "probe"}, {"description", ""}, {"isArchived", false}});
+            if (!wait([&] { return roiEditor->GetState().hasDraft; }, 15000)) return {};
+            roiModule->SendAction("Commit", QJsonObject{});
+            QString ref;
+            wait([&] {
+                const auto roi = findRoiByName(name);
+                if (!roi) return false;
+                ref = GetRefText(roi->revision);
+                return true;
+            }, 30000);
+            return ref;
+        };
+        const QString targetName = QStringLiteral("更新目标ROI");
+        const QString operandName = QStringLiteral("并集操作数ROI");
+        const QString targetRef = createRoi(targetName);
+        const QString operandRef = createRoi(operandName);
+        const QString targetEntity = targetRef.section(':', 0, 0);
+        check(!targetRef.isEmpty() && !operandRef.isEmpty(), "roi-update-target-fixtures",
+            QStringLiteral("target=%1 operand=%2").arg(targetRef, operandRef));
+        const auto selectTarget = [&](const QString& name, const QString& ref) {
+            // 单目标选中：多选会禁用“更新目标”并强制回新建。
+            roiPage->SetRoiSelection(name, ref, 1);
+            QApplication::processEvents();
+        };
+        const auto runWithOutput = [&](const QString& output) {
+            // 先排空刷新事件，再在同一事件轮内固定目标与输出方式并立即提交，
+            // 避免树刷新把选中/输出方式打回新建。
+            QApplication::processEvents();
+            if (const auto current = findRoiByEntity(targetEntity))
+                roiPage->SetRoiSelection(targetName, GetRefText(current->revision), 1);
+            auto* button = roiPage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-output-mode-") + output);
+            if (button && !button->isChecked()) button->click();
+            return roiPage->InvokePageAction(QStringLiteral("roi-run"));
+        };
+        const auto waitForRevision = [&](const QString& entity, const QString& before) {
+            return wait([&] {
+                if (!roiPage->IsPageActionEnabled(QStringLiteral("roi-run"))) return false;
+                for (const auto& roi : roiList())
+                    if (roiEntity(roi) == entity) return GetRefText(roi.revision) != before;
+                return false;
+            }, 60000);
+        };
+
+        // 12a) 形态学 Erode + 更新目标：同一实体原地推进修订，名称与总数不变。
+        selectTarget(targetName, targetRef);
+        const bool morphFamily = selectMode(QStringLiteral("roi-op-family-morphology"));
+        const bool erodeMode = selectMode(QStringLiteral("roi-morph-operation-erode"));
+        const bool radiusSet = roiPage->SetFieldText(
+            QStringLiteral("roi-morph-radius"), QStringLiteral("0.5"));
+        const bool morphInputSet = roiPage->SetFieldText(
+            QStringLiteral("roi-morph-input"), targetRef);
+        const auto erodeBefore = findRoiByEntity(targetEntity);
+        const int countBeforeErode = static_cast<int>(roiList().size());
+        const bool erodeStarted = runWithOutput(QStringLiteral("UpdateTarget"));
+        const bool erodeDone = erodeStarted && erodeBefore
+            && waitForRevision(targetEntity, GetRefText(erodeBefore->revision));
+        const auto erodeAfter = findRoiByEntity(targetEntity);
+        check(morphFamily && erodeMode && radiusSet && morphInputSet,
+            "roi-update-target-erode-inputs",
+            QStringLiteral("family=%1 erode=%2 radius=%3 input=%4")
+                .arg(morphFamily ? 1 : 0).arg(erodeMode ? 1 : 0)
+                .arg(radiusSet ? 1 : 0).arg(morphInputSet ? 1 : 0));
+        check(erodeDone && erodeBefore && erodeAfter
+                && static_cast<int>(roiList().size()) == countBeforeErode
+                && erodeAfter->revision.entityId == erodeBefore->revision.entityId
+                && erodeAfter->revision.generation > erodeBefore->revision.generation,
+            "roi-update-target-erode-in-place",
+            QStringLiteral("count=%1->%2 ref=%3 status=%4")
+                .arg(countBeforeErode).arg(roiList().size())
+                .arg(erodeAfter ? GetRefText(erodeAfter->revision) : QString(), statusText()));
+        check(erodeAfter && roiName(*erodeAfter) == targetName,
+            "roi-update-target-erode-name",
+            QStringLiteral("name=%1 status=%2")
+                .arg(erodeAfter ? roiName(*erodeAfter) : QString(), statusText()));
+
+        // 12b) 集合 Union + 更新目标：操作数取同一实体最新修订，结果仍写回原实体。
+        const auto unionTarget = findRoiByEntity(targetEntity);
+        const auto unionOperand = findRoiByName(operandName);
+        const bool setFamily = selectMode(QStringLiteral("roi-op-family-set"));
+        const bool unionMode = selectMode(QStringLiteral("roi-set-operation-union"));
+        if (unionTarget && unionOperand)
+            roiPage->SetRoiInputs({targetName, operandName},
+                {GetRefText(unionTarget->revision), GetRefText(unionOperand->revision)}, QString());
+        const bool inputsBound = roiPage->GetRoiInputRefs().size() == 2;
+        const int countBeforeUnion = static_cast<int>(roiList().size());
+        const bool unionStarted = runWithOutput(QStringLiteral("UpdateTarget"));
+        const bool unionDone = unionStarted && unionTarget
+            && waitForRevision(targetEntity, GetRefText(unionTarget->revision));
+        const auto unionAfter = findRoiByEntity(targetEntity);
+        check(setFamily && unionMode && inputsBound, "roi-update-target-union-config",
+            QStringLiteral("family=%1 union=%2 inputs=%3")
+                .arg(setFamily ? 1 : 0).arg(unionMode ? 1 : 0).arg(inputsBound ? 1 : 0));
+        check(unionDone && unionTarget && unionAfter
+                && static_cast<int>(roiList().size()) == countBeforeUnion
+                && unionAfter->revision.entityId == unionTarget->revision.entityId
+                && unionAfter->revision.generation > unionTarget->revision.generation,
+            "roi-update-target-union-in-place",
+            QStringLiteral("count=%1->%2 ref=%3 status=%4")
+                .arg(countBeforeUnion).arg(roiList().size())
+                .arg(unionAfter ? GetRefText(unionAfter->revision) : QString(), statusText()));
+        check(unionAfter && roiName(*unionAfter) == targetName,
+            "roi-update-target-union-name",
+            QStringLiteral("name=%1 status=%2")
+                .arg(unionAfter ? roiName(*unionAfter) : QString(), statusText()));
+
+        // 12c) 后续 CreateNew 同类运算仍从 1 起算：更新目标不得提前占用自动序号。
+        const auto erodeCreateInput = findRoiByEntity(targetEntity);
+        const bool createModeAgain = selectMode(QStringLiteral("roi-output-mode-CreateNew"));
+        const bool morphAgain = selectMode(QStringLiteral("roi-op-family-morphology"));
+        const bool erodeAgain = selectMode(QStringLiteral("roi-morph-operation-erode"));
+        const bool erodeInputAgain = erodeCreateInput && roiPage->SetFieldText(
+            QStringLiteral("roi-morph-input"), GetRefText(erodeCreateInput->revision));
+        const auto countBeforeErodeCreate = static_cast<int>(roiList().size());
+        const bool erodeCreateStarted = runWithOutput(QStringLiteral("CreateNew"));
+        const bool erodeCreateSettled = erodeCreateStarted
+            ? wait([&] { return findRoiByName(QStringLiteral("ROI腐蚀1")).has_value(); }, 60000)
+            : false;
+        check(createModeAgain && morphAgain && erodeAgain && erodeInputAgain
+                && erodeCreateSettled && roiList().size() == countBeforeErodeCreate + 1,
+            "roi-update-target-erode-keeps-create-ordinal",
+            QStringLiteral("name1=%1 count=%2->%3 status=%4")
+                .arg(findRoiByName(QStringLiteral("ROI腐蚀1")) ? 1 : 0)
+                .arg(countBeforeErodeCreate).arg(roiList().size()).arg(statusText()));
+
+        const auto unionCreateTarget = findRoiByEntity(targetEntity);
+        const auto unionCreateOperand = findRoiByName(operandName);
+        const bool setAgain = selectMode(QStringLiteral("roi-op-family-set"));
+        const bool unionAgain = selectMode(QStringLiteral("roi-set-operation-union"));
+        if (unionCreateTarget && unionCreateOperand)
+            roiPage->SetRoiInputs({targetName, operandName},
+                {GetRefText(unionCreateTarget->revision), GetRefText(unionCreateOperand->revision)},
+                QString());
+        const auto countBeforeUnionCreate = static_cast<int>(roiList().size());
+        const bool unionCreateStarted = runWithOutput(QStringLiteral("CreateNew"));
+        const bool unionCreateSettled = unionCreateStarted
+            ? wait([&] { return findRoiByName(QStringLiteral("ROI并集1")).has_value(); }, 60000)
+            : false;
+        check(setAgain && unionAgain && unionCreateSettled
+                && roiList().size() == countBeforeUnionCreate + 1,
+            "roi-update-target-union-keeps-create-ordinal",
+            QStringLiteral("name1=%1 count=%2->%3 status=%4")
+                .arg(findRoiByName(QStringLiteral("ROI并集1")) ? 1 : 0)
+                .arg(countBeforeUnionCreate).arg(roiList().size()).arg(statusText()));
+    } else {
+        check(false, "roi-update-target-page");
+    }
+
     ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);
     std::cout << "REMED3H_UI_RESULT " << (pass ? "PASS" : "FAIL") << '\n';
     return pass;
