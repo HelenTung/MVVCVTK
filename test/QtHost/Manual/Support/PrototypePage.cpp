@@ -8607,6 +8607,10 @@ void PrototypePage::ClearRoiPageDraftState()
     // 取消/重置不占用自动命名序号；只复位表单候选，已提交请求稍后成功仍按其上下文入账。
     ResetRoiCreationForm();
     ResetImplicitRoiOutputMode();
+    // 草稿结束即回到替换组合方式：Host Begin 每次都把选择复位为 Replace，
+    // 页面按钮/页内值不得残留上一个草稿的并入/扣除/相交。
+    m_values.insert("roi-selection-mode", QStringLiteral("Replace"));
+    SyncRoiModeFieldButton("roi-selection-mode", QStringLiteral("Replace"));
     m_roiDraftOpen = false;
     m_roiToolDraft = false;
     m_roiEditActive = false;

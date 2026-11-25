@@ -25605,6 +25605,16 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             QStringLiteral("draft=%1 click=%2 apply=%3 status=%4")
                 .arg(draftReady ? 1 : 0).arg(addClicked ? 1 : 0).arg(addApplied ? 1 : 0)
                 .arg(combineStatus()));
+        // 草稿激活态切“并入”后，草稿内切换不得提前复位组合方式：按钮与页内值保持并入。
+        const bool addKeptInDraft = addApplied
+            && combinePage->GetModesCheckedValue(QStringLiteral("roi-selection-mode"))
+                == QStringLiteral("Add")
+            && combinePage->CollectForTest(QStringLiteral("SetDraft"))
+                .value(QStringLiteral("selectionMode")).toString() == QStringLiteral("Add");
+        check(addKeptInDraft, "roi-selection-mode-draft-add-kept",
+            QStringLiteral("value=%1 status=%2")
+                .arg(combinePage->GetModesCheckedValue(QStringLiteral("roi-selection-mode")))
+                .arg(combineStatus()));
         // 收口：恢复替换选择并丢弃草稿，页面不得残留草稿节点。
         mouseClickMode(replaceButton);
         const bool replaceRestored = wait([&] {
@@ -25624,6 +25634,109 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(replaceRestored && draftCleaned, "roi-selection-mode-draft-cleaned",
             QStringLiteral("restore=%1 clean=%2 status=%3")
                 .arg(replaceRestored ? 1 : 0).arg(draftCleaned ? 1 : 0).arg(combineStatus()));
+        // 14.1) 草稿内切“扣除”不提前复位；草稿经正常提交/取消结束后，按钮与页内值必须
+        //       自动恢复“替换”，且紧接着启动的下一个新工具草稿初始组合方式同为“替换”。
+        const auto pageSelectionMode = [&] {
+            return combinePage->CollectForTest(QStringLiteral("SetDraft"))
+                .value(QStringLiteral("selectionMode")).toString();
+        };
+        const auto startBoxDraftForReset = [&] {
+            auto* shapeButton = combinePage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-mode-shape-Box"));
+            if (!shapeButton || !shapeButton->isVisible() || !shapeButton->isEnabled()) return false;
+            QTest::mouseClick(shapeButton, Qt::LeftButton, Qt::NoModifier,
+                shapeButton->rect().center());
+            return wait([&] {
+                return combinePage->HasRoiDraft()
+                    && combinePage->IsPageActionEnabled(QStringLiteral("roi-save"));
+            }, 30000);
+        };
+        const bool resetDraft = startBoxDraftForReset();
+        const bool resetSubtractClicked = resetDraft
+            && mouseClickMode(selectionButton(QStringLiteral("Subtract")));
+        const bool resetSubtractKept = resetSubtractClicked && wait([&] {
+            return combineEditor
+                && combineEditor->GetState().selection == RoiSelectionMode::Subtract
+                && combinePage->GetModesCheckedValue(QStringLiteral("roi-selection-mode"))
+                    == QStringLiteral("Subtract")
+                && pageSelectionMode() == QStringLiteral("Subtract");
+        }, 15000);
+        check(resetSubtractKept, "roi-selection-mode-draft-subtract-kept",
+            QStringLiteral("draft=%1 click=%2 value=%3 host=%4 status=%5")
+                .arg(resetDraft ? 1 : 0).arg(resetSubtractClicked ? 1 : 0)
+                .arg(combinePage->GetModesCheckedValue(QStringLiteral("roi-selection-mode")))
+                .arg(combineEditor ? static_cast<int>(combineEditor->GetState().selection) : -1)
+                .arg(combineStatus()));
+        // 不手工点“替换”，按页脚“确认”正常保存结束草稿：组合方式必须自动恢复替换。
+        auto* resetConfirmButton = combinePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-confirm"));
+        const bool resetSaveInvoked = resetSubtractKept && resetConfirmButton
+            && resetConfirmButton->isVisible() && resetConfirmButton->isEnabled()
+            && mouseClickMode(resetConfirmButton);
+        const bool resetCommitClosed = resetSaveInvoked && wait([&] {
+            return !combinePage->HasRoiDraft()
+                && (!combineEditor || !combineEditor->GetState().hasDraft);
+        }, 30000);
+        const auto resetCommitChecked = checkedModes();
+        const bool resetCommitReplace = resetCommitClosed && resetCommitChecked.size() == 1
+            && resetCommitChecked.first() == QStringLiteral("Replace")
+            && pageSelectionMode() == QStringLiteral("Replace");
+        check(resetCommitReplace, "roi-selection-mode-commit-restores-replace",
+            QStringLiteral("save=%1 closed=%2 checked=%3 value=%4 status=%5")
+                .arg(resetSaveInvoked ? 1 : 0).arg(resetCommitClosed ? 1 : 0)
+                .arg(resetCommitChecked.join('+')).arg(pageSelectionMode()).arg(combineStatus()));
+        // 紧接着启动下一个新工具草稿：初始组合方式必须已是替换。
+        bool resetToolReady = false;
+        bool resetToolReplace = false;
+        if (resetCommitReplace) {
+            auto* toolButton = combinePage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-mode-tool-DrawRectangle2D"));
+            if (toolButton && toolButton->isVisible() && toolButton->isEnabled()) {
+                QTest::mouseClick(toolButton, Qt::LeftButton, Qt::NoModifier,
+                    toolButton->rect().center());
+                resetToolReady = wait([&] {
+                    return combinePage->HasRoiDraft() && combineEditor
+                        && combineEditor->GetState().hasDraft;
+                }, 30000);
+            }
+            resetToolReplace = resetToolReady
+                && combineEditor->GetState().selection == RoiSelectionMode::Replace;
+        }
+        check(resetToolReplace, "roi-selection-mode-next-tool-draft-replace",
+            QStringLiteral("ready=%1 replace=%2 value=%3 status=%4")
+                .arg(resetToolReady ? 1 : 0).arg(resetToolReplace ? 1 : 0)
+                .arg(pageSelectionMode()).arg(combineStatus()));
+        if (combinePage->HasRoiDraft() || (combineEditor && combineEditor->GetState().hasDraft))
+            combinePage->DiscardRoiDraft(false);
+        (void)wait([&] {
+            return !combinePage->HasRoiDraft()
+                && (!combineEditor || !combineEditor->GetState().hasDraft);
+        }, 15000);
+        // 草稿切“扣除”后取消：按钮与页内值同样自动恢复替换。
+        const bool resetCancelDraft = startBoxDraftForReset();
+        const bool resetCancelClicked = resetCancelDraft
+            && mouseClickMode(selectionButton(QStringLiteral("Subtract")));
+        const bool resetCancelApplied = resetCancelClicked && wait([&] {
+            return combineEditor
+                && combineEditor->GetState().selection == RoiSelectionMode::Subtract;
+        }, 15000);
+        auto* resetCancelButton = combinePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-cancel"));
+        const bool resetCancelInvoked = resetCancelApplied && resetCancelButton
+            && resetCancelButton->isVisible() && resetCancelButton->isEnabled()
+            && mouseClickMode(resetCancelButton);
+        const bool resetCancelClosed = resetCancelInvoked && wait([&] {
+            return !combinePage->HasRoiDraft()
+                && (!combineEditor || !combineEditor->GetState().hasDraft);
+        }, 15000);
+        const auto resetCancelChecked = checkedModes();
+        const bool resetCancelReplace = resetCancelClosed && resetCancelChecked.size() == 1
+            && resetCancelChecked.first() == QStringLiteral("Replace")
+            && pageSelectionMode() == QStringLiteral("Replace");
+        check(resetCancelReplace, "roi-selection-mode-cancel-restores-replace",
+            QStringLiteral("cancel=%1 closed=%2 checked=%3 value=%4 status=%5")
+                .arg(resetCancelInvoked ? 1 : 0).arg(resetCancelClosed ? 1 : 0)
+                .arg(resetCancelChecked.join('+')).arg(pageSelectionMode()).arg(combineStatus()));
     } else {
         check(false, "roi-selection-mode-buttons-visible", QStringLiteral("roi-page-missing"));
     }
