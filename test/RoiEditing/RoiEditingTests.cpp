@@ -20,6 +20,7 @@
 #include "../../MVVCVTK/features/Support/include/Render/Support/RenderFrameLifetime.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseClipping.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiVolumeEffect.h"
+#include "../../MVVCVTK/features/RoiEditing/src/Interaction/RoiHandleStyle.h"
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
 #include <vtkVolume.h>
 #include <vtkVolumeProperty.h>
@@ -71,6 +72,7 @@ public:
 #include <vtkWeakPointer.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
+#include <vtkWindowToImageFilter.h>
 #include <future>
 #include <cstdlib>
 #ifdef _MSC_VER
@@ -88,6 +90,7 @@ public:
 #include <string_view>
 #include <thread>
 #include <atomic>
+#include <tuple>
 
 namespace {
 void Require(bool value,const char* message) { if (!value) throw std::runtime_error(message); }
@@ -2054,10 +2057,13 @@ void TestSliceHandlesAndDrawingGestures(bool singleSlice=false)
         vtkIdType count=0;
         auto* actors=view.renderer->GetActors();actors->InitTraversal();
         while(auto* actor=actors->GetNextActor()){
-            if(!actor->GetVisibility() || IsRoiXrayActor(actor) || actor->GetProperty()->GetPointSize()<11.)continue;
+            // 2D 控制点按点材质语义识别：可见球状点，且点径不小于中心核心的真实尺寸。
             auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
             auto* points=mapper?mapper->GetInput():nullptr;
-            if(points)count+=points->GetNumberOfVerts();
+            if(!actor->GetVisibility() || IsRoiXrayActor(actor) || !points
+                || !actor->GetProperty()->GetRenderPointsAsSpheres()
+                || actor->GetProperty()->GetPointSize()<RoiHandleStyle::center2DCoreSize)continue;
+            count+=points->GetNumberOfVerts();
         }
         return count;
     };
@@ -2447,6 +2453,415 @@ void TestSliceHandlesAndDrawingGestures(bool singleSlice=false)
             "picked seed did not produce a source-domain preview");
     }
     Require(DetachEditor(*editor),"gesture fixture detach failed");
+}
+
+// 2D Box 控制点重设计回归（纯追加）：正交/旋转 Box 的 9 点排布、边中点单轴推拉、
+// 斜切非四边形回退、极窄截面与层级视觉常量。
+void TestSliceBoxHandleLayout()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),729,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    auto top=std::make_shared<View>("top",HostRenderViewRole::TopDownSlice);
+    auto side=std::make_shared<View>("side",HostRenderViewRole::FrontBackSlice);
+    auto left=std::make_shared<View>("left",HostRenderViewRole::LeftRightSlice);
+    for(auto* view:{main.get(),top.get(),side.get(),left.get()}){
+        view->source=source;
+        view->cursor={4.,4.,4.};
+        view->window->SetSize(400,400);
+        // 像素回归需要可读回的单采样帧缓冲（离屏 FBO）。
+        view->window->SetMultiSamples(0);
+        auto* camera=view->renderer->GetActiveCamera();
+        camera->SetFocalPoint(4.,4.,4.);
+        if(view==side.get()){camera->SetPosition(4.,24.,4.);camera->SetViewUp(0.,0.,1.);}
+        else if(view==left.get()){camera->SetPosition(24.,4.,4.);camera->SetViewUp(0.,1.,0.);}
+        else{camera->SetPosition(4.,4.,20.);camera->SetViewUp(0.,1.,0.);}
+        camera->ParallelProjectionOn();
+        camera->SetParallelScale(8.);
+        camera->SetClippingRange(.1,100.);
+    }
+    views->views={{"main",main},{"top",top},{"side",side},{"left",left}};
+    auto host=std::make_shared<Controller>();
+    auto editor=std::make_shared<RoiEditingHostFeature>(RoiEditingConfig{{"main"},{{"main","top","side","left"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;context.host=host;
+    Require(editor->AttachHost(context),"box layout fixture attach failed");
+
+    const auto begin=[&](const RoiPrimitive& primitive){
+        if(editor->GetState().hasDraft)Require(editor->SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"box layout cancel failed");
+        RoiRequest draft;draft.metadata.name="box handles";draft.definition={source,{{RoiNodeKind::Primitive,primitive}}};
+        Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"box layout begin failed");
+        RoiEditingRequest editing;editing.action=RoiEditingAction::BeginDrawing;editing.drawing=RoiDrawingMode::EditControlPoint;
+        editing.selection=RoiSelectionMode::Replace;
+        Require(editor->SendRequest(editing).error==RoiError::None,"box layout edit activation failed");
+    };
+    const auto eventAt=[&](const View& view,const std::array<double,3>& point,InteractionEventKind kind){
+        view.renderer->SetWorldPoint(point[0],point[1],point[2],1.);
+        view.renderer->WorldToDisplay();
+        const auto* display=view.renderer->GetDisplayPoint();
+        InteractionEvent event;event.viewId=view.view.id;event.eventKind=kind;
+        event.x=static_cast<int>(std::lround(display[0]));event.y=static_cast<int>(std::lround(display[1]));
+        return event;
+    };
+    const auto drag=[&](const View& view,const std::array<double,3>& from,const std::array<double,3>& to){
+        const auto press=eventAt(view,from,InteractionEventKind::PrimaryPress);
+        const auto move=eventAt(view,to,InteractionEventKind::PointerMove);
+        auto release=move;release.eventKind=InteractionEventKind::PrimaryRelease;
+        Require(host->binding.onAction("roi.draw",press,{}).isHandled,"box handle press missed");
+        Require(host->binding.onAction("roi.draw",move,{}).isSucceeded,"box handle move failed");
+        Require(host->binding.onAction("roi.draw",release,{}).isSucceeded,"box handle release failed");
+    };
+    const auto near=[](const std::array<double,3>& a,const std::array<double,3>& b,double tolerance=1e-6){
+        for(int axis=0;axis<3;++axis)if(std::abs(a[axis]-b[axis])>tolerance)return false;
+        return true;
+    };
+    const auto handlePoints=[&](const View& view){
+        std::vector<std::array<double,3>> result;
+        auto* actors=view.renderer->GetActors();actors->InitTraversal();
+        while(auto* actor=actors->GetNextActor()){
+            auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* geometry=mapper?mapper->GetInput():nullptr;
+            if(!actor->GetVisibility() || !geometry
+                || !actor->GetProperty()->GetRenderPointsAsSpheres()
+                || actor->GetProperty()->GetPointSize()<RoiHandleStyle::center2DCoreSize)continue;
+            for(vtkIdType i=0;i<geometry->GetNumberOfPoints();++i){
+                std::array<double,3> point{};geometry->GetPoint(i,point.data());result.push_back(point);
+            }
+        }
+        return result;
+    };
+    const auto contains=[&](const std::vector<std::array<double,3>>& points,const std::array<double,3>& expected){
+        return std::any_of(points.begin(),points.end(),[&](const auto& point){return near(point,expected);});
+    };
+    const auto columnLength=[](const RoiPrimitive& primitive,int axis){
+        return std::hypot(primitive.localToSource[axis],primitive.localToSource[4+axis],primitive.localToSource[8+axis]);
+    };
+
+    RoiPrimitive box;box.shape=RoiShape::Box;
+    box.localToSource={2,0,0,4, 0,1.5,0,4, 0,0,1,4, 0,0,0,1};
+
+    // 正交切片：四边形截面 = 4 角点 + 4 边中点 + 1 中心。
+    begin(box);
+    const auto nine=handlePoints(*top);
+    Require(nine.size()==9,"2D Box quad section must expose 9 handles");
+    const std::array<std::array<double,3>,4> corners{{{2.,2.5,4.},{6.,2.5,4.},{6.,5.5,4.},{2.,5.5,4.}}};
+    for(const auto& corner:corners)Require(contains(nine,corner),"2D Box quad section lost a corner handle");
+    const std::array<std::array<double,3>,4> middles{{{4.,2.5,4.},{6.,4.,4.},{4.,5.5,4.},{2.,4.,4.}}};
+    for(const auto& middle:middles)Require(contains(nine,middle),"2D Box quad section lost an edge midpoint handle");
+    Require(contains(nine,{4.,4.,4.}),"2D Box quad section lost its center handle");
+
+    // 边中点单轴推拉：只推动 +X 面，对面与其余两轴保持不动，中心随面前移一半。
+    // 拖拽坐标按整数像素回投，长度/中心给 0.06 源单位容差；不变量（其余轴、对面）仍按位判定。
+    constexpr double dragTolerance=.06;
+    begin(box);
+    drag(*top,{6.,4.,4.},{6.5,4.,4.});
+    const auto pushed=editor->GetState().tool.value();
+    Require(pushed.shape==RoiShape::Box,"edge midpoint drag lost the Box shape");
+    Require(std::abs(columnLength(pushed,0)-2.25)<dragTolerance,"edge midpoint drag did not push exactly the mapped face");
+    Require(std::abs(columnLength(pushed,1)-1.5)<1e-9 && std::abs(columnLength(pushed,2)-1.)<1e-9,
+        "edge midpoint drag scaled an unrelated axis");
+    Require(std::abs(pushed.localToSource[3]-4.25)<dragTolerance && std::abs(pushed.localToSource[7]-4.)<1e-9
+        && std::abs(pushed.localToSource[11]-4.)<1e-9,"edge midpoint drag moved the center off its single axis");
+    Require(std::abs((pushed.localToSource[3]-columnLength(pushed,0))-2.)<1e-9,
+        "edge midpoint drag moved the opposite face");
+
+    // 中心平移点：只改中心，不改尺寸。
+    begin(box);
+    drag(*top,{4.,4.,4.},{4.5,4.,4.});
+    const auto translated=editor->GetState().tool.value();
+    Require(std::abs(translated.localToSource[3]-4.5)<dragTolerance && std::abs(translated.localToSource[7]-4.)<1e-9,
+        "center handle did not translate inside the slice plane");
+    Require(std::abs(columnLength(translated,0)-2.)<1e-9 && std::abs(columnLength(translated,1)-1.5)<1e-9
+        && std::abs(columnLength(translated,2)-1.)<1e-9,"center handle changed the box size");
+
+    // 角点：保留对角双轴缩放，第三轴不动。
+    begin(box);
+    drag(*top,{2.,2.5,4.},{1.5,2.,4.});
+    const auto cornerEdited=editor->GetState().tool.value();
+    Require(std::abs(columnLength(cornerEdited,0)-2.25)<dragTolerance && std::abs(columnLength(cornerEdited,1)-1.75)<dragTolerance
+        && std::abs(columnLength(cornerEdited,2)-1.)<1e-9,"corner handle lost its diagonal two-axis scaling");
+    Require(std::abs(cornerEdited.localToSource[3]-3.75)<dragTolerance && std::abs(cornerEdited.localToSource[7]-3.75)<dragTolerance
+        && std::abs(cornerEdited.localToSource[11]-4.)<1e-9,"corner handle moved the wrong anchor");
+
+    // 绕 Z 30° 的 Box + 前视（y 法向）切片：边中点按局部轴单轴推拉，对面固定、其余轴不变。
+    const double angle=30.*vtkMath::Pi()/180.;
+    const double cosine=std::cos(angle),sine=std::sin(angle);
+    RoiPrimitive rotated;rotated.shape=RoiShape::Box;
+    rotated.localToSource={2*cosine,-1.5*sine,0,4, 2*sine,1.5*cosine,0,4, 0,0,1,4, 0,0,0,1};
+    begin(rotated);
+    const auto rotatedHandles=handlePoints(*side);
+    Require(rotatedHandles.size()==9,"rotated Box section must expose 9 handles");
+    // +X' 面在 y=4 上的截线中点：局部 (1, ty, 0)，ty 由切面方程确定。
+    const double ty=-2.*sine/(1.5*cosine);
+    const std::array<double,3> faceMidpoint{4.+2.*cosine-1.5*sine*ty,4.,4.};
+    Require(contains(rotatedHandles,faceMidpoint),"rotated Box section lost its +X face midpoint");
+    drag(*side,faceMidpoint,{faceMidpoint[0]+.5,faceMidpoint[1],faceMidpoint[2]});
+    const auto rotatedPushed=editor->GetState().tool.value();
+    Require(std::abs(columnLength(rotatedPushed,0)-(2.+.25*cosine))<dragTolerance,
+        "rotated Box face handle did not push along its local axis");
+    Require(std::abs(columnLength(rotatedPushed,1)-1.5)<1e-9 && std::abs(columnLength(rotatedPushed,2)-1.)<1e-9,
+        "rotated Box face handle scaled an unrelated axis");
+    Require(std::abs(rotatedPushed.localToSource[3]-(4.+.25*cosine*cosine))<dragTolerance
+        && std::abs(rotatedPushed.localToSource[7]-(4.+.25*cosine*sine))<dragTolerance
+        && std::abs(rotatedPushed.localToSource[11]-4.)<1e-9,
+        "rotated Box face handle moved the center by the wrong half-step");
+
+    // 绕 X 30° 的 Box + 左视（x 法向）切片：第三向正交切片同样按局部轴单轴推拉。
+    RoiPrimitive rolled;rolled.shape=RoiShape::Box;
+    rolled.localToSource={2,0,0,4, 0,1.5*cosine,-sine,4, 0,1.5*sine,cosine,4, 0,0,0,1};
+    begin(rolled);
+    const auto rolledHandles=handlePoints(*left);
+    Require(rolledHandles.size()==9,"left-view Box section must expose 9 handles");
+    const std::array<double,3> rolledMidpoint{4.,4.+1.5*cosine,4.+1.5*sine};
+    Require(contains(rolledHandles,rolledMidpoint),"left-view Box section lost its +Y face midpoint");
+    const std::array<double,3> rolledNormal{0.,cosine,sine};
+    drag(*left,rolledMidpoint,{rolledMidpoint[0],rolledMidpoint[1]+.5*rolledNormal[1],rolledMidpoint[2]+.5*rolledNormal[2]});
+    const auto rolledPushed=editor->GetState().tool.value();
+    Require(std::abs(columnLength(rolledPushed,1)-1.75)<dragTolerance,
+        "left-view Box face handle did not push along its local axis");
+    Require(std::abs(columnLength(rolledPushed,0)-2.)<1e-9 && std::abs(columnLength(rolledPushed,2)-1.)<1e-9,
+        "left-view Box face handle scaled an unrelated axis");
+    Require(std::abs(rolledPushed.localToSource[3]-4.)<1e-9
+        && std::abs(rolledPushed.localToSource[7]-(4.+.25*cosine))<dragTolerance
+        && std::abs(rolledPushed.localToSource[11]-(4.+.25*sine))<dragTolerance,
+        "left-view Box face handle moved the center by the wrong half-step");
+
+    // 斜切非四边形：绕 Z 20° 再绕 X 30°，顶视切片切到全部 6 个面 → 有序交点顶点 + 1 中心。
+    const double rz=20.*vtkMath::Pi()/180.,rx=30.*vtkMath::Pi()/180.;
+    const double cz=std::cos(rz),sz=std::sin(rz),cx=std::cos(rx),sx=std::sin(rx);
+    const std::array<double,9> rotation{cz,-sz,0., cx*sz,cx*cz,-sx, sx*sz,sx*cz,cx};
+    RoiPrimitive tilted;tilted.shape=RoiShape::Box;tilted.localToSource={};
+    for(int row=0;row<3;++row){
+        tilted.localToSource[row*4+0]=rotation[static_cast<std::size_t>(row*3+0)]*2.;
+        tilted.localToSource[row*4+1]=rotation[static_cast<std::size_t>(row*3+1)]*1.5;
+        tilted.localToSource[row*4+2]=rotation[static_cast<std::size_t>(row*3+2)]*1.;
+        tilted.localToSource[row*4+3]=4.;
+    }
+    tilted.localToSource[15]=1.;
+    begin(tilted);
+    const auto hexagon=handlePoints(*top);
+    Require(hexagon.size()==7,"tilted Box section must fall back to ordered vertices plus one center");
+    for(const auto& point:hexagon)Require(std::abs(point[2]-4.)<1e-6,"tilted Box fallback handle left the slice plane");
+    for(std::size_t i=0;i<hexagon.size();++i)for(std::size_t j=i+1;j<hexagon.size();++j)
+        Require(!near(hexagon[i],hexagon[j],1e-3),"tilted Box fallback produced coincident handles");
+    bool centreFound=false;
+    for(std::size_t c=0;c<hexagon.size() && !centreFound;++c){
+        std::array<double,3> average{};
+        for(std::size_t i=0;i<hexagon.size();++i)if(i!=c)for(int axis=0;axis<3;++axis)average[axis]+=hexagon[i][axis]/6.;
+        centreFound=near(hexagon[c],average);
+    }
+    Require(centreFound,"tilted Box fallback center is not the section centroid");
+    const std::array<double,3> vertexHandle=hexagon.front();
+    drag(*top,vertexHandle,{vertexHandle[0]+.3,vertexHandle[1]+.2,vertexHandle[2]});
+    const auto tiltedEdited=editor->GetState().tool.value();
+    Require(tiltedEdited.localToSource!=tilted.localToSource,"tilted Box fallback vertex is not draggable");
+
+    // 极窄截面：短于最长边 5% 的面不再生成贴在一起的中点，角点仍可拾取。
+    RoiPrimitive narrow;narrow.shape=RoiShape::Box;
+    narrow.localToSource={2,0,0,4, 0,.02,0,4, 0,0,1,4, 0,0,0,1};
+    begin(narrow);
+    const auto narrowHandles=handlePoints(*top);
+    Require(narrowHandles.size()==7,"narrow Box section must drop only its sub-5% face midpoints");
+    const std::array<std::array<double,3>,4> narrowCorners{{{2.,3.98,4.},{6.,3.98,4.},{6.,4.02,4.},{2.,4.02,4.}}};
+    for(const auto& corner:narrowCorners)Require(contains(narrowHandles,corner),"narrow Box section lost a corner handle");
+    Require(contains(narrowHandles,{4.,3.98,4.}) && contains(narrowHandles,{4.,4.02,4.}),
+        "narrow Box section lost its long-side midpoints");
+    Require(!contains(narrowHandles,{2.,4.,4.}) && !contains(narrowHandles,{6.,4.,4.}),
+        "narrow Box section kept glued short-side midpoints");
+    drag(*top,{4.,4.,4.},{4.5,4.,4.});
+    const auto narrowMoved=editor->GetState().tool.value();
+    Require(std::abs(narrowMoved.localToSource[3]-4.5)<dragTolerance && std::abs(columnLength(narrowMoved,1)-.02)<1e-12,
+        "narrow Box section center is not draggable");
+
+    // 负向面（−X）单轴推拉：向外拖只移动 −X 面，对面 +X 固定。
+    begin(box);
+    drag(*top,{2.,4.,4.},{1.5,4.,4.});
+    const auto negativeOut=editor->GetState().tool.value();
+    Require(std::abs(columnLength(negativeOut,0)-2.25)<dragTolerance
+        && std::abs(negativeOut.localToSource[3]-3.75)<dragTolerance,
+        "negative face outward push did not move only the −X face");
+    Require(std::abs((negativeOut.localToSource[3]+columnLength(negativeOut,0))-6.)<1e-9
+        && std::abs(negativeOut.localToSource[7]-4.)<1e-9 && std::abs(negativeOut.localToSource[11]-4.)<1e-9
+        && std::abs(columnLength(negativeOut,1)-1.5)<1e-9 && std::abs(columnLength(negativeOut,2)-1.)<1e-9,
+        "negative face outward push moved the opposite +X face or an unrelated axis");
+    // 向内推拉：−X 面右移，中心随面移动一半，+X 面仍固定。
+    begin(box);
+    drag(*top,{2.,4.,4.},{2.5,4.,4.});
+    const auto negativeIn=editor->GetState().tool.value();
+    Require(std::abs(columnLength(negativeIn,0)-1.75)<dragTolerance
+        && std::abs(negativeIn.localToSource[3]-4.25)<dragTolerance,
+        "negative face inward push did not move only the −X face");
+    Require(std::abs((negativeIn.localToSource[3]+columnLength(negativeIn,0))-6.)<1e-9
+        && std::abs(negativeIn.localToSource[7]-4.)<1e-9 && std::abs(negativeIn.localToSource[11]-4.)<1e-9,
+        "negative face inward push moved the opposite +X face");
+
+    // 绕 X 90° 的 Box：局部切面法向 (0,1,0) 与源切片法向 (0,0,1) 垂直，
+    // 极角排序必须基于局部法向，否则退化并入错误顺序。
+    RoiPrimitive upright;upright.shape=RoiShape::Box;
+    upright.localToSource={2,0,0,4, 0,0,-1,4, 0,1.5,0,4, 0,0,0,1};
+    begin(upright);
+    const auto uprightHandles=handlePoints(*top);
+    Require(uprightHandles.size()==9,"90-degree Box section must expose 9 handles");
+    const std::array<std::array<double,3>,4> uprightCorners{{{2.,3.,4.},{6.,3.,4.},{6.,5.,4.},{2.,5.,4.}}};
+    const std::array<std::array<double,3>,4> uprightMiddles{{{4.,3.,4.},{6.,4.,4.},{4.,5.,4.},{2.,4.,4.}}};
+    for(std::size_t i=0;i<uprightCorners.size();++i)
+        Require(near(uprightHandles[i],uprightCorners[i],1e-6),
+            "90-degree Box section lost its perimeter-ordered corners");
+    for(std::size_t i=0;i<uprightMiddles.size();++i)
+        Require(near(uprightHandles[4+i],uprightMiddles[i],1e-6),
+            "90-degree Box section lost its perimeter-ordered face midpoints");
+    Require(near(uprightHandles[8],{4.,4.,4.},1e-6),"90-degree Box section lost its center");
+    drag(*top,{6.,4.,4.},{6.5,4.,4.});
+    const auto uprightPushed=editor->GetState().tool.value();
+    Require(std::abs(columnLength(uprightPushed,0)-2.25)<dragTolerance
+        && std::abs(uprightPushed.localToSource[3]-4.25)<dragTolerance,
+        "90-degree Box face handle did not push along its local axis");
+    Require(std::abs(columnLength(uprightPushed,1)-1.5)<1e-9 && std::abs(columnLength(uprightPushed,2)-1.)<1e-9
+        && std::abs(uprightPushed.localToSource[7]-4.)<1e-9 && std::abs(uprightPushed.localToSource[11]-4.)<1e-9,
+        "90-degree Box face handle scaled an unrelated axis");
+
+    // 默认边界模式（allOnTop=false）下的真实像素回归：彩色核心必须覆盖在暗边之上，
+    // 不能被 RenderPointsAsSpheres 的球冠深度前移吞掉。
+    begin(box);
+    top->window->Render();
+    const auto capture=[&](const View& view){
+        vtkNew<vtkWindowToImageFilter> filter;
+        filter->SetInput(view.window);
+        filter->SetInputBufferTypeToRGBA();
+        filter->ReadFrontBufferOff();
+        filter->Update();
+        auto* image=filter->GetOutput();
+        int dims[3]{};
+        image->GetDimensions(dims);
+        const int width=dims[0],height=dims[1];
+        std::vector<unsigned char> pixels(static_cast<std::size_t>(width)*static_cast<std::size_t>(height)*4,0);
+        std::copy_n(static_cast<const unsigned char*>(image->GetScalarPointer()),pixels.size(),pixels.begin());
+        return std::make_tuple(std::move(pixels),width,height);
+    };
+    const auto samplePixel=[&](const std::tuple<std::vector<unsigned char>,int,int>& shot,int x,int y){
+        const auto& pixels=std::get<0>(shot);
+        const int width=std::get<1>(shot),height=std::get<2>(shot);
+        if(x<0 || y<0 || x>=width || y>=height)return std::array<int,3>{-1,-1,-1};
+        // vtkWindowToImageFilter 的行序与 glReadPixels/WorldToDisplay 一致：第 0 行在底部，
+        // 因此图像行号就是显示坐标 y，不能做垂直翻转。
+        const auto at=(static_cast<std::size_t>(y)*static_cast<std::size_t>(width)
+            +static_cast<std::size_t>(x))*4;
+        return std::array<int,3>{static_cast<int>(pixels[at]),static_cast<int>(pixels[at+1]),
+            static_cast<int>(pixels[at+2])};
+    };
+    const auto displayOf=[&](const View& view,const std::array<double,3>& world){
+        view.renderer->SetWorldPoint(world[0],world[1],world[2],1.);
+        view.renderer->WorldToDisplay();
+        const auto* display=view.renderer->GetDisplayPoint();
+        return std::array<int,2>{static_cast<int>(std::lround(display[0])),
+            static_cast<int>(std::lround(display[1]))};
+    };
+    const auto rgbOf=[](const std::array<double,3>& colour){
+        return std::array<int,3>{static_cast<int>(std::lround(colour[0]*255.)),
+            static_cast<int>(std::lround(colour[1]*255.)),static_cast<int>(std::lround(colour[2]*255.))};
+    };
+    const std::array<std::array<int,3>,5> palette{{
+        {0,0,0},                               // 0 背景：该离屏渲染窗口清屏为黑
+        rgbOf(RoiHandleStyle::halo),           // 1 深炭灰描边
+        rgbOf(RoiHandleStyle::normal),         // 2 琥珀边中点
+        rgbOf(RoiHandleStyle::cornerNormal),   // 3 清雅浅金角点
+        rgbOf(RoiHandleStyle::centerNormal)    // 4 冰蓝中心
+    }};
+    const auto classify=[&](const std::array<int,3>& sample){
+        std::size_t best=0;
+        long long bestDistance=std::numeric_limits<long long>::max();
+        for(std::size_t i=0;i<palette.size();++i){
+            const long long dx=sample[0]-palette[i][0],dy=sample[1]-palette[i][1],dz=sample[2]-palette[i][2];
+            const long long distance=dx*dx+dy*dy+dz*dz;
+            if(distance<bestDistance){bestDistance=distance;best=i;}
+        }
+        return std::make_pair(best,bestDistance);
+    };
+    const auto shot=capture(*top);
+    const auto coreColour=[&](const std::array<double,3>& world,std::size_t expected,const char* message){
+        const auto display=displayOf(*top,world);
+        const auto sample=samplePixel(shot,display[0],display[1]);
+        const auto result=classify(sample);
+        if(result.first!=expected || result.second>1600)
+            std::cerr<<"STYLE_PIXEL world="<<world[0]<<","<<world[1]<<","<<world[2]
+                <<" display="<<display[0]<<","<<display[1]
+                <<" rgb="<<sample[0]<<","<<sample[1]<<","<<sample[2]
+                <<" nearest="<<result.first<<" distance="<<result.second<<'\n';
+        Require(result.first==expected && result.second<=1600,message);
+    };
+    coreColour({6.,4.,4.},2,"2D edge midpoint core must render amber above its halo");
+    coreColour({2.,2.5,4.},3,"2D corner core must render pale gold above its halo");
+    coreColour({4.,4.,4.},4,"2D center core must render ice blue above its halo");
+    // 暗边仍可分辨：核心外侧一圈深炭灰像素（与黑色背景和彩色核心都能区分）。
+    int haloPixels=0;
+    const auto edgeDisplay=displayOf(*top,{6.,4.,4.});
+    for(int dy=-6;dy<=6;++dy)for(int dx=-6;dx<=6;++dx){
+        const auto sample=samplePixel(shot,edgeDisplay[0]+dx,edgeDisplay[1]+dy);
+        if(sample[0]<0)continue;
+        const auto result=classify(sample);
+        if(result.first==1 && result.second<=900)++haloPixels;
+    }
+    Require(haloPixels>=2,"2D handle halo must remain distinguishable around the core");
+
+    // 非对称位置验证：Box 中心移到 y=3（画面上方），中心/边中点/角点落在非垂直对称
+    // 的屏幕行；若行号被垂直翻转，这些采样会落到黑色背景而失败。
+    RoiPrimitive offsetBox;offsetBox.shape=RoiShape::Box;
+    offsetBox.localToSource={2,0,0,4, 0,1.5,0,3, 0,0,1,4, 0,0,0,1};
+    begin(offsetBox);
+    top->window->Render();
+    const auto offsetShot=capture(*top);
+    const auto offsetColour=[&](const std::array<double,3>& world,std::size_t expected,const char* message){
+        const auto display=displayOf(*top,world);
+        const auto sample=samplePixel(offsetShot,display[0],display[1]);
+        const auto result=classify(sample);
+        if(result.first!=expected || result.second>1600)
+            std::cerr<<"STYLE_OFFSET_PIXEL world="<<world[0]<<","<<world[1]<<","<<world[2]
+                <<" display="<<display[0]<<","<<display[1]
+                <<" rgb="<<sample[0]<<","<<sample[1]<<","<<sample[2]
+                <<" nearest="<<result.first<<" distance="<<result.second<<'\n';
+        Require(result.first==expected && result.second<=1600,message);
+    };
+    offsetColour({4.,3.,4.},4,"asymmetric ice blue center must follow the display row");
+    offsetColour({6.,3.,4.},2,"asymmetric amber edge midpoint must follow the display row");
+    offsetColour({2.,1.5,4.},3,"asymmetric pale gold corner must follow the display row");
+
+    // 2D 层级尺寸/配色常量一致性：中心 < 角点 < 边中点，描边大于核心，激活放大。
+    Require(RoiHandleStyle::center2DCoreSize==4.5f && RoiHandleStyle::center2DHaloSize==6.5f,
+        "center 2D handle constants changed");
+    Require(RoiHandleStyle::corner2DCoreSize>=4.8f && RoiHandleStyle::corner2DCoreSize<=5.0f,
+        "corner 2D core size left its specification range");
+    Require(RoiHandleStyle::corner2DHaloSize>=6.8f && RoiHandleStyle::corner2DHaloSize<=7.0f,
+        "corner 2D halo size left its specification range");
+    Require(RoiHandleStyle::edge2DCoreSize==5.5f && RoiHandleStyle::edge2DHaloSize==7.5f,
+        "edge midpoint 2D constants changed");
+    Require(RoiHandleStyle::active2DCoreSize==7.5f && RoiHandleStyle::active2DHaloSize==9.5f,
+        "active edge midpoint 2D constants changed");
+    Require(RoiHandleStyle::active2DCornerCoreSize>=6.8f && RoiHandleStyle::active2DCornerCoreSize<=7.0f
+        && RoiHandleStyle::active2DCornerHaloSize>=8.8f && RoiHandleStyle::active2DCornerHaloSize<=9.0f,
+        "active corner 2D constants left their specification range");
+    Require(RoiHandleStyle::active2DCenterCoreSize==6.5f && RoiHandleStyle::active2DCenterHaloSize==8.5f,
+        "active center 2D constants changed");
+    Require(RoiHandleStyle::center2DCoreSize<RoiHandleStyle::corner2DCoreSize
+        && RoiHandleStyle::corner2DCoreSize<RoiHandleStyle::edge2DCoreSize,
+        "2D handle tiers must keep the center<corner<edge hierarchy");
+    Require(RoiHandleStyle::center2DHaloSize>RoiHandleStyle::center2DCoreSize
+        && RoiHandleStyle::corner2DHaloSize>RoiHandleStyle::corner2DCoreSize
+        && RoiHandleStyle::edge2DHaloSize>RoiHandleStyle::edge2DCoreSize,
+        "2D halo rings must extend beyond their core points");
+    Require(RoiHandleStyle::active2DCoreSize>RoiHandleStyle::edge2DCoreSize
+        && RoiHandleStyle::active2DCornerCoreSize>RoiHandleStyle::corner2DCoreSize
+        && RoiHandleStyle::active2DCenterCoreSize>RoiHandleStyle::center2DCoreSize,
+        "active 2D handles must grow beyond their normal size");
+    const auto brightness=[](const std::array<double,3>& colour){return colour[0]+colour[1]+colour[2];};
+    Require(brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::normal)
+        && brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::cornerNormal)
+        && brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::centerNormal)
+        && brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::active),
+        "2D halo must stay darker than every core colour");
+
+    Require(DetachEditor(*editor),"box layout fixture detach failed");
 }
 
 void TestControlPointEditing()
@@ -3577,12 +3992,12 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="notification-exception"){TestWorkerDestruction(true);TestChunkedDisplay(true);return 0;}
         if(argc==2&&std::string(argv[1])=="display"){TestChunkedDisplay();TestSliceOnlyDisplay();TestProgressiveDisplay();TestCommittedComplexDisplayStatus();return 0;}
         if(argc==2&&std::string(argv[1])=="implicit-begin"){TestAdaptiveImplicitBegin();return 0;}
-        if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();TestSliceHandlesAndDrawingGestures();return 0;}
+        if(argc==2&&std::string(argv[1])=="control-points"){TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();return 0;}
         if(argc==2&&std::string(argv[1])=="control-point-widget"){return GetRoiControlPointWidgetFailures();}
         if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceHandlesAndDrawingGestures(true);
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

@@ -11,6 +11,7 @@
 #endif
 #if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
 #include "../../../../MVVCVTK/features/RoiEditing/src/RoiSparseProjectionView.h"
+#include "../../../../MVVCVTK/features/RoiEditing/src/Interaction/RoiHandleStyle.h"
 #include "SurfaceBench.h"
 #endif
 #if defined(MANUAL_ROTATION)
@@ -18006,7 +18007,9 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
             while(auto* actor=actors->GetNextActor()){
                 auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
                 auto* geometry=mapper?mapper->GetInput():nullptr;
-                if(actor->GetVisibility() && geometry && actor->GetProperty()->GetPointSize()>=11)
+                // 2D 控制点按点材质语义识别：球状点且点径不小于中心核心的真实尺寸。
+                if(actor->GetVisibility() && geometry && actor->GetProperty()->GetRenderPointsAsSpheres()
+                    && actor->GetProperty()->GetPointSize()>=RoiHandleStyle::center2DCoreSize)
                     handles+=static_cast<int>(geometry->GetNumberOfVerts());
             }
             if(handles!=0)fail("reopened-slice-spatial-handles-"+tool);

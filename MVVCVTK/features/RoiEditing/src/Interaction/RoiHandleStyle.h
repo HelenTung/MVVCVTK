@@ -9,8 +9,21 @@
 #include <array>
 
 namespace RoiHandleStyle {
-// 2D 切片控制点按点大小（显示像素）直接绘制，保持既有切片样式。
-inline constexpr float size2D = 12.f;
+// 2D 切片控制点与 3D 共用两遍绘制：深炭灰细描边外环 + 抗锯齿球状彩色核心点。
+// 视觉层级（工业 CAD 惯例）：边中点 > 角点 > 中心；激活/拖拽态统一放大并转高饱和明青。
+// 点径均为屏幕像素（GL point size = 直径），不建球体网格、不改变拾取半径。
+inline constexpr float edge2DCoreSize = 5.5f;
+inline constexpr float edge2DHaloSize = 7.5f;
+inline constexpr float corner2DCoreSize = 4.9f;
+inline constexpr float corner2DHaloSize = 6.9f;
+inline constexpr float center2DCoreSize = 4.5f;
+inline constexpr float center2DHaloSize = 6.5f;
+inline constexpr float active2DCoreSize = 7.5f;
+inline constexpr float active2DHaloSize = 9.5f;
+inline constexpr float active2DCornerCoreSize = 6.9f;
+inline constexpr float active2DCornerHaloSize = 8.9f;
+inline constexpr float active2DCenterCoreSize = 6.5f;
+inline constexpr float active2DCenterHaloSize = 8.5f;
 
 // 3D 控制点用屏幕空间加粗圆点（GL point size = 直径像素），不建球体网格：
 // 核心点 + 外圈细暗边，避免大控件遮挡实际三维效果。
@@ -23,8 +36,9 @@ inline constexpr float centerPointHaloSize3D = 7.5f;
 inline constexpr float activePointSize3D = 8.0f;
 inline constexpr float activePointHaloSize3D = 10.0f;
 
-// 工业配色：柔和亮琥珀香槟金、柔和冰蓝、高饱和明青、深炭灰描边。
+// 工业配色：柔和亮琥珀香槟金、清雅浅金角点、柔和冰蓝、高饱和明青、深炭灰描边。
 inline constexpr std::array<double, 3> normal{0.98, 0.83, 0.38};
+inline constexpr std::array<double, 3> cornerNormal{0.99, 0.88, 0.55};
 inline constexpr std::array<double, 3> centerNormal{0.48, 0.78, 1.00};
 inline constexpr std::array<double, 3> active{0.25, 0.94, 1.00};
 inline constexpr std::array<double, 3> halo{0.10, 0.12, 0.16};

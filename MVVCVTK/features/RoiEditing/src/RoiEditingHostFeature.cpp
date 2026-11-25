@@ -664,6 +664,252 @@ void SetXrayDashStyle(vtkActor* actor)
         "//VTK::Color::Impl\n  if (fract((gl_FragCoord.x+gl_FragCoord.y)/12.0)>0.5) discard;\n", false);
 }
 
+// 2D 切片控制点：单逻辑 actor（对外只暴露去重后的逻辑点集），内部按视觉层级
+// 分组做“暗边 + 核心”两遍绘制。渲染器遍历只看到这一个 prop，外部按
+// actor->GetMapper()->GetInput() 统计得到真实手柄数，不因双遍绘制重复计数。
+class RoiSliceHandleActor final : public vtkOpenGLActor {
+public:
+    static RoiSliceHandleActor* New();
+    vtkTypeMacro(RoiSliceHandleActor, vtkOpenGLActor);
+    bool allOnTop=false;
+    bool xrayEnabled=false;
+
+    void SetHandles(const std::vector<RoiSliceControls::Handle>& handles,std::size_t active)
+    {
+        using Tier=RoiSliceControls::Handle::Tier;
+        m_logicalPoints->Initialize();
+        m_logicalVerts->Initialize();
+        for(auto& tier:m_tiers){
+            tier.points->Initialize();
+            tier.verts->Initialize();
+        }
+        m_activePoints->Initialize();
+        m_activeVerts->Initialize();
+        std::array<bool,3> activeTier{};
+        for(const auto& handle:handles){
+            const auto id=m_logicalPoints->InsertNextPoint(handle.point.data());
+            m_logicalVerts->InsertNextCell(1,&id);
+            const bool isActive=active!=SIZE_MAX && handle.index==active;
+            auto* points=isActive?m_activePoints.GetPointer()
+                :m_tiers[static_cast<std::size_t>(handle.tier)].points.GetPointer();
+            auto* verts=isActive?m_activeVerts.GetPointer()
+                :m_tiers[static_cast<std::size_t>(handle.tier)].verts.GetPointer();
+            const auto pointId=points->InsertNextPoint(handle.point.data());
+            verts->InsertNextCell(1,&pointId);
+            if(isActive)activeTier[static_cast<std::size_t>(handle.tier)]=true;
+        }
+        m_logical->Modified();
+        for(std::size_t tier=0;tier<m_tiers.size();++tier){
+            m_tiers[tier].data->Modified();
+            const bool visible=m_tiers[tier].points->GetNumberOfPoints()>0;
+            m_tiers[tier].core->SetVisibility(visible?1:0);
+            m_tiers[tier].halo->SetVisibility(visible?1:0);
+        }
+        m_activeData->Modified();
+        const bool hasActive=m_activePoints->GetNumberOfPoints()>0;
+        m_activeCore->SetVisibility(hasActive?1:0);
+        m_activeHalo->SetVisibility(hasActive?1:0);
+        if(hasActive){
+            std::size_t tier=0;
+            for(std::size_t i=0;i<activeTier.size();++i)if(activeTier[i]){tier=i;break;}
+            m_activeCore->GetProperty()->SetPointSize(ActiveCoreSize(static_cast<Tier>(tier)));
+            m_activeHalo->GetProperty()->SetPointSize(ActiveHaloSize(static_cast<Tier>(tier)));
+        }
+        this->SetVisibility(handles.empty()?0:1);
+    }
+
+    int RenderOpaqueGeometry(vtkViewport* viewport) override
+    {
+        if(!GetVisibility() || allOnTop)return 0;
+        SyncTransforms();
+        return RenderTwoPass(viewport);
+    }
+
+    int RenderOverlay(vtkViewport* viewport) override
+    {
+        if(!GetVisibility())return 0;
+        auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        if(!window)return 0;
+        auto* state=window->GetState();
+        if(allOnTop)
+            return RoiHandleStyle::RenderOnTop(viewport,[&]{
+                SyncTransforms();
+                return RenderTwoPass(viewport);
+            });
+        if(!xrayEnabled)return 0;
+        // 透视遍只描绘被场景挡住的片元；可见部分由不透明遍负责，前后关系不变。
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(state);
+        vtkOpenGLState::ScopedglDepthMask depthMask(state);
+        vtkOpenGLState::ScopedglEnableDisable depthTest(state,GL_DEPTH_TEST);
+        state->vtkglEnable(GL_DEPTH_TEST);
+        state->vtkglDepthFunc(GL_GREATER);
+        state->vtkglDepthMask(GL_FALSE);
+        SyncTransforms();
+        int rendered=0;
+        for(auto& tier:m_tiers)if(tier.core->GetVisibility())rendered+=tier.core->RenderOpaqueGeometry(viewport);
+        if(m_activeCore->GetVisibility())rendered+=m_activeCore->RenderOpaqueGeometry(viewport);
+        return rendered;
+    }
+
+    void ReleaseGraphicsResources(vtkWindow* window) override
+    {
+        for(auto& tier:m_tiers){
+            tier.core->ReleaseGraphicsResources(window);
+            tier.halo->ReleaseGraphicsResources(window);
+        }
+        m_activeCore->ReleaseGraphicsResources(window);
+        m_activeHalo->ReleaseGraphicsResources(window);
+        Superclass::ReleaseGraphicsResources(window);
+    }
+
+protected:
+    RoiSliceHandleActor()
+    {
+        this->SetMapper(m_logicalMapper);
+        m_logicalMapper->SetInputData(m_logical);
+        m_logical->SetPoints(m_logicalPoints);
+        m_logical->SetVerts(m_logicalVerts);
+        this->GetProperty()->SetPointSize(RoiHandleStyle::edge2DCoreSize);
+        this->GetProperty()->SetRenderPointsAsSpheres(true);
+        this->GetProperty()->LightingOff();
+        this->PickableOff();
+        for(std::size_t index=0;index<m_tiers.size();++index){
+            auto& tier=m_tiers[index];
+            tier.data->SetPoints(tier.points);
+            tier.data->SetVerts(tier.verts);
+            tier.coreMapper->SetInputData(tier.data);
+            tier.core->SetMapper(tier.coreMapper);
+            tier.core->PickableOff();
+            RoiHandleStyle::ApplyPointMaterial(tier.core->GetProperty(),
+                CoreSize(static_cast<Tier>(index)),CoreColour(static_cast<Tier>(index)));
+            tier.haloMapper->SetInputData(tier.data);
+            tier.halo->SetMapper(tier.haloMapper);
+            tier.halo->PickableOff();
+            RoiHandleStyle::ApplyPointMaterial(tier.halo->GetProperty(),
+                HaloSize(static_cast<Tier>(index)),RoiHandleStyle::halo);
+            tier.core->SetVisibility(0);
+            tier.halo->SetVisibility(0);
+        }
+        m_activeData->SetPoints(m_activePoints);
+        m_activeData->SetVerts(m_activeVerts);
+        m_activeCoreMapper->SetInputData(m_activeData);
+        m_activeCore->SetMapper(m_activeCoreMapper);
+        m_activeCore->PickableOff();
+        RoiHandleStyle::ApplyPointMaterial(m_activeCore->GetProperty(),
+            RoiHandleStyle::active2DCoreSize,RoiHandleStyle::active);
+        m_activeHaloMapper->SetInputData(m_activeData);
+        m_activeHalo->SetMapper(m_activeHaloMapper);
+        m_activeHalo->PickableOff();
+        RoiHandleStyle::ApplyPointMaterial(m_activeHalo->GetProperty(),
+            RoiHandleStyle::active2DHaloSize,RoiHandleStyle::halo);
+        m_activeCore->SetVisibility(0);
+        m_activeHalo->SetVisibility(0);
+    }
+
+private:
+    using Tier=RoiSliceControls::Handle::Tier;
+    struct TierGeometry final {
+        vtkNew<vtkPoints> points;
+        vtkNew<vtkCellArray> verts;
+        vtkNew<vtkPolyData> data;
+        vtkNew<vtkPolyDataMapper> coreMapper;
+        vtkNew<vtkActor> core;
+        vtkNew<vtkPolyDataMapper> haloMapper;
+        vtkNew<vtkActor> halo;
+    };
+    static float CoreSize(Tier tier)
+    {
+        return tier==Tier::Center?RoiHandleStyle::center2DCoreSize
+            :tier==Tier::Corner?RoiHandleStyle::corner2DCoreSize:RoiHandleStyle::edge2DCoreSize;
+    }
+    static float HaloSize(Tier tier)
+    {
+        return tier==Tier::Center?RoiHandleStyle::center2DHaloSize
+            :tier==Tier::Corner?RoiHandleStyle::corner2DHaloSize:RoiHandleStyle::edge2DHaloSize;
+    }
+    static const std::array<double,3>& CoreColour(Tier tier)
+    {
+        return tier==Tier::Center?RoiHandleStyle::centerNormal
+            :tier==Tier::Corner?RoiHandleStyle::cornerNormal:RoiHandleStyle::normal;
+    }
+    static float ActiveCoreSize(Tier tier)
+    {
+        return tier==Tier::Center?RoiHandleStyle::active2DCenterCoreSize
+            :tier==Tier::Corner?RoiHandleStyle::active2DCornerCoreSize:RoiHandleStyle::active2DCoreSize;
+    }
+    static float ActiveHaloSize(Tier tier)
+    {
+        return tier==Tier::Center?RoiHandleStyle::active2DCenterHaloSize
+            :tier==Tier::Corner?RoiHandleStyle::active2DCornerHaloSize:RoiHandleStyle::active2DHaloSize;
+    }
+    void SyncTransforms()
+    {
+        // 子 actor 不直接挂在 renderer 上，沿用父 actor 的模型矩阵（原地更新，避免每帧复制）。
+        auto* user=this->GetUserMatrix();
+        for(auto& tier:m_tiers){
+            if(tier.core->GetUserMatrix()!=user)tier.core->SetUserMatrix(user);
+            if(tier.halo->GetUserMatrix()!=user)tier.halo->SetUserMatrix(user);
+        }
+        if(m_activeCore->GetUserMatrix()!=user)m_activeCore->SetUserMatrix(user);
+        if(m_activeHalo->GetUserMatrix()!=user)m_activeHalo->SetUserMatrix(user);
+    }
+    int RenderTwoPass(vtkViewport* viewport)
+    {
+        // RenderPointsAsSpheres 的球冠片元深度随点径前移且更靠近相机：暗边（大球）
+        // 若写深度，随后较小的彩色核心会整片深度测试失败。VTK 的不透明 actor 渲染
+        // 路径会强制打开深度写入，因此这里用其公开的“半透明遍”标志让暗边只做深度
+        // 测试、不写深度（保持与场景/切片的遮挡关系），画完立即恢复标志。
+        int rendered=0;
+        auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        auto* state=window?window->GetState():nullptr;
+        if(state){
+            vtkOpenGLState::ScopedglDepthMask depthMask(state);
+            state->vtkglDepthMask(GL_FALSE);
+            rendered+=RenderHalos(viewport);
+        }else{
+            rendered+=RenderHalos(viewport);
+        }
+        rendered+=RenderCores(viewport);
+        return rendered;
+    }
+    int RenderHalos(vtkViewport* viewport)
+    {
+        int rendered=0;
+        for(auto& tier:m_tiers)if(tier.halo->GetVisibility()){
+            tier.halo->SetIsRenderingTranslucentPolygonalGeometry(true);
+            rendered+=tier.halo->RenderOpaqueGeometry(viewport);
+            tier.halo->SetIsRenderingTranslucentPolygonalGeometry(false);
+        }
+        if(m_activeHalo->GetVisibility()){
+            m_activeHalo->SetIsRenderingTranslucentPolygonalGeometry(true);
+            rendered+=m_activeHalo->RenderOpaqueGeometry(viewport);
+            m_activeHalo->SetIsRenderingTranslucentPolygonalGeometry(false);
+        }
+        return rendered;
+    }
+    int RenderCores(vtkViewport* viewport)
+    {
+        int rendered=0;
+        for(auto& tier:m_tiers)if(tier.core->GetVisibility())rendered+=tier.core->RenderOpaqueGeometry(viewport);
+        if(m_activeCore->GetVisibility())rendered+=m_activeCore->RenderOpaqueGeometry(viewport);
+        return rendered;
+    }
+
+    std::array<TierGeometry,3> m_tiers;
+    vtkNew<vtkPoints> m_logicalPoints;
+    vtkNew<vtkCellArray> m_logicalVerts;
+    vtkNew<vtkPolyData> m_logical;
+    vtkNew<vtkPolyDataMapper> m_logicalMapper;
+    vtkNew<vtkPoints> m_activePoints;
+    vtkNew<vtkCellArray> m_activeVerts;
+    vtkNew<vtkPolyData> m_activeData;
+    vtkNew<vtkPolyDataMapper> m_activeCoreMapper;
+    vtkNew<vtkActor> m_activeCore;
+    vtkNew<vtkPolyDataMapper> m_activeHaloMapper;
+    vtkNew<vtkActor> m_activeHalo;
+};
+vtkStandardNewMacro(RoiSliceHandleActor);
+
 class RoiBoxRepresentation final : public vtkBoxRepresentation {
 public:
     static RoiBoxRepresentation* New();
@@ -836,7 +1082,7 @@ public:
         m_regionActor->PickableOff();m_regionActor->SetVisibility(false);m_regionActor->GetProperty()->SetRepresentationToWireframe();
         m_regionActor->GetProperty()->SetLighting(false);m_regionActor->GetProperty()->SetLineWidth(2);
         if(axis<0){m_regionActor->pin=m_projection.GetAuxiliaryFramePin();AttachProp(m_regionActor);}
-        m_handleMapper->SetInputData(m_handles);m_handleActor->SetMapper(m_handleMapper);m_handleActor->GetProperty()->SetPointSize(RoiHandleStyle::size2D);m_handleActor->GetProperty()->SetRenderPointsAsSpheres(true);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
+        m_handleActor->GetProperty()->SetPointSize(RoiHandleStyle::edge2DCoreSize);m_handleActor->GetProperty()->SetRenderPointsAsSpheres(true);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
         if(axis<0){
             AttachProp(m_projection.GetOwnedProp());
             for(std::size_t i=0;i<m_sectionActors.size();++i){
@@ -851,22 +1097,19 @@ public:
             for(auto* actor:{m_frontActor.GetPointer(),m_backActor.GetPointer()}){actor->PickableOff();actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(2);actor->GetProperty()->SetPointSize(5);actor->SetVisibility(false);AttachProp(actor);}
             // 默认两遍绘制：实线遍保留深度感；透视遍与实线共用 mapper，只在
             // GL_GREATER 命中（被场景遮挡）的片元处画屏幕空间虚线，颜色稍淡。
-            const auto addXray=[this](RoiXrayActor* actor,vtkActor* source,vtkMapper* mapper,bool dashed){
+            const auto addXray=[this](RoiXrayActor* actor,vtkActor* source,vtkMapper* mapper){
                 actor->source=source;actor->SetMapper(mapper);actor->PickableOff();
                 actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(1.4f);
                 // 覆盖阶段的 Superclass 绘制要求 actor 视为不透明；虚线由片元丢弃形成。
                 actor->GetProperty()->SetOpacity(1.0);
-                if (dashed) SetXrayDashStyle(actor);
-                else {
-                    actor->GetProperty()->SetPointSize(RoiHandleStyle::size2D);
-                    actor->GetProperty()->SetRenderPointsAsSpheres(true);
-                }
+                SetXrayDashStyle(actor);
                 AttachProp(actor);
             };
             m_xrayMapper->SetInputData(m_xrayLines);
-            addXray(m_xrayActor.GetPointer(),m_frontActor.GetPointer(),m_xrayMapper,true);
-            addXray(m_regionXray.GetPointer(),m_regionActor.GetPointer(),m_regionMapper,true);
-            addXray(m_handleXray.GetPointer(),m_handleActor.GetPointer(),m_handleMapper,false);
+            addXray(m_xrayActor.GetPointer(),m_frontActor.GetPointer(),m_xrayMapper);
+            addXray(m_regionXray.GetPointer(),m_regionActor.GetPointer(),m_regionMapper);
+            // 控制点透视遍由 RoiSliceHandleActor 内部按层级完成，不再单挂 xray 手柄 actor。
+            m_handleActor->xrayEnabled=true;
         }
     }
     ~RoiOverlay() override {m_projection.SetNotifier({});m_projection.Unbind();RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
@@ -906,7 +1149,8 @@ public:
         m_boundaryMode=mode;const bool top=mode==RoiBoundaryDisplay::AllOnTop;
         m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;m_regionActor->allOnTop=top;m_handleActor->allOnTop=top;
         const bool xray=m_boundaryMode==RoiBoundaryDisplay::Default;
-        m_xrayActor->enabled=xray;m_regionXray->enabled=xray;m_handleXray->enabled=xray;
+        m_xrayActor->enabled=xray;m_regionXray->enabled=xray;
+        m_handleActor->xrayEnabled=xray && !GetIsSlice();
         SetRegionVisible(true);if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
         if(m_renderer)m_renderer->Modified();
     }
@@ -1023,33 +1267,25 @@ public:
                 handles=RoiSliceControls::Get(*m_handlePrimitive,
                     RoiSliceControls::ToSource(m_modelToWorld,plane.origin,plane.normal),m_handleControlPoints);
             }else if(!GetIsSlice()){
-                for(std::size_t i=0;i<m_handleControlPoints.size();++i)handles.push_back({m_handleControlPoints[i],i});
+                for(std::size_t i=0;i<m_handleControlPoints.size();++i)
+                    handles.push_back({m_handleControlPoints[i],i,RoiSliceControls::Handle::Kind::Primitive,
+                        RoiSliceControls::ControlTier(*m_handlePrimitive,i)});
             }
         }
-        vtkNew<vtkPoints> points;
-        points->SetDataTypeToDouble();
-        vtkNew<vtkCellArray> cells;
-        vtkNew<vtkUnsignedCharArray> colours;
-        colours->SetNumberOfComponents(3);
+        // 稠密轮廓抽样：保持既有每四分之一段只留一个点的显示策略。
+        std::vector<RoiSliceControls::Handle> visible;
+        visible.reserve(handles.size());
         for(std::size_t i=0;i<handles.size();++i){
             const auto& handle=handles[i];
             if(handles.size()>32 && handle.index!=m_activeHandle && i!=0 && i+1!=handles.size()
                 && i*4/handles.size()==(i-1)*4/handles.size())continue;
-            const auto id=points->InsertNextPoint(handle.point.data());
-            cells->InsertNextCell(1,&id);
-            const auto& colour = handle.index == m_activeHandle ? RoiHandleStyle::active : RoiHandleStyle::normal;
-            const unsigned char rgb[]{static_cast<unsigned char>(std::lround(colour[0]*255)),
-                static_cast<unsigned char>(std::lround(colour[1]*255)),static_cast<unsigned char>(std::lround(colour[2]*255))};
-            colours->InsertNextTypedTuple(rgb);
+            visible.push_back(handle);
         }
-        m_handles->SetPoints(points);
-        m_handles->SetVerts(cells);
-        m_handles->GetPointData()->SetScalars(colours);
-        m_handleActor->SetVisibility(!handles.empty());
+        m_handleActor->SetHandles(visible,m_activeHandle);
     }
     void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
         const std::array<double,3> xray{colour[0]*.75,colour[1]*.75,colour[2]*.75};
-        m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_regionXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_handleXray->GetProperty()->SetColor(colour[0],colour[1],colour[2]);}
+        m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_regionXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);}
     void SetHighlightState(const RoiEditingInternal::HighlightState state){
         const auto& colour=state==RoiEditingInternal::HighlightState::Selected?InteractionTheme::selected
             :state==RoiEditingInternal::HighlightState::Interactive?InteractionTheme::interactive
@@ -1279,9 +1515,7 @@ private:
     std::optional<RoiPrimitive> m_handlePrimitive;
     std::vector<RoiSparse::Point> m_handleControlPoints;
     std::size_t m_activeHandle=SIZE_MAX;
-    vtkSmartPointer<vtkPolyData> m_handles=vtkSmartPointer<vtkPolyData>::New();
-    vtkSmartPointer<vtkPolyDataMapper> m_handleMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
-    vtkSmartPointer<RoiBoundaryActor> m_handleActor=vtkSmartPointer<RoiBoundaryActor>::New();
+    vtkSmartPointer<RoiSliceHandleActor> m_handleActor=vtkSmartPointer<RoiSliceHandleActor>::New();
     vtkSmartPointer<vtkCubeSource> m_cube=vtkSmartPointer<vtkCubeSource>::New();
     vtkSmartPointer<vtkSphereSource> m_sphere=vtkSmartPointer<vtkSphereSource>::New();
     vtkSmartPointer<vtkCylinderSource> m_cylinder=vtkSmartPointer<vtkCylinderSource>::New();
@@ -1299,7 +1533,6 @@ private:
     vtkSmartPointer<vtkPolyDataMapper> m_xrayMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<RoiXrayActor> m_xrayActor=vtkSmartPointer<RoiXrayActor>::New();
     vtkSmartPointer<RoiXrayActor> m_regionXray=vtkSmartPointer<RoiXrayActor>::New();
-    vtkSmartPointer<RoiXrayActor> m_handleXray=vtkSmartPointer<RoiXrayActor>::New();
 };
 }
 
@@ -3241,6 +3474,7 @@ public:
                 }else{
                     for(std::size_t i=0;i<controls.size();++i)handles.push_back({controls[i],i});
                 }
+                // 拾取半径保持 12 px（144 px²），大于精致控制点核心，保留既有易拖拽手感。
                 double best=144.;
                 m_controlIndex=SIZE_MAX;
                 vtkNew<vtkMatrix4x4> display;display->DeepCopy(matrix->data());
@@ -3258,7 +3492,9 @@ public:
                     const auto point=GetDrawingPoint(event,*input);
                     if(!point){CancelDrawing(false);return {};}
                     m_sliceDragStart=*point;
-                    m_sliceLegacyPoint=controls[m_controlIndex];
+                    // 面手柄的索引位于独立区间（BoxFaceIndexBase+），不对应控制点数组。
+                    m_sliceLegacyPoint=m_controlIndex<controls.size()
+                        ?controls[m_controlIndex]:m_sliceHandle->point;
                 }
                 // Ctrl+点击控制点：删除该点（轮廓环保持至少 3 点，笔刷保持至少 1 点）。
                 if(m_controlIndex!=SIZE_MAX && event.isCtrlDown
