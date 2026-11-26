@@ -18,30 +18,50 @@ inline ContourBoundary BuildContourBoundary(const RoiPrimitive& primitive,const 
     const auto check=[&]{if(checkpoint)checkpoint();};check();
     struct Split{double t;Point2 point;};struct Segment2{Point2 a,b;std::vector<Split> splits;};std::vector<Segment2> segments;double scale=1;
     std::size_t work=0;const auto tick=[&]{if((++work&4095)==0)check();};const auto stage=[&](const char* name){if(onStage)onStage(name);check();};stage("segments");
-    for(const auto& ring:primitive.contours)for(std::size_t i=0;i<ring.size();++i){tick();const auto a=ring[i],b=ring[(i+1)%ring.size()];for(double value:a)scale=std::max(scale,std::abs(value));if(a!=b)segments.push_back({a,b,{{0,a},{1,b}}});}
-    stage("intersections");
-    for(std::size_t i=0;i<segments.size();++i)for(std::size_t j=i+1;j<segments.size();++j){tick();auto& a=segments[i];auto& b=segments[j];bool overlap=true;for(int k=0;k<2;++k)overlap&=std::max(a.a[k],a.b[k])>=std::min(b.a[k],b.b[k]) && std::max(b.a[k],b.b[k])>=std::min(a.a[k],a.b[k]);if(!overlap)continue;
-        const auto d=Sub2(a.b,a.a),e=Sub2(b.b,b.a),offset=Sub2(b.a,a.a);const double denominator=Cross2(d,e);if(!std::isfinite(denominator))throw RoiError::InvalidGeometry;
-        if(denominator!=0){const double t=Cross2(offset,e)/denominator,u=Cross2(offset,d)/denominator;if(t>=0 && t<=1 && u>=0 && u<=1){const Point2 point{a.a[0]+t*d[0],a.a[1]+t*d[1]};a.splits.push_back({t,point});b.splits.push_back({u,point});}}
-        else if(Cross2(offset,d)==0){const auto split=[](Segment2& target,const Point2& point){const auto delta=Sub2(target.b,target.a);const int axis=std::abs(delta[0])>=std::abs(delta[1])?0:1;const double t=(point[axis]-target.a[axis])/delta[axis];if(t>=0 && t<=1)target.splits.push_back({t,point});};split(a,b.a);split(a,b.b);split(b,a.a);split(b,a.b);}
-    }
+    for(const auto& ring:primitive.contours)for(std::size_t i=0;i<ring.size();++i){tick();const auto a=ring[i],b=ring[(i+1)%ring.size()];for(double value:a)scale=std::max(scale,std::abs(value));for(double value:b)scale=std::max(scale,std::abs(value));if(a!=b)segments.push_back({a,b,{{0,a},{1,b}}});}
     // Only numerical noding within 64 double ULPs at the input coordinate scale;
     // no geometric smoothing, voxel sampling or movement of the ROI definition.
     const double tolerance=64*std::numeric_limits<double>::epsilon()*scale;
+    stage("intersections");
+    for(std::size_t i=0;i<segments.size();++i)for(std::size_t j=i+1;j<segments.size();++j){tick();auto& a=segments[i];auto& b=segments[j];bool overlap=true;for(int k=0;k<2;++k)overlap&=std::max(a.a[k],a.b[k])+tolerance>=std::min(b.a[k],b.b[k]) && std::max(b.a[k],b.b[k])+tolerance>=std::min(a.a[k],a.b[k]);if(!overlap)continue;
+        const auto d=Sub2(a.b,a.a),e=Sub2(b.b,b.a),offset=Sub2(b.a,a.a);const double denominator=Cross2(d,e);if(!std::isfinite(denominator))throw RoiError::InvalidGeometry;
+        const double dl=std::hypot(d[0],d[1]),el=std::hypot(e[0],e[1]);
+        // Collinear overlap: both endpoints of each segment lie within tolerance
+        // of the other's line. Endpoints project only when they actually fall in
+        // the target span; a separated collinear segment must not be mapped to it.
+        const bool sameLine=dl>0 && el>0 && std::isfinite(dl) && std::isfinite(el) &&
+            std::abs(Cross2(d,offset))<=tolerance*dl && std::abs(Cross2(d,Sub2(b.b,a.a)))<=tolerance*dl &&
+            std::abs(Cross2(e,Sub2(a.a,b.a)))<=tolerance*el && std::abs(Cross2(e,Sub2(a.b,b.a)))<=tolerance*el;
+        if(sameLine){const auto project=[](Segment2& target,const Point2& point,const double tolerance){const auto delta=Sub2(target.b,target.a);const double len=std::hypot(delta[0],delta[1]);if(!(len>0))return;const double t=((point[0]-target.a[0])*delta[0]+(point[1]-target.a[1])*delta[1])/(delta[0]*delta[0]+delta[1]*delta[1]);if(t>-tolerance/len && t<1.+tolerance/len)target.splits.push_back({std::min(1.,std::max(0.,t)),point});};project(a,b.a,tolerance);project(a,b.b,tolerance);project(b,a.a,tolerance);project(b,a.b,tolerance);}
+        else if(denominator!=0){const double t=Cross2(offset,e)/denominator,u=Cross2(offset,d)/denominator;if(std::isfinite(t) && std::isfinite(u) && t>=0 && t<=1 && u>=0 && u<=1){const Point2 point{a.a[0]+t*d[0],a.a[1]+t*d[1]};a.splits.push_back({t,point});b.splits.push_back({u,point});}}
+    }
     std::vector<Point2> points;std::map<Point2,std::size_t> exact;std::map<std::array<long long,2>,std::vector<std::size_t>> buckets;
     const auto insert=[&](const Point2& point){const auto id=points.size();points.push_back(point);exact.emplace(point,id);buckets[{std::llround(point[0]/tolerance),std::llround(point[1]/tolerance)}].push_back(id);return id;};
-    stage("endpoints");for(const auto& segment:segments)for(const auto& point:{segment.a,segment.b}){tick();if(!exact.count(point))insert(point);}
+    // Every raw endpoint and computed split point resolves through the same
+    // 64-ULP vertex tolerance: sameLine noding cannot leave a sub-tolerance gap
+    // between two endpoint ids that the stitch then rejects.
     const auto vertex=[&](const Point2& point){const std::array<long long,2> key{std::llround(point[0]/tolerance),std::llround(point[1]/tolerance)};
         const auto original=exact.find(point);if(original!=exact.end())return original->second;
-        for(int x=-1;x<=1;++x)for(int y=-1;y<=1;++y){const auto found=buckets.find({key[0]+x,key[1]+y});if(found!=buckets.end())for(auto id:found->second){tick();if(std::abs(points[id][0]-point[0])<=tolerance && std::abs(points[id][1]-point[1])<=tolerance)return id;}}
+        for(int x=-1;x<=1;++x)for(int y=-1;y<=1;++y){const auto found=buckets.find({key[0]+x,key[1]+y});if(found!=buckets.end())for(auto id:found->second){tick();if(std::abs(points[id][0]-point[0])<=tolerance && std::abs(points[id][1]-point[1])<=tolerance){exact.emplace(point,id);return id;}}}
         return insert(point);};
-    std::map<std::pair<std::size_t,std::size_t>,unsigned> multiplicities;
-    stage("split");for(auto& segment:segments){check();std::sort(segment.splits.begin(),segment.splits.end(),[&](const auto& a,const auto& b){tick();return a.t<b.t;});for(std::size_t i=1;i<segment.splits.size();++i){tick();const auto a=vertex(segment.splits[i-1].point),b=vertex(segment.splits[i].point);if(a!=b)++multiplicities[std::minmax(a,b)];}}
+    stage("endpoints");for(const auto& segment:segments)for(const auto& point:{segment.a,segment.b}){tick();vertex(point);}
+    struct EdgeInfo{unsigned count=0;std::vector<std::size_t> owners;};
+    std::map<std::pair<std::size_t,std::size_t>,EdgeInfo> multiplicities;
+    stage("split");for(std::size_t si=0;si<segments.size();++si){check();auto& segment=segments[si];std::sort(segment.splits.begin(),segment.splits.end(),[&](const auto& a,const auto& b){tick();return a.t<b.t;});for(std::size_t i=1;i<segment.splits.size();++i){tick();const auto a=vertex(segment.splits[i-1].point),b=vertex(segment.splits[i].point);if(a!=b){auto& info=multiplicities[std::minmax(a,b)];++info.count;info.owners.push_back(si);}}}
     struct Directed{std::size_t a,b;};std::vector<Directed> boundary;ContourBoundary result;
-    stage("classify");for(const auto& entry:multiplicities){tick();const auto a=points[entry.first.first],b=points[entry.first.second];const Point2 middle{(a[0]+b[0])*.5,(a[1]+b[1])*.5},direction=Sub2(b,a),right{direction[1],-direction[0]};bool rightInside=false;
-        for(const auto& segment:segments){tick();const auto d=Sub2(segment.b,segment.a);if(Cross2(direction,d)==0 && std::abs(Cross2(direction,Sub2(segment.a,middle)))<=tolerance*std::hypot(direction[0],direction[1]))continue;
+    stage("classify");for(const auto& entry:multiplicities){tick();const auto a=points[entry.first.first],b=points[entry.first.second];const Point2 middle{(a[0]+b[0])*.5,(a[1]+b[1])*.5},direction=Sub2(b,a),right{direction[1],-direction[0]};const double lenDir=std::hypot(direction[0],direction[1]);bool rightInside=false;
+        for(std::size_t si=0;si<segments.size();++si){tick();const auto& segment=segments[si];
+            // The segment that generated this atomic edge crosses the ray at its
+            // own midpoint; never count it, regardless of rounding in its splits.
+            if(std::find(entry.second.owners.begin(),entry.second.owners.end(),si)!=entry.second.owners.end())continue;
+            // Any non-parent segment lying within tolerance of the atomic edge
+            // crosses the ray essentially at the origin; skip it to avoid a
+            // sign-noise toggle. lenDir==0 keeps the original degenerate test.
+            const bool collinear=lenDir>0 ? (std::abs(Cross2(direction,Sub2(segment.a,middle)))<=tolerance*lenDir && std::abs(Cross2(direction,Sub2(segment.b,middle)))<=tolerance*lenDir)
+                : (Cross2(direction,Sub2(segment.b,segment.a))==0 && std::abs(Cross2(direction,Sub2(segment.a,middle)))<=tolerance*lenDir);
+            if(collinear)continue;
             const auto first=Sub2(segment.a,middle),last=Sub2(segment.b,middle);const double y=Cross2(right,first),z=Cross2(right,last);if((y>0)!=(z>0)){const double x=first[0]*right[0]+first[1]*right[1],w=last[0]*right[0]+last[1]*right[1];if(x+(w-x)*y/(y-z)>0)rightInside=!rightInside;}}
-        if(entry.second%2)boundary.push_back(rightInside?Directed{entry.first.second,entry.first.first}:Directed{entry.first.first,entry.first.second});
+        if(entry.second.count%2)boundary.push_back(rightInside?Directed{entry.first.second,entry.first.first}:Directed{entry.first.first,entry.first.second});
         else if(!rightInside)result.sheets.push_back({a,b});
     }
     stage("outgoing");std::map<std::size_t,std::vector<std::size_t>> outgoing;for(std::size_t i=0;i<boundary.size();++i){tick();outgoing[boundary[i].a].push_back(i);}std::vector<unsigned char> visited;while(visited.size()<boundary.size()){check();visited.resize(std::min(visited.size()+4096,boundary.size()),0);}

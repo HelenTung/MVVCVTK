@@ -1,11 +1,138 @@
 #pragma once
 
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseContour.h"
+#include "../../MVVCVTK/features/RoiEditing/src/RoiSparseProjectionGeometry.h"
 
+#include <vtkCellArrayIterator.h>
+#include <vtkPolyData.h>
+#include <vtkPoints.h>
+#include <algorithm>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// 斜交/近共线输入不再产生伪劈分或伪奇偶翻转：从稀疏边界到 3D 表面均须闭合有效。
+inline void TestSparseContourBoundaryRegression() {
+    using namespace RoiSparse;
+    const auto require = [](bool condition, const char* message) { if (!condition) throw std::runtime_error(message); };
+    const auto finite = [](const Point2& point) { return std::isfinite(point[0]) && std::isfinite(point[1]); };
+    // 发布曲面按面复制顶点（AddSurface→AddFace），闭合性只能按顶点坐标统计几何边；
+    // 选中边界 sheet 面按设计是敞开的，不计入实体闭合性。
+    const auto surfaceClosure = [](vtkPolyData* surface, const RoiSparseProjection::SurfaceIndex* index) {
+        std::array<std::size_t, 6> result{};   // points, polys, edges, used-once, other, sheet-polys
+        if (!surface || !surface->GetPoints()) return result;
+        result[0] = std::size_t(surface->GetNumberOfPoints()); result[1] = std::size_t(surface->GetNumberOfPolys());
+        const bool classified = index && index->faces.size() == result[1];
+        std::map<std::pair<Point, Point>, unsigned> uses;
+        vtkSmartPointer<vtkCellArrayIterator> iterator; iterator.TakeReference(surface->GetPolys()->NewIterator());
+        std::size_t face = 0;
+        for (iterator->GoToFirstCell(); !iterator->IsDoneWithTraversal(); iterator->GoToNextCell(), ++face) {
+            vtkIdType count = 0; const vtkIdType* ids = nullptr; iterator->GetCurrentCell(count, ids);
+            if (count < 3) return result;
+            if (classified && index->faces[face].isSheet) { ++result[5]; continue; }
+            std::vector<Point> polygon(static_cast<std::size_t>(count));
+            for (vtkIdType i = 0; i < count; ++i) surface->GetPoint(ids[i], polygon[std::size_t(i)].data());
+            for (vtkIdType i = 0; i < count; ++i) ++uses[std::minmax(polygon[std::size_t(i)], polygon[std::size_t((i + 1) % count)])];
+        }
+        result[2] = uses.size();
+        for (const auto& use : uses) { if (use.second == 1) ++result[3]; else if (use.second != 2) ++result[4]; }
+        return result;
+    };
+    // 边界与拓扑线非空、点有限，且同一原语得到非空闭合 3D 表面网格。
+    const auto pipeline = [&](const RoiPrimitive& primitive, const char* label, bool requireClosed = true) {
+        const auto fail = [&](const std::string& stage) { throw std::runtime_error(std::string(label) + " / " + stage); };
+        ContourBoundary boundary;
+        try { boundary = BuildContourBoundary(primitive); }   // 不得抛 InvalidGeometry
+        catch (RoiError error) { fail("boundary threw RoiError=" + std::to_string(static_cast<unsigned>(error))); }
+        catch (const std::exception& error) { fail(std::string("boundary threw ") + error.what()); }
+        catch (...) { fail("boundary threw non-standard exception"); }
+        if (boundary.loops.empty() && boundary.sheets.empty()) fail("empty boundary");
+        for (const auto& loop : boundary.loops) { if (loop.size() < 3) fail("short loop"); for (const auto& point : loop) if (!finite(point)) fail("nonfinite loop point"); }
+        const auto topology = PrepareContour(primitive, Domain{});
+        if (topology.empty()) fail("empty topology");
+        for (const auto& edge : topology) if (!(edge.count >= 1 && edge.count <= 2 && finite(Point2{edge.normals[0][0], edge.normals[0][1]}))) fail("bad topology edge");
+        const auto geometry = RoiSparseProjection::BuildContourGeometry(primitive, Domain{}, {}, {}, {}, {});
+        if (!geometry) fail("null geometry");
+        if (!geometry->surface) fail("null surface");
+        // 自触实体在两个分量共享坐标处出现 4 次使用的几何边，仍属各自闭合；
+        // 出现只被一个实体面使用的边才是真正的开放边界。
+        const auto closure = surfaceClosure(geometry->surface, geometry->surfaceIndex.get());
+        if (requireClosed && (closure[2] == 0 || closure[3] != 0)) fail("open surface points=" + std::to_string(closure[0]) + " polys=" + std::to_string(closure[1]) + " edges=" + std::to_string(closure[2]) + " once=" + std::to_string(closure[3]) + " other=" + std::to_string(closure[4]) + " loops=" + std::to_string(boundary.loops.size()) + " sheets=" + std::to_string(boundary.sheets.size()));
+        return boundary;
+    };
+    // (a) 旋转 30° 的多边形：交点与交叉积带 ~1e-17 的舍入残差。
+    const double angle = 0.52359877559829887308, cosine = std::cos(angle), sine = std::sin(angle);
+    const auto rotated = [&](double x, double y) { return Point2{cosine * x - sine * y, sine * x + cosine * y}; };
+    {
+        RoiPrimitive bowtie; bowtie.shape = RoiShape::Contour; bowtie.depth = {-1, 1};
+        bowtie.contours = {{{rotated(0, 0), rotated(2, 0), rotated(0, 2), rotated(2, 2)}}};
+        const auto boundary = pipeline(bowtie, "oblique bowtie boundary/surface regression");
+        require(boundary.loops.size() == 2 && boundary.sheets.empty(), "oblique bowtie did not nodal-split into two lobes");
+        const auto crossing = rotated(1, 1); bool found = false;
+        for (const auto& loop : boundary.loops) for (const auto& point : loop)
+            found = found || (std::abs(point[0] - crossing[0]) <= 1e-12 && std::abs(point[1] - crossing[1]) <= 1e-12);
+        require(found, "oblique bowtie crossing vertex drifted beyond 1e-12");
+    }
+    {
+        RoiPrimitive diamonds; diamonds.shape = RoiShape::Contour; diamonds.depth = {-1, 1};
+        diamonds.contours = {{{rotated(2, 0), rotated(0, 2), rotated(-2, 0), rotated(0, -2)},
+                              {rotated(3, 0), rotated(1, 2), rotated(-1, 0), rotated(1, -2)}}};
+        const auto boundary = pipeline(diamonds, "rotated crossing diamonds boundary/surface regression");
+        require(boundary.loops.size() == 2 && boundary.sheets.empty(), "rotated crossing diamonds did not yield two XOR crescents");
+    }
+    // (b) 共线折返重叠子边：同环回折段与其覆盖子边精确重合，须劈分后按偶数重数形成边界片。
+    {
+        RoiPrimitive fold; fold.shape = RoiShape::Contour; fold.depth = {-1, 1};
+        fold.contours = {{{0, 0}, {2, 0}, {1, 0}, {1, 1}, {0, 1}}};
+        const auto boundary = pipeline(fold, "retraced sub-edge fold boundary/surface regression");
+        require(boundary.loops.size() == 1 && boundary.sheets.size() == 1, "retraced sub-edge fold did not cancel into one loop plus one inclusive sheet");
+    }
+    // (b) 容差内斜向折返重叠子边：对角线狭缝回折斜 1e-16，端点须按同一顶点容差归并后闭合。
+    {
+        RoiPrimitive diagonal; diagonal.shape = RoiShape::Contour; diagonal.depth = {-1, 1};
+        diagonal.contours = {{{0, 0}, {4, 0}, {4, 4}, {0, 4}, {1, 1}, {1e-16, 4}}};
+        const auto boundary = pipeline(diagonal, "sub-tolerance diagonal fold boundary/surface regression");
+        require(boundary.loops.size() == 1 && boundary.sheets.empty(), "sub-tolerance diagonal fold did not merge endpoints into its single outer loop");
+    }
+    // (b) 网格吸附后的近共线重叠环：须与其精确重合对照发布完全一致的边界/表面统计。
+    {
+        const auto statistics = [&](const RoiPrimitive& primitive) {
+            const auto boundary = BuildContourBoundary(primitive);
+            require(!PrepareContour(primitive, Domain{}).empty(), "overlap twin topology is empty");
+            const auto geometry = RoiSparseProjection::BuildContourGeometry(primitive, Domain{}, {}, {}, {}, {});
+            require(geometry && geometry->surface && geometry->surface->GetNumberOfPolys() > 0, "overlap twin surface is empty");
+            const auto closure = surfaceClosure(geometry->surface, geometry->surfaceIndex.get());
+            // loops, sheets, points, polys, edges, used-once, other, sheetPolys
+            return std::array<std::size_t, 8>{boundary.loops.size(), boundary.sheets.size(), closure[0], closure[1], closure[2], closure[3], closure[4], closure[5]};
+        };
+        RoiPrimitive exact; exact.shape = RoiShape::Contour; exact.depth = {-1, 1};
+        exact.contours = {{{0, 0}, {2, 0}, {2, 2}, {0, 2}}, {{1, 0}, {3, 0}, {3, 2}, {1, 2}}};
+        RoiPrimitive snapped; snapped.shape = RoiShape::Contour; snapped.depth = {-1, 1};
+        snapped.contours = {{{0, 0}, {2, 0}, {2, 2}, {0, 2}}, {{1 + 1e-16, -1e-16}, {3, 1e-16}, {3, 2}, {1, 2}}};
+        const auto reference = statistics(exact), perturbed = statistics(snapped);
+        require(perturbed == reference, "near-collinear overlap published different boundary/surface statistics than its exact coincident counterpart");
+    }
+    // (b) 密集吸附锯齿折返：模拟 AdaptivePolygon 网格边缘吸附后的自交/折返。
+    {
+        RoiPrimitive sawtooth; sawtooth.shape = RoiShape::Contour; sawtooth.depth = {-1, 1};
+        const int teeth = 64; std::vector<Point2> ring;
+        for (int i = 0; i <= teeth; ++i) ring.push_back({i * .25, (i % 2) ? 1e-16 : -1e-16});
+        ring.push_back({teeth * .25, 1.}); ring.push_back({0., 1.});
+        sawtooth.contours = {ring};
+        const auto boundary = pipeline(sawtooth, "snapped sawtooth boundary/surface regression");
+        require(boundary.loops.size() == 1 && boundary.sheets.empty(), "snapped sawtooth changed its single inclusive loop");
+    }
+    // (b) 共线但不重叠的分离段：不得被投影到对方 [0,1] 而误劈/误连。
+    {
+        RoiPrimitive separated; separated.shape = RoiShape::Contour; separated.depth = {-1, 1};
+        separated.contours = {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}, {{2, 0}, {3, 0}, {3, 1}, {2, 1}}};
+        const auto boundary = pipeline(separated, "separated collinear edges boundary/surface regression");
+        require(boundary.loops.size() == 2 && boundary.sheets.empty(), "separated collinear edges were merged by tolerance projection");
+        require(PrepareContour(separated, Domain{}).size() == 24, "separated collinear edges gained or lost sparse boundary edges");
+    }
+}
 
 inline void TestSparseGeometryFunctions() {
     using namespace RoiSparse;
@@ -237,6 +364,7 @@ inline void TestSparseGeometryFunctions() {
         Domain domain;domain.valid=true;domain.extent={-2,2,-2,2,0,0};RoiPrimitive half;half.shape=RoiShape::HalfSpace;half.origin={-3,0,0};half.normal={1,0,0};const auto plane=Primitive(half,domain,Camera{});require(plane.size()==4,"planar source HalfSpace duplicated physical edges");domain.extent={-2,2,0,0,0,0};const auto line=Primitive(half,domain,Camera{});require(line.size()==1,"line source HalfSpace duplicated physical edges");
     }
 
+    TestSparseContourBoundaryRegression();
 }
 
 
