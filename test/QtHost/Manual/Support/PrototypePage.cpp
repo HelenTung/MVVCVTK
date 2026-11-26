@@ -7238,25 +7238,18 @@ void PrototypePage::StartRoiShapeDraft()
         }
         params["roi"]=target;
     }
-    // 圆角矩形直接消费平面矩阵；仍是未编辑的单位阵时按当前体数据方向与物理中心生成，
-    // 避免图元落在源原点导致直方图为空。
+    // 圆角矩形直接消费平面矩阵；用户未编辑时一律按当前体数据方向与物理中心重建单位正交
+    // 平面，不能只在矩阵恰为单位阵时才重建——上一形状/草稿可能残留带缩放的矩阵，
+    // 会把圆角矩形的物理尺寸整体放大。
     if(shape=="RoundedRectangle" && !m_userEdited.contains(QStringLiteral("roi-plane-to-source"))){
-        const auto plane=params.value("planeToSource").toArray();
-        bool identity=plane.size()==16;
-        for(int index=0;identity && index<16;++index){
-            const double expected=(index%5==0)?1.0:0.0;
-            if(std::abs(plane[index].toDouble()-expected)>1e-12)identity=false;
+        const auto center=RoiDataCenter(*input);
+        QJsonArray defaultPlane;
+        for(int row=0;row<3;++row){
+            for(int axis=0;axis<3;++axis)defaultPlane.append(input->direction[row*3+axis]);
+            defaultPlane.append(center.at(row));
         }
-        if(identity){
-            const auto center=RoiDataCenter(*input);
-            QJsonArray defaultPlane;
-            for(int row=0;row<3;++row){
-                for(int axis=0;axis<3;++axis)defaultPlane.append(input->direction[row*3+axis]);
-                defaultPlane.append(center.at(row));
-            }
-            defaultPlane.append(0);defaultPlane.append(0);defaultPlane.append(0);defaultPlane.append(1);
-            params["planeToSource"]=defaultPlane;
-        }
+        defaultPlane.append(0);defaultPlane.append(0);defaultPlane.append(0);defaultPlane.append(1);
+        params["planeToSource"]=defaultPlane;
     }
     params["outputMode"]=outputMode;
     const auto serial=BeginRoiDraftIntent();
@@ -7429,7 +7422,8 @@ void PrototypePage::CancelRoiDraftForModeSwitch()
     ++m_roiOperationSerial;
     m_roiOperationPending = false;
     UpdateFooterState();
-    ResetRoiCreationForm();
+    // 只有本次切换确实结束了草稿才复位创建几何；无草稿时保留用户为下一次创建预填的参数。
+    ResetRoiCreationForm(hadDraft);
     std::cout << "ROI_MODE_SWITCH cancel-draft" << '\n';
 }
 bool PrototypePage::LeaveRoiEditForModeSwitch()
@@ -8412,7 +8406,7 @@ bool PrototypePage::SettleRoiCreationName(const std::shared_ptr<RoiCreationAttem
     BeginRoiDraftIntent();
     return true;
 }
-void PrototypePage::ResetRoiCreationForm()
+void PrototypePage::ResetRoiCreationForm(bool resetCreationGeometry)
 {
     // 只复位页面候选与表单；已提交请求由回调持有的 attempt 稍后自行结算，不因切模式/清草稿丢号。
     m_roiShapePending=false;
@@ -8423,6 +8417,21 @@ void PrototypePage::ResetRoiCreationForm()
     m_roiAutoNameText.clear();
     if (hadAutoName) SetRoiDraftNameText(QStringLiteral("区域"));
     BeginRoiDraftIntent();
+    // 非编辑会话：清掉旧形状/旧草稿留在创建几何字段上的用户编辑标记，
+    // 再按当前数据源恢复洁净默认值，避免中心/轴向/带缩放矩阵污染下一次创建。
+    // 只有确实结束了某个草稿/会话时才执行；无草稿切换模式时保留用户预填的输入。
+    if (resetCreationGeometry && m_spec.id == "roi" && !m_roiEditActive && !m_roiEditRequested
+        && m_values.value(QStringLiteral("roi-task")).toString(QStringLiteral("create"))
+            != QLatin1String("edit")) {
+        for (const auto* field : {"roi-center", "roi-size", "roi-radius", "roi-height",
+                 "roi-axis", "roi-normal", "roi-rounded-size", "roi-corner-radius",
+                 "roi-depth", "roi-plane-to-source", "roi-contour", "roi-brush-radius"}) {
+            const QString id = QString::fromLatin1(field);
+            m_userEdited.remove(id);
+            m_dirtyFields.remove(id);
+        }
+        ResetRoiCreationDefaults();
+    }
 }
 bool PrototypePage::HasRoiDraft() const
 {
@@ -8497,28 +8506,21 @@ void PrototypePage::SaveRoiDraft()
             return;
         }
     }
-    // 圆角矩形平面仍未编辑成单位阵时，按当前体数据方向与物理中心补齐（同 StartRoiShapeDraft）。
+    // 圆角矩形：用户未编辑平面时一律按当前体数据方向与物理中心重建单位正交平面
+    // （同 StartRoiShapeDraft），不沿用上一形状/草稿可能残留的带缩放矩阵。
     if (params.value("shape").toString() == QLatin1String("RoundedRectangle")
         && !m_userEdited.contains(QStringLiteral("roi-plane-to-source"))) {
-        const auto plane = params.value("planeToSource").toArray();
-        bool identity = plane.size() == 16;
-        for (int index = 0; identity && index < 16; ++index) {
-            const double expected = (index % 5 == 0) ? 1.0 : 0.0;
-            if (std::abs(plane[index].toDouble() - expected) > 1e-12) identity = false;
-        }
-        if (identity) {
-            if (const auto session = m_panel->GetSession())
-                if (const auto input = session->GetImageDescriptor()) {
-                    const auto center = RoiDataCenter(*input);
-                    QJsonArray defaultPlane;
-                    for (int row = 0; row < 3; ++row) {
-                        for (int axis = 0; axis < 3; ++axis) defaultPlane.append(input->direction[row * 3 + axis]);
-                        defaultPlane.append(center.at(row));
-                    }
-                    defaultPlane.append(0); defaultPlane.append(0); defaultPlane.append(0); defaultPlane.append(1);
-                    params["planeToSource"] = defaultPlane;
+        if (const auto session = m_panel->GetSession())
+            if (const auto input = session->GetImageDescriptor()) {
+                const auto center = RoiDataCenter(*input);
+                QJsonArray defaultPlane;
+                for (int row = 0; row < 3; ++row) {
+                    for (int axis = 0; axis < 3; ++axis) defaultPlane.append(input->direction[row * 3 + axis]);
+                    defaultPlane.append(center.at(row));
                 }
-        }
+                defaultPlane.append(0); defaultPlane.append(0); defaultPlane.append(0); defaultPlane.append(1);
+                params["planeToSource"] = defaultPlane;
+            }
     }
     QString draftName;
     for (const auto& widgets : m_fields)
@@ -10254,6 +10256,61 @@ void PrototypePage::ApplyWallDefaultThreshold()
     m_values.insert(QStringLiteral("wall-threshold"), *value);
     m_wallAutoThresholdText = display;
 }
+void PrototypePage::ResetRoiCreationDefaults()
+{
+    if (!m_panel || m_spec.id != "roi") return;
+    const auto session = m_panel->GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    // 与 RefreshDataDefaults 相同的默认赋值机制：只写当前未被用户编辑的字段，
+    // 阻断控件信号，不产生虚假的 m_userEdited/m_dirtyFields 标记。
+    const auto setDefault = [this](const QString& id, const QJsonValue& value) {
+        if (m_userEdited.contains(id)) return;
+        for (const auto& group : m_spec.groups)
+            for (const auto& field : group.fields) {
+                if (field.id != id) continue;
+                for (auto& widgets : m_fields) {
+                    if (widgets.fieldId != id) continue;
+                    std::vector<std::unique_ptr<QSignalBlocker>> blockers;
+                    if (widgets.text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.text));
+                    if (widgets.matrix) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets.matrix));
+                    for (auto* edit : widgets.vector) blockers.emplace_back(std::make_unique<QSignalBlocker>(edit));
+                    if (field.type == "seedrows") SetSeedRows(id, value.toString());
+                    else SetFieldValue(field, widgets, value);
+                    m_values.insert(id, FieldValue(field, widgets));
+                    return;
+                }
+            }
+    };
+    // 方向/法向/轮廓即使没有有效数据描述也必须给出确定的中性值。
+    setDefault("roi-axis", QJsonArray{0.0, 0.0, 1.0});
+    setDefault("roi-normal", QJsonArray{0.0, 0.0, 1.0});
+    setDefault("roi-contour", QString());
+    if (input) {
+        std::array<double, 3> extent{};
+        for (int axis = 0; axis < 3; ++axis)
+            extent[axis] = std::max(input->spacing[axis], (input->dims[axis] - 1) * input->spacing[axis]);
+        const double span = *std::min_element(extent.begin(), extent.end());
+        const double voxel = *std::max_element(input->spacing.begin(), input->spacing.end());
+        const auto center = RoiDataCenter(*input);
+        setDefault("roi-center", center);
+        setDefault("roi-size", QJsonArray{extent[0] / 3, extent[1] / 3, extent[2] / 3});
+        setDefault("roi-radius", span / 8);
+        setDefault("roi-height", extent[2] / 4);
+        setDefault("roi-brush-radius", std::min(4 * voxel, span / 2));
+        setDefault("roi-rounded-size", QJsonArray{span / 3, span / 3});
+        setDefault("roi-corner-radius", std::min(voxel, span / 6));
+        setDefault("roi-depth", QJsonArray{-voxel / 2, voxel / 2});
+        QJsonArray plane;
+        for (int row = 0; row < 3; ++row) {
+            for (int axis = 0; axis < 3; ++axis) plane.append(input->direction[row * 3 + axis]);
+            plane.append(center[row]);
+        }
+        plane.append(0); plane.append(0); plane.append(0); plane.append(1);
+        setDefault("roi-plane-to-source", plane);
+    }
+    // 可见复合控件（尺寸 X/Y + 圆角半径）跟随规范字段刷新。
+    RefreshRoundedGrid();
+}
 void PrototypePage::RefreshDataDefaults()
 {
     if (!m_panel) return;
@@ -10356,21 +10413,8 @@ void PrototypePage::RefreshDataDefaults()
                 }
             }
     };
-    setDefault("roi-center", center);
-    setDefault("roi-size", QJsonArray{extent[0] / 3, extent[1] / 3, extent[2] / 3});
-    setDefault("roi-radius", span / 8);
-    setDefault("roi-height", extent[2] / 4);
-    setDefault("roi-brush-radius", std::min(4 * voxel, span / 2));
-    setDefault("roi-rounded-size", QJsonArray{span / 3, span / 3});
-    setDefault("roi-corner-radius", std::min(voxel, span / 6));
-    setDefault("roi-depth", QJsonArray{-voxel / 2, voxel / 2});
-    QJsonArray plane;
-    for (int row = 0; row < 3; ++row) {
-        for (int axis = 0; axis < 3; ++axis) plane.append(input->direction[row * 3 + axis]);
-        plane.append(center[row]);
-    }
-    plane.append(0); plane.append(0); plane.append(0); plane.append(1);
-    setDefault("roi-plane-to-source", plane);
+    // ROI 创建几何/朝向统一由 ResetRoiCreationDefaults 赋值，创建与复位只有一份逻辑。
+    ResetRoiCreationDefaults();
     setDefault("roi-refine-search", 2 * voxel);
     setDefault("roi-morph-radius", 2 * voxel);
     setDefault("roi-grow-max-radius", span / 2);

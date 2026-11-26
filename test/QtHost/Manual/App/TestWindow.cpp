@@ -25742,6 +25742,296 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(false, "roi-selection-mode-buttons-visible", QStringLiteral("roi-page-missing"));
     }
 
+    // 15) ROI 创建参数跨形状复位与圆角矩形物理尺度回归：椭圆柱写入的非默认中心、
+    //     轴向以及带 10/7 缩放的平面矩阵不得污染后续 Cone / 圆角矩形创建；
+    //     圆角矩形在用户未编辑平面时保存的 planeToSource 必须单位正交，
+    //     物理包围盒严格 20 × 14 × 4 mm（容差 0.5 mm），绝不能被残留缩放放大。
+    ShowPage("roi");
+    if (auto* shapePage = GetPageWidgetForTest("roi")) {
+        const auto shapeEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+            GetTestFeature("roi-editing"));
+        const auto shapeStatus = [shapePage] {
+            auto* label = shapePage->findChild<QLabel*>(QStringLiteral("prototypeStatus"));
+            return label ? label->text() : QString();
+        };
+        if (shapePage->HasRoiDraft() || (shapeEditor && shapeEditor->GetState().hasDraft))
+            shapePage->DiscardRoiDraft(false);
+        check(wait([&] {
+                return !shapePage->HasRoiDraft() && (!shapeEditor || !shapeEditor->GetState().hasDraft);
+            }, 15000), "roi-cross-shape-draft-clean", shapeStatus());
+        auto* shapeCreate = shapePage->findChild<QAbstractButton*>(QStringLiteral("roi-task-create"));
+        if (shapeCreate && !shapeCreate->isChecked()) shapeCreate->click();
+        auto* shapeBasic = shapePage->findChild<QAbstractButton*>(QStringLiteral("roi-tier-basic"));
+        if (shapeBasic && !shapeBasic->isChecked()) shapeBasic->click();
+        F1F8Pump(300);
+        // 当前数据物理中心：origin + direction × spacing × (dims − 1) / 2（与页面默认值同式）。
+        std::array<double, 3> shapeDataCenter{0.0, 0.0, 0.0};
+        bool shapeDataPresent = false;
+        if (const auto session = GetSession())
+            if (const auto input = session->GetImageDescriptor()) {
+                shapeDataPresent = true;
+                for (int row = 0; row < 3; ++row) {
+                    double value = input->origin[row];
+                    for (int axis = 0; axis < 3; ++axis)
+                        value += input->direction[row * 3 + axis] * input->spacing[axis]
+                            * (static_cast<double>(input->dims[axis]) - 1.0) * 0.5;
+                    shapeDataCenter[row] = value;
+                }
+            }
+        check(shapeDataPresent, "roi-cross-shape-data");
+        const auto shapeReadVector = [shapePage](const QString& id, std::array<double, 3>& out) {
+            bool ok = true;
+            for (int index = 0; index < 3; ++index) {
+                auto* edit = shapePage->findChild<QLineEdit*>(
+                    QStringLiteral("%1-%2").arg(id).arg(index));
+                bool parsed = false;
+                if (edit) out[index] = edit->text().toDouble(&parsed);
+                ok = ok && edit && parsed;
+            }
+            return ok;
+        };
+        // 真实键入向量分量：textEdited 形成脏字段，editingFinished 走页面统一提交链。
+        const auto shapeTypeVector = [shapePage](const QString& id, int index, const QString& text) {
+            auto* edit = shapePage->findChild<QLineEdit*>(
+                QStringLiteral("%1-%2").arg(id).arg(index));
+            if (!edit || !edit->isVisible() || !edit->isEnabled()) return false;
+            edit->selectAll();
+            QTest::keyClicks(edit, text);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+            F1F8Pump(120);
+            return true;
+        };
+        const auto shapeClick = [shapePage](const QString& name) {
+            auto* button = shapePage->findChild<QAbstractButton*>(name);
+            if (!button) return false;
+            if (button->isVisible() && button->isEnabled())
+                QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            else
+                button->click();
+            QApplication::processEvents();
+            return true;
+        };
+        const auto shapeDraftOpen = [&] {
+            return wait([&] {
+                return shapePage->HasRoiDraft()
+                    && shapePage->IsPageActionEnabled(QStringLiteral("roi-save"))
+                    && shapeEditor && shapeEditor->GetState().hasDraft;
+            }, 30000);
+        };
+        const auto shapeDraftClean = [&] {
+            return wait([&] {
+                return !shapePage->HasRoiDraft()
+                    && (!shapeEditor || !shapeEditor->GetState().hasDraft);
+            }, 15000);
+        };
+        const auto shapeRefsNow = [&] {
+            QSet<QString> refs;
+            if (const auto session = GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true))
+                    refs.insert(GetRefText(roi.revision));
+            return refs;
+        };
+        const auto shapeNewRoi = [&](const QSet<QString>& before) {
+            std::optional<RoiDescriptor> found;
+            if (const auto session = GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true))
+                    if (!before.contains(GetRefText(roi.revision))) found = roi;
+            return found;
+        };
+        const auto shapePrimitive = [](const RoiDescriptor& roi) -> const RoiPrimitive* {
+            if (roi.definition.nodes.size() != 1
+                || roi.definition.nodes.front().kind != RoiNodeKind::Primitive) return nullptr;
+            return &roi.definition.nodes.front().primitive;
+        };
+        // 15a) 椭圆柱：非默认尺寸 20/14/12、轴向 (0,1,0) 与数据中心偏移 (+2, 0, −2)，保存入库。
+        const bool ellipseEntry = shapeClick(QStringLiteral("roi-mode-shape-EllipticCylinder"));
+        const bool ellipseDraft = ellipseEntry && shapeDraftOpen();
+        check(ellipseDraft, "roi-cross-shape-ellipse-draft", shapeStatus());
+        bool ellipseTyped = ellipseDraft;
+        if (ellipseDraft) {
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-size"), 0, QStringLiteral("20")) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-size"), 1, QStringLiteral("14")) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-size"), 2, QStringLiteral("12")) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-axis"), 0, QStringLiteral("0")) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-axis"), 1, QStringLiteral("1")) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-axis"), 2, QStringLiteral("0")) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-center"), 0,
+                QString::number(shapeDataCenter[0] + 2.0, 'g', 17)) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-center"), 1,
+                QString::number(shapeDataCenter[1], 'g', 17)) && ellipseTyped;
+            ellipseTyped = shapeTypeVector(QStringLiteral("roi-center"), 2,
+                QString::number(shapeDataCenter[2] - 2.0, 'g', 17)) && ellipseTyped;
+        }
+        const auto ellipseBefore = shapeRefsNow();
+        if (ellipseTyped) shapePage->SaveRoiDraft();
+        std::optional<RoiDescriptor> ellipseSaved;
+        const bool ellipseCommitted = ellipseTyped && wait([&] {
+            ellipseSaved = shapeNewRoi(ellipseBefore);
+            return ellipseSaved.has_value();
+        }, 30000);
+        check(ellipseCommitted, "roi-cross-shape-ellipse-saved", shapeStatus());
+        const auto ellipsePrimitive = ellipseSaved ? shapePrimitive(*ellipseSaved) : nullptr;
+        const auto columnNorm = [](const std::array<double, 16>& matrix, int column) {
+            return std::hypot(matrix[column], matrix[4 + column], matrix[8 + column]);
+        };
+        QString ellipseDetail;
+        bool ellipseGeometry = ellipsePrimitive && ellipsePrimitive->shape == RoiShape::EllipticCylinder;
+        if (ellipseGeometry) {
+            const auto& matrix = ellipsePrimitive->localToSource;
+            ellipseGeometry = std::abs(matrix[3] - (shapeDataCenter[0] + 2.0)) < 1e-6
+                && std::abs(matrix[7] - shapeDataCenter[1]) < 1e-6
+                && std::abs(matrix[11] - (shapeDataCenter[2] - 2.0)) < 1e-6
+                && std::abs(matrix[2]) < 1e-6 && std::abs(matrix[6] - 1.0) < 1e-6
+                && std::abs(matrix[10]) < 1e-6
+                && std::abs(columnNorm(matrix, 0) - 10.0) < 1e-4
+                && std::abs(columnNorm(matrix, 1) - 7.0) < 1e-4;
+            ellipseDetail = QStringLiteral("center=%1,%2,%3 axis=%4,%5,%6 u=%7 v=%8")
+                .arg(matrix[3], 0, 'g', 17).arg(matrix[7], 0, 'g', 17)
+                .arg(matrix[11], 0, 'g', 17).arg(matrix[2], 0, 'g', 17)
+                .arg(matrix[6], 0, 'g', 17).arg(matrix[10], 0, 'g', 17)
+                .arg(columnNorm(matrix, 0), 0, 'g', 17).arg(columnNorm(matrix, 1), 0, 'g', 17);
+        }
+        check(ellipseGeometry, "roi-cross-shape-ellipse-geometry", ellipseDetail);
+        check(shapeDraftClean(), "roi-cross-shape-ellipse-draft-cleared", shapeStatus());
+        if (shapePage->HasRoiDraft()) shapePage->DiscardRoiDraft(false);
+        F1F8Pump(300);
+        // 15b) 紧接着切入 Cone（不手工改中心/轴向）：表单必须恢复数据源洁净默认值。
+        auto* shapeIntermediate = shapePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-tier-intermediate"));
+        if (shapeIntermediate && !shapeIntermediate->isChecked()) shapeIntermediate->click();
+        F1F8Pump(300);
+        const bool coneEntry = shapeClick(QStringLiteral("roi-mode-shape-Cone"));
+        const bool coneDraft = coneEntry && shapeDraftOpen();
+        check(coneDraft, "roi-cross-shape-cone-draft", shapeStatus());
+        std::array<double, 3> coneAxis{-1.0, -1.0, -1.0};
+        std::array<double, 3> coneCenter{0.0, 0.0, 0.0};
+        const bool coneRead = coneDraft && shapeReadVector(QStringLiteral("roi-axis"), coneAxis)
+            && shapeReadVector(QStringLiteral("roi-center"), coneCenter);
+        const bool coneAxisReset = coneRead
+            && std::abs(coneAxis[0]) < 1e-6 && std::abs(coneAxis[1]) < 1e-6
+            && std::abs(coneAxis[2] - 1.0) < 1e-6;
+        bool coneCenterReset = coneRead;
+        for (int axis = 0; axis < 3; ++axis)
+            coneCenterReset = coneCenterReset
+                && std::abs(coneCenter[axis] - shapeDataCenter[axis]) < 1e-4;
+        check(coneAxisReset && coneCenterReset, "roi-cross-shape-cone-defaults",
+            QStringLiteral("axis=%1,%2,%3 center=%4,%5,%6 expected=%7,%8,%9 status=%10")
+                .arg(coneAxis[0], 0, 'g', 8).arg(coneAxis[1], 0, 'g', 8).arg(coneAxis[2], 0, 'g', 8)
+                .arg(coneCenter[0], 0, 'g', 17).arg(coneCenter[1], 0, 'g', 17)
+                .arg(coneCenter[2], 0, 'g', 17)
+                .arg(shapeDataCenter[0], 0, 'g', 17).arg(shapeDataCenter[1], 0, 'g', 17)
+                .arg(shapeDataCenter[2], 0, 'g', 17).arg(shapeStatus()));
+        if (shapePage->HasRoiDraft()) shapePage->DiscardRoiDraft(false);
+        check(shapeDraftClean(), "roi-cross-shape-cone-draft-cleared", shapeStatus());
+        F1F8Pump(300);
+        // 15c) 圆角矩形：尺寸 20/14、圆角 1.5、深度 (−2, 2)；未编辑平面必须单位正交。
+        const bool roundedEntry = shapeClick(QStringLiteral("roi-mode-shape-RoundedRectangle"));
+        const bool roundedDraft = roundedEntry && shapeDraftOpen();
+        check(roundedDraft, "roi-cross-shape-rounded-draft", shapeStatus());
+        const auto shapeTypeEdit = [](QLineEdit* edit, const QString& text) {
+            if (!edit || !edit->isVisible() || !edit->isEnabled()) return false;
+            edit->selectAll();
+            QTest::keyClicks(edit, text);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+            F1F8Pump(120);
+            return true;
+        };
+        bool roundedTyped = roundedDraft;
+        if (roundedDraft) {
+            roundedTyped = shapeTypeEdit(shapePage->findChild<QLineEdit*>(
+                QStringLiteral("roi-rounded-grid-0")), QStringLiteral("20")) && roundedTyped;
+            roundedTyped = shapeTypeEdit(shapePage->findChild<QLineEdit*>(
+                QStringLiteral("roi-rounded-grid-1")), QStringLiteral("14")) && roundedTyped;
+            roundedTyped = shapeTypeEdit(shapePage->findChild<QLineEdit*>(
+                QStringLiteral("roi-rounded-grid-radius")), QStringLiteral("1.5")) && roundedTyped;
+            roundedTyped = shapeTypeVector(QStringLiteral("roi-depth"), 0, QStringLiteral("-2")) && roundedTyped;
+            roundedTyped = shapeTypeVector(QStringLiteral("roi-depth"), 1, QStringLiteral("2")) && roundedTyped;
+        }
+        const auto roundedBefore = shapeRefsNow();
+        if (roundedTyped) shapePage->SaveRoiDraft();
+        std::optional<RoiDescriptor> roundedSaved;
+        const bool roundedCommitted = roundedTyped && wait([&] {
+            roundedSaved = shapeNewRoi(roundedBefore);
+            return roundedSaved.has_value();
+        }, 30000);
+        check(roundedCommitted, "roi-cross-shape-rounded-saved", shapeStatus());
+        const auto roundedPrimitive = roundedSaved ? shapePrimitive(*roundedSaved) : nullptr;
+        const bool roundedIsRounded = roundedPrimitive
+            && roundedPrimitive->shape == RoiShape::RoundedRectangle
+            && roundedPrimitive->roundedRectangle.has_value();
+        check(roundedIsRounded, "roi-cross-shape-rounded-primitive", shapeStatus());
+        double roundedUnitError = 1e9;
+        double roundedBoxX = 0.0, roundedBoxY = 0.0, roundedBoxZ = 0.0;
+        bool roundedHalfOk = false;
+        QString roundedDetail;
+        if (roundedIsRounded) {
+            const auto& matrix = roundedPrimitive->localToSource;
+            const double normU = columnNorm(matrix, 0);
+            const double normV = columnNorm(matrix, 1);
+            const double normN = columnNorm(matrix, 2);
+            roundedUnitError = std::max({std::abs(normU - 1.0), std::abs(normV - 1.0),
+                std::abs(normN - 1.0)});
+            const auto half = roundedPrimitive->roundedRectangle->halfSize;
+            roundedHalfOk = std::abs(half[0] - 10.0) < 1e-6 && std::abs(half[1] - 7.0) < 1e-6;
+            roundedBoxX = 2.0 * half[0] * normU;
+            roundedBoxY = 2.0 * half[1] * normV;
+            roundedBoxZ = (roundedPrimitive->depth[1] - roundedPrimitive->depth[0]) * normN;
+            roundedDetail = QStringLiteral("u=%1 v=%2 n=%3 half=%4,%5 depth=%6,%7 box=%8,%9,%10")
+                .arg(normU, 0, 'g', 17).arg(normV, 0, 'g', 17).arg(normN, 0, 'g', 17)
+                .arg(half[0], 0, 'g', 17).arg(half[1], 0, 'g', 17)
+                .arg(roundedPrimitive->depth[0], 0, 'g', 17)
+                .arg(roundedPrimitive->depth[1], 0, 'g', 17)
+                .arg(roundedBoxX, 0, 'g', 17).arg(roundedBoxY, 0, 'g', 17)
+                .arg(roundedBoxZ, 0, 'g', 17);
+        }
+        check(roundedIsRounded && roundedUnitError < 1e-5,
+            "roi-cross-shape-rounded-unit-basis", roundedDetail);
+        check(roundedIsRounded && roundedHalfOk
+                && std::abs(roundedBoxX - 20.0) <= 0.5
+                && std::abs(roundedBoxY - 14.0) <= 0.5
+                && std::abs(roundedBoxZ - 4.0) <= 0.5,
+            "roi-cross-shape-rounded-physical-box", roundedDetail);
+        check(shapeDraftClean(), "roi-cross-shape-rounded-draft-cleared", shapeStatus());
+        if (shapePage->HasRoiDraft()) shapePage->DiscardRoiDraft(false);
+        F1F8Pump(300);
+        // 16) 已有非默认参数 ROI 进入 Edit 会话：创建参数复位不得把已保存的中心/轴向
+        //     改回默认值（编辑会话必须原样回显目标几何）。
+        if (ellipseSaved) {
+            shapePage->OpenRoiTargetForEdit(GetRefText(ellipseSaved->revision));
+            const bool editOpen = wait([&] {
+                return shapePage->IsPageActionEnabled(QStringLiteral("roi-save-edit"));
+            }, 30000);
+            check(editOpen, "roi-edit-geometry-open", shapeStatus());
+            std::array<double, 3> editCenter{0.0, 0.0, 0.0};
+            std::array<double, 3> editAxis{-1.0, -1.0, -1.0};
+            const bool editRead = editOpen
+                && shapeReadVector(QStringLiteral("roi-center"), editCenter)
+                && shapeReadVector(QStringLiteral("roi-axis"), editAxis);
+            const std::array<double, 3> expectedCenter{shapeDataCenter[0] + 2.0,
+                shapeDataCenter[1], shapeDataCenter[2] - 2.0};
+            bool editCenterKept = editRead;
+            for (int axis = 0; axis < 3; ++axis)
+                editCenterKept = editCenterKept
+                    && std::abs(editCenter[axis] - expectedCenter[axis]) < 1e-3;
+            const bool editAxisKept = editRead && std::abs(editAxis[0]) < 1e-6
+                && std::abs(editAxis[1] - 1.0) < 1e-6 && std::abs(editAxis[2]) < 1e-6;
+            check(editCenterKept && editAxisKept, "roi-edit-geometry-preserved",
+                QStringLiteral("center=%1,%2,%3 axis=%4,%5,%6 expected=%7,%8,%9 status=%10")
+                    .arg(editCenter[0], 0, 'g', 17).arg(editCenter[1], 0, 'g', 17)
+                    .arg(editCenter[2], 0, 'g', 17)
+                    .arg(editAxis[0], 0, 'g', 8).arg(editAxis[1], 0, 'g', 8)
+                    .arg(editAxis[2], 0, 'g', 8)
+                    .arg(expectedCenter[0], 0, 'g', 17).arg(expectedCenter[1], 0, 'g', 17)
+                    .arg(expectedCenter[2], 0, 'g', 17).arg(shapeStatus()));
+            shapePage->DiscardRoiDraft(false);
+            (void)shapeDraftClean();
+        } else {
+            check(false, "roi-edit-geometry-open", QStringLiteral("ellipse-not-saved"));
+        }
+    } else {
+        check(false, "roi-cross-shape-page", QStringLiteral("roi-page-missing"));
+    }
+
     // 14.2) ProjectedContour 深度必须按物理源坐标角点 origin + direction × (spacing × extent)
     //       换算；非零 origin、非 1 spacing 与负向 direction 能把旧“直接用 extent 体素索引”
     //       的算法与物理角点深度严格区分开。

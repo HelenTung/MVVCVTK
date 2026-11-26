@@ -483,6 +483,8 @@ private:
     // 统一联动：Host 修订签名与回填防回环标记。
     bool m_syncingHost = false;
     void RefreshDataDefaults();
+    // 把 ROI 创建几何/朝向字段写回当前数据源的洁净默认值（不标记用户编辑）。
+    void ResetRoiCreationDefaults();
     void RefreshCropRegion();
     // ROI 编辑/运算：目标选择、后端编辑会话与新建结果的业务顺序编号。
     QString m_roiEditTarget;
@@ -565,7 +567,9 @@ private:
     bool SettleRoiCreationName(const std::shared_ptr<RoiCreationAttempt>& attempt, quint64 formSerial,
         bool succeeded, const QString& savedRoi = QString());
     // 只复位表单候选/代际，不撤销已提交请求稍后的成功结算（请求回调持有自己的 attempt）。
-    void ResetRoiCreationForm();
+    // 仅当确有草稿/会话被结束（resetCreationGeometry=true）时才把创建几何恢复默认值；
+    // 没有草稿时表单值属于用户为下一次创建预填的输入，不得清掉。
+    void ResetRoiCreationForm(bool resetCreationGeometry = true);
     std::shared_ptr<RoiCreationAttempt> m_roiCreationAttempt; // 表单候选（尚未提交）
     QString m_roiInheritedEditName;
     QString m_roiAutoNameText;                                 // 最近一次自动候选名
