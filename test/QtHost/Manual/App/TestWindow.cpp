@@ -26532,6 +26532,110 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         }
     }
 
+    // 15f) 参数区三组模式按钮的选中态必须带“✓”前缀（L3 b9d40793：s1l/s1m 自适应类型、
+    //      s1n 裂纹梯度准则、s3b 表面选区方式）。模式表 roi-modes 自带 ✓ 刷新，这里回归
+    //      参数区通用 modes 字段的 checkMark：初始默认项与互切后的选中项都必须带前缀，
+    //      未选中项不得带前缀。
+    if (auto* markPage = GetPageWidgetForTest(QStringLiteral("roi"))) {
+        const auto markEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+            GetTestFeature("roi-editing"));
+        if (markPage->HasRoiDraft() || (markEditor && markEditor->GetState().hasDraft))
+            markPage->DiscardRoiDraft(false);
+        (void)wait([&] {
+            return !markPage->HasRoiDraft() && (!markEditor || !markEditor->GetState().hasDraft);
+        }, 15000);
+        auto* markCreate = markPage->findChild<QAbstractButton*>(QStringLiteral("roi-task-create"));
+        if (markCreate && !markCreate->isChecked()) markCreate->click();
+        auto* markExpert = markPage->findChild<QAbstractButton*>(QStringLiteral("roi-tier-expert"));
+        if (markExpert && !markExpert->isChecked()) markExpert->click();
+        F1F8Pump(400);
+        const auto markOf = [markPage](const QString& name) {
+            return markPage->findChild<QAbstractButton*>(name);
+        };
+        const auto markClick = [&](const QString& name) {
+            auto* button = markOf(name);
+            if (!button || !button->isVisible() || !button->isEnabled()) return false;
+            QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            F1F8Pump(300);
+            return button->isChecked();
+        };
+        const auto hasCheck = [](QAbstractButton* button) {
+            return button && button->text().startsWith(QStringLiteral("✓"));
+        };
+        const auto noCheck = [](QAbstractButton* button) {
+            return button && !button->text().startsWith(QStringLiteral("✓"));
+        };
+        const auto markTexts = [](std::initializer_list<QAbstractButton*> buttons) {
+            QStringList parts;
+            for (auto* button : buttons)
+                parts << QStringLiteral("%1=[%2]").arg(
+                    button ? button->objectName() : QStringLiteral("<null>"),
+                    button ? button->text() : QStringLiteral("<null>"));
+            return parts.join(',');
+        };
+        // 自适应类型：默认自适应矩形，三候选互切后选中项必须带 ✓，其余不带。
+        const bool adaptiveEntry = markClick(QStringLiteral("roi-mode-family-adaptive"));
+        auto* adaptiveRectangleMark = markOf(QStringLiteral("roi-adaptive-mode-AdaptiveRectangle"));
+        auto* adaptivePolygonMark = markOf(QStringLiteral("roi-adaptive-mode-AdaptivePolygon"));
+        auto* adaptiveLineMark = markOf(QStringLiteral("roi-adaptive-mode-AdaptiveLine"));
+        const bool adaptiveRectChecked = adaptiveEntry && hasCheck(adaptiveRectangleMark)
+            && noCheck(adaptivePolygonMark) && noCheck(adaptiveLineMark);
+        const bool adaptivePolyChecked = adaptiveEntry
+            && markClick(QStringLiteral("roi-adaptive-mode-AdaptivePolygon"))
+            && hasCheck(adaptivePolygonMark) && noCheck(adaptiveRectangleMark)
+            && noCheck(adaptiveLineMark);
+        const bool adaptiveLineChecked = adaptiveEntry
+            && markClick(QStringLiteral("roi-adaptive-mode-AdaptiveLine"))
+            && hasCheck(adaptiveLineMark) && noCheck(adaptiveRectangleMark)
+            && noCheck(adaptivePolygonMark);
+        const bool adaptiveBackChecked = adaptiveEntry
+            && markClick(QStringLiteral("roi-adaptive-mode-AdaptiveRectangle"))
+            && hasCheck(adaptiveRectangleMark) && noCheck(adaptivePolygonMark)
+            && noCheck(adaptiveLineMark);
+        check(adaptiveRectChecked && adaptivePolyChecked && adaptiveLineChecked
+                && adaptiveBackChecked,
+            "roi-adaptive-mode-checkmark",
+            markTexts({adaptiveRectangleMark, adaptivePolygonMark, adaptiveLineMark}));
+        // 裂纹梯度准则：进入暗裂纹族后默认“无方向限制”，三项互切同样带 ✓。
+        const bool crackEntry = markClick(QStringLiteral("roi-mode-family-crack"));
+        auto* crackFreeMark = markOf(QStringLiteral("roi-crack-type-Free"));
+        auto* crackPlanarMark = markOf(QStringLiteral("roi-crack-type-Planar"));
+        auto* crackLinearMark = markOf(QStringLiteral("roi-crack-type-Linear"));
+        const bool crackFreeChecked = crackEntry && hasCheck(crackFreeMark)
+            && noCheck(crackPlanarMark) && noCheck(crackLinearMark);
+        const bool crackPlanarChecked = crackEntry
+            && markClick(QStringLiteral("roi-crack-type-Planar"))
+            && hasCheck(crackPlanarMark) && noCheck(crackFreeMark) && noCheck(crackLinearMark);
+        const bool crackLinearChecked = crackEntry
+            && markClick(QStringLiteral("roi-crack-type-Linear"))
+            && hasCheck(crackLinearMark) && noCheck(crackFreeMark) && noCheck(crackPlanarMark);
+        const bool crackBackChecked = crackEntry
+            && markClick(QStringLiteral("roi-crack-type-Free"))
+            && hasCheck(crackFreeMark) && noCheck(crackPlanarMark) && noCheck(crackLinearMark);
+        check(crackFreeChecked && crackPlanarChecked && crackLinearChecked && crackBackChecked,
+            "roi-crack-type-checkmark",
+            markTexts({crackFreeMark, crackPlanarMark, crackLinearMark}));
+        // 表面选区方式：树端“生成 ROI…”入口只内部写 family=surface；默认表层，切内部再切回。
+        const bool surfaceEntry = markPage->SetRoiSurfaceEntry(QStringLiteral("surface"));
+        F1F8Pump(400);
+        auto* surfaceLayerMark = markOf(QStringLiteral("roi-surface-mode-Layer"));
+        auto* surfaceInteriorMark = markOf(QStringLiteral("roi-surface-mode-Interior"));
+        const bool surfaceLayerChecked = surfaceEntry && hasCheck(surfaceLayerMark)
+            && noCheck(surfaceInteriorMark);
+        const bool surfaceInteriorChecked = surfaceEntry
+            && markClick(QStringLiteral("roi-surface-mode-Interior"))
+            && hasCheck(surfaceInteriorMark) && noCheck(surfaceLayerMark);
+        const bool surfaceBackChecked = surfaceEntry
+            && markClick(QStringLiteral("roi-surface-mode-Layer"))
+            && hasCheck(surfaceLayerMark) && noCheck(surfaceInteriorMark);
+        check(surfaceLayerChecked && surfaceInteriorChecked && surfaceBackChecked,
+            "roi-surface-mode-checkmark",
+            markTexts({surfaceLayerMark, surfaceInteriorMark}));
+        if (markPage->HasRoiDraft()) markPage->DiscardRoiDraft(false);
+    } else {
+        check(false, "roi-checkmark-page", QStringLiteral("roi-page-missing"));
+    }
+
     // 15) v15 视觉精修取证：仅在给定输出目录时保存真实渲染截图（后台桌面离屏抓取）。
     if (!outputDir.isEmpty()) {
         QDir shots(outputDir);

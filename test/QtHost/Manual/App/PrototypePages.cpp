@@ -791,6 +791,7 @@ ProtoPageSpec BuildRoiSpec()
     Options(adaptiveMode, {{"AdaptiveRectangle", "自适应矩形"}, {"AdaptivePolygon", "自适应多边形"},
         {"AdaptiveLine", "自适应线"}});
     adaptiveMode.columns = 3;
+    adaptiveMode.checkMark = true;
     adaptiveMode.when = adaptiveWhen;
     const auto adaptiveRectWhen = QJsonObject{{"roi-family", "adaptive"},
         {"roi-adaptive-mode", "AdaptiveRectangle"}};
@@ -821,6 +822,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& crackType = AddField(operation, "roi-crack-type", "裂纹梯度准则", "modes", "Free");
     Options(crackType, {{"Free", "无方向限制"}, {"Planar", "面状裂纹"}, {"Linear", "线状裂纹"}});
     crackType.columns = 3;
+    crackType.checkMark = true;
     crackType.when = crackWhen;
     auto& crackQuality = AddField(operation, "roi-crack-quality", "质量代价上限（项目归一化）", "text", "0.5");
     crackQuality.when = crackWhen;
@@ -850,6 +852,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& surfaceMode = AddField(operation, "roi-surface-mode", "选区方式", "modes", "Layer");
     Options(surfaceMode, {{"Layer", "表层"}, {"Interior", "内部"}});
     surfaceMode.columns = 2;
+    surfaceMode.checkMark = true;
     surfaceMode.when = surfaceWhen;
     const auto surfaceLayerWhen = QJsonObject{{"roi-family", "surface"}, {"roi-surface-mode", "Layer"}};
     auto& surfaceInward = AddField(operation, "roi-surface-inward", "向内厚度 / mm", "text", "0");
