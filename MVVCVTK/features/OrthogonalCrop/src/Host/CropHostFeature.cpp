@@ -542,6 +542,9 @@ bool CropInternal::HostFeatureImpl::Document::AttachHost(
     m_operation = {};
     m_resultOperation = {};
     m_isBuildPending = false;
+    // 重新挂载必须清除上一轮 DetachHost 的停机标记，否则 SetDocumentComplete /
+    // SendDocumentRequest 仍按停机语义清理账本，重挂载后的正常文档交互被误判。
+    m_isStopping = false;
     m_isAttached = true;
     return true;
 }
@@ -2113,7 +2116,7 @@ bool CropInternal::HostFeatureImpl::Document::SendDocumentRequest()
             if (state.blockers.empty()) return false;
             for (const auto& blocker:state.blockers) {
                 if (blocker.owner!="DerivedRevision") return false;
-                if (graph.view->GetData(blocker.revision)) return false;
+                if (!graph.view || graph.view->GetData(blocker.revision)) return false;
             }
             return true;
         });

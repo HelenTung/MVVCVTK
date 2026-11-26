@@ -36,6 +36,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSettings>
@@ -3707,16 +3708,16 @@ QString PrototypePage::CurrentRoiObjectShape() const
 {
     if (!m_panel) return {};
     const auto task = m_values.value("roi-task").toString("create");
-    if (task == "create")
-        // 新建：表单形状就是将要创建的对象形状。
-        return m_values.value("roi-shape").toString("Box");
+    // 编辑优先：以实际编辑目标为准，不能沿用创建表单里残留的形状。
     if (task == "edit")
-        // 编辑：以实际编辑目标为准，不能沿用创建表单里残留的形状。
         return ResolveRoiRefShape(RoiFieldRef("roi-edit-target"));
-    if (task == "operation") {
-        // 运算：只解析当前运算类型的输入；其他运算类型的残留引用即使未清空也不能参与判断。
-        auto family = OperationFamily();
-        if (family.isEmpty()) family = QStringLiteral("set");
+    // 运算与创建生成方式都按当前族自己的输入引用解析；非引用族（灰度选区/生长/
+    // 裂纹/表面）没有输入对象，其他族的残留引用即使未清空也不能参与判断。
+    // 创建模式格选中“自适应选区”时同样走这里，不能被切档写入的残留 roi-shape
+    // （如高级档自动选中的 ProjectedContour）误判成实际输入对象形状。
+    auto family = OperationFamily();
+    if (task == "operation" || !family.isEmpty()) {
+        if (task == "operation" && family.isEmpty()) family = QStringLiteral("set");
         QStringList inputs;
         if (family == "set") inputs = QStringList{"roi-operand-a", "roi-operand-b"};
         else if (family == "morphology") inputs = QStringList{"roi-morph-input"};
@@ -3730,6 +3731,9 @@ QString PrototypePage::CurrentRoiObjectShape() const
         }
         return {};
     }
+    if (task == "create")
+        // 新建：表单形状就是将要创建的对象形状。
+        return m_values.value("roi-shape").toString("Box");
     return {};
 }
 bool PrototypePage::RoiModeVisible(const QString& fieldId, const QString& value,
@@ -3766,10 +3770,9 @@ bool PrototypePage::RoiModeVisible(const QString& fieldId, const QString& value,
         return true;
     }
     if (fieldId == "roi-adaptive-mode") {
-        if (objectShape.isEmpty()) return true;
-        if (value == "AdaptiveRectangle") return objectShape == "Box";
-        if (value == "AdaptivePolygon") return objectShape == "Contour";
-        if (value == "AdaptiveLine") return objectShape == "Contour" || objectShape == "Brush";
+        // 自适应类型的三个候选不按绑定输入形状收窄：先绑输入再选类型、先选类型
+        // 再绑输入都必须能看到并互切全部三项；不匹配的组合在运算时由后端明确拒绝。
+        return true;
     }
     return true;
 }
@@ -3799,6 +3802,10 @@ bool PrototypePage::NormalizeRoiModeSelections()
         if (fieldId == "roi-shape" && !creating) continue;
         // 生成方式是可选创建模式，空值保持未选，避免默认把灰度选区参数铺满页面。
         if (fieldId == "roi-family" && m_values.value(fieldId).toString().isEmpty()) continue;
+        // 自适应类型只属于自适应族：普通形状/绘制工具/灰度选区/生长期间不得改写
+        // m_values（历史上 Brush 创建时会被暗改成 AdaptiveLine）。自适应族内空值或
+        // 历史非法值由下面的首个可见候选回落为 AdaptiveRectangle。
+        if (fieldId == "roi-adaptive-mode" && OperationFamily() != "adaptive") continue;
         for (auto& widgets : m_fields) {
             if (widgets.fieldId != fieldId || !widgets.modes) continue;
             const auto objectShape = CurrentRoiObjectShape();
@@ -7947,6 +7954,12 @@ void PrototypePage::SetRoiInputs(const QStringList& names, const QStringList& re
     }
     RefreshRoiChips();
     RefreshSetOperationAvailability();
+    if (m_spec.id == "roi") {
+        // 树端“设置为 ROI 输入”改变了实际输入对象形状：立即刷新模式/条件可见性与
+        // 页脚按钮状态，不能等到下一次字段编辑或树刷新。
+        UpdateConditions();
+        UpdateFooterState();
+    }
 }
 bool PrototypePage::RoiInputPrimaryValid(QString* reason) const
 {
@@ -8417,6 +8430,12 @@ void PrototypePage::ResetRoiCreationForm(bool resetCreationGeometry)
     m_roiAutoNameText.clear();
     if (hadAutoName) SetRoiDraftNameText(QStringLiteral("区域"));
     BeginRoiDraftIntent();
+    // 自适应类型只属于自适应族：结束草稿/模式切换后回到默认候选，避免上一轮
+    // 选择或历史异常值被带到下一次自适应创建。
+    if (resetCreationGeometry && m_spec.id == "roi") {
+        m_values.insert(QStringLiteral("roi-adaptive-mode"), QStringLiteral("AdaptiveRectangle"));
+        SyncRoiModeFieldButton(QStringLiteral("roi-adaptive-mode"), QStringLiteral("AdaptiveRectangle"));
+    }
     // 非编辑会话：清掉旧形状/旧草稿留在创建几何字段上的用户编辑标记，
     // 再按当前数据源恢复洁净默认值，避免中心/轴向/带缩放矩阵污染下一次创建。
     // 只有确实结束了某个草稿/会话时才执行；无草稿切换模式时保留用户预填的输入。
@@ -8625,6 +8644,7 @@ void PrototypePage::ClearRoiPageDraftState()
     // 后端 Cancel 成功后页面仍有 m_userEdited，HasRoiDraft 会把空“草稿”组继续显示；
     // 取消/清草稿是终态，页面本地草稿标志与本轮用户编辑记录必须一起收口。
     // 取消/重置不占用自动命名序号；只复位表单候选，已提交请求稍后成功仍按其上下文入账。
+    // 自适应类型复位已由 ResetRoiCreationForm()（默认 resetCreationGeometry=true）完成。
     ResetRoiCreationForm();
     ResetImplicitRoiOutputMode();
     // 草稿结束即回到替换组合方式：Host Begin 每次都把选择复位为 Replace，
@@ -9126,10 +9146,11 @@ void PrototypePage::SendRoiPresentation()
     try {
         m_panel->SetParameters("SetPresentation", params);
         m_panel->SendAction("SetPresentation", m_panel->GetActionParameters("SetPresentation"),
-            [this](const QString& status, const QJsonObject& result) {
+            [self = QPointer<PrototypePage>(this)](const QString& status, const QJsonObject& result) {
+                if (!self) return;
                 if (status == "Succeeded") return;
                 const auto message = result.value("message").toString();
-                SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
+                self->SetStatus(message.isEmpty() ? RoiErrorText(result.value("error").toInt()) : message, true);
             });
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
@@ -9152,29 +9173,30 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
         // 源域运算（灰度选区/生长/裂纹/表面）由适配层自行建立源域草稿；
         // 这里直接发送运算动作，不再先建 1 mm 盒草稿。
         try {
-            m_panel->SendAction(action, params, [this, nameBase, operationSerial, formSerial, outputMode, updateRef](const QString& opStatus, const QJsonObject& opResult) {
+            m_panel->SendAction(action, params, [self = QPointer<PrototypePage>(this), nameBase, operationSerial, formSerial, outputMode, updateRef](const QString& opStatus, const QJsonObject& opResult) {
+                if (!self) return;
                 if (opStatus != "PreviewReady") {
-                    if (!EndRoiOperation(operationSerial)) return;
+                    if (!self->EndRoiOperation(operationSerial)) return;
                     // 旧运算错误不得写进已切换的新表单。
-                    if (formSerial != m_roiFormSerial) return;
+                    if (formSerial != self->m_roiFormSerial) return;
                     const auto error = opResult.value("error").toInt();
-                    SetStatus(opStatus == "Failed" ? RoiErrorText(error)
+                    self->SetStatus(opStatus == "Failed" ? RoiErrorText(error)
                         : QString("ROI 运算未完成（%1）。").arg(opStatus), true);
                     std::cout << "ROI_OP_RESULT status=" << opStatus.toStdString()
                               << " error=" << error
                               << " message=" << opResult.value("message").toString().toStdString() << '\n';
                     return;
                 }
-                if (operationSerial != m_roiOperationSerial || formSerial != m_roiFormSerial) {
+                if (operationSerial != self->m_roiOperationSerial || formSerial != self->m_roiFormSerial) {
                     // 旧运算用自己的 operationSerial 收口 pending；新运算已接管则返回 false 不清他人状态。
-                    (void)EndRoiOperation(operationSerial);
+                    (void)self->EndRoiOperation(operationSerial);
                     std::cout << "ROI_OP_PREVIEW_STALE op=" << operationSerial
                               << " form=" << formSerial << '\n';
                     return;
                 }
                 std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
                           << opResult.value("outputCount").toInt() << '\n';
-                CommitRoiOperation(nameBase, operationSerial, formSerial, outputMode, updateRef);
+                self->CommitRoiOperation(nameBase, operationSerial, formSerial, outputMode, updateRef);
             });
         } catch (const std::exception& error) {
             if (!EndRoiOperation(operationSerial)) return;
@@ -9192,52 +9214,54 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
             return;
         }
     }
-    const auto beginReady = [this, action, params, nameBase, operationSerial, formSerial, outputMode, updateRef](const QString& status, const QJsonObject& result) {
+    const auto beginReady = [self = QPointer<PrototypePage>(this), action, params, nameBase, operationSerial, formSerial, outputMode, updateRef](const QString& status, const QJsonObject& result) {
+        if (!self) return;
         if (status != "Succeeded") {
-            if (!EndRoiOperation(operationSerial)) return;
-            if (formSerial != m_roiFormSerial) return;
+            if (!self->EndRoiOperation(operationSerial)) return;
+            if (formSerial != self->m_roiFormSerial) return;
             const auto message = result.value("message").toString();
-            SetStatus(message.isEmpty() ? QString("ROI 运算无法开始（%1）。").arg(status) : message, true);
+            self->SetStatus(message.isEmpty() ? QString("ROI 运算无法开始（%1）。").arg(status) : message, true);
             std::cout << "ROI_OP_BEGIN_FAILED status=" << status.toStdString()
                       << " error=" << result.value("error").toInt()
                       << " message=" << result.value("message").toString().toStdString() << '\n';
             return;
         }
         // 失效 Begin 不得向当前（可能已被替换的）草稿发运算；仍由自己的 operationSerial 收口 pending。
-        if (operationSerial != m_roiOperationSerial || formSerial != m_roiFormSerial) {
-            (void)EndRoiOperation(operationSerial);
+        if (operationSerial != self->m_roiOperationSerial || formSerial != self->m_roiFormSerial) {
+            (void)self->EndRoiOperation(operationSerial);
             std::cout << "ROI_OP_BEGIN_STALE op=" << operationSerial
                       << " form=" << formSerial << '\n';
             return;
         }
         try {
-            m_panel->SendAction(action, params, [this, nameBase, operationSerial, formSerial, outputMode, updateRef](const QString& opStatus, const QJsonObject& opResult) {
+            self->m_panel->SendAction(action, params, [self, nameBase, operationSerial, formSerial, outputMode, updateRef](const QString& opStatus, const QJsonObject& opResult) {
+                if (!self) return;
                 if (opStatus != "PreviewReady") {
-                    if (!EndRoiOperation(operationSerial)) return;
-                    if (formSerial != m_roiFormSerial) return;
+                    if (!self->EndRoiOperation(operationSerial)) return;
+                    if (formSerial != self->m_roiFormSerial) return;
                     const auto error = opResult.value("error").toInt();
-                    SetStatus(opStatus == "Failed" ? RoiErrorText(error)
+                    self->SetStatus(opStatus == "Failed" ? RoiErrorText(error)
                         : QString("ROI 运算未完成（%1）。").arg(opStatus), true);
                     std::cout << "ROI_OP_RESULT status=" << opStatus.toStdString()
                               << " error=" << error
                               << " message=" << opResult.value("message").toString().toStdString() << '\n';
                     return;
                 }
-                if (operationSerial != m_roiOperationSerial || formSerial != m_roiFormSerial) {
+                if (operationSerial != self->m_roiOperationSerial || formSerial != self->m_roiFormSerial) {
                     // 旧运算用自己的 operationSerial 收口 pending；新运算已接管则返回 false 不清他人状态。
-                    (void)EndRoiOperation(operationSerial);
+                    (void)self->EndRoiOperation(operationSerial);
                     std::cout << "ROI_OP_PREVIEW_STALE op=" << operationSerial
                               << " form=" << formSerial << '\n';
                     return;
                 }
                 std::cout << "ROI_OP_RESULT status=PreviewReady outputs="
                           << opResult.value("outputCount").toInt() << '\n';
-                CommitRoiOperation(nameBase, operationSerial, formSerial, outputMode, updateRef);
+                self->CommitRoiOperation(nameBase, operationSerial, formSerial, outputMode, updateRef);
             });
         } catch (const std::exception& error) {
-            if (!EndRoiOperation(operationSerial)) return;
-            if (formSerial != m_roiFormSerial) return;
-            SetStatus(QString::fromUtf8(error.what()), true);
+            if (!self->EndRoiOperation(operationSerial)) return;
+            if (formSerial != self->m_roiFormSerial) return;
+            self->SetStatus(QString::fromUtf8(error.what()), true);
         }
     };
     try {
@@ -9329,31 +9353,32 @@ void PrototypePage::CommitRoiOperation(const QString& nameBase, quint64 operatio
         // 结果名称按业务顺序编号；提交前写入保存表单，Commit 的元信息与输出方式取这里。
         m_panel->SetParameterPatch("SetDraft", QJsonObject{{"name", commitName},
             {"outputMode", isUpdateTarget ? QStringLiteral("UpdateTarget") : QStringLiteral("CreateNew")}});
-        m_panel->SendAction("Commit", QJsonObject{}, [this, commitName, generated, nameBase, attempt, formSerial, operationSerial, isUpdateTarget](const QString& status, const QJsonObject& result) {
+        m_panel->SendAction("Commit", QJsonObject{}, [self = QPointer<PrototypePage>(this), commitName, generated, nameBase, attempt, formSerial, operationSerial, isUpdateTarget](const QString& status, const QJsonObject& result) {
+            if (!self) return;
             const auto roi = result.value("roi").toString();
             const auto error = result.value("error").toInt();
             if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
-                const bool currentAttempt = SettleRoiCreationName(attempt, formSerial, false, roi);
+                const bool currentAttempt = self->SettleRoiCreationName(attempt, formSerial, false, roi);
                 std::cout << "ROI_OP_COMMIT_FAILED status=" << status.toStdString()
                           << " error=" << error << '\n';
-                if (!EndRoiOperation(operationSerial)) return;
+                if (!self->EndRoiOperation(operationSerial)) return;
                 if (!currentAttempt) return;
                 const auto message = result.value("message").toString();
-                SetStatus(message.isEmpty() ? RoiErrorText(error) : message, true);
+                self->SetStatus(message.isEmpty() ? RoiErrorText(error) : message, true);
                 return;
             }
             // 原地更新不是本序号命名的新建结果，成功也不得推进新建自动编号。
             if(commitName==generated && !isUpdateTarget){
-                auto& ordinal=m_roiResultOrdinals[nameBase];
+                auto& ordinal=self->m_roiResultOrdinals[nameBase];
                 ordinal=std::max(ordinal,generated.mid(nameBase.size()).toInt());
             }
-            const bool currentAttempt = SettleRoiCreationName(attempt, formSerial, true, roi);
+            const bool currentAttempt = self->SettleRoiCreationName(attempt, formSerial, true, roi);
             std::cout << "ROI_OP_COMMIT name=" << commitName.toStdString()
                       << " roi=" << roi.toStdString() << '\n';
-            if (!EndRoiOperation(operationSerial)) return;
+            if (!self->EndRoiOperation(operationSerial)) return;
             if (!currentAttempt) return;
-            ClearRoiPageDraftState();
-            Refresh();
+            self->ClearRoiPageDraftState();
+            self->Refresh();
         });
     } catch (const std::exception& error) {
         const bool currentAttempt = SettleRoiCreationName(attempt, formSerial, false);

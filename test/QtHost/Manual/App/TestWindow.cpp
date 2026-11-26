@@ -2185,21 +2185,22 @@ void TestWindow::BuildSceneDock()
         }else if((module=="Roi" && action=="Copy") || (module=="Crop" && action=="SaveRoi")){
             // 目录的“复制区域/保存为区域”都会生成新 ROI 节点；通用兜底只填参数不发送。
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
-            page->SendAction(action,params,[this,page,module,action,objectId](const QString& status,const QJsonObject& result){
+            QPointer<TestWindow> self(this);
+            page->SendAction(action,params,[self,owner=QPointer<ModulePanel>(page),module,action,objectId](const QString& status,const QJsonObject& result){
                 const auto message=result["message"].toString();
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()
                          <<" roi="<<result["roi"].toString().toStdString()
                          <<" recipe="<<result["recipe"].toString().toStdString()
                          <<" message="<<message.toStdString()<<'\n';
-                if(m_isClosing)return;
+                if(!self || self->m_isClosing)return;
                 if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
-                    ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);
+                    self->ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);
                     return;
                 }
                 // 新 ROI 节点立即进目录；活跃 ROI 页同步观察新对象。
-                RefreshObjects();
-                if(auto* active=ActivePage();active && active->GetPanel()==page)active->Refresh();
+                self->RefreshObjects();
+                if(auto* active=self->ActivePage();active && owner && active->GetPanel()==owner)active->Refresh();
             });
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
@@ -25994,6 +25995,225 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(shapeDraftClean(), "roi-cross-shape-rounded-draft-cleared", shapeStatus());
         if (shapePage->HasRoiDraft()) shapePage->DiscardRoiDraft(false);
         F1F8Pump(300);
+        // 15d) 问题 A 回归：切档写入的残留 roi-shape（高级档自动选中的 ProjectedContour）
+        //      不得让模式格“自适应选区”失效；自适应类型的三个候选必须在自适应族下
+        //      始终可见可互切，SetRoiInputs 绑定 Box/Contour 输入后也立即生效且不锁死。
+        const auto strokeDraftClean = [&] {
+            return wait([&] {
+                return !shapePage->HasRoiDraft()
+                    && (!shapeEditor || !shapeEditor->GetState().hasDraft);
+            }, 15000);
+        };
+        // 先准备一个正式 Contour ROI 作为第二个自适应输入（与 15a/15c 相同的草稿提交链）。
+        const bool contourEntry = shapeClick(QStringLiteral("roi-mode-shape-Contour"));
+        const bool contourDraft = contourEntry && shapeDraftOpen();
+        check(contourDraft, "roi-adaptive-contour-fixture-draft", shapeStatus());
+        const bool contourTyped = contourDraft && shapePage->SetFieldText(
+            QStringLiteral("roi-contour"), QStringLiteral("2 2\n6 2\n6 6\n2 6"));
+        check(contourTyped, "roi-adaptive-contour-fixture-points", shapeStatus());
+        const auto contourBefore = shapeRefsNow();
+        if (contourTyped) shapePage->SaveRoiDraft();
+        std::optional<RoiDescriptor> contourSaved;
+        const bool contourReady = contourTyped && wait([&] {
+            contourSaved = shapeNewRoi(contourBefore);
+            return contourSaved.has_value();
+        }, 30000);
+        const auto contourPrimitive = contourSaved ? shapePrimitive(*contourSaved) : nullptr;
+        check(contourReady && contourPrimitive && contourPrimitive->shape == RoiShape::Contour,
+            "roi-adaptive-contour-fixture", shapeStatus());
+        const QString contourRef = contourSaved ? GetRefText(contourSaved->revision) : QString();
+        (void)strokeDraftClean();
+        // 复现残留状态：进阶 Brush 草稿 → 高级档自动选中 ProjectedContour → 点模式格“自适应选区”。
+        auto* adaptiveTierIntermediate = shapePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-tier-intermediate"));
+        if (adaptiveTierIntermediate && !adaptiveTierIntermediate->isChecked())
+            adaptiveTierIntermediate->click();
+        F1F8Pump(300);
+        const bool brushResidualEntry = shapeClick(QStringLiteral("roi-mode-shape-Brush"));
+        const bool brushResidualDraft = brushResidualEntry && shapeDraftOpen();
+        check(brushResidualDraft, "roi-adaptive-brush-residual-draft", shapeStatus());
+        auto* adaptiveTierExpert = shapePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-tier-expert"));
+        if (adaptiveTierExpert && !adaptiveTierExpert->isChecked()) adaptiveTierExpert->click();
+        F1F8Pump(600);
+        auto* projectedResidualButton = shapePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-mode-shape-ProjectedContour"));
+        const bool projectedResidual = projectedResidualButton && projectedResidualButton->isChecked();
+        check(projectedResidual, "roi-adaptive-projected-residual", shapeStatus());
+        auto* adaptiveCell = shapePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-mode-family-adaptive"));
+        bool adaptiveCellClicked = false;
+        if (adaptiveCell && adaptiveCell->isVisible() && adaptiveCell->isEnabled()) {
+            QTest::mouseClick(adaptiveCell, Qt::LeftButton, Qt::NoModifier,
+                adaptiveCell->rect().center());
+            adaptiveCellClicked = true;
+        }
+        F1F8Pump(500);
+        const auto adaptiveModeButton = [shapePage](const QString& name) {
+            return shapePage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-adaptive-mode-") + name);
+        };
+        auto* adaptiveRectangle = adaptiveModeButton(QStringLiteral("AdaptiveRectangle"));
+        auto* adaptivePolygon = adaptiveModeButton(QStringLiteral("AdaptivePolygon"));
+        auto* adaptiveLine = adaptiveModeButton(QStringLiteral("AdaptiveLine"));
+        auto* adaptiveLineRadius = shapePage->findChild<QLineEdit*>(
+            QStringLiteral("roi-adaptive-line-radius"));
+        QStringList adaptiveDetail;
+        const auto adaptiveVisible = [&](QAbstractButton* button) {
+            const bool visible = button && button->isVisible() && button->isEnabled()
+                && button->width() > 0 && button->height() > 0;
+            adaptiveDetail << QStringLiteral("%1=%2").arg(
+                button ? button->objectName() : QStringLiteral("<null>"))
+                .arg(visible ? 1 : 0);
+            return visible;
+        };
+        const bool adaptiveAllVisible = adaptiveCellClicked && adaptiveVisible(adaptiveRectangle)
+            && adaptiveVisible(adaptivePolygon) && adaptiveVisible(adaptiveLine);
+        check(adaptiveAllVisible && adaptiveRectangle->isChecked()
+                && !adaptivePolygon->isChecked() && !adaptiveLine->isChecked()
+                && adaptiveLineRadius && !adaptiveLineRadius->isVisible(),
+            "roi-adaptive-modes-visible-default",
+            adaptiveDetail.join(',') + QStringLiteral(" status=") + shapeStatus());
+        // 绑定 Box 输入：三者仍全部可见可点，切换类型不因输入形状锁死。
+        QString adaptiveBoxRef;
+        if (const auto session = GetSession())
+            for (const auto& roi : session->GetRoiDescriptors(true)) {
+                if (roi.definition.nodes.size() != 1
+                    || roi.definition.nodes.front().kind != RoiNodeKind::Primitive) continue;
+                if (roi.definition.nodes.front().primitive.shape != RoiShape::Box) continue;
+                const auto candidate = GetRefText(roi.revision);
+                if (!candidate.isEmpty()) { adaptiveBoxRef = candidate; break; }
+            }
+        check(!adaptiveBoxRef.isEmpty(), "roi-adaptive-box-input-fixture", shapeStatus());
+        if (!adaptiveBoxRef.isEmpty()) {
+            shapePage->SetRoiInputs({QStringLiteral("自适应输入盒")}, {adaptiveBoxRef});
+            F1F8Pump(300);
+        }
+        const auto clickAdaptiveMode = [&](const QString& name) {
+            auto* button = adaptiveModeButton(name);
+            if (!button || !button->isVisible() || !button->isEnabled()) return false;
+            QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, button->rect().center());
+            F1F8Pump(250);
+            return button->isChecked();
+        };
+        const bool polygonKept = !adaptiveBoxRef.isEmpty()
+            && clickAdaptiveMode(QStringLiteral("AdaptivePolygon"));
+        const bool lineKept = !adaptiveBoxRef.isEmpty()
+            && clickAdaptiveMode(QStringLiteral("AdaptiveLine"));
+        const bool lineRadiusShown = lineKept && adaptiveLineRadius && adaptiveLineRadius->isVisible();
+        const bool rectangleBack = !adaptiveBoxRef.isEmpty()
+            && clickAdaptiveMode(QStringLiteral("AdaptiveRectangle"));
+        const bool lineRadiusHidden = rectangleBack && adaptiveLineRadius
+            && !adaptiveLineRadius->isVisible();
+        check(!adaptiveBoxRef.isEmpty() && polygonKept && lineKept && lineRadiusShown
+                && rectangleBack && lineRadiusHidden
+                && adaptivePolygon->isVisible() && adaptiveLine->isVisible(),
+            "roi-adaptive-bind-box-keeps-modes",
+            QStringLiteral("polygon=%1 line=%2 radiusShown=%3 rect=%4 radiusHidden=%5 status=%6")
+                .arg(polygonKept ? 1 : 0).arg(lineKept ? 1 : 0).arg(lineRadiusShown ? 1 : 0)
+                .arg(rectangleBack ? 1 : 0).arg(lineRadiusHidden ? 1 : 0).arg(shapeStatus()));
+        // 切换到 Contour 输入后再切回 AdaptiveRectangle 同样不锁死。
+        if (!contourRef.isEmpty()) {
+            shapePage->SetRoiInputs({QStringLiteral("自适应输入轮廓")}, {contourRef});
+            F1F8Pump(300);
+        }
+        const bool contourLineSwitch = !contourRef.isEmpty()
+            && clickAdaptiveMode(QStringLiteral("AdaptiveLine"));
+        const bool contourRectangleBack = !contourRef.isEmpty()
+            && clickAdaptiveMode(QStringLiteral("AdaptiveRectangle"));
+        check(!contourRef.isEmpty() && contourLineSwitch && contourRectangleBack
+                && adaptiveRectangle && adaptiveRectangle->isChecked()
+                && adaptivePolygon && adaptivePolygon->isVisible()
+                && adaptiveLine && adaptiveLine->isVisible()
+                && adaptiveLineRadius && !adaptiveLineRadius->isVisible(),
+            "roi-adaptive-bind-contour-keeps-modes",
+            QStringLiteral("line=%1 rect=%2 status=%3")
+                .arg(contourLineSwitch ? 1 : 0).arg(contourRectangleBack ? 1 : 0)
+                .arg(shapeStatus()));
+        // 15e) 问题 B 回归：激活绘制工具时残留形状参数块必须隐藏，笔刷半径可见、
+        //      完整落在滚动视口内（不被底部页脚遮挡），写入后真实生效。
+        if (adaptiveTierIntermediate && !adaptiveTierIntermediate->isChecked())
+            adaptiveTierIntermediate->click();
+        F1F8Pump(300);
+        const bool brushWorldEntry = shapeClick(QStringLiteral("roi-mode-shape-RoundedRectangle"));
+        const bool brushWorldDraft = brushWorldEntry && shapeDraftOpen();
+        check(brushWorldDraft, "roi-brush-world-draft", shapeStatus());
+        auto* roundedGridEdit = shapePage->findChild<QLineEdit*>(QStringLiteral("roi-rounded-grid-0"));
+        auto* centerEdit = shapePage->findChild<QLineEdit*>(QStringLiteral("roi-center-0"));
+        const bool roundedGridBefore = roundedGridEdit && roundedGridEdit->isVisible();
+        check(roundedGridBefore, "roi-brush-world-visible-before-tool", shapeStatus());
+        auto* brushToolCell = shapePage->findChild<QAbstractButton*>(
+            QStringLiteral("roi-mode-tool-DrawBrush3D"));
+        bool brushToolClicked = false;
+        if (brushToolCell && brushToolCell->isVisible() && brushToolCell->isEnabled()) {
+            QTest::mouseClick(brushToolCell, Qt::LeftButton, Qt::NoModifier,
+                brushToolCell->rect().center());
+            brushToolClicked = true;
+        }
+        F1F8Pump(500);
+        auto* brushRadiusEdit = shapePage->findChild<QLineEdit*>(QStringLiteral("roi-brush-radius"));
+        const bool brushToolActive = brushToolClicked && brushToolCell->isChecked();
+        const bool brushRadiusVisible = brushToolActive && brushRadiusEdit
+            && brushRadiusEdit->isVisible() && brushRadiusEdit->isEnabled()
+            && brushRadiusEdit->width() > 0 && brushRadiusEdit->height() > 0;
+        const bool worldHidden = brushToolActive && roundedGridEdit && !roundedGridEdit->isVisible()
+            && centerEdit && !centerEdit->isVisible();
+        shapePage->ScrollToField(QStringLiteral("roi-brush-radius"));
+        F1F8Pump(400);
+        bool brushInViewport = false;
+        QString brushLayoutDetail;
+        if (auto* brushScroll = shapePage->findChild<QScrollArea*>()) {
+            if (auto* brushViewport = brushScroll->viewport()) {
+                if (brushRadiusEdit && brushRadiusEdit->isVisible()) {
+                    const QPoint brushOrigin = brushRadiusEdit->mapToGlobal(QPoint(0, 0))
+                        - brushViewport->mapToGlobal(QPoint(0, 0));
+                    const QRect brushRect(brushOrigin, brushRadiusEdit->size());
+                    brushInViewport = brushViewport->rect().contains(brushRect);
+                    brushLayoutDetail = QStringLiteral("rect=%1,%2 %3x%4 bottom=%5 viewport=%6x%7")
+                        .arg(brushRect.x()).arg(brushRect.y())
+                        .arg(brushRect.width()).arg(brushRect.height())
+                        .arg(brushRect.bottom()).arg(brushViewport->width())
+                        .arg(brushViewport->height());
+                } else {
+                    brushLayoutDetail = QStringLiteral("brush-radius-invisible");
+                }
+            }
+        }
+        check(brushRadiusVisible && worldHidden && brushInViewport,
+            "roi-brush-radius-visible-unobscured",
+            brushLayoutDetail + QStringLiteral(" tool=%1 worldHidden=%2 status=%3")
+                .arg(brushToolActive ? 1 : 0).arg(worldHidden ? 1 : 0).arg(shapeStatus()));
+        bool brushTyped = false;
+        if (brushRadiusEdit && brushRadiusEdit->isVisible() && brushRadiusEdit->isEnabled()) {
+            brushRadiusEdit->selectAll();
+            QTest::keyClicks(brushRadiusEdit, QStringLiteral("2.0"));
+            QMetaObject::invokeMethod(brushRadiusEdit, "editingFinished");
+            F1F8Pump(250);
+            brushTyped = true;
+        }
+        const bool brushApplied = brushTyped && wait([&] {
+            if (!brushRadiusEdit) return false;
+            bool typedOk = false;
+            const double typed = brushRadiusEdit->text().toDouble(&typedOk);
+            if (!typedOk || std::abs(typed - 2.0) > 1e-9) return false;
+            if (!shapeEditor) return false;
+            const auto brushState = shapeEditor->GetState();
+            return brushState.drawingBrushRadius.has_value()
+                && std::abs(*brushState.drawingBrushRadius - 2.0) < 1e-9;
+        }, 5000);
+        check(brushApplied, "roi-brush-radius-typed-applied",
+            QStringLiteral("text=%1 host=%2 status=%3")
+                .arg(brushRadiusEdit ? brushRadiusEdit->text() : QString())
+                .arg(shapeEditor && shapeEditor->GetState().drawingBrushRadius
+                    ? QString::number(*shapeEditor->GetState().drawingBrushRadius, 'g', 17)
+                    : QStringLiteral("<none>"))
+                .arg(shapeStatus()));
+        // 收口：结束笔刷工具并丢弃草稿，后续编辑会话从干净状态开始。
+        InvokePageAction(QStringLiteral("roi"), QStringLiteral("roi-end-tool"));
+        F1F8Pump(300);
+        if (shapePage->HasRoiDraft()) shapePage->DiscardRoiDraft(false);
+        const bool brushCleanup = strokeDraftClean();
+        check(brushCleanup, "roi-brush-draft-cleaned", shapeStatus());
         // 16) 已有非默认参数 ROI 进入 Edit 会话：创建参数复位不得把已保存的中心/轴向
         //     改回默认值（编辑会话必须原样回显目标几何）。
         if (ellipseSaved) {

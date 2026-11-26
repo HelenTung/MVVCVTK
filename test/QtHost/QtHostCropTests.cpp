@@ -3974,6 +3974,31 @@ int GetCropFailCount()
         "Mesh input publishes isolated revisions and Clear removes only its Binding") ? 0 : 1;
 
     }
+    // DetachHost -> AttachHost 重新挂载：轻量验证停机会话标记随挂载清零、可重复挂载。
+    // 使用独立探针上下文，避免受本用例前面已打开的 mesh 文档关闭转场影响。
+    {
+        auto remountControl = std::make_shared<HostControlProbe>();
+        remountControl->attachmentId = 91;
+        HostFeatureContext remountContext;
+        remountContext.views = std::make_shared<ViewPortProbe>();
+        remountContext.data = std::make_shared<DataPortProbe>();
+        remountContext.host = remountControl;
+        auto remountFeature = std::make_shared<CropHostFeature>();
+        const bool remountFirstAttach =
+            HostTestSupport::Attach(remountFeature, remountContext);
+        const bool remountFirstDetach =
+            HostTestSupport::Detach(remountFeature);
+        const bool remountSecondAttach =
+            HostTestSupport::Attach(remountFeature, remountContext);
+        const bool remountSecondDetach =
+            HostTestSupport::Detach(remountFeature);
+        failureCount += GetCaseResult(
+            remountFirstAttach && remountFirstDetach
+                && remountSecondAttach && remountSecondDetach
+                && !remountFeature->GetState().isActive
+                && !remountFeature->GetState().isPublishing,
+            "Crop detach then attach clears the stopping state and stays attachable") ? 0 : 1;
+    }
     bool hasDetachedCallback = false;
     const bool isPendingAccepted = bool(SendBuild(*feature, [&hasDetachedCallback](CropBuildResult) {
             hasDetachedCallback = true;

@@ -533,8 +533,11 @@ ProtoPageSpec BuildRoiSpec()
     auto& roiArchived = AddField(metaGroup, "roi-archived", "归档", "check", "false");
     roiArchived.when = WhenAny("roi-task", {"edit"});
     roiArchived.hidden = true;
-    // 几何参数只在“形状/绘制工具”创建模式下显示；灰度选区/生长/自适应/裂纹有自己的参数块。
-    auto& world = AddGroup(spec.groups, {}, QJsonObject{{"roi-family", QString()}});
+    // 几何参数只在“形状创建（选择）/控制点编辑”状态下显示：灰度选区/生长/自适应/裂纹
+    // 有自己的参数块；激活绘制工具（笔刷/轮廓/矩形/圆/椭圆/种子）时也不再显示无关的
+    // 残留形状参数，避免遮挡工具自己的参数（如 笔刷半径 / mm）。
+    auto& world = AddGroup(spec.groups, {}, QJsonObject{{"roi-family", QString()},
+        {"roi-tool", QJsonArray{QString(), QStringLiteral("None"), QStringLiteral("EditControlPoint")}}});
     // 形状主列表已移到档位下方；这里只保留当前形状的参数。
     // 中心只在后端实际读取 centerMM 的形状显示；圆角矩形/轮廓/投影轮廓/掩膜由
     // 各自的平面矩阵或掩膜定义，不消费中心。
