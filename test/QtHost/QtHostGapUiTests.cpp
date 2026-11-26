@@ -1936,8 +1936,8 @@ void CheckWaveR4DialogCompatibility()
     const auto dialogStyle = GetWorkbenchDialogStyle();
     for (const auto& selector : {QStringLiteral("QDialog#algoBusyDialog"),
              QStringLiteral("QDialog#loadStageDialog"),
-             QStringLiteral("QLabel#algoBusyHeading"),
-             QStringLiteral("QLabel#loadStageHeading"),
+             QStringLiteral("QLabel#algoBusyLabel"),
+             QStringLiteral("QLabel#loadStageLabel"),
              QStringLiteral("QPushButton#algoBusyCancel")}) {
         Require(dialogStyle.contains(selector),
             "dialog style covers the Wave R4 busy/load selectors");

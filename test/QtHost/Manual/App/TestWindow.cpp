@@ -1328,9 +1328,6 @@ void TestWindow::BuildReportWorkspace()
     auto* layout=new QVBoxLayout(m_reportWorkspace);layout->setContentsMargins(20,16,20,16);layout->setSpacing(12);
     auto* title=new QLabel("报告",m_reportWorkspace);title->setObjectName("reportWorkspaceTitle");
     layout->addWidget(title);
-    auto* hint=new QLabel("选择测量结果，查看明细量值与本次设置摘要。",m_reportWorkspace);
-    hint->setObjectName("reportWorkspaceHint");hint->setProperty("mutedText",true);hint->setWordWrap(true);
-    layout->addWidget(hint);
     auto* tabs=new QWidget(m_reportWorkspace);auto* tabsLayout=new QHBoxLayout(tabs);
     tabsLayout->setContentsMargins(0,0,0,0);tabsLayout->setSpacing(6);
     auto* tab=new QPushButton("结果明细",tabs);tab->setObjectName("reportWorkspaceTab");
@@ -1770,7 +1767,7 @@ void TestWindow::BuildSceneDock()
                     ShowMessage(QStringLiteral("该表面来自其他数据集或旧修订来源不可读，未写入 ROI。"));
                     return;
                 }
-                hint=QStringLiteral("来自旧修订：%1").arg(GetRefText(snapshot->sourceRevision));
+                hint=QStringLiteral("来自旧数据表面");
             }
             QString entryReason;
             if(!roiPage->CanSetRoiSurfaceEntry(&entryReason)){
@@ -2447,9 +2444,6 @@ void TestWindow::BuildReportWindows()
     auto* diagnosticTitle=new QLabel("诊断与性能",diagnosticDetails);
     diagnosticTitle->setObjectName("diagnosticsTitle");
     diagnosticLayout->addWidget(diagnosticTitle);
-    auto* diagnosticHint=new QLabel("内存与逐帧耗时为当前测试进程的 OS/VTK 实测值，仅用于诊断。",diagnosticDetails);
-    diagnosticHint->setObjectName("diagnosticsHint");diagnosticHint->setWordWrap(true);
-    diagnosticLayout->addWidget(diagnosticHint);
     m_measurements=new QLabel(diagnosticDetails);m_measurements->setObjectName("businessMeasurements");m_measurements->setWordWrap(true);m_measurements->setMinimumWidth(0);
     m_measurements->setTextFormat(Qt::PlainText);m_measurements->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_measurements->setToolTip("内存为当前测试进程的 OS 实测值。首次绘制和逐帧耗时到 Host/VTK Render 返回，不包含 GPU 完成或屏幕呈现；分项不可相加。");
@@ -4694,21 +4688,20 @@ void TestWindow::UpdateInputIdentity()
     m_sourceAction->setEnabled(input.has_value());
     if(!input){m_inputIdentity->SetIdentity("当前输入 · 尚未加载体数据");m_inputGeometry->clear();m_inputSummary.clear();m_originalRevision.clear();m_originalInputAction->setEnabled(false);return;}
     const auto ref=GetRefText(input->dataRevision);
-    QString kind="原始体数据", domain="源图像有效域"; QStringList parents;
+    QString kind="原始体数据", domain="源图像有效域";
     const auto graph=GetRuntime().workflow.getPublishedGraph ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
     m_originalRevision=FindOriginalVolume(graph,ref);m_originalInputAction->setEnabled(!m_isClosing && !m_originalRevision.isEmpty() && m_originalRevision!=ref);
-    m_originalInputAction->setToolTip("只切换工作输入，保留正式结果与分支历史。\n"+m_originalRevision);
+    m_originalInputAction->setToolTip("只切换工作输入，保留正式结果与分支历史。");
     for(const auto value:graph["nodes"].toArray()) {
         const auto node=value.toObject(); if(node["ref"]!=ref) continue;
         const auto producer=node["producer"].toString();
         if(producer.contains("crop",Qt::CaseInsensitive)){kind="裁剪结果";domain="裁剪保留区 ∩ 源有效域；网格可保持原尺寸";}
         else if(producer.contains("artifact",Qt::CaseInsensitive)){kind="校正结果";domain="校正体的有效域";}
-        for(const auto parent:node["parents"].toArray()) parents.append(parent.toString());
     }
     const auto title=QString("当前输入 · %1 · %2 · r%3 · %4")
         .arg(kind,QString::fromStdString(input->metadata.identity.datasetId),QString::number(input->dataRevision.generation),ref.section(':',0,0).right(16));
     m_inputIdentity->SetIdentity(QString("%1 · %2 · r%3").arg(kind,QString::fromStdString(input->metadata.identity.datasetId),QString::number(input->dataRevision.generation)),
-        "实际输入修订："+ref+"\n来源："+parents.join("\n")+"\n"+QString::fromStdString(input->metadata.source.uri));
+        QString::fromStdString(input->metadata.source.uri));
     const auto bytes=input->metadata.source.byteSize;
     const auto geometry=QString("网格 %1 × %2 × %3 · 间距 %4 × %5 × %6 mm · RAS · %8 · 灰度单位 %9 · 有效域：%7")
         .arg(input->dims[0]).arg(input->dims[1]).arg(input->dims[2]).arg(input->spacing[0]).arg(input->spacing[1]).arg(input->spacing[2]).arg(domain)
@@ -24021,7 +24014,14 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             && SurfaceDisplayStatusText(displayFailed) == QStringLiteral("显示载入失败"),
         "surface-display-status-text");
     auto* surfacePage = GetPageWidgetForTest("surface");
-    check(surfacePage && surfacePage->findChild<QLabel*>(QStringLiteral("surface-display-state")) != nullptr,
+    auto* surfaceResultState = surfacePage
+        ? surfacePage->findChild<QLabel*>(QStringLiteral("surface-result-state")) : nullptr;
+    auto* surfaceDisplayState = surfacePage
+        ? surfacePage->findChild<QLabel*>(QStringLiteral("surface-display-state")) : nullptr;
+    ShowPage(QStringLiteral("surface"));
+    QApplication::processEvents();
+    check(surfacePage && surfaceResultState && surfaceDisplayState
+            && !surfaceResultState->isVisible() && !surfaceDisplayState->isVisible(),
         "surface-display-state-label");
     {
         SurfacePropertiesDialog dialog;
@@ -24219,30 +24219,34 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             }
         }
 
-        // AlgorithmBusyDialog：真实构造路径，标题/对象名/非模态语义/最小几何保持不变。
+        // AlgorithmBusyDialog：无边框紧凑暗色浮窗；旧标题行/分割线已移除。
         QDialog* busy = CreateAlgorithmBusyDialogForTest(this);
         auto* busyHeading = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyHeading")) : nullptr;
         auto* busyLabel = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyLabel")) : nullptr;
         auto* busyProgress = busy ? busy->findChild<QProgressBar*>(QStringLiteral("algoBusyProgress")) : nullptr;
+        auto* busyPercent = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyPercent")) : nullptr;
         auto* busyCancel = busy ? busy->findChild<QPushButton*>(QStringLiteral("algoBusyCancel")) : nullptr;
         if (busy) busy->show();
         QApplication::processEvents();
         check(busy && busy->windowTitle() == QStringLiteral("算法进度")
                 && busy->objectName() == QStringLiteral("algoBusyDialog")
-                && busyHeading && busyLabel && busyProgress && busyCancel
-                && busy->minimumWidth() >= 380 && busy->width() >= 380 && busy->height() > 80
+                && busyHeading == nullptr && busyLabel && busyProgress && busyPercent && busyCancel
+                && busy->windowFlags().testFlag(Qt::FramelessWindowHint)
+                && busy->minimumWidth() >= 300 && busy->width() >= 300 && busy->width() <= 360
+                && busy->height() > 30
                 && busy->internalWinId() != 0
-                && busyLabel->wordWrap() && busyProgress->height() <= 10,
+                && busyLabel->wordWrap() && busyProgress->height() <= 8
+                && busyProgress->maximum() == 0 && !busyPercent->isVisible(),
             "wave-r4-busy-dialog-shell",
             busy ? QStringLiteral("%1x%2").arg(busy->width()).arg(busy->height()) : QString());
         check(busy && busy->parentWidget() == this && !busy->isModal()
                 && busy->windowModality() == Qt::NonModal
                 && busy->testAttribute(Qt::WA_ShowWithoutActivating)
-                && busyProgress->minimum() == 0,
+                && busyProgress->minimum() == 0 && busyCancel && !busyCancel->isVisible(),
             "wave-r4-busy-dialog-contracts");
         if (busy) { busy->hide(); delete busy; }
 
-        // LoadStageDialog：真实构造路径，阶段文本/对象名/窗口模态与最小几何保持不变。
+        // LoadStageDialog：无边框紧凑浮窗；旧标题行/分割线已移除。
         QDialog* load = CreateLoadStageDialogForTest(this);
         auto* loadHeading = load ? load->findChild<QLabel*>(QStringLiteral("loadStageHeading")) : nullptr;
         auto* loadLabel = load ? load->findChild<QLabel*>(QStringLiteral("loadStageLabel")) : nullptr;
@@ -24251,10 +24255,11 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         QApplication::processEvents();
         check(load && load->windowTitle() == QStringLiteral("文件加载")
                 && load->objectName() == QStringLiteral("loadStageDialog")
-                && loadHeading && loadLabel && loadBar
-                && load->minimumWidth() >= 380 && load->width() >= 380 && load->height() > 80
-                && load->internalWinId() != 0
-                && loadLabel->wordWrap() && loadBar->maximum() == 0 && loadBar->height() <= 10,
+                && loadHeading == nullptr && loadLabel && loadBar
+                && load->windowFlags().testFlag(Qt::FramelessWindowHint)
+                && load->minimumWidth() >= 300 && load->width() >= 300 && load->width() <= 360
+                && load->height() > 30 && load->internalWinId() != 0
+                && loadLabel->wordWrap() && loadBar->maximum() == 0 && loadBar->height() <= 8,
             "wave-r4-load-dialog-shell",
             load ? QStringLiteral("%1x%2").arg(load->width()).arg(load->height()) : QString());
         check(load && load->windowModality() == Qt::WindowModal,
@@ -26524,6 +26529,88 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                     .arg(draftDepth.at(1).toDouble(), 0, 'g', 17);
             }
             check(projectedSavedOk, "roi-projected-saved-geometry", projectedSavedDetail);
+        }
+    }
+
+    // 15) v15 视觉精修取证：仅在给定输出目录时保存真实渲染截图（后台桌面离屏抓取）。
+    if (!outputDir.isEmpty()) {
+        QDir shots(outputDir);
+        const auto saveShot = [&](QWidget* widget, const QString& name) {
+            if (!widget) return false;
+            QApplication::processEvents();
+            return widget->grab().save(shots.filePath(name + QStringLiteral(".png")));
+        };
+        ShowPage(QStringLiteral("surface"));
+        QApplication::processEvents();
+        check(saveShot(GetPageWidgetForTest(QStringLiteral("surface")),
+                  QStringLiteral("ui-polish-surface-page")),
+            "ui-polish-shot-surface-page");
+        ShowPage(QStringLiteral("roi"));
+        QApplication::processEvents();
+        check(saveShot(GetPageWidgetForTest(QStringLiteral("roi")),
+                  QStringLiteral("ui-polish-roi-page")),
+            "ui-polish-shot-roi-page");
+        ShowPage(QStringLiteral("results"));
+        QApplication::processEvents();
+        check(saveShot(m_reportWorkspace, QStringLiteral("ui-polish-report-workspace")),
+            "ui-polish-shot-report-workspace");
+        ShowStatisticsWindow();
+        QApplication::processEvents();
+        if (m_statisticsTabs) m_statisticsTabs->setCurrentIndex(0);
+        QApplication::processEvents();
+        auto* analysisShot = m_statisticsPages ? m_statisticsPages->currentWidget() : nullptr;
+        if (!analysisShot) analysisShot = m_statisticsWindow;
+        check(saveShot(analysisShot, QStringLiteral("ui-polish-statistics-analysis")),
+            "ui-polish-shot-statistics-analysis");
+        if (m_statisticsTabs) m_statisticsTabs->setCurrentIndex(1);
+        QApplication::processEvents();
+        check(saveShot(m_statisticsWindow, QStringLiteral("ui-polish-diagnostics")),
+            "ui-polish-shot-diagnostics");
+        if (m_statisticsWindow) m_statisticsWindow->hide();
+        // 场景树：状态串已无修订号污染。
+        ShowPage(QStringLiteral("roi"));
+        QApplication::processEvents();
+        check(saveShot(findChild<QTreeWidget*>(QStringLiteral("workbenchObjects")),
+                  QStringLiteral("ui-polish-scene-tree")),
+            "ui-polish-shot-scene-tree");
+
+        QDialog* busyShot = CreateAlgorithmBusyDialogForTest(this);
+        if (busyShot) {
+            ConfigureAlgorithmBusyDialogForTest(busyShot, QStringLiteral("表面测定正在测定中…"),
+                std::nullopt, false);
+            busyShot->show();
+            QApplication::processEvents();
+            check(saveShot(busyShot, QStringLiteral("ui-polish-algo-busy-indeterminate-noncancel")),
+                "ui-polish-shot-busy-noncancel");
+            // 不确定态必须仍在往复滑动：间隔 180ms 的两帧像素应不同。
+            const auto busyFrame1 = busyShot->grab().toImage();
+            QTest::qWait(180);
+            const auto busyFrame2 = busyShot->grab().toImage();
+            check(!busyFrame1.isNull() && !busyFrame2.isNull() && busyFrame1 != busyFrame2,
+                "ui-polish-busy-indeterminate-animates");
+            ConfigureAlgorithmBusyDialogForTest(busyShot, QStringLiteral("区域膨胀正在计算中…"),
+                0.0, true);
+            QApplication::processEvents();
+            check(saveShot(busyShot, QStringLiteral("ui-polish-algo-busy-indeterminate-cancel")),
+                "ui-polish-shot-busy-cancel");
+            ConfigureAlgorithmBusyDialogForTest(busyShot, QStringLiteral("区域膨胀正在计算中…"),
+                0.62, true);
+            QApplication::processEvents();
+            check(saveShot(busyShot, QStringLiteral("ui-polish-algo-busy-determinate")),
+                "ui-polish-shot-busy-determinate");
+            busyShot->hide();
+            delete busyShot;
+        }
+        QDialog* loadShot = CreateLoadStageDialogForTest(this);
+        if (loadShot) {
+            if (auto* label = loadShot->findChild<QLabel*>(QStringLiteral("loadStageLabel")))
+                label->setText(QStringLiteral("正在读取体数据…"));
+            loadShot->show();
+            QApplication::processEvents();
+            check(saveShot(loadShot, QStringLiteral("ui-polish-load-stage-indeterminate")),
+                "ui-polish-shot-load-stage");
+            loadShot->hide();
+            delete loadShot;
         }
     }
 

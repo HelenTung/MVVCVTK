@@ -493,7 +493,8 @@ void ResultReport::AddReport(ReportDocument doc,bool select)
         m_reportItems.insert(doc.id,item);
     }
     item->setText(0,doc.title);item->setData(0,Qt::UserRole,doc.id);
-    item->setToolTip(0,doc.description+"\n结果修订："+doc.result+"\n数据："+doc.source);
+    // 悬停说明只保留可读描述；结果/数据修订号不进入界面。
+    item->setToolTip(0,doc.description);
     item->setHidden(!MatchesFilters(doc));
     if(!item->isHidden())group->setHidden(false);
     if(select && !item->isHidden() && (m_selected.id.isEmpty() || (added && m_follow->isChecked()))) {

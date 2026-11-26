@@ -663,6 +663,7 @@ QWidget* PrototypePage::BuildGroup(QVBoxLayout* layout, const ProtoGroup& group)
     groupWidgets.row = container;
     groupWidgets.groupBody = body;
     groupWidgets.when = group.when;
+    groupWidgets.hidden = group.hidden;
     if (!group.title.isEmpty())
         groupWidgets.groupToggle = container->findChild<QToolButton*>("prototypeGroupToggle");
     m_groups.append(groupWidgets);
@@ -685,6 +686,8 @@ QWidget* PrototypePage::BuildGroup(QVBoxLayout* layout, const ProtoGroup& group)
         ++index;
     }
     layout->addWidget(container);
+    // 整组隐藏时容器不占布局；组内控件仍存在，SetLabelText/findChild 契约不变。
+    if (group.hidden) container->hide();
     return container;
 }
 void PrototypePage::BuildFieldRow(QVBoxLayout* layout, const QVector<const ProtoField*>& fields,
@@ -1436,14 +1439,14 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 }
                 valueLine->addWidget(edit, 1);
                 QLabel* state = nullptr;
-                if (field.readOnly) {
+                // ROI 编辑目标行不再挂“当前选中/未选择”灰字小徽标；裁切页等只读引用保留。
+                if (field.readOnly && field.id != "roi-edit-target") {
                     state = new QLabel(valueRow);
                     state->setObjectName(field.id + "-state");
                     state->setProperty("readonlyState", true);
                     const auto refText = edit->property("refId").toString();
                     state->setText(!refText.isEmpty() || !edit->text().trimmed().isEmpty()
-                        ? (field.id == "roi-edit-target" ? QStringLiteral("当前选中") : QStringLiteral("已选"))
-                        : QStringLiteral("未选择"));
+                        ? QStringLiteral("已选") : QStringLiteral("未选择"));
                     valueLine->addWidget(state, 0);
                     out.referenceState = state;
                 }
@@ -1490,8 +1493,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                         const bool present = !edit->property("refId").toString().isEmpty()
                             || !edit->text().trimmed().isEmpty();
                         SetReferenceState(id, present
-                            ? (id == "roi-edit-target" ? QStringLiteral("当前选中") : QStringLiteral("已选"))
-                            : QStringLiteral("未选择"));
+                            ? QStringLiteral("已选") : QStringLiteral("未选择"));
                     });
                 }
             }
@@ -2470,8 +2472,7 @@ void PrototypePage::SetFieldValue(const ProtoField& field, FieldWidgets& widgets
         const auto ref = value.isString() ? value.toString() : value.toVariant().toString();
         widgets.text->setText(ReferenceDisplayName(field.id, ref));
         widgets.text->setProperty("refId", ref);
-        SetReferenceState(field.id, ref.isEmpty() ? QStringLiteral("未选择")
-            : (field.id == "roi-edit-target" ? QStringLiteral("当前选中") : QStringLiteral("已选")));
+        SetReferenceState(field.id, ref.isEmpty() ? QStringLiteral("未选择") : QStringLiteral("已选"));
         return;
     }
     if (field.type == "modes") {
@@ -3615,7 +3616,9 @@ void PrototypePage::UpdateConditions()
         return true;
     };
     for (const auto& group : m_groups) {
-        if (!group.row || group.when.isEmpty()) continue;
+        if (!group.row) continue;
+        if (group.hidden) { group.row->setVisible(false); continue; }
+        if (group.when.isEmpty()) continue;
         // 带 when 的分组连标题一起收起；折叠展开只影响组内字段。
         group.row->setVisible(matches(group.when));
     }
@@ -4299,8 +4302,7 @@ void PrototypePage::RefreshReferences()
                 SetReferenceState(spec.id, QStringLiteral("未选择"));
                 continue;
             }
-            SetReferenceState(spec.id, spec.id == "roi-edit-target"
-                ? QStringLiteral("当前选中") : QStringLiteral("已选"));
+            SetReferenceState(spec.id, QStringLiteral("已选"));
             const auto display = ReferenceDisplayName(spec.id, ref);
             if (display == widgets->text->text()) continue;
             const QSignalBlocker blocker(widgets->text);
@@ -7587,7 +7589,6 @@ void PrototypePage::SyncRoiEditTarget()
         m_roiEditRequested = false;
         m_roiEditSettled = false;
         m_roiEditFailed = false;
-        SetReferenceState("roi-edit-target", QStringLiteral("未选择"));
         UpdateFooterState();
         return;
     }
@@ -7601,7 +7602,6 @@ void PrototypePage::SyncRoiEditTarget()
         // 切换编辑目标后形状回到该 ROI 的已保存值，不保留空选中态。
         m_roiModeCleared.remove("roi-shape");
     }
-    SetReferenceState("roi-edit-target", QStringLiteral("当前选中"));
     if (m_roiEditActive || m_roiEditRequested || m_roiEditSettled || m_roiEditFailed) return;
     if (m_roiOperationPending) CancelRoiDraftForModeSwitch();
     ClearRoiOperationSelection();
@@ -7773,9 +7773,8 @@ void PrototypePage::SetCropSelection(const QString& name, const QString& ref, in
 void PrototypePage::SyncRoiTargetRow()
 {
     const bool single = m_selectedRoiCount == 1 && !m_selectedRoiRef.isEmpty();
-    // 状态文字已并入只读引用控件；独立 badge 不再显示。
+    // 编辑目标行不再显示“当前选中/未选择”灰字；独立 badge 保持隐藏。
     if (m_roiTargetBadge) m_roiTargetBadge->setVisible(false);
-    SetReferenceState("roi-edit-target", single ? QStringLiteral("当前选中") : QStringLiteral("未选择"));
     const auto setButton = [](QPushButton* button, bool visible) {
         if (!button) return;
         button->setVisible(visible);
@@ -8972,7 +8971,7 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
         SetLabelText("roi-surface-hint",
             surfaceSourceRevision == GetRefText(input->dataRevision)
                 ? QString()
-                : QStringLiteral("来自旧修订：%1").arg(surfaceSourceRevision));
+                : QStringLiteral("来自旧数据表面"));
         action = QStringLiteral("SurfaceMesh");
         nameBase = QStringLiteral("ROI表面选区");
         const auto mode = m_values.value("roi-surface-mode").toString("Layer");

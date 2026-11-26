@@ -40,37 +40,28 @@ struct LoadStageDialog final {
         if (dialog) return;
         // 以顶层工作台窗口为父对象，避免把非原生面板/停靠区兄弟控件拉升为原生子窗。
         QWidget* const hostWindow = owner ? owner->window() : nullptr;
-        dialog = new QDialog(hostWindow);
+        dialog = new QDialog(hostWindow, Qt::Dialog | Qt::FramelessWindowHint);
         dialog->setObjectName("loadStageDialog");
         dialog->setWindowTitle("文件加载");
         dialog->setWindowModality(Qt::WindowModal);
         dialog->setAttribute(Qt::WA_StyledBackground, true);
-        // Wave R4：卡片式暗色浮窗；颜色经 WorkbenchStyle 的主题/audit 灰度链路派生。
+        // Wave R4/v15：无边框紧凑工业浮窗；颜色经 WorkbenchStyle 的主题/audit 灰度链路派生。
         dialog->setStyleSheet(GetWorkbenchDialogStyle());
-        dialog->setMinimumWidth(400);
+        dialog->setMinimumWidth(300);
+        dialog->setMaximumWidth(360);
         auto* layout = new QVBoxLayout(dialog);
-        layout->setContentsMargins(22, 20, 22, 20);
-        layout->setSpacing(0);
-        auto* heading = new QLabel(QStringLiteral("文件加载"), dialog);
-        heading->setObjectName("loadStageHeading");
-        layout->addWidget(heading);
-        layout->addSpacing(10);
-        auto* rule = new QFrame(dialog);
-        rule->setObjectName("loadStageRule");
-        rule->setFrameShape(QFrame::NoFrame);
-        layout->addWidget(rule);
-        layout->addSpacing(12);
+        layout->setContentsMargins(14, 12, 14, 12);
+        layout->setSpacing(8);
         label = new QLabel(dialog);
         label->setObjectName("loadStageLabel");
         label->setWordWrap(true);
         label->setMinimumWidth(0);
         layout->addWidget(label);
-        layout->addSpacing(14);
         bar = new QProgressBar(dialog);
         bar->setObjectName("loadStageBar");
         bar->setRange(0, 0);
         bar->setTextVisible(false);
-        bar->setFixedHeight(8);
+        bar->setFixedHeight(6);
         bar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         layout->addWidget(bar);
         dialog->adjustSize();

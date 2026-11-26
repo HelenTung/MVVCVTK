@@ -4565,10 +4565,12 @@ void CheckSceneContextSelection()
     auto* bCrop=find("parked-crop:1");
     Check(first && second && aRoi && bRoi && bCrop,"two-source scene fixture has all rows");
     const auto tooltip=aRoi->toolTip(0);
-    Check(tooltip.contains(QStringLiteral("来源：裁切 crop:1")) &&
-        tooltip.contains(QStringLiteral("派生输入：operand:1")) &&
+    Check(tooltip.contains(QStringLiteral("来源：裁切")) &&
+        tooltip.contains(QStringLiteral("派生")) &&
+        !tooltip.contains(QStringLiteral("crop:1")) &&
+        !tooltip.contains(QStringLiteral("operand:1")) &&
         tooltip.contains(QStringLiteral("已归档")) && tooltip.contains(QStringLiteral("长期保留")),
-        "B6a-10 derived ROI tooltip carries actual crop/operand and retention");
+        "B6a-10 derived ROI tooltip keeps readable origin without raw revisions");
 
     const auto useMenu=[&](QTreeWidgetItem* row,const std::function<void(QMenu&)>& read){
         tree->scrollToItem(row);

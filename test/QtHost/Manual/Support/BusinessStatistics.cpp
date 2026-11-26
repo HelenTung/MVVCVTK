@@ -578,6 +578,8 @@ BusinessStatistics::BusinessStatistics(QWidget* parent):QWidget(parent)
     auto* headingLayout=new QVBoxLayout(headingCard);headingLayout->setContentsMargins(10,8,10,8);headingLayout->setSpacing(4);
     m_title=new QLabel(headingCard);m_title->setObjectName("statisticsTitle");m_description=new QLabel(headingCard);m_description->setWordWrap(false);m_description->setObjectName("statisticsProvenance");
     m_description->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
+    // 来源描述不常驻显示；完整说明保留在“信息”按钮 tooltip 与无障碍描述中。
+    m_description->hide();
     headingLayout->addWidget(m_title);headingLayout->addWidget(m_description);
     layout->addWidget(headingCard);
     m_tabs=new QTabWidget(this);m_tabs->setObjectName("statisticsContentTabs");m_tabs->setTabBarAutoHide(true);layout->addWidget(m_tabs,1);
@@ -618,7 +620,7 @@ void BusinessStatistics::Present(const QJsonObject& data)
     m_title->setText(data["title"].toString());
     const auto description=data["description"].toString()+(data["comparisonCounts"].toArray().isEmpty()?QString():QString(" · 源：实心；候选：纹理"));
     m_description->setText(QFontMetrics(m_description->font()).elidedText(description,Qt::ElideRight,std::max(1,m_description->width())));m_description->setToolTip(description);
-    m_info->setToolTip(data["title"].toString()+"\n"+description);m_description->setVisible(!m_compact);
+    m_info->setToolTip(data["title"].toString()+"\n"+description);m_description->hide();
     m_plot->setAccessibleDescription(data["title"].toString()+"；横轴："+data["xUnit"].toString()+"；纵轴："+data["yUnit"].toString()+"；"+description);
     m_plot->setVisible(!data["counts"].toArray().isEmpty() || m_state==State::Loading);m_plot->update();
 }
@@ -640,7 +642,7 @@ void BusinessStatistics::StopRead(){++m_generation;m_timer.stop();m_read={};}
 void BusinessStatistics::Cancel(){StopRead();CancelInteraction();onInterval={};onRow={};onMarker={};if(m_state==State::Loading){m_state=State::Cancelled;m_data["status"]="Cancelled";m_key.clear();}}
 void BusinessStatistics::SetCompact(bool compact)
 {
-    m_compact=compact;if(auto* card=findChild<QWidget*>("statisticsHeadingCard"))card->setVisible(!compact);m_title->setVisible(!compact);m_description->setVisible(!compact);m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
+    m_compact=compact;if(auto* card=findChild<QWidget*>("statisticsHeadingCard"))card->setVisible(!compact);m_title->setVisible(!compact);m_description->hide();m_description->setMaximumHeight(m_description->fontMetrics().height()+2);
     // 图册主图没有查看分布/适配坐标/信息工具行；完整统计窗口保留这些控件。
     m_controlsRow->setVisible(!compact);
     if(compact)m_markerRow->hide();

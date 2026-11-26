@@ -49,11 +49,14 @@ bool TestWindow::RunAlgorithmBusyProbe()
         auto* popup = dialog();
         const auto* label = popup ? popup->findChild<QLabel*>("algoBusyLabel") : nullptr;
         const auto* progress = popup ? popup->findChild<QProgressBar*>("algoBusyProgress") : nullptr;
+        const auto* percent = popup ? popup->findChild<QLabel*>("algoBusyPercent") : nullptr;
         return popup && popup->isVisible() && !popup->isModal()
             && popup->windowModality() == Qt::NonModal && popup->parentWidget() == this
             && popup->testAttribute(Qt::WA_ShowWithoutActivating)
             && label && label->text() == message && progress && progress->minimum() == 0
-            && (determinate ? progress->maximum() == 100 && progress->value() >= 0 : progress->maximum() == 0);
+            && percent && percent->isVisible() == determinate
+            && (determinate ? progress->maximum() == 100 && progress->value() >= 0
+                            : progress->maximum() == 0);
     };
     const auto running = [&](ModulePanel* panel, std::uint64_t id, const QString& message, bool determinate) {
         // 仅投递本面板的 UI 通知，先验证接纳后的状态，再让 Host owner tick 推进任务。
@@ -68,6 +71,38 @@ bool TestWindow::RunAlgorithmBusyProbe()
     auto* view = GetModule("View");
     const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!check("setup", surface && roi && crop && view && input.has_value())) return false;
+    {
+        // 0%/无进度一律不定态；>0 才切确定态并显示右侧百分比。直接走真实 UpdateActivity。
+        QDialog* synthetic = CreateAlgorithmBusyDialogForTest(this);
+        const auto progressBar = [&] {
+            return synthetic ? synthetic->findChild<QProgressBar*>("algoBusyProgress") : nullptr;
+        };
+        const auto percentLabel = [&] {
+            return synthetic ? synthetic->findChild<QLabel*>("algoBusyPercent") : nullptr;
+        };
+        const auto cancelButton = [&] {
+            return synthetic ? synthetic->findChild<QPushButton*>("algoBusyCancel") : nullptr;
+        };
+        if (synthetic) synthetic->show();
+        QCoreApplication::processEvents();
+        const bool zero = synthetic && progressBar() && percentLabel() && cancelButton()
+            && ConfigureAlgorithmBusyDialogForTest(synthetic, QStringLiteral("探针同步状态"), 0.0, true)
+            && progressBar()->maximum() == 0 && !percentLabel()->isVisible()
+            && cancelButton()->isVisible() && cancelButton()->isEnabled();
+        const bool middle = synthetic && progressBar() && percentLabel() && cancelButton()
+            && ConfigureAlgorithmBusyDialogForTest(synthetic, QStringLiteral("探针同步状态"), 0.62, false)
+            && progressBar()->maximum() == 100 && progressBar()->value() == 62
+            && percentLabel()->isVisible() && percentLabel()->text() == QStringLiteral("62%")
+            && !cancelButton()->isVisible();
+        const bool missing = synthetic && progressBar() && percentLabel()
+            && ConfigureAlgorithmBusyDialogForTest(synthetic, QStringLiteral("探针同步状态"),
+                std::nullopt, false)
+            && progressBar()->maximum() == 0 && !percentLabel()->isVisible();
+        if (synthetic) { synthetic->hide(); delete synthetic; }
+        if (!check("progress-zero-runs-indeterminate", zero)
+            || !check("progress-positive-runs-determinate", middle)
+            || !check("progress-missing-runs-indeterminate", missing)) return false;
+    }
     QString switchError;
     const auto* idleRuntime = CreateRuntime("algorithm-probe-idle", &switchError);
     if (!check("create-idle-session", idleRuntime != nullptr)) {
@@ -78,7 +113,7 @@ bool TestWindow::RunAlgorithmBusyProbe()
     auto surfaceParams = surface->GetActionParameters("GlobalAutomatic");
     const QString surfaceMessage = QStringLiteral("表面测定正在测定中…");
     const auto firstSurface = surface->SendAction("GlobalAutomatic", surfaceParams);
-    if (!running(surface, firstSurface, surfaceMessage, true)
+    if (!running(surface, firstSurface, surfaceMessage, false)
         || !terminal(surface, firstSurface, "Succeeded") || !check("surface-hidden-after-success", hidden())) return false;
 
     DialogShows shows;
@@ -251,24 +286,25 @@ bool TestWindow::RunAlgorithmBusyProbe()
     if (!terminal(crop, crop->SendAction("FinishEditing", {}), "PreviewConfirmed")) return false;
     const auto build = crop->SendAction("BuildResult", crop->GetActionParameters("BuildResult"));
     if (!running(crop, build, QStringLiteral("正交裁切正在计算中…"), false)
-        || !check("crop-cancel-disabled", cancel() && !cancel()->isEnabled())
+        || !check("crop-cancel-disabled",
+            cancel() && !cancel()->isVisible() && !cancel()->isEnabled())
         || !terminal(crop, build, "Published") || !check("crop-hidden-after-publication", hidden())) return false;
 
     NavigateTo("Surface");
     const auto stopSurface = surface->SendAction("GlobalAutomatic", surfaceParams);
-    if (!running(surface, stopSurface, surfaceMessage, true)
+    if (!running(surface, stopSurface, surfaceMessage, false)
         || !check("surface-popup-cancel-enabled", cancel() && cancel()->isEnabled())) return false;
     QTest::mouseClick(cancel(), Qt::LeftButton, Qt::NoModifier, {}, 0);
     if (!terminal(surface, stopSurface, "Cancelled") || !check("surface-hidden-after-popup-cancel", hidden())) return false;
 
     const auto parked = surface->SendAction("GlobalAutomatic", surfaceParams);
-    if (!running(surface, parked, surfaceMessage, true)
+    if (!running(surface, parked, surfaceMessage, false)
         || !check("idle-session-hides-popup", ActivateRuntime("algorithm-probe-idle", &switchError) && hidden())
         || !check("restore-original-session", ActivateRuntime("default", &switchError))
         || !terminal(surface, parked, "Succeeded") || !check("restored-session-settles-popup", hidden())) return false;
 
     const auto closing = surface->SendAction("GlobalAutomatic", surfaceParams);
-    if (!running(surface, closing, surfaceMessage, true)) return false;
+    if (!running(surface, closing, surfaceMessage, false)) return false;
     close();
     if (!check("phased-close-hides-popup", IsShutdownRequested() && hidden())) return false;
     return check("phased-close-stops-both-sessions", wait([&] {

@@ -1287,7 +1287,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 }
                 else {item->setFlags(item->flags()&~Qt::ItemIsUserCheckable);item->setData(0,Qt::CheckStateRole,QVariant());}
                 item->setToolTip(0,node["tooltip"].toString().isEmpty()
-                    ? node["title"].toString()+(node["ref"].toString().isEmpty()?QString():"\n修订："+node["ref"].toString())+
+                    ? node["title"].toString()+
                         (node["status"].toString().isEmpty()?QString():"\n"+node["status"].toString())
                     : node["tooltip"].toString());
                 item->setData(0,Qt::AccessibleTextRole,node["title"].toString());
@@ -1643,9 +1643,8 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                     auto tooltip = child["tooltip"].toString();
                     if (tooltip.isEmpty()) {
                         tooltip = child["title"].toString();
-                        if (!child["ref"].toString().isEmpty())
-                            tooltip += QStringLiteral("\n修订：") + child["ref"].toString();
-                        tooltip += QStringLiteral("\n") + child["status"].toString();
+                        if (!child["status"].toString().isEmpty())
+                            tooltip += QStringLiteral("\n") + child["status"].toString();
                     } else {
                         tooltip += QStringLiteral("\n") + displayName;
                     }

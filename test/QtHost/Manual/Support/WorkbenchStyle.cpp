@@ -495,23 +495,18 @@ QString GetWorkbenchDialogStyle()
     QString qss=QStringLiteral(R"(
 QDialog#algoBusyDialog, QDialog#loadStageDialog {
     background: @surface;
-    border: 1px solid @controlLine;
+    border: 1px solid @divider;
+    border-radius: 2px;
 }
 QDialog#algoBusyDialog QLabel, QDialog#loadStageDialog QLabel { background: transparent; }
-QLabel#algoBusyHeading, QLabel#loadStageHeading {
-    color: @text; font-size: @pageTitlePtpt; font-weight: 600;
-}
-QLabel#algoBusyLabel, QLabel#loadStageLabel { color: @muted; }
+QLabel#algoBusyLabel, QLabel#loadStageLabel { color: @text; }
 QLabel#algoBusyPercent { color: @text; font-weight: 600; }
-QFrame#algoBusyRule, QFrame#loadStageRule {
-    background: @divider; border: 0; min-height: 1px; max-height: 1px;
-}
 QDialog#algoBusyDialog QProgressBar, QDialog#loadStageDialog QProgressBar {
-    background: @inputSurface; border: 0; border-radius: 3px;
-    min-height: 8px; max-height: 8px;
+    background: @inputSurface; border: 1px solid @divider; border-radius: 2px;
+    min-height: 6px; max-height: 6px;
 }
 QDialog#algoBusyDialog QProgressBar::chunk, QDialog#loadStageDialog QProgressBar::chunk {
-    background: @primary; border-radius: 3px;
+    background: @primary; border-radius: 1px;
 }
 QPushButton#algoBusyCancel {
     background: @inputSurface; color: @text; border: 1px solid @controlLine;

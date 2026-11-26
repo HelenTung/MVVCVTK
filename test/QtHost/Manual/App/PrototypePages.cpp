@@ -1143,7 +1143,7 @@ ProtoPageSpec BuildRoiSpec()
     ProtoGroup targetGroup;
     ProtoField targetBadge;
     targetBadge.id = "roi-target-current";
-    targetBadge.label = QStringLiteral("当前选中");
+    targetBadge.label = QString();
     targetBadge.type = "label";
     targetBadge.row = "roi-target-row";
     // 状态文字并入只读引用控件内部，独立标签不再占一行。
@@ -1324,9 +1324,13 @@ ProtoPageSpec BuildSurfaceSpec()
     // I-16 阶段 A：正式结果选择；选项由运行时按 DataGraph 正式表面发布顺序填充，
     // 选择身份用 dataRevision，历史选择只读，不改变 active 绑定。
     auto& resultGroup = AddGroup(spec.groups, "表面结果");
-    AddField(resultGroup, "surface-result-state", "", "label", "尚未生成正式表面");
+    // 顶部两行状态小字不占版面；标签仍保留在控件树中供状态同步与无障碍描述。
+    resultGroup.hidden = true;
+    auto& resultState = AddField(resultGroup, "surface-result-state", "", "label", "尚未生成正式表面");
+    resultState.hidden = true;
     // 显示完成态单独一行：分批渐进载入/完整显示就绪/显示失败与业务结果状态分开呈现。
-    AddField(resultGroup, "surface-display-state", "", "label", "显示：—");
+    auto& displayState = AddField(resultGroup, "surface-display-state", "", "label", "显示：—");
+    displayState.hidden = true;
     auto& gray = AddGroup(spec.groups, "灰度模式");
     AddField(gray, "surface-source-label", "阈值来源", "label");
     AddField(gray, "surface-preview-contour", "预览阈值截线", "check", "false");

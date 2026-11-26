@@ -148,6 +148,8 @@ public:
     bool RunAlgorithmBusyProbe();
     // Wave R4：按真实构造路径创建进度/加载浮窗，供 UI 不变量探针检查标题/对象名/几何。
     static QDialog* CreateAlgorithmBusyDialogForTest(TestWindow* owner);
+    static bool ConfigureAlgorithmBusyDialogForTest(QDialog* dialog, const QString& message,
+        std::optional<double> progress01, bool cancelable);
     static QDialog* CreateLoadStageDialogForTest(QWidget* owner);
     // 业务期 UI 卡顿测试专用六步总链：monitor-ready 后由 main 调用，六步+一致性+最终截图后退出。
     bool RunBusinessStallChain(const QString& outputDir, const QString& runNonce,

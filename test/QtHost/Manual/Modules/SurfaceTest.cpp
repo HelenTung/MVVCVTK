@@ -1013,7 +1013,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         if(!estimate || estimate->sampleCount==0 || !input || source!=input->dataRevision)return false;
         QJsonArray counts,edges;for(auto value:estimate->histogramCounts)counts.append(static_cast<double>(value));for(auto value:estimate->histogramEdges)edges.append(value);
         const auto estimateRoi=snapshot->requestedParams.analysisRoi?GetRefText(*snapshot->requestedParams.analysisRoi):QString();
-        const auto description="来源 "+GetRefText(source)+" · 分析范围 "+(estimateRoi.isEmpty()?QString("全部有效域"):estimateRoi)+QString(" · 最近预览/测定的原始估计 · 512 桶最近中心分桶 · 采样步长 %1/%2/%3 · 有效 %4 · 排除 %5")
+        const auto description="来源 当前输入 · 分析范围 "+(estimateRoi.isEmpty()?QString("全部有效域"):estimateRoi)+QString(" · 最近预览/测定的原始估计 · 512 桶最近中心分桶 · 采样步长 %1/%2/%3 · 有效 %4 · 排除 %5")
             .arg(estimate->histogramSampleSteps[0]).arg(estimate->histogramSampleSteps[1]).arg(estimate->histogramSampleSteps[2]).arg(estimate->sampleCount).arg(estimate->excludedSampleCount);
         const auto cacheMaterial=QJsonDocument(QJsonObject{{"source",GetRefText(source)},{"roi",estimateRoi},{"sampleCount",QString::number(estimate->sampleCount)},
             {"excluded",QString::number(estimate->excludedSampleCount)},{"steps",QJsonArray{QString::number(estimate->histogramSampleSteps[0]),QString::number(estimate->histogramSampleSteps[1]),QString::number(estimate->histogramSampleSteps[2])}},

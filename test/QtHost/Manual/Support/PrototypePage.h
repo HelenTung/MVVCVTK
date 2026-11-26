@@ -137,6 +137,8 @@ struct ProtoField {
 struct ProtoGroup {
     QString title;
     bool collapsed = false;
+    // 整组不占版面：控件仍按真实构建路径存在并可编程写入（如表面结果状态标签）。
+    bool hidden = false;
     QJsonObject when;
     QVector<ProtoField> fields;
     // 图册中从属于上一项的子块（切片子项、标签参与、检测阈值…）整体缩进，且不画分组分隔线。

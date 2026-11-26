@@ -317,7 +317,7 @@ void ModulePanel::RefreshBusinessStep(const QJsonObject& state,const QJsonObject
     m_businessSource->setText(!source.isEmpty() && source!=input["dataRevision"].toString()
         ? "业务来源 · "+source.right(18)+"（与当前输入不同）"
         : input["available"].toBool() ? "输入 · "+input["datasetId"].toString() : "输入 · 尚未加载数据");
-    m_businessSource->setToolTip("业务源精确修订："+source);
+    m_businessSource->setToolTip(QString());
     m_businessSource->hide();
     QString display;
     if(state["hasResult"].toBool() && state.contains("isDisplayReady"))display=state["isDisplayReady"].toBool() ? "显示 · 已就绪" : "显示 · 尚未就绪；已发布结果与统计保留";

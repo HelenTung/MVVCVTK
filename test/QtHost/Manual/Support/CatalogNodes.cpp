@@ -144,18 +144,15 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
 }
 QString GetRoiOriginText(const QJsonObject& roi,const QJsonObject& revision)
 {
+    // 只保留可读中文来源说明与派生标记；原始修订/父修订串不进入界面。
+    QString text=QStringLiteral("来源：")+GetRoiSourceKindText(roi["sourceKind"].toInt());
     const auto source=roi["sourceRevision"].toString(roi["source"].toString());
-    const auto kind=GetRoiSourceKindText(roi["sourceKind"].toInt());
-    QString text=QStringLiteral("来源：")+kind;
-    if(!source.isEmpty())text+=QStringLiteral(" ")+source;
-    if(revision["producer"]=="Host.Roi"){
-        QStringList inputs;
-        for(const auto value:revision["parents"].toArray()){
-            const auto ref=value.toString();
-            if(!ref.isEmpty() && ref!=source)inputs.append(ref);
-        }
-        if(!inputs.isEmpty())text+=QStringLiteral(" · 派生输入：")+inputs.join(QStringLiteral("、"));
+    bool hasDerivedInput=false;
+    for(const auto value:revision["parents"].toArray()){
+        const auto ref=value.toString();
+        if(!ref.isEmpty() && ref!=source){hasDerivedInput=true;break;}
     }
+    if(revision["producer"]=="Host.Roi" && hasDerivedInput)text+=QStringLiteral(" · 派生");
     return text;
 }
 
@@ -359,8 +356,12 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 node["childCount"] = count;
                 node["isVisible"] = visible == count;
                 node["checkState"] = visible == 0 ? 0 : visible == count ? 2 : 1;
-                node["tooltip"] = QString("批次：%1\n来源：%2\n件数：%3\n总体积：%4 mm³\n可见：%5 / %6\n高亮：%7")
-                    .arg(title, source).arg(count).arg(volume, 0, 'f', 2).arg(visible).arg(count).arg(selected);
+                // 来源只显示可读数据集名；为空时整行省略，不拼接原始修订号。
+                auto tooltip = QString("批次：%1").arg(title);
+                if (!source.isEmpty()) tooltip += QString("\n来源：%1").arg(source);
+                tooltip += QString("\n件数：%1\n总体积：%2 mm³\n可见：%3 / %4\n高亮：%5")
+                    .arg(count).arg(volume, 0, 'f', 2).arg(visible).arg(count).arg(selected);
+                node["tooltip"] = tooltip;
             }
         };
         QJsonArray batchGroups;
@@ -373,6 +374,8 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             if (a["kind"].toString() != b["kind"].toString()) return a["kind"].toString() < b["kind"].toString();
             return a["id"].toString() < b["id"].toString(); });
         const auto source = s["source"].toString();
+        // 批次 tooltip 只显示可读数据集名，不拼接原始修订号。
+        const auto sourceLabel = input["datasetId"].toString();
         for (const auto& batch : batchValues) {
             if (batch["source"].toString() != source) continue;
             if (batch["setHigh"].toString() != s["setHigh"].toString() || batch["setLow"].toString() != s["setLow"].toString()) continue;
@@ -393,7 +396,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 batch["name"].toString() + " · " + countText, countText, {"RenameBatch", "SetBatchVisible"},
                 {{"RenameBatch", QJsonObject{{"batchId", batch["id"]}}},
                     {"SetBatchVisible", QJsonObject{{"batchId", batch["id"]}}}}, members);
-            stats.Apply(node, batch["name"].toString(), source);
+            stats.Apply(node, batch["name"].toString(), sourceLabel);
             node["batchId"] = batch["id"];
             node["batchName"] = batch["name"];
             batchGroups.append(node);
@@ -409,7 +412,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             auto node = Node("parts-unbatched", QString("其他零件 · %1 件").arg(unbatchedStats.count),
                 QString("%1 件 · 未分批").arg(unbatchedStats.count), {"SetBatchVisible"},
                 {{"SetBatchVisible", QJsonObject{{"batchId", "parts-unbatched"}}}}, unbatched);
-            unbatchedStats.Apply(node, "其他零件", source);
+            unbatchedStats.Apply(node, "其他零件", sourceLabel);
             batchGroups.append(node);
         }
         if (omitted > 0) {

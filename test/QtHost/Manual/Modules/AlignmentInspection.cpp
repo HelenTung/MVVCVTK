@@ -385,7 +385,7 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
                 (metric==AlignmentDeviationMetric::UnsignedDistance ? "无符号距离 / " : "法向投影 / ")+unit,"有效面积 / "+unit+"²",
                 [field,ref,verdict=snapshot->verdict](std::size_t offset) {
                     StatisticsSamples result;result.total=field->samples.size();result.next=std::min(result.total,offset+4096);
-                    result.description="偏差修订 "+GetRefText(ref)+" · 实测 → 名义 · 全量面积加权 · 判定 "+Verdict(verdict)
+                    result.description="实测 → 名义 · 全量面积加权 · 判定 "+Verdict(verdict)
                         +QString(" · 有效覆盖 %1 / %2 · 另列未评估面积；反向覆盖为独立无符号距离").arg(field->statistics.evaluatedArea).arg(field->statistics.selectedArea);
                     for(std::size_t i=offset;i<result.next;++i){const auto& sample=field->samples[i];
                         if(sample.state==AlignmentDeviationState::Valid && std::isfinite(sample.value) && std::isfinite(sample.area) && sample.area>0){result.values.push_back(sample.value);result.weights.push_back(sample.area);}else ++result.excluded;}
@@ -410,7 +410,7 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
                 rows.append(QJsonArray{QString::fromStdString(geometry.fitted.id),valid ? QJsonValue(geometry.fitted.fitRms) : QJsonValue(),valid ? QJsonValue(geometry.fitted.fitMax) : QJsonValue(),QString::number(geometry.fitted.sampleCount)});
             }
             panel->GetStatisticsWidget()->SetHistogram(BuildHistogram(rms,{},"逐特征几何拟合残差 RMS",
-                "检测修订 "+GetRefText(inspectedRef)+" · 逐特征汇总；拟合残差与配准 RMS、偏差场 RMS 分别命名","拟合 RMS（结果长度单位）","特征数量"));
+                "逐特征汇总；拟合残差与配准 RMS、偏差场 RMS 分别命名","拟合 RMS（结果长度单位）","特征数量"));
             panel->GetStatisticsWidget()->SetTable({"特征","拟合 RMS","拟合 Max","样本数"},rows);return true;
         }
         return false;
