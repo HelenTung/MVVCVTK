@@ -6528,10 +6528,16 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                             return sourceToView[row * 4 + column].toDouble();
                         };
                         for (int corner = 0; corner < 8; ++corner) {
-                            const double local[3] = {
-                                static_cast<double>(descriptor->extent[(corner & 1) ? 1 : 0]),
-                                static_cast<double>(descriptor->extent[(corner & 2) ? 3 : 2]),
-                                static_cast<double>(descriptor->extent[(corner & 4) ? 5 : 4])};
+                            // 角点必须是物理源坐标 origin + direction × (spacing × 体素索引)；
+                            // 直接用 extent 会把索引当毫米，非零原点/非 1 间距/负方向全部丢失。
+                            double local[3] = {
+                                descriptor->origin[0],
+                                descriptor->origin[1],
+                                descriptor->origin[2]};
+                            for (int row = 0; row < 3; ++row)
+                                for (int axis = 0; axis < 3; ++axis)
+                                    local[row] += descriptor->direction[row * 3 + axis] * descriptor->spacing[axis]
+                                        * static_cast<double>(descriptor->extent[2 * axis + (((corner >> axis) & 1) ? 1 : 0)]);
                             double z = matrixAt(2, 3);
                             for (int axis = 0; axis < 3; ++axis) z += matrixAt(2, axis) * local[axis];
                             nearZ = std::min(nearZ, -z);
@@ -6539,7 +6545,19 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                         }
                         const double scale = std::hypot(matrixAt(2, 0), matrixAt(2, 1), matrixAt(2, 2));
                         if (scale > 0.0 && std::isfinite(nearZ) && std::isfinite(farZ)) {
-                            projectedDepth = QJsonArray{std::max(0.0, nearZ / scale), farZ / scale};
+                            const double minDepth = std::max(0.0, nearZ / scale);
+                            const double maxDepth = farZ / scale;
+                            if (minDepth == maxDepth && minDepth > 0.0 && std::isfinite(maxDepth)) {
+                                // 与 ROI 特征一致：单薄片深度向两侧各取一个可表示值，
+                                // 避免评估把前端切片取整到相邻可表示值后错过该层。
+                                const double lower = std::nextafter(minDepth, 0.0);
+                                const double upper = std::nextafter(maxDepth,
+                                    std::numeric_limits<double>::infinity());
+                                projectedDepth = QJsonArray{lower,
+                                    std::isfinite(upper) ? upper : maxDepth};
+                            } else {
+                                projectedDepth = QJsonArray{minDepth, maxDepth};
+                            }
                         }
                     }
                     params["depthMM"] = projectedDepth;

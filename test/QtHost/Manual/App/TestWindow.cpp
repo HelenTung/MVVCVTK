@@ -86,6 +86,7 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
+#include <QTemporaryDir>
 #include <QDockWidget>
 #include <QTimer>
 #include <QDragEnterEvent>
@@ -25739,6 +25740,281 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                 .arg(resetCancelChecked.join('+')).arg(pageSelectionMode()).arg(combineStatus()));
     } else {
         check(false, "roi-selection-mode-buttons-visible", QStringLiteral("roi-page-missing"));
+    }
+
+    // 14.2) ProjectedContour 深度必须按物理源坐标角点 origin + direction × (spacing × extent)
+    //       换算；非零 origin、非 1 spacing 与负向 direction 能把旧“直接用 extent 体素索引”
+    //       的算法与物理角点深度严格区分开。
+    QTemporaryDir projectedFixture;
+    QString projectedFixtureError;
+    if (!projectedFixture.isValid()) projectedFixtureError = projectedFixture.errorString();
+    const QString projectedRawPath = projectedFixture.isValid()
+        ? projectedFixture.filePath(QStringLiteral("projected-contour-4cube.raw")) : QString();
+    bool projectedFixtureWritten = false;
+    if (projectedFixture.isValid()) {
+        QFile projectedRaw(projectedRawPath);
+        if (projectedRaw.open(QIODevice::WriteOnly)) {
+            QByteArray projectedBytes(4 * 4 * 4 * static_cast<int>(sizeof(float)), '\0');
+            auto* projectedValues = reinterpret_cast<float*>(projectedBytes.data());
+            for (int index = 0; index < 4 * 4 * 4; ++index)
+                projectedValues[index] = static_cast<float>(index + 1);
+            projectedFixtureWritten = projectedRaw.write(projectedBytes) == projectedBytes.size();
+            projectedRaw.close();
+        } else {
+            projectedFixtureError = projectedRaw.errorString();
+        }
+    }
+    check(projectedFixtureWritten, "roi-projected-physical-fixture", projectedFixtureError);
+    if (projectedFixtureWritten) {
+        OpenRaw(projectedRawPath, QJsonArray{4, 4, 4}, QJsonArray{0.1, 0.2, 0.5},
+            QJsonArray{1.5, -2.0, 3.0},
+            QJsonArray{-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0},
+            QStringLiteral("Float32"));
+        const bool projectedReady = wait([&] {
+            QString projectedReason;
+            return GetIsDataEvidenceReady(&projectedReason);
+        }, 120000);
+        check(projectedReady, "roi-projected-physical-data-ready");
+        const auto projectedDescriptorNow = [&]() -> std::optional<ImageDescriptor> {
+            const auto session = GetSession();
+            return session ? session->GetImageDescriptor() : std::nullopt;
+        };
+        const auto projectedGeometryReady = [&] {
+            const auto descriptor = projectedDescriptorNow();
+            if (!descriptor) return false;
+            const auto nearly = [](double actual, double expected) {
+                return std::abs(actual - expected) < 1e-12;
+            };
+            // Host 加载边界把 LPS 转成 RAS（X/Y 取负）并按 RAW 反向 X/Y 索引；
+            // 原点因此取绝对值核对，方向按下标符号核对，间距/尺寸/范围保持请求值。
+            return descriptor->dims == std::array<int, 3>{4, 4, 4}
+                && descriptor->extent == std::array<int, 6>{0, 3, 0, 3, 0, 3}
+                && nearly(descriptor->spacing[0], 0.1) && nearly(descriptor->spacing[1], 0.2)
+                && nearly(descriptor->spacing[2], 0.5)
+                && nearly(std::abs(descriptor->origin[0]), 1.2)
+                && nearly(std::abs(descriptor->origin[1]), 2.6)
+                && nearly(std::abs(descriptor->origin[2]), 3.0)
+                && nearly(descriptor->direction[0], -1.0) && nearly(descriptor->direction[1], 0.0)
+                && nearly(descriptor->direction[2], 0.0) && nearly(descriptor->direction[3], 0.0)
+                && nearly(descriptor->direction[4], -1.0) && nearly(descriptor->direction[5], 0.0)
+                && nearly(descriptor->direction[6], 0.0) && nearly(descriptor->direction[7], 0.0)
+                && nearly(descriptor->direction[8], 1.0);
+        };
+        check(wait(projectedGeometryReady, 60000), "roi-projected-physical-geometry");
+        const auto projectedDescriptor = projectedDescriptorNow();
+        // 4³ 小体远小于探针首个体；先把三维相机取景到新体，NDC 矩形才不会落在体外空白。
+        if (projectedDescriptor && !GetRuntime().views.empty()) {
+            auto* projectedWindow = GetRuntime().views[0].window.Get();
+            auto* projectedRenderer = projectedWindow && projectedWindow->GetRenderers()
+                ? projectedWindow->GetRenderers()->GetFirstRenderer() : nullptr;
+            if (projectedRenderer && projectedRenderer->GetActiveCamera()) {
+                vtkMatrix4x4* projectedModelToWorld = nullptr;
+                auto* projectedProps = projectedRenderer->GetViewProps();
+                projectedProps->InitTraversal();
+                for (auto* prop = projectedProps->GetNextProp(); prop; prop = projectedProps->GetNextProp()) {
+                    auto* prop3D = vtkProp3D::SafeDownCast(prop);
+                    if (!prop3D || !prop3D->GetUserMatrix()) continue;
+                    if (vtkVolume::SafeDownCast(prop)) {
+                        projectedModelToWorld = prop3D->GetUserMatrix();
+                        break;
+                    }
+                    if (!projectedModelToWorld) projectedModelToWorld = prop3D->GetUserMatrix();
+                }
+                double projectedBounds[6] = {1e300, -1e300, 1e300, -1e300, 1e300, -1e300};
+                for (int corner = 0; corner < 8; ++corner) {
+                    std::array<double, 4> point{0.0, 0.0, 0.0, 1.0};
+                    for (int row = 0; row < 3; ++row) {
+                        double value = projectedDescriptor->origin[row];
+                        for (int axis = 0; axis < 3; ++axis)
+                            value += projectedDescriptor->direction[row * 3 + axis]
+                                * projectedDescriptor->spacing[axis]
+                                * static_cast<double>(projectedDescriptor->extent[
+                                    2 * axis + (((corner >> axis) & 1) ? 1 : 0)]);
+                        point[row] = value;
+                    }
+                    double world[4] = {point[0], point[1], point[2], 1.0};
+                    if (projectedModelToWorld) projectedModelToWorld->MultiplyPoint(point.data(), world);
+                    for (int row = 0; row < 3; ++row) {
+                        projectedBounds[2 * row] = std::min(projectedBounds[2 * row], world[row]);
+                        projectedBounds[2 * row + 1] = std::max(projectedBounds[2 * row + 1], world[row]);
+                    }
+                }
+                projectedRenderer->ResetCamera(projectedBounds);
+                projectedRenderer->ResetCameraClippingRange();
+                F1F8Pump(200);
+            }
+        }
+        ShowPage(QStringLiteral("roi"));
+        auto* projectedPage = GetPageWidgetForTest(QStringLiteral("roi"));
+        const auto projectedEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+            GetTestFeature("roi-editing"));
+        const auto projectedStatus = [projectedPage] {
+            auto* label = projectedPage
+                ? projectedPage->findChild<QLabel*>(QStringLiteral("prototypeStatus")) : nullptr;
+            return label ? label->text() : QString();
+        };
+        check(projectedPage != nullptr && projectedEditor != nullptr, "roi-projected-page");
+        if (projectedPage && projectedEditor) {
+            if (projectedPage->HasRoiDraft()) projectedPage->DiscardRoiDraft(false);
+            check(wait([&] {
+                    return !projectedPage->HasRoiDraft()
+                        && !projectedEditor->GetState().hasDraft;
+                }, 15000), "roi-projected-draft-clean", projectedStatus());
+            auto* projectedCreate = projectedPage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-task-create"));
+            if (projectedCreate && !projectedCreate->isChecked()) projectedCreate->click();
+            auto* projectedTier = projectedPage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-tier-expert"));
+            if (projectedTier && !projectedTier->isChecked()) projectedTier->click();
+            F1F8Pump(300);
+            const bool projectedContourSet = projectedPage->SetFieldText(
+                QStringLiteral("roi-contour"),
+                QStringLiteral("-0.5 -0.5\n0.5 -0.5\n0.5 0.5\n-0.5 0.5"));
+            check(projectedContourSet, "roi-projected-contour-input");
+            const bool projectedProjection = wait([&] {
+                if (!GetWorkflow().getViewProjection) return false;
+                const auto projection = GetWorkflow().getViewProjection(QStringLiteral("primary-3d"));
+                return projection.value(QStringLiteral("sourceToView")).toArray().size() == 16
+                    && projection.value(QStringLiteral("viewToClip")).toArray().size() == 16;
+            }, 60000);
+            check(projectedProjection, "roi-projected-view-projection");
+            auto* projectedShape = projectedPage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-mode-shape-ProjectedContour"));
+            const bool projectedShapeClickable = projectedShape && projectedShape->isVisible()
+                && projectedShape->isEnabled();
+            check(projectedShapeClickable, "roi-projected-shape-button");
+            if (projectedShapeClickable)
+                QTest::mouseClick(projectedShape, Qt::LeftButton, Qt::NoModifier,
+                    projectedShape->rect().center());
+            const bool projectedDraft = projectedShapeClickable && wait([&] {
+                return projectedPage->HasRoiDraft()
+                    && projectedPage->IsPageActionEnabled(QStringLiteral("roi-save"))
+                    && projectedEditor->GetState().hasDraft;
+            }, 30000);
+            check(projectedDraft, "roi-projected-draft-open", projectedStatus());
+            // 期望深度：取草稿自身 sourceToView，按物理角点或旧体素索引角点分别求视图 z
+            // 范围，与页面同式归一化并应用单薄片 nextafter 保护。
+            const auto cornerDepth = [](const ImageDescriptor& descriptor,
+                    const auto& matrixAt, bool physicalCorners) {
+                double low = 1e300, high = -1e300;
+                for (int corner = 0; corner < 8; ++corner) {
+                    std::array<double, 3> local{};
+                    if (physicalCorners) {
+                        for (int row = 0; row < 3; ++row) {
+                            double value = descriptor.origin[row];
+                            for (int axis = 0; axis < 3; ++axis)
+                                value += descriptor.direction[row * 3 + axis] * descriptor.spacing[axis]
+                                    * static_cast<double>(descriptor.extent[
+                                        2 * axis + (((corner >> axis) & 1) ? 1 : 0)]);
+                            local[row] = value;
+                        }
+                    } else {
+                        // 旧实现把体素索引直接当源坐标：用于证明两算法可区分。
+                        for (int axis = 0; axis < 3; ++axis)
+                            local[axis] = static_cast<double>(descriptor.extent[
+                                2 * axis + (((corner >> axis) & 1) ? 1 : 0)]);
+                    }
+                    double z = matrixAt(2, 3);
+                    for (int axis = 0; axis < 3; ++axis) z += matrixAt(2, axis) * local[axis];
+                    low = std::min(low, -z);
+                    high = std::max(high, -z);
+                }
+                const double scale = std::hypot(matrixAt(2, 0), matrixAt(2, 1), matrixAt(2, 2));
+                std::array<double, 2> depth{std::max(0.0, low / scale), high / scale};
+                if (depth[0] == depth[1] && depth[0] > 0.0 && std::isfinite(depth[1])) {
+                    depth[0] = std::nextafter(depth[0], 0.0);
+                    const double upper = std::nextafter(depth[1],
+                        std::numeric_limits<double>::infinity());
+                    if (std::isfinite(upper)) depth[1] = upper;
+                }
+                return depth;
+            };
+            const auto draftParams = projectedPage->CollectForTest(QStringLiteral("SetDraft"));
+            const auto draftDepth = draftParams.value(QStringLiteral("depthMM")).toArray();
+            const auto draftProjection = draftParams.value(QStringLiteral("sourceToView")).toArray();
+            bool projectedDepthOk = false;
+            bool projectedNearPositive = false;
+            QString projectedDepthDetail;
+            if (projectedDescriptor && draftDepth.size() == 2 && draftProjection.size() == 16) {
+                const auto matrixAt = [&](int row, int column) {
+                    return draftProjection[row * 4 + column].toDouble();
+                };
+                const auto expected = cornerDepth(*projectedDescriptor, matrixAt, true);
+                const auto extentOnly = cornerDepth(*projectedDescriptor, matrixAt, false);
+                const double actualNear = draftDepth.at(0).toDouble();
+                const double actualFar = draftDepth.at(1).toDouble();
+                projectedDepthOk = std::abs(actualNear - expected[0]) < 1e-6
+                    && std::abs(actualFar - expected[1]) < 1e-6;
+                projectedNearPositive = actualNear > 0.0;
+                projectedDepthDetail = QStringLiteral(
+                    "actual=%1,%2 expected=%3,%4 extentOnly=%5,%6")
+                    .arg(actualNear, 0, 'g', 17).arg(actualFar, 0, 'g', 17)
+                    .arg(expected[0], 0, 'g', 17).arg(expected[1], 0, 'g', 17)
+                    .arg(extentOnly[0], 0, 'g', 17).arg(extentOnly[1], 0, 'g', 17);
+                check(std::abs(actualNear - extentOnly[0]) > 1e-3
+                        || std::abs(actualFar - extentOnly[1]) > 1e-3,
+                    "roi-projected-depth-separates-extent", projectedDepthDetail);
+            }
+            check(projectedDepthOk, "roi-projected-depth-physical-corners", projectedDepthDetail);
+            check(projectedNearPositive, "roi-projected-depth-positive-near", projectedDepthDetail);
+            // 草稿体积必须真实非空：按完整 4³ 源体素块判定，Outside/Unavailable 都不通过。
+            const bool projectedVolume = wait([&] {
+                const auto state = projectedEditor->GetState();
+                if (!state.preview) return false;
+                const auto bounds = state.preview->GetBounds();
+                if (!(bounds[0] <= bounds[1] && bounds[2] <= bounds[3] && bounds[4] <= bounds[5]))
+                    return false;
+                RoiMaskRequest request;
+                request.region.offset = {0, 0, 0};
+                request.region.size = {4, 4, 4};
+                const auto classification = state.preview->GetBlockClassification(request);
+                return classification.error == RoiError::None
+                    && (classification.classification == RoiBlockClassification::Inside
+                        || classification.classification == RoiBlockClassification::Boundary);
+            }, 60000);
+            check(projectedVolume, "roi-projected-volume-nonempty");
+            QSet<QString> projectedBefore;
+            if (const auto session = GetSession())
+                for (const auto& roi : session->GetRoiDescriptors(true))
+                    projectedBefore.insert(GetRefText(roi.revision));
+            auto* projectedConfirm = projectedPage->findChild<QAbstractButton*>(
+                QStringLiteral("roi-confirm"));
+            const bool projectedConfirmClicked = projectedDraft && projectedConfirm
+                && projectedConfirm->isVisible() && projectedConfirm->isEnabled()
+                && projectedPage->IsPageActionEnabled(QStringLiteral("roi-save"));
+            if (projectedConfirmClicked)
+                QTest::mouseClick(projectedConfirm, Qt::LeftButton, Qt::NoModifier,
+                    projectedConfirm->rect().center());
+            std::optional<RoiDescriptor> projectedSaved;
+            const bool projectedCommitted = projectedConfirmClicked && wait([&] {
+                const auto session = GetSession();
+                if (!session || projectedPage->HasRoiDraft()) return false;
+                for (const auto& roi : session->GetRoiDescriptors(true))
+                    if (!projectedBefore.contains(GetRefText(roi.revision))) {
+                        projectedSaved = roi;
+                        return true;
+                    }
+                return false;
+            }, 30000);
+            check(projectedCommitted, "roi-projected-commit", projectedStatus());
+            // 保存的几何必须与草稿采集到的（已按物理角点校验的）深度一致。
+            bool projectedSavedOk = false;
+            QString projectedSavedDetail;
+            if (projectedSaved && draftDepth.size() == 2
+                && projectedSaved->definition.nodes.size() == 1
+                && projectedSaved->definition.nodes.front().kind == RoiNodeKind::Primitive) {
+                const auto& primitive = projectedSaved->definition.nodes.front().primitive;
+                projectedSavedOk = primitive.shape == RoiShape::ProjectedContour
+                    && std::abs(primitive.depth[0] - draftDepth.at(0).toDouble()) < 1e-6
+                    && std::abs(primitive.depth[1] - draftDepth.at(1).toDouble()) < 1e-6;
+                projectedSavedDetail = QStringLiteral("shape=%1 saved=%2,%3 draft=%4,%5")
+                    .arg(static_cast<int>(primitive.shape))
+                    .arg(primitive.depth[0], 0, 'g', 17).arg(primitive.depth[1], 0, 'g', 17)
+                    .arg(draftDepth.at(0).toDouble(), 0, 'g', 17)
+                    .arg(draftDepth.at(1).toDouble(), 0, 'g', 17);
+            }
+            check(projectedSavedOk, "roi-projected-saved-geometry", projectedSavedDetail);
+        }
     }
 
     ExportJson(QDir(outputDir).filePath("remediation3h-ui-evidence.json"), evidence);
