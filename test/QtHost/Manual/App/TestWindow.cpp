@@ -22763,6 +22763,7 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
                 // 离开当前前保存 modes 的实际选中值与 active 身份；历史投影会禁用参数组，切回时按此恢复。
                 page->setProperty("surfaceSavedSource",page->GetModesCheckedValue(QStringLiteral("surface-source")));
                 page->setProperty("surfaceSavedComponents",page->GetModesCheckedValue(QStringLiteral("surface-components")));
+                page->setProperty("surfaceSavedRoiMode",page->GetModesCheckedValue(QStringLiteral("surface-roi-mode")));
                 page->setProperty("surfaceSavedActiveGeneration",state.value("activeGeneration").toString());
             }
             // 所选历史代变化时重新投影：清除后重新选历史、或直接 A→B 切换，不能沿用上一次历史参数。
@@ -22807,6 +22808,8 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
             // history 期间 active 已换新结果：不得恢复旧 active 的 modes，按当前 active 参数重取。
             page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),selectedSourceValue);
             page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),selectedParams.value("componentSelection"));
+            page->ApplyReadOnlyModelValue(QStringLiteral("surface-roi-mode"),
+                selectedParams.contains("roiUsage")?selectedParams.value("roiUsage"):QJsonValue(QStringLiteral("SelectionOnly")));
         } else if(activeChanged){
             // 新 active 参数缺失时从当前面板草稿取，绝不回退旧 saved 快照。
             // 本函数是自由函数，不能调用 TestWindow::GetModule；直接用页面控件当前 modes 选中值作草稿。
@@ -22814,14 +22817,19 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
             const auto draftComponents=page->GetModesCheckedValue(QStringLiteral("surface-components"));
             if(!draftSource.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),draftSource);
             if(!draftComponents.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),draftComponents);
+            const auto draftRoiMode=page->GetModesCheckedValue(QStringLiteral("surface-roi-mode"));
+            if(!draftRoiMode.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-roi-mode"),draftRoiMode);
         } else {
             const auto savedSource=page->property("surfaceSavedSource").toString();
             const auto savedComponents=page->property("surfaceSavedComponents").toString();
             if(!savedSource.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),savedSource);
             if(!savedComponents.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),savedComponents);
+            const auto savedRoiMode=page->property("surfaceSavedRoiMode").toString();
+            if(!savedRoiMode.isEmpty())page->ApplyReadOnlyModelValue(QStringLiteral("surface-roi-mode"),savedRoiMode);
         }
         page->setProperty("surfaceSavedSource",QString());
         page->setProperty("surfaceSavedComponents",QString());
+        page->setProperty("surfaceSavedRoiMode",QString());
         page->setProperty("surfaceSavedActiveGeneration",QString());
         page->setProperty("surfaceHistoricalGeneration",QString());
     }

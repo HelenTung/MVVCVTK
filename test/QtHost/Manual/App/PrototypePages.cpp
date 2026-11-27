@@ -1388,12 +1388,12 @@ ProtoPageSpec BuildSurfaceSpec()
     region.trailingAction = "pickReference";
     region.trailingConstant = "surface-region";
     // ROI 作用方式：只裁切完整表面（表面选区裁片）或从选区起轮廓后做局部表面测定。
-    // 局部模式才显示搜索距离；0 合法（紧贴 ROI），未填时下发 null 由后端按 0 处理。
+    // 局部模式才显示搜索距离；显式 0 合法（紧贴 ROI），未填时下发 null 按 4 体素默认。
     auto& roiUsage = AddField(regionGroup, "surface-roi-mode", "ROI 作用方式", "modes", "SelectionOnly");
     Options(roiUsage, {{"SelectionOnly", "表面选区裁片"}, {"LocalSurface", "局部表面测定（起轮廓）"}});
     roiUsage.columns = 2;
     auto& searchDistance = AddField(regionGroup, "surface-search-distance", "局部搜索距离 / mm", "text");
-    searchDistance.placeholder = QStringLiteral("默认（紧贴 ROI / 0 mm）");
+    searchDistance.placeholder = QStringLiteral("默认（4 体素）");
     searchDistance.when = WhenIs("surface-roi-mode", "LocalSurface");
     // 后端把 analysisRoi 作为“完整表面上的选片”，网格点数仍是完整表面；选区面积/选区网格
     // 来自 selectedAreaMM2/selectionMesh，单独显示，避免用户误以为点数应缩小。

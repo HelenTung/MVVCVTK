@@ -132,7 +132,7 @@ QJsonObject SurfaceRoiSubmission(const QString& source, const QString& roiUsage,
         } else {
             valid = ToNumber(searchDistance.toString(), distance) && distance >= 0.0;
         }
-        // 0 合法（紧贴 ROI 边界）；未填或非法时显式 null，后端按 0 处理。
+        // 0 合法（紧贴 ROI 边界）且必须保留为 0；未填或非法时显式 null，后端按默认 4 体素处理。
         patch.insert(QStringLiteral("searchDistanceMM"), valid ? QJsonValue(distance) : nullValue);
     } else {
         patch.insert(QStringLiteral("searchDistanceMM"), nullValue);
@@ -6222,19 +6222,29 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 }
                 self->SetStatus(QString(), false);
                 const auto mesh = result.value("selectionMesh").toString();
+                const auto surface = result.value("mesh").toString();
                 const auto area = result.value("selectedAreaMM2").toVariant().toDouble();
                 const bool localSurface = roiUsage == QLatin1String("LocalSurface");
-                // 状态行不显示修订哈希；网格存在只说明已生成选区网格。
-                const auto text = localSurface
-                    ? (mesh.isEmpty()
-                        ? QStringLiteral("局部表面未生成（选区面积 %1 mm²）").arg(area)
-                        : QStringLiteral("局部表面测定：选区面积 %1 mm² ｜ 已生成选区网格").arg(area))
-                    : (mesh.isEmpty()
+                QString text;
+                if (localSurface) {
+                    // LocalSurface 产出主表面 mesh，hasSelection=false：selectionMesh 恒空、
+                    // 选区面积为 0，不能据此判失败。
+                    auto points = result.value("points").toVariant().toString();
+                    if (points.isEmpty()) points = result.value("acceptedPoints").toVariant().toString();
+                    text = surface.isEmpty()
+                        ? QStringLiteral("局部表面未生成")
+                        : (points.isEmpty()
+                            ? QStringLiteral("局部表面测定：已生成局部表面")
+                            : QStringLiteral("局部表面测定：已生成局部表面（%1 个点）").arg(points));
+                } else {
+                    text = mesh.isEmpty()
                         ? QStringLiteral("选区未生成（面积 %1 mm²）").arg(area)
-                        : QStringLiteral("选区面积 %1 mm² ｜ 已生成选区网格").arg(area));
+                        : QStringLiteral("选区面积 %1 mm² ｜ 已生成选区网格").arg(area);
+                }
                 self->SetLabelText("surface-selection-summary", text);
                 std::cout<<"SURFACE_SELECTION roi="<<roi.toStdString()
                          <<" usage="<<roiUsage.toStdString()
+                         <<" surface="<<surface.toStdString()
                          <<" mesh="<<mesh.toStdString()
                          <<" areaMM2="<<QString::number(area, 'g', 8).toStdString()<<'\n';
             });
