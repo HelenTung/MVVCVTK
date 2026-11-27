@@ -2448,6 +2448,170 @@ void CheckBatch16PartLabelsCrossSource()
 }
 #endif
 
+// 缺陷 #4：程序化改 wall-mesh 必须自动跟随所选表面的阈值并写回 Start 草稿/红线，
+// 不依赖测试手工补调 ApplyWallDefaultThreshold，也不能被 DraftChanged/Reload 回洗。
+void CheckBatch16WallMeshAutoThreshold()
+{
+    Batch16HostUiSession rig;
+    std::vector<float> voxels(512, 100.0f);
+    std::fill(voxels.begin() + 256, voxels.end(), 900.0f);
+    (void)rig.Publish("batch16-wall-auto", voxels, 8);
+    const auto image = rig.session->GetImageDescriptor();
+    Require(image.has_value(), "batch16 wall auto input descriptor is readable");
+    const auto dataRevision = image->dataRevision;
+    const double midpoint = GetScalarMidpoint(*image);
+    const auto activeMesh = GetRef(QStringLiteral("22222222222222222222222222222222:1"));
+    const auto historicalMesh = GetRef(QStringLiteral("33333333333333333333333333333333:1"));
+    const auto externalMesh = GetRef(QStringLiteral("44444444444444444444444444444444:1"));
+    rig.workflow.getMeasurementSurface = [&](std::optional<DataRevisionRef> mesh,
+        std::optional<DataRevisionRef> source) -> std::optional<MeasurementSurface> {
+        if (source && *source != dataRevision) return std::nullopt;
+        if (!mesh || *mesh == activeMesh)
+            return MeasurementSurface{dataRevision, activeMesh, 20000.0};
+        if (*mesh == historicalMesh)
+            return MeasurementSurface{dataRevision, historicalMesh, 14647.0};
+        return std::nullopt;
+    };
+    rig.workflow.readGraySamples = [](DataRevisionRef, DataRevisionRef, std::size_t offset,
+        GrayPointFilter) {
+        StatisticsSamples samples;
+        samples.total = 2;
+        if (offset == 0) samples.values = {100.0, 900.0};
+        return samples;
+    };
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(520, 520);
+    auto* panel = new ModulePanel(rig.Context(), "Wall", &window);
+    panel->AttachAction("Start", GetJson(R"({"source":"current","labels":"parts",
+        "mesh":"surface","materialLabels":[],"unit":"Millimeter","maxDistance":null,
+        "sampleSpacing":null,"materialThreshold":null,"coneAngleDegrees":30,
+        "directionCount":9,"boundaryPolicy":"SourceExtentLocal","maxBoundaryError":null,
+        "evaluationRoi":""})"),
+        [panel](std::uint64_t id, const QJsonObject&) { panel->SetComplete(id, "Succeeded", {}); },
+        TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("wall", panel, &window);
+    Require(page, "wall page builds for mesh auto threshold regression");
+    window.show();
+    page->show();
+    panel->show();
+    panel->GetGrayStatisticsWidget()->show();
+    QCoreApplication::processEvents();
+    if (auto* thresholdEdit = page->findChild<QLineEdit*>(QStringLiteral("wall-threshold")))
+        thresholdEdit->clearFocus();
+    // 与真实工作台一致：面板草稿变化会以 preserveDraft 回填页面。
+    panel->onDraftChanged = [page] { page->ReloadFromPanel(true); };
+
+    const auto thresholdText = [page]() -> std::optional<double> {
+        auto* edit = page->findChild<QLineEdit*>(QStringLiteral("wall-threshold"));
+        if (!edit) return std::nullopt;
+        bool ok = false;
+        const double value = edit->text().trimmed().toDouble(&ok);
+        return ok ? std::optional<double>(value) : std::nullopt;
+    };
+    const auto startThreshold = [panel]() -> std::optional<double> {
+        const auto value = panel->GetActionParameters(QStringLiteral("Start"))
+            .value(QStringLiteral("materialThreshold"));
+        return value.isDouble() ? std::optional<double>(value.toDouble()) : std::nullopt;
+    };
+    const auto markerValue = [panel]() -> std::optional<double> {
+        for (const auto& value : panel->GetGrayStatisticsWidget()
+                 ->GetHistogram().value(QStringLiteral("markers")).toArray()) {
+            const auto marker = value.toObject();
+            if (marker.value(QStringLiteral("key")).toString() == QLatin1String("materialThreshold")
+                && marker.value(QStringLiteral("value")).isDouble())
+                return marker.value(QStringLiteral("value")).toDouble();
+        }
+        return std::nullopt;
+    };
+    const auto meshRef = [page]() -> QString {
+        auto* edit = page->findChild<QLineEdit*>(QStringLiteral("wall-mesh"));
+        return edit ? edit->property("refId").toString() : QString();
+    };
+
+    // 仅通过 SetFieldText 切到活动表面：阈值、Start 草稿与红线都自动到 20000。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), QStringLiteral("surface")),
+        "wall mesh accepts the active surface without the test helper");
+    panel->RefreshGrayStatistics();
+    Require(thresholdText() && *thresholdText() == 20000.0,
+        "SetFieldText(wall-mesh) follows the active surface threshold");
+    Require(startThreshold() && *startThreshold() == 20000.0,
+        "SetFieldText(wall-mesh) writes the active threshold into Start");
+    Require(markerValue() && *markerValue() == 20000.0,
+        "SetFieldText(wall-mesh) updates the histogram marker");
+    Require(meshRef() == QLatin1String("surface"),
+        "active surface selection is not reverted by DraftChanged reload");
+
+    // 历史同源正式表面：自动切到 14647，且不被内部 Reload 回洗。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
+        "wall mesh accepts the historical surface without the test helper");
+    Require(thresholdText() && *thresholdText() == 14647.0,
+        "historical mesh auto-switches the threshold");
+    Require(startThreshold() && *startThreshold() == 14647.0,
+        "historical mesh auto-switches the Start draft");
+    panel->RefreshGrayStatistics();
+    Require(markerValue() && *markerValue() == 14647.0,
+        "historical mesh auto-switches the histogram marker");
+    Require(meshRef() == GetRefText(historicalMesh),
+        "historical mesh selection survives DraftChanged reload");
+    // 外部/非正式网格：回退输入灰度中值。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(externalMesh)),
+        "wall mesh accepts the external mesh without the test helper");
+    Require(thresholdText() && *thresholdText() == midpoint,
+        "external mesh falls back to the scalar midpoint");
+    Require(startThreshold() && *startThreshold() == midpoint,
+        "external mesh writes the midpoint into Start");
+    // 切回历史表面：自动值仍继续跟随。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
+        "wall mesh switches back to the historical surface");
+    Require(thresholdText() && *thresholdText() == 14647.0,
+        "automatic threshold follows the mesh again before any manual edit");
+    // 模拟一次 Start 提交 + Observe/Refresh：mesh 不回弹，阈值/草稿保持一致。
+    bool valid = false;
+    const auto startParams = page->CollectForTest(QStringLiteral("Start"), &valid);
+    Require(valid, "wall Start collection is valid after mesh switching");
+    Require(startParams.value(QStringLiteral("mesh")).toString() == GetRefText(historicalMesh),
+        "wall Start collection carries the selected historical mesh");
+    panel->SetParameters(QStringLiteral("Start"), startParams);
+    panel->Observe();
+    page->Refresh();
+    QCoreApplication::processEvents();
+    Require(meshRef() == GetRefText(historicalMesh),
+        "wall mesh survives a Start submission/Observe/Refresh cycle");
+    Require(thresholdText() && *thresholdText() == 14647.0,
+        "wall threshold survives a Start submission/Observe/Refresh cycle");
+    Require(startThreshold() && *startThreshold() == 14647.0,
+        "wall Start draft keeps the surface threshold after submission");
+
+    // 手改阈值后永久锁定，切换表面不得覆盖；提交时 Collect 仍按页面值进入 Start。
+    Require(page->SetFieldText(QStringLiteral("wall-threshold"), QStringLiteral("12345")),
+        "wall threshold accepts manual input");
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(externalMesh)),
+        "wall mesh can change after manual threshold input");
+    Require(thresholdText() && *thresholdText() == 12345.0,
+        "SetFieldText(wall-mesh) does not overwrite manual threshold input");
+    bool manualValid = false;
+    const auto manualParams = page->CollectForTest(QStringLiteral("Start"), &manualValid);
+    Require(manualValid
+            && manualParams.value(QStringLiteral("materialThreshold")).toDouble() == 12345.0,
+        "manual threshold reaches the Start collection on submission");
+    // 拖拽直方图红线同样锁定，后续切面不覆盖。
+    const auto dragMarker = panel->GetGrayStatisticsWidget()->onMarker;
+    Require(static_cast<bool>(dragMarker), "wall histogram exposes an editable threshold marker");
+    dragMarker(QStringLiteral("materialThreshold"), 13000.0);
+    Require(thresholdText() && *thresholdText() == 13000.0,
+        "dragging the marker writes the page threshold field");
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
+        "wall mesh can change after a marker drag");
+    Require(thresholdText() && *thresholdText() == 13000.0,
+        "SetFieldText(wall-mesh) does not overwrite a dragged threshold");
+    Require(startThreshold() && *startThreshold() == 13000.0,
+        "a dragged threshold stays in the Start draft");
+    Require(markerValue() && *markerValue() == 13000.0,
+        "a dragged threshold stays on the histogram marker");
+    std::cout << "PASS Batch16.WallMeshAutoThreshold" << std::endl;
+}
+
 // Item 7：历史同源正式表面阈值查表 + 直方图 materialThreshold 红线同步。
 void CheckBatch16WallHistoricalThreshold()
 {
@@ -2602,6 +2766,7 @@ void CheckBatch16HostUi()
 #if defined(MANUAL_PART)
     CheckBatch16PartLabelsCrossSource();
 #endif
+    CheckBatch16WallMeshAutoThreshold();
     CheckBatch16WallHistoricalThreshold();
     std::cout << "PASS Batch16.HostUi" << std::endl;
 }

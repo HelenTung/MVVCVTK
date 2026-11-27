@@ -2745,8 +2745,15 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     m_values.insert(field.id, value);
     if (m_spec.id == "artifact" && field.id == "artifact-axis") RefreshDataDefaults();
     // 壁厚数据源/测厚表面变化后，阈值默认值跟随新选择（用户手改/脏输入保留）。
-    if (m_spec.id == "wall" && (field.id == "wall-source" || field.id == "wall-mesh"))
+    // 与 SetFieldText 相同：先把新选择写入 Start 草稿，避免阈值自动写入触发的
+    // Reload 用旧 source/mesh 回洗本次选择。
+    if (m_spec.id == "wall" && (field.id == "wall-source" || field.id == "wall-mesh")) {
+        try {
+            m_panel->SetParameterPatch(QStringLiteral("Start"), {{field.bindPath, value}});
+        } catch (const std::exception&) {
+        }
         ApplyWallDefaultThreshold();
+    }
     if (m_spec.id == "import") {
         // 切换导入方式只改可见文案与可选路径；RAW 的参数、校验与下发链保持不变。
         if (field.id == "import-mode") UpdateImportModeUi();
@@ -9876,6 +9883,18 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
                 else widgets.text->setText(text);
                 m_values.insert(fieldId, FieldValue(field, widgets));
                 if (m_spec.id == "surface") SyncSurfaceParametersToPanel();
+                // 程序化改数据源/测厚表面与交互提交同链：先把新选择写入 Start 草稿，
+                // 再由壁厚阈值跟随。否则阈值自动写入触发的 DraftChanged/Reload 会用
+                // Start 里的旧 source/mesh 把刚选字段回洗。
+                if (m_spec.id == "wall"
+                    && (fieldId == QLatin1String("wall-source") || fieldId == QLatin1String("wall-mesh"))) {
+                    try {
+                        m_panel->SetParameterPatch(QStringLiteral("Start"),
+                            {{field.bindPath, FieldValue(field, widgets)}});
+                    } catch (const std::exception&) {
+                    }
+                    ApplyWallDefaultThreshold();
+                }
                 // 证据钩子与手工输入走同一换算：改比例/绝对值时同步另一种表示。
                 if (m_spec.id == "gap" && (fieldId == "gap-ratio" || fieldId == "gap-absolute"))
                     SyncGapThreshold(fieldId);
