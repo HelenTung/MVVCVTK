@@ -58,6 +58,7 @@ public:
 #endif
 #include <vtk_glad.h>
 #include <vtkActorCollection.h>
+#include <vtkOpenGLActor.h>
 #include <vtkPolyData.h>
 #include <vtkPointData.h>
 #include <vtkPolyDataMapper.h>
@@ -1093,6 +1094,25 @@ void TestPublicProjectionCapWorker(){
     std::cout<<"projection-shell-public: shells=2 caps_scheduled=0 query_delta="<<data->queries.load()-queriesBefore<<" image_actors=0 EndEvent reader=1 GPU completion reader=0 passed\n";
 }
 
+// 半透明 pass 探针：排在壳体之后记录真实 GL 深度状态，验证壳体的自定义深度
+// 设置不会泄漏给同一 pass 的后续 prop（帧末状态由 VTK 自身 pass 管理，不能作为判据）。
+class TranslucentDepthProbe final : public vtkOpenGLActor
+{
+public:
+    static TranslucentDepthProbe* New();
+    vtkTypeMacro(TranslucentDepthProbe, vtkOpenGLActor);
+    GLboolean depthMask = -1;
+    GLboolean depthTest = -1;
+    int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
+    int RenderTranslucentPolygonalGeometry(vtkViewport*) override
+    {
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+        depthTest = glIsEnabled(GL_DEPTH_TEST);
+        return 0;
+    }
+};
+vtkStandardNewMacro(TranslucentDepthProbe);
+
 void TestCapFeedbackFrameRetirement(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> input;input->SetDimensions(5,5,5);input->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(input->GetScalarPointer()),125,1);const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,input,scope);
     RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,2},1}});RoiRequest request;request.metadata.name="shell-frame";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"shell frame fixture failed");
@@ -1108,10 +1128,22 @@ void TestCapFeedbackFrameRetirement(){
     camera->SetClippingRange(5.75,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor),"near-clip owner ticks failed");
     Require(capCalls->load()==0,"derived ROI still scheduled the retired offscreen projection/cap worker");
     const auto pixels=[&]{return std::unique_ptr<unsigned char[]>(main->window->GetRGBACharPixelData(0,0,127,127,0));};
-    const auto glState=[&]{auto* gl=vtkOpenGLRenderWindow::SafeDownCast(main->window);gl->MakeCurrent();GLboolean mask=0;glGetBooleanv(GL_DEPTH_WRITEMASK,&mask);return std::make_pair(mask,GLboolean(glIsEnabled(GL_DEPTH_TEST)));};
-    main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"shell RGBA readback failed");const auto stateOn=glState();
-    shell->SetVisibility(0);edges->SetVisibility(0);main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto off=pixels();const auto stateOff=glState();shell->SetVisibility(1);edges->SetVisibility(1);
-    Require(bool(off) && stateOn==stateOff,"3D shell/edge draw leaked GL depth state");
+    vtkNew<TranslucentDepthProbe> depthProbe;
+    depthProbe->GetProperty()->SetOpacity(0.5);
+    main->renderer->AddActor(depthProbe.GetPointer());
+    main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"shell RGBA readback failed");
+    Require(depthProbe->depthMask!=GL_FALSE && depthProbe->depthTest!=GL_FALSE,
+        "3D shell draw leaked GL depth state");
+    // 可见性由 overlay 在渲染回调中按自身状态重算，外部直接改 actor 可见性会被恢复；
+    // 用真实展示请求（边界显示 Off）切换，测得的仍是壳/边线实际贡献的帧缓冲像素。
+    RoiEditingRequest boundaryToggle;boundaryToggle.action=RoiEditingAction::SetPresentation;boundaryToggle.roi=saved.roi->revision;
+    boundaryToggle.presentation=RoiPresentationSettings{};boundaryToggle.presentation->boundary=RoiBoundaryDisplay::Off;
+    Require(editor.SendRequest(boundaryToggle).error==RoiError::None,"shell boundary hide request failed");
+    main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto off=pixels();
+    boundaryToggle.presentation->boundary=RoiBoundaryDisplay::Default;
+    Require(editor.SendRequest(boundaryToggle).error==RoiError::None,"shell boundary restore request failed");
+    main->renderer->RemoveActor(depthProbe.GetPointer());
+    Require(bool(off),"shell hidden RGBA readback failed");
     unsigned changed=0;for(std::size_t i=0;i<128u*128u*4u;i+=4)changed+=on[i]!=off[i] || on[i+1]!=off[i+1] || on[i+2]!=off[i+2];
     Require(changed>80,"3D shell/edge actors drew no actual framebuffer pixels");
     // 相机旋转直接即时渲染：壳体指针/可见性不变，不退化方盒、不隐藏等待位图。

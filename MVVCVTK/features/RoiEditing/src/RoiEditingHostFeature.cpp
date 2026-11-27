@@ -4282,7 +4282,11 @@ bool RoiEditingHostFeature::DetachHost()
     state.ClearCommitted();
     // D-14: the attachment-scoped lease capability dies with the attachment.
     state.m_leasePort=nullptr; state.m_referenceViewId.clear();
-    state.m_data.reset(); state.m_views.reset(); state.m_state.isAttached=false;state.m_isDetaching=false; return true;
+    state.m_data.reset(); state.m_views.reset(); state.m_state.isAttached=false;state.m_isDetaching=false;
+    // 解绑后不再有该功能侧的渲染轮询：冲刷已完成的帧 fence，释放 PinFrame
+    // 持有的显示快照与输入读取租约；仍在途的帧由 fence 完成回调负责。
+    (void)RenderFrameLifetime::PollAll();
+    return true;
 }
 bool RoiEditingHostFeature::OnHostTick()
 {
