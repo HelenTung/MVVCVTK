@@ -146,7 +146,11 @@ void KeepSupportedSurfaceRoiKeys(QJsonObject& params, const QJsonObject& support
     for (const auto* key : {"method", "roiUsage", "backgroundSampleRoi",
              "materialSampleRoi", "searchDistanceMM"}) {
         const auto name = QString::fromLatin1(key);
-        if (!supported.contains(name)) params.remove(name);
+        if (supported.contains(name)) continue;
+        if (params.contains(name)) {
+            std::cout<<"SURFACE_ROI_KEY_SKIPPED key="<<key<<'\n';
+            params.remove(name);
+        }
     }
 }
 // 导入失败按用户可处理的四类归并；后端原文只作第二行补充，不作为唯一提示。
