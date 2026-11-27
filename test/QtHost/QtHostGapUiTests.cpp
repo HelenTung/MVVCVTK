@@ -2554,6 +2554,14 @@ void CheckBatch16WallMeshAutoThreshold()
         "historical mesh auto-switches the histogram marker");
     Require(meshRef() == GetRefText(historicalMesh),
         "historical mesh selection survives DraftChanged reload");
+    // SetParameterPatch 自身不通知 DraftChanged；显式触发一次工作台回填，证明
+    // 旧 Start 草稿不会把刚选网格回洗（此前 onDraftChanged 直到拖线才真正执行）。
+    panel->NotifyDraftChanged();
+    QCoreApplication::processEvents();
+    Require(meshRef() == GetRefText(historicalMesh),
+        "historical mesh survives an explicit DraftChanged reload");
+    Require(thresholdText() && *thresholdText() == 14647.0,
+        "historical threshold survives an explicit DraftChanged reload");
     // 外部/非正式网格：回退输入灰度中值。
     Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(externalMesh)),
         "wall mesh accepts the external mesh without the test helper");
@@ -2561,6 +2569,12 @@ void CheckBatch16WallMeshAutoThreshold()
         "external mesh falls back to the scalar midpoint");
     Require(startThreshold() && *startThreshold() == midpoint,
         "external mesh writes the midpoint into Start");
+    panel->NotifyDraftChanged();
+    QCoreApplication::processEvents();
+    Require(meshRef() == GetRefText(externalMesh),
+        "external mesh survives an explicit DraftChanged reload");
+    Require(thresholdText() && *thresholdText() == midpoint,
+        "external threshold survives an explicit DraftChanged reload");
     // 切回历史表面：自动值仍继续跟随。
     Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
         "wall mesh switches back to the historical surface");
@@ -2601,8 +2615,14 @@ void CheckBatch16WallMeshAutoThreshold()
     dragMarker(QStringLiteral("materialThreshold"), 13000.0);
     Require(thresholdText() && *thresholdText() == 13000.0,
         "dragging the marker writes the page threshold field");
+    panel->NotifyDraftChanged();
+    QCoreApplication::processEvents();
+    Require(meshRef() == GetRefText(externalMesh),
+        "dragging the marker keeps the selected external mesh");
     Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
         "wall mesh can change after a marker drag");
+    Require(meshRef() == GetRefText(historicalMesh),
+        "post-drag mesh switch is not reverted by DraftChanged reload");
     Require(thresholdText() && *thresholdText() == 13000.0,
         "SetFieldText(wall-mesh) does not overwrite a dragged threshold");
     Require(startThreshold() && *startThreshold() == 13000.0,

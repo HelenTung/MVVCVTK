@@ -28,10 +28,12 @@ CropHostTarget GetCropTarget()
 }
 bool GetFramesReady(ModulePanel* panel)
 {
-    const auto input = panel->GetSession()->GetImageDescriptor();
+    const auto session = panel ? panel->GetSession() : nullptr;
+    if (!session || panel->GetContext().workflow.GetIsClosing()) return false;
+    const auto input = session->GetImageDescriptor();
     if (!input) return false;
     for (const auto& id : GetAllViews().viewIds) {
-        const auto scene = panel->GetSession()->GetSceneViewState({id});
+        const auto scene = session->GetSceneViewState({id});
         if (!scene || !scene->isAvailable || !scene->presentation || scene->presentation->isInteracting
             || scene->presentation->dataRevision != input->dataRevision
             || (panel->GetContext().workflow.getRenderPending && panel->GetContext().workflow.getRenderPending(id)))
@@ -58,7 +60,8 @@ QString GetDisplayProblem(ModulePanel* panel)
 void ReleaseRoiVolumeBeforeCrop(ModulePanel* panel, std::function<void()> next)
 {
     QPointer<ModulePanel> owner(panel);
-    if (!owner) return;
+    // 退出/会话已释放时不再暂停也不再提交，避免定时器回调触碰已重置的会话。
+    if (!owner || owner->GetContext().workflow.GetIsClosing() || !owner->GetSession()) return;
     auto& workflow = owner->GetContext().workflow;
     const int paused = workflow.pauseRoiVolumeForCrop ? workflow.pauseRoiVolumeForCrop() : 0;
     if (paused <= 0) { next(); return; }
@@ -71,7 +74,10 @@ void ReleaseRoiVolumeBeforeCrop(ModulePanel* panel, std::function<void()> next)
     auto deadline = std::make_shared<QElapsedTimer>();
     deadline->start();
     QObject::connect(timer, &QTimer::timeout, owner, [owner, timer, deadline, next] {
-        if (!owner) { timer->stop(); timer->deleteLater(); return; }
+        // 关闭路径会先重置会话；回调只停表销毁，不调用 GetFramesReady，也不推进 next()。
+        const bool abandoned = !owner || owner->GetContext().workflow.GetIsClosing()
+            || !owner->GetSession();
+        if (abandoned) { timer->stop(); timer->deleteLater(); return; }
         const bool ready = GetFramesReady(owner);
         if (ready || deadline->elapsed() > 120000) {
             timer->stop();
@@ -252,7 +258,9 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         // 文档转场要替换 3D RenderEffect；先让占用同槽的 ROI 独立体渲染异步退出。
         // 释放期间保持 flow->starting，同一动作的后续点击不会并发开出第二个文档。
         const auto submit = [owner=QPointer<ModulePanel>(panel),feature,flow,id,initial,request,complete] {
-            if (!owner || flow->starting != id) return;
+            // 关闭路径可能已重置会话；此时不再向 Feature 提交文档转场。
+            if (!owner || owner->GetContext().workflow.GetIsClosing() || !owner->GetSession()
+                || flow->starting != id) return;
             const auto admission = initial
                 ? CropHostTestAccess::StartInitialDocument(*feature, request, complete)
                 : feature->SendRequest(request, complete);

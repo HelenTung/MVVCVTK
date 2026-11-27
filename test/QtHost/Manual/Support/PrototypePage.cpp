@@ -2748,9 +2748,11 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // 与 SetFieldText 相同：先把新选择写入 Start 草稿，避免阈值自动写入触发的
     // Reload 用旧 source/mesh 回洗本次选择。
     if (m_spec.id == "wall" && (field.id == "wall-source" || field.id == "wall-mesh")) {
-        try {
-            m_panel->SetParameterPatch(QStringLiteral("Start"), {{field.bindPath, value}});
-        } catch (const std::exception&) {
+        if (m_panel) {
+            try {
+                m_panel->SetParameterPatch(QStringLiteral("Start"), {{field.bindPath, value}});
+            } catch (const std::exception&) {
+            }
         }
         ApplyWallDefaultThreshold();
     }
@@ -9888,10 +9890,12 @@ bool PrototypePage::SetFieldText(const QString& fieldId, const QString& text)
                 // Start 里的旧 source/mesh 把刚选字段回洗。
                 if (m_spec.id == "wall"
                     && (fieldId == QLatin1String("wall-source") || fieldId == QLatin1String("wall-mesh"))) {
-                    try {
-                        m_panel->SetParameterPatch(QStringLiteral("Start"),
-                            {{field.bindPath, FieldValue(field, widgets)}});
-                    } catch (const std::exception&) {
+                    if (m_panel) {
+                        try {
+                            m_panel->SetParameterPatch(QStringLiteral("Start"),
+                                {{field.bindPath, FieldValue(field, widgets)}});
+                        } catch (const std::exception&) {
+                        }
                     }
                     ApplyWallDefaultThreshold();
                 }
