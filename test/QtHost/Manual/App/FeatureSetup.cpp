@@ -9,6 +9,7 @@
 #include "Host/RoiEditingHostFeature.h"
 #endif
 #include <cstdint>
+#include <algorithm>
 #include <limits>
 #include <optional>
 #if defined(MANUAL_CROP)
@@ -64,6 +65,53 @@ public:
 private:
     std::shared_ptr<WallThicknessHostFeature> m_wall;
 };
+}
+#endif
+
+#if defined(MANUAL_PART)
+DataRevisionRef ResolvePartLabels(
+    const std::shared_ptr<const PartSetSnapshot>& partSet,
+    const DataRevisionRef labelMap,
+    const std::optional<ImageDescriptor>& image,
+    const std::vector<LabelMapDescriptor>& labelMaps,
+    const std::optional<HostDataCatalog>& catalog)
+{
+    if (!partSet || partSet->isStale) return DataRevisionRef{};
+    if (!GetDataRevisionRefValid(labelMap) || !image) return DataRevisionRef{};
+    // 快照自身记录的来源必须就是当前输入；切到新体数据后旧标签图不得继续下发。
+    if (partSet->sourceRevision != image->dataRevision) return DataRevisionRef{};
+    // 标签目录描述能给出精确 source-volume 时以它为准；不一致同样是跨源。
+    for (const auto& descriptor : labelMaps) {
+        if (descriptor.dataRevision != labelMap) continue;
+        return descriptor.sourceRevision == image->dataRevision ? labelMap : DataRevisionRef{};
+    }
+    // 描述尚未投影时退回数据图的 source-volume 边（零件发布契约同时写该输入）。
+    if (catalog) {
+        for (const auto& entry : catalog->data) {
+            if (entry.revision != labelMap) continue;
+            const bool matched = std::any_of(entry.inputs.begin(), entry.inputs.end(),
+                [&image](const DataInputRef& input) {
+                    return input.role == "source-volume" && input.source == image->dataRevision;
+                });
+            return matched ? labelMap : DataRevisionRef{};
+        }
+    }
+    // 目录尚不含该标签时，上面的快照来源校验已证明同源。
+    return labelMap;
+}
+
+DataRevisionRef GetCurrentPartLabels(
+    const std::shared_ptr<PartSegmentationHostFeature>& part,
+    const std::weak_ptr<VtkAppHostSession>& session)
+{
+    if (!part) return DataRevisionRef{};
+    const auto partSet = part->GetPartSetSnapshot();
+    if (!partSet || partSet->isStale) return DataRevisionRef{};
+    const auto host = session.lock();
+    const auto image = host ? host->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!host || !image) return DataRevisionRef{};
+    return ResolvePartLabels(partSet, part->GetState().labelMap, image,
+        host->GetLabelMapDescriptors(), host->GetDataCatalog());
 }
 #endif
 
@@ -148,10 +196,7 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     }
     // 整卷编辑的时限包含表面重建和不可变标签冻结，测试宿主显式给出完整阶段预算。
     auto part = std::make_shared<PartSegmentationHostFeature>(partConfig); attach(part);
-    context.workflow.getPartLabels = [part] {
-        const auto catalog = part->GetPartSetSnapshot();
-        return catalog && !catalog->isStale ? part->GetState().labelMap : DataRevisionRef{};
-    };
+    context.workflow.getPartLabels = [part, session] { return GetCurrentPartLabels(part, session); };
     modules.push_back(CreatePartTest(context, part, parent));
 #else
     unavailable("Part");
@@ -165,7 +210,9 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         try { return surface->GetSurfaceDisplayOrdinal(GetRef(ref)); }
         catch(const std::exception&) { return std::optional<std::uint64_t>{}; }
     };
-    context.workflow.getMeasurementSurface = [surface, session]() -> std::optional<MeasurementSurface> {
+    context.workflow.getMeasurementSurface = [surface, session](
+        std::optional<DataRevisionRef> preferredMesh,
+        std::optional<DataRevisionRef> preferredSource) -> std::optional<MeasurementSurface> {
         const auto isMeasureable = [&surface](const std::shared_ptr<const SurfaceGenerationSnapshot>& snapshot) {
             return snapshot && snapshot->purpose == SurfaceTaskPurpose::Determine
                 && GetDataRevisionRefValid(snapshot->meshRevision)
@@ -177,13 +224,31 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         };
         const auto host = session.lock();
         const auto image = host ? host->GetImageDescriptor() : std::optional<ImageDescriptor>{};
-        // 活跃表面仍是当前体数据的有效正式表面时直接采用（原契约）。
+        const auto targetSource = preferredSource && GetDataRevisionRefValid(*preferredSource)
+            ? preferredSource
+            : (image ? std::optional<DataRevisionRef>(image->dataRevision) : std::nullopt);
+        // 显式选择的历史/其它网格：只在数据目录里按同源正式测量表面查表。
+        // 外部网格、非正式表面或跨源网格一律不猜（调用方回退灰度中值）。
+        if (preferredMesh && GetDataRevisionRefValid(*preferredMesh)) {
+            if (!host || !targetSource) return std::nullopt;
+            const auto catalog = host->GetDataCatalog();
+            if (!catalog) return std::nullopt;
+            for (const auto& data : catalog->data) {
+                if (data.type.name != "org.mvvcvtk.surface-determination.generation") continue;
+                const auto snapshot = surface->GetSurfaceSnapshot(data.revision);
+                if (!isMeasureable(snapshot) || snapshot->meshRevision != *preferredMesh) continue;
+                if (snapshot->sourceRevision != *targetSource) continue;
+                return describe(snapshot);
+            }
+            return std::nullopt;
+        }
+        // 活跃表面仍是目标体数据的有效正式表面时直接采用（原契约）。
         const auto active = surface->GetSurfaceSnapshot();
-        if (isMeasureable(active) && (!image || active->sourceRevision == image->dataRevision))
+        if (isMeasureable(active) && (!targetSource || active->sourceRevision == *targetSource))
             return describe(active);
         // Data.UseData 切回旧体数据后，活跃表面仍可能属于上一代数据：按目录取
         // 当前体数据的最新有效同源正式测量表面，避免壁厚页误取另一代的正式表面。
-        if (!host || !image) return std::nullopt;
+        if (!host || !targetSource) return std::nullopt;
         const auto catalog = host->GetDataCatalog();
         if (!catalog) return std::nullopt;
         std::shared_ptr<const SurfaceGenerationSnapshot> best;
@@ -191,7 +256,7 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         for (const auto& data : catalog->data) {
             if (data.type.name != "org.mvvcvtk.surface-determination.generation") continue;
             const auto snapshot = surface->GetSurfaceSnapshot(data.revision);
-            if (!isMeasureable(snapshot) || snapshot->sourceRevision != image->dataRevision) continue;
+            if (!isMeasureable(snapshot) || snapshot->sourceRevision != *targetSource) continue;
             const auto ordinal = surface->GetSurfaceDisplayOrdinal(data.revision);
             if (!best || (ordinal && (!bestOrdinal || *ordinal > *bestOrdinal))) {
                 best = snapshot;

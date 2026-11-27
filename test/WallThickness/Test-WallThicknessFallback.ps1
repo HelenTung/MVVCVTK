@@ -94,7 +94,7 @@ function Invoke-Case {
 
 function Get-Normalized {
     param([object]$Case)
-    @($Case.lines | Where-Object { $_ -notmatch '^WallProfile\b' -and $_ -notmatch '^WallCuda\b' })
+    @($Case.lines | Where-Object { $_ -notmatch '^WallProfile\b' -and $_ -notmatch '^WallCuda\b' -and $_ -notmatch '^\[WallThickness\] cpu-ready reason=' -and $_ -notmatch '^CPU/CUDA parity skipped:' })
 }
 
 $baseline = Invoke-Case -Name 'cpu-only' -WithBackend $false

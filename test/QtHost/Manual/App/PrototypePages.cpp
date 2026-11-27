@@ -1703,10 +1703,11 @@ ProtoPageSpec BuildGapSpec()
     Bind(groups, "gap-has-legend", "SetDisplay", "hasLegend", "bool");
     if (auto* field = FindField(groups, "gap-has-legend")) field->applyOnChange = true;
     Bind(groups, "gap-detection-roi", "Start", "detectionRoi", "string");
-    Bind(groups, "gap-ratio", "Start", "dataRangeRatio", "ratio");
-    Bind(groups, "gap-absolute", "Start", "absoluteIsoValue", "number");
-    Bind(groups, "gap-background", "Start", "backgroundMean", "number");
-    Bind(groups, "gap-material", "Start", "materialMean", "number");
+    // 统计现有结果同样需要当前阈值口径；只绑 Start 会让 Evaluate 丢参。
+    Bind(groups, "gap-ratio", "Start|Evaluate", "dataRangeRatio", "ratio");
+    Bind(groups, "gap-absolute", "Start|Evaluate", "absoluteIsoValue", "number");
+    Bind(groups, "gap-background", "Start|Evaluate", "backgroundMean", "number");
+    Bind(groups, "gap-material", "Start|Evaluate", "materialMean", "number");
     // 结果目录、目录对象数、上下页均由宿主按正式结果目录接口填充/驱动。
     if (auto* field = FindField(groups, "gap-result-dir")) field->bindKind = "gapResultDir";
     if (auto* field = FindField(groups, "gap-prev-page")) field->bindKind = "gapPagePrev";

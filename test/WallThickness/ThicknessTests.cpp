@@ -7,6 +7,7 @@
 #include "ThicknessData.h"
 #include "ThicknessCudaBackendLoader.h"
 #include "ThicknessCudaBackendApi.h"
+#include "ThicknessCpuPath.h"
 #include "ThicknessOverlay.h"
 #include "FeatureSupport/WorkLimit.h"
 #include "App/Services/FeatureViewService.h"
@@ -88,6 +89,7 @@ void Check(bool condition, const char *message)
         std::cerr << "FAILED: " << message << '\n';
     }
 }
+void TestCpuEngineParity();
 ThicknessAlgorithm::Work BuildSlab(double origin = 0.0, double scale = 1.0)
 {
     GridGeometry3D g;
@@ -617,6 +619,7 @@ void Algorithm()
     Check(foreign.status == ThicknessStatus::IncompleteBoundary ||
               (foreign.status == ThicknessStatus::Succeeded && validMass(foreign) < validMass(result)),
           "foreign material nodes cannot support the selected material path");
+    TestCpuEngineParity();
 }
 void Evaluation()
 {
@@ -795,6 +798,303 @@ void TestExactSurfaceVolume()
     catch (const std::exception&) {}
     Check(accepted, "B4-03: exact C volume, labels and C surface remain legal");
     if (!failures) std::cout << "PASS B4-03 exact surface source and lineage\n";
+}
+
+struct RoiLineageFixture
+{
+    std::shared_ptr<TestDataPort> data;
+    ThicknessAlgorithm::Work work;
+    ThicknessInput input;
+    DataRevisionRef source, labels, mesh, roi;
+    RoiDefinition initial, updated;
+};
+
+RoiLineageFixture BuildRoiLineageFixture()
+{
+    RoiLineageFixture fixture;
+    fixture.data = std::make_shared<TestDataPort>();
+    fixture.work = BuildSlab();
+    fixture.input = Publish(fixture.data, fixture.work);
+    fixture.source = fixture.input.source;
+    fixture.roi = {fixture.data->CreateDataEntityId(), 1};
+    const auto makeBox = [](double scale) {
+        RoiNode node;
+        node.kind = RoiNodeKind::Primitive;
+        node.primitive.shape = RoiShape::Box;
+        node.primitive.localToSource = {scale, 0, 0, 3.5,
+                                        0, scale, 0, 3.5,
+                                        0, 0, scale, 3.5,
+                                        0, 0, 0, 1};
+        return node;
+    };
+    fixture.initial.source = fixture.source;
+    fixture.initial.nodes = {makeBox(2.5)};
+    fixture.updated.source = fixture.source;
+    fixture.updated.nodes = {makeBox(2.0)};
+    DataTransaction roiTransaction;
+    roiTransaction.outputs.push_back(
+        {fixture.roi.entityId, 0, DataTypes::roiGeometry,
+         RoiEvaluator::GetInputs(fixture.initial),
+         std::make_shared<const RoiGeometryPayload>(fixture.initial), {}});
+    Check(fixture.data->SetDataCommit(std::move(roiTransaction)).status ==
+              DataCommitStatus::Succeeded,
+          "#489 publish ROI v1");
+    fixture.labels = {fixture.data->CreateDataEntityId(), 1};
+    fixture.mesh = {fixture.data->CreateDataEntityId(), 1};
+    DataTransaction derived;
+    derived.outputs = {
+        {fixture.labels.entityId, 0, DataTypes::labelMap3D,
+         {{"source-volume", fixture.source}, {"analysis-roi", fixture.roi}},
+         fixture.work.labels, {}},
+        {fixture.mesh.entityId, 0, DataTypes::surfaceMesh,
+         {{"source-volume", fixture.source}, {"analysis-roi", fixture.roi}},
+         fixture.work.mesh, {}}};
+    Check(fixture.data->SetDataCommit(std::move(derived)).status ==
+              DataCommitStatus::Succeeded,
+          "#489 publish labels/mesh derived from ROI v1");
+    fixture.work.archive.input.source = fixture.source;
+    fixture.work.archive.input.labels = fixture.labels;
+    fixture.work.archive.input.mesh = fixture.mesh;
+    return fixture;
+}
+
+bool PublishRoiGeneration(const RoiLineageFixture &fixture, const RoiDefinition &definition,
+                          DataGeneration expectedGeneration)
+{
+    DataTransaction transaction;
+    transaction.outputs.push_back(
+        {fixture.roi.entityId, expectedGeneration, DataTypes::roiGeometry,
+         RoiEvaluator::GetInputs(definition),
+         std::make_shared<const RoiGeometryPayload>(definition), {}});
+    return fixture.data->SetDataCommit(std::move(transaction)).status ==
+           DataCommitStatus::Succeeded;
+}
+
+bool PublishHead(const RoiLineageFixture &fixture, const DataRevisionRef &head, DataTypeId type,
+                 std::vector<DataInputRef> inputs, std::shared_ptr<const IDataPayload> payload)
+{
+    DataTransaction transaction;
+    transaction.outputs.push_back(
+        {head.entityId, head.generation, type, std::move(inputs), std::move(payload), {}});
+    return fixture.data->SetDataCommit(std::move(transaction)).status ==
+           DataCommitStatus::Succeeded;
+}
+
+void TestHistoricalRoiLineage()
+{
+    // #489：标签/表面按 ROI v1 冻结派生，随后 ROI 经 UpdateTarget 升到 v2。
+    // 历史 ROI 祖先不能作为实体头断言使结果陈旧；精确源/标签/表面仍严格。
+    auto fixture = BuildRoiLineageFixture();
+    std::vector<DataExpectation> expectations;
+    bool accepted = false;
+    try
+    {
+        accepted = ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(),
+                                            fixture.work.archive, expectations)
+                       .mesh != nullptr;
+    }
+    catch (const std::exception &) {}
+    Check(accepted, "#489 exact source with historical ROI ancestry is accepted");
+    Check(ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 historical ROI ancestry keeps the input lineage current");
+
+    Check(PublishRoiGeneration(fixture, fixture.updated, 1), "#489 update ROI v1 to v2");
+    expectations.clear();
+    accepted = false;
+    try
+    {
+        accepted = ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(),
+                                            fixture.work.archive, expectations)
+                       .mesh != nullptr;
+    }
+    catch (const std::exception &) {}
+    Check(accepted, "#489 ROI UpdateTarget keeps frozen labels/mesh current");
+    Check(ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 historical ROI ancestor is not asserted as an entity head");
+
+    auto explicitRoi = fixture.work.archive;
+    explicitRoi.params.evaluationRoi = DataRevisionRef{fixture.roi.entityId, 2};
+    expectations.clear();
+    accepted = false;
+    try
+    {
+        accepted = ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(),
+                                            explicitRoi, expectations)
+                       .mesh != nullptr;
+    }
+    catch (const std::exception &) {}
+    Check(accepted, "#489 explicit current evaluation ROI accepts historical ancestry");
+    Check(ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 explicit current evaluation ROI keeps the lineage current");
+
+    Check(PublishRoiGeneration(fixture, fixture.initial, 2), "#489 update ROI v2 to v3");
+    Check(!ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 superseded explicit evaluation ROI still invalidates");
+    bool stale = false;
+    try
+    {
+        (void)ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(), explicitRoi,
+                                       expectations);
+    }
+    catch (const std::invalid_argument &error)
+    {
+        stale = std::string(error.what()) == "Input lineage is stale.";
+    }
+    Check(stale, "#489 explicit evaluation ROI generation change is rejected");
+
+    const auto checkNewHead = [](RoiLineageFixture &fresh, const std::string &name,
+                                 const std::function<bool()> &publish)
+    {
+        std::vector<DataExpectation> captured;
+        bool baseline = false;
+        try
+        {
+            baseline = ThicknessData::BuildWork(*fresh.data, fresh.data->GetDataGraph(),
+                                                fresh.work.archive, captured)
+                           .mesh != nullptr;
+        }
+        catch (const std::exception &) {}
+        Check(baseline, ("#489 baseline before " + name + " generation change").c_str());
+        Check(publish(), ("#489 publish " + name + " generation 2").c_str());
+        Check(!ThicknessData::GetCurrent(fresh.data->GetDataGraph(), captured),
+              ("#489 " + name + " generation change is stale").c_str());
+        bool rejected = false;
+        try
+        {
+            (void)ThicknessData::BuildWork(*fresh.data, fresh.data->GetDataGraph(),
+                                           fresh.work.archive, captured);
+        }
+        catch (const std::invalid_argument &error)
+        {
+            rejected = std::string(error.what()) == "Input lineage is stale.";
+        }
+        Check(rejected, ("#489 BuildWork rejects after " + name + " generation change").c_str());
+    };
+    {
+        auto fresh = BuildRoiLineageFixture();
+        checkNewHead(fresh, "source", [&fresh] {
+            return PublishHead(fresh, fresh.source, DataTypes::imageGrid3D, {}, fresh.work.source);
+        });
+    }
+    {
+        auto fresh = BuildRoiLineageFixture();
+        checkNewHead(fresh, "labels", [&fresh] {
+            return PublishHead(fresh, fresh.labels, DataTypes::labelMap3D,
+                {{"source-volume", fresh.source}, {"analysis-roi", fresh.roi}},
+                fresh.work.labels);
+        });
+    }
+    {
+        auto fresh = BuildRoiLineageFixture();
+        checkNewHead(fresh, "mesh", [&fresh] {
+            return PublishHead(fresh, fresh.mesh, DataTypes::surfaceMesh,
+                {{"source-volume", fresh.source}, {"analysis-roi", fresh.roi}},
+                fresh.work.mesh);
+        });
+    }
+    if (!failures) std::cout << "PASS #489 historical ROI ancestry and stale heads\n";
+}
+
+bool SameThicknessValues(const std::vector<ThicknessCudaPath::Value> &left,
+                         const std::vector<ThicknessCudaPath::Value> &right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (std::size_t i = 0; i < left.size(); ++i)
+        if (left[i].valid != right[i].valid ||
+            std::memcmp(&left[i].thickness, &right[i].thickness, sizeof(double)) != 0)
+            return false;
+    return true;
+}
+
+void TestCpuEngineParity()
+{
+    constexpr double pi = 3.14159265358979323846;
+    auto slab = BuildSlab();
+    ThicknessCudaPath::Input input;
+    input.extent = slab.labels->GetGeometry().extent;
+    input.blocks = {1, 1, 1};
+    input.threshold = *slab.archive.params.materialThreshold;
+    input.scalarType = ThicknessCudaPath::ScalarType::UInt8;
+    input.values = slab.source->GetValues()->data();
+    input.valueBytes = slab.source->GetValues()->size();
+    ThicknessCudaPath::Params params;
+    params.spacing = slab.labels->GetGeometry().spacing;
+    params.direction = slab.labels->GetGeometry().direction;
+    params.epsilon = 1e-8;
+    params.maxDistance = slab.archive.params.maxDistance;
+    params.maxBoundaryError = slab.archive.params.maxBoundaryError;
+    params.tolerance = 1e-9;
+    params.directionCount = 9;
+    params.coneCos = std::cos(30 * pi / 180);
+    params.coneSin = std::sin(30 * pi / 180);
+    for (unsigned di = 1; di < params.directionCount; ++di)
+    {
+        const double phi = 2 * pi * (di - 1) / (params.directionCount - 1);
+        params.phiCos[di] = std::cos(phi);
+        params.phiSin[di] = std::sin(phi);
+    }
+    params.sourceLocal = true;
+    std::vector<ThicknessCudaPath::Measurement> requests;
+    const std::array<double, 4> heights{1.2, 1.4, 1.6, 1.8};
+    for (double z : heights)
+        for (double y = 1.5; y <= 6.5; y += 1)
+            for (double x = 1.5; x <= 6.5; x += 1)
+                requests.push_back({{x, y, z}});
+    auto serial = ThicknessCpuPath::Create(input, 1);
+    auto parallel = ThicknessCpuPath::Create(input, 8);
+    const auto serialValues = serial->Measure(requests, params, [] {});
+    const auto parallelValues = parallel->Measure(requests, params, [] {});
+    std::size_t valid = 0;
+    for (const auto &value : serialValues)
+        if (value.valid) ++valid;
+    Check(valid > 0, "CPU engine fixture yields valid thickness values");
+    Check(SameThicknessValues(serialValues, parallelValues),
+          "CPU single-thread and multi-thread measurements are bit-identical");
+    std::string reason;
+    std::unique_ptr<ThicknessCudaPath::Client> gpu;
+    try
+    {
+        gpu = ThicknessCudaBackendLoader::Create(input, reason, [] {});
+    }
+    catch (const std::exception &error)
+    {
+        reason = error.what();
+    }
+    if (!gpu)
+    {
+        std::cout << "CPU/CUDA parity skipped: "
+                  << (reason.empty() ? "CUDA wall backend unavailable" : reason) << '\n';
+        return;
+    }
+    std::vector<ThicknessCudaPath::Value> gpuValues;
+    try
+    {
+        gpuValues = gpu->Measure(requests, params, [] {});
+    }
+    catch (const std::exception &error)
+    {
+        std::cout << "CPU/CUDA parity skipped: " << error.what() << '\n';
+        return;
+    }
+    bool same = gpuValues.size() == serialValues.size();
+    double maxDelta = 0;
+    std::size_t compared = 0;
+    for (std::size_t i = 0; same && i < serialValues.size(); ++i)
+    {
+        if (gpuValues[i].valid != serialValues[i].valid)
+            same = false;
+        else if (serialValues[i].valid)
+        {
+            maxDelta = std::max(maxDelta,
+                std::abs(gpuValues[i].thickness - serialValues[i].thickness));
+            ++compared;
+        }
+    }
+    Check(same && maxDelta <= 1e-9, "CPU and CUDA backends agree on the test volume");
+    if (!failures)
+        std::cout << "PASS CPU/CUDA parity compared=" << compared << " maxDelta=" << maxDelta
+                  << '\n';
 }
 
 void TestCudaUploadCheckpoints()
@@ -1807,6 +2107,7 @@ int main(int argc, char **argv)
         Evaluation();
     else if (suite == "lifecycle")
     {
+        TestHistoricalRoiLineage();
         TestExactSurfaceVolume();
         Lifecycle();
     }

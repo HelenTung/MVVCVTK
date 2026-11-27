@@ -137,7 +137,8 @@ ThicknessStartRequest TestWorkflow::BuildThicknessRequest(VtkAppHostSession& ses
     const auto current = session.GetImageDescriptor();
     const auto source = selection.source ? session.GetImageDescriptor(*selection.source) : current;
     if (!source) throw std::invalid_argument("所选体数据不可用");
-    const auto surface = GetMeasurementSurface();
+    // 显式网格按 (mesh, source) 查同源正式表面；未选网格时只取所选源的当前测量表面。
+    const auto surface = GetMeasurementSurface(selection.mesh, source->dataRevision);
     ThicknessInput input;
     input.source = source->dataRevision;
     input.labels = selection.labels.value_or(getPartLabels ? getPartLabels() : DataRevisionRef{});

@@ -131,6 +131,13 @@ ThicknessAlgorithm::Work BuildWork(TrustedDataPort& port, const DataGraphSnapsho
     expectations.clear();
     for (const auto &ref : all)
     {
+        const auto data = graph.view->GetData(ref);
+        // #489：历史 roiGeometry 祖先只作为标签/表面的冻结派生依据，经 UpdateTarget
+        // 同实体升代不应使已按该历史修订派生的结果陈旧；显式评价 ROI 本身、
+        // 精确源/标签/表面及所有非 ROI 载荷仍按实体头严格校验。
+        if (data && data->type == DataTypes::roiGeometry &&
+            (!archive.params.evaluationRoi || ref != *archive.params.evaluationRoi))
+            continue;
         DataExpectation e;
         e.entityId = ref.entityId;
         e.expectedGeneration = ref.generation;

@@ -222,7 +222,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         ThicknessParams params;
         params.maxDistance = GetInputNumber(p,"maxDistance",GetInputDiagonal(*source));
         params.sampleSpacing = GetInputNumber(p,"sampleSpacing",2.0 * GetVoxelSpacing(*source));
-        const auto surface = workflow.GetMeasurementSurface();
+        const auto surface = workflow.GetMeasurementSurface(selection.mesh, source->dataRevision);
         params.materialThreshold = p["materialThreshold"].isNull()
             ? (surface && surface->source == source->dataRevision
                 && (!selection.mesh || *selection.mesh == surface->mesh) && surface->threshold
@@ -431,11 +431,14 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
             summary["source"]=GetRefText(image->dataRevision);
             auto* form = panel->GetParameterEditor("Start");
             auto& workflow = panel->GetContext().workflow;
-            const auto surface = workflow.GetMeasurementSurface();
-            const auto meshChoice = form->GetField("mesh")->GetValue();
-            bool matchedSurface = meshChoice == "surface";
-            if (!matchedSurface) try { matchedSurface = surface && GetRef(meshChoice) == surface->mesh; }
-                catch (const std::invalid_argument&) {}
+            const auto meshChoice = form->GetField("mesh")->GetValue().toString();
+            std::optional<DataRevisionRef> selectedMesh;
+            if (meshChoice != "surface" && !meshChoice.isEmpty())
+                try { selectedMesh = GetRef(meshChoice); } catch (const std::invalid_argument&) {}
+            // 显式历史/同源网格按 (mesh, source) 查正式表面；外部或跨源网格回退中值。
+            const auto surface = workflow.GetMeasurementSurface(selectedMesh, image->dataRevision);
+            const bool matchedSurface = meshChoice == "surface"
+                || (selectedMesh && surface && surface->mesh == *selectedMesh);
             const auto threshold = matchedSurface && surface && image->dataRevision == surface->source && surface->threshold
                 ? *surface->threshold : GetScalarMidpoint(*image);
             form->GetField("materialThreshold")->SetDefaultValue(threshold);

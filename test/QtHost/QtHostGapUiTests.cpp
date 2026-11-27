@@ -5,10 +5,14 @@
 #include "Host/Internal/HostSessionAccess.h"
 #include "../VtkTestDiagnostics.h"
 
+#include "App/FeatureSetup.h"
 #include "App/PrototypePages.h"
 #include "App/TestSession.h"
 #include "App/TestWorkflow.h"
 #include "Host/GapHostFeature.h"
+#if defined(MANUAL_PART)
+#include "Host/PartSegmentationHostFeature.h"
+#endif
 #include "Host/Internal/HostTimerControl.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
@@ -1973,8 +1977,477 @@ void CheckWaveR4DialogCompatibility()
               << " globalColors=" << globalColorCount << '\n';
 }
 
+// ---- Batch 16 Track B：宿主工作流/UI 回归 -------------------------------
+// 注入极简 vtkRenderWindow（Render 为空），避免 vtkWin32OpenGLRenderWindow 在
+// QT_QPA_PLATFORM=offscreen 下创建 WGL 上下文；本段可独立用
+// `QtHostGapUiTests.exe --batch16-host-ui` 离屏实跑，不进入后段 WGL 显示用例。
+class Batch16HostRenderWindow final : public vtkRenderWindow {
+public:
+    static Batch16HostRenderWindow* New() { return new Batch16HostRenderWindow; }
+    vtkTypeMacro(Batch16HostRenderWindow, vtkRenderWindow);
+    // Host 用 Start/End 事件判定一次绘制完成；不建 GL 上下文，只发事件。
+    void Render() override
+    {
+        this->InvokeEvent(vtkCommand::StartEvent);
+        this->InvokeEvent(vtkCommand::EndEvent);
+    }
+};
+
+// 无原生窗口的交互器：HostDriven 只借用它的速率/状态字段，不创建 Win32 句柄。
+class Batch16HostInteractor final : public vtkRenderWindowInteractor {
+public:
+    static Batch16HostInteractor* New() { return new Batch16HostInteractor; }
+    vtkTypeMacro(Batch16HostInteractor, vtkRenderWindowInteractor);
+    void Initialize() override
+    {
+        this->Initialized = 1;
+        this->Enabled = 1;
+    }
+};
+
+struct Batch16PageContext final {
+    TestSession runtime;
+    TestWorkflow workflow;
+    TestRecordWriter records;
+    TestContext Context() { return TestContext{runtime, workflow, records}; }
+};
+
+struct Batch16HostUiSession final {
+    std::shared_ptr<VtkAppHostSession> session;
+    TestSession runtime;
+    TestWorkflow workflow;
+    TestRecordWriter records;
+    std::string viewId = "batch16-primary";
+
+    Batch16HostUiSession()
+    {
+        HostSessionConfig config;
+        HostRenderViewConfig view;
+        view.id = viewId;
+        view.role = HostRenderViewRole::Primary3D;
+        view.window.title = viewId;
+        view.window.width = 32;
+        view.window.height = 32;
+        view.window.posX = -4000;
+        view.window.posY = -4000;
+        view.window.viewInit.viewMode = HostRenderMode::CompositeIsoSurface;
+        view.window.viewInit.hasIso = true;
+        view.window.viewInit.isoThreshold = 0.5;
+        view.inputMode = HostInputMode::HostInjected;
+        auto renderWindow = vtkSmartPointer<Batch16HostRenderWindow>::New();
+        auto interactor = vtkSmartPointer<Batch16HostInteractor>::New();
+        renderWindow->SetInteractor(interactor);
+        interactor->SetRenderWindow(renderWindow);
+        view.renderWindow = renderWindow;
+        config.renderViews.push_back(std::move(view));
+        // HostDriven：只由测试循环泵送 SendUpdates，不安装 VTK 计时器/原生窗口。
+        config.driveMode = HostDriveMode::HostDriven;
+        config.sendOwnerTask = [](std::function<void()> task) {
+            if (!task || !QCoreApplication::instance()) return false;
+            QTimer::singleShot(0, QCoreApplication::instance(),
+                [task = std::move(task)]() mutable { task(); });
+            return true;
+        };
+        session = std::make_shared<VtkAppHostSession>(std::move(config));
+        Require(session->BuildSession(), "batch16 host session builds without WGL");
+        Require(runtime.AdoptSession(session), "batch16 session is adopted");
+    }
+    ~Batch16HostUiSession()
+    {
+        if (!session) return;
+        (void)session->Stop();
+        for (int attempt = 0; attempt < 500 && !session->GetIsStopped(); ++attempt) Pump(10);
+    }
+    Batch16HostUiSession(const Batch16HostUiSession&) = delete;
+    Batch16HostUiSession& operator=(const Batch16HostUiSession&) = delete;
+
+    TestContext Context() { return TestContext{runtime, workflow, records}; }
+
+    void Pump(const int milliseconds)
+    {
+        QElapsedTimer clock;
+        clock.start();
+        do {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            if (session) {
+                // HostDriven：更新与绘制都由测试循环显式驱动；绘制窗口 Render 为空。
+                (void)session->SendUpdates();
+                (void)session->SendRender({viewId});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (clock.elapsed() < milliseconds);
+    }
+    template <class Predicate>
+    bool WaitUntil(Predicate predicate, const int timeoutMs)
+    {
+        QElapsedTimer clock;
+        clock.start();
+        do {
+            if (predicate()) return true;
+            Pump(10);
+        } while (clock.elapsed() < timeoutMs);
+        return predicate();
+    }
+    DataRevisionRef Publish(const std::string& datasetId, const std::vector<float>& voxels, const int side)
+    {
+        Require(voxels.size() == static_cast<std::size_t>(side) * side * side,
+            "batch16 voxel count matches geometry");
+        HostReloadRequest reload;
+        reload.voxels = voxels;
+        reload.geometry.dimensions = {side, side, side};
+        reload.geometry.spacing = {1.0, 1.0, 1.0};
+        reload.geometry.origin = {0.0, 0.0, 0.0};
+        reload.metadata.identity.datasetId = datasetId;
+        reload.metadata.source.kind = ImageSourceKind::Memory;
+        reload.metadata.source.uri = "memory://" + datasetId;
+        bool isDone = false;
+        bool isSucceeded = false;
+        const auto admission = session->SendRequest(std::move(reload), [&](HostResult result) {
+            isDone = true;
+            isSucceeded = result.isSucceeded && result.errorCode == HostErrorCode::None;
+        });
+        Require(admission.status == HostAdmissionStatus::Accepted, "batch16 reload is admitted");
+        Require(WaitUntil([&] { return isDone; }, 60000), "batch16 reload completes");
+        Require(isSucceeded, "batch16 reload succeeds");
+        const auto descriptor = session->GetImageDescriptor();
+        Require(descriptor.has_value(), "batch16 image descriptor is readable");
+        return descriptor->dataRevision;
+    }
+};
+
+// Item 1：s7c Part.Erase 的 pointList 必须以 [[x, y, z]] 双层数组提交。
+bool PointIs(const QJsonArray& point, const double x, const double y, const double z)
+{
+    return point.size() == 3 && point.at(0).isDouble() && point.at(0).toDouble() == x
+        && point.at(1).isDouble() && point.at(1).toDouble() == y
+        && point.at(2).isDouble() && point.at(2).toDouble() == z;
+}
+
+void CheckBatch16PartErasePointList()
+{
+    Batch16PageContext ui;
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(420, 420);
+    auto* panel = new ModulePanel(ui.Context(), "Part", &window);
+    panel->AttachAction("Erase",
+        GetJson(R"({"target":null,"radiusMM":1.0,"sourcePointsMM":null,"editRoi":"",
+            "protectionRoi":"","protectedParts":[]})"),
+        [panel](std::uint64_t id, const QJsonObject&) { panel->SetComplete(id, "Succeeded", {}); },
+        TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("part", panel, &window);
+    Require(page, "part page builds for pointList regression");
+    window.show();
+    page->show();
+    QCoreApplication::processEvents();
+    auto* tabsEdit = page->findChild<QAbstractButton*>(QStringLiteral("part-tabs-edit"));
+    auto* toolsErase = page->findChild<QAbstractButton*>(QStringLiteral("part-tools-erase"));
+    Require(tabsEdit && toolsErase, "part edit tab and erase tool exist");
+    tabsEdit->click();
+    toolsErase->click();
+    QCoreApplication::processEvents();
+    for (int axis = 0; axis < 3; ++axis) {
+        auto* edit = page->findChild<QLineEdit*>(QStringLiteral("part-brush-point-%1").arg(axis));
+        Require(edit, "part brush point axis input exists");
+        edit->setText(QString::number(10.5 + axis, 'g', 12));
+    }
+    bool isValid = false;
+    const auto params = page->CollectForTest("Erase", &isValid);
+    Require(isValid, "Part.Erase parameter collection is locally valid");
+    const auto points = params.value("sourcePointsMM").toArray();
+    Require(points.size() == 1, "Part.Erase submits exactly one outer point entry");
+    const auto point = points.at(0).toArray();
+    Require(point.size() == 3 && PointIs(point, 10.5, 11.5, 12.5),
+        "Part.Erase sourcePointsMM keeps the [[x, y, z]] nested shape");
+    std::cout << "PASS Batch16.PartErasePointList" << std::endl;
+}
+
+// Item 2a：Gap.Evaluate 必须带出阈值口径与背景/材料均值。
+void CheckBatch16GapEvaluateThresholds()
+{
+    Batch16PageContext ui;
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(420, 420);
+    auto* panel = new ModulePanel(ui.Context(), "Gap", &window);
+    const auto defaults = GetJson(R"({"isoMode":"DataRangeRatio","dataRangeRatio":0.5,
+        "absoluteIsoValue":null,"backgroundMean":null,"materialMean":null,"filter":false,
+        "minVolumeMM3":0,"parentResult":"","evaluationRoi":"","detectionRoi":"",
+        "roiPolicy":"WholeIfIntersects"})");
+    for (const auto& action : {QStringLiteral("Start"), QStringLiteral("Evaluate")})
+        panel->AttachAction(action, defaults,
+            [panel](std::uint64_t id, const QJsonObject&) { panel->SetComplete(id, "Succeeded", {}); },
+            TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("gap", panel, &window);
+    Require(page, "gap page builds for Evaluate regression");
+    window.show();
+    page->show();
+    QCoreApplication::processEvents();
+    Require(page->SetFieldText(QStringLiteral("gap-ratio"), QStringLiteral("0.5")),
+        "gap ratio input is settable");
+    Require(page->SetFieldText(QStringLiteral("gap-background"), QStringLiteral("10")),
+        "gap background input is settable");
+    Require(page->SetFieldText(QStringLiteral("gap-material"), QStringLiteral("200")),
+        "gap material input is settable");
+    bool isValid = false;
+    auto params = page->CollectForTest(QStringLiteral("Evaluate"), &isValid);
+    Require(isValid, "Gap.Evaluate parameter collection is locally valid");
+    Require(params.value(QStringLiteral("dataRangeRatio")).toDouble() == 0.5,
+        "Gap.Evaluate carries dataRangeRatio");
+    Require(params.value(QStringLiteral("backgroundMean")).toDouble() == 10.0,
+        "Gap.Evaluate carries backgroundMean");
+    Require(params.value(QStringLiteral("materialMean")).toDouble() == 200.0,
+        "Gap.Evaluate carries materialMean");
+    Require(!params.contains(QStringLiteral("absoluteIsoValue")),
+        "Gap.Evaluate submits one threshold representation");
+    // 切到绝对值口径：同一收集链带出完整绝对值而不是回退默认。
+    panel->SetParameterPatch(QStringLiteral("Start"),
+        {{QStringLiteral("isoMode"), QStringLiteral("AbsoluteValue")},
+            {QStringLiteral("absoluteIsoValue"), 123.5}});
+    page->ReloadFromPanel(true);
+    params = page->CollectForTest(QStringLiteral("Evaluate"), &isValid);
+    Require(isValid, "Gap.Evaluate absolute collection is locally valid");
+    Require(params.value(QStringLiteral("absoluteIsoValue")).toDouble() == 123.5,
+        "Gap.Evaluate carries the full absolute ISO value");
+    Require(!params.contains(QStringLiteral("dataRangeRatio")),
+        "absolute ISO mode drops the ratio representation");
+    Require(params.value(QStringLiteral("backgroundMean")).toDouble() == 10.0
+            && params.value(QStringLiteral("materialMean")).toDouble() == 200.0,
+        "Gap.Evaluate keeps background/material means in absolute mode");
+    std::cout << "PASS Batch16.GapEvaluateThresholds" << std::endl;
+}
+
+#if defined(MANUAL_PART)
+std::vector<float> Batch16PartVolume(const int side)
+{
+    std::vector<float> values(static_cast<std::size_t>(side) * side * side, 0.0f);
+    for (int z = 1; z <= 2; ++z)
+        for (int y = 1; y <= 2; ++y)
+            for (int x = 1; x <= 2; ++x)
+                values[static_cast<std::size_t>(x + side * (y + side * z))] = 1.0f;
+    for (int z = 5; z <= 6; ++z)
+        for (int y = 5; y <= 6; ++y)
+            for (int x = 5; x <= 6; ++x)
+                values[static_cast<std::size_t>(x + side * (y + side * z))] = 1.0f;
+    return values;
+}
+
+// Item 3：getPartLabels 必须拦截跨源旧标签，同时不误杀同源快照。
+void CheckBatch16PartLabelsCrossSource()
+{
+    Batch16HostUiSession rig;
+    PartSegmentationConfig config;
+    config.defaultStart.targetViews.viewIds = {rig.viewId};
+    config.defaultStart.threshold = 0.5;
+    config.defaultStart.minPartVoxels = 1;
+    auto part = std::make_shared<PartSegmentationHostFeature>(config);
+    Require(rig.runtime.AttachFeature(part), "batch16 part feature attaches");
+    (void)rig.Publish("batch16-part-a", Batch16PartVolume(8), 8);
+    const auto result = std::make_shared<std::optional<PartSegmentationResult>>();
+    PartSegmentationRequest request;
+    request.action = PartSegmentationAction::Start;
+    const auto admission = part->SendRequest(std::move(request),
+        [result](PartSegmentationResult value) { *result = std::move(value); });
+    Require(admission.status == PartAdmissionStatus::Accepted, "batch16 part Start is admitted");
+    Require(rig.WaitUntil([&] { return result->has_value(); }, 60000),
+        "batch16 part Start completes");
+    Require(result->has_value()
+            && (result->value().status == PartResultStatus::Succeeded
+                || result->value().status == PartResultStatus::SucceededWithDisplayFailure),
+        "batch16 part Start succeeds");
+    const auto snapshot = part->GetPartSetSnapshot();
+    const auto labelMap = part->GetState().labelMap;
+    const auto imageA = rig.session->GetImageDescriptor();
+    Require(snapshot && !snapshot->isStale && GetDataRevisionRefValid(labelMap) && imageA,
+        "batch16 part publishes a fresh same-source label map");
+    const std::weak_ptr<VtkAppHostSession> weakSession = rig.session;
+    Require(GetCurrentPartLabels(part, weakSession) == labelMap,
+        "getPartLabels returns the same-source label map");
+    // 换到体数据 B：快照来源 A 与当前输入 B 不同，旧标签不得下发。
+    (void)rig.Publish("batch16-part-b", Batch16PartVolume(8), 8);
+    const auto imageB = rig.session->GetImageDescriptor();
+    Require(imageB && imageB->dataRevision != imageA->dataRevision,
+        "batch16 source B becomes current");
+    Require(GetCurrentPartLabels(part, weakSession) == DataRevisionRef{},
+        "getPartLabels blocks the label map after a source switch");
+    Require(ResolvePartLabels(snapshot, labelMap, imageB,
+                rig.session->GetLabelMapDescriptors(), rig.session->GetDataCatalog())
+            == DataRevisionRef{},
+        "the saved label map is rejected against source B");
+    // 切回 A 同一快照按同源放行；真实特征在换源后保持 Stale，需重新分割，
+    // 此断言只验证判定本身不会把同源历史标签误判为跨源。
+    Require(ResolvePartLabels(snapshot, labelMap, imageA,
+                rig.session->GetLabelMapDescriptors(), rig.session->GetDataCatalog())
+            == labelMap,
+        "the same label map is accepted again for its own source");
+    auto stale = std::make_shared<PartSetSnapshot>(*snapshot);
+    stale->isStale = true;
+    Require(ResolvePartLabels(stale, labelMap, imageA, {}, std::nullopt) == DataRevisionRef{},
+        "stale part snapshots never provide labels");
+    std::cout << "PASS Batch16.PartLabelsCrossSource" << std::endl;
+}
+#endif
+
+// Item 7：历史同源正式表面阈值查表 + 直方图 materialThreshold 红线同步。
+void CheckBatch16WallHistoricalThreshold()
+{
+    Batch16HostUiSession rig;
+    std::vector<float> voxels(512, 100.0f);
+    std::fill(voxels.begin() + 256, voxels.end(), 900.0f);
+    (void)rig.Publish("batch16-wall", voxels, 8);
+    const auto image = rig.session->GetImageDescriptor();
+    Require(image.has_value(), "batch16 wall input descriptor is readable");
+    const auto dataRevision = image->dataRevision;
+    const double midpoint = GetScalarMidpoint(*image);
+    const auto activeMesh = GetRef(QStringLiteral("22222222222222222222222222222222:1"));
+    const auto historicalMesh = GetRef(QStringLiteral("33333333333333333333333333333333:1"));
+    const auto externalMesh = GetRef(QStringLiteral("44444444444444444444444444444444:1"));
+    std::optional<DataRevisionRef> lastMesh, lastSource;
+    rig.workflow.getMeasurementSurface = [&](std::optional<DataRevisionRef> mesh,
+        std::optional<DataRevisionRef> source) -> std::optional<MeasurementSurface> {
+        lastMesh = mesh;
+        lastSource = source;
+        if (source && *source != dataRevision) return std::nullopt;
+        if (!mesh) return MeasurementSurface{dataRevision, activeMesh, 20000.0};
+        if (*mesh == historicalMesh)
+            return MeasurementSurface{dataRevision, historicalMesh, 14647.0};
+        return std::nullopt;
+    };
+    rig.workflow.readGraySamples = [](DataRevisionRef, DataRevisionRef, std::size_t offset,
+        GrayPointFilter) {
+        StatisticsSamples samples;
+        samples.total = 2;
+        if (offset == 0) samples.values = {100.0, 900.0};
+        return samples;
+    };
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(520, 520);
+    auto* panel = new ModulePanel(rig.Context(), "Wall", &window);
+    panel->AttachAction("Start", GetJson(R"({"source":"current","labels":"parts",
+        "mesh":"surface","materialLabels":[],"unit":"Millimeter","maxDistance":null,
+        "sampleSpacing":null,"materialThreshold":null,"coneAngleDegrees":30,
+        "directionCount":9,"boundaryPolicy":"SourceExtentLocal","maxBoundaryError":null,
+        "evaluationRoi":""})"),
+        [panel](std::uint64_t id, const QJsonObject&) { panel->SetComplete(id, "Succeeded", {}); },
+        TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("wall", panel, &window);
+    Require(page, "wall page builds for threshold regression");
+    window.show();
+    page->show();
+    panel->show();
+    panel->GetGrayStatisticsWidget()->show();
+    QCoreApplication::processEvents();
+    // 自动默认值守卫会跳过有焦点的阈值输入；离屏窗口不抢焦点，显式清一次保证可测。
+    if (auto* thresholdEdit = page->findChild<QLineEdit*>(QStringLiteral("wall-threshold")))
+        thresholdEdit->clearFocus();
+
+    const auto thresholdText = [page]() -> std::optional<double> {
+        auto* edit = page->findChild<QLineEdit*>(QStringLiteral("wall-threshold"));
+        if (!edit) return std::nullopt;
+        bool ok = false;
+        const double value = edit->text().trimmed().toDouble(&ok);
+        return ok ? std::optional<double>(value) : std::nullopt;
+    };
+    const auto startThreshold = [panel]() -> std::optional<double> {
+        const auto value = panel->GetActionParameters(QStringLiteral("Start"))
+            .value(QStringLiteral("materialThreshold"));
+        return value.isDouble() ? std::optional<double>(value.toDouble()) : std::nullopt;
+    };
+    const auto markerValue = [panel]() -> std::optional<double> {
+        for (const auto& value : panel->GetGrayStatisticsWidget()
+                 ->GetHistogram().value(QStringLiteral("markers")).toArray()) {
+            const auto marker = value.toObject();
+            if (marker.value(QStringLiteral("key")).toString() == QLatin1String("materialThreshold")
+                && marker.value(QStringLiteral("value")).isDouble())
+                return marker.value(QStringLiteral("value")).toDouble();
+        }
+        return std::nullopt;
+    };
+
+    // 活跃正式表面：文本框、Start 草稿、直方图红线同步为 20000。
+    page->ApplyWallDefaultThreshold();
+    Require(thresholdText() && *thresholdText() == 20000.0,
+        "wall threshold follows the active formal surface");
+    Require(startThreshold() && *startThreshold() == 20000.0,
+        "wall Start draft receives the active surface threshold");
+    panel->RefreshGrayStatistics();
+    Require(markerValue() && *markerValue() == 20000.0,
+        "wall histogram material threshold marker follows the active surface");
+    // 历史同源正式表面：只调用默认值 helper 就应同步三处（含红色标线）。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
+        "wall mesh accepts the historical formal surface");
+    page->ApplyWallDefaultThreshold();
+    Require(thresholdText() && *thresholdText() == 14647.0,
+        "wall threshold looks up the historical formal surface");
+    Require(startThreshold() && *startThreshold() == 14647.0,
+        "wall Start draft follows the historical formal surface");
+    Require(markerValue() && *markerValue() == 14647.0,
+        "wall histogram marker follows the historical formal surface");
+    // 默认值查表以 (所选网格, 当前体数据) 为键，不会跨源借用别的正式表面。
+    Require(lastMesh && *lastMesh == historicalMesh && lastSource && *lastSource == dataRevision,
+        "wall threshold lookup passes the selected mesh and the exact source revision");
+    // 外部/非正式网格：回退输入灰度中值，并同步 Start 草稿与红线。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(externalMesh)),
+        "wall mesh accepts an external mesh reference");
+    page->ApplyWallDefaultThreshold();
+    Require(thresholdText() && *thresholdText() == midpoint,
+        "wall threshold falls back to the scalar midpoint for an external mesh");
+    Require(startThreshold() && *startThreshold() == midpoint,
+        "wall Start draft falls back to the scalar midpoint");
+    Require(markerValue() && *markerValue() == midpoint,
+        "wall histogram marker falls back to the scalar midpoint");
+    // 切回历史表面：自动值仍可跟随（用户尚未手改）。
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
+        "wall mesh switches back to the historical surface");
+    page->ApplyWallDefaultThreshold();
+    Require(thresholdText() && *thresholdText() == 14647.0,
+        "wall threshold returns to the historical surface value");
+    // 拖拽直方图红线：等效用户手改，之后切换表面不得覆盖。
+    panel->onDraftChanged = [page] { page->ReloadFromPanel(true); };
+    const auto dragMarker = panel->GetGrayStatisticsWidget()->onMarker;
+    Require(static_cast<bool>(dragMarker), "wall histogram exposes an editable threshold marker");
+    dragMarker(QStringLiteral("materialThreshold"), 13000.0);
+    Require(thresholdText() && *thresholdText() == 13000.0,
+        "dragging the marker writes the page threshold field");
+    Require(startThreshold() && *startThreshold() == 13000.0,
+        "dragging the marker writes the Start draft");
+    Require(markerValue() && *markerValue() == 13000.0,
+        "dragging the marker keeps the marker value");
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(historicalMesh)),
+        "wall mesh can change after a marker drag");
+    page->ApplyWallDefaultThreshold();
+    Require(thresholdText() && *thresholdText() == 13000.0,
+        "automatic default does not overwrite a dragged threshold");
+    Require(startThreshold() && *startThreshold() == 13000.0,
+        "a dragged threshold stays in the Start draft");
+    Require(markerValue() && *markerValue() == 13000.0,
+        "a dragged threshold stays on the histogram marker");
+    // 手改文本框同样优先。
+    Require(page->SetFieldText(QStringLiteral("wall-threshold"), QStringLiteral("12345")),
+        "wall threshold accepts manual input");
+    Require(page->SetFieldText(QStringLiteral("wall-mesh"), GetRefText(externalMesh)),
+        "wall mesh can change after manual input");
+    page->ApplyWallDefaultThreshold();
+    Require(thresholdText() && *thresholdText() == 12345.0,
+        "automatic default does not overwrite manual threshold input");
+    std::cout << "PASS Batch16.WallHistoricalThreshold" << std::endl;
+}
+
+void CheckBatch16HostUi()
+{
+    CheckBatch16PartErasePointList();
+    CheckBatch16GapEvaluateThresholds();
+#if defined(MANUAL_PART)
+    CheckBatch16PartLabelsCrossSource();
+#endif
+    CheckBatch16WallHistoricalThreshold();
+    std::cout << "PASS Batch16.HostUi" << std::endl;
+}
+
 int Run()
 {
+    CheckBatch16HostUi();
     Fixture fixture;
     CheckRoiContracts(fixture);
     CheckDynamicScroll(fixture);
@@ -2007,6 +2480,11 @@ int main(int argc, char* argv[])
         QSurfaceFormat::setDefaultFormat(format);
         QApplication app(argc, argv);
         try {
+            // 离屏可独立实跑：只创建轻量 Host 会话/页面，不进入后段 WGL 显示用例。
+            if (QCoreApplication::arguments().contains(QStringLiteral("--batch16-host-ui"))) {
+                CheckBatch16HostUi();
+                return 0;
+            }
             return Run();
         } catch (const std::exception& error) {
             // 受控回归的 Require 失败必须带出具体断言文本；否则 MSVC 下只有 abort 退出码。

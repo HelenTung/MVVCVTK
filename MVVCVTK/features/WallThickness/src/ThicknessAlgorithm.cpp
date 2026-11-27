@@ -138,7 +138,7 @@ class Kernel final
     }
     void BuildMeasureBackend() {
         const auto input=BuildInput();
-        m_cpu=ThicknessCpuPath::Create(input);
+        m_cpu=ThicknessCpuPath::Create(input,m_workerCount);
         m_gpu.reset();
         std::string gpuReason;
         if(m_allowGpu) {
@@ -651,25 +651,33 @@ class Kernel final
         std::unordered_map<std::array<int,3>,Accumulator,IndexHash> accumulators;
         std::vector<SourceMeasurement> sources;
         sources.reserve(std::min(m_sourceCapacity,std::size_t(4096U*9U)));
+        // 本批每条源的插值点与节点权重只算一次即可复用；独立于
+        // SourceMeasurement 暂存，保持显式工作预算的批次字节口径不变。
+        struct SourceCache { ThicknessPoint point; std::array<NodeWeight,8> support; };
+        std::vector<SourceCache> caches;
+        caches.reserve(std::min(m_sourceCapacity,std::size_t(4096U*9U)));
         std::size_t totalSources=0;
         // 保持原三角形/九点顺序归并，只保留当前有界批次的射线结果。
         for (std::size_t begin=0;begin<m_areas.size();begin+=4096U) {
             sources.clear();
+            caches.clear();
             const auto end=std::min(m_areas.size(),begin+4096U);
             for (std::size_t triangle=begin;triangle<end;++triangle) {
                 if (m_areas[triangle]<=0) continue;
                 for (unsigned rule=0;rule<rules.size();++rule) {
                     CheckWork(m_work);
-                    const auto support=GetNodeWeights(Interpolate(triangle,rules[rule].bary));
+                    const auto point=Interpolate(triangle,rules[rule].bary);
+                    const auto support=GetNodeWeights(point);
                     if (std::none_of(support.begin(),support.end(),[](const auto& w){return w.weight>0;})) continue;
                     if (totalSources==m_sourceCapacity)
                         throw Failure{ThicknessStatus::BudgetExceeded,"Source quadrature count limit exceeded."};
                     ++totalSources;sources.push_back({triangle,rule,{}});
+                    caches.push_back({point,support});
                 }
             }
             if (!m_measure) throw Failure{ThicknessStatus::InternalError,"Wall measurement backend is unavailable."};
             std::vector<ThicknessCudaPath::Measurement> measurements;measurements.reserve(sources.size());
-            for (const auto& source:sources) measurements.push_back({Interpolate(source.triangle,rules[source.rule].bary)});
+            for (std::size_t i=0;i<sources.size();++i) measurements.push_back({caches[i].point});
             ThicknessCudaPath::Params params;
             params.spacing=m_geometry.spacing;params.direction=m_geometry.direction;params.epsilon=m_epsilon;
             params.maxDistance=m_params.maxDistance;params.maxBoundaryError=m_params.maxBoundaryError;
@@ -698,10 +706,10 @@ class Kernel final
             if (values.size()!=sources.size()) throw Failure{ThicknessStatus::InternalError,"Invalid wall measurement output size."};
             for(std::size_t i=0;i<sources.size();++i) if(values[i].valid) sources[i].value=values[i].thickness;
             if(m_profile) m_profileData.counts[ThicknessProfile::Sources]+=sources.size();
-            for (const auto& source:sources) {
+            for (std::size_t i=0;i<sources.size();++i) {
+                const auto& source=sources[i];
                 CheckWork(m_work);const auto& rule=rules[source.rule];
-                const auto support=GetNodeWeights(Interpolate(source.triangle,rule.bary));
-                for (const auto& node:support) {
+                for (const auto& node:caches[i].support) {
                     if (node.weight<=0) continue;
                     auto found=accumulators.find(node.index);
                     if (found==accumulators.end()) {

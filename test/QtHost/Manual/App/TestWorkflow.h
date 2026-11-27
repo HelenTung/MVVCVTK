@@ -5,7 +5,10 @@
 #include "Support/BusinessStatistics.h"
 #include <functional>
 #include <optional>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 #include <QString>
 #include <QJsonObject>
 #include <vector>
@@ -22,6 +25,42 @@ struct MeasurementSurface final {
     DataRevisionRef source;
     DataRevisionRef mesh;
     std::optional<double> threshold;
+};
+// 测量表面查询入口。显式网格用于按历史同源正式表面查表；零参调用保持原契约。
+// 兼容只接管零参函数的既有自动化探针（赋一个无参 lambda 即同时屏蔽两种调用），
+// 因此用可赋值包装而非直接换成双参 std::function。
+class MeasurementSurfaceQuery final {
+public:
+    using Selector = std::function<std::optional<MeasurementSurface>(
+        std::optional<DataRevisionRef>, std::optional<DataRevisionRef>)>;
+    MeasurementSurfaceQuery() = default;
+    MeasurementSurfaceQuery(std::nullptr_t) {}
+    MeasurementSurfaceQuery(const MeasurementSurfaceQuery&) = default;
+    MeasurementSurfaceQuery(MeasurementSurfaceQuery&&) noexcept = default;
+    MeasurementSurfaceQuery& operator=(const MeasurementSurfaceQuery&) = default;
+    MeasurementSurfaceQuery& operator=(MeasurementSurfaceQuery&&) noexcept = default;
+    template <class Fn,
+        std::enable_if_t<!std::is_same_v<std::decay_t<Fn>, MeasurementSurfaceQuery>, int> = 0>
+    MeasurementSurfaceQuery& operator=(Fn&& fn)
+    {
+        if constexpr (std::is_invocable_r_v<std::optional<MeasurementSurface>, std::decay_t<Fn>&,
+            std::optional<DataRevisionRef>, std::optional<DataRevisionRef>>)
+            m_selector = std::forward<Fn>(fn);
+        else
+            m_selector = [function = std::forward<Fn>(fn)](auto, auto) mutable { return function(); };
+        return *this;
+    }
+    explicit operator bool() const { return static_cast<bool>(m_selector); }
+    std::optional<MeasurementSurface> operator()(
+        std::optional<DataRevisionRef> preferredMesh = std::nullopt,
+        std::optional<DataRevisionRef> preferredSource = std::nullopt) const
+    {
+        return m_selector
+            ? m_selector(std::move(preferredMesh), std::move(preferredSource))
+            : std::nullopt;
+    }
+private:
+    Selector m_selector;
 };
 #if defined(MANUAL_WALL)
 struct ThicknessInputSelection final {
@@ -48,8 +87,10 @@ public:
     bool GetIsClosing() const { return m_isClosing; }
     std::uint64_t GetBusyOperation() const { return m_busyId; }
     void AttachExit(QString module, std::function<bool()> exit) { m_exits.emplace_back(std::move(module), std::move(exit)); }
-    std::optional<MeasurementSurface> GetMeasurementSurface() const
-    { return getMeasurementSurface ? getMeasurementSurface() : std::nullopt; }
+    std::optional<MeasurementSurface> GetMeasurementSurface(
+        std::optional<DataRevisionRef> preferredMesh = std::nullopt,
+        std::optional<DataRevisionRef> preferredSource = std::nullopt) const
+    { return getMeasurementSurface(preferredMesh, preferredSource); }
     QJsonObject GetPublishedGraph(VtkAppHostSession& session);
     // 纯投影入口：测试可直接用合成目录验证内部辅助子产物收编，不依赖会话。
     QJsonObject BuildPublishedGraph(const HostDataCatalog& catalog);
@@ -102,7 +143,7 @@ public:
     std::function<QJsonObject(DataRevisionRef,std::size_t,std::size_t,std::optional<std::array<double,2>>)> readRecordPage;
     std::function<std::array<double,3>(DataRevisionRef,std::size_t,DataRevisionRef)> getRecordLocation;
     std::function<std::array<double,3>(DataRevisionRef,const std::array<double,3>&)> getModelWorldPosition;
-    std::function<std::optional<MeasurementSurface>()> getMeasurementSurface;
+    MeasurementSurfaceQuery getMeasurementSurface;
     std::function<std::vector<std::uint64_t>(DataRevisionRef,DataRevisionRef,DataRevisionRef)> getRoiVertices;
 private:
     bool m_isClosing = false;

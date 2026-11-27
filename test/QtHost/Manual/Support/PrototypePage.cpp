@@ -6261,7 +6261,11 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
             if (spec.bindKind == "pointList") {
                 const auto array = value.toArray();
                 if (array.size() != 3) continue;
-                PutPath(params, spec.bindPath, QJsonArray{array});
+                // QJsonArray{array} 会选中拷贝构造而把内层数组压平；显式 append 保持
+                // 契约要求的外层点列表 [[x, y, z]]。
+                QJsonArray wrapped;
+                wrapped.append(array);
+                PutPath(params, spec.bindPath, wrapped);
                 continue;
             }
             if (spec.bindKind == "seedList" || spec.bindKind == "splitSeeds") {
@@ -10257,16 +10261,18 @@ void PrototypePage::ApplyWallDefaultThreshold()
         const auto widgetRef = meshWidgets->text->property("refId").toString();
         if (!widgetRef.isEmpty()) meshRef = widgetRef;
     }
-    const auto surface = workflow.GetMeasurementSurface();
-    if (surface && surface->threshold && std::isfinite(*surface->threshold)
-        && surface->source == image->dataRevision) {
-        bool matchesSurface = meshRef.isEmpty() || meshRef == QStringLiteral("surface");
-        if (!matchesSurface) {
-            try { matchesSurface = GetRef(meshRef) == surface->mesh; }
-            catch (const std::exception&) { matchesSurface = false; }
-        }
-        if (matchesSurface) value = *surface->threshold;
+    // 显式网格（含历史正式表面）按 (mesh, 当前体数据) 查表；"surface"/空走当前有效表面。
+    const bool explicitMesh = !meshRef.isEmpty() && meshRef != QStringLiteral("surface");
+    std::optional<DataRevisionRef> meshRevision;
+    if (explicitMesh) {
+        try { meshRevision = GetRef(meshRef); }
+        catch (const std::exception&) { meshRevision.reset(); }
     }
+    const auto surface = workflow.GetMeasurementSurface(meshRevision, image->dataRevision);
+    if (surface && surface->threshold && std::isfinite(*surface->threshold)
+        && surface->source == image->dataRevision
+        && (!explicitMesh || (meshRevision && surface->mesh == *meshRevision)))
+        value = *surface->threshold;
     if (!value) {
         try { value = GetScalarMidpoint(*image); }
         catch (const std::exception&) { return; }
@@ -10279,6 +10285,20 @@ void PrototypePage::ApplyWallDefaultThreshold()
     widgets->text->setProperty("fullNumericValue", *value);
     m_values.insert(QStringLiteral("wall-threshold"), *value);
     m_wallAutoThresholdText = display;
+    // 自动默认值同时写入面板草稿和底部直方图红线：只改值，不标记用户编辑；
+    // 用户手改或拖动标线后由文本/自动记录守卫保留其值。草稿里另有无效数字时不打断页面刷新。
+    try {
+        if (m_panel->GetParameterEditor(QStringLiteral("Start"))) {
+            const auto applied = m_panel->GetActionParameters(QStringLiteral("Start"))
+                .value(QStringLiteral("materialThreshold"));
+            if (!applied.isDouble() || applied.toDouble() != *value)
+                m_panel->SetParameterPatch(QStringLiteral("Start"),
+                    {{QStringLiteral("materialThreshold"), *value}});
+        }
+    } catch (const std::exception&) {
+    }
+    if (auto* statistics = m_panel->GetGrayStatisticsWidget())
+        statistics->UpdateMarkerValue(QStringLiteral("materialThreshold"), *value);
 }
 void PrototypePage::ResetRoiCreationDefaults()
 {
