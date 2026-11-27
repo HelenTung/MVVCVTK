@@ -267,7 +267,8 @@ struct ResolvedParams final
     SurfaceRoiMode surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
     double initialIsoValue = 0.0;
     double boundaryToleranceModel = 0.0, haloModel = 0.0;
-    // LocalSurface 的搜索距离（模型单位）；0 表示紧贴 ROI。
+    // LocalSurface 的有效搜索距离（模型单位）：显式 0 表示紧贴 ROI；
+    // 请求缺省时由 ResolveParams 填为既有 4 体素 halo。
     double searchDistanceModel = 0.0;
     std::optional<SurfaceIsoEstimate> isoEstimate;
     std::optional<Point3> seedModelPoint;
@@ -859,7 +860,6 @@ SurfaceFailureReason ResolveParams(
     params.sharpCornerAngleDeg = input.sharpCornerAngleDeg;
     params.method = input.method;
     params.surfaceRoiMode = input.surfaceRoiMode;
-    params.searchDistanceModel = input.searchDistanceMm.value_or(0.0);
     params.componentSelection = input.componentSelection;
     params.seedModelPoint = input.seedModelPoint;
 
@@ -881,6 +881,11 @@ SurfaceFailureReason ResolveParams(
         const auto planes=params.roi->GetClipPlanes();
         if (planes.error==RoiError::None) params.clipPlanes=planes.planes;
     }
+    // BuildVolumeView 已把间距校验为有限正数；halo 必须先于搜索距离缺省值计算。
+    params.boundaryToleranceModel = 0.25 * *std::min_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
+    params.haloModel = 4 * *std::max_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
+    // LocalSurface 未填搜索距离时沿用既有 4 体素 halo；显式 0.0 严格紧贴 ROI。
+    params.searchDistanceModel = input.searchDistanceMm.value_or(params.haloModel);
     if (!std::isfinite(params.searchDistanceModel) || params.searchDistanceModel < 0.0) {
         message = "Surface search distance must be finite and non-negative.";
         return SurfaceFailureReason::InvalidGeometry;
@@ -911,8 +916,6 @@ SurfaceFailureReason ResolveParams(
         }
     }
 
-    params.boundaryToleranceModel = 0.25 * *std::min_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
-    params.haloModel = 4 * *std::max_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
     const auto histogram = GetSurfaceHistogramInput(volume);
     if (input.method == SurfaceDeterminationMethod::RoiMeanIso50)
     {

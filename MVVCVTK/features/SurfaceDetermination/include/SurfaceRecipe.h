@@ -184,7 +184,8 @@ struct SurfaceRecipe
     // 默认保持历史语义；仅 LocalSurface 把 analysisRoi 用作起轮廓域。
     SurfaceRoiMode surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
     // 模型单位长度（mm）；LocalSurface 下把起轮廓/局部邻域限制在
-    // analysisRoi + 该距离内。缺省空表示只按既有 halo 处理。
+    // analysisRoi + 该距离内。std::nullopt 表示沿用既有 4 体素 halo
+    // （4 * max(spacing)）；显式 0.0 表示严格紧贴 ROI 边界。
     std::optional<double> searchDistanceMm;
 };
 

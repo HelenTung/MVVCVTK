@@ -268,6 +268,23 @@ void TestLocalSurfaceExtent(Checks& checks)
     checks.Get(tight.parameterFingerprint != expanded.parameterFingerprint,
         "search distance participates in the parameter fingerprint");
 
+    // 未填 searchDistanceMM 时采用既有 4 体素 halo（spacing=1 → 4），显式 0.0 才紧贴 ROI。
+    auto defaulted = local;
+    defaulted.searchDistanceMm.reset();
+    const auto fallback = Run(source, defaulted, inputs);
+    checks.Get(fallback.status == SurfaceResultStatus::Succeeded && !fallback.points.empty(),
+        "LocalSurface without search distance uses the default search distance");
+    checks.Get(fallback.points.size() > tight.points.size(),
+        "default search distance is strictly wider than an explicit zero distance");
+    checks.Get(GetPointsInside(fallback, { 8.0, 28.0, 8.0, 28.0, 8.0, 28.0 }, 1e-9),
+        "default search distance clips at ROI plus four voxels");
+    checks.Get(!GetPointsInside(fallback, { 12.0, 24.0, 12.0, 24.0, 12.0, 24.0 }, 1e-9),
+        "default search distance extends beyond the ROI planes");
+    checks.Get(fallback.points.size() < full.points.size(),
+        "default search distance still yields a strictly local patch");
+    checks.Get(fallback.parameterFingerprint != tight.parameterFingerprint,
+        "default search distance changes the parameter fingerprint");
+
     // 缺 analysisRoi 的 LocalSurface 必须显式拒绝，不得退化为整卷。
     auto missing = local;
     missing.analysisRoi.reset();

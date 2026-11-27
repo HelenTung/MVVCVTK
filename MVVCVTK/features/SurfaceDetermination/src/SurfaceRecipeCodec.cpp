@@ -79,6 +79,7 @@ SurfaceRecipeReadResult SurfaceRecipeCodec::GetRecipe(std::string_view text) {
         && method!=unsigned(SurfaceDeterminationMethod::RoiMeanIso50)) || selection>2 ||
        !ReadValue(in,p.initialIsoValue) || !ReadArray(in,p.materialRange) || !ReadArray(in,p.seedModelPoint) ||
        !(in>>p.minimumObjectVoxels>>p.seedFraction>>p.sharpCornerAngleDeg)) return {{},"Malformed recipe."};
+    p.method=static_cast<SurfaceDeterminationMethod>(method);
     p.componentSelection=static_cast<SurfaceComponentSelection>(selection);
     // 可选的后缀只在不改变历史默认文本时出现；缺省即历史 SelectionOnly 语义。
     in>>std::ws;

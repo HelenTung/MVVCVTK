@@ -81,7 +81,10 @@ QJsonObject GetFormalParameters(const SurfaceGenerationSnapshot& snapshot)
 {
     const auto& p=snapshot.requestedParams;
     QJsonObject formal;
-    formal["source"]=(p.initialIsoValue.has_value()||p.materialRange.has_value())?QStringLiteral("manual"):QStringLiteral("auto");
+    // RoiMeanIso50 的阈值来自样本 ROI 均值，既非手动也非全卷自动估计。
+    formal["source"]=p.method==SurfaceDeterminationMethod::RoiMeanIso50
+        ?QStringLiteral("roiSamples")
+        :(p.initialIsoValue.has_value()||p.materialRange.has_value())?QStringLiteral("manual"):QStringLiteral("auto");
     formal["componentSelection"]=p.componentSelection==SurfaceComponentSelection::Largest?"Largest":p.componentSelection==SurfaceComponentSelection::Seeded?"Seeded":"All";
     formal["initialIsoValue"]=p.initialIsoValue?QJsonValue(*p.initialIsoValue):QJsonValue();
     formal["materialRange"]=p.materialRange?QJsonValue(GetValues(*p.materialRange)):QJsonValue();
@@ -1021,10 +1024,19 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                 formal["backgroundSampleRoi"]=p.backgroundSampleRoi?GetRefText(*p.backgroundSampleRoi):QString();
                 formal["materialSampleRoi"]=p.materialSampleRoi?GetRefText(*p.materialSampleRoi):QString();
                 formal["searchDistanceMM"]=p.searchDistanceMm?QJsonValue(*p.searchDistanceMm):QJsonValue();
-                summary["formalMesh"]=GetRefText(snapshot->meshRevision);summary["formalParameters"]=formal;
+                summary["formalMesh"]=GetRefText(snapshot->meshRevision);
                 summary["formalParameterFingerprint"]=QString::number(snapshot->parameterFingerprint);
             }
+            // draft 不含 source 键：必须先完成草稿判等，再加入仅供回显的 source 快照。
             summary["parametersChanged"]=current && draft!=formal;
+            if(snapshot) {
+                const auto& p=snapshot->requestedParams;
+                formal["source"]=p.method==SurfaceDeterminationMethod::RoiMeanIso50
+                    ?QStringLiteral("roiSamples")
+                    :(p.initialIsoValue.has_value()||p.materialRange.has_value())
+                        ?QStringLiteral("manual"):QStringLiteral("auto");
+                summary["formalParameters"]=formal;
+            }
         }
         catch(const std::exception&){summary["parametersChanged"]=true;}
         summary["isBusy"] = state.stage == SurfaceDeterminationStage::Preparing || state.stage == SurfaceDeterminationStage::ThresholdEstimation
