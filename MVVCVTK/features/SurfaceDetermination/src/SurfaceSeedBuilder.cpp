@@ -271,14 +271,20 @@ SurfaceSeedStatus BuildSeedMesh(
         return SurfaceSeedStatus::BudgetExceeded;
     std::vector<RoiPlane> planes;
     if (roi) {
-        auto clip = roi->GetClipPlanes();
-        if (clip.error != RoiError::None) return SurfaceSeedStatus::InvalidInput;
-        planes = std::move(clip.planes);
+        if (grid.roiClipPlanes) {
+            planes = *grid.roiClipPlanes;
+        }
+        else {
+            auto clip = roi->GetClipPlanes();
+            if (clip.error != RoiError::None) return SurfaceSeedStatus::InvalidInput;
+            planes = std::move(clip.planes);
+        }
     }
     std::array<int, 6> range = grid.extent;
     if (roi)
     {
-        const auto roiBounds = roi->GetBounds();
+        // LocalSurface 由调用方给出外扩搜索距离后的包围盒；缺省沿用 ROI 自身。
+        const auto roiBounds = grid.roiBounds ? *grid.roiBounds : roi->GetBounds();
         std::array<double, 6> bounds{DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX};
         for (unsigned i = 0; i < 8; ++i)
         {

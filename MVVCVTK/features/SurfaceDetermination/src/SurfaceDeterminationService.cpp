@@ -378,8 +378,14 @@ void SurfaceDeterminationService::WorkerLoop() noexcept
             if(complete.result.status==SurfaceResultStatus::Succeeded){
                 try {
                     const auto* image=dynamic_cast<const ImageGrid3DPayload*>(job.source->data->payload.get());
+                    // RoiMeanIso50 与 LocalSurface 必须保留有界裁剪语义，不能走
+                    // “无 ROI 整卷零裁剪”快路。
+                    const bool completeBoundary = job.params.componentSelection==SurfaceComponentSelection::All
+                        && !job.params.analysisRoi && job.params.minimumObjectVoxels<=1
+                        && job.params.method==SurfaceDeterminationMethod::GlobalAutomatic
+                        && job.params.surfaceRoiMode==SurfaceRoiMode::SelectionOnly;
                     complete.result.prepared=image?PrepareSurfaceGeometry(complete.result,image->GetGeometry().coordinateFrame,
-                        job.params.componentSelection==SurfaceComponentSelection::All && !job.params.analysisRoi && job.params.minimumObjectVoxels<=1,
+                        completeBoundary,
                         [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage,job.maxWorkingBytes,job.flushPolicy):nullptr;
                     if(!complete.result.prepared){
                         if(job.isCancelled->load())complete=BuildCancelled(job);

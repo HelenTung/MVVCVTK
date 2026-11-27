@@ -26,6 +26,9 @@ struct SurfaceDeterminationStartParams final : SurfaceRecipe
     // 省略只在接纳时解析主卷，计算不再查询当前选择。
     std::optional<DataRevisionRef> sourceVolume;
     std::optional<DataRevisionRef> analysisRoi;
+    // RoiMeanIso50 的两个样本 ROI；只来自数据图，不进入配方文本。
+    std::optional<DataRevisionRef> backgroundSampleRoi;
+    std::optional<DataRevisionRef> materialSampleRoi;
     // 显式复用已验证的完整父表面；只重新选择面片，不重新测量。
     std::optional<DataRevisionRef> parentGeneration;
     // 执行分块不降低分辨率，不影响算法结果的参数指纹。

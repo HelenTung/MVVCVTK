@@ -88,6 +88,14 @@ QJsonObject GetFormalParameters(const SurfaceGenerationSnapshot& snapshot)
     if(p.componentSelection==SurfaceComponentSelection::Seeded)formal["seedModelPoint"]=p.seedModelPoint?QJsonValue(GetValues(*p.seedModelPoint)):QJsonValue();
     formal["minimumObjectVoxels"]=QString::number(p.minimumObjectVoxels);
     formal["analysisRoi"]=p.analysisRoi?GetRefText(*p.analysisRoi):QString();
+    // 三类 ROI 语义与阈值方法：与 Track 4 宿主 UI 的五个 JSON 键逐字一致。
+    formal["method"]=p.method==SurfaceDeterminationMethod::RoiMeanIso50
+        ?QStringLiteral("RoiMeanIso50"):QStringLiteral("GlobalAutomatic");
+    formal["roiUsage"]=p.surfaceRoiMode==SurfaceRoiMode::LocalSurface
+        ?QStringLiteral("LocalSurface"):QStringLiteral("SelectionOnly");
+    formal["backgroundSampleRoi"]=p.backgroundSampleRoi?GetRefText(*p.backgroundSampleRoi):QString();
+    formal["materialSampleRoi"]=p.materialSampleRoi?GetRefText(*p.materialSampleRoi):QString();
+    formal["searchDistanceMM"]=p.searchDistanceMm?QJsonValue(*p.searchDistanceMm):QJsonValue();
     // 完整请求快照：历史重算按该代当时的父结果重建，不能混入当前草稿。
     formal["parentGeneration"]=p.parentGeneration?GetRefText(*p.parentGeneration):QString();
     return formal;
@@ -186,7 +194,7 @@ QJsonObject GetSurface(const std::shared_ptr<SurfaceDeterminationHostFeature>& f
 ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeterminationHostFeature> feature, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Surface", parent);
-    const auto parameters = GetJson(R"({"componentSelection":"All","initialIsoValue":null,"materialRange":null,"seedModelPoint":null,"analysisRoi":"","parentGeneration":"","minimumObjectVoxels":"0"})");
+    const auto parameters = GetJson(R"({"method":"GlobalAutomatic","roiUsage":"SelectionOnly","componentSelection":"All","initialIsoValue":null,"materialRange":null,"seedModelPoint":null,"analysisRoi":"","backgroundSampleRoi":"","materialSampleRoi":"","searchDistanceMM":null,"parentGeneration":"","minimumObjectVoxels":"0"})");
     auto requestedParameters=std::make_shared<QJsonObject>();
     auto formalStatistics=std::make_shared<QJsonObject>();
     auto listedSurface=std::make_shared<std::shared_ptr<const SurfaceGenerationSnapshot>>();
@@ -284,7 +292,15 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         if(!snapshot||(formal&&formal->requestId>snapshot->requestId))snapshot=formal;
         const auto input=panel->GetSession()->GetImageDescriptor();if(!snapshot||!input||snapshot->sourceRevision!=input->dataRevision)return {};
         const auto roi=snapshot->requestedParams.analysisRoi?GetRefText(*snapshot->requestedParams.analysisRoi):QString();
-        if(roi!=panel->GetActionParameters("GlobalAutomatic")["analysisRoi"].toString())return {};
+        const auto parameters=panel->GetActionParameters("GlobalAutomatic");
+        if(roi!=parameters["analysisRoi"].toString())return {};
+        // 样本 ROI 变化后不得继续展示旧估计直方图。
+        const auto background=snapshot->requestedParams.backgroundSampleRoi
+            ?GetRefText(*snapshot->requestedParams.backgroundSampleRoi):QString();
+        const auto material=snapshot->requestedParams.materialSampleRoi
+            ?GetRefText(*snapshot->requestedParams.materialSampleRoi):QString();
+        if(background!=parameters["backgroundSampleRoi"].toString()
+            ||material!=parameters["materialSampleRoi"].toString())return {};
         return snapshot;
     };
     panel->getGrayScope=[panel]{
@@ -463,6 +479,18 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             start.sourceVolume = source->dataRevision;
             if (params.contains("componentSelection")) start.componentSelection = GetEnum<SurfaceComponentSelection>(params, "componentSelection", {
                 {"Largest", SurfaceComponentSelection::Largest}, {"Seeded", SurfaceComponentSelection::Seeded}, {"All", SurfaceComponentSelection::All}});
+            if (params.contains("method") && !params["method"].isNull())
+                start.method = GetEnum<SurfaceDeterminationMethod>(params, "method", {
+                    {"GlobalAutomatic", SurfaceDeterminationMethod::GlobalAutomatic},
+                    {"RoiMeanIso50", SurfaceDeterminationMethod::RoiMeanIso50}});
+            if (params.contains("roiUsage") && !params["roiUsage"].isNull())
+                start.surfaceRoiMode = GetEnum<SurfaceRoiMode>(params, "roiUsage", {
+                    {"SelectionOnly", SurfaceRoiMode::SelectionOnly},
+                    {"LocalSurface", SurfaceRoiMode::LocalSurface}});
+            if (params.contains("searchDistanceMM") && !params["searchDistanceMM"].isNull())
+                start.searchDistanceMm = GetNumber(params, "searchDistanceMM");
+            start.backgroundSampleRoi = GetSelectedRoi(*panel->GetSession(), params["backgroundSampleRoi"], source->dataRevision);
+            start.materialSampleRoi = GetSelectedRoi(*panel->GetSession(), params["materialSampleRoi"], source->dataRevision);
             if (params.contains("materialRange") && !params["materialRange"].isNull()) start.materialRange = GetArray<double, 2>(params["materialRange"]);
             // 缺省键与显式 null 都表示“按自动估计”；只有明确给出数值才作为手动初值。
             const auto isoParam = params.value("initialIsoValue");
@@ -986,6 +1014,13 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
                 else formal.remove("seedModelPoint");
                 formal["minimumObjectVoxels"]=QString::number(p.minimumObjectVoxels);
                 formal["analysisRoi"]=p.analysisRoi?GetRefText(*p.analysisRoi):QString();
+                formal["method"]=p.method==SurfaceDeterminationMethod::RoiMeanIso50
+                    ?QStringLiteral("RoiMeanIso50"):QStringLiteral("GlobalAutomatic");
+                formal["roiUsage"]=p.surfaceRoiMode==SurfaceRoiMode::LocalSurface
+                    ?QStringLiteral("LocalSurface"):QStringLiteral("SelectionOnly");
+                formal["backgroundSampleRoi"]=p.backgroundSampleRoi?GetRefText(*p.backgroundSampleRoi):QString();
+                formal["materialSampleRoi"]=p.materialSampleRoi?GetRefText(*p.materialSampleRoi):QString();
+                formal["searchDistanceMM"]=p.searchDistanceMm?QJsonValue(*p.searchDistanceMm):QJsonValue();
                 summary["formalMesh"]=GetRefText(snapshot->meshRevision);summary["formalParameters"]=formal;
                 summary["formalParameterFingerprint"]=QString::number(snapshot->parameterFingerprint);
             }
@@ -1013,7 +1048,19 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         if(!estimate || estimate->sampleCount==0 || !input || source!=input->dataRevision)return false;
         QJsonArray counts,edges;for(auto value:estimate->histogramCounts)counts.append(static_cast<double>(value));for(auto value:estimate->histogramEdges)edges.append(value);
         const auto estimateRoi=snapshot->requestedParams.analysisRoi?GetRefText(*snapshot->requestedParams.analysisRoi):QString();
-        const auto description="来源 当前输入 · 分析范围 "+(estimateRoi.isEmpty()?QString("全部有效域"):estimateRoi)+QString(" · 最近预览/测定的原始估计 · 512 桶最近中心分桶 · 采样步长 %1/%2/%3 · 有效 %4 · 排除 %5")
+        // 样本 ROI 定阈值与局部起轮廓使用不同采样域，描述必须对应真实统计范围。
+        const auto& requested=snapshot->requestedParams;
+        QString scopeText;
+        if(requested.method==SurfaceDeterminationMethod::RoiMeanIso50){
+            const auto background=requested.backgroundSampleRoi?GetRefText(*requested.backgroundSampleRoi):QString("全部有效域");
+            const auto material=requested.materialSampleRoi?GetRefText(*requested.materialSampleRoi):QString("全部有效域");
+            scopeText="样本范围 背景 "+background+" / 材料 "+material;
+        }else if(requested.surfaceRoiMode==SurfaceRoiMode::LocalSurface){
+            scopeText="局部起轮廓 "+(estimateRoi.isEmpty()?QString("全部有效域"):estimateRoi);
+        }else{
+            scopeText="分析范围 "+(estimateRoi.isEmpty()?QString("全部有效域"):estimateRoi);
+        }
+        const auto description="来源 当前输入 · "+scopeText+QString(" · 最近预览/测定的原始估计 · 512 桶最近中心分桶 · 采样步长 %1/%2/%3 · 有效 %4 · 排除 %5")
             .arg(estimate->histogramSampleSteps[0]).arg(estimate->histogramSampleSteps[1]).arg(estimate->histogramSampleSteps[2]).arg(estimate->sampleCount).arg(estimate->excludedSampleCount);
         const auto cacheMaterial=QJsonDocument(QJsonObject{{"source",GetRefText(source)},{"roi",estimateRoi},{"sampleCount",QString::number(estimate->sampleCount)},
             {"excluded",QString::number(estimate->excludedSampleCount)},{"steps",QJsonArray{QString::number(estimate->histogramSampleSteps[0]),QString::number(estimate->histogramSampleSteps[1]),QString::number(estimate->histogramSampleSteps[2])}},

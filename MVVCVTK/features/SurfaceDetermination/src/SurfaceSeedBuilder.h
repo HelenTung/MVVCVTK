@@ -6,6 +6,7 @@
 #include "Host/RoiReadTypes.h"
 #include "Data/DataPayloads.h"
 #include <functional>
+#include <vector>
 
 struct SurfaceSeedTriangle final
 {
@@ -40,6 +41,10 @@ struct SurfaceSeedGrid final
     const void *scalarValues = nullptr;
     int scalarType = 0;
     const std::array<double, 2> *materialRange = nullptr;
+    // 可选 ROI 域覆盖：LocalSurface 传入外扩搜索距离后的平面/包围盒；
+    // 缺省空指针表示沿用 roi->GetClipPlanes()/GetBounds()（历史行为）。
+    const std::vector<RoiPlane> *roiClipPlanes = nullptr;
+    const std::array<double, 6> *roiBounds = nullptr;
     // 请求只能缩小私有配置上限；0 保留原标量扫描，用于回退和数值对照。
     std::size_t classificationCacheLimit = SIZE_MAX;
     SurfaceSeedAudit *audit = nullptr;

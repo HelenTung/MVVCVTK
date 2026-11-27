@@ -18,6 +18,7 @@ int GetSurfaceLifecycleFailCount();
 int GetSurfaceDisplayFailCount();
 
 int GetSurfaceContractFailCount();
+int GetSurfaceRoiModeFailCount();
 
 int GetSurfaceBusinessFailCount();
 

@@ -228,7 +228,8 @@ inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
     stored->mesh=MeshPayloadBuilder::Build(std::move(inputs.points),std::move(inputs.triangles),std::move(inputs.fields),frame,{{"measurement.valid",1,std::move(inputs.validity),0}},cancelled);
     if(!stored->mesh || (cancelled && cancelled()))return {};
     }
-    if(result.resolvedParams.analysisRoi){
+    // 只有 SelectionOnly 才生成选片网格；LocalSurface 的 analysisRoi 是起轮廓域。
+    if(result.hasSelection){
         const auto positions=ConvertMeshArray<double>(stored->selection,9,[](const auto& p,std::size_t c){return p.points[c/3][c%3];});
         const auto barycentric=ConvertMeshArray<double>(stored->selection,9,[](const auto& p,std::size_t c){return p.barycentric[c/3][c%3];});
         const auto parents=ConvertMeshArray<double>(stored->selection,1,[](const auto& p,std::size_t){return double(p.parentTriangle);});

@@ -25,6 +25,9 @@ struct SurfacePreparedGeometry;
 struct SurfaceAlgorithmInputs final
 {
     RoiReadSnapshot roi;
+    // RoiMeanIso50 的两个样本 ROI；其余方法必须为空。
+    RoiReadSnapshot backgroundSampleRoi;
+    RoiReadSnapshot materialSampleRoi;
     std::shared_ptr<const SurfaceGenerationSnapshot> parent;
     std::shared_ptr<const SurfacePreparedGeometry> parentStorage;
     std::shared_ptr<const SurfaceMeshPayload> parentMesh;
@@ -52,6 +55,8 @@ struct SurfaceAlgorithmResult final {
     PagedArray<SurfacePointRecord> points;
     PagedArray<std::uint32_t> triangleIndices;
     PagedArray<SurfaceSelectionPiece> selection;
+    // 只有 SelectionOnly + analysisRoi 生成选片；LocalSurface 的 ROI 是起轮廓域。
+    bool hasSelection = false;
     double selectedAreaMM2 = 0, selectionToleranceMM = 0;
     PagedArray<SurfaceObjectRecord> objects;
     std::uint64_t acceptedPointCount = 0;

@@ -10,6 +10,7 @@ add_executable(
     SurfaceDeterminationOptimizationTests.cpp
     SurfaceDeterminationBusinessTests.cpp
     SurfaceDeterminationContractTests.cpp
+    SurfaceRoiModeTests.cpp
     SurfaceDeterminationDisplayTests.cpp
     SurfaceDeterminationGeometryTests.cpp
     SurfaceDeterminationLifecycleTests.cpp

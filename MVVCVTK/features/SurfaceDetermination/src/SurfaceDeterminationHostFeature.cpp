@@ -1041,12 +1041,29 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
             inputs.roi = resolved.roi;
             if (!GetRoiCurrent(inputs.roi, params.sourcePolicy)) return admission;
         }
+        // 样本 ROI 与 analysisRoi 一样只来自数据图；任一不可用即拒绝，不回退全卷估计。
+        const auto resolveSampleRoi = [&](const std::optional<DataRevisionRef>& ref,
+                                          RoiReadSnapshot& snapshot) {
+            if (!ref) return true;
+            const auto resolved = m_data->GetRoi(graph, *ref, source->data->self);
+            if (resolved.error != RoiError::None || !resolved.roi) return false;
+            snapshot = resolved.roi;
+            return GetRoiCurrent(snapshot, params.sourcePolicy);
+        };
+        if (!resolveSampleRoi(params.backgroundSampleRoi, inputs.backgroundSampleRoi)
+            || !resolveSampleRoi(params.materialSampleRoi, inputs.materialSampleRoi)) {
+            admission.status = SurfaceAdmissionStatus::InvalidRequest;
+            return admission;
+        }
         if(params.parentGeneration){inputs.parent=m_store.GetGeneration(*params.parentGeneration);
             const auto data=m_data->GetData(graph,*params.parentGeneration);
             const auto* payload=data?dynamic_cast<const SurfaceGenerationPayload*>(data->payload.get()):nullptr;
             if(payload)inputs.parentStorage=payload->GetStorage();
             if(!inputs.parent || inputs.parent->sourceRevision!=source->data->self || inputs.parent->algorithmRevision!=surfaceAlgorithmRevision
-                || SurfaceRecipeCodec::BuildText(params)!=SurfaceRecipeCodec::BuildText(inputs.parent->requestedParams))return admission;
+                || SurfaceRecipeCodec::BuildText(params)!=SurfaceRecipeCodec::BuildText(inputs.parent->requestedParams)
+                // 样本 ROI 不在配方文本中，必须逐修订对齐才能复用父结果。
+                || inputs.parent->requestedParams.backgroundSampleRoi!=params.backgroundSampleRoi
+                || inputs.parent->requestedParams.materialSampleRoi!=params.materialSampleRoi)return admission;
             const auto parent=m_data->GetData(graph,inputs.parent->dataRevision);
             const auto mesh=m_data->GetData(graph,inputs.parent->meshRevision);
             const auto* parentPayload=parent?dynamic_cast<const SurfaceGenerationPayload*>(parent->payload.get()):nullptr;
@@ -1065,11 +1082,15 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
         try {
             std::vector<DataRevisionRef> readRefs{source->data->self};
             if(inputs.parent){readRefs.push_back(inputs.parent->dataRevision);readRefs.push_back(inputs.parent->meshRevision);}
-            if (inputs.roi) {
-                readRefs.push_back(inputs.roi->GetRevision());
-                const auto dependencies=inputs.roi->GetDependencies();
+            const auto addReadRoi = [&](const RoiReadSnapshot& roi) {
+                if (!roi) return;
+                readRefs.push_back(roi->GetRevision());
+                const auto dependencies=roi->GetDependencies();
                 readRefs.insert(readRefs.end(),dependencies.begin(),dependencies.end());
-            }
+            };
+            addReadRoi(inputs.roi);
+            addReadRoi(inputs.backgroundSampleRoi);
+            addReadRoi(inputs.materialSampleRoi);
             auto readers=FeatureInternal::StartInputReads(graph,readRefs,"surface-determination-reader");
             if (!readers) return admission;
             const auto inputReads=std::make_shared<const FeatureInternal::InputReads>(std::move(*readers));
@@ -1111,14 +1132,19 @@ SurfaceDeterminationHostFeature::Impl::SendRequest(
         requestItem->second.operation.operation = {
             std::string(featureId), m_host->GetAttachmentId(), requestId };
         requestItem->second.operation.inputs = { { "source-volume", source->data->self } };
-        if (inputs.roi) {
+        const auto addOperationRoi = [&](const char* role, const RoiReadSnapshot& roi) {
+            if (!roi) return;
             auto& operationInputs = requestItem->second.operation.inputs;
-            operationInputs.push_back({"analysis-roi", inputs.roi->GetRevision()});
+            operationInputs.push_back({role, roi->GetRevision()});
             std::size_t index = 0;
-            for (const auto& ref : inputs.roi->GetDependencies())
-                if (ref != inputs.roi->GetRevision() && ref != source->data->self)
-                    operationInputs.push_back({"analysis-roi.input-" + std::to_string(index++), ref});
-        }
+            for (const auto& ref : roi->GetDependencies())
+                if (ref != roi->GetRevision() && ref != source->data->self)
+                    operationInputs.push_back({std::string(role) + ".input-" + std::to_string(index++), ref});
+        };
+        addOperationRoi("analysis-roi", inputs.roi);
+        // 样本 ROI 进入 generationInputs 图边：结果只在其冻结样本仍可用时可重算。
+        addOperationRoi("background-sample-roi", inputs.backgroundSampleRoi);
+        addOperationRoi("material-sample-roi", inputs.materialSampleRoi);
         if(inputs.parent){requestItem->second.operation.inputs.push_back({"measurement-parent",inputs.parent->dataRevision});requestItem->second.operation.inputs.push_back({"measurement-parent.mesh",inputs.parent->meshRevision});}
         requestItem->second.operation.status = HostInternal::FeatureRunStatus::Preparing;
         requestItem->second.operation.stateRevision = 1;
@@ -1296,7 +1322,9 @@ std::size_t SurfaceDeterminationHostFeature::Impl::GetRetainedBytes() const
 bool SurfaceDeterminationHostFeature::Impl::GetRequestInputsSame(const RequestEntry &request) const
 {
     if (!GetSourceSame(request.source, request.params.sourcePolicy)
-        || !GetRoiCurrent(request.inputs.roi, request.params.sourcePolicy))
+        || !GetRoiCurrent(request.inputs.roi, request.params.sourcePolicy)
+        || !GetRoiCurrent(request.inputs.backgroundSampleRoi, request.params.sourcePolicy)
+        || !GetRoiCurrent(request.inputs.materialSampleRoi, request.params.sourcePolicy))
         return false;
     if(request.inputs.parent){const auto graph=m_data->GetDataGraph();if(!m_data->GetData(graph,request.inputs.parent->dataRevision) || !m_data->GetData(graph,request.inputs.parent->meshRevision))return false;}
     return true;
@@ -1497,6 +1525,12 @@ SurfacePointDiagnostic SurfaceDeterminationHostFeature::Impl::GetPointDiagnostic
     if (generation->resolvedParams.analysisRoi)
         inputs.roi = m_data->GetRoi(graph, *generation->resolvedParams.analysisRoi,
                                   generation->sourceRevision).roi;
+    if (generation->resolvedParams.backgroundSampleRoi)
+        inputs.backgroundSampleRoi = m_data->GetRoi(graph,
+            *generation->resolvedParams.backgroundSampleRoi, generation->sourceRevision).roi;
+    if (generation->resolvedParams.materialSampleRoi)
+        inputs.materialSampleRoi = m_data->GetRoi(graph,
+            *generation->resolvedParams.materialSampleRoi, generation->sourceRevision).roi;
     return SurfaceDeterminationAlgorithm::GetPointDiagnostic(
         m_data->GetImageGrid(graph, generation->sourceRevision), generation->resolvedParams,
         (*generation->points)[static_cast<std::size_t>(pointIndex)], inputs);
@@ -1546,7 +1580,15 @@ SurfaceRestoreState SurfaceDeterminationHostFeature::Impl::GetResultValidity(
     if (generation->resolvedParams.analysisRoi)
         inputs.roi = m_data->GetRoi(graph, *generation->resolvedParams.analysisRoi,
                                   generation->sourceRevision).roi;
-    if (generation->resolvedParams.analysisRoi && !inputs.roi)
+    if (generation->resolvedParams.backgroundSampleRoi)
+        inputs.backgroundSampleRoi = m_data->GetRoi(graph,
+            *generation->resolvedParams.backgroundSampleRoi, generation->sourceRevision).roi;
+    if (generation->resolvedParams.materialSampleRoi)
+        inputs.materialSampleRoi = m_data->GetRoi(graph,
+            *generation->resolvedParams.materialSampleRoi, generation->sourceRevision).roi;
+    if ((generation->resolvedParams.analysisRoi && !inputs.roi)
+        || (generation->resolvedParams.backgroundSampleRoi && !inputs.backgroundSampleRoi)
+        || (generation->resolvedParams.materialSampleRoi && !inputs.materialSampleRoi))
     {
         state.status = SurfaceRestoreStatus::MissingInput;
         state.message = "A recipe input is unavailable.";
@@ -3731,7 +3773,9 @@ std::shared_ptr<SurfaceGenerationSnapshot> SurfaceDeterminationHostFeature::Impl
     if (!image || image->GetGeometry().coordinateFrame.empty()) return {};
     SurfaceGenerationSnapshot generation;
     generation.inputs = request.operation.inputs;
-    if (request.inputs.roi) generation.selection=std::make_shared<const MeshReadArray<SurfaceSelectionPiece>>(result.prepared->selection);
+    // 只有 SelectionOnly 的 analysisRoi 产生选片；LocalSurface 的 ROI 是起轮廓域。
+    if (request.inputs.roi && request.params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly)
+        generation.selection=std::make_shared<const MeshReadArray<SurfaceSelectionPiece>>(result.prepared->selection);
     generation.selectedAreaMM2=result.selectedAreaMM2;generation.selectionToleranceMM=result.selectionToleranceMM;
     generation.execution = result.execution;
     generation.interfaces =

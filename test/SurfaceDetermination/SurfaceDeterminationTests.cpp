@@ -17,7 +17,8 @@ namespace {
 int GetSuiteFailCount(const std::string_view suite)
 {
     if (suite == "algorithm")
-        return GetSurfaceBusinessFailCount() + GetSurfaceAlgorithmFailCount() + GetSurfaceContractFailCount();
+        return GetSurfaceBusinessFailCount() + GetSurfaceAlgorithmFailCount()
+            + GetSurfaceContractFailCount() + GetSurfaceRoiModeFailCount();
     if (suite == "geometry") return GetSurfaceGeometryFailCount();
     if (suite == "histogram") return GetSurfaceHistogramFailCount();
     if (suite == "seed-window") return GetSurfaceSeedWindowFailCount();
@@ -29,6 +30,7 @@ int GetSuiteFailCount(const std::string_view suite)
     if (suite == "object-wakeup") return GetSurfaceObjectWakeupFailCount();
     if (suite == "all") {
         return GetSurfaceBusinessFailCount() + GetSurfaceContractFailCount() +
+               GetSurfaceRoiModeFailCount() +
                GetSurfaceAlgorithmFailCount() + GetSurfaceGeometryFailCount() +
                GetSurfaceLifecycleFailCount() + GetSurfaceDisplayFailCount() + GetSurfaceSeedWindowFailCount() +
                GetSurfaceOptimizationFailCount()+GetSurfaceHistogramFailCount() +

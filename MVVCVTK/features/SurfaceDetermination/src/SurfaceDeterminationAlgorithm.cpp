@@ -264,12 +264,19 @@ struct ResolvedParams final
     std::size_t histogramWorkingBytes = 0;
     SurfaceComponentSelection componentSelection = SurfaceComponentSelection::Largest;
     SurfaceDeterminationMethod method = SurfaceDeterminationMethod::GlobalAutomatic;
+    SurfaceRoiMode surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
     double initialIsoValue = 0.0;
     double boundaryToleranceModel = 0.0, haloModel = 0.0;
+    // LocalSurface 的搜索距离（模型单位）；0 表示紧贴 ROI。
+    double searchDistanceModel = 0.0;
     std::optional<SurfaceIsoEstimate> isoEstimate;
     std::optional<Point3> seedModelPoint;
     RoiReadSnapshot roi;
+    RoiReadSnapshot backgroundSampleRoi, materialSampleRoi;
     std::vector<RoiPlane> clipPlanes;
+    // LocalSurface 的有效裁剪面：clipPlanes 外扩 searchDistance；用于种子裁剪
+    // 与边界点判定，保证 RoiBoundary 标记与实际网格边界一致。
+    std::vector<RoiPlane> localClipPlanes;
     std::uint64_t minimumObjectVoxels = 1;
     double sharpCornerAngleDeg = 75.0;
 };
@@ -827,6 +834,18 @@ void AddFingerprint(
     }
 }
 
+SurfaceHistogramInput GetSurfaceHistogramInput(const VolumeView& volume)
+{
+    SurfaceHistogramInput input{volume.geometry.dimensions, volume.scalars.values,
+        volume.scalars.read, volume.validity, true};
+    input.extentMinimum = {volume.geometry.extent[0], volume.geometry.extent[2],
+        volume.geometry.extent[4]};
+    input.origin = volume.geometry.origin;
+    input.indexToModel = volume.geometry.indexToModel;
+    input.modelToIndex = volume.geometry.modelToIndex;
+    return input;
+}
+
 SurfaceFailureReason ResolveParams(
     const VolumeView& volume,
     const SurfaceDeterminationStartParams& input,
@@ -839,6 +858,8 @@ SurfaceFailureReason ResolveParams(
         return SurfaceFailureReason::InvalidGeometry;
     params.sharpCornerAngleDeg = input.sharpCornerAngleDeg;
     params.method = input.method;
+    params.surfaceRoiMode = input.surfaceRoiMode;
+    params.searchDistanceModel = input.searchDistanceMm.value_or(0.0);
     params.componentSelection = input.componentSelection;
     params.seedModelPoint = input.seedModelPoint;
 
@@ -860,10 +881,61 @@ SurfaceFailureReason ResolveParams(
         const auto planes=params.roi->GetClipPlanes();
         if (planes.error==RoiError::None) params.clipPlanes=planes.planes;
     }
+    if (!std::isfinite(params.searchDistanceModel) || params.searchDistanceModel < 0.0) {
+        message = "Surface search distance must be finite and non-negative.";
+        return SurfaceFailureReason::InvalidGeometry;
+    }
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface) {
+        // 局部起轮廓不允许无 ROI 整卷回退；裁剪域必须是可精确求交的凸平面区域。
+        if (!params.roi) {
+            message = "Local surface measurement requires an analysis ROI.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        if (params.clipPlanes.empty()) {
+            message = "Local surface measurement requires a convex ROI clip region.";
+            return SurfaceFailureReason::UnsupportedRoi;
+        }
+        params.localClipPlanes = params.clipPlanes;
+        if (params.searchDistanceModel > 0.0) {
+            for (auto& plane : params.localClipPlanes) {
+                double normal2 = 0.0;
+                for (const double value : plane.normal) normal2 += value * value;
+                if (!std::isfinite(normal2) || normal2 <= 0.0) {
+                    message = "Surface local ROI clip plane is degenerate.";
+                    return SurfaceFailureReason::InvalidRoi;
+                }
+                const double scale = params.searchDistanceModel / std::sqrt(normal2);
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    plane.origin[axis] -= plane.normal[axis] * scale;
+            }
+        }
+    }
 
     params.boundaryToleranceModel = 0.25 * *std::min_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
     params.haloModel = 4 * *std::max_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
-    if (input.method == SurfaceDeterminationMethod::GlobalAutomatic)
+    const auto histogram = GetSurfaceHistogramInput(volume);
+    if (input.method == SurfaceDeterminationMethod::RoiMeanIso50)
+    {
+        // 样本 ROI 定阈值：两个样本都必须存在且互不相同，均值必须真正分离背景/材料。
+        if (!params.backgroundSampleRoi || !params.materialSampleRoi) {
+            message = "RoiMeanIso50 requires background and material sample ROIs.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        if (params.backgroundSampleRoi->GetRevision() == params.materialSampleRoi->GetRevision()) {
+            message = "Background and material sample ROIs must be different.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        SurfaceIsoEstimate estimate;
+        SurfaceHistogramStats histogramStats;
+        const auto status = SurfaceHistogramEstimator::BuildRoiMeanEstimate(histogram,
+            *params.backgroundSampleRoi, *params.materialSampleRoi, getCancelled, estimate,
+            message, &histogramStats);
+        params.histogramWorkingBytes = histogramStats.workingBytes;
+        if (status != SurfaceFailureReason::None)
+            return status;
+        params.isoEstimate = std::move(estimate);
+    }
+    else if (input.method == SurfaceDeterminationMethod::GlobalAutomatic)
     {
         if (input.materialRange)
         {
@@ -883,11 +955,21 @@ SurfaceFailureReason ResolveParams(
                 return SurfaceFailureReason::ThresholdUnreliable;
             params.isoEstimate = estimate;
         }
+        else if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface)
+        {
+            // 局部起轮廓：同一自动阈值口径，但直方图只覆盖 analysisRoi 内有效体素。
+            auto localHistogram = histogram;
+            localHistogram.roi = params.roi.get();
+            SurfaceHistogramStats histogramStats;
+            const auto status = SurfaceHistogramEstimator::BuildRoiEstimate(
+                localHistogram, getCancelled, params.isoEstimate, message, &histogramStats);
+            params.histogramWorkingBytes = histogramStats.workingBytes;
+            if (status != SurfaceFailureReason::None)
+                return status;
+        }
         else
         {
             // ROI 是评价选区；直方图只按正式输入的原始标量及有效域统计。
-            const SurfaceHistogramInput histogram{volume.geometry.dimensions, volume.scalars.values,
-                volume.scalars.read, volume.validity, true};
             SurfaceHistogramStats histogramStats;
             const auto status = SurfaceHistogramEstimator::BuildEstimate(
                 histogram, getCancelled, params.isoEstimate, message, &histogramStats);
@@ -895,21 +977,28 @@ SurfaceFailureReason ResolveParams(
             if (status != SurfaceFailureReason::None)
                 return status;
         }
-        if (!params.isoEstimate)
-            return SurfaceFailureReason::ThresholdUnreliable;
-        auto &estimate = *params.isoEstimate;
-        params.initialIsoValue = input.initialIsoValue.value_or(
-            (1 - input.seedFraction) * estimate.backgroundValue + input.seedFraction * estimate.materialValue);
-        if (!(estimate.backgroundValue < params.initialIsoValue &&
-              params.initialIsoValue < estimate.materialValue))
-        {
-            message = "Material ISO threshold must lie strictly between the material values.";
-            return SurfaceFailureReason::ThresholdUnreliable;
-        }
-        estimate.isoValue = params.initialIsoValue;
-        return SurfaceFailureReason::None;
     }
-    return SurfaceFailureReason::InvalidGeometry;
+    else
+    {
+        return SurfaceFailureReason::InvalidGeometry;
+    }
+    if (!params.isoEstimate)
+        return SurfaceFailureReason::ThresholdUnreliable;
+    auto &estimate = *params.isoEstimate;
+    // RoiMeanIso50 的阈值恒定由样本均值按 seedFraction 生成，显式初值不覆盖；
+    // 其它方法保持既有“显式初值优先、否则按估计值”的语义。
+    params.initialIsoValue = input.method == SurfaceDeterminationMethod::RoiMeanIso50
+        ? (1 - input.seedFraction) * estimate.backgroundValue + input.seedFraction * estimate.materialValue
+        : input.initialIsoValue.value_or(
+            (1 - input.seedFraction) * estimate.backgroundValue + input.seedFraction * estimate.materialValue);
+    if (!(estimate.backgroundValue < params.initialIsoValue &&
+          params.initialIsoValue < estimate.materialValue))
+    {
+        message = "Material ISO threshold must lie strictly between the material values.";
+        return SurfaceFailureReason::ThresholdUnreliable;
+    }
+    estimate.isoValue = params.initialIsoValue;
+    return SurfaceFailureReason::None;
 }
 
 bool AddWorkingBytes(
@@ -1472,7 +1561,8 @@ bool SetMaterialPoint(const VolumeView &volume, const ResolvedParams &params, co
     auto normal = initialNormal;
     Point3 gradient{};
     double magnitude = 0;
-    // ROI 边缘不改变材料点细化或测量资格。
+    // SelectionOnly 的 ROI 边缘不改变材料点细化或测量资格；LocalSurface 的
+    // 裁剪边界在下面单独标记 RoiBoundary。
     Point3 center{};
     bool hasGradient = false;
     if (deviceSample) {
@@ -1491,6 +1581,22 @@ bool SetMaterialPoint(const VolumeView &volume, const ResolvedParams &params, co
         return false;
     }
     record.seedNormalModel = normal;
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !params.localClipPlanes.empty()) {
+        // 局部起轮廓的开放边界：点落在任一有效裁剪面 tolerance 内即属 ROI 截断边界。
+        double distance = std::numeric_limits<double>::infinity();
+        for (const auto& plane : params.localClipPlanes) {
+            double normal2 = 0.0;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                normal2 += plane.normal[axis] * plane.normal[axis];
+            if (!std::isfinite(normal2) || normal2 <= 0.0) continue;
+            double offset = 0.0;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                offset += (initialPoint[axis] - plane.origin[axis]) * plane.normal[axis];
+            distance = std::min(distance, offset / std::sqrt(normal2));
+        }
+        if (std::isfinite(distance) && distance <= params.boundaryToleranceModel)
+            record.flags |= SurfacePointFlags::RoiBoundary;
+    }
     // 原始分支的饱和节点梯度、位置和支持规则；不再保留局部剖面拟合路径。
     // 不可变输入下首次采样已给出相同 magnitude，无需重复 6 次插值。
     record.normalModel = {GetFiniteFloat(normal[0]), GetFiniteFloat(normal[1]), GetFiniteFloat(normal[2])};
@@ -1978,6 +2084,35 @@ SurfaceFailureReason SetAdditionalInputs(const VtkImageGridSnapshot &source,
         message = "Surface ROI snapshot does not match the request/source.";
         return SurfaceFailureReason::InvalidRoi;
     }
+    const auto sampleValid = [&](const std::optional<DataRevisionRef>& ref,
+                                 const RoiReadSnapshot& snapshot) {
+        if (ref.has_value() != static_cast<bool>(snapshot)) return false;
+        return !snapshot
+            || (snapshot->GetRevision() == *ref && snapshot->GetSource() == source->data->self);
+    };
+    if (!sampleValid(params.backgroundSampleRoi, inputs.backgroundSampleRoi)
+        || !sampleValid(params.materialSampleRoi, inputs.materialSampleRoi)) {
+        message = "Surface sample ROI snapshot does not match the request/source.";
+        return SurfaceFailureReason::InvalidRoi;
+    }
+    if (params.method == SurfaceDeterminationMethod::RoiMeanIso50) {
+        if (!inputs.backgroundSampleRoi || !inputs.materialSampleRoi) {
+            message = "RoiMeanIso50 requires both sample ROI snapshots.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        if (inputs.backgroundSampleRoi->GetRevision() == inputs.materialSampleRoi->GetRevision()) {
+            message = "Background and material sample ROIs must be different.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+    }
+    else if (inputs.backgroundSampleRoi || inputs.materialSampleRoi) {
+        message = "Sample ROIs are only valid for RoiMeanIso50.";
+        return SurfaceFailureReason::InvalidRoi;
+    }
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !inputs.roi) {
+        message = "Local surface measurement requires an analysis ROI.";
+        return SurfaceFailureReason::InvalidRoi;
+    }
     return SurfaceFailureReason::None;
 }
 
@@ -2036,23 +2171,29 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
     if (reason != SurfaceFailureReason::None)
         return fail(reason, result.message);
     result.requiredBytes = 64 * 1024;
-    if (!inputParams.initialIsoValue && !inputParams.materialRange)
+    if (inputParams.method == SurfaceDeterminationMethod::RoiMeanIso50
+        || (!inputParams.initialIsoValue && !inputParams.materialRange))
         result.requiredBytes = SurfaceHistogramEstimator::GetWorkingBytes();
     SendProgress(onProgress, SurfaceDeterminationStage::ThresholdEstimation, 0.05);
     ResolvedParams params;
     params.roi = inputs.roi;
+    params.backgroundSampleRoi = inputs.backgroundSampleRoi;
+    params.materialSampleRoi = inputs.materialSampleRoi;
     reason = ResolveParams(volume, inputParams, getCancelled, params, result.message);
     result.requiredBytes = std::max(result.requiredBytes, params.histogramWorkingBytes);
     if (reason != SurfaceFailureReason::None)
         return fail(reason, result.message);
     result.resolvedParams = inputParams;
-    if (inputParams.method == SurfaceDeterminationMethod::GlobalAutomatic)
+    if (inputParams.method == SurfaceDeterminationMethod::GlobalAutomatic
+        || inputParams.method == SurfaceDeterminationMethod::RoiMeanIso50)
     {
         // 估计必须先读原始灰度；此后种子、梯度和诊断统一读同一饱和节点场。
         volume.scalars.materialRange = std::array<double, 2>{params.isoEstimate->backgroundValue,
                                                             params.isoEstimate->materialValue};
         result.resolvedParams.materialRange = volume.scalars.materialRange;
     }
+    // 局部起轮廓的 ROI+搜索距离参与指纹：同一几何但不同邻域不能复用结果。
+    result.hasSelection = inputs.roi && inputParams.surfaceRoiMode == SurfaceRoiMode::SelectionOnly;
     result.resolvedParams.targetViews = {};
     auto &resolved = result.resolvedParams;
     resolved.purpose = SurfaceContract::GetPurpose(inputParams);
@@ -2075,7 +2216,31 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
             AddFingerprint(result.parameterFingerprint, byte);
         AddFingerprint(result.parameterFingerprint, params.roi->GetRevision().generation);
     }
+    const auto addSampleFingerprint = [&](const RoiReadSnapshot& sample) {
+        // 历史无样本路径不追加任何字节，既有参数指纹保持不变。
+        if (!sample) return;
+        AddFingerprint(result.parameterFingerprint, roiSchemaVersion);
+        for (const auto byte : sample->GetRevision().entityId.bytes)
+            AddFingerprint(result.parameterFingerprint, byte);
+        AddFingerprint(result.parameterFingerprint, sample->GetRevision().generation);
+    };
+    addSampleFingerprint(params.backgroundSampleRoi);
+    addSampleFingerprint(params.materialSampleRoi);
     const double halo = params.haloModel;
+    // 局部起轮廓：扫描 AABB 收紧到 ROI + 搜索距离 + 既有 halo，并把裁剪面
+    // 外扩搜索距离。SelectionOnly 完全保持历史整卷零裁剪路径。
+    const bool localSurface = params.surfaceRoiMode == SurfaceRoiMode::LocalSurface;
+    const double searchDistance = localSurface ? params.searchDistanceModel : 0.0;
+    std::vector<RoiPlane> seedClipPlanes;
+    std::array<double, 6> seedBounds{};
+    if (localSurface) {
+        seedClipPlanes = params.localClipPlanes;
+        seedBounds = params.roi->GetBounds();
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            seedBounds[axis * 2] -= searchDistance;
+            seedBounds[axis * 2 + 1] += searchDistance;
+        }
+    }
     SurfaceSeedGrid grid;
     grid.extent = volume.geometry.extent;
     grid.dimensions = volume.geometry.dimensions;
@@ -2090,6 +2255,9 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         return static_cast<const ScalarView *>(view)->GetValue(index);
     };
     grid.validity = volume.validity;
+    // 仅 LocalSurface 用膨胀后的 ROI 域；SeedBuilder 缺省仍用 ROI 自身平面/包围盒。
+    grid.roiClipPlanes = localSurface ? &seedClipPlanes : nullptr;
+    grid.roiBounds = localSurface ? &seedBounds : nullptr;
     constexpr std::size_t pairIndex = 0, pairCount = 1;
     {
         SurfaceInterfaceRecord interfaceRecord;
@@ -2111,7 +2279,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         SurfaceSeedAudit seedAudit;
         grid.audit = &seedAudit;
         const auto seedStatus = SurfaceSeedBuilder::BuildMesh(
-            grid, params.initialIsoValue, {}, halo,
+            grid, params.initialIsoValue, localSurface ? params.roi : RoiReadSnapshot{}, halo,
             inputParams.seedBlockDepth, maxWorkingBytes, getCancelled, meshPoints,
             meshTriangles, statistics, denseEdgesAvailableBytes, flushPolicy);
         result.requiredBytes =
@@ -2671,7 +2839,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         return fail(SurfaceFailureReason::Cancelled, "Surface validation was cancelled.");
     if (result.points.empty() || result.triangleIndices.empty())
         return fail(SurfaceFailureReason::NoSurface, "Surface output is empty.");
-    if (inputs.roi) {
+    if (inputs.roi && params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly) {
         // 在完整正式表面上选片，保留父三角形及重心来源，不生成封口或移动新点。
         for (std::size_t i=0;i<result.triangleIndices.size();i+=3) {
             if (GetCancelled(getCancelled)) return fail(SurfaceFailureReason::Cancelled,"ROI surface selection cancelled.");
@@ -2715,7 +2883,9 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
     const auto fail=[&](SurfaceFailureReason reason,const std::string& message){result.failureReason=reason;result.status=reason==SurfaceFailureReason::Cancelled?SurfaceResultStatus::Cancelled:SurfaceResultStatus::Failed;result.message=message;return std::move(result);};
     const auto& parent=*inputs.parent;
     if(!source || !source->data || parent.sourceRevision!=source->data->self || !parent.points || !parent.triangleIndices || !parent.objects || !parent.triangleValidity
-        || !params.parentGeneration || parent.dataRevision!=*params.parentGeneration || parent.algorithmRevision!=surfaceAlgorithmRevision)
+        || !params.parentGeneration || parent.dataRevision!=*params.parentGeneration || parent.algorithmRevision!=surfaceAlgorithmRevision
+        || parent.requestedParams.backgroundSampleRoi!=params.backgroundSampleRoi
+        || parent.requestedParams.materialSampleRoi!=params.materialSampleRoi)
         return fail(SurfaceFailureReason::InvalidGeometry,"Parent surface does not match the source/revision.");
     if(GetCancelled(getCancelled))return fail(SurfaceFailureReason::Cancelled,"Surface selection cancelled.");
     const auto inputError=SurfaceDeterminationAlgorithm::GetInputFailure(source,params,inputs);
@@ -2726,6 +2896,11 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
         return fail(SurfaceFailureReason::BudgetExceeded,"Parent surface selection count overflows.");
     result.sourceRevision=parent.sourceRevision;result.algorithmRevision=parent.algorithmRevision;result.method=parent.method;result.isoEstimate=parent.isoEstimate;
     result.resolvedParams=parent.resolvedParams;result.resolvedParams.analysisRoi=params.analysisRoi;result.resolvedParams.parentGeneration=params.parentGeneration;
+    result.resolvedParams.surfaceRoiMode=params.surfaceRoiMode;
+    result.resolvedParams.searchDistanceMm=params.searchDistanceMm;
+    result.resolvedParams.backgroundSampleRoi=params.backgroundSampleRoi;
+    result.resolvedParams.materialSampleRoi=params.materialSampleRoi;
+    result.hasSelection = inputs.roi && params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly;
     result.points=MeshPayloadBuilder::ShareFrozen(*parent.points,getCancelled);result.triangleIndices=MeshPayloadBuilder::ShareFrozen(*parent.triangleIndices,getCancelled);result.objects=MeshPayloadBuilder::ShareFrozen(*parent.objects,getCancelled);result.triangleValidity=MeshPayloadBuilder::ShareFrozen(*parent.triangleValidity,getCancelled);
     if(parent.interfaces)result.interfaces=*parent.interfaces;
     result.parameterFingerprint=parent.parameterFingerprint;
@@ -2734,7 +2909,7 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
     const auto& points=result.points;const auto& triangles=result.triangleIndices;
     std::size_t checked=0;
     for(const auto& point:points){CheckCancellation(checked,getCancelled);if(SurfaceContract::GetPointValid(point,parent.method))++result.acceptedPointCount;else ++result.rejectedPointCount;if(GetSurfaceFlag(point.flags,SurfacePointFlags::LowContrast))++result.lowContrastPointCount;}
-    if (inputs.roi) {
+    if (inputs.roi && params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly) {
         // 在完整正式表面上选片，保留父三角形及重心来源，不生成封口或移动新点。
         for (std::size_t i=0;i<triangles.size();i+=3) {
             if (GetCancelled(getCancelled)) return fail(SurfaceFailureReason::Cancelled,"ROI surface selection cancelled.");
@@ -2825,9 +3000,12 @@ SurfacePointDiagnostic SurfaceDeterminationAlgorithm::GetPointDiagnostic(
         }
         ResolvedParams params;
         params.roi = inputs.roi;
+        params.backgroundSampleRoi = inputs.backgroundSampleRoi;
+        params.materialSampleRoi = inputs.materialSampleRoi;
         if (ResolveParams(volume, resolved, {}, params, diagnostic.message) != SurfaceFailureReason::None)
             return diagnostic;
-        if (resolved.method == SurfaceDeterminationMethod::GlobalAutomatic)
+        if (resolved.method == SurfaceDeterminationMethod::GlobalAutomatic
+            || resolved.method == SurfaceDeterminationMethod::RoiMeanIso50)
             volume.scalars.materialRange = std::array<double, 2>{params.isoEstimate->backgroundValue,
                                                                 params.isoEstimate->materialValue};
         SurfacePointRecord replay;
