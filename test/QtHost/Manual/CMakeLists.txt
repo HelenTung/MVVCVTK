@@ -72,6 +72,10 @@ endforeach()
 if(TARGET MVVCVTK::RoiEditing)
     target_link_libraries(qt_feature_test_support PUBLIC MVVCVTK::RoiEditing)
     target_compile_definitions(qt_feature_test_support PUBLIC MANUAL_ROI)
+    # TestWindow.cpp 直接包含 src/Interaction/RoiHandleStyle.h，后者依赖
+    # include/Interaction/RoiEditingTheme.h；该公开头不在 roi_editing 的导出接口中。
+    target_include_directories(qt_feature_test_support PRIVATE
+        "${PROJECT_SOURCE_DIR}/MVVCVTK/features/RoiEditing/include")
 endif()
 execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     OUTPUT_VARIABLE manual_head OUTPUT_STRIP_TRAILING_WHITESPACE)

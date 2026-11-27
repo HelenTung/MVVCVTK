@@ -59,6 +59,7 @@ public:
 #include <vtk_glad.h>
 #include <vtkActorCollection.h>
 #include <vtkPolyData.h>
+#include <vtkPointData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkPolyDataConnectivityFilter.h>
 #include <vtkCompositePolyDataMapper.h>
@@ -112,37 +113,6 @@ bool IsRoiFeedbackActor(vtkActor* actor)
 bool IsRoiBoundaryActor(vtkActor* actor)
 {
     return actor && std::string(actor->GetClassName()) == "RoiBoundaryActor";
-}
-vtkActor* VisibleRoiShellActor(const std::shared_ptr<View>& view)
-{
-    vtkActor* result = nullptr;
-    auto* props = view->renderer->GetViewProps();
-    props->InitTraversal();
-    while (auto* prop = props->GetNextProp()) {
-        auto* actor = vtkActor::SafeDownCast(prop);
-        if (!IsRoiShellActor(actor) || !actor->GetVisibility() || !actor->GetMapper()) continue;
-        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
-        if (mesh && mesh->GetNumberOfPolys()) result = actor;
-    }
-    return result;
-}
-vtkPolyData* VisibleRoiShellSurface(const std::shared_ptr<View>& view)
-{
-    auto* actor = VisibleRoiShellActor(view);
-    return actor ? vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0)) : nullptr;
-}
-vtkActor* VisibleRoiDisplayEdgeActor(const std::shared_ptr<View>& view)
-{
-    vtkActor* result = nullptr;
-    auto* props = view->renderer->GetViewProps();
-    props->InitTraversal();
-    while (auto* prop = props->GetNextProp()) {
-        auto* actor = vtkActor::SafeDownCast(prop);
-        if (!IsRoiBoundaryActor(actor) || !actor->GetVisibility() || !actor->GetMapper()) continue;
-        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
-        if (mesh && mesh->GetNumberOfLines()) result = actor;
-    }
-    return result;
 }
 bool DetachEditor(RoiEditingHostFeature& editor)
 {
@@ -238,6 +208,37 @@ public:
     vtkSmartPointer<vtkRenderWindowInteractor> interactor=vtkSmartPointer<vtkRenderWindowInteractor>::New();
     std::shared_ptr<HostInternal::FeatureViewLease> lease=std::make_shared<HostInternal::FeatureViewLease>(std::this_thread::get_id());
 };
+vtkActor* VisibleRoiShellActor(const std::shared_ptr<View>& view)
+{
+    vtkActor* result = nullptr;
+    auto* props = view->renderer->GetViewProps();
+    props->InitTraversal();
+    while (auto* prop = props->GetNextProp()) {
+        auto* actor = vtkActor::SafeDownCast(prop);
+        if (!IsRoiShellActor(actor) || !actor->GetVisibility() || !actor->GetMapper()) continue;
+        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+        if (mesh && mesh->GetNumberOfPolys()) result = actor;
+    }
+    return result;
+}
+vtkPolyData* VisibleRoiShellSurface(const std::shared_ptr<View>& view)
+{
+    auto* actor = VisibleRoiShellActor(view);
+    return actor ? vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0)) : nullptr;
+}
+vtkActor* VisibleRoiDisplayEdgeActor(const std::shared_ptr<View>& view)
+{
+    vtkActor* result = nullptr;
+    auto* props = view->renderer->GetViewProps();
+    props->InitTraversal();
+    while (auto* prop = props->GetNextProp()) {
+        auto* actor = vtkActor::SafeDownCast(prop);
+        if (!IsRoiBoundaryActor(actor) || !actor->GetVisibility() || !actor->GetMapper()) continue;
+        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+        if (mesh && mesh->GetNumberOfLines()) result = actor;
+    }
+    return result;
+}
 void PumpTestViews(){
     // Render after the owner tick, never recursively from SetRenderNeeded.
     // This mock now observes the same actual-frame completion contract as Host.
