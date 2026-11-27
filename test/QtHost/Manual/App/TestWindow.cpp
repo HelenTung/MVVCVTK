@@ -22738,6 +22738,10 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
     const auto selectedGeneration=state.value("selectedGeneration").toString();
     const bool selectedIsActive=state.value("selectedIsActive").toBool();
     const auto selectedParams=state.value("selectedParameters").toObject();
+    // Track 3 的 RoiMeanIso50 快照没有手动 ISO/灰度，source 会记为 auto；
+    // 页面必须按 method 回显“样本 ROI 定阈值”，否则历史与切回当前都会误显示自动估计。
+    const auto selectedSourceValue=selectedParams.value(QStringLiteral("method")).toString()==QLatin1String("RoiMeanIso50")
+        ?QJsonValue(QStringLiteral("roiSamples")):selectedParams.value(QStringLiteral("source"));
     // 选择/回填证据：只在三元组变化时打印，避免观测周期刷屏。
     {
         const auto syncKey=selectedGeneration+QStringLiteral("|")+QString::number(selectedIsActive?1:0)
@@ -22766,7 +22770,7 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
                 const auto applyValue=[page](const char* id,const QJsonValue& value){
                     page->ApplyReadOnlyModelValue(QString::fromLatin1(id),value);
                 };
-                applyValue("surface-source",selectedParams.value("source"));
+                applyValue("surface-source",selectedSourceValue);
                 applyValue("surface-components",selectedParams.value("componentSelection"));
                 applyValue("surface-iso",selectedParams.value("initialIsoValue"));
                 const auto range=selectedParams.value("materialRange").toArray();
@@ -22801,7 +22805,7 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
         const auto activeChanged=!activeGeneration.isEmpty()&&activeGeneration!=savedActive;
         if(activeChanged&&!selectedParams.isEmpty()){
             // history 期间 active 已换新结果：不得恢复旧 active 的 modes，按当前 active 参数重取。
-            page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),selectedParams.value("source"));
+            page->ApplyReadOnlyModelValue(QStringLiteral("surface-source"),selectedSourceValue);
             page->ApplyReadOnlyModelValue(QStringLiteral("surface-components"),selectedParams.value("componentSelection"));
         } else if(activeChanged){
             // 新 active 参数缺失时从当前面板草稿取，绝不回退旧 saved 快照。

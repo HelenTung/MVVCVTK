@@ -215,7 +215,6 @@ QString GetParameterText(const QString& key)
     if(key=="roiUsage")return "ROI 作用方式";
     if(key=="backgroundSampleRoi")return "背景样本 ROI";
     if(key=="materialSampleRoi")return "材料样本 ROI";
-    if(key=="searchDistanceMM")return "局部搜索距离（毫米）";
     if(key=="description")return "说明";
     static const QHash<QString,QString> regionLabels{{"analysisRoi","分析范围"},{"processingRoi","处理范围"},
         {"protectionRoi","保护范围"},{"qualityRoi","质量统计范围"},{"editRoi","编辑范围"},
@@ -345,7 +344,7 @@ QString GetParameterHelp(const QString& key)
         {"roiUsage", "决定表面选区 ROI 的作用：仅裁切完整表面，或从选区起轮廓后做局部表面测定。"},
         {"backgroundSampleRoi", "样本阈值方式下用于估计背景灰度的 ROI；与材料样本 ROI 一起决定 ISO50 阈值。"},
         {"materialSampleRoi", "样本阈值方式下用于估计材料灰度的 ROI；与背景样本 ROI 一起决定 ISO50 阈值。"},
-        {"searchDistanceMM", "从轮廓向两侧搜索真实边界的距离（毫米）；未提供时按各业务默认值（表面测定为 4 体素）。"},
+        {"searchDistanceMM", "从轮廓向两侧扩展搜索的距离（毫米，≥0）；未提供时按各业务默认值（表面测定默认 0 紧贴 ROI）。"},
         {"iso", "未提供时，在当前体数据首次进入等值面时按灰度最小值与最大值的中值初始化一次；提供参数后保留手动阈值。"},
         {"minPartVoxels", "小于此体素数的连通域不生成零件。默认 1 保留全部非空连通域；需要噪声过滤时显式提高阈值。"},
         {"threshold", "未提供时使用当前体数据的灰度范围中值；提供后使用原始灰度单位，不随换页或观察覆盖。"},

@@ -128,11 +128,11 @@ QJsonObject SurfaceRoiSubmission(const QString& source, const QString& roiUsage,
         bool valid = false;
         if (searchDistance.isDouble()) {
             distance = searchDistance.toDouble();
-            valid = std::isfinite(distance) && distance > 0.0;
+            valid = std::isfinite(distance) && distance >= 0.0;
         } else {
-            valid = ToNumber(searchDistance.toString(), distance) && distance > 0.0;
+            valid = ToNumber(searchDistance.toString(), distance) && distance >= 0.0;
         }
-        // 未填或非法时显式 null：后端按默认 4 体素处理，不能把显示文本当数值。
+        // 0 合法（紧贴 ROI 边界）；未填或非法时显式 null，后端按 0 处理。
         patch.insert(QStringLiteral("searchDistanceMM"), valid ? QJsonValue(distance) : nullValue);
     } else {
         patch.insert(QStringLiteral("searchDistanceMM"), nullValue);
@@ -6165,13 +6165,27 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 SetStatus(QStringLiteral("请选择背景样本 ROI 与材料样本 ROI。"), true);
                 return;
             }
-            params = Collect("GlobalAutomatic", true);
-            if (m_collectInvalid) return;
+            // LocalSurface 的搜索距离原文先行校验：0 合法（紧贴 ROI 边界），
+            // 负数/非数字不能静默吞成 null，必须让用户看见可处理的错误。
             roiUsage = m_values.value(QStringLiteral("surface-roi-mode")).toString();
             if (roiUsage != QLatin1String("LocalSurface")) roiUsage = QStringLiteral("SelectionOnly");
+            QString searchDistanceText;
+            for (const auto& widgets : m_fields)
+                if (widgets.fieldId == QLatin1String("surface-search-distance") && widgets.text) {
+                    searchDistanceText = widgets.text->text().trimmed();
+                    break;
+                }
+            if (roiUsage == QLatin1String("LocalSurface") && !searchDistanceText.isEmpty()) {
+                double distance = 0.0;
+                if (!ToNumber(searchDistanceText, distance) || distance < 0.0) {
+                    SetStatus(QStringLiteral("局部搜索距离须为非负有限数值（或留空默认）。"), true);
+                    return;
+                }
+            }
+            params = Collect("GlobalAutomatic", true);
+            if (m_collectInvalid) return;
             const auto patch = SurfaceRoiSubmission(sourceKind, roiUsage,
-                backgroundSampleRoi, materialSampleRoi,
-                m_values.value(QStringLiteral("surface-search-distance")));
+                backgroundSampleRoi, materialSampleRoi, QJsonValue(searchDistanceText));
             for (auto it = patch.constBegin(); it != patch.constEnd(); ++it)
                 params.insert(it.key(), it.value());
         }
