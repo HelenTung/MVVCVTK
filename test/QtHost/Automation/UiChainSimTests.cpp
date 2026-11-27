@@ -1471,6 +1471,10 @@ struct LegSpec final {
     std::array<int, 3> dims{};
     std::array<double, 3> spacing{};
     bool expectOpenSurface = false;
+    // 壁厚搜索距离（mm）；0 表示沿用壁厚页 UI 默认（源数据跨度 span/16）。
+    // 薄壁件默认可用；pedal 的 nestedRef 内是直径 9.7–16 mm 的实心钢轴，
+    // 默认 2.26925 mm 会让法向射线在到达对侧壁前被搜索上限截断。
+    double wallMaxDistanceMm = 0.0;
 };
 
 struct LegState final {
@@ -3083,7 +3087,7 @@ int ScalarBarCount(SimRun& run)
     return count;
 }
 
-QJsonObject PhaseWall(SimRun& run, LegState& state, const LegSpec&)
+QJsonObject PhaseWall(SimRun& run, LegState& state, const LegSpec& spec)
 {
     QJsonObject detail;
     auto* page = ShowPage(run, QStringLiteral("wall"));
@@ -3095,6 +3099,21 @@ QJsonObject PhaseWall(SimRun& run, LegState& state, const LegSpec&)
         partPanel->Observe();
         const auto labelMap = partPanel->GetObservedState()["labelMap"].toString();
         if (!labelMap.isEmpty()) SetText(run, page, QStringLiteral("wall-label-ref"), labelMap);
+    }
+    // 搜索距离必须覆盖目标零件的真实截面：pedal 的 nestedRef 覆盖直径约 9.7–16 mm
+    // 的实心钢轴，UI 默认 span/16=2.26925 mm 会让全部法向射线在对侧壁前被截断
+    // （ThicknessAlgorithm 归为 NoValidSource）。全量与 ROI 限域使用同一搜索距离，
+    // 采样面积对比才成立；pocketwatch 薄壁件沿用 UI 默认。放在网格/标签之后设置，
+    // 避免页面的默认值刷新覆盖显式值。
+    if (spec.wallMaxDistanceMm > 0.0) {
+        SetText(run, page, QStringLiteral("wall-distance"), Number(spec.wallMaxDistanceMm));
+        detail["wallDistanceMm"] = spec.wallMaxDistanceMm;
+        detail["wallDistanceSource"] =
+            QStringLiteral("显式设置：覆盖 pedal nestedRef 内 9.7–16 mm 实心钢轴；"
+                           "UI 默认 span/16=2.26925 mm 不足");
+    } else {
+        detail["wallDistanceMm"] = QStringLiteral("ui-default");
+        detail["wallDistanceSource"] = QStringLiteral("薄壁件沿用壁厚页默认 span/16");
     }
     Pump(200);
     const auto fullRecord = ClickFooter(run, page, QStringLiteral("wall-run"),
@@ -3281,6 +3300,9 @@ LegSpec PedalSpec()
     spec.dims = {900, 314, 967};
     spec.spacing = {0.116, 0.116, 0.116};
     spec.expectOpenSurface = true;
+    // nestedRef 内是直径 9.7–16 mm 的实心钢轴；壁厚页默认 span/16=2.26925 mm
+    // 不足以到达对侧壁，按真实截面给 20 mm（覆盖 16 mm 并留裕量）。
+    spec.wallMaxDistanceMm = 20.0;
     return spec;
 }
 
