@@ -971,6 +971,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
         std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
+        QJsonArray partHistoryResults;
         QJsonArray cropResults;
         QSet<QString> cropResultKeys;
         for(const auto value:moduleNodes) {
@@ -1170,7 +1171,25 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"actions",actions},
                 {"patches",patches}};
             if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
+            // 零件分割历史快照统一收拢到默认折叠目录，节点身份与恢复动作保持不变。
+            else if(partResult) partHistoryResults.append(node);
             else categoryChildren[category].append(node);
+        }
+        if(!partHistoryResults.isEmpty()){
+            QJsonObject history{
+                {"id","part-history-results"},
+                {"title",QStringLiteral("历史分割结果 · %1").arg(partHistoryResults.size())},
+                {"status",QStringLiteral("已发布快照")},
+                {"kind","part-directory"},
+                {"selectable",false},
+                {"defaultExpanded",false},
+                {"defaultCollapsed",true},
+                {"actions",QJsonArray{}},
+                {"patches",QJsonObject{}},
+                {"children",partHistoryResults}};
+            // 多源模式下目录随首个快照归属同一来源；单源由 NodeSourceId 兜底。
+            history["sourceDatasetId"]=partHistoryResults.first().toObject().value(QStringLiteral("sourceDatasetId"));
+            categoryChildren["分析结果"].append(history);
         }
         // “表面测定 → 表面N”：正式结果按发布顺序并列，旧结果仍保留在树中。
         std::stable_sort(surfaceResults.begin(),surfaceResults.end(),
@@ -1252,10 +1271,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(created){item=new QTreeWidgetItem;parent->insertChild(i,item);
                 // 批次默认收起：成员多时仍能一眼看到各批次节点与件数。
                 // 每源分类按原型：ROI 展开，其余算法父节点收起；根与组展开。
+                const bool defaultExpanded=!node["defaultCollapsed"].toBool();
                 if(node.contains("parentKey"))
-                    item->setExpanded(node["kind"]=="root" || node["kind"]=="group"
-                        || node["parentKey"].toString()==QStringLiteral("roi"));
-                else item->setExpanded(node["kind"]!="part-batch");}
+                    item->setExpanded(defaultExpanded && (node["kind"]=="root" || node["kind"]=="group"
+                        || node["parentKey"].toString()==QStringLiteral("roi")));
+                else item->setExpanded(defaultExpanded && node["kind"]!="part-batch");}
             else if(parent->indexOfChild(item)!=i){parent->takeChild(parent->indexOfChild(item));parent->insertChild(i,item);}
             const auto previousNode=item->data(0,Qt::UserRole).toJsonObject();
             const int previousChildren=previousNode["children"].toArray().size();

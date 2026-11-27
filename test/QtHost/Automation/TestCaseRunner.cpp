@@ -1145,28 +1145,42 @@ QJsonObject CheckPartDirectories(TestWindow& window)
     ClickPartNode(window, 1);
     const auto highlightId = static_cast<std::uint64_t>(window.GetRecords().GetRecords()["records"].toArray().size()+1);
     panel->findChild<QPushButton*>("action_Highlight")->click(); GetComplete(window, highlightId, "Succeeded"); panel->Observe();
-    auto* highlights = FindNode(tree, "part-highlights"); auto* editing = FindNode(tree, "part-edit-targets");
-    Check(highlights && highlights->childCount() == 1 && highlights->child(0)->data(0, Qt::UserRole).toJsonObject()["binding"] == b
-        && editing && editing->childCount() == 1 && editing->child(0)->data(0, Qt::UserRole).toJsonObject()["binding"] == a,
-        "highlight and actual editing targets remain in separate truthful directories");
+    auto* highlightedNode = FindNode(tree, nodeId("part:", b));
+    auto* editingNode = FindNode(tree, nodeId("part:", a));
+    Check(!FindNode(tree, "part-highlights") && !FindNode(tree, "part-edit-targets")
+        && highlightedNode && highlightedNode->data(0, Qt::UserRole).toJsonObject()["isHighlighted"].toBool()
+        && editingNode && editingNode->data(0, Qt::UserRole).toJsonObject()["isEditingTarget"].toBool(),
+        "highlight and actual editing targets are marked on their unique truthful catalog nodes");
     Check(FindNode(tree,"parts-all") == all && FindNode(tree,nodeId("part:",a)) == first && resets == 0,
-        "highlight projection changes preserve the complete catalog items without model reset");
+        "part state markers preserve the complete catalog items without model reset");
     auto* browser = panel->GetBrowser();
     auto* search = browser->findChild<QLineEdit*>("nodeSearch");
     auto* focusHighlights = browser->findChild<QPushButton*>("focus_part-highlights");
-    Check(search && focusHighlights, "Part catalog browser owns search and highlight controls");
+    auto* focusEditing = browser->findChild<QPushButton*>("focus_part-edit-targets");
+    Check(search && focusHighlights && focusEditing, "Part catalog browser owns search and state locator controls");
     search->setText(first->text(0));
     auto* second = FindNode(tree, nodeId("part:", b));
     Check(second && !first->isHidden() && second->isHidden(), "part name/label search filters scene items");
     focusHighlights->click();
     Check(search->text().isEmpty() && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["binding"] == b
         && tree->viewport()->rect().intersects(tree->visualItemRect(tree->currentItem())), "highlight locator reveals the actual selected part in the viewport");
+    focusEditing->click();
+    Check(tree->currentItem() && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["binding"] == a
+        && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["isEditingTarget"].toBool(),
+        "editing locator reveals the unique marked part node");
     window.GetWorkflow().onNavigate("Part","Paint",{{"target",a}}); edit->Observe();
     auto* editTree = edit->GetCatalogTree();
-    ClickNode(editTree,FindNode(editTree,nodeId("editing-part:",a)));
-    ClickNode(editTree,FindNode(editTree,nodeId("part:",a)),Qt::ControlModifier);
+    auto* singlePartNode = FindNode(editTree, nodeId("part:", a));
+    Check(singlePartNode && !FindNode(editTree, nodeId("editing-part:", a))
+        && !FindNode(editTree, "part-edit-targets"),
+        "editing target is carried by the only real part node");
+    auto* allForEdit = FindNode(editTree, "parts-all");
+    if (allForEdit && allForEdit->childCount() > 0) ClickNode(editTree, allForEdit->child(0));
+    Check(edit->GetParameterEditor("Merge")->GetField("parts")->GetValue().toArray().isEmpty(),
+        "selecting a batch node clears stale merge sources");
+    if (singlePartNode) ClickNode(editTree, singlePartNode);
     Check(edit->GetParameterEditor("Merge")->GetField("parts")->GetValue().toArray().size() == 1,
-        "two projections of one part cannot become two merge sources or retain stale merge targets");
+        "the unique part node cannot become two merge sources or retain stale merge targets");
     GetComplete(window, Send(window,"Part","ClearHighlight",{{"target",b}}), "Succeeded");
     return {{"partCount",parts.size()},{"modelResets",resets},{"editingTarget",a},{"highlightTarget",b}};
 }

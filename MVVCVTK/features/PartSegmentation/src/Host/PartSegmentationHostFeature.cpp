@@ -2469,21 +2469,26 @@ bool PartSegmentationHostFeature::Impl::AttachDisplay(
     const std::vector<HostFeatureView>& views,
     std::vector<OverlayBinding>& nextBindings, bool isPreview)
 {
-    if (!m_views || !m_host || !labelImage || !surfaceProduct
-        || !surfaceProduct->surface || views.empty()) return false;
+    // 正式显示必须有完整表面产品；编辑预览的候选表面是可选的，缺少时只在
+    // 2D 切片视口挂载琥珀色差异层并跳过缺失产品的 3D 视图，而不是整体拒绝预览。
+    const bool hasSurfaceProduct = surfaceProduct && surfaceProduct->surface;
+    if (!m_views || !m_host || !labelImage || views.empty()
+        || (!isPreview && !hasSurfaceProduct)) return false;
     try {
         std::vector<std::string> viewIds;
         viewIds.reserve(views.size());
         nextBindings.reserve(views.size());
         for (const auto& view : views) {
+            const bool is3DView = view.role == HostRenderViewRole::Primary3D
+                || view.role == HostRenderViewRole::Composite3D;
+            if (is3DView && !hasSurfaceProduct) continue;
             auto service = m_views->GetOverlayPort(view.id);
             auto candidate = CreateOverlay(view.role, isPreview, isPreview ? m_labelImage.GetPointer() : nullptr);
             if (!service || !candidate.overlay || !candidate.control) {
                 RemoveBindings(nextBindings);
                 return false;
             }
-            if (view.role == HostRenderViewRole::Primary3D
-                || view.role == HostRenderViewRole::Composite3D) {
+            if (is3DView) {
                 // 体渲染背景上的分割预览复用同一份精确标签表面，不复制体数据。
                 candidate.overlay->SetInputData(surfaceProduct->surface);
             }
@@ -2499,12 +2504,36 @@ bool PartSegmentationHostFeature::Impl::AttachDisplay(
                 return false;
             }
         }
-        if (!m_host->SetActiveViews(viewIds)) {
+        if (viewIds.empty()) {
+            RemoveBindings(nextBindings);
+            return false;
+        }
+        // 预览只增加瞬态叠层，不移除正式绑定；活动视图取两者并集，
+        // 避免缺少候选表面时把仍在显示的 3D 正式视图误判为非活动。
+        auto activeViewIds = viewIds;
+        if (isPreview) {
+            for (const auto& binding : m_bindings) {
+                if (binding.viewId.empty()
+                    || std::find(activeViewIds.begin(), activeViewIds.end(), binding.viewId)
+                        != activeViewIds.end()) continue;
+                activeViewIds.push_back(binding.viewId);
+            }
+        }
+        if (!m_host->SetActiveViews(activeViewIds)) {
             m_isActiveViewClearPending = true;
             RemoveBindings(nextBindings);
             return false;
         }
         m_isActiveViewClearPending = false;
+        // 叠层替换后显式投递重绘门铃；门铃失败只影响本次重绘，
+        // 不回滚已经成功挂载的显示绑定。
+        for (const auto& viewId : viewIds) {
+            try {
+                if (auto port = m_views->GetFeaturePort(viewId))
+                    (void)port->SetRenderNeeded();
+            }
+            catch (...) {}
+        }
         return true;
     }
     catch (...) {

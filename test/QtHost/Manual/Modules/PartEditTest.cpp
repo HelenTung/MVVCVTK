@@ -63,8 +63,14 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
             : result.status == PartResultStatus::SucceededWithDisplayFailure ? "SucceededWithDisplayFailure"
             : result.status == PartResultStatus::Cancelled ? "Cancelled" : "Failed", summary);
         owner->Observe();
-        owner->SelectNodeGroup(result.status == PartResultStatus::PreviewReady
-            ? "edit-preview:" + summary["previewId"].toString() : "part-edit-targets");
+        if (result.status == PartResultStatus::PreviewReady)
+            owner->SelectNodeGroup("edit-preview:" + summary["previewId"].toString());
+        else if (const auto catalog = feature->GetPartSetSnapshot()) {
+            // 编辑目标由唯一零件节点的 isEditingTarget 标记承载，不再有镜像目录。
+            const auto editing = GetEditingParts(owner->GetContext().workflow.partEditContext, *catalog);
+            for (const auto value : editing)
+                if (owner->SelectPartTarget(value.toObject()["binding"].toObject())) break;
+        }
     };
     for (const QString operation : {QString("Paint"), QString("Erase"), QString("Fill"), QString("Island"),
         QString("Grow"), QString("Split"), QString("Merge"), QString("Remove"), QString("Undo"), QString("Redo")}) {
@@ -166,7 +172,12 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
                     panel->GetContext().workflow.partEditContext["status"] = "候选已丢弃";
                     panel->GetContext().workflow.partEditContext.remove("candidateTargets");
                 }
-                panel->Observe(); panel->SelectNodeGroup("part-edit-targets");
+                panel->Observe();
+                if (const auto catalog = feature->GetPartSetSnapshot()) {
+                    const auto editing = GetEditingParts(panel->GetContext().workflow.partEditContext, *catalog);
+                    for (const auto value : editing)
+                        if (panel->SelectPartTarget(value.toObject()["binding"].toObject())) break;
+                }
             }
         });
 }

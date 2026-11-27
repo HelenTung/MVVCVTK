@@ -262,31 +262,15 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
     }
     if (module == "Part") {
         const bool current = s["hasCurrentParts"].toBool();
-        QJsonArray highlighted, editing;
-        if (current) {
-            for (const auto value : s["parts"].toArray()) if (value.toObject()["selected"].toBool())
-                highlighted.append(PartNode(value.toObject(), true, "highlight-part:"));
-            for (const auto value : s["editingParts"].toArray())
-                editing.append(PartNode(value.toObject(), true, "editing-part:"));
-        }
-        children.append(Node("part-highlights", QString("高亮零件 · %1").arg(highlighted.size()),
-            highlighted.isEmpty() ? "当前没有高亮" : s["isOverlayVisible"].toBool() ? "视图中高亮" : "预览已关闭", {}, {}, highlighted));
-        auto editGroup = Node("part-edit-targets", QString("编辑对象 · %1").arg(editing.size()),
-            editing.isEmpty() ? "尚无当前目标" : s["editingStatus"].toString(), {}, {}, editing);
-        editGroup["description"] = "这里保留已进入编辑或已接纳操作的实际对象，与临时选中、高亮状态分别显示。";
-        children.append(editGroup);
-        QMap<QString, QJsonObject> previous;
         QMap<QString, QJsonArray> parents;
         QMap<QString, QStringList> kinds;
+        QMap<QString, int> lineageCounts;
         auto bindingId = [](const QJsonValue& value) { return "part:" + QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact)); };
         for (const auto value : s["relations"].toArray()) {
             const auto relation = value.toObject(); const auto from = bindingId(relation["previous"]), to = bindingId(relation["current"]);
             if (!parents[to].contains(from)) parents[to].append(from);
             if (!kinds[to].contains(relation["kind"].toString())) kinds[to].append(relation["kind"].toString());
-            auto node = Node(from, "上版零件 · " + relation["previous"].toObject()["objectLow"].toString(), "来源记录");
-            node["parents"] = QJsonArray{};
-            node["description"] = "上一版目录的来源零件，仅展示真实拆分、合并或延续关系；历史来源不支持单独恢复或编辑。";
-            previous[from] = node;
+            ++lineageCounts[relation["kind"].toString()];
         }
         struct CatalogPart {
             QJsonObject value;
@@ -312,8 +296,12 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         const int stringLimit = listLimit.toString().toInt(&stringLimitOk);
         const int limit = std::max(1, stringLimitOk ? stringLimit : listLimit.toInt(100));
         auto retained = retainedParts;
-        for (const auto value : s["editingParts"].toArray())
-            retained.insert(GetPartStableKey(value.toObject()["binding"].toObject()));
+        QSet<QString> editingKeys;
+        for (const auto value : s["editingParts"].toArray()) {
+            const auto key = GetPartStableKey(value.toObject()["binding"].toObject());
+            editingKeys.insert(key);
+            retained.insert(key);
+        }
         QHash<QString, int> partByKey;
         partByKey.reserve(parts.size());
         int admitted = 0;
@@ -336,6 +324,16 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             node["parents"] = parents.value(id);
             node["current"] = part["selected"].toBool();
             if (!kinds.value(id).isEmpty()) node["description"] = "与上一版零件目录的关系：" + kinds.value(id).join("、") + "。当前零件可执行节点菜单中的业务操作。";
+            // 唯一真实零件节点直接承载高亮与编辑对象状态，不再复制投影目录。
+            node["isHighlighted"] = current && part["selected"].toBool();
+            const auto key = GetPartStableKey(part["binding"].toObject());
+            node["isEditingTarget"] = editingKeys.contains(key);
+            if (node["isEditingTarget"].toBool()) {
+                const auto status = node["status"].toString();
+                if (!status.contains(QStringLiteral("编辑对象")))
+                    node["status"] = status.isEmpty() ? QStringLiteral("编辑对象")
+                        : status + QStringLiteral(" · 编辑对象");
+            }
             return node;
         };
         struct BatchStats {
@@ -343,6 +341,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             int visible = 0;
             int selected = 0;
             double volume = 0;
+            QMap<QString, int> lineage;
             void Add(const CatalogPart& part)
             {
                 ++count;
@@ -361,6 +360,12 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 if (!source.isEmpty()) tooltip += QString("\n来源：%1").arg(source);
                 tooltip += QString("\n件数：%1\n总体积：%2 mm³\n可见：%3 / %4\n高亮：%5")
                     .arg(count).arg(volume, 0, 'f', 2).arg(visible).arg(count).arg(selected);
+                if (!lineage.isEmpty()) {
+                    QStringList relationText;
+                    for (auto it = lineage.cbegin(); it != lineage.cend(); ++it)
+                        relationText.append(QString("%1 %2").arg(it.key()).arg(it.value()));
+                    tooltip += QString("\n上版来源：%1").arg(relationText.join("、"));
+                }
                 node["tooltip"] = tooltip;
             }
         };
@@ -388,6 +393,11 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 if (part.batched) continue;
                 part.batched = true;
                 stats.Add(part);
+                // 上版来源/血缘摘要留在批次 tooltip，不再平铺来源副本节点。
+                if (const auto relationKinds = kinds.constFind(bindingId(part.value["binding"]));
+                    relationKinds != kinds.constEnd()) {
+                    for (const auto& kind : *relationKinds) ++stats.lineage[kind];
+                }
                 if (part.emitNode) members.append(makePartNode(part.value));
             }
             if (!stats.count) continue;
@@ -406,6 +416,10 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         for (const auto& part : partValues) {
             if (part.batched) continue;
             unbatchedStats.Add(part);
+            if (const auto relationKinds = kinds.constFind(bindingId(part.value["binding"]));
+                relationKinds != kinds.constEnd()) {
+                for (const auto& kind : *relationKinds) ++unbatchedStats.lineage[kind];
+            }
             if (part.emitNode) unbatched.append(makePartNode(part.value));
         }
         if (unbatchedStats.count) {
@@ -421,7 +435,6 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             more["module"]="Part";
             batchGroups.append(more);
         }
-        for (const auto& node : previous) batchGroups.append(node);
         if (s["hasPreview"].toBool()) {
             QJsonArray candidates;
             const QJsonObject patches{{"Commit", QJsonObject{{"previewId", s["previewId"]}}}, {"Discard", QJsonObject{{"previewId", s["previewId"]}}}};
@@ -446,7 +459,16 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (!batchGroups.isEmpty()) {
             auto all = Node("parts-all", QString("全部零件 · %1").arg(parts.size()),
                 current ? "当前目录与来源" : "已过期", actions, {}, batchGroups);
-            all["defaultExpanded"] = false; all["childCount"] = parts.size(); children.append(all);
+            all["defaultExpanded"] = false; all["childCount"] = parts.size();
+            // 目录节点只保留可读血缘摘要；逐件来源见批次 tooltip 与“来源”页签。
+            if (!lineageCounts.isEmpty()) {
+                QStringList relationText;
+                for (auto it = lineageCounts.cbegin(); it != lineageCounts.cend(); ++it)
+                    relationText.append(QString("%1 %2").arg(it.key()).arg(it.value()));
+                all["tooltip"] = QString("上版来源关系：%1\n逐件血缘保留在批次提示与“来源”页签。")
+                    .arg(relationText.join("、"));
+            }
+            children.append(all);
         }
     }
     if (module == "Artifact") {

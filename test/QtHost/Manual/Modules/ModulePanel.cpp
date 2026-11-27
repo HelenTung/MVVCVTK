@@ -197,11 +197,24 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
         m_nodeSearch->setPlaceholderText("搜索零件名称或标签"); m_nodeSearch->setClearButtonEnabled(true);
         catalogLayout->addWidget(m_nodeSearch);
         auto* tools = new QHBoxLayout;
-        for (const auto& entry : {std::pair<QString,QString>{"高亮零件", "part-highlights"}, {"编辑对象", "part-edit-targets"}}) {
-            auto* button = new QPushButton(entry.first, this); button->setObjectName("focus_" + entry.second);
+        struct PartLocator { const char* label; const char* objectName; bool isHighlight; };
+        for (const auto& entry : {PartLocator{"高亮零件", "focus_part-highlights", true},
+            PartLocator{"编辑对象", "focus_part-edit-targets", false}}) {
+            auto* button = new QPushButton(QString::fromUtf8(entry.label), this); button->setObjectName(entry.objectName);
             tools->addWidget(button);
+            // 定位动作只选择唯一零件节点，不复制高亮/编辑投影目录。
             connect(button, &QPushButton::clicked, this, [this, entry] {
-                if (!SelectNodeGroup(entry.second) && onMessage) onMessage("当前没有可定位的" + entry.first + "。");
+                QTreeWidgetItem* target = nullptr;
+                for (QTreeWidgetItemIterator it(m_nodes); *it; ++it) {
+                    const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+                    if (node["binding"].toObject().isEmpty()) continue;
+                    const bool marked = entry.isHighlight
+                        ? node["isHighlighted"].toBool() : node["isEditingTarget"].toBool();
+                    if (!marked) continue;
+                    target = *it; break;
+                }
+                if (target) SelectSceneItem(target);
+                else if (onMessage) onMessage("当前没有可定位的" + QString::fromUtf8(entry.label) + "。");
             });
         }
         catalogLayout->addLayout(tools);
@@ -504,9 +517,9 @@ bool ModulePanel::SelectPartTarget(const QJsonObject& binding)
     Observe(); QTreeWidgetItem* target = nullptr;
     for (QTreeWidgetItemIterator it(m_nodes); *it; ++it) {
         const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+        // 零件只投影一个真实节点；高亮/编辑状态是该节点上的标记字段。
         if (node["binding"] != binding) continue;
-        if (!target) target = *it;
-        if (node["id"].toString().startsWith("editing-part:")) { target = *it; break; }
+        target = *it; break;
     }
     if (!target) return false;
     SelectSceneItem(target); return true;
@@ -920,7 +933,7 @@ void ModulePanel::RefreshWorkflow()
         QSet<QString> selectedKeys;
         for (auto* item : m_nodes->selectedItems()) selectedKeys.insert(item->data(0, Qt::UserRole).toJsonObject()["id"].toString());
         const auto scroll = m_nodes->verticalScrollBar()->value();
-        // 按稳定 ID 原位协调子节点；增加一个高亮投影不重建全部零件目录。
+        // 按稳定 ID 原位协调子节点；高亮/编辑状态只更新唯一零件节点，不重建目录。
         const std::function<void(QTreeWidgetItem*, const QJsonArray&)> reconcile = [&](QTreeWidgetItem* parent, const QJsonArray& values) {
             QMap<QString,QTreeWidgetItem*> previous;
             for (int i = 0; i < parent->childCount(); ++i) {

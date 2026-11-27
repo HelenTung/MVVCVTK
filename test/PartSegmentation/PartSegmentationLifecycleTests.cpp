@@ -170,7 +170,13 @@ public:
         return true;
     }
 
-    bool SetRenderNeeded() override { return true; }
+    bool SetRenderNeeded() override
+    {
+        ++m_renderNeededCount;
+        return true;
+    }
+
+    int GetRenderNeededCount() const noexcept { return m_renderNeededCount; }
 
     void SetInputStamp(const RenderInputStamp stamp) noexcept
     {
@@ -179,6 +185,7 @@ public:
 
 private:
     std::optional<RenderInputStamp> m_stamp;
+    int m_renderNeededCount = 0;
 };
 
 class ViewDirectoryStub final : public FeatureViewDirectory {
@@ -258,6 +265,13 @@ public:
             count += item.second->GetOverlayCount();
         }
         return count;
+    }
+
+    int GetRenderNeededCount(const std::string& viewId) const
+    {
+        const auto found = m_featureViews.find(viewId);
+        return found != m_featureViews.end()
+            ? found->second->GetRenderNeededCount() : 0;
     }
 
     void SetInputStamp(const RenderInputStamp stamp) const
@@ -977,6 +991,67 @@ int GetEditLifecycleFailCount()
         request.operation = PartHistoryEdit{ isRedo };
         return request;
     };
+
+    // #127：候选表面产品缺失时，编辑预览仍须在 2D 切片视口挂载琥珀色差异层，
+    // 只跳过缺少产品的 3D 视图；正式显示仍保持完整表面约束。
+    {
+        TestHost display;
+        const bool isDisplayFixtureStarted = start(display);
+        check(isDisplayFixtureStarted, "Preview display fixture publishes a formal segmentation");
+        const auto displayParts = display.feature->GetPartSetSnapshot();
+        check(displayParts && displayParts->parts.size() == 2,
+            "Preview display fixture has two real parts");
+        if (displayParts && displayParts->parts.size() == 2) {
+            const auto displayState = display.feature->GetState();
+            const auto overlayCount = [&](const char* viewId) {
+                return static_cast<int>(display.views->GetOverlay(viewId)->GetOverlayCount());
+            };
+            const auto renderNeededCount = [&](const char* viewId) {
+                return display.views->GetRenderNeededCount(viewId);
+            };
+            const std::array<const char*, 3> slices{ "part-top", "part-front", "part-left" };
+            const int formalPrimary = overlayCount("part-primary");
+            std::array<int, 3> formalSlices{}, bellsBefore{}, bellsAfter{};
+            for (std::size_t index = 0; index < slices.size(); ++index) {
+                formalSlices[index] = overlayCount(slices[index]);
+                bellsBefore[index] = renderNeededCount(slices[index]);
+            }
+            check(displayState.isDisplayReady && formalPrimary == 1
+                && std::all_of(formalSlices.begin(), formalSlices.end(),
+                    [](const int count) { return count == 1; }),
+                "Formal display mounts exactly one overlay per target view");
+            std::optional<PartSegmentationResult> previewDone;
+            const auto previewAdmission = display.feature->SendEditRequest(
+                mergeRequest(display),
+                [&](auto result) { previewDone = std::move(result); });
+            const bool isPreviewComplete = previewAdmission.status == PartAdmissionStatus::Accepted
+                && SendTicks(*display.feature, [&] { return previewDone.has_value(); });
+            check(isPreviewComplete && previewDone
+                && previewDone->status == PartResultStatus::PreviewReady
+                && previewDone->message.find("displayed in amber") != std::string::npos,
+                "Preview without a candidate surface reports a displayed amber preview");
+            bool areSlicePreviewsMounted = true;
+            for (std::size_t index = 0; index < slices.size(); ++index) {
+                areSlicePreviewsMounted = areSlicePreviewsMounted
+                    && overlayCount(slices[index]) == formalSlices[index] + 1;
+                bellsAfter[index] = renderNeededCount(slices[index]);
+            }
+            check(areSlicePreviewsMounted && overlayCount("part-primary") == formalPrimary,
+                "Preview without a candidate surface mounts only the 2D slice overlays");
+            check(bellsAfter[0] > bellsBefore[0] && bellsAfter[1] > bellsBefore[1]
+                && bellsAfter[2] > bellsBefore[2],
+                "Slice overlay replacement rings every 2D target view");
+            const auto preview = display.feature->GetEditPreview();
+            check(preview
+                && display.feature->ClearEditPreview(preview->previewId).status
+                    == PartMutationStatus::Succeeded
+                && std::all_of(slices.begin(), slices.end(),
+                    [&](const char* viewId) { return overlayCount(viewId) == 1; })
+                && overlayCount("part-primary") == formalPrimary,
+                "Clearing the preview removes only its 2D slice overlays");
+        }
+        check(display.feature->DetachHost(), "Preview display fixture detaches");
+    }
 
     TestHost test;
     check(start(test), "Editing fixture publishes real DataGraph segmentation");
