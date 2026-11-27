@@ -1112,7 +1112,7 @@ void TestCapFeedbackFrameRetirement(){
     main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"shell RGBA readback failed");const auto stateOn=glState();
     shell->SetVisibility(0);edges->SetVisibility(0);main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto off=pixels();const auto stateOff=glState();shell->SetVisibility(1);edges->SetVisibility(1);
     Require(bool(off) && stateOn==stateOff,"3D shell/edge draw leaked GL depth state");
-    unsigned changed=0;for(std::size_t i=0;i<on.size();i+=4)changed+=on[i]!=off[i] || on[i+1]!=off[i+1] || on[i+2]!=off[i+2];
+    unsigned changed=0;for(std::size_t i=0;i<128u*128u*4u;i+=4)changed+=on[i]!=off[i] || on[i+1]!=off[i+1] || on[i+2]!=off[i+2];
     Require(changed>80,"3D shell/edge actors drew no actual framebuffer pixels");
     // 相机旋转直接即时渲染：壳体指针/可见性不变，不退化方盒、不隐藏等待位图。
     camera->Azimuth(20);main->dirty=true;Require(TickEditor(editor),"shell camera tick failed");main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
