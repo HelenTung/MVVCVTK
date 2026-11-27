@@ -6884,6 +6884,9 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
     // 参数收集已判非法时整次请求不发送（例如方向矩阵维度或数值不符）。
     if (m_collectInvalid) return;
     for (auto it = extra.begin(); it != extra.end(); ++it) params[it.key()] = it.value();
+    // 与页脚提交/面板同步路径一致：Host 未声明的新键不能随 SetParameters 下发，
+    // 否则整条请求会被拒绝并显示技术错误而不是可操作的中文引导。
+    KeepSupportedSurfaceRoiKeys(params, m_panel->GetActionParameters(action));
     std::cout<<"SEND "<<m_spec.id.toStdString()<<" "<<action.toStdString()
              <<" params="<<QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdString()<<'\n';
     // 草稿校验通过后才允许发出业务请求。
