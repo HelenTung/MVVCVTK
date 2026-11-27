@@ -22681,6 +22681,41 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }const auto module=m_responseStep.section('.',0,0),action=m_responseStep.section('.',1);static_cast<InputIdentityLabel*>(m_operationState)->SetIdentity(phase=="Host.Update"?"准备中":"绘制中",m_isReady?GetModuleText(module)+" · "+GetActionText(module,action):QString("初始化显示环境"));m_operationState->repaint();};
     runtime.workflow.getRenderPending = [this, &runtime](const std::string& id) { return runtime.pump.GetIsRenderPending(id); };
     runtime.workflow.getViewRenderPending = [this, &runtime](const std::string& id) { return runtime.pump.GetIsViewPending(id); };
+    // 多业务衔接：裁切文档转场要替换唯一的 3D RenderEffect 槽。ROI 独立体渲染
+    // 仍占用该槽时，先用正式 Roi.SetPresentation 暂停当前源的相应 ROI（保留其余
+    // 显示设置），并只回显 ROI 页勾选态；效果绑定解除后由裁切模块等待渲染收口。
+    runtime.workflow.pauseRoiVolumeForCrop = [this, &runtime]() -> int {
+        const auto session = runtime.runtime.GetSession();
+        if (!session) return 0;
+        const auto input = session->GetImageDescriptor();
+        const auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+            runtime.runtime.GetTestFeature("roi-editing"));
+        if (!input || !editor) return 0;
+        std::vector<std::pair<DataRevisionRef, RoiPresentationSettings>> held;
+        for (const auto& roi : session->GetRoiDescriptors(true)) {
+            if (!roi.metadata.presentation || !roi.metadata.presentation->volumeEnabled) continue;
+            // 只暂停占用当前输入源效果槽的 ROI；其他源的显示保持原样。
+            if (roi.definition.source != input->dataRevision) continue;
+            held.emplace_back(roi.revision, *roi.metadata.presentation);
+        }
+        if (held.empty()) return 0;
+        int paused = 0;
+        for (const auto& item : held) {
+            RoiEditingRequest request;
+            request.action = RoiEditingAction::SetPresentation;
+            request.roi = item.first;
+            auto settings = item.second;
+            settings.volumeEnabled = false;
+            request.presentation = settings;
+            if (editor->SendRequest(request).error == RoiError::None) ++paused;
+        }
+        if (paused > 0) {
+            // 目录元数据是唯一真源：勾选态只回显，不能再次下发动作。
+            if (auto* page = dynamic_cast<PrototypePage*>(runtime.pageById.value(QStringLiteral("roi"))))
+                page->SetCheckSilently(QStringLiteral("roi-volume-enabled"), false);
+        }
+        return paused;
+    };
     runtime.pump.onError = [this, &runtime](const QString& message) {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
         AppendLog(message); };

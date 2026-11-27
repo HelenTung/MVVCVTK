@@ -1,4 +1,5 @@
 add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
+    UiChainSimTests.cpp UiChainSimTests.h
     RecordWriterStress.cpp RecordWriterStress.h
     ReportWorkflowTests.cpp ReportWorkflowTests.h ReportRepairTests.cpp ReportLargeTests.cpp ReportLargeTests.h
     RoiContinuousRegression.py ReportLargeRegression.py)
@@ -6,6 +7,10 @@ if(TARGET MVVCVTK::GapAnalysis)
     target_sources(qt_feature_tests PRIVATE GapReportTests.cpp GapReportTests.h)
 endif()
 target_link_libraries(qt_feature_tests PRIVATE qt_feature_test_support)
+if(WIN32)
+    # UI 链模拟逐步记录 WorkingSet/PrivateBytes；DXGI 作为 NVML 不可用时的显存只读回退。
+    target_link_libraries(qt_feature_tests PRIVATE psapi dxgi)
+endif()
 target_include_directories(qt_feature_tests PRIVATE "${PROJECT_SOURCE_DIR}/MVVCVTK/src"
     "${PROJECT_SOURCE_DIR}/MVVCVTK/include")
 SetQtTargetDefaults(qt_feature_tests)

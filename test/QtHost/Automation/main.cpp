@@ -7,6 +7,7 @@
 #include "Support/PrototypePage.h"
 #include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
+#include "UiChainSimTests.h"
 #include "RecordWriterStress.h"
 #if defined(MANUAL_GAP)
 #include "GapReportTests.h"
@@ -200,6 +201,11 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在用户桌面"});
     parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
     parser.addOption({"memory-budget-mib", "算法工作集上限（MiB），0 为不启用估算工作集硬限额", "MiB", "0"});
+    parser.addOption({"ui-chain-sim", "Batch 17 前台实操前全链路全尺寸 CT 程序化模拟（pedal/pocketwatch）", "leg"});
+    parser.addOption({"ui-chain-sim-output", "UI 链模拟结构化 CSV/JSON 输出目录", "dir"});
+    parser.addOption({"ui-chain-sim-console", "UI 链模拟进程 stdout 重定向文件（读取 Feature 直接日志）", "file"});
+    parser.addOption({"ui-chain-sim-phases", "仅执行指定阶段（逗号分隔；开发用，最终验收不传）", "list"});
+    parser.addOption({"ui-chain-sim-fresh", "截断旧 CSV/JSON 后开始（正式双卷终跑第一条腿使用）"});
     parser.process(app);
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
@@ -242,6 +248,15 @@ static int RunWorkbench(int argc, char* argv[])
         if (parser.isSet("wall-pedal")) {
             app.setQuitOnLastWindowClosed(false);
             app.exit(Manual::CheckPedalWall(window, parser.value("wall-pedal")));
+            return;
+        }
+        if (parser.isSet("ui-chain-sim")) {
+            app.setQuitOnLastWindowClosed(false);
+            const auto phases = parser.value("ui-chain-sim-phases")
+                .split(',', Qt::SkipEmptyParts);
+            app.exit(Manual::RunUiChainSim(window, parser.value("ui-chain-sim"),
+                parser.value("ui-chain-sim-output"), parser.value("ui-chain-sim-console"), phases,
+                parser.isSet("ui-chain-sim-fresh")));
             return;
         }
         if (parser.isSet("volume-mode-pixels")) {

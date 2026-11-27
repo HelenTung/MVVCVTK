@@ -9,6 +9,7 @@
 #include "Modules/ModulePanel.h"
 #include "JsonInput.h"
 #include "ActionPolicy.h"
+#include "CropFailureText.h"
 #include "RoiSelection.h"
 #include "ReferenceDataSource.h"
 #include "Host/VtkAppHostSession.h"
@@ -100,6 +101,28 @@ bool ToNumber(const QString& raw, double& value)
     bool ok = false;
     value = QLocale::c().toDouble(raw.trimmed(), &ok);
     return ok && std::isfinite(value);
+}
+// 供给真实动作分派用的完整 schema 继承：Gap.Evaluate 的阈值键在 Evaluate 表单里
+// 被判为不适用，SetParameters/GetValue 会洗回默认值。分派前用 Start 当前生效值覆盖，
+// 但两个阈值表示都保留（动作处理器对 dataRangeRatio 使用严格 GetNumber）。
+void InheritGapEvaluateThresholds(ModulePanel* panel, const QString& pageId, const QString& action,
+    QJsonObject& params)
+{
+    if (!panel || pageId != QLatin1String("gap") || action != QLatin1String("Evaluate")) return;
+    QJsonObject start;
+    try { start = panel->GetActionParameters("Start"); }
+    catch (const std::exception&) { return; }
+    if (start.isEmpty()) return;
+    const auto mode = start.value("isoMode").toString();
+    if (!mode.isEmpty()) params["isoMode"] = mode;
+    const auto copyNumber = [&](const char* key) {
+        const auto value = start.value(key);
+        if (value.isDouble() || value.isString()) params[key] = value;
+    };
+    copyNumber("backgroundMean");
+    copyNumber("materialMean");
+    copyNumber("dataRangeRatio");
+    copyNumber("absoluteIsoValue");
 }
 // 表面测定 ROI 的跨轨提交字段（Track 3 锁定的 method/roiUsage/backgroundSampleRoi/
 // materialSampleRoi/searchDistanceMM）：样本阈值与手动/自动来源互斥，切换来源时必须
@@ -5467,7 +5490,11 @@ bool PrototypePage::SendCropPreview()
                         return;
                     }
                     stopPreview();
-                    SetStatus(message.isEmpty() ? QStringLiteral("裁切预览失败") : message, true);
+                    // 动作记录缺 message 时按 failureReason 给出可操作中文，不再退回笼统“裁切预览失败”。
+                    SetStatus(message.isEmpty()
+                        ? GetCropFailureText(static_cast<CropFailure>(
+                            result.value("failureReason").toInt(static_cast<int>(CropFailure::PreviewNotReady))))
+                        : message, true);
                     return;
                 }
                 if (!m_panel) return;
@@ -5516,7 +5543,10 @@ bool PrototypePage::SendCropPreview()
                                     return;
                                 }
                                 stopPreview();
-                                SetStatus(message.isEmpty() ? QStringLiteral("精确裁切预览失败") : message, true);
+                                SetStatus(message.isEmpty()
+                                    ? GetCropFailureText(static_cast<CropFailure>(appendResult.value("failureReason")
+                                        .toInt(static_cast<int>(CropFailure::PreviewNotReady))))
+                                    : message, true);
                                 return;
                             }
                             m_cropDraft = CropDraft{document, appendedNode, generation};
@@ -6400,11 +6430,23 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                     if (spec.bindKind == "seedList") seeds.append(point);
                     else {
                         double target = 0.0;
-                        if (tokens.size() < 4 || !ToNumber(tokens[3], target)) { valid = false; break; }
-                        seeds.append(QJsonObject{{"imageIndex", point}, {"target", target}});
+                        // 模块契约把拆分子序号按 uint64 十进制字符串读取（GetId）；
+                        // 这里必须发字符串，不能用 JSON double。子序号必须覆盖连续
+                        // 1..N（PartSplitSeed::target），0/越界/非整数都在本地拦截。
+                        if (tokens.size() < 4 || !ToNumber(tokens[3], target)
+                            || target < 1.0 || std::trunc(target) != target
+                            || target > static_cast<double>(std::numeric_limits<std::uint32_t>::max()))
+                            { valid = false; break; }
+                        seeds.append(QJsonObject{{"imageIndex", point},
+                            {"target", QString::number(static_cast<qulonglong>(target))}});
                     }
                 }
                 if (valid && !seeds.isEmpty()) PutPath(params, spec.bindPath, seeds);
+                else if (!valid) {
+                    SetStatus(QStringLiteral("拆分种子无效：每行需要 x,y,z,子序号（1..N）；"
+                                             "0、越界或非整数会被拒绝。"), true);
+                    m_collectInvalid = true;
+                }
                 continue;
             }
             if (spec.bindKind == "points3") {
@@ -6834,6 +6876,32 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
         if (m_gapThresholdMode == "AbsoluteValue") params.remove("dataRangeRatio");
         else params.remove("absoluteIsoValue");
     }
+    // 结果页签隐藏 detect 阈值控件，Collect(visibleOnly) 会漏掉已生效的阈值。
+    // Evaluate 必须继承 Start 表单当前生效的 isoMode/背景/材料/比例或绝对阈值，
+    // 否则会以默认 0.5/null 触发后端“参数与当前结果不一致”的 InvalidRequest。
+    // 用户改了 Start 阈值但未重跑时继承的也是新草稿，后端仍会拒绝过时统计。
+    if (m_spec.id == "gap" && action == "Evaluate" && m_panel) {
+        QJsonObject startParameters;
+        try { startParameters = m_panel->GetActionParameters("Start"); }
+        catch (const std::exception&) { startParameters = {}; }
+        if (!startParameters.isEmpty()) {
+            const auto mode = startParameters.value("isoMode").toString();
+            if (!mode.isEmpty()) params["isoMode"] = mode;
+            const auto copyNumber = [&](const char* key) {
+                const auto value = startParameters.value(key);
+                if (value.isDouble() || value.isString()) params[key] = value;
+            };
+            copyNumber("backgroundMean");
+            copyNumber("materialMean");
+            if (params.value("isoMode").toString(m_gapThresholdMode) == QLatin1String("AbsoluteValue")) {
+                copyNumber("absoluteIsoValue");
+                params.remove("dataRangeRatio");
+            } else {
+                copyNumber("dataRangeRatio");
+                params.remove("absoluteIsoValue");
+            }
+        }
+    }
     // 孔隙 ROI 范围必须与勾选状态一致：未勾选显式清零，勾选却为空则拦截，
     // 绝不静默退化为全卷检测/全部统计范围。只做整单收集，避免拦住单字段提交。
     if (m_spec.id == "gap" && onlyField.isEmpty()) {
@@ -6894,6 +6962,8 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
     try {
         m_panel->SetParameters(action, params);
         params = m_panel->GetActionParameters(action);
+        // SetParameters 会把 Evaluate 的阈值键洗回默认；真实分派必须再继承 Start。
+        InheritGapEvaluateThresholds(m_panel, m_spec.id, action, params);
     } catch (const std::exception& error) {
         SetStatus(QString::fromUtf8(error.what()), true);
         return;

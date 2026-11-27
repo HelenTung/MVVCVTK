@@ -11,6 +11,22 @@
 #include <cmath>
 namespace Manual {
 namespace {
+QString GetGapAdmissionText(GapAdmissionStatus status)
+{
+    switch (status) {
+    case GapAdmissionStatus::Accepted: return QStringLiteral("孔隙请求已接纳。");
+    case GapAdmissionStatus::InvalidRequest:
+        return QStringLiteral("孔隙请求参数无效：检测阈值与当前孔隙结果不一致或输入/ROI 不可用；"
+                              "请重新运行孔隙检测后再统计。");
+    case GapAdmissionStatus::Busy:
+        return QStringLiteral("孔隙分析或显示读取仍在进行，请稍后重试。");
+    case GapAdmissionStatus::Stopping:
+        return QStringLiteral("孔隙分析正在退出，请稍后重试。");
+    case GapAdmissionStatus::Unavailable:
+        return QStringLiteral("孔隙功能当前不可用，请重新准备输入后重试。");
+    }
+    return QStringLiteral("孔隙请求未被接纳。");
+}
 QJsonObject GetStatistics(const GapStatistics& value)
 {
     return {{"objectVoxels", QString::number(value.objectVoxelCount)}, {"voidVoxels", QString::number(value.voidVoxelCount)},
@@ -83,8 +99,15 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
                     : isCancelledTerminal ? "Cancelled" : "Failed";
                 owner->SetComplete(id, status, summary);
             });
+            const auto state = feature->GetState();
             panel->SetAdmission(id, admission.status == GapAdmissionStatus::Accepted,
-                {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
+                {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)},
+                 {"message", GetGapAdmissionText(admission.status)},
+                 {"analysisState", static_cast<int>(state.analysisState)},
+                 {"isDisplayComplete", state.isDisplayComplete},
+                 {"hasDisplayFailure", state.hasDisplayFailure},
+                 {"displayMessage", QString::fromStdString(state.displayMessage)},
+                 {"resultSet", GetRefText(state.resultSet)}});
         }, TestPolicy::Compute, true);
     // 默认色标停靠位置与壁厚页水平错开一个槽位（壁厚 0.025,0.20 → 孔隙 0.275,0.20）；
     // 布局校验要求 y ∈ [0.1,0.8]，0.08 会被整条 SetDisplay 拒绝。

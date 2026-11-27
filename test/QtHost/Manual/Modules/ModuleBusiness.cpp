@@ -29,6 +29,26 @@ void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput, Com
     }
     if(!m_entries.count(action)) return;
     auto params=GetActionParameters(action);
+    // 孔隙结果页隐藏检测阈值控件，Evaluate 表单里的阈值键被判为不适用并洗回 schema
+    // 默认值（0.5/null）。业务分派必须以 Start 当前生效参数覆盖，否则后端会因
+    // 检测参数与当前结果不一致拒绝统计；用户改了 Start 未重跑时继承新草稿，
+    // 后端仍会正常拒绝过时统计。
+    if (m_name == "Gap" && action == "Evaluate") {
+        const auto start = GetActionParameters("Start");
+        const auto mode = start.value("isoMode").toString();
+        if (!mode.isEmpty()) params["isoMode"] = mode;
+        const auto copyNumber = [&](const char* key) {
+            const auto value = start.value(key);
+            if (value.isDouble() || value.isString()) params[key] = value;
+        };
+        copyNumber("backgroundMean");
+        copyNumber("materialMean");
+        // 两个阈值表示都必须保留为 schema 的完整键：GapTest 对 dataRangeRatio 使用
+        // 严格 GetNumber，删除互斥键会在动作分发处抛“需要有限数字”。非当前模式的
+        // 键保留 Evaluate 原有的有限默认（0.5/null），与 Start 表单的完整 schema 一致。
+        copyNumber("dataRangeRatio");
+        copyNumber("absoluteIsoValue");
+    }
     if(m_name=="Crop" && action=="BuildResult" && params["inputRoi"].toString().isEmpty())params["nodeId"]=m_observed["appliedHead"];
     m_currentAction=action;
     if(m_forms.count(action) && m_forms.at(action)->GetHasInputs())m_parameterAction=action;

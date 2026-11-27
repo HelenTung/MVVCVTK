@@ -113,6 +113,9 @@ public:
     std::function<void(const QString&,const QString&)> onShowBusinessReport;
     std::function<bool(const QString&,const QString&)> getReportAvailable;
     std::function<void()> ensureCropViews;
+    // 进入裁切文档前，工作台暂停占用 3D RenderEffect 槽的区域独立体渲染，
+    // 并只回显 ROI 页勾选态；返回实际暂停的 ROI 个数，0 表示无需协调。
+    std::function<int()> pauseRoiVolumeForCrop;
     std::function<bool()> getIsCropPageActive;
     std::function<bool(const QString&, const QString&)> getActionAvailable;
     std::function<bool(const std::string&)> getRenderPending;

@@ -474,6 +474,78 @@ void CheckRoiContracts(Fixture& fixture)
     std::cout << "PASS GapUi.RoiContracts" << '\n';
 }
 
+// 真实缺陷 #3 的分派链回归：结果页 Evaluate 的阈值必须经 SetParameters +
+// SendBusinessAction 实际送达 Gap::Evaluate，而不能被参数编辑器洗回 schema 默认。
+void CheckEvaluateDispatchInheritsThresholds(Fixture& fixture)
+{
+    (void)fixture.Publish("gap-ui-evaluate-dispatch", BimodalVolume(32), 32);
+    PageRig rig(fixture);
+    auto* page = rig.page;
+    auto* panel = rig.panel;
+    Require(page && panel, "gap page builds for Evaluate dispatch regression");
+    auto* resultsTab = page->findChild<QAbstractButton*>(QStringLiteral("gap-tabs-results"));
+    auto* evaluate = page->findChild<QPushButton*>(QStringLiteral("gap-evaluate"));
+    Require(resultsTab && evaluate, "results tab and Evaluate button exist");
+    const auto dispatchedEvaluate = [&] {
+        const std::lock_guard<std::mutex> lock(rig.log->mutex);
+        return rig.log->lastEvaluate;
+    };
+    panel->SetParameterPatch(QStringLiteral("Start"),
+        {{QStringLiteral("isoMode"), QStringLiteral("DataRangeRatio")},
+            {QStringLiteral("dataRangeRatio"), 0.42},
+            {QStringLiteral("backgroundMean"), 11.0},
+            {QStringLiteral("materialMean"), 222.0}});
+    resultsTab->click();
+    fixture.Pump(60);
+    int before = rig.log->evaluateCount.load();
+    evaluate->click();
+    fixture.Pump(120);
+    Require(rig.log->evaluateCount.load() == before + 1, "results-tab Evaluate is dispatched once");
+    auto dispatched = dispatchedEvaluate();
+    Require(dispatched.value(QStringLiteral("isoMode")).toString() == QLatin1String("DataRangeRatio")
+            && std::abs(dispatched.value(QStringLiteral("dataRangeRatio")).toDouble() - 0.42) < 1e-12,
+        "Gap.Evaluate dispatch inherits the Start ratio instead of the schema default 0.5");
+    Require(dispatched.value(QStringLiteral("backgroundMean")).toDouble() == 11.0
+            && dispatched.value(QStringLiteral("materialMean")).toDouble() == 222.0,
+        "Gap.Evaluate dispatch inherits Start background/material means");
+    Require(dispatched.value(QStringLiteral("dataRangeRatio")).isDouble()
+            && std::isfinite(dispatched.value(QStringLiteral("dataRangeRatio")).toDouble()),
+        "Gap.Evaluate dispatch keeps a finite ratio key for the strict action parser");
+    Require(!dispatched.value(QStringLiteral("absoluteIsoValue")).isDouble(),
+        "ratio mode keeps the Evaluate absolute threshold empty");
+    // 用户改了 Start 阈值但未重跑：Evaluate 继承新草稿，后端一致校验才能拒绝过时统计。
+    panel->SetParameterPatch(QStringLiteral("Start"), {{QStringLiteral("dataRangeRatio"), 0.55}});
+    before = rig.log->evaluateCount.load();
+    evaluate->click();
+    fixture.Pump(120);
+    Require(rig.log->evaluateCount.load() == before + 1, "second Evaluate is dispatched");
+    dispatched = dispatchedEvaluate();
+    Require(std::abs(dispatched.value(QStringLiteral("dataRangeRatio")).toDouble() - 0.55) < 1e-12,
+        "Gap.Evaluate dispatch follows the live Start draft before a rerun");
+    panel->SetParameterPatch(QStringLiteral("Start"),
+        {{QStringLiteral("isoMode"), QStringLiteral("AbsoluteValue")},
+            {QStringLiteral("absoluteIsoValue"), 321.5},
+            {QStringLiteral("backgroundMean"), 33.0},
+            {QStringLiteral("materialMean"), 444.0}});
+    before = rig.log->evaluateCount.load();
+    evaluate->click();
+    fixture.Pump(120);
+    Require(rig.log->evaluateCount.load() == before + 1, "absolute Evaluate is dispatched");
+    dispatched = dispatchedEvaluate();
+    Require(dispatched.value(QStringLiteral("isoMode")).toString() == QLatin1String("AbsoluteValue")
+            && dispatched.value(QStringLiteral("absoluteIsoValue")).toDouble() == 321.5,
+        "Gap.Evaluate dispatch inherits the Start absolute threshold");
+    // 互斥的比例键仍须保留 schema 的有限默认，否则 GapTest 的严格 GetNumber 会抛
+    // “需要有限数字: dataRangeRatio”，动作无法分发。
+    Require(dispatched.value(QStringLiteral("dataRangeRatio")).isDouble()
+            && dispatched.value(QStringLiteral("dataRangeRatio")).toDouble() == 0.5,
+        "absolute mode keeps the finite ratio default for the strict action parser");
+    Require(dispatched.value(QStringLiteral("backgroundMean")).toDouble() == 33.0
+            && dispatched.value(QStringLiteral("materialMean")).toDouble() == 444.0,
+        "Gap.Evaluate dispatch keeps the Start means in absolute mode");
+    std::cout << "PASS GapUi.EvaluateDispatchInheritsStart" << '\n';
+}
+
 void CheckDynamicScroll(Fixture& fixture)
 {
     (void)fixture.Publish("gap-ui-scroll", BimodalVolume(32), 32);
@@ -2162,6 +2234,59 @@ void CheckBatch16PartErasePointList()
     std::cout << "PASS Batch16.PartErasePointList" << std::endl;
 }
 
+// 前端 Split 种子契约：子序号必须按 uint64 十进制字符串提交；0/越界本地拦截。
+void CheckBatch16PartSplitSeedIds()
+{
+    Batch16PageContext ui;
+    QWidget window;
+    window.setAttribute(Qt::WA_DontShowOnScreen, true);
+    window.resize(420, 420);
+    auto* panel = new ModulePanel(ui.Context(), "Part", &window);
+    panel->AttachAction("Split",
+        GetJson(R"({"target":"selected","expectedLabelMap":"current",
+            "expectedCatalogRevision":"current","editRoi":"","protectionRoi":"","protectedParts":[],
+            "seeds":[{"imageIndex":[0,0,0],"target":"1"},{"imageIndex":[1,1,1],"target":"2"}],
+            "barriers":[]})"),
+        [panel](std::uint64_t id, const QJsonObject&) { panel->SetComplete(id, "Succeeded", {}); },
+        TestPolicy::Compute, true);
+    auto* page = BuildPrototypePage("part", panel, &window);
+    Require(page, "part page builds for split seed regression");
+    window.show();
+    page->show();
+    QCoreApplication::processEvents();
+    auto* tabsEdit = page->findChild<QAbstractButton*>(QStringLiteral("part-tabs-edit"));
+    auto* toolsSplit = page->findChild<QAbstractButton*>(QStringLiteral("part-tools-split"));
+    Require(tabsEdit && toolsSplit, "part edit tab and split tool exist");
+    tabsEdit->click();
+    toolsSplit->click();
+    QCoreApplication::processEvents();
+    Require(page->SetFieldText(QStringLiteral("part-split-seeds"),
+        QStringLiteral("10,20,30,1;40,50,60,2")), "split seed rows accept two entries");
+    bool isValid = false;
+    auto params = page->CollectForTest(QStringLiteral("Split"), &isValid);
+    Require(isValid, "Part.Split parameter collection is locally valid");
+    const auto seeds = params.value(QStringLiteral("seeds")).toArray();
+    Require(seeds.size() == 2, "Part.Split submits both seed rows");
+    for (int index = 0; index < seeds.size(); ++index) {
+        const auto seed = seeds.at(index).toObject();
+        Require(seed.value(QStringLiteral("target")).isString(),
+            "Part.Split seed target is a decimal string, not a JSON double");
+        Require(seed.value(QStringLiteral("target")).toString() == QString::number(index + 1),
+            "Part.Split seed target keeps the 1..N sub-index");
+        Require(seed.value(QStringLiteral("imageIndex")).toArray().size() == 3,
+            "Part.Split seed keeps its image index");
+    }
+    // 0 与超过 uint32 上界都不是合法子序号，必须在本地拦下，不能进入动作记录。
+    for (const auto& invalid : {QStringLiteral("10,20,30,0"),
+             QStringLiteral("10,20,30,4294967296")}) {
+        Require(page->SetFieldText(QStringLiteral("part-split-seeds"), invalid),
+            "split seed rows accept invalid text for the gate probe");
+        (void)page->CollectForTest(QStringLiteral("Split"), &isValid);
+        Require(!isValid, "invalid split sub-index is rejected locally");
+    }
+    std::cout << "PASS Batch16.PartSplitSeedIds" << std::endl;
+}
+
 // Item 2a：Gap.Evaluate 必须带出阈值口径与背景/材料均值。
 void CheckBatch16GapEvaluateThresholds()
 {
@@ -2214,6 +2339,41 @@ void CheckBatch16GapEvaluateThresholds()
     Require(params.value(QStringLiteral("backgroundMean")).toDouble() == 10.0
             && params.value(QStringLiteral("materialMean")).toDouble() == 200.0,
         "Gap.Evaluate keeps background/material means in absolute mode");
+    // 真实缺陷 #3：切到“统计”页签后 detect 阈值控件不可见，Collect(visibleOnly)
+    // 会漏掉它们；Evaluate 必须继承 Start 当前生效的整套阈值，而不是默认 0.5/null。
+    auto* resultsTab = page->findChild<QAbstractButton*>(QStringLiteral("gap-tabs-results"));
+    Require(resultsTab, "gap results tab exists for Evaluate inheritance");
+    resultsTab->click();
+    QCoreApplication::processEvents();
+    panel->SetParameterPatch(QStringLiteral("Start"),
+        {{QStringLiteral("isoMode"), QStringLiteral("DataRangeRatio")},
+            {QStringLiteral("dataRangeRatio"), 0.42},
+            {QStringLiteral("backgroundMean"), 11.0},
+            {QStringLiteral("materialMean"), 222.0}});
+    params = page->CollectForTest(QStringLiteral("Evaluate"), &isValid);
+    Require(isValid, "Gap.Evaluate on the results tab is locally valid");
+    Require(params.value(QStringLiteral("isoMode")).toString() == QLatin1String("DataRangeRatio")
+            && std::abs(params.value(QStringLiteral("dataRangeRatio")).toDouble() - 0.42) < 1e-12,
+        "Gap.Evaluate inherits the Start ratio threshold while its controls are hidden");
+    Require(params.value(QStringLiteral("backgroundMean")).toDouble() == 11.0
+            && params.value(QStringLiteral("materialMean")).toDouble() == 222.0,
+        "Gap.Evaluate inherits Start background/material means on the results tab");
+    Require(!params.contains(QStringLiteral("absoluteIsoValue")),
+        "ratio inheritance keeps one threshold representation");
+    panel->SetParameterPatch(QStringLiteral("Start"),
+        {{QStringLiteral("isoMode"), QStringLiteral("AbsoluteValue")},
+            {QStringLiteral("absoluteIsoValue"), 321.5},
+            {QStringLiteral("backgroundMean"), 33.0},
+            {QStringLiteral("materialMean"), 444.0}});
+    params = page->CollectForTest(QStringLiteral("Evaluate"), &isValid);
+    Require(isValid, "Gap.Evaluate absolute inheritance is locally valid");
+    Require(params.value(QStringLiteral("isoMode")).toString() == QLatin1String("AbsoluteValue")
+            && params.value(QStringLiteral("absoluteIsoValue")).toDouble() == 321.5
+            && !params.contains(QStringLiteral("dataRangeRatio")),
+        "Gap.Evaluate inherits the Start absolute threshold on the results tab");
+    Require(params.value(QStringLiteral("backgroundMean")).toDouble() == 33.0
+            && params.value(QStringLiteral("materialMean")).toDouble() == 444.0,
+        "absolute inheritance keeps the Start means");
     std::cout << "PASS Batch16.GapEvaluateThresholds" << std::endl;
 }
 
@@ -2437,6 +2597,7 @@ void CheckBatch16WallHistoricalThreshold()
 void CheckBatch16HostUi()
 {
     CheckBatch16PartErasePointList();
+    CheckBatch16PartSplitSeedIds();
     CheckBatch16GapEvaluateThresholds();
 #if defined(MANUAL_PART)
     CheckBatch16PartLabelsCrossSource();
@@ -2450,6 +2611,7 @@ int Run()
     CheckBatch16HostUi();
     Fixture fixture;
     CheckRoiContracts(fixture);
+    CheckEvaluateDispatchInheritsThresholds(fixture);
     CheckDynamicScroll(fixture);
     CheckAsyncPeakDefaults(fixture);
     CheckPeakPrecision(fixture);

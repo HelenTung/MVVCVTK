@@ -223,6 +223,9 @@ public:
     void RunCameraDragBench(const QString& outputDir, const QString& mode, int frames,
         const QString& label = QString());
     QString GetObjectTreeDump() const;
+    // 测试钩子：Batch 17 UI 链模拟需要与手工操作相同的场景树选中/显隐/右键动作路径。
+    // 只暴露既有唯一 ObjectBrowser 指针，不复制目录模型，也不改变树行为。
+    ObjectBrowser* GetObjectBrowserForTest() const { return m_objects; }
     bool IsSurfacePreviewShown() const { return GetRuntime().surfacePreviewDisplayed; }
     // 测试钩子：直接对切片视图下发灰度显隐，用于定位链路问题。
     void ProbeGrayVisibility();
