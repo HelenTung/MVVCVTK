@@ -1101,11 +1101,15 @@ class TranslucentDepthProbe final : public vtkOpenGLActor
 public:
     static TranslucentDepthProbe* New();
     vtkTypeMacro(TranslucentDepthProbe, vtkOpenGLActor);
-    GLboolean depthMask = -1;
-    GLboolean depthTest = -1;
+    // 显式声明为半透明：否则渲染器不会调度本探针的透明遍回调。
+    vtkTypeBool HasTranslucentPolygonalGeometry() override { return 1; }
+    bool called = false;
+    GLboolean depthMask = GL_FALSE;
+    GLboolean depthTest = GL_FALSE;
     int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
     int RenderTranslucentPolygonalGeometry(vtkViewport*) override
     {
+        called = true;
         glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
         depthTest = glIsEnabled(GL_DEPTH_TEST);
         return 0;
@@ -1130,9 +1134,21 @@ void TestCapFeedbackFrameRetirement(){
     const auto pixels=[&]{return std::unique_ptr<unsigned char[]>(main->window->GetRGBACharPixelData(0,0,127,127,0));};
     vtkNew<TranslucentDepthProbe> depthProbe;
     depthProbe->GetProperty()->SetOpacity(0.5);
+    // 无几何的 prop 会被渲染器按空包围盒剔除；挂一个覆盖 ROI 的三角形提供有效
+    // 包围盒（探针自身返回 0，不产生像素）。
+    vtkNew<vtkPoints> probePoints;
+    probePoints->InsertNextPoint(1.5,1.5,2.5);probePoints->InsertNextPoint(2.5,1.5,2.5);probePoints->InsertNextPoint(2.0,2.5,2.5);
+    vtkNew<vtkCellArray> probeCells;
+    const vtkIdType probeIds[3]{0,1,2};
+    probeCells->InsertNextCell(3,probeIds);
+    vtkNew<vtkPolyData> probeMesh;
+    probeMesh->SetPoints(probePoints);probeMesh->SetPolys(probeCells);
+    vtkNew<vtkPolyDataMapper> probeMapper;
+    probeMapper->SetInputData(probeMesh);
+    depthProbe->SetMapper(probeMapper);
     main->renderer->AddActor(depthProbe.GetPointer());
     main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"shell RGBA readback failed");
-    Require(depthProbe->depthMask!=GL_FALSE && depthProbe->depthTest!=GL_FALSE,
+    Require(depthProbe->called && depthProbe->depthMask==GL_TRUE && depthProbe->depthTest==GL_TRUE,
         "3D shell draw leaked GL depth state");
     // 可见性由 overlay 在渲染回调中按自身状态重算，外部直接改 actor 可见性会被恢复；
     // 用真实展示请求（边界显示 Off）切换，测得的仍是壳/边线实际贡献的帧缓冲像素。
