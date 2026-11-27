@@ -183,8 +183,11 @@ int CountGroupLeaves(const QJsonArray& children)
         const auto kind = node["kind"].toString();
         // 批次仍以批次为计数单位；裁切父结果和各子结果都属于正式产出。
         // 「显示更多」是分页动作行，不是业务叶子，不能计入零件/分组总数。
+        // 历史分割快照是折叠归档，既不算容器自身也不展开计入右侧目录徽章，
+        // 使计数只反映当前活跃业务对象。
         if (node["id"].toString() == "parts-show-more") continue;
-        if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft" && kind != "part-directory") ++count;
+        if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft"
+            && kind != "part-directory" && kind != "part-history") ++count;
         if (kind == "group" || kind == "crop-result" || kind == "part-directory") count += CountGroupLeaves(node["children"].toArray());
     }
     return count;
@@ -359,6 +362,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         const auto kind=node["kind"].toString();
         if(kind==QStringLiteral("root")||kind==QStringLiteral("category")
             ||kind==QStringLiteral("group")||kind==QStringLiteral("part-batch")
+            ||kind==QStringLiteral("part-history")
             ||kind==QStringLiteral("roi-draft")||kind==QStringLiteral("empty"))return;
         const auto ref=node["ref"].toString();
         if(ref.isEmpty())return;
@@ -971,7 +975,9 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
         std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
-        QJsonArray partHistoryResults;
+        // 历史分割快照按来源保序分桶：多源时每源独立容器，单源时唯一容器。
+        QStringList partHistorySources;
+        QHash<QString,QJsonArray> partHistoryBySource;
         QJsonArray cropResults;
         QSet<QString> cropResultKeys;
         for(const auto value:moduleNodes) {
@@ -1171,24 +1177,31 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 {"actions",actions},
                 {"patches",patches}};
             if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
-            // 零件分割历史快照统一收拢到默认折叠目录，节点身份与恢复动作保持不变。
-            else if(partResult) partHistoryResults.append(node);
+            // 零件分割历史快照按来源收拢到默认折叠归档，节点身份与恢复动作保持不变。
+            else if(partResult){
+                const auto sourceId=node["sourceDatasetId"].toString();
+                if(!partHistoryBySource.contains(sourceId)) partHistorySources.append(sourceId);
+                partHistoryBySource[sourceId].append(node);
+            }
             else categoryChildren[category].append(node);
         }
-        if(!partHistoryResults.isEmpty()){
+        for(const auto& sourceId:partHistorySources){
+            const auto results=partHistoryBySource.value(sourceId);
+            if(results.isEmpty())continue;
             QJsonObject history{
-                {"id","part-history-results"},
-                {"title",QStringLiteral("历史分割结果 · %1").arg(partHistoryResults.size())},
+                {"id",sourceId.isEmpty()?QStringLiteral("part-history-results")
+                    :QStringLiteral("part-history-results:")+sourceId},
+                {"title",QStringLiteral("历史分割结果 · %1").arg(results.size())},
                 {"status",QStringLiteral("已发布快照")},
-                {"kind","part-directory"},
+                {"kind",QStringLiteral("part-history")},
                 {"selectable",false},
                 {"defaultExpanded",false},
                 {"defaultCollapsed",true},
                 {"actions",QJsonArray{}},
                 {"patches",QJsonObject{}},
-                {"children",partHistoryResults}};
-            // 多源模式下目录随首个快照归属同一来源；单源由 NodeSourceId 兜底。
-            history["sourceDatasetId"]=partHistoryResults.first().toObject().value(QStringLiteral("sourceDatasetId"));
+                {"children",results}};
+            // 保留真实来源，多源模式下各容器只携带本源快照。
+            if(!sourceId.isEmpty())history["sourceDatasetId"]=sourceId;
             categoryChildren["分析结果"].append(history);
         }
         // “表面测定 → 表面N”：正式结果按发布顺序并列，旧结果仍保留在树中。
@@ -1573,19 +1586,21 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             child["sourceDatasetId"] = sourceId;
             child["parentKey"] = key;
             const bool cropResult = child["kind"].toString() == "crop-result";
-            if (cropResult || child["kind"] == "part-batch" || child["kind"] == "part-directory") {
+            const bool partHistory = child["kind"].toString() == "part-history";
+            if (cropResult || partHistory || child["kind"] == "part-batch" || child["kind"] == "part-directory") {
                 // 子结果沿所属源/分类路由，同一修订文本可在多个运行时出现。
                 const std::function<void(QJsonObject&)> inheritSource = [&](QJsonObject& node) {
                     QJsonArray children;
                     for (const auto& value : node["children"].toArray()) {
                         auto nested = value.toObject();
                         const auto source = nested["sourceDatasetId"].toString();
-                        if (cropResult && !source.isEmpty() && source != sourceId) {
+                        // 历史归档同样拒绝跨源串入；其快照按本源连续编号。
+                        if ((cropResult || partHistory) && !source.isEmpty() && source != sourceId) {
                             ++m_unattributedCount;
                             continue;
                         }
                         if (source.isEmpty()) nested["sourceDatasetId"] = sourceId;
-                        if (cropResult) {
+                        if (cropResult || partHistory) {
                             nested["parentKey"] = key;
                             if (!nested["baseTitle"].toString().isEmpty() && !nested["order"].toString().isEmpty())
                                 nested["title"] = nextResultTitle(sourceId, nested["baseTitle"].toString());
@@ -1726,6 +1741,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                         }
                 }
                 else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) {
+                    // part-history 是真实历史产出：即使目录内只剩归档快照也不回收目录。
                     hasOutput = true;
                 }
                 if (hasOutput) break;
