@@ -8981,9 +8981,13 @@ bool TestWindow::ApplyState(const QString& state)
                     if(target.isEmpty())target=parts.first().toObject();
                     // 选中目标零件：切片叠加层对选中标签使用更高不透明度，擦除后的
                     // 像素变化更容易与合成噪声区分；状态在基线抓取前已稳定。
-                    if(!target["binding"].toObject().isEmpty())
-                        panel->SendAction("SetState",{{"target",target["binding"]},
-                            {"isSelected",true},{"expectedCatalogRevision","current"}});
+                    try {
+                        if(!target["binding"].toObject().isEmpty())
+                            panel->SendAction("SetState",{{"target",target["binding"]},
+                                {"isSelected",true},{"expectedCatalogRevision","current"}});
+                    } catch (const std::exception&) {
+                        // 选中失败不影响擦除与像素证据；目录身份会在状态行另行呈现。
+                    }
                     const auto centroid=target["centroidSourceMM"].toArray();
                     const auto extent=target["extent"].toArray();
                     const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
@@ -9010,9 +9014,15 @@ bool TestWindow::ApplyState(const QString& state)
                     page->SetFieldText("part-brush-radius",QString::number(radius,'g',8));
                     QCoreApplication::processEvents();
                     // 三个切片平面同时移到笔刷点；提交后的标签变化应出现在全部 2D 视口。
-                    if(auto* view=GetModule("View"))
-                        view->SendAction("Cursor",{{"world",point},{"axis",-1}});
-                    panel->SendAction("Visibility",{{"isVisible",true}});
+                    try {
+                        if(auto* view=GetModule("View"))
+                            view->SendAction("Cursor",{{"world",point},{"axis",-1}});
+                        panel->SendAction("Visibility",{{"isVisible",true}});
+                    } catch (const std::exception& error) {
+                        std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=prepare "
+                                 <<error.what()<<std::endl;
+                        finish();return;
+                    }
                     std::cout<<"PART_ERASE_REPAINT target="<<QString::fromUtf8(QJsonDocument(target["binding"].toObject()).toJson(QJsonDocument::Compact)).toStdString()
                              <<" point="<<QString::number(point[0].toDouble(),'g',8).toStdString()<<','
                              <<QString::number(point[1].toDouble(),'g',8).toStdString()<<','
