@@ -211,6 +211,11 @@ QString GetParameterText(const QString& key)
     if(key=="roiColour")return "区域体渲染颜色RGB（0–1）";
     if(key=="roiOpacity")return "区域采样不透明度倍率（0–1）";
     if(key=="boundaryDisplay")return "区域边界显示";
+    // 表面测定的样本阈值与 ROI 语义（Track 3 跨轨键）。
+    if(key=="roiUsage")return "ROI 作用方式";
+    if(key=="backgroundSampleRoi")return "背景样本 ROI";
+    if(key=="materialSampleRoi")return "材料样本 ROI";
+    if(key=="searchDistanceMM")return "局部搜索距离（毫米）";
     if(key=="description")return "说明";
     static const QHash<QString,QString> regionLabels{{"analysisRoi","分析范围"},{"processingRoi","处理范围"},
         {"protectionRoi","保护范围"},{"qualityRoi","质量统计范围"},{"editRoi","编辑范围"},
@@ -317,7 +322,7 @@ QString GetParameterText(const QString& key)
         {"centerIndex", "截面中心索引"}, {"threshMin", "灰度下限"}, {"threshMax", "灰度上限"}, {"angularMin", "最小角度"}, {"ringWidth", "环宽"},
         {"strength", "校正强度"}, {"maxCorrection", "最大校正量"}, {"iterations", "迭代次数"}, {"factor", "扩散系数"}, {"slabDepth", "分块层数"},
         {"operationIndex", "裁剪节点标识"}, {"targetFrameId", "目标坐标系"}, {"sourceFrameId", "源坐标系"}, {"coordinateFrame", "坐标约定"}, {"scope", "测量范围标识"},
-        {"unit", "长度单位"}, {"method", "对齐方法"}, {"exactMesh", "指定网格修订"}, {"nominalData", "名义数据修订"}, {"provenance", "参考来源说明"},
+        {"unit", "长度单位"}, {"method", "方法"}, {"exactMesh", "指定网格修订"}, {"nominalData", "名义数据修订"}, {"provenance", "参考来源说明"},
         {"geometries", "测量几何"}, {"constraints", "几何约束"}, {"fitPairs", "拟合对应点"}, {"region", "拟合选区"}, {"pinnedMesh", "选区网格修订"},
         {"vertexIds", "顶点编号"}, {"vertexId", "顶点编号"}, {"targetBounds", "目标范围"}, {"targetDirection", "目标方向"}, {"targetNormal", "目标法向"},
         {"radiusRange", "半径范围"}, {"maxFitRms", "拟合 RMS 上限"}, {"minCoverage", "最低覆盖率"}, {"minDirectionCosine", "方向余弦下限"},
@@ -337,6 +342,10 @@ QString GetParameterHelp(const QString& key)
         {"displayStyle","控制结果叠加的强度。倾斜／反向倾斜按量值渐变；当前采用统一风格实现，不表示改变切片或模型的空间角度。"},
         {"centerIndex", "未提供时使用当前源数据的截面中心；显式提供可逐项输入两个索引。"},
         {"initialIsoValue", "未提供时使用当前灰度范围（或已指定背景/材料范围）的中值作为初始阈值；表面业务继续定位和检查质量。显式值使用原始灰度单位。"},
+        {"roiUsage", "决定表面选区 ROI 的作用：仅裁切完整表面，或从选区起轮廓后做局部表面测定。"},
+        {"backgroundSampleRoi", "样本阈值方式下用于估计背景灰度的 ROI；与材料样本 ROI 一起决定 ISO50 阈值。"},
+        {"materialSampleRoi", "样本阈值方式下用于估计材料灰度的 ROI；与背景样本 ROI 一起决定 ISO50 阈值。"},
+        {"searchDistanceMM", "从轮廓向两侧搜索真实边界的距离（毫米）；未提供时按各业务默认值（表面测定为 4 体素）。"},
         {"iso", "未提供时，在当前体数据首次进入等值面时按灰度最小值与最大值的中值初始化一次；提供参数后保留手动阈值。"},
         {"minPartVoxels", "小于此体素数的连通域不生成零件。默认 1 保留全部非空连通域；需要噪声过滤时显式提高阈值。"},
         {"threshold", "未提供时使用当前体数据的灰度范围中值；提供后使用原始灰度单位，不随换页或观察覆盖。"},
@@ -498,6 +507,7 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if(module=="Roi" && QStringList{"group","description","isArchived"}.contains(key))return "精确参数";
     if(module=="Roi")return QStringList{"name","group","description","shape","selectionMode","isArchived"}.contains(key)?"区域信息":"区域几何";
     if(module=="Surface") {
+        if(QStringList{"roiUsage","backgroundSampleRoi","materialSampleRoi","searchDistanceMM","method"}.contains(key))return "样本与选区";
         if(key=="parentGeneration")return "高级设置";
         if(QStringList{"componentSelection","seedModelPoint","minimumObjectVoxels"}.contains(key))return "高级设置";
     }

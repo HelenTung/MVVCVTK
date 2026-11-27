@@ -8872,6 +8872,262 @@ bool TestWindow::ApplyState(const QString& state)
         });
         return true;
     }
+    if(state=="f8-part-erase-repaint"){
+        // #128 证据链：Part.Erase 预览+应用提交前后，以真实窗口像素（不是 grabFramebuffer，
+        // 后者会主动触发 paintGL、掩盖“未调度重绘上屏”的缺陷）比较四个视口。
+        // 三个切片平面先移到笔刷点，保证 2D 视口能看到同一标签区域的变化。
+        std::cout<<"F1_HOOK_READY state=f8-part-erase-repaint"<<std::endl;
+        if(!HasActiveData()){
+            m_stateReady=false;
+            QTimer::singleShot(0,this,[this,state]{
+                if(!F1F8Wait([this]{return HasActiveData();},180000)){
+                    std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=no-data"<<std::endl;
+                    m_stateReady=true;
+                    return;
+                }
+                m_stateReady=false;
+                ApplyState(state);
+            });
+            return true;
+        }
+        m_stateReady=false;
+        QTimer::singleShot(0,this,[this]{
+            ShowPage("part");
+            if(m_viewLayout!=0)SetViewLayout(0);
+            F1F8Pump(800);
+            auto* panel=GetModule("Part");
+            auto* page=dynamic_cast<PrototypePage*>(GetPageWidget("part"));
+            if(!panel||!page){
+                std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=no-part-page"<<std::endl;
+                m_stateReady=true;
+                return;
+            }
+            using FrameSet=QVector<QImage>;
+            auto stage=std::make_shared<int>(0);
+            auto stageTicks=std::make_shared<int>(0);
+            auto renderBefore=std::make_shared<std::uint64_t>(0);
+            auto started=std::make_shared<bool>(false);
+            auto baseline=std::make_shared<FrameSet>();
+            auto baselineIds=std::make_shared<QStringList>();
+            auto* timer=new QTimer(this);
+            timer->setObjectName("partEraseRepaintPoll");
+            timer->setInterval(700);
+            connect(timer,&QTimer::timeout,this,[this,panel,page,timer,stage,stageTicks,renderBefore,started,baseline,baselineIds]{
+                panel->Observe();
+                const auto observed=panel->GetObservedState();
+                const auto finish=[this,timer]{
+                    timer->stop();timer->deleteLater();m_stateReady=true;
+                };
+                // 窗口像素抓取：按视口 frame 在主窗口中的矩形裁剪；窗口被遮挡时
+                // CaptureWindowPixmap 会临时置顶/回退 PrintWindow。
+                const auto capture=[this](FrameSet& frames,QStringList& ids){
+                    frames.clear();ids.clear();
+                    const auto pixmap=CaptureWindowPixmap(this);
+                    if(pixmap.isNull())return false;
+                    const auto image=pixmap.toImage();
+                    const qreal ratio=devicePixelRatioF();
+                    for(const auto& view:GetRuntime().views){
+                        if(!view.widget||!view.frame||!view.widget->isVisible())continue;
+                        const QPoint origin=view.frame->mapTo(this,QPoint(0,0));
+                        const QRect rect(qRound(origin.x()*ratio),qRound(origin.y()*ratio),
+                            qRound(view.frame->width()*ratio),qRound(view.frame->height()*ratio));
+                        const QRect bounded=rect.intersected(QRect(QPoint(0,0),image.size()));
+                        if(bounded.width()<32||bounded.height()<32)continue;
+                        frames.append(image.copy(bounded).convertToFormat(QImage::Format_RGB32));
+                        ids.append(view.id);
+                    }
+                    return frames.size()==static_cast<int>(GetRuntime().views.size());
+                };
+                const auto changedFraction=[](const QImage& before,const QImage& after){
+                    if(before.isNull()||after.isNull()||before.size()!=after.size())return -1.0;
+                    std::size_t changed=0;
+                    for(int y=0;y<before.height();++y){
+                        const auto* a=reinterpret_cast<const QRgb*>(before.constScanLine(y));
+                        const auto* b=reinterpret_cast<const QRgb*>(after.constScanLine(y));
+                        for(int x=0;x<before.width();++x)
+                            if(std::abs(qRed(a[x])-qRed(b[x]))+std::abs(qGreen(a[x])-qGreen(b[x]))
+                                +std::abs(qBlue(a[x])-qBlue(b[x]))>12)++changed;
+                    }
+                    return double(changed)/(double(before.width())*double(before.height()));
+                };
+                if(*stage==0){
+                    if(panel->GetHasPending())return;
+                    if(!observed["hasCurrentParts"].toBool()){
+                        if(!*started){*started=true;if(auto* run=findChild<QPushButton*>("part-start"))run->click();}
+                        return;
+                    }
+                    if(observed["parts"].toArray().isEmpty())return;
+                    if(auto* edit=findChild<QAbstractButton*>("part-tabs-edit");edit&&!edit->isChecked())edit->click();
+                    page->Refresh();
+                    if(auto* combo=page->findChild<QComboBox*>("part-target");
+                        combo&&combo->count()>1&&combo->currentIndex()==0)combo->setCurrentIndex(1);
+                    if(auto* erase=findChild<QAbstractButton*>("part-tools-erase");erase&&!erase->isChecked())erase->click();
+                    *stage=1;
+                    return;
+                }
+                if(*stage==1){
+                    if(panel->GetHasPending())return;
+                    const auto parts=observed["parts"].toArray();
+                    if(parts.isEmpty())return;
+                    page->Refresh();
+                    auto* combo=page->findChild<QComboBox*>("part-target");
+                    const auto targetBinding=combo?combo->currentData().toJsonObject():QJsonObject{};
+                    QJsonObject target;
+                    for(const auto& value:parts){
+                        const auto part=value.toObject();
+                        if(!targetBinding.isEmpty()&&part["binding"].toObject()!=targetBinding)continue;
+                        target=part;break;
+                    }
+                    if(target.isEmpty())target=parts.first().toObject();
+                    // 选中目标零件：切片叠加层对选中标签使用更高不透明度，擦除后的
+                    // 像素变化更容易与合成噪声区分；状态在基线抓取前已稳定。
+                    if(!target["binding"].toObject().isEmpty())
+                        panel->SendAction("SetState",{{"target",target["binding"]},
+                            {"isSelected",true},{"expectedCatalogRevision","current"}});
+                    const auto centroid=target["centroidSourceMM"].toArray();
+                    const auto extent=target["extent"].toArray();
+                    const auto input=GetSession()?GetSession()->GetImageDescriptor():std::optional<ImageDescriptor>{};
+                    if(centroid.size()!=3||!input){
+                        std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=no-target-geometry"<<std::endl;
+                        finish();return;
+                    }
+                    const QJsonArray point{centroid[0].toDouble(),centroid[1].toDouble(),centroid[2].toDouble()};
+                    double radius=2.0;
+                    if(extent.size()==6){
+                        double half[3]{};
+                        for(int axis=0;axis<3;++axis)
+                            half[axis]=std::max(1,extent[axis*2+1].toInt()-extent[axis*2].toInt()+1)
+                                *0.5*input->spacing[axis];
+                        // 笔刷至少触及最近的真实表面并移除一个足够大的标签块，
+                        // 3D 表面与三张切片都应有可见变化。
+                        radius=std::max(1.0,0.6*std::sqrt(half[0]*half[0]+half[1]*half[1]+half[2]*half[2]));
+                    }
+                    for(int axis=0;axis<3;++axis)
+                        if(auto* edit=findChild<QLineEdit*>(QStringLiteral("part-brush-point-%1").arg(axis))){
+                            edit->setText(QString::number(point[axis].toDouble(),'g',8));
+                            EmitEditingFinished(edit);
+                        }
+                    page->SetFieldText("part-brush-radius",QString::number(radius,'g',8));
+                    QCoreApplication::processEvents();
+                    // 三个切片平面同时移到笔刷点；提交后的标签变化应出现在全部 2D 视口。
+                    if(auto* view=GetModule("View"))
+                        view->SendAction("Cursor",{{"world",point},{"axis",-1}});
+                    panel->SendAction("Visibility",{{"isVisible",true}});
+                    std::cout<<"PART_ERASE_REPAINT target="<<QString::fromUtf8(QJsonDocument(target["binding"].toObject()).toJson(QJsonDocument::Compact)).toStdString()
+                             <<" point="<<QString::number(point[0].toDouble(),'g',8).toStdString()<<','
+                             <<QString::number(point[1].toDouble(),'g',8).toStdString()<<','
+                             <<QString::number(point[2].toDouble(),'g',8).toStdString()
+                             <<" radius="<<QString::number(radius,'g',8).toStdString()<<std::endl;
+                    F1F8Pump(1500);
+                    *stage=2;
+                    return;
+                }
+                if(*stage==2){
+                    if(panel->GetHasPending())return;
+                    if(!observed["isOverlayVisible"].toBool()){
+                        if(++*stageTicks>60){
+                            std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=overlay-not-visible"<<std::endl;
+                            finish();
+                        }
+                        return;
+                    }
+                    auto* preview=findChild<QPushButton*>("part-preview");
+                    if(!preview||!preview->isEnabled()){
+                        if(++*stageTicks>60){
+                            const auto* status=page->findChild<QLabel*>("prototypeStatus");
+                            std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=preview-not-ready status=\""
+                                     <<(status?status->text().toStdString():std::string())<<'"'<<std::endl;
+                            finish();
+                        }
+                        return;
+                    }
+                    *stageTicks=0;
+                    // 预览前基线：屏幕仍显示编辑前标签；预览+应用后四个视口都必须换帧。
+                    if(!capture(*baseline,*baselineIds)){
+                        std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=capture-baseline"<<std::endl;
+                        finish();return;
+                    }
+                    preview->click();
+                    std::cout<<"PART_ERASE_REPAINT baseline_captured views="<<baselineIds->join(',').toStdString()<<std::endl;
+                    *stage=3;
+                    return;
+                }
+                if(*stage==3){
+                    if(panel->GetHasPending())return;
+                    auto* commit=findChild<QPushButton*>("part-commit");
+                    if(!commit||!commit->isEnabled()){
+                        if(++*stageTicks>90){
+                            const auto* status=page->findChild<QLabel*>("prototypeStatus");
+                            std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=commit-not-ready status=\""
+                                     <<(status?status->text().toStdString():std::string())<<'"'<<std::endl;
+                            finish();
+                        }
+                        return;
+                    }
+                    *stageTicks=0;
+                    *renderBefore=GetRuntime().pump.GetRenderCount();
+                    commit->click();
+                    std::cout<<"PART_ERASE_REPAINT commit_clicked"<<std::endl;
+                    *stage=4;
+                    return;
+                }
+                if(*stage==4){
+                    if(panel->GetHasPending())return;
+                    // 提交的 Host 更新必须先真正绘制出帧且四个视口都不再排队，
+                    // 再处理事件让 onViewRendered 排队的 QWidget::update() 合成上屏。
+                    bool settled=GetRuntime().pump.GetRenderCount()>=*renderBefore+1;
+                    if(settled)
+                        for(const auto& view:GetRuntime().views)
+                            if(GetRuntime().pump.GetIsViewPending(view.id.toStdString())){settled=false;break;}
+                    if(!settled){
+                        if(++*stageTicks>120){
+                            std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=render-not-settled"<<std::endl;
+                            finish();
+                        }
+                        return;
+                    }
+                    *stageTicks=0;
+                    F1F8Pump(600);
+                    FrameSet after;QStringList afterIds;
+                    if(!capture(after,afterIds)){
+                        std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=capture-after"<<std::endl;
+                        finish();return;
+                    }
+                    int fails=0;
+                    for(int index=0;index<after.size();++index){
+                        const int baseIndex=baselineIds->indexOf(afterIds[index]);
+                        if(baseIndex<0){
+                            ++fails;
+                            std::cout<<"PART_ERASE_REPAINT view="<<afterIds[index].toStdString()
+                                     <<" kind=?"<<" delta=-1 result=FAIL reason=no-baseline"<<std::endl;
+                            continue;
+                        }
+                        const double delta=changedFraction(baseline->value(baseIndex),after[index]);
+                        const bool is2d=afterIds[index].startsWith(QStringLiteral("slice-"));
+                        // 12 级 RGB 差值过滤抗锯齿/合成噪声；至少 0.02% 像素变化才算换帧。
+                        const bool ok=delta>0.0002;
+                        if(!ok)++fails;
+                        std::cout<<"PART_ERASE_REPAINT view="<<afterIds[index].toStdString()
+                                 <<" kind="<<(is2d?"2d":"3d")
+                                 <<" delta="<<QString::number(delta,'g',6).toStdString()
+                                 <<" result="<<(ok?"PASS":"FAIL")<<std::endl;
+                    }
+                    std::cout<<"PART_ERASE_REPAINT_RESULT fails="<<fails<<std::endl;
+                    finish();
+                    return;
+                }
+            });
+            timer->start();
+            QPointer<QTimer> timeoutGuard(timer);
+            QTimer::singleShot(600000,this,[this,timeoutGuard]{
+                if(timeoutGuard&&timeoutGuard->isActive()){
+                    timeoutGuard->stop();timeoutGuard->deleteLater();m_stateReady=true;
+                    std::cout<<"PART_ERASE_REPAINT_RESULT fails=1 reason=timeout"<<std::endl;
+                }
+            });
+        });
+        return true;
+    }
     return false;
 }
 std::vector<SessionRuntime*> TestWindow::GetOwnedRuntimes() const
@@ -22387,6 +22643,18 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
         // across the views reported by the same frame.
         runtime.records.AddViewRender(QString::fromStdString(rendered.viewId));
         if (state) runtime.records.SetRendered(QString::fromStdString(rendered.viewId), GetRefText(state->dataRevision), runtime.pump.GetLastRenderDurationUs());
+        // #128：Host 已把新帧画进视口自己的离屏 FBO，但 QVTKOpenGLNativeWidget 的
+        // paintGL 只把最近一帧合成上屏；没有 Qt 重绘请求时 2D 切片会停在旧帧。
+        // update() 只排一次异步 paint（同帧多次调用由 Qt 合并），paintGL 不会回头
+        // 调用 SendRender，因此不会与 QtHostPump/WorkbenchPresentation 形成重入自激。
+        if (rendered.status != HostInternal::RenderStatus::Rendered) return;
+        if (&runtime != m_activeRuntime) return;
+        const auto viewId = QString::fromStdString(rendered.viewId);
+        for (const auto& view : runtime.views) {
+            if (view.id != viewId) continue;
+            if (view.widget && view.widget->isVisible()) view.widget->update();
+            break;
+        }
     };
     runtime.pump.onRendered = [this, &runtime] {
         if (&runtime != m_activeRuntime) { runtime.pendingUiRefresh = true; return; }
@@ -22496,6 +22764,13 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
                 applyValue("surface-high",range.size()>1?range.at(1):QJsonValue());
                 applyValue("surface-minimum",selectedParams.value("minimumObjectVoxels"));
                 applyValue("surface-region",selectedParams.value("analysisRoi"));
+                // Track 3 规范快照：样本阈值来源、样本 ROI、ROI 作用方式与局部搜索距离。
+                // 旧快照没有 roiUsage，按此前的“表面选区裁片”语义回显。
+                applyValue("surface-roi-mode",selectedParams.contains("roiUsage")
+                    ?selectedParams.value("roiUsage"):QJsonValue(QStringLiteral("SelectionOnly")));
+                applyValue("surface-bg-roi",selectedParams.value("backgroundSampleRoi"));
+                applyValue("surface-mat-roi",selectedParams.value("materialSampleRoi"));
+                applyValue("surface-search-distance",selectedParams.value("searchDistanceMM"));
                 // 非 Seeded 历史结果不得残留当前/上次的 seed 值；无 seed 时显式清空。
                 if(selectedParams.contains("seedModelPoint"))
                     applyValue("surface-seed-point",selectedParams.value("seedModelPoint"));
@@ -22551,7 +22826,9 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
         :(stale&&hasCurrentActive?QStringLiteral("源输入已变化，参数仅可查看"):QStringLiteral("历史表面参数只读"));
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-source"),QStringLiteral("surface-iso"),
         QStringLiteral("surface-low"),QStringLiteral("surface-high"),QStringLiteral("surface-components"),
-        QStringLiteral("surface-minimum"),QStringLiteral("surface-region")},paramsReady,paramsReason);
+        QStringLiteral("surface-minimum"),QStringLiteral("surface-region"),
+        QStringLiteral("surface-roi-mode"),QStringLiteral("surface-bg-roi"),
+        QStringLiteral("surface-mat-roi"),QStringLiteral("surface-search-distance")},paramsReady,paramsReason);
     const QString readReason=busy?QStringLiteral("表面计算进行中"):QStringLiteral("当前没有正式表面");
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-objects"),QStringLiteral("surface-export-path"),
         QStringLiteral("surface-export-matrix"),QStringLiteral("surface-selection-only"),

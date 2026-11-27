@@ -101,6 +101,54 @@ bool ToNumber(const QString& raw, double& value)
     value = QLocale::c().toDouble(raw.trimmed(), &ok);
     return ok && std::isfinite(value);
 }
+// 表面测定 ROI 的跨轨提交字段（Track 3 锁定的 method/roiUsage/backgroundSampleRoi/
+// materialSampleRoi/searchDistanceMM）：样本阈值与手动/自动来源互斥，切换来源时必须
+// 显式清掉另一侧残留，不能让面板旧草稿随 Collect 继续下发。
+QJsonObject SurfaceRoiSubmission(const QString& source, const QString& roiUsage,
+    const QString& backgroundSampleRoi, const QString& materialSampleRoi,
+    const QJsonValue& searchDistance)
+{
+    QJsonObject patch;
+    const QJsonValue nullValue{QJsonValue::Null};
+    const bool bySamples = source == QLatin1String("roiSamples");
+    patch.insert(QStringLiteral("method"),
+        bySamples ? QStringLiteral("RoiMeanIso50") : QStringLiteral("GlobalAutomatic"));
+    patch.insert(QStringLiteral("backgroundSampleRoi"), bySamples ? backgroundSampleRoi : QString());
+    patch.insert(QStringLiteral("materialSampleRoi"), bySamples ? materialSampleRoi : QString());
+    // 样本阈值不使用手动 ISO/灰度；自动估计也不能沿用隐藏控件里的旧手动值。
+    if (bySamples || source != QLatin1String("manual")) {
+        patch.insert(QStringLiteral("initialIsoValue"), nullValue);
+        patch.insert(QStringLiteral("materialRange"), nullValue);
+    }
+    const bool localSurface = roiUsage == QLatin1String("LocalSurface");
+    patch.insert(QStringLiteral("roiUsage"),
+        localSurface ? QStringLiteral("LocalSurface") : QStringLiteral("SelectionOnly"));
+    if (localSurface) {
+        double distance = 0.0;
+        bool valid = false;
+        if (searchDistance.isDouble()) {
+            distance = searchDistance.toDouble();
+            valid = std::isfinite(distance) && distance > 0.0;
+        } else {
+            valid = ToNumber(searchDistance.toString(), distance) && distance > 0.0;
+        }
+        // 未填或非法时显式 null：后端按默认 4 体素处理，不能把显示文本当数值。
+        patch.insert(QStringLiteral("searchDistanceMM"), valid ? QJsonValue(distance) : nullValue);
+    } else {
+        patch.insert(QStringLiteral("searchDistanceMM"), nullValue);
+    }
+    return patch;
+}
+// 跨轨五键在 Track 3 合入前不在 Host 参数表。SetParameters 对未知键整条拒绝，
+// 因此只为 Host 已声明支持的键下发；Track 3 合入后五键全部存在，行为与锁死契约一致。
+void KeepSupportedSurfaceRoiKeys(QJsonObject& params, const QJsonObject& supported)
+{
+    for (const auto* key : {"method", "roiUsage", "backgroundSampleRoi",
+             "materialSampleRoi", "searchDistanceMM"}) {
+        const auto name = QString::fromLatin1(key);
+        if (!supported.contains(name)) params.remove(name);
+    }
+}
 // 导入失败按用户可处理的四类归并；后端原文只作第二行补充，不作为唯一提示。
 QString ImportFailureCategory(const QString& message)
 {
@@ -6081,6 +6129,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
             && observed.value("activeGeneration").toString().isEmpty()
             && !selectedParameters.isEmpty();
         QJsonObject params;
+        QString roiUsage;
         if (historyOnly) {
             const auto valueOrNull = [&selectedParameters](const char* key) {
                 const QLatin1String name(key);
@@ -6094,11 +6143,36 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 {QStringLiteral("seedModelPoint"), valueOrNull("seedModelPoint")},
                 {QStringLiteral("minimumObjectVoxels"), valueOrNull("minimumObjectVoxels")},
                 {QStringLiteral("analysisRoi"), valueOrNull("analysisRoi")},
-                {QStringLiteral("parentGeneration"), valueOrNull("parentGeneration")}};
+                {QStringLiteral("parentGeneration"), valueOrNull("parentGeneration")},
+                // Track 3 新增的规范快照键：历史重算必须沿用它当时的阈值来源与 ROI 语义。
+                {QStringLiteral("method"), valueOrNull("method")},
+                {QStringLiteral("roiUsage"), valueOrNull("roiUsage")},
+                {QStringLiteral("backgroundSampleRoi"), valueOrNull("backgroundSampleRoi")},
+                {QStringLiteral("materialSampleRoi"), valueOrNull("materialSampleRoi")},
+                {QStringLiteral("searchDistanceMM"), valueOrNull("searchDistanceMM")}};
         } else {
+            // 阈值来源与 ROI 作用方式必须显式下发：切回自动/手动时清掉样本 ROI 与
+            // RoiMeanIso50 残留，切到裁片模式时清掉局部搜索距离。
+            const auto sourceKind = m_values.value(QStringLiteral("surface-source")).toString();
+            const auto backgroundSampleRoi = RoiFieldRef(QStringLiteral("surface-bg-roi"));
+            const auto materialSampleRoi = RoiFieldRef(QStringLiteral("surface-mat-roi"));
+            if (sourceKind == QLatin1String("roiSamples")
+                && (backgroundSampleRoi.isEmpty() || materialSampleRoi.isEmpty())) {
+                SetStatus(QStringLiteral("请选择背景样本 ROI 与材料样本 ROI。"), true);
+                return;
+            }
             params = Collect("GlobalAutomatic", true);
             if (m_collectInvalid) return;
+            roiUsage = m_values.value(QStringLiteral("surface-roi-mode")).toString();
+            if (roiUsage != QLatin1String("LocalSurface")) roiUsage = QStringLiteral("SelectionOnly");
+            const auto patch = SurfaceRoiSubmission(sourceKind, roiUsage,
+                backgroundSampleRoi, materialSampleRoi,
+                m_values.value(QStringLiteral("surface-search-distance")));
+            for (auto it = patch.constBegin(); it != patch.constEnd(); ++it)
+                params.insert(it.key(), it.value());
         }
+        // Host 未声明的新键不能随 SetParameters 下发，否则整条请求被拒。
+        KeepSupportedSurfaceRoiKeys(params, m_panel->GetActionParameters(QStringLiteral("GlobalAutomatic")));
         const auto roi = params.value("analysisRoi").toString();
         if (historyOnly) {
             // 历史重算必须落到规范快照；落参数失败时不得回退到旧面板值继续发送。
@@ -6109,6 +6183,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 SetStatus(QString::fromUtf8(error.what()), true);
                 return;
             }
+            roiUsage = params.value(QStringLiteral("roiUsage")).toString(QStringLiteral("SelectionOnly"));
         } else {
             try {
                 m_panel->SetParameters("GlobalAutomatic", params);
@@ -6121,7 +6196,7 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
         if (roi.isEmpty()) { SendAction("GlobalAutomatic", true); return; }
         QPointer<PrototypePage> self(this);
         try {
-            m_panel->SendAction("GlobalAutomatic", params, [self, roi](const QString& status, const QJsonObject& result) {
+            m_panel->SendAction("GlobalAutomatic", params, [self, roi, roiUsage](const QString& status, const QJsonObject& result) {
                 if (!self) return;
                 if (status != "Succeeded") {
                     self->SetPanelFeedback(ModulePanel::GetExecutionFailureText("Surface", status, result), true);
@@ -6130,12 +6205,18 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                 self->SetStatus(QString(), false);
                 const auto mesh = result.value("selectionMesh").toString();
                 const auto area = result.value("selectedAreaMM2").toVariant().toDouble();
+                const bool localSurface = roiUsage == QLatin1String("LocalSurface");
                 // 状态行不显示修订哈希；网格存在只说明已生成选区网格。
-                const auto text = mesh.isEmpty()
-                    ? QStringLiteral("选区未生成（面积 %1 mm²）").arg(area)
-                    : QStringLiteral("选区面积 %1 mm² ｜ 已生成选区网格").arg(area);
+                const auto text = localSurface
+                    ? (mesh.isEmpty()
+                        ? QStringLiteral("局部表面未生成（选区面积 %1 mm²）").arg(area)
+                        : QStringLiteral("局部表面测定：选区面积 %1 mm² ｜ 已生成选区网格").arg(area))
+                    : (mesh.isEmpty()
+                        ? QStringLiteral("选区未生成（面积 %1 mm²）").arg(area)
+                        : QStringLiteral("选区面积 %1 mm² ｜ 已生成选区网格").arg(area));
                 self->SetLabelText("surface-selection-summary", text);
                 std::cout<<"SURFACE_SELECTION roi="<<roi.toStdString()
+                         <<" usage="<<roiUsage.toStdString()
                          <<" mesh="<<mesh.toStdString()
                          <<" areaMM2="<<QString::number(area, 'g', 8).toStdString()<<'\n';
             });
@@ -6179,12 +6260,18 @@ void PrototypePage::SyncSurfaceParametersToPanel()
     if (!m_panel || m_spec.id != "surface") return;
     try {
         auto params = Collect(QStringLiteral("GlobalAutomatic"), true);
-        // 切回自动估计时必须显式清空手动值：Collect 以面板当前参数为底，
-        // 否则隐藏字段的旧手动 ISO/灰度会一直留在草稿里。
-        if (m_values.value(QStringLiteral("surface-source")).toString() != QStringLiteral("manual")) {
-            params[QStringLiteral("initialIsoValue")] = QJsonValue();
-            params[QStringLiteral("materialRange")] = QJsonValue();
-        }
+        // 阈值来源/ROI 作用方式切换时必须显式清掉另一侧残留（样本 ROI、RoiMeanIso50、
+        // 手动 ISO/灰度、局部搜索距离），否则 Collect 以面板旧草稿为底会继续下发。
+        const auto patch = SurfaceRoiSubmission(
+            m_values.value(QStringLiteral("surface-source")).toString(),
+            m_values.value(QStringLiteral("surface-roi-mode")).toString(),
+            RoiFieldRef(QStringLiteral("surface-bg-roi")),
+            RoiFieldRef(QStringLiteral("surface-mat-roi")),
+            m_values.value(QStringLiteral("surface-search-distance")));
+        for (auto it = patch.constBegin(); it != patch.constEnd(); ++it)
+            params.insert(it.key(), it.value());
+        // Host 未声明的新键不能随 SetParameters 下发，否则整条同步被拒。
+        KeepSupportedSurfaceRoiKeys(params, m_panel->GetActionParameters(QStringLiteral("GlobalAutomatic")));
         m_panel->SetParameters(QStringLiteral("GlobalAutomatic"), params);
     } catch (const std::exception&) {
         // 参数尚未合法时不阻塞输入，页脚提交仍会做完整校验。
@@ -9574,10 +9661,11 @@ void PrototypePage::ReloadFromPanel(bool preserveDraft)
                     m_values.insert(field.id, value);
                     break;
                 }
-                // 仅两个表面结果字段在历史切回当前时绕过 isEnabled；其他 modes 不豁免。
+                // 仅三个表面 modes 字段在历史切回当前时绕过 isEnabled；其他 modes 不豁免。
                 if (field.type == "modes"
                     && (field.id == QLatin1String("surface-source")
-                        || field.id == QLatin1String("surface-components")))
+                        || field.id == QLatin1String("surface-components")
+                        || field.id == QLatin1String("surface-roi-mode")))
                     SetModesValueIgnoringEnabled(field, widgets, value);
                 else SetFieldValue(field, widgets, fieldValue);
                 m_values.insert(field.id, fieldValue);
@@ -10804,9 +10892,10 @@ bool PrototypePage::ApplyReadOnlyModelValue(const QString& fieldId, const QJsonV
     for (auto& candidate : m_fields)
         if (candidate.fieldId == fieldId) { widgets = &candidate; break; }
     if (!widgets) return false;
-    // 仅两个表面结果字段在历史恢复时允许 disabled modes 赋值；其余 modes 保持原语义。
+    // 仅三个表面 modes 字段在历史恢复时允许 disabled modes 赋值；其余 modes 保持原语义。
     const bool surfaceModesProjection = fieldId == QLatin1String("surface-source")
-        || fieldId == QLatin1String("surface-components");
+        || fieldId == QLatin1String("surface-components")
+        || fieldId == QLatin1String("surface-roi-mode");
     std::vector<std::unique_ptr<QSignalBlocker>> blockers;
     if (widgets->text) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->text));
     if (widgets->aux) blockers.emplace_back(std::make_unique<QSignalBlocker>(widgets->aux));

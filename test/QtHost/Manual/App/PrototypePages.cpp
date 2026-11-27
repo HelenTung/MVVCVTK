@@ -917,36 +917,31 @@ ProtoPageSpec BuildRoiSpec()
     transformDomainPolicy.columns = 2;
     transformDomainPolicy.when = transformWhen;
     // 区域显示：独立体渲染开关/颜色/采样不透明度与边界显示方式。
+    // 页面重开放：这些控件不再落入隐藏 leftovers，只在“显示”任务下出现；
+    // 字段 ID 与提交链保持原样，树/测试钩子继续按原 ID 驱动。
     const auto displayWhen = WhenIs("roi-task", "display");
-    auto& displayGroup = AddGroup(spec.groups, {}, displayWhen);
+    auto& displayGroup = AddGroup(spec.groups, "区域显示", displayWhen);
     auto& displayRoi = AddField(displayGroup, "roi-display-roi", "区域", "reference");
     displayRoi.placeholder = "选择要显示设置的 ROI";
     displayRoi.kinds = "roi";
     displayRoi.trailingButton = "从场景选取";
     displayRoi.trailingAction = "pickReference";
     displayRoi.trailingConstant = "roi-display-roi";
-    displayRoi.hidden = true;
     auto& volumeEnabled = AddField(displayGroup, "roi-volume-enabled", "启用独立区域体渲染", "check", "false");
     volumeEnabled.when = displayWhen;
-    volumeEnabled.hidden = true;
     auto& colourByObject = AddField(displayGroup, "roi-colour-by-object", "按对象着色（默认关闭）", "check", "false");
     colourByObject.when = displayWhen;
-    colourByObject.hidden = true;
     auto& colourCustom = AddField(displayGroup, "roi-colour-custom", "使用自定义颜色（默认关闭）", "check", "false");
     colourCustom.when = displayWhen;
-    colourCustom.hidden = true;
     auto& roiColour = AddField(displayGroup, "roi-colour", "区域体渲染颜色", "vector", "", {"0.192", "0.373", "0.616"});
     roiColour.axisLabels = QStringList{"R", "G", "B"};
-    roiColour.hidden = true;
         auto& roiOpacity = AddField(displayGroup, "roi-opacity", "区域采样不透明度倍率", "range", "1");
     roiOpacity.minimum = 0;
     roiOpacity.maximum = 1;
     roiOpacity.step = 0.001;
-    roiOpacity.hidden = true;
         auto& boundaryDisplay = AddField(displayGroup, "roi-boundary", "边界显示", "modes", "Default");
     Options(boundaryDisplay, {{"Default", "原型默认"}, {"AllOnTop", "边界始终置顶"}, {"Off", "关闭边界"}});
     boundaryDisplay.columns = 3;
-    boundaryDisplay.hidden = true;
     // 节点局部源域（高级）：范围 + 源到索引矩阵；应用按钮提交到选区根节点。
     auto& domainGroup = AddGroup(spec.groups, {}, WhenIs("roi-task", "edit"));
     auto& domainExtent = AddField(domainGroup, "roi-domain-extent", "范围 [minX,maxX,minY,maxY,minZ,maxZ]", "text", "0,0,0,0,0,0");
@@ -1083,17 +1078,19 @@ ProtoPageSpec BuildRoiSpec()
     ProtoGroup combineGroupVisible;
     combineGroupVisible.fields << combineField;
 
-    ProtoGroup tierGroupCopy, worldGroup, toolParamsGroup;
+    ProtoGroup tierGroupCopy, worldGroup, toolParamsGroup, displayGroupCopy;
     for (const auto& group : spec.groups) {
-        bool tier = false, world = false, toolParams = false;
+        bool tier = false, world = false, toolParams = false, display = false;
         for (const auto& field : group.fields) {
             if (field.id == "roi-tier") tier = true;
             if (field.id == "roi-center") world = true;
             if (field.id == "roi-brush-radius") toolParams = true;
+            if (field.id == "roi-display-roi") display = true;
         }
         if (tier) tierGroupCopy = group;
         if (world) worldGroup = group;
         if (toolParams) toolParamsGroup = group;
+        if (display) displayGroupCopy = group;
     }
 
     ProtoGroup operationGrid;
@@ -1173,7 +1170,8 @@ ProtoPageSpec BuildRoiSpec()
         for (const auto& field : group.fields) {
             hasField = true;
             if (field.id == "roi-tier" || field.id == "roi-mode-grid"
-                || field.id == "roi-center" || field.id == "roi-brush-radius")
+                || field.id == "roi-center" || field.id == "roi-brush-radius"
+                || field.id == "roi-display-roi")
                 used = true;
         }
         if (used || !hasField) continue;
@@ -1182,7 +1180,7 @@ ProtoPageSpec BuildRoiSpec()
         leftovers << hiddenGroup;
     }
     spec.groups.clear();
-    spec.groups << tierGroupCopy << modeGrid << combineGroupVisible << creationGroup
+    spec.groups << tierGroupCopy << displayGroupCopy << modeGrid << combineGroupVisible << creationGroup
                 << operationGrid << outputGroup << targetGroup << worldGroup;
     if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
     spec.groups << leftovers;
@@ -1223,6 +1221,10 @@ ProtoPageSpec BuildRoiSpec()
     confirm.tooltip = "按当前参数生成 ROI；选中运算时执行运算。";
     auto& cancel = AddFooter(spec.footer, "roi-cancel", "取消", false, "roi-draft-row");
     cancel.tooltip = "取消本次草稿并恢复原值。";
+    // 区域显示：按当前颜色/透明度/边界方式立即下发 SetPresentation；只在显示任务下出现。
+    auto& present = AddFooter(spec.footer, "roi-present", "应用显示", false);
+    present.when = WhenIs("roi-task", "display");
+    present.tooltip = "将所选区域的颜色、不透明度与边界显示方式应用到视图。";
     // 整数类控件：源索引切片、边界搜索迭代次数、裂纹索引框。
     IntegerValue(groups, "roi-grow-slice");
     IntegerValue(groups, "roi-adaptive-iterations");
@@ -1338,8 +1340,22 @@ ProtoPageSpec BuildSurfaceSpec()
     AddField(gray, "surface-source-label", "阈值来源", "label");
     AddField(gray, "surface-preview-contour", "预览阈值截线", "check", "false");
     auto& source = AddField(gray, "surface-source", "", "modes", "auto");
-    Options(source, {{"auto", "自动估计"}, {"manual", "手动设置"}});
-    source.columns = 2;
+    Options(source, {{"auto", "自动估计"}, {"manual", "手动设置"}, {"roiSamples", "样本 ROI 定阈值"}});
+    source.columns = 3;
+    // 样本阈值：背景/材料各取一个场景 ROI 的灰度均值定 ISO50；两项都必须由场景选取。
+    auto& samples = AddGroup(spec.groups, "样本阈值", WhenIs("surface-source", "roiSamples"));
+    auto& backgroundRoi = AddField(samples, "surface-bg-roi", "背景样本 ROI", "reference");
+    backgroundRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    backgroundRoi.kinds = "roi";
+    backgroundRoi.trailingButton = QStringLiteral("从场景选取");
+    backgroundRoi.trailingAction = QStringLiteral("pickReference");
+    backgroundRoi.trailingConstant = QStringLiteral("surface-bg-roi");
+    auto& materialRoi = AddField(samples, "surface-mat-roi", "材料样本 ROI", "reference");
+    materialRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    materialRoi.kinds = "roi";
+    materialRoi.trailingButton = QStringLiteral("从场景选取");
+    materialRoi.trailingAction = QStringLiteral("pickReference");
+    materialRoi.trailingConstant = QStringLiteral("surface-mat-roi");
     // 图册手动模式不显示分组标题，直接接“初始 ISO”与并列的背景/材料灰度。
     auto& manual = AddGroup(spec.groups, {}, WhenIs("surface-source", "manual"));
     AddField(manual, "surface-iso", "初始 ISO", "text").placeholder = "未指定";
@@ -1371,6 +1387,14 @@ ProtoPageSpec BuildSurfaceSpec()
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
     region.trailingConstant = "surface-region";
+    // ROI 作用方式：只裁切完整表面（表面选区裁片）或从选区起轮廓后做局部表面测定。
+    // 局部模式才显示搜索距离；未填时下发 null，由后端使用默认 4 体素。
+    auto& roiUsage = AddField(regionGroup, "surface-roi-mode", "ROI 作用方式", "modes", "SelectionOnly");
+    Options(roiUsage, {{"SelectionOnly", "表面选区裁片"}, {"LocalSurface", "局部表面测定（起轮廓）"}});
+    roiUsage.columns = 2;
+    auto& searchDistance = AddField(regionGroup, "surface-search-distance", "局部搜索距离 / mm", "text");
+    searchDistance.placeholder = QStringLiteral("默认（4 体素）");
+    searchDistance.when = WhenIs("surface-roi-mode", "LocalSurface");
     // 后端把 analysisRoi 作为“完整表面上的选片”，网格点数仍是完整表面；选区面积/选区网格
     // 来自 selectedAreaMM2/selectionMesh，单独显示，避免用户误以为点数应缩小。
     AddField(regionGroup, "surface-selection-summary", "选区结果", "label", "未选择选区");
@@ -1398,6 +1422,11 @@ ProtoPageSpec BuildSurfaceSpec()
         "Host 没有 3D 点拾取请求；该按钮保持禁用，须在拾取位置字段手工输入 X/Y/Z。");
     Bind(groups, "surface-minimum", "GlobalAutomatic", "minimumObjectVoxels", "u64string");
     Bind(groups, "surface-region", "GlobalAutomatic", "analysisRoi", "string");
+    // Track 3 跨轨锁定键：样本 ROI、ROI 作用方式与局部搜索距离（大写 MM）。
+    Bind(groups, "surface-bg-roi", "GlobalAutomatic", "backgroundSampleRoi", "string");
+    Bind(groups, "surface-mat-roi", "GlobalAutomatic", "materialSampleRoi", "string");
+    Bind(groups, "surface-roi-mode", "GlobalAutomatic", "roiUsage", "string");
+    Bind(groups, "surface-search-distance", "GlobalAutomatic", "searchDistanceMM", "number");
     if (auto* field = FindField(groups, "surface-visible")) {
         field->bindAction = "Visibility";
         field->bindPath = "isVisible";
