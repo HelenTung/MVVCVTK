@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Interaction/RoiEditingTheme.h"
+
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkOpenGLState.h>
 #include <vtkProperty.h>
@@ -36,12 +38,14 @@ inline constexpr float centerPointHaloSize3D = 7.5f;
 inline constexpr float activePointSize3D = 8.0f;
 inline constexpr float activePointHaloSize3D = 10.0f;
 
-// 工业配色：柔和亮琥珀香槟金、清雅浅金角点、柔和冰蓝、高饱和明青、深炭灰描边。
-inline constexpr std::array<double, 3> normal{0.98, 0.83, 0.38};
-inline constexpr std::array<double, 3> cornerNormal{0.99, 0.88, 0.55};
-inline constexpr std::array<double, 3> centerNormal{0.48, 0.78, 1.00};
-inline constexpr std::array<double, 3> active{0.25, 0.94, 1.00};
-inline constexpr std::array<double, 3> halo{0.10, 0.12, 0.16};
+// 统一色板：全部由 InteractionTheme 派生，不再维护第二套字面色。
+inline constexpr RoiEditingInternal::ThemePalette theme =
+    RoiEditingInternal::GetThemePalette();
+inline constexpr std::array<double, 3> normal = theme.handle;
+inline constexpr std::array<double, 3> cornerNormal = theme.handleCorner;
+inline constexpr std::array<double, 3> centerNormal = theme.handleCenter;
+inline constexpr std::array<double, 3> active = theme.handleActive;
+inline constexpr std::array<double, 3> halo = theme.handleHalo;
 
 // 点材质统一设置颜色、屏幕像素直径、球状点与无光照，保证抗锯齿圆点不被场景灯光染灰。
 inline void ApplyPointMaterial(vtkProperty* property, float pointSize,

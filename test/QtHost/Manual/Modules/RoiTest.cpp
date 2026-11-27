@@ -425,7 +425,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto result=panel->GetSession()->SetRoi(request);
         panel->SetComplete(id,result.error==RoiError::None?"Succeeded":"Failed",{{"error",int(result.error)}});
     });
-    panel->AttachAction("SetPresentation",{{"roi",""},{"volumeEnabled",false},{"colourByObject",false},{"colourExplicit",false},{"roiColour",QJsonArray{1.,.7,.15}},{"roiOpacity",1.},{"boundaryDisplay","Default"}},[panel,feature](auto id,const auto& p){
+    panel->AttachAction("SetPresentation",{{"roi",""},{"volumeEnabled",false},{"colourByObject",false},{"colourExplicit",false},{"roiColour",QJsonArray{0.192,0.373,0.616}},{"roiOpacity",1.},{"boundaryDisplay","Default"}},[panel,feature](auto id,const auto& p){
         RoiEditingRequest request;request.action=RoiEditingAction::SetPresentation;request.roi=GetRef(p["roi"]);RoiPresentationSettings settings;
         settings.volumeEnabled=GetBool(p,"volumeEnabled");settings.isColourByObject=GetBool(p,"colourByObject");settings.opacityScale=GetNumber(p,"roiOpacity");
         settings.hasExplicitColour=GetBool(p,"colourExplicit");settings.colour=GetArray<double,3>(p["roiColour"]);

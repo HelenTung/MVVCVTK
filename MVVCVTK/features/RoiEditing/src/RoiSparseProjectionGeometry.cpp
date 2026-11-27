@@ -9,9 +9,20 @@
 #include <vtkPlane.h>
 #include <vtkPlaneCollection.h>
 #include <vtkClipClosedSurface.h>
+#include <vtkImageData.h>
+#include <vtkFlyingEdges3D.h>
+#include <vtkPolyDataNormals.h>
+#include <vtkFeatureEdges.h>
+#include <vtkMatrix4x4.h>
+#include <vtkTransform.h>
+#include <vtkTransformPolyDataFilter.h>
+#include <vtkUnsignedCharArray.h>
+#include <vtkPointData.h>
 #include <atomic>
 #include <cfenv>
 #include <cstring>
+#include <limits>
+#include <new>
 #if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
 #include <xmmintrin.h>
 #endif
@@ -481,6 +492,180 @@ GeometrySnapshot BuildContourGeometry(const RoiPrimitive& primitive,const RoiSpa
 
     }
     return builder.Finish(false);
+}
+namespace {
+// 显示样本预算：整卷级 ROI 用自适应步长把等值面构建限制在可交互规模；
+// 精确体素真值仍只来自 RoiRead/VoxelSolid，绝不回写。
+constexpr std::uint64_t displaySampleBudget=2000000;
+
+vtkSmartPointer<vtkPolyData> NormalizeDisplaySurface(vtkPolyData* input,const std::function<void()>& checkpoint)
+{
+    if(!input || !input->GetPoints() || !input->GetPolys() || input->GetNumberOfPolys()==0)return {};
+    vtkNew<vtkPolyDataNormals> normals;
+    normals->SetInputData(input);
+    normals->SplittingOff();
+    normals->ConsistencyOn();
+    normals->AutoOrientNormalsOn();
+    normals->ComputePointNormalsOn();
+    normals->ComputeCellNormalsOff();
+    normals->SetFeatureAngle(30.);
+    RoiSparse::UpdateGeometry(normals,checkpoint);
+    auto output=vtkSmartPointer<vtkPolyData>::New();
+    output->ShallowCopy(normals->GetOutput());
+    if(!output->GetPointData()->GetNormals())return {};
+    return output;
+}
+
+vtkSmartPointer<vtkPolyData> BuildDisplayFeatureEdges(vtkPolyData* surface,const std::function<void()>& checkpoint)
+{
+    if(!surface || surface->GetNumberOfPolys()==0)return {};
+    vtkNew<vtkFeatureEdges> feature;
+    feature->SetInputData(surface);
+    feature->BoundaryEdgesOn();
+    feature->NonManifoldEdgesOn();
+    feature->ManifoldEdgesOff();
+    feature->FeatureEdgesOn();
+    // 60° 以上才是真正的尖锐折痕/源域截断环；排除体素等值面的 45° 台阶小面。
+    feature->SetFeatureAngle(60.);
+    feature->ColoringOff();
+    RoiSparse::UpdateGeometry(feature,checkpoint);
+    auto edges=vtkSmartPointer<vtkPolyData>::New();
+    edges->ShallowCopy(feature->GetOutput());
+    return edges;
+}
+
+vtkSmartPointer<vtkPolyData> BuildVoxelDisplaySurface(const VoxelSolid& solid,const std::function<void()>& checkpoint)
+{
+    const auto check=[&]{if(checkpoint)checkpoint();};
+    check();
+    std::int64_t length[3]{};
+    for(int a=0;a<3;++a){length[a]=std::int64_t(solid.extent[a*2+1])-solid.extent[a*2]+1;if(length[a]<=0)return {};}
+    std::array<int,3> step{1,1,1};
+    const auto samples=[&](int axis){return int((length[axis]+step[axis]-1)/step[axis])+2;};
+    const auto total=[&](){double count=1;for(int a=0;a<3;++a)count*=double(samples(a));return count;};
+    while(total()>double(displaySampleBudget)){
+        int axis=-1;
+        for(int a=0;a<3;++a)if(step[a]<length[a] && (axis<0 || samples(a)>samples(axis)))axis=a;
+        if(axis<0)break;
+        ++step[axis];
+    }
+    std::array<int,3> dimensions{};
+    std::uint64_t sampleCount=1;
+    for(int a=0;a<3;++a){
+        dimensions[a]=samples(a);
+        if(dimensions[a]<3 || dimensions[a]>std::numeric_limits<int>::max())return {};
+        sampleCount*=std::uint64_t(dimensions[a]);
+        if(sampleCount>displaySampleBudget*4)return {};
+    }
+    const auto xCount=std::size_t(dimensions[0]-2),yCount=std::size_t(dimensions[1]-2),zCount=std::size_t(dimensions[2]-2);
+    const auto height=std::size_t(std::int64_t(solid.extent[3])-solid.extent[2]+1);
+    // 粗层 (by,bz) 占用位避免对空剖面逐块扫体素行。
+    std::vector<std::uint8_t> rowHas(yCount*zCount,0);
+    for(std::int64_t z=solid.extent[4];z<=solid.extent[5];++z)for(std::int64_t y=solid.extent[2];y<=solid.extent[3];++y){
+        const auto row=std::size_t(z-solid.extent[4])*height+std::size_t(y-solid.extent[2]);
+        if(solid.rows[row].empty())continue;
+        const auto by=std::size_t((y-solid.extent[2])/step[1]),bz=std::size_t((z-solid.extent[4])/step[2]);
+        rowHas[bz*yCount+by]=1;
+    }
+    check();
+    std::vector<std::uint8_t> values(std::size_t(sampleCount),0);
+    const auto plane=std::size_t(dimensions[1])*std::size_t(dimensions[0]);
+    for(std::size_t bz=0;bz<zCount;++bz){
+        const std::int64_t z0=solid.extent[4]+std::int64_t(bz)*step[2],z1=std::min<std::int64_t>(solid.extent[5],z0+step[2]-1);
+        for(std::size_t by=0;by<yCount;++by){
+            if(!rowHas[bz*yCount+by])continue;
+            const std::int64_t y0=solid.extent[2]+std::int64_t(by)*step[1],y1=std::min<std::int64_t>(solid.extent[3],y0+step[1]-1);
+            for(std::size_t bx=0;bx<xCount;++bx){
+                const std::int64_t x0=solid.extent[0]+std::int64_t(bx)*step[0],x1=std::min<std::int64_t>(solid.extent[1],x0+step[0]-1);
+                bool inside=false;
+                for(std::int64_t z=z0;z<=z1 && !inside;++z)for(std::int64_t y=y0;y<=y1 && !inside;++y){
+                    const auto& runs=solid.rows[std::size_t(z-solid.extent[4])*height+std::size_t(y-solid.extent[2])];
+                    const auto found=std::lower_bound(runs.begin(),runs.end(),int(x0),[](const VoxelSolid::Run& run,int value){return run.last<value;});
+                    inside=found!=runs.end() && found->first<=int(x1);
+                }
+                if(inside)values[(bz+1)*plane+(by+1)*std::size_t(dimensions[0])+(bx+1)]=1;
+            }
+        }
+        if(checkpoint && ((bz&3)==3))checkpoint();
+    }
+    check();
+    vtkNew<vtkImageData> image;
+    image->SetDimensions(dimensions[0],dimensions[1],dimensions[2]);
+    image->SetSpacing(double(step[0]),double(step[1]),double(step[2]));
+    image->SetOrigin(double(solid.extent[0]-step[0]),double(solid.extent[2]-step[1]),double(solid.extent[4]-step[2]));
+    vtkNew<vtkUnsignedCharArray> scalars;
+    scalars->SetNumberOfComponents(1);
+    scalars->SetNumberOfTuples(vtkIdType(values.size()));
+    std::copy(values.begin(),values.end(),scalars->GetPointer(0));
+    image->GetPointData()->SetScalars(scalars);
+    vtkNew<vtkFlyingEdges3D> flying;
+    flying->SetInputData(image);
+    flying->SetValue(0,0.5);
+    flying->ComputeNormalsOff();
+    flying->ComputeGradientsOff();
+    flying->ComputeScalarsOff();
+    RoiSparse::UpdateGeometry(flying,checkpoint);
+    auto* raw=flying->GetOutput();
+    if(!raw || raw->GetNumberOfPolys()==0)return {};
+    auto indexed=vtkSmartPointer<vtkPolyData>::New();
+    vtkNew<vtkPoints> points;
+    points->SetDataTypeToDouble();
+    const auto pointCount=raw->GetNumberOfPoints();
+    points->SetNumberOfPoints(pointCount);
+    for(vtkIdType i=0;i<pointCount;++i){double point[3];raw->GetPoint(i,point);points->SetPoint(i,point);}
+    indexed->SetPoints(points);
+    indexed->SetPolys(raw->GetPolys());
+    vtkNew<vtkMatrix4x4> indexToSource;
+    for(int r=0;r<3;++r){
+        for(int a=0;a<3;++a)indexToSource->SetElement(r,a,solid.grid.direction[r*3+a]*solid.grid.spacing[a]);
+        indexToSource->SetElement(r,3,solid.grid.origin[r]);
+    }
+    vtkNew<vtkTransform> transform;
+    transform->SetMatrix(indexToSource);
+    vtkNew<vtkTransformPolyDataFilter> transformed;
+    transformed->SetInputData(indexed);
+    transformed->SetTransform(transform);
+    RoiSparse::UpdateGeometry(transformed,checkpoint);
+    auto surface=vtkSmartPointer<vtkPolyData>::New();
+    surface->ShallowCopy(transformed->GetOutput());
+    return NormalizeDisplaySurface(surface,checkpoint);
+}
+} // namespace
+
+GeometrySnapshot BuildDisplayGeometry(const Geometry& geometry,const std::function<void()>& checkpoint)
+{
+    if(!geometry.surface && !geometry.voxelSolid)throw RoiError::Unavailable;
+    auto result=std::make_shared<Geometry>(geometry);
+    result->displaySurface=nullptr;
+    result->displayEdges=nullptr;
+    result->displayBytes=0;
+    if(geometry.isEmpty)return result;
+    try{
+        vtkSmartPointer<vtkPolyData> surface;
+        if(geometry.voxelSolid)surface=BuildVoxelDisplaySurface(*geometry.voxelSolid,checkpoint);
+        else surface=NormalizeDisplaySurface(geometry.surface,checkpoint);
+        if(!surface)return result;
+        auto edges=BuildDisplayFeatureEdges(surface,checkpoint);
+        const auto surfaceBytes=Product(std::size_t(surface->GetActualMemorySize()),1024);
+        const auto edgeBytes=edges?Product(std::size_t(edges->GetActualMemorySize()),1024):0;
+        const auto displayBytes=Sum(surfaceBytes,edgeBytes);
+        auto buffers=std::make_shared<BufferReservation>();
+        const auto retained=geometry.buffers?geometry.buffers->GetCpu():geometry.cpuBytes;
+        buffers->Resize(Sum(retained,displayBytes),0);
+        result->displaySurface=std::move(surface);
+        result->displayEdges=std::move(edges);
+        result->displayBytes=displayBytes;
+        result->buffers=std::move(buffers);
+        result->version=NextVersion();
+    }catch(RoiError error){
+        if(error==RoiError::Cancelled)throw;
+        result->displaySurface=nullptr;result->displayEdges=nullptr;
+    }catch(const std::bad_alloc&){
+        result->displaySurface=nullptr;result->displayEdges=nullptr;
+    }catch(...){
+        result->displaySurface=nullptr;result->displayEdges=nullptr;
+    }
+    return result;
 }
 } // namespace RoiSparseProjection
 

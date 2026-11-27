@@ -4,8 +4,13 @@
 #include <vtkCommand.h>
 #include <vtkImageData.h>
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
+#include <vtkOpenGLPolyDataMapper.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkOpenGLShaderCache.h>
+#include <vtkOpenGLVertexBufferObject.h>
+#include <vtkOpenGLVertexBufferObjectGroup.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkRenderer.h>
 #include <vtkShaderProgram.h>
 #include <vtkShaderProperty.h>
@@ -137,29 +142,71 @@ public:
     Binding(std::shared_ptr<Shared> root,const RenderEffectTarget& target,RenderBindingUse use,
         std::shared_ptr<RenderInternal::FrameCompletionPort> completion={}):
         m_root(std::move(root)),m_target(target),m_use(use),m_completion(std::move(completion)){
-        m_mapper=vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper);m_shader=target.shaderProperty;m_stamp=target.inputStamp;
-        const std::string declarations="//VTK::Cropping::Dec\nuniform sampler3D mvvcvtk_roiVolume;\nuniform vec4 mvvcvtk_roiPalette[64];\nuniform mat4 mvvcvtk_roiToTexture;\nuniform int mvvcvtk_roiMode;\n";
-        m_shader->AddFragmentShaderReplacement("//VTK::Cropping::Dec",true,declarations,false);
-        // Retain VTK's lighting/opacity implementation, wrap its scalar TF1D colour function.
-        m_shader->AddFragmentShaderReplacement("//VTK::ComputeColor::Dec",true,
-            "#define computeColor mvvcvtk_roiBaseColor\n//VTK::ComputeColor::Dec\n#undef computeColor\n"
-            "vec4 computeColor(vec4 scalar,float opacity){\n"
-            " vec4 base=mvvcvtk_roiBaseColor(scalar,opacity);\n"
-            " if(mvvcvtk_roiMode!=0){\n"
-            "  vec3 point=(in_textureDatasetMatrix[0]*vec4(g_dataPos,1.0)).xyz;\n"
-            "  vec3 uv=(mvvcvtk_roiToTexture*vec4(point,1.0)).xyz;\n"
-            "  if(all(greaterThanEqual(uv,vec3(0.0))) && all(lessThan(uv,vec3(1.0)))){\n"
-            "   vec4 roi=texture3D(mvvcvtk_roiVolume,uv);\n"
-            "   if(mvvcvtk_roiMode==1){\n"
-            "    int index=int(floor(roi.r*255.0+0.5));\n"
-            "    if(index>0){vec4 entry=mvvcvtk_roiPalette[index];\n"
-            "     base.rgb=entry.rgb;base.a*=clamp((entry.a*255.0-1.0)/254.0,0.0,1.0);}\n"
-            "   }else if(roi.a>0.5/255.0){base.rgb=roi.rgb;base.a*=clamp((roi.a*255.0-1.0)/254.0,0.0,1.0);}\n"
-            "  }\n }\n return base;\n}\n",false);
+        m_kind=target.targetKind;
+        if(m_kind==RenderTargetKind::Volume)m_mapper=vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper);
+        else m_polyMapper=vtkPolyDataMapper::SafeDownCast(target.mapper);
+        m_shader=target.shaderProperty;m_stamp=target.inputStamp;
+        if(m_kind==RenderTargetKind::Volume){
+            const std::string declarations="//VTK::Cropping::Dec\nuniform sampler3D mvvcvtk_roiVolume;\nuniform vec4 mvvcvtk_roiPalette[64];\nuniform mat4 mvvcvtk_roiToTexture;\nuniform int mvvcvtk_roiMode;\n";
+            m_shader->AddFragmentShaderReplacement("//VTK::Cropping::Dec",true,declarations,false);
+            // Retain VTK's lighting/opacity implementation, wrap its scalar TF1D colour function.
+            m_shader->AddFragmentShaderReplacement("//VTK::ComputeColor::Dec",true,
+                "#define computeColor mvvcvtk_roiBaseColor\n//VTK::ComputeColor::Dec\n#undef computeColor\n"
+                "vec4 computeColor(vec4 scalar,float opacity){\n"
+                " vec4 base=mvvcvtk_roiBaseColor(scalar,opacity);\n"
+                " if(mvvcvtk_roiMode!=0){\n"
+                "  vec3 point=(in_textureDatasetMatrix[0]*vec4(g_dataPos,1.0)).xyz;\n"
+                "  vec3 uv=(mvvcvtk_roiToTexture*vec4(point,1.0)).xyz;\n"
+                "  if(all(greaterThanEqual(uv,vec3(0.0))) && all(lessThan(uv,vec3(1.0)))){\n"
+                "   vec4 roi=texture3D(mvvcvtk_roiVolume,uv);\n"
+                "   if(mvvcvtk_roiMode==1){\n"
+                "    int index=int(floor(roi.r*255.0+0.5));\n"
+                "    if(index>0){vec4 entry=mvvcvtk_roiPalette[index];\n"
+                "     base.rgb=entry.rgb;base.a*=clamp((entry.a*255.0-1.0)/254.0,0.0,1.0);}\n"
+                "   }else if(roi.a>0.5/255.0){base.rgb=roi.rgb;base.a*=clamp((roi.a*255.0-1.0)/254.0,0.0,1.0);}\n"
+                "  }\n }\n return base;\n}\n",false);
+        }else{
+            // 等值面 PolyData 目标：没有体积光线投射，只在真实表面片元上按 ROI 三维纹理着色。
+            const std::string vertexDec="//VTK::PositionVC::Dec\nuniform mat4 mvvcvtk_roiLocalToInput;\nout vec3 mvvcvtk_roiPointMC;\n";
+            const std::string vertexImpl="//VTK::PositionVC::Impl\nmvvcvtk_roiPointMC = (mvvcvtk_roiLocalToInput * vertexMC).xyz;\n";
+            const std::string fragmentDec="//VTK::PositionVC::Dec\nuniform sampler3D mvvcvtk_roiVolume;\nuniform vec4 mvvcvtk_roiPalette[64];\nuniform mat4 mvvcvtk_roiToTexture;\nuniform int mvvcvtk_roiMode;\nin vec3 mvvcvtk_roiPointMC;\n";
+            const std::string fragmentImpl=
+                "//VTK::Color::Impl\n"
+                "if(mvvcvtk_roiMode!=0){\n"
+                " vec3 mvvcvtk_uv=(mvvcvtk_roiToTexture*vec4(mvvcvtk_roiPointMC,1.0)).xyz;\n"
+                " if(all(greaterThanEqual(mvvcvtk_uv,vec3(0.0))) && all(lessThan(mvvcvtk_uv,vec3(1.0)))){\n"
+                "  vec4 mvvcvtk_roi=texture3D(mvvcvtk_roiVolume,mvvcvtk_uv);\n"
+                "  if(mvvcvtk_roiMode==1){\n"
+                "   int mvvcvtk_index=int(floor(mvvcvtk_roi.r*255.0+0.5));\n"
+                "   if(mvvcvtk_index>0){vec3 mvvcvtk_colour=mvvcvtk_roiPalette[mvvcvtk_index].rgb;\n"
+                "    diffuseColor=mix(diffuseColor,mvvcvtk_colour,0.85);}\n"
+                "  }else if(mvvcvtk_roi.a>0.5/255.0){diffuseColor=mix(diffuseColor,mvvcvtk_roi.rgb,0.85);}\n"
+                " }\n}\n";
+            m_shader->AddVertexShaderReplacement("//VTK::PositionVC::Dec",true,vertexDec,false);
+            m_shader->AddVertexShaderReplacement("//VTK::PositionVC::Impl",true,vertexImpl,false);
+            m_shader->AddFragmentShaderReplacement("//VTK::PositionVC::Dec",true,fragmentDec,false);
+            m_shader->AddFragmentShaderReplacement("//VTK::Color::Impl",true,fragmentImpl,false);
+        }
         m_callback->SetClientData(this);m_callback->SetCallback([](vtkObject*,unsigned long,void* client,void* data){auto* self=static_cast<Binding*>(client);try{self->SetProgram(static_cast<vtkShaderProgram*>(data));}catch(...){self->Fail(RenderEffectFailure::TextureFailed,"ROI shader uniforms failed.");}});
-        m_observer=m_mapper->AddObserver(vtkCommand::UpdateShaderEvent,m_callback);
+        m_observer=target.mapper->AddObserver(vtkCommand::UpdateShaderEvent,m_callback);
     }
-    ~Binding() override {if(m_completion)m_completion->BeginRetire();if(m_bound && m_texture)m_texture->value->Deactivate();if(m_mapper && m_observer)m_mapper->RemoveObserver(m_observer);if(m_shader){m_shader->ClearFragmentShaderReplacement("//VTK::Cropping::Dec",true);m_shader->ClearFragmentShaderReplacement("//VTK::ComputeColor::Dec",true);}}
+    ~Binding() override {
+        if(m_completion)m_completion->BeginRetire();
+        if(m_bound && m_texture)m_texture->value->Deactivate();
+        vtkObject* observed=m_kind==RenderTargetKind::Volume?static_cast<vtkObject*>(m_mapper.GetPointer()):static_cast<vtkObject*>(m_polyMapper.GetPointer());
+        if(observed && m_observer)observed->RemoveObserver(m_observer);
+        if(m_shader){
+            if(m_kind==RenderTargetKind::Volume){
+                m_shader->ClearFragmentShaderReplacement("//VTK::Cropping::Dec",true);
+                m_shader->ClearFragmentShaderReplacement("//VTK::ComputeColor::Dec",true);
+            }else{
+                m_shader->ClearVertexShaderReplacement("//VTK::PositionVC::Dec",true);
+                m_shader->ClearVertexShaderReplacement("//VTK::PositionVC::Impl",true);
+                m_shader->ClearFragmentShaderReplacement("//VTK::PositionVC::Dec",true);
+                m_shader->ClearFragmentShaderReplacement("//VTK::Color::Impl",true);
+            }
+        }
+    }
     RenderInputStamp GetInputStamp()const override{return m_stamp;}
     RenderBindingUse GetBindingUse()const override{return m_use;}
     RenderInternal::EffectState GetEffectStateInternal()const override{return *m_state;}
@@ -194,10 +241,15 @@ public:
                 m_texture->value->Activate();m_bound=true;*m_state={};m_state->isRenderPending=*m_pendingFrames>0;RefreshProgram();return true;
             }
             m_state->stagedRevision=next->version;
-            auto* image=vtkImageData::SafeDownCast(m_mapper->GetInput());
-            if(!image || image->GetNumberOfScalarComponents()!=1 || m_mapper->GetBlendMode()!=vtkVolumeMapper::COMPOSITE_BLEND)return Fail(RenderEffectFailure::Unsupported,"ROI volume requires scalar composite rendering.");
-            bool propertyValid=false;auto* volumes=renderer->GetVolumes();volumes->InitTraversal();while(auto* volume=volumes->GetNextVolume())if(volume->GetMapper()==m_mapper){propertyValid=volume->GetProperty()->GetTransferFunctionMode()==vtkVolumeProperty::TF_1D;break;}
-            if(!propertyValid)return Fail(RenderEffectFailure::Unsupported,"ROI volume requires the current scalar 1D transfer function.");
+            if(m_kind==RenderTargetKind::Volume){
+                auto* image=vtkImageData::SafeDownCast(m_mapper->GetInput());
+                if(!image || image->GetNumberOfScalarComponents()!=1 || m_mapper->GetBlendMode()!=vtkVolumeMapper::COMPOSITE_BLEND)return Fail(RenderEffectFailure::Unsupported,"ROI volume requires scalar composite rendering.");
+                bool propertyValid=false;auto* volumes=renderer->GetVolumes();volumes->InitTraversal();while(auto* volume=volumes->GetNextVolume())if(volume->GetMapper()==m_mapper){propertyValid=volume->GetProperty()->GetTransferFunctionMode()==vtkVolumeProperty::TF_1D;break;}
+                if(!propertyValid)return Fail(RenderEffectFailure::Unsupported,"ROI volume requires the current scalar 1D transfer function.");
+            }else{
+                auto* surface=m_polyMapper?vtkPolyData::SafeDownCast(m_polyMapper->GetInputDataObject(0,0)):nullptr;
+                if(!surface || !surface->GetPoints() || surface->GetNumberOfPoints()==0)return Fail(RenderEffectFailure::Unsupported,"ROI surface target has no geometry.");
+            }
             if(next!=m_data){const auto maximum=vtkTextureObject::GetMaximumTextureSize3D(context);for(int size:next->size)if(size>maximum)return Fail(RenderEffectFailure::ResourceLimit,"ROI volume exceeds the GPU 3D texture extent.");
                 auto texture=std::make_shared<Texture>();texture->context=context;texture->value->SetContext(context);texture->value->SetWrapS(vtkTextureObject::ClampToEdge);texture->value->SetWrapT(vtkTextureObject::ClampToEdge);texture->value->SetWrapR(vtkTextureObject::ClampToEdge);
                 texture->value->SetMinificationFilter(vtkTextureObject::Nearest);texture->value->SetMagnificationFilter(vtkTextureObject::Nearest);
@@ -259,12 +311,39 @@ private:
         if(enabled){auto matrix=m_data->sourceToTexture; // vtkShaderProgram expects a column-major OpenGL array.
             std::array<float,16> column{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)column[c*4+r]=matrix[r*4+c];
             const bool palette=mode!=1 || program->SetUniform4fv("mvvcvtk_roiPalette",int(paletteSlotCount),reinterpret_cast<const float(*)[4]>(m_data->palette.data()));
-            if(!accepted || !program->SetUniformi("mvvcvtk_roiVolume",m_texture->value->GetTextureUnit()) || !palette
+            bool local=true;
+            if(m_kind==RenderTargetKind::PolyData){
+                // 与 CropShaderController 相同：顶点 VBO 可能带 shift/scale，
+                // 先用其逆变换回到输入坐标，再叠加策略给出的 localToInput。
+                auto localMatrix=m_local;
+                if(auto* mapper=vtkOpenGLPolyDataMapper::SafeDownCast(m_polyMapper.GetPointer())){
+                    if(auto* vbos=mapper->GetVBOs()){
+                        if(auto* vertices=vbos->GetVBO("vertexMC")){
+                            if(vertices->GetCoordShiftAndScaleEnabled()){
+                                const auto& shift=vertices->GetShift();const auto& scale=vertices->GetScale();
+                                if(shift.size()==3 && scale.size()==3
+                                    && std::all_of(scale.begin(),scale.end(),[](double value){return std::isfinite(value) && value!=0.;})){
+                                    auto undo=roiIdentityMatrix;
+                                    for(int a=0;a<3;++a){undo[a*4+a]=1./scale[static_cast<std::size_t>(a)];undo[a*4+3]=shift[static_cast<std::size_t>(a)];}
+                                    std::array<double,16> combined{};
+                                    vtkMatrix4x4::Multiply4x4(localMatrix.data(),undo.data(),combined.data());
+                                    localMatrix=combined;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::array<float,16> localColumn{};for(int r=0;r<4;++r)for(int c=0;c<4;++c)localColumn[c*4+r]=static_cast<float>(localMatrix[r*4+c]);
+                local=program->SetUniformMatrix4x4("mvvcvtk_roiLocalToInput",localColumn.data());
+            }
+            if(!accepted || !program->SetUniformi("mvvcvtk_roiVolume",m_texture->value->GetTextureUnit()) || !palette || !local
                 || !program->SetUniformMatrix4x4("mvvcvtk_roiToTexture",column.data())){Fail(RenderEffectFailure::CompileFailed,"ROI volume shader uniforms unavailable.");return;}if(m_frame)m_frame->hasProgram=true;}
     }
     std::shared_ptr<Shared> m_root;RenderEffectTarget m_target;RenderBindingUse m_use;
     std::shared_ptr<RenderInternal::FrameCompletionPort> m_completion;RenderInputStamp m_stamp;std::array<double,16> m_local=roiIdentityMatrix;
-    vtkWeakPointer<vtkOpenGLGPUVolumeRayCastMapper> m_mapper;vtkWeakPointer<vtkShaderProperty> m_shader;vtkWeakPointer<vtkShaderProgram> m_program;vtkWeakPointer<vtkOpenGLRenderWindow> m_context;
+    RenderTargetKind m_kind=RenderTargetKind::Unknown;
+    vtkWeakPointer<vtkOpenGLGPUVolumeRayCastMapper> m_mapper;vtkWeakPointer<vtkPolyDataMapper> m_polyMapper;
+    vtkWeakPointer<vtkShaderProperty> m_shader;vtkWeakPointer<vtkShaderProgram> m_program;vtkWeakPointer<vtkOpenGLRenderWindow> m_context;
     vtkSmartPointer<vtkCallbackCommand> m_callback=vtkSmartPointer<vtkCallbackCommand>::New();unsigned long m_observer=0;
     std::shared_ptr<const Product> m_data;std::shared_ptr<Texture> m_texture;std::shared_ptr<RenderInternal::EffectState> m_state=std::make_shared<RenderInternal::EffectState>();
     std::shared_ptr<std::size_t> m_pendingFrames=std::make_shared<std::size_t>(0);std::shared_ptr<FrameUse> m_frame;
@@ -275,9 +354,12 @@ class Effect::Impl final {
 public:
     std::shared_ptr<RenderEffectBinding> Build(const RenderEffectTarget& target,RenderBindingUse use,
         std::shared_ptr<RenderInternal::FrameCompletionPort> completion){
-        if(target.targetKind!=RenderTargetKind::Volume || !target.shaderProperty
-            || !vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper)
-            || !completion)return {};
+        const bool volume=target.targetKind==RenderTargetKind::Volume
+            && vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(target.mapper)!=nullptr;
+        // 无体数据、仅显示等值面网格时，同一 ROI 调色板直接作用在 PolyData 表面片元。
+        const bool poly=target.targetKind==RenderTargetKind::PolyData
+            && vtkPolyDataMapper::SafeDownCast(target.mapper)!=nullptr;
+        if((!volume && !poly) || !target.shaderProperty || !completion)return {};
         auto binding=std::make_shared<Binding>(state,target,use,std::move(completion));
         bindings.erase(std::remove_if(bindings.begin(),bindings.end(),[](const auto& item){return item.expired();}),bindings.end());
         bindings.push_back(binding);return binding;

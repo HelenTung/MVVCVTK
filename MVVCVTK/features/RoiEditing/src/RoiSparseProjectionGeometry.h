@@ -42,12 +42,15 @@ struct Geometry final {
     vtkSmartPointer<vtkPolyData> surface;
     std::shared_ptr<const SurfaceIndex> surfaceIndex;
     std::shared_ptr<const VoxelSolid> voxelSolid;
+    // 显示专用平滑等值面与特征折痕边线；精确 surface/voxelSolid 仍是唯一数据真值。
+    vtkSmartPointer<vtkPolyData> displaySurface;
+    vtkSmartPointer<vtkPolyData> displayEdges;
     RoiReadSnapshot read;
     DataSnapshot source;
     std::shared_ptr<const void> readers;
     std::uint64_t version=0;
     bool isEmpty=false,isSheet=false,hasSheets=false;
-    std::size_t cpuBytes=0;
+    std::size_t cpuBytes=0,displayBytes=0;
     std::shared_ptr<BufferReservation> buffers;
 };
 using GeometrySnapshot=std::shared_ptr<const Geometry>;
@@ -121,4 +124,7 @@ bool GetFrustumExcluded(const Geometry&,const RoiSparse::Matrix& sourceToClip,
     const std::function<void()>& checkpoint={});
 GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domain&,
     const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,const std::function<void()>&,const RoiSparse::ContourBoundary* prepared=nullptr);
+// 显示专用派生：体素实体在后台按自适应安全步长构建二值场并提取 0.5 等值面，
+// 含内腔独立闭合面；无体素实体时退回精确闭合面。输入 Geometry 不被修改。
+GeometrySnapshot BuildDisplayGeometry(const Geometry&,const std::function<void()>& checkpoint={});
 } // namespace RoiSparseProjection

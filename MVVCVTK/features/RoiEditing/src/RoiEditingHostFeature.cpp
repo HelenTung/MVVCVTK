@@ -11,6 +11,7 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
 #include "Render/Support/FeatureOverlayBase.h"
+#include "Render/Support/RenderFrameLifetime.h"
 #include "Render/Support/SliceContourPlane.h"
 #include "RoiSparseGeometry.h"
 #include "RoiSparseClipping.h"
@@ -514,6 +515,7 @@ public:
     void Render(vtkRenderer* renderer,vtkMapper* mapper)override{mapper->Render(renderer,this);}
     int RenderOpaqueGeometry(vtkViewport*)override{return 0;}
     int RenderOverlay(vtkViewport* viewport)override{
+        if(!GetVisibility())return 0;
         try{const auto plane=currentPlane.lock();if(!plane || plane->origin!=expectedPlane.origin || plane->normal!=expectedPlane.normal)return 0;
             const auto current=snapshot.lock();if(!current || !pin)return 0;
             struct Use{std::shared_ptr<const void> snapshot;vtkSmartPointer<vtkActor> actor;vtkSmartPointer<vtkMapper> mapper;};
@@ -540,11 +542,11 @@ public:
     // 避免稀疏预览/控制点被等值面或体渲染挡住。
     bool allOnTop=false;
     int RenderOpaqueGeometry(vtkViewport* viewport)override{
-        if(allOnTop)return 0;
+        if(!GetVisibility() || allOnTop)return 0;
         return RenderPinned(viewport);
     }
     int RenderOverlay(vtkViewport* viewport)override{
-        if(!allOnTop)return 0;
+        if(!GetVisibility() || !allOnTop)return 0;
         auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)return 0;
         auto* gl=window->GetState();vtkOpenGLState::ScopedglDepthMask depth(gl);vtkOpenGLState::ScopedglEnableDisable test(gl,GL_DEPTH_TEST);
         gl->vtkglDepthMask(GL_FALSE);gl->vtkglDisable(GL_DEPTH_TEST);
@@ -626,11 +628,39 @@ class RoiBoundaryActor final:public vtkOpenGLActor {
 public:
     static RoiBoundaryActor* New();vtkTypeMacro(RoiBoundaryActor,vtkOpenGLActor);
     bool allOnTop=false;
-    int RenderOpaqueGeometry(vtkViewport* viewport)override{return allOnTop?0:this->Superclass::RenderOpaqueGeometry(viewport);}
+    // 派生 ROI 的真实边线沿用同一 actor：绘制前为显示快照登记真实帧保活。
+    std::weak_ptr<const void> snapshot;
+    std::function<bool(std::shared_ptr<const void>)> pin;
+    int RenderOpaqueGeometry(vtkViewport* viewport)override{
+        if(!GetVisibility() || allOnTop)return 0;
+        if(!PinUse())return 0;
+        auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        if(!window)return this->Superclass::RenderOpaqueGeometry(viewport);
+        auto* gl=window->GetState();
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
+        gl->vtkglDepthFunc(GL_LEQUAL);
+        return this->Superclass::RenderOpaqueGeometry(viewport);
+    }
     int RenderOverlay(vtkViewport* viewport)override{
-        if(!allOnTop)return 0;auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)return 0;
+        if(!GetVisibility() || !allOnTop)return 0;
+        if(!PinUse())return 0;
+        auto* window=vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());if(!window)return 0;
         auto* gl=window->GetState();vtkOpenGLState::ScopedglDepthMask depth(gl);vtkOpenGLState::ScopedglEnableDisable test(gl,GL_DEPTH_TEST);
         gl->vtkglDepthMask(GL_FALSE);gl->vtkglDisable(GL_DEPTH_TEST);return this->Superclass::RenderOpaqueGeometry(viewport);
+    }
+private:
+    bool PinUse()noexcept{
+        if(!pin)return true;
+        try{
+            const auto current=snapshot.lock();
+            if(!current)return false;
+            struct Use final {
+                std::shared_ptr<const void> snapshot;
+                vtkSmartPointer<vtkActor> actor;
+                vtkSmartPointer<vtkMapper> mapper;
+            };
+            return pin(std::make_shared<Use>(Use{current,this,this->GetMapper()}));
+        }catch(...){return false;}
     }
 };
 vtkStandardNewMacro(RoiBoundaryActor);
@@ -655,6 +685,57 @@ public:
     }
 };
 vtkStandardNewMacro(RoiXrayActor);
+
+// 派生/体素 ROI 的半透明真三维壳体：只在半透明遍绘制，读深度、不写深度。
+// 两个内部子遍先画背面再画正面，低不透明度下得到稳定的前后层次；Fresnel 轮廓增益
+// 由 actor 的片元替换完成（中心透明度见 RoiEditingInternal::shellCenterOpacity）。
+class RoiShellActor final : public vtkOpenGLActor {
+public:
+    static RoiShellActor* New();
+    vtkTypeMacro(RoiShellActor, vtkOpenGLActor);
+    std::weak_ptr<const void> snapshot;
+    std::function<bool(std::shared_ptr<const void>)> pin;
+
+    int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
+    int RenderTranslucentPolygonalGeometry(vtkViewport* viewport) override
+    {
+        if (!GetVisibility() || !GetMapper()) return 0;
+        bool pinned = false;
+        try {
+            const auto current = snapshot.lock();
+            if (!current || !pin) return 0;
+            struct Use final {
+                std::shared_ptr<const void> snapshot;
+                vtkSmartPointer<vtkActor> actor;
+                vtkSmartPointer<vtkMapper> mapper;
+            };
+            pinned = pin(std::make_shared<Use>(Use{current, this, this->GetMapper()}));
+        } catch (...) { pinned = false; }
+        if (!pinned) return 0;
+        auto* window = vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        auto* gl = window ? window->GetState() : nullptr;
+        if (!gl) return this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
+        vtkOpenGLState::ScopedglDepthMask depthMask(gl);
+        vtkOpenGLState::ScopedglEnableDisable depthTest(gl, GL_DEPTH_TEST);
+        gl->vtkglEnable(GL_DEPTH_TEST);
+        gl->vtkglDepthFunc(GL_LEQUAL);
+        gl->vtkglDepthMask(GL_FALSE);
+        auto* property = this->GetProperty();
+        const auto backface = property->GetBackfaceCulling();
+        const auto frontface = property->GetFrontfaceCulling();
+        property->FrontfaceCullingOn();
+        property->BackfaceCullingOff();
+        int rendered = this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        property->BackfaceCullingOn();
+        property->FrontfaceCullingOff();
+        rendered += this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        property->SetBackfaceCulling(backface);
+        property->SetFrontfaceCulling(frontface);
+        return rendered;
+    }
+};
+vtkStandardNewMacro(RoiShellActor);
 
 void SetXrayDashStyle(vtkActor* actor)
 {
@@ -918,6 +999,11 @@ public:
     int RenderOpaqueGeometry(vtkViewport* viewport) override
     {
         if (!GetVisibility()) return 0;
+        if (m_ellipsoidShape) {
+            GetOutlineProperty()->SetOpacity(0.0);
+            GetSelectedOutlineProperty()->SetOpacity(0.0);
+            if (HexOutline) HexOutline->SetVisibility(0);
+        }
         const auto visibility = HidePickHandles();
         const int rendered = Superclass::RenderOpaqueGeometry(viewport);
         RestorePickHandles(visibility);
@@ -961,6 +1047,20 @@ public:
         Superclass::ReleaseGraphicsResources(window);
     }
 
+    // 椭球编辑不再套用外包正方盒框线；框线状态只属于 Box 编辑。
+    void SetEllipsoidShape(const bool ellipsoid)
+    {
+        if (m_ellipsoidShape == ellipsoid) return;
+        m_ellipsoidShape = ellipsoid;
+        const auto opacity = ellipsoid ? 0.0 : 1.0;
+        GetOutlineProperty()->SetOpacity(opacity);
+        GetSelectedOutlineProperty()->SetOpacity(opacity);
+        if (HexOutline) HexOutline->SetVisibility(ellipsoid ? 0 : 1);
+        m_xrayOutline->enabled = !ellipsoid;
+        m_xrayOutline->SetVisibility(ellipsoid ? 0 : 1);
+    }
+    bool GetEllipsoidShape() const noexcept { return m_ellipsoidShape; }
+
 protected:
     RoiBoxRepresentation()
     {
@@ -968,11 +1068,13 @@ protected:
         SetHandleSize(7);
         GetHandleProperty()->SetColor(RoiHandleStyle::normal[0], RoiHandleStyle::normal[1], RoiHandleStyle::normal[2]);
         GetSelectedHandleProperty()->SetColor(RoiHandleStyle::active[0], RoiHandleStyle::active[1], RoiHandleStyle::active[2]);
+        GetOutlineProperty()->SetColor(InteractionTheme::interactive[0], InteractionTheme::interactive[1], InteractionTheme::interactive[2]);
+        GetSelectedOutlineProperty()->SetColor(InteractionTheme::selected[0], InteractionTheme::selected[1], InteractionTheme::selected[2]);
         m_xrayOutline->source = HexOutline;
         m_xrayOutline->SetMapper(OutlineMapper);
         m_xrayOutline->PickableOff();
         m_xrayOutline->GetProperty()->LightingOff();
-        m_xrayOutline->GetProperty()->SetColor(.94, .72, .25);
+        m_xrayOutline->GetProperty()->SetColor(InteractionTheme::interactive[0], InteractionTheme::interactive[1], InteractionTheme::interactive[2]);
         SetXrayDashStyle(m_xrayOutline);
         // 屏幕空间加粗点：单个原点顶点共享给 7 组核心/暗边 actor，零球体网格。
         vtkNew<vtkPoints> points;
@@ -1046,10 +1148,12 @@ private:
     std::array<vtkNew<vtkActor>, 7> m_pointActors;
     std::array<vtkNew<vtkPolyDataMapper>, 7> m_haloMappers;
     std::array<vtkNew<vtkActor>, 7> m_haloActors;
+    bool m_ellipsoidShape = false;
 };
 vtkStandardNewMacro(RoiBoxRepresentation);
 
-class RoiOverlay final : public FeatureOverlayBase {
+class RoiOverlay final : public FeatureOverlayBase,
+                         public std::enable_shared_from_this<RoiOverlay> {
 public:
     explicit RoiOverlay(HostRenderViewRole role)
     {
@@ -1071,7 +1175,7 @@ public:
         m_polygonMapper->SetInputData(m_polygonData);
         m_polygonActor->SetMapper(m_polygonMapper);
         m_polygonActor->GetProperty()->SetColor(
-            InteractionTheme::selected[0],InteractionTheme::selected[1],InteractionTheme::selected[2]);
+            InteractionTheme::draft[0],InteractionTheme::draft[1],InteractionTheme::draft[2]);
         m_polygonActor->GetProperty()->SetLineWidth(2.f);
         m_polygonActor->PickableOff();
         m_polygonActor->VisibilityOff();
@@ -1079,12 +1183,14 @@ public:
         m_regionMapper->SetInputDataObject(m_regionData);m_regionMapper->ScalarVisibilityOff();m_regionActor->SetMapper(m_regionMapper);
         m_regionActor->PickableOff();m_regionActor->SetVisibility(false);m_regionActor->GetProperty()->SetRepresentationToWireframe();
         m_regionActor->GetProperty()->SetLighting(false);m_regionActor->GetProperty()->SetLineWidth(2);
-        if(axis<0){m_regionActor->pin=m_projection.GetAuxiliaryFramePin();AttachProp(m_regionActor);}
+        m_regionActor->GetProperty()->SetColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
         m_handleActor->GetProperty()->SetPointSize(RoiHandleStyle::edge2DCoreSize);m_handleActor->GetProperty()->SetRenderPointsAsSpheres(true);m_handleActor->GetProperty()->SetLighting(false);m_handleActor->PickableOff();m_handleActor->VisibilityOff();AttachProp(m_handleActor);
         if(axis<0){
-            AttachProp(m_projection.GetOwnedProp());
+            m_regionActor->pin=[this](std::shared_ptr<const void> plan){return PinFrame(std::move(plan));};
+            AttachProp(m_regionActor);
             for(std::size_t i=0;i<m_sectionActors.size();++i){
-                auto actor=vtkSmartPointer<RoiSectionActor>::New();actor->pin=m_projection.GetAuxiliaryFramePin();
+                auto actor=vtkSmartPointer<RoiSectionActor>::New();
+                actor->pin=[this](std::shared_ptr<const void> plan){return PinFrame(std::move(plan));};
                 m_sectionMappers[i]=vtkSmartPointer<vtkPolyDataMapper>::New();m_sectionMappers[i]->ScalarVisibilityOff();
                 actor->SetMapper(m_sectionMappers[i]);actor->PickableOff();actor->SetVisibility(false);
                 actor->GetProperty()->LightingOff();actor->GetProperty()->SetLineWidth(1.4f);
@@ -1105,16 +1211,55 @@ public:
             };
             m_xrayMapper->SetInputData(m_xrayLines);
             addXray(m_xrayActor.GetPointer(),m_frontActor.GetPointer(),m_xrayMapper);
-            addXray(m_regionXray.GetPointer(),m_regionActor.GetPointer(),m_regionMapper);
+            // 派生/体素 ROI 的真三维透光壳体与特征折痕边线。
+            m_shellMapper->ScalarVisibilityOff();
+            m_shell->SetMapper(m_shellMapper);
+            m_shell->PickableOff();
+            m_shell->GetProperty()->SetLighting(true);
+            m_shell->GetProperty()->SetAmbient(0.25);
+            m_shell->GetProperty()->SetDiffuse(0.75);
+            m_shell->GetProperty()->SetSpecular(0.0);
+            m_shell->GetProperty()->SetBackfaceCulling(false);
+            m_shell->GetProperty()->SetFrontfaceCulling(false);
+            m_shell->GetProperty()->SetOpacity(RoiEditingInternal::shellOpacity);
+            m_shell->GetProperty()->SetColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
+            m_shell->GetProperty()->SetAmbientColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
+            m_shell->GetProperty()->SetDiffuseColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
+            m_shell->GetShaderProperty()->AddFragmentShaderReplacement("//VTK::Color::Impl", true,
+                "//VTK::Color::Impl\n"
+                "  float mvvcvtk_nl = length(normalVCVSOutput);\n"
+                "  float mvvcvtk_ndv = (mvvcvtk_nl > 1e-8) ? abs(normalVCVSOutput.z) / mvvcvtk_nl : 1.0;\n"
+                "  float mvvcvtk_rim = 1.0 - clamp(mvvcvtk_ndv, 0.0, 1.0);\n"
+                "  opacity *= mix(0.65, 1.0, mvvcvtk_rim * mvvcvtk_rim);\n", false);
+            m_shell->pin=[this](std::shared_ptr<const void> plan){return PinFrame(std::move(plan));};
+            m_shell->SetVisibility(false);
+            AttachProp(m_shell);
+            m_edgeMapper->ScalarVisibilityOff();
+            m_edgeActor->SetMapper(m_edgeMapper);m_edgeActor->PickableOff();
+            m_edgeActor->GetProperty()->LightingOff();m_edgeActor->GetProperty()->SetLineWidth(1.6f);
+            m_edgeActor->GetProperty()->SetColor(InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]);
+            m_edgeActor->pin=[this](std::shared_ptr<const void> plan){return PinFrame(std::move(plan));};
+            m_edgeActor->SetVisibility(false);
+            AttachProp(m_edgeActor);
+            m_edgeXray->source=m_edgeActor.GetPointer();m_edgeXray->SetMapper(m_edgeMapper);m_edgeXray->PickableOff();
+            m_edgeXray->GetProperty()->LightingOff();m_edgeXray->GetProperty()->SetLineWidth(1.4f);
+            m_edgeXray->GetProperty()->SetOpacity(1.0);
+            const auto edgeXray=RoiEditingInternal::GetXrayColour(std::array<double,3>{
+                InteractionTheme::unselected[0],InteractionTheme::unselected[1],InteractionTheme::unselected[2]});
+            m_edgeXray->GetProperty()->SetColor(edgeXray[0],edgeXray[1],edgeXray[2]);
+            SetXrayDashStyle(m_edgeXray);
+            m_edgeXray->enabled=false;
+            m_edgeXray->SetVisibility(false);
+            AttachProp(m_edgeXray);
             // 控制点透视遍由 RoiSliceHandleActor 内部按层级完成，不再单挂 xray 手柄 actor。
             m_handleActor->xrayEnabled=true;
         }
     }
-    ~RoiOverlay() override {m_projection.SetNotifier({});m_projection.Unbind();RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
+    ~RoiOverlay() override {RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
         RemoveCameraObserver();FeatureOverlayBase::AttachRenderer(renderer);m_renderer=renderer;
         if(renderer && !GetIsSlice()){
-            m_projection.Bind(renderer);
+            m_frames=RenderFrameLifetime::Create(renderer.GetPointer());
             m_cameraCallback->SetClientData(this);m_cameraCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{
                 // owner-thread render callback: no Render, worker waits or ROI queries.
                 auto* self=static_cast<RoiOverlay*>(client);try{self->UpdateSparse();}catch(RoiError error){self->FailSparse(error);}catch(...){self->FailSparse(RoiError::Unavailable);}});
@@ -1122,7 +1267,7 @@ public:
         }
     }
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
-        if(m_renderer.GetPointer()==renderer.GetPointer()){m_projection.Unbind();RemoveCameraObserver();m_renderer=nullptr;}
+        if(m_renderer.GetPointer()==renderer.GetPointer()){m_frames.reset();RemoveCameraObserver();m_renderer=nullptr;}
         FeatureOverlayBase::DetachRenderer(renderer);
     }
     void SetSource(const DataSnapshot& source){
@@ -1133,23 +1278,18 @@ public:
         m_sliceClipPrimitive.reset();m_sliceClipSurface=nullptr;
         m_clipSimpleSlice=image && !m_hasValidity;
         for(int axis=0;axis<3;++axis)m_clipSimpleSlice=m_clipSimpleSlice && m_domain.extent[axis*2]<m_domain.extent[axis*2+1];
+        m_regionDisplay=false;m_regions.reset();m_regionData->Initialize();m_regionBlocks.reset();m_blockCount=0;ClearDisplayActors();
     }
-    void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);m_projection.SetNotifier([this]{
-        UpdateProjectionFeedback();
-        if(m_errorNotifier)m_errorNotifier();});}
-    void SetProjectionSchedulers(const std::function<void(RoiSparseProjection::CapWork)>& scheduler,
-        std::function<void(ProjectionWake::TimePoint)> wake){
-        m_projection.SetCapScheduler(scheduler);
-        m_projection.SetMaskScheduler(scheduler);
-        m_projection.SetWakeScheduler(std::move(wake));
-    }
+    void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);}
     void SetBoundaryMode(RoiBoundaryDisplay mode){
         m_boundaryMode=mode;const bool top=mode==RoiBoundaryDisplay::AllOnTop;
         m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;m_regionActor->allOnTop=top;m_handleActor->allOnTop=top;
+        m_edgeActor->allOnTop=top;
         const bool xray=m_boundaryMode==RoiBoundaryDisplay::Default;
-        m_xrayActor->enabled=xray;m_regionXray->enabled=xray;
+        m_xrayActor->enabled=xray;
         m_handleActor->xrayEnabled=xray && !GetIsSlice();
-        SetRegionVisible(true);if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
+        SetRegionVisible(m_requestedVisible);
+        if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
         if(m_renderer)m_renderer->Modified();
     }
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
@@ -1170,14 +1310,14 @@ public:
     void SetPrimitive(const RoiPrimitive& primitive,bool isVisible,bool isDraft=true,const RoiReadSnapshot& read={})
     {
         m_requestedVisible=isVisible;isVisible=isVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
-        m_projection.SetInput({},m_modelToWorld,m_colour.value_or(InteractionTheme::unselected),false);
+        m_regionDisplay=false;ClearDisplayActors();
         if(!GetIsSlice() && !m_hasValidity){
             if(!m_sparsePrimitive || !SameDefinition(RoiDefinition{{},{{RoiNodeKind::Primitive,*m_sparsePrimitive}}},RoiDefinition{{},{{RoiNodeKind::Primitive,primitive}}})){
                 const auto contains=[&](const RoiSparse::Point& point){if(!read)throw RoiError::Unavailable;const auto query=read->GetQuery();if(query.error!=RoiError::None)throw query.error;if(!query.query)throw RoiError::Unavailable;return query.query->GetContains(point);};
                 auto clipped=RoiSparse::ClipEdges(primitive,m_domain,&m_primitiveClipped,{},contains);m_clippedEdges=std::move(clipped);m_sparsePrimitive=primitive;std::vector<RoiSparse::Edge>().swap(m_sparseEdges);m_sparseDirty=true;}
             m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;
             m_sparseVisible=isVisible;m_actor->SetVisibility(false);m_regionActor->SetVisibility(false);
-            if(!m_colour)SetColour({isDraft?1.:.1,isDraft?.7:.95,isDraft?.15:1.});UpdateSparse();return;
+            if(!m_colour)SetColour(isDraft?InteractionTheme::draft:InteractionTheme::unselected);UpdateSparse();return;
         }
         m_regionRead.reset();m_sliceDirty=false;m_regionActor->SetVisibility(false);
         m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;
@@ -1190,13 +1330,13 @@ public:
             m_sphere->SetCenter(primitive.origin.data());m_sphere->SetRadius(primitive.radius);
             m_sphere->SetThetaResolution(48);m_sphere->SetPhiResolution(32);
             m_transformFilter->SetInputConnection(m_sphere->GetOutputPort());
-        } else if(primitive.shape==RoiShape::Cone || primitive.shape==RoiShape::RoundedRectangle || primitive.shape==RoiShape::EllipticCylinder){
-            // 仍用原型的封闭surface/cutter与稀疏边缓存；不借圆柱假代新增形状。
+        } else if(primitive.shape==RoiShape::Cylinder || primitive.shape==RoiShape::Cone || primitive.shape==RoiShape::RoundedRectangle || primitive.shape==RoiShape::EllipticCylinder){
+            // 圆锥/圆柱/圆角矩形统一用同一套封闭精确surface，2D轮廓与公共查询一致；
+            // 不再用 VTK 64 面圆柱近似或其他形状假代。
             m_transformFilter->SetInputData(RoiSparse::Surface(primitive));matrix->Identity();
         } else {
             auto axis=primitive.normal;vtkMath::Normalize(axis.data());
             std::array<double,3> u{},v{};vtkMath::Perpendiculars(axis.data(),u.data(),v.data(),0);
-            // VTK 圆柱沿局部 Y 轴；这里只近似显示，公共 ROI 查询仍使用精确圆柱。
             for(int row=0;row<3;++row) {
                 matrix->SetElement(row,0,u[row]);matrix->SetElement(row,1,axis[row]);
                 matrix->SetElement(row,2,v[row]);matrix->SetElement(row,3,primitive.origin[row]);
@@ -1216,8 +1356,8 @@ public:
                     // Reuse the same six affine source planes and closed cap
                     // construction as 3D. A cutter of this closed intersection
                     // retains the new domain edge as well as the original rim.
-                    // Match the existing simple cylinder's 64-face resolution.
-                    (void)RoiSparse::ClipEdges(primitive,m_domain,&clipped,{}, {},false,&surface,64);
+                    // 与 3D 精确 surface 使用同一 128 边分辨率。
+                    (void)RoiSparse::ClipEdges(primitive,m_domain,&clipped,{}, {},false,&surface,128);
                     m_sliceClipSurface=clipped?surface:nullptr;m_sliceClipPrimitive=primitive;
                 }
                 if(m_sliceClipSurface)m_cutter->SetInputData(m_sliceClipSurface);
@@ -1225,8 +1365,9 @@ public:
             }else m_cutter->SetInputConnection(m_transformFilter->GetOutputPort());
         }
         m_actor->SetVisibility(isVisible);
-        const auto& draftColour=isDraft?InteractionTheme::draft:InteractionTheme::unselected;
-        m_actor->GetProperty()->SetColor(draftColour[0],draftColour[1],draftColour[2]);
+        // 2D 切片同样尊重调用方显式颜色；只有未显式设色时才用草稿/未选中主题色。
+        const auto colour=m_colour.value_or(isDraft?InteractionTheme::draft:InteractionTheme::unselected);
+        m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
     }
     void SetPolygonPreview(const std::vector<std::array<int,2>>& vertices,std::optional<std::array<int,2>> cursor=std::nullopt)
     {
@@ -1281,24 +1422,34 @@ public:
         }
         m_handleActor->SetHandles(visible,m_activeHandle);
     }
-    void SetColour(const std::array<double,3>& colour){m_colour=colour;m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);m_backActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
-        const std::array<double,3> xray{colour[0]*.75,colour[1]*.75,colour[2]*.75};
-        m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);m_regionXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);}
+    void SetColour(const std::array<double,3>& colour){
+        m_colour=colour;
+        m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
+        m_regionActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
+        m_frontActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
+        const auto back=RoiEditingInternal::GetBackBoundaryColour(colour);
+        m_backActor->GetProperty()->SetColor(back[0],back[1],back[2]);
+        const auto xray=RoiEditingInternal::GetXrayColour(colour);
+        m_xrayActor->GetProperty()->SetColor(xray[0],xray[1],xray[2]);
+        m_shell->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
+        m_shell->GetProperty()->SetAmbientColor(colour[0],colour[1],colour[2]);
+        m_shell->GetProperty()->SetDiffuseColor(colour[0],colour[1],colour[2]);
+        m_edgeActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
+        m_edgeXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);
+    }
     void SetHighlightState(const RoiEditingInternal::HighlightState state){
-        const auto& colour=state==RoiEditingInternal::HighlightState::Selected?InteractionTheme::selected
-            :state==RoiEditingInternal::HighlightState::Interactive?InteractionTheme::interactive
-            :InteractionTheme::unselected;
-        SetColour(colour);
+        SetColour(RoiEditingInternal::GetHighlightColour(state));
     }
     void SetRegion(const RegionMesh& regions,const RoiReadSnapshot& read,bool isVisible,bool isDraft,const std::string& viewId){
         m_requestedVisible=isVisible;isVisible=isVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
         m_actor->SetVisibility(false);
-        const bool slice=m_role==HostRenderViewRole::TopDownSlice || m_role==HostRenderViewRole::FrontBackSlice || m_role==HostRenderViewRole::LeftRightSlice;
-        if(!slice && read){const auto bounds=read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){m_projection.SetInput({},m_modelToWorld,InteractionTheme::unselected,false);m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;std::vector<RoiSparse::Edge>().swap(m_sparseEdges);std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparsePrimitive.reset();m_sparseDirty=true;SetRegionVisible(false);return;}}
+        const bool slice=GetIsSlice();
+        if(!slice && read){const auto bounds=read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){m_regionData->Initialize();m_regionBlocks.reset();m_regions.reset();m_blockCount=0;std::vector<RoiSparse::Edge>().swap(m_sparseEdges);std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparsePrimitive.reset();m_sparseDirty=true;m_regionDisplay=false;ClearDisplayActors();SetRegionVisible(false);return;}}
         if(!slice && read && !m_hasValidity){const auto& nodes=read->GetDefinition().nodes;
             if(nodes.size()==1 && nodes[0].kind==RoiNodeKind::Primitive){const auto shape=nodes[0].primitive.shape;
                 if(shape!=RoiShape::Brush && shape!=RoiShape::MaskReference && shape!=RoiShape::VoxelSet && shape!=RoiShape::Contour && shape!=RoiShape::ProjectedContour){SetPrimitive(nodes[0].primitive,isVisible,isDraft,read);return;}}}
         if(slice){
+            m_regionDisplay=false;ClearDisplayActors();
             if(regions && regions->isComplete && regions->isEmpty){m_regionRead=read;m_sliceDirty=false;m_slicePlane=GetSlicePlane();m_mapper->SetInputData(vtkSmartPointer<vtkPolyData>::New());m_actor->SetVisibility(false);return;}
             if(m_regionRead!=read){m_regionRead=read;m_sliceDirty=true;}
             const auto found=regions?regions->slices.find(viewId):std::map<std::string,std::pair<RoiPlane,vtkSmartPointer<vtkPolyData>>>::const_iterator{};
@@ -1306,38 +1457,32 @@ public:
             if(regions && found!=regions->slices.end() && found->second.first.origin==plane.origin && found->second.first.normal==plane.normal){m_mapper->SetInputData(found->second.second);m_slicePlane=plane;m_sliceDirty=false;}
             m_actor->SetVisibility(isVisible && !m_sliceDirty);const auto colour=m_colour.value_or((isDraft?InteractionTheme::draft:InteractionTheme::unselected));m_actor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);return;
         }
+        // 亿级体素的 1 体素边线仍作为业务/测试缓存发布，但不再进入任何可见 actor。
         const auto blocks=regions?regions->blocks:nullptr;
-        if(regions && regions->projection && regions->projection->surface && regions->projection->surface->GetNumberOfPolys()){
-            // Final immutable face cache replaces the local-normal rendering;
-            // retain the existing published edge blocks as business/test cache.
-            // 显示批次会在每个 tick 复制块指针表；按前缀复用已登记的块，
-            // 避免每次批次把整个复合数据集重建一遍。
-            const bool prefix=m_regionBlocks && blocks && m_blockCount<=blocks->size() && m_blockCount<=m_regionBlocks->size()
-                && std::equal(m_regionBlocks->begin(),m_regionBlocks->begin()+m_blockCount,blocks->begin());
-            if(!prefix){m_regionData->Initialize();m_blockCount=0;}
-            m_regionBlocks=blocks;
-            if(blocks)for(;m_blockCount<blocks->size();++m_blockCount){if(m_blockCount>=std::numeric_limits<unsigned>::max())throw RoiError::TooLarge;m_regionData->SetBlock(unsigned(m_blockCount),(*blocks)[m_blockCount]);}
-            m_regions=regions;m_regionActor->snapshot=regions;m_sparsePrimitive.reset();m_sparseVisible=isVisible;m_regionActor->SetVisibility(false);
-            SetColour(m_colour.value_or((isDraft?InteractionTheme::draft:InteractionTheme::unselected)));UpdateSparse();return;
-        }
-        m_projection.SetInput({},m_modelToWorld,m_colour.value_or(InteractionTheme::unselected),false);
         const bool prefix=m_regionBlocks && blocks && m_blockCount<=blocks->size() && m_blockCount<=m_regionBlocks->size()
             && std::equal(m_regionBlocks->begin(),m_regionBlocks->begin()+m_blockCount,blocks->begin());
-        m_appendFrom=prefix && !m_sparseDirty && !m_sparsePrimitive?std::optional<std::size_t>(m_sparseEdges.size()):std::nullopt;
-        if(!prefix){m_regionData->Initialize();m_blockCount=0;m_sparseEdges.clear();m_sparseDirty=true;}
+        if(!prefix){m_regionData->Initialize();m_blockCount=0;}
         m_regionBlocks=blocks;
         if(blocks)for(;m_blockCount<blocks->size();++m_blockCount){
             if(m_blockCount>=std::numeric_limits<unsigned>::max())throw RoiError::TooLarge;
-            const auto mesh=(*blocks)[m_blockCount];const auto normals=mesh->GetCellData()->GetArray("RoiSparseNormals");
-            if(!normals)throw RoiError::Unavailable;
+            const auto mesh=(*blocks)[m_blockCount];
+            if(!mesh->GetCellData()->GetArray("RoiSparseNormals"))throw RoiError::Unavailable;
             m_regionData->SetBlock(static_cast<unsigned>(m_blockCount),mesh);
-            auto lines=mesh->GetLines();lines->InitTraversal();vtkIdType size=0;const vtkIdType* ids=nullptr;vtkIdType cell=0;
-            while(lines->GetNextCell(size,ids)){if(size!=2)throw RoiError::InvalidGeometry;RoiSparse::Edge edge;mesh->GetPoint(ids[0],edge.a.data());mesh->GetPoint(ids[1],edge.b.data());double tuple[14]{};normals->GetTuple(cell++,tuple);edge.crease=tuple[13]!=0;edge.count=static_cast<unsigned>(tuple[0]);for(unsigned n=0;n<edge.count;++n)std::copy_n(tuple+1+n*3,3,edge.normals[n].begin());m_sparseEdges.push_back(edge);}
-            m_sparseDirty=true;}
-        m_regions=regions;const auto colour=m_colour.value_or((isDraft?InteractionTheme::draft:InteractionTheme::unselected));
-        m_sparsePrimitive.reset();std::vector<RoiSparse::Edge>().swap(m_clippedEdges);m_sparseVisible=isVisible;SetColour(colour);m_regionActor->SetVisibility(false);UpdateSparse();
+        }
+        const auto geometry=regions?regions->projection:nullptr;
+        const bool hasProjection=geometry && (geometry->displaySurface
+            || (geometry->surface && geometry->surface->GetNumberOfPolys()));
+        m_regions=regions;m_regionActor->snapshot=regions;m_regionActor->SetVisibility(false);
+        m_sparsePrimitive.reset();std::vector<RoiSparse::Edge>().swap(m_sparseEdges);std::vector<RoiSparse::Edge>().swap(m_clippedEdges);
+        m_sparseDirty=true;m_appendFrom.reset();m_regionDisplay=true;m_sparseVisible=false;
+        SetColour(m_colour.value_or(isDraft?InteractionTheme::draft:InteractionTheme::unselected));
+        if(hasProjection)UpdateDisplayActors();else ClearDisplayActors();
     }
-    void SetRegionVisible(bool visible){m_requestedVisible=visible;visible=visible && m_boundaryMode!=RoiBoundaryDisplay::Off;if(!GetIsSlice()){m_sparseVisible=visible;if(m_projection.GetHasInput()){UpdateSparse();return;}m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);return;}m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(visible && m_blockCount>0);}
+    void SetRegionVisible(bool visible){m_requestedVisible=visible;visible=visible && m_boundaryMode!=RoiBoundaryDisplay::Off;
+        if(GetIsSlice()){m_actor->SetVisibility(visible && (!m_regionRead || !m_sliceDirty));m_regionActor->SetVisibility(false);return;}
+        m_sparseVisible=visible && !m_regionDisplay;
+        if(m_regionDisplay){m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);UpdateDisplayActors();return;}
+        m_frontActor->SetVisibility(visible);m_backActor->SetVisibility(visible);}
     // Source-coordinate true slice meshes are shared with the 2D views. The
     // existing overlay transform applies the destination 3D matrix once.
     bool SetSelectedSections(const RegionMesh& regions,const RoiReadSnapshot& read,
@@ -1366,9 +1511,10 @@ public:
     }
     bool GetHasValidity()const noexcept{return m_hasValidity;}
     bool GetReadEmpty(const RoiReadSnapshot& read)const{if(!read)return false;if(m_domain.extent[0]==m_domain.extent[1] && m_domain.extent[2]==m_domain.extent[3] && m_domain.extent[4]==m_domain.extent[5]){const auto query=read->GetQuery();if(query.error!=RoiError::None)throw query.error;if(!query.query)throw RoiError::Unavailable;return !query.query->GetContains(RoiSparse::Map(m_domain.indexToSource,{m_domain.extent[0],m_domain.extent[2],m_domain.extent[4]}));}const auto& nodes=read->GetDefinition().nodes;return nodes.size()==1 && nodes[0].kind==RoiNodeKind::Primitive && nodes[0].primitive.shape==RoiShape::HalfSpace && RoiSparse::HalfSpaceEmpty(nodes[0].primitive,m_domain);}
-    RoiError GetSparseError()const noexcept{return m_projection.GetError()!=RoiError::None?m_projection.GetError():m_sparseError;}
-    bool GetProjectionPending()const noexcept{return m_projection.GetPending();}
-    bool GetProjectionNeedsRender()const noexcept{return m_projection.GetNeedsRender();}
+    RoiError GetSparseError()const noexcept{return m_sparseError;}
+    // 真三维壳体随 Region 快照一次性安装；不再有逐相机投影位图等待。
+    bool GetProjectionPending()const noexcept{return false;}
+    bool GetProjectionNeedsRender()const noexcept{return false;}
     static vtkSmartPointer<vtkPolyData> BuildSlice(const RoiReadSnapshot& read,const DataSnapshot& source,const RoiPlane& slicePlane,const std::shared_ptr<std::atomic<bool>>& cancel){
         const auto image=source?std::dynamic_pointer_cast<const ImageGrid3DPayload>(source->payload):nullptr;if(!image)throw RoiError::UnsupportedRoi;
         const auto prepared=read->GetQuery();if(prepared.error!=RoiError::None || !prepared.query)throw prepared.error;const auto& query=prepared.query;const auto& grid=image->GetGeometry();
@@ -1380,10 +1526,28 @@ public:
         if(coefficient[axis]==0)throw std::runtime_error("Invalid ROI slice plane.");const int u=(axis+1)%3,v=(axis+2)%3;
         const double halo=.5*(std::abs(coefficient[0])+std::abs(coefficient[1])+std::abs(coefficient[2]))/std::abs(coefficient[axis]);
         vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> lines;
+        // 严格按 ROI read 包围盒映射到索引包围盒，避免整卷空扫。
+        std::array<int,6> indexBounds=grid.extent;
+        {
+            const auto bounds=read->GetBounds();
+            if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){auto empty=vtkSmartPointer<vtkPolyData>::New();empty->SetPoints(points);empty->SetLines(lines);return empty;}
+            vtkNew<vtkMatrix4x4> inverse;
+            for(int r=0;r<3;++r){for(int a=0;a<3;++a)inverse->SetElement(r,a,grid.direction[r*3+a]*grid.spacing[a]);inverse->SetElement(r,3,grid.origin[r]);}
+            inverse->Invert();
+            std::array<double,6> indexed{INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};
+            for(int corner=0;corner<8;++corner){const double input[4]{bounds[(corner&1)?1:0],bounds[(corner&2)?3:2],bounds[(corner&4)?5:4],1};double out[4]{};inverse->MultiplyPoint(input,out);
+                for(int a=0;a<3;++a){const double value=out[a]/out[3];if(!std::isfinite(value))throw RoiError::InvalidGeometry;indexed[a*2]=std::min(indexed[a*2],value);indexed[a*2+1]=std::max(indexed[a*2+1],value);}}
+            // 向外留 1 体素安全裕量，浮点逆变换误差不得切丢最外圈有效体素。
+            for(int a=0;a<3;++a){const double low=std::max(double(grid.extent[a*2]),std::floor(indexed[a*2])-1.0),high=std::min(double(grid.extent[a*2+1]),std::ceil(indexed[a*2+1])+1.0);
+                if(low>high){auto empty=vtkSmartPointer<vtkPolyData>::New();empty->SetPoints(points);empty->SetLines(lines);return empty;}
+                indexBounds[a*2]=static_cast<int>(low);indexBounds[a*2+1]=static_cast<int>(high);}
+        }
         // 直接读取平面相交的体素层；不先生成整个三维边界。
-        for(std::int64_t y=grid.extent[u*2];y<=grid.extent[u*2+1];++y)for(std::int64_t z=grid.extent[v*2];z<=grid.extent[v*2+1];++z){
+        for(std::int64_t y=indexBounds[u*2];y<=indexBounds[u*2+1];++y)for(std::int64_t z=indexBounds[v*2];z<=indexBounds[v*2+1];++z){
             if(cancel->load())throw RoiError::Cancelled;
-            const double center=-(constant+coefficient[u]*y+coefficient[v]*z)/coefficient[axis];const double low=std::max(double(grid.extent[axis*2]),std::ceil(center-halo)),high=std::min(double(grid.extent[axis*2+1]),std::floor(center+halo));
+            const double center=-(constant+coefficient[u]*y+coefficient[v]*z)/coefficient[axis];
+            const double low=std::max({double(grid.extent[axis*2]),double(indexBounds[axis*2]),std::ceil(center-halo)});
+            const double high=std::min({double(grid.extent[axis*2+1]),double(indexBounds[axis*2+1]),std::floor(center+halo)});
             if(low>high)continue;
             for(std::int64_t x=static_cast<std::int64_t>(low);x<=high;++x){std::array<double,3> index{};index[axis]=double(x);index[u]=double(y);index[v]=double(z);if(!query->GetContains(point(index)))continue;
                 for(int faceAxis=0;faceAxis<3;++faceAxis)for(int side=0;side<2;++side){auto neighbour=index;neighbour[faceAxis]+=side?1:-1;if(query->GetContains(point(neighbour)))continue;
@@ -1399,42 +1563,73 @@ public:
         auto mesh=vtkSmartPointer<vtkPolyData>::New();mesh->SetPoints(points);mesh->SetLines(lines);return mesh;
     }
 private:
+    // 渲染回调内只切可见性，不在遍历中改 mapper 输入。
+    void HideDisplayActors()noexcept{m_shell->SetVisibility(0);m_edgeActor->SetVisibility(0);m_edgeXray->SetVisibility(0);}
     void FailSparse(RoiError error)noexcept{const bool notify=m_sparseError!=error;m_sparseError=error;m_sparseDirty=true;m_appendFrom.reset();
-        try{m_projection.SetInput({},m_modelToWorld,InteractionTheme::unselected,false);m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);if(notify && m_errorNotifier)m_errorNotifier();}catch(...) {}}
+        try{HideDisplayActors();m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);if(notify && m_errorNotifier)m_errorNotifier();}catch(...) {}}
     void RemoveCameraObserver()noexcept{if(m_renderer && m_cameraObserver)m_renderer->RemoveObserver(m_cameraObserver);m_cameraObserver=0;}
-    void UpdateProjectionFeedback(){
-        const bool visible=m_sparseVisible && m_projection.GetUsesFeedback() && m_blockCount>0;
-        m_regionActor->SetVisibility(visible);
-        if(!visible)return;
-        vtkMapper* mapper=m_regionMapper;
+    // 帧内保活：壳体/边线/剖面绘制期间把 Region 快照（含显示读取租约）钉到真实 GPU 帧完成。
+    bool PinFrame(std::shared_ptr<const void> use) noexcept
+    {
+        if(!use){FailSparse(RoiError::Unavailable);return false;}
+        if(!m_frames){FailSparse(RoiError::Unavailable);return false;}
+        try{
+            const std::weak_ptr<RoiOverlay> weak=weak_from_this();
+            if(!m_frames->QueueCompletion([weak,use=std::move(use)](RenderInternal::FrameOutcome outcome){
+                    if(!outcome.isSucceeded || !outcome.frameId){
+                        if(const auto self=weak.lock())self->FailSparse(RoiError::Unavailable);
+                    }
+                }))return false;
+            return true;
+        }catch(RoiError error){FailSparse(error);}catch(...){FailSparse(RoiError::Unavailable);}
+        return false;
+    }
+    void ClearDisplayActors(){
+        m_shell->SetVisibility(0);m_edgeActor->SetVisibility(0);m_edgeXray->SetVisibility(0);
+        m_shell->snapshot.reset();m_edgeActor->snapshot.reset();m_regionActor->snapshot.reset();
+        if(m_shellMapper->GetInput())m_shellMapper->SetInputData(nullptr);
+        if(m_edgeMapper->GetInput())m_edgeMapper->SetInputData(nullptr);
+    }
+    // 真三维显示目标：优先使用后台平滑等值面；没有体素实体时退回已有精确闭合面。
+    void UpdateDisplayActors(){
+        if(GetIsSlice()){ClearDisplayActors();return;}
         const auto geometry=m_regions?m_regions->projection:nullptr;
-        if(geometry && geometry->surfaceIndex && !geometry->surfaceIndex->nodes.empty()
-            && geometry->surface->GetNumberOfPolys()>=RoiSparseProjection::denseProjectionFaceCount){
-            // The twelve-edge source bounds are interim positional feedback
-            // while the full-resolution contour catches up to the camera.
-            // The immutable draw geometry and ROI data are retained.
-            if(!m_projectionBoundsMapper){
-                m_projectionBounds=vtkSmartPointer<vtkOutlineSource>::New();
-                m_projectionBoundsMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
-                m_projectionBoundsMapper->SetInputConnection(m_projectionBounds->GetOutputPort());
-                m_projectionBoundsMapper->ScalarVisibilityOff();
-            }
-            m_projectionBounds->SetBounds(geometry->surfaceIndex->nodes.front().bounds.data());
-            mapper=m_projectionBoundsMapper;
+        vtkPolyData* surface=nullptr;vtkPolyData* edges=nullptr;
+        if(geometry && !geometry->isEmpty){
+            if(geometry->displaySurface && geometry->displaySurface->GetNumberOfPolys())surface=geometry->displaySurface;
+            else if(geometry->surface && geometry->surface->GetNumberOfPolys()
+                && geometry->surface->GetPointData()->GetNormals())surface=geometry->surface;
+            if(geometry->displayEdges && geometry->displayEdges->GetNumberOfLines())edges=geometry->displayEdges;
         }
-        if(m_regionActor->GetMapper()!=mapper){
-            m_regionActor->SetMapper(mapper);
-            m_regionXray->SetMapper(mapper);
-        }
-        const auto colour=m_colour.value_or(InteractionTheme::unselected);
-        m_regionActor->GetProperty()->SetColor(colour[0]*.32,colour[1]*.32,colour[2]*.32);
+        if(m_shellMapper->GetInput()!=surface)m_shellMapper->SetInputData(surface);
+        if(m_edgeMapper->GetInput()!=edges)m_edgeMapper->SetInputData(edges);
+        m_shell->snapshot=m_regions?std::weak_ptr<const void>(m_regions):std::weak_ptr<const void>{};
+        m_edgeActor->snapshot=m_regions?std::weak_ptr<const void>(m_regions):std::weak_ptr<const void>{};
+        m_edgeActor->allOnTop=m_boundaryMode==RoiBoundaryDisplay::AllOnTop;
+        m_edgeXray->enabled=m_boundaryMode==RoiBoundaryDisplay::Default;
+        const bool requested=m_requestedVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
+        m_shell->SetVisibility(requested && surface?1:0);
+        m_edgeActor->SetVisibility(requested && edges?1:0);
+        m_edgeXray->SetVisibility(requested && edges?1:0);
+        const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;
+        if(recovered && m_errorNotifier)m_errorNotifier();
     }
     void UpdateSparse(){
         if(GetIsSlice() || !m_renderer)return;
+        if(m_regionDisplay){
+            if(!GetMatrixValid(m_modelToWorld))throw RoiError::InvalidGeometry;
+            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);m_actor->SetVisibility(false);
+            m_regionActor->SetVisibility(false);
+            UpdateDisplayActors();
+            const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;
+            if(recovered && m_errorNotifier)m_errorNotifier();
+            return;
+        }
         if(m_regions && m_regions->projection && m_regions->projection->surface && m_regions->projection->surface->GetNumberOfPolys()){
             if(!GetMatrixValid(m_modelToWorld))throw RoiError::InvalidGeometry;
-            m_projection.SetInput(m_regions->projection,m_modelToWorld,m_colour.value_or(InteractionTheme::unselected),m_sparseVisible);
-            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);UpdateProjectionFeedback();const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
+            m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);
+            m_regionActor->SetVisibility(false);
+            const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();return;
         }
         auto* camera=m_renderer->GetActiveCamera();if(!camera)return;
         if(!m_sparseDirty && m_camera.GetPointer()==camera && m_cameraTime==camera->GetMTime()){m_frontActor->SetVisibility(m_sparseVisible);m_backActor->SetVisibility(m_sparseVisible);return;}
@@ -1478,7 +1673,13 @@ private:
         const bool recovered=m_sparseError!=RoiError::None;m_camera=camera;m_cameraTime=camera->GetMTime();m_sparseDirty=false;m_appendFrom.reset();m_sparseError=RoiError::None;if(recovered && m_errorNotifier)m_errorNotifier();
     }
     RoiSparse::Domain m_domain;
-    RoiSparseProjection::Layer m_projection;
+    std::shared_ptr<RenderFrameLifetime> m_frames;
+    bool m_regionDisplay=false;
+    vtkSmartPointer<RoiShellActor> m_shell=vtkSmartPointer<RoiShellActor>::New();
+    vtkSmartPointer<vtkPolyDataMapper> m_shellMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+    vtkSmartPointer<vtkPolyDataMapper> m_edgeMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+    vtkSmartPointer<RoiBoundaryActor> m_edgeActor=vtkSmartPointer<RoiBoundaryActor>::New();
+    vtkSmartPointer<RoiXrayActor> m_edgeXray=vtkSmartPointer<RoiXrayActor>::New();
     std::array<vtkSmartPointer<RoiSectionActor>,3> m_sectionActors;
     std::array<vtkSmartPointer<vtkPolyDataMapper>,3> m_sectionMappers;
     std::optional<RoiPrimitive> m_sparsePrimitive;
@@ -1502,8 +1703,6 @@ private:
     std::size_t m_blockCount=0;
     vtkSmartPointer<vtkMultiBlockDataSet> m_regionData=vtkSmartPointer<vtkMultiBlockDataSet>::New();
     vtkSmartPointer<vtkCompositePolyDataMapper> m_regionMapper=vtkSmartPointer<vtkCompositePolyDataMapper>::New();
-    vtkSmartPointer<vtkOutlineSource> m_projectionBounds;
-    vtkSmartPointer<vtkPolyDataMapper> m_projectionBoundsMapper;
     vtkSmartPointer<RoiFeedbackActor> m_regionActor=vtkSmartPointer<RoiFeedbackActor>::New();
     RoiReadSnapshot m_regionRead;RoiPlane m_slicePlane;bool m_sliceDirty=false;
     std::shared_ptr<RoiPlane> m_currentSlicePlane=std::make_shared<RoiPlane>();
@@ -1530,7 +1729,6 @@ private:
     vtkSmartPointer<vtkPolyData> m_xrayLines=vtkSmartPointer<vtkPolyData>::New();
     vtkSmartPointer<vtkPolyDataMapper> m_xrayMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<RoiXrayActor> m_xrayActor=vtkSmartPointer<RoiXrayActor>::New();
-    vtkSmartPointer<RoiXrayActor> m_regionXray=vtkSmartPointer<RoiXrayActor>::New();
 };
 }
 
@@ -1577,6 +1775,14 @@ public:
         const double angle=double(hash%1048576)/1048576*6.283185307179586;
         return {.55+.4*std::cos(angle),.55+.4*std::cos(angle+2.094395102393195),.55+.4*std::cos(angle+4.188790204786391)};
     }
+    // SetPresentation/SetCommittedCurrent 的既有 binding 刷新必须与新建 binding 使用同一规则。
+    void ApplyPresentation(RoiOverlay& overlay,const DataRevisionRef& ref,const Shown& shown)const
+    {
+        if(shown.hasCustomPresentation && shown.presentation.hasExplicitColour)overlay.SetColour(shown.presentation.colour);
+        else if(shown.presentation.isColourByObject)overlay.SetColour(GetObjectColour(ref));
+        else overlay.SetHighlightState(m_highlightedRoi && *m_highlightedRoi==ref
+            ?RoiEditingInternal::HighlightState::Selected:RoiEditingInternal::HighlightState::Unselected);
+    }
     RoiError ShowRoi(const DataRevisionRef& ref,bool visible)
     {
         const auto graph=m_data->GetDataGraph();const auto data=m_data->GetData(graph,ref);
@@ -1602,18 +1808,16 @@ public:
                 auto port=m_views->GetFeaturePort(view.id);auto overlays=m_views->GetOverlayPort(view.id);
                 const auto stamp=port ? port->GetRenderInputStamp():std::nullopt;if (!overlays || !stamp || stamp->dataRevision!=shown.read->GetSource()) continue;
                 const auto existing=std::find_if(shown.bindings.begin(),shown.bindings.end(),[&](const auto& b){return b.view==port;});
-                if(existing!=shown.bindings.end()){existing->overlay->SetBoundaryMode(shown.presentation.boundary);(void)port->SetRenderNeeded();if(!simple && shown.mesh){existing->overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);(void)port->SetRenderNeeded();}continue;}
+                if(existing!=shown.bindings.end()){existing->overlay->SetBoundaryMode(shown.presentation.boundary);ApplyPresentation(*existing->overlay,ref,shown);(void)port->SetRenderNeeded();if(!simple && shown.mesh){existing->overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);(void)port->SetRenderNeeded();}continue;}
                 auto overlay=std::make_shared<RoiOverlay>(view.role);
                 overlay->SetSource(m_data->GetData(graph,shown.source));
                 if(overlay->GetReadEmpty(shown.read)){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
-                overlay->SetProjectionSchedulers(GetCapScheduler(),GetProjectionWake());overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
+                overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
                 if (simple) overlay->SetPrimitive(p,true,false,shown.read);
                 else if (shown.mesh) overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);
                 else {shown.displayError=RoiError::TooLarge;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 overlay->SetBoundaryMode(shown.presentation.boundary);
-                if(shown.hasCustomPresentation && shown.presentation.hasExplicitColour)overlay->SetColour(shown.presentation.colour);
-                else if(shown.presentation.isColourByObject)overlay->SetColour(GetObjectColour(ref));
-                else overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi==ref?RoiEditingInternal::HighlightState::Selected:RoiEditingInternal::HighlightState::Unselected);
+                ApplyPresentation(*overlay,ref,shown);
                 shown.bindings.push_back({overlays,port,overlay,view.id});if (!overlays->AttachOverlay(overlay)) {overlays->RemoveOverlay(overlay);shown.bindings.pop_back();shown.displayError=RoiError::Unavailable;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 (void)port->SetRenderNeeded();
             }
@@ -1632,11 +1836,7 @@ public:
     {
         for (auto& item : m_shown) {
             if (item.second.hasCustomPresentation && item.second.presentation.hasExplicitColour) continue;
-            for (auto& binding : item.second.bindings) {
-                if (item.second.presentation.isColourByObject) binding.overlay->SetColour(GetObjectColour(item.first));
-                else binding.overlay->SetHighlightState(m_highlightedRoi && *m_highlightedRoi == item.first
-                    ? RoiEditingInternal::HighlightState::Selected : RoiEditingInternal::HighlightState::Unselected);
-            }
+            for (auto& binding : item.second.bindings) ApplyPresentation(*binding.overlay,item.first,item.second);
         }
     }
     void SetMetadata(const RoiMetadata& metadata)
@@ -1690,7 +1890,10 @@ public:
             for(std::size_t first=0;first<edges.size();first+=4096){checkpoint();vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> lines;vtkNew<vtkDoubleArray> normals;normals->SetName("RoiSparseNormals");normals->SetNumberOfComponents(14);
                 for(std::size_t i=first;i<std::min(first+4096,edges.size());++i){const auto& edge=edges[i];vtkIdType ids[]{points->InsertNextPoint(edge.a.data()),points->InsertNextPoint(edge.b.data())};lines->InsertNextCell(2,ids);double tuple[14]{};tuple[0]=edge.count;tuple[13]=edge.crease?1:0;for(unsigned n=0;n<edge.count;++n)std::copy_n(edge.normals[n].data(),3,tuple+1+n*3);normals->InsertNextTuple(tuple);}
                 auto mesh=vtkSmartPointer<vtkPolyData>::New();mesh->SetPoints(points);mesh->SetLines(lines);mesh->GetCellData()->AddArray(normals);publish(mesh);}
-            if(publishProjection)publishProjection(RoiSparseProjection::BuildContourGeometry(definition.nodes[0].primitive,GetSparseDomain(source),read,source,std::move(readers),checkpoint,&boundary));
+            if(publishProjection){
+                const auto geometry=RoiSparseProjection::BuildContourGeometry(definition.nodes[0].primitive,GetSparseDomain(source),read,source,std::move(readers),checkpoint,&boundary);
+                publishProjection(RoiSparseProjection::BuildDisplayGeometry(*geometry,checkpoint));
+            }
             return edges.empty();
         }
         if (!image)throw RoiError::UnsupportedRoi;
@@ -1807,7 +2010,10 @@ public:
             std::array<double,3> a{},b{};for(int k=0;k<3;++k){a[k]=run.first[k]*.5;b[k]=run.last[k]*.5;}a=point(a);b=point(b);vtkIdType ids[]{points->InsertNextPoint(a.data()),points->InsertNextPoint(b.data())};lines->InsertNextCell(2,ids);
             double tuple[14]{};for(int bit=0;bit<6;++bit)if(run.mask&(1u<<bit)){const auto count=static_cast<unsigned>(tuple[0]++);if(count>=4)throw RoiError::InvalidGeometry;std::copy_n(faceNormals[bit].data(),3,tuple+1+count*3);}normals->InsertNextTuple(tuple);if(lines->GetNumberOfCells()==4096){flush();onBlockComplete();}}
         flush();
-        if(faceBuilder)publishProjection(faceBuilder->Finish(isEmpty));
+        if(faceBuilder){
+            const auto geometry=faceBuilder->Finish(isEmpty);
+            publishProjection(RoiSparseProjection::BuildDisplayGeometry(*geometry,checkpoint));
+        }
         return isEmpty;
     }
     RoiError SetDefinition(RoiDefinition definition)
@@ -2716,7 +2922,14 @@ public:
             if(!exists){m_volumeDirty=true;it=m_shown.erase(it);continue;}
             const auto entry=std::find_if(catalog->GetEntries().begin(),catalog->GetEntries().end(),[&](const auto& e){return e.geometry.entityId==it->first.entityId;});
             const auto settings=entry->metadata.presentation.value_or(RoiPresentationSettings{});
-            if(settings.volumeEnabled!=item.presentation.volumeEnabled || settings.colour!=item.presentation.colour || settings.opacityScale!=item.presentation.opacityScale || settings.boundary!=item.presentation.boundary){item.presentation=settings;m_volumeDirty=true;for(auto& b:item.bindings)b.overlay->SetBoundaryMode(settings.boundary);}
+            const bool custom=entry->metadata.presentation.has_value();
+            if(settings.volumeEnabled!=item.presentation.volumeEnabled || settings.colour!=item.presentation.colour
+                || settings.opacityScale!=item.presentation.opacityScale || settings.boundary!=item.presentation.boundary
+                || settings.isColourByObject!=item.presentation.isColourByObject
+                || settings.hasExplicitColour!=item.presentation.hasExplicitColour || custom!=item.hasCustomPresentation){
+                item.presentation=settings;item.hasCustomPresentation=custom;m_volumeDirty=true;
+                for(auto& b:item.bindings){b.overlay->SetBoundaryMode(settings.boundary);ApplyPresentation(*b.overlay,it->first,item);}
+            }
             if(!current && item.presentation.volumeEnabled)m_volumeDirty=true;
             if(item.isVisible && sourceVisible && item.displayError==RoiError::None)for(const auto& view:m_views->GetViews(m_config.targetViews)){const auto port=m_views->GetFeaturePort(view.id);const auto stamp=port?port->GetRenderInputStamp():std::nullopt;if(stamp && stamp->dataRevision==item.source && std::none_of(item.bindings.begin(),item.bindings.end(),[&](const auto& b){return b.view==port;})){restore.push_back(it->first);break;}}
             if(!sourceVisible)item.read.reset();
@@ -2833,7 +3046,9 @@ public:
         if (m_widget) {
             SetWidgetBindings();
             if (!m_state.isDragging) m_representation->SetTransform(transform);
-            m_widget->SetEnabled(CanUseBoxWidget()?1:0);
+            const bool boxEditable = CanUseBoxWidget();
+            m_representation->SetEllipsoidShape(boxEditable && m_tool.shape==RoiShape::Ellipsoid);
+            m_widget->SetEnabled(boxEditable?1:0);
         }
         if (m_geometryDirty) {
             m_state.displayError=RoiError::None;
@@ -3728,7 +3943,7 @@ public:
             if (!port || !overlays) return RoiError::Unavailable;
             prepared.push_back({overlays,port,std::make_shared<RoiOverlay>(view.role),view.id});
             prepared.back().overlay->SetSource(m_data->GetData(graph,request.definition.source));
-            prepared.back().overlay->SetProjectionSchedulers(GetCapScheduler(),GetProjectionWake());prepared.back().overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
+            prepared.back().overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
         }
         if (!ids.count(input->view.id)) return RoiError::InvalidRequest;
         m_bindings.reserve(prepared.size());
@@ -3847,7 +4062,7 @@ public:
     std::optional<RoiOperationRequest> m_pending,m_operation;
     std::uint64_t m_serial=0,m_runningSerial=0;
     vtkSmartPointer<vtkBoxWidget2> m_widget;
-    vtkSmartPointer<vtkBoxRepresentation> m_representation;
+    vtkSmartPointer<RoiBoxRepresentation> m_representation;
     RoiRequest m_request;
     RoiEditingState m_state;
     std::array<double,16> m_displayMatrix=roiIdentityMatrix, m_dragStart=roiIdentityMatrix;

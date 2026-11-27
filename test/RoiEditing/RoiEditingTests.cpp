@@ -38,6 +38,7 @@ public:
 };
 #include <vtkColorTransferFunction.h>
 #include <vtkPiecewiseFunction.h>
+#include <vtkPlaneSource.h>
 #include "App/Services/FeatureViewService.h"
 #include "../RenderEffectTestAccess.h"
 #include "Render/Contracts/OverlayService.h"
@@ -59,6 +60,7 @@ public:
 #include <vtkActorCollection.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
+#include <vtkPolyDataConnectivityFilter.h>
 #include <vtkCompositePolyDataMapper.h>
 #include <vtkMultiBlockDataSet.h>
 #include <vtkCellArray.h>
@@ -98,6 +100,49 @@ void Require(bool value,const char* message) { if (!value) throw std::runtime_er
 bool IsRoiXrayActor(vtkActor* actor)
 {
     return actor && std::string(actor->GetClassName()) == "RoiXrayActor";
+}
+bool IsRoiShellActor(vtkActor* actor)
+{
+    return actor && std::string(actor->GetClassName()) == "RoiShellActor";
+}
+bool IsRoiFeedbackActor(vtkActor* actor)
+{
+    return actor && std::string(actor->GetClassName()) == "RoiFeedbackActor";
+}
+bool IsRoiBoundaryActor(vtkActor* actor)
+{
+    return actor && std::string(actor->GetClassName()) == "RoiBoundaryActor";
+}
+vtkActor* VisibleRoiShellActor(const std::shared_ptr<View>& view)
+{
+    vtkActor* result = nullptr;
+    auto* props = view->renderer->GetViewProps();
+    props->InitTraversal();
+    while (auto* prop = props->GetNextProp()) {
+        auto* actor = vtkActor::SafeDownCast(prop);
+        if (!IsRoiShellActor(actor) || !actor->GetVisibility() || !actor->GetMapper()) continue;
+        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+        if (mesh && mesh->GetNumberOfPolys()) result = actor;
+    }
+    return result;
+}
+vtkPolyData* VisibleRoiShellSurface(const std::shared_ptr<View>& view)
+{
+    auto* actor = VisibleRoiShellActor(view);
+    return actor ? vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0)) : nullptr;
+}
+vtkActor* VisibleRoiDisplayEdgeActor(const std::shared_ptr<View>& view)
+{
+    vtkActor* result = nullptr;
+    auto* props = view->renderer->GetViewProps();
+    props->InitTraversal();
+    while (auto* prop = props->GetNextProp()) {
+        auto* actor = vtkActor::SafeDownCast(prop);
+        if (!IsRoiBoundaryActor(actor) || !actor->GetVisibility() || !actor->GetMapper()) continue;
+        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+        if (mesh && mesh->GetNumberOfLines()) result = actor;
+    }
+    return result;
 }
 bool DetachEditor(RoiEditingHostFeature& editor)
 {
@@ -356,6 +401,44 @@ void TestVolumeEffectAllowsIsoDataStage()
     ports.taskControl->StopTasks(std::chrono::steady_clock::now() + std::chrono::seconds(3));
     window->Finalize();
 }
+void TestVolumeEffectPolyDataTarget()
+{
+    auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(17,17,17);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),17*17*17,1.f);
+    const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,image,scope);const auto sourceData=data->GetData(data->GetDataGraph(),source);
+    RoiRequest request;request.definition.source=source;request.metadata.name="poly-target";RoiPrimitive box;box.localToSource={4,0,0,8,0,4,0,8,0,0,4,8,0,0,0,1};request.definition.nodes={{RoiNodeKind::Primitive,box}};
+    const auto created=data->SetRoi(request);Require(created.error==RoiError::None && created.roi,"poly-target ROI creation failed");
+    const auto read=data->GetRoi(data->GetDataGraph(),created.roi->revision,source).roi;Require(bool(read),"poly-target ROI read failed");
+    auto lifetime=DataInternal::RevisionLifetime::Get(sourceData);auto reader=lifetime->StartResourceUse(source,"roi-volume-frame-test");Require(bool(reader),"poly-target reader rejected");
+    auto readers=std::make_shared<std::vector<std::shared_ptr<const DataInternal::DataResourceLease>>>();readers->push_back(std::move(reader));
+    RoiPresentationSettings settings;settings.colour={1,0,0};
+    auto product=RoiVolume::Prepare(sourceData,{{read,settings}},readers,1,[]{});readers.reset();Require(product->size==std::array<int,3>{9,9,9},"poly-target texture must use the ROI box");
+    vtkNew<vtkPlaneSource> plane;plane->SetOrigin(-4,-4,8);plane->SetPoint1(20,-4,8);plane->SetPoint2(-4,20,8);plane->SetXResolution(24);plane->SetYResolution(24);plane->Update();
+    vtkNew<vtkPolyDataMapper> mapper;mapper->SetInputConnection(plane->GetOutputPort());
+    vtkNew<vtkActor> actor;actor->SetMapper(mapper);actor->GetProperty()->LightingOff();actor->GetProperty()->SetColor(.2,.2,.2);
+    vtkNew<vtkRenderer> renderer;vtkNew<vtkRenderWindow> window;window->SetOffScreenRendering(1);window->SetShowWindow(false);window->SetMultiSamples(0);window->SetSize(128,128);window->AddRenderer(renderer);renderer->AddActor(actor);
+    auto* camera=renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(8,8,40);camera->SetFocalPoint(8,8,8);camera->SetViewUp(0,1,0);camera->SetParallelScale(20);camera->SetClippingRange(.1,100);
+    window->Render();window->WaitForCompletion();
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> completions;
+    auto completion=std::make_shared<TestFrameCompletionPort>();completion->queue=[&](std::function<void(RenderInternal::FrameOutcome)> callback){completions.push_back(std::move(callback));return true;};
+    RenderEffectTarget target;target.targetKind=RenderTargetKind::PolyData;target.mapper=mapper;target.shaderProperty=actor->GetShaderProperty();target.inputStamp={source};
+    auto effect=std::make_shared<RoiVolume::Effect>();auto binding=effect->BuildEffectBindingInternal(target,RenderBindingUse::Current,completion);
+    Require(bool(binding),"poly-target effect binding unavailable");
+    const auto frame=[&]{Require(binding->OnRenderStart(renderer),"poly-target effect start failed");window->Render();Require(binding->OnRenderStop(),"poly-target effect stop failed");window->WaitForCompletion();
+        auto pending=std::move(completions);completions.clear();for(auto& callback:pending)callback({1,true,true});
+        std::unique_ptr<unsigned char[]> pixels(window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(pixels),"poly-target frame readback failed");return std::vector<unsigned char>(pixels.get(),pixels.get()+128*128*4);};
+    const auto plain=frame();effect->SetProduct(product);const auto coloured=frame();
+    Require(effect->GetState().status==RenderInternal::EffectStatus::Ready,"poly-target readiness lacks a completed actual frame");
+    const auto sample=[&](const std::array<double,3>& world){renderer->SetWorldPoint(world[0],world[1],world[2],1.);renderer->WorldToDisplay();const auto* display=renderer->GetDisplayPoint();const int x=int(std::lround(display[0])),y=int(std::lround(display[1]));Require(x>=0 && x<128 && y>=0 && y<128,"poly-target sample left the viewport");const auto offset=(std::size_t(y)*128+std::size_t(x))*4;return std::array<int,3>{int(coloured[offset]),int(coloured[offset+1]),int(coloured[offset+2])};};
+    const auto plainSample=[&](const std::array<double,3>& world){renderer->SetWorldPoint(world[0],world[1],world[2],1.);renderer->WorldToDisplay();const auto* display=renderer->GetDisplayPoint();const int x=int(std::lround(display[0])),y=int(std::lround(display[1]));const auto offset=(std::size_t(y)*128+std::size_t(x))*4;return std::array<int,3>{int(plain[offset]),int(plain[offset+1]),int(plain[offset+2])};};
+    const auto inside=sample({8,8,8}),outside=sample({0,8,8}),plainInside=plainSample({8,8,8}),plainOutside=plainSample({0,8,8});
+    Require(inside[0]>inside[1]+40 && inside[0]>inside[2]+40,"PolyData effect did not tint the surface inside the ROI");
+    Require(outside==plainOutside,"PolyData effect painted the surface outside the ROI");
+    Require(inside!=plainInside,"PolyData effect did not change any inside-ROI pixel");
+    effect->SetProduct({});Require(frame()==plain,"poly-target disable did not restore the original surface exactly");
+    binding->ResetEffect();binding.reset();effect.reset();renderer->RemoveActor(actor);window->Finalize();
+    std::cout<<"roi-volume-polydata: inside="<<inside[0]<<","<<inside[1]<<","<<inside[2]<<" outside_exact=1 disable_exact=1 passed\n";
+}
+
 void TestBoundaryPresentation(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> image;image->SetDimensions(5,5,5);image->AllocateScalars(VTK_FLOAT,1);std::fill_n(static_cast<float*>(image->GetScalarPointer()),125,1.f);const auto source=data->SetPrimaryImage(image)->data->self;
     auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};
@@ -378,6 +461,52 @@ void TestBoundaryPresentation(){
     Require(editor.DetachHost(),"boundary settings detach failed");main->renderer->RemoveActor(actor);
     std::cout<<"ROI boundary occluded Default=exact AllOnTop changed="<<changed<<" Off=exact; busy=reject/no commit\n";
 }
+// 真三维透光双壳：Box \ Sphere 必须保留独立闭合内球腔，且相机/显隐/显式颜色
+// 都作用在同一个静态等值面壳体上，不再退回 12 边方盒或二维贴图。
+void TestTrueRoiShellInnerCavity()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(25,25,25);image->AllocateScalars(VTK_FLOAT,1);
+    std::fill_n(static_cast<float*>(image->GetScalarPointer()),25*25*25,1.f);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};
+    auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(42,-36,38);camera->SetFocalPoint(12,12,12);camera->SetViewUp(0,0,1);camera->SetClippingRange(.1,200);
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"shell cavity attach failed");
+    RoiPrimitive box;box.shape=RoiShape::Box;box.localToSource={4,0,0,12,0,4,0,12,0,0,4,12,0,0,0,1};
+    RoiPrimitive sphere;sphere.shape=RoiShape::Sphere;sphere.origin={12,12,12};sphere.radius=3;
+    RoiRequest request;request.metadata.name="box-minus-sphere";request.definition={source,{{RoiNodeKind::Primitive,box},{RoiNodeKind::Primitive,sphere},{RoiNodeKind::Difference,{},0,1}}};
+    const auto made=data->SetRoi(request);Require(made.error==RoiError::None && made.roi,"shell cavity ROI creation failed");
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=made.roi->revision;Require(editor.SendRequest(show).error==RoiError::None,"shell cavity Show failed");
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"shell cavity display failed");
+    auto* shellActor=VisibleRoiShellActor(main);Require(shellActor!=nullptr,"Box minus Sphere has no visible 3D shell actor");
+    auto* shell=VisibleRoiShellSurface(main);Require(shell!=nullptr,"Box minus Sphere has no true 3D shell surface");
+    {double bounds[6];shell->GetBounds(bounds);Require(bounds[0]>=7.4 && bounds[0]<=8.6 && bounds[1]>=15.4 && bounds[1]<=16.6 && bounds[1]-bounds[0]>7 && bounds[1]-bounds[0]<=9.01,"Box minus Sphere outer shell lost its 0.5-isosurface Box bounds");}
+    vtkNew<vtkPolyDataConnectivityFilter> connectivity;connectivity->SetInputData(shell);connectivity->SetExtractionModeToAllRegions();connectivity->ColorRegionsOn();connectivity->Update();
+    auto* regions=connectivity->GetOutput();auto* regionIds=regions->GetPointData()->GetArray("RegionId");if(!regionIds)regionIds=regions->GetPointData()->GetScalars();if(!regionIds && regions->GetPointData()->GetNumberOfArrays()>0)regionIds=regions->GetPointData()->GetArray(0);Require(regionIds!=nullptr,"shell connectivity regions absent");
+    std::map<int,std::array<double,6>> regionBounds;std::map<int,std::size_t> regionCounts;
+    for(vtkIdType i=0;i<regions->GetNumberOfPoints();++i){const int id=regionIds->GetComponent(i,0);double point[3];regions->GetPoint(i,point);auto& bounds=regionBounds[id];if(!regionCounts[id]++)bounds={INFINITY,-INFINITY,INFINITY,-INFINITY,INFINITY,-INFINITY};for(int a=0;a<3;++a){bounds[a*2]=std::min(bounds[a*2],point[a]);bounds[a*2+1]=std::max(bounds[a*2+1],point[a]);}}
+    Require(regionBounds.size()>=2,"Box minus Sphere isosurface did not keep the inner cavity as a separate closed surface");
+    bool inner=false;for(const auto& item:regionBounds){const auto& bounds=item.second;const bool inside=bounds[0]>=8.4 && bounds[1]<=15.6 && bounds[2]>=8.4 && bounds[3]<=15.6 && bounds[4]>=8.4 && bounds[5]<=15.6;const auto size=std::max({bounds[1]-bounds[0],bounds[3]-bounds[2],bounds[5]-bounds[4]});inner=inner || (inside && size>4 && size<7.5);}
+    Require(inner,"inner sphere cavity surface is missing, open or not independent");
+    const auto pixels=[&]{main->window->Render();main->window->WaitForCompletion();std::unique_ptr<unsigned char[]> rgba(main->window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(rgba),"shell RGBA readback failed");return std::vector<unsigned char>(rgba.get(),rgba.get()+128*128*4);};
+    const auto before=pixels();camera->Azimuth(25);main->dirty=true;Require(TickEditor(editor),"shell cavity camera tick failed");const auto after=pixels();
+    Require(VisibleRoiShellSurface(main)==shell && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"camera rotation hid/replaced the true 3D shell");
+    unsigned changed=0;for(std::size_t i=0;i<before.size();i+=4)changed+=before[i]!=after[i] || before[i+1]!=after[i+1] || before[i+2]!=after[i+2];Require(changed>200,"camera rotation did not actually redraw the 3D shell");
+    RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=made.roi->revision;presentation.presentation=RoiPresentationSettings{};
+    presentation.presentation->hasExplicitColour=true;presentation.presentation->colour={0.9,0.1,0.2};
+    Require(editor.SendRequest(presentation).error==RoiError::None,"shell explicit colour presentation failed");
+    Require(shellActor->GetProperty()->GetColor()[0]>.89 && shellActor->GetProperty()->GetColor()[1]<.11,"explicit ROI colour did not refresh the existing shell binding");
+    presentation.presentation->boundary=RoiBoundaryDisplay::Off;
+    Require(editor.SendRequest(presentation).error==RoiError::None && !shellActor->GetVisibility(),"Off boundary did not hide the shell");
+    presentation.presentation->boundary=RoiBoundaryDisplay::Default;
+    Require(editor.SendRequest(presentation).error==RoiError::None && shellActor->GetVisibility() && VisibleRoiShellSurface(main)==shell,"Default boundary did not restore the requested shell");
+    presentation.presentation->hasExplicitColour=false;presentation.presentation->isColourByObject=true;
+    Require(editor.SendRequest(presentation).error==RoiError::None,"shell colour-by-object presentation failed");
+    Require(std::abs(shellActor->GetProperty()->GetColor()[0]-0.9)>.01 || std::abs(shellActor->GetProperty()->GetColor()[1]-0.1)>.01,"colour-by-object did not replace the explicit shell colour");
+    show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"shell cavity Hide failed");Require(DetachEditor(editor),"shell cavity detach failed");
+    std::cout<<"true-3d-shell: regions="<<regionBounds.size()<<" inner_cavity=1 camera_changed="<<changed<<" presentation_colour/visibility/colourByObject passed\n";
+}
+
 class SectionStateProbe final:public vtkProp {
 public:
     static SectionStateProbe* New();vtkTypeMacro(SectionStateProbe,vtkProp);
@@ -554,7 +683,8 @@ void TestSparseDegenerateMeshAndCrossingContours()
     auto query=editor.GetState().preview->GetQuery();Require(query.query && query.query->GetContains({.5,.1,0}) && !query.query->GetContains({1.5,.1,0}) && query.query->GetContains({1.5,-.1,0}),"crossing contour XOR membership changed");bool left=false,right=false;auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetMapper()){auto* composite=vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));if(!composite)continue;for(unsigned block=0;block<composite->GetNumberOfBlocks();++block){auto* poly=vtkPolyData::SafeDownCast(composite->GetBlock(block));auto* normals=poly->GetCellData()->GetArray("RoiSparseNormals");auto* lines=poly->GetLines();lines->InitTraversal();vtkIdType n=0,cell=0;const vtkIdType* ids=nullptr;while(lines->GetNextCell(n,ids)){double a[3],b[3];poly->GetPoint(ids[0],a);poly->GetPoint(ids[1],b);if(a[1]==0 && b[1]==0 && a[2]==-1 && b[2]==-1 && a[0]!=b[0])for(int k=0;k<normals->GetComponent(cell,0);++k){const auto y=normals->GetComponent(cell,2+k*3);if(std::abs(y)>.9){if((a[0]+b[0])*.5<1){left=true;Require(y<0,"worker x<1 outward sign incorrect");}else{right=true;Require(y>0,"worker x>1 outward sign incorrect");}}}++cell;}}}Require(left && right,"worker cache did not preserve both parity pieces");
     for(bool coincident:{true,false}){p.contours={{{0,0},{2,0},{2,2},{0,2}},coincident?std::vector<std::array<double,2>>{{0,0},{2,0},{2,2},{0,2}}:std::vector<std::array<double,2>>{{1,0},{3,0},{3,2},{1,2}}};RoiEditingRequest change;change.action=RoiEditingAction::SetDraft;change.primitive=p;Require(editor.SendRequest(change).error==RoiError::None,"coincident/collinear public SetDraft failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});const auto read=editor.GetState().preview;Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && read->GetContains({1.5,0,0}) && !read->GetContains({1.5,.5,0}) && read->GetContains({.5,.5,0})==!coincident,"coincident/collinear public Query boundary-inclusive parity changed");
         if(coincident){std::size_t count=0;auto* actors=main->renderer->GetActors();actors->InitTraversal();while(auto* actor=actors->GetNextActor())if(actor->GetMapper() && !IsRoiXrayActor(actor))if(auto* blocks=vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))for(unsigned i=0;i<blocks->GetNumberOfBlocks();++i)count+=vtkPolyData::SafeDownCast(blocks->GetBlock(i))->GetNumberOfLines();Require(count==12,"public coincident immutable boundary cache has duplicate physical edges");
-            bool projected=false;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=image->GetFieldData()->GetArray("RoiSparseProjectionStats"))projected=stats->GetComponent(0,2)>0;Require(projected,"coincident boundary sheets have no current projected stroke");}}
+            bool shown=false;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);if(!actor || !actor->GetVisibility() || !actor->GetMapper())continue;auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));if(!mesh)continue;if(IsRoiShellActor(actor) && mesh->GetNumberOfPolys())shown=true;if(IsRoiBoundaryActor(actor) && mesh->GetNumberOfLines())shown=true;}
+            Require(shown,"coincident boundary sheets have no current 3D shell/crease display");}}
     Require(DetachEditor(editor),"crossing contour detach failed");
 }
 
@@ -932,65 +1062,66 @@ private:
 void TestPublicProjectionCapWorker(){
     class Port final:public TestDataPort {
     public:
-        std::shared_ptr<TaskInterleaving::Gate> readsGate=std::make_shared<TaskInterleaving::Gate>();std::thread::id owner=std::this_thread::get_id();mutable std::atomic<unsigned> queries{0};
-        RoiReadResult GetRoi(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source)const override{auto result=TestDataPort::GetRoi(graph,ref,source);if(result.roi)result.roi=std::make_shared<const GatedQueryRead>(result.roi,readsGate,owner,[this]{++queries;},true);return result;}
+        std::thread::id owner=std::this_thread::get_id();mutable std::atomic<unsigned> queries{0};
+        RoiReadResult GetRoi(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source)const override{auto result=TestDataPort::GetRoi(graph,ref,source);if(result.roi)result.roi=std::make_shared<const GatedQueryRead>(result.roi,std::make_shared<TaskInterleaving::Gate>(),owner,[this]{++queries;},false);return result;}
     };
     auto data=std::make_shared<Port>();vtkNew<vtkImageData> input;input->SetDimensions(5,5,5);input->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(input->GetScalarPointer()),125,1);const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,input,scope);
-    std::array<DataRevisionRef,2> refs;for(int i=0;i<2;++i){RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{i?3:1,2,2},1}});RoiRequest request;request.metadata.name=i?"cap-fair-other":"cap-moving";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"cap public fixtures failed");refs[i]=saved.roi->revision;}
+    std::array<DataRevisionRef,2> refs;for(int i=0;i<2;++i){RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{i?3:1,2,2},1}});RoiRequest request;request.metadata.name=i?"shell-other":"shell-moving";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"shell public fixtures failed");refs[i]=saved.roi->revision;}
     auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(2,2,8);camera->SetFocalPoint(2,2,2);camera->SetViewUp(0,1,0);camera->SetParallelProjection(true);camera->SetParallelScale(3);camera->SetClippingRange(.1,100);views->views={{"main",main}};
-    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"cap public attach failed");RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;for(const auto& ref:refs){show.roi=ref;Require(editor.SendRequest(show).error==RoiError::None,"cap initial public Show failed");}PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"cap initial public images failed");const auto queriesBefore=data->queries.load();
-    struct Probe{std::shared_ptr<TaskInterleaving::Gate> gate=std::make_shared<TaskInterleaving::Gate>();std::mutex mutex;std::vector<std::pair<std::uint64_t,std::uint64_t>> calls;};auto probe=std::make_shared<Probe>();probe->gate->Arm();
-    struct Cleanup{std::shared_ptr<TaskInterleaving::Gate> gate;~Cleanup(){gate->Release();RoiSparseProjection::SetCapPreparationObserverForTesting({});}}cleanup{probe->gate};
-    RoiSparseProjection::SetCapPreparationObserverForTesting([probe](auto version,auto serial){{const std::lock_guard<std::mutex> lock(probe->mutex);probe->calls.push_back({version,serial});}probe->gate->Hold();});
-    camera->SetClippingRange(5.75,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && probe->gate->WaitEntered(),"cap did not enter the existing real display worker");
-    const auto observation=TaskInterleaving::ObserveOwnerCall(probe->gate,[&]{
-        for(double nearValue:{5.8,5.9}){camera->SetClippingRange(nearValue,10);main->dirty=true;Require(TickEditor(editor),"held camera owner tick failed");}
-        Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating && GetReaderHeld(*data,scope,"roi-display-reader"),"held cap lost reader or falsely displayed stale bitmap");
-    });Require(observation.returnedWhileHeld,"camera owner waited for blocked cap worker");
-    PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && data->queries.load()==queriesBefore,"cap camera work queried the volume or failed latest frame");
-    std::vector<std::pair<std::uint64_t,std::uint64_t>> order;{const std::lock_guard<std::mutex> lock(probe->mutex);order=probe->calls;}Require(order.size()==3 && order[0].first!=order[1].first && order[0].first==order[2].first && order[1].second==3 && order[2].second==3,"same-camera coalescing cancelled/starved running work or lost the other ROI FIFO position");
-    unsigned installed=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* bitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=bitmap->GetFieldData()->GetArray("RoiSparseCapStats")){Require(stats->GetComponent(0,1)==3 && stats->GetComponent(0,2)>0,"public image accepted wrong camera generation or omitted real near cap");++installed;}Require(installed==2,"cap public chain did not display both current ROI images");
-    // A second held real cap is removed while in flight. Logical Hide returns
-    // first; its immutable geometry/read remains live until the worker exits.
-    auto retire=std::make_shared<TaskInterleaving::Gate>();retire->Arm();cleanup.gate=retire;
-    auto completedFrame=std::make_shared<std::atomic<unsigned>>(0);auto frameSucceeded=std::make_shared<std::atomic<bool>>(false);
-    struct FrameProbe{std::shared_ptr<RenderFrameLifetime> tracker;std::shared_ptr<std::atomic<unsigned>> completed;std::shared_ptr<std::atomic<bool>> succeeded;bool queued=false;};FrameProbe frameProbe{RenderFrameLifetime::Create(main->renderer),completedFrame,frameSucceeded};
-    vtkNew<vtkCallbackCommand> frameCallback;frameCallback->SetClientData(&frameProbe);frameCallback->SetCallback([](vtkObject*,unsigned long,void* client,void*)noexcept{auto& probe=*static_cast<FrameProbe*>(client);if(!probe.queued)probe.queued=probe.tracker->QueueCompletion([completed=probe.completed,succeeded=probe.succeeded](RenderInternal::FrameOutcome outcome){*succeeded=outcome.isSucceeded;++*completed;});});
-    struct RemoveFrameObserver{vtkRenderer* renderer;unsigned long tag;~RemoveFrameObserver(){renderer->RemoveObserver(tag);}}removeFrameObserver{main->renderer,main->renderer->AddObserver(vtkCommand::EndEvent,frameCallback,-1)};
-    RoiSparseProjection::SetCapPreparationObserverForTesting([retire](auto,auto){retire->Hold();});camera->SetClippingRange(5.95,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && retire->WaitEntered(),"retirement cap worker gate missing");
-    bool detached=true;const auto retirement=TaskInterleaving::ObserveOwnerCall(retire,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"cap in-flight Hide failed");detached=editor.DetachHost();Require(!detached && GetReaderHeld(*data,scope,"roi-display-reader"),"cap in-flight Detach completed or released blocked borrowed inputs");});Require(retirement.returnedWhileHeld && !detached,"cap in-flight owner waited instead of returning retry");const bool finalDetached=DetachEditor(editor);const bool heldBefore=GetReaderHeld(*data,scope,"roi-display-reader");const bool framePending=RenderFrameLifetime::GetHasPending(main->window);
-    // Detach completed the CPU worker and removed overlays. Submitted draws
-    // keep their independent read pin until the actual GL fence is consumed.
-    Require(finalDetached && !editor.GetState().isAttached && !retire->GetIsHeld() && frameProbe.queued,"cap CPU worker/Detach or actual submitted-frame observation did not complete after gate release");
-    if(heldBefore)Require(framePending,"cap reader remained without any submitted frame after CPU Detach");
-    main->window->MakeCurrent();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
-    Require(!RenderFrameLifetime::GetHasPending(main->window) && completedFrame->load()==1 && frameSucceeded->load()
-        && !GetReaderHeld(*data,scope,"roi-display-reader"),"cap actual GPU frame/worker read lease did not retire after synchronization and Poll");
-    std::cout<<"cap-retire-boundary cpu_detached=1 worker_gate_released=1 reader_before_sync="<<heldBefore<<" frame_pending_before_sync="<<framePending<<" actual_frame_completions="<<completedFrame->load()<<" frame_pending_after_sync=0 reader_after_sync=0\n";
-    std::cout<<"projection-public-cap: real worker owner-returned="<<observation.returnedWhileHeld<<" FIFO calls="<<order.size()<<" two current bitmap generations=3 query_delta="<<data->queries.load()-queriesBefore<<" Hide/Detach blocked-reader/retry passed\n";
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"shell public attach failed");RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;for(const auto& ref:refs){show.roi=ref;Require(editor.SendRequest(show).error==RoiError::None,"shell initial public Show failed");}PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"shell initial public display failed");const auto queriesBefore=data->queries.load();
+    const auto shellCount=[&]{unsigned count=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkActor::SafeDownCast(prop))if(IsRoiShellActor(actor) && actor->GetVisibility())if(auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))count+=mesh->GetNumberOfPolys()>0;return count;};
+    Require(shellCount()==2,"two committed voxel ROIs did not install two true 3D shells");
+    auto capCalls=std::make_shared<std::atomic<unsigned>>(0);
+    struct CapObserverClear{std::shared_ptr<std::atomic<unsigned>> calls;~CapObserverClear(){RoiSparseProjection::SetCapPreparationObserverForTesting({});}} capClear{capCalls};
+    RoiSparseProjection::SetCapPreparationObserverForTesting([capCalls](auto,auto){(void)capCalls;++*capCalls;});
+    for(double nearValue:{5.75,5.8,5.9}){
+        camera->SetClippingRange(nearValue,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor),"shell camera owner tick failed");
+        main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
+    }
+    Require(capCalls->load()==0 && data->queries.load()==queriesBefore,"camera/clip changes scheduled the retired cap worker or requery");
+    Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && shellCount()==2,"camera/clip changes hid or replaced the committed 3D shells");
+    // ImageActor/bitmap 已被彻底淘汰：渲染器内不得再有投影贴图。
+    unsigned bitmaps=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* bitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(bitmap->GetFieldData()->GetArray("RoiSparseProjectionStats") || bitmap->GetFieldData()->GetArray("RoiSparseCapStats"))++bitmaps;
+    Require(bitmaps==0,"retired ROI projection/cap ImageActor is still bound into the 3D renderer");
+    // 实际帧内隐藏仍必须让显示读取租约持续到 GPU 帧完成。
+    struct Hide{RoiEditingHostFeature* editor;RoiEditingRequest* request;DataRevisionRef other;TestDataPort* data;DataEntityId scope;bool called=false,hidden=false,held=false;} hide{&editor,&show,refs[1],data.get(),scope};show.roi=refs[0];show.isVisible=false;
+    vtkNew<vtkCallbackCommand> callback;callback->SetClientData(&hide);callback->SetCallback([](vtkObject*,unsigned long,void* value,void*)noexcept{auto& h=*static_cast<Hide*>(value);try{h.hidden=h.editor->SendRequest(*h.request).error==RoiError::None;auto other=*h.request;other.roi=h.other;h.hidden=h.hidden && h.editor->SendRequest(other).error==RoiError::None;h.held=GetReaderHeld(*h.data,h.scope,"roi-display-reader");h.called=true;}catch(...){}});const auto tag=main->window->AddObserver(vtkCommand::EndEvent,callback,1);main->window->Render();main->window->RemoveObserver(tag);
+    Require(hide.called && hide.hidden && hide.held,"shell Hide during a submitted frame released its display reader early");main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();Require(!GetReaderHeld(*data,scope,"roi-display-reader"),"shell frame did not retire its display read lease after GPU completion");
+    Require(DetachEditor(editor) && main->overlays.empty(),"shell public detach failed");
+    Require(!GetReaderHeld(*data,scope,"roi-display-reader"),"shell detach retained a display read lease");
+    std::cout<<"projection-shell-public: shells=2 caps_scheduled=0 query_delta="<<data->queries.load()-queriesBefore<<" image_actors=0 EndEvent reader=1 GPU completion reader=0 passed\n";
 }
 
 void TestCapFeedbackFrameRetirement(){
     auto data=std::make_shared<TestDataPort>();vtkNew<vtkImageData> input;input->SetDimensions(5,5,5);input->AllocateScalars(VTK_UNSIGNED_CHAR,1);std::fill_n(static_cast<unsigned char*>(input->GetScalarPointer()),125,1);const auto scope=data->CreateDataEntityId();const auto source=SetScopedImage(*data,input,scope);
-    RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,2},1}});RoiRequest request;request.metadata.name="cap-feedback-frame";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"feedback frame fixture failed");
+    RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,2},1}});RoiRequest request;request.metadata.name="shell-frame";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"shell frame fixture failed");
     auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;auto* camera=main->renderer->GetActiveCamera();camera->SetPosition(2,2,8);camera->SetFocalPoint(2,2,2);camera->SetViewUp(0,1,0);camera->SetParallelProjection(true);camera->SetParallelScale(2);camera->SetClippingRange(.1,100);views->views={{"main",main}};
-    auto controller=std::make_shared<Controller>();RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;context.host=controller;Require(editor.AttachHost(context),"feedback frame attach failed");RoiEditingRequest visibility;visibility.action=RoiEditingAction::ShowRoi;visibility.roi=saved.roi->revision;Require(editor.SendRequest(visibility).error==RoiError::None,"feedback fixture Show failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"feedback initial image missing");
-    auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();TaskInterleaving::ReleaseOnExit release(gate);controller->workGate=gate;
-    camera->SetClippingRange(5.75,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor) && gate->WaitEntered(),"completed cap did not reach bounded worker completion-notify gate");
-    vtkActor* feedback=nullptr;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(prop->IsA("RoiFeedbackActor")){Require(!feedback,"multiple feedback actors in single-ROI fixture");feedback=vtkActor::SafeDownCast(prop);}Require(feedback!=nullptr,"actual feedback backend actor absent");
-    const auto pixels=[&]{return std::unique_ptr<unsigned char[]>(main->window->GetRGBACharPixelData(0,0,127,127,0));};main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"feedback RGBA readback failed");
-    vtkNew<vtkCallbackCommand> disable;disable->SetClientData(feedback);disable->SetCallback([](vtkObject*,unsigned long,void* value,void*)noexcept{static_cast<vtkActor*>(value)->SetVisibility(false);});const auto disableTag=main->renderer->AddObserver(vtkCommand::StartEvent,disable,-.2f);main->window->Render();main->renderer->RemoveObserver(disableTag);main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto off=pixels();feedback->SetVisibility(true);Require(bool(off),"feedback off-control readback failed");unsigned changed=0,unsupported=0;
-    // Independent parallel projection of the actual unit cell [1.5,2.5]^3:
-    // viewport128, scale2, focus(2,2) gives its four edges at x/y48 and80.
-    for(int y=0;y<128;++y)for(int x=0;x<128;++x){const auto k=(y*128+x)*4;bool different=false;for(int c=0;c<3;++c)different=different || on[k+c]!=off[k+c];if(different){++changed;const double px=x+.5,py=y+.5;const bool supported=(std::min(std::abs(px-48),std::abs(px-80))<=3 && py>=45 && py<=83)||(std::min(std::abs(py-48),std::abs(py-80))<=3 && px>=45 && px<=83);unsupported+=!supported;}}
-    Require(changed>=80 && !unsupported,"feedback backend did not draw the true cell boundary at the independent projected position");
-    // Cap prepare returned and its local geometry pin has gone. Do not tick
-    // the owner to consume/publish the result: a normal render still draws the
-    // Updating feedback, whose own frame must now retain the read lease.
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"shell frame attach failed");RoiEditingRequest visibility;visibility.action=RoiEditingAction::ShowRoi;visibility.roi=saved.roi->revision;Require(editor.SendRequest(visibility).error==RoiError::None,"shell fixture Show failed");PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"shell initial display missing");
+    auto* shell=VisibleRoiShellActor(main);auto* edges=VisibleRoiDisplayEdgeActor(main);Require(shell!=nullptr,"true 3D translucent shell actor absent");Require(edges!=nullptr,"true 3D feature/crease edge actor absent");
+    Require(shell->GetProperty()->GetOpacity()>=0.14 && shell->GetProperty()->GetOpacity()<=0.22,"3D shell opacity left its 0.14-0.22 specification");
+    for(int c=0;c<3;++c)Require(std::abs(shell->GetProperty()->GetColor()[c]-InteractionTheme::unselected[c])<1e-12,"3D shell colour is not the unified unselected palette");
+    // 当前实现不再为派生 ROI 调度任何离屏投影/Cap 工作；相机近裁剪变化必须零调用。
+    auto capCalls=std::make_shared<std::atomic<unsigned>>(0);
+    struct CapObserverClear{std::shared_ptr<std::atomic<unsigned>> calls;~CapObserverClear(){RoiSparseProjection::SetCapPreparationObserverForTesting({});}} capClear{capCalls};
+    RoiSparseProjection::SetCapPreparationObserverForTesting([capCalls](auto,auto){(void)capCalls; ++*capCalls;});
+    camera->SetClippingRange(5.75,10);main->dirty=true;Require(TickEditor(editor) && TickEditor(editor),"near-clip owner ticks failed");
+    Require(capCalls->load()==0,"derived ROI still scheduled the retired offscreen projection/cap worker");
+    const auto pixels=[&]{return std::unique_ptr<unsigned char[]>(main->window->GetRGBACharPixelData(0,0,127,127,0));};
+    const auto glState=[&]{auto* gl=vtkOpenGLRenderWindow::SafeDownCast(main->window);gl->MakeCurrent();GLboolean mask=0;glGetBooleanv(GL_DEPTH_WRITEMASK,&mask);return std::make_pair(mask,GLboolean(glIsEnabled(GL_DEPTH_TEST)));};
+    main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto on=pixels();Require(bool(on),"shell RGBA readback failed");const auto stateOn=glState();
+    shell->SetVisibility(0);edges->SetVisibility(0);main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();auto off=pixels();const auto stateOff=glState();shell->SetVisibility(1);edges->SetVisibility(1);
+    Require(bool(off) && stateOn==stateOff,"3D shell/edge draw leaked GL depth state");
+    unsigned changed=0;for(std::size_t i=0;i<on.size();i+=4)changed+=on[i]!=off[i] || on[i+1]!=off[i+1] || on[i+2]!=off[i+2];
+    Require(changed>80,"3D shell/edge actors drew no actual framebuffer pixels");
+    // 相机旋转直接即时渲染：壳体指针/可见性不变，不退化方盒、不隐藏等待位图。
+    camera->Azimuth(20);main->dirty=true;Require(TickEditor(editor),"shell camera tick failed");main->window->Render();main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
+    Require(VisibleRoiShellActor(main)==shell && shell->GetVisibility() && editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"camera move hid or replaced the true 3D shell");
+    // 实际帧内隐藏：壳体的帧保活必须让显示读取租约持续到真实 GPU 帧完成。
     struct Hide{RoiEditingHostFeature* editor;RoiEditingRequest* request;TestDataPort* data;DataEntityId scope;bool called=false,hidden=false,held=false;} hide{&editor,&visibility,data.get(),scope};visibility.isVisible=false;
     vtkNew<vtkCallbackCommand> callback;callback->SetClientData(&hide);callback->SetCallback([](vtkObject*,unsigned long,void* value,void*)noexcept{auto& h=*static_cast<Hide*>(value);try{h.hidden=h.editor->SendRequest(*h.request).error==RoiError::None;h.held=GetReaderHeld(*h.data,h.scope,"roi-display-reader");h.called=true;}catch(...){}});const auto tag=main->window->AddObserver(vtkCommand::EndEvent,callback,1);main->window->Render();main->window->RemoveObserver(tag);
-    Require(hide.called && hide.hidden && hide.held && gate->GetIsHeld(),"actual Updating feedback draw lost reader before its frame completed");main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();Require(!GetReaderHeld(*data,scope,"roi-display-reader") && gate->GetIsHeld(),"feedback read was retained by hidden cache/finished CPU work instead of retiring with the actual frame");gate->Release();Require(DetachEditor(editor),"feedback completion retry did not detach");
-    std::cout<<"projection-feedback-frame: CPU completed/notify held; actual opaque feedback EndEvent Hide reader=1; GPU completion reader=0 before worker notify release; supported_pixels="<<changed<<" passed\n";
+    Require(hide.called && hide.hidden && hide.held,"shell frame draw lost its display reader before the actual frame completed");main->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();Require(!GetReaderHeld(*data,scope,"roi-display-reader"),"shell read was retained after the actual frame completed");
+    Require(DetachEditor(editor),"shell frame detach failed");
+    std::cout<<"projection-shell-frame: opacity/colour=unified caps_scheduled=0 shell_pixels="<<changed<<" camera_visible=1 EndEvent reader=1 GPU completion reader=0 passed\n";
 }
 
 void TestFormalHideShowWhilePreparing(){
@@ -1006,7 +1137,7 @@ void TestFormalHideShowWhilePreparing(){
     RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;Require(editor.AttachHost(context),"formal fast-toggle attach failed");RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=refs[0];Require(editor.SendRequest(show).error==RoiError::None && gate->WaitEntered(),"formal worker did not enter its real preparation gate");const auto oldRead=data->reads.back();show.roi=refs[1];Require(editor.SendRequest(show).error==RoiError::None,"other ROI failed to queue behind held preparation");const auto otherRead=data->reads.back();
     std::shared_ptr<std::atomic<unsigned>> replacementRead;const auto observation=TaskInterleaving::ObserveOwnerCall(gate,[&]{show.roi=refs[0];show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"held formal Hide failed");show.isVisible=true;Require(editor.SendRequest(show).error==RoiError::None,"immediate formal Show failed");replacementRead=data->reads.back();Require(replacementRead!=oldRead && gate->GetIsHeld() && GetReaderHeld(*data,scope,"roi-display-reader"),"fast toggle waited/released held reader or reused cancelled read identity");Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating,"held replacement falsely displayed an old result");});Require(observation.returnedWhileHeld,"formal Hide/Show waited for cancelled preparation");
     PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().visibleRois.size()==2 && oldRead->load()==1 && replacementRead->load()>0 && otherRead->load()>0,"cancelled preparation was accepted or fast-toggle/other-ROI replacement was lost");
-    unsigned installed=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* bitmap=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(auto* stats=bitmap->GetFieldData()->GetArray("RoiSparseProjectionStats"))installed+=stats->GetComponent(0,2)>0;Require(installed==2,"fast toggle failed to install both independently prepared current images");
+    unsigned installed=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkActor::SafeDownCast(prop))if(IsRoiShellActor(actor) && actor->GetVisibility())if(auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)))installed+=mesh->GetNumberOfPolys()>0;Require(installed==2,"fast toggle failed to install both independently prepared 3D shells");
     // 逻辑卸载成功后，已提交帧仍按既有契约保活到真实 GPU fence 完成；参照 :818-820
     // 的收口方式在 owner 线程显式等待并轮询，断言仍要求 reader 必须退休。逻辑卸载后、
     // fence 完成前的持有状态由既有 EndEvent 用例单独观测，这里不删改。
@@ -1473,8 +1604,14 @@ void TestChunkedDisplay(bool throwOnWork=false){
     for(auto* mesh:initial){Require(mesh->GetNumberOfPolys()==0,"sparse display retained filled faces");edgeCount+=mesh->GetNumberOfLines();auto* lines=mesh->GetLines();lines->InitTraversal();vtkIdType n=0;const vtkIdType* ids=nullptr;
         while(lines->GetNextCell(n,ids)){Require(n==2,"sparse boundary is not a segment");double a[3],b[3];mesh->GetPoint(ids[0],a);mesh->GetPoint(ids[1],b);int varying=0;for(int k=0;k<3;++k){if(a[k]!=b[k])++varying;else Require(a[k]==.5 || a[k]==(k?2.5:32.5),"coplanar voxel/chunk seam survived");}Require(varying==1,"sparse boundary contains a diagonal");edgeLength+=std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);}}
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && edgeCount==12 && edgeLength==4*(32+2+2),"sparse cuboid boundary differs from the independent twelve-edge reference");
-    const auto projectionImage=[&]{vtkImageData* result=nullptr;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* actor=vtkTexturedActor2D::SafeDownCast(prop))if(actor->GetVisibility() && actor->GetTexture())if(auto* image=vtkImageData::SafeDownCast(actor->GetTexture()->GetInputDataObject(0,0)))if(image->GetFieldData()->GetArray("RoiSparseProjectionStats"))result=image;return result;};
-    vtkSmartPointer<vtkImageData> projectionBefore=projectionImage();Require(projectionBefore!=nullptr,"completed cuboid has no current projection image");const auto projectionTime=projectionBefore->GetMTime();
+    vtkSmartPointer<vtkPolyData> projectionBefore=VisibleRoiShellSurface(main);Require(projectionBefore!=nullptr,"completed cuboid has no current 3D shell");const auto projectionTime=projectionBefore->GetMTime();
+    // 壳体必须是平滑闭合三角网：全部单元为多边形，且边界包含 ROI 的真实六面包围。
+    Require(projectionBefore->GetNumberOfPolys()>0 && projectionBefore->GetNumberOfLines()==0,"cuboid shell is not a closed triangle surface");
+    {double bounds[6];projectionBefore->GetBounds(bounds);const double tolerance=1e-6;
+     Require(std::abs(bounds[0]-.5)<tolerance && std::abs(bounds[1]-32.5)<tolerance
+         && std::abs(bounds[2]-.5)<tolerance && std::abs(bounds[3]-2.5)<tolerance
+         && std::abs(bounds[4]-.5)<tolerance && std::abs(bounds[5]-2.5)<tolerance,
+         "smooth cuboid shell bounds differ from the adaptive 0.5 isosurface of the true voxel run");}
     if(throwOnWork)Require(host->workerSignals.load()>1,"display batch and completion notification exceptions were not exercised");
     const auto sliceLines=[&]{vtkPolyData* result=nullptr;auto* collection=slice->renderer->GetActors();collection->InitTraversal();while(auto* actor=collection->GetNextActor())if(!IsRoiXrayActor(actor) && actor->GetVisibility() && actor->GetMapper()){auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInput());if(mesh && mesh->GetNumberOfLines())result=mesh;}return result;};
     auto* contour=sliceLines();Require(contour,"direct slice contour did not finish");double length=0;vtkIdType count=0;const vtkIdType* ids=nullptr;auto* lines=contour->GetLines();lines->InitTraversal();while(lines->GetNextCell(count,ids)){Require(count==2,"slice emitted a non-segment");double a[3],b[3];contour->GetPoint(ids[0],a);contour->GetPoint(ids[1],b);Require(a[2]==1 && b[2]==1,"slice contour belongs to an old plane");length+=std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);}
@@ -1482,7 +1619,7 @@ void TestChunkedDisplay(bool throwOnWork=false){
     state.cursor={0,0,3};for(const auto& overlay:slice->overlays)overlay->SetOverlayState(state);
     bool completed=false;const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(std::chrono::steady_clock::now()<until){TickEditor(editor);if(editor.GetState().displayStatus!=RoiDisplayStatus::Updating && !sliceLines()){completed=true;break;}std::this_thread::yield();}
     Require(completed && blocks()==initial && editor.GetState().preview->GetContains({10,1,1}),"slice movement rebuilt three-dimensional actors or changed formal membership");
-    Require(projectionImage()==projectionBefore && projectionBefore->GetMTime()==projectionTime,"slice-only reuse lost/rebuilt the immutable 3D projection snapshot");
+    Require(VisibleRoiShellSurface(main)==projectionBefore && projectionBefore->GetMTime()==projectionTime,"slice-only reuse lost/rebuilt the immutable 3D shell snapshot");
     main->lease->StopLease();Require(TickEditor(editor) && !editor.GetState().hasDraft && data->GetDataGraph().view->GetData(source),"stopped view lease accepted a late display or deleted source data");
     Require(DetachEditor(editor) && main->overlays.empty() && slice->overlays.empty(),"block display resources leaked");
 }
@@ -2078,6 +2215,8 @@ void TestSliceHandlesAndDrawingGestures(bool singleSlice=false)
     begin({{RoiNodeKind::Primitive,ellipsoid}});
     activate(RoiDrawingMode::EditControlPoint);
     Require(hasNativeBox(),"direct ellipsoid lacked a native box representation");
+    {double outline=-1;auto* props=main->renderer->GetViewProps();props->InitTraversal();while(auto* prop=props->GetNextProp())if(auto* box=vtkBoxRepresentation::SafeDownCast(prop)){outline=box->GetOutlineProperty()->GetOpacity();break;}
+     Require(outline==0.0,"ellipsoid edit still draws the enclosing square box outline");}
     begin({{RoiNodeKind::Empty}});
     Require(!hasNativeBox(),"empty draft enabled the native gizmo");
     RoiEditingRequest update;update.action=RoiEditingAction::SetDraft;
@@ -2855,6 +2994,13 @@ void TestSliceBoxHandleLayout()
         && RoiHandleStyle::active2DCenterCoreSize>RoiHandleStyle::center2DCoreSize,
         "active 2D handles must grow beyond their normal size");
     const auto brightness=[](const std::array<double,3>& colour){return colour[0]+colour[1]+colour[2];};
+    // 唯一色板：控制点/激活/中心全部由 InteractionTheme 派生，不再维护第二套字面色。
+    Require(RoiHandleStyle::normal==InteractionTheme::interactive
+        && RoiHandleStyle::centerNormal==InteractionTheme::selected
+        && RoiHandleStyle::active==InteractionTheme::selected
+        && RoiHandleStyle::cornerNormal==RoiEditingInternal::MixThemeColours(InteractionTheme::interactive,InteractionTheme::selected,0.45)
+        && RoiHandleStyle::halo==RoiEditingInternal::ScaleThemeColour(InteractionTheme::unselected,0.30),
+        "ROI handle palette is not the unified InteractionTheme mapping");
     Require(brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::normal)
         && brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::cornerNormal)
         && brightness(RoiHandleStyle::halo)<brightness(RoiHandleStyle::centerNormal)
@@ -3966,7 +4112,8 @@ static int Run(int argc,char** argv)
         _CrtSetReportFile(mode,_CRTDBG_FILE_STDERR);
     }
 #endif
-    try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();TestVolumeEffectAllowsIsoDataStage();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
+    try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();TestVolumeEffectAllowsIsoDataStage();TestVolumeEffectPolyDataTarget();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
+        if(argc==2&&std::string(argv[1])=="roi-shell"){TestTrueRoiShellInnerCavity();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render-demand"){TestSparseProjectionRenderDemand();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-cpu"){TestSparseProjectionMask();return 0;}
@@ -3997,7 +4144,7 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestTrueRoiShellInnerCavity();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
