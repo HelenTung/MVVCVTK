@@ -686,59 +686,102 @@ public:
 };
 vtkStandardNewMacro(RoiXrayActor);
 
-// 派生/体素 ROI 的半透明真三维壳体：只在半透明遍绘制，读深度、不写深度。
-// 两个内部子遍先画背面再画正面，低不透明度下得到稳定的前后层次；Fresnel 轮廓增益
-// 由 actor 的片元替换完成（中心透明度见 RoiEditingInternal::shellCenterOpacity）。
+// 派生/体素 ROI 的半透明真三维壳体：Default 只在半透明遍绘制（读深度、不写深度），
+// 两个内部子遍先画背面再画正面；Fresnel 轮廓增益由 actor 的片元替换完成。
+// AllOnTop 不能留在半透明遍：生产 3D 视图开启深度剥离（vtkDepthPeelingPass /
+// vtkDualDepthPeelingPass），剥离 pass 会在片元着色器里按 opaqueZ 直接 discard 被
+// 遮挡片元，glDisable(GL_DEPTH_TEST) 无法绕过；因此 AllOnTop 从半透明遍完全退出，
+// 改由 RenderOverlay 在剥离 pass PostRender 移除 RenderPasses 之后无深度绘制。
 class RoiShellActor final : public vtkOpenGLActor {
 public:
     static RoiShellActor* New();
     vtkTypeMacro(RoiShellActor, vtkOpenGLActor);
     std::weak_ptr<const void> snapshot;
     std::function<bool(std::shared_ptr<const void>)> pin;
-    // 边界模式 AllOnTop：半透明壳体同样关闭深度测试，在模型上方保持可见。
     bool allOnTop = false;
 
     int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
+
     int RenderTranslucentPolygonalGeometry(vtkViewport* viewport) override
     {
-        if (!GetVisibility() || !GetMapper()) return 0;
-        bool pinned = false;
+        if (allOnTop) return 0; // AllOnTop 彻底脱离半透明/深度剥离遍
+        if (!GetVisibility() || !GetMapper() || !PinUse()) return 0;
+        auto* window = vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        auto* gl = window ? window->GetState() : nullptr;
+        if (!gl) return RenderShell(viewport);
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
+        vtkOpenGLState::ScopedglDepthMask depthMask(gl);
+        vtkOpenGLState::ScopedglEnableDisable depthTest(gl, GL_DEPTH_TEST);
+        gl->vtkglEnable(GL_DEPTH_TEST);
+        gl->vtkglDepthFunc(GL_LEQUAL);
+        gl->vtkglDepthMask(GL_FALSE);
+        return RenderShell(viewport);
+    }
+
+    // 剥离 pass PostRender 已移除 RenderPasses；此阶段绘制标准半透明着色器，
+    // 关闭深度测试/写入并在模型上方混合，与 RoiBoundaryActor::RenderOverlay 同模式。
+    int RenderOverlay(vtkViewport* viewport) override
+    {
+        if (!allOnTop || !GetVisibility() || !GetMapper() || !PinUse()) return 0;
+        auto* renderer = vtkRenderer::SafeDownCast(viewport);
+        auto* window = vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        if (!renderer || !window) return 0;
+        auto* gl = window->GetState();
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
+        vtkOpenGLState::ScopedglDepthMask depthMask(gl);
+        vtkOpenGLState::ScopedglEnableDisable depthTest(gl, GL_DEPTH_TEST);
+        vtkOpenGLState::ScopedglEnableDisable blend(gl, GL_BLEND);
+        vtkOpenGLState::ScopedglBlendFuncSeparate blendFunc(gl);
+        gl->vtkglDisable(GL_DEPTH_TEST);
+        gl->vtkglDepthMask(GL_FALSE);
+        gl->vtkglEnable(GL_BLEND);
+        gl->vtkglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        return RenderShell(viewport);
+    }
+
+private:
+    bool PinUse() noexcept
+    {
+        if (!pin) return true;
         try {
             const auto current = snapshot.lock();
-            if (!current || !pin) return 0;
+            if (!current) return false;
             struct Use final {
                 std::shared_ptr<const void> snapshot;
                 vtkSmartPointer<vtkActor> actor;
                 vtkSmartPointer<vtkMapper> mapper;
             };
-            pinned = pin(std::make_shared<Use>(Use{current, this, this->GetMapper()}));
-        } catch (...) { pinned = false; }
-        if (!pinned) return 0;
-        auto* window = vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
-        auto* gl = window ? window->GetState() : nullptr;
-        if (!gl) return this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
-        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
-        vtkOpenGLState::ScopedglDepthMask depthMask(gl);
-        vtkOpenGLState::ScopedglEnableDisable depthTest(gl, GL_DEPTH_TEST);
-        if (allOnTop) {
-            gl->vtkglDisable(GL_DEPTH_TEST);
-        } else {
-            gl->vtkglEnable(GL_DEPTH_TEST);
-            gl->vtkglDepthFunc(GL_LEQUAL);
-        }
-        gl->vtkglDepthMask(GL_FALSE);
+            return pin(std::make_shared<Use>(Use{current, this, this->GetMapper()}));
+        } catch (...) { return false; }
+    }
+    int RenderShell(vtkViewport* viewport)
+    {
         auto* property = this->GetProperty();
         const auto backface = property->GetBackfaceCulling();
         const auto frontface = property->GetFrontfaceCulling();
         property->FrontfaceCullingOn();
         property->BackfaceCullingOff();
-        int rendered = this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        int rendered = DrawShell(viewport);
         property->BackfaceCullingOn();
         property->FrontfaceCullingOff();
-        rendered += this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        rendered += DrawShell(viewport);
         property->SetBackfaceCulling(backface);
         property->SetFrontfaceCulling(frontface);
         return rendered;
+    }
+    int DrawShell(vtkViewport* viewport)
+    {
+        // Default：保留 vtkActor 半透明遍语义（含深度剥离 GLDepthMaskOverride 的标准行为）。
+        if (!allOnTop) return this->Superclass::RenderTranslucentPolygonalGeometry(viewport);
+        // AllOnTop：绕过 vtkOpenGLActor::Render 的不透明路径 depthMask 强开，
+        // 按 vtkActor 的 property 生命周期直接委托 mapper。
+        auto* renderer = vtkRenderer::SafeDownCast(viewport);
+        if (!renderer || !this->GetMapper()) return 0;
+        auto* property = this->GetProperty();
+        property->Render(this, renderer);
+        this->GetMapper()->Render(renderer, this);
+        property->PostRender(this, renderer);
+        return 1;
     }
 };
 vtkStandardNewMacro(RoiShellActor);

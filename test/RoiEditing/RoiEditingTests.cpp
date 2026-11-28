@@ -172,9 +172,18 @@ void TestProjectionFrameResources(){
 }
 class View final : public FeatureViewService, public OverlayService {
 public:
-    View(std::string name,HostRenderViewRole role):view{std::move(name),role}
+    View(std::string name,HostRenderViewRole role,bool depthPeeling=false):view{std::move(name),role}
     {
-        window->SetOffScreenRendering(1); window->SetSize(128,128); window->AddRenderer(renderer);
+        window->SetOffScreenRendering(1); window->SetSize(128,128);
+        if (depthPeeling) {
+            // 生产 3D 视图的深度剥离配置（AbstractViewContext/ViewContextFactory）。
+            renderer->SetUseDepthPeeling(1);
+            renderer->SetMaximumNumberOfPeels(4);
+            renderer->SetOcclusionRatio(0.0);
+            window->SetAlphaBitPlanes(1);
+            window->SetMultiSamples(0);
+        }
+        window->AddRenderer(renderer);
         window->SetShowWindow(false);interactor->SetRenderWindow(window);live.push_back(this);
     }
     ~View() override {live.erase(std::remove(live.begin(),live.end(),this),live.end());ClearOverlays();window->Finalize();}
@@ -511,13 +520,21 @@ void TestShellContourOccludedBrush()
     vtkNew<vtkImageData> image;image->SetDimensions(25,25,25);image->AllocateScalars(VTK_FLOAT,1);
     std::fill_n(static_cast<float*>(image->GetScalarPointer()),25*25*25,1.f);
     const auto source=data->SetPrimaryImage(image)->data->self;
-    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;views->views={{"main",main}};
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    // 生产 3D 视图的深度剥离配置（AlphaBitPlanes/无 MSAA/最多 4 peel）。
+    auto oit=std::make_shared<View>("oit",HostRenderViewRole::Primary3D,true);
+    main->source=source;oit->source=source;views->views={{"main",main},{"oit",oit}};
     auto* camera=main->renderer->GetActiveCamera();
-    camera->ParallelProjectionOn();camera->SetPosition(12,12,60);camera->SetFocalPoint(12,12,12);
-    camera->SetViewUp(0,1,0);camera->SetParallelScale(11);camera->SetClippingRange(.1,200);
-    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});HostFeatureContext context;context.data=data;context.views=views;
+    for(const auto& view:{main,oit}){
+        auto* viewCamera=view->renderer->GetActiveCamera();
+        viewCamera->ParallelProjectionOn();viewCamera->SetPosition(12,12,60);viewCamera->SetFocalPoint(12,12,12);
+        viewCamera->SetViewUp(0,1,0);viewCamera->SetParallelScale(11);viewCamera->SetClippingRange(.1,200);
+    }
+    RoiEditingHostFeature editor({{"main"},{{"main","oit"},{}}});HostFeatureContext context;context.data=data;context.views=views;
     Require(editor.AttachHost(context),"shell contour attach failed");
     vtkNew<OverlayRenderStateProbe> overlayProbe;main->renderer->AddViewProp(overlayProbe);
+    vtkNew<OverlayRenderStateProbe> oitOverlayProbe;oit->renderer->AddViewProp(oitOverlayProbe);
     RoiPrimitive brush;brush.shape=RoiShape::Brush;brush.radius=4.;brush.path={{12.,12.,12.}};
     RoiRequest request;request.metadata.name="smooth-brush-occluded";request.definition={source,{{RoiNodeKind::Primitive,brush}}};
     const auto made=data->SetRoi(request);Require(made.error==RoiError::None && made.roi,"shell contour brush fixture failed");
@@ -530,7 +547,8 @@ void TestShellContourOccludedBrush()
     const auto depth=[&]{render();std::unique_ptr<float[]> z(main->window->GetZbufferData(0,0,127,127));Require(bool(z),"shell contour depth read failed");return std::vector<float>(z.get(),z.get()+128*128);};
     RoiEditingRequest presentation;presentation.action=RoiEditingAction::SetPresentation;presentation.roi=made.roi->revision;presentation.presentation=RoiPresentationSettings{};
     const auto setBoundary=[&](RoiBoundaryDisplay mode){presentation.presentation->boundary=mode;Require(editor.SendRequest(presentation).error==RoiError::None,"shell contour boundary request failed");};
-    const auto project=[&](double x,double y,double z){main->renderer->SetWorldPoint(x,y,z,1.);main->renderer->WorldToDisplay();const auto* display=main->renderer->GetDisplayPoint();return std::array<double,2>{display[0],display[1]};};
+    const auto projectOn=[&](vtkRenderer* renderer,double x,double y,double z){renderer->SetWorldPoint(x,y,z,1.);renderer->WorldToDisplay();const auto* display=renderer->GetDisplayPoint();return std::array<double,2>{display[0],display[1]};};
+    const auto project=[&](double x,double y,double z){return projectOn(main->renderer,x,y,z);};
     struct ContourStats final {unsigned changed=0,core=0,quadrant[4]{};double farthest=0,coreSum=0,ringSum=0;unsigned corePixels=0,ringPixels=0;};
     const auto analyse=[&](const std::vector<unsigned char>& frame,const std::vector<unsigned char>& baseline,const std::array<double,2>& centre,double radius){
         ContourStats result;
@@ -575,19 +593,20 @@ void TestShellContourOccludedBrush()
     // 遮挡场景中壳体被剔除、实线边被深度拒绝；既有 RoiXrayActor 覆盖遍仍会在其
     // 虚线片元处写深度（vtkOpenGLActor::Render 不透明路径，历史行为）。轮廓通道
     // 自己不得写深度：所有深度差异必须落在既有 xray 特征线投影附近。
-    const auto actorSegments=[&](const char* className){std::vector<std::array<double,4>> segments;
-        auto* props=main->renderer->GetViewProps();props->InitTraversal();
+    const auto actorSegmentsOn=[&](vtkRenderer* renderer,const char* className){std::vector<std::array<double,4>> segments;
+        auto* props=renderer->GetViewProps();props->InitTraversal();
         while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);
             if(!actor || std::string(actor->GetClassName())!=className || !actor->GetVisibility() || !actor->GetMapper())continue;
             auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));if(!mesh)continue;
             const auto append=[&](vtkCellArray* cells){if(!cells)return;cells->InitTraversal();vtkIdType count=0;const vtkIdType* ids=nullptr;
                 while(cells->GetNextCell(count,ids)){std::array<double,2> previous{};
                     for(vtkIdType i=0;i<count;++i){double p[3];mesh->GetPoint(ids[i],p);double h[4]{p[0],p[1],p[2],1},world[4];actor->GetMatrix()->MultiplyPoint(h,world);
-                        main->renderer->SetWorldPoint(world);main->renderer->WorldToDisplay();const auto* display=main->renderer->GetDisplayPoint();
+                        renderer->SetWorldPoint(world);renderer->WorldToDisplay();const auto* display=renderer->GetDisplayPoint();
                         const std::array<double,2> current{display[0],display[1]};if(i>0)segments.push_back({previous[0],previous[1],current[0],current[1]});previous=current;}
                     if(count==1)segments.push_back({previous[0],previous[1],previous[0],previous[1]});}};
             append(mesh->GetLines());append(mesh->GetVerts());}
         return segments;};
+    const auto actorSegments=[&](const char* className){return actorSegmentsOn(main->renderer,className);};
     const auto nearSegment=[](double x,double y,const std::array<double,4>& segment){const double dx=segment[2]-segment[0],dy=segment[3]-segment[1],length=dx*dx+dy*dy,t=length?std::clamp(((x-segment[0])*dx+(y-segment[1])*dy)/length,0.,1.):0.;return std::hypot(x-segment[0]-t*dx,y-segment[1]-t*dy)<=2.5;};
     const auto nearAny=[&](double x,double y,const std::vector<std::array<double,4>>& segments){return std::any_of(segments.begin(),segments.end(),[&](const auto& segment){return nearSegment(x,y,segment);});};
     const auto depthDefault=depth();const auto xrayLines=actorSegments("RoiXrayActor");
@@ -623,20 +642,27 @@ void TestShellContourOccludedBrush()
     // 掩码像素在 AllOnTop 帧必须明显亮于仅有半透明壳体的内部区域。
     setBoundary(RoiBoundaryDisplay::AllOnTop);const auto occludedTop=pixels();
     const auto top=analyse(occludedTop,occludedPlain,centre,radius);
-    double bandSum=0,coreSum=0;unsigned bandPixels=0,corePixels=0;
+    double bandSum=0,coreSum=0,plainCoreSum=0;unsigned bandPixels=0,corePixels=0;
     for(int y=0;y<128;++y)for(int x=0;x<128;++x){
         if(nearAny(x+.5,y+.5,edgeLines))continue;
         const auto offset=(std::size_t(y)*128+std::size_t(x))*4;
         const int sum=int(occludedTop[offset])+int(occludedTop[offset+1])+int(occludedTop[offset+2]);
         const bool changed=occludedDefault[offset]!=occludedPlain[offset] || occludedDefault[offset+1]!=occludedPlain[offset+1] || occludedDefault[offset+2]!=occludedPlain[offset+2];
         if(changed){bandSum+=sum;++bandPixels;}
-        else if(std::hypot(x+.5-centre[0],y+.5-centre[1])<=radius*.4){coreSum+=sum;++corePixels;}
+        else if(std::hypot(x+.5-centre[0],y+.5-centre[1])<=radius*.4){
+            coreSum+=sum;++corePixels;
+            plainCoreSum+=int(occludedPlain[offset])+int(occludedPlain[offset+1])+int(occludedPlain[offset+2]);
+        }
     }
     std::cerr<<"contour-allontop changed="<<top.changed<<" band="<<bandSum<<"/"<<bandPixels
-        <<" core="<<coreSum<<"/"<<corePixels<<" edges="<<edgeLines.size()<<'\n';
+        <<" core="<<coreSum<<"/"<<corePixels<<" plainCore="<<plainCoreSum<<"/"<<corePixels<<" edges="<<edgeLines.size()<<'\n';
     Require(top.changed>120,"AllOnTop contour is missing or degenerate");
     Require(bandPixels>60 && corePixels>20 && bandSum/bandPixels>coreSum/corePixels+100.,
         "AllOnTop did not draw a clearly brighter contour band over the on-top translucent shell");
+    // 核心区（排除轮廓环与特征边）相对 occludedPlain 同区必须显著变亮：证明壳体
+    // 本身也确实盖到了遮挡物上，而不是只有轮廓环在画。
+    Require(coreSum/corePixels>plainCoreSum/corePixels+60.,
+        "AllOnTop shell core did not fill over the opaque occluder (only the ring was drawn)");
     Require(depth()==occludedPlainDepth,"AllOnTop shell/contour wrote the scene depth buffer");
     // Off 与隐藏严格零像素。
     setBoundary(RoiBoundaryDisplay::Off);Require(pixels()==occludedPlain,"Off still drew contour pixels");
@@ -682,11 +708,115 @@ void TestShellContourOccludedBrush()
     Require(perspectiveRing>60 && perspectiveCore<=32 && perspectiveFarthest>=radiusP*.75
             && perspectiveQuad[0]>3 && perspectiveQuad[1]>3 && perspectiveQuad[2]>3 && perspectiveQuad[3]>3,
         "perspective camera lost the hollow contour band");
-    // 帧末深度掩码/深度测试零泄漏（与既有 selected-layer 断言同口径）。
+    // ---- OIT 深度剥离场景（生产 3D 视图配置：UseDepthPeeling/MaxPeels=4/
+    // OcclusionRatio=0/AlphaBitPlanes=1/无 MSAA）。Default 下壳体留在剥离遍，被
+    // 前置不透明遮挡物剔除，只剩 GL_GREATER 轮廓环；AllOnTop 下壳体与轮廓都必须
+    // 完全脱离剥离遍（剥离 pass 会在片元着色器按 opaqueZ 直接 discard 被遮挡片元，
+    // glDisable(GL_DEPTH_TEST) 无法绕过），改在 overlay 阶段无深度地盖到遮挡物上。
+    vtkNew<vtkCubeSource> oitObstacle;oitObstacle->SetBounds(-40,64,-40,64,30,32);
+    vtkNew<vtkPolyDataMapper> oitObstacleMapper;oitObstacleMapper->SetInputConnection(oitObstacle->GetOutputPort());
+    vtkNew<vtkActor> oitObstacleActor;oitObstacleActor->SetMapper(oitObstacleMapper);
+    oitObstacleActor->GetProperty()->SetColor(.2,.2,.2);oitObstacleActor->GetProperty()->LightingOff();
+    oit->renderer->AddActor(oitObstacleActor);
+    const auto oitPixels=[&]{oit->window->Render();oit->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
+        std::unique_ptr<unsigned char[]> rgba(oit->window->GetRGBACharPixelData(0,0,127,127,0));Require(bool(rgba),"OIT contour frame read failed");return std::vector<unsigned char>(rgba.get(),rgba.get()+128*128*4);};
+    const auto oitDepth=[&]{oit->window->Render();oit->window->WaitForCompletion();RoiSparseProjection::Layer::PollFrames();
+        std::unique_ptr<float[]> z(oit->window->GetZbufferData(0,0,127,127));Require(bool(z),"OIT contour depth read failed");return std::vector<float>(z.get(),z.get()+128*128);};
+    setBoundary(RoiBoundaryDisplay::Off);const auto oitPlain=oitPixels();const auto oitPlainDepth=oitDepth();
+    {int rgba[4]{};oit->window->GetColorBufferSizes(rgba);Require(rgba[3]>=8,"OIT test window has no alpha planes; depth peeling would silently fall back to plain blending");}
+    const auto oitCentre=projectOn(oit->renderer,12,12,12);
+    setBoundary(RoiBoundaryDisplay::Default);const auto oitDefault=oitPixels();
+    Require(VisibleRoiShellActor(oit)!=nullptr && VisibleRoiShellContourActor(oit)!=nullptr,"OIT view lacks the shell/contour actor pair");
+    Require(oit->renderer->GetLastRenderingUsedDepthPeeling()!=0,"OIT Default silently fell back to the non-peeling translucent path");
+    const auto oitEdges=actorSegmentsOn(oit->renderer,"RoiBoundaryActor");
+    unsigned oitRing=0,oitCore=0;std::array<unsigned,4> oitQuad{};double oitFarthest=0;
+    for(int y=0;y<128;++y)for(int x=0;x<128;++x){
+        if(nearAny(x+.5,y+.5,oitEdges))continue;
+        const auto offset=(std::size_t(y)*128+std::size_t(x))*4;
+        if(oitDefault[offset]==oitPlain[offset] && oitDefault[offset+1]==oitPlain[offset+1] && oitDefault[offset+2]==oitPlain[offset+2])continue;
+        const double distance=std::hypot(x+.5-oitCentre[0],y+.5-oitCentre[1]);
+        ++oitRing;oitFarthest=std::max(oitFarthest,distance);
+        if(distance<=radius*.5)++oitCore;
+        ++oitQuad[(x>=oitCentre[0]?1:0)+(y>=oitCentre[1]?2:0)];
+    }
+    std::cerr<<"contour-oit default ring="<<oitRing<<" core="<<oitCore<<" farthest="<<oitFarthest<<" radius="<<radius<<'\n';
+    Require(oitRing>60 && oitCore<=4 && oitFarthest>=radius*.8 && oitFarthest<=radius*1.1
+            && oitQuad[0]>3 && oitQuad[1]>3 && oitQuad[2]>3 && oitQuad[3]>3,
+        "OIT depth peeling lane lost the hollow closed Default contour ring");
+    // 剥离遍之后主深度缓冲仍是遮挡物的不透明深度；轮廓通道自己不得写深度，
+    // 深度差异仍只能来自既有 xray 特征线的覆盖遍写入。
+    const auto oitDefaultDepth=oitDepth();const auto oitXrayLines=actorSegmentsOn(oit->renderer,"RoiXrayActor");
+    unsigned oitExplainedWrites=0;bool oitUnexplainedWrite=false;
+    for(int y=0;y<128;++y)for(int x=0;x<128;++x){const auto offset=std::size_t(y)*128+std::size_t(x);if(oitDefaultDepth[offset]==oitPlainDepth[offset])continue;++oitExplainedWrites;
+        if(!nearAny(x+.5,y+.5,oitXrayLines))oitUnexplainedWrite=true;}
+    Require(!oitUnexplainedWrite && (!oitXrayLines.empty() || oitExplainedWrites==0),"OIT Default contour channel wrote the scene depth buffer");
+    // AllOnTop：脱离剥离遍后，壳体核心区必须真正盖到遮挡物上（比遮挡物基线显著
+    // 变亮），轮廓环带仍要显著亮于核心区，且两者都不得写场景深度。
+    setBoundary(RoiBoundaryDisplay::AllOnTop);const auto oitTop=oitPixels();
+    Require(oit->renderer->GetLastRenderingUsedDepthPeeling()!=0,"OIT AllOnTop frame did not go through the depth peeling pass (test would be vacuous)");
+    double oitBandSum=0,oitCoreSum=0,oitPlainCoreSum=0;unsigned oitBandPixels=0,oitCorePixels=0;
+    for(int y=0;y<128;++y)for(int x=0;x<128;++x){
+        if(nearAny(x+.5,y+.5,oitEdges))continue;
+        const auto offset=(std::size_t(y)*128+std::size_t(x))*4;
+        const int sum=int(oitTop[offset])+int(oitTop[offset+1])+int(oitTop[offset+2]);
+        const bool band=oitDefault[offset]!=oitPlain[offset] || oitDefault[offset+1]!=oitPlain[offset+1] || oitDefault[offset+2]!=oitPlain[offset+2];
+        if(band){oitBandSum+=sum;++oitBandPixels;}
+        else if(std::hypot(x+.5-oitCentre[0],y+.5-oitCentre[1])<=radius*.4){
+            oitCoreSum+=sum;++oitCorePixels;
+            oitPlainCoreSum+=int(oitPlain[offset])+int(oitPlain[offset+1])+int(oitPlain[offset+2]);
+        }
+    }
+    std::cerr<<"contour-oit allontop band="<<oitBandSum<<"/"<<oitBandPixels<<" core="<<oitCoreSum<<"/"<<oitCorePixels
+        <<" plainCore="<<oitPlainCoreSum<<"/"<<oitCorePixels<<'\n';
+    Require(oitBandPixels>60 && oitCorePixels>20 && oitBandSum/oitBandPixels>oitCoreSum/oitCorePixels+100.,
+        "OIT AllOnTop did not draw a clearly brighter contour band over the on-top translucent shell");
+    Require(oitCoreSum/oitCorePixels>oitPlainCoreSum/oitCorePixels+60.,
+        "OIT AllOnTop shell core did not fill over the opaque occluder (depth peeling still discarded it)");
+    Require(oitDepth()==oitPlainDepth,"OIT AllOnTop shell/contour wrote the scene depth buffer");
+    // 回到 Default：核心区恢复为中空（无壳体填充），环带仍在。
+    setBoundary(RoiBoundaryDisplay::Default);const auto oitBack=oitPixels();
+    unsigned oitBackRing=0,oitBackCore=0;double oitBackFarthest=0;std::array<unsigned,4> oitBackQuad{};
+    for(int y=0;y<128;++y)for(int x=0;x<128;++x){
+        if(nearAny(x+.5,y+.5,oitEdges))continue;
+        const auto offset=(std::size_t(y)*128+std::size_t(x))*4;
+        if(oitBack[offset]==oitPlain[offset] && oitBack[offset+1]==oitPlain[offset+1] && oitBack[offset+2]==oitPlain[offset+2])continue;
+        const double distance=std::hypot(x+.5-oitCentre[0],y+.5-oitCentre[1]);
+        ++oitBackRing;oitBackFarthest=std::max(oitBackFarthest,distance);
+        if(distance<=radius*.5)++oitBackCore;
+        ++oitBackQuad[(x>=oitCentre[0]?1:0)+(y>=oitCentre[1]?2:0)];
+    }
+    Require(oitBackRing>60 && oitBackCore<=4 && oitBackFarthest>=radius*.8
+            && oitBackQuad[0]>3 && oitBackQuad[1]>3 && oitBackQuad[2]>3 && oitBackQuad[3]>3,
+        "OIT back-to-Default did not restore the hollow ring / still leaked shell fill into the core");
+    setBoundary(RoiBoundaryDisplay::Off);Require(oitPixels()==oitPlain,"OIT Off still drew contour pixels");
+    show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"OIT shell contour Hide failed");
+    Require(oitPixels()==oitPlain,"OIT hidden ROI still drew contour pixels");
+    show.isVisible=true;Require(editor.SendRequest(show).error==RoiError::None,"OIT shell contour Show failed");
+    // 先让 Show 的正式显示收敛，再切回 Default；Show 后立刻 SetPresentation 会用新
+    // 读取快照替换 shown.read，使正在构建的显示结果被判为过期而卡在 Updating。
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus!=RoiDisplayStatus::Updating;});
+    Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"OIT Show did not converge");
+    setBoundary(RoiBoundaryDisplay::Default);
+    Require(oitPixels()!=oitPlain,"OIT Show did not restore the contour");
+    // OIT 视图的覆盖阶段状态零泄漏：Default（壳体走剥离遍）与 AllOnTop（壳体走
+    // overlay）之后，后续 overlay prop 观察到的 GL 深度/混合状态必须一致。
+    const auto oitProbeState=[&](RoiBoundaryDisplay mode){oitOverlayProbe->called=false;setBoundary(mode);(void)oitPixels();Require(oitOverlayProbe->called,"OIT overlay state probe was not drawn");return std::array<GLboolean,3>{oitOverlayProbe->depthMask,oitOverlayProbe->depthTest,oitOverlayProbe->blend};};
+    const auto oitStateDefault=oitProbeState(RoiBoundaryDisplay::Default);
+    const auto oitStateTop=oitProbeState(RoiBoundaryDisplay::AllOnTop);
+    std::cerr<<"contour-oit overlay-state default="<<int(oitStateDefault[0])<<","<<int(oitStateDefault[1])<<","<<int(oitStateDefault[2])
+        <<" top="<<int(oitStateTop[0])<<","<<int(oitStateTop[1])<<","<<int(oitStateTop[2])<<'\n';
+    Require(oitStateDefault==oitStateTop,"OIT shell contour leaked GL depth/blend state between Default and AllOnTop overlay draws");
+    std::cout<<"oit-depth-peeling: ring="<<oitRing<<" back_ring="<<oitBackRing<<" back_core="<<oitBackCore
+        <<" top_band="<<oitBandSum/oitBandPixels<<" top_core="<<oitCoreSum/oitCorePixels
+        <<" plain_core="<<oitPlainCoreSum/oitCorePixels<<" last_used_peeling="<<oit->renderer->GetLastRenderingUsedDepthPeeling()<<" passed\n";
+    // 帧末深度掩码/深度测试零泄漏（与既有 selected-layer 断言同口径）。先渲染
+    // 一帧 Default 再取基线，保证两帧的 overlay 前状态一致。
     auto* glWindow=vtkOpenGLRenderWindow::SafeDownCast(main->window);Require(bool(glWindow),"shell contour fixture is not an OpenGL render window");
+    setBoundary(RoiBoundaryDisplay::Default);(void)pixels();
     glWindow->MakeCurrent();GLboolean maskBefore=0;glGetBooleanv(GL_DEPTH_WRITEMASK,&maskBefore);const auto testBefore=glIsEnabled(GL_DEPTH_TEST);
     setBoundary(RoiBoundaryDisplay::AllOnTop);(void)pixels();
     GLboolean maskAfter=0;glGetBooleanv(GL_DEPTH_WRITEMASK,&maskAfter);
+    std::cerr<<"contour-frame-state before="<<int(maskBefore)<<","<<int(testBefore)<<" after="<<int(maskAfter)<<","<<int(glIsEnabled(GL_DEPTH_TEST))<<'\n';
     Require(maskBefore==maskAfter && testBefore==glIsEnabled(GL_DEPTH_TEST),"shell contour leaked GL depth state out of the frame");
     Require(editor.DetachHost(),"shell contour detach failed");
     std::cout<<"smooth-brush-contour: default_ring="<<ringChanged<<" default_core="<<ringCore<<" top_band="<<bandSum/bandPixels
