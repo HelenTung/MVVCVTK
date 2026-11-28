@@ -58,5 +58,8 @@ SetTestRuntime(RoiEditing.BoundaryPresentation mvvcvtk_roi_editing_tests)
 add_test(NAME RoiEditing.TrueShell COMMAND mvvcvtk_roi_editing_tests roi-shell)
 SetTestRuntime(RoiEditing.TrueShell mvvcvtk_roi_editing_tests)
 
+add_test(NAME RoiEditing.ShellContourOcclusion COMMAND mvvcvtk_roi_editing_tests roi-shell-contour)
+SetTestRuntime(RoiEditing.ShellContourOcclusion mvvcvtk_roi_editing_tests)
+
 add_test(NAME RoiEditing.ProjectionRenderDemand COMMAND mvvcvtk_roi_editing_tests projection-render-demand)
 SetTestRuntime(RoiEditing.ProjectionRenderDemand mvvcvtk_roi_editing_tests)

@@ -695,6 +695,8 @@ public:
     vtkTypeMacro(RoiShellActor, vtkOpenGLActor);
     std::weak_ptr<const void> snapshot;
     std::function<bool(std::shared_ptr<const void>)> pin;
+    // 边界模式 AllOnTop：半透明壳体同样关闭深度测试，在模型上方保持可见。
+    bool allOnTop = false;
 
     int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
     int RenderTranslucentPolygonalGeometry(vtkViewport* viewport) override
@@ -718,8 +720,12 @@ public:
         vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
         vtkOpenGLState::ScopedglDepthMask depthMask(gl);
         vtkOpenGLState::ScopedglEnableDisable depthTest(gl, GL_DEPTH_TEST);
-        gl->vtkglEnable(GL_DEPTH_TEST);
-        gl->vtkglDepthFunc(GL_LEQUAL);
+        if (allOnTop) {
+            gl->vtkglDisable(GL_DEPTH_TEST);
+        } else {
+            gl->vtkglEnable(GL_DEPTH_TEST);
+            gl->vtkglDepthFunc(GL_LEQUAL);
+        }
         gl->vtkglDepthMask(GL_FALSE);
         auto* property = this->GetProperty();
         const auto backface = property->GetBackfaceCulling();
@@ -736,6 +742,65 @@ public:
     }
 };
 vtkStandardNewMacro(RoiShellActor);
+
+// 真三维壳体的掠射角轮廓透视通道：只读复用同一显示等值面，不生成/拷贝任何几何。
+// 覆盖阶段（RenderOverlay）绘制，片元着色器仅保留 |N·V| 窄带并按 fwidth 屏幕空间
+// 抗锯齿，4mm 笔刷小球到大型 Grow/Contour 壳体都形成中空闭合环带而不糊面。
+// Default：GL_GREATER 只画被前置网格/体数据遮挡的轮廓（与 RoiXrayActor 同策略），
+// 使用柔和 xray 色；AllOnTop：关闭深度测试在模型上方绘制饱和色轮廓。
+class RoiShellContourActor final : public vtkOpenGLActor {
+public:
+    static RoiShellContourActor* New();
+    vtkTypeMacro(RoiShellContourActor, vtkOpenGLActor);
+    std::weak_ptr<const void> snapshot;
+    std::function<bool(std::shared_ptr<const void>)> pin;
+    bool allOnTop = false;
+
+    // vtkOpenGLActor 默认 Render 会在“不透明”路径强制打开深度写入；轮廓通道禁止
+    // 写深度（否则 GL_GREATER 会把场景深度改成更远的 ROI 深度），因此只委托
+    // mapper 的既有绘制，深度测试/掩码/混合由 RenderOverlay 的 Scoped* 管理。
+    void Render(vtkRenderer* renderer, vtkMapper* mapper) override { mapper->Render(renderer, this); }
+
+    int RenderOpaqueGeometry(vtkViewport*) override { return 0; }
+    int RenderTranslucentPolygonalGeometry(vtkViewport*) override { return 0; }
+
+    int RenderOverlay(vtkViewport* viewport) override
+    {
+        if (!GetVisibility() || !GetMapper()) return 0;
+        bool pinned = false;
+        try {
+            const auto current = snapshot.lock();
+            if (!current || !pin) return 0;
+            struct Use final {
+                std::shared_ptr<const void> snapshot;
+                vtkSmartPointer<vtkActor> actor;
+                vtkSmartPointer<vtkMapper> mapper;
+            };
+            pinned = pin(std::make_shared<Use>(Use{current, this, this->GetMapper()}));
+        } catch (...) { pinned = false; }
+        if (!pinned) return 0;
+        auto* window = vtkOpenGLRenderWindow::SafeDownCast(viewport->GetVTKWindow());
+        if (!window) return 0;
+        auto* gl = window->GetState();
+        vtkOpenGLState::ScopedglDepthFunc depthFunc(gl);
+        vtkOpenGLState::ScopedglDepthMask depthMask(gl);
+        vtkOpenGLState::ScopedglEnableDisable depthTest(gl, GL_DEPTH_TEST);
+        vtkOpenGLState::ScopedglEnableDisable blend(gl, GL_BLEND);
+        vtkOpenGLState::ScopedglBlendFuncSeparate blendFunc(gl);
+        gl->vtkglEnable(GL_BLEND);
+        gl->vtkglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        gl->vtkglDepthMask(GL_FALSE);
+        if (allOnTop) {
+            gl->vtkglDisable(GL_DEPTH_TEST);
+        } else {
+            // 只保留被场景（不透明模型/体数据）判定为更远的片元；可见段仍由壳体承担。
+            gl->vtkglEnable(GL_DEPTH_TEST);
+            gl->vtkglDepthFunc(GL_GREATER);
+        }
+        return this->Superclass::RenderOpaqueGeometry(viewport);
+    }
+};
+vtkStandardNewMacro(RoiShellContourActor);
 
 void SetXrayDashStyle(vtkActor* actor)
 {
@@ -1234,6 +1299,42 @@ public:
             m_shell->pin=[this](std::shared_ptr<const void> plan){return PinFrame(std::move(plan));};
             m_shell->SetVisibility(false);
             AttachProp(m_shell);
+            // 掠射角轮廓透视通道：与壳体共享同一显示等值面对象（零网格生成/拷贝）。
+            // 独立 mapper 而非复用 m_shellMapper：VTK 9.4 以 cellBO.ShaderSourceTime
+            // 对比当前 actor 的 ShaderProperty/Property MTime 判定重建，共享 mapper 时
+            // 第二个 actor 会复用第一个 actor 已编译的程序，两套片元替换无法并存。
+            m_shellContourMapper->ScalarVisibilityOff();
+            m_shellContour->SetMapper(m_shellContourMapper);
+            m_shellContour->PickableOff();
+            m_shellContour->GetProperty()->SetLighting(true);
+            // 纯 ambient 输出：轮廓颜色只来自 SetAmbientColor，不随光照方向变化。
+            m_shellContour->GetProperty()->SetAmbient(1.0);
+            m_shellContour->GetProperty()->SetDiffuse(0.0);
+            m_shellContour->GetProperty()->SetSpecular(0.0);
+            // 覆盖阶段的 Superclass 绘制要求 actor 视为不透明；实际 alpha 由片元着色器控制。
+            m_shellContour->GetProperty()->SetOpacity(1.0);
+            m_shellContour->GetProperty()->BackfaceCullingOn();
+            m_shellContour->GetProperty()->FrontfaceCullingOff();
+            m_shellContour->GetShaderProperty()->AddFragmentShaderReplacement("//VTK::UniformFlow::Impl", true,
+                "//VTK::UniformFlow::Impl\n"
+                "  vec3 mvvcvtk_cn = normalVCVSOutput;\n"
+                "  float mvvcvtk_cnl = length(mvvcvtk_cn);\n"
+                "  vec3 mvvcvtk_cv = (cameraParallel != 0) ? vec3(0.0, 0.0, 1.0) : normalize(vertexVC.xyz);\n"
+                "  float mvvcvtk_cndv = (mvvcvtk_cnl > 1e-8) ? abs(dot(mvvcvtk_cn / mvvcvtk_cnl, mvvcvtk_cv)) : 1.0;\n"
+                "  float mvvcvtk_cgrad = fwidth(mvvcvtk_cndv);\n"
+                "  //VTK::UniformFlow::Impl\n", false);
+            m_shellContour->GetShaderProperty()->AddFragmentShaderReplacement("//VTK::Color::Impl", true,
+                "//VTK::Color::Impl\n"
+                // 体素等值面的插值法向在轮廓外缘仍偏离视线 ~55-60°（面元台阶），
+                // 因此以 fwidth 自适应并在下限保留 0.55 的最小角度带；带内近乎满强度、
+                // 仅在带宽外缘做 AA，带外丢弃，保持中空环带而不糊面。
+                "  float mvvcvtk_cband = clamp(2.4 * mvvcvtk_cgrad, 0.55, 0.9);\n"
+                "  if (mvvcvtk_cndv > mvvcvtk_cband) discard;\n"
+                "  opacity *= 0.92 * (1.0 - smoothstep(mvvcvtk_cband * 0.88, mvvcvtk_cband, mvvcvtk_cndv));\n", false);
+            ApplyShellContourColour(InteractionTheme::unselected);
+            m_shellContour->pin=[this](std::shared_ptr<const void> plan){return PinFrame(std::move(plan));};
+            m_shellContour->SetVisibility(false);
+            AttachProp(m_shellContour);
             m_edgeMapper->ScalarVisibilityOff();
             m_edgeActor->SetMapper(m_edgeMapper);m_edgeActor->PickableOff();
             m_edgeActor->GetProperty()->LightingOff();m_edgeActor->GetProperty()->SetLineWidth(1.6f);
@@ -1285,9 +1386,11 @@ public:
         m_boundaryMode=mode;const bool top=mode==RoiBoundaryDisplay::AllOnTop;
         m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;m_regionActor->allOnTop=top;m_handleActor->allOnTop=top;
         m_edgeActor->allOnTop=top;
+        m_shell->allOnTop=top;m_shellContour->allOnTop=top;
         const bool xray=m_boundaryMode==RoiBoundaryDisplay::Default;
         m_xrayActor->enabled=xray;
         m_handleActor->xrayEnabled=xray && !GetIsSlice();
+        ApplyShellContourColour(m_contourColour);
         SetRegionVisible(m_requestedVisible);
         if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
         if(m_renderer)m_renderer->Modified();
@@ -1436,6 +1539,7 @@ public:
         m_shell->GetProperty()->SetDiffuseColor(colour[0],colour[1],colour[2]);
         m_edgeActor->GetProperty()->SetColor(colour[0],colour[1],colour[2]);
         m_edgeXray->GetProperty()->SetColor(xray[0],xray[1],xray[2]);
+        ApplyShellContourColour(colour);
     }
     void SetHighlightState(const RoiEditingInternal::HighlightState state){
         SetColour(RoiEditingInternal::GetHighlightColour(state));
@@ -1564,7 +1668,7 @@ public:
     }
 private:
     // 渲染回调内只切可见性，不在遍历中改 mapper 输入。
-    void HideDisplayActors()noexcept{m_shell->SetVisibility(0);m_edgeActor->SetVisibility(0);m_edgeXray->SetVisibility(0);}
+    void HideDisplayActors()noexcept{m_shell->SetVisibility(0);m_shellContour->SetVisibility(0);m_edgeActor->SetVisibility(0);m_edgeXray->SetVisibility(0);}
     void FailSparse(RoiError error)noexcept{const bool notify=m_sparseError!=error;m_sparseError=error;m_sparseDirty=true;m_appendFrom.reset();
         try{HideDisplayActors();m_frontActor->SetVisibility(false);m_backActor->SetVisibility(false);if(notify && m_errorNotifier)m_errorNotifier();}catch(...) {}}
     void RemoveCameraObserver()noexcept{if(m_renderer && m_cameraObserver)m_renderer->RemoveObserver(m_cameraObserver);m_cameraObserver=0;}
@@ -1585,10 +1689,19 @@ private:
         return false;
     }
     void ClearDisplayActors(){
-        m_shell->SetVisibility(0);m_edgeActor->SetVisibility(0);m_edgeXray->SetVisibility(0);
-        m_shell->snapshot.reset();m_edgeActor->snapshot.reset();m_regionActor->snapshot.reset();
+        m_shell->SetVisibility(0);m_shellContour->SetVisibility(0);m_edgeActor->SetVisibility(0);m_edgeXray->SetVisibility(0);
+        m_shell->snapshot.reset();m_shellContour->snapshot.reset();m_edgeActor->snapshot.reset();m_regionActor->snapshot.reset();
         if(m_shellMapper->GetInput())m_shellMapper->SetInputData(nullptr);
+        if(m_shellContourMapper->GetInput())m_shellContourMapper->SetInputData(nullptr);
         if(m_edgeMapper->GetInput())m_edgeMapper->SetInputData(nullptr);
+    }
+    // 轮廓通道颜色：Default 用柔和 xray 色（遮挡透视），AllOnTop 用饱和原色。
+    void ApplyShellContourColour(const std::array<double,3>& colour){
+        m_contourColour=colour;
+        const auto shown=m_boundaryMode==RoiBoundaryDisplay::AllOnTop?colour:RoiEditingInternal::GetXrayColour(colour);
+        m_shellContour->GetProperty()->SetColor(shown[0],shown[1],shown[2]);
+        m_shellContour->GetProperty()->SetAmbientColor(shown[0],shown[1],shown[2]);
+        m_shellContour->GetProperty()->SetDiffuseColor(0.0,0.0,0.0);
     }
     // 真三维显示目标：优先使用后台平滑等值面；没有体素实体时退回已有精确闭合面。
     void UpdateDisplayActors(){
@@ -1602,13 +1715,19 @@ private:
             if(geometry->displayEdges && geometry->displayEdges->GetNumberOfLines())edges=geometry->displayEdges;
         }
         if(m_shellMapper->GetInput()!=surface)m_shellMapper->SetInputData(surface);
+        // 与壳体指向同一个 vtkPolyData 实例：不重复网格生成，也不拷贝 CPU 几何。
+        if(m_shellContourMapper->GetInput()!=surface)m_shellContourMapper->SetInputData(surface);
         if(m_edgeMapper->GetInput()!=edges)m_edgeMapper->SetInputData(edges);
         m_shell->snapshot=m_regions?std::weak_ptr<const void>(m_regions):std::weak_ptr<const void>{};
+        m_shellContour->snapshot=m_shell->snapshot;
         m_edgeActor->snapshot=m_regions?std::weak_ptr<const void>(m_regions):std::weak_ptr<const void>{};
+        m_shell->allOnTop=m_boundaryMode==RoiBoundaryDisplay::AllOnTop;
+        m_shellContour->allOnTop=m_shell->allOnTop;
         m_edgeActor->allOnTop=m_boundaryMode==RoiBoundaryDisplay::AllOnTop;
         m_edgeXray->enabled=m_boundaryMode==RoiBoundaryDisplay::Default;
         const bool requested=m_requestedVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
         m_shell->SetVisibility(requested && surface?1:0);
+        m_shellContour->SetVisibility(requested && surface?1:0);
         m_edgeActor->SetVisibility(requested && edges?1:0);
         m_edgeXray->SetVisibility(requested && edges?1:0);
         const bool recovered=m_sparseError!=RoiError::None;m_sparseError=RoiError::None;
@@ -1677,6 +1796,9 @@ private:
     bool m_regionDisplay=false;
     vtkSmartPointer<RoiShellActor> m_shell=vtkSmartPointer<RoiShellActor>::New();
     vtkSmartPointer<vtkPolyDataMapper> m_shellMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+    vtkSmartPointer<RoiShellContourActor> m_shellContour=vtkSmartPointer<RoiShellContourActor>::New();
+    vtkSmartPointer<vtkPolyDataMapper> m_shellContourMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+    std::array<double,3> m_contourColour=InteractionTheme::unselected;
     vtkSmartPointer<vtkPolyDataMapper> m_edgeMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
     vtkSmartPointer<RoiBoundaryActor> m_edgeActor=vtkSmartPointer<RoiBoundaryActor>::New();
     vtkSmartPointer<RoiXrayActor> m_edgeXray=vtkSmartPointer<RoiXrayActor>::New();
