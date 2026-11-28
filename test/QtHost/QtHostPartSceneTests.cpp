@@ -17,6 +17,22 @@
 #include <vtkWin32OpenGLRenderWindow.h>
 #include <vtkObjectFactory.h>
 
+#if defined(MVVCVTK_HAS_GAP_ANALYSIS)
+#include "Render/GapLabelLookupTable.h"
+#include "Render/PartRenderStateTable.h"
+#include "Render/Strategies/GapOverlayStrategies.h"
+#include "Render/Strategies/PartOverlayStrategies.h"
+
+#include <vtkAppendPolyData.h>
+#include <vtkCellData.h>
+#include <vtkCubeSource.h>
+#include <vtkIntArray.h>
+#include <vtkPlaneSource.h>
+#include <vtkPolyData.h>
+#include <vtkProperty.h>
+#include <vtkWindowToImageFilter.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -303,11 +319,235 @@ const PartSnapshot* GetPartByObject(
     return found == snapshot.parts.end() ? nullptr : &*found;
 }
 
+#if defined(MVVCVTK_HAS_GAP_ANALYSIS)
+int GetPartGapOverlayCompositingFailCount()
+{
+    int failureCount = 0;
+    const auto started = std::chrono::steady_clock::now();
+    // 孔隙前后各 6 层零透明平面（共 12 层 > 2 * MaxPeels）夹住孔隙：
+    // DualDepthPeeling 每轮同时剥离最近与最远层，仅单侧堆叠会从远端提前剥出孔隙，
+    // 必须双向夹层才能耗尽预算。全部零件隐藏时 LUT alpha 为 0，但 actor 仍须离场。
+    vtkNew<vtkAppendPolyData> partLayers;
+    for (int index = 0; index < 6; ++index) {
+        const double height = 5.2 + 0.3 * index;
+        vtkNew<vtkPlaneSource> layer;
+        layer->SetOrigin(0.0, 0.0, height);
+        layer->SetPoint1(8.0, 0.0, height);
+        layer->SetPoint2(0.0, 8.0, height);
+        layer->Update();
+        partLayers->AddInputData(layer->GetOutput());
+    }
+    for (int index = 0; index < 6; ++index) {
+        const double height = 2.8 - 0.3 * index;
+        vtkNew<vtkPlaneSource> layer;
+        layer->SetOrigin(0.0, 0.0, height);
+        layer->SetPoint1(8.0, 0.0, height);
+        layer->SetPoint2(0.0, 8.0, height);
+        layer->Update();
+        partLayers->AddInputData(layer->GetOutput());
+    }
+    partLayers->Update();
+    auto partMesh = vtkSmartPointer<vtkPolyData>::New();
+    partMesh->ShallowCopy(partLayers->GetOutput());
+    {
+        auto labels = vtkSmartPointer<vtkIntArray>::New();
+        labels->SetName("part.display.id");
+        labels->SetNumberOfValues(partMesh->GetNumberOfCells());
+        for (vtkIdType cell = 0; cell < partMesh->GetNumberOfCells(); ++cell)
+            labels->SetValue(cell, 1);
+        partMesh->GetCellData()->SetScalars(labels);
+    }
+    // 合成孔隙：中心立方体，使用正式 GapLabelLookupTable 的常量红色映射。
+    vtkNew<vtkCubeSource> pore;
+    pore->SetCenter(4.0, 4.0, 4.0);
+    pore->SetXLength(2.0);
+    pore->SetYLength(2.0);
+    pore->SetZLength(2.0);
+    pore->Update();
+    auto poreMesh = vtkSmartPointer<vtkPolyData>::New();
+    poreMesh->ShallowCopy(pore->GetOutput());
+    {
+        auto ids = vtkSmartPointer<vtkIntArray>::New();
+        ids->SetName("gap.display.id");
+        ids->SetNumberOfValues(poreMesh->GetNumberOfCells());
+        for (vtkIdType cell = 0; cell < poreMesh->GetNumberOfCells(); ++cell)
+            ids->SetValue(cell, 1);
+        poreMesh->GetCellData()->SetScalars(ids);
+    }
+    auto regions = std::make_shared<GapRegionVolumes>(
+        std::vector<std::pair<std::int32_t, double>>{ { 1, 0.5 } });
+    GapDisplayParams gapParams;
+    gapParams.mode = GapColorMode::Constant;
+    gapParams.constantColor = { 1.0, 0.25, 0.1 };
+    gapParams.opacity = 1.0;
+    gapParams.hasLegend = false;
+    auto gapLut = vtkSmartPointer<GapLabelLookupTable>::New();
+    gapLut->SetRegions(regions, { 0.5, 1.0 },
+        GapDisplayData::GetColorRamp(gapParams));
+    struct CompositingScene final {
+        vtkSmartPointer<vtkRenderer> renderer;
+        vtkSmartPointer<vtkRenderWindow> window;
+        std::shared_ptr<PartSurfaceOverlayStrategy> part;
+        std::shared_ptr<GapMeshOverlayStrategy> gap;
+        vtkActor* partActor = nullptr;
+        vtkActor* partOutline = nullptr;
+    };
+    const auto buildScene = [&](const double gapOpacity) {
+        CompositingScene scene;
+        scene.part = std::make_shared<PartSurfaceOverlayStrategy>(false);
+        scene.part->SetInputData(partMesh);
+        scene.gap = std::make_shared<GapMeshOverlayStrategy>();
+        auto* gapMapper = scene.gap->GetDisplay().GetMapper();
+        gapMapper->ScalarVisibilityOn();
+        gapMapper->SetScalarModeToUseCellData();
+        gapMapper->SetLookupTable(gapLut);
+        gapMapper->UseLookupTableScalarRangeOn();
+        scene.gap->SetInputData(poreMesh);
+        scene.gap->GetDisplay().GetActor()->GetProperty()->SetOpacity(gapOpacity);
+        // 产品同款深度剥离配置；离屏帧缓冲直接检查孔隙颜色像素。
+        scene.renderer = vtkSmartPointer<vtkRenderer>::New();
+        scene.renderer->SetBackground(0.0, 0.0, 0.0);
+        scene.renderer->SetUseDepthPeeling(1);
+        scene.renderer->SetMaximumNumberOfPeels(4);
+        scene.renderer->SetOcclusionRatio(0.0);
+        scene.window = vtkSmartPointer<vtkRenderWindow>::New();
+        scene.window->SetOffScreenRendering(1);
+        scene.window->SetSize(320, 320);
+        scene.window->SetMultiSamples(0);
+        scene.window->SetAlphaBitPlanes(1);
+        scene.window->AddRenderer(scene.renderer);
+        auto* camera = scene.renderer->GetActiveCamera();
+        camera->ParallelProjectionOn();
+        camera->SetParallelScale(6.0);
+        camera->SetPosition(4.0, 4.0, 20.0);
+        camera->SetFocalPoint(4.0, 4.0, 4.0);
+        camera->SetViewUp(0.0, 1.0, 0.0);
+        scene.renderer->ResetCameraClippingRange();
+        scene.part->AttachRenderer(scene.renderer);
+        scene.gap->AttachRenderer(scene.renderer);
+        scene.renderer->GetViewProps()->InitTraversal();
+        scene.partActor = vtkActor::SafeDownCast(
+            scene.renderer->GetViewProps()->GetNextProp());
+        scene.partOutline = vtkActor::SafeDownCast(
+            scene.renderer->GetViewProps()->GetNextProp());
+        return scene;
+    };
+    const auto countPixels = [](vtkRenderWindow* window, int& redPixels, int& bluePixels) {
+        redPixels = 0;
+        bluePixels = 0;
+        window->Render();
+        vtkNew<vtkWindowToImageFilter> capture;
+        capture->SetInput(window);
+        capture->ReadFrontBufferOff();
+        capture->Update();
+        auto* frame = capture->GetOutput();
+        const auto* dimensions = frame->GetDimensions();
+        const int components = frame->GetNumberOfScalarComponents();
+        const auto* data = static_cast<const unsigned char*>(frame->GetScalarPointer());
+        if (!data || components < 3) return;
+        for (int y = 0; y < dimensions[1]; ++y) {
+            for (int x = 0; x < dimensions[0]; ++x) {
+                const auto* pixel = data
+                    + (static_cast<std::size_t>(y) * dimensions[0] + x) * components;
+                const int red = pixel[0];
+                const int green = pixel[1];
+                const int blue = pixel[2];
+                if (red > 80 && red > green + 40 && red > blue + 40) ++redPixels;
+                if (blue > 80 && blue > red + 40 && blue > green + 40) ++bluePixels;
+            }
+        }
+    };
+    PartRenderStateTable allHidden;
+    allHidden.statesByLabel.resize(3);
+    PartRenderStateTable allVisible = allHidden;
+    allVisible.statesByLabel[1].color = { 0.0, 0.0, 1.0, 1.0 };
+    allVisible.statesByLabel[2].color = { 0.0, 1.0, 0.0, 1.0 };
+    struct CompositingPhases final {
+        bool didHide = false;
+        bool isHiddenAfterHide = false;
+        int redHidden = 0;
+        int blueHidden = 0;
+        bool didShow = false;
+        bool isVisibleAfterShow = false;
+        int redShown = 0;
+        int blueShown = 0;
+        bool didRehide = false;
+        bool isHiddenAfterRehide = false;
+        int redRehidden = 0;
+        int blueRehidden = 0;
+    };
+    const auto runPhases = [&](CompositingScene& scene) {
+        CompositingPhases phases;
+        phases.didHide = scene.part->SetPartStates(allHidden);
+        phases.isHiddenAfterHide = scene.partActor && !scene.partActor->GetVisibility();
+        countPixels(scene.window, phases.redHidden, phases.blueHidden);
+        phases.didShow = scene.part->SetPartStates(allVisible);
+        phases.isVisibleAfterShow = scene.partActor
+            && scene.partActor->GetVisibility() != 0;
+        countPixels(scene.window, phases.redShown, phases.blueShown);
+        phases.didRehide = scene.part->SetPartStates(allHidden);
+        phases.isHiddenAfterRehide = scene.partActor && !scene.partActor->GetVisibility();
+        countPixels(scene.window, phases.redRehidden, phases.blueRehidden);
+        return phases;
+    };
+    const auto checkScene = [&](const char* label, CompositingScene& scene,
+        const CompositingPhases& phases) {
+        std::cout << "PART_GAP_COMPOSITING: " << label
+            << " hidden=" << phases.redHidden << '/' << phases.blueHidden
+            << " shown=" << phases.redShown << '/' << phases.blueShown
+            << " rehidden=" << phases.redRehidden << '/' << phases.blueRehidden
+            << " flags=" << phases.didHide << phases.didShow << phases.didRehide
+            << " vis=" << phases.isHiddenAfterHide << phases.isVisibleAfterShow
+            << phases.isHiddenAfterRehide
+            << " actor=" << (scene.partActor ? 1 : 0)
+            << " outline=" << (scene.partOutline ? scene.partOutline->GetVisibility() : -1)
+            << " peeled=" << scene.renderer->GetLastRenderingUsedDepthPeeling()
+            << '\n';
+        const std::string prefix = std::string(label) + ": ";
+        failureCount += GetCaseResult(phases.didHide && phases.isHiddenAfterHide
+            && phases.redHidden > 100 && phases.blueHidden == 0,
+            (prefix + "fully hidden Part overlay leaves the depth-peeled frame so pores render").c_str())
+            ? 0 : 1;
+        failureCount += GetCaseResult(phases.didShow && phases.isVisibleAfterShow
+            && phases.blueShown > 100 && phases.redShown == 0,
+            (prefix + "visible Part overlay covers the pore region in the same frame").c_str())
+            ? 0 : 1;
+        failureCount += GetCaseResult(phases.didRehide && phases.isHiddenAfterRehide
+            && phases.redRehidden > 100,
+            (prefix + "re-hidden Part overlay restores pore pixels on the next frame").c_str())
+            ? 0 : 1;
+    };
+    auto opaqueScene = buildScene(1.0);
+    const auto opaquePhases = runPhases(opaqueScene);
+    checkScene("gapOpacity=1.0", opaqueScene, opaquePhases);
+    // 生产间隙网格常以半透明合成为主；同一 10 层遮挡下应复现剥离预算被吃光。
+    auto transparentScene = buildScene(0.85);
+    const auto transparentPhases = runPhases(transparentScene);
+    checkScene("gapOpacity=0.85", transparentScene, transparentPhases);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    std::cout << "PART_GAP_COMPOSITING_TOTAL ms=" << elapsedMs << '\n';
+    failureCount += GetCaseResult(elapsedMs < 2000,
+        "Synthetic depth-peeled Part/Gap compositing regression stays within two seconds")
+        ? 0 : 1;
+    opaqueScene.part->DetachRenderer(opaqueScene.renderer);
+    opaqueScene.gap->DetachRenderer(opaqueScene.renderer);
+    opaqueScene.window->RemoveRenderer(opaqueScene.renderer);
+    transparentScene.part->DetachRenderer(transparentScene.renderer);
+    transparentScene.gap->DetachRenderer(transparentScene.renderer);
+    transparentScene.window->RemoveRenderer(transparentScene.renderer);
+    return failureCount;
+}
+#endif
+
 } // namespace
 
 int GetPartSceneFailCount()
 {
     int failureCount = 0;
+#if defined(MVVCVTK_HAS_GAP_ANALYSIS)
+    failureCount += GetPartGapOverlayCompositingFailCount();
+#endif
     VtkAppHostSession session(GetSessionConfig());
     auto feature = std::make_shared<PartSegmentationHostFeature>(
         GetPartConfig());

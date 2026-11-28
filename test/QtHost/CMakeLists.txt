@@ -58,6 +58,7 @@ if(MVVCVTK_BUILD_GAP_ANALYSIS)
     target_include_directories(
         mvvcvtk_host_method_tests
         PRIVATE
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/include"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/include/Algorithms"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/include/Services"
             "${PROJECT_SOURCE_DIR}/MVVCVTK/features/GapAnalysis/src/Host"
@@ -68,6 +69,12 @@ if(MVVCVTK_BUILD_GAP_ANALYSIS)
     )
 endif()
 if(MVVCVTK_BUILD_PART_SEGMENTATION)
+    # 纯合成 Part/Gap 叠加合成回归直接构造两个 Feature 的渲染策略。
+    target_include_directories(
+        mvvcvtk_host_method_tests
+        PRIVATE
+            "${PROJECT_SOURCE_DIR}/MVVCVTK/features/PartSegmentation/include"
+    )
     target_compile_definitions(
         mvvcvtk_host_method_tests
         PRIVATE MVVCVTK_HAS_PART_SEGMENTATION=1
