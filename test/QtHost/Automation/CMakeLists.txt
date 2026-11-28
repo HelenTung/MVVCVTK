@@ -121,6 +121,12 @@ endif()
 
 add_test(NAME QtFeature.RoiUiText COMMAND qt_feature_tests --roi-ui-text-only)
 SetTestRuntime(QtFeature.RoiUiText qt_feature_tests)
+# 壁厚样本定位回归：派发页面 LocateMinimum/SelectSample 动作，校验三向切片游标实际跳转。
+if(TARGET MVVCVTK::WallThickness AND TARGET MVVCVTK::PartSegmentation AND TARGET MVVCVTK::SurfaceDetermination)
+    add_test(NAME QtFeature.WallWorkflow COMMAND qt_feature_tests --background --wall-workflow)
+    SetTestRuntime(QtFeature.WallWorkflow qt_feature_tests)
+    set_tests_properties(QtFeature.WallWorkflow PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+endif()
 if(MVVCVTK_BUILD_ROI_EDITING)
     add_test(NAME QtFeature.RoiWorkbenchPreferences COMMAND qt_feature_tests --background --roi-workbench-preferences)
     SetTestRuntime(QtFeature.RoiWorkbenchPreferences qt_feature_tests)

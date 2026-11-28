@@ -16,6 +16,9 @@
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
+#if defined(MANUAL_WALL)
+#include "Host/WallThicknessHostFeature.h"
+#endif
 #include "App/TestWindow.h"
 #include "Support/JsonInput.h"
 #include "Support/UiText.h"
@@ -3778,6 +3781,122 @@ std::uint64_t ClickPreparedAction(ModulePanel* panel,const QString& action,int t
         "actual command dispatch preserves the requested module and action");
     return id;
 }
+#if defined(MANUAL_WALL)
+// 壁厚样本定位回归：现行工作台由原型页承载动作，直接派发同一页面动作入口；
+// 校验 LocateMinimum/SelectSample 真实移动三向切片游标，并保留历史浏览/激活契约。
+int RunWallWorkflow(TestWindow& window, const QString& directory)
+{
+    int result=0;
+    try {
+        Check(Wait([&]{return window.GetIsReady()||!window.GetFailure().isEmpty();}),"window initializes");
+        Check(window.GetIsReady(),window.GetFailure().toStdString().c_str());
+        Check(GetEnabled(window,"Wall") && GetEnabled(window,"Part") && GetEnabled(window,"Surface"),
+            "wall workflow regression runs against the compiled Wall/Part/Surface pages");
+        std::vector<float> data(32*32*32);
+        for(int z=0;z<32;++z)for(int y=0;y<32;++y)for(int x=0;x<32;++x) {
+            const auto distance=std::max({std::abs(x-15.5)-10,std::abs(y-15.5)-10,std::abs(z-15.5)-4});
+            data[x+32*(y+32*z)]=static_cast<float>(500*(1-std::tanh(distance/0.7)));
+        }
+        const auto path=directory+"/wall-slab.raw";
+        QFile file(path);Check(file.open(QIODevice::WriteOnly),"wall fixture opens");
+        Check(file.write(reinterpret_cast<const char*>(data.data()),static_cast<qint64>(data.size()*sizeof(float)))==static_cast<qint64>(data.size()*sizeof(float)),"wall fixture writes");file.close();
+        window.OpenRaw(path,{32,32,32},{1,1,1},{-31,-31,0},{},QStringLiteral("Float32"));
+        Check(Wait([&]{return window.GetIsDataEvidenceReady();},20000),"wall fixture loads and activates through the real Data.Load protocol");
+        GetComplete(window,Send(window,"Wall","Start"),"Rejected");
+        const auto parts=GetComplete(window,Send(window,"Part","Start",{{"threshold",500.},{"minPartVoxels","1"}}),"Succeeded");
+        GetComplete(window,Send(window,"Surface","GlobalAutomatic",{{"componentSelection","Largest"},{"initialIsoValue",500.},{"materialRange",QJsonArray{0.,1000.}},{"analysisRoi",""}}),"Succeeded");
+        const auto local=GetComplete(window,Send(window,"Wall","Start",{{"maxBoundaryError",0.5},{"directionCount",1}}),"Succeeded");
+        Check(local["result"].toObject()["validCount"].toString().toULongLong()>0
+            && local["result"].toObject()["algorithmVersion"]=="wall-thickness-cuda-gray-ray-field-4",
+            "local gray wall measurement accepts component-filtered sampling seeds");
+        GetComplete(window,Send(window,"Wall","KeepResult",{{"graphRevision",local["result"].toObject()["result"]}}),"Succeeded");
+        const auto surface=GetComplete(window,Send(window,"Surface","GlobalAutomatic",{{"componentSelection","All"},{"initialIsoValue",500.},{"materialRange",QJsonArray{0.,1000.}},{"analysisRoi",""}}),"Succeeded");
+        const auto savedLabels=window.GetWorkflow().getPartLabels;
+        const auto savedSurface=window.GetWorkflow().getMeasurementSurface;
+        window.GetWorkflow().getPartLabels=[]{return DataRevisionRef{};};
+        window.GetWorkflow().getMeasurementSurface=[]{return std::optional<MeasurementSurface>{};};
+        const auto record=GetComplete(window,Send(window,"Wall","Start",{{"maxDistance",24.},{"sampleSpacing",1.},{"maxBoundaryError",0.5},{"directionCount",1},
+            {"labels",parts["result"].toObject()["labelMap"]},{"mesh",surface["result"].toObject()["mesh"]},{"materialThreshold",500.}}),"Succeeded");
+        window.GetWorkflow().getPartLabels=savedLabels;
+        window.GetWorkflow().getMeasurementSurface=savedSurface;
+        Check(record["parameters"].toObject()["labels"]==parts["result"].toObject()["labelMap"]
+            && record["parameters"].toObject()["mesh"]==surface["result"].toObject()["mesh"],
+            "wall reuses explicitly selected published inputs without latest-operation workflow aliases");
+        const auto result=record["result"].toObject();
+        Check(result["isDisplayReady"].toBool() && result["coverage"].toDouble()>=0.5
+            && !result["minimum"].isNull() && std::abs(result["minimum"].toDouble()-8.)<=0.2,
+            "manual wall entry measures the known 8 mm slab and creates its 3D display");
+        const auto queried=GetComplete(window,Send(window,"Wall","Result"),"Observed")["result"].toObject();
+        Check(queried["result"]==result["result"] && queried["sampleCount"]==result["sampleCount"],"wall query retains exact published result identity");
+        // 定位契约：ThicknessSampleRequest 只移动样本白点，上位机必须把选中样本同步到三向切片游标。
+        const auto wallFeature=std::dynamic_pointer_cast<WallThicknessHostFeature>(window.GetTestFeature("wall-thickness"));
+        Check(wallFeature!=nullptr,"wall workflow borrows the attached public wall feature");
+        const auto wallState=wallFeature->GetState();
+        Check(GetRefText(wallState.result)==result["result"].toString(),"wall cursor regression uses the active measurement result");
+        const auto snapshot=wallFeature->GetResult(wallState.result);
+        bool minimumIndexValid=false;
+        const auto minimumIndex=result["minimumSampleIndex"].toString().toULongLong(&minimumIndexValid);
+        Check(minimumIndexValid && snapshot && snapshot->samples && minimumIndex<snapshot->samples->size(),"wall result exposes its minimum sample index");
+        const auto& minimum=(*snapshot->samples)[static_cast<std::size_t>(minimumIndex)];
+        Check(minimum.validity==ThicknessValidity::Valid
+            && std::isfinite(minimum.source[0]) && std::isfinite(minimum.source[1]) && std::isfinite(minimum.source[2]),
+            "minimum sample carries a valid finite model position");
+        const auto source=snapshot->archive.input.source;
+        const auto minimumWorld=window.GetWorkflow().getModelWorldPosition(source,minimum.source);
+        auto awayWorld=minimumWorld;awayWorld[0]+=25.;
+        const auto session=window.GetSession();
+        bool awayDone=false;
+        HostSessionSetRequest awayRequest;awayRequest.cursor=HostCursorParams{awayWorld,-1};
+        Check(session->SendRequest(std::move(awayRequest),[&](HostResult hostResult){awayDone=hostResult.isSucceeded;}).status==HostAdmissionStatus::Accepted
+            && Wait([&]{return awayDone;},2000),"cursor parks away from the minimum sample before locating");
+        const auto beforeLocate=session->GetRenderViewState({"primary-3d"})->cursorWorld;
+        Check(beforeLocate==awayWorld,"parked cursor equals the exactly requested world point");
+        const auto located=GetComplete(window,Send(window,"Wall","LocateMinimum"),"Succeeded");
+        const auto afterLocate=session->GetRenderViewState({"primary-3d"})->cursorWorld;
+        Check(located["result"].toObject()["cursorLocateSucceeded"].toBool() && afterLocate==minimumWorld,
+            "LocateMinimum moves the three-way slice cursor to the minimum sample world position");
+        Check(afterLocate!=beforeLocate,"locating the minimum sample changes the slice cursor");
+        std::optional<std::size_t> secondIndex;
+        for(std::size_t i=0;i<snapshot->samples->size();++i) {
+            const auto& candidate=(*snapshot->samples)[i];
+            if(i==static_cast<std::size_t>(minimumIndex) || candidate.validity!=ThicknessValidity::Valid)continue;
+            if(candidate.source==minimum.source)continue;
+            secondIndex=i;break;
+        }
+        Check(secondIndex.has_value(),"wall result exposes a second valid sample for selection regression");
+        const auto secondWorld=window.GetWorkflow().getModelWorldPosition(source,(*snapshot->samples)[*secondIndex].source);
+        const auto selected=GetComplete(window,Send(window,"Wall","SelectSample",{{"sampleIndex",QString::number(*secondIndex)}}),"Succeeded");
+        const auto afterSelect=session->GetRenderViewState({"primary-3d"})->cursorWorld;
+        Check(selected["result"].toObject()["cursorLocateSucceeded"].toBool() && afterSelect==secondWorld && afterSelect!=afterLocate,
+            "SelectSample moves the three-way slice cursor to the selected sample world position");
+        const auto inputBeforeHistory=window.GetSession()->GetImageDescriptor()->dataRevision;
+        const auto historical=local["result"].toObject()["result"].toString();
+        GetComplete(window,Send(window,"Wall","Result",{{"result",historical}}),"Observed");
+        auto* wall=window.GetModule("Wall");wall->Observe();
+        Check(wall->GetObservedState()["viewedResult"]==historical,"history detail binds the selected result");
+        GetComplete(window,Send(window,"Wall","ActivateViewed"),"Succeeded");
+        Check(window.GetSession()->GetImageDescriptor()->dataRevision==inputBeforeHistory,"activating a wall history result preserves the global image input");
+        GetComplete(window,Send(window,"Wall","SetEvaluation",{{"lower",7.},{"upper",9.},{"histogramRange",QJsonArray{0,24}}}),"Succeeded");
+        wall->Observe();Check(wall->GetObservedState()["viewedResult"]!=historical && wall->GetObservedState()["viewedIsActive"].toBool(),"successful history evaluation selects its new result revision");
+        for(const bool visible:{false,true})GetComplete(window,Send(window,"Wall","SetDisplay",{{"mode","Tolerance"},{"range",QJsonArray{0,24}},{"isVisible",visible}}),"Succeeded");
+        GetComplete(window,Send(window,"Wall","SelectSample",{{"sampleIndex","0"}}),"Succeeded");
+        wall->Observe();
+        Check(FindNode(wall->GetSceneTree(),"wall-result:"+wall->GetObservedState()["result"].toString())!=nullptr,
+            "wall scene contains the current visible result");
+        Check(!FindNode(wall->GetSceneTree(),"published-graph") && FindNode(wall->GetCatalogTree(),"published-graph"),
+            "wall scene objects exclude the independent published-result catalog");
+        window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();GrabWindow(window).save("wall-manual-ui.png");
+        GetComplete(window,Send(window,"Wall","Clear"),"Succeeded");
+        wall->Observe();Check(wall->GetObservedState()["activeResult"].toString().isEmpty() && !wall->GetObservedState()["viewedIsActive"].toBool(),
+            "wall clear removes activation while retained historical results remain readable");
+    } catch(const std::exception& error) {
+        std::cerr<<"FAIL: "<<error.what()<<std::endl;
+        GrabWindow(window).save("wall-workflow-failure.png");
+        result=1;
+    }
+    return result;
+}
+#endif
 int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath)
 {
     int result = 0,shutdownTimeoutMs=30000;

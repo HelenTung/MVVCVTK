@@ -11,6 +11,8 @@
 #include <QFile>
 #include <QTextStream>
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <iostream>
 #include <limits>
 namespace Manual {
@@ -177,18 +179,58 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         }
         });
     };
-    const auto send = [panel, feature, visible,appliedDisplays,restore](std::uint64_t id, ThicknessRequest request) {
+    // 选中样本 → 三向切片游标：Feature 只负责样本白点高亮，切片定位属于上位机契约。
+    // 只在快照、索引、有效样本、有限来源、同源当前输入、模型变换与有限世界坐标全部
+    // 满足时发送 HostSessionSetRequest；否则安全跳过。done 恰好调用一次。
+    const auto locateSample = [wallOwner, feature, post](const ThicknessSampleRequest& selection,
+        std::function<void(bool)> done) {
+        post([wallOwner, feature, selection, done = std::move(done)] {
+            if (!wallOwner) return;
+            const auto session = wallOwner->GetSession();
+            const auto snapshot = feature->GetResult(selection.resultRevision);
+            const auto getWorld = wallOwner->GetContext().workflow.getModelWorldPosition;
+            if (!session || !snapshot || !snapshot->samples || !getWorld
+                || selection.sampleIndex >= snapshot->samples->size()) { done(false); return; }
+            const auto& sample = (*snapshot->samples)[selection.sampleIndex];
+            const auto image = session->GetImageDescriptor();
+            if (sample.validity != ThicknessValidity::Valid
+                || !std::isfinite(sample.source[0]) || !std::isfinite(sample.source[1])
+                || !std::isfinite(sample.source[2])
+                || !image || image->dataRevision != snapshot->archive.input.source) { done(false); return; }
+            std::array<double, 3> world{};
+            try { world = getWorld(snapshot->archive.input.source, sample.source); }
+            catch (...) { done(false); return; }
+            if (!std::isfinite(world[0]) || !std::isfinite(world[1]) || !std::isfinite(world[2])) {
+                done(false); return;
+            }
+            HostSessionSetRequest request;
+            request.cursor = HostCursorParams{world, -1};
+            const QPointer<ModulePanel> owner(wallOwner);
+            const auto admission = session->SendRequest(std::move(request),
+                [owner, done](HostResult result) { if (owner) done(result.isSucceeded); });
+            if (admission.status != HostAdmissionStatus::Accepted) done(false);
+        });
+    };
+    const auto send = [panel, feature, visible,appliedDisplays,restore,post,locateSample](std::uint64_t id, ThicknessRequest request) {
         std::optional<ThicknessDisplay> display;
         if (const auto* value = std::get_if<ThicknessStartRequest>(&request)) display = value->display;
         else if (const auto* value = std::get_if<ThicknessDisplayRequest>(&request)) display = value->display;
         else if (const auto* value = std::get_if<ThicknessActivationRequest>(&request)) display = value->display;
+        std::optional<ThicknessSampleRequest> sampleSelection;
+        if (const auto* value = std::get_if<ThicknessSampleRequest>(&request)) sampleSelection = *value;
         const QPointer<ModulePanel> owner(panel);
-        const auto admission = feature->SendRequest(std::move(request), [owner, feature, visible, display, id,appliedDisplays,restore](const ThicknessResult& result) {
+        const auto complete = [owner](std::uint64_t completeId, QString status, QJsonObject info, bool restored) {
+            info["viewRestoreSucceeded"] = restored;
+            if (!restored && status == "Succeeded") status = "SucceededWithDisplayFailure";
+            if (owner) owner->SetComplete(completeId, status, info);
+        };
+        const auto admission = feature->SendRequest(std::move(request), [owner, feature, visible, display, id,appliedDisplays,restore,post,locateSample,sampleSelection,complete](const ThicknessResult& result) {
             if (!owner) return;
             if (display && result.status == ThicknessStatus::Succeeded) *visible = display->isVisible;
             const auto record=owner->GetContext().records.GetRecord(id);
             if(result.status==ThicknessStatus::Succeeded && record["action"]=="SetDisplay")(*appliedDisplays)[GetRefText(feature->GetState().result)]=record["parameters"].toObject();
             if(result.status==ThicknessStatus::Succeeded && record["action"]=="SetEvaluation")owner->SetParameterPatch("Result",{{"result",GetRefText(result.result)}});
+            QString status=Status(result.status);
             QJsonObject info{{"requestId", QString::number(result.requestId)}, {"result", GetRefText(result.result)},
                 {"statusCode", static_cast<int>(result.status)}, {"message", QString::fromStdString(result.message)},
                 {"isActivated", result.isActivated}, {"isDisplayReady", result.isDisplayReady}};
@@ -196,10 +238,21 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
             if (const auto snapshot = feature->GetResult(result.result)) {
                 const auto stats = Statistics(*snapshot); for (auto it = stats.begin(); it != stats.end(); ++it) info[it.key()] = it.value();
             }
-            restore(id,[owner,id,status=Status(result.status),info](bool restored) mutable {
-                info["viewRestoreSucceeded"]=restored;
-                if(!restored && status=="Succeeded")status="SucceededWithDisplayFailure";
-                if(owner)owner->SetComplete(id,status,info);
+            if (!sampleSelection || result.status != ThicknessStatus::Succeeded) {
+                restore(id,[complete,id,status=std::move(status),info=std::move(info)](bool restored) mutable {
+                    complete(id,std::move(status),std::move(info),restored);
+                });
+                return;
+            }
+            // ThicknessSampleRequest 同步回调；游标请求排到事件循环，等其完成后再发布唯一终态，
+            // 既不在 Feature 回调里重入 Host 请求，也不产生第二次完成。
+            post([complete,id,status=std::move(status),info=std::move(info),restore,locateSample,selection=*sampleSelection]() mutable {
+                locateSample(selection,[complete,id,status=std::move(status),info=std::move(info),restore](bool located) mutable {
+                    info["cursorLocateSucceeded"]=located;
+                    restore(id,[complete,id,status=std::move(status),info=std::move(info)](bool restored) mutable {
+                        complete(id,std::move(status),std::move(info),restored);
+                    });
+                });
             });
         });
         panel->SetAdmission(id, admission.status == ThicknessAdmissionStatus::Accepted,

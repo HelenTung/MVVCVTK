@@ -190,6 +190,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
     parser.addOption({"part-catalog-pedal", "在真实 pedal RAW 上运行大目录回归", "path"});
     parser.addOption({"wall-pedal", "在真实 pedal RAW 上验证默认测厚和 owner tick 耗时", "path"});
+    parser.addOption({"wall-workflow", "验证壁厚样本定位同步移动三向切片游标"});
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
     parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
     parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
@@ -264,6 +265,15 @@ static int RunWorkbench(int argc, char* argv[])
             app.exit(Manual::CheckVolumeModePixels(window));
             return;
         }
+#if defined(MANUAL_WALL)
+        if (parser.isSet("wall-workflow")) {
+            app.setQuitOnLastWindowClosed(false);
+            QTemporaryDir wallDirectory(QDir::tempPath()+"/qt-wall-workflow-XXXXXX");
+            if(!wallDirectory.isValid()){std::cerr<<"cannot isolate wall workflow fixture"<<std::endl;app.exit(2);return;}
+            app.exit(Manual::RunWallWorkflow(window,wallDirectory.path()));
+            return;
+        }
+#endif
         if (parser.isSet("part-opacity-intent") || parser.isSet("part-catalog-pedal")) {
             app.setQuitOnLastWindowClosed(false);
             app.exit(Manual::CheckPartOpacityIntent(window, parser.value("part-catalog-pedal")));

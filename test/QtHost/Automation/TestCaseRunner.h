@@ -24,4 +24,8 @@ int CheckRemediation3hUi(TestWindow& window, const QString& outputDir);
 int CheckVolumeModePixels(TestWindow& window);
 int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw = {});
 int CheckPedalWall(TestWindow& window, const QString& raw);
+#if defined(MANUAL_WALL)
+// 壁厚样本定位回归：派发页面 LocateMinimum/SelectSample 动作，校验三向切片游标实际跳转。
+int RunWallWorkflow(TestWindow& window, const QString& directory);
+#endif
 }
