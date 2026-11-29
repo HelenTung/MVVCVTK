@@ -5399,6 +5399,37 @@ void CheckSceneCheckboxProjection()
         && visibilityWrites==1 && find("published:formal"),
         "refreshed, hidden ROI and the formal scene row match publication state");
 }
+// ROI 显隐动作失败（后端目录完全不变）时，刷新仍必须把复选框拉回后端 isVisible。
+void CheckObjectTreeVisibilityReadback()
+{
+    ObjectBrowser browser;
+    browser.resize(480,320);
+    browser.show();
+    int writes=0;
+    browser.onAction=[&](const QString& module,const QString& action,const QJsonObject&){
+        if(module=="Roi" && action=="Visibility") ++writes; // 模拟失败：不回写目录
+    };
+    const QJsonObject hidden{{"roi","readback:1"},{"name","readback"},{"isVisible",false}};
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"visibility readback tree exists");
+    const auto find=[&](const QString& id)->QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(tree);*it;++it)
+            if((*it)->data(0,Qt::UserRole).toJsonObject()["id"]==id)return *it;
+        return nullptr;
+    };
+    browser.SetObjects({}, {hidden}, {}, "volume:1", {"Visibility"});
+    tree->expandAll();QCoreApplication::processEvents();
+    auto* leaf=find("roi:readback:1");
+    Check(leaf && leaf->checkState(0)==Qt::Unchecked,"hidden ROI starts unchecked");
+    leaf->setCheckState(0,Qt::Checked);
+    QCoreApplication::processEvents();
+    Check(writes==1 && leaf->checkState(0)==Qt::Checked,"user check writes the ROI visibility action");
+    // 目录未变化（动作失败）：pending 行仍按后端 isVisible 回读。
+    browser.SetObjects({}, {hidden}, {}, "volume:1", {"Visibility"});
+    QCoreApplication::processEvents();
+    leaf=find("roi:readback:1");
+    Check(leaf && leaf->checkState(0)==Qt::Unchecked,"failed ROI visibility reverts the tree checkbox");
+}
 }
 int CheckUiDatasetSessions(TestWindow& window)
 {
@@ -5406,6 +5437,7 @@ int CheckUiDatasetSessions(TestWindow& window)
     int result = 0;
     try {
         CheckSceneCheckboxProjection();
+        CheckObjectTreeVisibilityReadback();
         CheckSceneContextSelection();
         CheckSurfaceSingleParent();
         Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
@@ -5600,10 +5632,10 @@ int CheckUiDatasetSessions(TestWindow& window)
             const auto* row=FindNode(tree,id);
             return row && row->checkState(0)==(checked?Qt::Checked:Qt::Unchecked);
         };
-        // 两条 ROI 节点按实体唯一身份投影，不因同名元信息互相覆盖。
+        // 两条 ROI 节点按实体身份投影；行身份不依赖显示名称。
         Check(FindNode(tree,roiNodeId)!=nullptr && FindNode(tree,roiNodeId2)!=nullptr
             && FindNode(tree,roiNodeId)!=FindNode(tree,roiNodeId2),
-            "both formal ROIs keep distinct object-tree rows even with equal display names");
+            "both formal ROIs keep distinct object-tree rows keyed by entity identity");
         if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
         if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Unchecked);
         Check(Wait([&] {

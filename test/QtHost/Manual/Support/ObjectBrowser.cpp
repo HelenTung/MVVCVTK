@@ -1274,6 +1274,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
     // 目录未变化但刚有显隐动作在途/失败时仍重走一次协调：动作失败的 ROI 不能
     // 因为“投影相同”而保留用户点击造成的虚假勾选。
     if(groups==m_objects && m_pendingVisibility.isEmpty()) return;
+    // 保留本轮待回读行：动作失败时目录完全不变，差量块不会执行，仍需同步复选框。
+    const auto pendingVisibility=m_pendingVisibility;
     m_pendingVisibility.clear();
     m_objects=groups;
     const auto rowKey=[](const QJsonObject& node) {
@@ -1336,6 +1338,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                         (node["status"].toString().isEmpty()?QString():"\n"+node["status"].toString())
                     : node["tooltip"].toString());
                 item->setData(0,Qt::AccessibleTextRole,node["title"].toString());
+            }
+            // 目录未变（动作失败）时上面的差量块不会执行；本次勾选登记的行即使在
+            // previousNode == node 时也按后端真实显隐回读复选框。
+            if(node["kind"]=="roi" && pendingVisibility.contains(node["sourceDatasetId"].toString()+"\n"+node["id"].toString())
+                && node["isVisible"].isBool()){
+                const int state=node.contains("checkState")?node["checkState"].toInt():(node["isVisible"].toBool()?2:0);
+                item->setCheckState(0,static_cast<Qt::CheckState>(state));
             }
             reconcile(item,node["children"].toArray());
             // 组默认展开到真实成员；用户收起后，成员数不变时保持收起。

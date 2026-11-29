@@ -1971,11 +1971,12 @@ public:
         if (visible && GetSourceVisible(shown.source)) {
             const auto& definition=shown.read->GetDefinition();const auto& p=definition.nodes.front().primitive;
             const auto source=m_data->GetData(graph,shown.source);const auto* image=source?dynamic_cast<const ImageGrid3DPayload*>(source->payload.get()):nullptr;
-            const auto bounds=shown.read->GetBounds();if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
+            const auto bounds=shown.read->GetBounds();
+            // 空正式 ROI 没有三维可构建：标记 has3D，避免 GetState 把它误判为缺失壳体而卡 Updating。
+            if(bounds[0]>bounds[1] || bounds[2]>bounds[3] || bounds[4]>bounds[5]){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;empty->has3D=true;shown.mesh=std::move(empty);}
             const bool simple=definition.nodes.size()==1 && definition.nodes.front().kind==RoiNodeKind::Primitive
                 && (p.shape==RoiShape::Box || p.shape==RoiShape::Sphere || p.shape==RoiShape::Cylinder || p.shape==RoiShape::Ellipsoid || p.shape==RoiShape::Cone || p.shape==RoiShape::RoundedRectangle || p.shape==RoiShape::EllipticCylinder)
                 && (!image || !image->GetValidityMask());
-            const bool needsDisplay=!simple && (!shown.mesh || !shown.mesh->isComplete);
             if(!simple && !shown.mesh)shown.mesh=std::make_shared<const RegionProduct>();
             for (const auto& view:m_views->GetViews(m_config.targetViews)) {
                 auto port=m_views->GetFeaturePort(view.id);auto overlays=m_views->GetOverlayPort(view.id);
@@ -1996,7 +1997,7 @@ public:
                         if(binding.viewId==view.id && binding.overlay->GetIsSlice()){adopt(*binding.overlay);break;}
                 }
                 overlay->SetSource(m_data->GetData(graph,shown.source));
-                if(overlay->GetReadEmpty(shown.read)){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
+                if(overlay->GetReadEmpty(shown.read)){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;empty->has3D=true;shown.mesh=std::move(empty);}
                 overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
                 if (simple) overlay->SetPrimitive(p,true,false,shown.read);
                 else if (shown.mesh) overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);
@@ -2006,7 +2007,14 @@ public:
                 shown.bindings.push_back({overlays,port,overlay,view.id});if (!overlays->AttachOverlay(overlay)) {overlays->RemoveOverlay(overlay);shown.bindings.pop_back();shown.displayError=RoiError::Unavailable;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 (void)port->SetRenderNeeded();
             }
-            if(needsDisplay && !shown.bindings.empty()){
+            // 绑定建立后再判定：已完成的“只含切片”产品（has3D=false）一旦出现需要
+            // 三维的视图绑定（例如 SetCommittedCurrent 恢复或新增 3D 视图），必须
+            // 重新排队构建壳体，否则会停在“无 3D 但可完成”的产品上。
+            const bool needs3DNow=std::any_of(shown.bindings.begin(),shown.bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(shown.read);});
+            const bool needsDisplay=!simple && !shown.bindings.empty()
+                && (!shown.mesh || !shown.mesh->isComplete
+                    || (!shown.mesh->isEmpty && needs3DNow && !shown.mesh->has3D));
+            if(needsDisplay){
                 // 先排队一次切片刷新，再排队完整的区域构建：调度会优先跑切片刷新，
                 // 多选时其余 ROI 的 2D 结果不会被前面的大区域三维扫描饿死。
                 const bool hasSlice=std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetIsSlice();});
@@ -3074,7 +3082,7 @@ public:
                 if(found!=m_shown.end() && found->second.isVisible && found->second.read
                     && found->second.displayError==RoiError::None
                     && (!found->second.mesh || !found->second.mesh->isComplete
-                        || (work.needs3D && !found->second.mesh->has3D))
+                        || (work.needs3D && !found->second.mesh->isEmpty && !found->second.mesh->has3D))
                     && GetSourceVisible(found->second.read->GetSource()))
                     QueueDisplay(found->second.read,*work.ref);
             }
@@ -4997,7 +5005,9 @@ RoiEditingState RoiEditingHostFeature::GetState() const
         if(error!=RoiError::None)displayError=error;
         // 切片刷新会先发布一个只含切片的产品；它仍缺三维壳体时不能报 Displayed。
         const bool needs3D=std::any_of(shown.bindings.begin(),shown.bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(shown.read);});
-        updating=updating || (shown.mesh && (!shown.mesh->isComplete || (needs3D && !shown.mesh->has3D))) || std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty() || binding.overlay->GetProjectionPending();});
+        // 空产品（isEmpty）没有三维可等；只有“非空但缺壳体”的完成产品才是 Updating。
+        updating=updating || (shown.mesh && (!shown.mesh->isComplete
+            || (!shown.mesh->isEmpty && needs3D && !shown.mesh->has3D))) || std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty() || binding.overlay->GetProjectionPending();});
         nonEmpty=nonEmpty || !shown.mesh || !shown.mesh->isEmpty;
     }
     // 正式区域的异步显示有自己的生命周期，不能沿用已清除草稿的 Updating 状态。
