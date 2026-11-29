@@ -1762,6 +1762,9 @@ void CheckGapSceneTreeRealCatalog(Fixture& fixture)
         && gapActions.contains(QStringLiteral("UnloadResult"))
         && !gapActions.contains(QStringLiteral("ActivateResult")),
         "real gap result carries the whole-group actions and no ActivateResult");
+    Require(gapActions.contains(QStringLiteral("Visibility")) && gapActions.contains(QStringLiteral("Clear"))
+        && gapNodeJson["isVisible"].isBool(),
+        "real gap result exposes its actual visibility and a clear entry");
     // 真实节点的卸载补丁必须带 isResult/isRetained，测试宿主才会进入“删除结果”确认
     // 并在同一事务释放保留绑定；kind 决定右键文案为“删除结果”。
     const auto realUnload = gapNodeJson["patches"].toObject()
@@ -1869,6 +1872,36 @@ void CheckGapSceneTreeRealCatalog(Fixture& fixture)
     for (const auto& data : retainedCatalog->data)
         Require(!(data.provenance && data.provenance->producerId == "GapAnalysis"),
             "retained unload retires every GapAnalysis revision");
+
+    // —— “清除孔隙结果”端到端：结束显示 → 卸载整组 → Host 自清业务状态与树节点。
+    panel->SetParameterPatch("Start", {{"isoMode","DataRangeRatio"},{"dataRangeRatio",0.1},
+        {"absoluteIsoValue",QJsonValue()},{"backgroundMean",0.0},{"materialMean",200.0}});
+    const auto clearStartId = panel->SendAction("Start", panel->GetActionParameters("Start"));
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(clearStartId)["isTerminal"].toBool();
+    }, 30000), "third Gap Start for clear reaches a terminal state");
+    const auto clearStartRecord = fixture.Context().records.GetRecord(clearStartId);
+    Require(clearStartRecord["status"].toString() == "Succeeded",
+        "third Gap Start succeeds before clear");
+    const auto clearSet = clearStartRecord["result"].toObject()["resultSet"].toString();
+    Require(!clearSet.isEmpty(), "third Gap result-set is published");
+    const auto clearId = panel->SendAction("Clear", {{"result", clearSet}, {"confirm", false}});
+    Require(fixture.WaitUntil([&] {
+        return fixture.Context().records.GetRecord(clearId)["isTerminal"].toBool();
+    }, 30000), "Gap Clear reaches a terminal state");
+    Require(fixture.Context().records.GetRecord(clearId)["status"].toString() == "Succeeded",
+        "Gap Clear succeeds and resets the display session");
+    Require(!GetDataRevisionRefValid(fixture.Gap()->GetState().resultSet),
+        "Gap Clear resets the feature result state after the group is retired");
+    const auto clearedCatalog = fixture.Session()->GetDataCatalog();
+    Require(clearedCatalog.has_value(), "catalog remains readable after clear");
+    for (const auto& data : clearedCatalog->data)
+        Require(!(data.provenance && data.provenance->producerId == "GapAnalysis"),
+            "clear retires every GapAnalysis revision");
+    panel->Observe();
+    for (const auto& value : FlattenModuleNodes(panel->GetObjectNodes(), "Gap"))
+        Require(!value.toObject()["id"].toString().startsWith(QStringLiteral("gap-result:")),
+            "cleared gap result leaves no object-tree node behind");
     std::cout << "PASS SceneTree.RealGapGroup" << '\n';
 }
 

@@ -60,6 +60,27 @@ bool Geometry() {
     const auto display=GapDisplayData::Build(image,{region},stopping,{},nullptr,nullptr,renumbered);
     if(!display||display->mesh->GetPoints()!=renumbered->GetPoints()||!renumbered->GetCellData()->GetArray("gap.region.id")
         ||!display->mesh->GetCellData()->GetArray("gap.display.id"))return false;
+    // 2D 切片必须拿到可按标准表映射的 LUT：索引 0 为背景透明，索引 1 对应正式编号，
+    // 颜色逐项等于稀疏标签 LUT 的精确映射（3D/2D/图例同源）。
+    if(!display->sliceLabels||display->sliceLabels->GetNumberOfTableValues()!=2
+        ||display->sliceLabels->GetTableRange()[0]!=static_cast<double>(region.id)-1.5
+        ||display->sliceLabels->GetTableRange()[1]!=static_cast<double>(region.id)+0.5)return false;
+    {
+        // 逐通道等价必须用同一 0..255 映射接口（GetTableValue 返回的是 0..1 double）。
+        const auto* exact=display->labels->MapValue(region.id);
+        const auto* tableColor=display->sliceLabels->MapValue(region.id);
+        if(!std::equal(exact,exact+4,tableColor)||display->sliceLabels->GetTableValue(0)[3]!=0.0)return false;
+    }
+    // 编号跨度超过表上限时保留原稀疏 MapValue 路径（不生成不可控大小的纹理表）。
+    {
+        vtkNew<vtkImageData> wide;wide->SetDimensions(4,2,2);wide->AllocateScalars(VTK_INT,1);
+        auto* wideValues=static_cast<int*>(wide->GetScalarPointer());
+        std::fill_n(wideValues,16,0);wideValues[0]=2;*static_cast<int*>(wide->GetScalarPointer(3,1,1))=INT32_MAX-1;
+        VoidRegion low;low.id=2;low.voxelCount=1;low.volumeMM3=1.0f;low.bbox={0,0,0,0,0,0};
+        VoidRegion high;high.id=INT32_MAX-1;high.voxelCount=1;high.volumeMM3=2.0f;high.bbox={3,3,1,1,1,1};
+        const auto wideDisplay=GapDisplayData::Build(wide,{low,high},stopping);
+        if(!wideDisplay||wideDisplay->sliceLabels)return false;
+    }
     // 三条相连细线的 bbox 临时字节数超过旧 64 MiB 限制；结果仍只含这些细线。
     vtkNew<vtkImageData> large;large->SetDimensions(408,408,408);large->AllocateScalars(VTK_INT,1);
     std::fill_n(static_cast<int*>(large->GetScalarPointer()),large->GetNumberOfPoints(),0);
@@ -201,9 +222,12 @@ int main(int argc,char** argv)
         && colors->GetNumberOfTuples() == mesh->GetNumberOfCells();
     for (int index = 0; valid && index < count; ++index) {
         const auto* expected = display->volumes->MapValue(regions[index].volumeMM3);
+        const auto* sliceColor = display->sliceLabels
+            ? display->sliceLabels->MapValue(regions[index].id) : nullptr;
         for (int cell = 0; cell < 8; ++cell) {
             unsigned char actual[4]; colors->GetTypedTuple(8LL * index + cell, actual);
             valid &= std::equal(actual, actual + 4, expected);
+            valid &= sliceColor && std::equal(actual, actual + 4, sliceColor);
         }
     }
     std::cout << "regions=" << count << " points=" << mesh->GetNumberOfPoints()

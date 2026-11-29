@@ -522,8 +522,16 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
              {"InspectSection", QJsonObject{{"result", s["lastResult"]}}}, {"InspectGeometry", QJsonObject{{"result", s["lastResult"]}}},
              {"EvaluateSurface", QJsonObject{{"result", s["lastResult"]}}}, {"ApplyModelPose", QJsonObject{{"result", s["lastResult"]}}}}, details));
     }
-    if (module == "Gap" && s["hasResult"].toBool()) children.append(Node("gap-result:" + Ref(s["resultSet"]), s["gapBatchName"].toString().isEmpty()?QString("孔隙分析结果"):s["gapBatchName"].toString(), s["isCurrent"].toBool() ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", {"Overlay", "SetDisplay", "Exit", "Start"}, {},
-        {Node("gap-volume", "孔隙体积（mm³）", QString::number(s["voidVolumeMM3"].toDouble(), 'g', 7)), Node("gap-object-volume", "对象体积（mm³）", QString::number(s["objectVolumeMM3"].toDouble(), 'g', 7)), Node("gap-voxels", "孔隙体素", s["voidVoxels"].toString())}));
+    if (module == "Gap" && s["hasResult"].toBool()) {
+        const auto gapResultRef = Ref(s["resultSet"]);
+        auto gapNode = Node("gap-result:" + gapResultRef, s["gapBatchName"].toString().isEmpty()?QString("孔隙分析结果"):s["gapBatchName"].toString(), s["isCurrent"].toBool() ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", {"Visibility", "Overlay", "SetDisplay", "Exit", "Start", "Clear"},
+            {{"Clear", QJsonObject{{"result", gapResultRef}}}},
+            {Node("gap-volume", "孔隙体积（mm³）", QString::number(s["voidVolumeMM3"].toDouble(), 'g', 7)), Node("gap-object-volume", "对象体积（mm³）", QString::number(s["objectVolumeMM3"].toDouble(), 'g', 7)), Node("gap-voxels", "孔隙体素", s["voidVoxels"].toString())});
+        // 勾选与右键显隐读取叠加层实际可见状态；隐藏不会偷偷在切页时重开。
+        gapNode["isVisible"] = s["isOverlayVisible"].toBool();
+        gapNode["isViewActive"] = s["isViewActive"].toBool();
+        children.append(gapNode);
+    }
     if (module == "Wall" && !s["activeResult"].toString().isEmpty()) {
         const auto ref = s["activeResult"].toString();
         const QJsonObject patch{{"result", ref}};

@@ -7,6 +7,8 @@
 #include "GapHostDiagnostics.h"
 #include <QPointer>
 #include <QMap>
+#include <QTimer>
+#include <QMessageBox>
 #include <limits>
 #include <cmath>
 namespace Manual {
@@ -146,6 +148,88 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
                     {"palette", static_cast<int>(state.display.mode)}, {"displayStyle",static_cast<int>(state.display.style)},
                     {"segmentCount",static_cast<int>(state.display.segments.size())},{"resultSet", GetRefText(state.resultSet)}});
         }, TestPolicy::View);
+    // 对象树勾选/右键显隐与结果页开关都走此动作：只在意图变化时切换叠加层，
+    // 隐藏保留已完成的显示缓存，重新显示直接恢复，不重跑分析。
+    panel->AttachAction("Visibility", {{"isVisible", true}},
+        [panel, feature](auto id, const auto& p) {
+            const auto state = feature->GetState();
+            const bool requested = GetBool(p, "isVisible");
+            if (state.isOverlayVisible == requested) {
+                panel->SetComplete(id, "Succeeded", {{"isVisible", state.isOverlayVisible}});
+                return;
+            }
+            if (!state.isViewActive || GapInternal::GetHostDiagnostics(*feature).isExitPending) {
+                panel->SetComplete(id, "Rejected", {{"isVisible", state.isOverlayVisible},
+                    {"message", QStringLiteral("孔隙显示会话已结束；请重新开始检测后再显示结果。")}});
+                return;
+            }
+            GapHostRequest request; request.action = GapHostAction::Overlay;
+            const bool accepted = feature->SendRequest(std::move(request)).status == GapAdmissionStatus::Accepted;
+            const auto applied = feature->GetState();
+            panel->SetComplete(id, accepted && applied.isOverlayVisible == requested ? "Succeeded" : "Failed",
+                {{"isVisible", applied.isOverlayVisible},
+                 {"message", accepted ? QString() : QStringLiteral("孔隙叠加显示切换失败。")}});
+        }, TestPolicy::View);
+    // 清除孔隙结果：先结束显示会话（仍保留结果），再按正式结果生命周期卸载整组资源；
+    // Host 在下一 tick 观察到结果集缺席后自清业务状态，本动作等自清生效才回执成功。
+    panel->AttachAction("Clear", {{"result", ""}, {"confirm", true}},
+        [panel, feature](auto id, const auto& p) {
+            const auto state = feature->GetState();
+            const auto requested = p["result"].toString();
+            const auto ref = requested.isEmpty() ? state.resultSet : GetRef(requested);
+            if (!GetDataRevisionRefValid(ref)) {
+                panel->SetComplete(id, "Observed", {{"message", QStringLiteral("当前没有可清除的孔隙结果。")}});
+                return;
+            }
+            if (!panel->GetSession()) throw std::invalid_argument("测试会话尚未就绪");
+            const bool confirm = !p.contains("confirm") || GetBool(p, "confirm");
+            if (confirm && QMessageBox::question(panel, QStringLiteral("清除孔隙结果"),
+                    QStringLiteral("清除后将移除该孔隙结果及其显示，是否继续？"),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+                panel->SetComplete(id, "Cancelled", {});
+                return;
+            }
+            const bool isCurrent = ref == state.resultSet;
+            const auto unload = [panel, feature, id, ref]() {
+                const auto commit = panel->GetContext().workflow.unloadResult(ref, true);
+                QJsonArray blockers;
+                for (const auto& blocker : commit.blockers)
+                    blockers.append(QString::fromStdString(blocker.owner));
+                if (commit.status != DataCommitStatus::Succeeded) {
+                    panel->SetComplete(id, "Failed", {{"message", QString::fromStdString(commit.message)},
+                        {"blockers", blockers}});
+                    return;
+                }
+                auto* timer = new QTimer(panel); timer->setInterval(25);
+                auto attempts = std::make_shared<int>(0);
+                QObject::connect(timer, &QTimer::timeout, panel, [panel, feature, id, ref, timer, attempts]() {
+                    if (GetDataRevisionRefValid(feature->GetState().resultSet)) {
+                        if (++*attempts > 400) {
+                            timer->stop(); timer->deleteLater();
+                            panel->SetComplete(id, "Succeeded",
+                                {{"message", QStringLiteral("结果已卸载；界面状态将在下一帧刷新。")}});
+                        }
+                        return;
+                    }
+                    timer->stop(); timer->deleteLater();
+                    panel->Observe(false);
+                    panel->RefreshWorkflow();
+                    panel->SetComplete(id, "Succeeded", {{"resultSet", GetRefText(ref)}});
+                });
+                timer->start();
+            };
+            if (isCurrent && state.isViewActive
+                && !GapInternal::GetHostDiagnostics(*feature).isExitPending) {
+                GapHostRequest exit; exit.action = GapHostAction::Exit;
+                const auto admission = feature->SendRequest(std::move(exit), [unload](GapHostResult) { unload(); });
+                if (admission.status == GapAdmissionStatus::Accepted) return;
+                if (feature->GetState().isViewActive) {
+                    panel->SetComplete(id, "Failed", {{"message", GetGapAdmissionText(admission.status)}});
+                    return;
+                }
+            }
+            unload();
+        }, TestPolicy::Input);
     panel->getColorParameters=[panel,feature] {
         const auto ref=feature->GetState().resultSet;if(!GetDataRevisionRefValid(ref))return QJsonObject{};
         auto p=panel->GetActionParameters("SetDisplay");const auto d=feature->GetState().display;
@@ -320,6 +404,9 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         summary["selectionResult"]=GetRefText(state.selectionResult);
         summary["selectedObject"]=state.selectedObject?QJsonValue(QString::number(*state.selectedObject)):QJsonValue();
         summary["isSelectionIsolated"]=state.isSelectionIsolated;summary["isObjectPickingEnabled"]=state.isObjectPickingEnabled;
+        // 统计口径来源：结果页据实际生效的 ROI 修订显示“全检测范围/指定 ROI”，避免误以为筛选无效。
+        summary["evaluationRoi"]=state.statistics.evaluationRoi?QJsonValue(GetRefText(*state.statistics.evaluationRoi)):QJsonValue();
+        summary["detectionRoi"]=state.statistics.detectionRoi?QJsonValue(GetRefText(*state.statistics.detectionRoi)):QJsonValue();
         panel->GetParameterEditor("ObjectPicking")->GetField("isEnabled")->SetAppliedBoolean(state.isObjectPickingEnabled,GetRefText(state.resultSet));
         summary["range"] = GetValues(state.display.range);
         summary["palette"] = static_cast<int>(state.display.mode);

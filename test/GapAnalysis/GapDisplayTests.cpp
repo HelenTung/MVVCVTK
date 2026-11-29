@@ -1379,6 +1379,69 @@ int GetGapMaskGeometryFailCount()
                "mask geometry analysis leaves source scalar and validity data unchanged");
         service.ClearView();
     }
+    // —— 检测 ROI 口径回归：默认“仅 ROI 内”只保留相交体素，整孔保留需显式选择；
+    // 不得再把穿过 ROI 的巨型连通腔连同 ROI 外几何（瓶盖/瓶底）整体外溢。
+    {
+        constexpr int clipSide = 11;
+        constexpr int clipVoxels = clipSide * clipSide * clipSide;
+        auto image = vtkSmartPointer<vtkImageData>::New();
+        image->SetDimensions(clipSide, clipSide, clipSide);
+        image->SetSpacing(1, 1, 1);
+        image->AllocateScalars(VTK_FLOAT, 1);
+        auto* values = static_cast<float*>(image->GetScalarPointer());
+        std::fill_n(values, clipVoxels, 100.0f);
+        for (int z = 4; z <= 6; ++z) for (int y = 4; y <= 6; ++y)
+            for (int x = 2; x <= 4; ++x) *static_cast<float*>(image->GetScalarPointer(x, y, z)) = 0.0f;
+        image->Modified();
+        const auto mask = GetMask(image);
+        const auto graphInput = BuildGraphInput(image, mask);
+        RoiPrimitive box;
+        box.shape = RoiShape::Box;
+        // 只覆盖体素中心 x=2..3（世界 x∈[1.5,3.5]），孔在 x=2..4。
+        box.localToSource = {1.0,0,0,2.5, 0,5.5,0,5.0, 0,0,5.5,5.0, 0,0,0,1};
+        const auto roi = RoiEvaluator::GetPreview(graphInput->graph,
+            {graphInput->data->self, {{RoiNodeKind::Primitive, box}}});
+        expect(roi.error == RoiError::None && roi.roi, "detection ROI resolves for clipping regression");
+        if (roi.roi) {
+            const auto run = [&](GapRoiPolicy policy, std::size_t expectedVoxels, bool expectedPartial) {
+                GapAnalysisService service;
+                GapViewRequest request;
+                request.graphInput = graphInput;
+                request.surface.isoMode = GapIsoMode::AbsoluteValue;
+                request.surface.absoluteIsoValue = 50;
+                request.surface.backgroundMean = 0;
+                request.surface.materialMean = 100;
+                request.detectionRoi = roi.roi;
+                request.roiPolicy = policy;
+                request.meshTargets = {std::make_shared<OverlayStub>()};
+                std::shared_ptr<const GapDisplayData> display;
+                const bool started = StartDisplay(service, std::move(request), image, &display);
+                expect(started, "detection ROI analysis completes");
+                if (started) {
+                    const auto regions = service.GetVoidRegions();
+                    const auto stats = service.GetStatistics();
+                    const auto labels = service.BuildLabelImage();
+                    const auto* labelValues = labels
+                        ? static_cast<const int*>(labels->GetScalarPointer()) : nullptr;
+                    std::size_t labeled = 0;
+                    if (labelValues) for (int i = 0; i < clipVoxels; ++i) labeled += labelValues[i] > 0 ? 1 : 0;
+                    expect(regions.size() == 1 && labelValues
+                            && static_cast<std::size_t>(regions.front().voxelCount) == expectedVoxels
+                            && std::abs(regions.front().volumeMM3 - static_cast<double>(expectedVoxels)) <= 1e-6
+                            && regions.front().isRoiPartial == expectedPartial
+                            && labeled == expectedVoxels,
+                        "detection ROI keeps only the requested geometry");
+                    expect(stats.voidCount == 1 && stats.voidVoxelCount == expectedVoxels
+                            && std::abs(stats.voidVolumeMM3 - static_cast<double>(expectedVoxels)) <= 1e-6,
+                        "detection ROI statistics use the clipped volume");
+                }
+                service.ClearView();
+            };
+            // 交集为 3(y)×3(z)×2(x)=18 体素；整孔保留为 27 体素。
+            run(GapRoiPolicy::InsideOnly, 18, true);
+            run(GapRoiPolicy::WholeIfIntersects, 27, false);
+        }
+    }
     return failures;
 }
 

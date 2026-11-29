@@ -169,6 +169,8 @@
 #include <vtkCallbackCommand.h>
 #include <vtkBoxRepresentation.h>
 #include <vtkNew.h>
+#include <vtkPNGWriter.h>
+#include <vtkWindowToImageFilter.h>
 #include <vtkPolyData.h>
 #include <vtkVolume.h>
 #include <vtkRendererCollection.h>
@@ -2162,6 +2164,29 @@ void TestWindow::BuildSceneDock()
                     return;
                 }
                 // 清除后壁厚节点必须立即退出对象树，不能等用户切页触发活动页观察。
+                if(owner){try{owner->Observe(false);owner->RefreshWorkflow();}catch(...){}}
+                self->RefreshObjects();
+            });
+        }else if(module=="Gap"&&action=="Clear"){
+            // 孔隙结果节点的“清除结果”必须真正结束显示会话并卸载整组正式结果；
+            // 通用兜底只把参数写进草稿，场景叠加、对象树与页面状态都会残留。
+            if(QMessageBox::question(this,QStringLiteral("清除孔隙结果"),
+                QStringLiteral("清除后将移除该孔隙结果及其显示，是否继续？"),
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+            auto params=page->GetActionParameters(action);
+            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            // 树端已完成确认；模块内不再二次弹窗，保证自动化路径无阻塞。
+            params["confirm"]=false;
+            QPointer<ModulePanel> owner(page);
+            QPointer<TestWindow> self(this);
+            page->SendAction(action,params,[self,owner,module,action,objectId](const QString& status,const QJsonObject& result){
+                if(!self||self->m_isClosing)return;
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status!="Succeeded"&&status!="Observed"){
+                    self->ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("清除孔隙结果失败"):result["message"].toString());
+                    return;
+                }
                 if(owner){try{owner->Observe(false);owner->RefreshWorkflow();}catch(...){}}
                 self->RefreshObjects();
             });
@@ -14759,6 +14784,201 @@ void TestWindow::RunSurfaceDeleteProbeNegative(const QString& outputDir,const QS
     shot("negative-after");
     finish(retained?1:0);
 }
+bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    bool ok = true;
+    const auto note = [&](const QString& text) {
+        lines << text;
+        std::cout << "GAPBOTTLE " << text.toStdString() << '\n' << std::flush;
+    };
+    const auto check = [&](const bool value, const QString& name, const QString& detail = {}) {
+        if (!value) ok = false;
+        note(QString("%1 %2%3").arg(value ? QStringLiteral("PASS") : QStringLiteral("FAIL"), name,
+            detail.isEmpty() ? QString() : QStringLiteral(" | ") + detail));
+        return value;
+    };
+    const auto flush = [&]() {
+        QFile file(dir.filePath(QStringLiteral("gap-bottle.log")));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+    };
+    const auto pump = [](const int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto shot = [&](const QString& name) {
+        pump(500);
+        // 后台桌面下 screen/PrintWindow 会返回同一张陈旧帧；widget 自身绘制始终是最新 UI。
+        const auto path = dir.filePath(name + QStringLiteral(".png"));
+        if (!grab().save(path)) {
+            ok = false;
+            note(QString("MISSING shot %1").arg(path));
+            return;
+        }
+        note(QString("SAVED shot %1").arg(path));
+        // 原生 GL 子窗不在 widget 绘制里：逐视图渲染回读 PNG，作为 2D/3D 颜色与叠加层真凭据。
+        const auto session = GetSession();
+        if (!session) return;
+        for (const auto& endpoint : session->GetRenderViewEndpoints()) {
+            if (!endpoint.renderWindow) continue;
+            try { endpoint.renderWindow->Render(); } catch (...) { continue; }
+            vtkNew<vtkWindowToImageFilter> capture;
+            capture->SetInput(endpoint.renderWindow);
+            capture->ReadFrontBufferOff();
+            capture->SetScale(1);
+            capture->Update();
+            vtkNew<vtkPNGWriter> writer;
+            const auto viewPath = dir.filePath(name + QStringLiteral("-")
+                + QString::fromStdString(endpoint.id) + QStringLiteral(".png"));
+            writer->SetFileName(viewPath.toUtf8().constData());
+            writer->SetInputConnection(capture->GetOutputPort());
+            writer->Write();
+            if (QFileInfo::exists(viewPath)) note(QString("SAVED view %1").arg(viewPath));
+        }
+    };
+    const auto waitFor = [&](const std::function<bool()>& predicate, const int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) { if (predicate()) return true; pump(100); }
+        return predicate();
+    };
+
+    ShowPage("gap");
+    pump(800);
+    auto* gap = GetModule("Gap");
+    auto* page = GetPageWidgetForTest("gap");
+    if (!check(gap && page, "gap-page")) { flush(); return false; }
+    auto* start = page->findChild<QPushButton*>("gap-start");
+    if (!check(start != nullptr, "gap-start")) { flush(); return false; }
+    check(waitFor([&] { return start->isEnabled(); }, 180000), "gap-start-enabled");
+    shot(useRoi ? "01-detect-page-roi" : "01-detect-page-full");
+
+    if (useRoi) {
+        // 复现用户截图：盒形 ROI 只覆盖瓶身中段（沿最长轴 z 取 0.4 倍全高），瓶盖/瓶底在 ROI 外。
+        auto* roiModule = GetModule("Roi");
+        const auto session = GetSession();
+        const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (!check(roiModule && descriptor, "roi-input")) { flush(); return false; }
+        std::array<double, 3> center{};
+        for (int row = 0; row < 3; ++row) {
+            center[row] = descriptor->origin[row];
+            for (int axis = 0; axis < 3; ++axis)
+                center[row] += descriptor->direction[row * 3 + axis] * descriptor->spacing[axis]
+                    * (descriptor->extent[2 * axis] + descriptor->extent[2 * axis + 1]) * 0.5;
+        }
+        std::array<double, 3> size{};
+        for (int axis = 0; axis < 3; ++axis)
+            size[axis] = (descriptor->extent[2 * axis + 1] - descriptor->extent[2 * axis] + 1)
+                * descriptor->spacing[axis];
+        size[2] *= 0.4;
+        roiModule->SendAction("Begin", {{"shape", "Box"}, {"name", "crop-roi"}, {"group", "stage14"},
+            {"description", "bottle mid band"}, {"isArchived", false},
+            {"centerMM", GetValues(center)}, {"sizeMM", GetValues(size)}});
+        const auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        const bool draft = waitFor([&] { return editor && editor->GetState().hasDraft; }, 30000);
+        check(draft, "roi-draft");
+        if (draft) roiModule->SendAction("Commit", QJsonObject{});
+        QString roiRef;
+        const bool committed = waitFor([&] {
+            if (!session) return true;
+            for (const auto& roi : session->GetRoiDescriptors())
+                if (QString::fromStdString(roi.metadata.name) == QStringLiteral("crop-roi"))
+                    roiRef = GetRefText(roi.revision);
+            return !roiRef.isEmpty() && (!editor || !editor->GetState().hasDraft);
+        }, 60000);
+        check(committed && !roiRef.isEmpty(), "roi-committed", roiRef);
+        if (!ok) { flush(); return false; }
+        page->SetFieldChecked("gap-use-detection-region", true);
+        pump(200);
+        page->SetFieldText("gap-detection-roi", roiRef);
+        pump(300);
+        const auto collected = page->CollectForTest("Start");
+        check(collected.value("detectionRoi").toString() == roiRef, "roi-bound");
+        check(collected.value("roiPolicy").toString() == QStringLiteral("InsideOnly"), "roi-policy-insideonly");
+        shot("02-detect-page-roi-selected");
+    }
+
+    // 分析：等待 Start 被接纳并到达终态；完整分阶段耗时由 [GapAnalysis][stage] 日志给出。
+    const auto begin = QDateTime::currentMSecsSinceEpoch();
+    start->click();
+    bool started = false;
+    const bool completed = waitFor([&] {
+        gap->Observe();
+        const auto observed = gap->GetObservedState();
+        if (gap->GetHasPending()) { started = true; return false; }
+        if (!started) return false;
+        // 3 = GapAnalysisState::Failed（避免在本文件引入 feature 头）。
+        return !observed.value("isBusy").toBool()
+            && (observed.value("hasResult").toBool() || observed.value("analysisState").toInt() == 3);
+    }, 1800000);
+    note(QString("TIMING analysis_wait_ms=%1").arg(QDateTime::currentMSecsSinceEpoch() - begin));
+    gap->Observe();
+    const auto observed = gap->GetObservedState();
+    check(completed, "analysis-completed");
+    check(observed.value("hasResult").toBool(), "analysis-has-result",
+        observed.value("displayMessage").toString());
+    note(QString("STATS evaluationVoxels=%1 voidCount=%2 boundaryUncertain=%3 voidVolumeMM3=%4 porosityAvailable=%5 resultSet=%6")
+        .arg(QString::number(observed.value("evaluationVoxels").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("voidCount").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("boundaryUncertainCount").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("voidVolumeMM3").toDouble(), 'g', 10))
+        .arg(observed.value("porosityAvailable").toBool() ? 1 : 0)
+        .arg(observed.value("resultSet").toString()));
+    if (auto* results = page->findChild<QAbstractButton*>("gap-tabs-results")) {
+        results->click(); pump(900);
+    }
+    shot(useRoi ? "03-result-roi" : "03-result-full");
+
+    // 显隐：勾选框隐藏 → 跨页保持隐藏 → 重新显示。
+    auto* visible = page->findChild<QCheckBox*>("gap-result-visible");
+    check(visible != nullptr, "visibility-control");
+    if (visible) {
+        check(waitFor([&] { page->Refresh(); return visible->isChecked(); }, 5000), "visibility-initially-checked");
+        visible->click();
+        check(waitFor([&] { gap->Observe(); return !gap->GetObservedState().value("isOverlayVisible").toBool(); }, 15000),
+            "visibility-hidden");
+        shot(useRoi ? "04-hidden-roi" : "04-hidden-full");
+        ShowPage("data"); pump(700); ShowPage("gap"); pump(900);
+        gap->Observe();
+        check(!gap->GetObservedState().value("isOverlayVisible").toBool(),
+            "visibility-hidden-after-page-switch");
+        shot(useRoi ? "05-hidden-after-page-switch-roi" : "05-hidden-after-page-switch-full");
+        auto* again = page->findChild<QCheckBox*>("gap-result-visible");
+        check(again != nullptr && !again->isChecked(), "visibility-checkbox-synced");
+        if (again && !again->isChecked()) {
+            again->click();
+            check(waitFor([&] { gap->Observe(); return gap->GetObservedState().value("isOverlayVisible").toBool(); }, 15000),
+                "visibility-reshown");
+            shot(useRoi ? "06-reshown-roi" : "06-reshown-full");
+        }
+    }
+
+    // 清除：确认弹窗由树/页面入口负责；自动化以 confirm=false 走同一 Clear 动作。
+    const auto clearId = gap->SendAction("Clear", {{"result", QString()}, {"confirm", false}});
+    const bool clearTerminal = waitFor([&] {
+        return GetRuntime().records.GetRecord(clearId).value("isTerminal").toBool();
+    }, 120000);
+    const auto clearRecord = GetRuntime().records.GetRecord(clearId);
+    check(clearTerminal && clearRecord.value("status").toString() == QStringLiteral("Succeeded"),
+        "clear-succeeded", clearRecord.value("result").toObject().value("message").toString());
+    check(waitFor([&] { gap->Observe(); return !gap->GetObservedState().value("hasResult").toBool(); }, 30000),
+        "cleared-state");
+    bool nodeLeft = false;
+    for (const auto& value : gap->GetObjectNodes())
+        if (value.toObject().value("id").toString().startsWith(QStringLiteral("gap-result:"))) nodeLeft = true;
+    check(!nodeLeft, "cleared-tree");
+    shot(useRoi ? "07-cleared-roi" : "07-cleared-full");
+    flush();
+    return ok;
+}
+
 void TestWindow::RunRoiShapes(const QString& outputDir)
 {
     QDir dir(outputDir);
