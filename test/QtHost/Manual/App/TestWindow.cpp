@@ -2091,6 +2091,9 @@ void TestWindow::BuildSceneDock()
                     if (auto* owner = GetModuleForRuntime(targetRuntime, module)) {
                         try { owner->Observe(false); owner->RefreshWorkflow(); } catch (...) {}
                     }
+                    // 活动页的读写控件（如孔隙“显示孔隙叠加”）必须随实际显隐同步刷新。
+                    if (auto* page = GetPageForRuntime(targetRuntime, module))
+                        if (page == ActivePage()) page->Refresh();
                     RefreshObjects();
                 }
                 if (module == "Data" && action == "UseData" && !m_isClosing
@@ -2179,7 +2182,7 @@ void TestWindow::BuildSceneDock()
             params["confirm"]=false;
             QPointer<ModulePanel> owner(page);
             QPointer<TestWindow> self(this);
-            page->SendAction(action,params,[self,owner,module,action,objectId](const QString& status,const QJsonObject& result){
+            page->SendAction(action,params,[self,owner,module,action,objectId,targetRuntime](const QString& status,const QJsonObject& result){
                 if(!self||self->m_isClosing)return;
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
@@ -2188,6 +2191,11 @@ void TestWindow::BuildSceneDock()
                     return;
                 }
                 if(owner){try{owner->Observe(false);owner->RefreshWorkflow();}catch(...){}}
+                // 清除成功必须立刻复位孔隙结果页（页码/目录计数/编号/显隐勾选/动作按钮），
+                // 不依赖用户切页触发刷新。
+                if (auto* gapPage = self->GetPageForRuntime(targetRuntime, QStringLiteral("Gap"))) {
+                    try { gapPage->Refresh(); } catch (...) {}
+                }
                 self->RefreshObjects();
             });
         }else if(module=="Surface"&&(action=="SurfaceProperties"||action=="SamplePoints"||action=="OpenAlignment"
@@ -14945,7 +14953,12 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
         check(waitFor([&] { gap->Observe(); return !gap->GetObservedState().value("isOverlayVisible").toBool(); }, 15000),
             "visibility-hidden");
         shot(useRoi ? "04-hidden-roi" : "04-hidden-full");
-        ShowPage("data"); pump(700); ShowPage("gap"); pump(900);
+        // 评审 High #2：原 "data" 页不存在，ShowPage 是空操作，跨页保持从未真正验证。
+        // 改用真实 "display" 页：先断言已离开 gap，再断言回到 gap 后仍保持隐藏。
+        ShowPage("display"); pump(700);
+        check(ActivePage() && ActivePage()->GetPageId() == QStringLiteral("display"), "page-left-gap");
+        ShowPage("gap"); pump(900);
+        check(ActivePage() && ActivePage()->GetPageId() == QStringLiteral("gap"), "page-returned-gap");
         gap->Observe();
         check(!gap->GetObservedState().value("isOverlayVisible").toBool(),
             "visibility-hidden-after-page-switch");
@@ -14974,6 +14987,37 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
     for (const auto& value : gap->GetObjectNodes())
         if (value.toObject().value("id").toString().startsWith(QStringLiteral("gap-result:"))) nodeLeft = true;
     check(!nodeLeft, "cleared-tree");
+    // 评审 High #1：Clear 成功后整页 UI 必须自复位（不手动调用 Refresh）；
+    // 截图前硬断言，避免再出现“已清除但页面仍显示第 1 / 392 页、缺陷 1”。
+    QString clearedUiDetail;
+    const auto captureClearedUi = [&] {
+        clearedUiDetail.clear();
+        if (auto* vis = page->findChild<QCheckBox*>("gap-result-visible"))
+            clearedUiDetail += QStringLiteral("visible=%1/enabled=%2 ")
+                .arg(vis->isChecked() ? 1 : 0).arg(vis->isEnabled() ? 1 : 0);
+        if (auto* pager = page->findChild<QLabel*>("gap-page-label"))
+            clearedUiDetail += QStringLiteral("pager=%1 ").arg(pager->text());
+        if (auto* count = page->findChild<QLabel*>("gap-result-count"))
+            clearedUiDetail += QStringLiteral("count=%1 ").arg(count->text());
+        if (auto* summary = page->findChild<QLabel*>("gap-statistics-summary"))
+            clearedUiDetail += QStringLiteral("summary=%1 ").arg(summary->text());
+        if (auto* defect = page->findChild<QLineEdit*>("gap-defect"))
+            clearedUiDetail += QStringLiteral("defect='%1'").arg(defect->text());
+    };
+    const bool clearedReset = waitFor([&] {
+        auto* vis = page->findChild<QCheckBox*>("gap-result-visible");
+        auto* pager = page->findChild<QLabel*>("gap-page-label");
+        auto* count = page->findChild<QLabel*>("gap-result-count");
+        auto* summary = page->findChild<QLabel*>("gap-statistics-summary");
+        auto* defect = page->findChild<QLineEdit*>("gap-defect");
+        return vis && !vis->isChecked() && !vis->isEnabled()
+            && pager && pager->text() == QStringLiteral("第 0 / 0 页")
+            && count && count->text() == QStringLiteral("0 个目录对象")
+            && summary && summary->text() == QStringLiteral("尚无统计范围")
+            && defect && defect->text().trimmed().isEmpty();
+    }, 30000);
+    captureClearedUi();
+    check(clearedReset, "cleared-page-reset", clearedUiDetail.trimmed());
     shot(useRoi ? "07-cleared-roi" : "07-cleared-full");
     flush();
     return ok;
@@ -23371,7 +23415,7 @@ void TestWindow::BuildRuntimePages()
                 };
                 page->onStateChanged(page->GetObservedState());
             } else if (pageId == QStringLiteral("artifact") || pageId == QStringLiteral("alignment")
-                || pageId == QStringLiteral("roi")) {
+                || pageId == QStringLiteral("roi") || pageId == QStringLiteral("gap")) {
                 const QPointer<PrototypePage> observedPage(prototype);
                 page->onStateChanged = [observedPage](const QJsonObject&) {
                     if (observedPage) observedPage->Refresh();

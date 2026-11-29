@@ -2779,10 +2779,11 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
         axisDirection[axis][component]=direction?direction->GetElement(component,axis)
             :(axis==component?1.0:0.0);
     const auto pointAt=[&](std::size_t x,std::size_t y,std::size_t z,double* point) {
-        // 与 vtkImageData 相同乘法顺序：direction * (spacing .* index)。
-        const double indexX=spacing[0]*static_cast<double>(x);
-        const double indexY=spacing[1]*static_cast<double>(y);
-        const double indexZ=spacing[2]*static_cast<double>(z);
+        // 与 vtkImageData 相同乘法顺序：direction * (spacing .* index)；index 为绝对索引，
+        // 必须加回 extent 低端（非零 extent 网格平移时与 GetPoint/RoiMaskChunk 语义一致）。
+        const double indexX=spacing[0]*(static_cast<double>(extent[0])+static_cast<double>(x));
+        const double indexY=spacing[1]*(static_cast<double>(extent[2])+static_cast<double>(y));
+        const double indexZ=spacing[2]*(static_cast<double>(extent[4])+static_cast<double>(z));
         for(int component=0;component<3;++component)
             point[component]=originPoint[component]+axisDirection[0][component]*indexX
                 +axisDirection[1][component]*indexY+axisDirection[2][component]*indexZ;
