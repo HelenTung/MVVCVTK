@@ -134,6 +134,20 @@ std::shared_ptr<FeatureOverlay> CreateSelectionOverlay(const HostRenderViewRole 
     return nullptr;
 }
 
+// 显示推进的统一分发：主表面 3D、主表面切片与选区高亮都必须由 OnHostTick 刷新，
+// 否则选区缓存异步读完成时若主表面已就绪，选区快照会一直不被采纳。
+FeatureInternal::SpatialMeshView* GetBindingDisplay(
+    const std::shared_ptr<FeatureOverlay>& overlay)
+{
+    if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay))
+        return &mesh->GetDisplay();
+    if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay))
+        return &slice->GetDisplay();
+    if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay))
+        return &selection->GetDisplay();
+    return nullptr;
+}
+
 SurfaceDeterminationResult BuildResult(
     const std::uint64_t requestId,
     const SurfaceResultStatus status,
@@ -885,10 +899,8 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     if (!needsDisplay) {
         const auto needsView = [](auto& bindings) {
             for (auto& binding : bindings) {
-                FeatureInternal::SpatialMeshView* view = nullptr;
-                if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay)) view = &mesh->GetDisplay();
-                else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay)) view = &slice->GetDisplay();
-                if (view && view->NeedsRefresh()) return true;
+                if (auto* view = GetBindingDisplay(binding.overlay); view && view->NeedsRefresh())
+                    return true;
             }
             return false;
         };
@@ -900,9 +912,7 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     bool changed=false,displayComplete=!m_isDisplayPending,displayFailed=m_isDisplayPending&&!m_displayPrepareError.empty();
     std::uint64_t requested=0,loaded=0;std::string displayMessage=m_displayPrepareError;
     for(auto& binding:m_bindings) {
-        FeatureInternal::SpatialMeshView* view=nullptr;
-        if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))view=&mesh->GetDisplay();
-        else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))view=&slice->GetDisplay();
+        auto* view=GetBindingDisplay(binding.overlay);
         if(!view)continue;
         try {changed=view->Refresh()||changed;}catch(const std::exception& error){displayComplete=false;displayFailed=true;displayMessage=error.what();}
         const auto& progress=view->GetProgress();requested+=progress.requested;loaded+=progress.loaded;
@@ -923,10 +933,8 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     for (const auto& [revision, display] : m_formalDisplays) {
         for (const auto& binding : display.bindings) {
             try {
-                if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))
-                    changed = mesh->GetDisplay().Refresh() || changed;
-                else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))
-                    changed = slice->GetDisplay().Refresh() || changed;
+                if (auto* view = GetBindingDisplay(binding.overlay))
+                    changed = view->Refresh() || changed;
             } catch (...) {
                 // A sibling's display failure must not change the focused result's progress.
             }

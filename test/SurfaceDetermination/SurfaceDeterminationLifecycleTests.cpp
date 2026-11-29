@@ -6,7 +6,10 @@
 #include "SurfaceGenerationStore.h"
 #include "SurfaceOverlayStrategy.h"
 #include "SurfaceSelectionOverlayStrategy.h"
+#include <vtkCamera.h>
 #include <vtkRenderer.h>
+#include <vtkRenderWindow.h>
+#include <vtkSmartPointer.h>
 #include "SurfaceContracts.h"
 #include "SurfaceGeometryStorage.h"
 #include <vtkPolyData.h>
@@ -47,6 +50,9 @@ public:
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override
     {
         if (isAttachRejected || !overlay) return false;
+        // 默认不挂渲染器，保持既有纯逻辑用例；F1 用例注入真实 renderer，
+        // 让 SpatialMeshView 能在纯 OnHostTick 下完成查询与批次读取。
+        if (renderer) overlay->AttachRenderer(renderer);
         overlays.push_back(std::move(overlay));
         return true;
     }
@@ -54,18 +60,23 @@ public:
     void RemoveOverlay(
         std::shared_ptr<FeatureOverlay> overlay) noexcept override
     {
-        overlays.erase(
-            std::remove(overlays.begin(), overlays.end(), overlay),
-            overlays.end());
+        const auto found = std::find(overlays.begin(), overlays.end(), overlay);
+        if (found == overlays.end()) return;
+        if (renderer) (*found)->DetachRenderer(renderer);
+        overlays.erase(found);
     }
 
     void ClearOverlays() noexcept override
     {
+        if (renderer)
+            for (const auto& overlay : overlays)
+                if (overlay) overlay->DetachRenderer(renderer);
         overlays.clear();
     }
 
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     bool isAttachRejected = false;
+    vtkSmartPointer<vtkRenderer> renderer;
 };
 
 class ViewDirectoryStub final : public FeatureViewDirectory {
@@ -2630,6 +2641,27 @@ void TestSelectionHighlightDisplay(Checks& checks)
     const auto roi = CreateSelectionRoi(host);
     checks.Get(roi.has_value(), "selection highlight ROI fixture creates");
     if (!roi) return;
+    // F1：给 3D/切片 stub 注入无窗口渲染器，但不调用 Render/StartEvent；显示只能由
+    // OnHostTick 的 SpatialMeshView::Refresh 推进。相机覆盖 BuildSphere 与 [10,26] ROI。
+    const auto makeRender = [](vtkSmartPointer<vtkRenderWindow>& window,
+                               vtkSmartPointer<vtkRenderer>& render) {
+        window = vtkSmartPointer<vtkRenderWindow>::New();
+        window->SetOffScreenRendering(1);
+        window->SetSize(600, 600);
+        render = vtkSmartPointer<vtkRenderer>::New();
+        window->AddRenderer(render);
+        auto* camera = render->GetActiveCamera();
+        camera->ParallelProjectionOn();
+        camera->SetPosition(16.0, 16.0, 80.0);
+        camera->SetFocalPoint(16.0, 16.0, 16.0);
+        camera->SetParallelScale(40.0);
+    };
+    vtkSmartPointer<vtkRenderWindow> window3d, windowSlice;
+    vtkSmartPointer<vtkRenderer> renderer3d, rendererSlice;
+    makeRender(window3d, renderer3d);
+    makeRender(windowSlice, rendererSlice);
+    host.views->overlay->renderer = renderer3d;
+    host.views->sliceOverlay->renderer = rendererSlice;
     auto feature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
     checks.Get(feature->AttachHost(host.context), "selection highlight fixture attaches");
 
@@ -2712,6 +2744,23 @@ void TestSelectionHighlightDisplay(Checks& checks)
             declared = true;
     checks.Get(declared,
         "scene delta declares the exact selection mesh for the highlight views");
+
+    // F1 回归：切片选区平面移到 z=16（穿过选区片），之后只靠 OnHostTick 推进。
+    // 修复前 OnHostTick 的 needsView/聚焦/兄弟循环跳过选区 overlay，进度永远不会完成。
+    checks.Get(selection3dOverlay && selectionSliceOverlay,
+        "selection highlight overlays are available for the F1 progress fixture");
+    if (selection3dOverlay && selectionSliceOverlay) {
+        FeatureOverlayState sliceState;
+        sliceState.cursor = { 0.0, 0.0, 16.0 };
+        selectionSliceOverlay->SetOverlayState(sliceState);
+        checks.Get(WaitUntil(*feature, [&] {
+            const auto& progress3d = selection3dOverlay->GetDisplay().GetProgress();
+            const auto& progressSlice = selectionSliceOverlay->GetDisplay().GetProgress();
+            return progress3d.isComplete && progress3d.loaded > 0
+                && progressSlice.isComplete && progressSlice.loaded > 0
+                && feature->GetState().isDisplayComplete;
+        }), "selection highlight display completes under OnHostTick without any StartEvent");
+    }
 
     if (selection3dOverlay && selectionSliceOverlay) {
 
