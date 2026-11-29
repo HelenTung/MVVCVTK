@@ -1682,14 +1682,24 @@ void CheckSceneTreeAuxiliaryProjection()
     Require(gapKeepPatch.contains(QStringLiteral("graphRevision")) && gapKeepPatch.size() == 1,
         "gap KeepResult patch stays graphRevision-only");
 
-    auto* partItem = FindTreeItemByRef(tree, synthetic.partResult);
-    Require(partItem && partItem->text(0).startsWith(QStringLiteral("零件分割结果")),
-        "part result-set stays under 分析结果");
-    const auto partActions = partItem->data(0, Qt::UserRole).toJsonObject()["actions"].toArray();
-    Require(partActions.contains(QStringLiteral("ActivateResult"))
-        && partActions.contains(QStringLiteral("KeepResult"))
-        && partActions.contains(QStringLiteral("UnloadResult")),
-        "part result-set keeps its activate/keep/unload contract");
+    // 用户裁决（2026-11-29）：对象树只保留当前零件目录，历史零件分割结果集
+    // （真实提交与目录修订快照）都不再投影，也不再出现“历史分割结果”容器。
+    const std::function<bool(QTreeWidgetItem*)> leaksPartHistory = [&](QTreeWidgetItem* item) {
+        if (!item) return false;
+        const auto node = item->data(0, Qt::UserRole).toJsonObject();
+        if (node["kind"].toString() == QStringLiteral("part-history")
+            || item->text(0).startsWith(QStringLiteral("历史分割结果"))) return true;
+        for (int index = 0; index < item->childCount(); ++index)
+            if (leaksPartHistory(item->child(index))) return true;
+        return false;
+    };
+    bool partHistoryLeaked = false;
+    for (int index = 0; index < tree->topLevelItemCount(); ++index)
+        partHistoryLeaked = partHistoryLeaked || leaksPartHistory(tree->topLevelItem(index));
+    Require(!partHistoryLeaked && FindTreeItemByRef(tree, synthetic.partResult) == nullptr,
+        "historical part result-sets are no longer projected in the object tree");
+    Require(FindTreeItemByTitle(tree, QStringLiteral("分析结果")) == nullptr,
+        "an empty 分析结果 category is recycled after history removal");
     auto* partsAll = FindTreeItemByTitle(tree, QStringLiteral("全部零件 · 2"));
     Require(partsAll && partsAll->data(0, Qt::UserRole).toJsonObject()["kind"].toString()
             == QStringLiteral("part-directory") && partsAll->childCount() == 2,
