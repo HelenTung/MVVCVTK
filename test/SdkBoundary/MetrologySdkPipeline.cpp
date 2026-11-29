@@ -47,19 +47,12 @@ std::string ReadFileSha256(const char *filePath) {
     for (auto byte:digest) output<<std::setw(2)<<static_cast<unsigned>(byte);
     return output.str();
 }
-class InputFeature final : public HostFeature {
-public:
-    std::string_view GetFeatureId() const noexcept override { return "sdk-metrology-input"; }
-    bool AttachHost(const HostFeatureContext &value) override { data = value.data; return bool(data); }
-    bool DetachHost() override { data.reset(); return true; }
-    bool OnHostTick() override { return true; }
-    std::shared_ptr<TrustedDataPort> data;
-};
-std::vector<MeshAttribute> Attributes(vtkFieldData *data) {
-    std::vector<MeshAttribute> output;
+std::vector<HostMeshAttributeData> Attributes(vtkFieldData *data) {
+    std::vector<HostMeshAttributeData> output;
     for (int i=0; i<data->GetNumberOfArrays(); ++i) {
         auto *array = data->GetArray(i); if (!array || !array->GetName()) continue;
-        MeshAttribute attribute; attribute.name = array->GetName(); attribute.componentCount = array->GetNumberOfComponents();
+        HostMeshAttributeData attribute; attribute.name = array->GetName();
+        attribute.componentCount = static_cast<std::size_t>(array->GetNumberOfComponents());
         attribute.values.reserve(static_cast<std::size_t>(array->GetNumberOfValues()));
         for (vtkIdType row=0; row<array->GetNumberOfTuples(); ++row)
             for (int component=0; component<array->GetNumberOfComponents(); ++component)
@@ -81,14 +74,13 @@ void Run(const char *filePath, const char *expectedSha256) {
         Require(count==3, "C3 input must preserve triangle topology.");
         for (int i=0;i<3;++i) triangles.push_back(static_cast<std::uint64_t>(ids[i]));
     }
-    auto mesh = std::make_shared<const SurfaceMeshPayload>(std::move(vertices),std::move(triangles),
-        Attributes(poly->GetPointData()),"RAS",Attributes(poly->GetCellData()));
-    Require(mesh->GetValid(), "Real C3 payload must retain valid layout.");
+    const std::size_t pointCount=static_cast<std::size_t>(poly->GetNumberOfPoints());
+    const std::size_t faceCount=triangles.size()/3;
     auto *pointValidity=poly->GetPointData()->GetArray("measurement.valid");
     auto *faceValidity=poly->GetCellData()->GetArray("measurement.valid");
     Require(pointValidity && faceValidity, "Real C3 point and cell quality must be present.");
-    const auto &faces=mesh->GetTriangleIndices();
-    std::vector<bool> selected(mesh->GetPointValues().size()/3,false), faceUsable(faces.size()/3,false);
+    const auto &faces=triangles;
+    std::vector<bool> selected(pointCount,false), faceUsable(faces.size()/3,false);
     std::vector<std::uint64_t> validFaces;
     for (std::size_t i=0;i<faces.size()/3;++i) {
         bool valid=faceValidity->GetComponent(static_cast<vtkIdType>(i),0)==1;
@@ -103,16 +95,31 @@ void Run(const char *filePath, const char *expectedSha256) {
     auto window=vtkSmartPointer<vtkRenderWindow>::New(); window->SetOffScreenRendering(1);
     HostRenderViewConfig view; view.id="sdk-metrology"; view.role=HostRenderViewRole::Primary3D;
     view.renderWindow=window; view.window.width=64; view.window.height=64;
-    view.isEventLoopEnabled=true; view.inputMode=HostInputMode::HostInjected; config.renderViews.push_back(view);
+    view.inputMode=HostInputMode::HostInjected; config.renderViews.push_back(view);
     VtkAppHostSession session(std::move(config)); Require(session.BuildSession(), "Actual Host session must build.");
     struct StopSession final { VtkAppHostSession &session; ~StopSession() { session.Stop(); } } stop{session};
-    auto inputFeature=std::make_shared<InputFeature>(); AlignmentConfig featureConfig; featureConfig.isOverlayVisible=false;
+    AlignmentConfig featureConfig; featureConfig.isOverlayVisible=false;
     auto feature=std::make_shared<MetrologyAlignmentHostFeature>(featureConfig);
-    Require(session.AttachFeature(inputFeature) && session.AttachFeature(feature), "SDK features must attach to the running HostDriven session.");
-    auto &data=*inputFeature->data; const DataRevisionRef source{data.CreateDataEntityId(),1};
-    DataTransaction transaction; transaction.outputs.push_back({source.entityId,0,DataTypes::surfaceMesh,{},mesh,
-        DataProvenance{"sdk-metrology-control","load-real-c3","1","sha256="+sha256}});
-    Require(data.SetDataCommit(std::move(transaction)).status==DataCommitStatus::Succeeded, "Actual Host must publish the real mesh.");
+    Require(session.AttachFeature(feature), "SDK feature must attach to the running HostDriven session.");
+    HostMeshImportRequest import;
+    import.vertices=std::move(vertices);
+    import.triangles=std::move(triangles);
+    import.pointAttributes=Attributes(poly->GetPointData());
+    import.cellAttributes=Attributes(poly->GetCellData());
+    import.coordinateFrame="RAS";
+    import.datasetId="sdk-metrology-control";
+    import.sourceUri="load-real-c3";
+    import.digest="sha256="+sha256;
+    bool isImported=false;
+    HostResult importResult;
+    const auto importAdmission=session.SendRequest(std::move(import),[&](HostResult result) {
+        importResult=std::move(result); isImported=true;
+    });
+    Require(importAdmission.status==HostAdmissionStatus::Accepted, "SDK mesh import must be admitted.");
+    const auto importWait=session.WaitUntil([&]{return isImported;}, HostWaitParams{std::chrono::minutes(10)});
+    Require(importWait==HostWaitStatus::Completed && importResult.isSucceeded
+        && GetDataRevisionRefValid(importResult.dataRevision), "Actual Host must publish the real mesh.");
+    const DataRevisionRef source=importResult.dataRevision;
     const auto send=[&](AlignmentRequest request) {
         struct Completion final { bool isDone=false; AlignmentResult result; };
         auto complete=std::make_shared<Completion>();
@@ -125,9 +132,12 @@ void Run(const char *filePath, const char *expectedSha256) {
         const auto length=GetEnvironmentVariableA("MVVCVTK_SDK_AUDIT_TIMEOUT_MS",setting.data(),static_cast<DWORD>(setting.size()));
         Require(length<setting.size(),"Caller-selected audit deadline is invalid.");
         const auto timeout=length?std::stoull(setting.data()):0;
-        const auto started=std::chrono::steady_clock::now();
-        while (!complete->isDone && (!timeout || std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count()<double(timeout))) { session.SendUpdates(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-        Require(complete->isDone, "SDK request did not finish within the caller-selected audit deadline.");
+        HostWaitParams wait;
+        wait.timeout=timeout
+            ? std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(timeout))
+            : std::chrono::minutes(10);
+        const auto waitStatus=session.WaitUntil([&]{return complete->isDone;},wait);
+        Require(waitStatus==HostWaitStatus::Completed, "SDK request did not finish within the caller-selected audit deadline.");
         const auto &result=complete->result;
         if (result.status!=AlignmentStatus::FullyDetermined) std::cerr<<result.message<<'\n';
         Require(result.status==AlignmentStatus::FullyDetermined, "SDK business result must complete.");
@@ -160,8 +170,8 @@ void Run(const char *filePath, const char *expectedSha256) {
     Require(report.report->alignments.size()==1 && report.report->alignments[0].residuals->GetRowCount()>0, "SDK report must retain residual rows.");
     std::ostringstream json; const auto written=WriteMetrologyReport(*report.report,json);
     Require(written.status==MetrologyReportWriteStatus::Succeeded && written.bytesWritten==json.str().size(), "SDK report writer must preserve complete output.");
-    Require(session.DetachFeature(*feature) && session.DetachFeature(*inputFeature) && session.Stop(), "SDK features and Host must stop cleanly.");
-    std::cout<<"RealC3SdkPipeline points="<<mesh->GetPointValues().size()/3<<" triangles="<<faces.size()/3
+    Require(session.DetachFeature(*feature) && session.Stop(), "SDK feature and Host must stop cleanly.");
+    std::cout<<"RealC3SdkPipeline points="<<pointCount<<" triangles="<<faceCount
              <<" validTriangles="<<validFaces.size()<<" rms="<<solved.diagnostics.rms<<" evaluatedArea="<<field->forward->statistics.evaluatedArea
              <<" sha256="<<sha256<<'\n';
 }

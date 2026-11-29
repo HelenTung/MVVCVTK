@@ -1,7 +1,11 @@
 // 测试用途：验证计量对齐的生命周期、输入当前性、显示、重入、故障恢复与工作通知。
+#include "../VtkTestDiagnostics.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../TestDataPort.h"
 #include "../../MVVCVTK/features/common/FeatureResultScopes.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "AlignmentData.h"
 #include "AlignmentInspectionData.h"
 #include "AlignmentReport.h"
@@ -26,6 +30,7 @@
 #include <sstream>
 #include <cstring>
 #include <thread>
+#include <future>
 
 namespace AlignmentReceiptAllocations {
 thread_local bool enabled = false;
@@ -86,11 +91,11 @@ class FaultDataPort final : public TestDataPort {
         }
         return TestDataPort::GetDataGraph();
     }
-    DataLifetimeState GetDataLifetime(const DataEntityId& id) const override {
+    DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& id) const override {
         if (isReceiving) ++receiptQueries;
         if (recoveryArmed && recoveryQuery == RecoveryQuery::Lifetime)
             throw std::runtime_error("recovery lifetime failure");
-        return TestDataPort::GetDataLifetime(id);
+        return TestDataPort::GetLifetimeState(id);
     }
     std::optional<DataBinding> GetDataBinding(const DataGraphSnapshot& graph, std::string_view name) const override {
         if (isReceiving) ++receiptQueries;
@@ -135,7 +140,7 @@ class FaultDataPort final : public TestDataPort {
             return {};
         if (!tx.outputs.empty()) attemptedScope = tx.outputs.back().lifetimeScope.value_or(DataEntityId{});
         for (const auto& retirement : tx.retireScopes)
-            if (TestDataPort::GetDataLifetime(retirement.scopeId).status == DataLifetimeStatus::Unknown) ++unknownRetirements;
+            if (TestDataPort::GetLifetimeState(retirement.scopeId).status == DataLifetimeStatus::Unknown) ++unknownRetirements;
         if (throwsBeforeCommit) {
             if (beforeCommitFault) beforeCommitFault();
             recoveryArmed = true;
@@ -224,7 +229,12 @@ class WorkControl : public FeatureHostControl {
     bool AttachInput(HostInputBinding) override { return true; }
     bool DetachInput(std::string_view) override { return true; }
     bool SendOwnerComplete(std::function<void()>) override { return false; }
-    bool SendWorkAvailable() override { ++notifications; return true; }
+    bool SendWorkAvailable() override {
+        ++notifications;
+        if (onWork) onWork();
+        return true;
+    }
+    std::function<void()> onWork;
     std::atomic<int> notifications{0};
 };
 class PoseControl final : public WorkControl,public FeatureModelTransformPort {
@@ -331,8 +341,8 @@ struct Fixture final {
         context.data = data;
         context.views = views;
         context.host = std::move(host);
-        Check(feature->AttachHost(context), "attach data-only feature");
-        Check(!feature->AttachHost(context), "duplicate attach rejected");
+        Check(HostTestSupport::Attach(feature, context), "attach data-only feature");
+        Check(!HostTestSupport::Attach(feature, context), "duplicate attach rejected");
         AlignmentRequest save;
         save.action = AlignmentAction::SaveRecipe;
         save.recipe = recipe;
@@ -351,7 +361,7 @@ struct Fixture final {
     void Drain() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (feature->GetState().isBusy && std::chrono::steady_clock::now() < deadline) {
-            feature->OnHostTick();
+            HostTestSupport::Tick(feature);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (feature->GetState().isBusy) {
@@ -376,8 +386,8 @@ struct Fixture final {
     }
     ~Fixture() {
         Drain();
-        Check(feature->DetachHost(), "detach succeeds");
-        Check(feature->DetachHost(), "detach idempotent");
+        Check(HostTestSupport::Detach(feature), "detach succeeds");
+        Check(HostTestSupport::Detach(feature), "detach idempotent");
     }
 };
 // d0d0660b 引入的旧累计门槛为 1024；首个越界请求和真实存活账本均须覆盖。
@@ -411,7 +421,7 @@ struct ScopeFixture final {
     }
     ScopePublication Publish(const std::string& binding = "scope.active", const std::string& operation = "calculate",
                              std::optional<DataRevisionRef> dependency = {}, bool isHistorical = false,
-                             DataPreparedResource resource = {}) {
+                             DataInternal::PreparedResource resource = {}) {
         ScopePublication publication;
         publication.ref = {data.CreateDataEntityId(), 1};
         auto tx = binding.empty() ? DataTransaction{} : Binding(binding, publication.ref);
@@ -428,7 +438,12 @@ struct ScopeFixture final {
         if (dependency) inputs.push_back({"dependency", *dependency});
         tx.outputs.push_back({publication.ref.entityId, 0, DataTypes::recordTable, std::move(inputs), Payload(),
             DataProvenance{"scope-test", operation, "1", "{}"}});
-        if (resource.lease) tx.outputs.back().preparedResources.push_back(std::move(resource));
+        if (resource.lease) {
+            auto* preparedPort = FeatureInternal::GetPreparedDataViewPort(data);
+            Check(preparedPort && preparedPort->AttachPreparedResource(
+                publication.ref.entityId, std::move(resource)),
+                "scope fixture attaches its prepared render resource");
+        }
         const auto committed = scopes.Commit(data, std::move(tx));
         publication.status = committed.status;
         if (const auto node = data.GetData(data.GetDataGraph(), publication.ref)) publication.scope = node->lifetimeScope;
@@ -463,7 +478,7 @@ void ResultScopeLifecycle() {
             Check(result.status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1,
                   "unbound replacement retains exactly the current owner scope beyond the former limit");
             if (GetDataEntityIdValid(previous))
-                Check(f.data.GetDataLifetime(previous).status == DataLifetimeStatus::Released,
+                Check(FeatureInternal::GetLifetimeState(f.data, previous).status == DataLifetimeStatus::Released,
                       "superseded unbound output releases its actual lifecycle before its ledger entry disappears");
             previous = result.scope;
         }
@@ -480,18 +495,18 @@ void ResultScopeLifecycle() {
     {
         ScopeFixture f;
         const auto first = f.Publish();
-        std::shared_ptr<const DataResourceLease> reader;
+        std::shared_ptr<const DataInternal::DataResourceLease> reader;
         {
             const auto node = f.data.GetData(f.data.GetDataGraph(), first.ref);
-            reader = node->lifetime.lock()->StartResourceUse(first.ref, "scope-reader");
+            reader = DataInternal::RevisionLifetime::Get(node)->StartResourceUse(first.ref, "scope-reader");
         }
         const auto second = f.Publish();
         Check(reader && second.status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "Reader lease blocks retirement without rejecting the replacement publication");
         reader.reset();
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released,
               "ended Reader lease permits retirement and ledger collection on the next commit");
         Check(f.scopes.Clear(f.data), "reader scenario clears");
     }
@@ -500,11 +515,11 @@ void ResultScopeLifecycle() {
         const auto first = f.Publish();
         auto held = f.data.GetData(f.data.GetDataGraph(), first.ref);
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Releasing,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Releasing,
               "retired payload snapshot keeps the producer ledger until actual release");
         held.reset();
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released,
               "ended payload owner releases the pending scope and shrinks the ledger");
         Check(f.scopes.Clear(f.data), "payload owner scenario clears");
     }
@@ -514,11 +529,11 @@ void ResultScopeLifecycle() {
         Check(f.data.SetDataCommit(f.Binding("scope.keep", first.ref)).status == DataCommitStatus::Succeeded,
               "external keep binding publishes");
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "another consumer binding protects the old result after replacement");
         Check(f.data.SetDataCommit(f.Binding("scope.keep", {})).status == DataCommitStatus::Succeeded, "external keep binding clears");
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released,
               "released external keep allows old scope collection");
         Check(f.scopes.Clear(f.data), "external binding scenario clears");
     }
@@ -528,17 +543,17 @@ void ResultScopeLifecycle() {
         const auto dependent = f.Publish("scope.dependent", "dependent", first.ref);
         const auto other = f.Publish("scope.other", "other-dependent", first.ref);
         Check(f.Publish().status == DataCommitStatus::Succeeded
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "live downstream results protect the superseded input scope");
         Check(f.scopes.Commit(f.data, f.Binding("scope.dependent", {})).status == DataCommitStatus::Succeeded
               && f.scopes.GetScopeCount() == 3
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published
-              && f.data.GetDataLifetime(dependent.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published
+              && FeatureInternal::GetLifetimeState(f.data, dependent.scope).status == DataLifetimeStatus::Released,
               "ending one descendant preserves the other descendant and its ancestor");
         Check(f.scopes.Commit(f.data, f.Binding("scope.other", {})).status == DataCommitStatus::Succeeded
               && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released
-              && f.data.GetDataLifetime(other.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released
+              && FeatureInternal::GetLifetimeState(f.data, other.scope).status == DataLifetimeStatus::Released,
               "ending the last descendant permits collection on the next commit");
         Check(f.scopes.Clear(f.data), "dependent scenario clears");
     }
@@ -554,7 +569,7 @@ void ResultScopeLifecycle() {
               "same-scope dependent outputs publish together");
         const auto scope = f.data.GetData(f.data.GetDataGraph(), first)->lifetimeScope;
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, scope).status == DataLifetimeStatus::Released,
               "an internal derived edge does not prevent its complete owner scope retiring");
         Check(f.scopes.Clear(f.data), "internal edge scenario clears");
     }
@@ -567,7 +582,7 @@ void ResultScopeLifecycle() {
         Check(f.data.SetDataCommit(std::move(tx)).status == DataCommitStatus::Succeeded,
               "unscoped external descendant publishes outside the producer ledger");
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "an unscoped readable descendant also protects the old scope");
         const auto before = f.data.GetDataGraph().commitId;
         const auto active = f.data.GetDataBinding(f.data.GetDataGraph(), "scope.active");
@@ -586,7 +601,7 @@ void ResultScopeLifecycle() {
         auto tx = f.Binding("scope.child", {});
         tx.retireScopes.push_back({child.scope, DataLifetimeStatus::Published, {child.ref}, true});
         Check(f.data.SetDataCommit(std::move(tx)).status == DataCommitStatus::Succeeded
-              && f.data.GetDataLifetime(child.scope).status == DataLifetimeStatus::Releasing,
+              && FeatureInternal::GetLifetimeState(f.data, child.scope).status == DataLifetimeStatus::Releasing,
               "retired descendant awaits its held snapshot");
         const auto hasHistoricalEdge = [&] {
             const auto graph = f.data.GetDataGraph();
@@ -597,13 +612,13 @@ void ResultScopeLifecycle() {
               "reverse index retains the edge while the Releasing child is no longer readable");
         f.scopes.Collect(f.data);
         Check(f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released
-              && f.data.GetDataLifetime(child.scope).status == DataLifetimeStatus::Releasing,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released
+              && FeatureInternal::GetLifetimeState(f.data, child.scope).status == DataLifetimeStatus::Releasing,
               "a historical edge to a Releasing descendant does not keep its ancestor Published");
         held.reset();
         f.scopes.Collect(f.data);
         Check(hasHistoricalEdge() && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(child.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, child.scope).status == DataLifetimeStatus::Released,
               "the Released descendant is collected despite the historical reverse edge");
         Check(f.scopes.Clear(f.data), "historical reverse edge scenario clears");
     }
@@ -612,21 +627,21 @@ void ResultScopeLifecycle() {
         auto image = vtkSmartPointer<vtkImageData>::New();
         image->SetDimensions(2, 2, 2);
         image->AllocateScalars(VTK_FLOAT, 1);
-        auto resource = VtkPreparedDataView::BuildResourceUse(image, nullptr);
+        auto resource = DataInternal::VtkPreparedDataView::BuildResourceUse(image, nullptr);
         const auto first = f.Publish("scope.active", "calculate", {}, false, resource);
         Check(resource.lease && first.status == DataCommitStatus::Succeeded
               && f.Publish().status == DataCommitStatus::Succeeded
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Releasing,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Releasing,
               "prepared render resource delays release after successful retirement");
         resource.lease.reset();
         f.scopes.Collect(f.data);
         Check(f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Releasing,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Releasing,
               "the actual prepared VTK object retains its resource lease independently");
         image = nullptr;
         f.scopes.Collect(f.data);
         Check(f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released,
               "ending the prepared resource permits release and ledger collection");
         Check(f.scopes.Clear(f.data), "prepared resource scenario clears");
     }
@@ -639,7 +654,7 @@ void ResultScopeLifecycle() {
         const auto rejectedBefore = f.data.retirementInUseCalls;
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.data.faultReadCalls > 0
               && f.scopes.GetScopeCount() == 3
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "derived query fault preserves the successful publication and protected owner ledger");
         if (fault == FaultDataPort::ReadFault::Omits)
             Check(f.data.retirementInUseCalls > rejectedBefore,
@@ -648,12 +663,12 @@ void ResultScopeLifecycle() {
         const auto queriedBefore = f.data.faultReadCalls;
         f.scopes.Collect(f.data);
         Check(f.data.faultReadCalls > queriedBefore
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "the next collection re-queries the descendant without a cached exception or blocker");
         Check(f.scopes.Commit(f.data, f.Binding("scope.child", {})).status == DataCommitStatus::Succeeded
               && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released
-              && f.data.GetDataLifetime(child.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released
+              && FeatureInternal::GetLifetimeState(f.data, child.scope).status == DataLifetimeStatus::Released,
               "ending the real descendant permits collection after the query fault is removed");
         Check(f.scopes.Clear(f.data), "query fault scenario clears");
     }
@@ -665,7 +680,7 @@ void ResultScopeLifecycle() {
         Check(f.Publish().status == DataCommitStatus::Rejected && f.scopes.GetScopeCount() == 1
               && f.data.GetDataGraph().commitId == before
               && f.data.GetDataBinding(f.data.GetDataGraph(), "scope.active")->target == first.ref
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "rejected publication preserves graph, active binding, and original owner ledger");
         f.data.rejectsCommit = false;
         f.data.throwsBeforeCommit = true;
@@ -676,11 +691,11 @@ void ResultScopeLifecycle() {
               "prepublication allocation failure leaves the old graph and ledger intact");
         f.data.rejectsRetirement = true;
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "cleanup transaction rejection retains retry ownership and does not undo successful publication");
         f.data.rejectsRetirement = false;
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released,
               "cleanup retry collects previously blocked scopes");
         Check(f.scopes.Clear(f.data), "failure scenario clears");
     }
@@ -690,14 +705,14 @@ void ResultScopeLifecycle() {
         const auto historical = f.Publish("scope.active", "calculate", {}, true);
         Check(historical.status == DataCommitStatus::SucceededHistorical && f.scopes.GetScopeCount() == 2
               && f.data.GetDataBinding(f.data.GetDataGraph(), "scope.active")->target == first.ref
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Published,
               "historical publication retains ownership without replacing the active scope or adopting an unapplied binding");
         Check(f.scopes.Commit(f.data, f.Binding("scope.unrelated", {})).status == DataCommitStatus::Succeeded
               && f.scopes.GetScopeCount() == 2
-              && f.data.GetDataLifetime(historical.scope).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, historical.scope).status == DataLifetimeStatus::Published,
               "unrelated binding commit preserves the never-activated historical result");
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(historical.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, historical.scope).status == DataLifetimeStatus::Released,
               "the next current result replaces and collects its historical family member");
         Check(f.scopes.Clear(f.data), "historical scenario clears");
     }
@@ -731,8 +746,8 @@ void ResultScopeLifecycle() {
         // 解除本测试持有的 payload 后，生产者必须能完整退役两次发布。
         Check(f.scopes.Clear(f.data) == false && f.scopes.GetScopeCount() == 1,
               "postcommit scope remains recorded while its actual payload is held");
-        Check(f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released
-              && f.data.GetDataLifetime(publishedScope).status == DataLifetimeStatus::Releasing,
+        Check(FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released
+              && FeatureInternal::GetLifetimeState(f.data, publishedScope).status == DataLifetimeStatus::Releasing,
               "postcommit exception does not lose retirement ownership");
         node.reset();
         Check(f.scopes.Clear(f.data) && f.scopes.GetScopeCount() == 0,
@@ -752,8 +767,8 @@ void ResultScopeLifecycle() {
         f.data.throwsAfterCommit = false;
         f.scopes.Collect(f.data);
         Check(f.scopes.GetScopeCount() == 1
-              && f.data.GetDataLifetime(first.scope).status == DataLifetimeStatus::Released
-              && f.data.GetDataLifetime(latest).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, first.scope).status == DataLifetimeStatus::Released
+              && FeatureInternal::GetLifetimeState(f.data, latest).status == DataLifetimeStatus::Published,
               "three committed exceptions replace the same unbound result family and collect to one scope");
         Check(f.scopes.Clear(f.data), "repeated committed exceptions clear every owned scope");
     }
@@ -774,7 +789,7 @@ void ResultScopeLifecycle() {
         f.data.recoveryQuery = FaultDataPort::RecoveryQuery::None;
         f.data.throwsAfterCommit = false;
         Check(f.scopes.Clear(f.data) && f.scopes.GetScopeCount() == 0
-              && f.data.GetDataLifetime(published).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, published).status == DataLifetimeStatus::Released,
               "retry releases the exact postcommit scope after recovery queries recover");
     }
     {
@@ -792,7 +807,7 @@ void ResultScopeLifecycle() {
         f.data.throwsBeforeCommit = false;
         f.scopes.Collect(f.data);
         Check(f.scopes.GetScopeCount() == 0 && f.scopes.Clear(f.data)
-              && f.data.GetDataLifetime(unpublished).status == DataLifetimeStatus::Unknown
+              && FeatureInternal::GetLifetimeState(f.data, unpublished).status == DataLifetimeStatus::Unknown
               && f.data.unknownRetirements == 0,
               "a positively unpublished candidate is discarded without retiring an unknown lifetime");
     }
@@ -808,8 +823,8 @@ void ResultScopeLifecycle() {
         f.scopes.Collect(f.data);
         Check(f.scopes.GetScopeCount() == 2
               && f.data.GetDataBinding(f.data.GetDataGraph(), "scope.active")->target == current.ref
-              && f.data.GetDataLifetime(current.scope).status == DataLifetimeStatus::Published
-              && f.data.GetDataLifetime(historical).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(f.data, current.scope).status == DataLifetimeStatus::Published
+              && FeatureInternal::GetLifetimeState(f.data, historical).status == DataLifetimeStatus::Published,
               "uncertain historical publication never supersedes the current bound result");
         Check(f.Publish().status == DataCommitStatus::Succeeded && f.scopes.GetScopeCount() == 1,
               "the next confirmed current publication replaces its historical family after recovery");
@@ -842,7 +857,7 @@ void ScopeBindingAndUnscopedRecovery() {
         if(binding&&binding->target)Check(f.scopes.Commit(f.data,f.Binding("scope.recovered",{})).status==DataCommitStatus::Succeeded,
                                        "activation recovery permits a normal unbind after query recovery");
         f.scopes.Collect(f.data);
-        Check(f.scopes.GetScopeCount()==0&&f.data.GetDataLifetime(first.scope).status==DataLifetimeStatus::Released,
+        Check(f.scopes.GetScopeCount()==0&&FeatureInternal::GetLifetimeState(f.data, first.scope).status==DataLifetimeStatus::Released,
               "exceptional first activation then ordinary deactivation collects the owned scope before Clear");
         Check(f.scopes.Clear(f.data),"binding recovery cleanup");
     }
@@ -895,7 +910,7 @@ void ScopeBindingAndUnscopedRecovery() {
         f.scopes.Collect(f.data);
         const bool replaced=mode==Mode::Normal||mode==Mode::Committed;
         Check(f.scopes.GetScopeCount()==(replaced?std::size_t{0}:std::size_t{1})
-              &&f.data.GetDataLifetime(first.scope).status==(replaced?DataLifetimeStatus::Released:DataLifetimeStatus::Published),
+              &&FeatureInternal::GetLifetimeState(f.data, first.scope).status==(replaced?DataLifetimeStatus::Released:DataLifetimeStatus::Published),
               replaced?"non-scoped same-family exceptional publication collects the previous owned result before Clear"
                       :"precommit rejection, history, other family and preexisting revision never falsely supersede an unbound owner");
         Check(f.scopes.Clear(f.data),"ordinary replacement recovery cleanup");
@@ -925,8 +940,8 @@ void ScopeBindingAndUnscopedRecovery() {
         Check(f.feature->SendRequest(deactivate,[&](AlignmentResult value){deactivated=std::move(value);++deactivations;}).status==AlignmentAdmissionStatus::Accepted
               &&deactivations==1&&deactivated.status==AlignmentStatus::FullyDetermined&&!f.feature->GetScopeState(f.input.scope).isCurrent,
               "real Alignment normally deactivates after the recovered first activation");
-        f.feature->OnHostTick();
-        Check(f.data->GetDataLifetime(scope).status==DataLifetimeStatus::Released,
+        HostTestSupport::Tick(f.feature);
+        Check(FeatureInternal::GetLifetimeState(*f.data, scope).status==DataLifetimeStatus::Released,
               "real Alignment releases the previously unbound owned result after exceptional activation and normal deactivation");
     }
 }
@@ -953,7 +968,7 @@ void ScopeAliasOwnership() {
         std::cout << "SCOPE_ALIAS_EMPTY_GRAPH clear=" << cleared << " expected_clear=1 ledger="
                   << f.scopes.GetScopeCount() << " expected_ledger=0" << std::endl;
         Check(cleared && f.scopes.GetScopeCount() == 0
-              && f.data.GetDataLifetime(owned.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, owned.scope).status == DataLifetimeStatus::Released,
               "unavailable graph preserves known ownership evidence for a later successful Clear");
     }
     for (const auto query : {FaultDataPort::RecoveryQuery::None, FaultDataPort::RecoveryQuery::Graph,
@@ -992,7 +1007,7 @@ void ScopeAliasOwnership() {
         if (after && after->target) Check(f.data.SetDataCommit(f.Binding(alias, {})).status == DataCommitStatus::Succeeded,
                                          "external alias owner performs its own unbind");
         f.scopes.Collect(f.data);
-        Check(f.scopes.GetScopeCount() == 1 && f.data.GetDataLifetime(owned.scope).status == DataLifetimeStatus::Published,
+        Check(f.scopes.GetScopeCount() == 1 && FeatureInternal::GetLifetimeState(f.data, owned.scope).status == DataLifetimeStatus::Published,
               "failed alias adoption cannot create activation history for a never-activated owner");
         Check(f.scopes.Clear(f.data), "owner can clear after the real external alias is released");
     }
@@ -1012,7 +1027,7 @@ void ScopeAliasOwnership() {
         Check(f.data.SetDataCommit(f.Binding(alias, {})).status == DataCommitStatus::Succeeded,
               "collect control externally unbinds without producer Clear");
         f.scopes.Collect(f.data);
-        const auto status = f.data.GetDataLifetime(owned.scope).status;
+        const auto status = FeatureInternal::GetLifetimeState(f.data, owned.scope).status;
         std::cout << "SCOPE_ALIAS_COLLECT fault=" << fault << " original_bad_alloc=" << original
                   << " what=[" << message << "] status=" << int(status) << " expected_status=" << int(DataLifetimeStatus::Published)
                   << " ledger=" << f.scopes.GetScopeCount() << " expected_ledger=1" << std::endl;
@@ -1078,7 +1093,7 @@ void ScopeAliasOwnership() {
                 Check(f.data.SetDataCommit(f.Binding(alias, {})).status == DataCommitStatus::Succeeded,
                       "pending alias owner independently unbinds after recovery Collect");
                 f.scopes.Collect(f.data);
-                const auto status = f.data.GetDataLifetime(owned.scope).status;
+                const auto status = FeatureInternal::GetLifetimeState(f.data, owned.scope).status;
                 std::cout << "SCOPE_ALIAS_PENDING_COLLECT query=" << int(query) << " original_bad_alloc=" << original
                           << " what=[" << message << "] graph_fault_hits=" << f.data.recoveryGraphFaults
                           << " binding_fault_hits=" << f.data.recoveryBindingFaults << " status=" << int(status)
@@ -1179,7 +1194,7 @@ void ScopeAliasReceipts() {
                   << " receipt_allocations=" << f.data.receiptAllocations << " receipt_queries=" << f.data.receiptQueries
                   << " owner_thread=" << f.data.receiptOnOwner << std::endl;
         Check(cleared && after && !after->target && f.scopes.GetScopeCount() == 0
-              && f.data.GetDataLifetime(owned.scope).status == DataLifetimeStatus::Released,
+              && FeatureInternal::GetLifetimeState(f.data, owned.scope).status == DataLifetimeStatus::Released,
               "actual receipt preserves automatic cleanup even without notices or after observer exceptions");
         Check(f.scopes.Clear(f.data), "receipt control cleanup");
     }
@@ -1215,7 +1230,7 @@ void ScopeAliasReceipts() {
               "reordered receipt fixture proves one actual successful commit, reversed identity order, and original exception");
         if (multipleOutputs) {
             f.scopes.Collect(f.data);
-            const auto state = f.data.GetDataLifetime(owned.scope).status;
+            const auto state = FeatureInternal::GetLifetimeState(f.data, owned.scope).status;
             std::cout << "SCOPE_RECEIPT_OUTPUT_ORDER old_status=" << int(state)
                       << " expected_status=" << int(DataLifetimeStatus::Released)
                       << " ledger=" << f.scopes.GetScopeCount() << " expected_ledger=1" << std::endl;
@@ -1286,7 +1301,7 @@ void ScopeAliasReceipts() {
             Check(f.data.SetDataCommit(f.Binding(alias, {})).status == DataCommitStatus::Succeeded,
                   "reentrant receipt external owner independently unbinds");
             f.scopes.Collect(f.data);
-            const auto state = f.data.GetDataLifetime(owned.scope).status;
+            const auto state = FeatureInternal::GetLifetimeState(f.data, owned.scope).status;
             std::cout << "SCOPE_RECEIPT_REENTRANT_COLLECT state=" << int(state)
                       << " expected_state=" << int(DataLifetimeStatus::Published)
                       << " ledger=" << f.scopes.GetScopeCount() << " expected_ledger=1" << std::endl;
@@ -1323,7 +1338,7 @@ void OwnerScopedRepeatedAlignment() {
                   "published alignment result retains its temporary-input lifetime");
             if (node) scopes.push_back(node->lifetimeScope);
             if (scopes.size() > 1)
-                Check(f.data->GetDataLifetime(scopes[scopes.size() - 2]).status != DataLifetimeStatus::Published,
+                Check(FeatureInternal::GetLifetimeState(*f.data, scopes[scopes.size() - 2]).status != DataLifetimeStatus::Published,
                       "replaced public alignment result begins retirement before another request");
         } else {
             if (!firstFailure) firstFailure = submission;
@@ -1339,12 +1354,12 @@ void OwnerScopedRepeatedAlignment() {
               << " first_failure=" << firstFailure << '\n';
     Check(succeeded == 1025 && firstFailure == 0,
           "temporary source must not impose an undocumented cumulative request limit");
-    Check(f.feature->DetachHost(), "detach clears scoped alignment publications");
+    Check(HostTestSupport::Detach(f.feature), "detach clears scoped alignment publications");
     for (const auto& scope : scopes)
-        Check(f.data->GetDataLifetime(scope).status == DataLifetimeStatus::Released,
+        Check(FeatureInternal::GetLifetimeState(*f.data, scope).status == DataLifetimeStatus::Released,
               "every replaced public alignment scope releases after detach");
     HostFeatureContext context; context.data = f.data;
-    Check(f.feature->AttachHost(context), "same feature can reattach after scope cleanup");
+    Check(HostTestSupport::Attach(f.feature, context), "same feature can reattach after scope cleanup");
     const auto recovered = f.Solve();
     Check(recovered.status == AlignmentStatus::FullyDetermined && GetDataRevisionRefValid(recovered.result),
           "same input publishes again after explicit detach cleanup");
@@ -1366,7 +1381,7 @@ void DeepSourceGraph() {
 
 void Lifecycle() {
     Fixture f;
-    const auto contract = f.feature->GetDataContract();
+    const auto contract = HostTestSupport::GetDataContract(f.feature);
     Check(contract.inputs.size() == 4 && contract.outputs.size() == 10,
         "feature declares recipe/mesh inputs and all formal output roles");
     const auto result = f.Solve();
@@ -1410,9 +1425,9 @@ void Lifecycle() {
         ++detachedCount;
         Check(r.status == AlignmentStatus::Cancelled, "detach cancellation");
     });
-    Check(!f.feature->DetachHost(), "detach pending worker preserves lifetime");
+    Check(!HostTestSupport::Detach(f.feature), "detach pending worker preserves lifetime");
     f.Drain();
-    Check(detachedCount == 1 && f.feature->DetachHost(), "detach retries after terminal callback");
+    Check(detachedCount == 1 && HostTestSupport::Detach(f.feature), "detach retries after terminal callback");
 }
 void Currentness() {
     Fixture f;
@@ -1505,7 +1520,7 @@ void Reentry() {
     bool rejected = false, detachRejected = false;
     f.data->onCommit = [&] {
         rejected = f.feature->SendRequest(f.Request()).status == AlignmentAdmissionStatus::Busy;
-        detachRejected = !f.feature->DetachHost();
+        detachRejected = !HostTestSupport::Detach(f.feature);
     };
     auto r = f.Solve();
     Check(rejected && detachRejected && r.isActivated,
@@ -1549,7 +1564,7 @@ void ScopeRestoreAndCommitFault() {
     advanceScope.outputs.push_back(
         {f.input.scopeData.entityId, 1, oldScope->type, {}, oldScope->payload, {}});
     f.data->SetDataCommit(std::move(advanceScope));
-    f.feature->OnHostTick();
+    HostTestSupport::Tick(f.feature);
     Check(!f.feature->GetScopeState("part-1").isCurrent &&
               f.feature->GetScopeState("part-2").isCurrent,
           "one stale scope does not invalidate another");
@@ -1609,7 +1624,7 @@ void ScopeRestoreAndCommitFault() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     bool detached = false;
     while (!detached && std::chrono::steady_clock::now() < deadline) {
-        detached = f.feature->DetachHost();
+        detached = HostTestSupport::Detach(f.feature);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Check(detached && completions == 1,
@@ -1627,9 +1642,9 @@ void WorkNotifications() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Check(host->notifications.load() > before && completed == 0 && f.feature->GetState().isBusy,
         "worker wakes owner after result publication without consuming completion");
-    f.feature->OnHostTick();
+    f.Drain();
     Check(completed == 1 && !f.feature->GetState().isBusy,
-        "one notified owner tick consumes the finished task");
+        "owner consumes the notified task once its worker exits");
     const auto binding = f.data->GetDataBinding(f.data->GetDataGraph(), f.input.sourceBinding);
     const auto changesBefore = host->notifications.load();
     DataTransaction change;
@@ -1741,7 +1756,10 @@ void InspectionLifecycle(bool hasSectionMesh=false) {
     display.sceneDisplay->anchorAlignment=alignment.result;display.sceneDisplay->roiMarkerLimit=3;
     const std::string selectedItem=hasSectionMesh ? "section-diameter" : "center-x";
     display.sceneDisplay->parts={{"inspection",alignment.result,hasSectionMesh,false,reportRef,selectedItem}};
-    AlignmentResult shown;Check(f.feature->SendRequest(display,[&](AlignmentResult value){shown=std::move(value);}).status==AlignmentAdmissionStatus::Accepted && shown.isDisplayReady,
+    AlignmentResult shown;
+    const auto displayAdmission = f.feature->SendRequest(display,[&](AlignmentResult value){shown=std::move(value);});
+    f.Drain();
+    Check(displayAdmission.status==AlignmentAdmissionStatus::Accepted && shown.isDisplayReady,
         "inspection scene displays published geometry without fitting again");
     const auto selection=f.feature->GetSceneItem("inspection",selectedItem);
     Check(selection && report && selection->plan==report->plan && selection->report==report->report && selection->inspectionResult==reportRef &&
@@ -1812,6 +1830,61 @@ void InspectionLifecycle(bool hasSectionMesh=false) {
     Check(historical && !historical->isCurrent && report && historical->report==report->report,"historical report retains values with explicit stale state");
     Check(f.feature->SendRequest(request).status==AlignmentAdmissionStatus::InvalidRequest,"inspection refuses stale alignment source");
 }
+void DisplayWorkerExit() {
+    const auto owner = std::this_thread::get_id();
+    std::promise<void> enteredNotification, ownerReturned;
+    auto entered = enteredNotification.get_future();
+    auto returned = ownerReturned.get_future();
+    std::promise<void> releaseNotification;
+    auto release = releaseNotification.get_future().share();
+    auto host = std::make_shared<WorkControl>();
+    auto views = std::make_shared<Views>();
+    Fixture f(views, host, true);
+    const DataRevisionRef nominal{f.data->CreateDataEntityId(), 1};
+    DataTransaction input;
+    input.outputs.push_back({nominal.entityId, 0, DataTypes::surfaceMesh, {}, f.mesh, {}});
+    Check(f.data->SetDataCommit(std::move(input)).status == DataCommitStatus::Succeeded,
+        "display exit fixture publishes a reference surface");
+    f.recipe.nominalData = nominal;
+    AlignmentRequest save;
+    save.action = AlignmentAction::SaveRecipe;
+    save.recipe = f.recipe;
+    Check(f.feature->SendRequest(save, [&](AlignmentResult result) { f.recipeRef = result.recipe; }).status
+        == AlignmentAdmissionStatus::Accepted, "display exit fixture saves the reference recipe");
+    const auto alignment = f.Solve();
+    host->onWork = [&] {
+        if (std::this_thread::get_id() == owner) return;
+        enteredNotification.set_value();
+        release.wait();
+    };
+    AlignmentRequest request;
+    request.action = AlignmentAction::SetSceneDisplay;
+    request.sceneDisplay = AlignmentSceneDisplay{};
+    request.sceneDisplay->anchorAlignment = alignment.result;
+    request.sceneDisplay->parts = {{"part", alignment.result}};
+    std::optional<AlignmentResult> terminal;
+    Check(f.feature->SendRequest(request, [&](AlignmentResult result) { terminal = std::move(result); }).status
+        == AlignmentAdmissionStatus::Accepted, "display exit fixture accepted");
+    const bool notifying = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    Check(notifying, "display worker published its result and entered the host notification");
+    // Bound the failure path too, so a regression in join cannot hang the test.
+    auto watchdog = std::async(std::launch::async, [&] {
+        const bool returnedBeforeRelease = returned.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        releaseNotification.set_value();
+        return returnedBeforeRelease;
+    });
+    const bool ticked = HostTestSupport::Tick(f.feature);
+    const bool retained = f.feature->GetState().isBusy && !terminal;
+    const bool detached = HostTestSupport::Detach(f.feature);
+    const bool stillAttached = f.feature->GetState().isAttached && f.feature->GetState().isBusy && !terminal;
+    ownerReturned.set_value();
+    Check(watchdog.get() && ticked && retained && !detached && stillAttached,
+        "tick and detach return while notification is blocked and retain the task");
+    f.Drain();
+    Check(terminal && terminal->status == AlignmentStatus::Cancelled && HostTestSupport::Detach(f.feature),
+        "native worker exit allows cancellation completion and detach");
+}
+
 void SceneLifecycle() {
     auto views=std::make_shared<Views>();Fixture f(views,{},true);
     const DataRevisionRef nominal{f.data->CreateDataEntityId(),1};DataTransaction tx;
@@ -1822,7 +1895,12 @@ void SceneLifecycle() {
     save();const auto first=f.Solve();for(auto &c:f.recipe.constraints)c.nominalPoint[0]+=5;f.input.scope="part-2";save();const auto second=f.Solve();
     AlignmentRequest request;request.action=AlignmentAction::SetSceneDisplay;request.sceneDisplay=AlignmentSceneDisplay{};
     auto &scene=*request.sceneDisplay;scene.anchorAlignment=first.result;scene.parts={{"first",first.result},{"second",second.result}};
-    AlignmentResult result;const auto show=[&]{return f.feature->SendRequest(request,[&](AlignmentResult value){result=std::move(value);});};
+    AlignmentResult result;
+    const auto show = [&] {
+        const auto admission = f.feature->SendRequest(request,[&](AlignmentResult value){result=std::move(value);});
+        f.Drain();
+        return admission;
+    };
     const auto commit=f.data->GetDataGraph().commitId;Check(show().status==AlignmentAdmissionStatus::Accepted && result.isDisplayReady,"multi-part scene publishes display");
     const auto frozen=f.feature->GetState().sceneDisplay;const auto before=views->overlay->overlays;
     auto displayed=std::dynamic_pointer_cast<AlignmentSceneOverlay>(views->overlay->overlays.back());auto renderer=vtkSmartPointer<vtkRenderer>::New();
@@ -1839,8 +1917,28 @@ void SceneLifecycle() {
     f.recipe.targetFrameId="other-target";save();const auto otherFrame=f.Solve();scene.parts.push_back({"wrong-frame",otherFrame.result});
     Check(show().status==AlignmentAdmissionStatus::InvalidRequest && f.feature->GetState().sceneDisplay==frozen,"scene refuses mixed target frames without replacing current display");scene.parts.pop_back();
     AlignmentSceneDisplayController controller;AlignmentConfig config;
-    Check(controller.Set(*f.data,views.get(),config,scene).isDisplayReady,"scene has no resource admission quota");
-    scene.selectedPart="second";Check(controller.Set(*f.data,views.get(),config,scene).isDisplayReady,"scene replacement reuses source geometry without a byte quota");controller.Clear();
+    const auto prepare = [&] {
+        return AlignmentSceneDisplayController::Prepare(f.data->GetDataGraph(), config, scene,
+            views->GetViews(config.targetViews).size(), controller.GetWorkingBytes(), [] { return false; });
+    };
+    Check(controller.Set(*f.data, views.get(), config, scene, prepare()).isDisplayReady,
+        "scene attaches a prepared render product");
+    scene.selectedPart="second";
+    Check(controller.Set(*f.data, views.get(), config, scene, prepare()).isDisplayReady,
+        "scene replaces its prepared render product");
+    controller.Clear();
+    AlignmentResult cancelledScene;
+    const auto queued = f.feature->SendRequest(request, [&](AlignmentResult r) { cancelledScene = std::move(r); });
+    Check(queued.status == AlignmentAdmissionStatus::Accepted && f.feature->GetState().isBusy
+        && f.feature->GetState().sceneDisplay == frozen, "cold scene admits work before changing the renderer");
+    AlignmentRequest cancelScene;
+    cancelScene.action = AlignmentAction::Cancel;
+    cancelScene.targetRequestId = queued.requestId;
+    Check(f.feature->SendRequest(cancelScene).status == AlignmentAdmissionStatus::Accepted,
+        "scene cancellation targets the admitted prepare request");
+    f.Drain();
+    Check(cancelledScene.status == AlignmentStatus::Cancelled && f.feature->GetState().sceneDisplay == frozen,
+        "cancelled scene preparation preserves the previous overlay");
     views->overlay->onAttach=[&]{AlignmentRequest nested=request;Check(f.feature->SendRequest(nested).status==AlignmentAdmissionStatus::Busy,"scene attach callback cannot reenter feature mutation");};
     Check(show().status==AlignmentAdmissionStatus::Accepted && result.isDisplayReady,"scene selection switches");views->overlay->onAttach={};
     scene.isVisible=false;Check(show().status==AlignmentAdmissionStatus::Accepted && !f.feature->GetState().sceneDisplay,"scene hide removes only its overlay");scene.isVisible=true;
@@ -1848,7 +1946,7 @@ void SceneLifecycle() {
     views->overlay->onAttach=[&]{DataTransaction changed;changed.outputs.push_back({nominal.entityId,1,DataTypes::surfaceMesh,{},f.mesh,{}});
         Check(f.data->SetDataCommit(std::move(changed)).status==DataCommitStatus::Succeeded,"scene dependency changes during attach");};
     scene.selectedPart="first";Check(show().status==AlignmentAdmissionStatus::Accepted && result.status==AlignmentStatus::Stale && !result.isDisplayReady,"scene refuses stale attach result");
-    views->overlay->onAttach={};f.feature->OnHostTick();Check(!f.feature->GetState().isSceneDisplayReady && !f.feature->GetState().sceneDisplay,"stale scene is retired on owner tick");
+    views->overlay->onAttach={};HostTestSupport::Tick(f.feature);Check(!f.feature->GetState().isSceneDisplayReady && !f.feature->GetState().sceneDisplay,"stale scene is retired on owner tick");
 }
 void ModelPoseLifecycle() {
     {
@@ -1868,9 +1966,9 @@ void ModelPoseLifecycle() {
     Check(fault.status==AlignmentAdmissionStatus::Accepted && faultCalls==1,"pre-token exception preserves exactly-once callback ownership");host->throwStart=false;
     const auto admitted=start();Check(admitted.status==AlignmentAdmissionStatus::Accepted && calls==0 && f.feature->GetState().isBusy,
         "model pose remains pending until Host frame acknowledgement");
-    f.feature->OnHostTick();Check(calls==0 && host->state.modelToWorld==alignmentIdentity,"queued pose is not reported as applied");
+    HostTestSupport::Tick(f.feature);Check(calls==0 && host->state.modelToWorld==alignmentIdentity,"queued pose is not reported as applied");
     Check(start().status==AlignmentAdmissionStatus::Busy,"pending pose serializes feature work");
-    host->Frame();f.feature->OnHostTick();
+    host->Frame();HostTestSupport::Tick(f.feature);
     Check(calls==1 && completed.status==AlignmentStatus::FullyDetermined && completed.isModelPoseApplied && archive &&
         host->state.modelToWorld==archive->sourceToTarget && f.feature->GetState().modelPose.isCurrent,"acknowledged absolute pose matches formal result");
     Check(f.feature->GetState().activeResult==active && f.data->GetDataGraph().commitId==graphBefore && &f.mesh->GetPointValues()==vertices,
@@ -1880,23 +1978,23 @@ void ModelPoseLifecycle() {
     Check(!f.feature->GetState().modelPose.isCurrent,"external visual edit invalidates pose-current claim");
     const auto previous=host->state.modelToWorld;
     auto requestId=start().requestId;AlignmentRequest cancel;cancel.action=AlignmentAction::Cancel;cancel.targetRequestId=requestId;
-    host->rejectStopOnce=true;Check(f.feature->SendRequest(cancel).status==AlignmentAdmissionStatus::Accepted,"transient stop rejection still accepts queued cancellation");f.feature->OnHostTick();host->Frame();f.feature->OnHostTick();
+    host->rejectStopOnce=true;Check(f.feature->SendRequest(cancel).status==AlignmentAdmissionStatus::Accepted,"transient stop rejection still accepts queued cancellation");HostTestSupport::Tick(f.feature);host->Frame();HostTestSupport::Tick(f.feature);
     Check(calls==2 && completed.status==AlignmentStatus::Cancelled && host->state.modelToWorld==previous,"transient stop rejection retains ownership until cancellation frame commits");
-    host->rejectCommit=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"commit failure retains accepted completion");host->Frame();f.feature->OnHostTick();host->rejectCommit=false;
+    host->rejectCommit=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"commit failure retains accepted completion");host->Frame();HostTestSupport::Tick(f.feature);host->rejectCommit=false;
     Check(calls==3 && completed.status==AlignmentStatus::InternalError && !completed.isModelPoseApplied,"failed pose commit completes without fabricated application");
-    host->throwAfterQueue=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"exception after queue keeps token and callback");host->Frame();f.feature->OnHostTick();host->throwAfterQueue=false;
+    host->throwAfterQueue=true;Check(start().status==AlignmentAdmissionStatus::Accepted,"exception after queue keeps token and callback");host->Frame();HostTestSupport::Tick(f.feature);host->throwAfterQueue=false;
     Check(calls==4 && completed.status==AlignmentStatus::InternalError && !host->state.editToken,"queued exception cancellation releases pose token");
     Check(start().status==AlignmentAdmissionStatus::Accepted,"stale pose case starts");DataTransaction changed;
     changed.outputs.push_back({f.input.mesh.entityId,1,DataTypes::surfaceMesh,{{"source",f.input.source}},f.mesh,{}});
     Check(f.data->SetDataCommit(std::move(changed)).status==DataCommitStatus::Succeeded,"pose dependency changes before frame");
-    f.feature->OnHostTick();host->Frame();f.feature->OnHostTick();
+    HostTestSupport::Tick(f.feature);host->Frame();HostTestSupport::Tick(f.feature);
     Check(calls==5 && completed.status==AlignmentStatus::Stale && !completed.isModelPoseApplied,"stale candidate cancels before application");
     {
         auto otherHost=std::make_shared<PoseControl>();Fixture other({},otherHost);otherHost->state.dataRevision=other.input.mesh;
         apply.resultRef=other.Solve().result;int detachedCalls=0;
         Check(other.feature->SendRequest(apply,[&](AlignmentResult r){++detachedCalls;Check(r.status==AlignmentStatus::Cancelled,"detach cancels pose");}).status==AlignmentAdmissionStatus::Accepted,"detach pose starts");
-        Check(!other.feature->DetachHost(),"detach waits for pose token retirement");otherHost->Frame();other.feature->OnHostTick();
-        Check(detachedCalls==1 && other.feature->DetachHost(),"pose completion occurs exactly once before detach releases port");
+        Check(!HostTestSupport::Detach(other.feature),"detach waits for pose token retirement");otherHost->Frame();HostTestSupport::Tick(other.feature);
+        Check(detachedCalls==1 && HostTestSupport::Detach(other.feature),"pose completion occurs exactly once before detach releases port");
     }
 }
 void VoxelVolumeLifecycle() {
@@ -2122,6 +2220,7 @@ void AutomaticReferenceLifecycle() {
     const auto show = [&] {
         Check(f.feature->SendRequest(display,[&](AlignmentResult r) { displayed = std::move(r); }).status ==
               AlignmentAdmissionStatus::Accepted,"deviation display request accepted");
+        f.Drain();
     };
     show();
     Check(displayed.isDisplayReady && f.feature->GetState().isDeviationDisplayReady &&
@@ -2161,7 +2260,7 @@ void AutomaticReferenceLifecycle() {
           f.data->GetDataGraph().commitId == displayCommit,"hiding deviation releases overlay without changing detection data");
     display.deviationDisplay->isVisible = true;
     views->overlay->onAttach = [&] {
-        Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Busy && !f.feature->DetachHost(),
+        Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Busy && !HostTestSupport::Detach(f.feature),
               "display attachment blocks reentrant mutation and detach until atomic replacement ends");
     };
     show(); views->overlay->onAttach = {};
@@ -2185,16 +2284,29 @@ void AutomaticReferenceLifecycle() {
     AlignmentConfig limitedConfig;
     auto limitedDisplay = std::make_shared<MetrologyAlignmentHostFeature>(limitedConfig);
     HostFeatureContext limitedContext; limitedContext.data=f.data; limitedContext.views=views;
-    Check(limitedDisplay->AttachHost(limitedContext),"bounded display consumer attaches to existing numerical results");
-    AlignmentResult limitedResult;
-    Check(limitedDisplay->SendRequest(display,[&](AlignmentResult r) { limitedResult=std::move(r); }).status ==
-          AlignmentAdmissionStatus::Accepted && limitedResult.isDisplayReady,"budget admits one set of display arrays");
-    auto replacement = display; replacement.deviationDisplay->range[1]=.2;
-    Check(limitedDisplay->SendRequest(replacement,[&](AlignmentResult r) { limitedResult=std::move(r); }).status ==
-          AlignmentAdmissionStatus::Accepted && limitedResult.status == AlignmentStatus::FullyDetermined &&
-          limitedDisplay->GetState().isDeviationDisplayReady,
-          "display replacement has no byte budget rejection");
-    Check(limitedDisplay->DetachHost() && views->overlay->overlays.size()==2,"bounded consumer removes only its own display");
+    Check(HostTestSupport::Attach(limitedDisplay, limitedContext),"bounded display consumer attaches to existing numerical results");
+    const auto requestLimitedDisplay = [&](const AlignmentRequest& request) {
+        std::optional<AlignmentResult> result;
+        const auto admission = limitedDisplay->SendRequest(request,
+            [&](AlignmentResult value) { result = std::move(value); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (admission.status == AlignmentAdmissionStatus::Accepted && !result &&
+            std::chrono::steady_clock::now() < deadline) {
+            HostTestSupport::Tick(limitedDisplay);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (admission.status == AlignmentAdmissionStatus::Accepted && !result)
+            std::abort();
+        return result;
+    };
+    const auto firstLimited = requestLimitedDisplay(display);
+    Check(firstLimited && firstLimited->isDisplayReady, "budget admits one set of display arrays");
+    auto replacement = display;
+    replacement.deviationDisplay->range[1] = .2;
+    const auto secondLimited = requestLimitedDisplay(replacement);
+    Check(secondLimited && secondLimited->status == AlignmentStatus::FullyDetermined &&
+        limitedDisplay->GetState().isDeviationDisplayReady, "display replacement has no byte budget rejection");
+    Check(HostTestSupport::Detach(limitedDisplay) && views->overlay->overlays.size()==2,"bounded consumer removes only its own display");
     std::thread otherThread([&] {
         Check(f.feature->SendRequest(display).status == AlignmentAdmissionStatus::Unavailable &&
               !f.feature->GetDeviationSample(deviationRef,0),"display and selection reject non-owner calls");
@@ -2230,7 +2342,7 @@ void AutomaticReferenceLifecycle() {
           "measurement revision advances while evaluation is pending");
     views->overlay->onRemove = [&] {
         AlignmentRequest hide = display; hide.deviationDisplay->isVisible = false;
-        Check(f.feature->SendRequest(hide).status == AlignmentAdmissionStatus::Busy && !f.feature->DetachHost(),
+        Check(f.feature->SendRequest(hide).status == AlignmentAdmissionStatus::Busy && !HostTestSupport::Detach(f.feature),
               "stale display removal prevents recursive clear or detach through port callback");
     };
     f.Drain();
@@ -2251,7 +2363,7 @@ void AutomaticReferenceLifecycle() {
 
 }
 } // namespace
-int main(int argc, char** argv) {
+static int Run(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--result-scope-lifecycle") == 0) {
         ResultScopeLifecycle();
         ScopeBindingAndUnscopedRecovery();
@@ -2269,6 +2381,7 @@ int main(int argc, char** argv) {
     run("VoxelVolumeLifecycle", VoxelVolumeLifecycle);
     run("ModelPoseLifecycle", ModelPoseLifecycle);
     run("SceneLifecycle", SceneLifecycle);
+    run("DisplayWorkerExit", DisplayWorkerExit);
     run("SectionInspectionLifecycle", [] { InspectionLifecycle(true); });
     run("AutomaticReferenceLifecycle", AutomaticReferenceLifecycle);
     run("SurfaceReferenceLifecycle", SurfaceReferenceLifecycle);
@@ -2280,4 +2393,9 @@ int main(int argc, char** argv) {
     run("Reentry", Reentry);
     run("ScopeRestoreAndCommitFault", ScopeRestoreAndCommitFault);
     return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

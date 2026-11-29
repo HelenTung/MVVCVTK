@@ -1,5 +1,5 @@
 #pragma once
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Interaction/InputBindings.h"
 #include <functional>
 #include <memory>
@@ -16,6 +16,8 @@ public:
     CropCurveWidget(const CropCurveWidget&)=delete;
     CropCurveWidget& operator=(const CropCurveWidget&)=delete;
     void SetContext(vtkRenderWindowInteractor* interactor,vtkRenderer* renderer);
+    bool PrepareContext(CropCurveWidget& staged, vtkRenderWindowInteractor* interactor, vtkRenderer* renderer) const;
+    void CommitContext(CropCurveWidget& staged) noexcept;
     bool SetGeometry(CropOpItem operation,const CropMatrixDouble16Array& modelToWorld);
     CropOpItem GetGeometry() const;
     bool GetTransformSame(const CropMatrixDouble16Array& matrix) const;

@@ -1,5 +1,9 @@
 // 测试用途：验证 Qt、VTK 和孔隙分析在图形会话中的基础集成。
+#include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
 
@@ -89,7 +93,7 @@ GapHostConfig BuildGapConfig(const GapHostStartParams& start)
 
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     static_assert(
         QT_VERSION == QT_VERSION_CHECK(5, 14, 2),
@@ -245,7 +249,7 @@ int main(int argc, char* argv[])
                 && state.commitId == completedCommit
                 && state.resultSet == completedResultSet
                 && !state.isViewActive
-                && !state.isExitPending && exitCallbackCount == 1) {
+                && !GapInternal::GetHostDiagnostics(*gap).isExitPending && exitCallbackCount == 1) {
                 exitPoll.stop();
                 callbackGrace.start();
             }
@@ -275,11 +279,11 @@ int main(int argc, char* argv[])
             return;
         }
 
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView.viewId = viewId;
-        if (!session->AttachTimer(timer)) {
-            sendExit(false, "AttachTimer");
+        if (!HostInternal::SetSessionTimer(*session, timer)) {
+            sendExit(false, "SetSessionTimer");
             return;
         }
         widget.makeCurrent();
@@ -289,7 +293,7 @@ int main(int argc, char* argv[])
                 && functions->glGetError() != GL_NO_ERROR) {
             }
         }
-        const bool isStarted = session->Start();
+        const bool isStarted = HostInternal::ActivateSession(*session);
         widget.doneCurrent();
         if (!isStarted) {
             sendExit(false, "Start");
@@ -371,7 +375,7 @@ int main(int argc, char* argv[])
                                 return;
                             }
                             const auto exitAdmission = gap->SendRequest(std::move(exit), [&](GapHostResult completed) {
-                                if (std::this_thread::get_id() != ownerThread || gap->GetState().isExitPending)
+                                if (std::this_thread::get_id() != ownerThread || GapInternal::GetHostDiagnostics(*gap).isExitPending)
                                     completed.status = GapResultStatus::Failed;
                                 exitResult = std::move(completed);
                                 ++exitCallbackCount;
@@ -404,4 +408,9 @@ int main(int argc, char* argv[])
         return 1;
     }
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

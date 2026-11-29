@@ -1,3 +1,6 @@
+#include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "ThicknessInputFingerprint.h"
 #include "Host/WallThicknessHostFeature.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "Host/PartSegmentationHostFeature.h"
@@ -6,14 +9,24 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <vtkPropCollection.h>
+#include <vtkActorCollection.h>
+#include <vtkActor.h>
+#include <vtkCellData.h>
+#include <vtkDataArray.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkTimeStamp.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -189,6 +202,7 @@ class Probe final : public HostFeature
 struct DisplayFault final {
     bool isEnabled=false;
     std::vector<std::shared_ptr<FeatureOverlay>> candidates;
+    std::vector<std::shared_ptr<FeatureOverlay>> attached;
 };
 class FaultOverlayPort final : public OverlayService {
 public:
@@ -197,10 +211,13 @@ public:
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override {
         if(m_fault->isEnabled)m_fault->candidates.push_back(overlay);
         const bool attached=m_port->AttachOverlay(overlay);
+        if (attached) m_fault->attached.push_back(overlay);
         return attached && !(m_fault->isEnabled && m_isLast);
     }
     void RemoveOverlay(std::shared_ptr<FeatureOverlay> overlay) noexcept override {
         m_port->RemoveOverlay(overlay);
+        auto& attached=m_fault->attached;
+        attached.erase(std::remove(attached.begin(),attached.end(),overlay),attached.end());
         auto& items=m_fault->candidates;
         items.erase(std::remove(items.begin(),items.end(),overlay),items.end());
     }
@@ -224,19 +241,64 @@ private:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<DisplayFault> m_fault;
 };
+class DisplayWorkerControl final : public FeatureHostControl {
+public:
+    explicit DisplayWorkerControl(std::shared_ptr<FeatureHostControl> host) : m_host(std::move(host)) {}
+    bool AttachInput(HostInputBinding input) override { return m_host->AttachInput(std::move(input)); }
+    bool DetachInput(std::string_view id) override { return m_host->DetachInput(id); }
+    bool SetActiveViews(const std::vector<std::string>& ids) override { return m_host->SetActiveViews(ids); }
+    bool SetViewStatus(const std::vector<std::string>& ids, const std::string& status) override {
+        return m_host->SetViewStatus(ids, status);
+    }
+    bool SendSceneDelta(FeatureSceneDelta delta) override { return m_host->SendSceneDelta(std::move(delta)); }
+    bool SendOwnerComplete(std::function<void()> complete) override {
+        return m_host->SendOwnerComplete(std::move(complete));
+    }
+    std::uint64_t GetAttachmentId() const noexcept override { return m_host->GetAttachmentId(); }
+    std::optional<HostSemanticTarget> GetDisplayTarget(const std::string& view, const std::string& item) const override {
+        return m_host->GetDisplayTarget(view, item);
+    }
+    bool GetSemanticTargetValid(const HostSemanticTarget& target) const override {
+        return m_host->GetSemanticTargetValid(target);
+    }
+    bool SendWorkAvailable() override {
+        if (std::this_thread::get_id() != m_owner && displayWake.valid()) displayWake.wait();
+        return m_host->SendWorkAvailable();
+    }
+    std::shared_future<void> displayWake;
+private:
+    std::shared_ptr<FeatureHostControl> m_host;
+    const std::thread::id m_owner = std::this_thread::get_id();
+};
 class WallMount final : public HostFeature {
 public:
     WallMount(std::shared_ptr<WallThicknessHostFeature> wall,std::shared_ptr<DisplayFault> fault)
         : m_wall(std::move(wall)),m_fault(std::move(fault)) {}
     std::string_view GetFeatureId() const noexcept override {return m_wall->GetFeatureId();}
     FeatureDataContract GetDataContract() const override {return m_wall->GetDataContract();}
-    std::vector<FeatureOperationState> GetOperationStates() const override {return m_wall->GetOperationStates();}
     bool AttachHost(const HostFeatureContext& context) override {
         auto candidate=context;candidate.views=std::make_shared<FaultViews>(context.views,m_fault);
+        control=std::make_shared<DisplayWorkerControl>(context.host);
+        candidate.host=control;
         return m_wall->AttachHost(candidate);
     }
     bool DetachHost() override {return m_wall->DetachHost();}
-    bool OnHostTick() override {return m_wall->OnHostTick();}
+    bool OnHostTick() override {
+        const bool busy = m_wall->GetState().isBusy;
+        vtkTimeStamp before;
+        before.Modified();
+        const auto start = std::chrono::steady_clock::now();
+        const bool ok = m_wall->OnHostTick();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (busy && !m_wall->GetState().isBusy) {
+            publicationStart = before.GetMTime();
+            publicationTime = elapsed;
+        }
+        return ok;
+    }
+    std::shared_ptr<DisplayWorkerControl> control;
+    vtkMTimeType publicationStart = 0;
+    std::chrono::steady_clock::duration publicationTime{};
 private:
     std::shared_ptr<WallThicknessHostFeature> m_wall;
     std::shared_ptr<DisplayFault> m_fault;
@@ -257,7 +319,6 @@ void TestSession(Acceptance c, bool useRoi = false)
         view.id = "thickness-" + std::to_string(i);
         view.role = roles[i];
         view.inputMode = HostInputMode::HostInjected;
-        view.isEventLoopEnabled = i == 0;
         view.window.width = 256;
         view.window.height = 256;
         view.window.viewInit.viewMode = modes[i];
@@ -286,7 +347,6 @@ void TestSession(Acceptance c, bool useRoi = false)
     Require(session.AttachFeature(probe) && session.AttachFeature(part) &&
                 session.AttachFeature(surface) && session.AttachFeature(wallMount),
             "Attach public features failed.");
-    Require(!session.Start(), "HostDriven must reject the native event-loop entry.");
     const auto wait = [&](const auto &ready)
     {
         const auto start = std::chrono::steady_clock::now();
@@ -299,7 +359,7 @@ void TestSession(Acceptance c, bool useRoi = false)
         }
         while (!ready() && std::chrono::steady_clock::now() < deadline)
         {
-            session.SendUpdates();
+            HostInternal::UpdateFrame(session);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         Require(ready(), "Public entry completion deadline exceeded.");
@@ -352,7 +412,8 @@ void TestSession(Acceptance c, bool useRoi = false)
         const DataRevisionRef precise{probe->context.data->CreateDataEntityId(), 1};
         DataTransaction geometryTransaction;
         geometryTransaction.outputs = {{precise.entityId, 0, DataTypes::imageGrid3D,
-            {{"source-volume", sourceRevision}}, loadedRaw->CreateGeometrySnapshot(geometry),
+            {{"source-volume", sourceRevision}},
+            DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*loadedRaw, geometry),
             DataProvenance{"acceptance-input", "provided-geometry", "1", "exact supplied LPS geometry; unchanged scalar bytes"}}};
         Require(probe->context.data->SetDataCommit(std::move(geometryTransaction)).status == DataCommitStatus::Succeeded,
                 "Exact field geometry publication failed.");
@@ -447,6 +508,47 @@ void TestSession(Acceptance c, bool useRoi = false)
         display.targetViews.viewIds.push_back("thickness-" + std::to_string(i));
     std::get<ThicknessStartRequest>(request).display = display;
     std::optional<ThicknessResult> completed;
+    // 仅测试观测：真实 Wall 输入指纹（默认关闭，MVVCVTK_WALL_INPUT_FINGERPRINT=<prefix>）。
+    WallInputFingerprint::Options observationOptions;
+    if (WallInputFingerprint::Enabled())
+    {
+        observationOptions = WallInputFingerprint::LoadOptions();
+        // 新一轮尝试前先失效旧完成标记，避免本轮失败后旧产物冒充新成功。
+        // ENOENT 视为无旧产物；删除失败或仍残留（只读/占用）必须立即中止。
+        for (const char *suffix : { ".input.json", ".result.json", ".meta.json",
+                 ".nodes.bin", ".samples.bin", ".candidate-indices.bin" })
+        {
+            for (const std::string &path : { observationOptions.outputPrefix + suffix,
+                     observationOptions.outputPrefix + suffix + ".tmp" })
+            {
+                std::string cleanupError;
+                Require(WallInputFingerprint::RemoveStaleArtifact(path, cleanupError),
+                        ("WALL observer stale cleanup failed: " + cleanupError).c_str());
+            }
+        }
+        std::string fingerprint, json, error;
+        const auto &start = std::get<ThicknessStartRequest>(request);
+        const bool ok = WallInputFingerprint::BuildInputFingerprint(
+            probe->context.data->GetDataGraph(), start.input, start.params, start.evaluation,
+            fingerprint, json, error);
+        // 失败即整体失败（不发布半成品），由测试框架以非零退出。
+        Require(ok, ("WALL observer input fingerprint failed: " + error).c_str());
+        {
+            const std::string inputPath = observationOptions.outputPrefix + ".input.json";
+            const std::string tempPath = inputPath + ".tmp";
+            std::ofstream file(tempPath, std::ios::trunc);
+            Require(bool(file), "WALL observer cannot open input fingerprint output.");
+            file << json;
+            file.flush();
+            Require(bool(file), "WALL observer input fingerprint write failed.");
+            file.close();
+            Require(bool(file), "WALL observer input fingerprint close failed.");
+            std::remove(inputPath.c_str()); // 发布步骤：允许覆盖既有产物，非原子替换
+            Require(std::rename(tempPath.c_str(), inputPath.c_str()) == 0,
+                    "WALL observer input fingerprint rename failed.");
+        }
+        std::cout << "WALL_FINGERPRINT input=" << fingerprint << '\n';
+    }
     Require(wall->SendRequest(request, [&](auto r) { completed = std::move(r); }).status ==
                 ThicknessAdmissionStatus::Accepted,
             "Wall request rejected.");
@@ -464,6 +566,63 @@ void TestSession(Acceptance c, bool useRoi = false)
     }
     Require(result && completed->status == ThicknessStatus::Succeeded && completed->isActivated,
             "Wall public analysis failed.");
+    // 仅测试观测：在旧 query 断言之前导出完整 nodes/samples 与 r3 固定 16 点。
+    if (WallInputFingerprint::Enabled() && result)
+    {
+        const auto &start = std::get<ThicknessStartRequest>(request);
+        const auto sourceData = probe->context.data->GetDataGraph().view->GetData(start.input.source);
+        const auto sourcePayload = sourceData
+            ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(sourceData->payload) : nullptr;
+        Require(bool(sourcePayload), "WALL observer source geometry missing.");
+        WallInputFingerprint::Observation observation;
+        std::string error;
+        // 期望值只取公开查询结果；节点厚度仅作诊断参考。
+        const WallInputFingerprint::QueryFn query =
+            [wall, resultRevision = result->result](const ThicknessPoint &point) {
+                return wall->GetThicknessValue(resultRevision, point);
+            };
+        const bool ok = WallInputFingerprint::ExportResultObservation(
+            query, *result, sourcePayload->GetGeometry(), observationOptions,
+            observation, error);
+        Require(ok, ("WALL observer result export failed: " + error).c_str());
+        {
+            const std::string resultPath = observationOptions.outputPrefix + ".result.json";
+            const std::string tempPath = resultPath + ".tmp";
+            std::ofstream file(tempPath, std::ios::trunc);
+            Require(bool(file), "WALL observer cannot open result output.");
+            file << observation.json;
+            file.flush();
+            Require(bool(file), "WALL observer result write failed.");
+            file.close();
+            Require(bool(file), "WALL observer result close failed.");
+            std::remove(resultPath.c_str()); // 发布步骤：允许覆盖既有产物，非原子替换
+            Require(std::rename(tempPath.c_str(), resultPath.c_str()) == 0,
+                    "WALL observer result rename failed.");
+        }
+        // caseSeed 只作标注，不进入任何内容 hash。
+        if (!observationOptions.caseSeed.empty())
+        {
+            const std::string metaPath = observationOptions.outputPrefix + ".meta.json";
+            const std::string tempPath = metaPath + ".tmp";
+            std::ofstream file(tempPath, std::ios::trunc);
+            Require(bool(file), "WALL observer cannot open meta output.");
+            file << "{\"caseSeed\":\"" << WallInputFingerprint::JsonEscape(observationOptions.caseSeed)
+                 << "\",\"status\":\"" << observation.status << "\"}\n";
+            file.flush();
+            Require(bool(file), "WALL observer meta write failed.");
+            file.close();
+            Require(bool(file), "WALL observer meta close failed.");
+            std::remove(metaPath.c_str()); // 发布步骤：允许覆盖既有产物，非原子替换
+            Require(std::rename(tempPath.c_str(), metaPath.c_str()) == 0,
+                    "WALL observer meta rename failed.");
+        }
+        std::cout << "WALL_FINGERPRINT result=" << observation.status
+                  << " nodes=" << observation.nodeCount
+                  << " samples=" << observation.sampleCount
+                  << " candidates=" << observation.candidateCount
+                  << " calibration=" << observation.samples.size()
+                  << " coreError=\"" << observation.coreError << "\"\n";
+    }
     if(useRoi) {
         const auto ref=std::get<ThicknessStartRequest>(request).params.evaluationRoi;
         Require(result->archive.params.evaluationRoi==ref,"Result lost its exact ROI revision.");
@@ -515,7 +674,30 @@ void TestSession(Acceptance c, bool useRoi = false)
     }
     Require(result->statistics.coverage >= c.minCoverage, "Reference minimum coverage failed.");
     Require(completed->isDisplayReady, "Wall four-view display failed.");
-    session.SendUpdates();
+    const auto mainView = probe->context.views->GetInputView({display.targetViews.viewIds.front()});
+    Require(mainView && mainView->renderer, "Primary wall renderer is available.");
+    const auto displayMesh = [&]() -> vtkPolyData* {
+        auto* actors = mainView->renderer->GetActors();
+        actors->InitTraversal();
+        while (auto* actor = actors->GetNextActor()) {
+            auto* mapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* mesh = mapper ? mapper->GetInput() : nullptr;
+            auto* scalars = mesh ? mesh->GetCellData()->GetScalars() : nullptr;
+            if (scalars && scalars->GetName() && std::strcmp(scalars->GetName(), "thickness.display") == 0)
+                return mesh;
+        }
+        return nullptr;
+    };
+    auto* initialMesh = displayMesh();
+    Require(initialMesh && initialMesh->GetPoints() &&
+                initialMesh->GetPoints()->GetMTime() < wallMount->publicationStart,
+            "The first displayed points were finalized before the publishing host tick.");
+    Require(c.isReal || wallMount->publicationTime < std::chrono::seconds(1),
+            "Publishing the prepared synthetic display exceeded one second.");
+    std::cout << "Wall publication tick ms="
+              << std::chrono::duration<double, std::milli>(wallMount->publicationTime).count() << '\n';
+    const auto* initialPoints = initialMesh->GetPoints();
+    HostInternal::UpdateFrame(session);
     ThicknessRequest selected;
     selected = ThicknessSampleRequest{};
     std::get<ThicknessSampleRequest>(selected).resultRevision = completed->result;
@@ -534,9 +716,9 @@ void TestSession(Acceptance c, bool useRoi = false)
     Require((session.SendRequest(std::move(cursor), [&](HostResult hostResultOk) { const bool ok = hostResultOk.isSucceeded; positioned = ok; }).status == HostAdmissionStatus::Accepted),
             "Cursor request rejected.");
     wait([&] { return positioned; });
-    session.SendUpdates();
-    Require(session.SendRender({display.targetViews.viewIds, 0.001}).status ==
-                HostRenderStatus::Rendered,
+    HostInternal::UpdateFrame(session);
+    Require(HostInternal::RenderFrame(session, {display.targetViews.viewIds, 0.001}).status ==
+                HostInternal::RenderStatus::Rendered,
             "Actual OpenGL render failed.");
     const auto before = wall->GetResult(completed->result)->samples;
     const auto nodesBefore = wall->GetResult(completed->result)->nodes;
@@ -553,9 +735,16 @@ void TestSession(Acceptance c, bool useRoi = false)
     for(std::size_t i=0;i<oldProps.size();++i)
         oldProps[i]=probe->context.views->GetInputView({display.targetViews.viewIds[i]})->renderer->GetViewProps()->GetNumberOfItems();
     const auto graphCommit=probe->context.data->GetDataGraph().commitId;
+    const auto submitDisplay = [&](const ThicknessRequest& request) {
+        std::optional<ThicknessResult> settled;
+        const auto admission = wall->SendRequest(request, [&](const ThicknessResult& result) { settled = result; });
+        Require(admission.status == ThicknessAdmissionStatus::Accepted, "Display request was not admitted.");
+        wait([&] { return settled.has_value(); });
+        return settled->status;
+    };
     std::get<ThicknessDisplayRequest>(color).display.targetViews.viewIds.erase(std::get<ThicknessDisplayRequest>(color).display.targetViews.viewIds.begin());
     displayFault->isEnabled=true;
-    Require(wall->SendRequest(color).status != ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(color) == ThicknessStatus::DisplayFailed
         && displayFault->candidates.empty(),"Partially attached wall candidate was not fully removed.");
     for(std::size_t i=0;i<oldProps.size();++i)
         Require(probe->context.views->GetInputView({display.targetViews.viewIds[i]})->renderer->GetViewProps()->GetNumberOfItems()==oldProps[i],
@@ -564,8 +753,10 @@ void TestSession(Acceptance c, bool useRoi = false)
         && wall->GetResult(completed->result)->samples==before,"Failed display changed published numerical data.");
     displayFault->isEnabled=false;
     std::get<ThicknessDisplayRequest>(color).display.targetViews=display.targetViews;
-    Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted,
+    Require(submitDisplay(color) == ThicknessStatus::Succeeded,
             "Tolerance display rejected.");
+    Require(displayMesh() && displayMesh()->GetPoints() == initialPoints,
+            "Changing the palette and range keeps the published point buffer.");
     Require(wall->GetState().displayRange==std::optional<std::array<double,2>>({*result->statistics.minimum,*result->statistics.maximum}),
             "Tolerance classification must retain the measured result range.");
     Require(wall->GetResult(completed->result)->samples == before &&
@@ -573,7 +764,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             "Display changes numerical buffer.");
     auto& numericAxis=std::get<ThicknessDisplayRequest>(color).display;numericAxis.rangeMode=ThicknessRangeMode::Manual;
     numericAxis.range={*result->statistics.minimum-.01,*result->statistics.maximum+.01};
-    Require(wall->SendRequest(color).status==ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(color)==ThicknessStatus::Succeeded
         &&wall->GetState().displayRange==std::optional<std::array<double,2>>(numericAxis.range),
         "A manual numerical axis must not truncate the tolerance mapping domain.");
     for (const auto mode : {ThicknessColorMode::Constant, ThicknessColorMode::Gradient,
@@ -581,7 +772,7 @@ void TestSession(Acceptance c, bool useRoi = false)
         std::get<ThicknessDisplayRequest>(color).display.mode = ThicknessDisplayMode::Continuous;
         std::get<ThicknessDisplayRequest>(color).display.rangeMode = ThicknessRangeMode::Result;
         std::get<ThicknessDisplayRequest>(color).display.colorBand.mode = mode;
-        Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted,
+        Require(submitDisplay(color) == ThicknessStatus::Succeeded,
             "Color mode switch rejected.");
         const auto range = wall->GetState().displayRange;
         Require(range && (*range)[0] == *result->statistics.minimum
@@ -592,7 +783,7 @@ void TestSession(Acceptance c, bool useRoi = false)
             "Color mode changed formal data or measurement identity.");
     }
     std::get<ThicknessDisplayRequest>(color).display.rangeMode = ThicknessRangeMode::Histogram;
-    Require(wall->SendRequest(color).status == ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(color) == ThicknessStatus::Succeeded
         && wall->GetState().displayRange == std::optional<std::array<double,2>>(c.evaluation.histogramRange),
         "Histogram legend range does not follow the current evaluation.");
     const auto previousRange = wall->GetState().displayRange;
@@ -613,22 +804,61 @@ void TestSession(Acceptance c, bool useRoi = false)
     const auto b=evaluated->result;auto bDisplay=*wall->GetResult(b)->appliedDisplay;
     bDisplay.rangeMode=ThicknessRangeMode::Manual;bDisplay.range={0,c.params.maxDistance};
     bDisplay.colorBand.belowColor={1,0,0};bDisplay.colorBand.aboveColor={0,1,1};
-    Require(wall->SendRequest(ThicknessDisplayRequest{bDisplay,b}).status==ThicknessAdmissionStatus::Accepted,"Result B color edit rejected.");
+    Require(submitDisplay(ThicknessDisplayRequest{bDisplay,b}) == ThicknessStatus::Succeeded,
+        "Result B color edit rejected.");
     Require(wall->SendRequest(ThicknessDisplayRequest{*aDisplay,a}).status==ThicknessAdmissionStatus::InvalidRequest
         && wall->GetState().result==b && wall->GetState().appliedDisplay->colorBand.aboveColor==bDisplay.colorBand.aboveColor,"Draft A must not overwrite newly active B.");
-    ThicknessResult activation;const auto activateA=wall->SendRequest(ThicknessActivationRequest{a,{}},[&](auto r){activation=r;});
+    std::optional<ThicknessResult> activation;
+    const auto activateA=wall->SendRequest(ThicknessActivationRequest{a,{}},[&](auto r){activation=r;});
+    Require(activateA.status == ThicknessAdmissionStatus::Accepted, "Activation A was not admitted.");
+    wait([&] { return activation.has_value(); });
     if(activateA.status!=ThicknessAdmissionStatus::Accepted || !wall->GetState().appliedDisplay
         || wall->GetState().appliedDisplay->colorBand.belowColor!=aDisplay->colorBand.belowColor)
-        std::cerr<<"activation A admission="<<int(activateA.status)<<" resultExists="<<bool(wall->GetResult(a))<<" status="<<int(activation.status)<<" ready="<<activation.isDisplayReady<<'\n';
+        std::cerr<<"activation A admission="<<int(activateA.status)<<" resultExists="<<bool(wall->GetResult(a))<<" status="<<int(activation->status)<<" ready="<<activation->isDisplayReady<<'\n';
     Require(activateA.status==ThicknessAdmissionStatus::Accepted
         && wall->GetState().appliedDisplay->colorBand.belowColor==aDisplay->colorBand.belowColor
         && wall->GetState().appliedDisplay->colorBand.aboveColor==aDisplay->colorBand.aboveColor
         && wall->GetState().appliedDisplay->rangeMode==aDisplay->rangeMode,"A to B to A must restore the complete color ramp and range intent.");
-    Require(wall->SendRequest(ThicknessActivationRequest{b,{}}).status==ThicknessAdmissionStatus::Accepted
+    Require(submitDisplay(ThicknessActivationRequest{b,{}}) == ThicknessStatus::Succeeded
         && wall->GetState().appliedDisplay->colorBand.aboveColor==bDisplay.colorBand.aboveColor,"B retains its own unbounded tail color.");
+    DataTransaction retainB;
+    retainB.bindings.push_back({"color-regression.keep-b",0,true,{},b});
+    Require(probe->context.data->SetDataCommit(std::move(retainB)).status==DataCommitStatus::Succeeded,
+        "Keep historical B for cancelled activation.");
+    Require(submitDisplay(ThicknessActivationRequest{a,{}}) == ThicknessStatus::Succeeded
+        && !displayFault->attached.empty(), "Displayed A is required for cancellation.");
+    auto freshDisplay = display;
+    freshDisplay.mode = ThicknessDisplayMode::Continuous;
+    freshDisplay.rangeMode = ThicknessRangeMode::Manual;
+    freshDisplay.range = {0, 2 * c.params.maxDistance};
+    freshDisplay.colorBand.mode = ThicknessColorMode::Constant;
+    std::optional<ThicknessResult> cancelledDisplay;
+    const auto activateB = wall->SendRequest(ThicknessActivationRequest{b,freshDisplay},
+        [&](auto result) { cancelledDisplay = std::move(result); });
+    Require(activateB.status == ThicknessAdmissionStatus::Accepted && !cancelledDisplay,
+        "Activation B must start an asynchronous display build.");
+    Require(displayFault->attached.empty() && !displayMesh(), "Activation B must immediately remove A's overlays.");
+    std::promise<void> releaseDisplayWorker;
+    wallMount->control->displayWake = releaseDisplayWorker.get_future().share();
+    const bool ticked = wall->OnHostTick(); // Start the worker while preventing owner publication.
+    const auto cancelB = wall->SendRequest(ThicknessCancelRequest{activateB.requestId});
+    releaseDisplayWorker.set_value();
+    Require(ticked && cancelB.status == ThicknessAdmissionStatus::Accepted,
+        "Cancel must target B's in-flight display.");
+    wait([&] { return cancelledDisplay.has_value(); });
+    wallMount->control->displayWake = {};
+    const auto activeBinding = probe->context.data->GetDataBinding(
+        probe->context.data->GetDataGraph(), "wall-thickness.active");
+    const auto active = wall->GetState();
+    Require(cancelledDisplay->status == ThicknessStatus::Cancelled && activeBinding &&
+        activeBinding->target == b && active.result == b && !active.isDisplayReady &&
+        displayFault->attached.empty() && !displayMesh(),
+        "Cancelling B must preserve its result binding with no A overlays.");
     const auto retained=probe->context.data->GetDataBinding(probe->context.data->GetDataGraph(),"color-regression.keep-a");
+    const auto retainedB=probe->context.data->GetDataBinding(probe->context.data->GetDataGraph(),"color-regression.keep-b");
     DataTransaction release;release.bindings.push_back({"color-regression.keep-a",retained->revision,true,retained->target,{}});
-    Require(probe->context.data->SetDataCommit(std::move(release)).status==DataCommitStatus::Succeeded,"Release test-owned A retention.");
+    release.bindings.push_back({"color-regression.keep-b",retainedB->revision,true,retainedB->target,{}});
+    Require(probe->context.data->SetDataCommit(std::move(release)).status==DataCommitStatus::Succeeded,"Release test-owned historical result bindings.");
     Require(session.DetachFeature(*wallMount) && session.DetachFeature(*surface) &&
                 session.DetachFeature(*part) && session.DetachFeature(*probe),
             "Public feature detach failed.");
@@ -637,7 +867,7 @@ void TestSession(Acceptance c, bool useRoi = false)
               << " public Host/Part/Surface/Wall/4-view/cursor pipeline passed.\n";
 }
 } // namespace
-int main(int argc, char **argv)
+static int Run(int argc, char **argv)
 {
     try
     {
@@ -661,4 +891,9 @@ int main(int argc, char **argv)
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;
     }
+}
+
+int main(int argc, char **argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

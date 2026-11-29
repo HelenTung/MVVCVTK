@@ -430,8 +430,13 @@ struct PartHistoryEdit final {
     bool isRedo = false;
 };
 
+// 删除一个正式零件：其体素归背景，目录重建后该零件消失；候选→确认流程与其它编辑一致。
+struct PartRemoveEdit final {
+    PartBindingRef target;
+};
+
 using PartEditOperation = std::variant<PartBrushEdit, PartFillEdit,
-    PartIslandEdit, PartGrowEdit, PartSplitEdit, PartMergeEdit, PartHistoryEdit>;
+    PartIslandEdit, PartGrowEdit, PartSplitEdit, PartMergeEdit, PartHistoryEdit, PartRemoveEdit>;
 
 struct PartEditRequest final {
     DataRevisionRef expectedLabelMap;

@@ -6,13 +6,14 @@
 // 说明: 管理 vtkImplicitPlaneWidget2，把 VTK 平面事件翻译为裁切模块状态回调。
 // =====================================================================
 
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Interaction/InputBindings.h"
 
 #include <array>
 #include <functional>
 #include <memory>
 
+class vtkRenderer;
 class vtkRenderWindowInteractor;
 
 // 只管理平面 widget 生命周期、平面参数与交互事件，不关心裁切算法与结果投递。
@@ -33,7 +34,10 @@ public:
     CropPlaneWidget& operator=(CropPlaneWidget&&) noexcept;
 
     // 绑定非拥有的 interactor；调用方须保证它在 widget 启用期间有效。
-    void SetInteractor(vtkRenderWindowInteractor* interactor);
+    // Keep the new binding disabled on failure and allow a retry once its renderer exists.
+    bool SetInteractor(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer);
+    bool PrepareContext(CropPlaneWidget& staged, vtkRenderWindowInteractor* interactor, vtkRenderer* renderer) const;
+    void CommitContext(CropPlaneWidget& staged) noexcept;
 
     // 设置参考 world AABB；合法输入会把当前平面 origin 重置为 bounds 中心，启用时以其合法性作为门槛。
     void SetReferenceWorldBounds(const std::array<double, 6>& worldBounds);

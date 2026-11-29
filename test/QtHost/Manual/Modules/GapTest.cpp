@@ -4,11 +4,29 @@
 #include "Support/ParameterEditor.h"
 #include "Support/RoiSelection.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include <QPointer>
+#include <QMap>
 #include <limits>
 #include <cmath>
 namespace Manual {
 namespace {
+QString GetGapAdmissionText(GapAdmissionStatus status)
+{
+    switch (status) {
+    case GapAdmissionStatus::Accepted: return QStringLiteral("孔隙请求已接纳。");
+    case GapAdmissionStatus::InvalidRequest:
+        return QStringLiteral("孔隙请求参数无效：检测阈值与当前孔隙结果不一致或输入/ROI 不可用；"
+                              "请重新运行孔隙检测后再统计。");
+    case GapAdmissionStatus::Busy:
+        return QStringLiteral("孔隙分析或显示读取仍在进行，请稍后重试。");
+    case GapAdmissionStatus::Stopping:
+        return QStringLiteral("孔隙分析正在退出，请稍后重试。");
+    case GapAdmissionStatus::Unavailable:
+        return QStringLiteral("孔隙功能当前不可用，请重新准备输入后重试。");
+    }
+    return QStringLiteral("孔隙请求未被接纳。");
+}
 QJsonObject GetStatistics(const GapStatistics& value)
 {
     return {{"objectVoxels", QString::number(value.objectVoxelCount)}, {"voidVoxels", QString::number(value.voidVoxelCount)},
@@ -22,17 +40,22 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
 {
     auto* panel = new ModulePanel(context, "Gap", parent);
     auto runParameters=std::make_shared<QJsonObject>();
+    // 每轮分析一个批次壳；只记录当前会话内各结果集的默认名，逐对象仍走缺陷表。
+    auto batchNames=std::make_shared<QMap<QString,QString>>();
+    auto batchCounters=std::make_shared<QMap<QString,int>>();
     auto listRange=std::make_shared<std::optional<std::array<double,2>>>();
     auto listedReader=std::make_shared<std::shared_ptr<const GapResultReader>>();
-    panel->SetNotice("切换结果叠加显示可隐藏或显示分析结果；退出分析需等待当前处理结束。正式孔隙统计、列表和分布排除边界不确定对象；其可见片段保留在叠加显示和报告中，并标明边界状态。");
     for(const auto& action:QStringList{"Start","Evaluate"})panel->AttachAction(action, GetJson(R"({"isoMode":"DataRangeRatio","dataRangeRatio":0.5,"absoluteIsoValue":null,"backgroundMean":null,"materialMean":null,"filter":false,"minVolumeMM3":0,"parentResult":"","evaluationRoi":"","detectionRoi":"","roiPolicy":"WholeIfIntersects"})"),
-        [panel, feature,runParameters,action](auto id, const auto& params) {
+        [panel, feature,runParameters,action,batchNames,batchCounters](auto id, const auto& params) {
             const auto input = panel->GetSession()->GetImageDescriptor();
             if (!input) throw std::invalid_argument("请先选择体数据输入");
+            const auto range = panel->GetGapScalarRange(*input);
+            if (!range) throw std::invalid_argument("孔隙分析的输入没有可用灰度范围");
+            const auto [low, high] = *range;
             GapHostStartParams start;
             start.targetViews = GetAllViews();
             start.surface.isoMode = GetEnum<GapIsoMode>(params, "isoMode", {{"AbsoluteValue", GapIsoMode::AbsoluteValue}, {"DataRangeRatio", GapIsoMode::DataRangeRatio}});
-            start.surface.absoluteIsoValue = GetInputNumber(params, "absoluteIsoValue", GetScalarMidpoint(*input));
+            start.surface.absoluteIsoValue = GetInputNumber(params, "absoluteIsoValue", low + 0.5 * (high - low));
             start.surface.dataRangeRatio = GetNumber(params, "dataRangeRatio");
             start.surface.backgroundMean = static_cast<float>(GetInputNumber(params, "backgroundMean", input->scalarRange[0]));
             start.surface.materialMean = static_cast<float>(GetInputNumber(params, "materialMean", input->scalarRange[1]));
@@ -45,9 +68,17 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             start.roiPolicy=GetEnum<GapRoiPolicy>(params,"roiPolicy",{{"InsideOnly",GapRoiPolicy::InsideOnly},{"WholeIfIntersects",GapRoiPolicy::WholeIfIntersects}});
             GapHostRequest request; request.action = action=="Evaluate"?GapHostAction::Evaluate:GapHostAction::Start; request.start = start;
             const QPointer<ModulePanel> owner(panel);
-            const auto accepted = (feature->SendRequest(std::move(request), [owner, id, requestedSurface,runParameters,params](GapHostResult result) {
+            const auto admission = feature->SendRequest(std::move(request), [owner, feature, id, requestedSurface,runParameters,params,batchNames,batchCounters](GapHostResult result) {
                 if (!owner) return;
                 if(result.status==GapResultStatus::Succeeded || result.status==GapResultStatus::SucceededWithDisplayFailure)*runParameters=params;
+                // 每个新结果集一个批次名；同一来源按运行顺序递增。
+                if(result.status==GapResultStatus::Succeeded || result.status==GapResultStatus::SucceededWithDisplayFailure){
+                    const auto resultRef=GetRefText(result.resultSet);
+                    if(!resultRef.isEmpty() && !batchNames->contains(resultRef)){
+                        const auto source=GetRefText(result.sourceRevision);
+                        (*batchNames)[resultRef]="孔隙分析结果"+QString::number(++(*batchCounters)[source]);
+                    }
+                }
                 auto summary = GetStatistics(result.statistics);
                 summary["isoMode"] = requestedSurface.isoMode == GapIsoMode::AbsoluteValue ? "AbsoluteValue" : "DataRangeRatio";
                 if (requestedSurface.isoMode == GapIsoMode::AbsoluteValue) summary["absoluteIsoValue"] = requestedSurface.absoluteIsoValue;
@@ -58,14 +89,29 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
                 summary["voidTable"] = GetRefText(result.voidTable);
                 summary["resultSet"] = GetRefText(result.resultSet);
                 summary["commitId"] = QString::number(result.commitId);
+                // 取消终态由内部诊断单独标记：公开结果枚举仍是兼容的 Failed，
+                // 但记录必须显示 Cancelled，不能与真正的分析失败混为一谈。
+                const bool isCancelledTerminal = result.status == GapResultStatus::Failed
+                    && GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal;
                 const auto status = result.status == GapResultStatus::Succeeded ? "Succeeded"
                     : result.status == GapResultStatus::SucceededWithDisplayFailure ? "SucceededWithDisplayFailure"
-                    : result.status == GapResultStatus::SourceChanged ? "SourceChanged" : "Failed";
+                    : result.status == GapResultStatus::SourceChanged ? "SourceChanged"
+                    : isCancelledTerminal ? "Cancelled" : "Failed";
                 owner->SetComplete(id, status, summary);
-            }).status == GapAdmissionStatus::Accepted);
-            panel->SetAdmission(id, accepted);
+            });
+            const auto state = feature->GetState();
+            panel->SetAdmission(id, admission.status == GapAdmissionStatus::Accepted,
+                {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)},
+                 {"message", GetGapAdmissionText(admission.status)},
+                 {"analysisState", static_cast<int>(state.analysisState)},
+                 {"isDisplayComplete", state.isDisplayComplete},
+                 {"hasDisplayFailure", state.hasDisplayFailure},
+                 {"displayMessage", QString::fromStdString(state.displayMessage)},
+                 {"resultSet", GetRefText(state.resultSet)}});
         }, TestPolicy::Compute, true);
-    panel->AttachAction("SetDisplay", GetJson(R"({"result":"current","isReversed":false,"hasLegend":true,"legendPosition":[0.025,0.20],"opacity":1,"palette":"Rainbow","rangeMode":"Result","range":[0,1],
+    // 默认色标停靠位置与壁厚页水平错开一个槽位（壁厚 0.025,0.20 → 孔隙 0.275,0.20）；
+    // 布局校验要求 y ∈ [0.1,0.8]，0.08 会被整条 SetDisplay 拒绝。
+    panel->AttachAction("SetDisplay", GetJson(R"({"result":"current","isReversed":false,"hasLegend":true,"legendPosition":[0.275,0.20],"opacity":1,"palette":"Rainbow","rangeMode":"Result","range":[0,1],
         "constantColor":null,"lowColor":null,"highColor":null,"belowColor":null,"aboveColor":null,
         "segments":[],"displayStyle":"Constant","opacityRange":[0.15,1]})"),
         [panel, feature](auto id, const auto& p) {
@@ -107,7 +153,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         for(auto i=colors.begin();i!=colors.end();++i)p[i.key()]=i.value();
         p["rangeMode"]=d.rangeMode==GapRangeMode::Result ? "Result":"SelectedInterval";p["range"]=GetValues(d.range);
         const char* styles[]{"Constant","Inclined","InverseInclined"};p["displayStyle"]=styles[static_cast<unsigned>(d.style)];
-        p["hasLegend"]=d.hasLegend;p["opacity"]=d.opacity;p["opacityRange"]=GetValues(d.opacityRange);p["legendPosition"]=GetValues(d.legendPosition);p["result"]=GetRefText(ref);return p;
+        p["hasLegend"]=d.hasLegend;p["isVisible"]=true;p["opacity"]=d.opacity;p["opacityRange"]=GetValues(d.opacityRange);p["legendPosition"]=GetValues(d.legendPosition);p["result"]=GetRefText(ref);return p;
     };
     panel->getColorPosition=[feature](const QString& id) {
         const auto d=feature->GetState().display;const auto i=d.legendPositions.find(id.toStdString());const auto p=i==d.legendPositions.end() ? d.legendPosition:i->second;return QPointF(p[0],p[1]);
@@ -137,9 +183,11 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
                 {{"requestId", QString::number(admission.requestId)}, {"admission", static_cast<int>(admission.status)}});
         }, exit ? TestPolicy::Stop : TestPolicy::View);
     panel->onStop = [panel] { panel->SendAction("Exit", {}); };
-    panel->AttachAction("Defects",{{"pageOffset","0"}},[panel,feature,listRange,listedReader](auto id,const auto& p) {
+    panel->AttachAction("Defects",{{"pageOffset","0"},{"result",""}},[panel,feature,listRange,listedReader](auto id,const auto& p) {
         const auto state=feature->GetState();auto* widget=panel->GetStatisticsWidget();const auto offset=GetId(p["pageOffset"]);
-        const auto ref=offset?GetRef(widget->property("defectResult").toString()):state.resultSet;
+        // 原型结果目录选择：显式 result 可读取会话内任意正式结果集；空值保持当前结果语义。
+        const auto requestedResult=GetText(p,"result");
+        const auto ref=!requestedResult.isEmpty()?GetRef(requestedResult):(offset?GetRef(widget->property("defectResult").toString()):state.resultSet);
         const auto reader=*listedReader&&(*listedReader)->GetMetadata().result==ref?*listedReader:feature->GetResultReader(ref);
         if(!reader)throw std::invalid_argument("所选正式孔隙结果不可读，请显式刷新目录首页");
         *listedReader=reader;const auto source=reader->GetMetadata().source;
@@ -257,17 +305,18 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         panel->GetStatisticsWidget()->SetInteractionModes({"筛选缺陷列表"});
         return true;
     };
-    panel->onObserve = [panel, feature,runParameters,listRange] {
+    panel->onObserve = [panel, feature,runParameters,listRange,batchNames] {
         const auto state = feature->GetState();
+        const auto diagnostics = GapInternal::GetHostDiagnostics(*feature);
         auto summary = GetStatistics(state.statistics);
         summary["analysisState"] = static_cast<int>(state.analysisState);
-        summary["isExitPending"] = state.isExitPending;
+        summary["isExitPending"] = diagnostics.isExitPending;
         summary["isViewActive"] = state.isViewActive;
         summary["isOverlayVisible"] = state.isOverlayVisible;
         summary["isDisplayComplete"]=state.isDisplayComplete;summary["hasDisplayFailure"]=state.hasDisplayFailure;
-        summary["displayRequestedBatches"]=QString::number(state.displayRequestedBatches);summary["displayLoadedBatches"]=QString::number(state.displayLoadedBatches);
+        summary["displayRequestedBatches"]=QString::number(diagnostics.displayRequestedBatches);summary["displayLoadedBatches"]=QString::number(diagnostics.displayLoadedBatches);
         summary["displayMessage"]=QString::fromStdString(state.displayMessage);
-        summary["hasDisplayGeometry"]=state.displayLoadedBatches>0;
+        summary["hasDisplayGeometry"]=diagnostics.displayLoadedBatches>0;
         summary["selectionResult"]=GetRefText(state.selectionResult);
         summary["selectedObject"]=state.selectedObject?QJsonValue(QString::number(*state.selectedObject)):QJsonValue();
         summary["isSelectionIsolated"]=state.isSelectionIsolated;summary["isObjectPickingEnabled"]=state.isObjectPickingEnabled;
@@ -276,6 +325,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         summary["palette"] = static_cast<int>(state.display.mode);
         summary["source"] = GetRefText(state.sourceRevision);
         summary["resultSet"] = GetRefText(state.resultSet);
+        summary["gapBatchName"] = batchNames->value(summary["resultSet"].toString(), "孔隙分析结果");
         summary["voidTable"] = GetRefText(state.voidTable);
         summary["isListFiltered"]=listRange->has_value();
         summary["hasNextDefectPage"]=panel->GetStatisticsWidget()->property("defectNext").toJsonValue().toString().toULongLong()<panel->GetStatisticsWidget()->property("defectTotal").toJsonValue().toString().toULongLong();
@@ -284,11 +334,14 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         const auto input = panel->GetSession()->GetImageDescriptor();
         if (input) {
             auto* form = panel->GetParameterEditor("Start");
-            form->GetField("absoluteIsoValue")->SetDefaultValue(GetScalarMidpoint(*input));
+            if (const auto range = panel->GetGapScalarRange(*input)) {
+                const auto [low, high] = *range;
+                form->GetField("absoluteIsoValue")->SetDefaultValue(low + 0.5 * (high - low));
+            }
             form->GetField("backgroundMean")->SetDefaultValue(input->scalarRange[0]);
             form->GetField("materialMean")->SetDefaultValue(input->scalarRange[1]);
         }
-        summary["isBusy"] = state.analysisState == GapAnalysisState::Running || state.isExitPending;
+        summary["isBusy"] = state.analysisState == GapAnalysisState::Running || diagnostics.isExitPending;
         summary["hasResult"] = GetDataRevisionRefValid(state.resultSet);
         summary["isCurrent"] = input && input->dataRevision == state.sourceRevision && state.analysisState == GapAnalysisState::Succeeded;
         panel->SetState(summary);

@@ -1,12 +1,15 @@
 #include <future>
+#include "Data/Internal/DataLifetimeAccess.h"
 #include <thread>
 #include "DataManager.h"
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLoadState.h"
 #include "Data/Internal/DataResourceUse.h"
 #include "Data/Internal/ReadBudget.h"
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "Data/VtkDataBridge.h"
 #include "Platform/Path.h"
 #include "Data/Internal/AtomicFileOutput.h"
@@ -35,11 +38,13 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 #include <vtkTransform.h>
 #include <vtkImageReslice.h>
 #include <vtkImageChangeInformation.h>
@@ -74,6 +79,42 @@ void CopyFlippedRow(unsigned char* target, const unsigned char* source, int widt
             std::memcpy(target + static_cast<std::size_t>(width-1-x)*pixelBytes,
                 source + static_cast<std::size_t>(x)*pixelBytes,pixelBytes);
     }
+}
+// IEEE binary16 -> binary32 的精确映射（含 NaN 载荷、Inf、非规格数与 ±0）；
+// 65536 项查表在首次使用时构建，线程安全。仅用于 float16 源文件加载。
+float HalfBitsToFloat(std::uint16_t h)
+{
+    const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1fu;
+    std::uint32_t mant = h & 0x03ffu;
+    std::uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; --e; }
+            mant &= 0x03ffu;
+            out = sign | (std::uint32_t(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float value = 0;
+    std::memcpy(&value, &out, sizeof value);
+    return value;
+}
+const float* GetHalfToFloatTable()
+{
+    static const std::vector<float> table = [] {
+        std::vector<float> values(65536);
+        for (std::size_t i = 0; i < values.size(); ++i)
+            values[i] = HalfBitsToFloat(static_cast<std::uint16_t>(i));
+        return values;
+    }();
+    return table.data();
 }
 }
 
@@ -658,9 +699,12 @@ public:
 
     std::shared_ptr<DataGraphStore> m_graph;
     std::shared_ptr<VtkDataBridge> m_vtk;
+    // B4 (D-03b): owner-thread pending prepared resources keyed by output
+    // entity; consumed by the next successful commit of that entity.
+    std::map<DataEntityId, std::vector<DataInternal::PreparedResource>> preparedResources;
     mutable std::mutex m_loadMutex;
     DataLoadStageSnapshot m_loadStage;
-    DataLoadState m_loadState;
+    DataInternal::LoadState m_loadState;
 
     bool SetRasScalars(
         const float* src,
@@ -725,6 +769,106 @@ public:
         }
 
         return !stopToken.GetIsStopped();
+    }
+
+    // uint16 源：与 float32 路径相同的 LPS→RAS（整片反向）与分块，值原样转 float32。
+    bool SetRasScalarsU16(
+        const std::uint16_t* src,
+        float* dst,
+        const int dims[3],
+        size_t availableCount,
+        const TaskStopToken& stopToken) const
+    {
+        const auto voxelCount = GetVoxelCount(dims);
+        if (!voxelCount) {
+            return false;
+        }
+        const size_t nx = static_cast<size_t>(dims[0]);
+        const size_t ny = static_cast<size_t>(dims[1]);
+        const size_t nz = static_cast<size_t>(dims[2]);
+        const size_t sliceSize = nx * ny;
+        const size_t totalCount = *voxelCount;
+
+        if (!dst || totalCount == 0 || availableCount > totalCount
+            || stopToken.GetIsStopped()) {
+            return false;
+        }
+        if (!src || availableCount == 0) {
+            std::fill(dst, dst + totalCount, 0.0f);
+            return !stopToken.GetIsStopped();
+        }
+        if (availableCount != totalCount) {
+            return false;
+        }
+        const auto convert = [&](std::size_t first, std::size_t last) {
+            for (auto z = first; z < last; ++z) {
+                if (stopToken.GetIsStopped()) return false;
+                const auto* begin = src + z * sliceSize;
+                auto* out = dst + z * sliceSize;
+                for (std::size_t i = 0; i < sliceSize; ++i)
+                    out[i] = static_cast<float>(begin[sliceSize - 1 - i]);
+            }
+            return !stopToken.GetIsStopped();
+        };
+        const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+            : std::min({nz, std::size_t{4},
+                static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+        std::vector<std::future<bool>> work;
+        for (std::size_t i = 1; i < workers; ++i)
+            work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+        bool isSucceeded = convert(0, nz / workers);
+        for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+        return isSucceeded;
+    }
+
+    // float16 源：逐体素查表转 float32；翻转与分块同 uint16/float32 路径。
+    bool SetRasScalarsF16(
+        const std::uint16_t* src,
+        float* dst,
+        const int dims[3],
+        size_t availableCount,
+        const TaskStopToken& stopToken) const
+    {
+        const auto voxelCount = GetVoxelCount(dims);
+        if (!voxelCount) {
+            return false;
+        }
+        const size_t nx = static_cast<size_t>(dims[0]);
+        const size_t ny = static_cast<size_t>(dims[1]);
+        const size_t nz = static_cast<size_t>(dims[2]);
+        const size_t sliceSize = nx * ny;
+        const size_t totalCount = *voxelCount;
+        if (!dst || totalCount == 0 || availableCount > totalCount
+            || stopToken.GetIsStopped()) {
+            return false;
+        }
+        if (!src || availableCount == 0) {
+            std::fill(dst, dst + totalCount, 0.0f);
+            return !stopToken.GetIsStopped();
+        }
+        if (availableCount != totalCount) {
+            return false;
+        }
+        const float* const table = GetHalfToFloatTable();
+        const auto convert = [&](std::size_t first, std::size_t last) {
+            for (auto z = first; z < last; ++z) {
+                if (stopToken.GetIsStopped()) return false;
+                const auto* begin = src + z * sliceSize;
+                auto* out = dst + z * sliceSize;
+                for (std::size_t i = 0; i < sliceSize; ++i)
+                    out[i] = table[begin[sliceSize - 1 - i]];
+            }
+            return !stopToken.GetIsStopped();
+        };
+        const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+            : std::min({nz, std::size_t{4},
+                static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+        std::vector<std::future<bool>> work;
+        for (std::size_t i = 1; i < workers; ++i)
+            work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+        bool isSucceeded = convert(0, nz / workers);
+        for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+        return isSucceeded;
     }
 
     std::string GetOrientName(Orientation value) const
@@ -813,9 +957,78 @@ RoiOperationResult BaseDataManager::SetRoiOperation(const RoiOperationRequest& r
 {
     return RoiService(*m_impl->m_graph).SetOperation(request);
 }
-RoiOperationResult BaseDataManager::SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate)
+
+namespace {
+// Opaque payload of one prepared ROI operation. The type stays private to this
+// translation unit; the candidate factory only transports it as
+// shared_ptr<const void>. Commit copies it so a candidate is not one-shot.
+struct PreparedRoiOperation final : RoiPreparedPayload {
+    RoiOperationResult result;
+    std::string signature;
+};
+} // namespace
+
+FeatureInternal::RoiPrepareResult BaseDataManager::PrepareRoiOperation(
+    const DataGraphSnapshot& graph, const RoiOperationRequest& request) const
 {
-    return RoiService(*m_impl->m_graph).SetOperationCommit(request,std::move(candidate));
+    FeatureInternal::RoiPrepareResult prepared;
+    try {
+        auto result = RoiService::GetOperation(graph, request);
+        prepared.error = result.error;
+        prepared.message = result.message;
+        prepared.prepared = result; // Phase 1 projection for the caller's UI state
+        if (result.error != RoiError::None) return prepared;
+        auto payload = std::make_shared<PreparedRoiOperation>();
+        payload->result = std::move(result);
+        payload->signature = FeatureInternal::ComputeRoiPreparedSignature(
+            request, payload->result);
+        prepared.candidate =
+            RoiPreparedCandidateFactory::Create(std::move(payload));
+        if (!prepared.candidate) {
+            prepared.error = RoiError::Unavailable;
+            prepared.message = "ROI candidate allocation failed.";
+            prepared.prepared = {};
+            prepared.prepared.error = prepared.error;
+        }
+    }
+    catch (const std::bad_alloc&) {
+        prepared.error = RoiError::TooLarge;
+        prepared.message = "ROI preparation allocation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    catch (...) {
+        prepared.error = RoiError::InvalidRequest;
+        prepared.message = "ROI preparation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    return prepared;
+}
+
+RoiOperationResult BaseDataManager::CommitRoiOperation(
+    const RoiOperationRequest& request,
+    const std::shared_ptr<const RoiPreparedCandidate>& candidate)
+{
+    RoiOperationResult result;
+    if (!candidate) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI commit requires a prepared candidate.";
+        return result;
+    }
+    const auto payload = std::dynamic_pointer_cast<const PreparedRoiOperation>(
+        RoiPreparedCandidateFactory::GetPayload(*candidate));
+    if (!payload) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI candidate does not belong to this data layer.";
+        return result;
+    }
+    // The mandatory private signature is verified by the Service inside its
+    // existing controlled error conversion; no duplicate outer hash.
+    auto prepared = payload->result;
+    ApplyPreparedMetadata(prepared, request);
+    return RoiService(*m_impl->m_graph).SetOperationCommit(
+        request, std::move(prepared), payload->signature);
 }
 
 
@@ -901,14 +1114,20 @@ VtkSurfaceMeshSnapshot BaseDataManager::GetSurfaceMesh(
     return m_impl->m_vtk->GetSurfaceMesh(GetData(graph, ref));
 }
 
-DataLifetimeState BaseDataManager::GetDataLifetime(const DataEntityId& scopeId) const
+DataInternal::DataLifetimeState BaseDataManager::GetLifetimeState(const DataEntityId& scopeId) const
 {
-    return m_impl->m_graph->GetDataLifetime(scopeId);
+    return m_impl->m_graph->GetLifetimeState(scopeId);
 }
 
-DataLifetimeState BaseDataManager::SetDataRelease(const DataEntityId& scopeId)
+DataReleaseResult BaseDataManager::ReleaseData(const DataEntityId& scopeId)
 {
-    return m_impl->m_graph->SetDataRelease(scopeId);
+    return m_impl->m_graph->ReleaseData(scopeId);
+}
+
+std::weak_ptr<DataInternal::DataLifetimeAccess> BaseDataManager::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    return m_impl->m_graph->GetLifetimeAccess(scopeId);
 }
 
 std::unique_ptr<DataChangeBatch> BaseDataManager::StartDataChanges()
@@ -926,10 +1145,24 @@ bool BaseDataManager::SetDataType(DataTypeDescriptor descriptor)
     return m_impl->m_graph->SetDataType(std::move(descriptor));
 }
 
-std::shared_ptr<const VtkPreparedDataView> BaseDataManager::SetPreparedDataView(
-    const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared)
+std::shared_ptr<const DataInternal::VtkPreparedDataView> BaseDataManager::SetPreparedDataView(
+    const DataRevisionRef& ref,
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared)
 {
-    return m_impl->m_vtk->SetPreparedDataView(ref, std::move(prepared));
+    auto view = m_impl->m_vtk->SetPreparedDataView(ref, std::move(prepared));
+    if (view && GetDataEntityIdValid(ref.entityId))
+        m_impl->preparedResources[ref.entityId].push_back(view->resourceUse);
+    return view;
+}
+
+bool BaseDataManager::AttachPreparedResource(const DataEntityId& outputEntity,
+    DataInternal::PreparedResource resource)
+{
+    if (!GetDataEntityIdValid(outputEntity) || !resource.lease || resource.owner.empty()
+        || (resource.kind != DataInternal::DataResourceKind::Reader
+            && resource.kind != DataInternal::DataResourceKind::RenderObject)) return false;
+    m_impl->preparedResources[outputEntity].push_back(std::move(resource));
+    return true;
 }
 
 DataCommitResult BaseDataManager::SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt)
@@ -938,7 +1171,22 @@ DataCommitResult BaseDataManager::SetDataCommit(DataTransaction transaction, Dat
         ? +[](void* context, const DataCommitResult& committed) noexcept {
             static_cast<DataCommitReceipt*>(context)->SetDataCommitted(committed);
         } : nullptr;
-    return m_impl->m_graph->SetDataCommit(std::move(transaction), receipt, receiveCommitted);
+    std::map<DataEntityId, DataInternal::TransactionResources> prepared;
+    std::vector<DataEntityId> outputs;
+    outputs.reserve(transaction.outputs.size());
+    for (const auto& output : transaction.outputs) {
+        outputs.push_back(output.entityId);
+        const auto found = m_impl->preparedResources.find(output.entityId);
+        if (found == m_impl->preparedResources.end()) continue;
+        prepared[output.entityId].preparedResources = found->second;
+    }
+    const auto result = m_impl->m_graph->SetDataCommit(
+        std::move(transaction), receipt, receiveCommitted, &prepared);
+    if (result.status == DataCommitStatus::Succeeded
+        || result.status == DataCommitStatus::SucceededHistorical) {
+        for (const auto& entity : outputs) m_impl->preparedResources.erase(entity);
+    }
+    return result;
 }
 
 DataObserverId BaseDataManager::AttachDataChange(
@@ -1025,7 +1273,7 @@ bool BaseDataManager::SetSpacing(const std::array<double, 3>& spacing)
 
     auto geometry = payload->GetGeometry();
     geometry.spacing = spacing;
-    auto nextPayload = payload->CreateGeometrySnapshot(std::move(geometry));
+    auto nextPayload = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*payload, std::move(geometry));
     if (!nextPayload || !nextPayload->GetValid()) return false;
     const DataRevisionRef nextRef{
         current->data->self.entityId,
@@ -1244,17 +1492,24 @@ DataLoadStageSnapshot BaseDataManager::GetLoadStage() const
     return m_impl->m_loadStage;
 }
 
-DataLoadState BaseDataManager::GetLoadState() const
+DataInternal::LoadState BaseDataManager::GetLoadState() const
 {
-    DataLoadState state;
-    { std::lock_guard<std::mutex> lock(m_impl->m_loadMutex); state = m_impl->m_loadState; }
+    DataInternal::LoadState state;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        state = m_impl->m_loadState;
+    }
     const auto primary = GetDataBinding(GetDataGraph(), primaryVolumeBinding);
-    if (primary) { state.activeBindingRevision = primary->revision; state.activeRevision = primary->target.value_or(DataRevisionRef{}); }
+    if (primary) {
+        state.activeBindingRevision = primary->revision;
+        state.activeRevision = primary->target.value_or(DataRevisionRef{});
+    }
     return state;
 }
-void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataLoadStatus status)
+
+void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataInternal::LoadStatus status)
 {
-    std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    const std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     if (m_impl->m_loadState.requestedRevision == ref) {
         m_impl->m_loadState.status = status;
     }
@@ -1277,7 +1532,7 @@ bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingR
     std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
     m_impl->m_loadStage = std::move(stage);
     m_impl->m_loadState.requestedRevision = ref;
-    m_impl->m_loadState.status = DataLoadStatus::Preparing;
+    m_impl->m_loadState.status = DataInternal::LoadStatus::Preparing;
     return true;
 }
 
@@ -1312,7 +1567,8 @@ bool BaseDataManager::SetLoadAccepted(const DataLoadStageSnapshot& stage)
     if (isAccepted) {
         std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
         if (m_impl->m_loadStage == stage) {
-            m_impl->m_loadState = {stage->outputRef, stage->outputRef, DataLoadStatus::Accepted};
+            m_impl->m_loadState = {stage->outputRef, stage->outputRef,
+                DataInternal::LoadStatus::Accepted};
         }
     }
     return isAccepted;
@@ -1391,7 +1647,7 @@ void BaseDataManager::ClearRetiredLoad(const DataEntityId& entity)
     if (m_impl->m_loadState.acceptedRevision.entityId == entity) m_impl->m_loadState.acceptedRevision = {};
     if (m_impl->m_loadState.requestedRevision.entityId == entity) {
         m_impl->m_loadState.requestedRevision = {};
-        m_impl->m_loadState.status = DataLoadStatus::None;
+        m_impl->m_loadState.status = DataInternal::LoadStatus::None;
     }
 }
 
@@ -2091,6 +2347,10 @@ bool BaseDataManager::Impl::ExportMesh(
         return false;
     }
 
+    const int* dimensions = imageSnapshot->image->GetDimensions();
+    if (std::any_of(dimensions, dimensions + 3, [](int size) { return size <= 1; })
+        || !imageSnapshot->image->GetPointData()->GetScalars()) return false;
+
     // 1. 全分辨率 image 与 mask 来自同一个 DataRevision typed view，不读取显示 mapper。
     auto imageCopy =
         vtkSmartPointer<vtkImageData>::New();
@@ -2362,8 +2622,26 @@ bool RawVolumeDataManager::SetDataLoaded(
     std::error_code fileError;
     const auto fileBytes = std::filesystem::file_size(
         PlatformPath::GetNativePath(filePath), fileError);
-    if (fileError || fileBytes != layout.GetByteCount()
-        || fileBytes > std::numeric_limits<std::uint64_t>::max()
+    const auto sourceType = layout.GetMetadata().sourceValueType;
+    std::size_t bytesPerVoxel = 0;
+    switch (sourceType) {
+    case ImageValueType::Float32:
+        bytesPerVoxel = sizeof(float);
+        break;
+    case ImageValueType::UInt16:
+    case ImageValueType::Float16:
+        bytesPerVoxel = sizeof(std::uint16_t);
+        break;
+    default:
+        return false; // RAW 只接受显式声明的 float32/uint16/float16。
+    }
+    const auto voxelCount = layout.GetVoxelCount();
+    if (voxelCount == 0
+        || voxelCount > (std::numeric_limits<std::uint64_t>::max)() / bytesPerVoxel) {
+        return false;
+    }
+    const auto expectedBytes = static_cast<std::uint64_t>(voxelCount) * bytesPerVoxel;
+    if (fileError || static_cast<std::uint64_t>(fileBytes) != expectedBytes
         || stopToken.GetIsStopped()) {
         return false;
     }
@@ -2389,10 +2667,21 @@ bool RawVolumeDataManager::SetDataLoaded(
     float* dst = static_cast<float*>(newImage->GetScalarPointer());
     MemMappedFile mmf;
     if (!mmf.Load(filePath) || stopToken.GetIsStopped()
-        || mmf.GetSize() != layout.GetByteCount()
-        || !m_impl->SetRasScalars(
+        || static_cast<std::uint64_t>(mmf.GetSize()) != expectedBytes) {
+        return false;
+    }
+    const bool isLoaded = sourceType == ImageValueType::Float16
+        ? m_impl->SetRasScalarsF16(
+            static_cast<const std::uint16_t*>(mmf.GetData()), dst,
+            rasDims, voxelCount, stopToken)
+        : sourceType == ImageValueType::UInt16
+        ? m_impl->SetRasScalarsU16(
+            static_cast<const std::uint16_t*>(mmf.GetData()), dst,
+            rasDims, voxelCount, stopToken)
+        : m_impl->SetRasScalars(
             static_cast<const float*>(mmf.GetData()), dst,
-            rasDims, layout.GetVoxelCount(), stopToken)) {
+            rasDims, voxelCount, stopToken);
+    if (!isLoaded) {
         return false;
     }
 

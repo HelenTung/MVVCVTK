@@ -1,5 +1,7 @@
 #include "Interaction/CropCurveWidget.h"
+#include "Interaction/Internal/InteractionPalette.h"
 #include "Render/CropGeometryOverlay.h"
+#include "Render/CropXrayActor.h"
 #include <vtkActor.h>
 #include <vtkActor2D.h>
 #include <vtkActorCollection.h>
@@ -44,6 +46,8 @@ struct Actors {
 Actors GetActors(vtkRenderer& renderer) {
     Actors result;auto* actors=renderer.GetActors();actors->InitTraversal();
     while(auto* actor=actors->GetNextActor()) {
+        // 遮挡透视遍与实线共用 mapper，只是渲染阶段差异；这里只看实线 actor 的属性。
+        if(CropXrayActor::SafeDownCast(actor))continue;
         auto* mapper=vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
         if(actor->GetPickable()||!mapper)continue;
         mapper->Update();auto* data=mapper->GetInput();if(!data)continue;
@@ -169,19 +173,25 @@ int GetCropSphereVisualFailures() {
         if(data)for(vtkIdType i=0;i<data->GetNumberOfPoints();++i){P w{};data->GetPoint(i,w.data());auto p=Transform(*inverse,w);
             check(std::abs(w[worldAxis]-state.cursor[worldAxis])<tolerance,"section points lie on current world slice");
             for(int j=0;j<3;++j)p[j]-=op.centerInInputModel[j];check(std::abs(std::hypot(p[0],p[1],p[2])-op.radius)<tolerance,"section points lie on model sphere");}
-        const auto redPixels=[&] {
+        // 截线颜色统一走 InteractionTheme::unselected（主题蓝）；按颜色距离判定可见性，
+        // 不再用固定红色启发式，避免主题换色后把“可见”误判为“消失”。
+        const auto sectionPixels=[&] {
             vtkNew<vtkWindowToImageFilter> capture;capture->SetInput(window);capture->ReadFrontBufferOff();capture->Update();
-            auto* image=capture->GetOutput();const auto* dimensions=image->GetDimensions();int red=0;
+            auto* image=capture->GetOutput();const auto* dimensions=image->GetDimensions();int matched=0;
+            const std::array<double,3> target=InteractionTheme::unselected;
             for(int y=0;y<dimensions[1];++y)for(int x=0;x<dimensions[0];++x) {
-                const auto r=image->GetScalarComponentAsDouble(x,y,0,0),g=image->GetScalarComponentAsDouble(x,y,0,1),b=image->GetScalarComponentAsDouble(x,y,0,2);
-                if(r>2*g&&r>2*b)++red;
+                const auto r=image->GetScalarComponentAsDouble(x,y,0,0)/255.0;
+                const auto g=image->GetScalarComponentAsDouble(x,y,0,1)/255.0;
+                const auto b=image->GetScalarComponentAsDouble(x,y,0,2)/255.0;
+                const auto dr=r-target[0],dg=g-target[1],db=b-target[2];
+                if(dr*dr+dg*dg+db*db<0.18*0.18)++matched;
             }
-            return red;
+            return matched;
         };
-        check(redPixels()>0,"intersection remains visible over coplanar slice surface");
+        check(sectionPixels()>0,"intersection remains visible over coplanar slice surface");
         state.cursor[worldAxis]+=20;overlay.SetOverlayState(state);window->Render();
         check(data&&data->GetNumberOfPoints()==0,"disjoint slice clears previous contour");
-        check(redPixels()==0,"disjoint slice has no stale red contour pixels");
+        check(sectionPixels()==0,"disjoint slice has no stale section-colour contour pixels");
         state.cursor=Transform(*matrix,op.centerInInputModel);overlay.SetOverlayState(state);window->Render();
         check(data&&data->GetNumberOfPoints()==96,"returning slice restores intersection");
         overlay.DetachRenderer(renderer);renderer->RemoveActor(surfaceActor);

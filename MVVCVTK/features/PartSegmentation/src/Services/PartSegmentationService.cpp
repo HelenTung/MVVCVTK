@@ -270,6 +270,7 @@ PartAdmissionStatus PartSegmentationService::Start(
     m_cancelRequested.store(false, std::memory_order_release);
     m_progressPermille.store(0, std::memory_order_relaxed);
     m_progressRequestId.store(requestId, std::memory_order_release);
+    const bool isIndependentStart = !previous.catalog;
     m_job = Job{
         std::move(source),
         std::move(params),
@@ -278,6 +279,7 @@ PartAdmissionStatus PartSegmentationService::Start(
         std::move(previous),
         expectedResultRevision,
         expectedCatalogRevision,
+        isIndependentStart,
         retainedSurfaceBytes
     };
     m_workReady.notify_one();
@@ -356,23 +358,23 @@ void PartSegmentationService::StopRequest() noexcept
     ++m_executionRevision;
 }
 
-std::optional<FeatureOperationState> PartSegmentationService::GetExecutionState(
+std::optional<HostInternal::FeatureOperationState> PartSegmentationService::GetExecutionState(
     const std::uint64_t requestId) const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
     if (requestId == 0 || m_progressRequestId.load() != requestId) return std::nullopt;
-    FeatureOperationState state;
+    HostInternal::FeatureOperationState state;
     state.operation.requestId = requestId;
     state.stateRevision = m_executionRevision;
     state.progress = static_cast<double>(m_progressPermille.load()) / 1000.0;
     if (m_complete) {
-        state.status = m_complete->status == PartResultStatus::Succeeded ? FeatureRunStatus::Ready
-            : m_complete->status == PartResultStatus::Cancelled ? FeatureRunStatus::Cancelled
-            : FeatureRunStatus::Failed;
+        state.status = m_complete->status == PartResultStatus::Succeeded ? HostInternal::FeatureRunStatus::Ready
+            : m_complete->status == PartResultStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
     }
-    else if (m_cancelRequested.load() && (m_job || m_isBusy)) state.status = FeatureRunStatus::Stopping;
-    else if (m_isBusy) state.status = FeatureRunStatus::Running;
-    else if (m_job) state.status = FeatureRunStatus::Preparing;
+    else if (m_cancelRequested.load() && (m_job || m_isBusy)) state.status = HostInternal::FeatureRunStatus::Stopping;
+    else if (m_isBusy) state.status = HostInternal::FeatureRunStatus::Running;
+    else if (m_job) state.status = HostInternal::FeatureRunStatus::Preparing;
     return state;
 }
 
@@ -481,13 +483,16 @@ void PartSegmentationService::WorkerLoop() noexcept
         if (surface) {
             auto result = PartSurfaceProductBuilder::BuildProduct(surface->request,
                 [cancel = surface->cancelled] { return cancel->load(); }, {});
+            bool notify = false;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_isSurfaceBusy = m_isBusy = false;
                 if (!surface->cancelled->load() && !m_isStopping)
                     m_surfaceComplete = PartSurfaceCompletion{surface->labels, surface->requestId, std::move(result)};
+                // 收尾期间不得再进入宿主通知：宿主锁可能正被等待 join 的 UI 线程持有。
+                notify = !m_isStopping;
             }
-            try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {}
+            if (notify) { try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {} }
             continue;
         }
 
@@ -500,15 +505,17 @@ void PartSegmentationService::WorkerLoop() noexcept
             candidate.failureReason = PartFailureReason::TimedOut;
             candidate.message = "Part edit deadline was exceeded.";
         }
+        bool notify = false;
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             m_isBusy = false;
             m_complete = std::move(candidate);
             ++m_executionRevision;
+            // 收尾期间宿主可能正等待本线程退出；此时只发布结果，不再回调宿主。
+            notify = !m_isStopping;
         }
         // completion 已发布；通知只排队，业务仍由 owner tick 消费。
-        try { if (m_onWorkAvailable) m_onWorkAvailable(); }
-        catch (...) {}
+        if (notify) { try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {} }
     }
 
     {
@@ -525,6 +532,7 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
     candidate.requestId = job.requestId;
     candidate.expectedResultRevision = job.expectedResultRevision;
     candidate.expectedCatalogRevision = job.expectedCatalogRevision;
+    candidate.isIndependentStart = job.isIndependentStart;
     candidate.sourceRevision = job.source && job.source->data
         ? job.source->data->self : DataRevisionRef{};
     candidate.sourceBindingRevision = job.source && job.source->binding

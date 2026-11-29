@@ -1,7 +1,32 @@
 #include "Data/VtkDataBridge.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Data/Internal/PayloadFactories.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 
 #include "Support/VtkDataResourceLease.h"
 #include "Support/BackedVtkArray.h"
+
+namespace {
+std::shared_ptr<const DataInternal::VtkPreparedDataView>
+BuildInternalPreparedDataView(std::shared_ptr<const IDataPayload> payload,
+    VtkImageGridSnapshot source);
+DataInternal::PreparedResource BuildInternalPreparedResourceUse(
+    vtkImageData* image, vtkPolyData* mesh, std::shared_ptr<const void> backingOwner)
+{
+    if (!image && !mesh) return {};
+    struct ResourceLease final : DataInternal::DataResourceLease {
+        explicit ResourceLease(std::shared_ptr<const void> owner) : backing(std::move(owner)) {}
+        std::shared_ptr<const void> backing;
+    };
+    DataInternal::PreparedResource resource{
+        std::make_shared<const ResourceLease>(std::move(backingOwner)),
+        "prepared-render-arrays", DataInternal::DataResourceKind::RenderObject};
+    VtkDataResourceLease::AttachImage(image, resource.lease);
+    VtkDataResourceLease::AttachMesh(mesh, resource.lease);
+    return resource;
+}
+}
 #include "Support/MappedArrayStorage.h"
 #include "Support/LabelMapBuilder.h"
 #include "Support/MeshVtkStorage.h"
@@ -99,10 +124,10 @@ std::optional<std::vector<MeshField>> BuildMeshAttributes(vtkDataSetAttributes* 
 }
 
 
-std::shared_ptr<const DataResourceLease> StartDataUse(const DataSnapshot& data)
+std::shared_ptr<const DataInternal::DataResourceLease> StartDataUse(const DataSnapshot& data)
 {
-    const auto lifetime = data->lifetime.lock();
-    return lifetime ? lifetime->StartResourceUse(data->self, "VtkDataBridge", DataResourceKind::RenderObject) : nullptr;
+    const auto lifetime = DataInternal::RevisionLifetime::Get(data);
+    return lifetime ? lifetime->StartResourceUse(data->self, "VtkDataBridge", DataInternal::DataResourceKind::RenderObject) : nullptr;
 }
 
 ImageValueType GetImageValueType(const int vtkType) noexcept
@@ -353,23 +378,25 @@ VtkDataBridge::CreateImagePayload(
         frozenScalars->SetVoidArray(values->data(), scalars->GetNumberOfValues(), 1);
         std::array<double, 2> range{};
         frozenScalars->GetRange(range.data(), 0);
-        auto storage = std::shared_ptr<ImageScalarStorage>(
-            new ImageScalarStorage(values, values->data(), values->size()));
-        storage->m_verifiedRange = ImageScalarStorage::ScalarRange{
-            valueType, std::vector<std::array<double, 2>>(scalars->GetNumberOfComponents()) };
+        // 已验证范围在构造期一次标定；发布后存储跨线程只读，不再提供 setter。
+        ImageScalarStorage::ScalarRange verified{
+            valueType, std::vector<std::array<double, 2>>(
+                static_cast<std::size_t>(scalars->GetNumberOfComponents())) };
         // 第一次 GetRange 已计算所有组件，后续读取只复制 VTK 缓存。
         for (int component = 0; component < scalars->GetNumberOfComponents(); ++component) {
-            frozenScalars->GetRange(storage->m_verifiedRange->components[component].data(), component);
+            frozenScalars->GetRange(verified.components[component].data(), component);
         }
-        auto payload = std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
+        auto storage = ImageScalarStorage::Create(
+            values, values->data(), values->size(), std::move(verified));
+        auto payload = ImageGrid3DPayload::CreateFromFrozen(
             *geometry,
             valueType,
             static_cast<std::size_t>(scalars->GetNumberOfComponents()),
             std::move(storage),
             std::move(maskBytes),
             range,
-            std::move(metadata), ImageGrid3DPayload::SnapshotUse{}));
-        return payload->GetValid() ? payload : nullptr;
+            std::move(metadata));
+        return payload && payload->GetValid() ? payload : nullptr;
     }
     catch (...) {
         return {};
@@ -390,17 +417,18 @@ std::shared_ptr<const ImageGrid3DPayload> VtkDataBridge::BuildImagePayload(
     // 内部生产者已计算的范围仍在原数组上；移交时保留各组件可信结果。
     values->GetRange(range.data(), 0);
     auto owner = std::make_shared<vtkSmartPointer<vtkDataArray>>(values);
-    auto storage = std::shared_ptr<ImageScalarStorage>(new ImageScalarStorage(owner, values->GetVoidPointer(0), bytes));
-    storage->m_verifiedRange = ImageScalarStorage::ScalarRange{
-        type, std::vector<std::array<double, 2>>(components) };
+    ImageScalarStorage::ScalarRange verified{
+        type, std::vector<std::array<double, 2>>(static_cast<std::size_t>(components)) };
     for (int component = 0; component < components; ++component) {
-        values->GetRange(storage->m_verifiedRange->components[component].data(), component);
+        values->GetRange(verified.components[component].data(), component);
     }
+    auto storage = ImageScalarStorage::Create(
+        owner, values->GetVoidPointer(0), bytes, std::move(verified));
     image->GetPointData()->SetScalars(nullptr);
-    auto payload = std::shared_ptr<const ImageGrid3DPayload>(new ImageGrid3DPayload(
+    auto payload = ImageGrid3DPayload::CreateFromFrozen(
         *geometry, type, static_cast<std::size_t>(components), std::move(storage), {},
-        range, std::move(metadata), ImageGrid3DPayload::SnapshotUse{}));
-    return payload->GetValid() ? payload : nullptr;
+        range, std::move(metadata));
+    return payload && payload->GetValid() ? payload : nullptr;
 }
 
 std::shared_ptr<const LabelMap3DPayload>
@@ -506,44 +534,44 @@ VtkDataBridge::CreateMeshPayload(vtkPolyData* mesh, std::string coordinateFrame)
     }
 }
 
-std::shared_ptr<const VtkPreparedDataView> VtkPreparedDataView::BuildDataView(
+std::shared_ptr<const DataInternal::VtkPreparedDataView>
+DataInternal::VtkPreparedDataView::BuildDataView(
     std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source)
 {
-    return VtkDataBridge::BuildDataView(std::move(payload), std::move(source));
+    return BuildInternalPreparedDataView(std::move(payload), std::move(source));
 }
 
-std::shared_ptr<const VtkPreparedDataView> VtkPreparedDataView::BuildDataView(vtkPolyData* mesh, std::string coordinateFrame)
+std::shared_ptr<const DataInternal::VtkPreparedDataView>
+DataInternal::VtkPreparedDataView::BuildDataView(
+    vtkPolyData* mesh, std::string coordinateFrame)
 {
-    return VtkDataBridge::BuildDataView(BuildMeshPayload(mesh,std::move(coordinateFrame)));
+    return BuildInternalPreparedDataView(
+        DataInternal::VtkPreparedDataView::BuildMeshPayload(mesh, std::move(coordinateFrame)),
+        VtkImageGridSnapshot{});
 }
 
-std::shared_ptr<const SurfaceMeshPayload> VtkPreparedDataView::BuildMeshPayload(vtkPolyData* mesh, std::string coordinateFrame)
+std::shared_ptr<const SurfaceMeshPayload>
+DataInternal::VtkPreparedDataView::BuildMeshPayload(
+    vtkPolyData* mesh, std::string coordinateFrame)
 {
-    return VtkDataBridge{}.CreateMeshPayload(mesh,std::move(coordinateFrame));
+    return VtkDataBridge{}.CreateMeshPayload(mesh, std::move(coordinateFrame));
 }
 
-DataPreparedResource VtkPreparedDataView::BuildResourceUse(
+DataInternal::PreparedResource DataInternal::VtkPreparedDataView::BuildResourceUse(
     vtkImageData* image, vtkPolyData* mesh, std::shared_ptr<const void> backingOwner)
 {
-    if (!image && !mesh) return {};
-    struct ResourceLease final : DataResourceLease {
-        explicit ResourceLease(std::shared_ptr<const void> owner) : backing(std::move(owner)) {}
-        std::shared_ptr<const void> backing;
-    };
-    DataPreparedResource resource{std::make_shared<const ResourceLease>(std::move(backingOwner)),
-        "prepared-render-arrays", DataResourceKind::RenderObject};
-    VtkDataResourceLease::AttachImage(image, resource.lease);
-    VtkDataResourceLease::AttachMesh(mesh, resource.lease);
-    return resource;
+    return BuildInternalPreparedResourceUse(image, mesh, std::move(backingOwner));
 }
 
-std::shared_ptr<const VtkPreparedDataView> VtkDataBridge::BuildDataView(
+namespace {
+std::shared_ptr<const DataInternal::VtkPreparedDataView>
+BuildInternalPreparedDataView(
     std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source)
 {
     if (!payload) return {};
-    auto result = std::make_shared<VtkPreparedDataView>();
+    auto result = std::make_shared<DataInternal::VtkPreparedDataView>();
     result->payload = std::move(payload);
-    result->resourceUse = {std::make_shared<const DataResourceLease>(), "prepared-vtk-view", DataResourceKind::RenderObject};
+    result->resourceUse = {std::make_shared<const DataInternal::DataResourceLease>(), "prepared-vtk-view", DataInternal::DataResourceKind::RenderObject};
     auto draft = std::make_shared<const DataRevision>(DataRevision{{}, result->payload->GetDataType(), {}, result->payload});
     VtkDataBridge worker;
     if (const auto* image = dynamic_cast<const ImageGrid3DPayload*>(result->payload.get())) {
@@ -583,13 +611,14 @@ std::shared_ptr<const VtkPreparedDataView> VtkDataBridge::BuildDataView(
     } else return {};
     return result;
 }
+} // namespace
 
-std::shared_ptr<const VtkPreparedDataView> VtkDataBridge::SetPreparedDataView(
-    const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared)
+std::shared_ptr<const DataInternal::VtkPreparedDataView> VtkDataBridge::SetPreparedDataView(
+    const DataRevisionRef& ref, std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared)
 {
     if (!GetDataRevisionRefValid(ref) || !prepared || !prepared->payload || !prepared->resourceUse.lease
         || static_cast<bool>(prepared->image) == static_cast<bool>(prepared->mesh)) return {};
-    auto result = std::make_shared<VtkPreparedDataView>(*prepared);
+    auto result = std::make_shared<DataInternal::VtkPreparedDataView>(*prepared);
     auto data = std::make_shared<const DataRevision>(DataRevision{ref, prepared->payload->GetDataType(), {}, prepared->payload});
     if (prepared->image) {
         auto view = std::make_shared<VtkImageGridView>(*prepared->image);
@@ -639,8 +668,14 @@ VtkImageGridSnapshot VtkDataBridge::GetImageGrid(DataSnapshot data) const
     scalars->SetNumberOfComponents(static_cast<int>(payload->GetComponentCount()));
     // 可信只读壳不共享管线对象；写标量的算法必须创建独立输出。
     // save=1 不让 VTK 释放借用数组，真实存储 owner 负责释放。
-    scalars->SetVoidArray(payload->GetValues()->m_data, static_cast<vtkIdType>(count), 1);
-    const auto& verified = payload->GetValues()->m_verifiedRange;
+    // 借用冻结存储的只读指针；VTK 只读消费，真实 owner 由 ImageScalarBytes 保活。
+    scalars->SetVoidArray(
+        const_cast<std::uint8_t*>(payload->GetValues()->data()),
+        static_cast<vtkIdType>(count), 1);
+    const auto& frozenValues = payload->GetValues();
+    const auto verified = frozenValues
+        ? frozenValues->GetVerifiedRange()
+        : std::optional<ImageScalarStorage::ScalarRange>{};
     if (verified && verified->valueType == payload->GetValueType()
         && verified->components.size() == payload->GetComponentCount()) {
         // VTK 9.4 的普通分量范围缓存；不冒充 finite-only 或向量模长范围。
@@ -767,4 +802,16 @@ VtkSurfaceMeshSnapshot VtkDataBridge::GetSurfaceMesh(DataSnapshot data) const
         cached = view;
     }
     return view;
+}
+
+FeatureInternal::RoiOperationPort* FeatureInternal::GetRoiOperationPort(
+    TrustedDataPort& port)
+{
+    return dynamic_cast<FeatureInternal::RoiOperationPort*>(&port);
+}
+
+FeatureInternal::PreparedDataViewPort* FeatureInternal::GetPreparedDataViewPort(
+    TrustedDataWritePort& port)
+{
+    return dynamic_cast<FeatureInternal::PreparedDataViewPort*>(&port);
 }

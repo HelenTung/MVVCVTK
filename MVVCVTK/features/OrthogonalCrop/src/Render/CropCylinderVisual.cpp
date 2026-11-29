@@ -6,6 +6,7 @@
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkPlane.h>
+#include <vtkNew.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -26,18 +27,46 @@ CropCylinderVisual::CropCylinderVisual(){
         vtkNew<vtkPoints> points;points->SetDataTypeToDouble();data->SetPoints(points);vtkNew<vtkCellArray> lines;data->SetLines(lines);
         vtkNew<vtkPolyDataMapper> mapper;mapper->SetInputData(data);actor->SetMapper(mapper);actor->SetUserMatrix(m_matrix);
         actor->PickableOff();actor->UseBoundsOff();actor->GetProperty()->LightingOff();actor->GetProperty()->SetColor(i?.48:1,i?.30:.72,i?.20:.42);actor->GetProperty()->SetLineWidth(i?1.f:2.1f);actor->VisibilityOff();}
+    // 透视遍与实线共用 mapper：覆盖阶段只画被模型遮挡的片元，屏幕空间虚线。
+    m_xrayOutline=vtkSmartPointer<CropXrayActor>::New();m_xrayAux=vtkSmartPointer<CropXrayActor>::New();
+    m_xrayOutline->source=m_actor;m_xrayOutline->SetMapper(m_actor->GetMapper());
+    m_xrayAux->source=m_auxActor;m_xrayAux->SetMapper(m_auxActor->GetMapper());
+    for(auto* actor:{m_actor.GetPointer(),m_auxActor.GetPointer(),
+            static_cast<vtkActor*>(m_xrayOutline.GetPointer()),static_cast<vtkActor*>(m_xrayAux.GetPointer())}){
+        actor->PickableOff();actor->UseBoundsOff();actor->GetProperty()->LightingOff();actor->SetUserMatrix(m_matrix);
+    }
+    CropXrayActor::ApplyDashStyle(m_xrayOutline);CropXrayActor::ApplyDashStyle(m_xrayAux);
     m_observer=vtkSmartPointer<vtkCallbackCommand>::New();m_observer->SetClientData(this);
     m_observer->SetCallback([](vtkObject*,unsigned long,void* self,void*){static_cast<CropCylinderVisual*>(self)->UpdateView();});
 }
 CropCylinderVisual::~CropCylinderVisual(){DetachRenderer();m_observer->SetClientData(nullptr);}
-void CropCylinderVisual::AttachRenderer(vtkRenderer* r){if(m_renderer==r)return;DetachRenderer();m_renderer=r;if(r){r->AddActor(m_actor);r->AddActor(m_auxActor);m_tag=r->AddObserver(vtkCommand::StartEvent,m_observer,1.f);m_dirty=true;UpdateView();}}
-void CropCylinderVisual::DetachRenderer(){if(m_renderer){m_renderer->RemoveObserver(m_tag);m_renderer->RemoveActor(m_actor);m_renderer->RemoveActor(m_auxActor);}m_renderer=nullptr;m_camera=nullptr;m_tag=0;}
-void CropCylinderVisual::SetVisible(bool v){if(m_visible==v)return;m_visible=v;if(v){m_dirty=true;UpdateView();}m_actor->SetVisibility(v);m_auxActor->SetVisibility(v);}
+void CropCylinderVisual::AttachRenderer(vtkRenderer* r){if(m_renderer==r)return;DetachRenderer();m_renderer=r;if(r){r->AddActor(m_actor);r->AddActor(m_auxActor);r->AddActor(m_xrayOutline);r->AddActor(m_xrayAux);m_tag=r->AddObserver(vtkCommand::StartEvent,m_observer,1.f);m_dirty=true;UpdateView();}}
+void CropCylinderVisual::DetachRenderer(){if(m_renderer){m_renderer->RemoveObserver(m_tag);m_renderer->RemoveActor(m_actor);m_renderer->RemoveActor(m_auxActor);m_renderer->RemoveActor(m_xrayOutline);m_renderer->RemoveActor(m_xrayAux);}m_renderer=nullptr;m_camera=nullptr;m_tag=0;}
+void CropCylinderVisual::SetVisible(bool v){if(m_visible==v)return;m_visible=v;if(v){m_dirty=true;UpdateView();}m_actor->SetVisibility(v);m_auxActor->SetVisibility(v);m_xrayOutline->SetVisibility(v);m_xrayAux->SetVisibility(v);}
 void CropCylinderVisual::SetRadiusActive(bool v){if(m_radiusActive==v)return;m_radiusActive=v;m_dirty=true;UpdateView();}
 void CropCylinderVisual::SetGeometry(const CropOpItem& op,vtkMatrix4x4* matrix){
+    if (!matrix || !std::isfinite(op.radius) || op.radius <= 0.0
+        || !std::isfinite(op.height) || op.height <= 0.0
+        || !std::all_of(op.centerInInputModel.begin(), op.centerInInputModel.end(),
+            [](double value) { return std::isfinite(value); })) return;
+    const auto& axis = op.axisInInputModel;
+    const double length = std::hypot(axis[0], axis[1], axis[2]);
+    if (!std::isfinite(length) || length == 0.0) return;
     bool same=op.centerInInputModel==m_op.centerInInputModel&&op.axisInInputModel==m_op.axisInInputModel&&op.radius==m_op.radius&&op.height==m_op.height;
     for(int j=0;j<4;++j)for(int k=0;k<4;++k)same=same&&matrix->GetElement(j,k)==m_matrix->GetElement(j,k);
-    if(!same){m_op=op;m_matrix->DeepCopy(matrix);vtkMatrix4x4::Invert(m_matrix,m_inverse);m_dirty=true;}UpdateView();
+    if (!same) {
+        const double determinant = matrix->Determinant();
+        if (!std::isfinite(determinant) || determinant == 0.0) return;
+        vtkNew<vtkMatrix4x4> inverse;
+        vtkMatrix4x4::Invert(matrix, inverse);
+        if (!std::all_of(inverse->GetData(), inverse->GetData() + 16,
+                [](double value) { return std::isfinite(value); })) return;
+        m_op = op;
+        m_matrix->DeepCopy(matrix);
+        m_inverse->DeepCopy(inverse);
+        m_dirty = true;
+    }
+    UpdateView();
 }
 void CropCylinderVisual::UpdateView(){
     if(!m_visible||!m_renderer)return;auto* camera=m_renderer->GetActiveCamera();const auto* size=m_renderer->GetSize();const auto* viewport=m_renderer->GetViewport();

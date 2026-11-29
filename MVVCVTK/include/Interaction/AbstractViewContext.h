@@ -45,6 +45,8 @@ public:
     virtual bool SetCameraState(const ViewCameraState& state);
     vtkRenderer* GetRenderer() const;
     vtkRenderWindow* GetRenderWindow() const;
+    // 3D 视图的 FXAA 抗锯齿；切片视图不接受该设置，由调用方按角色传入。
+    virtual bool SetRenderAntialiasing(bool isEnabled);
 
     virtual bool SetInteractionController(std::shared_ptr<InteractionController>,const std::string&) { return false; }
     virtual std::shared_ptr<ViewNavigation> GetNavigation() const { return {}; }

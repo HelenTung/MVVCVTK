@@ -72,7 +72,7 @@ unset(_mvvcvtk_part_suite)
 # 工具不读取专用数据环境变量；手动运行时须能从 PATH 等 DLL 搜索位置找到锁定的 VTK runtime。
 # 缺参数、RAW 打不开/尺寸不符、输出不可写或审计失败均输出 [FAIL] 并返回 1，成功返回 0，不按缺数据跳过。
 add_executable(part_performance_audit PartPerformanceAudit.cpp)
-target_link_libraries(part_performance_audit PRIVATE MVVCVTK::Host MVVCVTK::PartSegmentation ${MVVCVTK_VTK_TARGETS} Psapi)
+target_link_libraries(part_performance_audit PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::PartSegmentation ${MVVCVTK_VTK_TARGETS} Psapi)
 SetTargetDefaults(part_performance_audit)
 set_target_properties(part_performance_audit PROPERTIES
     OUTPUT_NAME PartPerformanceAudit PROJECT_LABEL PartPerformanceAudit FOLDER "MVVCVTK/test/Automation")
@@ -82,17 +82,28 @@ vtk_module_autoinit(TARGETS part_performance_audit MODULES ${MVVCVTK_VTK_TARGETS
 # 配置输入为 -DPART_PERFORMANCE_BASELINE_DIR=<目录>（CMake 变量，不读取同名环境变量）。
 # 未设置或为假值时不创建目标；启用后目录内必须有 MVVCVTKHost.lib 和 PartSegmentation.lib，缺任一库即 FATAL_ERROR。
 # 目标 part_performance_audit_baseline 需显式构建（EXCLUDE_FROM_ALL），可执行文件为 PartPerformanceBaseline。
-# 运行参数、真实 RAW、输出前缀与失败行为同上，使用同一个 PartPerformanceAudit.cpp 入口。
+# 源码与头文件须来自构建基线静态库的 checkout，以使用对应版本的 Host ABI。
+# 运行参数、真实 RAW、输出前缀与失败行为见该 checkout 的审计入口。
+set(PART_PERFORMANCE_BASELINE_SOURCE_DIR "" CACHE PATH "Source checkout used to build the archived Part baseline")
 if(PART_PERFORMANCE_BASELINE_DIR)
     foreach(baselineLib IN ITEMS MVVCVTKHost.lib PartSegmentation.lib)
         if(NOT EXISTS "${PART_PERFORMANCE_BASELINE_DIR}/${baselineLib}")
             message(FATAL_ERROR "Missing performance baseline library: ${baselineLib}")
         endif()
     endforeach()
-    add_executable(part_performance_audit_baseline EXCLUDE_FROM_ALL PartPerformanceAudit.cpp)
+    foreach(baselineFile IN ITEMS test/PartSegmentation/PartPerformanceAudit.cpp
+            MVVCVTK/include/Host/VtkAppHostSession.h
+            MVVCVTK/features/PartSegmentation/include/Host/PartSegmentationHostFeature.h)
+        if(NOT EXISTS "${PART_PERFORMANCE_BASELINE_SOURCE_DIR}/${baselineFile}")
+            message(FATAL_ERROR "Set PART_PERFORMANCE_BASELINE_SOURCE_DIR to the archived libraries' source checkout (missing ${baselineFile}).")
+        endif()
+    endforeach()
+    add_executable(part_performance_audit_baseline EXCLUDE_FROM_ALL
+        "${PART_PERFORMANCE_BASELINE_SOURCE_DIR}/test/PartSegmentation/PartPerformanceAudit.cpp")
     target_include_directories(part_performance_audit_baseline PRIVATE
-        "${PROJECT_SOURCE_DIR}/MVVCVTK/features/PartSegmentation/include")
-    target_link_libraries(part_performance_audit_baseline PRIVATE MVVCVTK::HostAPI MVVCVTK::FeatureSPI
+        "${PART_PERFORMANCE_BASELINE_SOURCE_DIR}/MVVCVTK/include"
+        "${PART_PERFORMANCE_BASELINE_SOURCE_DIR}/MVVCVTK/features/PartSegmentation/include")
+    target_link_libraries(part_performance_audit_baseline PRIVATE
         "${PART_PERFORMANCE_BASELINE_DIR}/MVVCVTKHost.lib"
         "${PART_PERFORMANCE_BASELINE_DIR}/PartSegmentation.lib"
         ${MVVCVTK_VTK_TARGETS} Psapi)

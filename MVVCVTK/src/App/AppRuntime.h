@@ -11,15 +11,17 @@
 #include "DataConverters.h"
 #include "DataManager.h"
 #include "Data/DataPayloads.h"
+#include "../Data/Support/RobustScalarRangeEstimator.h"
 #include "InteractionComputeService.h"
 #include "Interaction/InteractionPorts.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/RenderBindPort.h"
+#include "Render/Contracts/VisualStrategy.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Render/Contracts/RenderEffect.h"
 #include "Render/Support/RenderFrameLifetime.h"
 #include "Render/Contracts/RenderStrategyFactory.h"
 #include "Render/Contracts/VisualStrategy.h"
-#include "Render/Internal/RulerOverlay.h"
 #include <vtkActor.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCamera.h>
@@ -81,10 +83,21 @@ public:
         const VolumeTransferFunction& function);
     bool ResetTransfer(
         const VolumeTransferFunction& function);
+    // 按当前输入重新计算默认传递函数并切回默认来源（视图“重置”使用）。
+    bool ResetTransferToDefault();
     VolumeTransferFunction GetVolumeTransferFunction() const;
     bool GetTransferAuto() const;
     void SetIsoThreshold(double val);
     double GetIsoThreshold() const;
+    // 按当前输入把 ISO 恢复为自动来源；峰值未就绪时先用范围中点，晚到峰值仍可覆盖。
+    bool ResetIsoToAuto();
+    struct AutoDisplayValues final {
+        std::optional<double> isoValue;
+        std::optional<double> backgroundValue;
+        std::optional<double> materialValue;
+    };
+    // 仅当自动峰值属于当前已提交输入时返回，逾期/未计算返回空。
+    AutoDisplayValues GetAutoDisplayValues() const;
     void SetBackground(const BackgroundColor& bg);
     BackgroundColor GetBackground() const;
     bool SetSpacing(double sx, double sy, double sz);
@@ -98,6 +111,8 @@ public:
     std::array<double, 2> GetScalarRange() const;
     bool SetVolumeQuality(VolumeQuality quality);
     VolumeQuality GetVolumeQuality() const;
+    bool SetIsoQuality(VolumeQuality quality);
+    VolumeQuality GetIsoQuality() const;
     bool SetFeatureActive(
         const FeatureSource& source,
         bool isActive);
@@ -178,8 +193,12 @@ public:
     DataStageStatus GetDataStageStatus(
         std::uint64_t transactionRevision) const;
     RenderEffectFailure GetDataStageFailure(std::uint64_t revision) const {
-        return m_dataStage&&m_dataStage->transactionRevision==revision&&m_dataStage->nextStrategy
-            ?m_dataStage->nextStrategy->GetRenderEffectState().failureReason:RenderEffectFailure::None;
+        if (!m_dataStage||m_dataStage->transactionRevision!=revision
+            ||!m_dataStage->nextStrategy) return RenderEffectFailure::None;
+        const auto* provider=dynamic_cast<const RenderInternal::EffectStateProvider*>(
+            m_dataStage->nextStrategy.get());
+        return provider?provider->GetEffectStateInternal().failureReason
+                       :RenderEffectFailure::None;
     }
     bool SetViewStage(
         const VtkRenderInputSnapshot& snapshot,
@@ -234,10 +253,11 @@ private:
         std::array<double,16> oldModelMatrix{};
         VtkRenderInputSnapshot oldSnapshot;
         VtkRenderInputSnapshot nextSnapshot;
-        RulerInput oldRulerInput;
         std::shared_ptr<AbstractVisualStrategy> oldStrategy;
         std::shared_ptr<AbstractVisualStrategy> nextStrategy;
         std::optional<VizMode> oldMode;
+        VolumeQuality oldAppliedQuality = VolumeQuality::Auto;
+        VolumeQuality oldAppliedIsoQuality = VolumeQuality::Auto;
         CameraState oldCamera;
         DataReadyState readyState;
         RenderParams nextParams;
@@ -248,6 +268,10 @@ private:
         bool isPrepared = false;
         bool hasDefaultTransfer = false;
         bool hasDefaultIso = false;
+        // 数据准备开始时的传递函数快照：区分换源前的旧值与加载期间的新编辑。
+        VolumeTransferFunction startTransfer;
+        // 数据准备开始时的梯度不透明度节点，用于同口径判断换源与加载期编辑。
+        std::vector<GradientOpacityNode> startGradient;
         double previousIso = 0.0;
         bool isCommitted = false;
         std::uint64_t transactionRevision = 0;
@@ -260,6 +284,8 @@ private:
         VtkRenderInputSnapshot snapshot;
         std::shared_ptr<AutoIsoTask> task;
         std::optional<double> isoValue;
+        std::optional<double> backgroundValue;
+        std::optional<double> materialValue;
         bool hasResult = false;
         bool needsApply = true;
     };
@@ -340,7 +366,77 @@ private:
     bool GetHasTransitionFailure() const;
     void StartAutoDisplayDefaults() noexcept;
     void SendAutoDisplayDefaults();
+    // 稳健值域的后台估计与迟到应用：只替换提交时仍是默认派生、且未被
+    // 用户/调用方改写的默认传递函数；窗口与 ISO 仍由 AutoDisplayDefaults 负责。
+    // 后台估计准入结果：QueueFull 可等现有任务完成通知后重试，其余失败计数。
+    enum class RobustRangeStart : std::uint8_t {
+        Started,
+        RetryLater,
+        Unavailable
+    };
+    RobustRangeStart StartRobustRangeEstimatorLocked(
+        const VtkRenderInputSnapshot&) noexcept;
+    void SendRobustRangeDefaults();
+    void ResetRobustRangeDefaults() noexcept;
+    void ResetRobustRangeDefaultsLocked() noexcept;
+    std::optional<RobustScalarRange> GetReadyRobustRange(
+        const VtkRenderInputSnapshot&) const;
     std::optional<double> GetAutoDisplayIso(const VtkRenderInputSnapshot&) const;
+    // 自动 ISO 默认值的唯一来源：优先同输入已完成的峰值，否则使用共享回退规则。
+    // 数据提交路径与“自动 ISO”请求都从这里取值，禁止各自再写一套回退。
+    std::optional<double> GetAutomaticIsoDefault(const VtkRenderInputSnapshot&,
+        const std::array<double, 2>& scalarRange) const;
+    // 数据提交阶段实际采用的默认 ISO（无峰值时的回退值），供自动重置复用同一来源。
+    std::optional<double> m_stageDefaultIso;
+    DataRevisionRef m_stageDefaultIsoSource;
+    // 提交时实际写入的默认传递函数：后台稳健值域迟到后，只有当来源仍为自动、
+    // 且当前值仍与它逐位相同时才替换；显式/编辑节点永久保留。
+    // 只保存输入身份而不持有快照，避免延长已换下数据资源的生命周期。
+    struct TransferInputIdentity final {
+        DataRevisionRef data;
+        std::optional<DataBinding> binding;
+    };
+    struct DefaultTransferPlan final {
+        TransferInputIdentity input;
+        VolumeTransferFunction function;
+    };
+    // 同一数据修订的稳健值域只估计一次；绑定重排或切页不得触发重算。
+    struct RobustRangeDefaults final {
+        DataRevisionRef data;
+        std::shared_ptr<RobustScalarRangeState> state;
+        std::optional<RobustScalarRange> result;
+        bool hasResult = false;
+        bool isApplied = false;
+        // 非 QueueFull 的准入失败/异常对同一修订最多重试固定次数，耗尽后
+        // 永久沿用完整值域；不在界面线程反复写日志。
+        int admissionFailures = 0;
+    };
+    // 只记录状态不写 I/O；供测试/诊断读取。
+    std::string m_robustRangeDiagnostic;
+    // 结果只含四个标量；按数据修订保留少量历史，切回同一输入可直接复用。
+    struct CachedRobustRange final {
+        DataRevisionRef data;
+        RobustScalarRange range;
+    };
+    static bool GetSameInputIdentity(const TransferInputIdentity&,
+        const VtkRenderInputSnapshot&);
+    void CacheRobustRangeLocked(const DataRevisionRef&,
+        const RobustScalarRange&);
+    std::optional<DefaultTransferPlan> GetDefaultTransferPlan(
+        const VtkRenderInputSnapshot&) const;
+    void SetDefaultTransferPlan(const VtkRenderInputSnapshot&,
+        const VolumeTransferFunction&);
+    void RemoveDefaultTransferPlan(const VtkRenderInputSnapshot&);
+    void ClearDefaultTransferPlans() noexcept;
+    std::optional<RobustRangeDefaults> m_robustRange;
+    std::vector<CachedRobustRange> m_robustRangeCache;
+    // 按输入保留最近两条：新候选准备期间不能覆盖仍已提交输入的迟到应用计划。
+    std::vector<DefaultTransferPlan> m_defaultTransferPlans;
+    // ResetTransferToDefault 允许来自非 owner 线程；值域状态与计划表须与 owner
+    // 线程的提交路径互斥。锁序只允许 robust → plan（SendRobustRangeDefaults 内），
+    // 反向路径均为先后获取、不嵌套；停止/清空在 robust 锁内只释放状态。
+    mutable std::mutex m_robustRangeMutex;
+    mutable std::mutex m_defaultTransferPlanMutex;
     bool GetStageCurrent(const DataStage& stage) const;
     static bool GetSameInput(
         const VtkRenderInputSnapshot& left,
@@ -355,7 +451,8 @@ private:
                 && left->binding->target == right->binding->target);
     }
     std::optional<VolumeTransferFunction> GetDefaultVolumeTransfer(
-        const VtkRenderInputSnapshot& snapshot);
+        const VtkRenderInputSnapshot& snapshot,
+        const RobustScalarRange* robustRange = nullptr);
     bool GetVolumeTransferValid(
         const VolumeTransferFunction& function) const;
     bool GetTransferRangeValid(
@@ -363,8 +460,8 @@ private:
         const std::array<double, 2>& scalarRange) const;
     double GetRenderRate(bool isInteracting) const noexcept;
     VolumeQuality GetTargetQuality() const;
+    VolumeQuality GetTargetIsoQuality() const;
     bool SetProductState();
-    void SetRulerInput(const RenderParams& params, UpdateFlags flags);
     bool SetStrategyState();
     void ClearLoadFail(LoadEventKind loadEventKind);
     RenderParams GetRenderParams(UpdateFlags flags) const;
@@ -372,6 +469,13 @@ private:
     CameraState GetCameraState() const;
     bool SetCameraState(const CameraState& state);
     bool SetModeCamera(VizMode mode, const VtkRenderInputSnapshot& snapshot);
+    // 产品提交/替换后按“数据 bounds ∪ 可见 prop bounds”重算裁剪范围；只写
+    // clip，不改相机位置与焦点，用户缩放和视角保持不变。当前 clip 已覆盖
+    // 目标 bounds 时保持不动，避免覆盖用户或回滚恢复的裁剪范围。
+    void RefreshCameraClippingRange();
+    // bounds 的 8 个角点是否都落在相机前方且位于当前裁剪范围内；没有角点
+    // 在相机前方（相机退化或朝向背离数据）时按“未覆盖”处理，交给调用方扩展。
+    bool ClipCoversBounds(const double bounds[6]) const;
     bool SetCameraCenter(
         const std::array<double, 16>& modelToWorld,
         const VtkRenderInputSnapshot& snapshot);
@@ -379,6 +483,12 @@ private:
     void ClearStrategies();
     std::optional<WindowLevelParams> GetAutoWindowLevel(
         const std::array<double, 2>& scalarRange) const;
+    // 按已完成的背景/材料峰给出默认窗宽窗位；峰不可用时回退全范围。
+    std::optional<WindowLevelParams> GetAutoDisplayWindowLevel(
+        const VtkRenderInputSnapshot& snapshot,
+        const std::array<double, 2>& scalarRange) const;
+    // 视口背景色的亮度（0..1），作为背景峰的默认灰度落点。
+    double GetViewportBackgroundFraction() const;
     void SetSyncNeeded();
     void SetPendingFlags(UpdateFlags flags);
     void SetDataRefresh();
@@ -418,9 +528,6 @@ private:
     // 本 service 持有 DataManager 当前批次 owner；各 view 共享只读 image/scalars，旧批次随最后一个 owner 释放。
     VtkRenderInputSnapshot m_renderSnapshot;
     std::array<double,16> m_renderModelMatrix{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
-    RulerOverlay m_ruler;
-    RulerInput m_rulerInput;
-    RulerParams m_rulerParams;
     // observer 把 kind/result 作为一个完整终态 payload 入队；锁只保护队列，不覆盖 VTK 或 callback 调用。
     std::deque<LoadNotice> m_loadNotices;
     mutable std::mutex m_loadNoticeMutex;
@@ -442,6 +549,8 @@ private:
     mutable std::mutex m_viewConfigMutex;
     VolumeQuality m_requestedQuality = VolumeQuality::Auto;
     VolumeQuality m_appliedQuality = VolumeQuality::Auto;
+    VolumeQuality m_requestedIsoQuality = VolumeQuality::Auto;
+    VolumeQuality m_appliedIsoQuality = VolumeQuality::Auto;
     std::vector<ActiveFeature> m_activeFeatures;
     std::vector<GradientOpacityNode> m_gradientOpacity;
     bool m_isDenoiseOn = false;
@@ -461,14 +570,14 @@ private:
     // 独立于数据事务：只有正式提交后的输入才能启动，结果仅更新展示默认值。
     std::optional<AutoDisplayDefaults> m_autoDisplayDefaults;
     std::atomic<bool> m_hasAutoWindowReset{false};
+    // 峰值估计被取消后的重试次数；仅在输入未变且仍接受时重试，防止空转。
+    int m_autoDefaultsCancelRetries = 0;
     // 显示请求代数独立于 LoadCommitCoordinator 的事务号；模式 ABA 也会失效。
     mutable std::mutex m_transitionMutex;
     std::uint64_t m_transitionRevision = 0;
     bool m_hasVisualConfig = false;
     bool m_hasExplicitIso = false; // m_transitionMutex 保护阈值来源和默认值版本。
-    bool m_hasSuppliedAutoWindow = false; // 同一锁保护带参 Auto 的确定值，避免迟到默认覆盖。
     bool m_hasViewUpdate = false;
-    std::optional<bool> m_suppliedAutoWindowUpdate; // 随既有 ViewUpdate 提交，拒绝时不发布意图。
     DataRevisionRef m_isoSource;
     std::optional<DataStageIdentity> m_dataStageIdentity; // 每次全参数候选尝试递增 serial，m_transitionMutex 保护。
     std::optional<DataStageIdentity> m_transitionFailure; // 同一锁保护；查询按当前请求核验，旧值保留到新候选冻结。

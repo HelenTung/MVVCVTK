@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -257,7 +258,7 @@ struct AlignmentGeometry final {
     double fitMax = 0.0;
     std::size_t sampleCount = 0;
     std::size_t rejectedCount = 0;
-    // 旧结果或名义定义可以缺失；新成功拟合保留有效样本的支撑信息。
+    // 成功拟合的有效样本支撑信息。名义定义和早期结果可为空。
     std::optional<AlignmentGeometrySupport> support;
 };
 
@@ -563,7 +564,7 @@ struct AlignmentArchive final {
     std::string algorithmVersion = "metrology-alignment-3";
     AlignmentRecipe recipe;
     AlignmentInput input;
-    // 导出值只用于交换；恢复不直接激活旧矩阵，必须以重映射输入重新求解。
+    // 交换用矩阵。恢复时使用重映射后的输入重新求解。
     AlignmentMatrix sourceToTarget = alignmentIdentity;
 };
 
@@ -642,15 +643,12 @@ struct AlignmentConfig final {
 struct AlignmentModelPoseState final {
     DataRevisionRef alignmentResult,displayedData;
     AlignmentMatrix modelToWorld=alignmentIdentity;
-    std::uint64_t transformRevision=0,sessionGeneration=0;
-    DataBindingRevision bindingRevision=0;
     AlignmentStatus status=AlignmentStatus::Unavailable;
     bool isPending=false,isCurrent=false;
 };
 struct AlignmentState final {
     bool isAttached = false;
     bool isBusy = false;
-    bool isStopping = false;
     bool isOverlayVisible = true;
     bool isDisplayReady = false;
     bool isCurrent = false;
@@ -663,6 +661,4 @@ struct AlignmentState final {
     AlignmentModelPoseState modelPose;
     std::shared_ptr<const AlignmentSceneDisplay> sceneDisplay;
     bool isSceneDisplayReady=false;
-    // 包含保守的渲染缓存计账，仅用于诊断；不是实测显存/工作集。
-    std::size_t sceneWorkingBytes=0;
 };

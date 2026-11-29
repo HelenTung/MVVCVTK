@@ -7,6 +7,7 @@
 #include "Host/Types/HostViewTypes.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -25,6 +26,8 @@ struct HostResult final {
     bool isSucceeded = false;
     HostErrorCode errorCode = HostErrorCode::OperationFailed;
     std::string message;
+    // 网格导入等发布型请求成功时的正式修订；零值表示本次请求不发布数据。
+    DataRevisionRef dataRevision{};
 };
 
 // 拒绝原因只从接纳结果读取；拒绝请求不取得完成回调。
@@ -100,16 +103,32 @@ struct HostLoadRequest final : HostRequest {
     ImageMetadata metadata;
 };
 
-// 对已接纳修订执行完整显示组事务，可在失败后重试。
-struct HostLoadActivationRequest final : HostRequest {
-    DataRevisionRef dataRevision;
-    DataBindingRevision expectedBindingRevision = 0;
-};
-
 struct HostReloadRequest final : HostRequest {
     std::vector<float> voxels; // X 最快、随后 Y/Z 的连续 float32 标量；请求对象拥有其存储。
     HostVolumeGeometry geometry; // dimensions 的乘积必须与 voxels.size() 一致。
     ImageMetadata metadata;
+};
+
+// 值语义网格属性；每顶点/每单元的分量数必须与 values 长度一致。
+struct HostMeshAttributeData final {
+    std::string name;
+    std::size_t componentCount = 0;
+    std::uint32_t activeRoles = 0;
+    std::vector<double> values;
+};
+
+// 公开网格导入：不携带 VTK identity 或可写指针。vertices 为 x-fast 的 3D 点，
+// triangles 为 3 索引/三角形；成功时一次数据提交发布 surfaceMesh 修订，
+// 失败不发布、不改动旧绑定，也不产生派生结果。
+struct HostMeshImportRequest final : HostRequest {
+    std::vector<double> vertices;
+    std::vector<std::uint64_t> triangles;
+    std::vector<HostMeshAttributeData> pointAttributes;
+    std::vector<HostMeshAttributeData> cellAttributes;
+    std::string coordinateFrame = "RAS";
+    std::optional<std::string> datasetId;
+    std::optional<std::string> sourceUri;
+    std::optional<std::string> digest;
 };
 
 // 选择已发布的精确图像修订；只修改 primary 绑定，不生成新数据或裁切历史。
@@ -150,23 +169,37 @@ struct HostViewSetRequest final : HostRequest {
     std::optional<double> opacity;
     std::optional<HostVolumeTransferFunction>
         volumeTransferFunction;
+    // 可选新增字段：缺省表示保持该视图当前梯度不透明度不变；显式空数组表示
+    // 关闭梯度不透明度（回到 VTK 默认），非空数组按节点设置。不传该字段的
+    // 现有调用方行为与之前逐字节一致。
+    std::optional<std::vector<HostGradientOpacityNode>>
+        gradientOpacity;
     std::optional<double> iso;
+    // true 表示把 ISO 恢复为按当前数据自动推导的默认值（可被同数据晚到峰值更新）；
+    // 缺省/false 保持当前 ISO。与 iso 同时提供视为歧义，整次请求拒绝。
+    std::optional<bool> isoAuto;
     std::optional<HostBackgroundColor> background;
     std::optional<HostWindowLevelParams> windowLevel;
+    // true 表示只把窗宽窗位恢复为自动（按当前数据的背景/材料峰计算，或范围回退），
+    // 不重置传递函数与相机；与显式 windowLevel 同时提供视为歧义，整次请求拒绝。
+    std::optional<bool> windowLevelAuto;
     std::optional<HostVolumeQuality> volumeQuality;
+    // 等值面质量与体渲染质量独立；缺省保留当前值。
+    std::optional<HostVolumeQuality> isoQuality;
     std::optional<HostVisibilityParams> visibility;
-    std::optional<HostRulerParams> ruler; // 缺省保留配置；非法字段使整个请求失败。
     std::optional<bool> isAxesVisible; // 目标 context 的世界方向轴 marker。
 };
 
 // 数据物理元信息与 world cursor 是 Session 真源；命令不接收 targetView，避免伪装成单 View 写入。
 struct HostSessionSetRequest final : HostRequest {
-    std::optional<std::array<double, 3>> spacing; // 数据几何校准，单位 mm；不用于标尺显示单位转换。
+    std::optional<std::array<double, 3>> spacing; // 数据几何校准，单位 mm；不用于显示单位转换。
     std::optional<HostCursorParams> cursor;
 };
 
 struct HostViewResetRequest final : HostRequest {
     HostViewTarget targetView;
+    // true 时同时把 ISO 恢复为按当前数据自动推导的默认值；缺省只重置窗口级别与传递函数/相机。
+    bool resetIso = false;
 };
 
 struct HostToolSetRequest final : HostRequest {

@@ -12,6 +12,20 @@ std::uint64_t ClickPreparedAction(ModulePanel* panel,const QString& action,int t
 // complete 返回 false 时仅重试就绪检查，true 表示已完成一次真实交互；异常在退出弹窗后重抛。
 void DrivePopupInteraction(const std::function<void()>& open,const std::function<bool()>& complete,
     const char* failureMessage,int timeoutMs=5000);
-int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath, bool selfTest);
+int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath);
 int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const QString& recordPath);
+// SEC-216 控件级回归：导入页空路径禁用，真实“浏览…”回填后页脚立即恢复可用；
+// 不补填体素数量/间距等其它字段，也不走 textEdited/统一提交链的捷径。
+void CheckImportFooterGate();
+int CheckUiDatasetSessions(TestWindow& window);
+// REMED-3H Stage 2C：报告明细/认证口径、导入限流解耦、TIFF 序列、裁切恢复、
+// 表面显示完成态与同步记录导出的低成本 UI 回归；使用合成小数据，不冒充真实数据验收。
+int CheckRemediation3hUi(TestWindow& window, const QString& outputDir);
+int CheckVolumeModePixels(TestWindow& window);
+int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw = {});
+int CheckPedalWall(TestWindow& window, const QString& raw);
+#if defined(MANUAL_WALL)
+// 壁厚样本定位回归：派发页面 LocateMinimum/SelectSample 动作，校验三向切片游标实际跳转。
+int RunWallWorkflow(TestWindow& window, const QString& directory);
+#endif
 }

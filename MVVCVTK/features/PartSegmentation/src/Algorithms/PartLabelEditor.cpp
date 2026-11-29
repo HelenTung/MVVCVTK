@@ -678,6 +678,20 @@ private:
         });
     }
 
+    void SetOperation(const PartRemoveEdit& op)
+    {
+        const auto label = GetLabel(op.target);
+        if (label == 0) {
+            SetFailure(PartFailureReason::InvalidEdit, "Remove target is not a part in the current catalog.");
+            return;
+        }
+        SetWholeParts({label});
+        m_newCount = 0;
+        SendExtentVoxels(GetPartsExtent({label}), [&](std::size_t i) {
+            if ((*m_labels)[i] == label) SetVoxel(i, 0);
+        });
+    }
+
     void SetOperation(const PartSplitEdit& op)
     {
         const auto parent = GetLabel(op.target);
@@ -903,6 +917,7 @@ std::optional<std::size_t> GetPartEditBytes(const PartEditRequest& request)
         else if constexpr (std::is_same_v<Op, PartGrowEdit>) { add(op.seeds); add(op.overwriteParts); }
         else if constexpr (std::is_same_v<Op, PartSplitEdit>) { add(op.seeds); add(op.barriers); }
         else if constexpr (std::is_same_v<Op, PartMergeEdit>) add(op.parts);
+        else if constexpr (std::is_same_v<Op, PartRemoveEdit>) add(std::vector<PartBindingRef>{op.target});
     }, request.operation);
     return isValid ? std::optional<std::size_t>{ bytes } : std::nullopt;
 }

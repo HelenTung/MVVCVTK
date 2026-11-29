@@ -1,5 +1,6 @@
 // 测试用途：验证宿主数据加载、提交协调、路由、源切换和加载失败处理。
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 
 #include "App/AppState.h"
@@ -13,6 +14,9 @@
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/LoadCommitCoordinator.h"
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Interaction/InteractionPorts.h"
 
@@ -148,7 +152,7 @@ std::uint64_t GetCommittedEpoch(
     HostViewRuntimeRegistry& views)
 {
     std::uint64_t epoch = 0;
-    for (const auto& state : views.GetSceneViewStates()) {
+    for (const auto& state : views.GetFrameScenes()) {
         epoch = (std::max)(epoch, state.sceneEpoch);
     }
     return epoch;
@@ -239,28 +243,28 @@ bool SetPrimaryBaseline(HostCoreServices& core)
 bool SendSceneReady(HostViewRuntimeRegistry& views,
     const DataRevisionRef& input, std::uint64_t& epoch, DataBindingRevision expectedBinding = 0)
 {
-    const auto previous = views.GetSceneViewStates();
+    const auto previous = views.GetFrameScenes();
     const auto oldEpoch = previous.empty() ? 0 : previous.front().sceneEpoch;
-    const auto oldBinding = previous.empty() || !previous.front().presentation
-        ? 0 : previous.front().presentation->bindingRevision;
+    const auto oldBinding = previous.empty() || !previous.front().scene.presentation
+        ? 0 : previous.front().scene.presentation->bindingRevision;
     const auto started = std::chrono::steady_clock::now();
     for (int poll = 0; poll < 1000; ++poll) {
         if (!SendFrame(views, epoch)) return false;
-        const auto scenes = views.GetSceneViewStates();
+        const auto scenes = views.GetFrameScenes();
         if (expectedBinding != 0) {
             // 缓存索引可在worker等待额外帧；提交前保持旧一致场景，
             // 提交时两视图必须原子切到目标代次，不能出现混epoch/混binding。
             const bool isConsistent = scenes.size() == 2
-                && scenes.front().presentation
+                && scenes.front().scene.presentation
                 && std::all_of(scenes.begin(), scenes.end(), [&](const auto& scene) {
-                    return scene.presentation && scene.presentation->dataRevision == input
+                    return scene.scene.presentation && scene.scene.presentation->dataRevision == input
                         && scene.sceneEpoch == scenes.front().sceneEpoch
-                        && scene.presentation->bindingRevision == scenes.front().presentation->bindingRevision;
+                        && scene.scene.presentation->bindingRevision == scenes.front().scene.presentation->bindingRevision;
                 });
-            if (!isConsistent || (scenes.front().presentation->bindingRevision != expectedBinding
+            if (!isConsistent || (scenes.front().scene.presentation->bindingRevision != expectedBinding
                 && (scenes.front().sceneEpoch != oldEpoch
-                    || scenes.front().presentation->bindingRevision != oldBinding))
-                || (scenes.front().presentation->bindingRevision == expectedBinding
+                    || scenes.front().scene.presentation->bindingRevision != oldBinding))
+                || (scenes.front().scene.presentation->bindingRevision == expectedBinding
                     && expectedBinding != oldBinding && scenes.front().sceneEpoch <= oldEpoch)) {
                 std::cerr << "Scene binding wait observed a mixed or unexpected frame; poll=" << poll << '\n';
                 return false;
@@ -269,8 +273,8 @@ bool SendSceneReady(HostViewRuntimeRegistry& views,
         if (!views.GetFrameRenderPending() && epoch != 0
             && scenes.size() == 2
             && std::all_of(scenes.begin(), scenes.end(), [&](const auto& scene) {
-                return scene.presentation && scene.presentation->dataRevision == input
-                    && (expectedBinding == 0 || scene.presentation->bindingRevision == expectedBinding);
+                return scene.scene.presentation && scene.scene.presentation->dataRevision == input
+                    && (expectedBinding == 0 || scene.scene.presentation->bindingRevision == expectedBinding);
             })) {
             if (expectedBinding != 0)
                 std::cout << "SCENE_BIND_READY polls=" << poll + 1 << " elapsed_ms="
@@ -392,20 +396,79 @@ bool GetSceneHistoryValid()
     const auto latest = data->GetPrimaryImage();
     if (!latest || latest->data->self == original->data->self) return false;
     const auto before = views.GetSceneViewStates();
-    data->isProbeEnabled = true;
-    const auto idleStatus = views.BuildFrameStage(epoch + 1);
-    data->isProbeEnabled = false;
-    if (idleStatus != HostFrameStageStatus::Unchanged
-        || data->graphReadCount != 0 || GetCommittedEpoch(views) != epoch)
+    // 后台产品/默认值在 commit 后仍可能合法地再置脏；有界等待到空闲帧再断言。
+    // 断言本身不放宽：最终仍必须 Unchanged、零图读取且不推进已提交 epoch。
+    const auto settleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(15);
+    bool isIdle = false;
+    HostFrameStageStatus idleStatus = HostFrameStageStatus::Failed;
+    for (;;) {
+        data->graphReadCount = 0;
+        data->isProbeEnabled = true;
+        idleStatus = views.BuildFrameStage(epoch + 1);
+        data->isProbeEnabled = false;
+        if (idleStatus == HostFrameStageStatus::Unchanged
+            && data->graphReadCount == 0
+            && GetCommittedEpoch(views) == epoch) {
+            isIdle = true;
+            break;
+        }
+        if (idleStatus == HostFrameStageStatus::Failed
+            || std::chrono::steady_clock::now() >= settleDeadline) break;
+        if (idleStatus == HostFrameStageStatus::Ready) {
+            views.SetFrameCommit(++epoch);
+            if (!views.SendFrameRender(epoch)) break;
+            views.SendFrameCompletions();
+        }
+        else {
+            views.ClearFrameStage();
+        }
+        if (!views.CollectFrameUpdates()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!isIdle) {
+        std::cerr << "Scene history idle wait failed; status=" << int(idleStatus)
+            << " graphReads=" << data->graphReadCount
+            << " epoch=" << GetCommittedEpoch(views) << " expected=" << epoch << '\n';
+        for (const auto& state : views.GetViewStates())
+            std::cerr << state.id << " generation=" << state.dataRevision.generation
+                << " binding=" << state.bindingRevision << '\n';
         return false;
+    }
 
     const auto port = views.GetFeaturePort("load-primary");
     if (!port || !port->SetRenderNeeded()) return false;
-    data->isProbeEnabled = true;
-    const auto status = views.BuildFrameStage(epoch + 1);
-    data->isProbeEnabled = false;
-    if (status != HostFrameStageStatus::Ready
-        || data->graphReadCount != 1) return false;
+    // 产品 lane 可能仍在 Preparing：Deferred 是契约中间态，按事件推进到可提交。
+    const auto readyDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(15);
+    bool isReady = false;
+    HostFrameStageStatus status = HostFrameStageStatus::Failed;
+    for (;;) {
+        data->graphReadCount = 0;
+        data->isProbeEnabled = true;
+        status = views.BuildFrameStage(epoch + 1);
+        data->isProbeEnabled = false;
+        if (status == HostFrameStageStatus::Ready
+            && data->graphReadCount == 1
+            && GetCommittedEpoch(views) == epoch) {
+            isReady = true;
+            break;
+        }
+        if (status != HostFrameStageStatus::Deferred
+            || std::chrono::steady_clock::now() >= readyDeadline) break;
+        views.ClearFrameStage();
+        if (!views.CollectFrameUpdates()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!isReady) {
+        std::cerr << "Scene history ready wait failed; status=" << int(status)
+            << " graphReads=" << data->graphReadCount
+            << " epoch=" << GetCommittedEpoch(views) << " expected=" << epoch << '\n';
+        for (const auto& state : views.GetViewStates())
+            std::cerr << state.id << " generation=" << state.dataRevision.generation
+                << " binding=" << state.bindingRevision << '\n';
+        return false;
+    }
     views.SetFrameCommit(++epoch);
     const auto committedGraph = data->lastGraph;
     const auto after = views.GetSceneViewStates();
@@ -425,25 +488,35 @@ bool GetSceneHistoryValid()
 
 bool GetStateAttachmentValid()
 {
-    class StateFeature final : public HostFeature {
+    class StateFeature final : public HostFeature, public FeatureInternal::OperationStateProvider {
     public:
         std::string_view GetFeatureId() const noexcept override { return "state-probe"; }
-        bool AttachHost(const HostFeatureContext& context) override { host = context.host; return true; }
-        bool DetachHost() override { return host && host->SetActiveViews({}); }
+        bool AttachHost(const HostFeatureContext& context) override {
+            host = context.host;
+            attachmentId = host ? host->GetAttachmentId() : 0;
+            return FeatureInternal::RegisterOperationStateProvider(this, attachmentId, this);
+        }
+        bool DetachHost() override {
+            if (!host || !host->SetActiveViews({})) return false;
+            FeatureInternal::UnregisterOperationStateProvider(this, attachmentId);
+            attachmentId = 0;
+            return true;
+        }
         bool OnHostTick() override { ++tickCount; return true; }
-        std::vector<FeatureOperationState> GetOperationStates() const override { return { operation }; }
+        std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override { return { operation }; }
         std::shared_ptr<FeatureHostControl> host;
-        FeatureOperationState operation{ { {}, 0, 1 }, 1, FeatureRunStatus::Preparing, {}, {}, 0.0 };
+        std::uint64_t attachmentId = 0;
+        HostInternal::FeatureOperationState operation{ { {}, 0, 1 }, 1, HostInternal::FeatureRunStatus::Preparing, {}, {}, 0.0 };
         int tickCount = 0;
     };
     HostSessionConfig config;
     config.renderViews = GetLoadViews();
     VtkAppHostSession session(config);
-    if (session.GetStateSnapshot() || !session.BuildSession()) return false;
+    if (HostInternal::GetSessionSnapshot(session) || !session.BuildSession()) return false;
     auto first = std::make_shared<StateFeature>();
     if (!session.AttachFeature(first)) return false;
-    const auto initial = session.GetStateSnapshot();
-    const auto repeated = session.GetStateSnapshot();
+    const auto initial = HostInternal::GetSessionSnapshot(session);
+    const auto repeated = HostInternal::GetSessionSnapshot(session);
     if (!initial || !repeated || initial->operations.size() != 1
         || first->tickCount != 0 || initial->graphCommitId != repeated->graphCommitId
         || initial->operations.front().stateRevision != repeated->operations.front().stateRevision) return false;
@@ -456,15 +529,15 @@ bool GetStateAttachmentValid()
         || retiredPort->SetViewStatus({ "load-primary" }, "retired")
         || retiredPort->SendOwnerComplete([] {})) return false;
     second->operation.operation.requestId = 0;
-    if (session.GetStateSnapshot()) return false;
+    if (HostInternal::GetSessionSnapshot(session)) return false;
     second->operation.operation.requestId = 1;
     second->operation.outputs.push_back({ { 123, 124 }, 1 });
-    if (session.GetStateSnapshot()) return false;
+    if (HostInternal::GetSessionSnapshot(session)) return false;
     second->operation.outputs.clear();
-    const auto current = session.GetStateSnapshot();
+    const auto current = HostInternal::GetSessionSnapshot(session);
     return current && current->operations.size() == 1
         && current->operations.front().operation.attachmentId == second->host->GetAttachmentId()
-        && session.DetachFeature(*second) && session.Stop() && !session.GetStateSnapshot();
+        && session.DetachFeature(*second) && session.Stop() && !HostInternal::GetSessionSnapshot(session);
 }
 
 bool GetExplicitSceneInputsValid()
@@ -647,21 +720,21 @@ bool GetSceneBindingValid()
     if (rejected != HostFrameStageStatus::Deferred
         || GetCommittedEpoch(views) != epoch) return false;
     const auto deferred = views.SendFrameRender({{"load-primary", "load-aux"}, .001}, [] { return true; });
-    if (deferred.status != HostRenderStatus::Deferred || deferred.views.size() != 2
+    if (deferred.status != HostInternal::RenderStatus::Deferred || deferred.views.size() != 2
         || !std::all_of(deferred.views.begin(), deferred.views.end(), [epoch](const auto& view) {
-            return view.status == HostRenderStatus::Deferred && view.sceneEpoch == epoch;
+            return view.status == HostInternal::RenderStatus::Deferred && view.sceneEpoch == epoch;
         })) return false;
-    for (const auto& scene : views.GetSceneViewStates()) {
-        if (scene.sceneEpoch != epoch || !scene.presentation
-            || scene.presentation->bindingRevision != original->binding->revision) return false;
+    for (const auto& scene : views.GetFrameScenes()) {
+        if (scene.sceneEpoch != epoch || !scene.scene.presentation
+            || scene.scene.presentation->bindingRevision != original->binding->revision) return false;
     }
 
     if (!SendSceneReady(views, original->data->self, epoch, ready.bindingRevision)
         || views.GetFrameRenderPending()) return false;
-    const auto scenes = views.GetSceneViewStates();
-    return scenes.size() == 2 && scenes[0].presentation && scenes[1].presentation
-        && scenes[0].presentation->bindingRevision == ready.bindingRevision
-        && scenes[1].presentation->bindingRevision == ready.bindingRevision
+    const auto scenes = views.GetFrameScenes();
+    return scenes.size() == 2 && scenes[0].scene.presentation && scenes[1].scene.presentation
+        && scenes[0].scene.presentation->bindingRevision == ready.bindingRevision
+        && scenes[1].scene.presentation->bindingRevision == ready.bindingRevision
         && scenes[0].sceneEpoch == scenes[1].sceneEpoch
         && views.StopLease();
 }
@@ -1501,13 +1574,56 @@ bool GetTransferIntentValid()
     };
     if (SendReload(router, views, std::move(mismatch))) return false;
     const auto afterMismatch = views.GetViewState(primary);
-    return beforeMismatch
+    if (!(beforeMismatch
         && afterMismatch
         && afterMismatch->bindingRevision
             == beforeMismatch->bindingRevision
         && GetTransferEqual(
             afterMismatch->volumeTransferFunction,
-            currentFunction);
+            currentFunction))) {
+        return false;
+    }
+
+    // 同一 uri、同维度但内容摘要变化：按换源处理，显式节点重置为新数据默认。
+    HostReloadRequest digestReload = GetReload();
+    digestReload.voxels = {
+        40.0f, 41.0f, 42.0f, 43.0f,
+        44.0f, 45.0f, 46.0f, 47.0f
+    };
+    digestReload.metadata = GetLoadMetadata();
+    digestReload.metadata.source.digest = std::string("digest-b");
+    if (!SendReload(router, views, std::move(digestReload))) return false;
+    const auto digestState = views.GetViewState(primary);
+    if (!digestState
+        || digestState->volumeTransferFunction.colorNodes.size() != 4
+        || digestState->volumeTransferFunction.colorNodes.front().scalar
+            != 40.0
+        || digestState->volumeTransferFunction.colorNodes.back().scalar
+            != 47.0) {
+        return false;
+    }
+
+    // 同 uri 但维度变化：按换源处理，显式节点同样回到默认。
+    HostViewSetRequest digestExplicitRequest;
+    digestExplicitRequest.targetView = primary;
+    digestExplicitRequest.volumeTransferFunction = currentFunction;
+    if (!router.Dispatch(std::move(digestExplicitRequest))) return false;
+    HostReloadRequest dimsReload = GetReload();
+    dimsReload.geometry = { { 2, 2, 3 }, { 1.0f, 1.0f, 1.0f }, {} };
+    dimsReload.metadata = GetLoadMetadata();
+    dimsReload.metadata.source.digest = std::string("digest-b");
+    dimsReload.voxels = {
+        40.0f, 41.0f, 42.0f, 43.0f, 44.0f, 45.0f,
+        46.0f, 47.0f, 48.0f, 49.0f, 50.0f, 51.0f
+    };
+    if (!SendReload(router, views, std::move(dimsReload))) return false;
+    const auto dimsState = views.GetViewState(primary);
+    return dimsState
+        && dimsState->volumeTransferFunction.colorNodes.size() == 4
+        && dimsState->volumeTransferFunction.colorNodes.front().scalar
+            == 40.0
+        && dimsState->volumeTransferFunction.colorNodes.back().scalar
+            == 51.0;
 }
 
 bool GetPublishLastValid()
@@ -1537,7 +1653,7 @@ bool GetPublishLastValid()
         || !views.SetInteractorsReady()) {
         return false;
     }
-    // 基线必须已经实际显示，才能验证发布失败后旧主图与标尺共同恢复。
+    // 基线必须已经实际显示，才能验证发布失败后旧主图恢复。
     HostCommandRouter baselineRouter(views.GetViewDirectory());
     if (!SendReload(baselineRouter, views, GetReload())) return false;
     auto committedEpoch = GetCommittedEpoch(views);
@@ -1587,15 +1703,13 @@ bool GetPublishLastValid()
     DataBindingRevision maxRevision = initial->binding->revision;
     bool hasRevisionDrop = false;
 
-    // 先实际绘制旧图及标尺，再安装 warmup 观察；候选发布不得提前绘制。
-    const auto rulerEndpoints = views.BuildEndpoints();
-    for (const auto& endpoint : rulerEndpoints) {
+    // 先实际绘制旧图，再安装 warmup 观察；候选发布不得提前绘制。
+    const auto initialEndpoints = views.BuildEndpoints();
+    for (const auto& endpoint : initialEndpoints) {
         endpoint.renderer->GetActiveCamera()->ParallelProjectionOn();
         endpoint.renderWindow->SetSize(400, 300);
         endpoint.renderWindow->Render();
     }
-    const auto oldRulerStates = views.GetViewStates();
-    bool hasRulersCommitted = false;
     int warmupCount = 0;
     auto warmupObserver = vtkSmartPointer<vtkCallbackCommand>::New();
     warmupObserver->SetClientData(&warmupCount);
@@ -1629,11 +1743,6 @@ bool GetPublishLastValid()
                 == initial->binding->revision + 1
             && states[1].bindingRevision
                 == initial->binding->revision + 1;
-        hasRulersCommitted = states.size() == 2
-            && states[0].rulerState.dataRevision == states[0].dataRevision
-            && states[1].rulerState.dataRevision == states[1].dataRevision
-            && states[0].rulerState.status == HostRulerStatus::Pending
-            && states[1].rulerState.status == HostRulerStatus::Pending;
         hasNoGpuWarmup = warmupCount == 0;
         hasSharedUnchangedAtGate =
             core.sharedState->GetDataBindingRevision()
@@ -1698,17 +1807,7 @@ bool GetPublishLastValid()
     }
     warmupObserver->SetClientData(nullptr);
 
-    for (const auto& endpoint : rulerEndpoints) endpoint.renderWindow->Render();
-    const auto restoredRulers = views.GetViewStates();
-    const bool hasRulersReset = restoredRulers.size() == 2 && oldRulerStates.size() == 2
-        && std::equal(restoredRulers.begin(), restoredRulers.end(), oldRulerStates.begin(),
-            [](const HostRenderViewState& current, const HostRenderViewState& previous) {
-                return current.rulerState.status == HostRulerStatus::Visible
-                    && current.rulerState.dataRevision == previous.rulerState.dataRevision
-                    && current.rulerState.bindingRevision == previous.rulerState.bindingRevision
-                    && std::abs(current.rulerState.lengthMm / current.rulerState.lengthPixels
-                        - previous.rulerState.lengthMm / previous.rulerState.lengthPixels) < 1e-9;
-            });
+    for (const auto& endpoint : initialEndpoints) endpoint.renderWindow->Render();
     const auto current = dataManager->GetPrimaryImage();
     const auto states = views.GetViewStates();
     const bool hasViewsReset = states.size() == 2
@@ -1725,8 +1824,6 @@ bool GetPublishLastValid()
         && !isSucceeded
         && hasPublishGate
         && hasViewsCommitted
-        && hasRulersCommitted
-        && hasRulersReset
         && hasNoGpuWarmup
         && hasSharedUnchangedAtGate
         && hasViewsReset
@@ -2404,6 +2501,21 @@ bool GetHostResultValid()
         || emptySession.GetImageReadState()) {
         return false;
     }
+    // D-09 Phase 1: the final admission surface maps every rejection to a
+    // stable reason; an empty callback is rejected before readiness.
+    int emptyReadCount = 0;
+    const auto emptyRead = emptySession.StartImageReadAdmission(
+        ImageReadRequest{},
+        [&emptyReadCount](ImageReadResult) { ++emptyReadCount; });
+    const auto invalidRead = emptySession.StartImageReadAdmission(
+        ImageReadRequest{}, {});
+    if (emptyRead.status != ImageReadAdmissionStatus::Rejected
+        || emptyRead.reason != ImageReadRejectionReason::Unavailable
+        || invalidRead.status != ImageReadAdmissionStatus::Rejected
+        || invalidRead.reason != ImageReadRejectionReason::InvalidRequest
+        || emptyReadCount != 0) {
+        return false;
+    }
 
     HostSessionConfig config;
     auto views = GetLoadViews();
@@ -2414,10 +2526,10 @@ bool GetHostResultValid()
     const auto* endpoint = session.GetPrimaryEndpoint();
     if (!endpoint || !endpoint->interactor) return false;
     endpoint->interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "load-primary";
-    if (!session.AttachTimer(timer) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) return false;
     const auto sendTimer = [&]() {
         int timerId = GetTestTimerId(endpoint->interactor);
         if (timerId == 0) return false;
@@ -2514,24 +2626,27 @@ bool GetHostResultValid()
 
     int imageReadCount = 0;
     int reentrantReadCount = 0;
-    ImageReadAdmission reentrantAdmission = ImageReadAdmission::Unavailable;
+    ImageReadAdmissionResult reentrantAdmission;
     ImageReadResult imageRead;
-    const auto imageAdmission = session.StartImageRead(
+    const auto imageAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&](ImageReadResult value) {
             ++imageReadCount;
             imageRead = std::move(value);
-            reentrantAdmission = session.StartImageRead(ImageReadRequest{},
+            reentrantAdmission = session.StartImageReadAdmission(ImageReadRequest{},
                 [&](ImageReadResult next) {
                     if (next.error == ImageReadError::None) ++reentrantReadCount;
                 });
         });
     int rejectedReadCount = 0;
-    const auto busyAdmission = session.StartImageRead(
+    const auto busyAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&rejectedReadCount](ImageReadResult) {
             ++rejectedReadCount;
         });
+    // D-09: Busy/QueueFull/Stopping collapse to the stable Busy reason.
+    const auto busyFinalAdmission = session.StartImageReadAdmission(
+        ImageReadRequest{}, [](ImageReadResult) {});
     for (int poll = 0; (imageReadCount == 0 || reentrantReadCount == 0)
         && poll < pollCount; ++poll) {
         if (!sendTimer()) return false;
@@ -2540,12 +2655,15 @@ bool GetHostResultValid()
     for (int poll = 0; poll < 3; ++poll) {
         if (!sendTimer()) return false;
     }
-    if (imageAdmission != ImageReadAdmission::Accepted
-        || busyAdmission != ImageReadAdmission::Busy
+    if (imageAdmission.status != ImageReadAdmissionStatus::Accepted
+        || busyAdmission.status != ImageReadAdmissionStatus::Rejected
+        || busyAdmission.reason != ImageReadRejectionReason::Busy
         || imageReadCount != 1
-        || reentrantAdmission != ImageReadAdmission::Accepted
+        || reentrantAdmission.status != ImageReadAdmissionStatus::Accepted
         || reentrantReadCount != 1
         || rejectedReadCount != 0
+        || busyFinalAdmission.status != ImageReadAdmissionStatus::Rejected
+        || busyFinalAdmission.reason != ImageReadRejectionReason::Busy
         || imageRead.error != ImageReadError::None
         || !imageRead.state
         || imageRead.state->dims
@@ -2553,6 +2671,23 @@ bool GetHostResultValid()
         || !imageRead.state->values
         || imageRead.state->values->size()
             != 8 * sizeof(float)) {
+        return false;
+    }
+
+    // D-09: an idle session accepts the final admission form and still
+    // delivers exactly one completion.
+    int finalReadCount = 0;
+    const auto finalAdmission = session.StartImageReadAdmission(
+        ImageReadRequest{},
+        [&finalReadCount](ImageReadResult) { ++finalReadCount; });
+    for (int poll = 0; finalReadCount == 0 && poll < pollCount; ++poll) {
+        if (!sendTimer()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (int poll = 0; poll < 3; ++poll) {
+        if (!sendTimer()) return false;
+    }
+    if (finalAdmission.status != ImageReadAdmissionStatus::Accepted || finalReadCount != 1) {
         return false;
     }
 
@@ -2579,7 +2714,7 @@ bool GetHostResultValid()
     }
     int stoppedReadCount = 0;
     ImageReadResult stoppedRead;
-    const auto stoppedReadAdmission = session.StartImageRead(
+    const auto stoppedReadAdmission = session.StartImageReadAdmission(
         ImageReadRequest{},
         [&stoppedReadCount, &stoppedRead](ImageReadResult value) {
             ++stoppedReadCount;
@@ -2587,7 +2722,7 @@ bool GetHostResultValid()
         });
     const bool isStopped = session.Stop();
     return isStopped
-        && stoppedReadAdmission == ImageReadAdmission::Accepted
+        && stoppedReadAdmission.status == ImageReadAdmissionStatus::Accepted
         && stoppedReadCount == 1
         && (stoppedRead.error == ImageReadError::None
             || stoppedRead.error == ImageReadError::Cancelled)

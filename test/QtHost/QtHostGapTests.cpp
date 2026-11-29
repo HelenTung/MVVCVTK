@@ -1,10 +1,16 @@
 // 测试用途：验证孔隙请求、结果叠加、视图注册和退出清理。
 #include "../TestTimer.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
 #include "QtHostMethodCases.h"
 #include "../TestDataPort.h"
 
 #include "Data/DataPayloads.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+
 #if defined(MVVCVTK_HAS_SURFACE_DETERMINATION)
 #include "Host/SurfaceDeterminationHostFeature.h"
 #endif
@@ -26,6 +32,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
 #include <cstddef>
 #include <functional>
 #include <iostream>
@@ -41,8 +48,13 @@ namespace {
 
 class HostControlStub final : public FeatureHostControl {
 public:
+    std::uint64_t attachmentId = 1;
+    bool rejectAttach = false;
+    bool throwAfterAttach = false;
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
+        if (rejectAttach) return false;
         if (m_isAttached
             || binding.featureId.empty()
             || (!binding.onInput&&!binding.onAction)) {
@@ -51,6 +63,9 @@ public:
         m_featureId = std::move(binding.featureId);
         m_isAttached = true;
         ++m_attachCount;
+        if (throwAfterAttach) {
+            throw std::runtime_error("Gap attach write then throw");
+        }
         return true;
     }
 
@@ -405,6 +420,24 @@ bool GetFormalGapResultValid(
 
 } // namespace
 
+bool GetGapCrossSessionAttachProtection()
+{
+    VtkAppHostSession first(GetGapSessionConfig());
+    VtkAppHostSession second(GetGapSessionConfig());
+    auto feature = std::make_shared<GapHostFeature>(GetGapConfig());
+    if (!first.BuildSession() || !second.BuildSession()) return false;
+    const bool isFirstAttached = first.AttachFeature(feature);
+    const bool isSecondRejected = !second.AttachFeature(feature);
+    const bool isFirstProviderKept =
+        FeatureInternal::HasOtherOperationStateProviderForFeature(HostTestSupport::GetAdapter(feature), 0);
+    const bool isFirstDetached = first.DetachFeature(*feature);
+    const bool isProviderReleased =
+        !FeatureInternal::HasOtherOperationStateProviderForFeature(HostTestSupport::GetAdapter(feature), 0);
+    const bool isStopped = first.Stop() && second.Stop();
+    return isFirstAttached && isSecondRejected && isFirstProviderKept
+        && isFirstDetached && isProviderReleased && isStopped;
+}
+
 int GetGapFailCount()
 {
     int failureCount = 0;
@@ -417,7 +450,7 @@ int GetGapFailCount()
     directContext.host = directHost;
     GapHostFeature standaloneFeature(GetGapConfig());
     const bool isStandaloneRejected =
-        !standaloneFeature.AttachHost(directContext);
+        !HostTestSupport::Attach(standaloneFeature, directContext);
     auto directFeature =
         std::make_shared<GapHostFeature>(
             GetGapConfig());
@@ -427,13 +460,59 @@ int GetGapFailCount()
     const auto directInitialState =
         directFeature->GetState();
     const bool isDirectAttached =
-        directFeature->AttachHost(directContext);
+        HostTestSupport::Attach(directFeature, directContext);
     const bool isDuplicateRejected =
-        !directFeature->AttachHost(directContext);
+        !HostTestSupport::Attach(directFeature, directContext);
     const bool isDuplicateIdRejected =
-        !duplicateFeature->AttachHost(directContext);
+        !HostTestSupport::Attach(duplicateFeature, directContext);
+    auto otherHost = std::make_shared<HostControlStub>();
+    otherHost->attachmentId = 2;
+    HostFeatureContext otherContext = directContext;
+    otherContext.host = otherHost;
+    const bool isDifferentMountRejected =
+        !HostTestSupport::Attach(directFeature, otherContext)
+        && directHost->GetAttachCount() == 1
+        && otherHost->GetAttachCount() == 0
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(directFeature), 1) != nullptr;
+    auto zeroHost = std::make_shared<HostControlStub>();
+    zeroHost->attachmentId = 0;
+    HostFeatureContext zeroContext = directContext;
+    zeroContext.host = zeroHost;
+    auto zeroFeature = std::make_shared<GapHostFeature>(GetGapConfig());
+    const bool isZeroIdRejected =
+        !HostTestSupport::Attach(zeroFeature, zeroContext)
+        && zeroHost->GetAttachCount() == 0;
+    auto failingHost = std::make_shared<HostControlStub>();
+    failingHost->attachmentId = 3;
+    failingHost->rejectAttach = true;
+    HostFeatureContext failingContext = directContext;
+    failingContext.host = failingHost;
+    auto failingFeature = std::make_shared<GapHostFeature>(GetGapConfig());
+    const bool isFreshFailureClean =
+        !HostTestSupport::Attach(failingFeature, failingContext)
+        && failingHost->GetAttachCount() == 0
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(failingFeature), 3) == nullptr;
+    auto retryHost = std::make_shared<HostControlStub>();
+    retryHost->attachmentId = 4;
+    HostFeatureContext retryContext = directContext;
+    retryContext.host = retryHost;
+    const bool isFreshRetryAccepted =
+        HostTestSupport::Attach(failingFeature, retryContext)
+        && retryHost->GetAttachCount() == 1;
+    (void)HostTestSupport::Detach(failingFeature);
+    auto throwingHost = std::make_shared<HostControlStub>();
+    throwingHost->attachmentId = 5;
+    throwingHost->throwAfterAttach = true;
+    HostFeatureContext throwingContext = directContext;
+    throwingContext.host = throwingHost;
+    auto throwingFeature = std::make_shared<GapHostFeature>(GetGapConfig());
+    const bool isWriteThenThrowClean = !HostTestSupport::Attach(throwingFeature, throwingContext)
+        && throwingHost->GetAttachCount() == 1
+        && throwingHost->GetDetachCount() == 1;
     const bool isDirectDetached =
-        directFeature->DetachHost();
+        HostTestSupport::Detach(directFeature);
+    const bool isProviderReleased =
+        FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(directFeature), 1) == nullptr;
     const auto directDetachedState =
         directFeature->GetState();
     failureCount += GetCaseResult(
@@ -444,7 +523,13 @@ int GetGapFailCount()
             && isDirectAttached
             && isDuplicateRejected
             && isDuplicateIdRejected
+            && isDifferentMountRejected
+            && isZeroIdRejected
+            && isFreshFailureClean
+            && isFreshRetryAccepted
+            && isWriteThenThrowClean
             && isDirectDetached
+            && isProviderReleased
             && directDetachedState.analysisState
                 == GapAnalysisState::Idle
             && directDetachedState.statistics.objectVoxelCount == 0
@@ -490,14 +575,14 @@ int GetGapFailCount()
     endpoint->renderWindow->SetOffScreenRendering(1);
     endpoint->renderWindow->SetSize(160, 160);
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "gap-primary", false,
         HostRenderViewRole::Primary3D };
     const bool isTimerAttached =
-        session.AttachTimer(timer);
-    const bool isStarted = isTimerAttached && session.Start();
+        HostInternal::SetSessionTimer(session, timer);
+    const bool isStarted = isTimerAttached && HostInternal::ActivateSession(session);
     const bool isReloadReady =
         GetReloadReady(session, *endpoint);
     const auto primaryBasePropCount =
@@ -649,7 +734,7 @@ int GetGapFailCount()
     const bool isExitKeyHandled =
         GetKeyHandled(*endpoint, 0, "Escape");
     for (int poll = 0;
-        feature->GetState().isExitPending
+        GapInternal::GetHostDiagnostics(*feature).isExitPending
             && poll < 500;
         ++poll) {
         SendTicks(*endpoint, 1);
@@ -658,6 +743,7 @@ int GetGapFailCount()
     }
     SendTicks(*endpoint, 1);
     const auto hotkeyExitState = feature->GetState();
+    const auto hotkeyExitDiagnostics = GapInternal::GetHostDiagnostics(*feature);
     const auto hotkeyExitPrimaryPropCount =
         endpoint->renderer->GetViewProps()->GetNumberOfItems();
     const auto hotkeyExitSlicePropCount =
@@ -714,7 +800,7 @@ int GetGapFailCount()
     checkHotkeyResult("Exit statistics preserved", hotkeyExitState.statisticsData == hotkeyStartState.statisticsData, true);
     checkHotkeyResult("Exit result set preserved", hotkeyExitState.resultSet == hotkeyStartState.resultSet, true);
     checkHotkeyResult("Exit view active", hotkeyExitState.isViewActive, false);
-    checkHotkeyResult("Exit pending", hotkeyExitState.isExitPending, false);
+    checkHotkeyResult("Exit pending", hotkeyExitDiagnostics.isExitPending, false);
     checkHotkeyResult("Exit primary props", hotkeyExitPrimaryPropCount, primaryBasePropCount);
     checkHotkeyResult("Exit slice props", hotkeyExitSlicePropCount, sliceBasePropCount);
     checkHotkeyResult("Exit primary actors", hotkeyExitPrimaryActorCount, primaryBaseActorCount);
@@ -741,7 +827,8 @@ int GetGapFailCount()
                 callbackThread = std::this_thread::get_id();
             }).status == GapAdmissionStatus::Accepted);
     const auto acceptedState = feature->GetState();
-    const auto acceptedOperations = feature->GetOperationStates();
+    const auto acceptedDiagnostics = GapInternal::GetHostDiagnostics(*feature);
+    const auto acceptedOperations = FeatureInternal::GetOperationStates(HostTestSupport::GetAdapter(feature));
     bool hasRejectedCallback = false;
     const bool isSecondRejected =
         !(feature->SendRequest(
@@ -763,7 +850,7 @@ int GetGapFailCount()
             && acceptedState.analysisState
                 != GapAnalysisState::Idle
             && acceptedState.isViewActive
-            && !acceptedState.isExitPending
+            && !acceptedDiagnostics.isExitPending
             && isSecondRejected,
         "Accepted Gap Start keeps its view when a second Start is rejected") ? 0 : 1;
     failureCount += GetCaseResult(
@@ -773,15 +860,15 @@ int GetGapFailCount()
             && callbackThread == ownerThread
             && !hasRejectedCallback,
         "Gap Start callback runs once on the owner thread") ? 0 : 1;
-    const auto gapOperations = feature->GetOperationStates();
-    const auto gapSnapshot = session.GetStateSnapshot();
+    const auto gapOperations = FeatureInternal::GetOperationStates(HostTestSupport::GetAdapter(feature));
+    const auto gapSnapshot = HostInternal::GetSessionSnapshot(session);
     failureCount += GetCaseResult(acceptedOperations.size() == 1 && gapOperations.size() == 1
         && gapOperations.front().operation == acceptedOperations.front().operation
-        && gapOperations.front().status == FeatureRunStatus::Succeeded
+        && gapOperations.front().status == HostInternal::FeatureRunStatus::Succeeded
         && gapOperations.front().stateRevision > acceptedOperations.front().stateRevision
         && gapOperations.front().inputs.size() == 1 && gapOperations.front().outputs.size() == 8
         && gapSnapshot && std::any_of(gapSnapshot->scenes.begin(), gapSnapshot->scenes.end(),
-            [&](const auto& scene) { return std::any_of(scene.displays.begin(), scene.displays.end(),
+            [&](const auto& scene) { return std::any_of(scene.scene.displays.begin(), scene.scene.displays.end(),
                 [&](const auto& display) { return display.operation == gapOperations.front().operation
                     && display.data == feature->GetState().resultSet; }); }),
         "Gap snapshot joins worker outcome, published result set and actual displays") ? 0 : 1;
@@ -839,6 +926,7 @@ int GetGapFailCount()
         GetReloadReady(session, *endpoint);
     SendTicks(*endpoint, 2);
     const auto staleState = feature->GetState();
+    const auto staleDiagnostics = GapInternal::GetHostDiagnostics(*feature);
     const bool isStaleOverlayRejected =
         !(feature->SendRequest(GetGapRequest(
             GapHostAction::Overlay)).status == GapAdmissionStatus::Accepted);
@@ -848,12 +936,20 @@ int GetGapFailCount()
             && staleState.analysisState == GapAnalysisState::Stale
             && staleState.statistics.objectVoxelCount > 0
             && !staleState.isViewActive
-            && !staleState.isExitPending
+            && !staleDiagnostics.isExitPending
             && session.GetLabelMapDescriptors().empty(),
         "Primary Binding change exits the stale Gap view without deleting history") ? 0 : 1;
 
-    const bool isFirstDetached =
-        session.DetachFeature(*feature);
+    const auto detachGap = [&](const GapHostFeature& gap) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            if (session.DetachFeature(gap)) return true;
+            SendTicks(*endpoint, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    const bool isFirstDetached = detachGap(*feature);
     auto pendingFeature =
         std::make_shared<GapHostFeature>(
             GetGapConfig());
@@ -871,12 +967,9 @@ int GetGapFailCount()
                 ++detachedCallbackCount;
                 isDetachedCallbackSucceeded = result.status == GapResultStatus::Succeeded;
             }).status == GapAdmissionStatus::Accepted);
-    bool isDetached = false;
-    for (int retry=0; !isDetached && retry<2000; ++retry) {
-        isDetached=session.DetachFeature(*pendingFeature);
-        if (!isDetached) {SendTicks(*endpoint,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
-    }
+    const bool isDetached = detachGap(*pendingFeature);
     const auto detachedState = pendingFeature->GetState();
+    const auto detachedDiagnostics = GapInternal::GetHostDiagnostics(*pendingFeature);
     SendTicks(*endpoint, 2);
     int detachedSendCount = 0;
     const bool isDetachedRequestRejected =
@@ -898,7 +991,7 @@ int GetGapFailCount()
                 == GapAnalysisState::Idle
             && detachedState.statistics.objectVoxelCount == 0
             && !detachedState.isViewActive
-            && !detachedState.isExitPending,
+            && !detachedDiagnostics.isExitPending,
         "Gap detach succeeds on the Session owner thread") ? 0 : 1;
     failureCount += GetCaseResult(
         pendingFeature.use_count() == pendingUseCount,
@@ -928,6 +1021,8 @@ int GetGapFailCount()
             && abaResult->status == GapResultStatus::Failed
             && contextProbe->m_data->GetDataGraph().commitId == abaCommit,
         "Gap in-flight result binding ABA rejects publication and completes once") ? 0 : 1;
-    failureCount += GetCaseResult(session.DetachFeature(*abaFeature), "Gap ABA fixture detaches") ? 0 : 1;
+    failureCount += GetCaseResult(detachGap(*abaFeature), "Gap ABA fixture detaches") ? 0 : 1;
+    failureCount += GetCaseResult(GetGapCrossSessionAttachProtection(),
+        "A/B session conflict keeps the first mount and rejects the second") ? 0 : 1;
     return failureCount;
 }

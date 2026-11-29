@@ -82,6 +82,14 @@ enum class WindowLevelMode {
     Manual
 };
 
+// 窗宽/窗位各自的值来源，随展示状态一起提交或回滚；只有 Auto 字段允许被晚到默认覆盖。
+// Supplied 表示调用方（含快照恢复）给出 Auto 加具体值，Manual 表示用户或交互写入。
+enum class WindowFieldSource {
+    Auto,
+    Supplied,
+    Manual
+};
+
 // --- 更新类型位掩码（可组合）---
 enum class UpdateFlags : int {
     None = 0,
@@ -121,7 +129,8 @@ inline UpdateFlags& operator|=(UpdateFlags& a, UpdateFlags b) {
 namespace VisFlags {
     constexpr uint32_t Planes3D = 1 << 0;   // 3D 彩色切平面
     constexpr uint32_t Crosshair = 1 << 1;  // 2D 十字线
-    constexpr uint32_t Ruler = 1 << 2;      // 单 View 物理比例尺
+    // 1 << 2 保留未用：比例尺已移除，保持 GrayImage 位不变以免历史掩码漂移。
+    constexpr uint32_t GrayImage = 1 << 3;  // 2D 切片灰度图像（表面轮廓独立叠加）
 }
 
 // --- 渲染参数结构体（Strategy 的唯一输入，不含 VTK 指针）---
@@ -134,7 +143,8 @@ struct RenderParams {
     VolumeTransferFunction volumeTransferFunction;
     double                 scalarRange[2] = { 0.0, 255.0 }; // 当前数据标量范围 [min, max]
     MaterialParams         material; // 当前材质快照；默认值来自 MaterialParams
-    VolumeQuality          volumeQuality = VolumeQuality::Low;
+    VolumeQuality          volumeQuality = VolumeQuality::Low; // 体渲染 LOD 质量
+    VolumeQuality          isoQuality = VolumeQuality::Low; // 等值面 LOD 质量，与体渲染独立
     std::vector<GradientOpacityNode> gradientOpacity; // 空数组表示使用 VTK 默认梯度不透明度
     bool                   isDenoiseOn = false; // true 仅在 Volume 显示 producer 前启用降噪
     double                 isoValue = 0.0; // 等值面阈值，单位与 scalarRange 相同
@@ -144,11 +154,11 @@ struct RenderParams {
     std::array<double, 16> modelMatrix = {
         1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
     };
-    // VisFlags 位掩码，可按位组合；默认 Planes3D/Crosshair/Ruler 全部可见。
+    // VisFlags 位掩码，可按位组合；默认 Planes3D/Crosshair/GrayImage 全部可见。
     uint32_t visibilityMask =
         VisFlags::Planes3D
         | VisFlags::Crosshair
-        | VisFlags::Ruler; // 默认全部显示
+        | VisFlags::GrayImage; // 默认全部显示
 };
 
 // --- 前处理配置快照（批量提交，减少锁争用和广播次数）---

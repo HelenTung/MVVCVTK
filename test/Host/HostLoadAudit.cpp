@@ -1,5 +1,7 @@
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
 
+#include "Host/Internal/HostSessionAccess.h"
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkImageData.h>
 #include <vtkDataArray.h>
@@ -145,7 +147,7 @@ public:
             HostRenderMode::SliceFrontBack, HostRenderMode::SliceLeftRight};
         const std::array<HostRenderViewRole, 4> roles{HostRenderViewRole::Primary3D, HostRenderViewRole::TopDownSlice,
             HostRenderViewRole::FrontBackSlice, HostRenderViewRole::LeftRightSlice};
-        HostRenderRequest draw;
+        HostInternal::RenderRequest draw;
         std::vector<vtkSmartPointer<vtkWin32OpenGLRenderWindow>> windows;
         for (std::size_t i = 0; i < modes.size(); ++i) {
             HostRenderViewConfig view;
@@ -182,7 +184,7 @@ public:
             std::vector<std::function<void()>> ready;
             { std::lock_guard<std::mutex> lock(mutex); ready.swap(ownerTasks); }
             for (auto& onTask : ready) onTask();
-            Check(session.SendUpdates().status != HostUpdateStatus::Stopped, "Host stopped during audit");
+            Check(HostInternal::UpdateFrame(session).status != HostInternal::UpdateStatus::Stopped, "Host stopped during audit");
             SetMemorySample();
         };
         const auto requestStart = Clock::now();
@@ -192,7 +194,7 @@ public:
         while (!completed && Clock::now() - requestStart < m_timeout) {
             sendOwnerWork();
             if (!hasAccepted) {
-                const auto state = session.GetStateSnapshot();
+                const auto state = HostInternal::GetSessionSnapshot(session);
                 if (state && GetAccepted(*state, 0)) {
                     hasAccepted = true;
                     // 这是 owner 轮询首次观察到数据的时刻，是接纳延迟的上界。
@@ -207,14 +209,14 @@ public:
 
         // 时间边界先截止，再做读回/RAW 探针等额外核验。
         const auto renderStart = Clock::now();
-        (void)session.SendUpdates();
-        const auto rendered = session.SendRender(draw);
+        (void)HostInternal::UpdateFrame(session);
+        const auto rendered = HostInternal::RenderFrame(session, draw);
         const double renderMs = GetElapsedMs(renderStart);
         m_firstReturnMs=renderMs;
         for(const auto &window:windows)window->WaitForCompletion();
         m_firstGpuMs=GetElapsedMs(renderStart);m_requestToGpuMs=GetElapsedMs(requestStart);
         const double requestToRenderMs = GetElapsedMs(requestStart);
-        Check(rendered.status == HostRenderStatus::Rendered && rendered.views.size() == 4, "First four-view render failed");
+        Check(rendered.status == HostInternal::RenderStatus::Rendered && rendered.views.size() == 4, "First four-view render failed");
         SendPhase("first-render-return", requestToRenderMs);
         std::cout << "renderWallMs=" << renderMs << " scalarUploadBytes=unavailable gpuUploadUs=unavailable\n";
         std::cout<<"gpuCompletedFirstFrameMs="<<*m_firstGpuMs<<" requestToGpuCompletedMs="<<*m_requestToGpuMs<<std::endl;
@@ -331,9 +333,9 @@ public:
                     && completion->callbackCount == 1, "Quality switch did not complete exactly once successfully");
                 const double switchMs = GetElapsedMs(started);
                 const auto drawStart = Clock::now();
-                const auto frame = session.SendRender(draw);
+                const auto frame = HostInternal::RenderFrame(session, draw);
                 const double drawMs = GetElapsedMs(drawStart);
-                Check(frame.status == HostRenderStatus::Rendered && frame.views.size() == 4,
+                Check(frame.status == HostInternal::RenderStatus::Rendered && frame.views.size() == 4,
                     "Quality switch four-view render failed");
                 (void)getDisplayCheck(targetName);
                 std::cout << "audit=quality-switch target=" << targetName << " switchWallMs=" << switchMs
@@ -360,12 +362,21 @@ public:
                 && rejection->result->errorCode == HostErrorCode::OperationFailed
                 && rejection->callbackCount == 1, "Invalid quality did not reject exactly once");
             sendOwnerWork();
-            const auto frame = session.SendRender(draw);
-            Check(frame.status == HostRenderStatus::Rendered && frame.views.size() == 4,
+            const auto frame = HostInternal::RenderFrame(session, draw);
+            Check(frame.status == HostInternal::RenderStatus::Rendered && frame.views.size() == 4,
                 "Invalid quality damaged active rendering");
             (void)getDisplayCheck("Ultra");
         }
-        Check(session.Stop(), "Host Stop failed");
+        // sendOwnerTask 会话走异步关闭契约：按宿主节奏有界泵送 Stop 直到真正停止。
+        bool isHostStopped = false;
+        const auto stopDeadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        while (!isHostStopped && std::chrono::steady_clock::now() < stopDeadline) {
+            isHostStopped = session.Stop();
+            if (!isHostStopped)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Check(isHostStopped, "Host Stop failed");
         m_afterStop=m_sampler.Read();
         Check(std::all_of(qualityStates.begin(), qualityStates.end(), [](const auto& state) {
             return state->callbackCount == 1;

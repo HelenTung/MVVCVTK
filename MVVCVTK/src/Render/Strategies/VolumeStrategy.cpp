@@ -1,5 +1,6 @@
 #include "VolumeStrategy.h"
 #include "Render/Internal/VolumeLodController.h"
+#include "../Internal/VtkRuntimeOutputWindow.h"
 #include <vtkAbstractMapper.h>
 #include <vtkCommand.h>
 #include <vtkDataArray.h>
@@ -18,6 +19,7 @@
 #include <vtkPiecewiseFunction.h>
 #include <vtkImageData.h>
 #include <vtkMatrix4x4.h>
+#include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkPointData.h>
 #include <vtkRenderWindow.h>
@@ -44,6 +46,10 @@ constexpr std::array<unsigned short, 3> singlePartition{ 1, 1, 1 };
 #include <windows.h>
 #endif
 
+namespace {
+// 方案 3：首帧预览档的降采样比例。
+constexpr double previewDimensionRatio = 0.25;
+}
 
 class VolumeStrategy::Mapper final : public vtkOpenGLGPUVolumeRayCastMapper {
 public:
@@ -177,8 +183,9 @@ protected:
         if (!isGpuReady) {
             constexpr char message[] = "The volume GPU admission failed; render deferred.";
             if (renderer && renderer->GetRenderWindow()) {
-                renderer->GetRenderWindow()->InvokeEvent(
-                    vtkCommand::ErrorEvent, const_cast<char*>(message));
+                // Report the frame outcome to the window and the diagnostic
+                // exactly once from the mapper.
+                renderer->GetRenderWindow()->InvokeEvent(vtkCommand::ErrorEvent);
             }
             vtkErrorMacro(<< message);
             return;
@@ -373,6 +380,7 @@ VolumeStrategy::VolumeStrategy(
     std::shared_ptr<RenderStrategyServices> services)
     : m_asyncState(std::make_shared<AsyncState>())
 {
+    RenderInternal::InstallVtkStderrForWin32Default();
     m_isHostDriven = services && services->isHostDriven;
     if (services && services->resources) {
         m_resources = services->resources;
@@ -402,6 +410,8 @@ VolumeStrategy::VolumeStrategy(
     m_mapper->SetImageSampleDistance(1.0);
     m_mapper->SetMinimumImageSampleDistance(1.0);
     m_mapper->SetMaximumImageSampleDistance(1.0);
+    // 数据到达前只是占位初值；SetInputTimes 会按输入 spacing 重算采样步长，
+    // 不把 1.0 世界单位当成固定物理尺度。
     m_mapper->SetSampleDistance(1.0);
     m_mapper->SetUseJittering(true);
     m_volume->SetMapper(m_mapper);
@@ -410,6 +420,7 @@ VolumeStrategy::VolumeStrategy(
     auto volumeProperty = vtkSmartPointer<vtkVolumeProperty>::New();
     volumeProperty->ShadeOff();
     volumeProperty->SetInterpolationTypeToLinear();
+    // 同上：不透明度单位距离在 SetInputTimes 中按输入 spacing 重算。
     volumeProperty->SetScalarOpacityUnitDistance(1.0);
     m_volume->SetProperty(volumeProperty);
 
@@ -478,20 +489,55 @@ bool VolumeStrategy::SetVolumeInput(
     const std::uint64_t oldRequestRevision = m_requestRevision;
     const auto oldTransition = m_transition;
     const VolumeLodController oldController = *m_lodController;
+    // 方案 3 回滚：失败时恢复完整的预览/升级状态，不能只清 state 留下
+    // 旧预览产品却失去后续升级路径。
+    const PreviewState oldPreviewState = m_previewState;
+    const std::array<int, 3> oldPreviewDimensions = m_previewDimensions;
+    const std::array<int, 3> oldTargetDimensions = m_targetDimensions;
+    const double oldTargetRatio = m_targetRatio;
+    const std::uint64_t oldPreviewRevision = m_previewRevision;
+    const std::uint64_t oldUpgradeRevision = m_upgradeRevision;
+    const bool oldPreviewFrameRendered = m_previewFrameRendered;
+    const auto oldPreviewActiveAt = m_previewActiveAt;
 
     m_lastInput = std::move(data);
     m_lastMask = std::move(validityMask);
     SetInputTimes(m_lastInput, m_lastMask);
+    // 输入已变化：上一轮预览/升级状态作废，按新输入重新判定。
+    m_previewState = PreviewState::None;
+    m_previewFrameRendered = false;
     bool isPipelineSet = false;
     try {
         const bool isPlanSet = BuildLodPlan();
         const auto profile = m_lodController->GetProfile();
         const std::uint64_t nextRevision = m_requestRevision + 1;
+        auto requestDimensions = profile.outputDimensions;
+        auto requestRatio = profile.dimensionRatio;
+        // 方案 3：目标比例高于 0.25 且没有同尺寸 active LOD 时，
+        // 先提交 0.25 预览档出首帧，再把目标档交给首帧后的异步升级。
+        if (isPlanSet
+            && ShouldPreviewFirst(requestRatio, requestDimensions)) {
+            const auto preview =
+                m_lodController->GetPreviewProfile(previewDimensionRatio);
+            if (preview.outputDimensions[0] > 0
+                && preview.outputDimensions[1] > 0
+                && preview.outputDimensions[2] > 0
+                && preview.outputDimensions != requestDimensions) {
+                m_previewDimensions = preview.outputDimensions;
+                m_targetDimensions = requestDimensions;
+                m_targetRatio = requestRatio;
+                m_previewState = PreviewState::PreviewPending;
+                m_previewRevision = nextRevision;
+                m_previewFrameRendered = false;
+                requestDimensions = preview.outputDimensions;
+                requestRatio = preview.dimensionRatio;
+            }
+        }
         auto request = isPlanSet
             ? BuildRequest(
                 nextRevision,
                 m_quality,
-                profile.outputDimensions,
+                requestDimensions,
                 m_isDenoiseOn)
             : std::nullopt;
         if (request) {
@@ -503,9 +549,9 @@ bool VolumeStrategy::SetVolumeInput(
             m_transition.appliedQuality = m_appliedQuality;
             m_transition.stats.requestRevision = nextRevision;
             m_transition.stats.resolvedDimensions =
-                profile.outputDimensions;
+                requestDimensions;
             isPipelineSet = StartProduct(
-                std::move(*request), profile.dimensionRatio);
+                std::move(*request), requestRatio);
         }
     }
     catch (const std::exception& error) {
@@ -517,6 +563,15 @@ bool VolumeStrategy::SetVolumeInput(
         std::cerr << "[VolumeLod] input pipeline unknown exception\n";
     }
     if (!isPipelineSet) {
+        // 预览请求未成立：输入与预览/升级状态一起回滚，保持旧输入可继续升级。
+        m_previewState = oldPreviewState;
+        m_previewDimensions = oldPreviewDimensions;
+        m_targetDimensions = oldTargetDimensions;
+        m_targetRatio = oldTargetRatio;
+        m_previewRevision = oldPreviewRevision;
+        m_upgradeRevision = oldUpgradeRevision;
+        m_previewFrameRendered = oldPreviewFrameRendered;
+        m_previewActiveAt = oldPreviewActiveAt;
         m_lastInput = oldInput;
         m_lastMask = oldMask;
         m_inputMTime = oldInputMTime;
@@ -527,6 +582,7 @@ bool VolumeStrategy::SetVolumeInput(
         m_maskExtent = oldMaskExtent;
         m_inputSpacing = oldInputSpacing;
         m_maskSpacing = oldMaskSpacing;
+        ApplyInputSpacingDerived();
         m_lodPlanCount = oldPlanCount;
         m_autoTopologyRevision = oldTopologyRevision;
         m_resampleBuildCount = oldBuildCount;
@@ -773,6 +829,11 @@ std::optional<std::uint64_t> VolumeStrategy::GetGpuFreeBytes() const
         return std::nullopt;
     }
     renderWindow->MakeCurrent();
+    // Generic(Qt) 窗口的 IsCurrent() 只回读 CurrentStatus：查询前先置 false，
+    // 仅本次宿主回调写回 true 才判 current（与 IsoSurfaceStrategy 的失败闭合一致）。
+    if (auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(renderWindow)) {
+        generic->SetIsCurrent(false);
+    }
     if (!renderWindow->IsCurrent()) return std::nullopt;
 
     // 清除早先命令留下的 error，随后只判断本次显存查询是否有效。
@@ -903,6 +964,39 @@ void VolumeStrategy::SetInputTimes(
         m_maskExtent.fill(0);
         m_maskSpacing.fill(0.0);
     }
+    ApplyInputSpacingDerived();
+}
+
+double VolumeStrategy::GetMinInputSpacing() const
+{
+    double minSpacing = (std::numeric_limits<double>::max)();
+    for (const double spacing : m_inputSpacing) {
+        if (std::isfinite(spacing) && spacing > 0.0) {
+            minSpacing = std::min(minSpacing, spacing);
+        }
+    }
+    return minSpacing == (std::numeric_limits<double>::max)()
+        ? 0.0 : minSpacing;
+}
+
+void VolumeStrategy::ApplyInputSpacingDerived()
+{
+    const double minSpacing = GetMinInputSpacing();
+    if (!std::isfinite(minSpacing) || minSpacing <= 0.0) return;
+    // 不透明度单位距离与体素同量级：同一传递函数在不同 spacing 下
+    // 按体素产生相同的累积不透明度，而不是固定在 1.0 世界单位。
+    auto* volumeProperty = m_volume ? m_volume->GetProperty() : nullptr;
+    if (volumeProperty) {
+        volumeProperty->SetScalarOpacityUnitDistance(minSpacing);
+    }
+    // LOD 尚未提交时先按原生 spacing 给出静止基线；LOD 提交后
+    // SetMapperQuality 会按输出体素间距覆盖为同一语义的值。
+    if (!m_activeLod && m_mapper && m_lodController) {
+        const double factor = m_lodController->GetProfile().stillRayStepFactor;
+        if (std::isfinite(factor) && factor > 0.0) {
+            m_mapper->SetSampleDistance(factor * minSpacing);
+        }
+    }
 }
 
 vtkMTimeType VolumeStrategy::GetScalarTime(vtkImageData* image) const
@@ -928,16 +1022,43 @@ double VolumeStrategy::GetQualityStep(
     const LodEntry& lod) const
 {
     if (!lod.volume || !m_lodController) return 0.0;
-    const double minSpacing = std::min(
+    double minSpacing = std::min(
         { lod.outputSpacing[0],
           lod.outputSpacing[1],
           lod.outputSpacing[2] });
     if (!std::isfinite(minSpacing) || minSpacing <= 0.0) {
-        return 0.0;
+        // 输出间距异常时按原生 spacing 推导，不沿用上一次或构造期的值。
+        minSpacing = GetMinInputSpacing();
+        if (!std::isfinite(minSpacing) || minSpacing <= 0.0) {
+            return 0.0;
+        }
     }
     return m_lodController->GetProfile(
         lod.requestedQuality).stillRayStepFactor
         * minSpacing;
+}
+
+bool VolumeStrategy::ShouldPreviewFirst(
+    const double targetRatio,
+    const std::array<int, 3>& targetDimensions) const
+{
+    if (m_previewState != PreviewState::None) return false;
+    if (!std::isfinite(targetRatio)
+        || targetRatio <= previewDimensionRatio) {
+        return false;
+    }
+    const auto sourceDimensions = GetSourceDims();
+    if (sourceDimensions[0] <= 0 || sourceDimensions[1] <= 0
+        || sourceDimensions[2] <= 0) {
+        return false;
+    }
+    // 已有目标尺寸的 active LOD 时直接复用，不再多一次预览提交。
+    // 目标为原生尺寸也仍预览：I03/I08 的首帧热点是这次大纹理 bind。
+    if (m_activeLod
+        && m_activeLod->outputDimensions == targetDimensions) {
+        return false;
+    }
+    return true;
 }
 
 bool VolumeStrategy::BuildLodPlan()
@@ -1171,6 +1292,18 @@ bool VolumeStrategy::SetProduct(
                 requestRevision, failure, message);
         }
     };
+    // 方案 3：预览/目标档提交失败时回滚到可解释状态；目标失败保留
+    // 已可见的预览产品，但本次升级意图终结，不自动重试。
+    const auto rollbackPreviewOnFailure = [this]() {
+        if (m_previewState == PreviewState::UpgradePending) {
+            RollbackDeferredUpgrade();
+        }
+        else if (m_previewState == PreviewState::PreviewPending) {
+            m_previewState = PreviewState::None;
+            m_previewFrameRendered = false;
+            m_previewActiveAt = {};
+        }
+    };
     if (result.failureReason != RenderProductFailure::None
         || !result.product || !result.product->volume) {
         m_transition.status =
@@ -1185,6 +1318,7 @@ bool VolumeStrategy::SetProduct(
         m_transition.message = result.message;
         setReadyFailed(
             m_transition.failureReason, m_transition.message);
+        rollbackPreviewOnFailure();
         return false;
     }
     const std::uint64_t activeRevision = requestRevision;
@@ -1195,18 +1329,27 @@ bool VolumeStrategy::SetProduct(
             "The volume LOD product no longer matches its input.";
         setReadyFailed(
             m_transition.failureReason, m_transition.message);
+        rollbackPreviewOnFailure();
         return false;
     }
+    // 方案 3：预览档沿用 Low 的采样参数（比例已由 GetPreviewProfile
+    // 换成 0.25），目标档仍用请求的挡位参数。
+    const bool isPreviewCommit =
+        m_previewState == PreviewState::PreviewPending
+        && activeRevision == m_previewRevision;
     auto entry = BuildLodEntry(
         result.product,
         dimensionRatio,
-        m_transition.requestedQuality);
+        isPreviewCommit
+            ? VolumeQuality::Low
+            : m_transition.requestedQuality);
     if (!entry) {
         m_transition.status = RenderProductStatus::Failed;
         m_transition.failureReason = RenderProductFailure::BuildFailed;
         m_transition.message = "The volume LOD product is invalid.";
         setReadyFailed(
             m_transition.failureReason, m_transition.message);
+        rollbackPreviewOnFailure();
         return false;
     }
     const std::uint64_t leaseRevision = activeRevision;
@@ -1228,6 +1371,7 @@ bool VolumeStrategy::SetProduct(
             "The volume LOD active lease was rejected.";
         setReadyFailed(
             m_transition.failureReason, m_transition.message);
+        rollbackPreviewOnFailure();
         return false;
     }
     std::uint64_t gpuReleaseUs = 0;
@@ -1244,6 +1388,7 @@ bool VolumeStrategy::SetProduct(
         m_transition.stats.gpuReleaseUs = gpuReleaseUs;
         m_transition.stats.cpuBindUs = gpuUploadUs;
     m_transition.stats.gpuUploadUs = 0;
+        rollbackPreviewOnFailure();
         return false;
     }
     if (m_taskChannel) {
@@ -1255,7 +1400,11 @@ bool VolumeStrategy::SetProduct(
         (void)m_resources->SetVolumeProduct(
             key, result.product);
     }
-    m_appliedQuality = m_transition.requestedQuality;
+    // 方案 3：预览档只用于首帧呈现，不代表目标质量已应用；
+    // applied 槽保持原值，目标档由后续升级提交更新。
+    if (!isPreviewCommit) {
+        m_appliedQuality = m_transition.requestedQuality;
+    }
     m_transition.status = RenderProductStatus::Active;
     m_transition.failureReason = RenderProductFailure::None;
     m_transition.inputStamp = key.inputStamp;
@@ -1277,6 +1426,18 @@ bool VolumeStrategy::SetProduct(
             m_resources->GetResourceState().cacheBytes;
     }
     m_transition.message.clear();
+    if (isPreviewCommit) {
+        // 预览已可见；记录 steady_clock 起点供首帧后升级与 250 ms 兜底。
+        m_previewState = PreviewState::PreviewActive;
+        m_previewFrameRendered = false;
+        m_previewActiveAt = std::chrono::steady_clock::now();
+    }
+    else if (m_previewState == PreviewState::UpgradePending
+        && activeRevision == m_upgradeRevision) {
+        m_previewState = PreviewState::None;
+        m_previewFrameRendered = false;
+        m_previewActiveAt = {};
+    }
     return true;
 }
 
@@ -1374,7 +1535,13 @@ bool VolumeStrategy::SwitchLod(
         || (m_lastMask && !next->mask)) {
         return false;
     }
-    if (m_lodController
+    // 方案 3：预览档比例按设计低于目标挡，跳过 SetActiveRatio 等值校验；
+    // 升级档仍按正常校验提交。
+    const bool isPreviewCommit =
+        m_previewState == PreviewState::PreviewPending
+        && m_lodController
+        && next->dimensionRatio != m_lodController->GetTargetRatio();
+    if (!isPreviewCommit && m_lodController
         && !m_lodController->SetActiveRatio(next->dimensionRatio)) {
         return false;
     }
@@ -1596,6 +1763,11 @@ bool VolumeStrategy::PrepareGpuRender(vtkRenderer* renderer)
         return true;
     }
     context->MakeCurrent();
+    // Generic(Qt) 窗口的 IsCurrent() 只回读 CurrentStatus：查询前先置 false，
+    // 仅本次宿主回调写回 true 才判 current（与 IsoSurfaceStrategy 的失败闭合一致）。
+    if (auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(context)) {
+        generic->SetIsCurrent(false);
+    }
     if (!context->IsCurrent()) return false;
     if (m_resources && m_gpuContext && m_gpuContext.GetPointer() != context) {
         (void)m_resources->ClearGpuReservation(m_gpuContext, this);
@@ -1629,7 +1801,9 @@ bool VolumeStrategy::SetMapperQuality(const LodEntry& lod)
     quality.previewImage = profile.previewImageDistance;
     quality.previewRayMultiplier = profile.previewRayFactor;
     quality.isJitter = profile.isJitterOn;
-    quality.isPreviewJitter = profile.isPreviewJitterOn;
+    // 交互切换时保持 jitter 与静止态一致：UseJittering 是 shader 编译期开关，
+    // 拖动开始/结束各切换一次会触发体渲染着色器重建，在整卷上表现为秒级卡死。
+    quality.isPreviewJitter = profile.isJitterOn;
     return m_mapper->SetStillQuality(quality);
 }
 
@@ -1741,9 +1915,15 @@ bool VolumeStrategy::SetVisualState(
         (flags & UpdateFlags::Material) != UpdateFlags::None;
     const bool hasQualityRequest =
         (flags & UpdateFlags::Quality) != UpdateFlags::None;
+    // 单次升级意图失败后，同挡显式重选也视为新意图；否则内部质量
+    // 已回退到 applied，同挡重选不会再产生配置变化。
+    const bool hasRetryIntent = hasQualityRequest
+        && m_previewState == PreviewState::UpgradeFailed
+        && params.volumeQuality == m_quality;
     const bool hasQualityChanged = hasQualityRequest
         && (m_quality != params.volumeQuality
-            || params.volumeQuality == VolumeQuality::Auto);
+            || params.volumeQuality == VolumeQuality::Auto
+            || hasRetryIntent);
     const bool hasRenderRateChanged =
         (flags & UpdateFlags::RenderRate) != UpdateFlags::None;
     const bool hasDenoiseChanged =
@@ -1879,11 +2059,21 @@ bool VolumeStrategy::SetVisualState(
     }
 
     const auto nextProfile = nextController.GetProfile();
-    const bool hasLodChanged = m_activeLod
+    // 方案 3：预览档尺寸按设计小于目标挡，预览期间不视为配置变化；
+    // 目标升级只由首帧后的 StartDeferredUpgrade 发起。但真实挡位切换
+    // 必须让预览/升级作废并按新挡重建：否则旧升挡 completion 仍可能提交，
+    // 以旧 requestedQuality 覆盖新挡位。
+    const bool hasPreviewState = m_previewState != PreviewState::None;
+    const bool hasStalePreviewConfigChange =
+        hasPreviewState
+        && (hasQualityChanged || hasDenoiseChanged);
+    const bool hasLodChanged = m_previewState == PreviewState::None
+        && m_activeLod
         && m_activeLod->outputDimensions
             != nextProfile.outputDimensions;
     const bool hasProducerConfigChanged =
-        hasLodChanged || hasDenoiseChanged;
+        hasLodChanged || hasDenoiseChanged
+        || hasStalePreviewConfigChange;
     bool isPipelineSet = true;
     m_quality = nextQuality;
     m_isDenoiseOn = nextDenoise;
@@ -1894,6 +2084,24 @@ bool VolumeStrategy::SetVisualState(
     *m_lodController = nextController;
     if ((hasDenoiseChanged || hasAutoRefresh) && m_lastInput) {
         ++m_lodPlanCount;
+    }
+
+    // 方案 3 回滚：挡位切换失败时恢复完整预览/升级状态，避免旧预览产品
+    // 仍显示却因 state=None 失去 StartDeferredUpgrade。
+    const PreviewState oldPreviewState = m_previewState;
+    const std::array<int, 3> oldPreviewDimensions = m_previewDimensions;
+    const std::array<int, 3> oldTargetDimensions = m_targetDimensions;
+    const double oldTargetRatio = m_targetRatio;
+    const std::uint64_t oldPreviewRevision = m_previewRevision;
+    const std::uint64_t oldUpgradeRevision = m_upgradeRevision;
+    const bool oldPreviewFrameRendered = m_previewFrameRendered;
+    const auto oldPreviewActiveAt = m_previewActiveAt;
+    // 真实挡位/生产配置切换会重建产品，预览与升级状态不再适用；
+    // 预览与大档的尺寸差异属于方案 3 的设计态，不能据此清状态。
+    if ((hasQualityChanged || hasDenoiseChanged)
+        && m_previewState != PreviewState::None) {
+        m_previewState = PreviewState::None;
+        m_previewFrameRendered = false;
     }
 
     if (hasProducerConfigChanged && m_lastInput) {
@@ -1954,6 +2162,14 @@ bool VolumeStrategy::SetVisualState(
         m_interactionPhase = oldPhase;
         m_lodPlanCount = oldPlanCount;
         m_requestRevision = oldRequestRevision;
+        m_previewState = oldPreviewState;
+        m_previewDimensions = oldPreviewDimensions;
+        m_targetDimensions = oldTargetDimensions;
+        m_targetRatio = oldTargetRatio;
+        m_previewRevision = oldPreviewRevision;
+        m_upgradeRevision = oldUpgradeRevision;
+        m_previewFrameRendered = oldPreviewFrameRendered;
+        m_previewActiveAt = oldPreviewActiveAt;
         if (m_lodController) {
             *m_lodController = oldController;
         }
@@ -1992,7 +2208,10 @@ bool VolumeStrategy::SetVisualState(
         m_isShadeOn = params.material.isShadeOn;
     }
     if (hasMaterialChanged || hasRenderRateChanged) {
-        if (m_isShadeOn && !m_isInteracting) prop->ShadeOn();
+        // 着色开关与 jitter 一样是体渲染的着色器编译期分支：交互开始/结束时
+        // 切换会重建整条光线投射着色器，在整卷上表现为秒级停顿。保持交互与
+        // 静止一致，交互期的帧成本由 preview 采样距离与图像采样距离承担。
+        if (m_isShadeOn) prop->ShadeOn();
         else prop->ShadeOff();
     }
 
@@ -2025,11 +2244,32 @@ bool VolumeStrategy::SetVisualState(
 bool VolumeStrategy::SetProductCommit()
 {
     if (!m_taskChannel || !m_asyncState) return true;
+    // 方案 3：首帧呈现后的下一次 tick 才发起升级；首帧缺失时
+    // 以 steady_clock 计的 250 ms 有界兜底，避免阻塞首帧渲染调用栈。
+    if (m_previewState == PreviewState::PreviewActive
+        && (m_previewFrameRendered
+            || (m_previewActiveAt != std::chrono::steady_clock::time_point{}
+                && std::chrono::steady_clock::now() - m_previewActiveAt
+                    >= std::chrono::milliseconds(250)))) {
+        StartDeferredUpgrade();
+    }
     const auto channelState = m_taskChannel->GetState();
     if (channelState.stats.requestRevision
             == m_transition.stats.requestRevision
         && (channelState.status == RenderProductStatus::Failed
             || channelState.status == RenderProductStatus::Cancelled)) {
+        // 方案 3：取消/失败的若是预览或升级档，回退到可解释的状态。
+        // 目标档失败是本次意图的终态：保留预览可见，不自动重试。
+        if (m_previewState == PreviewState::UpgradePending
+            && channelState.stats.requestRevision == m_upgradeRevision) {
+            RollbackDeferredUpgrade();
+        }
+        else if (m_previewState == PreviewState::PreviewPending
+            && channelState.stats.requestRevision == m_previewRevision) {
+            m_previewState = PreviewState::None;
+            m_previewFrameRendered = false;
+            m_previewActiveAt = {};
+        }
         m_transition.status = channelState.status;
         m_transition.failureReason = channelState.failureReason;
         m_transition.message = channelState.message;
@@ -2088,7 +2328,65 @@ void VolumeStrategy::SetFirstRenderDuration(
         && m_transition.stats.firstRenderUs == 0) {
         m_transition.stats.firstRenderUs = std::max(
             durationUs, std::uint64_t{ 1 });
+        // 方案 3：预览首帧已出。升级不能在本渲染调用栈内发起，
+        // 否则升挡 bind 会阻塞首帧呈现；置标记，由下一次 tick 发起。
+        if (m_previewState == PreviewState::PreviewActive) {
+            m_previewFrameRendered = true;
+        }
     }
+}
+
+void VolumeStrategy::StartDeferredUpgrade() noexcept
+{
+    if (m_previewState != PreviewState::PreviewActive) return;
+    if (!m_lastInput || !m_lodController || !m_taskChannel
+        || m_targetDimensions[0] <= 0
+        || m_targetDimensions[1] <= 0
+        || m_targetDimensions[2] <= 0) {
+        m_previewState = PreviewState::None;
+        m_previewFrameRendered = false;
+        m_previewActiveAt = {};
+        return;
+    }
+    try {
+        if (m_requestRevision
+            == (std::numeric_limits<std::uint64_t>::max)()) {
+            RollbackDeferredUpgrade();
+            return;
+        }
+        const std::uint64_t nextRevision = m_requestRevision + 1;
+        auto request = BuildRequest(
+            nextRevision, m_quality, m_targetDimensions, m_isDenoiseOn);
+        if (!request) {
+            RollbackDeferredUpgrade();
+            return;
+        }
+        m_requestRevision = nextRevision;
+        m_upgradeRevision = nextRevision;
+        m_previewState = PreviewState::UpgradePending;
+        m_previewFrameRendered = false;
+        if (!StartProduct(std::move(*request), m_targetRatio)) {
+            // 目标档启动失败：本次意图终止，保留预览可见。
+            RollbackDeferredUpgrade();
+        }
+    }
+    catch (...) {
+        RollbackDeferredUpgrade();
+    }
+}
+
+void VolumeStrategy::RollbackDeferredUpgrade() noexcept
+{
+    // 单次目标升级意图失败：预览产品继续可见，内部质量意图回退到
+    // applied，与 AppRuntime 的 requested→applied 回退同代；不自动重试。
+    // 显式的新输入/挡位/denoise 意图会重新判定并启动新的目标请求。
+    if (m_lodController && m_quality != m_appliedQuality) {
+        (void)m_lodController->SetQuality(m_appliedQuality);
+    }
+    m_quality = m_appliedQuality;
+    m_previewState = PreviewState::UpgradeFailed;
+    m_previewFrameRendered = false;
+    m_previewActiveAt = {};
 }
 
 vtkProp3D* VolumeStrategy::GetMainProp()

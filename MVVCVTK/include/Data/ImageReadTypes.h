@@ -63,6 +63,9 @@ struct ImageMetadata final {
     DatasetIdentity identity;
     ImageSourceMetadata source;
     ScalarSemantics scalar;
+    // 源文件标量类型；RAW 由调用方声明，加载后内部仍以 float32 存储。
+    // 默认 Float32 保持既有调用方语义不变。
+    ImageValueType sourceValueType = ImageValueType::Float32;
     std::vector<MetadataAttribute> attributes;
 };
 
@@ -108,13 +111,17 @@ enum class ImageReadError {
     ResultRetired
 };
 
-enum class ImageReadAdmission : std::uint8_t {
-    Accepted,
+// 异步读取接纳状态与稳定拒绝原因。
+enum class ImageReadAdmissionStatus : std::uint8_t { Accepted, Rejected };
+enum class ImageReadRejectionReason : std::uint8_t {
     InvalidRequest,
     Busy,
-    QueueFull,
-    Stopping,
     Unavailable
+};
+struct ImageReadAdmissionResult final {
+    ImageReadAdmissionStatus status = ImageReadAdmissionStatus::Rejected;
+    ImageReadRejectionReason reason = ImageReadRejectionReason::InvalidRequest;
+    std::string message;
 };
 
 // Kept for callers that explicitly request the former bounded copy size.

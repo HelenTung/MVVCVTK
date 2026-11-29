@@ -1,3 +1,4 @@
+#include "../../../../MVVCVTK/features/common/FeatureInputReads.h"
 // 测试用途：为功能测试受控发布名义参考和二值掩码，保持真实数据图修订链。
 #include "ReferenceDataSource.h"
 #include "Modules/ModulePanel.h"
@@ -6,7 +7,15 @@
 #include <algorithm>
 #include <type_traits>
 #include "JsonInput.h"
+#ifdef MANUAL_ALIGNMENT
+#include "Modules/AlignmentInput.h"
+#include <cmath>
+#endif
 #include "Data/DataPayloads.h"
+#ifdef MANUAL_GAP
+#include "../../../../MVVCVTK/features/GapAnalysis/src/GapParentRecord.h"
+#endif
+#include <cstring>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QSaveFile>
@@ -25,6 +34,10 @@ bool ReferenceDataSource::DetachHost()
 {
     // 临时输入派生的测试参考/掩码须由本生产者退休；仍有消费者时保留状态以便重试。
     if (m_data && !m_resultScopes.Clear(*m_data)) return false;
+    m_gapRangeSource = {};
+    m_gapRange.reset();
+    // 缓存只在本次挂载期有效；在途任务持有自己的缓存快照，不受影响。
+    m_gapPeakCache.reset();
     m_data.reset(); m_views.reset();
     return true;
 }
@@ -169,6 +182,64 @@ QJsonObject ReferenceDataSource::ReadImageEvidence(DataRevisionRef source, const
     return result;
 }
 
+#ifdef MANUAL_GAP
+DataRevisionRef ReferenceDataSource::PublishGapMaskedFixture(DataRevisionRef source)
+{
+    if (!m_data) return {};
+    const auto data = m_data->GetData(m_data->GetDataGraph(), source);
+    const auto* image = data ? dynamic_cast<const ImageGrid3DPayload*>(data->payload.get()) : nullptr;
+    if (!image || image->GetGeometry().dimensions != std::array<int, 3>{64, 64, 64}
+        || image->GetValueType() != ImageValueType::Float32 || image->GetComponentCount() != 1
+        || image->GetValidityMask() || !image->GetValid()) return {};
+
+    // Keep the sphere from the standard UI fixture and put outliers outside its valid domain.
+    const auto& original = *image->GetValues();
+    auto values = std::make_shared<std::vector<std::uint8_t>>(original.data(), original.data() + original.size());
+    auto mask = std::make_shared<std::vector<std::uint8_t>>(values->size() / sizeof(float));
+    for (int z = 0; z < 64; ++z) {
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const double dx = x - 31.5, dy = y - 31.5, dz = z - 31.5;
+                const auto index = x + 64 * (y + 64 * z);
+                (*mask)[index] = dx*dx + dy*dy + dz*dz < 28.0*28.0;
+                float value;
+                std::memcpy(&value, original.data() + index * sizeof(float), sizeof(value));
+                if (value == 2000.0f) {
+                    const float material = 14418.0f;
+                    std::memcpy(values->data() + index * sizeof(float), &material, sizeof(material));
+                }
+            }
+        }
+    }
+    const float outliers[]{-10000.0f, 50000.0f};
+    std::memcpy(values->data(), outliers, sizeof(outliers));
+    const auto payload = std::make_shared<const ImageGrid3DPayload>(image->GetGeometry(),
+        ImageValueType::Float32, 1, values, mask, std::array<double, 2>{outliers[0], outliers[1]},
+        image->GetMetadata());
+    const DataRevisionRef output{m_data->CreateDataEntityId(), 1};
+    DataTransaction transaction;
+    transaction.outputs = {{output.entityId, 0, DataTypes::imageGrid3D, {{"source-volume", source}},
+        payload, DataProvenance{"manual.reference-input", "gap-masked-fixture", "1", {}}}};
+    return m_resultScopes.Commit(*m_data, std::move(transaction)).status == DataCommitStatus::Succeeded
+        ? output : DataRevisionRef{};
+}
+
+std::optional<float> ReferenceDataSource::ReadGapDetectionIso(DataRevisionRef result) const
+{
+    if (!m_data) return std::nullopt;
+    const auto graph = m_data->GetDataGraph();
+    const auto data = m_data->GetData(graph, result);
+    if (!data) return std::nullopt;
+    for (const auto& input : data->inputs) {
+        if (input.role != "parent-detection") continue;
+        const auto parent = m_data->GetData(graph, input.source);
+        const auto* record = parent ? dynamic_cast<const GapParentRecord*>(parent->payload.get()) : nullptr;
+        if (record) return record->parameters.isoValue;
+    }
+    return std::nullopt;
+}
+#endif
+
 QJsonObject ReferenceDataSource::ReadWallInputs(DataRevisionRef labelsRef, DataRevisionRef meshRef) const
 {
     if (!m_data) throw std::invalid_argument("可信输入适配器尚未挂载");
@@ -229,6 +300,183 @@ std::function<QJsonObject(const ReadTaskContext&)> ReferenceDataSource::CreateRo
             {"binaryMaskSha256",QString::fromLatin1(hash.result().toHex())}};
     };
 }
+#ifdef MANUAL_ALIGNMENT
+namespace {
+constexpr int referenceGridBins = 31;
+constexpr std::size_t referenceGridCells = std::size_t{referenceGridBins} * referenceGridBins * referenceGridBins;
+}
+
+QString ReferenceDataSource::GetMeshCoordinateFrame(DataRevisionRef ref) const
+{
+    const auto node = m_data ? m_data->GetData(m_data->GetDataGraph(), ref) : nullptr;
+    const auto* mesh = node ? dynamic_cast<const SurfaceMeshPayload*>(node->payload.get()) : nullptr;
+    if (!mesh || !mesh->GetValid()) throw std::invalid_argument("需要已发布的表面网格");
+    return QString::fromStdString(mesh->GetCoordinateFrame());
+}
+
+std::function<ReferenceInput(const ReadTaskContext&)> ReferenceDataSource::CreateMeshReferenceTask(
+    DataRevisionRef source, DataRevisionRef mesh, DataRevisionRef nominal,
+    const QString& targetFrame, double voxelSpacing) const
+{
+    if (!m_data) throw std::runtime_error("可信输入适配器尚未挂载");
+    const auto graph = m_data->GetDataGraph();
+    const auto getMesh = [&](DataRevisionRef ref) {
+        const auto node = m_data->GetData(graph, ref);
+        const auto payload = node ? std::dynamic_pointer_cast<const SurfaceMeshPayload>(node->payload) : nullptr;
+        if (!payload || !payload->GetValid() || payload->GetPointValues().size() < 9)
+            throw std::invalid_argument("表面网格不可用");
+        return payload;
+    };
+    const auto sourceMesh = getMesh(mesh);
+    const auto targetMesh = getMesh(nominal);
+    const auto coordinateFrame = QString::fromStdString(sourceMesh->GetCoordinateFrame());
+    auto readers = FeatureInternal::StartInputReads(graph,
+        std::vector<DataRevisionRef>{source, mesh, nominal}, "manual-alignment-reference");
+    if (!readers) throw std::runtime_error("Unable to retain alignment reference revisions.");
+    return [source, mesh, nominal, targetFrame, voxelSpacing, sourceMesh, targetMesh,
+            coordinateFrame, readers = std::move(*readers)](const ReadTaskContext& context) -> ReferenceInput {
+        const auto bounds = [&](const auto& points) {
+            std::array<double, 3> low{points[0], points[1], points[2]}, high = low;
+            for (std::size_t index = 0; index < points.size(); ++index) {
+                if ((index % 4096) == 0) context.checkpoint();
+                low[index % 3] = std::min(low[index % 3], points[index]);
+                high[index % 3] = std::max(high[index % 3], points[index]);
+            }
+            return std::make_pair(low, high);
+        };
+        const auto [sourceLow, sourceHigh] = bounds(sourceMesh->GetPointValues());
+        const auto [targetLow, targetHigh] = bounds(targetMesh->GetPointValues());
+        const double diagonal = std::hypot(targetHigh[0] - targetLow[0], targetHigh[1] - targetLow[1],
+            targetHigh[2] - targetLow[2]);
+        if (!(diagonal > 0) || !std::isfinite(diagonal) || !(voxelSpacing > 0) || !std::isfinite(voxelSpacing))
+            throw std::invalid_argument("参考尺寸或源体素间距无效");
+
+        // 求解器按总表面积检查覆盖率，测量无效的面仍计入分母。
+        // 从显式质量字段估计可用面积，再要求匹配其中的大部分。
+        const auto validity = [](const auto& fields) -> const MeshField* {
+            for (const auto& field : fields)
+                if (field.name == "measurement.valid" && field.componentCount == 1) return &field;
+            return nullptr;
+        };
+        const auto* faceValidity = validity(sourceMesh->GetCellFields());
+        const auto* pointValidity = validity(sourceMesh->GetPointFields());
+        double validAreaRatio = 1.;
+        if (faceValidity || pointValidity) {
+            const auto& vertices = sourceMesh->GetPointValues();
+            const auto& triangles = sourceMesh->GetTriangleIndices();
+            double totalArea = 0., validArea = 0.;
+            for (std::size_t i = 0; i < triangles.size(); i += 3) {
+                if ((i % 4096) == 0) context.checkpoint();
+                const auto a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
+                const auto x = vertices[3*b] - vertices[3*a], y = vertices[3*b + 1] - vertices[3*a + 1];
+                const auto z = vertices[3*b + 2] - vertices[3*a + 2];
+                const auto u = vertices[3*c] - vertices[3*a], v = vertices[3*c + 1] - vertices[3*a + 1];
+                const auto w = vertices[3*c + 2] - vertices[3*a + 2];
+                const double crossX = y*w - z*v, crossY = z*u - x*w, crossZ = x*v - y*u;
+                const double area = std::sqrt(crossX*crossX + crossY*crossY + crossZ*crossZ) * 0.5;
+                totalArea += area;
+                if ((!faceValidity || faceValidity->values[i / 3] != 0)
+                    && (!pointValidity || (pointValidity->values[a] != 0 && pointValidity->values[b] != 0
+                        && pointValidity->values[c] != 0))) validArea += area;
+            }
+            if (!(validArea > 0) || !std::isfinite(totalArea))
+                throw std::invalid_argument("被测网格缺少有效测量表面");
+            validAreaRatio = validArea / totalArea;
+        }
+        // 保留体素分辨率下限，并按工件尺寸限制每级采样密度。
+        const double fine = std::max(diagonal / 160., std::min(voxelSpacing, diagonal / 24.));
+        AlignmentRecipe recipe;
+        recipe.id = "stl-surface-fit";
+        recipe.targetFrameId = targetFrame.toStdString();
+        recipe.method = AlignmentMethod::ConstrainedBestFit;
+        recipe.unit = AlignmentUnit::Millimeter;
+        recipe.nominalData = nominal;
+        recipe.exactMesh = mesh;
+        recipe.datumCount = 0;
+        recipe.lengthScale = diagonal;
+        recipe.solveTolerance = fine * 0.02;
+        recipe.maxPairDistance = fine * 16;
+        recipe.maxAlignmentRms = fine * 2;
+        recipe.minPairCoverage = validAreaRatio * 0.65;
+        recipe.huberDistance = fine;
+        recipe.surfaceFit = AlignmentSurfaceFit{};
+        recipe.surfaceFit->scales = {{fine * 4, fine * 16, 25}, {fine * 2, fine * 8, 20}, {fine, fine * 4, 20}};
+
+        // STL 不含坐标系声明。以粗网格重叠选择同轴的右手姿态，再交给 ICP 精配准。
+        // 在包围盒中心比较，允许 RAS 与反向坐标轴的场景导出共享同一流程。
+        constexpr int bins = referenceGridBins;
+        constexpr int middle = bins / 2;
+        const std::array<double, 3> sourceCenter{(sourceLow[0] + sourceHigh[0]) * 0.5,
+            (sourceLow[1] + sourceHigh[1]) * 0.5, (sourceLow[2] + sourceHigh[2]) * 0.5};
+        const std::array<double, 3> targetCenter{(targetLow[0] + targetHigh[0]) * 0.5,
+            (targetLow[1] + targetHigh[1]) * 0.5, (targetLow[2] + targetHigh[2]) * 0.5};
+        const auto occupy = [&](const auto& points, const std::array<double, 3>& center) {
+            std::vector<std::uint8_t> grid(referenceGridCells, 0);
+            for (std::size_t i = 0; i < points.size(); i += 3) {
+                if ((i % 4096) == 0) context.checkpoint();
+                std::array<int, 3> cell;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double coordinate = (points[i + axis] - center[axis]) * (bins - 1) / diagonal;
+                    cell[axis] = middle + static_cast<int>(std::round(std::clamp(coordinate, -double(middle), double(middle))));
+                }
+                grid[cell[0] + bins * (cell[1] + bins * cell[2])] = true;
+            }
+            return grid;
+        };
+        const auto sourceGrid = occupy(sourceMesh->GetPointValues(), sourceCenter);
+        const auto targetGrid = occupy(targetMesh->GetPointValues(), targetCenter);
+        const std::array<std::array<int, 3>, 4> rotations{{{1, 1, 1}, {-1, -1, 1}, {1, -1, -1}, {-1, 1, -1}}};
+        std::size_t bestOverlap = 0;
+        auto best = rotations.front();
+        for (const auto& signs : rotations) {
+            context.checkpoint();
+            std::size_t overlap = 0;
+            for (int z = 0; z < bins; ++z)
+                for (int y = 0; y < bins; ++y)
+                    for (int x = 0; x < bins; ++x) {
+                        if (!sourceGrid[x + bins * (y + bins * z)]) continue;
+                        const int tx = middle + signs[0] * (x - middle);
+                        const int ty = middle + signs[1] * (y - middle);
+                        const int tz = middle + signs[2] * (z - middle);
+                        overlap += targetGrid[tx + bins * (ty + bins * tz)];
+                    }
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap;
+                best = signs;
+            }
+        }
+        auto initial = alignmentIdentity;
+        for (int axis = 0; axis < 3; ++axis) {
+            initial[axis * 5] = best[axis];
+            initial[axis * 4 + 3] = targetCenter[axis] - best[axis] * sourceCenter[axis];
+        }
+        context.checkpoint();
+        return {source, mesh, nominal, source, coordinateFrame,
+            {{"sourceFrameId", "scan-model"}, {"scope", "stl-surface-fit"}, {"unit", "Millimeter"},
+                {"evidenceKind", "stl-reference"}, {"recipe", GetRecipeJson(recipe)},
+                {"validAreaRatio", validAreaRatio}, {"initialPose", GetValues(initial)}}};
+    };
+}
+
+bool ReferenceDataSource::GetMeshReferenceCurrent(const ReferenceInput& reference) const
+{
+    if (!m_data) return false;
+    const auto graph = m_data->GetDataGraph();
+    const auto isCurrentMesh = [&](const DataRevisionRef& revision) {
+        if (!m_data->GetData(graph, revision)) return false;
+        DataQuery query;
+        query.entityId = revision.entityId;
+        const auto candidates = graph.view->GetDataQuery(query);
+        return std::none_of(candidates.data.begin(), candidates.data.end(), [&](const auto& item) {
+            return item->self.generation > revision.generation;
+        });
+    };
+    return m_data->GetData(graph, reference.source) && isCurrentMesh(reference.mesh)
+        && isCurrentMesh(reference.nominal);
+
+}
+#endif
+
 ReferenceInput ReferenceDataSource::LoadReference(const QString& path, DataRevisionRef source, DataRevisionRef mesh)
 {
     if (!m_data) throw std::runtime_error("可信输入适配器尚未挂载");

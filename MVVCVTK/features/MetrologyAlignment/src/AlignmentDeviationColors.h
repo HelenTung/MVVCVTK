@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "Host/MetrologyAlignmentHostTypes.h"
 #include "Render/Support/AnalysisColorStyle.h"
 namespace AlignmentDeviationColors {
@@ -22,7 +23,8 @@ AnalysisColorStyle::RampParams GetRampParameters(const AlignmentDeviationDisplay
     const std::optional<std::array<double,2>>& tolerance);
 bool GetDisplayValid(const AlignmentDeviationDisplay &display,
                      const AlignmentDeviationSnapshot &result);
-std::optional<std::array<double,2>> GetEffectiveRange(const AlignmentDeviationField &field);
+std::optional<std::array<double,2>> GetEffectiveRange(const AlignmentDeviationField &field,
+    const std::function<bool()>& cancelled = {});
 std::optional<AlignmentDeviationDisplay> GetResolvedDisplay(
     const AlignmentDeviationDisplay &display,const AlignmentDeviationSnapshot &result,
     const std::optional<std::array<double,2>>* actualRange=nullptr);

@@ -1,3 +1,6 @@
+#include "../../../src/Data/Support/MeshVtkStorage.h"
+#include "../../../src/Data/Support/VtkDataResourceLease.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "AlignmentResultSource.h"
 #include <algorithm>
 
@@ -29,4 +32,18 @@ std::optional<AlignmentResultSource> AlignmentResultSource::Read(const DataGraph
     }
     if (!AlignmentData::GetExpectationsCurrent(graph,value.expectations)) return {};
     return value;
+}
+
+VtkSurfaceMeshSnapshot AlignmentResultSource::PrepareMesh(const DataSnapshot& node,
+    const SurfaceMeshPayload& source, const std::function<bool()>& cancelled)
+{
+    if (!node || cancelled()) return {};
+    const auto lifetime = DataInternal::RevisionLifetime::Get(node);
+    const auto lease = lifetime ? lifetime->StartResourceUse(node->self, "alignment-display",
+        DataInternal::DataResourceKind::RenderObject) : nullptr;
+    if (GetDataEntityIdValid(node->lifetimeScope) && !lease) return {};
+    auto mesh = MeshVtkStorage::Build(source, cancelled);
+    if (!mesh || cancelled()) return {};
+    VtkDataResourceLease::AttachMesh(mesh, lease);
+    return std::make_shared<const VtkSurfaceMeshView>(VtkSurfaceMeshView{node, mesh});
 }

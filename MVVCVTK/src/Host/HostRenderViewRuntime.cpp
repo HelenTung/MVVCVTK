@@ -1,7 +1,6 @@
 #include "App/Services/FeatureViewService.h"
 #include "Host/Internal/HostRenderViewRuntime.h"
 #include "Host/Internal/HostTransferCodec.h"
-#include "Host/Internal/HostRulerCodec.h"
 #include "Interaction/AbstractViewContext.h"
 #include <algorithm>
 #include <chrono>
@@ -58,6 +57,10 @@ HostRenderViewState HostRenderViewRuntime::BuildViewState(
         HostTransferCodec::GetHostVolumeTransfer(
             appState.volumeTransferFunction);
     state.isoThreshold = appState.isoThreshold;
+    // 自动默认值是数据级只读投影；显式阈值不会覆盖它，前端据此恢复“自动”。
+    state.autoIsoThreshold = appState.autoIsoThreshold;
+    state.autoBackgroundValue = appState.autoBackgroundValue;
+    state.autoMaterialValue = appState.autoMaterialValue;
     state.background = {
         appState.background.r,
         appState.background.g,
@@ -69,29 +72,22 @@ HostRenderViewState HostRenderViewRuntime::BuildViewState(
         appState.windowLevel.windowCenter
     };
     state.scalarRange = appState.scalarRange;
-    switch (appState.volumeQuality) {
-    case VolumeQuality::Auto:
-        state.volumeQuality = HostVolumeQuality::Auto;
-        break;
-    case VolumeQuality::Low:
-        state.volumeQuality = HostVolumeQuality::Low;
-        break;
-    case VolumeQuality::High:
-        state.volumeQuality = HostVolumeQuality::High;
-        break;
-    case VolumeQuality::XHigh:
-        state.volumeQuality = HostVolumeQuality::XHigh;
-        break;
-    case VolumeQuality::Ultra:
-        state.volumeQuality = HostVolumeQuality::Ultra;
-        break;
-    }
+    const auto toHostQuality = [](const VolumeQuality quality) {
+        switch (quality) {
+        case VolumeQuality::Auto: return HostVolumeQuality::Auto;
+        case VolumeQuality::Low: return HostVolumeQuality::Low;
+        case VolumeQuality::High: return HostVolumeQuality::High;
+        case VolumeQuality::XHigh: return HostVolumeQuality::XHigh;
+        case VolumeQuality::Ultra: return HostVolumeQuality::Ultra;
+        }
+        return HostVolumeQuality::Low;
+    };
+    state.volumeQuality = toHostQuality(appState.volumeQuality);
+    state.isoQuality = toHostQuality(appState.isoQuality);
     state.isFeatureActive = appState.isFeatureActive;
     state.isInteracting = appState.isInteracting;
     state.cursorWorld = appState.cursorWorld;
     state.visibilityMask = appState.visibilityMask;
-    state.ruler = HostRulerCodec::GetParams(appState.ruler);
-    state.rulerState = HostRulerCodec::GetState(appState.rulerState);
     state.dataRevision = appState.dataRevision;
     state.bindingRevision = appState.bindingRevision;
     state.isAxesVisible = context
@@ -133,6 +129,9 @@ bool HostRenderViewRuntime::GetPresentationEqual(
         && material.opacity == previous.material.opacity
         && material.isShadeOn == previous.material.isShadeOn
         && appState.isoThreshold == previous.isoThreshold
+        && appState.autoIsoThreshold == previous.autoIsoThreshold
+        && appState.autoBackgroundValue == previous.autoBackgroundValue
+        && appState.autoMaterialValue == previous.autoMaterialValue
         && appState.background.r == previous.background.r
         && appState.background.g == previous.background.g
         && appState.background.b == previous.background.b
@@ -141,6 +140,7 @@ bool HostRenderViewRuntime::GetPresentationEqual(
         && appState.windowLevel.windowCenter == previous.windowLevel.windowCenter
         && appState.scalarRange == previous.scalarRange
         && static_cast<int>(appState.volumeQuality) == static_cast<int>(previous.volumeQuality)
+        && static_cast<int>(appState.isoQuality) == static_cast<int>(previous.isoQuality)
         && appState.isFeatureActive == previous.isFeatureActive
         && appState.isInteracting == previous.isInteracting
         && appState.cursorWorld == previous.cursorWorld
@@ -167,8 +167,6 @@ HostSceneViewState HostRenderViewRuntime::BuildSceneViewState(
     state.id = config.id;
     state.role = config.role;
     state.isAvailable = isAvailable;
-    state.sceneEpoch = appliedEpoch;
-    state.renderedEpoch = renderedEpoch;
     if (!isAvailable || !app.view) return state;
 
     const auto appState = app.view->GetViewState();

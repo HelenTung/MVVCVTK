@@ -1,31 +1,32 @@
 #pragma once
+#include "ThicknessCudaCompat.h"
 #include "ThicknessCudaExactSign.h"
 
 namespace ThicknessCudaExactPolynomial {
 using namespace ThicknessCudaExactSign;
 // 精确切点保留商的原始 binary64 操作数，避免先舍入为 double 后再判定次序。
 struct Cut {double first=0,second=0,denominator=1;};
-__device__ __noinline__ Integer Numerator(Cut c) {
+WALL_DEVICE WALL_NOINLINE Integer Numerator(Cut c) {
     auto n=Subtract(Decode(c.first),Decode(c.second));if(c.denominator<0)n.sign=-n.sign;return n;
 }
-__device__ __noinline__ Integer Denominator(Cut c) {return Decode(fabs(c.denominator));}
-__device__ __noinline__ int CompareCuts(Cut a,Cut b) {
+WALL_DEVICE WALL_NOINLINE Integer Denominator(Cut c) {return Decode(fabs(c.denominator));}
+WALL_DEVICE WALL_NOINLINE int CompareCuts(Cut a,Cut b) {
     return Subtract(Multiply(Numerator(a),Denominator(b)),Multiply(Numerator(b),Denominator(a))).sign;
 }
-__device__ inline ThicknessMaterialField::Interval Bound(Cut c) {
+WALL_DEVICE inline ThicknessMaterialField::Interval Bound(Cut c) {
     auto r=(ThicknessMaterialField::Interval(c.first)-ThicknessMaterialField::Interval(c.second))/fabs(c.denominator);
     return c.denominator<0?-r:r;
 }
-__device__ inline int Compare(Cut a,Cut b) {
+WALL_DEVICE inline int Compare(Cut a,Cut b) {
     if(a.first==b.first && a.second==b.second && a.denominator==b.denominator)return 0;
     const auto x=Bound(a),y=Bound(b);
     return x.high<y.low?-1:x.low>y.high?1:CompareCuts(a,b);
 }
-__device__ __noinline__ Integer Fraction(double from,double delta,std::int64_t cell,Cut a,Cut other) {
+WALL_DEVICE WALL_NOINLINE Integer Fraction(double from,double delta,std::int64_t cell,Cut a,Cut other) {
     return Multiply(Add(Multiply(Subtract(Decode(from),Decode(double(cell))),Denominator(a)),
                         Multiply(Decode(delta),Numerator(a))),Denominator(other));
 }
-__device__ __noinline__ std::int64_t Cell(double from,double delta,Cut cut,std::int64_t low,std::int64_t high) {
+WALL_DEVICE WALL_NOINLINE std::int64_t Cell(double from,double delta,Cut cut,std::int64_t low,std::int64_t high) {
     using namespace ThicknessMaterialField;
     if(delta==0)return Minimum<std::int64_t>(std::int64_t(floor(from)),high-1);
     const auto p=Interval(from)+Bound(cut)*Interval(delta);
@@ -38,7 +39,7 @@ __device__ __noinline__ std::int64_t Cell(double from,double delta,Cut cut,std::
     if(!f.sign && delta<0)--base;
     return Maximum(low,Minimum(base,high-1));
 }
-__device__ __noinline__ std::array<Integer,4> Bernstein(const std::array<double,8>& nodes,double threshold,
+WALL_DEVICE WALL_NOINLINE std::array<Integer,4> Bernstein(const std::array<double,8>& nodes,double threshold,
     const std::array<double,3>& from,const std::array<double,3>& delta,const std::array<std::int64_t,3>& cell,Cut a,Cut b) {
     std::array<Integer,4> result;
     const auto one=Shift(Multiply(Denominator(a),Denominator(b)),1074);
@@ -60,13 +61,13 @@ __device__ __noinline__ std::array<Integer,4> Bernstein(const std::array<double,
     // 全部系数具有共同正分母 3*(den(a)*den(b)*2^1074)^3*2^1074。
     return result;
 }
-__device__ __noinline__ void Half(std::array<Integer,4>& b,bool right) {
+WALL_DEVICE WALL_NOINLINE void Half(std::array<Integer,4>& b,bool right) {
     const auto x=Add(b[0],b[1]),y=Add(b[1],b[2]),z=Add(b[2],b[3]);
     const auto xy=Add(x,y),yz=Add(y,z),mid=Add(xy,yz);
     if(right)b={mid,Shift(yz,1),Shift(z,2),Shift(b[3],3)};
     else b={Shift(b[0],3),Shift(x,2),Shift(xy,1),mid};
 }
-__device__ __noinline__ bool WidthAllowed(Cut a,Cut b,double length,double tolerance,unsigned depth) {
+WALL_DEVICE WALL_NOINLINE bool WidthAllowed(Cut a,Cut b,double length,double tolerance,unsigned depth) {
     const auto width=Subtract(Multiply(Numerator(b),Denominator(a)),Multiply(Numerator(a),Denominator(b)));
     const auto actual=Multiply(width,Decode(length));
     const auto permitted=Shift(Multiply(Decode(tolerance),Multiply(Denominator(a),Denominator(b))),depth);
@@ -74,7 +75,7 @@ __device__ __noinline__ bool WidthAllowed(Cut a,Cut b,double length,double toler
 }
 // DFS 只保留分支位；重新构造右子树避免每线程存放 257 组大整数。
 template<class State>
-__device__ __noinline__ bool Isolate(const std::array<Integer,4>& original,Cut a,Cut b,
+WALL_DEVICE WALL_NOINLINE bool Isolate(const std::array<Integer,4>& original,Cut a,Cut b,
     double low,double high,double length,double tolerance,std::size_t& visited,State& state,bool first,bool last) {
     std::array<Integer,4> coefficients=original;bool branches[257]{};unsigned depth=0;
     double left=low,right=high;bool atFirst=true,atLast=true;

@@ -1,4 +1,15 @@
 #include "Host/Internal/HostFeatureRuntime.h"
+#include "Host/HostFeature.h"
+#include "Host/Internal/SdkFeatureAdapterRegistry.h"
+#include "Data/DataManager.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
+#include "Host/Internal/PartCaptureGuard.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/HostFrameCoordinator.h"
 #include "Host/HostWorkSignal.h"
@@ -11,8 +22,10 @@
 #include <cmath>
 #include <limits>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
+
 #include <utility>
 #include <vector>
 
@@ -68,6 +81,9 @@ public:
 
     struct FeatureEntry final {
         std::string id;
+        // 公开身份对象属于调用方；alias 共享其所有权，保证 SDK Feature 的
+        // 私有适配器在挂接期间仍然存活。
+        std::shared_ptr<HostFeatureEntry> owner;
         // attached Feature 属于 Session aggregate；只有 Detach/Stop 成功后才释放，
         // 从而保证 Feature 内的 VTK 绑定始终在 owner thread 上确定性清理。
         std::shared_ptr<HostFeature> feature;
@@ -146,20 +162,28 @@ public:
                 : std::optional<HostInputView>{};
         }
 
-        FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, FeatureDataTransitionRequest request)
+        std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
+            const std::string& viewId) const
         {
-            const auto ports = GetOwnerPorts();
-            return ports.views ? ports.views->StartDataTransition(ownerId, std::move(request)) : FeatureDataTransitionState{};
+            const OwnerPorts ports = GetOwnerPorts();
+            return ports.views ? ports.views->GetViewLease(viewId)
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{};
         }
-        FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+
+        HostInternal::FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId, HostInternal::FeatureDataTransitionRequest request)
         {
             const auto ports = GetOwnerPorts();
-            return ports.views ? ports.views->SetDataTransition(ownerId, requestId) : FeatureDataTransitionState{};
+            return ports.views ? ports.views->StartDataTransition(ownerId, std::move(request)) : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+        HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
         {
             const auto ports = GetOwnerPorts();
-            return ports.views ? ports.views->StopDataTransition(ownerId, requestId) : FeatureDataTransitionState{};
+            return ports.views ? ports.views->SetDataTransition(ownerId, requestId) : HostInternal::FeatureDataTransitionState{};
+        }
+        HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId)
+        {
+            const auto ports = GetOwnerPorts();
+            return ports.views ? ports.views->StopDataTransition(ownerId, requestId) : HostInternal::FeatureDataTransitionState{};
         }
 
         bool SetActiveViews(
@@ -204,6 +228,14 @@ public:
                 { viewId, false, HostRenderViewRole::Auxiliary }) : std::nullopt;
         }
 
+        std::optional<HostInternal::FrameTracking> GetFrameTracking(
+            const std::string& viewId) const
+        {
+            const auto ports = GetOwnerPorts();
+            return ports.views ? ports.views->GetFrameTracking(viewId)
+                : std::nullopt;
+        }
+
         bool AttachInput(HostInputBinding binding)
         {
             const OwnerPorts ports = GetOwnerPorts();
@@ -217,6 +249,23 @@ public:
         std::vector<EffectiveBinding> GetInputBindings(const std::string& id) const {
             const auto ports=GetOwnerPorts();return ports.input?ports.input->GetInputBindings(id):std::vector<EffectiveBinding>{};
         }
+        InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+            const ActionContext& context,
+            const InteractionInternal::ActionTriggerDisposition disposition)
+        {
+            const auto ports=GetOwnerPorts();
+            auto* port=dynamic_cast<FeatureInternal::HostTriggerDispositionPort*>(ports.input);
+            return port?port->SetTriggerDisposition(context,disposition)
+                :(ports.input?InteractionInternal::TriggerDispositionDelivery::ForwardFailed
+                            :InteractionInternal::TriggerDispositionDelivery::NoPort);
+        }
+        bool SetPendingCancelHandler(std::string_view id, std::function<bool(const ActionContext&)> handler)
+        {
+            const auto ports = GetOwnerPorts();
+            auto* port = dynamic_cast<FeatureInternal::HostInputPendingCancelPort*>(ports.input);
+            return port && port->SetPendingCancelHandler(id,std::move(handler));
+        }
+
         bool DetachInput(
             const std::string_view featureId)
         {
@@ -253,7 +302,8 @@ public:
     };
 
     class FeatureViewDirectoryPort final
-        : public FeatureViewDirectory {
+        : public FeatureViewDirectory
+        , public FeatureInternal::ViewLeasePort {
     public:
         explicit FeatureViewDirectoryPort(
             std::weak_ptr<FeatureHostBridge> bridge,
@@ -299,6 +349,15 @@ public:
                 : std::optional<HostInputView>{};
         }
 
+        std::weak_ptr<const HostInternal::FeatureViewLease> GetLease(
+            std::string_view viewId) const override
+        {
+            const auto bridge = GetBridge();
+            return bridge
+                ? bridge->GetViewLease(std::string(viewId))
+                : std::weak_ptr<const HostInternal::FeatureViewLease>{};
+        }
+
     private:
         std::shared_ptr<FeatureHostBridge> GetBridge() const
         {
@@ -310,7 +369,10 @@ public:
     };
 
     class FeatureDataPort final
-        : public TrustedDataPort {
+        : public TrustedDataPort
+        , public FeatureInternal::RoiOperationPort
+        , public FeatureInternal::DataLifetimePort
+        , public FeatureInternal::PreparedDataViewPort {
     public:
         FeatureDataPort(
             const Ports& ports,
@@ -322,6 +384,7 @@ public:
             , m_lifetime(std::move(lifetime))
         {
         }
+        ~FeatureDataPort() override = default;
 
         RoiReadResult GetRoi(const DataGraphSnapshot& graph,
             const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const override
@@ -350,10 +413,26 @@ public:
             if (m_ownerThread!=std::this_thread::get_id()) return {RoiError::WrongThread};
             const auto data=GetWriteData();return data ? data->SetRoiOperation(request):RoiOperationResult{};
         }
-        RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate) override
+        FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+            const DataGraphSnapshot& graph,
+            const RoiOperationRequest& request) const override
+        {
+            // Read-only, callable from the Feature worker: the candidate pins the
+            // prepared result instead of returning a public commit token.
+            const auto data=GetReadData();
+            auto* port=data?FeatureInternal::GetRoiOperationPort(*data):nullptr;
+            return port?port->PrepareRoiOperation(graph,request)
+                :FeatureInternal::RoiPrepareResult{};
+        }
+        RoiOperationResult CommitRoiOperation(
+            const RoiOperationRequest& request,
+            const std::shared_ptr<const RoiPreparedCandidate>& candidate) override
         {
             if (m_ownerThread!=std::this_thread::get_id()) return {RoiError::WrongThread};
-            const auto data=GetWriteData();return data ? data->SetRoiOperationCommit(request,std::move(candidate)):RoiOperationResult{};
+            const auto data=GetWriteData();
+            auto* port=data?FeatureInternal::GetRoiOperationPort(*data):nullptr;
+            return port?port->CommitRoiOperation(request,candidate)
+                :RoiOperationResult{};
         }
 
         DataGraphSnapshot GetDataGraph() const override
@@ -437,29 +516,59 @@ public:
             return data ? data->GetSurfaceMesh(graph, ref) : nullptr;
         }
 
-        DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override
+        DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& scopeId) const override
         {
             const auto data = GetReadData();
-            return data ? data->GetDataLifetime(scopeId) : DataLifetimeState{};
+            return data ? FeatureInternal::GetLifetimeState(*data, scopeId)
+                : DataInternal::DataLifetimeState{};
         }
 
-        DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override
+        DataReleaseResult ReleaseData(const DataEntityId& scopeId) override
         {
             const auto data = GetWriteData();
-            return data ? data->SetDataRelease(scopeId) : DataLifetimeState{};
+            if (!data) {
+                DataReleaseResult result;
+                result.outcome = DataReleaseOutcome::Rejected;
+                result.message = "Data release requires the Session owner thread.";
+                return result;
+            }
+            return data->ReleaseData(scopeId);
+        }
+
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+            const DataRevisionRef& ref,
+            std::shared_ptr<const DataInternal::VtkPreparedDataView> view) override
+        {
+            const auto data = GetWriteData();
+            auto* port = data
+                ? FeatureInternal::GetPreparedDataViewPort(*data) : nullptr;
+            return port ? port->SetPreparedDataView(ref, std::move(view)) : nullptr;
+        }
+
+        bool AttachPreparedResource(const DataEntityId& outputEntity,
+            DataInternal::PreparedResource resource) override
+        {
+            const auto data = GetWriteData();
+            auto* port = data
+                ? FeatureInternal::GetPreparedDataViewPort(*data) : nullptr;
+            return port && port->AttachPreparedResource(
+                outputEntity, std::move(resource));
+        }
+
+        std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
+            const DataEntityId& scopeId) const override
+        {
+            const auto data = GetReadData();
+            const auto* port = data ? FeatureInternal::GetDataLifetimePort(*data) : nullptr;
+            return port
+                ? port->GetLifetimeAccess(scopeId)
+                : std::weak_ptr<DataInternal::DataLifetimeAccess>{};
         }
 
         std::unique_ptr<DataChangeBatch> StartDataChanges() override
         {
             const auto data = GetWriteData();
             return data ? data->StartDataChanges() : nullptr;
-        }
-
-        std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-            const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override
-        {
-            const auto data = GetWriteData();
-            return data ? data->SetPreparedDataView(ref, std::move(prepared)) : nullptr;
         }
 
         DataEntityId CreateDataEntityId() override
@@ -520,7 +629,18 @@ public:
             if (found == m_lifetime->observers.end()) return false;
             // 先移除本地记录，闭包析构重入 Detach 时不会重复操作该 ID。
             m_lifetime->observers.erase(found);
-            return data->DetachDataChange(observerId);
+            // 底层取锁/删除可能抛异常：把 ID 放回本地列表后再传播，保证
+            // DetachHost 重试或 FeatureLifetime::Stop() 仍能再次触达同一 ID。
+            try {
+                return data->DetachDataChange(observerId);
+            } catch (...) {
+                if (std::find(m_lifetime->observers.begin(),
+                        m_lifetime->observers.end(), observerId)
+                    == m_lifetime->observers.end()) {
+                    m_lifetime->observers.push_back(observerId);
+                }
+                throw;
+            }
         }
 
     private:
@@ -572,7 +692,11 @@ public:
     };
 
     class FeatureHostControlPort final
-        : public FeatureHostControl, public FeatureModelTransformPort {
+        : public FeatureHostControl
+        , public FeatureModelTransformPort
+        , public FeatureInternal::HostDataTransitionPort
+        , public FeatureInternal::HostTriggerDispositionPort
+        , public FeatureInternal::HostPendingCancelPort {
     public:
         FeatureHostControlPort(
             std::weak_ptr<FeatureHostBridge> bridge,
@@ -589,6 +713,7 @@ public:
             , m_state(std::move(state))
         {
         }
+        ~FeatureHostControlPort() override = default;
 
         std::optional<ModelTransformSnapshot> GetTransformState() const override
         {
@@ -634,22 +759,29 @@ public:
             return isSet;
         }
 
-        FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest request) override
+        HostInternal::FeatureDataTransitionState StartDataTransition(
+            HostInternal::FeatureDataTransitionRequest request) override
         {
             const auto bridge = m_bridge.lock();
             return m_lifetime->isActive.load() && bridge
-                ? bridge->StartDataTransition(m_lifetime->id, std::move(request)) : FeatureDataTransitionState{};
+                ? bridge->StartDataTransition(m_lifetime->id, std::move(request))
+                : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState SetDataTransition(std::uint64_t requestId) override
+        HostInternal::FeatureDataTransitionState SetDataTransition(
+            std::uint64_t requestId) override
         {
             const auto bridge = m_bridge.lock();
             return m_lifetime->isActive.load() && bridge
-                ? bridge->SetDataTransition(m_lifetime->id, requestId) : FeatureDataTransitionState{};
+                ? bridge->SetDataTransition(m_lifetime->id, requestId)
+                : HostInternal::FeatureDataTransitionState{};
         }
-        FeatureDataTransitionState StopDataTransition(std::uint64_t requestId) override
+        HostInternal::FeatureDataTransitionState StopDataTransition(
+            std::uint64_t requestId) override
         {
             const auto bridge = m_bridge.lock();
-            return bridge ? bridge->StopDataTransition(m_lifetime->id, requestId) : FeatureDataTransitionState{};
+            return bridge
+                ? bridge->StopDataTransition(m_lifetime->id, requestId)
+                : HostInternal::FeatureDataTransitionState{};
         }
 
         bool SetActiveViews(
@@ -702,12 +834,16 @@ public:
             const auto bridge = m_bridge.lock();
             const auto scene = GetAttachmentId() != 0 && bridge
                 ? bridge->GetSceneViewState(viewId) : std::nullopt;
-            if (!scene || !scene->isAvailable || scene->sceneEpoch == 0
-                || scene->renderedEpoch < scene->sceneEpoch) return std::nullopt;
+            const auto tracking = GetAttachmentId() != 0 && bridge
+                ? bridge->GetFrameTracking(viewId) : std::nullopt;
+            if (!scene || !scene->isAvailable || !tracking
+                || tracking->sceneEpoch == 0
+                || tracking->renderedEpoch < tracking->sceneEpoch)
+                return std::nullopt;
             for (const auto& display : scene->displays) {
                 if (display.featureId == m_featureId && display.localId == localId
                     && display.operation.attachmentId == GetAttachmentId()) {
-                    return HostSemanticTarget{ display, {}, scene->sceneEpoch, 0 };
+                    return HostSemanticTarget{ display, {}, 0 };
                 }
             }
             return std::nullopt;
@@ -733,7 +869,7 @@ public:
                         auto cancel = event;
                         cancel.eventKind = InteractionEventKind::Cancel;
                         (void)callback(cancel, target);
-                        return InteractionResult{ true, true, false, InteractionFailureReason::StateRejected };
+                        return InteractionResult{ true, true, false };
                     }
                     return callback(event, target);
                 };
@@ -742,7 +878,7 @@ public:
                 std::string_view action,const InteractionEvent& event,const std::optional<HostSemanticTarget>& target) {
                 if(target&&event.eventKind!=InteractionEventKind::Cancel&&!GetTargetValid(bridge,lifetime,id,*target)) {
                     auto cancel=event;cancel.eventKind=InteractionEventKind::Cancel;(void)callback(action,cancel,target);
-                    return InteractionResult{true,true,false,InteractionFailureReason::StateRejected};
+                    return InteractionResult{true,true,false};
                 }
                 return callback(action,event,target);
             };
@@ -758,6 +894,23 @@ public:
         std::vector<EffectiveBinding> GetInputBindings(const std::string& id) const override {
             const auto bridge=m_bridge.lock();return GetAttachmentId()!=0&&bridge?bridge->GetInputBindings(id):std::vector<EffectiveBinding>{};
         }
+        InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+            const ActionContext& context,
+            const InteractionInternal::ActionTriggerDisposition disposition) override
+        {
+            const auto bridge=m_bridge.lock();
+            return bridge?bridge->SetTriggerDisposition(context,disposition)
+                :InteractionInternal::TriggerDispositionDelivery::NoPort;
+        }
+        bool SetPendingCancelHandler(std::function<bool(const ActionContext&)> handler) override
+        {
+            const auto bridge = m_bridge.lock();
+            if (!bridge || !handler || GetAttachmentId() == 0) return false;
+            return bridge->SetPendingCancelHandler(m_featureId,[lifetime=m_lifetime,handler=std::move(handler)](const ActionContext& context) {
+                return lifetime->isActive.load() && handler(context);
+            });
+        }
+
         bool DetachInput(
             const std::string_view featureId) override
         {
@@ -816,11 +969,14 @@ public:
             const HostSemanticTarget& target)
         {
             if (!lifetime || !lifetime->isActive.load() || target.display.featureId != id
-                || target.sceneEpoch == 0 || target.objectId.empty() || target.resultRevision == 0
+                || target.objectId.empty() || target.resultRevision == 0
                 || target.display.operation.attachmentId != lifetime->id) return false;
             const auto bridge = weakBridge.lock();
             const auto scene = bridge ? bridge->GetSceneViewState(target.display.viewId) : std::nullopt;
-            return scene && scene->isAvailable && target.sceneEpoch <= scene->sceneEpoch
+            const auto tracking = bridge ? bridge->GetFrameTracking(target.display.viewId) : std::nullopt;
+            // 已提交场景中的显示身份和挂载代次决定目标是否仍可使用。
+            return scene && tracking && scene->isAvailable
+                && tracking->sceneEpoch != 0
                 && std::find(scene->displays.begin(), scene->displays.end(), target.display)
                     != scene->displays.end();
         }
@@ -833,9 +989,9 @@ public:
     };
 
     static std::atomic<std::uint64_t> s_nextAttachmentId;
-    std::optional<std::vector<FeatureOperationState>> GetOperationStates() const;
-    bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
-    DetachResult DetachFeature(const HostFeature& feature);
+    std::optional<std::vector<HostInternal::FeatureOperationState>> GetOperationStates() const;
+    bool AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature);
+    DetachResult DetachFeature(const HostFeatureEntry& feature);
     bool DetachFeatures();
     void SendFeatureTicks() noexcept;
     class MutationGuard final {
@@ -853,23 +1009,27 @@ public:
 
 std::atomic<std::uint64_t> HostFeatureRuntime::Impl::s_nextAttachmentId{ 1 };
 
-std::optional<std::vector<FeatureOperationState>> HostFeatureRuntime::Impl::GetOperationStates() const
+std::optional<std::vector<HostInternal::FeatureOperationState>> HostFeatureRuntime::Impl::GetOperationStates() const
 {
     if (m_isChanging || !featureBridge || m_ports.ownerThread != std::this_thread::get_id())
         return std::nullopt;
     try {
         const auto bridge = featureBridge;
-        std::vector<FeatureOperationState> result;
+        std::vector<HostInternal::FeatureOperationState> result;
         const auto entries = features;
         for (const auto& entry : entries) {
             if (entry.isHostDetached || !entry.feature || !entry.lifetime
                 || !entry.lifetime->isActive.load()) continue;
-            auto operations = entry.feature->GetOperationStates();
+            std::vector<HostInternal::FeatureOperationState> operations;
+            if (const auto* provider = FeatureInternal::GetOperationStateProvider(
+                    entry.feature.get(), entry.lifetime->id)) {
+                operations = provider->GetOperationStates();
+            }
             if (!entry.lifetime->isActive.load() || bridge != featureBridge) return std::nullopt;
             std::vector<std::uint64_t> requestIds;
             for (auto& state : operations) {
                 if (state.operation.requestId == 0 || state.stateRevision == 0
-                    || static_cast<unsigned>(state.status) > static_cast<unsigned>(FeatureRunStatus::Stopping)
+                    || static_cast<unsigned>(state.status) > static_cast<unsigned>(HostInternal::FeatureRunStatus::Stopping)
                     || (!state.operation.featureId.empty() && state.operation.featureId != entry.id)
                     || (state.operation.attachmentId != 0
                         && state.operation.attachmentId != entry.lifetime->id)
@@ -921,15 +1081,25 @@ void HostFeatureRuntime::Impl::SendFeatureTicks() noexcept
 }
 
 bool HostFeatureRuntime::Impl::AttachFeature(
-    const std::shared_ptr<HostFeature>& feature)
+    const std::shared_ptr<HostFeatureEntry>& owner)
 {
     if (m_isChanging) return false;
     const MutationGuard mutation(m_isChanging);
     if (!featureBridge
         || m_ports.ownerThread != std::this_thread::get_id()
-        || !feature
+        || !owner
         || !m_ports.input) {
         return false;
+    }
+
+    // 外部 SPI 插件直接公有继承 HostFeature；SDK Feature 的公开对象只继承
+    // HostFeatureEntry，由 .cpp 内私有适配器承接 SPI 端口。
+    std::shared_ptr<HostFeature> feature =
+        std::dynamic_pointer_cast<HostFeature>(owner);
+    if (!feature) {
+        auto* const adapter = HostInternal::GetSdkFeatureAdapter(owner.get());
+        if (!adapter) return false;
+        feature = std::shared_ptr<HostFeature>(owner, adapter);
     }
 
     std::string id;
@@ -945,6 +1115,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
     for (const auto& entry : features) {
         const auto& current = entry.feature;
         if (entry.id == id
+            || (entry.owner && entry.owner.get() == owner.get())
             || (current && current.get() == feature.get())) {
             return false;
         }
@@ -977,8 +1148,26 @@ bool HostFeatureRuntime::Impl::AttachFeature(
     }
 
     const auto clearRejectedAttach = [&]() noexcept {
+        // A different-ID reject can come from a Feature already mounted in
+        // another session; another provider entry proves that mount and must not
+        // be torn down by this runtime's failed attempt. The current attempt's
+        // own (feature, attachmentId) is excluded, so a post-attach failure of
+        // fresh B still unloads B instead of preserving a half-mount.
+        if (!FeatureInternal::HasOtherOperationStateProviderForFeature(
+                feature.get(), attachmentId)) {
+            try {
+                (void)feature->DetachHost();
+            }
+            catch (...) {
+            }
+        }
+        // Idempotent: also covers a partial attach that installed the guard and
+        // then failed before the FeatureEntry was published.
         try {
-            (void)feature->DetachHost();
+            if (auto* directory =
+                    FeatureInternal::GetPartCaptureGuardDirectory(*m_ports.input)) {
+                directory->RemovePartCaptureGuard(id, attachmentId);
+            }
         }
         catch (...) {
         }
@@ -1000,12 +1189,27 @@ bool HostFeatureRuntime::Impl::AttachFeature(
             clearRejectedAttach();
             return false;
         }
+        // The Feature already registered its attach-scoped capture guard; this
+        // registry instance owns the directory that the input route consults.
+        // Installation failure rolls the whole attach back.
+        auto* captureGuard = FeatureInternal::GetAttachedPartCaptureGuard(
+            feature.get(), attachmentId);
+        if (captureGuard) {
+            auto* directory = FeatureInternal::GetPartCaptureGuardDirectory(
+                *m_ports.input);
+            if (!directory
+                || !directory->InstallPartCaptureGuard(
+                    id, attachmentId, captureGuard)) {
+                clearRejectedAttach();
+                return false;
+            }
+        }
         const auto insertAt = std::lower_bound(
             features.begin(), features.end(), id,
             [](const FeatureEntry& entry, const std::string& value) {
                 return entry.id < value;
             });
-        features.insert(insertAt, FeatureEntry{ id, feature, false, lifetime });
+        features.insert(insertAt, FeatureEntry{ id, owner, feature, false, lifetime });
     }
     catch (...) {
         clearRejectedAttach();
@@ -1015,7 +1219,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
 }
 
 HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
-    const HostFeature& feature)
+    const HostFeatureEntry& feature)
 {
     if (m_isChanging) return DetachResult::Rejected;
     const MutationGuard mutation(m_isChanging);
@@ -1027,8 +1231,7 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         features.begin(),
         features.end(),
         [&feature](const FeatureEntry& current) {
-            const auto& value = current.feature;
-            return value && value.get() == &feature;
+            return current.owner && current.owner.get() == &feature;
         });
     if (entry == features.end()) {
         return DetachResult::Rejected;
@@ -1042,7 +1245,7 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         }
         bool isDetached = false;
         try {
-            isDetached = const_cast<HostFeature&>(feature).DetachHost();
+            isDetached = entry->feature->DetachHost();
         }
         catch (...) {
             isDetached = false;
@@ -1057,6 +1260,16 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         }
         entry->isHostDetached = true;
         entry->lifetime->Stop(true);
+        // Detach success point: the Feature implementation is about to be
+        // released, so its non-owning guard must leave this registry's
+        // directory before a same-id attachment can be installed.
+        if (m_ports.input) {
+            if (auto* directory =
+                    FeatureInternal::GetPartCaptureGuardDirectory(*m_ports.input)) {
+                directory->RemovePartCaptureGuard(entry->id,
+                    entry->lifetime ? entry->lifetime->id : 0);
+            }
+        }
     }
     if (!m_ports.input
         || !m_ports.input->DetachInput(entry->id)) {
@@ -1087,7 +1300,15 @@ bool HostFeatureRuntime::Impl::DetachFeatures()
                     std::cerr << "[Host] Feature detach pending: " << entry.id << '\n';
                     continue;
                 }
-                entry.isHostDetached=true;entry.lifetime->Stop(true);progressed=true;
+                entry.isHostDetached=true;entry.lifetime->Stop(true);
+                if (m_ports.input) {
+                    if (auto* directory =
+                            FeatureInternal::GetPartCaptureGuardDirectory(*m_ports.input)) {
+                        directory->RemovePartCaptureGuard(entry.id,
+                            entry.lifetime ? entry.lifetime->id : 0);
+                    }
+                }
+                progressed=true;
             }
             if (!m_ports.input || !m_ports.input->DetachInput(entry.id)) continue;
             features.erase(features.begin()+static_cast<std::ptrdiff_t>(index-1));
@@ -1121,14 +1342,37 @@ bool HostFeatureRuntime::StopOwner()
     m_impl->m_ports = {};
     return true;
 }
-bool HostFeatureRuntime::AttachFeature(const std::shared_ptr<HostFeature>& feature)
+bool HostFeatureRuntime::AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature)
 { return m_impl->AttachFeature(feature); }
-HostFeatureRuntime::DetachResult HostFeatureRuntime::DetachFeature(const HostFeature& feature)
+HostFeatureRuntime::DetachResult HostFeatureRuntime::DetachFeature(const HostFeatureEntry& feature)
 { return m_impl->DetachFeature(feature); }
 bool HostFeatureRuntime::DetachFeatures() { return m_impl->DetachFeatures(); }
 void HostFeatureRuntime::SendFeatureTicks() noexcept { m_impl->SendFeatureTicks(); }
 bool HostFeatureRuntime::GetIsEmpty() const noexcept { return m_impl->features.empty(); }
 bool HostFeatureRuntime::GetIsChanging() const noexcept { return m_impl->m_isChanging; }
 
-std::optional<std::vector<FeatureOperationState>> HostFeatureRuntime::GetOperationStates() const
+std::optional<std::vector<HostInternal::FeatureOperationState>> HostFeatureRuntime::GetOperationStates() const
 { return m_impl->GetOperationStates(); }
+
+FeatureInternal::HostDataTransitionPort* FeatureInternal::GetHostDataTransitionPort(
+    FeatureHostControl& host)
+{
+    // Source-only capability lookup: the concrete control owns the port; gate or
+    // stub controls that do not implement it fail closed.
+    return dynamic_cast<FeatureInternal::HostDataTransitionPort*>(&host);
+}
+
+FeatureInternal::HostTriggerDispositionPort* FeatureInternal::GetHostTriggerDispositionPort(
+    FeatureHostControl& host)
+{
+    return dynamic_cast<FeatureInternal::HostTriggerDispositionPort*>(&host);
+}
+
+FeatureInternal::ViewLeasePort* FeatureInternal::GetViewLeasePort(
+    const HostFeatureContext& context)
+{
+    // The per-attachment view directory owns the lease capability; a plain
+    // FeatureViewDirectory (tests, independent hosts) has none and features
+    // treat a missing port as no lease contract (D-14 removed the public lease).
+    return dynamic_cast<ViewLeasePort*>(context.views.get());
+}

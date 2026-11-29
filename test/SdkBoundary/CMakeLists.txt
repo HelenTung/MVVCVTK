@@ -15,6 +15,8 @@ set(
     "${CMAKE_CURRENT_BINARY_DIR}/gap-source-dependencies"
 )
 set(MVVCVTK_METROLOGY_DEPENDENCY_DIR "${CMAKE_CURRENT_BINARY_DIR}/metrology-source-dependencies")
+set(MVVCVTK_API_ONLY_DEPENDENCY_DIR "${CMAKE_CURRENT_BINARY_DIR}/api-only-source-dependencies")
+set(MVVCVTK_SPI_PROBE_DEPENDENCY_DIR "${CMAKE_CURRENT_BINARY_DIR}/spi-probe-source-dependencies")
 set(
     MVVCVTK_PROBE_SOURCE_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/generated-probes"
@@ -25,6 +27,8 @@ file(MAKE_DIRECTORY
     "${MVVCVTK_CROP_DEPENDENCY_DIR}"
     "${MVVCVTK_GAP_DEPENDENCY_DIR}"
     "${MVVCVTK_METROLOGY_DEPENDENCY_DIR}"
+    "${MVVCVTK_API_ONLY_DEPENDENCY_DIR}"
+    "${MVVCVTK_SPI_PROBE_DEPENDENCY_DIR}"
     "${MVVCVTK_PROBE_SOURCE_DIR}"
 )
 
@@ -303,7 +307,8 @@ if(MVVCVTK_BUILD_METROLOGY_ALIGNMENT AND MVVCVTK_METROLOGY_SDK_MESH)
     endif()
     add_executable(mvvcvtk_metrology_sdk_pipeline MetrologySdkPipeline.cpp)
     SetTargetDefaults(mvvcvtk_metrology_sdk_pipeline)
-    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE MVVCVTK::Host MVVCVTK::MetrologyAlignment
+    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE
+        MVVCVTK::Host MVVCVTK::MetrologyAlignment
         VTK::IOXML VTK::RenderingOpenGL2 VTK::InteractionStyle bcrypt)
     vtk_module_autoinit(TARGETS mvvcvtk_metrology_sdk_pipeline MODULES VTK::RenderingOpenGL2 VTK::InteractionStyle)
     set_target_properties(mvvcvtk_metrology_sdk_pipeline PROPERTIES
@@ -343,6 +348,92 @@ set_target_properties(
         PROJECT_LABEL SdkHeaderAggregate
         FOLDER "MVVCVTK/test/Automation/HeaderProbes"
 )
+
+# API-only 消费者：只使用公开 API 头与 HostFeatureEntry 身份基类。3 个 SDK
+# Feature 的 FeatureSPI 已收紧为 PRIVATE，因此正常链接 Feature 库不会把 SPI
+# 头带入消费者包含面。
+set(MVVCVTK_API_ONLY_DEPENDENCY_FILES)
+if(TARGET MVVCVTK::OrthogonalCrop AND TARGET MVVCVTK::GapAnalysis AND TARGET MVVCVTK::MetrologyAlignment)
+    add_executable(mvvcvtk_api_only_consumer ApiOnlyConsumer.cpp)
+    SetTargetDefaults(mvvcvtk_api_only_consumer)
+    target_include_directories(
+        mvvcvtk_api_only_consumer
+        PRIVATE
+            "${MVVCVTK_HOST_SDK_INCLUDE_DIR}"
+            "${MVVCVTK_CROP_SDK_INCLUDE_DIR}"
+            "${MVVCVTK_GAP_SDK_INCLUDE_DIR}"
+            "${MVVCVTK_METROLOGY_SDK_INCLUDE_DIR}"
+    )
+    target_link_libraries(
+        mvvcvtk_api_only_consumer
+        PRIVATE
+            MVVCVTK::HostAPI
+            MVVCVTK::Host
+            MVVCVTK::OrthogonalCrop
+            MVVCVTK::GapAnalysis
+            MVVCVTK::MetrologyAlignment
+            "$<LINK_ONLY:MVVCVTKInternal::FeatureSupport>"
+            VTK::IOXML
+            VTK::RenderingOpenGL2
+            VTK::InteractionStyle
+            bcrypt
+    )
+    target_compile_options(
+        mvvcvtk_api_only_consumer
+        PRIVATE /sourceDependencies "${MVVCVTK_API_ONLY_DEPENDENCY_DIR}"
+    )
+    set_target_properties(
+        mvvcvtk_api_only_consumer
+        PROPERTIES
+            PROJECT_LABEL ApiOnlyConsumer
+            FOLDER "MVVCVTK/test/Automation/HeaderProbes"
+    )
+    list(APPEND MVVCVTK_API_ONLY_DEPENDENCY_FILES
+        "${MVVCVTK_API_ONLY_DEPENDENCY_DIR}/ApiOnlyConsumer.cpp.json")
+endif()
+
+# SPI 扩展探针：外部插件显式包含 SPI 契约，并多态经 HostFeatureEntry 挂接。
+add_executable(mvvcvtk_spi_extension_probe SpiExtensionProbe.cpp)
+SetTargetDefaults(mvvcvtk_spi_extension_probe)
+target_link_libraries(
+    mvvcvtk_spi_extension_probe
+    PRIVATE
+        MVVCVTK::HostAPI
+        MVVCVTK::Host
+        MVVCVTK::FeatureSPI
+)
+target_compile_options(
+    mvvcvtk_spi_extension_probe
+    PRIVATE /sourceDependencies "${MVVCVTK_SPI_PROBE_DEPENDENCY_DIR}"
+)
+set_target_properties(
+    mvvcvtk_spi_extension_probe
+    PROPERTIES
+        PROJECT_LABEL SpiExtensionProbe
+        FOLDER "MVVCVTK/test/Automation/HeaderProbes"
+)
+
+# API-only 依赖门禁：API 头探针与 API-only 消费者必须精确 0 条 SPI 包含。
+set(MVVCVTK_API_ONLY_SCAN_FILES ${MVVCVTK_HOST_DEPENDENCY_FILES})
+if(MVVCVTK_BUILD_ORTHOGONAL_CROP)
+    list(APPEND MVVCVTK_API_ONLY_SCAN_FILES ${MVVCVTK_CROP_DEPENDENCY_FILES})
+endif()
+if(MVVCVTK_BUILD_GAP_ANALYSIS)
+    list(APPEND MVVCVTK_API_ONLY_SCAN_FILES ${MVVCVTK_GAP_DEPENDENCY_FILES})
+endif()
+if(MVVCVTK_BUILD_METROLOGY_ALIGNMENT)
+    list(APPEND MVVCVTK_API_ONLY_SCAN_FILES ${MVVCVTK_METROLOGY_DEPENDENCY_FILES})
+endif()
+list(APPEND MVVCVTK_API_ONLY_SCAN_FILES ${MVVCVTK_API_ONLY_DEPENDENCY_FILES})
+list(JOIN MVVCVTK_API_ONLY_SCAN_FILES "," MVVCVTK_API_ONLY_SCAN_FILES_CSV)
+add_test(
+    NAME SdkBoundary.ApiOnlyNoSpiIncludes
+    COMMAND "${CMAKE_COMMAND}"
+        "-DDEPENDENCY_FILES=${MVVCVTK_API_ONLY_SCAN_FILES_CSV}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/VerifyNoSpiIncludes.cmake"
+)
+unset(MVVCVTK_API_ONLY_SCAN_FILES)
+unset(MVVCVTK_API_ONLY_SCAN_FILES_CSV)
 
 function(SetClosureTest testName dependencyFiles stagingRoot)
     set(expectedHeaders ${ARGN})
@@ -611,6 +702,53 @@ SetHeaderGuard(
     FeatureSpi
     "${MVVCVTK_FEATURE_SPI_INCLUDE_DIR}"
 )
+set(_b5_private_headers
+    Render/Contracts/SharedUploadContext.h
+    MVVCVTK/API/Render/Contracts/SharedUploadContext.h
+    Host/Internal/SharedUploadContext.h
+    Host/Internal/HostLoadActivationRequest.h
+    Host/Internal/FeatureDataPortAccess.h
+    Host/Internal/FeatureRenderResourcePoll.h
+    Interaction/Internal/InteractionPalette.h
+)
+foreach(_header IN LISTS _b5_private_headers)
+    string(MAKE_C_IDENTIFIER "${_header}" _probe_id)
+    BuildForbiddenProbe(_probe "Forbidden_${_probe_id}.cpp" "${_header}")
+    SetHeaderGuard("${_probe}" "${_header}" HostApi "${MVVCVTK_HOST_SDK_INCLUDE_DIR}")
+    SetHeaderGuard("${_probe}" "${_header}" FeatureSpi "${MVVCVTK_FEATURE_SPI_INCLUDE_DIR}")
+endforeach()
+foreach(_header IN ITEMS Data/DataTransactionTypes.h MVVCVTK/SPI/Data/DataTransactionTypes.h)
+    string(MAKE_C_IDENTIFIER "${_header}" _probe_id)
+    BuildForbiddenProbe(_probe "Forbidden_${_probe_id}.cpp" "${_header}")
+    SetHeaderGuard("${_probe}" "${_header}" HostApi "${MVVCVTK_HOST_SDK_INCLUDE_DIR}")
+endforeach()
+
+# API-only 负向探针：即使 Crop/Gap/Metrology 同时启用，API 目标也不能解析
+# 任何 SPI 头；这些源文件预期以 C1083 失败。
+set(_api_only_include_roots "${MVVCVTK_HOST_SDK_INCLUDE_DIR}")
+if(MVVCVTK_BUILD_ORTHOGONAL_CROP)
+    list(APPEND _api_only_include_roots "${MVVCVTK_CROP_SDK_INCLUDE_DIR}")
+endif()
+if(MVVCVTK_BUILD_GAP_ANALYSIS)
+    list(APPEND _api_only_include_roots "${MVVCVTK_GAP_SDK_INCLUDE_DIR}")
+endif()
+if(MVVCVTK_BUILD_METROLOGY_ALIGNMENT)
+    list(APPEND _api_only_include_roots "${MVVCVTK_METROLOGY_SDK_INCLUDE_DIR}")
+endif()
+foreach(_header IN ITEMS
+    Host/HostFeature.h
+    SPI/Host/HostFeature.h
+    MVVCVTK/SPI/Host/HostFeature.h
+    Data/DataPayloads.h
+    Data/DataTransactionTypes.h
+    MVVCVTK/SPI/Data/DataPayloads.h
+    MVVCVTK/SPI/Data/DataTransactionTypes.h)
+    string(MAKE_C_IDENTIFIER "${_header}" _probe_id)
+    BuildForbiddenProbe(_probe "ForbiddenApiOnly_${_probe_id}.cpp" "${_header}")
+    SetHeaderGuard("${_probe}" "${_header}" ApiOnly ${_api_only_include_roots})
+endforeach()
+unset(_api_only_include_roots)
+
 if(MVVCVTK_BUILD_ORTHOGONAL_CROP)
     SetHeaderGuard(
         "${MVVCVTK_FORBID_CROP_PROBE}"

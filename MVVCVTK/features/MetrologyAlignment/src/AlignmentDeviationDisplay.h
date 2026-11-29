@@ -8,7 +8,12 @@ class AlignmentDeviationDisplayController final {
   public:
     ~AlignmentDeviationDisplayController() { Clear(); }
     AlignmentResult Set(TrustedDataPort &data, FeatureViewDirectory *views, const AlignmentConfig &config,
-                        const AlignmentDeviationDisplay &request);
+                        const AlignmentDeviationDisplay &request,
+                        std::shared_ptr<const AlignmentDeviationRenderData> prepared = {});
+    bool CanReuse(const AlignmentDeviationSnapshot& result, const AlignmentDeviationDisplay& request) const;
+    static std::shared_ptr<const AlignmentDeviationRenderData> Prepare(
+        const DataGraphSnapshot& graph, const AlignmentDeviationSnapshot& result,
+        const AlignmentDeviationDisplay& request, const std::function<bool()>& cancelled);
     void Clear() noexcept;
     void Reset() noexcept { Clear();m_saved.clear(); }
     std::optional<AlignmentDeviationDisplay> GetSaved(const DataRevisionRef& ref) const {

@@ -12,6 +12,8 @@
 #include <memory>
 #include <set>
 
+namespace HostInternal { struct ViewRenderResult; }
+
 namespace Manual {
 class QtHostPump final : public QObject {
 public:
@@ -26,7 +28,7 @@ public:
     std::function<bool(const std::string&)> getVisible;
     std::function<void()> onUpdated;
     std::function<void()> onRendered;
-    std::function<void(const HostViewRenderResult&)> onViewRendered;
+    std::function<void(const HostInternal::ViewRenderResult&)> onViewRendered;
     std::function<void(const QString&)> onError;
     std::function<void(const QString&, qint64)> onTiming;
     // 无接纳或完成语义；存在 Session 时，在实际 Host 调用前由所属线程同步通知。
@@ -34,6 +36,7 @@ public:
     std::function<void(const QString&)> onPhaseStarting;
     std::uint64_t GetUpdateCount() const { return m_updateCount; }
     std::uint64_t GetRenderCount() const { return m_renderCount; }
+    std::uint64_t GetLastRenderDurationUs() const { return m_lastRenderDurationUs; }
     QJsonObject GetDiagnostics() const;
     bool GetIsRenderPending(const std::string& id) const { return m_pending.count(id) != 0 || m_signal->isQueued.load(); }
     bool GetIsViewPending(const std::string& id) const { return m_pending.count(id) != 0; }
@@ -49,10 +52,12 @@ private:
     std::function<void()> m_queueUpdates;
     QTimer m_renderTimer;
     bool m_renderQueued = false;
+    bool m_isRenderDeferred = false;
     std::set<std::string> m_pending;
     std::chrono::steady_clock::time_point m_nextFrame{};
     std::uint64_t m_updateCount = 0;
     std::uint64_t m_renderCount = 0;
+    std::uint64_t m_lastRenderDurationUs = 0;
     std::uint64_t m_updateFailures = 0, m_pendingUpdateFailures = 0;
     QJsonArray m_failureSamples;
 };

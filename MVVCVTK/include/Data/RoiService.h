@@ -17,7 +17,10 @@ public:
     RoiResult SetRoi(const RoiRequest& request);
     static RoiOperationResult GetOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request);
     RoiOperationResult SetOperation(const RoiOperationRequest& request);
-    RoiOperationResult SetOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate);
+    // Source-only B4 candidate binding: the private prepared evidence is
+    // mandatory and must be non-empty; no default/legacy bypass.
+    RoiOperationResult SetOperationCommit(const RoiOperationRequest& request,
+        RoiOperationResult candidate, const std::string& expectedSignature);
     static std::vector<RoiDescriptor> GetDescriptors(
         const DataGraphSnapshot& graph, bool includeArchived = false);
     static std::optional<RoiDescriptor> GetDescriptor(

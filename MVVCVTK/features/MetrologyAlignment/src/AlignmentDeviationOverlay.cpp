@@ -31,9 +31,12 @@ std::size_t AlignmentDeviationOverlay::GetRequiredBytes(std::size_t count) {
 }
 std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::Build(
     VtkSurfaceMeshSnapshot mesh, const AlignmentDeviationSnapshot &result,
-    const AlignmentDeviationDisplay &display,const AlignmentDeviationRenderData* previous,std::optional<vtkSmartPointer<vtkPolyData>> previousMarker) {
+    const AlignmentDeviationDisplay &display,const AlignmentDeviationRenderData* previous,
+    std::optional<vtkSmartPointer<vtkPolyData>> previousMarker, const std::function<bool()>& cancelled) {
+    const auto stopped = [&](std::size_t i) { return (i % 4096) == 0 && cancelled && cancelled(); };
     if(!result.forward || !result.parameters)throw std::invalid_argument("Missing deviation result fields.");
-    const auto actualRange=previous ? previous->actualRange:AlignmentDeviationColors::GetEffectiveRange(*result.forward);
+    const auto actualRange=previous ? previous->actualRange:AlignmentDeviationColors::GetEffectiveRange(*result.forward, cancelled);
+    if (cancelled && cancelled()) return {};
     const auto resolved=AlignmentDeviationColors::GetResolvedDisplay(display,result,&actualRange);
     if (!mesh || !mesh->data || mesh->data->self != result.sourceMesh || !mesh->mesh ||
         !resolved ||
@@ -44,7 +47,7 @@ std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::B
     vtkSmartPointer<vtkPolyData> selected;
     if(!previous && result.parameters->evaluationRoi){
         vtkNew<vtkPoints> points;points->SetDataTypeToDouble();vtkNew<vtkCellArray> triangles;
-        for(std::size_t i=result.forward->originalVertexCount;i<result.forward->samples.size();++i){const auto& sample=result.forward->samples[i];if(!sample.sourceTriangle)continue;
+        for(std::size_t i=result.forward->originalVertexCount;i<result.forward->samples.size();++i){if(stopped(i))return {};const auto& sample=result.forward->samples[i];if(!sample.sourceTriangle)continue;
             vtkIdType ids[3];for(int j=0;j<3;++j){ids[j]=points->InsertNextPoint((*sample.sourceTriangle)[j].data());sampleIndices.push_back(i);}triangles->InsertNextCell(3,ids);}
         selected=vtkSmartPointer<vtkPolyData>::New();selected->SetPoints(points);selected->SetPolys(triangles);
     }
@@ -59,6 +62,7 @@ std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::B
     const AlignmentDeviationColors::Ramp ramp(*resolved,result.parameters->tolerance);
     bool hasInvalid=false;
     for (std::size_t i=0;i<count;++i) {
+        if (stopped(i)) return {};
         const auto &sample=output->field->samples[indices ? (*indices)[i]:i];
         hasInvalid=hasInvalid || sample.state!=AlignmentDeviationState::Valid || !std::isfinite(sample.value);
     }
@@ -72,6 +76,7 @@ std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::B
         colors=vtkSmartPointer<vtkUnsignedCharArray>::New();colors->SetName("metrology.deviation.color");colors->SetNumberOfComponents(3);
         colors->SetNumberOfTuples(static_cast<vtkIdType>(count));
         for(std::size_t i=0;i<count;++i) {
+            if (stopped(i)) return {};
             const auto& sample=output->field->samples[indices?(*indices)[i]:i];
             const auto color=sample.state==AlignmentDeviationState::Valid&&std::isfinite(sample.value)?ramp.ColorAt(sample.value):AlignmentDeviationColors::invalidColor;
             colors->SetTypedTuple(static_cast<vtkIdType>(i),color.data());
@@ -83,6 +88,7 @@ std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::B
         vtkNew<vtkUnsignedCharArray> classes;classes->SetName("metrology.deviation.cell.class");classes->SetNumberOfValues(output->surface->GetNumberOfCells());
         auto* topology=output->surface->GetPolys();topology->InitTraversal();vtkIdType pointCount=0,index=0;const vtkIdType* ids=nullptr;
         while(topology->GetNextCell(pointCount,ids)) {
+            if (stopped(static_cast<std::size_t>(index))) return {};
             if(pointCount!=3)throw std::invalid_argument("Deviation overlay requires triangular cells.");
             bool valid=true;double minimum=std::numeric_limits<double>::infinity(),maximum=-std::numeric_limits<double>::infinity();
             for(vtkIdType j=0;j<pointCount;++j) {
@@ -105,7 +111,10 @@ std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::B
     } else {
         // 连续显示只在渲染端对输出标量插值；不回写测量场，不对 RGB 解释物理值。
         auto values=vtkSmartPointer<vtkDoubleArray>::New();values->SetName("metrology.deviation.value");values->SetNumberOfValues(static_cast<vtkIdType>(count));
-        for(std::size_t i=0;i<count;++i)values->SetValue(static_cast<vtkIdType>(i),result.forward->samples[indices ? (*indices)[i]:i].value);
+        for(std::size_t i=0;i<count;++i) {
+            if (stopped(i)) return {};
+            values->SetValue(static_cast<vtkIdType>(i),result.forward->samples[indices ? (*indices)[i]:i].value);
+        }
         output->surface->GetPointData()->SetScalars(values);
     }
     if(output->usesCellColors) {
@@ -113,7 +122,10 @@ std::shared_ptr<const AlignmentDeviationRenderData> AlignmentDeviationOverlay::B
         if(previous && previous->samplePoints)output->samplePoints->ShallowCopy(previous->samplePoints);
         else {
             output->samplePoints->SetPoints(output->colored->GetPoints());auto vertices=vtkSmartPointer<vtkCellArray>::New();
-            for(vtkIdType i=0;i<static_cast<vtkIdType>(count);++i)vertices->InsertNextCell(1,&i);
+            for(vtkIdType i=0;i<static_cast<vtkIdType>(count);++i) {
+                if (stopped(static_cast<std::size_t>(i))) return {};
+                vertices->InsertNextCell(1,&i);
+            }
             output->samplePoints->SetVerts(vertices);
         }
         output->samplePoints->GetPointData()->SetScalars(colors);

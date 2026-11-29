@@ -5,15 +5,72 @@
 #include "AlignmentInput.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
 #include <QPointer>
+#include <QFileInfo>
 #include <algorithm>
 namespace Manual {
+namespace {
+QJsonObject ResolveAlignmentRecipe(const QJsonValue& recipe, const ReferenceInput& reference)
+{
+    if (recipe.isNull() || recipe.isUndefined()) return reference.document.value("recipe").toObject();
+    if (!recipe.isObject()) throw std::invalid_argument("对齐方案必须为对象");
+    return recipe.toObject();
+}
+}
 ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyAlignmentHostFeature> feature,
     std::shared_ptr<ReferenceDataSource> dataSource, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Alignment", parent);
-    panel->SetNotice("有效测量表面 → 导入参考 → 保存方案 → 对齐 → 检测 / 偏差 / 报告。检测选区独立于配准选区；截面使用目标坐标系。未提供名义值时只报告实测，不判合格。模型姿态只改变显示，不重采样。");
-    struct State { std::optional<ReferenceInput> reference; DataRevisionRef recipe; DataRevisionRef result; QJsonObject savedParameters,startParameters; bool isReviewed = false; };
+    struct ReferenceRead { std::uint64_t requestId = 0; };
+    struct State { std::optional<ReferenceInput> reference; DataRevisionRef recipe; DataRevisionRef result; QJsonObject savedParameters,startParameters; bool isReviewed = false; std::shared_ptr<ReferenceRead> referenceRead; };
     auto state = std::make_shared<State>();
+    const auto requireReferenceIdle = [panel, state] {
+        if (panel->property("readTasksBusy").toBool() || state->referenceRead)
+            throw std::runtime_error("请等待当前读取任务完成或取消后重试");
+    };
+    const auto sendReference = [panel, state, feature](std::uint64_t id, AlignmentRequest request, auto finish) {
+        struct Dispatch {
+            bool isAdmitted = false;
+            std::optional<AlignmentResult> inlineResult;
+        };
+        auto read = std::make_shared<ReferenceRead>();
+        auto dispatch = std::make_shared<Dispatch>();
+        state->referenceRead = read;
+        const auto clearRead = [state, read] {
+            if (state->referenceRead == read) state->referenceRead.reset();
+        };
+        const auto deliver = [state, read, finish = std::move(finish), clearRead](const AlignmentResult& result) {
+            finish(state->referenceRead == read && read->requestId == result.requestId, clearRead, result);
+        };
+        const auto onComplete = [dispatch, deliver](AlignmentResult result) {
+            if (dispatch->isAdmitted) deliver(result);
+            else dispatch->inlineResult = std::move(result);
+        };
+        AlignmentAdmission admission;
+        try {
+            // One-shot test injection for the host's inline terminal callback contract.
+            const auto probe = panel->property("alignmentInlineReferenceCompletion");
+            if (probe.isValid()) {
+                panel->setProperty("alignmentInlineReferenceCompletion", QVariant{});
+                AlignmentResult result;
+                result.requestId = 1;
+                result.status = static_cast<AlignmentStatus>(probe.toInt());
+                onComplete(std::move(result));
+                admission = {AlignmentAdmissionStatus::Accepted, 1};
+            } else {
+                admission = feature->SendRequest(std::move(request), onComplete);
+            }
+        } catch (...) {
+            clearRead();
+            throw;
+        }
+        const bool accepted = admission.status == AlignmentAdmissionStatus::Accepted;
+        if (accepted) read->requestId = admission.requestId;
+        else clearRead();
+        panel->SetAdmission(id, accepted,
+            {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
+        dispatch->isAdmitted = accepted;
+        if (accepted && dispatch->inlineResult) deliver(*dispatch->inlineResult);
+    };
     for (const auto& method : std::vector<std::pair<QString, AlignmentMethod>>{
         {"SequentialPlanes", AlignmentMethod::SequentialPlanes}, {"PlaneTwoHoles", AlignmentMethod::PlaneTwoHoles},
         {"Rps", AlignmentMethod::Rps}, {"ConstrainedBestFit", AlignmentMethod::ConstrainedBestFit}}) {
@@ -24,8 +81,10 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             }, TestPolicy::Read);
     }
     panel->AttachAction("ImportReference", {{"filePath", ""}, {"source", "current"}, {"mesh", "surface"}},
-        [panel, dataSource, state](auto id, const auto& p) {
-            const auto descriptor = panel->GetSession()->GetImageDescriptor();
+        [panel, dataSource, state, feature, requireReferenceIdle, sendReference](auto id, const auto& p) {
+            requireReferenceIdle();
+            const auto session = panel->GetSession();
+            const auto descriptor = session->GetImageDescriptor();
             if (!descriptor) throw std::invalid_argument("需要源输入");
             const auto source = GetText(p, "source") == "current" ? descriptor->dataRevision : GetRef(p["source"]);
             // 本测试流程激活到当前主输入；历史体先经 Data.Select 显式切换。
@@ -34,13 +93,93 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             const auto mesh = GetText(p, "mesh") == "surface" ? (surface ? surface->mesh : DataRevisionRef{}) : GetRef(p["mesh"]);
             if (GetText(p, "mesh") == "surface" && (!surface || surface->source != source))
                 throw std::invalid_argument("已生成表面不属于选定源修订");
-            state->reference = dataSource->LoadReference(GetText(p, "filePath"), source, mesh);
+            const auto path = GetText(p, "filePath");
+            if (path.isEmpty()) throw std::invalid_argument("请先选择参考文件");
+            const auto suffix = QFileInfo(path).suffix().toLower();
+            // 明确拒绝 VTP 等其它格式，避免被当成 JSON 解析后只报“JSON 对象无效”。
+            if (suffix != QLatin1String("stl") && suffix != QLatin1String("json"))
+                throw std::invalid_argument("参考文件只支持 STL 网格或 JSON 参考文档；VTP 等格式请先转换为 STL。");
+            if (suffix == QLatin1String("stl")) {
+                const auto frame = dataSource->GetMeshCoordinateFrame(mesh);
+                const auto spacing = *std::min_element(descriptor->spacing.begin(), descriptor->spacing.end());
+                const QString targetFrame = "nominal-frame";
+                AlignmentRequest request;
+                request.action = AlignmentAction::ImportReference;
+                request.reference = AlignmentReferenceRequest{QFileInfo(path).absoluteFilePath().toUtf8().toStdString(),
+                    targetFrame.toStdString(), frame.toStdString(), AlignmentUnit::Millimeter, AlignmentUnit::Millimeter};
+                sendReference(id, std::move(request),
+                    [owner = QPointer<ModulePanel>(panel), state, feature, dataSource, id, source, mesh,
+                     spacing, targetFrame, session, usesActiveMesh = GetText(p, "mesh") == "surface"]
+                    (bool current, auto clearRead, const AlignmentResult& result) {
+                        if (!owner) return;
+                        if (!current) {
+                            owner->SetComplete(id, "Stale", GetAlignmentResult(result));
+                            return;
+                        }
+                        if (result.status != AlignmentStatus::FullyDetermined
+                            || !GetDataRevisionRefValid(result.referenceMesh)) {
+                            clearRead();
+                            owner->SetComplete(id, result.status == AlignmentStatus::Cancelled ? "Cancelled" : "Failed",
+                                GetAlignmentResult(result));
+                            return;
+                        }
+                        try {
+                            const auto descriptor = owner->GetSession()->GetImageDescriptor();
+                            if (!descriptor || descriptor->dataRevision != source)
+                                throw std::invalid_argument("导入 STL 时源输入已改变");
+                            const auto metadata = feature->GetReference(result.referenceMesh);
+                            if (!metadata) throw std::runtime_error("STL 参考元数据不可读");
+                            auto prepared = std::make_shared<std::optional<ReferenceInput>>();
+                            ReadTaskConfig config;
+                            config.onFinished = clearRead;
+                            owner->StartReadTask(id, "ReferencePublished",
+                                [prepared, work = dataSource->CreateMeshReferenceTask(source, mesh,
+                                    result.referenceMesh, targetFrame, spacing), metadata = *metadata](const ReadTaskContext& context) {
+                                    prepared->emplace(work(context));
+                                    const auto& reference = **prepared;
+                                    return QJsonObject{{"input", GetInputJson(GetAlignmentInput(reference))},
+                                        {"recipe", reference.document["recipe"]},
+                                        {"initialPose", reference.document["initialPose"]},
+                                        {"validAreaRatio", reference.document["validAreaRatio"]},
+                                        {"nominal", GetRefText(reference.nominal)}, {"evidenceKind", "stl-reference"},
+                                        {"sha256", QString::fromStdString(metadata.sha256)},
+                                        {"points", QString::number(metadata.pointCount)},
+                                        {"triangles", QString::number(metadata.triangleCount)}};
+                                },
+                                [owner, session, state, prepared, dataSource, id, request = result.requestId,
+                                 usesActiveMesh, read = state->referenceRead, clearRead] {
+                                    if (state->referenceRead != read || !owner || owner->GetSession() != session || owner->GetContext().workflow.GetIsClosing())
+                                        throw std::runtime_error("Alignment reference session changed.");
+                                    const auto current = session->GetImageDescriptor();
+                                    const auto surface = owner->GetContext().workflow.GetMeasurementSurface();
+                                    const auto record = owner->GetContext().records.GetRecord(id);
+                                    const auto& reference = **prepared;
+                                    if (!current || current->dataRevision != reference.source ||
+                                        (usesActiveMesh && (!surface || surface->source != reference.source || surface->mesh != reference.mesh)) ||
+                                        record["isTerminal"].toBool() ||
+                                        record["admission"].toObject()["requestId"].toString() != QString::number(request) ||
+                                        !dataSource->GetMeshReferenceCurrent(reference))
+                                        throw std::runtime_error("Alignment reference inputs changed.");
+                                    state->reference = std::move(**prepared);
+                                    state->recipe = {}; state->result = {}; state->savedParameters = {};
+                                    state->startParameters = {}; state->isReviewed = false;
+                                    clearRead();
+                                }, std::move(config));
+                        } catch (const std::exception& error) {
+                            clearRead();
+                            owner->SetComplete(id, "Failed", {{"message", QString::fromUtf8(error.what())}});
+                        }
+                    });
+                return;
+            }
+            auto reference = dataSource->LoadReference(path, source, mesh);
+            state->reference = std::move(reference);
             state->recipe = {}; state->result = {}; state->savedParameters={};state->startParameters={};state->isReviewed = false;
             panel->SetComplete(id, "ReferencePublished", {{"input", GetInputJson(GetAlignmentInput(*state->reference))},
                 {"recipe", state->reference->document["recipe"]},
                 {"nominal", GetRefText(state->reference->nominal)}, {"evidenceKind", state->reference->document["evidenceKind"]},
                 {"provenance", state->reference->document["provenance"]}, {"validationRoute", "trusted-input + public-feature"}});
-        });
+        }, TestPolicy::Change, true);
     const auto complete = [owner = QPointer<ModulePanel>(panel), state, feature](std::uint64_t id, AlignmentResult result) {
         if (!owner) return;
         const auto action = owner->GetContext().records.GetRecord(id)["action"].toString();
@@ -65,7 +204,8 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
         owner->SetComplete(id, status, summary);
     };
     panel->AttachAction("ImportNominalMesh", GetJson(R"({"filePath":"","frameId":"nominal-frame","coordinateFrame":"RAS","fileUnit":"Millimeter","unit":"Millimeter"})"),
-        [panel, state, feature, complete](auto id, const auto& p) {
+        [state, complete, requireReferenceIdle, sendReference](auto id, const auto& p) {
+            requireReferenceIdle();
             if (!state->reference) throw std::invalid_argument("先导入参考方案，再导入其名义网格");
             AlignmentReferenceRequest reference; reference.filePath = GetText(p, "filePath").toUtf8().toStdString();
             reference.frameId = GetText(p, "frameId").toStdString(); reference.coordinateFrame = GetText(p, "coordinateFrame").toStdString();
@@ -74,21 +214,24 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             if (reference.unit != GetAlignmentInput(*state->reference).unit || reference.coordinateFrame != state->reference->coordinateFrame.toStdString())
                 throw std::invalid_argument("名义网格与参考方案的单位/坐标约定不一致");
             AlignmentRequest request; request.action = AlignmentAction::ImportReference; request.reference = reference;
-            const auto admission = feature->SendRequest(std::move(request), [state, complete, id](auto result) {
-                if (result.status == AlignmentStatus::FullyDetermined && GetDataRevisionRefValid(result.referenceMesh)) {
-                    state->reference->nominal = result.referenceMesh; state->recipe = {}; state->result = {};state->savedParameters={};state->startParameters={}; state->isReviewed = false;
+            sendReference(id, std::move(request), [state, complete, id](bool current, auto clearRead, AlignmentResult result) {
+                if (!current) {
+                    result.status = AlignmentStatus::Stale;
+                } else {
+                    clearRead();
+                    if (result.status == AlignmentStatus::FullyDetermined && GetDataRevisionRefValid(result.referenceMesh)) {
+                        state->reference->nominal = result.referenceMesh; state->recipe = {}; state->result = {};state->savedParameters={};state->startParameters={}; state->isReviewed = false;
+                    }
                 }
                 complete(id, result);
             });
-            panel->SetAdmission(id, admission.status == AlignmentAdmissionStatus::Accepted,
-                {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
         }, TestPolicy::Change, true);
     panel->AttachAction("SaveRecipe", {{"recipe", QJsonValue()},{"inputRoi",""}}, [panel, state, feature, complete](auto id, const auto& p) {
         if (!state->reference) throw std::invalid_argument("请先导入参考文件");
-        const auto json = p["recipe"].isNull() ? state->reference->document["recipe"].toObject() : p["recipe"].toObject();
+        const auto json = ResolveAlignmentRecipe(p.value("recipe"), *state->reference);
         AlignmentRequest request; request.action = AlignmentAction::SaveRecipe;
         request.recipe = GetRecipe(json, state->reference->mesh, state->reference->nominal);
-        const QJsonObject normalized{{"recipe",GetRecipeJson(*request.recipe)},{"inputRoi",p["inputRoi"]}};
+        const QJsonObject normalized{{"recipe", GetRecipeJson(*request.recipe)}, {"inputRoi", p.value("inputRoi").toString()}};
         const auto input=GetAlignmentInput(*state->reference);
         if (const auto roi=GetSelectedRoi(*panel->GetSession(),p["inputRoi"],input.source)) {
             for(auto& geometry:request.recipe->geometries)SetRegionRoi(geometry.region,*roi,input.mesh);
@@ -117,9 +260,15 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             if (!state->reference || !GetDataRevisionRefValid(state->recipe)) throw std::invalid_argument("需要已保存配方和有效输入");
             AlignmentRequest request; request.action = AlignmentAction::Start; request.recipeRef = state->recipe;
             request.input = GetAlignmentInput(*state->reference); request.isActivationRequested = false;
+            const auto initialPoses = p.value("initialPoses").toArray();
+            if (initialPoses.isEmpty()) throw std::invalid_argument("需要至少一个初始姿态矩阵");
             request.initialPoses.clear();
-            for (const auto pose : p["initialPoses"].toArray()) request.initialPoses.push_back(GetAffineMatrix(pose, true));
-            QJsonArray poses;for(const auto& pose:request.initialPoses)poses.append(GetValues(pose));const QJsonObject normalized{{"initialPoses",poses}};
+            QJsonArray poses;
+            for (const auto pose : initialPoses) {
+                request.initialPoses.push_back(GetAffineMatrix(pose, true));
+                poses.append(GetValues(request.initialPoses.back()));
+            }
+            const QJsonObject normalized{{"initialPoses", poses}};
             const auto admission = feature->SendRequest(std::move(request), [complete, id,state,normalized](auto result) {if(result.status==AlignmentStatus::FullyDetermined)state->startParameters=normalized; complete(id, result); });
             panel->SetAdmission(id, admission.status == AlignmentAdmissionStatus::Accepted,
                 {{"status", static_cast<int>(admission.status)}, {"requestId", QString::number(admission.requestId)}});
@@ -132,7 +281,16 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
         if (action.second == AlignmentAction::SetVisibility) defaults["isVisible"] = true;
         panel->AttachAction(action.first, defaults, [panel, feature, state, complete, action](auto id, const auto& p) {
             AlignmentRequest request; request.action = action.second;
-            if (request.action == AlignmentAction::Cancel) request.targetRequestId = GetId(p["targetRequestId"]);
+            if (request.action == AlignmentAction::Cancel) {
+                request.targetRequestId = GetId(p["targetRequestId"]);
+                if (panel->property("readTasksBusy").toBool() && state->referenceRead
+                    && (!request.targetRequestId || request.targetRequestId == state->referenceRead->requestId)) {
+                    const bool cancelled = panel->CancelReadTasks() != 0;
+                    panel->SetComplete(id, cancelled ? "Cancelled" : "Rejected",
+                        {{"targetRequestId", QString::number(request.targetRequestId)}});
+                    return;
+                }
+            }
             if (request.action == AlignmentAction::Activate) request.resultRef = GetText(p, "result") == "current" ? state->result : GetRef(p["result"]);
             if (request.action == AlignmentAction::Deactivate) {
                 const auto active = feature->GetArchive(feature->GetState().activeResult);
@@ -195,8 +353,19 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
         }catch(const std::exception&){}
         const bool referenceCurrent = input && state->reference && state->reference->source==desiredSource && state->reference->mesh==desiredMesh && desiredSource==input->dataRevision;
         bool recipeChanged=false,poseChanged=false;
-        if(referenceCurrent)try {const QJsonValue recipe=panel->GetActionParameters("SaveRecipe")["recipe"];const auto json=recipe.isNull()?state->reference->document["recipe"].toObject():recipe.toObject();recipeChanged=!state->savedParameters.isEmpty() && QJsonObject{{"recipe",GetRecipeJson(GetRecipe(json,state->reference->mesh,state->reference->nominal))},{"inputRoi",panel->GetActionParameters("SaveRecipe")["inputRoi"]}}!=state->savedParameters;QJsonArray poses;for(const auto pose:panel->GetActionParameters("Start")["initialPoses"].toArray())poses.append(GetValues(GetAffineMatrix(pose,true)));poseChanged=!state->startParameters.isEmpty() && QJsonObject{{"initialPoses",poses}}!=state->startParameters;}
-        catch(const std::exception&){recipeChanged=true;}
+        if (referenceCurrent) try {
+            const auto draft = panel->GetActionParameters("SaveRecipe");
+            const auto json = ResolveAlignmentRecipe(draft.value("recipe"), *state->reference);
+            const auto recipe = GetRecipe(json, state->reference->mesh, state->reference->nominal);
+            recipeChanged = !state->savedParameters.isEmpty()
+                && QJsonObject{{"recipe", GetRecipeJson(recipe)}, {"inputRoi", draft.value("inputRoi").toString()}}
+                    != state->savedParameters;
+            QJsonArray poses;
+            for (const auto pose : panel->GetActionParameters("Start")["initialPoses"].toArray())
+                poses.append(GetValues(GetAffineMatrix(pose, true)));
+            poseChanged = !state->startParameters.isEmpty()
+                && QJsonObject{{"initialPoses", poses}} != state->startParameters;
+        } catch (const std::exception&) { recipeChanged = true; }
         ParameterChoices results;
         const auto graph = panel->GetContext().workflow.getPublishedGraph ? panel->GetContext().workflow.getPublishedGraph() : QJsonObject();
         for (const auto value : graph["nodes"].toArray()) {
@@ -224,7 +393,7 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
         const bool displayAvailable = active && (!current.isOverlayVisible || current.isDisplayReady);
         panel->GetParameterEditor("Visibility")->GetField("isVisible")->SetAppliedBoolean(displayAvailable ? QJsonValue(current.isOverlayVisible) : QJsonValue(), GetRefText(current.activeResult),
             displayAvailable ? QString() : active ? "叠加未就绪，请重新应用结果" : "请先应用当前对齐结果");
-        panel->SetState({{"isBusy", current.isBusy}, {"isCurrent", current.isCurrent}, {"isDisplayReady", current.isDisplayReady},
+        panel->SetState({{"isBusy", current.isBusy || panel->property("readTasksBusy").toBool()}, {"isCurrent", current.isCurrent}, {"isDisplayReady", current.isDisplayReady},
             {"isOverlayVisible", current.isOverlayVisible},
             {"hasReference", state->reference.has_value()}, {"isReferenceCurrent", referenceCurrent},
             {"nominal", state->reference ? GetRefText(state->reference->nominal) : QString()},

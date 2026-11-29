@@ -1,3 +1,5 @@
+#include "Support/ObjectBrowser.h"
+#include <QStyleOptionViewItem>
 #include <vtkScalarBarActor.h>
 #include <vtkActor2D.h>
 #include <vtkPolyDataMapper2D.h>
@@ -8,8 +10,15 @@
 // 测试用途：自动执行实际页面入口的合成回归或指定用例，验证中文分派、业务日志和生命周期。
 #include "TestCaseRunner.h"
 #include "Host/HostFeature.h"
-#include "BusinessWorkflowTests.h"
-#include "WorkbenchV1Tests.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/HostSessionAccess.h"
+#if defined(MANUAL_ROI)
+#include "Host/RoiEditingHostFeature.h"
+#endif
+#if defined(MANUAL_WALL)
+#include "Host/WallThicknessHostFeature.h"
+#endif
 #include "App/TestWindow.h"
 #include "Support/JsonInput.h"
 #include "Support/UiText.h"
@@ -19,12 +28,19 @@
 #include "Support/SceneNodes.h"
 #include "Support/CatalogNodes.h"
 #include "Support/ResultReport.h"
+
 #include "Support/ReferenceDataSource.h"
 #include "ReportWorkflowTests.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/PrototypePage.h"
+#include "Support/TransferEditor.h"
+#include "Interaction/InteractionControllerAccess.h"
+#include <QAction>
+#include "App/PrototypePages.h"
 #include <QTabWidget>
 #include <QDialog>
 #include <QToolButton>
+#include <QMessageBox>
 #include <QMenu>
 #include <QTableWidget>
 #include <QSplitter>
@@ -33,6 +49,11 @@
 #if defined(MANUAL_ALIGNMENT)
 #include "Modules/AlignmentInput.h"
 #endif
+#if defined(MANUAL_PART)
+#include "Modules/PartInput.h"
+#endif
+#include <QScopeGuard>
+#include <atomic>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -117,6 +138,9 @@
 #include <vtkImplicitPlaneRepresentation.h>
 #include <vtkPropPicker.h>
 #include <vtkVolume.h>
+#include <vtkVolumeCollection.h>
+#include <vtkVolumeProperty.h>
+#include <vtkPiecewiseFunction.h>
 #include <QVTKOpenGLNativeWidget.h>
 #include <QDockWidget>
 #include <QToolBar>
@@ -274,6 +298,53 @@ void Check(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
     std::cout << "PASS: " << message << std::endl;
 }
+// 工作台现行侧栏入口是 QDockWidget 的 toggleViewAction（窗口菜单项），旧按钮名已不存在。
+static bool SidebarControlsHidden()
+{
+    const auto value=qEnvironmentVariable("MVVCVTK_AUTOMATION_HIDE_SIDEBARS");
+    return value=="1" || value.compare("true",Qt::CaseInsensitive)==0;
+}
+static QAction* GetColumnToggle(TestWindow& window, const char* column)
+{
+    if(SidebarControlsHidden())return nullptr;
+    return window.findChild<QAction*>(QString::fromLatin1(column)=="objects" ? "toggleObjectDock" : "toggleParameterDock");
+}
+static QDockWidget* GetColumnDock(TestWindow& window, const char* column)
+{
+    if(SidebarControlsHidden())return nullptr;
+    return window.findChild<QDockWidget*>(QString::fromLatin1(column)=="objects" ? "sceneDock" : "parameterDock");
+}
+// 现行导航入口是顶栏 QAction nav-<page>；触发后必须看到对应业务页，不能只发请求不验证。
+// 重设计工作台把面板控件嵌入原型页，ModulePanel 容器本身不显示，因此以“当前实际页面绑定
+// 该模块面板”判定导航结果；页面是否可见由 checkPage 随后的可见页/主入口断言继续把关。
+// quiet 供定时器轮换使用：不在定时回调里抛异常或刷屏，覆盖断言由调用方前置检查。
+static bool NavigateToModule(TestWindow& window,const QString& module,bool quiet=false)
+{
+    auto* action=window.findChild<QAction*>("nav-"+module);
+    if(!action){ if(quiet)return false; throw std::runtime_error("current navigation exposes the requested module"); }
+    action->trigger();
+    QCoreApplication::processEvents();
+    auto* panel=window.GetModule(module);
+    if(!panel){ if(quiet)return false; throw std::runtime_error("navigation names a compiled module"); }
+    // ActivePanel() 是当前可见页对应的后端模块（公开只读）；ModulePanel 容器本身不显示。
+    const bool revealed=window.ActivePanel()==panel;
+    if(!quiet)Check(revealed,"actual navigation control reveals the requested module page");
+    return revealed;
+}
+static bool ApplyColumnVisible(TestWindow& window, const char* column, bool visible)
+{
+    auto* toggle=GetColumnToggle(window,column);
+    if(!toggle)return false;
+    if(toggle->isChecked()!=visible)toggle->trigger();
+    return true;
+}
+// 当前可见业务入口在原型页页脚：objectName 为动作 id、uiPrimary=true 的主按钮。
+static QPushButton* FindPrototypePrimary(QWidget* page)
+{
+    for(auto* button:page->findChildren<QPushButton*>())
+        if(button->isVisible() && button->property("uiPrimary").toBool())return button;
+    return nullptr;
+}
 void CheckCropPendingConfirmation(ModulePanel* panel,const QJsonObject& state)
 {
     // 正式 ROI 可在工具未激活时确认；可见主按钮的约束不能依赖 isActive。
@@ -387,8 +458,9 @@ void CheckPopupInteraction()
     Check(sawResidual && residualExpired && !blocked.isVisible() && combo.view()->window()->isHidden()
         && combo.currentIndex()==2 && activations==1,"unrelated residual combo is rejected and closed without dispatching a menu action");
 }
-QJsonObject GetCaptureScene(const HostSceneViewState& scene)
+QJsonObject GetCaptureScene(const HostInternal::FrameSceneState& frame)
 {
+    const auto& scene = frame.scene;
     QJsonArray inputs, displays, features;
     for (const auto& input : scene.inputs)
         inputs.append(QJsonObject{{"role",QString::fromStdString(input.role)},{"source",GetRefText(input.source)}});
@@ -402,7 +474,7 @@ QJsonObject GetCaptureScene(const HostSceneViewState& scene)
     for (const auto& feature : scene.activeFeatureIds) features.append(QString::fromStdString(feature));
     QJsonObject result{{"view",QString::fromStdString(scene.id)},{"role",int(scene.role)},
         {"isAvailable",scene.isAvailable},{"presentationRevision",QString::number(scene.presentationRevision)},
-        {"sceneEpoch",QString::number(scene.sceneEpoch)},{"renderedEpoch",QString::number(scene.renderedEpoch)},
+        {"sceneEpoch",QString::number(frame.sceneEpoch)},{"renderedEpoch",QString::number(frame.renderedEpoch)},
         {"graphCommitId",QString::number(scene.graphCommitId)},
         {"source",scene.presentation ? GetRefText(scene.presentation->dataRevision) : QString()},
         {"bindingRevision",QString::number(scene.presentation ? scene.presentation->bindingRevision : 0)},
@@ -430,7 +502,7 @@ std::optional<QJsonObject> GetBusinessCaptureState(TestWindow& window,const QJso
     }
     const auto session=window.GetSession();
     const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
-    const auto state=session?session->GetStateSnapshot():std::optional<HostStateSnapshot>{};
+    const auto state=session?HostInternal::GetSessionSnapshot(*session):std::nullopt;
     if(!input||!state||state->sessionGeneration==0||state->scenes.size()!=4||state->scenes.front().sceneEpoch==0
         ||!window.GetWorkflow().getRenderPending||GetId(window.GetDiagnostics()["pendingUpdateFailures"])!=0)return {};
     QJsonArray scenes,viewports,operations;
@@ -447,13 +519,13 @@ std::optional<QJsonObject> GetBusinessCaptureState(TestWindow& window,const QJso
     }
     QSet<QString> sceneIds,widgetIds;
     for(const auto& scene:state->scenes) {
-        const auto current=session->GetRenderViewState({scene.id});
-        if(!scene.isAvailable||!scene.presentation||!scene.camera||!current
-            ||scene.presentation->dataRevision!=input->dataRevision||scene.presentation->bindingRevision!=input->bindingRevision
+        const auto current=session->GetRenderViewState({scene.scene.id});
+        if(!scene.scene.isAvailable||!scene.scene.presentation||!scene.scene.camera||!current
+            ||scene.scene.presentation->dataRevision!=input->dataRevision||scene.scene.presentation->bindingRevision!=input->bindingRevision
             ||current->dataRevision!=input->dataRevision||current->bindingRevision!=input->bindingRevision
             ||scene.sceneEpoch!=state->scenes.front().sceneEpoch||scene.renderedEpoch==0||scene.renderedEpoch>scene.sceneEpoch
-            ||window.GetWorkflow().getRenderPending(scene.id))return {};
-        scenes.append(GetCaptureScene(scene));sceneIds.insert(QString::fromStdString(scene.id));
+            ||window.GetWorkflow().getRenderPending(scene.scene.id))return {};
+        scenes.append(GetCaptureScene(scene));sceneIds.insert(QString::fromStdString(scene.scene.id));
     }
     for(auto* widget:window.findChildren<QVTKOpenGLNativeWidget*>())if(widget->isVisible()) {
         const auto id=widget->objectName()=="primary3D"?QString("primary-3d"):widget->objectName();
@@ -518,8 +590,13 @@ std::uint64_t Send(TestWindow& window, const QString& module, const QString& act
 {
     auto* panel = window.GetModule(module);
     if (!panel || !panel->GetActions().contains(action)) throw std::invalid_argument("当前构建不含请求的测试入口");
-    panel->SetParameterPatch(action, patch);
-    return panel->SendAction(action, panel->GetParameters());
+    auto formPatch = patch;
+    // Load 动作需要 valueType，但参数表单不暴露该字段；脚本显式给出的类型在表单赋值后原样并入。
+    const auto valueType = formPatch.take("valueType");
+    panel->SetParameterPatch(action, formPatch);
+    auto params = panel->GetParameters();
+    if (valueType.isString() && !valueType.toString().isEmpty()) params["valueType"] = valueType;
+    return panel->SendAction(action, params);
 }
 QJsonObject GetComplete(TestWindow& window, std::uint64_t id, const QString& status = {}, int timeoutMs = 0)
 {
@@ -691,11 +768,14 @@ void CheckFourViewGeometry(TestWindow& window)
 }
 void CheckUiAndRecords(TestWindow& window)
 {
-    window.findChild<QToolButton*>("toggleObjectColumn")->setChecked(true);
-    window.findChild<QToolButton*>("toggleParameterColumn")->setChecked(true);
+    // 侧栏可见性属于可选布局初始化：走现行 toggle 动作，缺控件时不阻断本项 UI 检查。
+    ApplyColumnVisible(window,"objects",true);
+    ApplyColumnVisible(window,"parameters",true);
     QCoreApplication::processEvents();
     auto* workspaces = window.findChild<QComboBox*>("workspaceTabs");
     auto* tabs = window.findChild<QComboBox*>("featureTabs");
+    // 该旧 UI 全量检查仍依赖已移除的 workspace/feature 组合框；当前先明确失败，不再空指针崩溃。
+    Check(workspaces && tabs,"CheckUiAndRecords legacy workspace selectors are absent in the redesigned workbench");
     auto* pages = window.findChild<QStackedWidget*>("parameterPages");
     auto* browsers = window.findChild<QStackedWidget*>("browserStack");
     Check(workspaces && workspaces->count()==4 && tabs && window.findChild<QTabBar*>("workflowSteps")->isVisible(),
@@ -744,7 +824,7 @@ void CheckUiAndRecords(TestWindow& window)
     const auto compactSize=window.size();
     diagnostics->trigger();Check(Wait([&]{return details->isVisible() && window.size()==compactSize;},3000),"diagnostics expand within the unchanged outer window");
     GrabWindow(window).save("diagnostics-expanded.png");showResults->setChecked(false);Check(Wait([&]{return !details->isVisible() && window.size()==compactSize;},3000),"closing diagnostics keeps the prior outer size");
-    auto* objectToggle=window.findChild<QToolButton*>("toggleObjectColumn");auto* objects=window.findChild<QDockWidget*>("sceneDock");objectToggle->click();Check(objects->isHidden(),"object sidebar can be collapsed");objectToggle->click();Check(objects->isVisible(),"object sidebar can be restored");
+    auto* objects=GetColumnDock(window,"objects");Check(objects&&GetColumnToggle(window,"objects"),"current object sidebar and its toggle exist");ApplyColumnVisible(window,"objects",false);Check(!objects->isVisible(),"object sidebar can be collapsed");ApplyColumnVisible(window,"objects",true);Check(objects->isVisible(),"object sidebar can be restored");
     const auto resized=compactSize+QSize(40,20);window.resize(resized);
     Check(Wait([&]{return window.size()==resized;},3000),"user can resize the main window beyond its default size");
     window.resize(compactSize);QCoreApplication::processEvents();GrabWindow(window).save("workbench-default.png");
@@ -875,8 +955,9 @@ void CheckUiAndRecords(TestWindow& window)
     records.SetRendered("slice-left-right", "loaded:1", 50);
     const auto measured = records.GetRecord(loaded)["firstRenderedViews"].toObject();
     Check(measured.size() == 3 && measured["primary-3d"].toObject()["dataRevision"] == "loaded:1"
-        && measured["primary-3d"].toObject()["renderCallMs"] == .02
-        && measured["slice-top-down"].toObject()["renderCallMs"] == .03,
+        && measured["primary-3d"].toObject()["renderMeasurementScope"] == "frame"
+        && measured["primary-3d"].toObject()["frameRenderCallMs"] == .02
+        && measured["slice-top-down"].toObject()["frameRenderCallMs"] == .03,
         "first rendering survives completion order and ignores later unrelated revisions");
     Check(records.GetMeasurements()["load"].toObject()["operationId"] == QString::number(loaded),
         "rejected duplicate load does not hide measurements for the loaded input");
@@ -1067,23 +1148,42 @@ QJsonObject CheckPartDirectories(TestWindow& window)
     ClickPartNode(window, 1);
     const auto highlightId = static_cast<std::uint64_t>(window.GetRecords().GetRecords()["records"].toArray().size()+1);
     panel->findChild<QPushButton*>("action_Highlight")->click(); GetComplete(window, highlightId, "Succeeded"); panel->Observe();
-    auto* highlights = FindNode(tree, "part-highlights"); auto* editing = FindNode(tree, "part-edit-targets");
-    Check(highlights && highlights->childCount() == 1 && highlights->child(0)->data(0, Qt::UserRole).toJsonObject()["binding"] == b
-        && editing && editing->childCount() == 1 && editing->child(0)->data(0, Qt::UserRole).toJsonObject()["binding"] == a,
-        "highlight and actual editing targets remain in separate truthful directories");
+    auto* highlightedNode = FindNode(tree, nodeId("part:", b));
+    auto* editingNode = FindNode(tree, nodeId("part:", a));
+    Check(!FindNode(tree, "part-highlights") && !FindNode(tree, "part-edit-targets")
+        && highlightedNode && highlightedNode->data(0, Qt::UserRole).toJsonObject()["isHighlighted"].toBool()
+        && editingNode && editingNode->data(0, Qt::UserRole).toJsonObject()["isEditingTarget"].toBool(),
+        "highlight and actual editing targets are marked on their unique truthful catalog nodes");
     Check(FindNode(tree,"parts-all") == all && FindNode(tree,nodeId("part:",a)) == first && resets == 0,
-        "highlight projection changes preserve the complete catalog items without model reset");
-    auto* search = panel->findChild<QLineEdit*>("nodeSearch"); search->setText(first->text(0));
-    Check(!first->isHidden() && FindNode(tree,nodeId("part:",b))->isHidden(), "part name/label search filters scene items");
-    panel->findChild<QPushButton*>("focus_part-highlights")->click();
+        "part state markers preserve the complete catalog items without model reset");
+    auto* browser = panel->GetBrowser();
+    auto* search = browser->findChild<QLineEdit*>("nodeSearch");
+    auto* focusHighlights = browser->findChild<QPushButton*>("focus_part-highlights");
+    auto* focusEditing = browser->findChild<QPushButton*>("focus_part-edit-targets");
+    Check(search && focusHighlights && focusEditing, "Part catalog browser owns search and state locator controls");
+    search->setText(first->text(0));
+    auto* second = FindNode(tree, nodeId("part:", b));
+    Check(second && !first->isHidden() && second->isHidden(), "part name/label search filters scene items");
+    focusHighlights->click();
     Check(search->text().isEmpty() && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["binding"] == b
         && tree->viewport()->rect().intersects(tree->visualItemRect(tree->currentItem())), "highlight locator reveals the actual selected part in the viewport");
+    focusEditing->click();
+    Check(tree->currentItem() && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["binding"] == a
+        && tree->currentItem()->data(0, Qt::UserRole).toJsonObject()["isEditingTarget"].toBool(),
+        "editing locator reveals the unique marked part node");
     window.GetWorkflow().onNavigate("Part","Paint",{{"target",a}}); edit->Observe();
     auto* editTree = edit->GetCatalogTree();
-    ClickNode(editTree,FindNode(editTree,nodeId("editing-part:",a)));
-    ClickNode(editTree,FindNode(editTree,nodeId("part:",a)),Qt::ControlModifier);
+    auto* singlePartNode = FindNode(editTree, nodeId("part:", a));
+    Check(singlePartNode && !FindNode(editTree, nodeId("editing-part:", a))
+        && !FindNode(editTree, "part-edit-targets"),
+        "editing target is carried by the only real part node");
+    auto* allForEdit = FindNode(editTree, "parts-all");
+    if (allForEdit && allForEdit->childCount() > 0) ClickNode(editTree, allForEdit->child(0));
+    Check(edit->GetParameterEditor("Merge")->GetField("parts")->GetValue().toArray().isEmpty(),
+        "selecting a batch node clears stale merge sources");
+    if (singlePartNode) ClickNode(editTree, singlePartNode);
     Check(edit->GetParameterEditor("Merge")->GetField("parts")->GetValue().toArray().size() == 1,
-        "two projections of one part cannot become two merge sources or retain stale merge targets");
+        "the unique part node cannot become two merge sources or retain stale merge targets");
     GetComplete(window, Send(window,"Part","ClearHighlight",{{"target",b}}), "Succeeded");
     return {{"partCount",parts.size()},{"modelResets",resets},{"editingTarget",a},{"highlightTarget",b}};
 }
@@ -1441,14 +1541,14 @@ void CheckBooleanControls(TestWindow& window)
     auto* view = window.GetModule("View");
     auto* visibility = view->GetParameterEditor("Visibility");
     Check(!view->GetParameterEditor("Set")->GetField("visibility") && visibility->GetField("viewScope"), "auxiliary switches have an explicit scope and are separate from single-view display settings");
-    view->SetParameters("Visibility", {{"viewScope", "all"}, {"planes", false}, {"ruler", true}});
-    Check(visibility->GetValue().toObject()["planes"] == QJsonValue(false) && visibility->GetValue().toObject()["ruler"] == QJsonValue(true), "imported Boolean changes survive applied-state synchronization");
+    view->SetParameters("Visibility", {{"viewScope", "all"}, {"planes", false}, {"gray", true}});
+    Check(visibility->GetValue().toObject()["planes"] == QJsonValue(false) && visibility->GetValue().toObject()["gray"] == QJsonValue(true), "imported Boolean changes survive applied-state synchronization");
     view->SetParameterPatch("Set", {{"axes", false}});
     Check(visibility->GetValue().toObject()["planes"] == QJsonValue(false), "unrelated card edits preserve auxiliary drafts");
     const auto exported = visibility->GetValue().toObject(); view->SetParameters("Visibility", exported);
     Check(visibility->GetValue().toObject() == exported, "Boolean import and export retain exact current and draft values");
     view->SetParameterPatch("Set", {{"axes", QJsonValue()}});
-    view->SetParameterPatch("Visibility", {{"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"ruler", QJsonValue()}});
+    view->SetParameterPatch("Visibility", {{"planes", QJsonValue()}, {"crosshair", QJsonValue()}, {"gray", QJsonValue()}});
 }
 void CheckBooleanRequests(TestWindow& window)
 {
@@ -1463,15 +1563,15 @@ void CheckBooleanRequests(TestWindow& window)
         const auto display = GetComplete(window, Click(window, "View", "Set"), "Succeeded");
         Check(display["parameters"].toObject()["axes"] == QJsonValue(enabled) && window.GetSession()->GetRenderViewState({"primary-3d"})->isAxesVisible == enabled,
             "axes checkbox and applied Host state agree after execution");
-        for (const auto* key : {"planes", "crosshair", "ruler"}) SetBoolean(auxiliary->GetField(key), enabled);
+        for (const auto* key : {"planes", "crosshair", "gray"}) SetBoolean(auxiliary->GetField(key), enabled);
         const auto record = GetComplete(window, Click(window, "View", "Visibility"), "Succeeded");
         Check(record["result"].toObject()["views"].toArray().size() == 4, "auxiliary action completes all four target requests once");
         for (const auto& view : window.GetSession()->GetRenderViewStates()) {
             const bool slice = view.viewMode == HostRenderMode::SliceTopDown || view.viewMode == HostRenderMode::SliceFrontBack || view.viewMode == HostRenderMode::SliceLeftRight;
-            for (const auto bit : slice ? std::vector<unsigned>{2U} : std::vector<unsigned>{1U, 4U})
+            for (const auto bit : slice ? std::vector<unsigned>{2U, 8U} : std::vector<unsigned>{1U})
                 Check(((view.visibilityMask & bit) != 0) == enabled, "each actual view has the requested applicable auxiliary state");
         }
-        for (const auto* key : {"planes", "crosshair", "ruler"}) Check(auxiliary->GetField(key)->GetAppliedBoolean() == QJsonValue(enabled), "auxiliary checkbox reads back its effective scope");
+        for (const auto* key : {"planes", "crosshair", "gray"}) Check(auxiliary->GetField(key)->GetAppliedBoolean() == QJsonValue(enabled), "auxiliary checkbox reads back its effective scope");
     }
     GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "slice-top-down"}, {"crosshair", true}}), "Succeeded");
     panel->SetParameterPatch("Visibility", {{"viewScope", "all"}});
@@ -1480,17 +1580,17 @@ void CheckBooleanRequests(TestWindow& window)
     for (const auto& view : window.GetSession()->GetRenderViewStates()) if (view.id.find("slice-") == 0)
         Check(((view.visibilityMask & 2U) != 0) == (view.id == "slice-top-down"), "3D plane changes preserve independent slice crosshairs");
     GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "slices"}, {"crosshair", true}}), "Succeeded");
-    for (const auto* key : {"planes", "ruler"}) Check(!auxiliary->GetField(key)->findChild<QCheckBox*>("value")->isEnabled(), "slice scope disables inapplicable 3D controls");
-    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", false}, {"crosshair", false}, {"ruler", false}}), "Succeeded");
+    for (const auto* key : {"planes"}) Check(!auxiliary->GetField(key)->findChild<QCheckBox*>("value")->isEnabled(), "slice scope disables inapplicable 3D controls");
+    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", false}, {"crosshair", false}, {"gray", false}}), "Succeeded");
     panel->SetParameterPatch("Set", {{"viewId", "slice-top-down"}, {"windowLevel", QJsonArray{100.,50.}}});
     Check(form->GetField("mode")->isHidden() && form->GetField("quality")->isHidden(), "slice parameters exclude 3D rendering modes and quality");
     GetComplete(window, Click(window, "View", "Set"), "Succeeded");
     Check(window.GetSession()->GetRenderViewState({"slice-top-down"})->viewMode == HostRenderMode::SliceTopDown, "editing slice window level preserves the slice direction");
     panel->SetParameterPatch("Set", {{"viewId", "primary-3d"}, {"windowLevel", QJsonValue()}});
-    SetBoolean(auxiliary->GetField("ruler"), true);
-    Check(auxiliary->GetField("ruler")->findChild<QLabel*>("booleanState")->text().contains("待应用"), "pending edits are distinguished from applied display state");
-    auxiliary->GetField("ruler")->findChild<QPushButton*>("unsetBoolean")->click();
-    Check(auxiliary->GetField("ruler")->GetValue() == QJsonValue(false), "retracting a draft restores the applied state");
+    SetBoolean(auxiliary->GetField("gray"), true);
+    Check(auxiliary->GetField("gray")->findChild<QLabel*>("booleanState")->text().contains("待应用"), "pending edits are distinguished from applied display state");
+    auxiliary->GetField("gray")->findChild<QPushButton*>("unsetBoolean")->click();
+    Check(auxiliary->GetField("gray")->GetValue() == QJsonValue(false), "retracting a draft restores the applied state");
     panel->SetParameterPatch("Visibility", {{"viewScope", "primary-3d"}});
     Check(auxiliary->GetField("crosshair")->GetValue().isNull() && !auxiliary->GetField("crosshair")->findChild<QCheckBox*>("value")->isEnabled(), "3D view never claims to display a slice crosshair");
     GetComplete(window, Click(window, "View", "Set", {{"viewId", "primary-3d"}, {"mode", "IsoSurface"}}), "Succeeded");
@@ -1499,7 +1599,7 @@ void CheckBooleanRequests(TestWindow& window)
     panel->SetParameterPatch("Set", {{"mode", QJsonValue()}});
     panel->SetParameterPatch("Visibility", {{"viewScope", "primary-3d"}});
     window.GetWorkflow().onNavigate("View", "Visibility", {}); QCoreApplication::processEvents(); GrabWindow(window).save("applied-state-view.png");
-    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", true}, {"crosshair", true}, {"ruler", true}}), "Succeeded");
+    GetComplete(window, Click(window, "View", "Visibility", {{"viewScope", "all"}, {"planes", true}, {"crosshair", true}, {"gray", true}}), "Succeeded");
     panel->SetParameters("Set", original);
 }
 QJsonObject CheckPartDisplay(TestWindow& window);
@@ -1698,8 +1798,8 @@ void CheckCropWorkflow(TestWindow& window)
         panel->onObserve();
         std::cerr << "Crop diagnostic: " << GetJsonText(panel->GetObservedState()).toStdString()
             << "updates=" << window.GetUpdateCount() << ", renders=" << window.GetRenderCount() << std::endl;
-        for (const auto& scene : window.GetSession()->GetSceneViewStates()) std::cerr << scene.id << " epoch " << scene.sceneEpoch
-            << "/" << scene.renderedEpoch << " interacting=" << (scene.presentation && scene.presentation->isInteracting) << std::endl;
+        for (const auto& scene : HostInternal::GetFrameScenes(*window.GetSession())) std::cerr << scene.scene.id << " epoch " << scene.sceneEpoch
+            << "/" << scene.renderedEpoch << " interacting=" << (scene.scene.presentation && scene.scene.presentation->isInteracting) << std::endl;
     }
     Check(count >= 2,"actual VTK drags create immutable crop history nodes");
     const auto history=panel->GetObservedState()["nodes"].toArray();
@@ -2019,7 +2119,7 @@ void CheckRenderModeSwitch(TestWindow& window)
                 const auto admission=window.GetSession()->SendRequest(std::move(request),[completed](HostResult result){*completed=result.isSucceeded;});
                 Check(admission.status==HostAdmissionStatus::Accepted,"temporary mode request is admitted during calculation");
                 // 提交模式但尚未绘制时，确定性触发后台观察，而非依赖定时器碰巧交错。
-                (void)window.GetSession()->SendUpdates();
+                (void)HostInternal::UpdateFrame(*window.GetSession());
                 part->Observe();const auto after=window.GetSession()->GetRenderViewState({"primary-3d"});
                 Check(before && after && after->material.opacity==before->material.opacity,"busy calculation defers automatic part material changes");
                 Check(Wait([&]{return completed->has_value();}) && completed->value(),"temporary mode completion survives background part observation");
@@ -2124,29 +2224,33 @@ void CheckFeatureSwitchDuringSegmentation(TestWindow& window, const QString& dir
     const auto path = directory + "/switch-during-part.raw";
     QFile file(path); Check(file.open(QIODevice::WriteOnly), "switch regression fixture opens");
     Check(file.write(reinterpret_cast<const char*>(data.data()), static_cast<qint64>(data.size()*sizeof(float))) == static_cast<qint64>(data.size()*sizeof(float)), "switch regression fixture writes"); file.close();
-    GetComplete(window, Click(window, "Data", "Load", {{"filePath", path}, {"datasetId", "feature-switch-regression"},
-        {"dimensions", QJsonArray{n,n,n}}, {"spacingLPS", QJsonArray{1,1,1}}, {"originLPS", QJsonArray{0,0,0}}, {"sourceDigest", ""}}), "Succeeded");
-    auto* tabs = window.findChild<QComboBox*>("featureTabs");
-    auto* workspaces = window.findChild<QComboBox*>("workspaceTabs");
+    GetComplete(window, Send(window, "Data", "Load", {{"filePath", path}, {"datasetId", "feature-switch-regression"},
+        {"dimensions", QJsonArray{n,n,n}}, {"spacingLPS", QJsonArray{1,1,1}}, {"originLPS", QJsonArray{0,0,0}}, {"sourceDigest", ""},
+        {"valueType", "Float32"}}), "Succeeded");
+    QStringList pages;
+    for(const auto* id:{"Data","View","Rotation","Artifact","Surface","Roi","Crop","Part","Alignment","Wall","Gap"})
+        if(GetEnabled(window,id))pages.append(QString::fromLatin1(id));
+    Check(!pages.isEmpty(),"feature switching has at least one enabled module page");
     auto* part = window.GetModule("Part"); auto* form = part->GetParameterEditor("Start");
     const auto threshold = form->GetField("threshold");
     for (int round = 0; round < 3; ++round) {
         const auto id = Click(window, "Part", "Start", {{"threshold", 50.}, {"minPartVoxels", "1"}});
         Check(!window.GetRecords().GetRecord(id)["isTerminal"].toBool(), "feature switching begins while segmentation is pending");
         int switches = 0;
+        int switchIndex = 0;
         const auto change = [&] {
-            if (tabs->currentIndex()+1 < tabs->count()) tabs->setCurrentIndex(tabs->currentIndex()+1);
-            else { workspaces->setCurrentIndex((workspaces->currentIndex()+1) % workspaces->count()); tabs->setCurrentIndex(0); }
+            NavigateToModule(window,pages[switchIndex++ % pages.size()]);
             ++switches;
         };
-        for (int i = 0; i < (window.GetModule("Roi") ? 11 : 10); ++i) change();
+        for (int i = 0; i < pages.size()+1; ++i) change();
         QTimer switching; switching.setInterval(1); QObject::connect(&switching, &QTimer::timeout, &window, [&] {
-            if (window.GetRecords().GetRecord(id)["isTerminal"].toBool()) switching.stop(); else change();
+            if (window.GetRecords().GetRecord(id)["isTerminal"].toBool()) switching.stop();
+            else { (void)NavigateToModule(window,pages[switchIndex++ % pages.size()],true); ++switches; }
         }); switching.start();
         GetComplete(window, id, "Succeeded"); switching.stop();
         window.GetWorkflow().onNavigate("Part", "Start", {}); part->Observe();
-        Check(switches >= tabs->count() && form == part->GetParameterEditor("Start") && threshold == form->GetField("threshold"),
-            "pending segmentation survives all feature tabs and preserves parameter widgets");
+        Check(switches >= pages.size() && form == part->GetParameterEditor("Start") && threshold == form->GetField("threshold"),
+            "pending segmentation survives all module pages and preserves parameter widgets");
         Check(!part->GetObservedState()["isBusy"].toBool() && part->GetObservedState()["hasCurrentParts"].toBool(),
             "returning to Part displays the completed result exactly once");
     }
@@ -2571,475 +2675,6 @@ void CheckSharedRoi(TestWindow& window)
     CheckRoiReadTasks(window,GetRef(whole),image->dataRevision,beforeClose);
 #endif
 }
-void StartSelfTest(TestWindow& window)
-{
-    QCoreApplication::processEvents();
-    CheckPopupInteraction();
-    // 重现就绪观察在退出内层事件循环时回退；不能把暂态回退当成已经超时。
-    int phase=0;QTimer first,settled;first.setSingleShot(true);settled.setSingleShot(true);
-    QObject::connect(&first,&QTimer::timeout,&first,[&]{phase=1;});
-    QObject::connect(&settled,&QTimer::timeout,&settled,[&]{phase=3;});first.start(0);
-    Check(Wait([&]{if(phase==1){phase=2;return true;}if(phase==2){phase=0;settled.start(0);}return phase==3;})
-        && phase==3,"event wait retries transient readiness without weakening its final predicate or deadline");
-    CheckFourViewGeometry(window);
-    CheckUiAndRecords(window);
-    CheckBusinessWorkflow(window);
-    CheckWorkbenchV1(window);
-    CheckSceneRefresh(window);
-    CheckParameterLayout(window);
-    CheckBusinessParameters(window);
-    CheckBooleanControls(window);
-    auto* view = window.GetModule("View");
-    view->SetParameterPatch("Reset", {{"viewId", "missing"}});
-    window.GetWorkflow().onNavigate("Data","Load",{});
-    GetComplete(window, SendUnavailable(window, "View", "Reset"), "Rejected");
-    QFile log(window.GetLogPath());Check(log.open(QIODevice::ReadOnly),"session log can be read beside the executable");
-    const auto logText=QString::fromUtf8(log.readAll());
-    Check(QFileInfo(log.fileName()).absolutePath()==QCoreApplication::applicationDirPath(),"session log uses the actual executable directory");
-    Check(logText.contains("显示与导航 · 重置视图") && logText.contains("操作被拒绝"),
-        "unavailable display commands retain Chinese rejection details in the UTF-8 file");
-    Check(logText.contains(QRegularExpression("\\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}\\] \\[显示与导航\\]")),
-        "diagnostic lines carry an unambiguous timestamp and originating module");
-    const auto* operationState=window.findChild<QLabel*>("operationState");
-    Check(operationState->text().contains("拒绝") && operationState->accessibleName().contains("显示与导航")
-        && operationState->accessibleName().contains("拒绝") && operationState->toolTip().contains(operationState->accessibleName().mid(QString("会话状态：").size())),"a background module rejection remains visible with a synchronized complete accessible status");
-    window.GetWorkflow().onNavigate("View","Reset",{});QCoreApplication::processEvents();
-    Check(view->findChild<QLabel*>("moduleFeedback")->isVisible() && view->GetFeedback().contains("操作被拒绝")
-        && view->findChild<QLabel*>("moduleFeedback")->text()==view->GetFeedback(),
-        "rejection also stays visible inside its owning module");
-    log.close();
-    QFile filledLog(window.GetLogPath());Check(filledLog.open(QIODevice::Append),"rotation fixture can extend this session's own log");
-    const QByteArray padding(4*1024*1024,'x');Check(filledLog.write(padding)==padding.size(),"rotation fixture reaches the configured size boundary");filledLog.close();
-    window.SetInputFile(QCoreApplication::applicationDirPath()+"/missing-log-rotation-input.raw");
-    QFile previousLog(window.GetLogPath()+".previous.txt");
-    Check(previousLog.open(QIODevice::ReadOnly) && QString::fromUtf8(previousLog.readAll()).contains("操作被拒绝"),"rotation keeps the earlier diagnostic details");previousLog.close();
-    QFile rotatedLog(window.GetLogPath());Check(rotatedLog.open(QIODevice::ReadOnly) && rotatedLog.size()<4*1024*1024
-        && QString::fromUtf8(rotatedLog.readAll()).contains("请选择存在的体数据文件"),"rotation continues writing actual UTF-8 diagnostics within the size bound");
-    QTemporaryDir directory;
-    Check(directory.isValid(), "temporary fixture directory");
-    std::vector<float> voxels(24 * 24 * 24, 0.0f);
-    for (int z = 3; z < 20; ++z) for (int y = 3; y < 20; ++y) for (int x = 3; x < 20; ++x)
-        voxels[x + 24 * (y + 24 * z)] = x < 10 || x > 12 ? 100.0f : 0.0f;
-    // 封闭内孔使单个3D目标也有可显示的孔隙网格，不能依靠空切片标签冒充显示成功。
-    for (int z = 8; z < 11; ++z) for (int y = 8; y < 11; ++y) for (int x = 5; x < 8; ++x)
-        voxels[x + 24 * (y + 24 * z)] = 0.f;
-    const auto path = directory.filePath("拖拽 数据-float32.raw");
-    QFile file(path); Check(file.open(QIODevice::WriteOnly), "fixture opens");
-    const QByteArray bytes(reinterpret_cast<const char*>(voxels.data()), static_cast<int>(voxels.size() * sizeof(float)));
-    Check(file.write(bytes) == bytes.size(), "fixture writes"); file.close();
-    Check(GetInputDimensions(path,QJsonValue()) == std::array<int,3>{24,24,24}, "unprovided RAW dimensions are resolved only when file length identifies a cube");
-    window.SetViewsVisible(false);
-    const QJsonObject load{{"filePath", path}, {"datasetId", "synthetic-manual-contract-test"}, {"dimensions", QJsonArray{24, 24, 24}}, {"spacingLPS", QJsonArray{1,1,1}},
-        {"evidenceKind", "synthetic-regression"}, {"sourceDigest", QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())}};
-    auto* dataPanel = window.GetModule("Data"); dataPanel->SetParameterPatch("Load", load);
-    const auto loadDraft = dataPanel->GetParameterEditor("Load")->GetValue();
-    const auto recordCount = window.GetRecords().GetRecords()["records"].toArray().size();
-    window.GetWorkflow().onNavigate("View", "Set", {});
-    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
-    bool opened = false;
-    DrivePopupInteraction([&]{window.findChild<QPushButton*>("openVolume")->click();},[&] {
-        auto* dialog = window.findChild<QFileDialog*>("inputFileDialog");
-        if (!dialog || QApplication::activeModalWidget()!=dialog) return false;
-        opened = true; dialog->reject();return true;
-    },"cancelling file picker did not become ready within the fixture deadline");
-    Check(opened && dataPanel->GetParameterEditor("Load")->GetValue() == loadDraft,
-        "cancelling the top-level file picker preserves the loading parameters");
-    opened = false;
-    DrivePopupInteraction([&]{window.findChild<QPushButton*>("openVolume")->click();},[&] {
-        auto* dialog = window.findChild<QFileDialog*>("inputFileDialog");
-        if (!dialog || QApplication::activeModalWidget()!=dialog) return false;
-        opened = true; dialog->selectFile(path); QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
-        return true;
-    },"opening file picker did not become ready within the fixture deadline");
-    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, false);
-    Check(opened && dataPanel->isVisible() && dataPanel->GetCurrentAction() == "Load"
-        && dataPanel->GetParameterEditor("Load")->GetValue() == loadDraft
-        && window.GetRecords().GetRecords()["records"].toArray().size() == recordCount,
-        "opening a file reveals the loading card and preserves geometry without submitting a request");
-    dataPanel->GetParameterEditor("Load")->GetField("filePath")->findChild<QLineEdit*>("value")->clear(); DropFile(dataPanel->GetParameterEditor("Load")->GetField("filePath")->findChild<QLineEdit*>("value"), path);
-    Check(dataPanel->GetParameters()["filePath"].toString() == path, "drop preserves Unicode and spaces in file path");
-    DropFile(&window, path);
-    Check(dataPanel->GetParameters()["filePath"].toString() == path, "dropping onto window fills data path without loading");
-    Check(!window.GetSession()->GetImageDescriptor(), "file drop never silently loads an unconfirmed geometry");
-    Check(dataPanel->GetActions().contains("ExportSlices"), "slice export is available alongside the four views");
-    const auto firstLoad = Click(window, "Data", "Load", load);
-    GetComplete(window, Send(window, "Data", "Load", load), "Rejected");
-    GetComplete(window, firstLoad, "Succeeded");
-    Check(window.GetSession()->GetImageDescriptor().has_value(), "hidden windows do not prevent input commit");
-    const auto original = *window.GetSession()->GetImageDescriptor();
-#if defined(MANUAL_ALIGNMENT)
-    if (GetEnabled(window, "Alignment")) {
-        const QJsonValue volume = GetComplete(window, Send(window, "Alignment", "EvaluateVoxelVolume", {
-            {"source", GetRefText(original.dataRevision)}, {"extent", QJsonArray{0,1,0,1,0,1}},
-            {"storedValueRange", QJsonArray{0,1000}}, {"requireEnclosedSelection", false}}), "FullyDetermined").value("result").toObject().value("voxelVolume");
-        const auto stats = GetComplete(window, Send(window, "Alignment", "VoxelVolumeResult", {{"voxelVolume", volume}}), "Observed")["result"].toObject();
-        Check(stats["total"]=="8" && stats["selected"]=="8" && stats["volumeMm3"].toDouble()==8.,
-            "independent voxel result preserves the known eight unit cells before any alignment");
-        const auto path = directory.filePath("独立体积报告.json");
-        GetComplete(window, Click(window, "Alignment", "ExportReport", {{"outputPath",path},{"format","Json"},
-            {"result","current"},{"inspection",QJsonValue()},{"deviation",QJsonValue()},
-            {"voxelVolume",volume},{"captureCurrentDisplay",false}}), "ReportExported");
-        const auto report = LoadJson(path);
-        Check(report["alignments"].toArray().isEmpty() && report["voxelVolumes"].toArray().size()==1,
-            "volume-only report is not blocked by an unavailable alignment and invents no alignment result");
-    }
-#endif
-    const auto initialIso = original.scalarRange[0] * 0.5 + original.scalarRange[1] * 0.5;
-    Check(Wait([&] {
-        const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
-        if (!state || state->isoThreshold != initialIso) return false;
-        return true;
-    }), "initial isosurface commits the native scalar-range midpoint with the data load");
-    const auto maskA = GetComplete(window, Send(window, "Data", "CreateMask", {{"purpose", "分支来源 A"}}), "MaskPublished").value("result").toObject().value("mask");
-    GetComplete(window,Send(window,"Data","KeepResult",{{"graphRevision",maskA}}),"Succeeded");
-    const auto maskB = GetComplete(window, Send(window, "Data", "CreateMask", {{"purpose", "分支来源 B"}}), "MaskPublished").value("result").toObject().value("mask");
-    const auto graph = window.GetWorkflow().getPublishedGraph();
-    for (const auto ref : {maskA, maskB}) {
-        bool matched = false;
-        for (const auto item : graph["nodes"].toArray()) if (item.toObject()["ref"] == ref)
-            matched = item.toObject()["parents"].toArray().contains(GetRefText(original.dataRevision));
-        Check(matched, "separate real publications retain the same source parent in the data graph");
-    }
-    auto* dataTree = dataPanel->GetCatalogTree(); dataPanel->Observe();
-    Check(static_cast<SceneGraphTree*>(dataTree)->GetGraph().lanes >= 2, "published sibling data uses real graph branches");
-    auto* sourceNode = FindNode(dataTree, "published:" + GetRefText(original.dataRevision));
-    Check(sourceNode != nullptr, "published input is available as a scene node");
-    GetComplete(window, ClickNodeAction(window, dataTree, sourceNode, "UseData"), "Succeeded");
-    Check(window.GetSession()->GetRenderViewState({"primary-3d"})->isoThreshold == initialIso,
-        "reselecting the same data preserves the initial ISO");
-    GrabWindow(window).save("scene-ui-data-graph.png");
-    GetComplete(window, Click(window, "View", "Reset", {{"viewId", "missing"}}), "Failed");
-    GetComplete(window, Send(window, "Data", "Select", {{"revision", GetRefText(original.dataRevision)}, {"expectedBindingRevision", "0"}}), "Failed");
-    GetComplete(window, Send(window, "View", "Set", {{"viewId", "primary-3d"}, {"iso", 50.0}}), "Succeeded");
-    CheckBooleanRequests(window);
-    CheckSharedRoi(window);
-    CheckViewCapabilities(window);
-    const auto burstStart = window.GetUpdateCount();
-    std::vector<std::uint64_t> burst;
-    for (int index = 0; index < 10; ++index) burst.push_back(Send(window, "View", "Set", {{"iso", 41.0 + index}}));
-    // Host 的显示完成检查绑定精确 presentation revision：被后续设置替代的请求返回失败，不能伪报成功。
-    for (const auto id : burst) GetComplete(window, id, id == burst.back() ? "Succeeded" : "Failed");
-    Check(window.GetUpdateCount() - burstStart < burst.size(), "burst notifications merge and every command retains its exact completion");
-    Check(window.GetSession()->GetRenderViewState({"primary-3d"})->isoThreshold == 50.0, "burst keeps final requested view state");
-    GetComplete(window, Click(window, "View", "Set", {{"mode", "CompositeVolume"},{"opacity",0.8}}), "Succeeded");
-    Check(Wait([&]{view->Observe();return !view->GetObservedState()["parametersChanged"].toBool()
-        && view->GetObservedState()["appliedDisplay"].toObject()["mode"]=="CompositeVolume";}),
-        "applied volume settings stay clean when inapplicable ISO and window fields are omitted");
-    view->SetParameterPatch("Set",{{"opacity",0.6}});view->Observe();
-    Check(view->GetObservedState()["parametersChanged"].toBool(),"editing volume opacity marks the visible draft as unapplied");
-    GetComplete(window,ClickCurrentPrimary(window,"View","Set"),"Succeeded");
-    Check(Wait([&]{view->Observe();return !view->GetObservedState()["parametersChanged"].toBool();}),
-        "the natural primary clears the volume draft only after applying it");
-    GetComplete(window, Send(window, "View", "Set", {{"mode", "CompositeIsoSurface"}}), "Succeeded");
-    Check(window.GetSession()->GetRenderViewState({"primary-3d"})->isoThreshold == 50.0,
-        "returning to isosurface preserves the explicitly supplied ISO");
-    CheckCropWorkflow(window);
-    CheckCropMouseInteraction(window);
-    window.SetViewsVisible(false);
-    if (GetEnabled(window, "Gap")) {
-        GetComplete(window, Send(window, "Gap", "Overlay"), "Rejected");
-        GetComplete(window, Click(window, "Gap", "Start", {{"absoluteIsoValue", 50.0}}), "Succeeded");
-        GetComplete(window, Send(window, "Gap", "Overlay"), "Succeeded");
-        GetComplete(window, Send(window, "Gap", "Exit"), "Exited");
-    }
-    if (GetEnabled(window, "Part")) {
-        std::map<std::string, double> originalOpacities;
-        for (const auto* id : {"primary-3d"})
-            originalOpacities[id] = window.GetSession()->GetRenderViewState({id})->material.opacity;
-        GetComplete(window, Click(window, "Part", "Start", {{"threshold", 50.0}}), "Succeeded");
-        const auto catalog = GetComplete(window, Send(window, "Part", "Catalog"), "Observed")["result"].toObject();
-        const auto parts = catalog["parts"].toArray(); Check(parts.size() >= 2, "two parts from actual segmentation entry");
-        for (const auto& part : parts) Check(part.toObject()["opacity"].toDouble() == 1
-            && part.toObject()["colorRGBA"].toArray() == QJsonArray{0.72,0.72,0.72,1.0},
-            "new parts use an opaque neutral preview without translucent inner-shell overlap");
-        (void)CheckPartDisplay(window);
-        window.SetViewsVisible(true); CheckRenderModeSwitch(window); window.SetViewsVisible(false);
-        ClickPartNode(window, 0); ClickPartNode(window, 1); ClickPartNode(window, 0);
-        CheckNodeParameters(window); CheckNodeErrorBoundary(window);
-        const auto target = parts[0].toObject();
-        CheckPartBooleanRequests(window, target);
-        CheckOverlaySwitch(window, "Part", originalOpacities);
-        auto* editPanel = window.GetModule("Part");
-        window.GetWorkflow().onNavigate("Part", "Merge", {});
-        auto* editTree = editPanel->GetCatalogTree();
-        const auto partNode = [&](const QJsonObject& binding) -> QTreeWidgetItem* {
-            for (QTreeWidgetItemIterator it(editTree); *it; ++it) if ((*it)->data(0, Qt::UserRole).toJsonObject()["binding"].toObject() == binding) return *it;
-            return nullptr;
-        };
-        Check(Wait([&] { return partNode(target["binding"].toObject()) != nullptr; }), "editable part nodes exist");
-        editTree->expandAll(); ClickNode(editTree, partNode(target["binding"].toObject()));
-        ClickNode(editTree, partNode(parts[1].toObject()["binding"].toObject()), Qt::ControlModifier);
-        Check(editTree->selectedItems().size() == 2 && editPanel->GetCurrentAction() == "Merge" && editPanel->GetParameters()["parts"].toArray().size() == 2,
-            "multi-select prepares exact part bindings for merge");
-        GetComplete(window, Send(window, "Part", "SetState", {{"target", target["binding"]}, {"name", "节点刷新测试零件"}}), "Succeeded");
-        Check(Wait([&] { const auto* item = partNode(target["binding"].toObject()); return item && item->text(0).contains("节点刷新测试零件") && editTree->selectedItems().size() == 2; }),
-            "scene rebuild preserves multi-selection by stable part identity");
-        QCoreApplication::processEvents(); GrabWindow(window).save("scene-ui-parts.png");
-        GetComplete(window, SendUnavailable(window, "Part", "Commit"), "Rejected");
-        GetComplete(window, Click(window, "Part", "EditSelected", {{"target", target["binding"]}}), "ParametersCopied");
-        Check(editPanel == window.GetModule("Part") && editPanel->GetCurrentAction() == "Paint"
-            && editPanel->GetParameterEditor("Paint")->isVisible(), "editing a selected part reveals the paint tool in the same workspace");
-        GetComplete(window, Send(window, "Part", "SetState", {{"target", target["binding"]}}), "Succeeded");
-        const auto formal = window.GetSession()->GetLabelMapDescriptors(); Check(!formal.empty(), "formal label descriptor exists");
-        const auto formalRef = formal.front().dataRevision;
-        const auto edit = QJsonObject{{"target", target["binding"]}, {"sourcePointsMM", QJsonArray{target["centroidSourceMM"]}}, {"radiusMM", 1.5}};
-        GetComplete(window, Click(window, "Part", "Erase", edit), "PreviewReady");
-        Check(window.GetSession()->GetLabelMapDescriptors().front().dataRevision == formalRef, "preview does not publish formal labels");
-        GetComplete(window, Send(window, "Part", "Discard"), "Discarded");
-        GetComplete(window, Click(window, "Part", "Erase", edit), "PreviewReady");
-        GetComplete(window, Click(window, "Part", "Commit"), "Succeeded");
-        Check(window.GetSession()->GetLabelMapDescriptors().front().dataRevision != formalRef, "commit changes formal labels");
-        GetComplete(window, Send(window, "Part", "SetState", {{"target", target["binding"]}, {"expectedCatalogRevision", catalog["catalogRevision"]}}), "Failed");
-        GetComplete(window, Send(window, "Part", "Undo"), "PreviewReady");
-        GetComplete(window, Click(window, "Part", "Commit"), "Succeeded");
-        GetComplete(window, Send(window, "Part", "Redo"), "PreviewReady");
-        GetComplete(window, Send(window, "Part", "Discard"), "Discarded");
-        const auto restored = GetComplete(window, Send(window, "Part", "Catalog"), "Observed")["result"].toObject()["parts"].toArray();
-        QJsonArray mergeParts; for (const auto part : restored) mergeParts.append(part.toObject()["binding"]);
-        GetComplete(window, Click(window, "Part", "Merge", {{"parts", mergeParts}}), "PreviewReady");
-        GetComplete(window, Click(window, "Part", "Commit"), "Succeeded");
-        const auto merged = GetComplete(window, Send(window, "Part", "Catalog"), "Observed")["result"].toObject();
-        Check(merged["parts"].toArray().size() == 1 && merged["relations"].toArray().size() >= 2, "real merge exposes both previous part bindings");
-        editPanel->Observe();
-        bool joined = false;
-        for (QTreeWidgetItemIterator it(editTree); *it; ++it) {
-            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
-            if (node.contains("binding")) joined = joined || node["parents"].toArray().size() >= 2;
-        }
-        Check(joined, "merged scene part has both real parents, not just a UI category parent");
-        SaveScene(window, editTree, "scene-ui-merge.png");
-        const QJsonArray splitSeeds{QJsonObject{{"imageIndex", QJsonArray{6, 11, 11}}, {"target", "1"}}, QJsonObject{{"imageIndex", QJsonArray{16, 11, 11}}, {"target", "2"}}};
-        GetComplete(window, Click(window, "Part", "Split", {{"target", merged["parts"].toArray().first().toObject()["binding"]}, {"seeds", splitSeeds}}), "PreviewReady");
-        GetComplete(window, Click(window, "Part", "Commit"), "Succeeded");
-        const auto split = GetComplete(window, Send(window, "Part", "Catalog"), "Observed")["result"].toObject();
-        Check(split["parts"].toArray().size() == 2, "actual split restores two independently actionable scene parts");
-        for (const auto& part : split["parts"].toArray()) Check(part.toObject()["opacity"].toDouble() == 1
-            && part.toObject()["colorRGBA"].toArray() == QJsonArray{0.72,0.72,0.72,1.0},
-            "split children retain the opaque neutral default presentation");
-        (void)CheckPartDisplay(window);
-        QJsonArray splitParents;
-        for (const auto relation : split["relations"].toArray()) if (relation.toObject()["kind"] == "拆分") splitParents.append(relation.toObject()["previous"]);
-        Check(splitParents.size() == 2 && splitParents[0] == splitParents[1], "split children share their real previous part binding");
-        editPanel->Observe(); SaveScene(window, editTree, "scene-ui-split-graph.png");
-    }
-    if (GetEnabled(window, "Artifact")) {
-        GetComplete(window, SendUnavailable(window, "Artifact", "Commit"), "Rejected");
-        GetComplete(window, Send(window, "Artifact", "Diffusion"), "Ready");
-        GetComplete(window, Send(window, "Artifact", "Diffusion"), "Rejected");
-        GetComplete(window, Click(window, "Artifact", "Commit"), "Published");
-        Check(window.GetSession()->GetImageDescriptor()->dataRevision == original.dataRevision, "artifact publication does not select input");
-        GetComplete(window, Send(window, "Artifact", "SelectOutput"), "Succeeded");
-        Check(window.GetSession()->GetImageDescriptor()->dataRevision != original.dataRevision, "explicit select changes input");
-        const auto firstOutput = GetRefText(window.GetSession()->GetImageDescriptor()->dataRevision);
-        GetComplete(window, Send(window, "Artifact", "RestoreSource"), "Succeeded");
-        auto selectPublished = [&](const QString& ref) {
-            window.GetWorkflow().onNavigate("Data", "Descriptor", {}); dataPanel->Observe();
-            auto* item = FindNode(dataTree, "published:" + ref); Check(item != nullptr, "historical volume remains selectable in the data graph");
-            GetComplete(window, ClickNodeAction(window, dataTree, item, "UseData"), "Succeeded");
-            Check(GetRefText(window.GetSession()->GetImageDescriptor()->dataRevision) == ref, "scene context action selects the exact published revision");
-        };
-        selectPublished(firstOutput);
-        GetComplete(window, Send(window, "Artifact", "Diffusion"), "Ready");
-        auto* artifact=window.GetModule("Artifact");artifact->Observe();
-        auto* primary=artifact->findChild<QPushButton*>("businessPrimary");
-        Check(primary && primary->isEnabled() && primary->text().contains("发布并使用"),"ready candidate presents a concrete publish-and-use primary");
-        const auto publishId=static_cast<std::uint64_t>(window.GetRecords().GetRecords()["records"].toArray().size())+1;
-        primary->click();
-        const auto child = GetComplete(window,publishId,"Published").value("result").toObject().value("correctedVolume");
-        GetComplete(window,publishId+1,"Succeeded");
-        Check(GetRefText(window.GetSession()->GetImageDescriptor()->dataRevision)==child.toString(),"actual stage primary adopts the exact published candidate and advances the input");
-        // 历史分支比较显式保留；默认重复发布不再无限持有未使用的整卷结果。
-        GetComplete(window, Send(window,"Data","KeepResult",{{"graphRevision",child}}),"Succeeded");
-        selectPublished(GetRefText(original.dataRevision));
-        GetComplete(window, Send(window, "Artifact", "Diffusion"), "Ready");
-        const auto sibling = GetComplete(window, Send(window, "Artifact", "Commit"), "Published").value("result").toObject().value("correctedVolume");
-        const auto published = window.GetWorkflow().getPublishedGraph()["nodes"].toArray();
-        for (const auto expected : {std::make_pair(child, QJsonValue(firstOutput)), std::make_pair(sibling, QJsonValue(GetRefText(original.dataRevision)))}) {
-            bool found = false;
-            for (const auto value : published) if (value.toObject()["ref"] == expected.first) found = value.toObject()["parents"].toArray().contains(expected.second);
-            Check(found, "continuing from historical input publishes a real branch with the exact selected parent");
-        }
-        selectPublished(GetRefText(original.dataRevision));
-        GetComplete(window,Send(window,"Data","UnloadResult",{{"graphRevision",child}}),"Failed");
-        GetComplete(window,Send(window,"Data","ReleaseResult",{{"graphRevision",child}}),"Succeeded");
-        const auto afterRelease=window.GetWorkflow().getPublishedGraph()["nodes"].toArray();
-        for (const auto value : afterRelease)
-            Check(value.toObject()["ref"]!=child && value.toObject()["ref"]!=firstOutput,
-                "unpinning an obsolete branch releases it and its unused upstream result");
-        SaveScene(window, dataTree, "scene-ui-published-branches.png");
-    }
-    if (GetEnabled(window, "Surface")) {
-        const auto firstObjectGeneration=GetComplete(window, Send(window, "Surface", "GlobalAutomatic"), "Succeeded")["result"].toObject()["generation"].toString();
-        GetComplete(window,window.GetModule("Surface")->SendAction("KeepResult",{{"graphRevision",firstObjectGeneration}}),"Succeeded");
-        window.GetModule("Surface")->Observe();
-        Check(!window.GetModule("Surface")->GetObservedState()["parametersChanged"].toBool(),"a formal surface does not treat an inapplicable seed field as a changed parameter");
-        GetComplete(window, window.GetModule("View")->SendAction("Set", {{"viewId", "primary-3d"}, {"mode", "CompositeVolume"}}), "Succeeded");
-        GetComplete(window, SendUnavailable(window, "Surface", "CopyIsoToDisplay"), "Rejected");
-        GetComplete(window, window.GetModule("View")->SendAction("Set", {{"viewId", "primary-3d"}, {"mode", "CompositeIsoSurface"}}), "Succeeded");
-        window.GetModule("Surface")->Observe();
-        Check(window.GetModule("Surface")->findChild<QPushButton*>("action_CopyIsoToDisplay")->isEnabled(),
-            "estimated ISO can be applied again after returning to isosurface mode");
-        GetComplete(window, Send(window, "Surface", "GlobalAutomatic", {{"initialIsoValue", 50.0}}), "Succeeded");
-        const auto objects=GetComplete(window,window.GetModule("Surface")->SendAction("ReadObjects",{{"generation",firstObjectGeneration},{"pageOffset","0"},{"pageSize","1"}}),"Observed")["result"].toObject();
-        Check(objects["generation"]==firstObjectGeneration && objects["objects"].toArray().size()==1,"object UI reads a bounded exact historical generation");
-        const auto object=objects["objects"].toArray().first().toObject();
-        Check(GetId(object["pointCount"])>0 && GetId(object["triangleCount"])>0,"object UI exposes its immutable geometry ranges");
-        const auto graphBeforeObject=window.GetWorkflow().getPublishedGraph();
-        const auto selectedObject=GetComplete(window,window.GetModule("Surface")->SendAction("HighlightObject",{{"generation",firstObjectGeneration},{"objectIndex",object["objectIndex"]}}),"Succeeded")["result"].toObject();
-        Check(selectedObject["generation"]==firstObjectGeneration && window.GetWorkflow().getPublishedGraph()==graphBeforeObject,"historical UI highlighting does not republish geometry or alter bindings");
-        const auto scene=window.GetSession()->GetSceneViewState({"primary-3d"});
-        Check(scene && std::any_of(scene->displays.begin(),scene->displays.end(),[](const auto& value){return value.localId=="surface-object";}),"actual Host scene contains the object selection role");
-        GetComplete(window,window.GetModule("Surface")->SendAction("ClearObjectHighlight",{}),"Succeeded");
-        const auto selected=GetComplete(window,Click(window,"Surface","MeasurementSelection"),"Observed")["result"].toObject();
-        Check(selected["triangleIds"].toArray().size()<=256&&selected["vertexIds"].toArray().size()<=256,"measurement result record contains only bounded ID pages");
-        const auto page=GetComplete(window,Click(window,"Surface","ReadMeasurementSelection",{{"selectionId",selected["selectionId"]},{"pageSize","1"}}),"Observed")["result"].toObject();
-        Check(page["generation"]==selected["generation"]&&page["total"]==selected["selectedTriangles"]&&page["ids"].toArray().size()<=1,"measurement pages retain the complete fixed selection and original IDs");
-        const auto surfaceExport=directory.filePath("surface-points.csv");
-        const auto exported=GetComplete(window,Click(window,"Surface","ExportComparison",{{"outputPath",surfaceExport}}),"Exported")["result"].toObject();
-        Check(exported["generation"]==selected["generation"]&&QFileInfo(surfaceExport).size()>0,"background point export uses the captured formal revision");
-        CheckOverlaySwitch(window, "Surface");
-        Check((window.GetWorkflow().GetMeasurementSurface() && GetDataRevisionRefValid(window.GetWorkflow().GetMeasurementSurface()->mesh)), "material surface is a formal metrology input");
-#if defined(MANUAL_ALIGNMENT)
-        if (GetEnabled(window, "Alignment")) {
-            GetComplete(window, Send(window, "Surface", "GlobalAutomatic", {{"initialIsoValue", 50.0}}), "Succeeded");
-            const auto samples = GetComplete(window, Send(window, "Surface", "SamplePoints"), "Observed")["result"].toObject()["samples"].toArray();
-            GetComplete(window, Click(window, "Surface", "OpenAlignment"), "ParametersCopied");
-            QJsonArray points;
-            for (const auto sample : samples) if (sample.toObject()["flags"].toInt() == 0 && sample.toObject()["validSupportRatio"].toDouble() > 0)
-                points.append(sample);
-            Check(points.size() >= 3, "surface exposes bounded exact vertex samples");
-            const auto origin = GetArray<double, 3>(points[0].toObject()["sourcePoint"]);
-            const auto delta = [&](int i) { const auto p = GetArray<double, 3>(points[i].toObject()["sourcePoint"]); return std::array<double, 3>{p[0]-origin[0], p[1]-origin[1], p[2]-origin[2]}; };
-            const auto squared = [](const auto& p) { return p[0]*p[0] + p[1]*p[1] + p[2]*p[2]; };
-            int second = 1, third = 2;
-            for (int i = 1; i < points.size(); ++i) if (squared(delta(i)) > squared(delta(second))) second = i;
-            const auto axis = delta(second);
-            const auto area = [&](int i) { const auto p = delta(i); return squared(std::array<double, 3>{axis[1]*p[2]-axis[2]*p[1], axis[2]*p[0]-axis[0]*p[2], axis[0]*p[1]-axis[1]*p[0]}); };
-            for (int i = 1; i < points.size(); ++i) if (area(i) > area(third)) third = i;
-            Check(area(third) > 1e-8, "reference samples are not collinear");
-            auto reference = GetReferenceTemplate(AlignmentMethod::Rps);
-            reference["evidenceKind"] = "synthetic-regression";
-            reference["provenance"] = "synthetic fixture identity alignment; not real CT acceptance";
-            auto recipe = reference["recipe"].toObject();
-            auto geometries = recipe["geometries"].toArray(); auto constraints = recipe["constraints"].toArray();
-            const int selected[]{0, second, third};
-            for (int i = 0; i < 3; ++i) {
-                const auto sample = points[selected[i]].toObject(); auto geometry = geometries[i].toObject();
-                auto region = geometry["region"].toObject(); region["vertexIds"] = QJsonArray{sample["vertexId"]}; geometry["region"] = region; geometries[i] = geometry;
-                for (int axisIndex = 0; axisIndex < 3; ++axisIndex) { auto c = constraints[i*3+axisIndex].toObject(); c["nominalPoint"] = sample["sourcePoint"]; constraints[i*3+axisIndex] = c; }
-            }
-            recipe["geometries"] = geometries; recipe["constraints"] = constraints; reference["recipe"] = recipe;
-            const auto refPath = directory.filePath("synthetic-reference.json"); ExportJson(refPath, reference);
-            window.GetWorkflow().onNavigate("Alignment", "ImportReference", {});
-            DropFile(window.GetModule("Alignment")->GetParameterEditor("ImportReference")->GetField("filePath")->findChild<QLineEdit*>("value"), refPath);
-            GetComplete(window, Click(window, "Alignment", "ImportReference"), "ReferencePublished");
-            GetComplete(window, Send(window, "Alignment", "SaveRecipe"), "FullyDetermined");
-            GetComplete(window, Send(window, "Alignment", "Start"), "FullyDetermined");
-            const auto firstPoint=points[0].toObject();const auto secondPoint=points[second].toObject();
-            GetComplete(window,Click(window,"Alignment","InspectGeometry",{{"kind","Point"},{"vertexIds",QJsonArray{firstPoint["vertexId"]}},{"measurementMetric","CenterX"},{"nominal",origin[0]},{"nominalSource","合成夹具解析坐标"},{"deviationLimits",QJsonArray{-.0001,.0001}}}),"FullyDetermined");
-            const auto singleInspection=GetComplete(window,ClickCurrentPrimary(window,"Alignment","InspectionResult"),"Observed");Check(!singleInspection["result"].toObject()["items"].toArray().isEmpty(),"single geometry natural next action reads its own result");
-            const auto firstInspection=singleInspection["result"].toObject()["inspection"].toString();
-            GetComplete(window,Click(window,"Alignment","KeepResult",{{"graphRevision",firstInspection}}),"Succeeded");
-            const QJsonObject firstGeometry{{"kind","Point"},{"vertexIds",QJsonArray{firstPoint["vertexId"]}},{"targetBounds",QJsonValue()},{"targetDirection",QJsonArray{0,0,1}}};
-            auto secondGeometry=firstGeometry;secondGeometry["vertexIds"]=QJsonArray{secondPoint["vertexId"]};
-            GetComplete(window,Click(window,"Alignment","InspectPair",{{"first",firstGeometry},{"second",secondGeometry},{"measurementMetric","CenterDistance"},{"nominal",std::sqrt(squared(delta(second)))},{"nominalSource","合成夹具两点解析距离"},{"deviationLimits",QJsonArray{-.0001,.0001}}}),"FullyDetermined");
-            const auto pairInspection=GetComplete(window,ClickCurrentPrimary(window,"Alignment","InspectionResult"),"Observed");
-            const auto measuredItems=pairInspection["result"].toObject()["items"].toArray();Check(measuredItems.size()==1 && measuredItems[0].toObject()["verdict"]=="Pass","pair measurement reports the analytical nominal and tolerance in alignment length units");
-            const auto historyInspection=GetComplete(window,Click(window,"Alignment","InspectionResult",{{"inspection",firstInspection}}),"Observed");
-            Check(historyInspection["result"].toObject()["inspection"]==firstInspection && historyInspection["result"].toObject()["items"].toArray().size()==2,"historical inspection detail preserves I1 after I2 succeeds");
-            auto* inspectionPage=window.GetModule("Alignment");window.SetViewsVisible(true);QCoreApplication::processEvents();window.GetWorkflow().onShowStatistics("Alignment");inspectionPage->RefreshStatistics();
-            Check(inspectionPage->GetStatisticsWidget()->GetHistogram()["description"].toString().contains(firstInspection),"historical chart uses the same I1 as its detail");
-            const auto historyReportPath=directory.filePath("history-inspection-report.json");
-            GetComplete(window,Click(window,"Alignment","ExportReport",{{"outputPath",historyReportPath},{"inspection",firstInspection},{"deviation",QJsonValue()},{"voxelVolume",QJsonValue()},{"captureCurrentDisplay",false}}),"ReportExported");
-            const auto historyReports=LoadJson(historyReportPath)["inspections"].toArray();Check(historyReports.size()==1 && historyReports[0].toObject()["result"]==firstInspection,"report form exports the explicitly selected historical I1");
-            window.SetViewsVisible(false);
-            GetComplete(window, Click(window, "Alignment", "Result"), "Observed");
-            auto* resultTree = window.GetModule("Alignment")->GetCatalogTree();
-            bool hasResidual = false;
-            for (QTreeWidgetItemIterator it(resultTree); *it; ++it) hasResidual = hasResidual || (*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString().startsWith("residual:");
-            Check(hasResidual, "alignment residuals are visible as result nodes");
-            QCoreApplication::processEvents(); GrabWindow(window).save("scene-ui-alignment.png");
-            GetComplete(window, Send(window, "Alignment", "Activate"), "FullyDetermined");
-            CheckOverlaySwitch(window, "Alignment");
-            GetComplete(window, Send(window, "Alignment", "Start"), "Rejected");
-            GetComplete(window, Send(window, "Alignment", "Deactivate"), "FullyDetermined");
-            window.GetModule("Alignment")->Observe();
-            auto* inactiveOverlay = window.GetModule("Alignment")->GetParameterEditor("Visibility")->GetField("isVisible");
-            Check(inactiveOverlay->GetValue().isNull() && !inactiveOverlay->findChild<QCheckBox*>("value")->isEnabled(),
-                "deactivated alignment never presents a retained display preference as a visible overlay");
-            const auto archivePath = directory.filePath("alignment-archive.json");
-            GetComplete(window, Send(window, "Alignment", "ExportArchive", {{"outputPath", archivePath}}), "ArchiveExported");
-            GetComplete(window, Send(window, "Alignment", "Restore", {{"archivePath", archivePath}}), "FullyDetermined");
-            GetComplete(window, SendUnavailable(window, "Alignment", "Result"), "Rejected");
-            GetComplete(window, Send(window, "Alignment", "Start"), "FullyDetermined");
-        }
-#endif
-        // 材料表面单独验证，不依赖可选对齐模块替它生成正式结果。
-        GetComplete(window, Send(window, "Surface", "GlobalAutomatic", {{"initialIsoValue", 50.0},
-            {"materialRange", QJsonArray{0.,100.}}}), "Succeeded");
-#if defined(MANUAL_ALIGNMENT)
-        if(GetEnabled(window,"Alignment") && window.GetModule("Alignment")->GetObservedState()["hasReference"].toBool()) {
-            GetComplete(window,Click(window,"Surface","OpenAlignment"),"ParametersCopied");auto* alignmentPage=window.GetModule("Alignment");alignmentPage->Observe();
-            Check(!alignmentPage->GetObservedState()["isReferenceCurrent"].toBool() && !alignmentPage->GetObservedState()["hasRecipe"].toBool() && !alignmentPage->GetObservedState()["hasResult"].toBool(),"new formal mesh from the same image cannot inherit the old alignment recipe and result");
-        }
-#endif
-        Check((window.GetWorkflow().GetMeasurementSurface() && GetDataRevisionRefValid(window.GetWorkflow().GetMeasurementSurface()->mesh)),
-            "material ISO publishes an independent formal measurement surface");
-    }
-    if (GetEnabled(window, "Rotation")) {
-        auto* rotation = window.GetModule("Rotation");
-        for (const bool enabled : {true, false}) {
-            SetBoolean(rotation->GetParameterEditor("SetEnabled")->GetField("isEnabled"), enabled);
-            GetComplete(window, Click(window, "Rotation", "SetEnabled"), "Succeeded");
-            Check(Wait([&] { rotation->Observe(); return rotation->GetObservedState()["isEnabled"] == QJsonValue(enabled); }), "rotation enabled checkbox follows the real feature through true and false");
-        }
-        GetComplete(window, Click(window, "Rotation", "Rotate", {{"angleDeg", 5.0}}), "Succeeded");
-        GetComplete(window, Send(window, "Rotation", "Undo"), "Succeeded");
-    }
-    for (const auto* name : {"Crop", "Gap", "Part", "Surface", "Artifact", "Alignment"}) {
-        if (!GetEnabled(window, name)) continue;
-        const auto* panel = window.GetModule(name);
-        const auto nodes = GetCatalogNodes(name, panel->GetObservedState(), GetDescriptor(window.GetSession()->GetImageDescriptor()), panel->GetActions(), {}, window.GetWorkflow().getPublishedGraph());
-        bool found = false;
-        for (const auto child : nodes.first().toObject()["children"].toArray()) if (child.toObject()["id"] == "published-graph")
-            for (const auto row : child.toObject()["children"].toArray()) found = found || row.toObject()["title"].toString().startsWith(GetModuleText(name));
-        if(QString(name)=="Crop")
-            Check(!found&&panel->GetObservedState()["documents"].toArray().isEmpty(),"closed crop documents release producer records from the live graph");
-        else Check(found, "each feature graph includes its real producer records with Chinese business names");
-    }
-    window.SetViewsVisible(true);
-    Check(Wait([&] {
-        const auto scene = window.GetSession()->GetSceneViewState({"primary-3d"});
-        return scene && !window.GetWorkflow().getRenderPending("primary-3d");
-    }), "restored visible view renders latest scene");
-    CheckRenderModeSwitch(window);
-    CheckWallWorkflow(window, directory.path());
-    CheckFeatureSwitchDuringSegmentation(window, directory.path());
-    Check(Wait([&] {
-        const auto* part = window.GetModule("Part");
-        if (part && part->GetObservedState()["isDisplayPreparing"].toBool()) return false;
-        for (const auto& view : window.GetSession()->GetSceneViewStates())
-            if (window.GetWorkflow().getRenderPending(view.id)) return false;
-        return true;
-    }), "optional part display work and its real frames finish before the idle observation window");
-    CheckIdle(window);
-    auto* closingReports=dynamic_cast<ResultReport*>(window.findChild<QWidget*>("resultReport"));
-    Check(closingReports!=nullptr,"session report view is available before closing");
-    auto nativeRows=std::make_shared<int>(1);const std::weak_ptr<int> reportOwner=nativeRows;
-    ReportDocument closingReport;closingReport.id="session-closing-native-rows";closingReport.title="关闭生命周期";
-    closingReport.columns={{"value",{},{},false}};
-    closingReport.table=std::make_shared<ReportTable>(1,[nativeRows](ReportRowId){return QStringList{QString::number(*nativeRows)};});
-    nativeRows.reset();closingReports->AddReport(std::move(closingReport));
-    Check(closingReports->SelectReport("session-closing-native-rows"),"native report is selected before session closing");
-    Check(!reportOwner.expired(),"visible native report retains its fixed row owner before closing");
-    // 关闭时保留页面和接收对象，Session 完成/取消尚未交付的业务回调。
-    const auto pendingLoad = Send(window, "Data", "Load", load);
-    Check(Wait([&] { return window.StopSession(); }), "owner Stop completes with operation in flight");
-    Check(reportOwner.expired(),"session closing releases native report rows while the report widget remains alive");
-    Check(!closingReports->GetReportIds().contains("session-closing-native-rows"),"closing removes the native document while late terminal records remain available");
-    Check(window.GetRecords().GetRecord(pendingLoad)["completeCount"].toInt() == 1, "Stop delivers late completion once while receiver lives");
-    CheckReadTaskStop();
-}
 QJsonValue GetResolved(const QJsonValue& value, const QJsonObject& results)
 {
     if (value.isString() && value.toString().startsWith("$")) {
@@ -3220,12 +2855,11 @@ QJsonObject CheckPartDisplay(TestWindow& window)
 void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeoutMs)
 {
     const auto script = LoadJson(path);
-    if(script["checkCropStartReadiness"].toBool())CheckCropStartReadiness();
     const auto audit=script["uiAudit"].toObject();
     if(!audit.isEmpty()){
         if(audit.contains("fontPoints")){auto font=qApp->font();font.setPointSizeF(GetNumber(audit,"fontPoints"));qApp->setFont(font);}
         if(audit["dark"].toBool()){auto palette=qApp->palette();palette.setColor(QPalette::Window,QColor("#18212c"));palette.setColor(QPalette::WindowText,QColor("#e5edf5"));palette.setColor(QPalette::Text,QColor("#e5edf5"));palette.setColor(QPalette::Base,QColor("#222e3c"));qApp->setPalette(palette);}
-        qApp->setProperty("uiAuditGrayscale",audit["grayscale"].toBool());qApp->setStyleSheet(GetWorkbenchStyle());QCoreApplication::processEvents();
+        qApp->setProperty("uiAuditGrayscale",audit["grayscale"].toBool());qApp->setStyleSheet(GetWorkbenchStyle());InstallWorkbenchWindowTheme();QCoreApplication::processEvents();
     }
     const auto steps=script["steps"].toArray();
     const bool unbounded=std::any_of(steps.cbegin(),steps.cend(),[](const auto& step){const auto timeout=step.toObject().value("timeoutMs");return timeout.isUndefined() || (timeout.isDouble() && timeout.toDouble()==0);});
@@ -3241,11 +2875,16 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
     }
     if(script["expectColumns"].isObject()) {
         const auto expected=script["expectColumns"].toObject();
-        for(const auto& entry:{std::pair<const char*,const char*>{"objects","toggleObjectColumn"},{"parameters","toggleParameterColumn"}})
-            if(expected.contains(entry.first))Check(window.findChild<QToolButton*>(entry.second)->isChecked()==expected[entry.first].toBool(),"a new process restores the saved sidebar state");
+        for(const auto& entry:{std::pair<const char*,const char*>{"objects","sceneDock"},{"parameters","parameterDock"}}) {
+            if(!expected.contains(entry.first))continue;
+            auto* dock=window.findChild<QDockWidget*>(entry.second);
+            Check(dock,"expectColumns names an existing current sidebar dock");
+            Check(dock->isVisible()==expected[entry.first].toBool(),"a new process restores the saved sidebar state");
+        }
     }
-    window.findChild<QToolButton*>("toggleObjectColumn")->setChecked(true);
-    window.findChild<QToolButton*>("toggleParameterColumn")->setChecked(true);
+    // 可选布局初始化：侧栏可见性走现行 toggle 动作，控件缺失时不阻断后续步骤。
+    ApplyColumnVisible(window,"objects",true);
+    ApplyColumnVisible(window,"parameters",true);
     QCoreApplication::processEvents();
     const auto initialWindowSize=window.size();
     if(script["viewLayout"].isString()) {
@@ -3284,7 +2923,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         return static_cast<int>(timeout);
     };
     for(const auto value:script["steps"].toArray())
-        if(!value.toObject()["generateKnownTransformReference"].toBool() && value.toObject()["control"]!="checkPage" && value.toObject()["control"]!="editParameters" && value.toObject()["control"]!="dockLayout" && value.toObject()["control"]!="histogramIso" && value.toObject()["control"]!="surfaceHistogramIso") {
+        if(!value.toObject()["generateKnownTransformReference"].toBool() && value.toObject()["control"]!="checkPage" && value.toObject()["control"]!="checkSidebars" && value.toObject()["control"]!="editParameters" && value.toObject()["control"]!="dockLayout" && value.toObject()["control"]!="histogramIso" && value.toObject()["control"]!="surfaceHistogramIso") {
             (void)getWaitMilliseconds(value.toObject());
             (void)GetExpectedStatuses(value.toObject());
         }
@@ -3333,9 +2972,27 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 if(entry.contains("floating"))dock->setFloating(entry["floating"].toBool());
                 if(dock->isFloating()){dock->resize(700,400);dock->move(window.pos()+QPoint(40,40));}
                 if(entry.contains("visible"))dock->setVisible(entry["visible"].toBool());if(entry["raise"].toBool())dock->raise();
+                if (entry.contains("height")) {
+                    const int logicalHeight = entry["height"].toInt();
+                    if (dock->isFloating()) dock->resize(dock->width(), logicalHeight);
+                    else window.resizeDocks({dock}, {logicalHeight}, Qt::Vertical);
+                }
+            }
+            if (step.contains("navigate")) {
+                auto* action = window.findChild<QAction*>("nav-" + GetText(step, "navigate"));
+                Check(action, "layout navigation action exists");
+                action->trigger();
+            }
+            if (step["toggleCollapsed"].toBool()) {
+                auto* action = window.findChild<QAction*>("toggleGrayCollapsed");
+                Check(action, "histogram collapse action exists");
+                action->trigger();
             }
             QCoreApplication::processEvents();if(step["save"].toBool())window.SaveLayout();if(step["restore"].toBool())window.RestoreLayout();QCoreApplication::processEvents();
-            for(const auto item:step["check"].toArray()) {const auto entry=item.toObject();auto* dock=window.findChild<QDockWidget*>(GetText(entry,"name"));Check(dock,"checked dock exists");if(entry.contains("area"))Check(window.dockWidgetArea(dock)==area(GetText(entry,"area")),"dock restores its requested edge");if(entry.contains("floating"))Check(dock->isFloating()==entry["floating"].toBool(),"dock restores its floating state");if(entry.contains("visible"))Check(!dock->isHidden()==entry["visible"].toBool(),"dock restores explicit visibility");if(entry.contains("tabWith"))Check(window.tabifiedDockWidgets(dock).contains(window.findChild<QDockWidget*>(GetText(entry,"tabWith"))),"dock restores its tab group");}
+            for(const auto item:step["check"].toArray()) {const auto entry=item.toObject();auto* dock=window.findChild<QDockWidget*>(GetText(entry,"name"));Check(dock,"checked dock exists");if(entry.contains("area"))Check(window.dockWidgetArea(dock)==area(GetText(entry,"area")),"dock restores its requested edge");if(entry.contains("floating"))Check(dock->isFloating()==entry["floating"].toBool(),"dock restores its floating state");if(entry.contains("visible"))Check(!dock->isHidden()==entry["visible"].toBool(),"dock restores explicit visibility");if(entry.contains("tabWith"))Check(window.tabifiedDockWidgets(dock).contains(window.findChild<QDockWidget*>(GetText(entry,"tabWith"))),"dock restores its tab group");
+                if (entry.contains("height"))
+                    Check(std::abs(dock->height() - entry["height"].toInt()) <= 2, "dock restores its logical pixel height");
+            }
             Check(session==window.GetSession() && session->GetRenderViewStates().size()==beforeViews.size(),"layout preserves the live Session and all Host view identities");
             for(auto* view:window.findChildren<QVTKOpenGLNativeWidget*>())Check(windows.value(view->objectName())==view->renderWindow(),"floating and docking retain the original VTK render window");
             if(step.contains("screenshot"))Check(GrabWindow(window).save(GetText(step,"screenshot")),"dock layout captured from the actual window");
@@ -3368,7 +3025,7 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             QJsonObject marker;for(const auto value:data["markers"].toArray())if(value.toObject()["key"]=="iso")marker=value.toObject();Check(marker["editable"].toBool(),"View ISO exposes an editable display marker");
             const auto before=window.GetSession()->GetRenderViewState({"primary-3d"});Check(before.has_value(),"display target exists");
             Check(Wait([&]{return !window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the displayed volume settles before marker manipulation");
-            const auto renderedBefore=window.GetRecords().GetTimings()["Render.primary-3d"].toObject()["count"].toDouble();
+            const auto renderedBefore=window.GetRecords().GetMeasurements()["viewRenders"].toObject()["primary-3d"].toDouble();
             QMap<QString,QJsonObject> businessResults;
             if(step["preserveResults"].toBool())for(const auto* name:{"Surface","Part","Wall"}){
                 auto* business=window.GetModule(name);business->Observe(false);const auto state=business->GetObservedState();QJsonObject frozen;
@@ -3395,52 +3052,72 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 const auto requested=record["parameters"].toObject()["iso"].toDouble();const auto pixel=(high-low)/std::max(1,plot->width()-82);
                 Check(std::abs(requested-(low+(high-low)*fraction))<=pixel,"released display threshold matches the pointer within one logical plot pixel");
                 Check(Wait([&]{const auto applied=window.GetSession()->GetRenderViewState({"primary-3d"});return applied && applied->isoThreshold==requested;},timeout),"Host observes the threshold submitted through View.Set");
-                if(requested!=before->isoThreshold)Check(Wait([&]{return window.GetRecords().GetTimings()["Render.primary-3d"].toObject()["count"].toDouble()>renderedBefore&&!window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the actual 3D view renders after its changed display threshold");
+                if(requested!=before->isoThreshold)Check(Wait([&]{return window.GetRecords().GetMeasurements()["viewRenders"].toObject()["primary-3d"].toDouble()>renderedBefore&&!window.GetWorkflow().getRenderPending("primary-3d");},timeout),"the actual 3D view renders after its changed display threshold");
                 QApplication::sendEvent(plot,&release);Check(window.GetRecords().GetRecords()["records"].toArray().size()==beginCount+1,"repeated release cannot submit again");
             }
             for(auto it=businessResults.begin();it!=businessResults.end();++it){auto* business=window.GetModule(it.key());business->Observe(false);const auto state=business->GetObservedState();for(auto value=it->begin();value!=it->end();++value)Check(state[value.key()]==value.value(),"display ISO preserves the exact formal business identity and parameters");}
             if(step.contains("screenshot"))Check(GrabWindow(window).save(GetText(step,"screenshot")),"display histogram captured after the actual interaction");
             continue;
         }
+        if(step["control"]=="checkSidebars") {
+            // 只验证当前侧栏真实入口：显示/隐藏/恢复，并用同一 dock 回读状态。
+            for(const char* column:{"objects","parameters"}) {
+                auto* toggle=GetColumnToggle(window,column);auto* dock=GetColumnDock(window,column);
+                Check(toggle&&dock,"sidebar check finds the current toggle and dock");
+                if(!dock->isVisible())toggle->trigger();
+                Check(dock->isVisible(),"sidebar check shows the dock");
+                toggle->trigger();
+                Check(!dock->isVisible(),"sidebar check hides the dock");
+                toggle->trigger();
+                Check(dock->isVisible(),"sidebar check restores the dock");
+            }
+            QCoreApplication::processEvents();
+            if(step.contains("screenshot"))Check(GrabWindow(window).save(GetText(step,"screenshot")),"sidebar check screenshot saved");
+            continue;
+        }
         if(step["control"]=="checkPage") {
-            window.findChild<QToolButton*>("toggleObjectColumn")->setChecked(true);
-            window.findChild<QToolButton*>("toggleParameterColumn")->setChecked(true);
-            const auto module=GetText(step,"module");auto* tabs=window.findChild<QComboBox*>("featureTabs");int index=-1;
-            const int group=QStringList{"Data","View","Rotation","Artifact"}.contains(module)?0:module=="Surface"?1:QStringList{"Roi","Crop"}.contains(module)?2:3;
-            auto* workspaces=window.findChild<QComboBox*>("workspaceTabs");Check(GetComboEnabled(workspaces,group),"planned business group is compiled");
-            SelectComboIndex(workspaces,group);QCoreApplication::processEvents();
-            for(int i=0;i<tabs->count();++i)if(tabs->itemData(i)==module)index=i;
-            Check(index>=0,"planned business module is present");
-            SelectComboIndex(tabs,index);
-            auto* page=window.GetModule(module);QCoreApplication::processEvents();page->Observe();
-            if(auto* filter=window.findChild<QComboBox*>("sceneView"))filter->setCurrentIndex(step["sceneView"].toInt(0));
-            Check(page->isVisible() && page->findChild<QPushButton*>("businessPrimary")->isVisible(),"Qt navigation key events reveal the planned stage and primary");
-            Check(window.size()==initialWindowSize,"tab clicks preserve the current outer window size");
-            if(step.contains("parameterAction")){page->SelectAction(GetText(step,"parameterAction"));QCoreApplication::processEvents();}
-            for(const auto& entry:{std::pair<const char*,const char*>{"objects","toggleObjectColumn"},{"parameters","toggleParameterColumn"}}) {
-                if(step["columns"].toObject().contains(entry.first))window.findChild<QToolButton*>(entry.second)->setChecked(step["columns"].toObject()[entry.first].toBool());
+            for(const char* column:{"objects","parameters"}) {
+                auto* toggle=GetColumnToggle(window,column);auto* dock=GetColumnDock(window,column);
+                Check(toggle&&dock,"checkPage finds the current sidebar dock control");
+                if(!toggle->isChecked())toggle->trigger();
+                Check(dock->isVisible(),"checkPage reveals the current sidebar dock");
+            }
+            const auto module=GetText(step,"module");
+            NavigateToModule(window,module);QCoreApplication::processEvents();
+            auto* panel=window.GetModule(module);
+            if(panel)panel->Observe();
+            // Data 等模块含多个原型页（import/display/pose）；不能取“任意第一个可见页”。
+            // 用现有稳定页映射（GetPageWidget 内部按 PrototypePageId 解析 module）；
+            // checkPage 可用可选 page 字段显式选择页面，缺省取模块的规范页。
+            const auto pageKey=step.contains("page")?GetText(step,"page"):module;
+            auto* activePage=window.GetPageWidgetForTest(pageKey);
+            const auto pageDetail=QString("actual navigation reveals the requested page key=%1 id=%2 visible=%3")
+                .arg(pageKey).arg(activePage?activePage->GetPageId():QStringLiteral("<none>"))
+                .arg(activePage&&activePage->isVisible()?1:0).toStdString();
+            Check(activePage&&activePage->isVisible(),pageDetail.c_str());
+            auto* primary=FindPrototypePrimary(activePage);
+            Check(primary,"the visible prototype page exposes its primary business entry");
+            Check(window.size()==initialWindowSize,"module navigation preserves the current outer window size");
+            if(step.contains("parameterAction")){Check(panel,"parameterAction names an existing business page");panel->SelectAction(GetText(step,"parameterAction"));QCoreApplication::processEvents();}
+            for(const auto& entry:{std::pair<const char*,const char*>{"objects","sceneDock"},{"parameters","parameterDock"}}) {
+                if(!step["columns"].toObject().contains(entry.first))continue;
+                auto* toggle=GetColumnToggle(window,entry.first);auto* dock=window.findChild<QDockWidget*>(entry.second);
+                Check(toggle&&dock,"steps.columns names an existing current sidebar dock");
+                const bool visible=step["columns"].toObject()[entry.first].toBool();
+                if(toggle->isChecked()!=visible)toggle->trigger();
+                Check(dock->isVisible()==visible,"steps.columns reaches the requested sidebar state");
             }
             QCoreApplication::processEvents();
             if(step["showHistogram"].toBool()){
+                Check(panel,"showHistogram names an existing business page");
                 window.GetWorkflow().onShowHistogram(module);
-                Check(Wait([&]{page->Observe();const auto data=page->GetGrayStatisticsWidget()->GetHistogram();return data["status"]=="Ready"||!data["counts"].toArray().isEmpty();},getWaitMilliseconds(step)),"the selected tool exposes its real grayscale distribution");
+                Check(Wait([&]{panel->Observe();const auto data=panel->GetGrayStatisticsWidget()->GetHistogram();return data["status"]=="Ready"||!data["counts"].toArray().isEmpty();},getWaitMilliseconds(step)),"the selected tool exposes its real grayscale distribution");
             }
-            if(step["checkViewTextFit"].toBool())CheckViewToolbarText(window);
             if(step.contains("expectedDpr"))Check(window.devicePixelRatioF()==GetNumber(step,"expectedDpr"),"the capture uses the requested application scale");
             QPixmap pageCapture;
-            if(step["checkPanelTextFit"].toBool()) {
-                // grab 同步完成当前帧的布局与绘制；断言和保存使用同一帧，不要求内部滚动位置静止。
-                std::string layoutError;
-                const bool ready=Wait([&] {
-                    pageCapture=GrabWindow(window);
-                    try {CheckModulePanelText(*page);return true;}
-                    catch(const std::runtime_error& error){layoutError=error.what();return false;}
-                },static_cast<int>(getWaitMilliseconds(step)));
-                if(!ready)throw std::runtime_error(layoutError.empty()?"module layout did not become ready":layoutError);
-                Check(ready,"the captured module frame satisfies the unchanged layout assertions");
-            }
             if(step.contains("toolsScreenshot")) {
-                auto* tools=page->findChild<QToolButton*>("moreOperations");auto* menu=tools->menu();
+                Check(panel,"toolsScreenshot names an existing business page");
+                auto* tools=panel->findChild<QToolButton*>("moreOperations");auto* menu=tools?tools->menu():nullptr;Check(tools&&menu,"tools menu control exists");
                 menu->popup(tools->mapToGlobal(QPoint(0,tools->height())));QCoreApplication::processEvents();
                 Check(menu->isVisible(),"the shared tools menu is visible");
                 for(auto* action:menu->actions())if(action->isVisible() && !action->isSeparator())
@@ -3455,35 +3132,25 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 Check(input && identity->accessibleName().contains(QString::fromStdString(input->metadata.identity.datasetId))
                     && identity->toolTip().contains(identity->accessibleName()),"elided input keeps its full current identity in the tooltip and accessible name");
             }
-            if(step["columns"].toObject()["parameters"].toBool(true)) {
-                const auto* scroll=page->findChild<QScrollArea*>("operationScroll");
-                Check(scroll->height()>=100,"parameter area retains usable height in every visible mode");
+            if(step["columns"].toObject().contains("parameters") && step["columns"].toObject()["parameters"].toBool()) {
+                Check(panel,"columns.parameters names an existing business page");
+                const auto* scroll=panel->findChild<QScrollArea*>("operationScroll");
+                Check(scroll && scroll->height()>=100,"parameter area retains usable height in every visible mode");
             }
-            checkObserved(step);if(step.contains("expectPrimaryAction"))Check(page->findChild<QPushButton*>("businessPrimary")->property("businessAction")==step["expectPrimaryAction"].toString(),"current page presents the expected phase without selecting a form");
+            checkObserved(step);if(step.contains("expectPrimaryAction")){auto* legacy=panel?panel->findChild<QPushButton*>("businessPrimary"):nullptr;Check(legacy&&legacy->property("businessAction")==step["expectPrimaryAction"].toString(),"current page presents the expected phase without selecting a form");}
             if(step.contains("screenshot")) {
                 if(pageCapture.isNull())pageCapture=GrabWindow(window);
                 Check(pageCapture.save(GetText(step,"screenshot")),"business page screenshot saved");
-                auto* scene=window.findChild<QDockWidget*>("sceneDock");auto* properties=window.findChild<QDockWidget*>("parameterDock");const QList<int> sizes{scene->isVisible()?scene->width():0,window.findChild<QVTKOpenGLNativeWidget*>("primary3D")->width(),properties->isVisible()?properties->width():0};
-                auto* scroll=page->findChild<QScrollArea*>("operationScroll");auto* footer=page->findChild<QWidget*>("businessCommandFooter");
-                const bool shown=properties->isVisible();
-                if(shown)Check(scroll->height()>=100 && page->rect().contains(QRect(footer->mapTo(page,QPoint()),footer->size()))
-                    && page->findChildren<QScrollArea*>().size()==1,"the complete parameter area and current footer fit without nested scrollers");
-                QJsonArray propertyGeometry;
-                for(auto* label:page->findChildren<QLabel*>("parameterTitle"))if(label->isVisible()) {
-                    auto* field=label->parentWidget();QWidget* body=nullptr;
-                    for(auto* child:field->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))if(child->property("parameterValue").toBool())body=child;
-                    propertyGeometry.append(QJsonObject{{"key",field->objectName()},{"fieldWidth",field->width()},
-                        {"label",label->text()},{"labelX",label->x()},{"labelY",label->y()},{"labelWidth",label->width()},
-                        {"labelHeight",label->height()},{"fontPixelSize",label->font().pixelSize()},{"labelRequiredWidth",label->fontMetrics().horizontalAdvance(label->text())},
-                        {"vectorBelow",field->property("vectorBelow").toBool()},
-                        {"valueX",body?body->x():-1},{"valueY",body?body->y():-1},{"valueWidth",body?body->width():-1}});
-                }
-                QJsonArray commandGeometry;
-                for(auto* child:footer->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))if(child->isVisible())
-                    commandGeometry.append(QJsonObject{{"name",child->objectName()},{"y",child->y()},{"height",child->height()},{"hint",child->sizeHint().height()}});
-                ExportJson(GetText(step,"screenshot")+".layout.json",{{"module",module},{"width",window.width()},{"height",window.height()},{"devicePixelRatio",window.devicePixelRatioF()},
-                    {"columns",QJsonArray{sizes[0],sizes[1],sizes[2]}},{"parametersVisible",shown},{"parameterHeight",scroll->height()},
-                    {"footerHeight",footer->height()},{"scrollMaximum",scroll->verticalScrollBar()->maximum()},{"properties",propertyGeometry},{"commands",commandGeometry}});
+                auto* scene=window.findChild<QDockWidget*>("sceneDock");auto* properties=window.findChild<QDockWidget*>("parameterDock");auto* primary3d=window.findChild<QVTKOpenGLNativeWidget*>("primary3D");
+                Check(scene&&properties&&primary3d,"business page screenshot finds the current docks and viewport");
+                auto* visiblePrimary=FindPrototypePrimary(activePage);
+                Check(visiblePrimary && activePage->rect().contains(QRect(visiblePrimary->mapTo(activePage,QPoint()),visiblePrimary->size())),
+                    "visible prototype page fits its primary business entry");
+                ExportJson(GetText(step,"screenshot")+".layout.json",{{"module",module},{"page",activePage->GetPageId()},{"pageTitle",activePage->GetTitle()},
+                    {"pageWidth",activePage->width()},{"pageHeight",activePage->height()},
+                    {"windowWidth",window.width()},{"windowHeight",window.height()},{"devicePixelRatio",window.devicePixelRatioF()},
+                    {"objectDockVisible",scene->isVisible()},{"parameterDockVisible",properties->isVisible()},
+                    {"primary",visiblePrimary?QJsonObject{{"id",visiblePrimary->objectName()},{"text",visiblePrimary->text()},{"x",visiblePrimary->x()},{"y",visiblePrimary->y()},{"width",visiblePrimary->width()},{"height",visiblePrimary->height()}}:QJsonObject{}}});
             }
             continue;
         }
@@ -3530,8 +3197,8 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         const auto checkpointPath = step["performanceCheckpoint"].toString();
         const auto timingsBefore = checkpointPath.isEmpty() ? QJsonObject{} : window.GetRecords().GetTimings();
         const auto measurementsBefore = checkpointPath.isEmpty() ? QJsonObject{} : window.GetRecords().GetMeasurements();
-        const auto sceneBefore = checkpointPath.isEmpty() ? std::optional<HostSceneViewState>{}
-            : window.GetSession()->GetSceneViewState({"primary-3d"});
+        const auto sceneBefore = checkpointPath.isEmpty() ? std::optional<HostInternal::FrameSceneState>{}
+            : HostInternal::GetFrameScene(*window.GetSession(), {"primary-3d"});
         const auto requestedUtc = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer checkpointClock; checkpointClock.start();
         if (!checkpointPath.isEmpty()) std::cout << "phase=" << GetText(step,"module").toStdString() << "."
@@ -3592,16 +3259,18 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
             id=SendUnavailable(window,module,action);
         } else if(control=="actionButton")id=Click(window,GetText(step,"module"),GetText(step,"action"),params,timeout);
         else if(control.isEmpty())id=Send(window,GetText(step,"module"),GetText(step,"action"),params);
-        else throw std::invalid_argument("control 仅支持 currentPrimary、editParameters、businessPrimary、nextButton、actionButton、catalogAction、unavailableAction、checkPage");
+        else throw std::invalid_argument("control 仅支持 currentPrimary、editParameters、businessPrimary、nextButton、actionButton、catalogAction、unavailableAction、checkPage、checkSidebars");
         QTimer switching, cancellation;
         int switchCount = 0;
         if (step["switchFeaturesWhilePending"].toBool()) {
-            auto* tabs = window.findChild<QComboBox*>("featureTabs");
-            QObject::connect(&switching, &QTimer::timeout, &window, [&, tabs] {
+            QStringList pages;
+            for(const auto* pageId:{"Data","View","Rotation","Artifact","Surface","Roi","Crop","Part","Alignment","Wall","Gap"})
+                if(GetEnabled(window,pageId))pages.append(QString::fromLatin1(pageId));
+            Check(!pages.isEmpty(),"feature switching has at least one enabled module page");
+            for(const auto& page:pages)Check(window.findChild<QAction*>("nav-"+page),"feature switching exposes current navigation for every enabled page");
+            QObject::connect(&switching, &QTimer::timeout, &window, [&, pages, switchIndex=0]() mutable {
                 if (window.GetRecords().GetRecord(id)["isTerminal"].toBool()) { switching.stop(); return; }
-                auto* workspaces = window.findChild<QComboBox*>("workspaceTabs");
-                if (tabs->currentIndex()+1 < tabs->count()) tabs->setCurrentIndex(tabs->currentIndex()+1);
-                else { workspaces->setCurrentIndex((workspaces->currentIndex()+1) % workspaces->count()); tabs->setCurrentIndex(0); }
+                (void)NavigateToModule(window,pages[switchIndex++ % pages.size()],true);
                 ++switchCount;
             });
             switching.start(20);
@@ -3961,28 +3630,28 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
         if (step["checkSceneConsistency"].toBool()) {
             const bool consistent = Wait([&] {
                 const auto descriptor = window.GetSession()->GetImageDescriptor();
-                const auto scenes = window.GetSession()->GetSceneViewStates();
+                const auto scenes = HostInternal::GetFrameScenes(*window.GetSession());
                 if (!descriptor || scenes.size() != 4 || scenes.front().sceneEpoch == 0
                     || !window.GetWorkflow().getRenderPending
                     || GetId(window.GetDiagnostics()["pendingUpdateFailures"]) != 0) return false;
                 return std::all_of(scenes.begin(), scenes.end(), [&](const auto& scene) {
-                    return scene.isAvailable && scene.presentation
-                        && scene.presentation->dataRevision == descriptor->dataRevision
-                        && scene.presentation->bindingRevision == descriptor->bindingRevision
+                    return scene.scene.isAvailable && scene.scene.presentation
+                        && scene.scene.presentation->dataRevision == descriptor->dataRevision
+                        && scene.scene.presentation->bindingRevision == descriptor->bindingRevision
                         && scene.sceneEpoch == scenes.front().sceneEpoch
                         // HostDriven 无 dirty 的视图保留最后实际绘制的 epoch；完成以 owner/render 队列为空为准。
                         && scene.renderedEpoch > 0 && scene.renderedEpoch <= scene.sceneEpoch
-                        && !window.GetWorkflow().getRenderPending(scene.id);
+                        && !window.GetWorkflow().getRenderPending(scene.scene.id);
                 });
             }, static_cast<int>(timeout));
             if (!consistent) {
                 QJsonArray scenes;
                 const auto descriptor = window.GetSession()->GetImageDescriptor();
-                for (const auto& scene : window.GetSession()->GetSceneViewStates())
-                    scenes.append(QJsonObject{{"id", QString::fromStdString(scene.id)}, {"isAvailable", scene.isAvailable},
+                for (const auto& scene : HostInternal::GetFrameScenes(*window.GetSession()))
+                    scenes.append(QJsonObject{{"id", QString::fromStdString(scene.scene.id)}, {"isAvailable", scene.scene.isAvailable},
                         {"sceneEpoch", QString::number(scene.sceneEpoch)}, {"renderedEpoch", QString::number(scene.renderedEpoch)},
-                        {"dataRevision", scene.presentation ? GetRefText(scene.presentation->dataRevision) : QString()},
-                        {"bindingRevision", QString::number(scene.presentation ? scene.presentation->bindingRevision : 0)}});
+                        {"dataRevision", scene.scene.presentation ? GetRefText(scene.scene.presentation->dataRevision) : QString()},
+                        {"bindingRevision", QString::number(scene.scene.presentation ? scene.scene.presentation->bindingRevision : 0)}});
                 std::cerr << GetJsonText(QJsonObject{{"scenes", scenes},
                     {"selectedInput", descriptor ? GetRefText(descriptor->dataRevision) : QString()},
                     {"selectedBindingRevision", QString::number(descriptor ? descriptor->bindingRevision : 0)},
@@ -3998,21 +3667,28 @@ void StartSequence(TestWindow& window, const QString& path, int& shutdownTimeout
                 for (const auto* viewId : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"}) {
                     const auto measured = rendered[viewId].toObject();
                     Check(measured["dataRevision"] == revision && measured["requestToRenderReturnMs"].toString().toLongLong() >= 0
-                        && measured["renderCallMs"].isDouble(), "first render measurements use the exact view and loaded revision");
+                        && measured["renderMeasurementScope"] == "frame"
+                        && measured["frameRenderCallMs"].isDouble(), "first render measurements use the exact view and loaded revision");
                 }
             }
         }
         if (step.contains("businessCapture")) SaveBusinessCapture(window,GetText(step,"businessCapture"),step,id);
         if (!checkpointPath.isEmpty()) {
             const auto timingsAfter = window.GetRecords().GetTimings();
-            const auto sceneAfter = window.GetSession()->GetSceneViewState({"primary-3d"});
+            const auto sceneAfter = HostInternal::GetFrameScene(*window.GetSession(), {"primary-3d"});
             const auto callCount = [&](const char* key) {
                 return timingsAfter[key].toObject()["count"].toInt()
                     - timingsBefore[key].toObject()["count"].toInt();
             };
-            // 区分owner推进、渲染请求、真实绘制与场景提交；均不是屏幕刷新率。
+            const auto viewRendersBefore = measurementsBefore["viewRenders"].toObject();
+            const auto viewRendersAfter = window.GetRecords().GetMeasurements()["viewRenders"].toObject();
+            const auto viewRenderCount = [&](const char* id) {
+                return viewRendersAfter[id].toInt() - viewRendersBefore[id].toInt();
+            };
+            // 区分owner推进、渲染请求（整帧墙钟）、真实视口绘制与场景提交；均不是屏幕刷新率。
             const QJsonObject convergence{{"ownerUpdateCalls", callCount("Host.Update")},
-                {"renderBatchCalls", callCount("Host.Render")}, {"primaryRenderCalls", callCount("Render.primary-3d")},
+                {"renderBatchCalls", callCount("Host.Render")}, {"frameRenderCalls", callCount("Render.frame")},
+                {"primaryRenderCalls", viewRenderCount("primary-3d")},
                 {"sceneEpochBefore", sceneBefore ? QJsonValue(QString::number(sceneBefore->sceneEpoch)) : QJsonValue()},
                 {"sceneEpochAfter", sceneAfter ? QJsonValue(QString::number(sceneAfter->sceneEpoch)) : QJsonValue()},
                 {"elapsedToStableCheckMs", QString::number(checkpointClock.elapsed())}};
@@ -4105,7 +3781,279 @@ std::uint64_t ClickPreparedAction(ModulePanel* panel,const QString& action,int t
         "actual command dispatch preserves the requested module and action");
     return id;
 }
-int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath, bool selfTest)
+#if defined(MANUAL_WALL)
+// 壁厚样本定位回归：现行工作台由原型页承载动作，直接派发同一页面动作入口；
+// 校验 LocateMinimum/SelectSample 真实移动三向切片游标，并保留历史浏览/激活契约。
+int RunWallWorkflow(TestWindow& window, const QString& directory)
+{
+    int result=0;
+    try {
+        Check(Wait([&]{return window.GetIsReady()||!window.GetFailure().isEmpty();}),"window initializes");
+        Check(window.GetIsReady(),window.GetFailure().toStdString().c_str());
+        Check(GetEnabled(window,"Wall") && GetEnabled(window,"Part") && GetEnabled(window,"Surface"),
+            "wall workflow regression runs against the compiled Wall/Part/Surface pages");
+        std::vector<float> data(32*32*32);
+        for(int z=0;z<32;++z)for(int y=0;y<32;++y)for(int x=0;x<32;++x) {
+            const auto distance=std::max({std::abs(x-15.5)-10,std::abs(y-15.5)-10,std::abs(z-15.5)-4});
+            data[x+32*(y+32*z)]=static_cast<float>(500*(1-std::tanh(distance/0.7)));
+        }
+        const auto path=directory+"/wall-slab.raw";
+        QFile file(path);Check(file.open(QIODevice::WriteOnly),"wall fixture opens");
+        Check(file.write(reinterpret_cast<const char*>(data.data()),static_cast<qint64>(data.size()*sizeof(float)))==static_cast<qint64>(data.size()*sizeof(float)),"wall fixture writes");file.close();
+        window.OpenRaw(path,{32,32,32},{1,1,1},{-31,-31,0},{},QStringLiteral("Float32"));
+        Check(Wait([&]{return window.GetIsDataEvidenceReady();},20000),"wall fixture loads and activates through the real Data.Load protocol");
+        GetComplete(window,Send(window,"Wall","Start"),"Rejected");
+        const auto parts=GetComplete(window,Send(window,"Part","Start",{{"threshold",500.},{"minPartVoxels","1"}}),"Succeeded");
+        GetComplete(window,Send(window,"Surface","GlobalAutomatic",{{"componentSelection","Largest"},{"initialIsoValue",500.},{"materialRange",QJsonArray{0.,1000.}},{"analysisRoi",""}}),"Succeeded");
+        const auto local=GetComplete(window,Send(window,"Wall","Start",{{"maxBoundaryError",0.5},{"directionCount",1}}),"Succeeded");
+        Check(local["result"].toObject()["validCount"].toString().toULongLong()>0
+            && local["result"].toObject()["algorithmVersion"]=="wall-thickness-cuda-gray-ray-field-4",
+            "local gray wall measurement accepts component-filtered sampling seeds");
+        GetComplete(window,Send(window,"Wall","KeepResult",{{"graphRevision",local["result"].toObject()["result"]}}),"Succeeded");
+        const auto surface=GetComplete(window,Send(window,"Surface","GlobalAutomatic",{{"componentSelection","All"},{"initialIsoValue",500.},{"materialRange",QJsonArray{0.,1000.}},{"analysisRoi",""}}),"Succeeded");
+        const auto savedLabels=window.GetWorkflow().getPartLabels;
+        const auto savedSurface=window.GetWorkflow().getMeasurementSurface;
+        window.GetWorkflow().getPartLabels=[]{return DataRevisionRef{};};
+        window.GetWorkflow().getMeasurementSurface=[]{return std::optional<MeasurementSurface>{};};
+        const auto record=GetComplete(window,Send(window,"Wall","Start",{{"maxDistance",24.},{"sampleSpacing",1.},{"maxBoundaryError",0.5},{"directionCount",1},
+            {"labels",parts["result"].toObject()["labelMap"]},{"mesh",surface["result"].toObject()["mesh"]},{"materialThreshold",500.}}),"Succeeded");
+        window.GetWorkflow().getPartLabels=savedLabels;
+        window.GetWorkflow().getMeasurementSurface=savedSurface;
+        Check(record["parameters"].toObject()["labels"]==parts["result"].toObject()["labelMap"]
+            && record["parameters"].toObject()["mesh"]==surface["result"].toObject()["mesh"],
+            "wall reuses explicitly selected published inputs without latest-operation workflow aliases");
+        const auto result=record["result"].toObject();
+        Check(result["isDisplayReady"].toBool() && result["coverage"].toDouble()>=0.5
+            && !result["minimum"].isNull() && std::abs(result["minimum"].toDouble()-8.)<=0.2,
+            "manual wall entry measures the known 8 mm slab and creates its 3D display");
+        const auto queried=GetComplete(window,Send(window,"Wall","Result"),"Observed")["result"].toObject();
+        Check(queried["result"]==result["result"] && queried["sampleCount"]==result["sampleCount"],"wall query retains exact published result identity");
+        // 定位契约：ThicknessSampleRequest 只移动样本白点，上位机必须把选中样本同步到三向切片游标。
+        const auto wallFeature=std::dynamic_pointer_cast<WallThicknessHostFeature>(window.GetTestFeature("wall-thickness"));
+        Check(wallFeature!=nullptr,"wall workflow borrows the attached public wall feature");
+        const auto wallState=wallFeature->GetState();
+        Check(GetRefText(wallState.result)==result["result"].toString(),"wall cursor regression uses the active measurement result");
+        const auto snapshot=wallFeature->GetResult(wallState.result);
+        bool minimumIndexValid=false;
+        const auto minimumIndex=result["minimumSampleIndex"].toString().toULongLong(&minimumIndexValid);
+        Check(minimumIndexValid && snapshot && snapshot->samples && minimumIndex<snapshot->samples->size(),"wall result exposes its minimum sample index");
+        const auto& minimum=(*snapshot->samples)[static_cast<std::size_t>(minimumIndex)];
+        Check(minimum.validity==ThicknessValidity::Valid
+            && std::isfinite(minimum.source[0]) && std::isfinite(minimum.source[1]) && std::isfinite(minimum.source[2]),
+            "minimum sample carries a valid finite model position");
+        const auto source=snapshot->archive.input.source;
+        const auto minimumWorld=window.GetWorkflow().getModelWorldPosition(source,minimum.source);
+        auto awayWorld=minimumWorld;awayWorld[0]+=25.;
+        const auto session=window.GetSession();
+        bool awayDone=false;
+        HostSessionSetRequest awayRequest;awayRequest.cursor=HostCursorParams{awayWorld,-1};
+        Check(session->SendRequest(std::move(awayRequest),[&](HostResult hostResult){awayDone=hostResult.isSucceeded;}).status==HostAdmissionStatus::Accepted
+            && Wait([&]{return awayDone;},2000),"cursor parks away from the minimum sample before locating");
+        const auto beforeLocate=session->GetRenderViewState({"primary-3d"})->cursorWorld;
+        Check(beforeLocate==awayWorld,"parked cursor equals the exactly requested world point");
+        const auto located=GetComplete(window,Send(window,"Wall","LocateMinimum"),"Succeeded");
+        const auto afterLocate=session->GetRenderViewState({"primary-3d"})->cursorWorld;
+        Check(located["result"].toObject()["cursorLocateSucceeded"].toBool() && afterLocate==minimumWorld,
+            "LocateMinimum moves the three-way slice cursor to the minimum sample world position");
+        Check(afterLocate!=beforeLocate,"locating the minimum sample changes the slice cursor");
+        std::optional<std::size_t> secondIndex;
+        for(std::size_t i=0;i<snapshot->samples->size();++i) {
+            const auto& candidate=(*snapshot->samples)[i];
+            if(i==static_cast<std::size_t>(minimumIndex) || candidate.validity!=ThicknessValidity::Valid)continue;
+            if(candidate.source==minimum.source)continue;
+            secondIndex=i;break;
+        }
+        Check(secondIndex.has_value(),"wall result exposes a second valid sample for selection regression");
+        const auto secondWorld=window.GetWorkflow().getModelWorldPosition(source,(*snapshot->samples)[*secondIndex].source);
+        const auto selected=GetComplete(window,Send(window,"Wall","SelectSample",{{"sampleIndex",QString::number(*secondIndex)}}),"Succeeded");
+        const auto afterSelect=session->GetRenderViewState({"primary-3d"})->cursorWorld;
+        Check(selected["result"].toObject()["cursorLocateSucceeded"].toBool() && afterSelect==secondWorld && afterSelect!=afterLocate,
+            "SelectSample moves the three-way slice cursor to the selected sample world position");
+        const auto inputBeforeHistory=window.GetSession()->GetImageDescriptor()->dataRevision;
+        const auto historical=local["result"].toObject()["result"].toString();
+        GetComplete(window,Send(window,"Wall","Result",{{"result",historical}}),"Observed");
+        auto* wall=window.GetModule("Wall");wall->Observe();
+        Check(wall->GetObservedState()["viewedResult"]==historical,"history detail binds the selected result");
+        GetComplete(window,Send(window,"Wall","ActivateViewed"),"Succeeded");
+        Check(window.GetSession()->GetImageDescriptor()->dataRevision==inputBeforeHistory,"activating a wall history result preserves the global image input");
+        GetComplete(window,Send(window,"Wall","SetEvaluation",{{"lower",7.},{"upper",9.},{"histogramRange",QJsonArray{0,24}}}),"Succeeded");
+        wall->Observe();Check(wall->GetObservedState()["viewedResult"]!=historical && wall->GetObservedState()["viewedIsActive"].toBool(),"successful history evaluation selects its new result revision");
+        for(const bool visible:{false,true})GetComplete(window,Send(window,"Wall","SetDisplay",{{"mode","Tolerance"},{"range",QJsonArray{0,24}},{"isVisible",visible}}),"Succeeded");
+        GetComplete(window,Send(window,"Wall","SelectSample",{{"sampleIndex","0"}}),"Succeeded");
+        wall->Observe();
+        Check(FindNode(wall->GetSceneTree(),"wall-result:"+wall->GetObservedState()["result"].toString())!=nullptr,
+            "wall scene contains the current visible result");
+        Check(!FindNode(wall->GetSceneTree(),"published-graph") && FindNode(wall->GetCatalogTree(),"published-graph"),
+            "wall scene objects exclude the independent published-result catalog");
+        window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();GrabWindow(window).save("wall-manual-ui.png");
+        // Stage-11.5 靶向回归：以下三项都按对象树的真实动作入口派发，覆盖
+        // “左树勾选/右键 → ObjectBrowser::SendObjectAction → TestWindow 分派”链路。
+        auto* objects=window.GetObjectBrowserForTest();
+        auto* objectsTree=window.findChild<QTreeWidget*>("workbenchObjects");
+        Check(objects && objectsTree,"object browser exposes the tree-action regression entry");
+        const auto findNodeIf=[&](const std::function<bool(const QJsonObject&)>& hit) -> QTreeWidgetItem* {
+            for(QTreeWidgetItemIterator it(objectsTree);*it;++it)
+                if(hit((*it)->data(0,Qt::UserRole).toJsonObject()))return *it;
+            return nullptr;
+        };
+        const auto lastRecord=[&](const QString& module,const QString& action) {
+            const auto records=window.GetRecords().GetRecords()["records"].toArray();
+            for(auto it=records.constEnd();it!=records.constBegin();){const auto value=(*--it).toObject();
+                if(value["module"]==module && value["action"]==action)return value;}
+            return QJsonObject{};
+        };
+
+        // ② 正式表面显隐：先进入表面页让投影包含正式表面，再切到壁厚页操作左树，
+        // 复现“非表面页勾选眼睛”的场景；勾选状态必须立即与后端显隐一致。
+        window.GetWorkflow().onNavigate("Surface","GlobalAutomatic",{});QCoreApplication::processEvents();
+        auto* surfacePanel=window.GetModule("Surface");
+        surfacePanel->Observe(false);surfacePanel->RefreshWorkflow();
+        GetComplete(window,Send(window,"Wall","Result"),"Observed");
+        auto* surfaceRow=findNodeIf([](const QJsonObject& node) {
+            return node["kind"]==QStringLiteral("surface") && node["isVisible"].isBool()
+                && !node["patches"].toObject()["Visibility"].toObject()["generation"].toString().isEmpty();
+        });
+        Check(surfaceRow!=nullptr,"formal surface row exists in the object tree");
+        const auto surfaceNode=surfaceRow->data(0,Qt::UserRole).toJsonObject();
+        const auto surfaceId=surfaceNode["id"].toString();
+        const auto surfaceGeneration=surfaceNode["patches"].toObject()["Visibility"].toObject()["generation"].toString();
+        Check(surfaceRow->checkState(0)==Qt::Checked,"formal surface row starts checked");
+        window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();
+        Check(window.ActivePanel()==window.GetModule("Wall"),"surface eye regression runs outside the surface page");
+        const auto surfaceVisible=[&](bool expected) {
+            surfacePanel->Observe(false);
+            for(const auto& value:surfacePanel->GetObservedState()["surfaceResults"].toArray()) {
+                const auto result=value.toObject();
+                if(result["generation"].toString()==surfaceGeneration)return result["isVisible"].toBool()==expected;
+            }
+            return false;
+        };
+        surfaceRow->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==surfaceId; });
+            return row && row->checkState(0)==Qt::Unchecked && surfaceVisible(false);
+        },8000),"hiding a formal surface clears the tree checkbox immediately without leaving the page");
+        auto* surfaceRowShown=findNodeIf([&](const QJsonObject& node) { return node["id"]==surfaceId; });
+        Check(surfaceRowShown!=nullptr,"surface row stays current after the hide refresh");
+        surfaceRowShown->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==surfaceId; });
+            return row && row->checkState(0)==Qt::Checked && surfaceVisible(true);
+        },8000),"showing a formal surface restores the tree checkbox immediately without leaving the page");
+
+        // ③ 零件整批显隐：目录状态修订会以 edit-catalog 结果集写入数据图，但它复用现有
+        // 标签图、不是新的分割结果；左树历史归档只能显示真实分割结果，计数稳定不变。
+        window.GetWorkflow().onNavigate("Part","Catalog",{});QCoreApplication::processEvents();
+        auto* partPanel=window.GetModule("Part");
+        partPanel->Observe(false);partPanel->RefreshWorkflow();
+        GetComplete(window,Send(window,"Part","Catalog"),"Observed");
+        auto* batchRow=findNodeIf([](const QJsonObject& node) {
+            return node["kind"]==QStringLiteral("part-batch")
+                && node["actions"].toArray().contains(QStringLiteral("SetBatchVisible"));
+        });
+        Check(batchRow!=nullptr,"part batch row exposes batch visibility");
+        const auto batchNode=batchRow->data(0,Qt::UserRole).toJsonObject();
+        const auto batchId=batchNode["id"].toString();
+        const auto historyTitle=[&] {
+            auto* history=findNodeIf([](const QJsonObject& node) { return node["kind"]==QStringLiteral("part-history"); });
+            return history?history->text(0):QString();
+        };
+        Check(historyTitle().endsWith(QStringLiteral("· 1")),"part history starts with one segmentation result");
+        batchRow->setCheckState(0,Qt::Unchecked);
+        const auto batchRecord=Wait([&] {
+            const auto record=lastRecord(QStringLiteral("Part"),QStringLiteral("SetBatchVisible"));
+            return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded");
+        },8000);
+        Check(batchRecord,"batch eye visibility reaches a succeeded terminal");
+        const auto batch=lastRecord(QStringLiteral("Part"),QStringLiteral("SetBatchVisible"));
+        Check(batch["result"].toObject()["changed"].toInt()>0,"batch eye actually changes member visibility");
+        const auto batchMembersHidden=[&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+            if(!row || row->checkState(0)!=Qt::Unchecked)return false;
+            for(const auto& value:row->data(0,Qt::UserRole).toJsonObject()["children"].toArray()) {
+                const auto member=value.toObject();
+                if(member["partVisible"].isBool() && member["partVisible"].toBool())return false;
+            }
+            return true;
+        };
+        Check(Wait(batchMembersHidden,8000),"batch eye leaves its row unchecked and hides only member presentation");
+        const auto editCatalogPresent=[&] {
+            for(const auto& value:window.GetWorkflow().getPublishedGraph()["nodes"].toArray()) {
+                const auto node=value.toObject();
+                if(node["type"]==QStringLiteral("org.mvvcvtk.part-segmentation.result-set")
+                    && node["producer"]==QStringLiteral("part-segmentation")
+                    && node["operation"]==QStringLiteral("edit-catalog"))return true;
+            }
+            return false;
+        };
+        Check(Wait([&] { return editCatalogPresent(); },8000),
+            "catalog revision is committed to the data graph by the visibility toggle");
+        GetComplete(window,Send(window,"Part","Catalog"),"Observed");
+        Check(Wait([&] { return historyTitle().endsWith(QStringLiteral("· 1")); },8000),
+            "pure visibility toggle adds no segmentation history entry");
+        GetComplete(window,Send(window,"Part","Start",{{"threshold",500.},{"minPartVoxels","2"}}),"Succeeded");
+        partPanel->Observe(false);partPanel->RefreshWorkflow();
+        GetComplete(window,Send(window,"Part","Catalog"),"Observed");
+        Check(Wait([&] { return historyTitle().endsWith(QStringLiteral("· 2")); },8000),
+            "a real re-segmentation still adds its new history entry");
+
+        // ① 壁厚结果右键清除：必须真正提交 Wall.Clear，并立即把壁厚节点撤出对象树。
+        window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();
+        wall->Observe(false);wall->RefreshWorkflow();
+        GetComplete(window,Send(window,"Wall","Result"),"Observed");
+        const auto activeWall="published:"+wall->GetObservedState()["activeResult"].toString();
+        Check(Wait([&] {
+            return findNodeIf([&](const QJsonObject& node) { return node["id"]==activeWall; })!=nullptr;
+        },8000),"active wall result row exists before the tree clear");
+        auto* wallRow=findNodeIf([&](const QJsonObject& node) { return node["id"]==activeWall; });
+        const auto wallSource=wallRow->data(0,Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        const auto reportOptions=[&] {
+            QStringList entries;
+            for(auto* combo:window.findChildren<QComboBox*>(QStringLiteral("right-show-results")))
+                for(int index=0;index<combo->count();++index)entries.append(combo->itemText(index));
+            return entries;
+        };
+        window.ShowPage(QStringLiteral("results"));QCoreApplication::processEvents();
+        const auto reportBefore=reportOptions();
+        window.ShowPage(QStringLiteral("wall"));QCoreApplication::processEvents();
+        QTimer answerClear;
+        bool clearAsked=false;
+        QObject::connect(&answerClear,&QTimer::timeout,&answerClear,[&] {
+            if(auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                clearAsked=true;
+                if(auto* yes=box->button(QMessageBox::Yes))yes->click();
+            }
+        });
+        answerClear.start(20);
+        objects->onAction(QStringLiteral("Wall"),QStringLiteral("Clear"),
+            QJsonObject{{"$sourceDatasetId",wallSource},{"$objectId",activeWall}});
+        answerClear.stop();
+        Check(clearAsked,"wall result tree clear asks for confirmation");
+        Check(Wait([&] {
+            const auto record=lastRecord(QStringLiteral("Wall"),QStringLiteral("Clear"));
+            return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded");
+        },8000),"wall result tree clear reaches a succeeded backend action");
+        Check(Wait([&] {
+            return findNodeIf([&](const QJsonObject& node) { return node["id"]==activeWall; })==nullptr;
+        },8000),"wall result row leaves the object tree immediately after the tree clear");
+        // 报告页“查看结果”下拉只列真实测量记录：清除是管理动作，历史测量条目保留，
+        // 当前业务结果与对象树节点消失。把两组条目写入回执供操作手册核对。
+        window.ShowPage(QStringLiteral("results"));QCoreApplication::processEvents();
+        const auto reportAfter=reportOptions();
+        window.ShowPage(QStringLiteral("wall"));QCoreApplication::processEvents();
+        std::cout<<"REPORT_VIEW_RESULTS before="<<reportBefore.join('|').toStdString()
+                 <<" after="<<reportAfter.join('|').toStdString()<<std::endl;
+        wall->Observe();Check(wall->GetObservedState()["activeResult"].toString().isEmpty() && !wall->GetObservedState()["viewedIsActive"].toBool(),
+            "wall clear removes activation while retained historical results remain readable");
+    } catch(const std::exception& error) {
+        std::cerr<<"FAIL: "<<error.what()<<std::endl;
+        GrabWindow(window).save("wall-workflow-failure.png");
+        result=1;
+    }
+    return result;
+}
+#endif
+int StartTestCase(TestWindow& window, const QString& path, const QString& recordPath)
 {
     int result = 0,shutdownTimeoutMs=30000;
     try {
@@ -4113,7 +4061,7 @@ int StartTestCase(TestWindow& window, const QString& path, const QString& record
         Check(window.GetIsReady(), window.GetFailure().toStdString().c_str());
         Check(window.findChild<QLabel*>("businessMeasurements") != nullptr, "manual business measurements panel exists");
         Check(window.GetRecords().GetMeasurements()["memory"].toObject()["available"].toBool(), "OS process resource measurement is available");
-        if (selfTest) StartSelfTest(window); else StartSequence(window, path,shutdownTimeoutMs);
+        StartSequence(window, path,shutdownTimeoutMs);
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << std::endl; GrabWindow(window).save("scene-ui-failure.png"); result = 1; }
     const auto businessDiagnostics = window.GetDiagnostics();
     QElapsedTimer stopClock; stopClock.start(); int stopAttempts = 0;
@@ -4149,22 +4097,28 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
             Check(file.open(QIODevice::WriteOnly|QIODevice::NewOnly)
                 &&file.write(reinterpret_cast<const char*>(values.data()),sizeof(values))==qint64(sizeof(values)),"capture guard writes its independent 4 cubed fixture");
             file.close();
-            GetComplete(window,Send(window,"Data","Load",{{"filePath",path},{"dimensions",QJsonArray{4,4,4}},
+            // Load 动作处理函数要求 valueType；该字段不在 SetParameterPatch 的表单模式里，
+            // 与手动测试台 OpenRaw 相同，先在面板上应用其余参数，再直接带上 valueType 发送。
+            auto* panel=window.GetModule("Data");
+            panel->SetParameterPatch("Load",{{"filePath",path},{"dimensions",QJsonArray{4,4,4}},
                 {"spacingLPS",QJsonArray{1.,1.,1.}},{"originLPS",QJsonArray{0.,0.,0.}},
                 {"directionLPS",QJsonArray{1.,0.,0.,0.,1.,0.,0.,0.,1.}},
-                {"datasetId",second?"capture-b":"capture-a"},{"sourceDigest",""},{"evidenceKind","synthetic-capture-guard"}}),"Succeeded",timeoutMs);
+                {"datasetId",second?"capture-b":"capture-a"},{"sourceDigest",""},{"evidenceKind","synthetic-capture-guard"}});
+            auto loadParams=panel->GetParameters();
+            loadParams["valueType"]="Float32";
+            GetComplete(window,panel->SendAction("Load",loadParams),"Succeeded",timeoutMs);
             return window.GetSession()->GetImageDescriptor()->dataRevision;
         };
         const auto first=load(false),second=load(true);
-        const auto original=window.GetSession()->GetStateSnapshot()->scenes.front();
-        auto changedScene=original;changedScene.camera->position[0]+=.5;
-        Check(changedScene.presentationRevision==original.presentationRevision&&GetCaptureScene(changedScene)!=GetCaptureScene(original),
+        const auto original=HostInternal::GetSessionSnapshot(*window.GetSession())->scenes.front();
+        auto changedScene=original;changedScene.scene.camera->position[0]+=.5;
+        Check(changedScene.scene.presentationRevision==original.scene.presentationRevision&&GetCaptureScene(changedScene)!=GetCaptureScene(original),
             "camera-only changes invalidate a capture even with unchanged presentation revision");
         changedScene=original;++changedScene.renderedEpoch;
         Check(GetCaptureScene(changedScene)!=GetCaptureScene(original),"draw epoch changes invalidate a capture group");
-        changedScene=original;changedScene.inputs.push_back({"capture-guard",first});
+        changedScene=original;changedScene.scene.inputs.push_back({"capture-guard",first});
         Check(GetCaptureScene(changedScene)!=GetCaptureScene(original),"exact scene input changes invalidate a capture group");
-        changedScene=original;changedScene.displays.push_back({original.id,"capture-guard","overlay",first,{"capture-guard",1,1}});
+        changedScene=original;changedScene.scene.displays.push_back({original.scene.id,"capture-guard","overlay",first,{"capture-guard",1,1}});
         Check(GetCaptureScene(changedScene)!=GetCaptureScene(original),"feature overlay changes invalidate a capture with unchanged presentation revision");
         const auto select=[&](DataRevisionRef revision) {
             GetComplete(window,Send(window,"Data","Select",{{"revision",GetRefText(revision)},{"expectedBindingRevision","current"}}),"Succeeded",timeoutMs);
@@ -4202,15 +4156,20 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
             Check(rejected&&LoadJson(QDir(folder).filePath("capture.json"))==capture,"capture refuses to overwrite an existing completed group");
         }
         // 纯状态 Feature 通过真正的公开快照投影，不提交输入、场景或绘制变化。
-        class CaptureStateFeature final : public HostFeature {
+        class CaptureStateFeature final : public HostFeature, public FeatureInternal::OperationStateProvider {
         public:
-            FeatureOperationState state{{"capture-state-guard",0,1},1,FeatureRunStatus::Succeeded,{}, {},1.};
+            HostInternal::FeatureOperationState state{{"capture-state-guard",0,1},1,HostInternal::FeatureRunStatus::Succeeded,{}, {},1.};
             std::string_view GetFeatureId() const noexcept override {return "capture-state-guard";}
-            std::vector<FeatureOperationState> GetOperationStates() const override {return {state};}
+            std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override {return {state};}
             bool AttachHost(const HostFeatureContext& context) override {
-                state.operation.attachmentId=context.host->GetAttachmentId();return true;
+                state.operation.attachmentId=context.host->GetAttachmentId();
+                return FeatureInternal::RegisterOperationStateProvider(this,state.operation.attachmentId,this);
             }
-            bool DetachHost() override {return true;}
+            bool DetachHost() override {
+                FeatureInternal::UnregisterOperationStateProvider(this,state.operation.attachmentId);
+                state.operation.attachmentId=0;
+                return true;
+            }
             bool OnHostTick() override {return false;}
         };
         const auto feature=std::make_shared<CaptureStateFeature>();
@@ -4237,7 +4196,7 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
                 changed=true;
                 if(kind=="identity")++feature->state.operation.requestId;
                 else if(kind=="revision")++feature->state.stateRevision;
-                else feature->state.status=FeatureRunStatus::Ready;
+                else feature->state.status=HostInternal::FeatureRunStatus::Ready;
                 const auto after=GetBusinessCaptureState(window);
                 Check(after&&after->value("scenes")==before["scenes"]
                     &&after->value("graphCommitId")==before["graphCommitId"]
@@ -4310,5 +4269,1971 @@ int StartCaptureConsistencyTest(TestWindow& window,const QString& output,const Q
         }
     }catch(const std::exception& error){std::cerr<<error.what()<<std::endl;result=1;}
     return result;
+}
+
+namespace {
+QFileDialog* FindVisibleFileDialog()
+{
+    for(auto* widget:QApplication::topLevelWidgets())
+        if(auto* dialog=qobject_cast<QFileDialog*>(widget))
+            if(dialog->isVisible())return dialog;
+    return nullptr;
+}
+}
+
+int CheckVolumeModePixels(TestWindow& window)
+{
+    constexpr int timeoutMs = 20000;
+    int result = 0;
+    try {
+        auto* view = window.findChild<QVTKOpenGLNativeWidget*>("primary3D");
+        Check(view && Wait([&] { return window.GetIsReady() && view->isValid(); }, timeoutMs),
+            "the Qt primary 3D viewport is ready");
+        const auto capture = [view] { return view->grabFramebuffer().convertToFormat(QImage::Format_RGB32); };
+        const auto empty = capture();
+        Check(!empty.isNull(), "the empty primary viewport provides a framebuffer");
+
+        QTemporaryDir dir;
+        Check(dir.isValid(), "volume pixel fixture directory exists");
+        const auto raw = dir.filePath("volume-gradient-domain.raw");
+        constexpr int side = 64;
+        std::vector<std::uint16_t> values(side * side * side);
+        // The DC offset is much larger than each intensity change across this smooth edge.
+        // A gradient threshold derived from the absolute intensity domain erases the sphere.
+        for (int z = 0; z < side; ++z) {
+            for (int y = 0; y < side; ++y) {
+                for (int x = 0; x < side; ++x) {
+                    const double r = std::hypot(x - 31.5, y - 31.5, z - 31.5);
+                    const double material = std::clamp((21.0 - r) / 10.0, 0.0, 1.0);
+                    values[x + side * (y + side * z)] = static_cast<std::uint16_t>(12000 + 34000 * material);
+                }
+            }
+        }
+        QFile file(raw);
+        const auto bytes = static_cast<qint64>(values.size() * sizeof(values.front()));
+        Check(file.open(QIODevice::WriteOnly) && file.write(reinterpret_cast<const char*>(values.data()), bytes) == bytes,
+            "the smooth UInt16 sphere is written");
+        file.close();
+        window.OpenRaw(raw, QJsonArray{side, side, side}, QJsonArray{1, 1, 1}, {}, {}, "UInt16");
+        Check(Wait([&] { return window.GetIsDataEvidenceReady(); }, timeoutMs), "the sphere is loaded and presented");
+        window.ShowPage("display");
+        auto* page = window.GetPageWidgetForTest("display");
+        auto* iso = page ? page->findChild<QAbstractButton*>("display-mode-IsoSurface") : nullptr;
+        auto* volume = page ? page->findChild<QAbstractButton*>("display-mode-Volume") : nullptr;
+        Check(iso && volume && iso->isVisible() && volume->isVisible() && iso->isChecked(),
+            "the visible display page starts with isosurface selected");
+
+        const auto visiblePixels = [&](const QString& mode) {
+            const auto frame = capture();
+            Check(frame.size() == empty.size(), "the compared primary framebuffers have equal dimensions");
+            const auto region = frame.rect().adjusted(frame.width() / 8, frame.height() / 8,
+                -frame.width() / 8, -frame.height() / 8);
+            int changed = 0;
+            for (int y = region.top(); y <= region.bottom(); ++y) {
+                for (int x = region.left(); x <= region.right(); ++x) {
+                    const auto actual = frame.pixel(x, y);
+                    const auto before = empty.pixel(x, y);
+                    const int delta = std::max({std::abs(qRed(actual) - qRed(before)),
+                        std::abs(qGreen(actual) - qGreen(before)), std::abs(qBlue(actual) - qBlue(before))});
+                    changed += delta > 12;
+                }
+            }
+            std::cout << "VOLUME_MODE_PIXELS mode=" << mode.toStdString()
+                      << " changed=" << changed << " sampled=" << region.width() * region.height() << std::endl;
+            return changed > region.width() * region.height() / 500;
+        };
+        Check(visiblePixels("isosurface"), "isosurface draws object pixels before the mode switch");
+        const auto selectMode = [&](QAbstractButton* button, bool isVolume) {
+            const auto before = window.GetRecords().GetRecords()["records"].toArray().size();
+            button->click();
+            Check(Wait([&] {
+                const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
+                const auto records = window.GetRecords().GetRecords()["records"].toArray();
+                if (!state || !button->isChecked()) return false;
+                const bool appliedVolume = state->viewMode == HostRenderMode::Volume
+                    || state->viewMode == HostRenderMode::CompositeVolume;
+                if (appliedVolume != isVolume || window.GetWorkflow().getViewRenderPending("primary-3d")) return false;
+                for (int index = before; index < records.size(); ++index) {
+                    const auto record = records[index].toObject();
+                    if (record["module"] == "View" && record["action"] == "Set" && record["status"] == "Succeeded")
+                        return true;
+                }
+                return false;
+            }, timeoutMs), "the display button commits a View.Set and its frame settles");
+        };
+        selectMode(volume, true);
+        Check(visiblePixels("volume"), "automatic volume mode draws object pixels after the real UI click");
+
+        const QJsonArray customGradient{QJsonArray{0., .5}, QJsonArray{1000., 1.}};
+        auto* panel = window.GetModule("View");
+        const auto id = panel->SendAction("Set", {{"viewId", "primary-3d"}, {"gradientOpacity", customGradient}});
+        GetComplete(window, id, "Succeeded", timeoutMs);
+        selectMode(iso, false);
+        selectMode(volume, true);
+        auto* renderer = window.GetSession()->GetPrimaryEndpoint()->renderer;
+        auto* shownVolume = vtkVolume::SafeDownCast(renderer->GetVolumes()->GetItemAsObject(0));
+        Check(shownVolume && shownVolume->GetProperty()->HasGradientOpacity(),
+            "a deliberately submitted gradient is still active after a mode round trip");
+        auto* gradient = shownVolume->GetProperty()->GetGradientOpacity();
+        Check(gradient->GetSize() == 2 && gradient->GetRange()[0] == 0. && gradient->GetRange()[1] == 1000.
+                && gradient->GetValue(0.) == .5,
+            "mode switches preserve the explicit gradient nodes");
+    } catch (const std::exception& error) {
+        std::cerr << "VOLUME_MODE_PIXELS " << error.what() << std::endl;
+        result = 1;
+    }
+    window.close();
+    const bool stopped = Wait([&] { return window.IsShutdownSettled(); }, timeoutMs);
+    if (!stopped || window.GetShutdownExitCode() != 0) result = 1;
+    std::cout << "VOLUME_MODE_PIXELS_SHUTDOWN code=" << result << std::endl;
+    return result;
+}
+
+#if defined(MANUAL_PART)
+namespace {
+std::atomic<int> partJsonWarnings{0};
+std::atomic<QtMessageHandler> previousPartMessageHandler{nullptr};
+
+void CountPartJsonWarnings(QtMsgType type, const QMessageLogContext& context, const QString& message)
+{
+    if (message.contains("QJson: Document too large")) ++partJsonWarnings;
+    if (const auto handler = previousPartMessageHandler.load()) handler(type, context, message);
+    else std::cerr << qFormatLogMessage(type, context, message).toLocal8Bit().constData() << std::endl;
+}
+
+void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
+{
+    constexpr int refreshLimitMs = 3000;
+    const bool real = !pedalRaw.isEmpty();
+    const int expected = real ? 10061 : 10500;
+    QTemporaryDir fixture;
+    if (real) {
+        window.OpenRaw(pedalRaw, {900, 314, 967}, {0.116, 0.116, 0.116}, {}, {}, "UInt16");
+    } else {
+        Check(fixture.isValid(), "large Part fixture directory exists");
+        // 25 × 21 × 20 isolated components. The last has a second voxel so volume ranking is observable.
+        constexpr int nx = 100, ny = 84, nz = 80;
+        std::vector<float> voxels(nx * ny * nz);
+        for (int z = 1; z < nz; z += 4)
+            for (int y = 1; y < ny; y += 4)
+                for (int x = 1; x < nx; x += 4)
+                    voxels[x + nx * (y + ny * z)] = 100.0f;
+        voxels[98 + nx * (81 + ny * 77)] = 100.0f;
+        QFile raw(fixture.filePath("large-part-catalog.raw"));
+        const auto bytes = static_cast<qint64>(voxels.size() * sizeof(voxels.front()));
+        Check(raw.open(QIODevice::WriteOnly) && raw.write(reinterpret_cast<const char*>(voxels.data()), bytes) == bytes,
+            "large Part fixture is written");
+        raw.close();
+        window.OpenRaw(raw.fileName(), {nx, ny, nz}, {1, 1, 1}, {}, {}, "Float32");
+    }
+    const int operationTimeout = real ? 600000 : 20000;
+    Check(Wait([&] { return window.GetIsDataEvidenceReady() || window.GetIsDataEvidenceFailed(); }, operationTimeout)
+        && window.GetIsDataEvidenceReady(), "large Part input is ready");
+    window.ShowPage("part");
+    auto* panel = window.GetModule("Part");
+    auto* page = window.GetPageWidgetForTest("part");
+    auto* tree = window.findChild<QTreeWidget*>("workbenchObjects");
+    auto* browser = tree ? dynamic_cast<ObjectBrowser*>(tree->parentWidget()) : nullptr;
+    Check(panel && page && browser && browser->onSearchChanged, "large Part workbench hooks exist");
+    auto* combo = page->findChild<QComboBox*>("part-target");
+    auto* edit = page->findChild<QAbstractButton*>("part-tabs-edit");
+    auto* segment = page->findChild<QAbstractButton*>("part-tabs-segment");
+    Check(tree && combo && edit && segment && segment->isChecked(), "large Part starts on the segment tab");
+
+    const QStringList listIds{"part-merge-parts", "part-protected-parts", "part-overwrite-parts"};
+    const auto countChoices = [&] {
+        int count = 0;
+        for (const auto& id : listIds) count += page->findChild<QWidget*>(id)->findChildren<QCheckBox*>().size();
+        return count;
+    };
+    const auto assertTree = [&](int emitted, int remaining) {
+        auto* all = FindNode(tree, "parts-all");
+        const auto title = QString("全部零件 · %1").arg(expected);
+        Check(all && all->text(0) == title, "left tree keeps the full catalog total");
+        auto* batch = all->child(0);
+        const auto node = batch ? batch->data(0, Qt::UserRole).toJsonObject() : QJsonObject{};
+        Check(batch && node["childCount"].toInt() == expected && batch->childCount() == emitted
+            && node["status"].toString() == QString("%1 件").arg(expected)
+            && batch->text(0).endsWith(QString("· %1 件").arg(expected))
+            && batch->text(1) == QString("%1 件").arg(expected), "batch totals are independent of its bounded rows");
+        auto* more = FindNode(tree, "parts-show-more");
+        Check(more && more->text(0) == QString("显示更多（+100） · 其余 %1 个").arg(remaining),
+            "ShowMoreParts counts remaining catalog parts");
+        int rows = 0;
+        for (QTreeWidgetItemIterator it(tree); *it; ++it) ++rows;
+        Check(rows < emitted + 40, "left tree has a bounded number of items");
+    };
+
+    partJsonWarnings = 0;
+    previousPartMessageHandler = qInstallMessageHandler(CountPartJsonWarnings);
+    const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previousPartMessageHandler.load()); });
+    QElapsedTimer timer;
+    qint64 segmentMs;
+    {
+        // The engine publishes normally. Defer observation so the timed sample includes the first UI projection.
+        const auto observe = panel->onObserve;
+        const auto restoreObserve = qScopeGuard([&] { panel->onObserve = observe; });
+        panel->onObserve = {};
+        timer.start();
+        const auto result = GetComplete(window, panel->SendAction("Start",
+            {{"threshold", real ? 14647.0 : 50.0}, {"minPartVoxels", "1"}}), {}, operationTimeout);
+        Check(result["status"] == "Succeeded" || result["status"] == "SucceededWithDisplayFailure",
+            "large Part segmentation published a catalog");
+        std::cout << "PART_CATALOG start_ms=" << timer.elapsed() << std::endl;
+        panel->onObserve = observe;
+        timer.restart();
+        panel->Observe();
+        page->Refresh();
+        browser->onSearchChanged();
+        segmentMs = timer.elapsed();
+    }
+    const auto parts = panel->GetObservedState()["parts"].toArray();
+    Check(parts.size() == expected && combo->count() == 1 && countChoices() == 0,
+        "segment refresh sees every part and creates no hidden edit choices");
+    assertTree(100, expected - 100);
+    for (auto* projected : {panel->GetCatalogTree(), panel->GetSceneTree()}) {
+        int rows = 0;
+        for (QTreeWidgetItemIterator it(projected); *it; ++it) ++rows;
+        Check(rows < 140, "Part catalog and scene trees are both bounded");
+    }
+    const auto binding = parts.last().toObject()["binding"].toObject();
+    auto oldKey = binding;
+    oldKey.remove("resultRevision");
+    Check(GetPartStableKey(binding) == QString::fromUtf8(QJsonDocument(oldKey).toJson(QJsonDocument::Compact)),
+        "formatted batch key preserves compact Qt JSON byte order");
+
+    timer.restart();
+    edit->click();
+    Check(Wait([&] { return combo->count() > 1; }, refreshLimitMs), "edit tab lazily fills its choices");
+    const auto editMs = timer.elapsed();
+    Check(combo->count() == 201 && countChoices() == 600, "edit exposes only 200 choices per field");
+    for (const auto& id : listIds + QStringList{"part-target"}) {
+        const auto* hint = page->findChild<QLabel*>(id + "-limit");
+        Check(hint && hint->text().contains(QString::number(expected)), "edit choices disclose the full count");
+    }
+    if (!real) {
+        const auto largest = std::max_element(parts.begin(), parts.end(), [](const auto& a, const auto& b) {
+            return a.toObject()["volumeMM3"].toDouble() < b.toObject()["volumeMM3"].toDouble();
+        });
+        Check(combo->itemData(1).toJsonObject() == (*largest).toObject()["binding"].toObject(),
+            "larger synthetic part is offered first");
+    }
+    for (const auto& id : listIds) page->findChild<QWidget*>(id)->findChild<QCheckBox*>()->setChecked(true);
+    segment->click();
+    const QPointer<QCheckBox> firstChoice = page->findChild<QWidget*>(listIds.first())->findChild<QCheckBox*>();
+    Check(firstChoice, "return to segmentation preserves the edit draft");
+
+    timer.restart();
+    ClickNode(tree, FindNode(tree, "parts-show-more"));
+    Check(Wait([&] {
+        auto* all = FindNode(tree, "parts-all");
+        return all && all->child(0) && all->child(0)->childCount() == 200;
+    }, refreshLimitMs), "clicking ShowMoreParts projects 100 more rows");
+    const auto moreMs = timer.elapsed();
+    assertTree(200, expected - 200);
+    if (!real) {
+        const auto outside = parts.at(expected - 2).toObject();
+        const auto outsideBinding = outside["binding"].toObject();
+        const auto outsideId = "part:" + QString::fromUtf8(QJsonDocument(outsideBinding).toJson(QJsonDocument::Compact));
+        Check(!FindNode(tree, outsideId), "off-page part is absent before searching");
+        browser->SetSearchText(outside["name"].toString().isEmpty()
+            ? "零件 " + outside["labelId"].toString() : outside["name"].toString());
+        auto* found = FindNode(tree, outsideId);
+        Check(found && !found->isHidden(), "catalog search reaches a part outside the loaded page");
+        ClickNode(tree, found);
+        browser->SetSearchText({});
+        Check(FindNode(tree, outsideId) && FindNode(tree, outsideId)->isSelected(),
+            "clearing search retains an explicitly selected off-page part");
+        const auto hiddenBinding = parts.at(expected - 3).toObject()["binding"].toObject();
+        const auto hiddenId = "part:" + QString::fromUtf8(QJsonDocument(hiddenBinding).toJson(QJsonDocument::Compact));
+        Check(!FindNode(tree, hiddenId), "part to hide is outside the rendered batch");
+        GetComplete(window, panel->SendAction("SetPartVisible",
+            {{"target", hiddenBinding}, {"expectedCatalogRevision", "current"}, {"isVisible", false}}),
+            "Succeeded", operationTimeout);
+        GetComplete(window, panel->SendAction("Highlight", {{"target", outsideBinding}}), "Succeeded", operationTimeout);
+        panel->Observe();
+        page->Refresh();
+        browser->onSearchChanged();
+        auto* batch = FindNode(tree, "parts-all")->child(0);
+        Check(batch->checkState(0) == Qt::PartiallyChecked && batch->childCount() == 201 && !FindNode(tree, hiddenId)
+            && batch->toolTip(0).contains(QString("总体积：%1.00 mm³").arg(expected + 1))
+            && batch->toolTip(0).contains(QString("可见：%1 / %2").arg(expected - 1).arg(expected)),
+            "batch tri-state and volume include omitted parts while a highlighted part remains projected");
+        Check(firstChoice && firstChoice == page->findChild<QWidget*>(listIds.first())->findChild<QCheckBox*>(),
+            "refresh on the segment tab leaves edit controls untouched");
+        edit->click();
+        Check(Wait([&] { return combo->currentData().toJsonObject() == outsideBinding; }, refreshLimitMs),
+            "edit offers a selected part outside the volume limit");
+        for (const auto& id : listIds) {
+            const auto choices = page->findChild<QWidget*>(id)->findChildren<QCheckBox*>();
+            Check(choices.size() == 200 && std::count_if(choices.begin(), choices.end(),
+                [](QCheckBox* check) { return check->isChecked(); }) == 1,
+                "refresh preserves checked choices while including the highlighted part");
+        }
+        segment->click();
+    }
+    std::cout << "PART_CATALOG parts=" << expected << " segment_ms=" << segmentMs << " edit_ms=" << editMs
+        << " show_more_ms=" << moreMs << " checkboxes=" << countChoices() << " combo_items=" << combo->count()
+        << " json_warnings=" << partJsonWarnings.load() << std::endl;
+    Check(segmentMs <= refreshLimitMs && editMs <= refreshLimitMs && moreMs <= refreshLimitMs,
+        "large Part UI stays within the Release regression limit");
+    Check(partJsonWarnings == 0, "large Part refresh emits no QJson size warnings");
+}
+}
+#endif
+
+int CheckPartOpacityIntent(TestWindow& window, const QString& pedalRaw)
+{
+    constexpr int timeoutMs = 20000;
+    constexpr double originalOpacity = 0.625;
+    constexpr double explicitOpacity = 0.375;
+    const auto checkOpacity = [&] {
+        auto* part = window.GetModule("Part");
+        auto* view = window.GetModule("View");
+        Check(part && view, "part and view modules are available");
+
+        QTemporaryDir fixture;
+        Check(fixture.isValid(), "part opacity fixture directory exists");
+        constexpr int side = 32;
+        std::vector<float> voxels(side * side * side);
+        for (int z = 8; z < 24; ++z)
+            for (int y = 8; y < 24; ++y)
+                for (int x = 8; x < 24; ++x)
+                    voxels[x + side * (y + side * z)] = 100.0f;
+        QFile raw(fixture.filePath("part-opacity.raw"));
+        const auto bytes = static_cast<qint64>(voxels.size() * sizeof(voxels.front()));
+        Check(raw.open(QIODevice::WriteOnly) && raw.write(reinterpret_cast<const char*>(voxels.data()), bytes) == bytes,
+            "part opacity fixture is written");
+        raw.close();
+        window.OpenRaw(raw.fileName(), QJsonArray{side, side, side}, QJsonArray{1, 1, 1}, {}, {}, "Float32");
+        Check(Wait([&] { return window.GetIsDataEvidenceReady(); }, timeoutMs), "part opacity source is loaded");
+
+        auto& workflow = window.GetWorkflow();
+        const auto opacityIs = [&](double expected) {
+            const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
+            return state && state->material.opacity == expected;
+        };
+        const auto previewIsReady = [&] {
+            part->Observe(false);
+            const auto state = part->GetObservedState();
+            return state["hasCurrentParts"].toBool() && state["isOverlayVisible"].toBool()
+                && state["isDisplayReady"].toBool() && state["sourcePreviewReady"].toBool();
+        };
+        const auto setVisibility = [&](bool visible) {
+            GetComplete(window, part->SendAction("Visibility", {{"isVisible", visible}}), "Accepted", timeoutMs);
+        };
+        const auto startPart = [&] {
+            return part->SendAction("Start", {{"threshold", 50.0}, {"minPartVoxels", "1"}});
+        };
+        const auto original = view->SendAction("Set",
+            {{"viewId", "primary-3d"}, {"mode", "CompositeIsoSurface"}, {"opacity", originalOpacity}});
+        GetComplete(window, original, "Succeeded", timeoutMs);
+        const auto source = window.GetSession()->GetImageDescriptor()->dataRevision;
+        const auto intentIs = [&](std::uint64_t operation) {
+            return workflow.primaryOpacityIntent.operation == operation && workflow.primaryOpacityIntent.source == source;
+        };
+        Check(intentIs(original) && opacityIs(originalOpacity), "successful opacity becomes the source's explicit intent");
+        const auto segmentation = startPart();
+        Check(!window.GetRecords().GetRecord(segmentation)["isTerminal"].toBool(),
+            "segmentation is still in flight before the explicit show");
+        const auto show = view->SendAction("SetContentVisible", {{"isVisible", true}});
+        GetComplete(window, show, "Succeeded", timeoutMs);
+        Check(intentIs(show) && workflow.pendingOpacityIntents.empty(),
+            "successful same-source show commits the newer intent");
+        GetComplete(window, segmentation, "Succeeded", timeoutMs);
+        Check(Wait(previewIsReady, timeoutMs) && opacityIs(originalOpacity),
+            "delayed segmentation preview respects the later explicit show");
+
+        setVisibility(false);
+        setVisibility(true);
+        Check(Wait([&] { return previewIsReady() && opacityIs(0.0); }, timeoutMs),
+            "a newer preview request hides the source and saves its previous opacity");
+
+        const QJsonObject invalidOpacity{{"viewId", "primary-3d"}, {"opacity", 2.0}};
+        const auto invalid = view->SendAction("Set", invalidOpacity);
+        const auto admission = window.GetRecords().GetRecord(invalid);
+        const auto queued = workflow.pendingOpacityIntents.find(invalid);
+        Check(admission["status"] == "AcceptedPending" && queued != workflow.pendingOpacityIntents.end()
+            && queued->second.source == source && intentIs(show),
+            "the accepted invalid Host opacity stages the source without changing the committed intent");
+        setVisibility(false);
+        part->Observe(false);
+        Check(!window.GetRecords().GetRecord(invalid)["isTerminal"].toBool() && opacityIs(0.0),
+            "preview exit leaves saved opacity untouched while the view request is pending");
+        const auto failed = GetComplete(window, invalid, "Failed", timeoutMs);
+        Check(failed["admission"].toObject()["isAccepted"].toBool()
+            && workflow.pendingOpacityIntents.empty() && intentIs(show),
+            "asynchronous Host failure clears pending state and preserves the previous intent");
+        Check(Wait([&] { return opacityIs(originalOpacity); }, timeoutMs),
+            "completion refresh restores the saved source opacity after failed view changes");
+
+        Check(Wait([&] {
+            part->Observe(false);
+            return part->GetObservedState()["sourcePreviewReady"].toBool();
+        }, timeoutMs), "restored source presentation completes before the next preview");
+
+        setVisibility(true);
+        Check(Wait([&] { return previewIsReady() && opacityIs(0.0); }, timeoutMs),
+            "a new preview can save and hide the restored source");
+        const auto change = view->SendAction("Set", {{"viewId", "primary-3d"}, {"opacity", explicitOpacity}});
+        GetComplete(window, change, "Succeeded", timeoutMs);
+        Check(intentIs(change) && workflow.pendingOpacityIntents.empty() && opacityIs(explicitOpacity),
+            "successful explicit opacity replaces the older preview intent");
+        setVisibility(false);
+        part->Observe(false);
+        Check(opacityIs(explicitOpacity), "preview exit keeps the new explicit opacity instead of restoring the saved value");
+
+        // 固定同步完成先于接纳的顺序；此操作仍指向已应用该值的同源视图。
+        const auto synchronous = window.GetRecords().StartRecord("View", "Set",
+            {{"viewId", "primary-3d"}, {"opacity", explicitOpacity}}, {});
+        view->SetComplete(synchronous, "Succeeded");
+        view->SetAdmission(synchronous, true);
+        Check(intentIs(synchronous) && workflow.pendingOpacityIntents.empty(),
+            "completion before admission commits the live source without leaving a stale pending intent");
+    };
+    int result = 0;
+    try {
+        Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
+            && window.GetIsReady(), "Part workbench is ready");
+#if defined(MANUAL_PART)
+        if (pedalRaw.isEmpty()) {
+            checkOpacity();
+            CheckLargePartCatalog(window, {});
+            if (GetEnabled(window, "Wall")) {
+                window.ShowPage("wall");
+                auto* page = window.GetPageWidgetForTest("wall");
+                auto* spacing = page ? page->findChild<QLineEdit*>("wall-spacing") : nullptr;
+                const auto input = window.GetSession()->GetImageDescriptor();
+                Check(input && spacing &&
+                      spacing->text().toDouble() == 2 * *std::max_element(input->spacing.begin(), input->spacing.end()),
+                      "the Wall page defaults to twice the voxel spacing");
+                spacing->selectAll();
+                QKeyEvent edit(QEvent::KeyPress, Qt::Key_3, Qt::NoModifier, "3");
+                QApplication::sendEvent(spacing, &edit);
+                window.ShowPage("display");
+                window.ShowPage("wall");
+                auto* reopened = window.GetPageWidgetForTest("wall")->findChild<QLineEdit*>("wall-spacing");
+                Check(reopened && reopened->text().toDouble() == 3,
+                      "reopening the Wall page keeps the manually edited spacing");
+            }
+        } else {
+            CheckLargePartCatalog(window, pedalRaw);
+        }
+#else
+        checkOpacity();
+#endif
+    } catch (const std::exception& error) {
+        std::cerr << "PART_OPACITY_INTENT " << error.what() << std::endl;
+        result = 1;
+    }
+    window.close();
+    if (!Wait([&] { return window.IsShutdownSettled(); }, timeoutMs) || window.GetShutdownExitCode() != 0)
+        result = 1;
+    std::cout << "PART_OPACITY_INTENT_SHUTDOWN code=" << result << std::endl;
+    return result;
+}
+
+int CheckPedalWall(TestWindow& window, const QString& raw)
+{
+    constexpr int operationTimeout = 600000;
+    int exitCode = 0;
+    try {
+        Check(QFileInfo(raw).size() == 546548400, "pedal RAW matches the expected byte count");
+        Check(Wait([&] { return window.GetIsReady(); }, 20000), "pedal workbench is ready");
+        window.OpenRaw(raw, {900, 314, 967}, {0.116, 0.116, 0.116}, {}, {}, "UInt16");
+        Check(Wait([&] { return window.GetIsDataEvidenceReady() || window.GetIsDataEvidenceFailed(); }, operationTimeout)
+              && window.GetIsDataEvidenceReady(), "pedal volume is ready");
+
+        const auto clickFooter = [&](const QString& pageId, const QString& buttonId) {
+            auto* page = window.GetPageWidgetForTest(pageId);
+            auto* button = page ? page->findChild<QPushButton*>(buttonId) : nullptr;
+            Check(button && Wait([&] { return button->isVisible() && button->isEnabled(); }, 20000),
+                  "the production footer action is ready");
+            const auto next = window.GetRecords().GetRecords()["records"].toArray().size() + 1;
+            button->click();
+            return static_cast<std::uint64_t>(next);
+        };
+        window.ShowPage("surface");
+        const auto surface = GetComplete(window, clickFooter("surface", "surface-run"), "Succeeded", operationTimeout);
+        Check(surface["module"] == "Surface" && surface["action"] == "GlobalAutomatic",
+              "pedal publishes its automatic measurement surface");
+        window.ShowPage("part");
+        auto* partPage = window.GetPageWidgetForTest("part");
+        Check(partPage && partPage->SetFieldText("part-threshold", "14647") &&
+              partPage->SetFieldText("part-minimum", "1"), "pedal Part form uses the recorded segmentation parameters");
+        GetComplete(window, clickFooter("part", "part-start"), "Succeeded", operationTimeout);
+
+        window.ShowPage("wall");
+        auto* page = window.GetPageWidgetForTest("wall");
+        const auto* spacing = page ? page->findChild<QLineEdit*>("wall-spacing") : nullptr;
+        Check(spacing && std::abs(spacing->text().toDouble() - 0.232) < 1e-12,
+              "the untouched pedal Wall form uses 0.232 mm");
+        QElapsedTimer total, heartbeat;
+        qint64 maxGapMs = 0;
+        QTimer pulse;
+        pulse.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&pulse, &QTimer::timeout, [&] {
+            maxGapMs = std::max(maxGapMs, heartbeat.restart());
+        });
+        std::cout << "PEDAL_WALL_BEGIN" << std::endl;
+        total.start();
+        heartbeat.start();
+        pulse.start(20);
+        const auto operation = clickFooter("wall", "wall-run");
+        const auto record = GetComplete(window, operation, "Succeeded", operationTimeout);
+        const auto totalMs = total.elapsed();
+        // Include the first queued renders following publication in the responsiveness evidence.
+        QEventLoop settle;
+        QTimer::singleShot(2000, &settle, &QEventLoop::quit);
+        settle.exec();
+        pulse.stop();
+        maxGapMs = std::max(maxGapMs, heartbeat.elapsed());
+        const auto parameters = record["parameters"].toObject();
+        const auto result = record["result"].toObject();
+        const auto sampleSpacing = parameters["sampleSpacing"].toDouble();
+        Check(record["module"] == "Wall" && record["action"] == "Start" &&
+              std::abs(sampleSpacing - 0.232) < 1e-12, "Wall.Start retains the form's 0.232 mm spacing");
+        Check(result["isDisplayReady"].toBool() && result["validCount"].toString().toULongLong() > 0,
+              "pedal thickness publishes valid samples and a display");
+        const auto evidence = QJsonObject{
+            {"totalMs", totalMs}, {"maxUiHeartbeatGapMs", maxGapMs},
+            {"sampleSpacing", sampleSpacing}, {"maximum", result["maximum"]},
+            {"minimum", result["minimum"]}, {"coverage", result["coverage"]},
+            {"sampleCount", result["sampleCount"]}, {"validCount", result["validCount"]},
+            {"algorithmVersion", result["algorithmVersion"]}, {"isDisplayReady", result["isDisplayReady"]}};
+        std::cout << "PEDAL_WALL_RESULT " << QJsonDocument(evidence).toJson(QJsonDocument::Compact).constData()
+                  << std::endl;
+        Check(maxGapMs < 15000, "pedal Wall.Start stays below the 15 s UI freeze threshold");
+    } catch (const std::exception& error) {
+        std::cerr << "PEDAL_WALL " << error.what() << std::endl;
+        exitCode = 1;
+    }
+    window.close();
+    if (!Wait([&] { return window.IsShutdownSettled(); }, 60000) || window.GetShutdownExitCode() != 0)
+        exitCode = 1;
+    return exitCode;
+}
+
+namespace {
+void CheckSceneContextSelection()
+{
+    ObjectBrowser browser;
+    browser.resize(640,480);
+    browser.show();
+    const QJsonArray sources{
+        QJsonObject{{"datasetId","A"},{"volumeRef","root-a:1"},{"isCurrent",true}},
+        QJsonObject{{"datasetId","B"},{"volumeRef","root-b:1"}}};
+    const QJsonArray surfaces{
+        QJsonObject{{"id","surface:first:1"},{"module","Surface"},{"sourceDatasetId","A"},
+            {"actions",QJsonArray{"CreateRoiFromSurface","UnloadResult"}}},
+        QJsonObject{{"id","surface:second:1"},{"module","Surface"},{"sourceDatasetId","B"},
+            {"actions",QJsonArray{"CreateRoiFromSurface","UnloadResult"}}}};
+    const QJsonObject derived{{"roi","derived:1"},{"name","derived"},{"sourceDatasetId","A"},
+        {"source","crop:1"},{"sourceRevision","crop:1"},{"sourceKind",2},{"isArchived",true},
+        {"publishedRevision",QJsonObject{{"producer","Host.Roi"},{"parents",QJsonArray{"crop:1","operand:1"}},{"isRetained",true}}}};
+    const QJsonObject parked{{"roi","parked:1"},{"name","parked"},{"sourceDatasetId","B"},{"source","root-b:1"}};
+    auto moduleNodes=surfaces;
+    moduleNodes.append(QJsonObject{{"id","crop-output:parked-crop:1"},{"module","Crop"},
+        {"sourceDatasetId","B"},{"title","parked crop"}});
+    const QJsonArray volumes{QJsonObject{{"ref","parked-crop:1"},{"sourceDatasetId","B"},
+        {"producer","OrthogonalCrop"},{"isVolume",true}}};
+    browser.SetObjects({{"sources",sources},{"nodes",volumes}}, {derived,parked}, moduleNodes,
+        "root-a:1", {"Edit","SetMetadata","Visibility"});
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"test scene tree exists");
+    tree->expandAll();
+    const auto find=[&](const QString& ref) -> QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(tree);*it;++it)
+            if((*it)->data(0,Qt::UserRole).toJsonObject()["ref"]==ref)return *it;
+        return nullptr;
+    };
+    auto* first=find("first:1");
+    auto* second=find("second:1");
+    auto* aRoi=find("derived:1");
+    auto* bRoi=find("parked:1");
+    auto* bCrop=find("parked-crop:1");
+    Check(first && second && aRoi && bRoi && bCrop,"two-source scene fixture has all rows");
+    const auto tooltip=aRoi->toolTip(0);
+    Check(tooltip.contains(QStringLiteral("来源：裁切")) &&
+        tooltip.contains(QStringLiteral("派生")) &&
+        !tooltip.contains(QStringLiteral("crop:1")) &&
+        !tooltip.contains(QStringLiteral("operand:1")) &&
+        tooltip.contains(QStringLiteral("已归档")) && tooltip.contains(QStringLiteral("长期保留")),
+        "B6a-10 derived ROI tooltip keeps readable origin without raw revisions");
+
+    const auto useMenu=[&](QTreeWidgetItem* row,const std::function<void(QMenu&)>& read){
+        tree->scrollToItem(row);
+        const auto point=tree->visualItemRect(row).center();
+        DrivePopupInteraction([&]{QMetaObject::invokeMethod(tree,"customContextMenuRequested",Q_ARG(QPoint,point));},
+            [&]{
+                auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if(!menu)return false;
+                read(*menu);
+                menu->close();
+                return true;
+            },"scene context menu did not open");
+    };
+    const auto enabled=[](QMenu& menu,const QString& label){
+        for(const auto* action:menu.actions())
+            if(action->text()==label && action->isEnabled())return true;
+        return false;
+    };
+    useMenu(bRoi,[&](QMenu& menu){
+        Check(!enabled(menu,QStringLiteral("编辑")) && !enabled(menu,QStringLiteral("设置为 ROI 输入")),
+            "B6a-06 inactive ROI exposed a revision-dependent action");
+    });
+    useMenu(bCrop,[&](QMenu& menu){
+        Check(!enabled(menu,QStringLiteral("设为工作输入")),
+            "B6a-06 an inactive crop result cannot replace that runtime's working revision");
+    });
+    const auto checkBatch=[&](QTreeWidgetItem* clicked,QTreeWidgetItem* other){
+        tree->clearSelection();
+        clicked->setSelected(true);
+        other->setSelected(true);
+        useMenu(clicked,[&](QMenu& menu){
+            const auto actions = menu.actions();
+            const bool hasEdit = std::any_of(actions.cbegin(), actions.cend(), [](const QAction* action) {
+                return action->text() == QStringLiteral("编辑");
+            });
+            Check(enabled(menu,QStringLiteral("批量显示")) && !enabled(menu,QStringLiteral("查看报告"))
+                && !enabled(menu,QStringLiteral("生成 ROI…")) && !hasEdit
+                && !enabled(menu,QStringLiteral("设置为 ROI 输入")), "B6a-11 multiselect exposed a single-object action");
+        });
+    };
+    checkBatch(first,second);
+    checkBatch(aRoi,first);
+
+    ResultReport reports;
+    reports.onReadReports=[](const QJsonObject& record,const QSet<QString>&){
+        ReportDocument doc;
+        doc.source=record["reportSourceDatasetId"].toString();
+        doc.module="Surface";
+        doc.category="本次会话结果";
+        doc.id=doc.source+"-report";
+        doc.title=doc.id;
+        doc.result=record["result"].toObject()["mesh"].toString();
+        doc.columns={{"value","value",{},false}};
+        doc.table=std::make_shared<ReportTable>();
+        doc.table->Append({"fixture"});
+        return QVector<ReportDocument>{doc};
+    };
+    browser.onReport=[&](const QString& source,const QString& ref,bool volume){
+        Check(!volume && ((source=="A" && ref=="first:1") || (source=="B" && ref=="second:1")),
+            "B6a-07 scene menu did not transmit the clicked row's source and ref");
+        reports.ShowRecordReport({{"operationId","1"},{"module","Surface"},{"reportSourceDatasetId",source},
+            {"result",QJsonObject{{"mesh",ref}}}},ref);
+        reports.show();
+    };
+    for(const auto& row:{second,first}){
+        tree->clearSelection();
+        useMenu(row,[&](QMenu& menu){
+            for(auto* action:menu.actions())if(action->text()==QStringLiteral("查看报告"))action->trigger();
+        });
+        const auto id=row==first?QStringLiteral("A-report"):QStringLiteral("B-report");
+        Check(Wait([&]{return reports.GetSelectedReport().id==id;},5000),
+            "B6a-07 exact report selection mixed two source-local operation IDs");
+    }
+    Check(reports.GetReportIds().size()==2,"B6a-07 reports from separate sources were not both generated");
+}
+
+// 多次表面测定的“单一级父节点”回归（S1–S6）：直接驱动真实 ObjectBrowser 投影，
+// 不依赖 OpenGL，可随 QtFeatureTests --background 在 CTest 中实际执行。
+void CheckSurfaceSingleParent()
+{
+    const auto nodeOf=[](QTreeWidgetItem* item){
+        return item?item->data(0,Qt::UserRole).toJsonObject():QJsonObject{};
+    };
+    const auto findItems=[&](QTreeWidget* tree,const std::function<bool(const QJsonObject&)>& match){
+        QList<QTreeWidgetItem*> hits;
+        std::function<void(QTreeWidgetItem*)> walk=[&](QTreeWidgetItem* item){
+            if(!item)return;
+            if(match(nodeOf(item)))hits.append(item);
+            for(int index=0;index<item->childCount();++index)walk(item->child(index));
+        };
+        for(int index=0;index<tree->topLevelItemCount();++index)walk(tree->topLevelItem(index));
+        return hits;
+    };
+    const auto surfaceCategories=[&](QTreeWidget* tree){
+        return findItems(tree,[](const QJsonObject& node){
+            return node["kind"].toString()==QStringLiteral("category")
+                &&node["parentKey"].toString()==QStringLiteral("surface");});
+    };
+    const auto sourcesOf=[](const QList<QTreeWidgetItem*>& categories){
+        QStringList result;
+        for(auto* category:categories)
+            for(int index=0;index<category->childCount();++index){
+                const auto child=category->child(index)->data(0,Qt::UserRole).toJsonObject();
+                if(child["kind"].toString()==QStringLiteral("surface"))
+                    result<<child["sourceDatasetId"].toString()+QStringLiteral(":")
+                        +child["ref"].toString()+QStringLiteral(":")
+                        +category->child(index)->text(0);
+            }
+        return result;
+    };
+    const auto require=[&](bool ok,const char* message,const QString& detail){
+        if(!ok)std::cerr<<"SURFACE_PARENT_TEST "<<message<<" detail="<<detail.toStdString()<<std::endl;
+        Check(ok,message);
+    };
+    const auto source=[&](const QString& id,const QString& volumeRef,bool current){
+        return QJsonObject{{"datasetId",id},{"displayName",id},{"isCurrent",current},
+            {"volume",QJsonObject{{"ref",volumeRef},{"status",current?"当前输入":"其他体数据"}}}};
+    };
+    const auto surfaceNode=[&](const QString& sourceId,const QString& treeRef,
+        const QString& mesh,int ordinal){
+        return QJsonObject{{"id","surface:"+treeRef},{"module","Surface"},
+            {"sourceDatasetId",sourceId},{"isVisible",true},{"mesh",mesh},
+            {"surfaceOrdinal",ordinal},
+            {"actions",QJsonArray{"Visibility","CreateRoiFromSurface","UnloadResult"}},
+            {"patches",QJsonObject{{"Visibility",QJsonObject{{"generation",treeRef}}},
+                {"CreateRoiFromSurface",QJsonObject{{"mesh",mesh},{"generation","gen:"+treeRef}}},
+                {"UnloadResult",QJsonObject{{"graphRevision",mesh},{"isResult",true},
+                    {"resultKind","surface"}}}}}};
+    };
+    const auto meshNode=[&](const QString& sourceId,const QString& mesh,const QString& order){
+        return QJsonObject{{"ref",mesh},{"type","org.mvvcvtk.surface-mesh"},
+            {"order",order},{"parents",QJsonArray{}},
+            {"producer","surface-determination"},{"isVolume",false},
+            {"isRetained",false},{"sourceDatasetId",sourceId}};
+    };
+    const auto graphOf=[&](const QJsonArray& sources,const QJsonArray& nodes){
+        return QJsonObject{{"sources",sources},{"nodes",nodes}};
+    };
+
+    // S1：双源双表面 → 全树 parentKey==surface 分类恰为 1、子项 2，跨源动作精确路由。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("B","1:1","1")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("B","1:1","1:1",1)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        Check(tree!=nullptr,"S1 scene tree exists");
+        const auto categories=surfaceCategories(tree);
+        require(categories.size()==1,"S1 exactly one 表面 category across two sources",sourcesOf(categories).join('|'));
+        auto* category=categories.value(0);
+        require(nodeOf(category)["id"].toString()==QStringLiteral("category:surface")
+            &&category->parent()==nullptr,
+            "S1 merged 表面 category is a unique top-level node",nodeOf(category)["id"].toString());
+        require(category->childCount()==2,"S1 merged category shows both source leaves",sourcesOf(categories).join('|'));
+        QStringList leafSources;
+        for(int index=0;index<category->childCount();++index){
+            const auto leaf=nodeOf(category->child(index));
+            leafSources<<leaf["sourceDatasetId"].toString();
+            require(category->child(index)->parent()==category,
+                "S1 surface leaf stays under the merged category",leaf["id"].toString());
+        }
+        leafSources.sort();
+        require(leafSources.join(QLatin1Char('|'))==QStringLiteral("A|B"),
+            "S1 leaves keep their own dataset sources",leafSources.join('|'));
+        for(int index=0;index<category->childCount();++index){
+            const auto leaf=nodeOf(category->child(index));
+            const auto sourceId=leaf["sourceDatasetId"].toString();
+            require(leaf["status"].toString().contains(sourceId)
+                &&leaf["tooltip"].toString().contains(sourceId),
+                "S1 merged surface leaf names its source dataset to distinguish 表面N",
+                sourceId+QStringLiteral("/")+leaf["status"].toString()+QStringLiteral("/")
+                    +leaf["tooltip"].toString());
+        }
+        QString routedSource,routedAction,routedObject;
+        browser.onAction=[&](const QString&,const QString& action,const QJsonObject& params){
+            routedSource=params.value(QStringLiteral("$sourceDatasetId")).toString();
+            routedAction=action;
+            routedObject=params.value(QStringLiteral("$objectId")).toString();
+        };
+        browser.SetNodeChecked(QStringLiteral("表面1"),false,QStringLiteral("A"));
+        require(routedSource==QStringLiteral("A")&&routedAction==QStringLiteral("Visibility")
+            &&routedObject==QStringLiteral("published:0:1"),
+            "S1 visibility routes to source A only",
+            routedSource+QStringLiteral("/")+routedAction+QStringLiteral("/")+routedObject);
+        routedSource.clear();routedAction.clear();routedObject.clear();
+        browser.SetNodeChecked(QStringLiteral("表面1"),false,QStringLiteral("B"));
+        require(routedSource==QStringLiteral("B")&&routedAction==QStringLiteral("Visibility")
+            &&routedObject==QStringLiteral("published:1:1"),
+            "S1 visibility routes to source B only",
+            routedSource+QStringLiteral("/")+routedAction+QStringLiteral("/")+routedObject);
+        QString reportSource,reportRef;bool reportVolume=true;
+        browser.onReport=[&](const QString& sourceId,const QString& ref,bool volume){
+            reportSource=sourceId;reportRef=ref;reportVolume=volume;
+        };
+        const auto clickMenu=[&](QTreeWidgetItem* item,const QString& text){
+            bool hit=false;
+            tree->scrollToItem(item);
+            const auto point=tree->visualItemRect(item).center();
+            DrivePopupInteraction([&]{QMetaObject::invokeMethod(tree,"customContextMenuRequested",Q_ARG(QPoint,point));},
+                [&]{
+                    auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                    if(!menu)return false;
+                    for(auto* action:menu->actions())
+                        if(action->text()==text){action->trigger();hit=true;break;}
+                    menu->close();
+                    return true;
+                },"S1 scene context menu did not open");
+            return hit;
+        };
+        const auto leafItem=[&](const QString& sourceId)->QTreeWidgetItem*{
+            for(int index=0;index<category->childCount();++index)
+                if(nodeOf(category->child(index))["sourceDatasetId"].toString()==sourceId)
+                    return category->child(index);
+            return nullptr;
+        };
+        auto* leafA=leafItem(QStringLiteral("A"));
+        auto* leafB=leafItem(QStringLiteral("B"));
+        require(leafA&&leafB,"S1 both source leaves are addressable",QString());
+        const auto unloadText=GetActionText(QStringLiteral("Surface"),QStringLiteral("UnloadResult"));
+        require(clickMenu(leafA,QStringLiteral("查看报告")),
+            "S1 report menu entry exists on source A surface",QString());
+        require(reportSource==QStringLiteral("A")&&reportRef==QStringLiteral("0:1")&&!reportVolume,
+            "S1 report routes to source A mesh",reportSource+QStringLiteral("/")+reportRef);
+        routedSource.clear();routedAction.clear();routedObject.clear();
+        require(clickMenu(leafA,unloadText),"S1 unload menu entry exists on source A surface",unloadText);
+        require(routedSource==QStringLiteral("A")&&routedAction==QStringLiteral("UnloadResult"),
+            "S1 unload routes to source A",routedSource+QStringLiteral("/")+routedAction);
+        reportSource.clear();reportRef.clear();
+        require(clickMenu(leafB,QStringLiteral("查看报告")),
+            "S1 report menu entry exists on source B surface",QString());
+        require(reportSource==QStringLiteral("B")&&reportRef==QStringLiteral("1:1")&&!reportVolume,
+            "S1 report routes to source B mesh",reportSource+QStringLiteral("/")+reportRef);
+        routedSource.clear();routedAction.clear();routedObject.clear();
+        require(clickMenu(leafB,unloadText),"S1 unload menu entry exists on source B surface",unloadText);
+        require(routedSource==QStringLiteral("B")&&routedAction==QStringLiteral("UnloadResult"),
+            "S1 unload routes to source B",routedSource+QStringLiteral("/")+routedAction);
+    }
+
+    // S2：单源非衔接 3 代（第二个复用同一 mesh → treeRef 改用 generation）仍在唯一“表面”下。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("A","0:2","2")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("A","gen:2","0:1",2),surfaceNode("A","0:2","0:2",3)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        const auto categories=surfaceCategories(tree);
+        require(categories.size()==1,"S2 single source keeps one 表面 category",sourcesOf(categories).join('|'));
+        auto* category=categories.value(0);
+        require(category->parent()!=nullptr
+            &&nodeOf(category->parent())["kind"].toString()==QStringLiteral("root"),
+            "S2 single-source 表面 stays under the dataset root",nodeOf(category).value("id").toString());
+        require(category->childCount()==3,"S2 three generations stay in the same parent",sourcesOf(categories).join('|'));
+        QStringList titles;
+        for(int index=0;index<category->childCount();++index)titles<<category->child(index)->text(0);
+        require(titles.join(QLatin1Char('|'))==QStringLiteral("表面1|表面2|表面3"),
+            "S2 generation titles keep product ordinals",titles.join('|'));
+    }
+
+    // S3：单源 UseData 裁切采用/切回原始体并重测，表面分类恒为 1。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray adoptedSources{source("A","crop:1",true)};
+        const QJsonArray adoptedNodes{meshNode("A","0:1","1"),meshNode("A","0:2","2")};
+        const QJsonArray adoptedModules{surfaceNode("A","0:1","0:1",1),surfaceNode("A","gen:2","0:2",2)};
+        browser.SetObjects(graphOf(adoptedSources,adoptedNodes),{},adoptedModules,"crop:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        auto categories=surfaceCategories(tree);
+        require(categories.size()==1&&categories.value(0)->childCount()==2,
+            "S3 adopting a crop keeps one 表面 category",sourcesOf(categories).join('|'));
+        const QJsonArray originalSources{source("A","root-A:1",true)};
+        const QJsonArray originalNodes{meshNode("A","0:1","1"),meshNode("A","0:2","2"),meshNode("A","0:3","3")};
+        const QJsonArray originalModules{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("A","gen:2","0:2",2),surfaceNode("A","0:3","0:3",3)};
+        browser.SetObjects(graphOf(originalSources,originalNodes),{},originalModules,"root-A:1",{});
+        categories=surfaceCategories(tree);
+        require(categories.size()==1&&categories.value(0)->childCount()==3,
+            "S3 switching back to the original volume keeps one 表面 category",sourcesOf(categories).join('|'));
+    }
+
+    // S4：无正式表面 → 不生成“表面”分类（单源/双源都一样）。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray dualSources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        browser.SetObjects(graphOf(dualSources,{}),{},{},"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        require(surfaceCategories(tree).isEmpty(),"S4 dual-source without surfaces shows no 表面 category",
+            sourcesOf(surfaceCategories(tree)).join('|'));
+        const QJsonArray singleSources{source("A","root-A:1",true)};
+        browser.SetObjects(graphOf(singleSources,{}),{},{},"root-A:1",{});
+        require(surfaceCategories(tree).isEmpty(),"S4 single-source without surfaces shows no 表面 category",
+            sourcesOf(surfaceCategories(tree)).join('|'));
+    }
+
+    // S5：双源同裸 ref（如 0:1）→ represented 源限定，第二源的图节点不被吞。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("B","0:1","1")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        const auto categories=surfaceCategories(tree);
+        require(categories.size()==1,"S5 same bare refs still merge into one 表面 category",sourcesOf(categories).join('|'));
+        QStringList leafSources;
+        for(int index=0;index<categories.value(0)->childCount();++index)
+            leafSources<<nodeOf(categories.value(0)->child(index))["sourceDatasetId"].toString();
+        leafSources.sort();
+        require(categories.value(0)->childCount()==2
+            &&leafSources.join(QLatin1Char('|'))==QStringLiteral("A|B"),
+            "S5 source-qualified represented keeps both source leaves",leafSources.join('|'));
+    }
+
+    // S6：顶层“表面”上新建分组/拖拽/跨源拒绝，双源退回单源后唯一分类归位且无悬空选中。
+    {
+        ObjectBrowser browser;
+        browser.resize(640,480);
+        const QJsonArray sources{source("A","root-A:1",true),source("B","root-B:1",false)};
+        const QJsonArray sourcesB{source("A","root-A:1",false),source("B","root-B:1",true)};
+        const QJsonArray nodes{meshNode("A","0:1","1"),meshNode("B","1:1","1")};
+        const QJsonArray moduleNodes{surfaceNode("A","0:1","0:1",1),
+            surfaceNode("B","1:1","1:1",1)};
+        browser.SetObjects(graphOf(sources,nodes),{},moduleNodes,"root-A:1",{});
+        auto* tree=browser.findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+        auto categories=surfaceCategories(tree);
+        require(categories.size()==1&&categories.value(0)->childCount()==2,
+            "S6 dual-source fixture starts with one 表面 category",sourcesOf(categories).join('|'));
+        auto* globalCategory=categories.value(0);
+        tree->setCurrentItem(globalCategory);globalCategory->setSelected(true);
+        browser.AddLocalGroup();
+        auto groups=findItems(tree,[](const QJsonObject& node){
+            return node["kind"].toString()==QStringLiteral("group")&&node["isLocal"].toBool()
+                &&node["parentKey"].toString()==QStringLiteral("surface");});
+        require(groups.size()==1
+            &&nodeOf(groups.value(0))["sourceDatasetId"].toString()==QStringLiteral("A")
+            &&groups.value(0)->parent()&&nodeOf(groups.value(0)->parent())["id"].toString()
+                ==QStringLiteral("category:surface"),
+            "S6 new group under the merged 表面 belongs to the current source A",
+            groups.isEmpty()?QString():nodeOf(groups.value(0))["id"].toString());
+        auto* groupA=groups.value(0);
+        tree->setCurrentItem(groupA);groupA->setSelected(true);
+        browser.AddLocalGroup();
+        groups=findItems(tree,[](const QJsonObject& node){
+            return node["kind"].toString()==QStringLiteral("group")&&node["isLocal"].toBool()
+                &&node["parentKey"].toString()==QStringLiteral("surface");});
+        require(groups.size()==2&&groupA->childCount()==1,
+            "S6 selected surface group accepts a nested group",QStringLiteral("groups=%1")
+                .arg(groups.size()));
+        browser.SetObjects(graphOf(sourcesB,nodes),{},moduleNodes,"root-B:1",{});
+        categories=surfaceCategories(tree);
+        require(categories.size()==1,"S6 switching the current source keeps one 表面 category",sourcesOf(categories).join('|'));
+        globalCategory=categories.value(0);
+        tree->setCurrentItem(globalCategory);globalCategory->setSelected(true);
+        browser.AddLocalGroup();
+        QTreeWidgetItem* groupB=nullptr;
+        for(auto* item:findItems(tree,[](const QJsonObject& node){
+                return node["kind"].toString()==QStringLiteral("group")&&node["isLocal"].toBool()
+                    &&node["parentKey"].toString()==QStringLiteral("surface")
+                    &&node["sourceDatasetId"].toString()==QStringLiteral("B");}))
+            groupB=item;
+        require(groupB!=nullptr,"S6 current source B also creates its own surface group",
+            QStringLiteral("source=B"));
+        require(!browser.SimulateRoiDrop(groupB,groupA),
+            "S6 cross-source group drop into another source's group is rejected",QString());
+        require(browser.SimulateRoiDrop(groupB,globalCategory),
+            "S6 dropping a group back onto the merged 表面 category is allowed",QString());
+        QCoreApplication::processEvents();
+        tree->setCurrentItem(groupB);groupB->setSelected(true);
+        const QJsonArray singleNodes{meshNode("A","0:1","1")};
+        const QJsonArray singleModules{surfaceNode("A","0:1","0:1",1)};
+        browser.SetObjects(graphOf(QJsonArray{source("A","root-A:1",true)},singleNodes),{},
+            singleModules,"root-A:1",{});
+        categories=surfaceCategories(tree);
+        require(categories.size()==1,"S6 falling back to a single source keeps one 表面 category",
+            sourcesOf(categories).join('|'));
+        auto* singleCategory=categories.value(0);
+        require(nodeOf(singleCategory)["id"].toString()==QStringLiteral("category:A:surface")
+            &&singleCategory->parent()!=nullptr
+            &&nodeOf(singleCategory->parent())["kind"].toString()==QStringLiteral("root"),
+            "S6 single-source 表面 returns under the dataset root",nodeOf(singleCategory)["id"].toString());
+        require(browser.GetSelectionContext().count==0,
+            "S6 vanished source-B selection leaves no dangling current row",
+            QStringLiteral("count=%1").arg(browser.GetSelectionContext().count));
+    }
+    std::cout<<"PASS: SurfaceSingleParent.S1-S6 merged parent, source-qualified routing and groups"<<std::endl;
+}
+
+void CheckAtomicResultRetention(TestWindow& window,QTreeWidget& tree)
+{
+    class RetentionFixture final : public HostFeature {
+    public:
+        std::shared_ptr<TrustedDataPort> data;
+        std::string_view GetFeatureId() const noexcept override {return "retention-menu-fixture";}
+        bool AttachHost(const HostFeatureContext& context) override {data=context.data;return bool(data);}
+        bool DetachHost() override {data.reset();return true;}
+        bool OnHostTick() override {return false;}
+    };
+    const auto fixture=std::make_shared<RetentionFixture>();
+    const auto session=window.GetSession();
+    Check(session->AttachFeature(fixture),"retention menu test obtained the real data port");
+    const auto data=fixture->data;
+    GridGeometry3D geometry;
+    geometry.extent={0,1,0,0,0,0};
+    geometry.dimensions={2,1,1};
+    auto pixels=std::make_shared<const std::vector<std::uint8_t>>(2,1);
+    const auto payload=std::make_shared<const LabelMap3DPayload>(geometry,pixels);
+    const auto publish=[&](DataRevisionRef parent){
+        const DataRevisionRef ref{data->CreateDataEntityId(),1};
+        DataRevisionDraft draft{ref.entityId,0,DataTypes::labelMap3D,{{"source",parent}},payload,
+            DataProvenance{"org.mvvcvtk.part.fixture","result","1","{}"}};
+        draft.lifetimeScope=data->CreateDataEntityId();
+        draft.lifetimePolicy=DataLifetimePolicy::ExplicitRetirement;
+        DataTransaction tx;
+        tx.outputs.push_back(std::move(draft));
+        Check(data->SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded,"retention fixture published");
+        return ref;
+    };
+    const auto result=publish(session->GetImageDescriptor()->dataRevision);
+    const auto downstream=publish(result);
+    auto& workflow=window.GetWorkflow();
+    Check(workflow.setResultRetained(result,true).status==DataCommitStatus::Succeeded,"retention fixture kept result");
+    const auto find=[&]() -> QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(&tree);*it;++it){
+            const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+            if(node["id"]=="published:"+GetRefText(result))return *it;
+        }
+        return nullptr;
+    };
+    const auto deleteRow=[&] {
+        Check(Wait([&]{return !workflow.GetBusyOperation();},5000),"retention menu waits for dataset admission");
+        Check(Wait([&]{return find()!=nullptr;},5000),"retained result appeared in scene tree");
+        auto* item=find();
+        tree.clearSelection();
+        for(auto* parent=item->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        tree.scrollToItem(item);
+        const auto point=tree.visualItemRect(item).center();
+        bool confirmed=false;
+        QTimer answer;
+        QObject::connect(&answer,&QTimer::timeout,&answer,[&]{
+            auto* dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(!dialog || dialog->windowTitle()!=QStringLiteral("删除结果"))return;
+            auto* yes=dialog->button(QMessageBox::Yes);
+            if(!yes)return;
+            confirmed=true;
+            yes->click();
+        });
+        answer.start(20);
+        DrivePopupInteraction([&]{QMetaObject::invokeMethod(&tree,"customContextMenuRequested",Q_ARG(QPoint,point));},
+            [&]{
+                auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if(!menu)return false;
+                for(auto* action:menu->actions()){
+                    if(action->text()!=QStringLiteral("删除结果") || !action->isEnabled())continue;
+                    menu->close();
+                    action->trigger();
+                    return true;
+                }
+                return false;
+            },"retained result delete menu did not open");
+        Check(confirmed,"the real delete confirmation was accepted");
+    };
+    deleteRow();
+    const auto rejected=[&]{
+        for(const auto value:window.GetRecords().GetRecords()["records"].toArray()){
+            const auto record=value.toObject();
+            if(record["action"]=="UnloadResult" && record["status"]=="Failed"
+                && record["parameters"].toObject()["graphRevision"]==GetRefText(result)
+                && record["result"].toObject()["blockers"].toArray().contains("DerivedRevision"))return true;
+        }
+        return false;
+    };
+    Check(Wait(rejected,5000) && workflow.getResultRetained(result) && data->GetData(data->GetDataGraph(),result),
+        "B6a-08 a refused delete cleared retention or lost the downstream blocker");
+    Check(workflow.unloadResult(downstream,false).status==DataCommitStatus::Succeeded,"downstream result retired");
+    deleteRow();
+    Check(Wait([&]{return !workflow.getResultRetained(result) && !data->GetData(data->GetDataGraph(),result);},5000),
+        "B6a-08 a successful delete did not retire the result and retention together");
+    Check(session->DetachFeature(*fixture),"retention menu fixture detached");
+}
+
+void CheckSceneCheckboxProjection()
+{
+    ObjectBrowser browser;
+    browser.resize(480,320);
+    browser.show();
+    int visibilityWrites=0;
+    browser.onAction=[&](const QString& module,const QString& action,const QJsonObject& patch){
+        if (module=="Roi" && action=="Visibility" && patch.value("isVisible").isBool()) ++visibilityWrites;
+    };
+    QJsonObject first{{"roi","first:1"},{"name","first"},{"group","group"},{"isVisible",true}};
+    const QJsonObject second{{"roi","second:1"},{"name","second"},{"group","group"},{"isVisible",false}};
+    const QJsonObject draftPart{{"id","edit-preview:1"},{"module","Part"}};
+    const QJsonObject draftArtifact{{"id","artifact-candidate:1"},{"module","Artifact"}};
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"scene tree exists");
+    const auto find=[&](const QString& id)->QTreeWidgetItem* {
+        for (QTreeWidgetItemIterator it(tree);*it;++it)
+            if ((*it)->data(0,Qt::UserRole).toJsonObject()["id"]==id) return *it;
+        return nullptr;
+    };
+    browser.SetObjects({}, {first,second}, {draftPart,draftArtifact}, "volume:1", {"Visibility"});
+    tree->expandAll();
+    QCoreApplication::processEvents();
+    auto* leaf=find("roi:first:1");
+    Check(leaf && leaf->checkState(0)==Qt::Checked && leaf->parent()->checkState(0)==Qt::PartiallyChecked,
+        "exact ROI visibility initializes the leaf and the group");
+    Check(!find("edit-preview:1") && !find("artifact-candidate:1"),"unpublished candidates are absent from the scene");
+    QStyleOptionViewItem style;
+    style.initFrom(tree);
+    style.widget=tree;
+    style.rect=tree->visualItemRect(leaf);
+    style.features|=QStyleOptionViewItem::HasCheckIndicator;
+    style.checkState=leaf->checkState(0);
+    const auto point=tree->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&style,tree).center();
+    for (const auto button:{Qt::RightButton,Qt::MiddleButton,Qt::LeftButton}) {
+        QMouseEvent press(QEvent::MouseButtonPress,point,button,button,Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease,point,button,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(tree->viewport(),&press);
+        QApplication::sendEvent(tree->viewport(),&release);
+        const bool toggles=button==Qt::LeftButton;
+        Check(visibilityWrites==(toggles?1:0) && leaf->checkState(0)==(toggles?Qt::Unchecked:Qt::Checked),
+            "only a left checkbox gesture writes ROI visibility");
+    }
+    first["isVisible"]=false;
+    const QJsonObject published{{"id","part:formal"},{"module","Part"},{"title","formal"}};
+    browser.SetObjects({}, {first,second}, {published}, "volume:1", {"Visibility"});
+    leaf=find("roi:first:1");
+    Check(leaf && leaf->checkState(0)==Qt::Unchecked && leaf->parent()->checkState(0)==Qt::Unchecked
+        && visibilityWrites==1 && find("published:formal"),
+        "refreshed, hidden ROI and the formal scene row match publication state");
+}
+}
+int CheckUiDatasetSessions(TestWindow& window)
+{
+    constexpr int timeoutMs = 20000;
+    int result = 0;
+    try {
+        CheckSceneCheckboxProjection();
+        CheckSceneContextSelection();
+        CheckSurfaceSingleParent();
+        Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
+            && window.GetIsReady(), "UI dataset workbench is ready");
+        QTemporaryDir files;
+        Check(files.isValid(), "UI dataset fixture directory exists");
+        const auto aPath = files.filePath("ui-volume-a.raw");
+        const auto bPath = files.filePath("ui-volume-b.raw");
+        for (const auto& path : {aPath, bPath}) {
+            std::array<float, 512> values{};
+            const bool first = path == aPath;
+            values.fill(first ? 0.f : 2000.f);
+            const std::size_t offset = first ? 0 : values.size() / 2;
+            std::fill_n(values.begin() + offset, values.size() / 4, first ? 1000.f : 3000.f);
+            QFile file(path);
+            Check(file.open(QIODevice::WriteOnly)
+                && file.write(reinterpret_cast<const char*>(values.data()), sizeof(values)) == static_cast<qint64>(sizeof(values)),
+                "UI dataset RAW fixture is written");
+        }
+
+        const auto datasetName = [&] {
+            const auto descriptor = window.GetSession()->GetImageDescriptor();
+            return descriptor ? QString::fromStdString(descriptor->metadata.identity.datasetId) : QString{};
+        };
+        auto* tree = window.findChild<QTreeWidget*>("workbenchObjects");
+        auto* open = window.findChild<QToolButton*>("openVolume");
+        Check(tree && open, "UI dataset tree and Open command exist");
+        const auto root = [tree](const QString& name) -> QTreeWidgetItem* {
+            for (int index = 0; index < tree->topLevelItemCount(); ++index) {
+                auto* item = tree->topLevelItem(index);
+                if (item->data(0, Qt::UserRole).toJsonObject()["title"] == name) return item;
+            }
+            return nullptr;
+        };
+        const auto import = [&](const QString& path, int x = 8) {
+            Check(Wait([] { return !QApplication::activeModalWidget(); }, timeoutMs),
+                "the previous import has released the workbench");
+            open->click();
+            auto* page = window.GetPageWidgetForTest("import");
+            Check(page && page->isVisible() && page->SetFieldText("import-file", path),
+                "Open shows the actual import form");
+            for (int axis = 0; axis < 3; ++axis) {
+                auto* dimension = page->findChild<QLineEdit*>(QString("import-dimension-%1").arg(axis));
+                auto* spacing = page->findChild<QLineEdit*>(QString("import-spacing-%1").arg(axis));
+                Check(dimension && spacing, "import dimension and spacing editors exist");
+                dimension->setText(QString::number(axis == 0 ? x : 8));
+                spacing->setText("1");
+            }
+            auto* submit = page->findChild<QPushButton*>("import-action");
+            Check(submit && submit->isEnabled(), "actual Import and Use footer is enabled");
+            submit->click();
+        };
+        QString dialogText;
+        QString dialogTitle;
+        QMessageBox::StandardButton answer = QMessageBox::Ok;
+        QTimer dialogTimer;
+        QObject::connect(&dialogTimer, &QTimer::timeout, &dialogTimer, [&] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!box || box->windowTitle() != dialogTitle) return;
+            if (auto* button = box->button(answer)) {
+                dialogText = box->text();
+                button->click();
+            }
+        });
+        const auto expectFailure = [&](int x, const QString& text) {
+            dialogText.clear();
+            dialogTitle = QStringLiteral("导入失败");
+            answer = QMessageBox::Ok;
+            dialogTimer.start(20);
+            import(bPath, x);
+            const bool shown = Wait([&] { return !dialogText.isEmpty(); }, timeoutMs);
+            dialogTimer.stop();
+            Check(shown && dialogText.contains(text), "Import failure is visible with the correct reason");
+        };
+
+        const auto aName = QStringLiteral("ui-volume-a");
+        const auto bName = QStringLiteral("ui-volume-b");
+        // Keep the host pointer only while it is owned by the workbench.
+        const auto* original = window.GetSession().get();
+        import(aPath);
+        Check(Wait([&] { return datasetName() == aName && root(aName); }, timeoutMs)
+            && window.GetSession().get() == original && tree->topLevelItemCount() == 1,
+            "the first UI import uses the original empty session");
+        {
+            auto* dock = window.findChild<QDockWidget*>("grayHistogramDock");
+            auto* report = window.findChild<QAction*>("nav-results");
+            auto* data = window.findChild<QAction*>("nav-Data");
+            auto* collapse = window.findChild<QAction*>("toggleGrayCollapsed");
+            Check(dock && report && data && collapse, "histogram layout commands are present");
+            const auto processLayout = [] { QCoreApplication::processEvents(); };
+            window.ResetLayout();
+            window.resizeDocks({dock}, {315}, Qt::Vertical);
+            processLayout();
+            const int expanded = dock->height();
+            Check(expanded > 240, "histogram uses a non-default logical height");
+            report->trigger();
+            processLayout();
+            Check(dock->isHidden(), "report temporarily hides the histogram");
+            window.SaveLayout();
+            Check(Wait([&] {
+                const auto path = qApp->property("workbenchLayoutPath").toString();
+                QSettings saved(path, QSettings::IniFormat);
+                const auto layout = QJsonDocument::fromJson(saved.value("center/layout").toByteArray()).object();
+                const auto histogram = layout["histogram"].toObject();
+                return histogram["visible"].toBool() && !histogram["collapsed"].toBool()
+                    && std::abs(histogram["expandedHeight"].toInt() - expanded) <= 2;
+            }, timeoutMs), "saving while reporting persists the user's expanded height and visibility");
+            window.RestoreLayout();
+            Check(dock->isHidden(), "restoring a layout while reporting keeps the dock temporarily hidden");
+            data->trigger();
+            processLayout();
+            Check(!dock->isHidden() && std::abs(dock->height() - expanded) <= 2,
+                "report round trip restores the user histogram height");
+            collapse->trigger();
+            processLayout();
+            Check(dock->height() < 180, "collapse shows only the histogram title");
+            collapse->trigger();
+            processLayout();
+            Check(std::abs(dock->height() - expanded) <= 2, "expansion restores the previous logical height");
+            dock->hide();
+            report->trigger();
+            data->trigger();
+            processLayout();
+            Check(dock->isHidden(), "report round trip preserves explicit hidden state");
+            dock->show();
+            dock->setFloating(true);
+            dock->resize(600, 336);
+            processLayout();
+            const auto floatingHeight = dock->height();
+            report->trigger();
+            data->trigger();
+            processLayout();
+            Check(dock->isFloating() && std::abs(dock->height() - floatingHeight) <= 2,
+                "floating histogram restores its logical height");
+            auto* lock = window.findChild<QAction*>("lockWorkbenchLayout");
+            Check(lock, "histogram layout lock exists");
+            lock->setChecked(true);
+            window.ResetLayout();
+            Check(dock->isFloating(), "locked layout prevents reset");
+            lock->setChecked(false);
+            window.ResetLayout();
+            processLayout();
+            Check(!dock->isFloating() && std::abs(dock->height() - 240) <= 2,
+                "explicit reset restores the default logical height");
+            processLayout();
+        }
+        CheckAtomicResultRetention(window,*tree);
+#if defined(MANUAL_ROI)
+        const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(window.GetTestFeature("roi-editing"));
+        Check(static_cast<bool>(editor),"A owns the real ROI editing feature");
+        RoiPrimitive sphere;
+        sphere.shape=RoiShape::Sphere;
+        sphere.origin={-3.,-3.,3.};
+        sphere.radius=1.;
+        RoiRequest region;
+        region.metadata.name="visible-rois-readback";
+        region.definition={window.GetSession()->GetImageDescriptor()->dataRevision,{{RoiNodeKind::Primitive,sphere}}};
+        const auto created=window.GetSession()->SetRoi(region);
+        Check(created.roi.has_value(),"A publishes a formal ROI");
+        const auto revision=created.roi->revision;
+        const auto roiNodeId="roi:"+GetRefText(revision);
+        const auto matchesVisibility=[&](bool visible) {
+            const auto host=editor->GetState().visibleRois;
+            const auto* row=FindNode(tree,roiNodeId);
+            return (std::find(host.begin(),host.end(),revision)!=host.end())==visible
+                && row && row->checkState(0)==(visible?Qt::Checked:Qt::Unchecked);
+        };
+        for (const bool visible : {true,false}) {
+            RoiEditingRequest visibility;
+            visibility.action=RoiEditingAction::ShowRoi;
+            visibility.roi=revision;
+            visibility.isVisible=visible;
+            Check(editor->SendRequest(visibility).error==RoiError::None
+                && Wait([&] { return matchesVisibility(visible); },timeoutMs),
+                "the workbench checkbox reads back the exact Host VisibleRois revision");
+        }
+
+        window.ShowPage("roi");
+        auto* roiPage = window.GetPageWidgetForTest("roi");
+        Check(roiPage && roiPage->isVisible(), "R1B-P1-01: ROI workbench is visible");
+        auto* roiPanel = roiPage->GetPanel();
+        Check(roiPanel && bool(roiPanel->onStateChanged), "R1B-P1-01: the real ROI observer refreshes the page");
+        const auto mode = [roiPage](const QString& id) {
+            auto* button = roiPage->findChild<QAbstractButton*>("roi-mode-" + id);
+            Check(button && button->isVisible() && button->isEnabled(), "R1B-P1-01: mode is available");
+            return button;
+        };
+        auto* tier = roiPage->findChild<QAbstractButton*>("roi-tier-intermediate");
+        Check(tier && tier->isEnabled(), "R1B-P1-01: intermediate tier is available");
+        tier->click();
+        auto* rounded = mode("shape-RoundedRectangle");
+        auto* brush2d = mode("tool-DrawBrush2D");
+        auto* brush3d = mode("tool-DrawBrush3D");
+        auto* contour = mode("tool-DrawContour2D");
+        auto* cancelRoi = roiPage->findChild<QPushButton*>("roi-cancel");
+        const auto cancelDraft = [&] {
+            Check(cancelRoi && cancelRoi->isEnabled(), "R1B-P1-01: Cancel is available");
+            cancelRoi->click();
+            Check(Wait([&] { return !editor->GetState().hasDraft && !roiPage->HasRoiDraft(); }, timeoutMs),
+                "R1B-P1-01: cancellation settles the Host and page draft");
+        };
+        rounded->click();
+        Check(Wait([&] { return editor->GetState().hasDraft && roiPage->IsPageActionEnabled("roi-confirm"); }, timeoutMs),
+            "R1B-P1-01: rounded rectangle draft opens");
+        cancelDraft();
+        Check(rounded->isChecked() && rounded->text() == QStringLiteral("✓圆角矩形"),
+            "R1B-P1-01: rounded rectangle stays selected with no draft");
+        const auto startBrush = [&](QAbstractButton* button, const QString& checkedText) {
+            button->click();
+            Check(button->isChecked() && button->text() == checkedText && !rounded->isChecked(),
+                "R1B-P1-01: brush selection survives the pre-Begin observation");
+            Check(Wait([&] {
+                const auto state = editor->GetState();
+                return state.hasDraft && state.drawingBrushRadius.has_value();
+            }, timeoutMs), "R1B-P1-01: the Host starts the selected brush");
+            roiPanel->Observe();
+            Check(button->isChecked() && button->text() == checkedText && !rounded->isChecked(),
+                "R1B-P1-01: brush selection survives subsequent observation");
+        };
+        startBrush(brush2d, QStringLiteral("✓二维笔刷"));
+        cancelDraft();
+        startBrush(brush3d, QStringLiteral("✓三维笔刷"));
+        cancelDraft();
+        Check(rounded->isChecked(), "R1B-P1-01: closing a brush draft restores the shape selection");
+        const auto beforeContour = window.GetRecords().GetRecords()["records"].toArray().size();
+        contour->click();
+        Check(Wait([&] {
+            const auto records = window.GetRecords().GetRecords()["records"].toArray();
+            for (auto index = beforeContour; index < records.size(); ++index) {
+                const auto record = records.at(index).toObject();
+                if (record["action"] == "DrawContour2D" && record["status"] == "PreviewReady")
+                    return editor->GetState().hasDraft && contour->isChecked()
+                        && contour->text() == QStringLiteral("✓二维轮廓") && !rounded->isChecked();
+            }
+            return false;
+        }, timeoutMs), "R1B-P1-01: the observed page starts and retains DrawContour2D");
+        startBrush(brush2d, QStringLiteral("✓二维笔刷"));
+
+        const auto sliceEndpoint = window.GetSession()->GetRenderViewEndpoint("slice-top-down");
+        QVTKOpenGLNativeWidget* slice = nullptr;
+        for (auto* widget : window.findChildren<QVTKOpenGLNativeWidget*>()) {
+            if (sliceEndpoint && widget->renderWindow() == sliceEndpoint->renderWindow) {
+                slice = widget;
+                break;
+            }
+        }
+        Check(slice && slice->isVisible(), "R1B-P1-01: the top-down slice viewport is visible");
+        const auto mid = slice->rect().center();
+        const int span = std::min(slice->width(), slice->height()) / 10;
+        const auto paint = [&](int offset) {
+            const auto send = [&](QEvent::Type type, const QPoint& at, Qt::MouseButton button, Qt::MouseButtons buttons) {
+                QMouseEvent event(type, at, slice->mapToGlobal(at), button, buttons, Qt::NoModifier);
+                QApplication::sendEvent(slice, &event);
+            };
+            const QPoint start = mid + QPoint(-span, offset);
+            const QPoint end = mid + QPoint(span, offset);
+            send(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+            for (int i = 1; i <= 6; ++i)
+                send(QEvent::MouseMove, start + (end - start) * i / 6, Qt::NoButton, Qt::LeftButton);
+            send(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+        };
+        const auto brushPaths = [](const RoiDefinition& definition) {
+            std::vector<decltype(RoiPrimitive::path)> paths;
+            for (const auto& node : definition.nodes)
+                if (node.kind == RoiNodeKind::Primitive && node.primitive.shape == RoiShape::Brush)
+                    paths.push_back(node.primitive.path);
+            return paths;
+        };
+        const auto draftPaths = [&] {
+            const auto state = editor->GetState();
+            return state.draft ? brushPaths(*state.draft) : std::vector<decltype(RoiPrimitive::path)>{};
+        };
+        paint(-span);
+        Check(Wait([&] { return draftPaths().size() == 1; }, timeoutMs),
+            "R1B-P1-01: the first slice gesture adds a brush path");
+        const auto firstStroke = draftPaths().front();
+        paint(span);
+        Check(Wait([&] { return draftPaths().size() == 2; }, timeoutMs),
+            "R1B-P1-01: the second slice gesture retains both brush paths");
+        const auto strokes = draftPaths();
+        Check(firstStroke.size() > 1 && strokes.front() == firstStroke
+            && strokes.back().size() > 1 && strokes.back() != firstStroke,
+            "R1B-P1-01: both distinct strokes are present in the draft");
+        auto* confirmRoi = roiPage->findChild<QPushButton*>("roi-confirm");
+        Check(confirmRoi && Wait([&] { return confirmRoi->isEnabled(); }, timeoutMs),
+            "R1B-P1-01: Confirm is available after the tool completion is delivered");
+        confirmRoi->click();
+        Check(Wait([&] {
+            if (editor->GetState().hasDraft || roiPage->HasRoiDraft()) return false;
+            for (const auto& roi : window.GetSession()->GetRoiDescriptors(false))
+                if (brushPaths(roi.definition) == strokes) return true;
+            return false;
+        }, timeoutMs), "R1B-P1-01: Confirm publishes both distinct slice strokes");
+        roiPanel->Observe();
+        Check(brush2d->isChecked() && brush2d->text() == QStringLiteral("✓二维笔刷") && !rounded->isChecked(),
+            "R1B-P1-01: the published brush remains selected");
+        std::cout << "R1B-P1-01 PASS DrawBrush2D DrawBrush3D DrawContour2D contour-to-brush two-stroke-publication"
+                  << " path_points=" << strokes.front().size() << ',' << strokes.back().size() << std::endl;
+
+        const auto ownsRoiInput = [&] {
+            return InteractionControllerAccess::GetOwner(
+                *window.GetSession()->GetInteractionController(), "primary-3d") == "roi-editing";
+        };
+        auto* renderer = window.GetSession()->GetPrimaryEndpoint()->renderer;
+        const auto props = [renderer] {
+            std::vector<vtkSmartPointer<vtkProp>> result;
+            auto* collection = renderer->GetViewProps();
+            collection->InitTraversal();
+            while (auto* prop = collection->GetNextProp()) result.emplace_back(prop);
+            return result;
+        };
+        for (const bool editDraft : {false, true}) {
+            window.ShowPage("roi");
+            auto* page = window.GetPageWidgetForTest("roi");
+            Check(page && page->isVisible(), "ROI workbench page is visible");
+            const auto before = props();
+            if (editDraft) page->OpenRoiTargetForEdit(GetRefText(revision));
+            else {
+                auto* shape = page->findChild<QAbstractButton*>("roi-mode-shape-Sphere");
+                Check(shape && shape->isEnabled(), "new sphere is available");
+                shape->click();
+            }
+            Check(Wait([&] {
+                const auto state = editor->GetState();
+                return state.hasDraft && state.isVisible && ownsRoiInput();
+            }, timeoutMs), "new or edit ROI owns the visible draft and viewport input");
+            const auto state = editor->GetState();
+            std::vector<vtkSmartPointer<vtkProp>> draftProps;
+            for (const auto& prop : props()) {
+                // The x-ray pass draws only when its corresponding source actor is visible.
+                if (!prop->IsA("RoiXrayActor") && prop->GetVisibility()
+                    && std::find(before.begin(), before.end(), prop) == before.end())
+                    draftProps.push_back(prop);
+            }
+            Check(!draftProps.empty(), "ROI draft attached visible geometry or control props");
+            window.ShowPage("display");
+            const auto visibleDraftProps = [&] {
+                return std::count_if(draftProps.begin(), draftProps.end(), [&](const auto& prop) {
+                    return renderer->HasViewProp(prop) && prop->GetVisibility();
+                });
+            };
+            const bool paused = Wait([&] {
+                const auto hidden = editor->GetState();
+                return hidden.hasDraft && !hidden.isVisible && !ownsRoiInput() && visibleDraftProps() == 0;
+            }, timeoutMs);
+            if (!paused)
+                std::cout << "ROI_PAGE_PAUSE hasDraft=" << editor->GetState().hasDraft
+                          << " visible=" << editor->GetState().isVisible << " owner=" << ownsRoiInput()
+                          << " visibleProps=" << visibleDraftProps() << std::endl;
+            Check(paused, "B6b-03: leaving ROI hides draft props and releases viewport input");
+            window.ShowPage("roi");
+            Check(Wait([&] {
+                const auto restored = editor->GetState();
+                return restored.hasDraft && restored.isVisible && ownsRoiInput()
+                    && restored.draft->source == state.draft->source
+                    && restored.draft->nodes.front().primitive.localToSource == state.draft->nodes.front().primitive.localToSource
+                    && std::any_of(draftProps.begin(), draftProps.end(), [&](const auto& prop) {
+                        return renderer->HasViewProp(prop) && prop->GetVisibility();
+                    });
+            }, timeoutMs), "B6b-03: returning restores the same draft and overlays");
+            auto* cancel = page->findChild<QPushButton*>("roi-cancel");
+            Check(cancel && cancel->isEnabled(), "ROI explicit Cancel is available");
+            cancel->click();
+            Check(Wait([&] { return !editor->GetState().hasDraft && !ownsRoiInput(); }, timeoutMs),
+                "B6b-03: explicit cancellation retires the draft and input ownership");
+        }
+#endif
+#ifdef MANUAL_ROTATION
+        window.ShowPage("pose");
+        auto* posePage = window.GetPageWidgetForTest("pose");
+        auto* beginPose = posePage->findChild<QPushButton*>("pose-begin");
+        auto* confirmPose = posePage->findChild<QPushButton*>("pose-confirm");
+        auto* translation = posePage->findChild<QLineEdit*>("pose-translation-0");
+        Check(beginPose && confirmPose && translation, "pose editor has Begin, Confirm and translation");
+        beginPose->click();
+        Check(Wait([&] { return confirmPose->isVisible() && confirmPose->isEnabled()
+            && !posePage->GetPanel()->GetHasPending(); }, timeoutMs), "pose editor entered");
+        auto& poseRecords = window.GetRecords();
+        const auto recordCount = [&] { return poseRecords.GetRecords()["records"].toArray().size(); };
+        const auto baseline = recordCount();
+        const auto readPose = [&] {
+            const auto views = window.GetWorkflow().getViewTransforms()["views"].toArray();
+            for (const auto& value : views) {
+                const auto view = value.toObject();
+                if (view["view"] == "primary-3d")
+                    return GetArray<double, 16>(view["modelToWorld"]);
+            }
+            throw std::runtime_error("the primary view model pose is missing");
+        };
+        const auto originalPose = readPose();
+        translation->setText("1");
+        for (const auto& raw : {QString("abc"), QString("1e999"), QString()}) {
+            translation->setText(raw);
+            confirmPose->click();
+            Check(recordCount() == baseline && confirmPose->isVisible() && translation->text() == raw,
+                "B6b-02: invalid pose does not submit the last valid matrix or clear the draft");
+        }
+        translation->setText("2");
+        const auto busy = std::numeric_limits<std::uint64_t>::max();
+        Check(window.GetWorkflow().StartOperation(busy, TestPolicy::Compute, false, "test"), "reserve a busy slot");
+        confirmPose->click();
+        window.GetWorkflow().SetComplete(busy);
+        Check(Wait([&] {
+            return poseRecords.GetRecord(baseline + 1)["status"] == "Rejected"
+                && confirmPose->isVisible() && confirmPose->isEnabled() && translation->text() == "2";
+        }, timeoutMs), "B6b-02: backend rejection keeps the edit open and preserves the input");
+        confirmPose->click();
+        Check(Wait([&] {
+            return poseRecords.GetRecord(baseline + 2)["status"] == "Succeeded" && !confirmPose->isVisible();
+        }, timeoutMs), "B6b-02: correcting and retrying submits one successful matrix");
+        Check(std::abs(readPose()[3] - originalPose[3] - 2.) < 1e-8,
+            "B6b-02: retry applies the new matrix");
+#endif
+        const auto importPath = [&] {
+            const auto* page = window.GetPageWidgetForTest("import");
+            const auto* field = page ? page->findChild<QLineEdit*>("import-file") : nullptr;
+            return field ? field->text() : QString{};
+        };
+        const auto viewState = [&](const QString& name) {
+            const auto* runtime = window.RuntimeForSource({});
+            Check(runtime && runtime->views.size() == 4, "the selected source owns four views");
+            for (const auto& view : runtime->views)
+                Check(view.widget->renderWindow() == view.window.GetPointer(), "each viewport is bound to the selected session");
+            const auto* endpoint = window.GetSession()->GetPrimaryEndpoint();
+            Check(endpoint && endpoint->renderer && datasetName() == name, "the selected volume owns the primary renderer");
+            return endpoint->renderer->GetActiveCamera();
+        };
+        auto* cameraA = viewState(aName);
+        cameraA->Azimuth(17);
+        std::array<double, 3> poseA;
+        cameraA->GetPosition(poseA.data());
+
+        expectFailure(9, QStringLiteral("尺寸与文件长度"));
+        Check(window.GetSession().get() == original && datasetName() == aName
+            && root(aName) && !root(bName), "failed Load returns to the original dataset");
+        import(bPath);
+        Check(Wait([&] { return datasetName() == bName && root(aName) && root(bName); }, timeoutMs)
+            && window.GetSession().get() != original && tree->topLevelItemCount() == 2,
+            "the second UI import has a distinct runtime and both source roots");
+        Check(Wait([&] { return importPath() == bPath; }, timeoutMs),
+            "the new runtime receives the accepted import file");
+        {
+            // DEF-3H-17：达到 2 数据集上限时页脚内联提示并禁用动作，不再等点击后弹窗。
+            auto* page = window.GetPageWidgetForTest("import");
+            auto* submit = page ? page->findChild<QPushButton*>("import-action") : nullptr;
+            auto* hint = page ? page->findChild<QLabel*>("import-limit-hint") : nullptr;
+            // P3-C：先等页脚从“导入占用中”收口到数据集上限原因，避免读到瞬时提示。
+            Check(Wait([&] {
+                return submit && !submit->isEnabled() && hint && hint->isVisible()
+                    && hint->text().contains(QStringLiteral("最多同时打开"));
+            }, timeoutMs), "dataset limit disables Import and Use footer");
+            Check(hint && hint->isVisible() && hint->text().contains(QStringLiteral("最多同时打开")),
+                "dataset limit shows the inline footer hint");
+            // 导入阶段弹窗由 150ms 轮询收口；先等它释放工作台，再断言“无阻塞弹窗”，
+            // 与下方菜单动作前的同一等待一致，避免把收口中的进度窗误判为阻塞对话框。
+            Check(Wait([] { return !QApplication::activeModalWidget(); }, timeoutMs),
+                "the load progress window has released the workbench before the dataset limit check");
+            Check(!QApplication::activeModalWidget(),
+                "dataset limit is presented inline instead of a blocking dialog");
+
+            // B1：页脚已阻断 UI 点击，这里直接调用页面公开导入回调，旁路触达宿主
+            // ImportDataset 的会话上限守卫，验证第三次导入仍被宿主拒绝且不替换任何源。
+            if (page && page->onImport) {
+                page->SetFieldText(QStringLiteral("import-file"), bPath);
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (auto* dimension = page->findChild<QLineEdit*>(
+                            QString("import-dimension-%1").arg(axis)))
+                        dimension->setText(QStringLiteral("8"));
+                    if (auto* spacing = page->findChild<QLineEdit*>(
+                            QString("import-spacing-%1").arg(axis)))
+                        spacing->setText(QStringLiteral("1"));
+                }
+                bool valid = false;
+                const auto thirdParams = page->CollectForTest(QStringLiteral("Load"), &valid);
+                Check(valid, "the third import form still collects valid parameters");
+                QString thirdStatus;
+                QJsonObject thirdResult;
+                bool thirdCompleted = false;
+                page->onImport(thirdParams, [&](const QString& status, const QJsonObject& result) {
+                    thirdStatus = status;
+                    thirdResult = result;
+                    thirdCompleted = true;
+                });
+                Check(thirdCompleted && thirdStatus == QStringLiteral("Rejected")
+                        && thirdResult["importFailureCategory"] == QStringLiteral("session")
+                        && thirdResult["message"].toString().contains(QStringLiteral("最多同时打开")),
+                    "the host rejects the third import with the session limit reason");
+                Check(tree->topLevelItemCount() == 2 && window.GetSession().get() != original
+                        && datasetName() == bName && root(aName) && root(bName),
+                    "the rejected third import creates no runtime and replaces no source");
+                Check(!QApplication::activeModalWidget(),
+                    "the host-level rejection stays inline without a blocking dialog");
+            } else {
+                Check(false, "the import page exposes the host import callback");
+            }
+        }
+        Check(datasetName() == bName && root(aName) && root(bName),
+            "a third valid import is refused without replacing either source");
+
+        const auto menuAction = [&](const QString& source, const QString& action, bool confirm) {
+            Check(Wait([] { return !QApplication::activeModalWidget(); }, timeoutMs),
+                "the load progress window has released the workbench before opening the tree menu");
+            auto* item = root(source);
+            Check(item && tree->isVisible(), "the source root is visible in the workbench tree");
+            tree->scrollToItem(item);
+            tree->doItemsLayout();
+            const auto point = GetNodePoint(tree, item);
+            Check(tree->itemAt(point) == item, "the context menu targets the exact source root");
+            QContextMenuEvent context(QContextMenuEvent::Mouse, point, tree->viewport()->mapToGlobal(point));
+            if (confirm) {
+                dialogText.clear();
+                dialogTitle = action;
+                answer = QMessageBox::Yes;
+                dialogTimer.start(20);
+            }
+            DrivePopupInteraction([&] { QApplication::sendEvent(tree->viewport(), &context); }, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu) return false;
+                for (auto* entry : menu->actions()) {
+                    if (entry->text() != action) continue;
+                    menu->close();
+                    entry->trigger();
+                    return true;
+                }
+                throw std::runtime_error("requested dataset action is absent from the real context menu");
+            }, "dataset source context menu did not open");
+            dialogTimer.stop();
+            if (confirm) Check(!dialogText.isEmpty(), "the user confirmed closing a dataset");
+        };
+
+        const auto displayModeSelected = [&](bool volumeMode) {
+            const auto* page = window.GetPageWidgetForTest("display");
+            const auto* button = page ? page->findChild<QAbstractButton*>(
+                volumeMode ? "display-mode-Volume" : "display-mode-IsoSurface") : nullptr;
+            const auto state = window.GetSession()->GetRenderViewState({"primary-3d"});
+            if (!button || !button->isChecked() || !state) return false;
+            const bool isVolume = state->viewMode == HostRenderMode::Volume
+                || state->viewMode == HostRenderMode::CompositeVolume;
+            return isVolume == volumeMode;
+        };
+        window.ShowPage("display");
+        auto* volumeButton = window.GetPageWidgetForTest("display")->findChild<QAbstractButton*>("display-mode-Volume");
+        Check(volumeButton && volumeButton->isVisible(), "B's display page has the real Volume button");
+        volumeButton->click();
+        Check(Wait([&] { return displayModeSelected(true)
+                && !window.GetWorkflow().getViewRenderPending("primary-3d"); }, timeoutMs), "B selects volume rendering");
+        auto* cameraB = viewState(bName);
+        cameraB->Azimuth(-29);
+        std::array<double, 3> poseB;
+        cameraB->GetPosition(poseB.data());
+        menuAction(aName, QStringLiteral("设为工作输入"), false);
+        window.ShowPage("display");
+        Check(Wait([&] { return displayModeSelected(false); }, timeoutMs),
+            "A's display page highlights its own isosurface after returning from B's volume");
+        Check(viewState(aName) == cameraA, "switching to A reuses all four view windows");
+        std::array<double, 3> restored;
+        cameraA->GetPosition(restored.data());
+        Check(restored == poseA && root(bName), "A retains its camera and parked B remains in the tree");
+        Check(importPath() == aPath, "A restores its own accepted import file");
+#if defined(MANUAL_ROI)
+        Check(Wait([&] { return matchesVisibility(false); },timeoutMs),
+            "A restores its hidden ROI checkbox after switching back from B");
+#endif
+        menuAction(bName, QStringLiteral("设为工作输入"), false);
+        Check(Wait([&] { return displayModeSelected(true); }, timeoutMs),
+            "B retains its own volume highlight after returning from A's isosurface");
+        Check(viewState(bName) == cameraB, "switching back to B reuses all four view windows");
+        cameraB->GetPosition(restored.data());
+        Check(restored == poseB && root(aName), "B retains its camera and parked A remains in the tree");
+        Check(importPath() == bPath, "B restores its own accepted import file");
+
+        const auto bKey = root(bName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        {
+            const auto aKey = root(aName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+            const auto runtimeKey = [](const QString& source) { return source.section('@', -1); };
+            Check(window.ActivateRuntime(runtimeKey(aKey)), "open the transfer editor while A is active");
+            auto* openTransfer = window.findChild<QAction*>("openTransferEditor");
+            Check(openTransfer, "the transfer editor action exists");
+            openTransfer->trigger();
+            TransferEditor* transfer = nullptr;
+            for (auto* dialog : window.findChildren<QDialog*>("transfer-dialog"))
+                if ((transfer = dynamic_cast<TransferEditor*>(dialog))) break;
+            Check(transfer && transfer->isVisible(), "the real transfer editor opens");
+            auto* overall = transfer->findChild<QLineEdit*>("tf-overall-opacity");
+            auto* panelA = window.GetPageWidgetForTest("display")->GetPanel();
+            Check(overall && Wait([&] { return !panelA->GetHasPending(); }, timeoutMs),
+                "A display request has settled");
+            auto& recordsA = window.GetRecords();
+            const auto countTransfer = [](TestRecordWriter& records) {
+                int count = 0;
+                for (const auto& item : records.GetRecords()["records"].toArray())
+                    if (item.toObject()["parameters"].toObject()["transfer"].isObject()) ++count;
+                return count;
+            };
+            const auto baseA = countTransfer(recordsA);
+            const auto firstA = transfer->GetNodes().first().toArray().first().toDouble();
+            const auto rangeA = window.GetSession()->GetImageDescriptor()->scalarRange;
+            Check(transfer->MoveNodeAt(0, firstA, .23, false) >= 0
+                && transfer->MoveNodeAt(0, firstA, .47, true) >= 0,
+                "queue a final A transfer edit while its preview is in flight");
+            Check(window.ActivateRuntime(runtimeKey(bKey)), "switch directly to B before processing delayed A updates");
+            auto* panelB = window.GetPageWidgetForTest("display")->GetPanel();
+            const auto firstB = transfer->GetNodes().first().toArray().first().toDouble();
+            const auto rangeB = window.GetSession()->GetImageDescriptor()->scalarRange;
+            Check(rangeA[1] < rangeB[0] && firstB > firstA && transfer->HasCurrentContext(panelB),
+                "B6b-01: the open editor owns B's disjoint scalar domain");
+            const auto bSession = window.GetSession();
+            auto& recordsB = window.GetRecords();
+            const auto baseB = countTransfer(recordsB);
+            Check(transfer->MoveNodeAt(0, firstB, .61, true) >= 0,
+                "edit B's opacity transfer node");
+            Check(Wait([&] {
+                const auto nodes = bSession->GetRenderViewState({"primary-3d"})->volumeTransferFunction.opacityNodes;
+                return !nodes.empty() && std::abs(nodes.front().opacity - .61) < 1e-8 && !panelB->GetHasPending();
+            }, timeoutMs), "B6b-01: B receives its own transfer edit");
+            overall->setText("0.72");
+            Check(Wait([&] {
+                return std::abs(bSession->GetRenderViewState({"primary-3d"})->material.opacity - .72) < 1e-8
+                    && !panelB->GetHasPending();
+            }, timeoutMs), "B6b-01: overall opacity is submitted to B");
+            Check(window.ActivateRuntime(runtimeKey(aKey)) && transfer->HasCurrentContext(panelA),
+                "B6b-01: the same editor rebinds to A");
+            Check(countTransfer(recordsA) == baseA + 1 && countTransfer(recordsB) == baseB + 1
+                && std::abs(window.GetSession()->GetRenderViewState({"primary-3d"})->material.opacity - .72) > 1e-8,
+                "B6b-01: the delayed A final and B opacity do not cross contexts");
+            transfer->hide();
+            Check(window.ActivateRuntime(runtimeKey(bKey)), "restore B for the close-session test");
+            window.raise();
+            window.activateWindow();
+            QApplication::setActiveWindow(&window);
+            tree->setFocus();
+            QCoreApplication::processEvents();
+        }
+        const std::weak_ptr<VtkAppHostSession> closing = window.GetSession();
+        menuAction(bName, QStringLiteral("关闭当前数据"), true);
+        Check(Wait([&] { return datasetName() == aName && !root(bName) && !window.RuntimeForSource(bKey) && closing.expired(); }, timeoutMs)
+            && root(aName) && viewState(aName) == cameraA, "closing the active session retains A and switches its views back");
+        // Reopen after closing the active session to prove its capacity was released.
+        import(bPath);
+        Check(Wait([&] { return datasetName() == bName && root(bName); }, timeoutMs),
+            "a closed dataset releases its slot");
+        const auto aKey = root(aName)->data(0, Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        const std::weak_ptr<VtkAppHostSession> parked = window.RuntimeForSource(aKey)->runtime.GetSession();
+        menuAction(aName, QStringLiteral("关闭数据集"), true);
+        Check(Wait([&] { return !root(aName) && parked.expired(); }, timeoutMs)
+            && datasetName() == bName && root(bName), "closing a parked session preserves the active one");
+#if defined(MANUAL_CROP)
+        {
+            const auto input = *window.GetSession()->GetImageDescriptor();
+            const auto original = GetRefText(input.dataRevision);
+            window.ShowPage("crop");
+            auto* crop = window.GetModule("Crop");
+            Check(crop && Wait([&] {
+                crop->Observe();
+                return crop->GetObservedState()["isActive"].toBool() &&
+                    GetCropFramesReady(crop->GetObservedState());
+            }, timeoutMs), "close retry fixture starts a crop preview");
+            QJsonArray matrix;
+            for (int row = 0; row < 4; ++row) {
+                for (int col = 0; col < 4; ++col) {
+                    double value = row == 3 && col == 3 ? 1.0 : 0.0;
+                    if (row < 3 && col < 3)
+                        value = input.direction[row * 3 + col] * input.spacing[col] * 2.0;
+                    if (row < 3 && col == 3) {
+                        value = input.origin[row];
+                        for (int axis = 0; axis < 3; ++axis)
+                            value += input.direction[row * 3 + axis] * input.spacing[axis] *
+                                (input.extent[2 * axis] + input.extent[2 * axis + 1]) * 0.5;
+                    }
+                    matrix.append(value);
+                }
+            }
+            GetComplete(window, Send(window, "Crop", "AppendExact", {{"matrix", matrix}}), "Succeeded", timeoutMs);
+            Check(Wait([&] { crop->Observe(); return GetCropFramesReady(crop->GetObservedState()); }, timeoutMs),
+                "close retry fixture presents the exact crop");
+            GetComplete(window, Send(window, "Crop", "FinishEditing", {}), "PreviewConfirmed", timeoutMs);
+            Check(Wait([&] { crop->Observe(); return GetCropFramesReady(crop->GetObservedState()); }, timeoutMs),
+                "close retry fixture settles confirmation");
+            const auto built = GetComplete(window, Send(window, "Crop", "BuildResult",
+                {{"nodeId", crop->GetObservedState()["appliedHead"]}}), "Published", timeoutMs);
+            const auto output = built["result"].toObject()["output"].toString();
+            Check(!output.isEmpty(), "close retry fixture publishes a derived input");
+            GetComplete(window, Send(window, "Data", "UseData", {{"graphRevision", output}}), "Succeeded", timeoutMs);
+            window.ShowPage("import");
+            window.SetViewsVisible(true);
+            auto* runtime = window.RuntimeForSource({});
+            Check(runtime, "the adopted dataset owns the close retry state");
+            const auto oldPending = runtime->workflow.getViewRenderPending;
+            const auto held = std::make_shared<bool>(true);
+            runtime->workflow.getViewRenderPending = [held, oldPending](const std::string& viewId) {
+                return *held || (oldPending && oldPending(viewId));
+            };
+            menuAction(bName, QStringLiteral("关闭当前数据"), true);
+            Check(Wait([&] {
+                return window.RuntimeForSource({}) == runtime &&
+                    runtime->closingCropOriginalRevision == original &&
+                    window.GetFeedback().contains(QStringLiteral("视图尚未就绪"));
+            }, timeoutMs), "first close times out after restoring the original input");
+            menuAction(bName, QStringLiteral("关闭当前数据"), true);
+            Check(!Wait([&] { return window.RuntimeForSource({}) != runtime || !root(bName); }, 250),
+                "retried close still waits for the original input's views");
+            *held = false;
+        }
+#else
+        menuAction(bName, QStringLiteral("关闭当前数据"), true);
+#endif
+        Check(Wait([&] { return datasetName().isEmpty() && !root(bName); }, timeoutMs),
+            "closing the last dataset restores the empty workbench");
+    } catch (const std::exception& error) {
+        std::cerr << "UI_DATASET_SESSIONS " << error.what() << '\n';
+        result = 1;
+    }
+
+    window.close();
+    const bool stopped = Wait([&] { return window.IsShutdownSettled(); }, timeoutMs);
+    if (!stopped || window.GetShutdownExitCode() != 0) result = 1;
+    std::cout << "UI_DATASET_SESSIONS_SHUTDOWN code=" << result << '\n';
+    return result;
+}
+
+void CheckImportFooterGate()
+{
+    // SEC-216 回归：导入页“浏览…”由程序化 setText 回填，不产生 textEdited，也不经过
+    // CommitField 的 dirty 提交链；页脚只能在回填处显式重算。修复前（回填后未调用
+    // UpdateFooterState）本用例在“浏览回填非空路径后导入按钮仍禁用”处必然失败。
+    QTemporaryDir directory;
+    if(!directory.isValid())throw std::runtime_error("SEC-216: temporary directory unavailable");
+    const auto rawPath=directory.filePath("sec216-browse.raw");
+    QFile raw(rawPath);
+    if(!raw.open(QIODevice::WriteOnly)||raw.write(QByteArray(64,'\0'))!=64)
+        throw std::runtime_error("SEC-216: cannot create browse fixture file");
+    raw.close();
+
+    auto* page=BuildPrototypePage("import",nullptr);
+    if(!page)throw std::runtime_error("SEC-216: import page unavailable");
+    // 页脚条件按行可见性判定；--background 桌面下显示页面不会进入用户 GUI。
+    page->show();
+    QApplication::processEvents();
+    auto* run=page->findChild<QPushButton*>("import-action");
+    auto* choose=page->findChild<QPushButton*>("import-file-choose");
+    auto* edit=page->findChild<QLineEdit*>("import-file");
+    if(!run||!choose||!edit)throw std::runtime_error("SEC-216: import page controls missing");
+    if(run->isEnabled())throw std::runtime_error("SEC-216: import button must start disabled with empty path");
+
+    const auto samePath=[](const QString& left,const QString& right) {
+        const auto canonicalLeft=QFileInfo(left).canonicalFilePath();
+        const auto canonicalRight=QFileInfo(right).canonicalFilePath();
+        return !canonicalLeft.isEmpty()&&canonicalLeft==canonicalRight;
+    };
+    // 取消选择：路径与禁用态都不得变化。
+    DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
+        auto* dialog=FindVisibleFileDialog();
+        if(!dialog)return false;
+        // QFileDialog 把 accept/reject 收窄为 protected；经 QDialog 公共槽调用仍走虚函数。
+        static_cast<QDialog*>(dialog)->reject();
+        return !dialog->isVisible();
+    },"SEC-216: cancel file dialog failed",5000);
+    if(!edit->text().trimmed().isEmpty()||run->isEnabled())
+        throw std::runtime_error("SEC-216: cancel must keep empty path disabled");
+
+    // 真实点击“选择…”→对话框回填→页脚立即可用；不补填任何其它字段。
+    DrivePopupInteraction([&] { choose->click(); },[&]() -> bool {
+        auto* dialog=FindVisibleFileDialog();
+        if(!dialog)return false;
+        // 对话框初始化/目录加载期间 selectFile 可能被模型重置清掉；直接写入
+        // 文件名输入框并在未关闭时按轮询周期重试，直到 accept 真正生效。
+        auto* nameEdit=dialog->findChild<QLineEdit*>("fileNameEdit");
+        if(!nameEdit)return false;
+        nameEdit->setText(rawPath);
+        static_cast<QDialog*>(dialog)->accept();
+        return !dialog->isVisible();
+    },"SEC-216: browse select file failed",5000);
+    if(!samePath(edit->text(),rawPath))
+        throw std::runtime_error("SEC-216: browse fill path mismatch: "+edit->text().toStdString());
+    if(!run->isEnabled())
+        throw std::runtime_error("SEC-216: import button stayed disabled after browse fill");
+
+    page->hide();
+    page->deleteLater();
+    QApplication::processEvents();
+    std::cout<<"SEC216 import footer gate: empty=disabled, cancel=unchanged, browse fill=enabled\n";
+}
+
+int CheckRemediation3hUi(TestWindow& window, const QString& outputDir)
+{
+    // 合成 8³ 小体数据只用于 UI/协议回归，不构成真实数据业务验收。
+    QTemporaryDir fixture;
+    if (!fixture.isValid()) {
+        std::cerr << "REMED3H_UI fixture directory unavailable\n";
+        return 1;
+    }
+    const auto rawPath = fixture.filePath(QStringLiteral("remediation3h-8cube.raw"));
+    QFile raw(rawPath);
+    if (!raw.open(QIODevice::WriteOnly)) {
+        std::cerr << "REMED3H_UI cannot create fixture raw\n";
+        return 1;
+    }
+    QByteArray bytes(8 * 8 * 8 * static_cast<int>(sizeof(float)), '\0');
+    auto* values = reinterpret_cast<float*>(bytes.data());
+    for (int index = 0; index < 8 * 8 * 8; ++index) values[index] = static_cast<float>(index);
+    const bool written = raw.write(bytes) == bytes.size();
+    raw.close();
+    if (!written) {
+        std::cerr << "REMED3H_UI cannot write fixture raw\n";
+        return 1;
+    }
+    if (!Wait([&] { return window.GetIsReady(); }, 60000)) {
+        std::cerr << "REMED3H_UI window did not become ready\n";
+        return 1;
+    }
+    window.OpenRaw(rawPath, QJsonArray{8, 8, 8}, QJsonArray{1, 1, 1}, {}, {}, QStringLiteral("Float32"));
+    QString readyReason;
+    const bool ready = Wait([&] {
+        return window.GetIsDataEvidenceReady(&readyReason);
+    }, 120000);
+    if (!ready) {
+        std::cerr << "REMED3H_UI fixture data not ready: " << readyReason.toStdString() << '\n';
+        window.close();
+        Wait([&] { return window.IsShutdownSettled(); }, 60000);
+        return 1;
+    }
+    const bool probe = window.RunRemediationUiProbe(outputDir);
+    window.close();
+    const bool stopped = Wait([&] { return window.IsShutdownSettled(); }, 60000);
+    const bool shutdownOk = stopped && window.GetShutdownExitCode() == 0;
+    std::cout << "REMED3H_UI_SHUTDOWN probe=" << (probe ? 1 : 0)
+              << " stopped=" << (stopped ? 1 : 0)
+              << " exit=" << window.GetShutdownExitCode() << '\n';
+    return probe && shutdownOk ? 0 : 1;
 }
 }

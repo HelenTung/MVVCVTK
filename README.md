@@ -2,6 +2,10 @@
 
 MVVCVTK 是 Windows x64 上基于 C++17 / VTK 的体数据可视化与分析宿主。本实验分支以 `VtkAppHostSession` 为组合根，提供多视图、数据加载与修订、渲染、输入路由和会话生命周期；业务能力通过可选 Feature 接入。当前仓内交互入口是 Qt 功能工作台 `QtFeatureManual`。
 
+## ROI 成员读取与标签
+
+实时 `RoiReadView::GetMaskChunk` 返回 0/1 成员字节，并遵守 ROI 定义中的标签筛选和局部域约束；它不是标签图，非 1 的源标签不会作为 mask 字节返回。需要原始标签值时，应使用带值查询接口；当前核心实现通过 `RoiEvaluator::GetLabelQuery` 提供 `uint64_t` 标签查询。`PreserveSourceLabels` Transform 保留输出 runs 的标签，采用逐点带标签采样，该模式不享受 Transform 区间快路加速。
+
 ## 架构与模块
 
 应用负责创建 Session、选择 Feature 并调用公共入口；Host 不链接具体 Feature，Feature 之间互不依赖，也不包含 Host 私有头。
@@ -148,7 +152,7 @@ target_link_libraries(app PRIVATE
 
 `VtkAppHostSession` 通过 `BuildSession` 建立会话，通过 `AttachFeature` / `DetachFeature` 接入和移除业务。外部使用请求、结果、状态快照和受生命周期约束的 endpoint，不取得 Host 私有 AppRuntime 或 Context。
 
-Qt 宿主使用外部事件循环；当前工作台的 `QtHostPump` 使用 `HostDriven` 模式，分别调用 `SendUpdates` 提交更新、`SendRender` 绘制，不调用面向原生 VTK 循环的 `Start()`。Session 构建、Feature 绑定、渲染写入和显式 `Stop` 在 owner thread（所属线程）执行，跨线程任务通过配置的 `sendOwnerTask` 投递。停止失败保留可重试状态，不能当作已停止。
+Qt 宿主使用外部事件循环；当前工作台的 `QtHostPump` 使用 `HostDriven` 模式，分别调用内部的 `HostInternal::UpdateFrame` 提交更新、`HostInternal::RenderFrame` 绘制，不调用面向原生 VTK 循环的 `Start()`。Session 构建、Feature 绑定、渲染写入和显式 `Stop` 在 owner thread（所属线程）执行，跨线程任务通过配置的 `sendOwnerTask` 投递。停止失败保留可重试状态，不能当作已停止。
 
 普通图像读取返回不暴露 VTK 对象身份或可写 scalar 指针的值数据；可信 Feature 通过 SPI 取得受约束的数据与渲染能力。Feature 是同一信任域内的进程内扩展，不是沙箱。接口用法与边界另见[Qt 接入指南](md/report/QtIntegrationGuide.md)和[Feature 开发规范](md/development/FEATURE_DEVELOPMENT.md)，具体行为以当前公开头与源码为准。
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "App/AppTypes.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "App/Services/DataCommitTypes.h"
 #include "Host/TrustedDataPort.h"
 

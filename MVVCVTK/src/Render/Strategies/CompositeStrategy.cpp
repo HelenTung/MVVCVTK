@@ -196,11 +196,16 @@ RenderBindingUse CompositeStrategy::GetRenderEffectUse() const
         : BaseVisualStrategy::GetRenderEffectUse();
 }
 
-RenderEffectState CompositeStrategy::GetRenderEffectState() const
+RenderInternal::EffectState CompositeStrategy::GetEffectStateInternal() const
 {
-    return m_mainStrategy
-        ? m_mainStrategy->GetRenderEffectState()
-        : BaseVisualStrategy::GetRenderEffectState();
+    if (m_mainStrategy) {
+        if (auto* provider =
+                dynamic_cast<RenderInternal::EffectStateProvider*>(
+                    m_mainStrategy.get())) {
+            return provider->GetEffectStateInternal();
+        }
+    }
+    return BaseVisualStrategy::GetEffectStateInternal();
 }
 
 bool CompositeStrategy::SetRenderEffectCommit(

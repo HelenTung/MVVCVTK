@@ -191,6 +191,31 @@ int GetPartEditFailCount()
     check(*splitCase.input.previous.labels == std::vector<PartLabelId>({ 1, 1, 1, 1, 1 }),
         "Failed edits never mutate input labels");
 
+    {
+        EditCase removeCase({ 1, 1, 0, 2, 2, 2 });
+        const auto removedPart = removeCase.GetPart(2);
+        removeCase.input.request.operation = PartRemoveEdit{ removedPart };
+        auto removed = removeCase.Build();
+        check(removed.failureReason == PartFailureReason::None && removed.labels
+            && *removed.labels == std::vector<PartLabelId>({ 1, 1, 0, 0, 0, 0 })
+            && !removed.catalog->labelByObject.count(removedPart.object.objectId)
+            && removed.catalog->retiredFromPrevious.size() == 1,
+            "Remove clears the target label to background and retires the part");
+        if (removed.labels) {
+            auto restored = PartLabelEditor::BuildRestore({ removed.labels, removed.catalog },
+                removeCase.input.previous, 64U * 1024U * 1024U);
+            check(restored.labels && *restored.labels == *removeCase.input.previous.labels
+                && restored.catalog->labelByObject.count(removedPart.object.objectId),
+                "Undo after remove restores the part and its labels");
+            if (restored.labels) {
+                auto redone = PartLabelEditor::BuildRestore({ restored.labels, restored.catalog },
+                    { removed.labels, removed.catalog }, 64U * 1024U * 1024U);
+                check(redone.labels && *redone.labels == *removed.labels
+                    && !redone.catalog->labelByObject.count(removedPart.object.objectId),
+                    "Redo after undo removes the part again");
+            }
+        }
+    }
     EditCase mergeCase({ 1, 1, 0, 2, 2, 2 });
     mergeCase.input.request.operation = PartMergeEdit{ { mergeCase.GetPart(1), mergeCase.GetPart(2) } };
     auto merged = mergeCase.Build();

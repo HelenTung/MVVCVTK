@@ -1,4 +1,5 @@
 #include "SurfaceDeterminationTestCases.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/SurfaceDeterminationHostFeature.h"
 #include "Platform/MemMappedFile.h"
@@ -116,11 +117,11 @@ int GetSurfaceHistogramSessionResult(const int argc, char* argv[])
         std::vector<std::function<void()>> ready;
         { std::lock_guard<std::mutex> lock(ownerMutex); ready.swap(ownerTasks); }
         for (auto& task:ready) task();
-        Require(session.SendUpdates().status!=HostUpdateStatus::Stopped,"Real Host stopped unexpectedly");
+        Require(HostInternal::UpdateFrame(session).status!=HostInternal::UpdateStatus::Stopped,"Real Host stopped unexpectedly");
         if (renderHighlights) {
-            HostRenderRequest render; render.viewIds={"surface-histogram-real-0"};
-            const auto rendered=session.SendRender(render);
-            Require(rendered.status==HostRenderStatus::Rendered || rendered.status==HostRenderStatus::Unchanged,
+            HostInternal::RenderRequest render; render.viewIds={"surface-histogram-real-0"};
+            const auto rendered=HostInternal::RenderFrame(session, render);
+            Require(rendered.status==HostInternal::RenderStatus::Rendered || rendered.status==HostInternal::RenderStatus::Unchanged,
                 "Real highlight frame failed to render");
         }
     };
@@ -204,9 +205,9 @@ int GetSurfaceHistogramSessionResult(const int argc, char* argv[])
         false,params.targetViews};
     renderHighlights=true;
     const auto selected=feature->SendRequest(selection,[&](SurfaceDeterminationResult result) {
-        const auto scene=session.GetSceneViewState({"surface-histogram-real-0",false,HostRenderViewRole::Auxiliary});
+        const auto scene=HostInternal::GetFrameScene(session, {"surface-histogram-real-0",false,HostRenderViewRole::Auxiliary});
         highlightCallbackSawRenderedFrame=scene && scene->sceneEpoch!=0 && scene->renderedEpoch>=scene->sceneEpoch
-            && std::any_of(scene->displays.begin(),scene->displays.end(),[&](const auto& display) {
+            && std::any_of(scene->scene.displays.begin(),scene->scene.displays.end(),[&](const auto& display) {
                 return display.localId=="surface-object" && display.data==snapshot->meshRevision
                     && display.operation.requestId==result.requestId;
             });
@@ -225,7 +226,13 @@ int GetSurfaceHistogramSessionResult(const int argc, char* argv[])
         [](const auto& display){return display.localId=="surface-object";}) && objectCompletions==1,
         "Real clear retained the object display or repeated its callback");
     Require(session.DetachFeature(*feature),"Real Surface detach failed");
-    Require(session.Stop() && session.GetIsStopped(),"Real HostSession did not stop cleanly");
+    // sendOwnerTask 会话走异步关闭契约：首停只提交取消，按宿主节奏有界重试到真正停止。
+    bool isRealSessionStopped=false;
+    const auto stopDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while (!(isRealSessionStopped=session.Stop()) && std::chrono::steady_clock::now()<stopDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(isRealSessionStopped && session.GetIsStopped(),"Real HostSession did not stop cleanly");
     std::cout<<std::setprecision(17)<<"real-session PASS samples="<<estimate.sampleCount<<" excluded="<<excluded
         <<" background="<<estimate.backgroundValue<<" material="<<estimate.materialValue<<" iso="<<estimate.isoValue
         <<" points="<<snapshot->points->size()<<" triangles="<<snapshot->triangleIndices->size()/3

@@ -20,8 +20,8 @@
 // ── 表面参数（外部手动传入 isoValue，不在此自动估算）───────────────
 struct GapSurfaceParams {
     float isoValue = 0.0f;  // 输入标量域阈值；当前 worker 将它映射为私有内核表面阈值。
-    float background = 0.0f;  // DefX 材料定义的背景均值。
-    float material = 0.0f;  // DefX 材料定义的材料均值。
+    float background = 0.0f;  // 输入标量域的背景均值。
+    float material = 0.0f;  // 输入标量域的材料均值。
 };
 
 // ── 空洞区域结果 ──────────────────────────────────────────────────────
@@ -47,14 +47,14 @@ struct VoidRegion {
     float compactness = 0.0f;
     float surfaceAreaMM2 = 0.0f;
     float sphericity = 0.0f;
-    // 三个主轴标准差，而非旧实现的协方差特征值。
+    // 沿三个主轴的标准差。
     std::array<float, 3> pcaDeviation = { 0.0f, 0.0f, 0.0f };
     float pcaMaxDeviationRatio = 0.0f;
     float pcaMinDeviationRatio = 0.0f;
     float projectedAreaXMM2 = 0.0f;
     float projectedAreaYMM2 = 0.0f;
     float projectedAreaZMM2 = 0.0f;
-    // 供应商定义为三个方向的 voxel 索引差，不擅自换算为物理长度。
+    // 三个方向的体素索引跨度。
     std::array<float, 3> projectedSize = { 0.0f, 0.0f, 0.0f };
     float defectProbability = 0.0f;
     std::int64_t parentVoxelCount = 0, intersectionVoxelCount = 0;

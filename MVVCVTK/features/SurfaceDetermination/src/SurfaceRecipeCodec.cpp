@@ -25,8 +25,14 @@ template<std::size_t N> bool ReadArray(std::istream &in, std::optional<std::arra
 }
 }
 std::string SurfaceRecipeCodec::GetError(const SurfaceRecipe &p) {
-    if(p.method!=SurfaceDeterminationMethod::GlobalAutomatic || unsigned(p.componentSelection)>2)
-        return "Only GlobalAutomatic and a supported component selection are accepted.";
+    if((p.method!=SurfaceDeterminationMethod::GlobalAutomatic
+        && p.method!=SurfaceDeterminationMethod::RoiMeanIso50)
+        || unsigned(p.componentSelection)>2)
+        return "Only GlobalAutomatic/RoiMeanIso50 and a supported component selection are accepted.";
+    if(unsigned(p.surfaceRoiMode)>1) return "Invalid ROI usage.";
+    // 缺省空表示沿用既有 halo；显式值必须是有限非负的模型长度。
+    if(p.searchDistanceMm && (!std::isfinite(*p.searchDistanceMm) || *p.searchDistanceMm<0.0))
+        return "Search distance must be a finite non-negative model length.";
     if(p.initialIsoValue && !std::isfinite(*p.initialIsoValue)) return "Non-finite material threshold.";
     if(p.materialRange) {
         const auto range=*p.materialRange;
@@ -52,7 +58,14 @@ std::string SurfaceRecipeCodec::BuildText(const SurfaceRecipe &p) {
     out<<std::setprecision(std::numeric_limits<double>::max_digits10)<<"surface-recipe 4\n";
     out<<unsigned(p.method)<<' '<<unsigned(p.componentSelection)<<' ';
     WriteValue(out,p.initialIsoValue); WriteArray(out,p.materialRange); WriteArray(out,p.seedModelPoint);
-    out<<p.minimumObjectVoxels<<' '<<p.seedFraction<<' '<<p.sharpCornerAngleDeg<<'\n';
+    out<<p.minimumObjectVoxels<<' '<<p.seedFraction<<' '<<p.sharpCornerAngleDeg;
+    // 只有非默认 ROI 语义才追加后缀：历史默认配方的字节保持不变，
+    // 旧版本 4 文本也因此可继续解析为 SelectionOnly。
+    if(p.surfaceRoiMode!=SurfaceRoiMode::SelectionOnly || p.searchDistanceMm) {
+        out<<' '<<unsigned(p.surfaceRoiMode)<<' ';
+        WriteValue(out,p.searchDistanceMm);
+    }
+    out<<'\n';
     return out.str();
 }
 SurfaceRecipeReadResult SurfaceRecipeCodec::GetRecipe(std::string_view text) {
@@ -61,11 +74,22 @@ SurfaceRecipeReadResult SurfaceRecipeCodec::GetRecipe(std::string_view text) {
     std::string tag; unsigned version=0,method=0,selection=0; SurfaceRecipe p;
     if(!(in>>tag>>version) || tag!="surface-recipe" || version!=4)
         return {{},"Unsupported recipe schema."};
-    if(!(in>>method>>selection) || method!=unsigned(SurfaceDeterminationMethod::GlobalAutomatic) || selection>2 ||
+    if(!(in>>method>>selection) ||
+       (method!=unsigned(SurfaceDeterminationMethod::GlobalAutomatic)
+        && method!=unsigned(SurfaceDeterminationMethod::RoiMeanIso50)) || selection>2 ||
        !ReadValue(in,p.initialIsoValue) || !ReadArray(in,p.materialRange) || !ReadArray(in,p.seedModelPoint) ||
        !(in>>p.minimumObjectVoxels>>p.seedFraction>>p.sharpCornerAngleDeg)) return {{},"Malformed recipe."};
+    p.method=static_cast<SurfaceDeterminationMethod>(method);
     p.componentSelection=static_cast<SurfaceComponentSelection>(selection);
-    in>>std::ws; if(!in.eof()) return {{},"Trailing recipe data."};
+    // 可选的后缀只在不改变历史默认文本时出现；缺省即历史 SelectionOnly 语义。
+    in>>std::ws;
+    if(!in.eof()) {
+        unsigned roiMode=0;
+        if(!(in>>roiMode) || roiMode>1 || !ReadValue(in,p.searchDistanceMm))
+            return {{},"Malformed recipe."};
+        p.surfaceRoiMode=static_cast<SurfaceRoiMode>(roiMode);
+        in>>std::ws; if(!in.eof()) return {{},"Trailing recipe data."};
+    }
     if(auto error=GetError(p);!error.empty()) return {{},error};
     return {p,{}};
 }

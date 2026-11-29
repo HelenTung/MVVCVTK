@@ -1,6 +1,8 @@
 // 测试用途：解析计量对齐参考与方案，校验几何约束并导出参数模板和结果摘要。
 #include "AlignmentInput.h"
+#include <QCryptographicHash>
 #include <algorithm>
+#include <cmath>
 namespace Manual {
 namespace {
 const char* GetMethodName(AlignmentMethod method)
@@ -41,7 +43,7 @@ AlignmentRegion ReadRegion(const QJsonObject& p, DataRevisionRef mesh)
 {
     AlignmentRegion region; region.pinnedMesh = GetMeshRef(p["pinnedMesh"], mesh);
     for (const auto id : p["vertexIds"].toArray()) region.vertexIds.push_back(GetId(id));
-    if (!p["targetBounds"].isNull()) region.targetBounds = GetArray<double, 6>(p["targetBounds"]);
+    if (p.contains("targetBounds") && !p["targetBounds"].isNull()) region.targetBounds = GetArray<double, 6>(p["targetBounds"]);
     if(!p["roi"].toString().isEmpty())region.roi=GetRef(p["roi"]);
     if(p.contains("meshToRoi"))region.meshToRoi=GetArray<double,16>(p["meshToRoi"]);
     return region;
@@ -99,17 +101,27 @@ AlignmentRecipe GetRecipe(const QJsonObject& p, const DataRevisionRef& mesh, con
         if (priority > std::numeric_limits<std::uint32_t>::max()) throw std::invalid_argument("priority 超界");
         value.priority = static_cast<std::uint32_t>(priority);
         value.weight = GetNumber(c, "weight"); value.tolerance = GetNumber(c, "tolerance");
-        if (!c["sectionPlane"].isNull()) value.sectionPlane = GetId(c["sectionPlane"]);
+        if (c.contains("sectionPlane") && !c["sectionPlane"].isNull()) value.sectionPlane = GetId(c["sectionPlane"]);
         recipe.constraints.push_back(value);
     }
     for (const auto pair : p["fitPairs"].toArray()) {
         const auto f = pair.toObject();
         AlignmentFitPair value;
         value.vertexId = GetId(f["vertexId"]); value.nominalPoint = GetArray<double, 3>(f["nominalPoint"]); value.weight = GetNumber(f, "weight");
-        if (!f["targetNormal"].isNull()) value.targetNormal = GetArray<double, 3>(f["targetNormal"]);
+        if (f.contains("targetNormal") && !f["targetNormal"].isNull()) value.targetNormal = GetArray<double, 3>(f["targetNormal"]);
         recipe.fitPairs.push_back(value);
     }
-    if (p.contains("datumCount")) recipe.datumCount = GetId(p["datumCount"]);
+    if (p.contains("datumCount")) {
+        const auto count = p.value("datumCount");
+        if (count.isDouble()) {
+            const double number = GetNumber(p, "datumCount");
+            if (number < 0 || number > 3 || std::trunc(number) != number)
+                throw std::invalid_argument("datumCount 必须为 0 到 3 的整数");
+            recipe.datumCount = static_cast<std::size_t>(number);
+        } else {
+            recipe.datumCount = GetId(count);
+        }
+    }
     if (p.contains("datumOffsets")) recipe.datumOffsets = GetArray<double, 3>(p["datumOffsets"]);
     if (p.contains("iterationLimit")) recipe.iterationLimit = GetId(p["iterationLimit"]);
     if (p.contains("requiresMeasurementQuality")) recipe.requiresMeasurementQuality = GetBool(p, "requiresMeasurementQuality");
@@ -122,7 +134,7 @@ AlignmentRecipe GetRecipe(const QJsonObject& p, const DataRevisionRef& mesh, con
 #undef MANUAL_RECIPE_NUMBER
     if (!p["surfaceFit"].isNull() && p.contains("surfaceFit")) {
         const auto value = p["surfaceFit"].toObject(); AlignmentSurfaceFit fit;
-        if (!value["sourceRegion"].isNull()) fit.sourceRegion = ReadRegion(value["sourceRegion"].toObject(), mesh);
+        if (value.contains("sourceRegion") && !value["sourceRegion"].isNull()) fit.sourceRegion = ReadRegion(value["sourceRegion"].toObject(), mesh);
         for (const auto id : value["referenceTriangles"].toArray()) fit.referenceTriangles.push_back(GetId(id));
         fit.iterationLimit = GetId(value["iterationLimit"]); fit.isPointToPlane = GetBool(value, "isPointToPlane");
         for (const auto item : value["scales"].toArray()) {
@@ -209,7 +221,15 @@ AlignmentInput GetAlignmentInput(const ReferenceInput& reference)
     input.source = reference.source; input.mesh = reference.mesh; input.scopeData = reference.scope;
     input.sourceFrameId = GetText(reference.document, "sourceFrameId").toStdString();
     input.coordinateFrame = reference.coordinateFrame.toStdString();
-    input.scope = GetText(reference.document, "scope").toStdString(); input.unit = GetUnit(reference.document);
+    const auto scope = GetText(reference.document, "scope").toUtf8();
+    const bool isScopeId = scope.size() <= 128 && std::all_of(scope.cbegin(), scope.cend(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.';
+    });
+    // 参考可使用描述性范围名称。冻结文档保留原文；Host 使用稳定的范围标识。
+    input.scope = isScopeId ? scope.toStdString()
+        : "manual-scope-" + QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex().toStdString();
+    input.unit = GetUnit(reference.document);
     input.sourceBinding = std::string(primaryVolumeBinding);
     return input;
 }

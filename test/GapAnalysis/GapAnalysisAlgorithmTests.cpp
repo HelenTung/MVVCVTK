@@ -1,6 +1,7 @@
 // 测试用途：通过合成体数据验证孔隙分析的快照、转换、过滤和算法结果，不代表真实 CT 验收。
 // 合成体数据只通过 GapAnalysisService 进入私有 DefX bridge；
 // 测试不得直接包含或调用已退役的本地孔隙算法。
+#include "../VtkTestDiagnostics.h"
 #include "Services/GapAnalysisService.h"
 #include "GapDisplayTests.h"
 #include "GapKernelLabelViewTests.h"
@@ -519,8 +520,13 @@ public:
     }
 };
 
-int main(int argc, char** argv)
+static int Run(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--vtk-warning-probe") {
+        std::cout << "[GapAnalysis][DefX] labels ready | scalar=int | transfer=borrowed\n";
+        vtkGenericWarningMacro(<< "Warning-only gate probe");
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--mask-bridge")return GetGapMaskBridgeFailCount()?1:0;
     if (argc > 1 && std::string(argv[1]) == "--connectivity") return GetGapConnectivityFailCount(argc > 2 ? argv[2] : "", argc > 3 && std::string(argv[3]) == "write");
     if (argc == 2 && std::string(argv[1]) == "--mask-geometry") {
@@ -541,4 +547,13 @@ int main(int argc, char** argv)
     }
     std::cout << "GapAnalysisAlgorithmTests passed.\n";
     return 0;
+}
+
+int main(int argc, char** argv)
+{
+    const int result = TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
+    // GapAnalysis.All has a CTest PASS_REGULAR_EXPRESSION for DefX output.
+    // Its accompanying failure pattern must also match a diagnostics-only failure.
+    if (result != 0) std::cerr << "GapAnalysisAlgorithmTests failed: exit status " << result << '\n';
+    return result;
 }

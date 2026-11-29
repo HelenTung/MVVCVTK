@@ -44,19 +44,6 @@ inline bool operator==(const FeatureOperationId& left,
         && left.attachmentId == right.attachmentId && left.requestId == right.requestId;
 }
 
-enum class FeatureRunStatus : std::uint8_t {
-    Idle, Preparing, Running, Ready, Succeeded, Failed, Cancelled, Stopping
-};
-
-struct FeatureOperationState final {
-    FeatureOperationId operation;
-    // 仅覆盖该执行尝试的实际状态，独立于 DataGraph 和 sceneEpoch。
-    std::uint64_t stateRevision = 0;
-    FeatureRunStatus status = FeatureRunStatus::Idle;
-    std::vector<DataInputRef> inputs;
-    std::vector<DataRevisionRef> outputs;
-    double progress = 0.0;
-};
 
 struct HostDisplayRef final {
     std::string viewId;
@@ -76,6 +63,5 @@ inline bool operator==(const HostDisplayRef& left, const HostDisplayRef& right) 
 struct HostSemanticTarget final {
     HostDisplayRef display;
     std::string objectId;
-    std::uint64_t sceneEpoch = 0;
     std::uint64_t resultRevision = 0;
 };

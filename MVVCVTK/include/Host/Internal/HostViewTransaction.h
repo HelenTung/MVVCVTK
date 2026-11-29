@@ -14,7 +14,7 @@ public:
         std::shared_ptr<AbstractViewContext> context,
         std::function<bool()> stopView);
     bool SetView(const AppViewUpdate& update, std::optional<bool> isAxesVisible) const;
-    bool ResetView() const;
+    bool ResetView(bool resetIso = false) const;
 private:
     std::shared_ptr<AppViewPort> m_view;
     std::shared_ptr<RenderUpdatePort> m_update;

@@ -1,4 +1,9 @@
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
+#include "Host/Internal/HostSessionAccess.h"
 // 测试用途：验证宿主会话的正交裁剪请求、状态、结果发布和视图集成。
 #include "QtHostMethodCases.h"
 #include "../TestDataPort.h"
@@ -9,6 +14,9 @@
 #include "DataManager.h"
 #include "Data/DataPayloads.h"
 #include "Host/CropHostFeature.h"
+#include "Interaction/CropPreviewInternal.h"
+#include "Interaction/InteractionControllerAccess.h"
+#include "Interaction/Internal/InteractionRoutingTypes.h"
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
 #include "Host/PartSegmentationHostFeature.h"
 #endif
@@ -17,6 +25,7 @@
 #endif
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #endif
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
 #include "Host/PartSegmentationHostFeature.h"
@@ -24,16 +33,20 @@
 #include "Host/HostCoreServices.h"
 #include "Host/HostFeature.h"
 #include "Host/FeatureModelTransformPort.h"
+#include "Host/Internal/FeatureRuntimePort.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
 #include "Render/Contracts/OverlayService.h"
 #include "VolumeTypes.h"
 
+#include <vtkActor.h>
+#include <vtkActorCollection.h>
 #include <vtkCommand.h>
 #include <vtkCubeSource.h>
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkImageData.h>
+#include <vtkMapper.h>
 #include <vtkPointData.h>
 #include <vtkPoints.h>
 #include <vtkDataArray.h>
@@ -45,9 +58,11 @@
 #include <vtkVolume.h>
 #include <vtkVolumeCollection.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>
+#include <sstream>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -75,11 +90,11 @@ public:
     std::string_view GetFeatureId() const noexcept override
     { return m_feature->GetFeatureId(); }
     FeatureDataContract GetDataContract() const override
-    { return m_feature->GetDataContract(); }
+    { return HostTestSupport::GetDataContract(m_feature); }
     bool AttachHost(const HostFeatureContext& context) override
-    { return m_feature->AttachHost(context); }
-    bool DetachHost() override { return m_feature->DetachHost(); }
-    bool OnHostTick() override { return isPaused || m_feature->OnHostTick(); }
+    { return HostTestSupport::Attach(m_feature, context); }
+    bool DetachHost() override { return HostTestSupport::Detach(m_feature); }
+    bool OnHostTick() override { return isPaused || HostTestSupport::Tick(m_feature); }
     bool isPaused = false;
 private:
     std::shared_ptr<CropHostFeature> m_feature;
@@ -146,25 +161,84 @@ public:
     std::shared_ptr<FeatureModelTransformPort> m_transform;
 };
 
+class OrdinaryCancelActionProbe final : public HostFeature {
+public:
+    static constexpr std::string_view actionId = "internal.interaction.cancel-pending";
+    std::string_view GetFeatureId() const noexcept override { return "crop.test.ordinary-action"; }
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (!context.host) return false;
+        HostInputBinding binding;
+        binding.featureId = GetFeatureId();
+        binding.targetViews.viewIds = {"crop-primary"};
+        InteractionActionInfo action;
+        action.actionId = actionId;
+        action.isTriggerable = true;
+        binding.actions.push_back(std::move(action));
+        binding.onInput = [this](const InteractionEvent& event) {
+            if (event.eventKind == InteractionEventKind::Cancel && onCancel) onCancel(event);
+            if (event.eventKind == InteractionEventKind::PrimaryPress && capturePress) return InteractionResult{true,true,true};
+            if (event.eventKind != InteractionEventKind::KeyPress || event.keyCode != 'J') return InteractionResult{};
+            sampledMode = event.toolMode;
+            return InteractionResult{true,true,true};
+        };
+        binding.onTrigger = [this](std::string_view id,const ActionContext&) {
+            if (id != actionId) return ActionTriggerResult{};
+            ++calls;
+            return MakeActionTriggerResult(ActionAdmissionStatus::Accepted,ActionFinalStatus::Completed,0);
+        };
+        if (!context.host->AttachInput(std::move(binding))) return false;
+        host = context.host;
+        return true;
+    }
+    bool DetachHost() override
+    {
+        if (host && !host->DetachInput(GetFeatureId())) return false;
+        host.reset();
+        return true;
+    }
+    bool OnHostTick() override { return true; }
+    int calls = 0;
+    std::optional<ToolMode> sampledMode;
+    std::function<void(const InteractionEvent&)> onCancel;
+    bool capturePress = false;
+
+private:
+    std::shared_ptr<FeatureHostControl> host;
+};
+
 class HostControlProbe final : public FeatureHostControl {
 public:
     int inputCalls = 0;
     int statusCalls = 0;
+    int activeViewCalls = 0;
+    int completeCalls = 0;
+    int detachCalls = 0;
+    std::string boundFeatureId;
+    std::uint64_t attachmentId = 1;
+    bool rejectAttach = false;
+    std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
     bool AttachInput(HostInputBinding binding) override
     {
         ++inputCalls;
-        return bool(binding.onAction);
+        if (rejectAttach) return false;
+        if (!binding.onAction) return false;
+        boundFeatureId = binding.featureId;
+        return true;
     }
 
-    bool DetachInput(std::string_view) override
+    bool DetachInput(std::string_view featureId) override
     {
         ++inputCalls;
+        ++detachCalls;
+        if (std::string(featureId) == boundFeatureId) boundFeatureId.clear();
         return true;
     }
 
     bool SetActiveViews(
         const std::vector<std::string>&) override
     {
+        ++activeViewCalls;
         return true;
     }
 
@@ -186,6 +260,7 @@ public:
     bool SendOwnerComplete(
         std::function<void()>) override
     {
+        ++completeCalls;
         return true;
     }
 
@@ -193,25 +268,50 @@ private:
     std::vector<FeatureSceneDelta> m_sceneDeltas;
 };
 
-class DocumentControlGate final : public FeatureHostControl {
+class StateProviderProbe final : public FeatureInternal::OperationStateProvider {
+public:
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return {};
+    }
+};
+
+class DocumentControlGate final : public FeatureHostControl, public FeatureInternal::HostDataTransitionPort, public FeatureInternal::HostTriggerDispositionPort {
 public:
     explicit DocumentControlGate(std::shared_ptr<FeatureHostControl> value):next(std::move(value)){}
     int activeFailures=0;bool rejectTransition=false;
     std::vector<std::weak_ptr<const IDataPayload>> rejectedPayloads;
     bool AttachInput(HostInputBinding value) override {return next->AttachInput(std::move(value));}
     bool DetachInput(std::string_view value) override {return next->DetachInput(value);}
+    bool SetInputOwner(std::string_view id,bool active,const std::vector<std::string>& viewIds) override {return next->SetInputOwner(id,active,viewIds);}
+    std::vector<EffectiveBinding> GetInputBindings(const std::string& viewId) const override {return next->GetInputBindings(viewId);}
     bool SetActiveViews(const std::vector<std::string>& ids) override {if(activeFailures){--activeFailures;return false;}return next->SetActiveViews(ids);}
     bool SetViewStatus(const std::vector<std::string>& ids,const std::string& value) override {return next->SetViewStatus(ids,value);}
     bool SendSceneDelta(FeatureSceneDelta value) override {return next->SendSceneDelta(std::move(value));}
     bool SendOwnerComplete(std::function<void()> value) override {return next->SendOwnerComplete(std::move(value));}
     bool SendWorkAvailable() override {return next->SendWorkAvailable();}
     std::uint64_t GetAttachmentId() const noexcept override {return next->GetAttachmentId();}
-    FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest value) override {
-        if(rejectTransition){for(const auto& output:value.transaction.outputs)rejectedPayloads.push_back(output.payload);FeatureDataTransitionState result;result.commitFailure=DataCommitFailure::None;result.effectFailure=RenderEffectFailure::PrecisionNotMet;return result;}
-        return next->StartDataTransition(std::move(value));
+    HostInternal::FeatureDataTransitionState StartDataTransition(HostInternal::FeatureDataTransitionRequest value) override {
+        if(rejectTransition){for(const auto& output:value.transaction.outputs)rejectedPayloads.push_back(output.payload);HostInternal::FeatureDataTransitionState result;result.commitFailure=DataCommitFailure::None;result.effectFailure=RenderEffectFailure::PrecisionNotMet;return result;}
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StartDataTransition(std::move(value)):HostInternal::FeatureDataTransitionState{};
     }
-    FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {return next->SetDataTransition(id);}
-    FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {return next->StopDataTransition(id);}
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->SetDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StopDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    InteractionInternal::TriggerDispositionDelivery SetTriggerDisposition(
+        const ActionContext& context,
+        const InteractionInternal::ActionTriggerDisposition disposition) override
+    {
+        auto* port=FeatureInternal::GetHostTriggerDispositionPort(*next);
+        return port?port->SetTriggerDisposition(context,disposition)
+            :InteractionInternal::TriggerDispositionDelivery::NoPort;
+    }
 private:
     std::shared_ptr<FeatureHostControl> next;
 };
@@ -220,13 +320,70 @@ public:
     explicit DocumentFeatureGate(std::shared_ptr<CropHostFeature> value):feature(std::move(value)){}
     std::shared_ptr<DocumentControlGate> control;
     std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
-    FeatureDataContract GetDataContract() const override {return feature->GetDataContract();}
-    std::vector<FeatureOperationState> GetOperationStates() const override {return feature->GetOperationStates();}
+    FeatureDataContract GetDataContract() const override {return HostTestSupport::GetDataContract(feature);}
     bool AttachHost(const HostFeatureContext& value) override {
-        auto context=value;control=std::make_shared<DocumentControlGate>(context.host);context.host=control;return feature->AttachHost(context);
+        auto context=value;control=std::make_shared<DocumentControlGate>(context.host);context.host=control;return HostTestSupport::Attach(feature, context);
     }
-    bool DetachHost() override {return feature->DetachHost();}
-    bool OnHostTick() override {return feature->OnHostTick();}
+    bool DetachHost() override {return HostTestSupport::Detach(feature);}
+    bool OnHostTick() override {return HostTestSupport::Tick(feature);}
+private:
+    std::shared_ptr<CropHostFeature> feature;
+};
+// Negative fixture only: the real Host must not expose a disposition port, so
+// the Crop boundary delivery reports NoPort and the registered wrapper must
+// fail closed. Keeps the one documented residual direct-call boundary.
+class NoPortControlGate final : public FeatureHostControl,
+    public FeatureInternal::HostDataTransitionPort {
+public:
+    explicit NoPortControlGate(std::shared_ptr<FeatureHostControl> value)
+        : next(std::move(value)) {}
+    bool AttachInput(HostInputBinding value) override {
+        capturedInput = value;
+        return next->AttachInput(std::move(value));
+    }
+    bool DetachInput(std::string_view value) override {return next->DetachInput(value);}
+    bool SetInputOwner(std::string_view id,bool active,const std::vector<std::string>& viewIds) override {return next->SetInputOwner(id,active,viewIds);}
+    std::vector<EffectiveBinding> GetInputBindings(const std::string& viewId) const override {return next->GetInputBindings(viewId);}
+    bool SetActiveViews(const std::vector<std::string>& ids) override {return next->SetActiveViews(ids);}
+    bool SetViewStatus(const std::vector<std::string>& ids,const std::string& value) override {return next->SetViewStatus(ids,value);}
+    bool SendSceneDelta(FeatureSceneDelta value) override {return next->SendSceneDelta(std::move(value));}
+    bool SendOwnerComplete(std::function<void()> value) override {return next->SendOwnerComplete(std::move(value));}
+    bool SendWorkAvailable() override {return next->SendWorkAvailable();}
+    std::uint64_t GetAttachmentId() const noexcept override {return next->GetAttachmentId();}
+    std::optional<HostSemanticTarget> GetDisplayTarget(const std::string& first,const std::string& second) const override {
+        return next->GetDisplayTarget(first,second);
+    }
+    bool GetSemanticTargetValid(const HostSemanticTarget& value) const override {
+        return next->GetSemanticTargetValid(value);
+    }
+    HostInternal::FeatureDataTransitionState StartDataTransition(
+        HostInternal::FeatureDataTransitionRequest value) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StartDataTransition(std::move(value)):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->SetDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t id) override {
+        auto* port=FeatureInternal::GetHostDataTransitionPort(*next);
+        return port?port->StopDataTransition(id):HostInternal::FeatureDataTransitionState{};
+    }
+    std::optional<HostInputBinding> capturedInput;
+private:
+    std::shared_ptr<FeatureHostControl> next;
+};
+class NoPortFeatureGate final : public HostFeature {
+public:
+    explicit NoPortFeatureGate(std::shared_ptr<CropHostFeature> value):feature(std::move(value)){}
+    std::shared_ptr<NoPortControlGate> control;
+    std::string_view GetFeatureId() const noexcept override {return feature->GetFeatureId();}
+    FeatureDataContract GetDataContract() const override {return HostTestSupport::GetDataContract(feature);}
+    bool AttachHost(const HostFeatureContext& value) override {
+        auto context=value;control=std::make_shared<NoPortControlGate>(context.host);context.host=control;return HostTestSupport::Attach(feature, context);
+    }
+    bool DetachHost() override {return HostTestSupport::Detach(feature);}
+    bool OnHostTick() override {return HostTestSupport::Tick(feature);}
 private:
     std::shared_ptr<CropHostFeature> feature;
 };
@@ -349,32 +506,6 @@ bool SetSelectedData(VtkAppHostSession& session, const DataRevisionRef& ref)
     return (session.SendRequest(std::move(request)).status == HostAdmissionStatus::Accepted);
 }
 
-CropHostRequest GetCropRequest(const CropHostAction action)
-{
-    CropHostRequest request;
-    request.action = action;
-    return request;
-}
-
-CropHostRequest GetTargetRequest(
-    const CropHostAction action,
-    const CropHostTarget& target)
-{
-    auto request = GetCropRequest(action);
-    request.target = target;
-    return request;
-}
-
-CropHostRequest GetModeRequest(
-    const CropHostTarget& target,
-    const CropRemovalMode removalMode)
-{
-    auto request = GetTargetRequest(
-        CropHostAction::Mode, target);
-    request.removalMode = removalMode;
-    return request;
-}
-
 CropEditRequest GetRootRequest(const CropHostFeature& feature)
 {
     const auto history=feature.GetHistory();CropEditRequest request;
@@ -383,13 +514,33 @@ CropEditRequest GetRootRequest(const CropHostFeature& feature)
     return request;
 }
 
-CropHostRequest GetPolyRequest(
-    vtkSmartPointer<vtkPolyData> polyData)
+// 公开构建入口：默认物化当前文档的 appliedHead，回调在 owner thread 完成。
+CropBuildAdmission SendBuild(CropHostFeature& feature,
+    std::function<void(CropBuildResult)> onComplete = {})
 {
-    auto request = GetCropRequest(
-        CropHostAction::SetPolyData);
-    request.polyData = std::move(polyData);
-    return request;
+    const auto history=feature.GetHistory();
+    CropBuildRequest request;
+    request.documentId=history.documentId;
+    request.nodeId=history.appliedHead;
+    request.requestId=CropHostFeature::CreateRequestId();
+    request.expectedRevision=history.stateRevision;
+    return feature.SendRequest(std::move(request),std::move(onComplete));
+}
+
+// 公开文档级 SaveRoi：只提交 ROI/catalog，回执在 SendRequest 内同步投递。
+CropDocumentAdmission SendSaveRoi(CropHostFeature& feature,const CropHostTarget& target,
+    const std::string& name,const DataBindingRevision catalogRevision,
+    std::function<void(CropDocumentOutcome)> onComplete = {})
+{
+    const auto history=feature.GetHistory();
+    CropDocumentRequest request;
+    request.action=CropDocumentAction::SaveRoi;
+    request.documentId=history.documentId;
+    request.requestId=CropHostFeature::CreateRequestId();
+    request.target=target;
+    request.roiMetadata=RoiMetadata{name};
+    request.expectedCatalogRevision=catalogRevision;
+    return feature.SendRequest(std::move(request),std::move(onComplete));
 }
 
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
@@ -478,6 +629,54 @@ void SendHostTick(
     (void)SendTimer(timer.interactor);
     (void)SendTimer(timer.interactor);
 }
+
+// Fixture for the interaction-route negatives. It keeps the real
+// VtkAppHostSession/CropHostFeature chain and only varies the Feature host
+// control wrapper (delivered port vs. a host without a disposition port).
+struct CropTriggerHarness final {
+    VtkAppHostSession session{GetCropSessionConfig()};
+    std::shared_ptr<CropHostFeature> feature;
+    std::shared_ptr<HostFeature> gate;
+    std::shared_ptr<ContextProbeFeature> probe=std::make_shared<ContextProbeFeature>();
+    const HostRenderViewEndpoint* primary=nullptr;
+    const HostRenderViewEndpoint* timer=nullptr;
+    bool ready=false;
+    CropTriggerHarness(std::shared_ptr<CropHostFeature> value,
+        std::shared_ptr<HostFeature> wrapper)
+        :feature(std::move(value)),gate(std::move(wrapper)) {
+        if(!session.BuildSession()||!session.AttachFeature(gate)||!session.AttachFeature(probe))return;
+        primary=session.GetPrimaryEndpoint();timer=session.GetRenderViewEndpoint("crop-timer");
+        if(!primary||!timer)return;
+        for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
+        HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+        if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return;
+        bool loaded=false,loadOk=false;
+        if(!SendReload(session,loaded,loadOk))return;
+        ready=Wait([&]{return loaded;})&&loadOk;
+    }
+    bool Wait(const std::function<bool()>& done) {
+        for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+        return done();
+    }
+    std::optional<DataRevisionRef> GetSource() const {
+        const auto root=probe->m_data?probe->m_data->GetPrimaryImage():nullptr;
+        return root?std::optional<DataRevisionRef>{root->data->self}:std::nullopt;
+    }
+    CropDocumentId Open(const CropHostTarget& target) {
+        const auto source=GetSource();if(!source)return 0;
+        CropDocumentRequest request;request.action=CropDocumentAction::CreateDocument;
+        request.requestId=CropHostFeature::CreateRequestId();request.target=target;request.sourceRevision=*source;
+        const auto admission=feature->SendRequest(request);
+        if(!admission)return 0;
+        if(!Wait([&]{const auto out=feature->GetDocumentOutcome(admission.documentId,request.requestId);return out&&out->status!=CropEditStatus::Queued;}))return 0;
+        const auto out=feature->GetDocumentOutcome(admission.documentId,request.requestId);
+        return out&&out->status==CropEditStatus::Succeeded?admission.documentId:0;
+    }
+    bool Start(const CropHostTarget& target) {
+        return CropHostTestAccess::StartWidget(*feature, target)
+            &&Wait([&]{return feature->GetState().isActive;});
+    }
+};
 
 bool WaitForRenderInput(
     const HostRenderViewEndpoint& endpoint,
@@ -586,7 +785,7 @@ bool SendCropInput(
 
 }
 
-bool GetCropCloseRetryValid(bool published,int consumerKind=0)
+bool GetCropCloseRetryValid(bool published,int consumerKind=0,bool stopDirectly=false)
 {
     VtkAppHostSession session(GetCropSessionConfig());
     auto feature=std::make_shared<CropHostFeature>();auto probe=std::make_shared<ContextProbeFeature>();
@@ -595,8 +794,8 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
     if(!primary||!timer)return false;
     primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
     timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<1500;++poll) {
             if(done())return true;
@@ -605,9 +804,27 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         return done();
     };
     bool loaded=false,loadOk=false;
-    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return false;
+    if (stopDirectly) {
+        HostReloadRequest reload;
+        constexpr int extent = 40;
+        reload.geometry.dimensions = {extent, extent, extent};
+        reload.geometry.spacing = {1, 1, 1};
+        reload.metadata = GetCropTestMetadata();
+        reload.voxels.resize(extent * extent * extent);
+        for (int z = 0; z < extent; ++z)
+            for (int y = 0; y < extent; ++y)
+                for (int x = 0; x < extent; ++x) {
+                    const auto dx = x - extent / 2, dy = y - extent / 2, dz = z - extent / 2;
+                    reload.voxels[x + extent * (y + extent * z)] = dx*dx + dy*dy + dz*dz < 225 ? 1.f : 0.f;
+                }
+        if (session.SendRequest(std::move(reload), [&](const HostResult& result) {
+                loaded = true;
+                loadOk = result.isSucceeded;
+            }).status != HostAdmissionStatus::Accepted) return false;
+    } else if (!SendReload(session, loaded, loadOk)) return false;
+    if (!wait([&]{return loaded;}) || !loadOk) return false;
     auto root=probe->m_data->GetPrimaryImage();const auto target=GetCropTarget();
-    if(!feature->SendRequest(GetTargetRequest(CropHostAction::Start,target)))return false;
+    if(!CropHostTestAccess::StartWidget(*feature, target))return false;
     const auto history=feature->GetHistory();double bounds[6]={};root->image->GetBounds(bounds);
     CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
     append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
@@ -615,10 +832,19 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
     append.operation.planeCenterInInputModel={(bounds[0]+bounds[1])*0.5,0,0};
     if(!feature->SendRequest(append)||!wait([&]{auto out=feature->GetOutcome(history.documentId,append.requestId);return out&&out->status==CropEditStatus::Succeeded;}))return false;
     CropBuildResult result;int count=0;
-    if(!feature->SendRequest(GetTargetRequest(CropHostAction::BuildResult,target),[&](auto out){result=std::move(out);++count;}))return false;
+    if(!SendBuild(*feature, [&](auto out){result=std::move(out);++count;}))return false;
     if(!published) {
         const bool first=session.DetachFeature(*feature);
-        if(first || !wait([&]{return session.DetachFeature(*feature);}))return false;
+        // Detach 已进入 stopping 但文档尚未释放；新的 SaveRoi 必须被拒绝。
+        CropDocumentRequest saving;
+        saving.action=CropDocumentAction::SaveRoi;saving.documentId=history.documentId;
+        saving.requestId=CropHostFeature::CreateRequestId();saving.target=target;
+        saving.roiMetadata=RoiMetadata{"crop-stopping"};
+        const auto stoppingSave=feature->SendRequest(saving);
+        const bool isStoppingSaveRejected=!stoppingSave
+            &&stoppingSave.failureReason==CropFailure::Busy;
+        if(first || !isStoppingSaveRejected
+            || !wait([&]{return session.DetachFeature(*feature);}))return false;
         return count==1&&!result.isSucceeded&&result.failureReason==CropFailure::Cancelled
             &&!GetDataRevisionRefValid(result.outputRevision)&&session.DetachFeature(*probe)&&session.Stop();
     }
@@ -631,6 +857,96 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
         return state&&state->dataRevision==result.outputRevision&&stamp&&stamp->dataRevision==result.outputRevision;
     }))return false;
+    if (consumerKind == 7) {
+        const auto parent = result;
+        if (!wait([&] { return CropHostTestAccess::SetInputSource(*feature, history.documentId, parent.outputRevision); })) {
+            std::cerr << "Crop lineage could not pin the first result.\n";
+            return false;
+        }
+        auto childEdit = append;
+        childEdit.nodeId = parent.nodeId;
+        childEdit.requestId = CropHostFeature::CreateRequestId();
+        childEdit.expectedRevision = feature->GetHistory().stateRevision;
+        childEdit.operation.planeCenterInInputModel[0] = (bounds[0] + 3 * bounds[1]) * .25;
+        const auto child = feature->SendRequest(childEdit);
+        if (!child || !wait([&] {
+            const auto outcome = feature->GetOutcome(history.documentId, childEdit.requestId);
+            return outcome && outcome->status == CropEditStatus::Succeeded;
+        })) return false;
+        if (!SetSelectedData(session, parent.outputRevision) || !wait([&] {
+            const auto input = session.GetImageDescriptor();
+            return input && input->dataRevision == parent.outputRevision;
+        })) return false;
+
+        CropBuildRequest build;
+        build.documentId = history.documentId;
+        build.nodeId = child.nodeId;
+        build.requestId = CropHostFeature::CreateRequestId();
+        build.expectedRevision = feature->GetHistory().stateRevision;
+        CropBuildResult derived;
+        int completed = 0;
+        if (!feature->SendRequest(build, [&](auto value) { derived = std::move(value); ++completed; })
+            || !wait([&] { return completed != 0; })) return false;
+        const auto graph = probe->m_data->GetDataGraph();
+        const auto results = feature->GetHistory().results;
+        if (completed != 1 || !derived.isSucceeded || derived.outputRevision == parent.outputRevision
+            || results.size() != 2 || CropHostTestAccess::GetParentOutput(*feature, history.documentId, child.nodeId) != parent.outputRevision
+            || FeatureInternal::GetLifetimeState(*probe->m_data, parent.scopeId).status != DataLifetimeStatus::Published
+            || !probe->m_data->GetImageGrid(graph, parent.outputRevision)
+            || !probe->m_data->GetImageGrid(graph, derived.outputRevision)) {
+            std::cerr << "Crop lineage child build status=" << static_cast<int>(derived.failureReason)
+                << " succeeded=" << derived.isSucceeded << " published results=" << results.size() << '\n';
+            return false;
+        }
+        if (!wait([&] {return CropHostTestAccess::SetInputSource(*feature,history.documentId,derived.outputRevision);})) {
+            std::cerr << "Crop lineage could not pin the middle result.\n";
+            return false;
+        }
+        auto grandchildEdit=childEdit;
+        grandchildEdit.nodeId=child.nodeId;
+        grandchildEdit.requestId=CropHostFeature::CreateRequestId();
+        grandchildEdit.expectedRevision=feature->GetHistory().stateRevision;
+        grandchildEdit.operation.planeNormalInInputModel={0,1,0};
+        grandchildEdit.operation.planeCenterInInputModel[1]=(bounds[2]+bounds[3])*.5;
+        const auto grandchild=feature->SendRequest(grandchildEdit);
+        if (!grandchild || !wait([&] {
+            const auto outcome=feature->GetOutcome(history.documentId,grandchildEdit.requestId);
+            return outcome && outcome->status==CropEditStatus::Succeeded;
+        })) {
+            std::cerr << "Crop lineage grandchild preview failed.\n";
+            return false;
+        }
+        build.nodeId=grandchild.nodeId;
+        build.requestId=CropHostFeature::CreateRequestId();
+        build.expectedRevision=feature->GetHistory().stateRevision;
+        std::optional<CropBuildResult> grandchildResult;
+        if (!feature->SendRequest(build,[&](auto value){grandchildResult=std::move(value);})
+            || !wait([&]{return grandchildResult.has_value();}) || !grandchildResult->isSucceeded) {
+            std::cerr << "Crop lineage grandchild build failed: "
+                << (grandchildResult ? static_cast<int>(grandchildResult->failureReason) : -1) << '\n';
+            return false;
+        }
+        const auto latest=probe->m_data->GetDataGraph();
+        {
+            const auto newest=probe->m_data->GetData(latest,grandchildResult->outputRevision);
+            if (!newest || std::none_of(newest->inputs.begin(),newest->inputs.end(),[&](const auto& input){
+                return input.role=="crop-parent-output" && input.source==derived.outputRevision;
+            })) {
+                std::cerr << "Crop lineage published the wrong parent revision.\n";
+                return false;
+            }
+        }
+        DataTransaction retireMiddle;
+        retireMiddle.retireScopes.push_back({derived.scopeId,DataLifetimeStatus::Published,
+            {derived.recipeRevision,derived.outputRevision},true});
+        if (probe->m_data->SetDataCommit(retireMiddle).status==DataCommitStatus::Succeeded
+            || !probe->m_data->GetData(latest,grandchildResult->outputRevision)) {
+            std::cerr << "Crop lineage retirement did not preserve the grandchild.\n";
+            return false;
+        }
+        held = nullptr;
+        return wait([&] { return session.Stop(); });
+    }
     if(consumerKind==5||consumerKind==6) {
         // 外部选择后，后台关闭保留选择；用户主动返回来源仍须恢复文档 Root。
         held=nullptr;loaded=false;loadOk=false;
@@ -653,19 +969,18 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         const auto expected=consumerKind==5?alternate->dataRevision:root->data->self;
         if(!matches(expected)||session.GetImageDescriptor()->bindingRevision!=bindingRevision+(consumerKind==6?1:0)
             ||probe->m_data->GetPrimaryImage()->data->self!=expected
-            ||probe->m_data->GetDataLifetime(result.scopeId).status!=DataLifetimeStatus::Released)return false;
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, result.scopeId).status!=DataLifetimeStatus::Released)return false;
         return wait([&]{return session.DetachFeature(*feature);})&&session.DetachFeature(*probe)&&session.Stop();
     }
     if(consumerKind==3) {
         const auto original=result;
         const auto oldGraph=probe->m_data->GetDataGraph();
         auto issued=probe->m_data->GetData(oldGraph,original.outputRevision);
-        auto reader=issued->lifetime.lock()->StartResourceUse(issued->self,"repeated-build-reader");
+        auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"repeated-build-reader");
         issued.reset();
         const auto originalBinding=probe->m_data->GetDataBinding(oldGraph,primaryVolumeBinding);
         CropBuildResult repeated;int repeatCount=0;
-        if(!feature->SendRequest(GetTargetRequest(CropHostAction::BuildResult,target),
-            [&](auto value){repeated=std::move(value);++repeatCount;})||!wait([&]{return repeatCount!=0;}))return false;
+        if(!SendBuild(*feature, [&](auto value){repeated=std::move(value);++repeatCount;})||!wait([&]{return repeatCount!=0;}))return false;
         const auto bound=probe->m_data->GetDataBinding(probe->m_data->GetDataGraph(),primaryVolumeBinding);
         const auto service=probe->GetViewService("crop-primary");
         const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
@@ -674,17 +989,16 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
             ||!originalBinding||!bound||bound->revision!=originalBinding->revision||bound->target!=originalBinding->target
             ||session.GetImageDescriptor()->dataRevision!=original.outputRevision||!stamp||stamp->dataRevision!=original.outputRevision
             ||preserved.results.size()!=1||preserved.results.front().resultId!=original.resultId
-            ||probe->m_data->GetDataLifetime(original.scopeId).status!=DataLifetimeStatus::Published)return false;
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status!=DataLifetimeStatus::Published)return false;
         reader.reset();repeatCount=0;
-        if(!feature->SendRequest(GetTargetRequest(CropHostAction::BuildResult,target),
-            [&](auto value){repeated=std::move(value);++repeatCount;})||!wait([&]{return repeatCount!=0;}))return false;
+        if(!SendBuild(*feature, [&](auto value){repeated=std::move(value);++repeatCount;})||!wait([&]{return repeatCount!=0;}))return false;
         if(repeatCount!=1||!repeated.isSucceeded||repeated.nodeId!=original.nodeId
             ||repeated.sourceRevision!=root->data->self||repeated.resultId==original.resultId
             ||session.GetImageDescriptor()->dataRevision!=root->data->self
-            ||probe->m_data->GetDataLifetime(original.scopeId).status!=DataLifetimeStatus::Releasing
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status!=DataLifetimeStatus::Releasing
             ||oldGraph.view->GetData(original.outputRevision))return false;
         held=nullptr;
-        if(!wait([&]{return probe->m_data->GetDataLifetime(original.scopeId).status==DataLifetimeStatus::Released;}))return false;
+        if(!wait([&]{return FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status==DataLifetimeStatus::Released;}))return false;
         result=std::move(repeated);
         output=probe->m_data->GetImageGrid(probe->m_data->GetDataGraph(),result.outputRevision);
         if(!output||!output->validityMask)return false;
@@ -694,7 +1008,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         const auto original=result;
         const auto oldGraph=probe->m_data->GetDataGraph();
         auto issued=probe->m_data->GetData(oldGraph,original.outputRevision);
-        auto reader=issued->lifetime.lock()->StartResourceUse(issued->self,"historical-branch-reader");
+        auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"historical-branch-reader");
         issued.reset();
         if(!GetCaseResult(SetSelectedData(session,root->data->self)&&wait([&]{
             const auto state=session.GetImageDescriptor();
@@ -725,7 +1039,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         if(!GetCaseResult(!(repeatCount!=1||!repeated.isSucceeded||repeated.nodeId!=edited.nodeId
             ||repeated.outputRevision==original.outputRevision||repeated.sourceRevision!=root->data->self
             ||session.GetImageDescriptor()->dataRevision!=root->data->self
-            ||probe->m_data->GetDataLifetime(original.scopeId).status!=DataLifetimeStatus::Published
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, original.scopeId).status!=DataLifetimeStatus::Published
             ||!oldGraph.view->GetData(original.outputRevision)||results.size()!=2
             ||std::any_of(results.begin(),results.end(),[](const auto& value){return value.status!=CropResultStatus::Published;})),
             "Historical branch publishes without retiring its live predecessor"))return false;
@@ -746,7 +1060,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         consumerGraph=probe->m_data->GetDataGraph();consumerRef=completed.resultSet;
         const auto data=probe->m_data->GetData(consumerGraph,consumerRef);
         if(consumerCount!=1||!data||!GetDataEntityIdValid(data->lifetimeScope)
-            ||probe->m_data->GetDataLifetime(data->lifetimeScope).ownedRevisions.size()!=8)return false;
+            ||FeatureInternal::GetLifetimeState(*probe->m_data, data->lifetimeScope).ownedRevisions.size()!=8)return false;
     }
 #else
     if(consumerKind==1)return false;
@@ -767,7 +1081,7 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
         const auto data=probe->m_data->GetData(consumerGraph,consumerRef);
         if(consumerCount!=1||!data||!GetDataEntityIdValid(data->lifetimeScope))return false;
         consumerScope=data->lifetimeScope;
-        if(probe->m_data->GetDataLifetime(consumerScope).ownedRevisions.size()!=4)return false;
+        if(FeatureInternal::GetLifetimeState(*probe->m_data, consumerScope).ownedRevisions.size()!=4)return false;
         auto labels=probe->m_data->GetLabelMap(consumerGraph,partConsumer->GetState().labelMap);
         if(!labels||!labels->labels)return false;
         heldConsumer=labels->labels->GetPointData()->GetScalars();
@@ -775,6 +1089,58 @@ bool GetCropCloseRetryValid(bool published,int consumerKind=0)
 #else
     if(consumerKind==2)return false;
 #endif
+    if (stopDirectly) {
+        held = nullptr;
+        // Keep the ISO mapper alive across Stop, as can happen when a parked
+        // render window retains an actor after its strategy has retired.
+        vtkSmartPointer<vtkMapper> parkedMapper;
+        HostViewSetRequest update;
+        update.targetView.viewId = "crop-primary";
+        update.iso = 0.4;
+        bool isUpdated = false;
+        if (session.SendRequest(std::move(update), [&](HostResult value) { isUpdated = value.isSucceeded; })
+                .status != HostAdmissionStatus::Accepted
+            || !wait([&] {
+                if (!isUpdated) return false;
+                auto* actors = primary->renderer->GetActors();
+                actors->InitTraversal();
+                while (auto* actor = actors->GetNextActor()) {
+                    auto* mapper = actor->GetMapper();
+                    if (!mapper || std::string_view(mapper->GetClassName()) != "Mapper") continue;
+                    auto* mesh = vtkPolyData::SafeDownCast(mapper->GetInput());
+                    if (mesh && mesh->GetNumberOfPolys() > 3) {
+                        parkedMapper = mapper;
+                        return true;
+                    }
+                }
+                return false;
+            })) return false;
+        const auto iso = session.GetRenderViewState({"crop-primary"});
+        const auto volume = session.GetRenderViewState({"crop-timer"});
+        const auto lifetime = FeatureInternal::GetLifetimeState(*probe->m_data, result.scopeId);
+        if (!iso || iso->viewMode != HostRenderMode::CompositeIsoSurface || iso->dataRevision != result.outputRevision
+            || !volume || volume->viewMode != HostRenderMode::Volume || volume->dataRevision != result.outputRevision
+            || std::none_of(lifetime.blockers.begin(), lifetime.blockers.end(), [&](const auto& blocker) {
+                return blocker.owner == "render-product" && blocker.revision == result.outputRevision;
+            })) return false;
+
+        bool stopped = false;
+        bool hasRenderBlocker = false;
+        {
+            struct StopDiagnostics final {
+                std::ostringstream messages;
+                std::streambuf* previous = std::cerr.rdbuf(messages.rdbuf());
+                ~StopDiagnostics() { std::cerr.rdbuf(previous); std::cerr << messages.str(); }
+            } diagnostics;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline && !(stopped = session.Stop()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            hasRenderBlocker = diagnostics.messages.str().find("[Crop] Release blocker: render-product") != std::string::npos;
+        }
+        std::cerr << "R3B-P0-01 engine stopped=" << stopped << " has render-product blocker=" << hasRenderBlocker << '\n';
+        return stopped && !hasRenderBlocker && parkedMapper->GetInput() == nullptr
+            && feature->GetHistory().documentId == 0;
+    }
     if(session.Stop())return false;
     if(consumerKind==2) {
         for(int poll=0;poll<1500;++poll) {
@@ -817,10 +1183,10 @@ bool GetEmptyBuildStopRetryValid()
     primary->renderWindow->SetSize(160, 160);
     timer->renderWindow->SetOffScreenRendering(1);
     timer->renderWindow->SetSize(160, 160);
-    HostTimerConfig timerConfig;
+    HostInternal::TimerConfig timerConfig;
     timerConfig.isTimerEnabled = true;
     timerConfig.targetView = {"crop-timer", false, HostRenderViewRole::Auxiliary};
-    if (!session.AttachTimer(timerConfig) || !session.Start()) return false;
+    if (!HostInternal::SetSessionTimer(session, timerConfig) || !HostInternal::ActivateSession(session)) return false;
     // 沿用 QtHostCropRealTests.cpp::Fixture::Stop 的 30 秒进程保护，不作为性能门限。
     const auto retryTimeout = std::chrono::seconds(30);
     const auto wait = [&](const std::function<bool()>& done) {
@@ -834,7 +1200,7 @@ bool GetEmptyBuildStopRetryValid()
     };
     if (!SendReload(session, loaded, loadOk) || !wait([&] { return loaded; }) || !loadOk) return false;
     const auto root = probe->m_data->GetPrimaryImage();
-    if (!root || !root->image || !feature->SendRequest(GetTargetRequest(CropHostAction::Start, GetCropTarget()))) return false;
+    if (!root || !root->image || !CropHostTestAccess::StartWidget(*feature, GetCropTarget())) return false;
     const auto history = feature->GetHistory();
     double bounds[6] = {};
     root->image->GetBounds(bounds);
@@ -860,14 +1226,15 @@ bool GetEmptyBuildStopRetryValid()
     })) return false;
     const auto outcome = feature->GetOutcome(history.documentId, append.requestId);
     if (!outcome || outcome->status != CropEditStatus::Succeeded
-        || !feature->SendRequest(GetCropRequest(CropHostAction::Exit))) return false;
+        || !CropHostTestAccess::ExitWidget(*feature)) return false;
     const auto preview = feature->GetState();
+    const auto previewViews = CropHostTestAccess::GetViewPreviews(*feature);
     const auto previewHistory = feature->GetHistory();
     const auto input = session.GetImageDescriptor();
     const auto graph = probe->m_data->GetDataGraph();
     if (!input || input->dataRevision != root->data->self || preview.isActive
         || preview.history.appliedHead != edited.nodeId || edited.nodeId == history.rootNodeId
-        || preview.views.empty() || !previewHistory.results.empty()) return false;
+        || previewViews.empty() || !previewHistory.results.empty()) return false;
     struct Completion {
         CropBuildResult result;
         int count = 0;
@@ -887,6 +1254,7 @@ bool GetEmptyBuildStopRetryValid()
     }) || !wait([&] { return completed->count != 0; })) return false;
     const auto& failed = completed->result;
     const auto preserved = feature->GetState();
+    const auto preservedViews = CropHostTestAccess::GetViewPreviews(*feature);
     const auto preservedHistory = feature->GetHistory();
     const auto current = session.GetImageDescriptor();
     const auto terminal = feature->GetBuildOutcome(build.documentId, build.requestId);
@@ -903,10 +1271,10 @@ bool GetEmptyBuildStopRetryValid()
         && preservedHistory.documentId == history.documentId
         && preservedHistory.sourceRevision == previewHistory.sourceRevision
         && preserved.history.appliedHead == preview.history.appliedHead
-        && preservedHistory.results.empty() && preserved.views.size() == preview.views.size();
-    for (std::size_t index = 0; index < preview.views.size() && isPreserved; ++index) {
-        isPreserved = preserved.views[index].viewId == preview.views[index].viewId
-            && preserved.views[index].appliedHead == preview.views[index].appliedHead;
+        && preservedHistory.results.empty() && preservedViews.size() == previewViews.size();
+    for (std::size_t index = 0; index < previewViews.size() && isPreserved; ++index) {
+        isPreserved = preservedViews[index].viewId == previewViews[index].viewId
+            && preservedViews[index].appliedHead == previewViews[index].appliedHead;
     }
     const bool emptyResultValid = GetCaseResult(isPreserved,
         "EmptyResult completes once on owner thread and preserves Root binding, preview and graph without publishing a scope");
@@ -943,17 +1311,17 @@ bool GetMeshRootLifecycle()
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");
     if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(120,120);}
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<2000;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         return done();
     };
     bool loaded=false,loadOk=false;if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return false;
     auto cube=vtkSmartPointer<vtkCubeSource>::New();cube->SetXLength(4);cube->SetYLength(4);cube->SetZLength(4);cube->Update();
-    if(!feature->SendRequest(GetPolyRequest(cube->GetOutput())))return false;
+    if(!CropHostTestAccess::SetMeshInput(*feature, cube->GetOutput()))return false;
     auto target=GetCropTarget();target.inputBinding=std::string(cropInputBinding);target.targetViews.viewIds.push_back("crop-timer");
-    if(!GetCaseResult(!feature->SendRequest(GetTargetRequest(CropHostAction::Start,target))&&!feature->GetHistory().documentId,
+    if(!GetCaseResult(!CropHostTestAccess::StartWidget(*feature, target)&&!feature->GetHistory().documentId,
         "Legacy widget Start rejects a new source before creating any Root"))return false;
     const auto meshBinding=probe->m_data->GetDataBinding(probe->m_data->GetDataGraph(),cropInputBinding);
     CropDocumentRequest create;create.action=CropDocumentAction::CreateDocument;create.requestId=CropHostFeature::CreateRequestId();
@@ -961,8 +1329,8 @@ bool GetMeshRootLifecycle()
     if(!created||!wait([&]{const auto out=feature->GetDocumentOutcome(created.documentId,create.requestId);return out&&out->status==CropEditStatus::Succeeded;}))return false;
     const auto initial=feature->GetHistory();
     auto retarget=target;retarget.targetViews.viewIds={"crop-timer"};
-    if(!GetCaseResult(!feature->SendRequest(GetTargetRequest(CropHostAction::Start,retarget))
-        &&feature->GetHistory().stateRevision==initial.stateRevision&&feature->GetState().views.size()==2,
+    if(!GetCaseResult(!CropHostTestAccess::StartWidget(*feature, retarget)
+        &&feature->GetHistory().stateRevision==initial.stateRevision&&CropHostTestAccess::GetViewPreviews(*feature).size()==2,
         "Legacy widget Start rejects target replacement without changing the established views"))return false;
     if(!wait([&]{for(const auto& id:target.targetViews.viewIds){const auto input=probe->GetViewService(id)->GetRenderInputStamp();if(!input||input->dataRevision!=initial.sourceRevision)return false;}return true;}))return false;
     CropEditRequest append;append.documentId=initial.documentId;append.requestId=CropHostFeature::CreateRequestId();
@@ -970,7 +1338,7 @@ bool GetMeshRootLifecycle()
     append.operation.geometryType=CropShape::Plane;append.operation.planeNormalInInputModel={1,0,0};
     const auto edit=feature->SendRequest(append);
     if(!edit||!wait([&]{const auto out=feature->GetOutcome(initial.documentId,append.requestId);return out&&out->status==CropEditStatus::Succeeded;}))return false;
-    if(!wait([&]{const auto views=feature->GetState().views;return views.size()==2&&std::all_of(views.begin(),views.end(),
+    if(!wait([&]{const auto views=CropHostTestAccess::GetViewPreviews(*feature);return views.size()==2&&std::all_of(views.begin(),views.end(),
         [&](const auto& view){return view.renderedHead==edit.nodeId;});}))return false;
     // 不泵送 owner tick，公共入口一次接纳超过旧 256 门槛的连续编辑。
     const auto queuedRevision=feature->GetHistory().stateRevision;
@@ -1012,14 +1380,211 @@ bool GetMeshRootLifecycle()
     CropDocumentRequest returning;returning.documentId=initial.documentId;returning.requestId=CropHostFeature::CreateRequestId();
     returning.expectedRevision=feature->GetState().history.stateRevision;int returned=0;CropDocumentOutcome terminal;
     if(!feature->SendRequest(returning,[&](auto value){terminal=std::move(value);++returned;})
-        ||!wait([&]{return probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
+        ||!wait([&]{return FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
     if(returned||feature->GetHistory().results.empty())return false;
     points=nullptr;
     if(!wait([&]{return returned!=0;})||returned!=1||terminal.status!=CropEditStatus::Succeeded
         ||feature->GetHistory().appliedHead!=initial.rootNodeId||!feature->GetHistory().results.empty())return false;
-    for(const auto& view:feature->GetState().views)if(view.appliedHead!=initial.rootNodeId)return false;
+    for(const auto& view:CropHostTestAccess::GetViewPreviews(*feature))if(view.appliedHead!=initial.rootNodeId)return false;
     const bool detached=wait([&]{return session.DetachFeature(*feature);});
     return detached&&session.DetachFeature(*probe)&&session.Stop();
+}
+
+bool GetPendingCropCancelRouting()
+{
+    VtkAppHostSession a(GetCropSessionConfig()), b(GetCropSessionConfig());
+    auto cropA = std::make_shared<CropHostFeature>();
+    auto cropB = std::make_shared<CropHostFeature>();
+    auto ordinary = std::make_shared<OrdinaryCancelActionProbe>();
+    auto prepare = [](VtkAppHostSession& session,const std::shared_ptr<CropHostFeature>& crop) {
+        if (!session.BuildSession() || !session.AttachFeature(crop)) return false;
+        const auto* primary = session.GetPrimaryEndpoint();
+        const auto* timer = session.GetRenderViewEndpoint("crop-timer");
+        if (!primary || !timer) return false;
+        for (const auto* view : {primary,timer}) {
+            view->renderWindow->SetOffScreenRendering(1);
+            view->renderWindow->SetSize(100,100);
+        }
+        HostInternal::TimerConfig config;
+        config.isTimerEnabled = true;
+        config.targetView = {"crop-timer",false,HostRenderViewRole::Auxiliary};
+        if (!HostInternal::SetSessionTimer(session, config) || !HostInternal::ActivateSession(session)) return false;
+        bool loaded=false, loadOk=false;
+        if (!SendReload(session,loaded,loadOk)) return false;
+        for (int poll=0; poll<1500 && !loaded; ++poll) {
+            SendTicks(*timer,1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return loaded && loadOk;
+    };
+    if (!prepare(a,cropA) || !prepare(b,cropB) || !a.AttachFeature(ordinary)) return false;
+    const auto controller = a.GetInteractionController();
+    if (!controller) return false;
+    const auto actions = controller->GetActions();
+    ActionContext primaryAction;
+    primaryAction.viewId = "crop-primary";
+    const bool ordinaryWorks = std::any_of(actions.begin(),actions.end(),[&](const auto& action) {
+        return action.ownerId == ordinary->GetFeatureId() && action.actionId == OrdinaryCancelActionProbe::actionId;
+    }) && controller->Trigger(OrdinaryCancelActionProbe::actionId,primaryAction).GetAdmission() == ActionAdmissionStatus::Accepted
+       && ordinary->calls == 1;
+
+    const auto open = [](VtkAppHostSession& session,CropHostFeature& crop) {
+        const auto source = session.GetImageDescriptor();
+        if (!source) return CropDocumentAdmission{};
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CreateDocument;
+        request.requestId = CropHostFeature::CreateRequestId();
+        request.target = GetCropTarget();
+        request.sourceRevision = source->dataRevision;
+        return CropHostTestAccess::StartInitialDocument(crop,std::move(request),{});
+    };
+    const auto close = [](CropHostFeature& crop,CropDocumentId document,std::uint64_t revision) {
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CloseDocument;
+        request.documentId = document;
+        request.expectedRevision = revision;
+        request.requestId = CropHostFeature::CreateRequestId();
+        return crop.SendRequest(request).isAccepted;
+    };
+    const auto pendingA = open(a,*cropA);
+    const auto pendingB = open(b,*cropB);
+    if (!pendingA || !pendingB) return false;
+    int cancelledA = 0;
+    // Only A opts in. Both independent sessions use identical view IDs.
+    CropHostTestAccess::SetPendingViewCancelHandler(*cropA,[&](CropDocumentId document,std::uint64_t revision) {
+        if (document != pendingA.documentId || revision != pendingA.stateRevision) return false;
+        if (!close(*cropA,document,revision)) return false;
+        ++cancelledA;
+        return true;
+    });
+    const auto remainsPending = [](const CropHostFeature& crop,const CropDocumentAdmission& pending) {
+        return CropHostTestAccess::GetOpeningPhase(crop,pending.documentId) == CropOpeningPhase::Pending
+            && !crop.GetState().history.documentId;
+    };
+    const auto* viewA = a.GetPrimaryEndpoint();
+    const auto* outsideA = a.GetRenderViewEndpoint("crop-timer");
+    const auto* viewB = b.GetPrimaryEndpoint();
+    if (!viewA || !outsideA || !viewB) return false;
+    const auto pressKey = [](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+        const auto* size = endpoint.renderWindow->GetSize();
+        auto* input = endpoint.interactor;
+        input->SetEventPosition(size[0]/2,size[1]/2);
+        input->SetKeyEventInformation(0,0,code,0,symbol);
+        return input->InvokeEvent(vtkCommand::KeyPressEvent) != 0;
+    };
+    const auto sendKey = [&](const HostRenderViewEndpoint& endpoint,char code,const char* symbol) {
+        const bool handled = pressKey(endpoint,code,symbol);
+        endpoint.interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+        return handled;
+    };
+    (void)sendKey(*outsideA,27,"Escape");
+    const bool nonTargetPreserved = cancelledA==0 && remainsPending(*cropA,pendingA);
+    (void)sendKey(*viewB,27,"Escape");
+    const bool runtimePreserved = cancelledA==0 && remainsPending(*cropA,pendingA) && remainsPending(*cropB,pendingB);
+
+    const auto selectModelTransform = [&] {
+        HostToolSetRequest transform;
+        transform.targetView.viewId = "crop-primary";
+        transform.toolMode = HostToolMode::ModelTransform;
+        return a.SendRequest(std::move(transform)).status == HostAdmissionStatus::Accepted;
+    };
+    const bool modeAccepted = selectModelTransform();
+    sendKey(*viewA,'J',"J");
+    const bool modelSample = ordinary->sampledMode == ToolMode::ModelTransform;
+    const bool firstEscape = sendKey(*viewA,27,"Escape");
+    sendKey(*viewA,'J',"J");
+    const bool navigationSample = ordinary->sampledMode == ToolMode::Navigation;
+    const bool pendingAfterNavigation = cancelledA==0 && remainsPending(*cropA,pendingA);
+    const bool navigationFirst = modeAccepted && modelSample && firstEscape && navigationSample && pendingAfterNavigation;
+    const bool secondEscape = sendKey(*viewA,27,"Escape");
+    const bool pendingSecond = secondEscape && cancelledA==1
+        && !cropA->GetState().history.documentId && remainsPending(*cropB,pendingB);
+    std::cout << "PENDING_CANCEL_ROUTING setMode=" << modeAccepted << " model=" << modelSample
+        << " navigationEscape=" << firstEscape << " navigation=" << navigationSample
+        << " stillPending=" << pendingAfterNavigation << " cancelEscape=" << secondEscape
+        << " cancelledA=" << cancelledA << " secondRuntimePending=" << remainsPending(*cropB,pendingB) << '\n';
+    const bool startedCleanupTest = selectModelTransform();
+    int cleanupBroadcasts = 0;
+    bool reentryRejected = false;
+    ordinary->onCancel = [&](const InteractionEvent& event) {
+        if (++cleanupBroadcasts != 1 || event.toolMode != ToolMode::ModelTransform) return;
+        reentryRejected = controller->Trigger("interaction.cancel",primaryAction).GetAdmission()
+            == ActionAdmissionStatus::Rejected;
+    };
+    // Hold Escape's release until after probing the next ordinary input:
+    // a stale reset must not be consumed before the user selects a new tool.
+    const bool cleanupEscape = pressKey(*viewA,27,"Escape");
+    const bool guardedCleanup = cleanupEscape && cleanupBroadcasts == 1 && reentryRejected;
+
+    std::optional<ToolMode> modeBeforeReselection;
+    ordinary->onCancel = [&](const InteractionEvent& event) { modeBeforeReselection = event.toolMode; };
+    const bool reselected = selectModelTransform();
+    int unrelatedCleanup = 0;
+    ordinary->onCancel = [&](const InteractionEvent&) { ++unrelatedCleanup; };
+    ordinary->sampledMode.reset();
+    const bool unrelatedInput = sendKey(*viewA,'J',"J");
+    const bool nextInputPreserved = unrelatedInput && ordinary->sampledMode == ToolMode::ModelTransform
+        && unrelatedCleanup == 0;
+    ordinary->sampledMode.reset();
+    const bool modelStillActive = sendKey(*viewA,'J',"J") && ordinary->sampledMode == ToolMode::ModelTransform
+        && unrelatedCleanup == 0;
+    ordinary->onCancel = {};
+    viewA->interactor->SetKeyEventInformation(0,0,27,0,"Escape");
+    viewA->interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+    const bool navigationCleanup = GetCaseResult(startedCleanupTest && guardedCleanup && reselected
+        && modeBeforeReselection == ToolMode::Navigation && nextInputPreserved && modelStillActive,
+        "Navigation cleanup rejects synchronous SPI Escape reentry and leaves no reset for ordinary input");
+    std::cout << "NAVIGATION_CLEANUP_REENTRY broadcasts=" << cleanupBroadcasts
+        << " rejected=" << reentryRejected << " navigationBeforeReselection="
+        << (modeBeforeReselection == ToolMode::Navigation) << " unrelatedCleanup=" << unrelatedCleanup
+        << " modelStillActive=" << modelStillActive << '\n';
+
+    const auto* viewSize = viewA->renderWindow->GetSize();
+    auto* interactor = viewA->interactor;
+    interactor->SetEventInformation(viewSize[0]/2,viewSize[1]/2);
+    ordinary->capturePress = true;
+    const bool captured = interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent) != 0;
+    ordinary->capturePress = false;
+    int captureCancels = 0;
+    bool captureReentryBlocked = false;
+    ordinary->onCancel = [&](const InteractionEvent& event) {
+        if (++captureCancels != 1 || !event.isUserCancel || event.toolMode != ToolMode::ModelTransform) return;
+        const auto reentry = controller->Trigger("interaction.cancel",primaryAction);
+        captureReentryBlocked = reentry.GetAdmission() == ActionAdmissionStatus::Rejected
+            || reentry.GetFinalStatus() == ActionFinalStatus::Failed;
+    };
+    const bool captureEscape = pressKey(*viewA,27,"Escape");
+    const bool captureCleanup = captureCancels == 1 && captureReentryBlocked;
+    ordinary->sampledMode.reset();
+    const bool afterCaptureInput = sendKey(*viewA,'J',"J") && ordinary->sampledMode == ToolMode::ModelTransform;
+    ordinary->sampledMode.reset();
+    const bool captureModelStillActive = sendKey(*viewA,'J',"J")
+        && ordinary->sampledMode == ToolMode::ModelTransform && captureCancels == 1;
+    ordinary->onCancel = {};
+    interactor->SetKeyEventInformation(0,0,27,0,"Escape");
+    interactor->InvokeEvent(vtkCommand::KeyReleaseEvent);
+    interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+    const bool noCaptureReset = GetCaseResult(captured && captureEscape && captureCleanup
+        && afterCaptureInput && captureModelStillActive,
+        "Capture Escape rejects synchronous SPI Escape reentry and leaves no reset for ordinary input");
+    std::cout << "CAPTURE_CANCEL_REENTRY captured=" << captured << " escape=" << captureEscape
+        << " reentryBlocked=" << captureReentryBlocked << " broadcasts=" << captureCancels
+        << " modelStillActive=" << captureModelStillActive << '\n';
+
+    const bool ordinaryUnaffected = ordinaryWorks && ordinary->calls==1;
+    if (remainsPending(*cropA,pendingA)) (void)close(*cropA,pendingA.documentId,pendingA.stateRevision);
+    const bool closedB = close(*cropB,pendingB.documentId,pendingB.stateRevision);
+    for (int i=0; i<10; ++i) {
+        SendTicks(*outsideA,1);
+        if (const auto* timer = b.GetRenderViewEndpoint("crop-timer")) SendTicks(*timer,1);
+    }
+    const bool stoppedA = a.Stop();
+    const bool stoppedB = b.Stop();
+    const bool nonTarget = GetCaseResult(nonTargetPreserved,"Pending crop Escape ignores a non-target view");
+    const bool runtime = GetCaseResult(runtimePreserved && pendingSecond,"Pending crop Escape stays inside its independent Host runtime");
+    const bool navigation = GetCaseResult(navigationFirst,"Escape restores ModelTransform to Navigation before pending crop cancellation");
+    const bool spi = GetCaseResult(ordinaryUnaffected,"An ordinary SPI action keeps registration, enumeration and explicit triggering");
+    return nonTarget && runtime && navigation && navigationCleanup && noCaptureReset && spi && closedB && stoppedA && stoppedB;
 }
 
 bool GetMultiDocumentLifecycle(bool dependencyStop=false)
@@ -1030,8 +1595,8 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");
     if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         return done();
@@ -1070,7 +1635,7 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
     CropBuildRequest buildA,buildB;CropBuildResult resultA,resultB;
     if(!check(nodeA&&build(a,nodeA,buildA,resultA),"First document publishes its protected result"))return false;
     auto cube=vtkSmartPointer<vtkCubeSource>::New();cube->SetXLength(4);cube->SetYLength(4);cube->SetZLength(4);cube->Update();
-    if(!feature->SendRequest(GetPolyRequest(cube->GetOutput())))return false;
+    if(!CropHostTestAccess::SetMeshInput(*feature, cube->GetOutput()))return false;
     auto meshTarget=imageTarget;meshTarget.inputBinding=std::string(cropInputBinding);
     const auto meshBinding=probe->m_data->GetDataBinding(probe->m_data->GetDataGraph(),cropInputBinding);
     CropDocumentRequest createB;createB.action=CropDocumentAction::CreateDocument;createB.requestId=CropHostFeature::CreateRequestId();
@@ -1100,7 +1665,7 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
     }
     const auto b=open(createB);
     if(!check(b&&b!=a&&feature->GetDocuments().size()==2&&feature->GetHistory(a).appliedHead==nodeA
-        &&feature->GetHistory(a).results.size()==1&&probe->m_data->GetDataLifetime(resultA.scopeId).status==DataLifetimeStatus::Published,
+        &&feature->GetHistory(a).results.size()==1&&FeatureInternal::GetLifetimeState(*probe->m_data, resultA.scopeId).status==DataLifetimeStatus::Published,
         "Switching to a mesh document preserves the first document's protected result"))return false;
     const auto nodeB=edit(b,0);
     if(!check(nodeB&&build(b,nodeB,buildB,resultB)&&resultB.sourceRevision==*meshBinding->target,"Second document materializes from its own mesh Root"))return false;
@@ -1127,7 +1692,7 @@ bool GetMultiDocumentLifecycle(bool dependencyStop=false)
         "ActivateDocument restores the fixed Root path while retaining both result owners"))return false;
     CropPruneRequest prune;prune.nodeIds={nodeB};
     CropDocumentRequest returning;returning.documentId=b;returning.requestId=CropHostFeature::CreateRequestId();returning.expectedRevision=feature->GetHistory(b).stateRevision;
-    if(!feature->SendRequest(returning)||!wait([&]{return probe->m_data->GetDataLifetime(resultB.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
+    if(!feature->SendRequest(returning)||!wait([&]{return FeatureInternal::GetLifetimeState(*probe->m_data, resultB.scopeId).status==DataLifetimeStatus::Releasing;}))return false;
     if(!check(feature->GetHistory().documentId==a&&!feature->GetPruneImpact(b,prune).blockers.empty()
         &&probe->GetViewService("crop-primary")->GetRenderInputStamp()->dataRevision==root->data->self,
         "Inactive Return waits for its bare array without taking over the current views"))return false;
@@ -1172,14 +1737,14 @@ bool GetArchiveRestoreCase(bool meshCase)
     if(!session.BuildSession()||!session.AttachFeature(gate)||!session.AttachFeature(probe))return false;
     const auto* primary=session.GetPrimaryEndpoint();const auto* timer=session.GetRenderViewEndpoint("crop-timer");if(!primary||!timer)return false;
     for(const auto* endpoint:{primary,timer}){endpoint->renderWindow->SetOffScreenRendering(1);endpoint->renderWindow->SetSize(100,100);}
-    HostTimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if(!session.AttachTimer(config)||!session.Start())return false;
+    HostInternal::TimerConfig config;config.isTimerEnabled=true;config.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session, config)||!HostInternal::ActivateSession(session))return false;
     const auto wait=[&](const std::function<bool()>& done){for(int poll=0;poll<2500;++poll){if(done())return true;SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));}return done();};
     const auto check=[](bool value,const char* text){return GetCaseResult(value,text);};
     bool loaded=false,loadOk=false;if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return false;
     auto target=GetCropTarget();target.targetViews.viewIds.push_back("crop-timer");
     if(meshCase){auto cube=vtkSmartPointer<vtkCubeSource>::New();cube->SetXLength(4);cube->SetYLength(4);cube->SetZLength(4);cube->Update();
-        if(!feature->SendRequest(GetPolyRequest(cube->GetOutput())))return false;target.inputBinding=std::string(cropInputBinding);}
+        if(!CropHostTestAccess::SetMeshInput(*feature, cube->GetOutput()))return false;target.inputBinding=std::string(cropInputBinding);}
     const auto sourceBinding=probe->m_data->GetDataBinding(probe->m_data->GetDataGraph(),target.inputBinding);
     CropDocumentRequest create;create.action=CropDocumentAction::CreateDocument;create.requestId=CropHostFeature::CreateRequestId();
     create.target=target;create.sourceRevision=sourceBinding->target;const auto created=feature->SendRequest(create);
@@ -1275,7 +1840,7 @@ bool GetArchiveRestoreCase(bool meshCase)
     if(!check(rejectedDone&&feature->GetDocumentOutcome(rejected.documentId,rejectedRequest.requestId)->failureReason==CropFailure::PrecisionNotMet
         &&gate->control->rejectedPayloads.size()==2&&std::all_of(gate->control->rejectedPayloads.begin(),gate->control->rejectedPayloads.end(),[](const auto& value){return value.expired();})
         &&feature->GetHistory().documentId==initial.documentId&&feature->GetDocuments().size()==1
-        &&probe->m_data->GetDataLifetime(saved->result->scopeId).status==DataLifetimeStatus::Published,
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, saved->result->scopeId).status==DataLifetimeStatus::Published,
         "View rejection after worker preparation releases every candidate payload and preserves the original result"))return false;
     auto restore=makeRestore();int callbacks=0,replays=0;CropDocumentOutcome restored;
     if(!check(restore.availableRamBytes==0,"Archive restore defaults to current available RAM"))return false;
@@ -1316,8 +1881,8 @@ bool GetArchiveRestoreCase(bool meshCase)
     CropDocumentRequest returning;returning.documentId=initial.documentId;returning.requestId=CropHostFeature::CreateRequestId();returning.expectedRevision=feature->GetHistory(initial.documentId).stateRevision;
     if(!feature->SendRequest(returning)||!awaitOutcome(initial.documentId,returning.requestId))return false;
     if(!check(feature->GetDocumentOutcome(initial.documentId,returning.requestId)->status==CropEditStatus::Succeeded
-        &&probe->m_data->GetDataLifetime(saved->result->scopeId).status==DataLifetimeStatus::Released
-        &&probe->m_data->GetDataLifetime(record.scopeId).status==DataLifetimeStatus::Published,
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, saved->result->scopeId).status==DataLifetimeStatus::Released
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, record.scopeId).status==DataLifetimeStatus::Published,
         "Releasing the original result leaves its restored copy valid"))return false;
     const auto afterReturn=feature->GetArchive(initial.documentId);if(!afterReturn||afterReturn->result)return false;
     auto historyOnly=makeRestore();
@@ -1332,6 +1897,320 @@ bool GetArchiveRestoreCase(bool meshCase)
 int GetCropArchiveFailCount() {
     return (GetCaseResult(GetArchiveRestoreCase(false),"Image archive restore validates source, copies authorized results and rejects retired resurrection")?0:1)
         +(GetCaseResult(GetArchiveRestoreCase(true),"Mesh archive restore preserves topology and independent resource ownership")?0:1);
+}
+
+// Data.UseData 采纳裁切输出 D1 后，页面切走时 DiscardPreview 只收口草稿指令；
+// 不能把 primary binding 切回文档 Root，更不能让 D1 随后被文档级释放。
+bool GetDetachedPreviewKeepsPrimaryValid()
+{
+    const auto fail=[&](const char* step){std::cerr<<"Crop detached preview: "<<step<<'\n';return false;};
+    VtkAppHostSession session(GetCropSessionConfig());
+    auto feature=std::make_shared<CropHostFeature>();
+    auto probe=std::make_shared<ContextProbeFeature>();
+    if(!session.BuildSession()||!session.AttachFeature(feature)||!session.AttachFeature(probe))return fail("fixture");
+    const auto* primary=session.GetPrimaryEndpoint();
+    const auto* timer=session.GetRenderViewEndpoint("crop-timer");
+    if(!primary||!timer)return fail("endpoints");
+    primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
+    timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session,timerConfig)||!HostInternal::ActivateSession(session))return fail("activate");
+    const auto wait=[&](const std::function<bool()>& done) {
+        for(int poll=0;poll<1500;++poll) {
+            if(done())return true;
+            SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    bool loaded=false,loadOk=false;
+    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return fail("reload");
+    auto root=probe->m_data->GetPrimaryImage();
+    const auto target=GetCropTarget();
+    if(!root||!CropHostTestAccess::StartWidget(*feature,target))return fail("start");
+    const auto history=feature->GetHistory();
+    double bounds[6]={};root->image->GetBounds(bounds);
+    CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
+    append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
+    append.operation.geometryType=CropShape::Plane;append.operation.planeNormalInInputModel={1,0,0};
+    append.operation.planeCenterInInputModel={(bounds[0]+bounds[1])*.5,(bounds[2]+bounds[3])*.5,(bounds[4]+bounds[5])*.5};
+    if(!feature->SendRequest(append)||!wait([&]{
+        const auto out=feature->GetOutcome(append.documentId,append.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("append");
+    CropBuildResult built;int completed=0;
+    if(!SendBuild(*feature,[&](CropBuildResult value){built=std::move(value);++completed;})
+        ||!wait([&]{return completed!=0;})||!built.isSucceeded)return fail("build");
+    // 打开预览草稿（仍挂在 Root 上），随后由 Data.Select 采用 D1 作为 primary。
+    CropEditRequest draft=append;draft.requestId=CropHostFeature::CreateRequestId();
+    draft.expectedRevision=feature->GetState().history.stateRevision;
+    draft.operation.planeCenterInInputModel[0]=(bounds[0]+3*bounds[1])*.25;
+    const auto draftAdmission=feature->SendRequest(draft);
+    if(!draftAdmission||!wait([&]{
+        const auto out=feature->GetOutcome(draft.documentId,draft.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("draft");
+    if(!SetSelectedData(session,built.outputRevision)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        const auto binding=probe->m_data->GetDataBinding(probe->m_data->GetDataGraph(),primaryVolumeBinding);
+        const auto service=probe->GetViewService("crop-primary");
+        const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
+        // 采纳必须已传到视口输入：否则 Discard 会先走着色器预演并以
+        // SourceMismatch 结束，而不是本文要覆盖的“脱离 primary 的源收口”。
+        return descriptor&&descriptor->dataRevision==built.outputRevision
+            &&binding&&binding->target==std::optional<DataRevisionRef>{built.outputRevision}
+            &&stamp&&stamp->dataRevision==built.outputRevision;
+    }))return fail("select-d1");
+    if(!wait([&]{
+        const auto state=feature->GetState();
+        return !state.history.hasPendingEdits&&!state.isPublishing;
+    }))return fail("settle-before-discard");
+    int discardCount=0;CropEditOutcome discarded;
+    CropFailure discardRejection=CropFailure::None;
+    for(int attempt=0;attempt<500&&!discardCount;++attempt) {
+        const auto admission=CropHostTestAccess::DiscardPreview(*feature,draft.documentId,draftAdmission.nodeId,
+            [&](CropEditOutcome value){discarded=std::move(value);++discardCount;});
+        if(admission.failureReason!=CropFailure::Busy) {
+            if(!admission.isAccepted){discardRejection=admission.failureReason;break;}
+            if(!wait([&]{return discardCount!=0;}))return fail("discard-callback");
+            break;
+        }
+        SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if(discardCount!=1||discarded.status!=CropEditStatus::Succeeded) {
+        std::cerr<<"Crop detached preview: discard status="<<static_cast<int>(discarded.status)
+            <<" failure="<<static_cast<int>(discarded.failureReason)
+            <<" rejection="<<static_cast<int>(discardRejection)<<'\n';
+        return false;
+    }
+    const bool isSettled=wait([&]{
+        const auto state=feature->GetState();
+        return state.history.appliedHead==history.rootNodeId&&!state.history.hasPendingEdits&&!state.isPublishing;
+    });
+    const auto graph=probe->m_data->GetDataGraph();
+    const auto binding=probe->m_data->GetDataBinding(graph,primaryVolumeBinding);
+    const auto descriptor=session.GetImageDescriptor();
+    const bool keepsPrimary=isSettled&&binding&&binding->target==std::optional<DataRevisionRef>{built.outputRevision}
+        &&descriptor&&descriptor->dataRevision==built.outputRevision;
+    const bool keepsResult=probe->m_data->GetData(graph,built.outputRevision)!=nullptr
+        &&probe->m_data->GetImageGrid(graph,built.outputRevision)!=nullptr;
+    if(!keepsPrimary||!keepsResult)
+        std::cerr<<"Crop detached preview: settled="<<(isSettled?1:0)
+            <<" bindingGeneration="<<(binding&&binding->target?binding->target->generation:0)
+            <<" descriptorGeneration="<<(descriptor?descriptor->dataRevision.generation:0)
+            <<" expectedGeneration="<<built.outputRevision.generation
+            <<" bindingMatches="<<(binding&&binding->target&&*binding->target==built.outputRevision?1:0)
+            <<" readable="<<(keepsResult?1:0)
+            <<" appliedHead="<<feature->GetState().history.appliedHead
+            <<" root="<<history.rootNodeId<<'\n';
+    if(!GetCaseResult(keepsPrimary&&keepsResult,
+        "Discarding a preview keeps a Data.UseData adopted primary binding and its readable result"))return false;
+    // 断言后再回到 Root 并正常关闭文档，证明外部采纳不留下占用的结果。
+    if(!SetSelectedData(session,root->data->self)||!wait([&]{
+        const auto current=session.GetImageDescriptor();
+        return current&&current->dataRevision==root->data->self;
+    }))return fail("restore-root");
+    CropDocumentRequest closing;closing.action=CropDocumentAction::CloseDocument;
+    closing.documentId=history.documentId;closing.requestId=CropHostFeature::CreateRequestId();
+    closing.expectedRevision=feature->GetState().history.stateRevision;
+    if(!feature->SendRequest(closing)||!wait([&]{
+        const auto out=feature->GetDocumentOutcome(history.documentId,closing.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;
+    }))return fail("close");
+    return wait([&]{return session.DetachFeature(*feature);})&&session.DetachFeature(*probe)&&session.Stop();
+}
+
+// CloseDocument 在 D1 仍被读者占用、且 Data.UseData 已把 primary 切回 D0 时
+// 必须按契约返回 ResultInUse 并保留 D1/历史；同时旧裁切着色器与已激活视图
+// 必须立即解绑，不能让旧裁剪框继续裁剪 D0。读者释放后重试关闭必须成功。
+bool GetCropDetachedCloseKeepsSourceVisible()
+{
+    const auto fail=[&](const char* step){std::cerr<<"Crop detached close: "<<step<<'\n';return false;};
+    VtkAppHostSession session(GetCropSessionConfig());
+    auto feature=std::make_shared<CropHostFeature>();
+    auto probe=std::make_shared<ContextProbeFeature>();
+    if(!session.BuildSession()||!session.AttachFeature(feature)||!session.AttachFeature(probe))return fail("fixture");
+    const auto* primary=session.GetPrimaryEndpoint();
+    const auto* timer=session.GetRenderViewEndpoint("crop-timer");
+    if(!primary||!timer)return fail("endpoints");
+    primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
+    timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session,timerConfig)||!HostInternal::ActivateSession(session))return fail("activate");
+    const auto wait=[&](const std::function<bool()>& done) {
+        for(int poll=0;poll<1500;++poll) {
+            if(done())return true;
+            SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    bool loaded=false,loadOk=false;
+    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return fail("reload");
+    auto root=probe->m_data->GetPrimaryImage();
+    const auto target=GetCropTarget();
+    if(!root||!CropHostTestAccess::StartWidget(*feature,target))return fail("start");
+    const auto history=feature->GetHistory();
+    double bounds[6]={};root->image->GetBounds(bounds);
+    CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
+    append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
+    append.operation.geometryType=CropShape::Plane;
+    append.operation.planeNormalInInputModel={1,0,0};
+    append.operation.planeCenterInInputModel={(bounds[0]+bounds[1])*.5,(bounds[2]+bounds[3])*.5,(bounds[4]+bounds[5])*.5};
+    if(!feature->SendRequest(append)||!wait([&]{
+        const auto out=feature->GetOutcome(append.documentId,append.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("append");
+    CropBuildResult built;int completed=0;
+    if(!SendBuild(*feature,[&](CropBuildResult value){built=std::move(value);++completed;})
+        ||!wait([&]{return completed!=0;})||!built.isSucceeded)return fail("build");
+    const auto graph=probe->m_data->GetDataGraph();
+    auto issued=probe->m_data->GetData(graph,built.outputRevision);
+    if(!issued)return fail("issued");
+    auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"detached-close-reader");
+    issued.reset();
+    if(!reader)return fail("reader");
+    if(!SetSelectedData(session,built.outputRevision)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        const auto service=probe->GetViewService("crop-primary");
+        const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
+        return descriptor&&descriptor->dataRevision==built.outputRevision&&stamp&&stamp->dataRevision==built.outputRevision;
+    }))return fail("select-d1");
+    if(!SetSelectedData(session,root->data->self)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        const auto service=probe->GetViewService("crop-primary");
+        const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
+        return descriptor&&descriptor->dataRevision==root->data->self&&stamp&&stamp->dataRevision==root->data->self;
+    }))return fail("select-d0");
+    // 关闭前旧裁切效果仍绑定在 D0 视口上；这就是失败关闭后必须解绑的残留。
+    if(!GetCaseResult(!CropHostTestAccess::GetViewPreviews(*feature).empty(),
+        "Crop effect remains bound to the restored D0 view before the detached close"))return false;
+    CropDocumentRequest closing;closing.action=CropDocumentAction::CloseDocument;
+    closing.documentId=history.documentId;closing.requestId=CropHostFeature::CreateRequestId();
+    closing.expectedRevision=feature->GetState().history.stateRevision;
+    int closedCount=0;CropDocumentOutcome closed;
+    if(!feature->SendRequest(closing,[&](CropDocumentOutcome value){closed=std::move(value);++closedCount;})
+        ||!wait([&]{return closedCount!=0;}))return fail("close-blocked");
+    const bool published=FeatureInternal::GetLifetimeState(*probe->m_data,built.scopeId).status==DataLifetimeStatus::Published;
+    const bool readable=probe->m_data->GetData(graph,built.outputRevision)!=nullptr
+        &&probe->m_data->GetImageGrid(graph,built.outputRevision)!=nullptr;
+    if(!GetCaseResult(closed.status==CropEditStatus::Failed&&closed.failureReason==CropFailure::ResultInUse
+        &&!closed.blockers.empty()&&published&&readable,
+        "Detached CloseDocument returns ResultInUse and keeps the published result readable"))return false;
+    // 解绑断言：bridge 不再持有目标 effect，document 也不再激活任何视口。
+    const auto previews=CropHostTestAccess::GetViewPreviews(*feature);
+    const bool isDetached=previews.empty()&&!feature->GetState().isActive;
+    if(!GetCaseResult(isDetached,
+        "Detached CloseDocument unbinds the crop effect from the restored D0 viewport")) {
+        std::cerr<<"Crop detached close: previews="<<previews.size()
+            <<" active="<<(feature->GetState().isActive?1:0)<<'\n';
+        return false;
+    }
+    // 读者释放后重试同一关闭：必须走正常释放并成功关闭文档。
+    reader.reset();
+    closing.requestId=CropHostFeature::CreateRequestId();
+    closing.expectedRevision=feature->GetState().history.stateRevision;
+    int retriedCount=0;CropDocumentOutcome retried;
+    if(!feature->SendRequest(closing,[&](CropDocumentOutcome value){retried=std::move(value);++retriedCount;})
+        ||!wait([&]{return retriedCount!=0;}))return fail("close-retry");
+    if(!GetCaseResult(retried.status==CropEditStatus::Succeeded
+        &&retried.documentStatus==CropDocumentStatus::Closed&&feature->GetHistory().documentId==0,
+        "Retried CloseDocument closes the detached document after the reader release"))return false;
+    return wait([&]{return session.DetachFeature(*feature);})&&session.DetachFeature(*probe)&&session.Stop();
+}
+
+// 停机重试回归：文档已因 ResultInUse 关闭失败而解绑视口（20da1573）后，Stop 必须
+// 走离线源提交，而不是向已停用的数据阶段发起在线转场。读者占用期间关闭只能以
+// ResultInUse 保留；读者释放后 Stop 必须在绝对期限内完全停止，且全程不得出现
+// PreviewNotReady（failure=23）死循环。
+bool GetCropDetachedCloseExitsOnStopWhilePublished()
+{
+    const auto fail=[&](const char* step){std::cerr<<"Crop detached stop: "<<step<<'\n';return false;};
+    VtkAppHostSession session(GetCropSessionConfig());
+    auto feature=std::make_shared<CropHostFeature>();
+    auto probe=std::make_shared<ContextProbeFeature>();
+    if(!session.BuildSession()||!session.AttachFeature(feature)||!session.AttachFeature(probe))return fail("fixture");
+    const auto* primary=session.GetPrimaryEndpoint();
+    const auto* timer=session.GetRenderViewEndpoint("crop-timer");
+    if(!primary||!timer)return fail("endpoints");
+    primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(160,160);
+    timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(160,160);
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
+    if(!HostInternal::SetSessionTimer(session,timerConfig)||!HostInternal::ActivateSession(session))return fail("activate");
+    const auto wait=[&](const std::function<bool()>& done) {
+        for(int poll=0;poll<1500;++poll) {
+            if(done())return true;
+            SendTicks(*timer,1);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    bool loaded=false,loadOk=false;
+    if(!SendReload(session,loaded,loadOk)||!wait([&]{return loaded;})||!loadOk)return fail("reload");
+    auto root=probe->m_data->GetPrimaryImage();
+    if(!root||!CropHostTestAccess::StartWidget(*feature,GetCropTarget()))return fail("start");
+    const auto history=feature->GetHistory();
+    double bounds[6]={};root->image->GetBounds(bounds);
+    CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
+    append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
+    append.operation.geometryType=CropShape::Plane;
+    append.operation.planeNormalInInputModel={1,0,0};
+    append.operation.planeCenterInInputModel={(bounds[0]+bounds[1])*.5,(bounds[2]+bounds[3])*.5,(bounds[4]+bounds[5])*.5};
+    if(!feature->SendRequest(append)||!wait([&]{
+        const auto out=feature->GetOutcome(append.documentId,append.requestId);
+        return out&&out->status==CropEditStatus::Succeeded;}))return fail("append");
+    CropBuildResult built;int completed=0;
+    if(!SendBuild(*feature,[&](CropBuildResult value){built=std::move(value);++completed;})
+        ||!wait([&]{return completed!=0;})||!built.isSucceeded)return fail("build");
+    const auto graph=probe->m_data->GetDataGraph();
+    auto issued=probe->m_data->GetData(graph,built.outputRevision);
+    if(!issued)return fail("issued");
+    auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"detached-stop-reader");
+    issued.reset();
+    if(!reader)return fail("reader");
+    if(!SetSelectedData(session,built.outputRevision)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        return descriptor&&descriptor->dataRevision==built.outputRevision;
+    }))return fail("select-d1");
+    if(!SetSelectedData(session,root->data->self)||!wait([&]{
+        const auto descriptor=session.GetImageDescriptor();
+        const auto service=probe->GetViewService("crop-primary");
+        const auto stamp=service?service->GetRenderInputStamp():std::optional<RenderInputStamp>{};
+        return descriptor&&descriptor->dataRevision==root->data->self&&stamp&&stamp->dataRevision==root->data->self;
+    }))return fail("select-d0");
+    // 先复现 20da1573：关闭因读者 ResultInUse 失败，且旧裁切绑定与已激活视图被解绑。
+    CropDocumentRequest closing;closing.action=CropDocumentAction::CloseDocument;
+    closing.documentId=history.documentId;closing.requestId=CropHostFeature::CreateRequestId();
+    closing.expectedRevision=feature->GetState().history.stateRevision;
+    int closedCount=0;CropDocumentOutcome closed;
+    if(!feature->SendRequest(closing,[&](CropDocumentOutcome value){closed=std::move(value);++closedCount;})
+        ||!wait([&]{return closedCount!=0;}))return fail("close-blocked");
+    if(!GetCaseResult(closedCount==1&&closed.status==CropEditStatus::Failed
+        &&closed.failureReason==CropFailure::ResultInUse,
+        "Detached CloseDocument reports ResultInUse before the stop retry"))return false;
+    if(!GetCaseResult(CropHostTestAccess::GetViewPreviews(*feature).empty()
+        &&!feature->GetState().isActive,
+        "Detached CloseDocument has already unbound the restored D0 viewport"))return false;
+    // probe 只读状态，先分离避免它的清理推进 Crop；此后只重试 Stop。
+    if(!session.DetachFeature(*probe))return fail("detach-probe");
+    // 30 秒进程保护（非性能门限）：前若干次 Stop 读者仍在，关闭必须按 ResultInUse
+    // 保留；随后释放读者，Stop 必须在期限内完全停止。
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    bool stopped=false,observedPreviewNotReady=false;
+    int stopAttempts=0,heldAttempts=6;
+    while(std::chrono::steady_clock::now()<deadline) {
+        stopped=session.Stop();
+        ++stopAttempts;
+        const auto state=feature->GetState();
+        if(state.failureReason==CropFailure::PreviewNotReady)observedPreviewNotReady=true;
+        if(stopped)break;
+        if(stopAttempts>=heldAttempts)reader.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if(!stopped)reader.reset();
+    const bool converged=stopped&&session.GetIsStopped()&&feature->GetDocuments().empty();
+    if(!converged||observedPreviewNotReady)std::cerr<<"Crop detached stop: attempts="<<stopAttempts
+        <<" stopped="<<(stopped?1:0)<<" previewNotReady="<<(observedPreviewNotReady?1:0)
+        <<" documents="<<feature->GetDocuments().size()<<'\n';
+    return GetCaseResult(converged&&!observedPreviewNotReady,
+        "Detached close exits the stop retry through the offline result-in-use path without PreviewNotReady");
 }
 
 int GetCropLifecycleFailCount()
@@ -1354,9 +2233,9 @@ int GetCropLifecycleFailCount()
     if (!primary || !timer) return 1;
     primary->renderWindow->SetOffScreenRendering(1);primary->renderWindow->SetSize(180,180);
     timer->renderWindow->SetOffScreenRendering(1);timer->renderWindow->SetSize(180,180);
-    HostTimerConfig timerConfig;timerConfig.isTimerEnabled=true;
+    HostInternal::TimerConfig timerConfig;timerConfig.isTimerEnabled=true;
     timerConfig.targetView={"crop-timer",false,HostRenderViewRole::Auxiliary};
-    if (!session.AttachTimer(timerConfig) || !session.Start()) return 1;
+    if (!HostInternal::SetSessionTimer(session, timerConfig) || !HostInternal::ActivateSession(session)) return 1;
     const auto wait=[&](const std::function<bool()>& done) {
         for(int poll=0;poll<1500;++poll) {
             if(done())return true;
@@ -1368,8 +2247,29 @@ int GetCropLifecycleFailCount()
     if (!SendReload(session,loaded,loadOk) || !wait([&]{return loaded;}) || !loadOk) return 1;
     const auto root=probe->m_data->GetPrimaryImage();
     const auto target=GetCropTarget();
-    if (!feature->SendRequest(GetTargetRequest(CropHostAction::Start,target))) return 1;
+    if (!CropHostTestAccess::StartWidget(*feature, target)) return 1;
     auto history=feature->GetHistory();
+    RoiRequest makeRoi;
+    makeRoi.definition={root->data->self,{{RoiNodeKind::SourceDomain}}};
+    makeRoi.metadata.name="roi-crop-low-ram";
+    const auto roi=session.SetRoi(makeRoi);
+    if (!roi.roi) return 1;
+    const auto beforeLowRam=probe->m_data->GetDataGraph().commitId;
+    CropBuildRequest lowRam;
+    lowRam.documentId=history.documentId;
+    lowRam.nodeId=history.rootNodeId;
+    lowRam.requestId=CropHostFeature::CreateRequestId();
+    lowRam.expectedRevision=history.stateRevision;
+    lowRam.inputRoi=roi.roi->revision;
+    lowRam.options.availableRamBytes=1;
+    std::optional<CropBuildResult> refused;
+    if (!feature->SendRequest(lowRam,[&](auto result){refused=std::move(result);})
+        || !wait([&]{return refused.has_value();})
+        || !GetCaseResult(refused->failureReason==CropFailure::LowRam
+            && probe->m_data->GetDataGraph().commitId==beforeLowRam,
+            "ROI crop with a one-byte RAM budget allocates no candidate and publishes nothing")) return 1;
+    history=feature->GetHistory();
+
     CropEditRequest append;append.documentId=history.documentId;append.requestId=CropHostFeature::CreateRequestId();
     append.expectedRevision=history.stateRevision;append.kind=CropEditKind::Append;append.nodeId=history.rootNodeId;
     double bounds[6]={};root->image->GetBounds(bounds);
@@ -1442,7 +2342,7 @@ int GetCropLifecycleFailCount()
     auto issued=probe->m_data->GetData(graph,built.outputRevision);
     auto publishedView=probe->m_data->GetImageGrid(graph,built.outputRevision);
     if (!issued||!publishedView||!publishedView->validityMask) return 1;
-    auto reader=issued->lifetime.lock()->StartResourceUse(issued->self,"crop-lifecycle-reader");
+    auto reader=DataInternal::RevisionLifetime::Get(issued)->StartResourceUse(issued->self,"crop-lifecycle-reader");
     if (!SetSelectedData(session,built.outputRevision) || !wait([&]{
         const auto descriptor=session.GetImageDescriptor();
         const auto service=probe->GetViewService("crop-primary");
@@ -1455,7 +2355,7 @@ int GetCropLifecycleFailCount()
     if (!feature->SendRequest(returning,[&](auto out){blocked=std::move(out);++blockedCount;})
         || !wait([&]{return blockedCount!=0;})) return GetCaseResult(false,"Blocked ReturnToSource completed")?0:1;
     if (!GetCaseResult(blockedCount==1&&blocked.failureReason==CropFailure::ResultInUse&&!blocked.blockers.empty()
-        &&probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Published
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Published
         &&session.GetImageDescriptor()->dataRevision==built.outputRevision
         &&feature->GetState().history.appliedHead==accepted.nodeId,
         "Reader blocks ReturnToSource atomically and preserves result and preview")) return 1;
@@ -1467,7 +2367,7 @@ int GetCropLifecycleFailCount()
     const auto returnAdmission=feature->SendRequest(returning,[&](auto out){returned=std::move(out);++returnedCount;});
     const auto replay=feature->SendRequest(returning,[&](auto){++replayCallbacks;});
     if (!returnAdmission || !replay.isAccepted || !replay.isReplay || !wait([&]{
-        return probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Releasing;
+        return FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Releasing;
     })) return GetCaseResult(false,"ReturnToSource enters resource release")?0:1;
     if (!GetCaseResult(returnedCount==0&&replayCallbacks==0&&!graph.view->GetData(built.outputRevision)
         &&session.GetImageDescriptor()->dataRevision==root->data->self
@@ -1476,13 +2376,13 @@ int GetCropLifecycleFailCount()
         "Return restores Root and revokes old graphs while bare arrays keep node protection")) return 1;
     heldMask=nullptr;
     if (!wait([&]{return returnedCount!=0;})) {
-        const auto lifetime=probe->m_data->GetDataLifetime(built.scopeId);
+        const auto lifetime=FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId);
         for (const auto& blocker:lifetime.blockers) std::cerr<<"Crop release blocker: "<<blocker.owner<<'\n';
         return GetCaseResult(false,"ReturnToSource awaited actual release")?0:1;
     }
     if (!GetCaseResult(returnedCount==1&&replayCallbacks==0&&returned.status==CropEditStatus::Succeeded
         &&returned.documentStatus==CropDocumentStatus::Ready&&feature->GetHistory().results.empty()
-        &&probe->m_data->GetDataLifetime(built.scopeId).status==DataLifetimeStatus::Released,
+        &&FeatureInternal::GetLifetimeState(*probe->m_data, built.scopeId).status==DataLifetimeStatus::Released,
         "ReturnToSource completes once only after result resources are released")) return 1;
     CropEditRequest trim;trim.documentId=history.documentId;trim.requestId=CropHostFeature::CreateRequestId();
     trim.expectedRevision=feature->GetState().history.stateRevision;trim.kind=CropEditKind::Prune;trim.prune=prune;
@@ -1497,17 +2397,27 @@ int GetCropLifecycleFailCount()
     if(!GetCaseResult(closedOk,"CloseDocument destroys history only after release and remains detachable"))return 1;
     int failures=0;
     failures+=GetCaseResult(GetEmptyBuildStopRetryValid(),"EmptyResult followed only by Session Stop retries closes every document before the absolute deadline")?0:1;
+    failures+=GetCaseResult(GetPendingCropCancelRouting(),"Pending crop cancellation respects public input and runtime scope")?0:1;
     failures+=GetCaseResult(GetMultiDocumentLifecycle(),"Multi-document Create/Activate preserves independent roots, results, replays and release ownership")?0:1;
     failures+=GetCaseResult(GetMultiDocumentLifecycle(true),"Dependent document Roots close before their producer scopes and render inputs")?0:1;
     failures+=GetCaseResult(GetMeshRootLifecycle(),"Mesh Root uses real dual-view preview, repeated publication and allocation-aware Return/Close")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,3),"Repeated build preserves binding on retirement failure and publishes Root plus replacement atomically")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,4),"Publishing a sibling branch from Root preserves historical outputs with live readers")?0:1;
+    failures+=GetCaseResult(GetCropCloseRetryValid(true,7),"Publishing a child preserves the adopted parent and both readable outputs")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,5),"Closing an editing document preserves an externally selected primary revision and binding")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true,6),"Explicit ReturnToSource still restores Root after an external primary selection")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(false),"Detach cancels Building exactly once and retries the same close before releasing ports")?0:1;
     failures+=GetCaseResult(GetCropCloseRetryValid(true),"Session Stop keeps Crop owned while a bare result array prevents release")?0:1;
+    failures+=GetCaseResult(GetDetachedPreviewKeepsPrimaryValid(),
+        "Discarding a preview keeps a Data.UseData adopted primary binding and its readable result")?0:1;
+    failures+=GetCaseResult(GetCropDetachedCloseKeepsSourceVisible(),
+        "Detached CloseDocument keeps the blocked result while unbinding the restored D0 viewport")?0:1;
+    failures+=GetCaseResult(GetCropDetachedCloseExitsOnStopWhilePublished(),
+        "Detached CloseDocument exits the stop retry through the offline ResultInUse path")?0:1;
 #ifdef MVVCVTK_HAS_GAP_ANALYSIS
     failures+=GetCaseResult(GetCropCloseRetryValid(true,1),"Gap retires its eight controlled outputs before the dependent Crop can finish Session Stop")?0:1;
+    failures+=GetCaseResult(GetCropCloseRetryValid(true,1,true),
+        "R3B-P0-01 Session Stop retires the adopted Crop with volume, iso and Gap active")?0:1;
 #endif
 #ifdef MVVCVTK_HAS_PART_SEGMENTATION
     failures+=GetCaseResult(GetCropCloseRetryValid(true,2),"Part retires all controlled outputs and waits for a bare label array before Crop closes")?0:1;
@@ -1515,17 +2425,134 @@ int GetCropLifecycleFailCount()
     return failures;
 }
 
-int GetCropFailCount()
+// V5 negative matrix: real CropHostFeature boundary results must survive the
+// HostInputRegistry registration wrapper. #1/#2 assert the internal disposition,
+// the public (Rejected,nullopt) projection and fallback execute=0; #3 proves the
+// per-call slot is cleared; the no-port fixture proves the inner catch turns a
+// non-delivered boundary into Failed while the direct onTrigger remains the
+// documented residual exception boundary.
+int GetCropTriggerDispositionFailCount()
 {
     int failureCount = 0;
+    const auto check=[&](bool value,const char* text){return GetCaseResult(value,text)?0:1;};
+    {
+        auto feature = std::make_shared<CropHostFeature>();
+        auto gate = std::make_shared<DocumentFeatureGate>(feature);
+        CropTriggerHarness harness(feature,gate);
+        if(!harness.ready) {
+            failureCount += check(false,"Crop disposition fixture builds and publishes");
+        } else {
+            const auto target=GetCropTarget();
+            const auto a=harness.Open(target),b=harness.Open(target),c=harness.Open(target);
+            const bool isStarted=a&&b&&c&&harness.Start(target);
+            auto controller=harness.session.GetInteractionController();
+            ActionContext context;context.viewId="crop-primary";
+            int fallbackCount=0;
+            if(controller) InteractionControllerAccess::SetFallbackAction(*controller,
+                [&](std::string_view,const ActionContext&){
+                    ++fallbackCount;
+                    return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+                });
+            const bool isForced=isStarted&&controller
+                &&CropHostTestAccess::ForceAmbiguousViewForTest(*feature,"crop-primary");
+            InteractionInternal::ActionTriggerOutcome ambiguous;
+            ActionTriggerResult ambiguousPublic;
+            if(isForced) {
+                ambiguous=InteractionControllerAccess::TriggerDetailed(*controller,"interaction.confirm",context);
+                ambiguousPublic=controller->Trigger("interaction.confirm",context);
+            }
+            failureCount += check(isForced
+                &&ambiguous.disposition==InteractionInternal::ActionTriggerDisposition::Invalid
+                &&ambiguousPublic.GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!ambiguousPublic.GetFinalStatus()&&fallbackCount==0,
+                "Ambiguous real Crop invalidates through the registered trigger wrapper");
+            const auto d=harness.Open(target);
+            const bool isRestarted=d&&harness.Start(target);
+            InteractionInternal::ActionTriggerOutcome failed;
+            ActionTriggerResult failedPublic;
+            if(isRestarted) {
+                failed=InteractionControllerAccess::TriggerDetailed(*controller,"interaction.confirm",context);
+                failedPublic=controller->Trigger("interaction.confirm",context);
+            }
+            failureCount += check(isRestarted
+                &&failed.disposition==InteractionInternal::ActionTriggerDisposition::Failed
+                &&failedPublic.GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!failedPublic.GetFinalStatus()&&fallbackCount==0,
+                "Real Crop ok=false maps to internal Failed and public rejection");
+            ApplicationAction plain;plain.info.actionId="test.plainRejected";plain.info.ownerId="test";
+            plain.info.bindings.push_back({"test.plainRejected.key",
+                {InputTriggerKind::KeyPress,InputMouseButton::None,0,0,'R'},true,{},
+                "",{InputTriggerKind::KeyPress}});
+            plain.execute=[](const ActionContext&){
+                return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+            };
+            const bool isRegistered=isRestarted&&controller->RegisterAction(std::move(plain));
+            InteractionInternal::ActionTriggerOutcome plainOutcome;
+            if(isRegistered) {
+                plainOutcome=InteractionControllerAccess::TriggerDetailed(*controller,"test.plainRejected",context);
+            }
+            failureCount += check(isRegistered
+                &&plainOutcome.disposition==InteractionInternal::ActionTriggerDisposition::Unavailable
+                &&fallbackCount==0,
+                "Rejected action after disposition failures continues without slot pollution");
+        }
+    }
+    {
+        auto feature = std::make_shared<CropHostFeature>();
+        auto gate = std::make_shared<NoPortFeatureGate>(feature);
+        CropTriggerHarness harness(feature,gate);
+        if(!harness.ready) {
+            failureCount += check(false,"No-port Crop disposition fixture builds and publishes");
+        } else {
+            const auto target=GetCropTarget();
+            const bool isReady=harness.Open(target)!=0&&harness.Start(target);
+            auto controller=harness.session.GetInteractionController();
+            ActionContext context;context.viewId="crop-primary";
+            int fallbackCount=0;
+            if(controller) InteractionControllerAccess::SetFallbackAction(*controller,
+                [&](std::string_view,const ActionContext&){
+                    ++fallbackCount;
+                    return MakeActionTriggerResult(ActionAdmissionStatus::Rejected,std::nullopt,0);
+                });
+            InteractionInternal::ActionTriggerOutcome noPort;
+            ActionTriggerResult noPortPublic;
+            if(isReady&&controller) {
+                noPort=InteractionControllerAccess::TriggerDetailed(*controller,"interaction.confirm",context);
+                noPortPublic=controller->Trigger("interaction.confirm",context);
+            }
+            failureCount += check(isReady&&controller
+                &&noPort.disposition==InteractionInternal::ActionTriggerDisposition::Failed
+                &&noPortPublic.GetAdmission()==ActionAdmissionStatus::Rejected
+                &&!noPortPublic.GetFinalStatus()&&fallbackCount==0,
+                "Missing disposition port fails closed through the registered wrapper");
+            bool hasThrown=false;
+            InteractionInternal::TriggerDispositionDelivery delivery=
+                InteractionInternal::TriggerDispositionDelivery::NoPort;
+            if(isReady&&gate->control&&gate->control->capturedInput
+                &&gate->control->capturedInput->onTrigger) {
+                try {
+                    gate->control->capturedInput->onTrigger("interaction.confirm",context);
+                } catch(const InteractionInternal::TriggerDispositionDeliveryFailure& error) {
+                    hasThrown=true;delivery=error.GetDelivery();
+                }
+            }
+            failureCount += check(isReady&&hasThrown
+                &&delivery==InteractionInternal::TriggerDispositionDelivery::NoPort,
+                "Direct boundary onTrigger without a port exposes the residual delivery failure");
+        }
+    }
+    return failureCount;
+}
+
+int GetCropFailCount()
+{
+    int failureCount = GetCropTriggerDispositionFailCount();
     const auto target = GetCropTarget();
     int unattachedCallbackCount = 0;
     auto unattachedFeature =
         std::make_shared<CropHostFeature>();
     const bool isUnattachedRejected =
-        !unattachedFeature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
+        !SendBuild(*unattachedFeature,
             [&unattachedCallbackCount](CropBuildResult) {
                 ++unattachedCallbackCount;
             });
@@ -1539,17 +2566,80 @@ int GetCropFailCount()
         std::make_shared<HostControlProbe>();
     CropHostFeature standaloneFeature;
     const bool isStandaloneRejected =
-        !standaloneFeature.AttachHost(standaloneContext);
+        !HostTestSupport::Attach(standaloneFeature, standaloneContext);
     const auto narrowFeature = std::make_shared<CropHostFeature>();
     const auto controlProbe = std::dynamic_pointer_cast<HostControlProbe>(standaloneContext.host);
-    const bool isInputIndependent = narrowFeature->AttachHost(standaloneContext)
-        && narrowFeature->DetachHost() && narrowFeature->DetachHost()
-        && controlProbe && controlProbe->inputCalls == 2 && controlProbe->statusCalls == 0;
+    if (controlProbe) controlProbe->attachmentId = 77;
+    const bool isNarrowAccepted = HostTestSupport::Attach(narrowFeature, standaloneContext)
+        && HostTestSupport::Attach(narrowFeature, standaloneContext)
+        && controlProbe && controlProbe->inputCalls == 1;
+    auto otherHost = std::make_shared<HostControlProbe>();
+    otherHost->attachmentId = 78;
+    HostFeatureContext otherContext = standaloneContext;
+    otherContext.host = otherHost;
+    const bool isActiveMountProtected =
+        !HostTestSupport::Attach(narrowFeature, otherContext)
+        && controlProbe && controlProbe->inputCalls == 1
+        && otherHost->inputCalls == 0
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(narrowFeature), 77) != nullptr;
+    const bool isInputIndependent = isNarrowAccepted
+        && HostTestSupport::Detach(narrowFeature) && HostTestSupport::Detach(narrowFeature)
+        && controlProbe && controlProbe->inputCalls == 2
+        && controlProbe->statusCalls == 0
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(narrowFeature), 77) == nullptr;
     failureCount += GetCaseResult(
         isUnattachedRejected
             && unattachedCallbackCount == 0
-            && isStandaloneRejected && isInputIndependent,
+            && isStandaloneRejected && isInputIndependent
+            && isActiveMountProtected,
         "裁切拒绝无效所有权，成对登记统一输入且不要求应用状态端口") ? 0 : 1;
+
+    // B5: zero attachment id and an occupied provider slot must reject before
+    // any input attach or half-mount.
+    HostFeatureContext zeroIdContext = standaloneContext;
+    auto zeroIdControl = std::make_shared<HostControlProbe>();
+    zeroIdControl->attachmentId = 0;
+    zeroIdContext.host = zeroIdControl;
+    auto zeroIdFeature = std::make_shared<CropHostFeature>();
+    const bool isZeroIdRejected = !HostTestSupport::Attach(zeroIdFeature, zeroIdContext)
+        && zeroIdControl->inputCalls == 0;
+    auto conflictFeature = std::make_shared<CropHostFeature>();
+    auto conflictControl = std::make_shared<HostControlProbe>();
+    conflictControl->attachmentId = 88;
+    HostFeatureContext conflictContext = standaloneContext;
+    conflictContext.host = conflictControl;
+    StateProviderProbe providerProbe;
+    const bool isSlotReserved = FeatureInternal::RegisterOperationStateProvider(
+        HostTestSupport::GetAdapter(conflictFeature), 88, &providerProbe);
+    const bool isConflictRejected = isSlotReserved
+        && !HostTestSupport::Attach(conflictFeature, conflictContext)
+        && conflictControl->inputCalls == 0;
+    FeatureInternal::UnregisterOperationStateProvider(HostTestSupport::GetAdapter(conflictFeature), 88);
+    auto failingControl = std::make_shared<HostControlProbe>();
+    failingControl->attachmentId = 89;
+    failingControl->rejectAttach = true;
+    failingControl->boundFeatureId = "crop.preexisting";
+    HostFeatureContext failingContext = standaloneContext;
+    failingContext.host = failingControl;
+    auto failingFeature = std::make_shared<CropHostFeature>();
+    const bool isFreshFailureClean = !HostTestSupport::Attach(failingFeature, failingContext)
+        && failingControl->inputCalls == 1
+        && failingControl->detachCalls == 0
+        && failingControl->boundFeatureId == "crop.preexisting"
+        && failingControl->activeViewCalls == 0
+        && failingControl->completeCalls == 0
+        && FeatureInternal::GetOperationStateProvider(HostTestSupport::GetAdapter(failingFeature), 89) == nullptr;
+    auto retryControl = std::make_shared<HostControlProbe>();
+    retryControl->attachmentId = 90;
+    HostFeatureContext retryContext = standaloneContext;
+    retryContext.host = retryControl;
+    const bool isFreshRetryAccepted = HostTestSupport::Attach(failingFeature, retryContext)
+        && retryControl->inputCalls == 1;
+    (void)HostTestSupport::Detach(failingFeature);
+    failureCount += GetCaseResult(
+        isZeroIdRejected && isConflictRejected
+            && isFreshFailureClean && isFreshRetryAccepted,
+        "裁切附件事务拒绝零 id、已占用状态端口与 fresh 失败且不半挂接") ? 0 : 1;
 
     std::shared_ptr<FeatureViewService> retiredService;
     bool isLeaseFixtureReady = false;
@@ -1623,13 +2713,13 @@ int GetCropFailCount()
     endpoint->renderWindow->SetOffScreenRendering(1);
     endpoint->renderWindow->SetSize(200, 200);
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "crop-timer", false,
         HostRenderViewRole::Auxiliary };
-    const bool isTimerAttached = session.AttachTimer(timer);
-    const bool isSessionStarted = isTimerAttached && session.Start();
+    const bool isTimerAttached = HostInternal::SetSessionTimer(session, timer);
+    const bool isSessionStarted = isTimerAttached && HostInternal::ActivateSession(session);
     bool isReloadComplete = false;
     bool isReloadSucceeded = false;
     const bool isReloadSent = SendReload(
@@ -1763,8 +2853,7 @@ int GetCropFailCount()
         contextProbe->m_data->GetDataGraph();
     auto unsupportedTarget = GetCropTarget();
     unsupportedTarget.inputBinding = std::string(cropInputBinding);
-    const bool isUnknownInputRejected = !feature->SendRequest(
-        GetTargetRequest(CropHostAction::Start, unsupportedTarget));
+    const bool isUnknownInputRejected = !CropHostTestAccess::StartWidget(*feature, unsupportedTarget);
     const auto afterUnknownStart =
         contextProbe->m_data->GetDataGraph();
     DataTransaction clearUnknown;
@@ -1804,65 +2893,45 @@ int GetCropFailCount()
         !afterKeys.isActive && beforeKeys.history.nodeCount == afterKeys.history.nodeCount,
         "Crop alone does not interpret application shortcut keys") ? 0 : 1;
 
-    auto modeWithoutValue = GetTargetRequest(
-        CropHostAction::Mode, target);
-    auto invalidMode = GetModeRequest(target, static_cast<CropRemovalMode>(999));
-    auto buildWithoutTarget = GetCropRequest(
-        CropHostAction::BuildResult);
-    auto polyWithoutVersion = GetCropRequest(
-        CropHostAction::SetPolyData);
-    polyWithoutVersion.polyData =
-        vtkSmartPointer<vtkPolyData>::New();
     int rejectedBuildCount = 0;
     CropEditRequest invalidPrune;invalidPrune.kind=CropEditKind::Prune;
     invalidPrune.documentId=feature->GetState().history.documentId;
     invalidPrune.requestId=CropHostFeature::CreateRequestId();
     invalidPrune.expectedRevision=feature->GetState().history.stateRevision;
     invalidPrune.prune.nodeIds={0};
-    const bool isStrict = !feature->SendRequest(invalidPrune) &&
-        !feature->SendRequest(std::move(invalidMode))
-        && !feature->SendRequest(GetCropRequest(static_cast<CropHostAction>(9)))
-        && !feature->SendRequest(GetCropRequest(static_cast<CropHostAction>(12)))
-        && !feature->SendRequest(GetCropRequest(
-            CropHostAction::None))
-        && !feature->SendRequest(GetCropRequest(
-            CropHostAction::Start))
-        && !feature->SendRequest(std::move(modeWithoutValue))
-        && !feature->SendRequest(GetCropRequest(
-            static_cast<CropHostAction>(7)))
-        && !feature->SendRequest(
-            std::move(buildWithoutTarget),
-            [&rejectedBuildCount](CropBuildResult) {
-                ++rejectedBuildCount;
-            })
-        && !feature->SendRequest(std::move(polyWithoutVersion))
-        && !feature->SendRequest(
-            GetCropRequest(CropHostAction::Previous),
-            [](CropBuildResult) {})
-        && !feature->SendRequest(GetTargetRequest(
-            CropHostAction::BuildResult, target));
+    // 公开请求面在无当前文档时同样严格：非法编辑/文档/构建/SaveRoi 请求全部拒绝。
+    CropDocumentRequest returnWithTarget;
+    returnWithTarget.documentId=feature->GetState().history.documentId;
+    returnWithTarget.requestId=CropHostFeature::CreateRequestId();
+    returnWithTarget.target=target;
+    CropDocumentRequest saveRoiWithoutMetadata;
+    saveRoiWithoutMetadata.action=CropDocumentAction::SaveRoi;
+    saveRoiWithoutMetadata.documentId=feature->GetState().history.documentId;
+    saveRoiWithoutMetadata.requestId=CropHostFeature::CreateRequestId();
+    saveRoiWithoutMetadata.target=target;
+    CropBuildRequest buildWithoutIdentity;
+    buildWithoutIdentity.requestId=0;
+    const bool isStrict = !feature->SendRequest(invalidPrune)
+        && !CropHostTestAccess::StartWidget(*feature, target, std::nullopt,
+            static_cast<CropRemovalMode>(999))
+        && !feature->SendRequest(std::move(returnWithTarget))
+        && !feature->SendRequest(std::move(saveRoiWithoutMetadata))
+        && !feature->SendRequest(std::move(buildWithoutIdentity))
+        && !CropHostTestAccess::SelectPreviousNode(*feature);
     const bool isSyncBuildRejected =
-        !feature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
-            [&rejectedBuildCount](CropBuildResult) {
+        !SendBuild(*feature, [&rejectedBuildCount](CropBuildResult) {
                 ++rejectedBuildCount;
             });
     SendHostTick(*endpoint, *timerEndpoint);
     const bool isInactiveHistoryRejected =
-        !feature->SendRequest(GetCropRequest(
-            CropHostAction::Previous))
-        && !feature->SendRequest(GetCropRequest(
-            CropHostAction::Next));
+        !CropHostTestAccess::SelectPreviousNode(*feature)
+        && !CropHostTestAccess::SelectNextNode(*feature);
     bool isWrongThreadAccepted = true;
     int wrongThreadCallbackCount = 0;
     std::thread wrongThread([&] {
-        isWrongThreadAccepted = feature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
-            [&wrongThreadCallbackCount](CropBuildResult) {
+        isWrongThreadAccepted = bool(SendBuild(*feature, [&wrongThreadCallbackCount](CropBuildResult) {
                 ++wrongThreadCallbackCount;
-            });
+            }));
     });
     wrongThread.join();
     failureCount += GetCaseResult(
@@ -1880,9 +2949,7 @@ int GetCropFailCount()
         "crop-timer", false,
         HostRenderViewRole::Auxiliary };
     const bool isSplitCreated=createDocument(publishedSnapshot->data->self,splitTarget);
-    const bool isSplitStarted = isSplitCreated&&feature->SendRequest(
-        GetTargetRequest(
-            CropHostAction::Start, splitTarget));
+    const bool isSplitStarted = isSplitCreated&&CropHostTestAccess::StartWidget(*feature, splitTarget);
     SendHostTick(*endpoint, *timerEndpoint);
     const auto splitService =
         contextProbe->GetViewService("crop-timer");
@@ -1938,7 +3005,7 @@ int GetCropFailCount()
         && std::abs(
             splitMapper->GetSampleDistance()
                 - splitSampleDistance * 4.0) < 1e-12
-        && splitMapper->GetUseJittering() == 0;
+        && splitMapper->GetUseJittering() != 0;
     const bool isSplitDragClear = splitService
         && splitService->SetInteracting(
             splitDragSource, false);
@@ -1972,33 +3039,26 @@ int GetCropFailCount()
         "Crop keeps one quality input and mapper through split reference drag") ? 0 : 1;
 
     const auto beforeRetarget=feature->GetHistory(0,0,1);
-    const bool isRetargetRejected=!feature->SendRequest(GetTargetRequest(CropHostAction::Start,target))
+    const bool isRetargetRejected=!CropHostTestAccess::StartWidget(*feature, target)
         &&feature->GetHistory().documentId==beforeRetarget.documentId&&feature->GetHistory().stateRevision==beforeRetarget.stateRevision;
     const bool isTargetCreated=createDocument(publishedSnapshot->data->self,target);
-    const bool isStarted = isRetargetRejected&&isTargetCreated&&feature->SendRequest(
-        GetTargetRequest(CropHostAction::Start, target));
+    const bool isStarted = isRetargetRejected&&isTargetCreated&&CropHostTestAccess::StartWidget(*feature, target);
     const auto startedState = feature->GetState();
     auto noInputTarget = target;
     noInputTarget.inputBinding.clear();
-    const bool isMissingInputRejected = !feature->SendRequest(
-        GetTargetRequest(CropHostAction::Start, noInputTarget));
+    const bool isMissingInputRejected = !CropHostTestAccess::StartWidget(*feature, noInputTarget);
     auto emptyExplicitTarget = target;
     emptyExplicitTarget.targetViews = {};
     const bool isEmptyExplicitRejected =
-        !feature->SendRequest(GetTargetRequest(
-            CropHostAction::Start, emptyExplicitTarget));
+        !CropHostTestAccess::StartWidget(*feature, emptyExplicitTarget);
     auto unknownExplicitTarget = target;
     unknownExplicitTarget.targetViews.viewIds = {
         "crop-primary", "missing-view" };
     const bool isUnknownExplicitRejected =
-        !feature->SendRequest(GetTargetRequest(
-            CropHostAction::Start, unknownExplicitTarget));
+        !CropHostTestAccess::StartWidget(*feature, unknownExplicitTarget);
     const auto preservedState = feature->GetState();
-    const bool isModeSet = feature->SendRequest(
-        GetModeRequest(
-            target, CropRemovalMode::RemoveInside));
-    const bool isBoxSet = feature->SendRequest(
-        GetTargetRequest(CropHostAction::Box, target));
+    const bool isModeSet = CropHostTestAccess::StartWidget(*feature, target, std::nullopt, CropRemovalMode::RemoveInside);
+    const bool isBoxSet = CropHostTestAccess::StartWidget(*feature, target, CropShape::Box);
     const double imageBounds[6] = {
         0.0, 3.0, 0.0, 3.0, 0.0, 3.0 };
     endpoint->renderer->ResetCamera(imageBounds);
@@ -2028,11 +3088,9 @@ int GetCropFailCount()
         "Start, Mode and Box flow through CropHostFeature::SendRequest") ? 0 : 1;
 
     const bool isPreviousRejected =
-        !feature->SendRequest(GetCropRequest(
-            CropHostAction::Previous));
+        !CropHostTestAccess::SelectPreviousNode(*feature);
     const bool isNextRejected =
-        !feature->SendRequest(GetCropRequest(
-            CropHostAction::Next));
+        !CropHostTestAccess::SelectNextNode(*feature);
     bool isNode = false;
     for (int poll = 0; !isNode && poll < 500; ++poll) {
         isNode = feature->SendRequest(GetRootRequest(*feature)).isAccepted;
@@ -2043,12 +3101,9 @@ int GetCropFailCount()
         }
     }
     const bool rootReturned=isNode && WaitForCropNode(*feature,*endpoint,*timerEndpoint,0);
-    const bool isRootRestarted=rootReturned && feature->SendRequest(GetTargetRequest(CropHostAction::Start,target));
-    const bool isRearmed = isRootRestarted && feature->SendRequest(
-        GetModeRequest(
-            target, CropRemovalMode::RemoveInside));
-    const bool isBoxRearmed = feature->SendRequest(
-        GetTargetRequest(CropHostAction::Box, target));
+    const bool isRootRestarted=rootReturned && CropHostTestAccess::StartWidget(*feature, target);
+    const bool isRearmed = isRootRestarted && CropHostTestAccess::StartWidget(*feature, target, std::nullopt, CropRemovalMode::RemoveInside);
+    const bool isBoxRearmed = CropHostTestAccess::StartWidget(*feature, target, CropShape::Box);
     failureCount += GetCaseResult(
         isPreviousRejected
             && isNextRejected
@@ -2076,34 +3131,88 @@ int GetCropFailCount()
     const auto catalogBefore=contextProbe->m_data->GetDataBinding(beforeRoiSave,roiCatalogBinding);
     const auto primaryBefore=session.GetImageDescriptor();
     const auto cropBefore=feature->GetState();
-    auto saveRoi=GetTargetRequest(CropHostAction::SaveRoi,target);
-    saveRoi.roiMetadata=RoiMetadata{"crop-saved"};
-    saveRoi.expectedCatalogRevision=catalogBefore ? catalogBefore->revision:0;
-    int saveCount=0; CropBuildResult savedRoi;
-    const bool saveAccepted=feature->SendRequest(saveRoi,[&](CropBuildResult value) {
-        savedRoi=std::move(value); ++saveCount;
-        (void)session.GetRoiDescriptors();
-    });
+    int saveCount=0; CropDocumentOutcome savedRoi;
+    const auto saveAdmission=SendSaveRoi(*feature,target,"crop-saved",
+        catalogBefore ? catalogBefore->revision:0,
+        [&](CropDocumentOutcome value) {
+            savedRoi=std::move(value); ++saveCount;
+            (void)session.GetRoiDescriptors();
+        });
+    const bool saveAccepted=bool(saveAdmission);
     const auto afterRoiSave=contextProbe->m_data->GetDataGraph();
     const auto primaryAfter=session.GetImageDescriptor();
-    if (!saveAccepted || !savedRoi.isSucceeded || saveCount!=1) std::cerr << "Crop SaveRoi diagnostics accepted=" << saveAccepted
-        << " count=" << saveCount << " succeeded=" << savedRoi.isSucceeded << " failure=" << int(savedRoi.failureReason) << " message=" << savedRoi.message << '\n';
-    failureCount += GetCaseResult(saveAccepted && saveCount==1 && savedRoi.isSucceeded
-        && GetDataRevisionRefValid(savedRoi.recipeRevision) && !GetDataRevisionRefValid(savedRoi.outputRevision)
+    if (!saveAccepted || savedRoi.status!=CropEditStatus::Succeeded || saveCount!=1) std::cerr << "Crop SaveRoi diagnostics accepted=" << saveAccepted
+        << " count=" << saveCount << " status=" << int(savedRoi.status) << " failure=" << int(savedRoi.failureReason) << " message=" << savedRoi.message << '\n';
+    failureCount += GetCaseResult(saveAccepted && saveCount==1 && savedRoi.status==CropEditStatus::Succeeded
+        && GetDataRevisionRefValid(savedRoi.recipeRevision) && GetDataRevisionRefValid(savedRoi.roiRevision)
+        && savedRoi.recipeRevision==savedRoi.roiRevision
+        && feature->GetHistory().results.empty()
         && session.GetRoiDescriptor(savedRoi.recipeRevision).has_value()
         && afterRoiSave.commitId==beforeRoiSave.commitId+1 && primaryBefore && primaryAfter
         && primaryBefore->dataRevision==primaryAfter->dataRevision && primaryBefore->bindingRevision==primaryAfter->bindingRevision
         && feature->GetState().outputRevision==cropBefore.outputRevision,
         "Crop SaveRoi commits only ROI/catalog and permits callback reentry") ? 0 : 1;
 
-    const bool isPrevious = feature->SendRequest(
-        GetCropRequest(CropHostAction::Previous));
+    // 目录版本锁冲突：请求被接纳但以失败回执结束，且不产生部分提交。
+    int conflictSaveCount=0; CropDocumentOutcome conflictSaved;
+    const auto conflictAdmission=SendSaveRoi(*feature,target,"crop-saved-conflict",
+        (catalogBefore ? catalogBefore->revision:0)+2,
+        [&](CropDocumentOutcome value) {
+            conflictSaved=std::move(value); ++conflictSaveCount;
+        });
+    failureCount += GetCaseResult(bool(conflictAdmission) && conflictSaveCount==1
+        && conflictSaved.status==CropEditStatus::Failed
+        && conflictSaved.failureReason==CropFailure::VersionMismatch
+        && !GetDataRevisionRefValid(conflictSaved.roiRevision)
+        && conflictSaved.commitId==0
+        && contextProbe->m_data->GetDataGraph().commitId==afterRoiSave.commitId,
+        "Crop SaveRoi rejects a stale catalog revision without a partial commit") ? 0 : 1;
+
+    // 非零文档版本是显式锁；不匹配必须在 SetRoi 前拒绝且不投递回调。
+    CropDocumentRequest staleDocumentSave;
+    staleDocumentSave.action=CropDocumentAction::SaveRoi;
+    staleDocumentSave.documentId=feature->GetHistory().documentId;
+    staleDocumentSave.requestId=CropHostFeature::CreateRequestId();
+    staleDocumentSave.expectedRevision=feature->GetHistory().stateRevision+1;
+    staleDocumentSave.target=target;
+    staleDocumentSave.roiMetadata=RoiMetadata{"crop-saved-stale"};
+    int staleDocumentCount=0;
+    const auto staleDocumentAdmission=feature->SendRequest(staleDocumentSave,
+        [&](CropDocumentOutcome){++staleDocumentCount;});
+    failureCount += GetCaseResult(!staleDocumentAdmission
+        && staleDocumentAdmission.failureReason==CropFailure::StateVersionMismatch
+        && staleDocumentCount==0
+        && contextProbe->m_data->GetDataGraph().commitId==afterRoiSave.commitId,
+        "Crop SaveRoi rejects a nonzero stale document revision before SetRoi") ? 0 : 1;
+
+    // 已接纳的编辑 requestId 不能被 SaveRoi 复用。
+    CropEditRequest reusedEdit;
+    reusedEdit.documentId=feature->GetHistory().documentId;
+    reusedEdit.requestId=CropHostFeature::CreateRequestId();
+    reusedEdit.expectedRevision=feature->GetHistory().stateRevision;
+    reusedEdit.kind=CropEditKind::Select;
+    reusedEdit.nodeId=feature->GetHistory().appliedHead;
+    const bool isReusedEditDone=bool(feature->SendRequest(reusedEdit))
+        &&waitFeature([&]{const auto out=feature->GetOutcome(reusedEdit.documentId,reusedEdit.requestId);
+            return out&&out->status==CropEditStatus::Succeeded;});
+    CropDocumentRequest reusedSave;
+    reusedSave.action=CropDocumentAction::SaveRoi;
+    reusedSave.documentId=feature->GetHistory().documentId;
+    reusedSave.requestId=reusedEdit.requestId;
+    reusedSave.target=target;
+    reusedSave.roiMetadata=RoiMetadata{"crop-saved-reused"};
+    const auto reusedSaveAdmission=feature->SendRequest(reusedSave);
+    failureCount += GetCaseResult(isReusedEditDone&&!reusedSaveAdmission
+        && reusedSaveAdmission.failureReason==CropFailure::InvalidRequest
+        && contextProbe->m_data->GetDataGraph().commitId==afterRoiSave.commitId,
+        "Crop SaveRoi rejects a request id already owned by an edit") ? 0 : 1;
+
+    const bool isPrevious = CropHostTestAccess::SelectPreviousNode(*feature);
     const bool isPreviousCommitted = isPrevious
         && WaitForCropNode(
             *feature, *endpoint, *timerEndpoint, 0);
     const auto previousState = feature->GetState();
-    const bool isNext = feature->SendRequest(
-        GetCropRequest(CropHostAction::Next));
+    const bool isNext = CropHostTestAccess::SelectNextNode(*feature);
     const bool isNextCommitted = isNext
         && WaitForCropNode(
             *feature, *endpoint, *timerEndpoint, 1);
@@ -2115,17 +3224,14 @@ int GetCropFailCount()
             && nextState.history.nodeCount == 1,
         "Previous and Next move the committed Crop history in both directions") ? 0 : 1;
 
-    const bool isHistoryRearmed=feature->SendRequest(GetTargetRequest(CropHostAction::Start,target));
-    const bool isHistoryExited = isHistoryRearmed&&feature->SendRequest(
-        GetCropRequest(CropHostAction::Exit));
-    const bool isPreviousAfterExit = feature->SendRequest(
-        GetCropRequest(CropHostAction::Previous));
+    const bool isHistoryRearmed=CropHostTestAccess::StartWidget(*feature, target);
+    const bool isHistoryExited = isHistoryRearmed&&CropHostTestAccess::ExitWidget(*feature);
+    const bool isPreviousAfterExit = CropHostTestAccess::SelectPreviousNode(*feature);
     const bool isPreviousAfterExitCommitted = isPreviousAfterExit
         && WaitForCropNode(
             *feature, *endpoint, *timerEndpoint, 0);
     const auto previousAfterExit = feature->GetState();
-    const bool isNextAfterExit = feature->SendRequest(
-        GetCropRequest(CropHostAction::Next));
+    const bool isNextAfterExit = CropHostTestAccess::SelectNextNode(*feature);
     const bool isNextAfterExitCommitted = isNextAfterExit
         && WaitForCropNode(
             *feature, *endpoint, *timerEndpoint, 1);
@@ -2185,20 +3291,17 @@ int GetCropFailCount()
     tickGate->isPaused = true;
     int staleCompleteCount = 0;
     CropBuildResult staleResult;
-    const bool isStaleBuilt =
-        feature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
-            [&staleCompleteCount, &staleResult](
+    const bool isStaleBuilt = bool(
+        SendBuild(*feature, [&staleCompleteCount, &staleResult](
                 CropBuildResult result) {
                 ++staleCompleteCount;
                 staleResult = std::move(result);
-            });
+            }));
     CropEditRequest frozenSelect;frozenSelect.documentId=feature->GetHistory().documentId;
     frozenSelect.requestId=CropHostFeature::CreateRequestId();frozenSelect.expectedRevision=feature->GetHistory().stateRevision;
     frozenSelect.kind=CropEditKind::Select;frozenSelect.nodeId=feature->GetHistory().appliedHead;
     const bool isPublishPreviousRejected=feature->SendRequest(frozenSelect).failureReason==CropFailure::Busy;
-    const bool isPublishNextRejected=!feature->SendRequest(GetCropRequest(CropHostAction::Next));
+    const bool isPublishNextRejected=!CropHostTestAccess::SelectNextNode(*feature);
     frozenSelect.requestId=CropHostFeature::CreateRequestId();frozenSelect.kind=CropEditKind::Append;
     frozenSelect.nodeId=feature->GetHistory().rootNodeId;
     const bool isPublishNodeRejected=feature->SendRequest(frozenSelect).failureReason==CropFailure::Busy;
@@ -2260,13 +3363,9 @@ int GetCropFailCount()
 
     SendTicks(*timerEndpoint, 2);
     const bool isReloadDocumentCreated=reloadSnapshot&&createDocument(reloadSnapshot->data->self,target);
-    const bool isRestarted = isReloadDocumentCreated&&feature->SendRequest(
-        GetTargetRequest(CropHostAction::Start, target));
-    const bool isRestartModeSet = feature->SendRequest(
-        GetModeRequest(
-            target, CropRemovalMode::RemoveInside));
-    const bool isRestartBoxSet = feature->SendRequest(
-        GetTargetRequest(CropHostAction::Box, target));
+    const bool isRestarted = isReloadDocumentCreated&&CropHostTestAccess::StartWidget(*feature, target);
+    const bool isRestartModeSet = CropHostTestAccess::StartWidget(*feature, target, std::nullopt, CropRemovalMode::RemoveInside);
+    const bool isRestartBoxSet = CropHostTestAccess::StartWidget(*feature, target, CropShape::Box);
     endpoint->renderer->ResetCamera(imageBounds);
     endpoint->renderWindow->Render();
     const bool isNextWidgetSent = SendCropInput(
@@ -2293,15 +3392,12 @@ int GetCropFailCount()
         contextProbe->m_data->GetPrimaryImage();
     int publishCompleteCount = 0;
     CropBuildResult publishResult;
-    const bool isPublishBuilt =
-        feature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
-            [&publishCompleteCount, &publishResult](
+    const bool isPublishBuilt = bool(
+        SendBuild(*feature, [&publishCompleteCount, &publishResult](
                 CropBuildResult result) {
                 ++publishCompleteCount;
                 publishResult = std::move(result);
-            });
+            }));
     failureCount += GetCaseResult(
         isGapAttached && isStaleGapAccepted
             && isPublishBuilt,
@@ -2318,12 +3414,12 @@ int GetCropFailCount()
     const auto primaryAfterBuild =
         contextProbe->m_data->GetPrimaryImage();
     const auto resultGraph = contextProbe->m_data->GetDataGraph();
-    const auto cropOperations = feature->GetOperationStates();
+    const auto cropOperations = FeatureInternal::GetOperationStates(HostTestSupport::GetAdapter(feature));
     const auto publishedOperation=std::find_if(cropOperations.begin(),cropOperations.end(),[&](const auto& operation) {
         return operation.outputs==std::vector<DataRevisionRef>{publishResult.recipeRevision,publishResult.outputRevision};
     });
     failureCount += GetCaseResult(publishedOperation!=cropOperations.end()
-        && publishedOperation->status==FeatureRunStatus::Succeeded&&publishedOperation->inputs.size()==1
+        && publishedOperation->status==HostInternal::FeatureRunStatus::Succeeded&&publishedOperation->inputs.size()==1
         && publishExpected&&publishedOperation->inputs.front().source==publishExpected->data->self,
         "Crop operation preserves materialization inputs and actual published outputs") ? 0 : 1;
     const auto derivedCrop = publishResult.isSucceeded
@@ -2337,8 +3433,8 @@ int GetCropFailCount()
         (staleGapCount == 0
             || gapFeature->GetState().analysisState
                 != GapAnalysisState::Stale
-            || gapFeature->GetState().isExitPending)
-            && poll < 500;
+            || GapInternal::GetHostDiagnostics(*gapFeature).isExitPending)
+            && poll < 3000;
         ++poll) {
         SendHostTick(*endpoint, *timerEndpoint);
         std::this_thread::sleep_for(
@@ -2346,6 +3442,7 @@ int GetCropFailCount()
     }
     const auto staleGapState =
         gapFeature->GetState();
+    const auto staleGapDiagnostics = GapInternal::GetHostDiagnostics(*gapFeature);
     const bool hasGapCommittedFirst =
         staleGapResult.status == GapResultStatus::Succeeded
         || staleGapResult.status
@@ -2385,7 +3482,7 @@ int GetCropFailCount()
             && staleGapState.analysisState
                 == GapAnalysisState::Stale
             && !staleGapState.isViewActive
-            && !staleGapState.isExitPending
+            && !staleGapDiagnostics.isExitPending
             && hasSerializedGapOutcome
             && GetDataRevisionRefValid(publishResult.recipeRevision)
             && GetDataRevisionRefValid(publishResult.outputRevision)
@@ -2462,7 +3559,7 @@ int GetCropFailCount()
     for (int poll = 0;
         isPostCropGapAccepted
             && postCropGapCompleteCount == 0
-            && poll < 500;
+            && poll < 3000;
         ++poll) {
         SendTicks(*timerEndpoint, 1);
         SendHostTick(*endpoint, *timerEndpoint);
@@ -2738,11 +3835,9 @@ int GetCropFailCount()
     const bool isRootPreviewRestored=restoredPreview&&waitFeature([&]{const auto out=feature->GetOutcome(restorePreview.documentId,restorePreview.requestId);
         return out&&out->status==CropEditStatus::Succeeded;});
     const bool isSecondModeSet = isRootPreviewRestored&&
-        feature->SendRequest(GetModeRequest(
-            target, CropRemovalMode::RemoveInside));
+        CropHostTestAccess::StartWidget(*feature, target, std::nullopt, CropRemovalMode::RemoveInside);
     const bool isSecondBoxSet =
-        feature->SendRequest(GetTargetRequest(
-            CropHostAction::Box, target));
+        CropHostTestAccess::StartWidget(*feature, target, CropShape::Box);
     endpoint->renderer->ResetCamera(imageBounds);
     endpoint->renderWindow->Render();
     const bool isSecondWidgetSent =
@@ -2755,15 +3850,12 @@ int GetCropFailCount()
         contextProbe->m_data->GetPrimaryImage();
     int secondCompleteCount = 0;
     CropBuildResult secondResult;
-    const bool isSecondBuilt =
-        feature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
-            [&secondCompleteCount, &secondResult](
+    const bool isSecondBuilt = bool(
+        SendBuild(*feature, [&secondCompleteCount, &secondResult](
                 CropBuildResult result) {
                 ++secondCompleteCount;
                 secondResult = std::move(result);
-            });
+            }));
     for (int poll = 0;
         secondCompleteCount == 0
             && poll < 500;
@@ -2846,16 +3938,13 @@ int GetCropFailCount()
 
     const auto currentPrimary=contextProbe->m_data->GetPrimaryImage();
     const bool isFinalDocumentCreated=currentPrimary&&createDocument(currentPrimary->data->self,target);
-    const bool isBox = isFinalDocumentCreated&&feature->SendRequest(
-        GetTargetRequest(CropHostAction::Box, target));
-    const bool isPlaneRestored = feature->SendRequest(
-        GetTargetRequest(CropHostAction::Plane, target));
+    const bool isBox = isFinalDocumentCreated&&CropHostTestAccess::StartWidget(*feature, target, CropShape::Box);
+    const bool isPlaneRestored = CropHostTestAccess::StartWidget(*feature, target, CropShape::Plane);
     failureCount += GetCaseResult(
         isBox && isPlaneRestored,
         "Box and Plane remain available after version conflict coverage") ? 0 : 1;
 
-    const bool isExited = feature->SendRequest(
-        GetCropRequest(CropHostAction::Exit));
+    const bool isExited = CropHostTestAccess::ExitWidget(*feature);
     const auto exitedState = feature->GetState();
     auto cube = vtkSmartPointer<vtkCubeSource>::New();
     cube->Update();
@@ -2864,7 +3953,7 @@ int GetCropFailCount()
     auto nextPolyData = vtkSmartPointer<vtkPolyData>::New();
     nextPolyData->DeepCopy(cube->GetOutput());
     const auto beforeMesh = session.GetImageDescriptor();
-    const bool isMeshRegistered = feature->SendRequest(GetPolyRequest(firstPolyData));
+    const bool isMeshRegistered = CropHostTestAccess::SetMeshInput(*feature, firstPolyData);
     const auto afterMeshRegistration=session.GetImageDescriptor();
     auto meshTarget = target;meshTarget.inputBinding = std::string(cropInputBinding);
     const auto meshBinding=contextProbe->m_data->GetDataBinding(contextProbe->m_data->GetDataGraph(),cropInputBinding);
@@ -2873,8 +3962,8 @@ int GetCropFailCount()
     const bool hasPolyDataContract = isMeshRegistered && isMeshStarted
         && beforeMesh && afterMeshRegistration && beforeMesh->dataRevision==afterMeshRegistration->dataRevision
         && beforeMesh->bindingRevision==afterMeshRegistration->bindingRevision
-        && feature->SendRequest(GetPolyRequest(nextPolyData))
-        && feature->SendRequest(GetCropRequest(CropHostAction::ClearPolyData))
+        && CropHostTestAccess::SetMeshInput(*feature, nextPolyData)
+        && CropHostTestAccess::ClearMeshInput(*feature)
         && feature->GetHistory().sourceRevision==meshRoot
         && !contextProbe->m_data->GetDataBinding(contextProbe->m_data->GetDataGraph(),cropInputBinding)->target;
     failureCount += GetCaseResult(
@@ -2882,16 +3971,38 @@ int GetCropFailCount()
             && !exitedState.isActive
             && !exitedState.isPublishing
             && hasPolyDataContract,
-        "SetPolyData publishes isolated mesh revisions and Clear removes only its Binding") ? 0 : 1;
+        "Mesh input publishes isolated revisions and Clear removes only its Binding") ? 0 : 1;
 
     }
+    // DetachHost -> AttachHost 重新挂载：轻量验证停机会话标记随挂载清零、可重复挂载。
+    // 使用独立探针上下文，避免受本用例前面已打开的 mesh 文档关闭转场影响。
+    {
+        auto remountControl = std::make_shared<HostControlProbe>();
+        remountControl->attachmentId = 91;
+        HostFeatureContext remountContext;
+        remountContext.views = std::make_shared<ViewPortProbe>();
+        remountContext.data = std::make_shared<DataPortProbe>();
+        remountContext.host = remountControl;
+        auto remountFeature = std::make_shared<CropHostFeature>();
+        const bool remountFirstAttach =
+            HostTestSupport::Attach(remountFeature, remountContext);
+        const bool remountFirstDetach =
+            HostTestSupport::Detach(remountFeature);
+        const bool remountSecondAttach =
+            HostTestSupport::Attach(remountFeature, remountContext);
+        const bool remountSecondDetach =
+            HostTestSupport::Detach(remountFeature);
+        failureCount += GetCaseResult(
+            remountFirstAttach && remountFirstDetach
+                && remountSecondAttach && remountSecondDetach
+                && !remountFeature->GetState().isActive
+                && !remountFeature->GetState().isPublishing,
+            "Crop detach then attach clears the stopping state and stays attachable") ? 0 : 1;
+    }
     bool hasDetachedCallback = false;
-    const bool isPendingAccepted = feature->SendRequest(
-        GetTargetRequest(
-            CropHostAction::BuildResult, target),
-        [&hasDetachedCallback](CropBuildResult) {
+    const bool isPendingAccepted = bool(SendBuild(*feature, [&hasDetachedCallback](CropBuildResult) {
             hasDetachedCallback = true;
-        });
+        }));
     const auto useCount = feature.use_count();
     const bool isDetached = waitFeature([&]{return session.DetachFeature(*tickGate);});
     tickGate.reset();
@@ -2901,10 +4012,7 @@ int GetCropFailCount()
     SendHostTick(*endpoint, *timerEndpoint);
     int detachedSendCount = 0;
     const bool isDetachedRequestRejected =
-        !feature->SendRequest(
-            GetTargetRequest(
-                CropHostAction::BuildResult, target),
-            [&detachedSendCount](CropBuildResult) {
+        !SendBuild(*feature, [&detachedSendCount](CropBuildResult) {
                 ++detachedSendCount;
             });
     failureCount += GetCaseResult(

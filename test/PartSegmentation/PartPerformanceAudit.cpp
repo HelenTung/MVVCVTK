@@ -1,4 +1,5 @@
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/PartSegmentationHostFeature.h"
 
 #include <vtkSmartPointer.h>
@@ -184,9 +185,9 @@ int main(int argc, char** argv)
                 { const std::lock_guard<std::mutex> lock(taskMutex); current.swap(tasks); }
                 for (auto& task : current) task();
                 const auto tickStart = Clock::now();
-                const auto result = session.SendUpdates();
+                const auto result = HostInternal::UpdateFrame(session);
                 tickTimes.push_back(std::chrono::duration<double,std::milli>(Clock::now()-tickStart).count());
-                Check(result.status != HostUpdateStatus::Failed && result.status != HostUpdateStatus::Stopped,
+                Check(result.status != HostInternal::UpdateStatus::Failed && result.status != HostInternal::UpdateStatus::Stopped,
                     "Host update failed during audit");
                 phase.Sample();
                 if (!ready()) std::this_thread::sleep_for(std::chrono::milliseconds(1));

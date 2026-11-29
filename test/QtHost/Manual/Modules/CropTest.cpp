@@ -1,7 +1,14 @@
 // 测试用途：验证裁剪控件调整、预览确认、历史导航、发布结果及恢复源数据的业务闭环。
 #include "ModuleFactories.h"
 #include "Host/CropHostFeature.h"
+#include "Interaction/CropPreviewInternal.h"
+#include "Support/CropFailureText.h"
+#include <iostream>
+#include <map>
+#include <QHash>
+#include <utility>
 #include "Support/RoiSelection.h"
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QTimer>
 #include <algorithm>
@@ -21,13 +28,16 @@ CropHostTarget GetCropTarget()
 }
 bool GetFramesReady(ModulePanel* panel)
 {
-    const auto input = panel->GetSession()->GetImageDescriptor();
+    const auto session = panel ? panel->GetSession() : nullptr;
+    if (!session || panel->GetContext().workflow.GetIsClosing()) return false;
+    const auto input = session->GetImageDescriptor();
     if (!input) return false;
     for (const auto& id : GetAllViews().viewIds) {
-        const auto scene = panel->GetSession()->GetSceneViewState({id});
+        const auto scene = session->GetSceneViewState({id});
         if (!scene || !scene->isAvailable || !scene->presentation || scene->presentation->isInteracting
             || scene->presentation->dataRevision != input->dataRevision
-            || (panel->GetContext().workflow.getRenderPending && panel->GetContext().workflow.getRenderPending(id))) return false;
+            || (panel->GetContext().workflow.getRenderPending && panel->GetContext().workflow.getRenderPending(id)))
+            return false;
     }
     return true;
 }
@@ -42,6 +52,44 @@ QString GetDisplayProblem(ModulePanel* panel)
         return "主三维灰度等值面当前隐藏，裁切预览无法完成。请在“显示与导航”恢复三维体数据显示，或明确切换为体渲染；正式分析结果会保留。";
     return {};
 }
+// 建立裁切文档（Crop.Start/PrepareRoi）前协调唯一的 3D RenderEffect 槽。
+// ROI 独立体渲染会占用该槽；若直接发起文档转场，AppRuntime 会拒绝效果替换并把
+// 失败映射为 CropFailure::PreviewNotReady。工作台（TestWindow）用正式
+// Roi.SetPresentation 暂停当前源上启用独立体渲染的 ROI（保留其余显示设置）并同步
+// ROI 页勾选态；这里等三维渲染收口后再继续提交，避免两模块互卡，也不在测试里绕开。
+void ReleaseRoiVolumeBeforeCrop(ModulePanel* panel, std::function<void()> next)
+{
+    QPointer<ModulePanel> owner(panel);
+    // 退出/会话已释放时不再暂停也不再提交，避免定时器回调触碰已重置的会话。
+    if (!owner || owner->GetContext().workflow.GetIsClosing() || !owner->GetSession()) return;
+    auto& workflow = owner->GetContext().workflow;
+    const int paused = workflow.pauseRoiVolumeForCrop ? workflow.pauseRoiVolumeForCrop() : 0;
+    if (paused <= 0) { next(); return; }
+    if (owner->onMessage)
+        owner->onMessage(QStringLiteral("已暂停区域独立体渲染以进入裁切预览。"));
+    // SetPresentation 已同步解除效果绑定；这里等三维帧真正收口（异步渲染完成）
+    // 再发起 Crop.Start，避免把渲染释放中的短暂状态当成业务失败。
+    auto* timer = new QTimer(owner);
+    timer->setInterval(50);
+    auto deadline = std::make_shared<QElapsedTimer>();
+    deadline->start();
+    QObject::connect(timer, &QTimer::timeout, owner, [owner, timer, deadline, next] {
+        // 关闭路径会先重置会话；回调只停表销毁，不调用 GetFramesReady，也不推进 next()。
+        const bool abandoned = !owner || owner->GetContext().workflow.GetIsClosing()
+            || !owner->GetSession();
+        if (abandoned) { timer->stop(); timer->deleteLater(); return; }
+        const bool ready = GetFramesReady(owner);
+        if (ready || deadline->elapsed() > 120000) {
+            timer->stop();
+            timer->deleteLater();
+            if (!ready && owner->onMessage)
+                owner->onMessage(QStringLiteral("三维渲染释放等待超时，继续启动裁切预览。"));
+            next();
+        }
+    });
+    timer->start();
+}
+
 void ResetInitialCamera(ModulePanel* panel, bool first)
 {
     if (!first) return;
@@ -60,26 +108,121 @@ struct CropFlow {
     std::uint64_t confirmedRevision=0;
     QString confirmedInputRoi;
     std::uint64_t pending=0;
+    std::uint64_t starting=0;
+    struct Opening final {
+        CropDocumentId document = 0;
+        std::uint64_t revision = 0;
+        CropRequestId closeRequest = 0;
+        std::vector<std::uint64_t> waiters;
+    };
+    std::optional<Opening> opening;
+    std::uint64_t historyRequest=0;
+    std::uint64_t documentStop=0;
+    struct DraftDiscard final { std::uint64_t action; CropDocumentId document; CropNodeId anchor; };
+    std::optional<DraftDiscard> discard;
     CropNodeId historyAfter=0;
     std::optional<CropNodeId> expectedNode;
     CropRemovalMode preferredMode=CropRemovalMode::KeepInside;
+    QHash<QString,int> publishedModeCounts;
+    QHash<QString,QString> publishedTitles;
+
+    std::uint64_t TakeHistoryRequest()
+    {
+        expectedNode.reset();
+        return std::exchange(historyRequest, 0);
+    }
 };
 }
 ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature> feature,QWidget* parent)
 {
     auto* panel=new ModulePanel(context,"Crop",parent);
     auto flow=std::make_shared<CropFlow>();
-    panel->SetNotice("开始会为当前数据创建裁剪文档。盒、平面、球和圆柱的每次有效拖动生成稳定节点；可选择分支、裁除子树、保存 ROI 或发布结果。返回源数据会尝试释放本次裁剪结果；仍被下游引用时保留结果，新的裁剪使用独立文档。");
-    context.workflow.AttachExit("Crop",[owner=QPointer<ModulePanel>(panel),feature,flow] {
-        if(!feature->GetState().isActive)return true;
-        if(!owner||flow->pending||!GetFramesReady(owner))return false;
-        CropHostRequest request;request.action=CropHostAction::Exit;return feature->SendRequest(request);
-    });
     auto* deadline=new QTimer(panel);deadline->setSingleShot(true);
+    const auto finishExit = [owner=QPointer<ModulePanel>(panel),flow,deadline] {
+        if (!owner) return;
+        flow->isConfirmed = false;
+        // Clear both owners before recording either terminal result. A late
+        // Host callback cannot arm Start or reenter a cancelled history wait.
+        const auto start = flow->starting;
+        if (flow->pending == start) flow->pending = 0;
+        flow->starting = 0;
+        const auto history = flow->TakeHistoryRequest();
+        deadline->stop();
+        if (start) owner->SetComplete(start, "Cancelled");
+        if (history) owner->SetComplete(history, "Cancelled");
+    };
+    const auto sendExit = [feature] {
+        return CropHostTestAccess::ExitWidget(*feature);
+    };
+    const auto exitCrop = [sendExit,finishExit] {
+        if (!sendExit()) return false;
+        finishExit();
+        return true;
+    };
+    const auto notifyToolsExited = [owner=QPointer<ModulePanel>(panel)] {
+        if (owner && owner->onCropToolsExited) owner->onCropToolsExited();
+    };
+    const auto cancelOpening = [owner=QPointer<ModulePanel>(panel), weak=std::weak_ptr<CropHostFeature>(feature),
+        flow, finishExit, notifyToolsExited](std::uint64_t exitId) {
+        const auto feature = weak.lock();
+        if (!owner || !feature || !flow->opening) return false;
+        auto& opening = *flow->opening;
+        const auto state = feature->GetState();
+        if (state.history.documentId || state.isActive) return false;
+        if (exitId) opening.waiters.push_back(exitId);
+        if (opening.closeRequest) return true;
+
+        CropDocumentRequest close;
+        close.action = CropDocumentAction::CloseDocument;
+        close.documentId = opening.document;
+        close.expectedRevision = opening.revision;
+        close.requestId = CropHostFeature::CreateRequestId();
+        opening.closeRequest = close.requestId;
+        const auto admitted = feature->SendRequest(close, [owner,flow](CropDocumentOutcome outcome) {
+            if (!flow->opening || flow->opening->document != outcome.documentId
+                || flow->opening->closeRequest != outcome.requestId) return;
+            const auto waiters = std::move(flow->opening->waiters);
+            flow->opening.reset();
+            if (!owner) return;
+            const bool closed = outcome.status == CropEditStatus::Succeeded
+                && outcome.documentStatus == CropDocumentStatus::Closed;
+            for (const auto waiter : waiters) owner->SetComplete(waiter, closed ? "Exited" : "Failed",
+                {{"documentId",QString::number(outcome.documentId)},{"failureReason",int(outcome.failureReason)},
+                 {"message",closed?QString():GetCropFailureText(outcome.failureReason)}});
+        });
+        if (admitted.isAccepted) {
+            notifyToolsExited();
+            finishExit();
+            return true;
+        }
+        if (flow->opening && flow->opening->closeRequest == close.requestId) {
+            flow->opening->closeRequest = 0;
+            const auto waiters = std::exchange(flow->opening->waiters, {});
+            for (const auto waiter : waiters) owner->SetComplete(waiter,"Rejected",
+                {{"failureReason",int(admitted.failureReason)},
+                 {"message",GetCropFailureText(admitted.failureReason)}});
+        }
+        return exitId != 0;
+    };
+    CropHostTestAccess::SetPendingViewCancelHandler(*feature, [owner=QPointer<ModulePanel>(panel),flow,cancelOpening]
+        (CropDocumentId document,std::uint64_t revision) {
+        if (!owner || !flow->opening || flow->opening->document != document || flow->opening->revision != revision)
+            return false;
+        const auto& isActive = owner->GetContext().workflow.getIsCropPageActive;
+        return isActive && isActive() && cancelOpening(0);
+    });
+    CropHostTestAccess::SetViewCancelHandler(*feature, [finishExit,notifyToolsExited] {
+        finishExit();
+        notifyToolsExited();
+    });
+    context.workflow.AttachExit("Crop",[feature,flow,exitCrop] {
+        return (!feature->GetState().isActive && !flow->starting && !flow->historyRequest) || exitCrop();
+    });
     QObject::connect(deadline,&QTimer::timeout,panel,[panel,feature,flow] {
-        const auto id=flow->pending;flow->pending=0;flow->expectedNode.reset();
-        QJsonArray views;const auto state=feature->GetState();
-        for(const auto& view:state.views) {
+        const auto id = flow->TakeHistoryRequest();
+        if (!id) return;
+        QJsonArray views;
+        for(const auto& view:CropHostTestAccess::GetViewPreviews(*feature)) {
             const auto endpoint=panel->GetSession()->GetRenderViewEndpoint(view.viewId);
             const auto window=endpoint&&endpoint->renderer?endpoint->renderer->GetRenderWindow():nullptr;
             views.append(QJsonObject{{"viewId",QString::fromStdString(view.viewId)},{"appliedHead",QString::number(view.appliedHead)},
@@ -88,41 +231,80 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         }
         if(id&&!panel->GetContext().workflow.GetIsClosing())panel->SetComplete(id,"Failed",{{"message","历史已接纳，但等待视图完成超时，请检查隐藏视图。"},{"views",views},{"framesReady",GetFramesReady(panel)}});
     });
-    const auto startWidget=[panel,feature,flow](std::uint64_t id,CropHostAction shape,CropRemovalMode mode) {
-        CropHostRequest request;request.action=shape;request.target=GetCropTarget();
-        bool accepted=feature->SendRequest(request);
-        if(accepted){request={};request.action=CropHostAction::Mode;request.target=GetCropTarget();request.removalMode=mode;accepted=feature->SendRequest(request);}
+    const auto startWidget=[panel,feature,flow](std::uint64_t id,CropShape shape,CropRemovalMode mode) {
+        bool accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),shape);
+        if(accepted)accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,mode);
         flow->pending=0;flow->preferredMode=mode;flow->isConfirmed=false;flow->viewedOutput={};flow->roiOnly=false;
         panel->SetParameterPatch("BuildResult",{{"inputRoi",""}});
-        const QString hint=shape==CropHostAction::Sphere
-            ? "球裁剪：暖白色手柄移动球心，浅金色手柄调整半径；三圆环表示空间范围，亮色外轮廓随视角更新。"
-            : shape==CropHostAction::Cylinder
-                ? "圆柱裁剪：拖动中心控制点平移，绿色控制点调整半径，两端控制点调整方向和长度。"
-                : shape==CropHostAction::Box
-                    ? "盒裁剪：拖动面中心控制点调整边界，按住 Shift 拖动可整体平移。"
-                    : "平面裁剪：拖动中心控制点移动平面，拖动法线箭头调整方向。";
-        if(accepted)panel->SetNotice(hint+" 保留或移除模式下，松开鼠标会更新各视图预览并生成历史节点；仅定位模式不生成历史。可在结果目录选择历史分支、保存 ROI 或发布结果。");
-        panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",hint}});
+        panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted?"裁剪工具已启用":"未启用"}});
     };
-    panel->AttachAction("Start",{{"shape","Box"},{"removalMode","KeepInside"}},[panel,feature,flow,startWidget](auto id,const auto& p) {
-        const auto shape=GetEnum<CropHostAction>(p,"shape",{{"Box",CropHostAction::Box},{"Plane",CropHostAction::Plane},{"Sphere",CropHostAction::Sphere},{"Cylinder",CropHostAction::Cylinder}});
+    const auto openDocument = [panel,feature,flow](std::uint64_t id, DataRevisionRef source, bool initial,
+        CropDocumentCallback onComplete) {
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::CreateDocument;
+        request.requestId = CropHostFeature::CreateRequestId();
+        request.target = GetCropTarget();
+        request.sourceRevision = source;
+        flow->pending = flow->starting = id;
+        auto complete = [owner=QPointer<ModulePanel>(panel),flow,id,onComplete=std::move(onComplete)](CropDocumentOutcome value) {
+            if (flow->opening && flow->opening->document == value.documentId) {
+                if (flow->opening->closeRequest) return;
+                flow->opening.reset();
+            }
+            if (!owner || flow->starting != id || flow->pending != id) return;
+            flow->pending = flow->starting = 0;
+            onComplete(std::move(value));
+        };
+        // 文档转场要替换 3D RenderEffect；先让占用同槽的 ROI 独立体渲染异步退出。
+        // 释放期间保持 flow->starting，同一动作的后续点击不会并发开出第二个文档。
+        const auto submit = [owner=QPointer<ModulePanel>(panel),feature,flow,id,initial,request,complete] {
+            // 关闭路径可能已重置会话；此时不再向 Feature 提交文档转场。
+            if (!owner || owner->GetContext().workflow.GetIsClosing() || !owner->GetSession()
+                || flow->starting != id) return;
+            const auto admission = initial
+                ? CropHostTestAccess::StartInitialDocument(*feature, request, complete)
+                : feature->SendRequest(request, complete);
+            if (!admission) flow->pending = flow->starting = 0;
+            else if (initial && flow->starting == id)
+                flow->opening = CropFlow::Opening{admission.documentId,admission.stateRevision,0,{}};
+            owner->SetAdmission(id,admission.isAccepted);
+        };
+        ReleaseRoiVolumeBeforeCrop(panel, submit);
+    };
+    panel->AttachAction("Start",{{"shape","Box"},{"removalMode","KeepInside"},{"prepareOnly",false}},[panel,feature,flow,startWidget,openDocument](auto id,const auto& p) {
+        const auto shape=GetEnum<CropShape>(p,"shape",{{"Box",CropShape::Box},{"Plane",CropShape::Plane},{"Sphere",CropShape::Sphere},{"Cylinder",CropShape::Cylinder}});
         const auto mode=GetEnum<CropRemovalMode>(p,"removalMode",{{"None",CropRemovalMode::None},{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside}});
         const auto input=panel->GetSession()->GetImageDescriptor();
-        if(!input){panel->SetComplete(id,"Rejected");return;}
+        if(!input){panel->SetComplete(id,"Rejected",{{"message","请先选择源体数据。"}});return;}
         const auto history=feature->GetHistory();
-        if(history.documentId&&history.sourceRevision==input->dataRevision&&feature->GetState().blockers.empty()){startWidget(id,shape,mode);return;}
-        CropDocumentRequest request;request.action=CropDocumentAction::CreateDocument;
-        request.requestId=CropHostFeature::CreateRequestId();request.target=GetCropTarget();request.sourceRevision=input->dataRevision;
-        flow->pending=id;
-        const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),flow,id,shape,mode,startWidget](CropDocumentOutcome value) {
-            if(!owner)return;
-            if(value.status==CropEditStatus::Succeeded){ResetInitialCamera(owner,true);startWidget(id,shape,mode);}
-            else {flow->pending=0;owner->SetComplete(id,"Failed",{{"failureReason",int(value.failureReason)}});}
-        });
-        if(!admission)flow->pending=0;
-        panel->SetAdmission(id,admission.isAccepted);
+        const auto ready = [owner=QPointer<ModulePanel>(panel),startWidget,id,shape,mode,prepareOnly=p["prepareOnly"].toBool()] {
+            if (!owner) return;
+            if (prepareOnly) owner->SetComplete(id, "Succeeded");
+            else startWidget(id, shape, mode);
+        };
+        if (history.documentId && history.sourceRevision == input->dataRevision && feature->GetState().blockers.empty()) {
+            ready();
+            return;
+        }
+        openDocument(id,input->dataRevision,!history.documentId,
+            [owner=QPointer<ModulePanel>(panel),feature,flow,id,source=input->dataRevision,ready](CropDocumentOutcome value) {
+                if (!owner) return;
+                if (value.status != CropEditStatus::Succeeded) {
+                    owner->SetComplete(id,"Failed",{{"failureReason",int(value.failureReason)},
+                        {"message",GetCropFailureText(value.failureReason)}});
+                    return;
+                }
+                const auto current = feature->GetHistory(0,0,1);
+                if (flow->documentStop || current.documentId != value.documentId || current.sourceRevision != source
+                    || owner->GetContext().workflow.GetIsClosing()) {
+                    owner->SetComplete(id,"Cancelled");
+                    return;
+                }
+                ResetInitialCamera(owner,true);
+                ready();
+            });
     },TestPolicy::Interaction,true);
-    panel->AttachAction("PrepareRoi",{{"inputRoi",""}},[panel,feature,flow](auto id,const auto& p) {
+    panel->AttachAction("PrepareRoi",{{"inputRoi",""}},[panel,feature,flow,openDocument](auto id,const auto& p) {
         const auto input=panel->GetSession()->GetImageDescriptor();if(!input)throw std::invalid_argument("请先选择源体数据");
         const auto roi=GetSelectedRoi(*panel->GetSession(),p["inputRoi"],input->dataRevision);if(!roi)throw std::invalid_argument("请选择已有区域");
         if(panel->GetContext().workflow.ensureCropViews)panel->GetContext().workflow.ensureCropViews();
@@ -141,28 +323,44 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             request.nodeId=history.rootNodeId;request.requestId=CropHostFeature::CreateRequestId();request.expectedRevision=history.stateRevision;
             flow->pending=id;const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),flow,id,ready](CropEditOutcome outcome) {
                 if(!owner)return;if(outcome.status==CropEditStatus::Succeeded)ready();
-                else{flow->pending=0;owner->SetComplete(id,"Failed",{{"failureReason",int(outcome.failureReason)}});}
+                else{flow->pending=0;owner->SetComplete(id,"Failed",{{"failureReason",int(outcome.failureReason)},
+                    {"message",GetCropFailureText(outcome.failureReason)}});}
             });if(!admission)flow->pending=0;panel->SetAdmission(id,admission.isAccepted);return;
+        }
+        if (!history.documentId) {
+            openDocument(id,input->dataRevision,true,[owner=QPointer<ModulePanel>(panel),id](CropDocumentOutcome outcome) {
+                if (owner) owner->SetComplete(id,outcome.status==CropEditStatus::Succeeded?"ParametersCopied":"Failed",
+                    {{"documentId",QString::number(outcome.documentId)},{"failureReason",int(outcome.failureReason)},
+                     {"message",outcome.status==CropEditStatus::Succeeded?QString():
+                         GetCropFailureText(outcome.failureReason)}});
+            });
+            return;
         }
         // 现存非 Root 文档若有生成结果，另建文档，避免 Root 返回事务释放原结果。
         CropDocumentRequest request;request.action=CropDocumentAction::CreateDocument;request.requestId=CropHostFeature::CreateRequestId();request.target=GetCropTarget();request.sourceRevision=input->dataRevision;
         flow->pending=id;const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),flow,id](CropDocumentOutcome outcome) {
-            if(!owner)return;flow->pending=0;owner->SetComplete(id,outcome.status==CropEditStatus::Succeeded?"ParametersCopied":"Failed",{{"documentId",QString::number(outcome.documentId)}});
+            if(!owner)return;flow->pending=0;
+            owner->SetComplete(id,outcome.status==CropEditStatus::Succeeded?"ParametersCopied":"Failed",
+                {{"documentId",QString::number(outcome.documentId)},{"failureReason",int(outcome.failureReason)},
+                 {"message",outcome.status==CropEditStatus::Succeeded?QString():
+                     GetCropFailureText(outcome.failureReason)}});
         });if(!admission)flow->pending=0;panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute,true);
-    for(const auto& action:std::vector<std::pair<QString,CropHostAction>>{{"Box",CropHostAction::Box},{"Plane",CropHostAction::Plane},{"Sphere",CropHostAction::Sphere},{"Cylinder",CropHostAction::Cylinder}})
+    for(const auto& action:std::vector<std::pair<QString,CropShape>>{{"Box",CropShape::Box},{"Plane",CropShape::Plane},{"Sphere",CropShape::Sphere},{"Cylinder",CropShape::Cylinder}})
         panel->AttachAction(action.first,{},[startWidget,flow,action](auto id,const auto&){startWidget(id,action.second,flow->preferredMode);},TestPolicy::Interaction,true);
     panel->AttachAction("Mode",{{"removalMode","KeepInside"}},[panel,feature,flow](auto id,const auto& p){
-        CropHostRequest request;request.action=CropHostAction::Mode;request.target=GetCropTarget();
-        request.removalMode=GetEnum<CropRemovalMode>(p,"removalMode",{{"None",CropRemovalMode::None},{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside}});
-        const auto accepted=feature->SendRequest(request);if(accepted){flow->preferredMode=*request.removalMode;flow->isConfirmed=false;flow->viewedOutput={};}
+        const auto removalMode=GetEnum<CropRemovalMode>(p,"removalMode",{{"None",CropRemovalMode::None},{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside}});
+        const auto accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,removalMode);
+        if(accepted){flow->preferredMode=removalMode;flow->isConfirmed=false;flow->viewedOutput={};}
         panel->SetComplete(id,accepted?"Succeeded":"Rejected");
     },TestPolicy::Interaction,true);
     panel->AttachAction("AppendExact",GetJson(R"({"parentNodeId":"Root","shape":"Box","removalMode":"KeepInside","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"center":[0,0,0],"axis":[0,0,1],"radius":1,"height":1})"),[panel,feature,flow](auto id,const auto& p){
         const auto history=feature->GetHistory();
         CropEditRequest request;request.documentId=history.documentId;request.nodeId=history.rootNodeId;
         const auto parent = GetText(p, "parentNodeId");
-        if (parent == "Applied") request.nodeId = history.appliedHead;
+        if (parent == "Input") {
+            if (const auto source = CropHostTestAccess::GetInputSource(*feature)) request.nodeId = source->nodeId;
+        } else if (parent == "Applied") request.nodeId = history.appliedHead;
         else if (parent != "Root") request.nodeId = GetId(p["parentNodeId"]);
         request.requestId=CropHostFeature::CreateRequestId();request.expectedRevision=history.stateRevision;request.kind=CropEditKind::Append;
         auto& op=request.operation;
@@ -172,16 +370,24 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         op.centerInInputModel=GetArray<double,3>(p["center"]);op.planeCenterInInputModel=op.centerInInputModel;
         op.axisInInputModel=GetArray<double,3>(p["axis"]);op.planeNormalInInputModel=op.axisInInputModel;
         op.radius=GetNumber(p,"radius");op.height=GetNumber(p,"height");
-        const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropEditOutcome result){
-            if(owner && result.status!=CropEditStatus::Queued)owner->SetComplete(id,result.status==CropEditStatus::Succeeded?"Succeeded":"Failed",{{"nodeId",QString::number(result.nodeId)},{"failureReason",int(result.failureReason)}});
-        });
-        panel->SetAdmission(id,admission.isAccepted);
+        auto complete = [owner=QPointer<ModulePanel>(panel),id](CropEditOutcome result){
+            if(owner && result.status!=CropEditStatus::Queued)owner->SetComplete(id,result.status==CropEditStatus::Succeeded?"Succeeded":"Failed",
+                {{"nodeId",QString::number(result.nodeId)},{"failureReason",int(result.failureReason)},
+                 {"message",result.status==CropEditStatus::Succeeded?QString():GetCropFailureText(result.failureReason)}});
+        };
+        const auto admission = p["pageDraft"].toBool()
+            ? CropHostTestAccess::SendPagePreview(*feature, request, std::move(complete))
+            : feature->SendRequest(request, std::move(complete));
+        const auto failure = admission.failureReason;
+        QJsonObject details{{"failureReason", int(failure)}};
+        if (failure == CropFailure::Busy) details["message"] = QStringLiteral("裁剪草稿或请求仍在进行，请结束后重试。");
+        panel->SetAdmission(id,admission.isAccepted,details);
         if(admission.isAccepted){flow->isConfirmed=false;flow->viewedOutput={};}
     },TestPolicy::Compute);
     for(const auto& mode:std::vector<std::pair<QString,CropRemovalMode>>{{"KeepInside",CropRemovalMode::KeepInside},{"RemoveInside",CropRemovalMode::RemoveInside},{"PositionOnly",CropRemovalMode::None}})
         panel->AttachAction(mode.first,{},[panel,feature,flow,mode](auto id,const auto&){
-            CropHostRequest request;request.action=CropHostAction::Mode;request.target=GetCropTarget();request.removalMode=mode.second;
-            const bool accepted=feature->SendRequest(request);if(accepted){flow->preferredMode=mode.second;flow->isConfirmed=false;flow->viewedOutput={};}
+            const bool accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,mode.second);
+            if(accepted){flow->preferredMode=mode.second;flow->isConfirmed=false;flow->viewedOutput={};}
             panel->SetComplete(id,accepted?"Succeeded":"Rejected");
         },TestPolicy::Interaction,true);
     for(const auto& action:std::vector<std::pair<QString,CropEditKind>>{{"Previous",CropEditKind::Select},{"Next",CropEditKind::Select},{"Node",CropEditKind::Select},{"ResetPreview",CropEditKind::Select},{"PruneSubtree",CropEditKind::Prune},{"PruneDescendants",CropEditKind::Prune},{"PruneOutsidePaths",CropEditKind::Prune}}) {
@@ -206,28 +412,97 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 request.prune.scope=action.first=="PruneSubtree"?CropPruneScope::Subtrees:action.first=="PruneDescendants"?CropPruneScope::Descendants:CropPruneScope::OutsidePaths;
                 request.prune.nodeIds={GetId(p["nodeId"])};request.prune.fallback=CropPruneFallback::NearestSurvivingAncestor;
                 const auto impact=feature->GetPruneImpact(history.documentId,request.prune);
-                if(impact.failureReason!=CropFailure::None){panel->SetComplete(id,"Rejected",{{"failureReason",int(impact.failureReason)}});return;}
+                if(impact.failureReason!=CropFailure::None){panel->SetComplete(id,"Rejected",
+                    {{"failureReason",int(impact.failureReason)},
+                     {"message",GetCropFailureText(impact.failureReason)}});return;}
             }
-            flow->pending=id;flow->expectedNode.reset();flow->isConfirmed=false;flow->viewedOutput={};
+            flow->historyRequest=id;flow->isConfirmed=false;flow->viewedOutput={};
             const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),feature,flow,deadline,id](CropEditOutcome value) {
-                if(!owner||flow->pending!=id)return;
-                if(value.status==CropEditStatus::Succeeded){flow->expectedNode=feature->GetState().history.appliedHead;deadline->start(15000);}
-                else{flow->pending=0;owner->SetComplete(id,"Failed",{{"failureReason",int(value.failureReason)}});}
+                if (!owner || flow->historyRequest != id) return;
+                if (value.status == CropEditStatus::Succeeded) {
+                    flow->expectedNode = feature->GetState().history.appliedHead;
+                    deadline->start(15000);
+                } else {
+                    (void)flow->TakeHistoryRequest();
+                    owner->SetComplete(id,value.status==CropEditStatus::Cancelled?"Cancelled":"Failed",
+                        {{"failureReason",int(value.failureReason)},
+                         {"message",value.status==CropEditStatus::Cancelled?QString():
+                             GetCropFailureText(value.failureReason)}});
+                }
             });
-            if(!admission)flow->pending=0;
+            if (!admission && flow->historyRequest == id) (void)flow->TakeHistoryRequest();
             panel->SetAdmission(id,admission.isAccepted);
         },TestPolicy::Compute);
     }
+    const auto discardWhenReady = [owner=QPointer<ModulePanel>(panel),feature,flow] {
+        if (!owner || !flow->discard) return;
+        const auto state = feature->GetState();
+        const auto discard = *flow->discard;
+        if (state.history.documentId != discard.document || owner->GetContext().workflow.GetIsClosing()) {
+            flow->discard.reset();
+            owner->SetComplete(discard.action, "Cancelled", {{"message","裁剪草稿已不属于当前文档。"}});
+            return;
+        }
+        // A released widget may still own a queued shader commit. Resolve
+        // the whole draft only after those accepted edits have settled.
+        if (state.history.hasPendingEdits || state.history.isDragging || state.isPublishing || flow->documentStop)
+            return;
+        flow->discard.reset();
+        const auto admission = CropHostTestAccess::DiscardPreview(*feature, discard.document, discard.anchor,
+            [owner,discard](CropEditOutcome outcome) {
+                if (owner) owner->SetComplete(discard.action, outcome.status == CropEditStatus::Succeeded ? "Succeeded" : "Failed",
+                    {{"failureReason",int(outcome.failureReason)},
+                     {"message",outcome.status == CropEditStatus::Succeeded?QString():
+                         GetCropFailureText(outcome.failureReason)}});
+            });
+        if (admission.failureReason == CropFailure::Busy) {
+            flow->discard = discard;
+            return;
+        }
+        if (admission.failureReason == CropFailure::NodeNotFound) {
+            owner->SetComplete(discard.action, "Succeeded");
+            return;
+        }
+        owner->SetAdmission(discard.action, admission.isAccepted, {{"failureReason",int(admission.failureReason)},
+            {"message",GetCropFailureText(admission.failureReason)}});
+    };
+    panel->AttachAction("DiscardPreview",{{"documentId","0"},{"nodeId","0"}},[panel,flow,discardWhenReady](auto id,const auto& p) {
+        const auto document = GetId(p["documentId"]);
+        const auto node = GetId(p["nodeId"]);
+        if (!document || !node || flow->discard) {
+            panel->SetComplete(id, "Rejected");
+            return;
+        }
+        flow->discard = CropFlow::DraftDiscard{id, document, node};
+        discardWhenReady();
+    },TestPolicy::Stop);
     for(const auto& action:std::vector<std::pair<QString,CropDocumentAction>>{{"CreateDocument",CropDocumentAction::CreateDocument},{"ActivateDocument",CropDocumentAction::ActivateDocument},{"CloseDocument",CropDocumentAction::CloseDocument},{"RestoreSource",CropDocumentAction::ReturnToSource}}) {
         QJsonObject defaults;if(action.second==CropDocumentAction::ActivateDocument)defaults={{"documentId","0"}};
-        panel->AttachAction(action.first,defaults,[panel,feature,flow,action](auto id,const auto& p){
+        panel->AttachAction(action.first,defaults,[panel,feature,flow,action,exitCrop](auto id,const auto& p){
+            const bool stopping = action.second == CropDocumentAction::ReturnToSource || action.second == CropDocumentAction::CloseDocument;
             const auto history=feature->GetHistory();CropDocumentRequest request;request.action=action.second;request.requestId=CropHostFeature::CreateRequestId();
             if(action.second==CropDocumentAction::CreateDocument){const auto input=panel->GetSession()->GetImageDescriptor();if(!input){panel->SetComplete(id,"Rejected");return;}request.target=GetCropTarget();request.sourceRevision=input->dataRevision;}
             else {request.documentId=action.second==CropDocumentAction::ActivateDocument?GetId(p["documentId"]):history.documentId;request.expectedRevision=feature->GetHistory(request.documentId).stateRevision;}
             if(action.second==CropDocumentAction::ActivateDocument)request.target=GetCropTarget();
-            const auto previousPending=flow->pending;flow->pending=id;flow->isConfirmed=false;
-            const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),flow,id,action](CropDocumentOutcome value){
-                if(!owner)return;if(flow->pending==id){flow->pending=0;flow->expectedNode.reset();}
+            // A Stop never takes the slot of an accepted Compute. Its own ID
+            // stays live until the document callback, even after history exits.
+            auto& pending = stopping ? flow->documentStop : flow->pending;
+            pending = id;
+            if (stopping) {
+                if (panel->onCropDocumentStopping) panel->onCropDocumentStopping();
+                if (!exitCrop()) {
+                    pending = 0;
+                    panel->SetComplete(id, "Rejected");
+                    return;
+                }
+            }
+            flow->isConfirmed=false;
+            const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),flow,id,action,stopping](CropDocumentOutcome value){
+                if (!owner) return;
+                auto& pending = stopping ? flow->documentStop : flow->pending;
+                if (pending == id) pending = 0;
+                if (stopping && value.status == CropEditStatus::Succeeded && owner->onCropDocumentStopped)
+                    owner->onCropDocumentStopped(QString::number(value.documentId));
                 if(value.status==CropEditStatus::Succeeded&&action.second==CropDocumentAction::CreateDocument)ResetInitialCamera(owner,true);
                 QJsonArray blockers;QStringList references;
                 for(const auto& blocker:value.blockers){
@@ -236,22 +511,39 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                     blockers.append(QJsonObject{{"revision",revision},{"owner",QString::fromStdString(blocker.owner)}});
                     references.append(name+" "+revision);
                 }
-                const auto message=value.failureReason==CropFailure::ResultInUse
-                    ? "裁剪输出仍被引用，已保留，暂不能释放："+references.join("、")+"。对应源数据和下游结果仍可查询；结束会话会统一清理资源。" : QString();
+                const auto message=value.status==CropEditStatus::Succeeded?QString()
+                    :value.failureReason==CropFailure::ResultInUse
+                    ? "裁剪输出仍被引用，已保留，暂不能释放："+references.join("、")+"。对应源数据和下游结果仍可查询；结束会话会统一清理资源。"
+                    : GetCropFailureText(value.failureReason);
                 owner->SetComplete(id,value.status==CropEditStatus::Succeeded?"Succeeded":"Failed",{{"documentId",QString::number(value.documentId)},{"failureReason",int(value.failureReason)},{"blockerCount",int(value.blockers.size())},{"blockers",blockers},{"message",message}});
             });
-            if(!admission)flow->pending=previousPending;panel->SetAdmission(id,admission.isAccepted);
+            if (!admission && pending == id) pending = 0;
+            panel->SetAdmission(id,admission.isAccepted);
         },action.second==CropDocumentAction::CloseDocument||action.second==CropDocumentAction::ReturnToSource?TestPolicy::Stop:TestPolicy::Compute);
     }
-    for(const QString action:{QString("FinishEditing"),QString("Exit")})panel->AttachAction(action,{},[panel,feature,flow,action](auto id,const auto&){
-        CropHostRequest request;request.action=CropHostAction::Exit;
-        const bool accepted=(action=="FinishEditing" && !feature->GetState().isActive) || feature->SendRequest(request);
+    panel->AttachAction("Exit",{},[panel,feature,flow,exitCrop,sendExit,finishExit,notifyToolsExited,cancelOpening](auto id,const auto& p) {
+        const bool keepIntent = p["keepPageIntent"].toBool();
+        if ((!keepIntent || p["cancelOpening"].toBool()) && cancelOpening(id)) return;
+        if (keepIntent) {
+            // A shape switch can only take a live tool down. It leaves a first
+            // document preparation available to the current preview.
+            panel->SetComplete(id, (flow->opening || exitCrop()) ? "Exited" : "Rejected");
+            return;
+        }
+        const auto state = feature->GetState();
+        notifyToolsExited();
+        finishExit();
+        const bool exited = sendExit() || (!state.history.documentId && !state.isActive);
+        panel->SetComplete(id, exited ? "Exited" : "Rejected");
+    },TestPolicy::Stop);
+    panel->AttachAction("FinishEditing",{},[panel,feature,flow](auto id,const auto&){
+        const bool accepted=!feature->GetState().isActive || CropHostTestAccess::ExitWidget(*feature);
         if(accepted) {
             const auto history=feature->GetHistory();
             const auto roiText=panel->GetActionParameters("BuildResult")["inputRoi"].toString();
             const auto roi=roiText.isEmpty()?std::optional<RoiDescriptor>{}:panel->GetSession()->GetRoiDescriptor(GetRef(roiText));
             const bool roiRoot=roi && !roi->metadata.isArchived && roi->definition.source==history.sourceRevision;
-            flow->isConfirmed=action=="FinishEditing"&&(feature->GetState().history.nodeCount>0 || roiRoot);
+            flow->isConfirmed=feature->GetState().history.nodeCount>0 || roiRoot;
             flow->confirmedDocument=history.documentId;flow->confirmedNode=history.appliedHead;flow->confirmedRevision=history.stateRevision;
             flow->confirmedInputRoi=panel->GetActionParameters("BuildResult")["inputRoi"].toString();
             // 目录跳转曾带入旧节点；确认新分支预览后，发布目标必须指向本次确认的节点。
@@ -268,30 +560,50 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         flow->pending=id;
         const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),flow,id](CropBuildResult result){
             if(!owner)return;if(flow->pending==id)flow->pending=0;if(result.isSucceeded)flow->viewedOutput=result.outputRevision;
-            owner->SetComplete(id,result.isSucceeded?"Published":result.failureReason==CropFailure::Cancelled ? "Cancelled":"Failed",{{"failureReason",int(result.failureReason)},{"message",QString::fromStdString(result.message)},
+            const auto message=result.isSucceeded?QString():result.message.empty()
+                ?GetCropFailureText(result.failureReason):QString::fromStdString(result.message);
+            owner->SetComplete(id,result.isSucceeded?"Published":result.failureReason==CropFailure::Cancelled ? "Cancelled":"Failed",{{"failureReason",int(result.failureReason)},{"message",message},
                 {"source",GetRefText(result.sourceRevision)},{"output",GetRefText(result.outputRevision)},{"recipe",GetRefText(result.recipeRevision)},{"commitId",QString::number(result.commitId)}});
         });
         if(!admission)flow->pending=0;panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute);
     panel->AttachAction("SaveRoi",{{"name","crop-roi"}},[panel,feature](auto id,const auto& p){
-        CropHostRequest request;request.action=CropHostAction::SaveRoi;request.target=GetCropTarget();request.roiMetadata=RoiMetadata{GetText(p,"name").toStdString()};
+        const auto history=feature->GetHistory();
+        CropDocumentRequest request;request.action=CropDocumentAction::SaveRoi;request.documentId=history.documentId;
+        request.requestId=CropHostFeature::CreateRequestId();request.target=GetCropTarget();
+        request.roiMetadata=RoiMetadata{GetText(p,"name").toStdString()};
         const auto catalog=panel->GetSession()->GetRoiDescriptors(true);request.expectedCatalogRevision=catalog.empty()?0:catalog.front().catalogRevision;
-        const bool accepted=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropBuildResult result){if(owner)owner->SetComplete(id,result.isSucceeded?"Succeeded":"Failed",{{"recipe",GetRefText(result.recipeRevision)}});});
-        if(!accepted)panel->SetComplete(id,"Rejected");
+        const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropDocumentOutcome result){
+            if(owner)owner->SetComplete(id,result.status==CropEditStatus::Succeeded?"Succeeded":"Failed",
+                {{"recipe",GetRefText(result.recipeRevision)},{"failureReason",int(result.failureReason)},
+                 {"message",result.status==CropEditStatus::Succeeded?QString():
+                     GetCropFailureText(result.failureReason)}});});
+        panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute);
+    for (const bool reset : {false, true}) {
+        QJsonObject defaults{{"documentId","0"}};
+        if (!reset) defaults["revision"] = "";
+        panel->AttachAction(reset?"ResetInputSource":"SetInputSource",defaults,[panel,feature,flow,reset](auto id,const auto& p) {
+            std::optional<DataRevisionRef> output;
+            if (!reset) output = GetRef(p["revision"]);
+            const auto accepted = CropHostTestAccess::SetInputSource(*feature, GetId(p["documentId"]), output);
+            if (accepted) flow->isConfirmed = false;
+            panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted
+                ? (output ? "已设置为裁切输入源。" : "已恢复原始裁切输入源。")
+                : "请等待裁切操作完成，并选择当前文档的已发布裁切结果。"}});
+        },TestPolicy::Change);
+    }
     panel->AttachAction("ViewOutput",{{"revision",""}},[panel,flow](auto id,const auto& p){const auto ref=GetRef(p["revision"]);if(!panel->GetSession()->GetImageDescriptor(ref))throw std::invalid_argument("所选裁剪结果已不可读");flow->viewedOutput=ref;panel->SetComplete(id,"Observed",{{"output",GetRefText(ref)}});},TestPolicy::Read);
     panel->AttachAction("SelectOutput",{{"revision",""}},[panel,feature,flow](auto id,const auto& p){const auto explicitRef=GetText(p,"revision");panel->SetInput(id,!explicitRef.isEmpty()?GetRef(p["revision"]):GetDataRevisionRefValid(flow->viewedOutput)?flow->viewedOutput:feature->GetState().outputRevision);},TestPolicy::Input,true);
-    panel->AttachAction("SetPolyData", {{"plyPath", ""}}, [panel, feature, flow](auto id, const auto& p) {
+    panel->AttachAction("SetMeshInput", {{"plyPath", ""}}, [panel, feature, flow](auto id, const auto& p) {
         vtkNew<vtkPLYReader> reader; const auto path = GetText(p, "plyPath").toUtf8(); reader->SetFileName(path.constData()); reader->Update();
         if (!reader->GetOutput() || !reader->GetOutput()->GetNumberOfPoints()) throw std::invalid_argument("PLY 网格为空");
-        CropHostRequest request; request.action = CropHostAction::SetPolyData; request.polyData = reader->GetOutput();
-        const auto accepted = feature->SendRequest(std::move(request));
+        const auto accepted = CropHostTestAccess::SetMeshInput(*feature, reader->GetOutput());
         if (accepted) { flow->isConfirmed=false; }
         panel->SetComplete(id, accepted ? "Succeeded" : "Rejected", {{"message", "网格接口输入已设置；体数据引导流程请重新开始裁剪"}});
     });
-    panel->AttachAction("ClearPolyData", {}, [panel, feature, flow](auto id, const auto&) {
-        CropHostRequest request; request.action = CropHostAction::ClearPolyData;
-        const auto accepted = feature->SendRequest(std::move(request));
+    panel->AttachAction("ClearMeshInput", {}, [panel, feature, flow](auto id, const auto&) {
+        const auto accepted = CropHostTestAccess::ClearMeshInput(*feature);
         if (accepted) { flow->isConfirmed=false; }
         panel->SetComplete(id, accepted ? "Succeeded" : "Rejected");
     });
@@ -300,7 +612,11 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         panel->SetComplete(id,"Observed");
     },TestPolicy::Read);
     panel->validateAction=[panel,flow,feature](const QString& action,const QJsonObject& p)->QString{
-        if(flow->pending && action!="RestoreSource" && action!="CloseDocument")return "请等待当前裁剪请求完成。";
+        if (action == "Exit") return {};
+        if (flow->documentStop || (flow->opening && flow->opening->closeRequest))
+            return "请等待当前裁剪文档操作完成。";
+        if ((flow->pending || flow->historyRequest) && action!="DiscardPreview" && action!="RestoreSource" && action!="CloseDocument")
+            return "请等待当前裁剪请求完成。";
         if(action=="Start"||action=="Box"||action=="Plane"||action=="Sphere"||action=="Cylinder"||action=="KeepInside"||action=="RemoveInside")return GetDisplayProblem(panel);
         if(action=="BuildResult") {
             const auto history=feature->GetHistory(); const auto node=GetId(p["nodeId"]);
@@ -311,21 +627,34 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         return {};
     };
     panel->observeInBackground=true;
-    panel->onObserve=[panel,feature,flow,deadline]{
+    panel->onObserve=[panel,feature,flow,deadline,discardWhenReady]{
+        discardWhenReady();
         const auto input=panel->GetSession()->GetImageDescriptor();const auto current=input?input->dataRevision:DataRevisionRef{};
         if(current!=flow->input){flow->input=current;flow->isConfirmed=false;}
         const auto state=feature->GetState();const auto history=feature->GetHistory(0,flow->historyAfter);const bool framesReady=GetFramesReady(panel);
+        // 只等真实渲染完成事件：帧未就绪时保持禁用，不用固定超时放行。
         if(flow->isConfirmed && (history.documentId!=flow->confirmedDocument || history.appliedHead!=flow->confirmedNode
             || history.stateRevision!=flow->confirmedRevision || panel->GetActionParameters("BuildResult")["inputRoi"].toString()!=flow->confirmedInputRoi)) flow->isConfirmed=false;
-        if(flow->pending&&flow->expectedNode&&framesReady&&state.history.appliedHead==*flow->expectedNode&&state.history.renderedHead==*flow->expectedNode){
-            const auto id=flow->pending;flow->pending=0;flow->expectedNode.reset();deadline->stop();
+        if(flow->historyRequest&&flow->expectedNode&&framesReady&&state.history.appliedHead==*flow->expectedNode&&state.history.renderedHead==*flow->expectedNode){
+            const auto id = flow->TakeHistoryRequest();
+            deadline->stop();
             panel->SetComplete(id,"Succeeded",{{"nodeId",QString::number(state.history.appliedHead)},{"message","历史与已呈现画面均已更新。"}});
         }
         QJsonObject disabled;
         const auto displayProblem=GetDisplayProblem(panel);
         if(!displayProblem.isEmpty())for(const auto* action:{"Start","Box","Plane","Sphere","Cylinder","KeepInside","RemoveInside"})disabled[action]=displayProblem;
-        const bool busy=flow->pending||state.isPublishing||state.history.pendingRequestCount||state.history.isDragging;
-        if(busy||!framesReady)for(const auto* action:{"Start","Previous","Next","Node","ResetPreview","FinishEditing","PruneSubtree","PruneDescendants","PruneOutsidePaths","BuildResult","SaveRoi"})disabled[action]="请等待当前操作与视图完成。";
+        const auto openingPhase = flow->opening
+            ? CropHostTestAccess::GetOpeningPhase(*feature,flow->opening->document) : CropOpeningPhase::None;
+        const auto* openingStage = openingPhase == CropOpeningPhase::Pending ? "Pending"
+            : openingPhase == CropOpeningPhase::Active ? "Active"
+            : openingPhase == CropOpeningPhase::Closing ? "Closing" : "None";
+        const bool busy=flow->pending||flow->historyRequest||flow->documentStop||flow->discard
+            ||(flow->opening && flow->opening->closeRequest)||state.isPublishing
+            ||state.history.hasPendingEdits||state.history.isDragging;
+        // 单飞/发布中/拖动只拦所有动作；视图帧就绪只约束“所见即所确认”的 FinishEditing，
+        // 发布与保存基于已提交历史，不再等全部视图呈现。
+        if(busy)for(const auto* action:{"Start","Previous","Next","Node","ResetPreview","FinishEditing","PruneSubtree","PruneDescendants","PruneOutsidePaths","BuildResult","SaveRoi"})disabled[action]="请等待当前操作与视图完成。";
+        else if(!framesReady)disabled["FinishEditing"]="请等待当前操作与视图完成。";
         // 新历史可先提交、后呈现；此时旧视图的就绪位不能让确认按钮提前可点。
         if(state.history.appliedHead!=state.history.renderedHead)
             disabled["FinishEditing"]="请等待当前裁剪预览在所有视图中更新完成。";
@@ -336,11 +665,61 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         const auto roi=roiText.isEmpty()?std::optional<RoiDescriptor>{}:panel->GetSession()->GetRoiDescriptor(GetRef(roiText));
         const bool roiRoot=roi && !roi->metadata.isArchived && roi->definition.source==history.sourceRevision;
         if(!state.history.nodeCount && !roiRoot)disabled["FinishEditing"]="当前路径没有裁剪操作；请调整控件，或选择同源正式 ROI。";
-        bool outputMatches=false;QJsonArray results;
-        for(const auto& result:history.results)if(result.status==CropResultStatus::Published) {
-            const auto inputRoi=result.inputRoi?GetRefText(*result.inputRoi):QString();
-            if(result.outputRevision==state.outputRevision)outputMatches=result.nodeId==(roiRoot?history.rootNodeId:history.appliedHead) && inputRoi==roiText && result.sourceRevision==history.sourceRevision;
-            results.append(QJsonObject{{"node",QString::number(result.nodeId)},{"output",GetRefText(result.outputRevision)},{"source",GetRefText(result.sourceRevision)},{"inputRoi",inputRoi}});
+        bool outputMatches=false;
+        QJsonArray results, catalogResults, documents;
+        const auto selectedSource = history.sourceRevision == current
+            ? CropHostTestAccess::GetInputSource(*feature) : std::nullopt;
+        const auto inputOutput = selectedSource ? GetRefText(selectedSource->outputRevision) : GetRefText(current);
+        std::map<CropResultId, QJsonObject> published;
+        const auto appendResults = [&](const CropHistorySnapshot& document) {
+            const bool currentDocument = document.documentId == history.documentId;
+            for (const auto& result : document.results) {
+                if (result.status != CropResultStatus::Published) continue;
+                const auto inputRoi = result.inputRoi ? GetRefText(*result.inputRoi) : QString();
+                const auto output = GetRefText(result.outputRevision);
+                const auto parentOutput = CropHostTestAccess::GetParentOutput(*feature, document.documentId, result.nodeId);
+                const auto shape = CropHostTestAccess::GetNodeShape(*feature, document.documentId, result.nodeId);
+                QString mode = QStringLiteral("ROI模式");
+                if (!result.inputRoi && shape) {
+                    switch (*shape) {
+                    case CropShape::Box: mode = QStringLiteral("盒形模式"); break;
+                    case CropShape::Plane: mode = QStringLiteral("平面模式"); break;
+                    case CropShape::Sphere: mode = QStringLiteral("球形模式"); break;
+                    case CropShape::Cylinder: mode = QStringLiteral("圆柱模式"); break;
+                    }
+                }
+                const auto source = GetRefText(result.sourceRevision);
+                const QJsonObject entry{{"node",QString::number(result.nodeId)},{"output",output},
+                    {"source",source},{"inputRoi",inputRoi},{"parentOutput",parentOutput ? GetRefText(*parentOutput) : source},
+                    {"mode",mode},{"documentId",QString::number(document.documentId)},
+                    {"canSetInputSource",currentDocument && !result.inputRoi},
+                    {"isPinnedInput",selectedSource && selectedSource->outputRevision == result.outputRevision},
+                    {"isInputSource",output == inputOutput}};
+                published.emplace(result.resultId, entry);
+                if (!currentDocument) continue;
+                results.append(entry);
+                if (result.outputRevision == state.outputRevision)
+                    outputMatches = result.nodeId == (roiRoot ? history.rootNodeId : history.appliedHead)
+                        && inputRoi == roiText && result.sourceRevision == history.sourceRevision;
+            }
+        };
+        if (history.documentId) appendResults(history);
+        for (const auto document : feature->GetDocuments()) {
+            documents.append(QString::number(document));
+            if (document != history.documentId) appendResults(feature->GetHistory(document));
+        }
+        QSet<QString> seenOutputs;
+        QString inputSourceTitle;
+        for (auto& [resultId, entry] : published) {
+            const auto output = entry["output"].toString();
+            if (seenOutputs.contains(output)) continue;
+            seenOutputs.insert(output);
+            const auto mode = entry.take("mode").toString();
+            auto& title=flow->publishedTitles[output];
+            if(title.isEmpty())title=QStringLiteral("%1 %2").arg(mode).arg(++flow->publishedModeCounts[mode]);
+            entry["title"] = title;
+            if (output == inputOutput) inputSourceTitle = title;
+            catalogResults.append(entry);
         }
         QJsonArray nodes;for(const auto& node:history.nodes)nodes.append(QJsonObject{{"nodeId",QString::number(node.nodeId)},{"parentNodeId",QString::number(node.parentNodeId)}});
         QJsonObject appliedOperation;
@@ -354,16 +733,27 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 {"axis", GetValues(op.geometryType == CropShape::Plane ? op.planeNormalInInputModel : op.axisInInputModel)},
                 {"radius", op.radius}, {"height", op.height}};
         }
-        QJsonArray documents;for(const auto document:feature->GetDocuments())documents.append(QString::number(document));
-        panel->SetState({{"nextPageAfter",QString::number(history.nextPageAfter)},{"documents",documents},{"documentId",QString::number(history.documentId)},{"nodes",nodes},
+        panel->SetState({{"openingStage",QString::fromLatin1(openingStage)},
+            {"previewDisplayProblem",displayProblem},
+            {"openingDocumentId",QString::number(flow->opening ? flow->opening->document : 0)},
+            {"nextPageAfter",QString::number(history.nextPageAfter)},{"documents",documents},{"documentId",QString::number(history.documentId)},{"nodes",nodes},
+            {"requestedHead",QString::number(state.history.requestedHead)},
             {"appliedHead",QString::number(state.history.appliedHead)},{"renderedHead",QString::number(state.history.renderedHead)},
             {"isActive",state.isActive},{"isBusy",busy},{"nodeCount",QString::number(state.history.nodeCount)},{"operationCount",QString::number(state.history.operationCount)},
-            {"framesReady",framesReady},{"editMode",int(state.history.editMode)},{"isConfirmed",flow->isConfirmed},{"source",GetDataRevisionRefValid(state.sourceRevision)?GetRefText(state.sourceRevision):QString()},{"output",GetDataRevisionRefValid(state.outputRevision)?GetRefText(state.outputRevision):QString()},
+            {"framesReady",framesReady},{"editMode",int(state.history.editMode)},{"isConfirmed",flow->isConfirmed},{"source",GetDataRevisionRefValid(history.sourceRevision)?GetRefText(history.sourceRevision):QString()},{"output",GetDataRevisionRefValid(state.outputRevision)?GetRefText(state.outputRevision):QString()},
             {"documentStatus",int(state.documentStatus)},{"failureReason",int(state.failureReason)},{"blockerCount",int(state.blockers.size())},{"disabled",disabled},
             {"outputMatchesPreview",outputMatches},{"viewingOutput",GetDataRevisionRefValid(flow->viewedOutput)},{"viewedOutput",GetDataRevisionRefValid(flow->viewedOutput)?GetRefText(flow->viewedOutput):QString()},
-            {"hasCurrentPreview",state.history.nodeCount>0 || roiRoot},{"roiOnly",roiRoot},{"results",results},{"appliedOperation",appliedOperation}});
+            {"hasCurrentPreview",state.history.nodeCount>0 || roiRoot},{"roiOnly",roiRoot},{"results",results},{"catalogResults",catalogResults},
+            {"inputSourceNode",QString::number(selectedSource?selectedSource->nodeId:history.rootNodeId)},
+            {"inputSourceOutput",selectedSource?GetRefText(selectedSource->outputRevision):QString()},
+            {"inputSourceTitle",inputSourceTitle},
+            {"appliedPageDraftAnchor",QString::number(CropHostTestAccess::GetAppliedPageDraftAnchor(*feature))},
+            {"appliedOperation",appliedOperation}});
     };
     panel->onStop=[panel]{panel->SendAction("RestoreSource",{});};
+    panel->onSessionClosing=[panel] {
+        if (panel->onCropDocumentStopping) panel->onCropDocumentStopping();
+    };
     panel->stopDescription="返回源体、结束预览并尝试释放本次裁剪输出；下游仍引用时保留结果。已有生成任务需要先结束，此动作不是独立取消生成。";
     panel->getGrayScope=[panel,feature,flow] {
         GrayStatisticsScope scope;const auto state=feature->GetState();const auto history=feature->GetHistory();

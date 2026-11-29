@@ -3,17 +3,21 @@ set(MVVCVTK_CROP_SOURCES
     include/Algorithms/CropGeometry.h
     include/Algorithms/CropMeshAlgorithm.h
     include/Algorithms/CropMeshExact.h
+    include/Internal/CropPipelineTypes.h
     include/Interaction/CropHistory.h
     include/Interaction/CropHistoryQueue.h
     include/Interaction/CropCurveWidget.h
     include/Interaction/CropBoxWidget.h
     include/Interaction/CropBridge.h
+    include/Interaction/CropPreviewInternal.h
     include/Interaction/CropPlaneWidget.h
     include/Render/CropShaderController.h
     include/Render/CropGeometryOverlay.h
     include/Render/CropCylinderVisual.h
     include/Render/CropCurveProjection.h
     include/Render/CropSphereVisual.h
+    include/Render/CropXrayActor.h
+    include/Render/CropWidgetXray.h
     include/Routing/CropRouter.h
     src/Algorithms/CropAlgorithm.cpp
     src/Algorithms/CropGeometry.cpp
@@ -121,9 +125,10 @@ SetApiDefaults(orthogonal_crop)
 target_link_libraries(
     orthogonal_crop
     PUBLIC
-        MVVCVTK::FeatureSPI
+        MVVCVTK::HostAPI
         ${MVVCVTK_VTK_PUBLIC_TARGETS}
     PRIVATE
+        MVVCVTK::FeatureSPI
         "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>"
         ${MVVCVTK_VTK_TARGETS}
 )

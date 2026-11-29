@@ -47,7 +47,14 @@ public:
     BackgroundColor GetBackground() const;
     void SetWindowLevel(double windowWidth, double windowCenter);
     bool SetAutoWindowLevel(const WindowLevelParams& windowLevel);
-    bool ResetWindowLevel(const WindowLevelParams& windowLevel);
+    bool ResetWindowLevel(const WindowLevelParams& windowLevel,
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    void SetWindowFieldSources(
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    WindowFieldSource GetWindowWidthSource() const;
+    WindowFieldSource GetWindowCenterSource() const;
     WindowLevelParams GetWindowLevel() const;
     WindowLevelMode GetWindowLevelMode() const;
     void SetElementVisible(uint32_t flagBit, bool isVisible);
@@ -125,6 +132,10 @@ public:
     bool StartTransformFrame();
     bool GetTransformFrameValid() const;
     bool SetTransformFrameCommit() noexcept;
+    // 提交帧只登记一次待刷新；由宿主在下一帧 collect 之前消费并广播 Transform。
+    // 在提交帧末尾直接广播会让调用方紧随的宿主帧绘制 先看到未消费的 dirty。
+    bool ConsumeTransformRefresh();
+    bool HasTransformRefreshPending() const;
     bool ClearTransformFrame() noexcept;
     bool GetTransformBusy() const;
     void SetScalarRange(double rangeMin, double rangeMax);
@@ -173,7 +184,14 @@ private:
         const VolumeTransferFunction& function);
     bool ResetTransfer(
         const VolumeTransferFunction& function);
-    bool ResetWindowLevel(const WindowLevelParams& windowLevel);
+    bool ResetWindowLevel(const WindowLevelParams& windowLevel,
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    void SetWindowFieldSources(
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    WindowFieldSource GetWindowWidthSource() const;
+    WindowFieldSource GetWindowCenterSource() const;
     bool GetTransferAuto() const;
     WindowLevelMode GetWindowLevelMode() const;
 

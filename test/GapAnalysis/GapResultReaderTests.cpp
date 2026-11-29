@@ -7,9 +7,11 @@
 namespace {
 void Require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 std::shared_ptr<const RecordTablePayload> Table(std::size_t count=2) {
-    ResultArrayScope tableStorage(0);
-    DataArray<std::int64_t> ids,voxels;DataArray<std::uint64_t> order,firstPoint,points,firstTriangle,triangles,partial,whole,boundaryStatus;
-    DataArray<double> volume;DataArray<std::uint8_t> valid;DataArray<std::array<std::int64_t,6>> boxes;
+    ResultArrayStorage tableStorage(0);
+    const auto storage=tableStorage.GetStorage();
+    DataArray<std::int64_t> ids(storage),voxels(storage);
+    DataArray<std::uint64_t> order(storage),firstPoint(storage),points(storage),firstTriangle(storage),triangles(storage),partial(storage),whole(storage),boundaryStatus(storage);
+    DataArray<double> volume(storage);DataArray<std::uint8_t> valid(storage);DataArray<std::array<std::int64_t,6>> boxes(storage);
     for(std::size_t i=0;i<count;++i) {
         ids.push_back(static_cast<std::int64_t>((count-i)*2+1));order.push_back(count-i-1);voxels.push_back(1);
         firstPoint.push_back(count==2?i*3:0);points.push_back(count==2?3:0);
@@ -24,7 +26,7 @@ std::shared_ptr<const RecordTablePayload> Table(std::size_t count=2) {
             {"boundary-status",std::move(boundaryStatus)},
             {"volume-mm3",volume},{"parent-volume-mm3",volume},{"intersection-volume-mm3",std::move(volume)},
             {"roi-partial",std::move(partial)},{"whole-object-geometry",std::move(whole)},{"voxel-bbox",std::move(boxes)},
-            {"equivalent-diameter-mm",DataArray<double>(count,1)}});
+            {"equivalent-diameter-mm",[&]{DataArray<double> v(storage);v.assign(count,1);return v;}()}});
     tableStorage.Finish();return table;
 }
 }
@@ -34,10 +36,12 @@ int main() {
         GridGeometry3D grid;grid.origin={100,200,300};grid.spacing={2,3,4};
         std::shared_ptr<const GapResultReader> reader;std::weak_ptr<DataArrayStorage> storage;
         {
-            ResultArrayScope scope(0);
-            DataArray<double> points{0,0,0,1,0,0,0,1,0, 2,0,0,3,0,0,2,1,0};
+            ResultArrayStorage scope(0);
+            DataArray<double> points(scope.GetStorage());
+            points.assign({0,0,0,1,0,0,0,1,0, 2,0,0,3,0,0,2,1,0});
+            DataArray<std::uint64_t> faces(scope.GetStorage());faces.assign({0,1,2,3,4,5});
             storage=points.get_allocator().storage;
-            auto mesh=std::make_shared<const SurfaceMeshPayload>(std::move(points),DataArray<std::uint64_t>{0,1,2,3,4,5});
+            auto mesh=std::make_shared<const SurfaceMeshPayload>(std::move(points),std::move(faces));
             reader=BuildGapResultReader(result,source,Table(),mesh,grid);scope.Finish();
         }
         Require(reader&&!storage.expired(),"reader did not retain immutable backing after producer exit");

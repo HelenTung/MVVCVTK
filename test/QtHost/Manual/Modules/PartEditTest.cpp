@@ -3,14 +3,24 @@
 #include "PartInput.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/RoiSelection.h"
+#include <iostream>
 #include <QPointer>
+#include <QSet>
 #include <type_traits>
 namespace Manual {
-void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationHostFeature> feature)
+void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationHostFeature> feature,
+    std::shared_ptr<QJsonArray> batches, std::shared_ptr<QMap<QString, int>> batchCounters)
 {
-    const auto complete = [owner = QPointer<ModulePanel>(panel), feature](std::uint64_t id, PartSegmentationResult result) {
+    // 提交前的成员稳定键：只有提交成功后差异出的新零件才属于本次运行。
+    auto commitBefore = std::make_shared<QSet<QString>>();
+    auto commitOperation = std::make_shared<QString>();
+    const auto complete = [owner = QPointer<ModulePanel>(panel), feature, batches, batchCounters, commitBefore, commitOperation](std::uint64_t id, PartSegmentationResult result) {
         if (!owner) return;
         auto summary = GetPartResult(result);
+        // 原始失败原因只进日志，界面保持中文摘要（与状态行策略一致）。
+        std::cout<<"PARTEDIT status="<<static_cast<int>(result.status)
+                 <<" failure="<<static_cast<int>(result.failureReason)
+                 <<" message="<<result.message<<'\n';
         if (result.status == PartResultStatus::PreviewReady) {
             const auto preview = feature->GetEditPreview();
             if (preview) summary["previewId"] = QString::number(preview->previewId);
@@ -32,17 +42,38 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
             editContext["targets"] = targets;
             editContext.remove("candidateTargets");
         }
+        // 提交后差异出新零件：拆分且至少两件才构成一个“零件拆分批次”。
+        if ((result.status == PartResultStatus::Succeeded || result.status == PartResultStatus::SucceededWithDisplayFailure)
+            && owner->GetContext().records.GetRecord(id)["action"] == "Commit") {
+            if (const auto catalog = feature->GetPartSetSnapshot()) {
+                QStringList added;
+                for (const auto& part : catalog->parts) {
+                    const auto key = GetPartStableKey(part.binding);
+                    if (!commitBefore->contains(key)) added.append(key);
+                }
+                if (*commitOperation == "Split" && added.size() >= 2)
+                    AppendPartBatch(*batches, *batchCounters, "split",
+                        GetRefText(catalog->sourceRevision), catalog->partSetId, added);
+            }
+            commitBefore->clear(); commitOperation->clear();
+        }
         if (unchanged) summary["message"] = "没有标签发生变化：区域可能已属于目标零件，或没有符合操作条件的体素。正式结果保持不变。";
         owner->SetComplete(id, unchanged ? "Unchanged" : result.status == PartResultStatus::PreviewReady ? "PreviewReady"
             : result.status == PartResultStatus::Succeeded ? "Succeeded"
             : result.status == PartResultStatus::SucceededWithDisplayFailure ? "SucceededWithDisplayFailure"
             : result.status == PartResultStatus::Cancelled ? "Cancelled" : "Failed", summary);
         owner->Observe();
-        owner->SelectNodeGroup(result.status == PartResultStatus::PreviewReady
-            ? "edit-preview:" + summary["previewId"].toString() : "part-edit-targets");
+        if (result.status == PartResultStatus::PreviewReady)
+            owner->SelectNodeGroup("edit-preview:" + summary["previewId"].toString());
+        else if (const auto catalog = feature->GetPartSetSnapshot()) {
+            // 编辑目标由唯一零件节点的 isEditingTarget 标记承载，不再有镜像目录。
+            const auto editing = GetEditingParts(owner->GetContext().workflow.partEditContext, *catalog);
+            for (const auto value : editing)
+                if (owner->SelectPartTarget(value.toObject()["binding"].toObject())) break;
+        }
     };
     for (const QString operation : {QString("Paint"), QString("Erase"), QString("Fill"), QString("Island"),
-        QString("Grow"), QString("Split"), QString("Merge"), QString("Undo"), QString("Redo")}) {
+        QString("Grow"), QString("Split"), QString("Merge"), QString("Remove"), QString("Undo"), QString("Redo")}) {
         auto defaults = GetJson(R"({"target":"selected","expectedLabelMap":"current","expectedCatalogRevision":"current","editRoi":"","protectionRoi":"","protectedParts":[]})");
         if (operation == "Undo" || operation == "Redo") defaults = {{"expectedLabelMap", "current"}, {"expectedCatalogRevision", "current"}};
         if (operation == "Merge") defaults.remove("target");
@@ -101,6 +132,7 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
                 }
                 request.operation = edit;
             } else if (operation == "Merge") request.operation = PartMergeEdit{GetParts(p["parts"], *catalog)};
+            else if (operation == "Remove") request.operation = PartRemoveEdit{GetPart(p["target"], *catalog)};
             else request.operation = PartHistoryEdit{operation == "Redo"};
             panel->GetContext().records.SetAdmission(id, {{"expectedLabelMap", GetRefText(request.expectedLabelMap)},
                 {"expectedCatalogRevision", QString::number(request.expectedCatalogRevision)}});
@@ -121,10 +153,15 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
         }, TestPolicy::Compute, true);
     }
     for (const bool commit : {true, false}) panel->AttachAction(commit ? "Commit" : "Discard", {{"previewId", "current"}},
-        [panel, feature, complete, commit](auto id, const auto& p) {
+        [panel, feature, complete, commit, commitBefore, commitOperation](auto id, const auto& p) {
             const auto preview = feature->GetEditPreview();
             const auto previewId = GetText(p, "previewId") == "current" ? (preview ? preview->previewId : 0) : GetId(p["previewId"]);
             if (commit) {
+                // 提交成功后才可判定新零件；先冻结当前目录成员与本轮操作名。
+                commitBefore->clear();
+                if (const auto current = feature->GetPartSetSnapshot())
+                    for (const auto& part : current->parts) commitBefore->insert(GetPartStableKey(part.binding));
+                *commitOperation = panel->GetContext().workflow.partEditContext["operation"].toString();
                 const auto admission = feature->SetEditCommit(previewId, [complete, id](auto result) { complete(id, result); });
                 panel->SetAdmission(id, admission.status == PartAdmissionStatus::Accepted,
                     {{"status", static_cast<int>(admission.status)}, {"previewId", QString::number(previewId)}});
@@ -135,7 +172,12 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
                     panel->GetContext().workflow.partEditContext["status"] = "候选已丢弃";
                     panel->GetContext().workflow.partEditContext.remove("candidateTargets");
                 }
-                panel->Observe(); panel->SelectNodeGroup("part-edit-targets");
+                panel->Observe();
+                if (const auto catalog = feature->GetPartSetSnapshot()) {
+                    const auto editing = GetEditingParts(panel->GetContext().workflow.partEditContext, *catalog);
+                    for (const auto value : editing)
+                        if (panel->SelectPartTarget(value.toObject()["binding"].toObject())) break;
+                }
             }
         });
 }

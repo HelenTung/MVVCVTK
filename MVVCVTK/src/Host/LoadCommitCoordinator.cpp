@@ -94,9 +94,9 @@ LoadCommitResult LoadCommitCoordinator::SetLoadCommit(
     try {
         auto result = AdvanceLoadCommit(request);
         if (!request.onPublish && m_dataManager) m_dataManager->SetLoadStatus(request.sourceRevision,
-            result.status == LoadCommitStatus::Preparing ? DataLoadStatus::Preparing
-            : result.status == LoadCommitStatus::Succeeded ? DataLoadStatus::Active
-            : result.status == LoadCommitStatus::Cancelled ? DataLoadStatus::Cancelled : DataLoadStatus::Failed);
+            result.status == LoadCommitStatus::Preparing ? DataInternal::LoadStatus::Preparing
+            : result.status == LoadCommitStatus::Succeeded ? DataInternal::LoadStatus::Active
+            : result.status == LoadCommitStatus::Cancelled ? DataInternal::LoadStatus::Cancelled : DataInternal::LoadStatus::Failed);
         return result;
     }
     catch (...) {
@@ -288,7 +288,7 @@ LoadCommitResult LoadCommitCoordinator::SetLoadCancelled(
     const auto& terminal = m_transaction->request;
     result.sourceRevision = terminal.sourceRevision;
     if (!terminal.onPublish && m_dataManager)
-        m_dataManager->SetLoadStatus(terminal.sourceRevision, DataLoadStatus::Cancelled);
+        m_dataManager->SetLoadStatus(terminal.sourceRevision, DataInternal::LoadStatus::Cancelled);
     (void)ClearStages(terminal, false, 0);
     m_transaction.reset();
     return result;

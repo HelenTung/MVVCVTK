@@ -8,6 +8,8 @@
 #include <vtkExtractVOI.h>
 #include <vtkImageData.h>
 #include <vtkMatrix3x3.h>
+#include <vtkMath.h>
+#include <vtkPoints.h>
 #include <vtkPointData.h>
 #include <vtkUnsignedIntArray.h>
 #include <algorithm>
@@ -17,7 +19,7 @@
 #include <vector>
 namespace {
 using Triangle = std::array<double, 10>;
-std::vector<Triangle> GetTriangleIndices(vtkPolyData& mesh)
+std::vector<Triangle> GetReferencePrecisionTriangles(vtkPolyData& mesh)
 {
     std::vector<Triangle> result;
     vtkIdType count = 0, cell = 0; const vtkIdType* ids = nullptr;
@@ -27,7 +29,12 @@ std::vector<Triangle> GetTriangleIndices(vtkPolyData& mesh)
         Triangle best{}; bool first = true;
         for (int start = 0; start < 3; ++start) {
             Triangle value{}; value[0] = mesh.GetCellData()->GetScalars()->GetTuple1(cell);
-            for (int i = 0; i < 3; ++i) mesh.GetPoint(ids[(start+i)%3], &value[1+3*i]);
+            for (int i = 0; i < 3; ++i) {
+                auto* point = &value[1+3*i];
+                mesh.GetPoint(ids[(start+i)%3], point);
+                // vtkDiscreteMarchingCubes stores its physical coordinates as floats.
+                for (int axis = 0; axis < 3; ++axis) point[axis] = static_cast<float>(point[axis]);
+            }
             if (first || value < best) { best = value; first = false; }
         }
         result.push_back(best); ++cell;
@@ -82,9 +89,33 @@ int GetPartSurfaceProductFailCount()
         const auto expected=GetReference(request); const auto actual=PartSurfaceProductBuilder::BuildProduct(request,{},{});
         check(actual.product && actual.failureReason==PartFailureReason::None && expected->GetNumberOfCells()>0
             && expected->GetNumberOfPoints()==actual.product->surface->GetNumberOfPoints()
-            && GetTriangleIndices(*expected)==GetTriangleIndices(*actual.product->surface),
+            && GetReferencePrecisionTriangles(*expected)==GetReferencePrecisionTriangles(*actual.product->surface),
             "Block extraction exactly preserves VTK labeled triangles, winding and shared vertices");
     }
+    auto fine = GetInput();
+    fine.origin = {1048576., -1048576., 1048576.};
+    fine.spacing = {.01, .01, .01};
+    const auto precise = PartSurfaceProductBuilder::BuildProduct(fine, {}, {});
+    auto* mesh = precise.product ? precise.product->surface.GetPointer() : nullptr;
+    bool nondegenerate = mesh && mesh->GetPoints()->GetDataType() == VTK_DOUBLE && mesh->GetNumberOfPolys() > 0;
+    if (nondegenerate) {
+        auto* cells = mesh->GetPolys();
+        cells->InitTraversal();
+        vtkIdType count = 0;
+        const vtkIdType* ids = nullptr;
+        while (cells->GetNextCell(count, ids)) {
+            if (count != 3) { nondegenerate = false; break; }
+            double a[3], b[3], c[3], ab[3], ac[3], cross[3];
+            mesh->GetPoint(ids[0], a);
+            mesh->GetPoint(ids[1], b);
+            mesh->GetPoint(ids[2], c);
+            vtkMath::Subtract(b, a, ab);
+            vtkMath::Subtract(c, a, ac);
+            vtkMath::Cross(ab, ac, cross);
+            if (!(vtkMath::Dot(cross, cross) > 0)) { nondegenerate = false; break; }
+        }
+    }
+    check(nondegenerate, "B4-06: fine-grid display triangles retain positive area at a large origin");
     auto sparse=GetInput(); sparse.partCount=1470697;
     bool cancelled=false; const auto start=std::chrono::steady_clock::now();
     const auto result=PartSurfaceProductBuilder::BuildProduct(sparse,[&]{return cancelled;},[&](double progress){if(progress>0)cancelled=true;});

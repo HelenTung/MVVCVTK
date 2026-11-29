@@ -53,6 +53,7 @@ struct ReportDocument final {
     QString id, title, category, module, source, result, description;
     // 仅在该正式结果内稳定的对象/点编号；与跨结果稳定的外部业务编号分开。
     QString identityResult;
+    QString operationKey;
     QString coordinateFrame;
     QStringList relatedResults, relatedSources, relatedModules;
     QVector<ReportColumn> columns;

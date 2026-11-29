@@ -3,7 +3,11 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QStringList>
+#include <QSet>
 namespace Manual {
+QString GetRoiOriginText(const QJsonObject& roi, const QJsonObject& revision);
 QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& state, const QJsonObject& input,
-    const QStringList& actions, const QJsonObject& lastResult, const QJsonObject& publishedGraph = {});
+    const QStringList& actions, const QJsonObject& lastResult, const QJsonObject& publishedGraph = {},
+    const QString& partSearch = {}, const QSet<QString>& retainedParts = {});
+QJsonObject GetNodeActionPatch(const QJsonObject& node, const QString& action);
 }

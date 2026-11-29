@@ -345,6 +345,10 @@ public:
         vtkRenderer* renderer,
         vtkImageSlice* prop) override
     {
+        // 背景色随渲染器同步：数据框外的填充色与视口一致，避免出现另一块底色。
+        if (renderer && prop) {
+            prop->GetProperty()->SetBackingColor(renderer->GetBackground());
+        }
         if (!m_validityMask) {
             this->Superclass::Render(renderer, prop);
             return;
@@ -423,11 +427,8 @@ public:
         sliceMapper->SetBorder(
             this->Border
             || this->InternalResampleToScreenPixels);
-        sliceMapper->SetBackground(
-            this->Background
-            && !(this->SliceFacesCamera
-                && this->InternalResampleToScreenPixels
-                && !this->SeparateWindowLevelOperation));
+        // 数据框外填充与视口一致的背景色（AttachRenderer 已同步颜色），避免出现黑框。
+        sliceMapper->SetBackground(true);
         sliceMapper->SetDisplayExtent(
             this->ImageReslice->GetOutputExtent());
         sliceMapper->SetNumberOfThreads(
@@ -442,6 +443,12 @@ protected:
     {
         this->SliceMapper->Delete();
         this->SliceMapper = EffectImageSliceMapper::New();
+        // 显示始终从体数据按屏幕像素全分辨率重采样，不做固定分辨率纹理放大。
+        // 自动降质只在交互帧打开（见 SetVisualState 的 RenderRate 分支）；
+        // 静止帧关闭自动调整，避免宿主持续请求高帧率时把降质永久保留。
+        this->ResampleToScreenPixelsOn();
+        this->SetImageSampleFactor(1);
+        this->SetAutoAdjustImageQuality(0);
         m_maskReslice = vtkSmartPointer<vtkImageReslice>::New();
         m_maskReslice->SetInterpolationModeToNearestNeighbor();
         m_maskReslice->SetOutputScalarType(VTK_UNSIGNED_CHAR);
@@ -681,7 +688,8 @@ void SliceStrategy::SetCoordinateText(const std::array<double, 3>& worldOrigin)
     }
     std::ostringstream text;
     text.imbue(std::locale::classic());
-    text << u8"场景 坐标系\n" << std::fixed << std::setprecision(6)
+    // 三个切片视图各自已有位置；只显示本视图切片平面的动态世界坐标，不重复静态标题。
+    text << "场景坐标系 " << std::fixed << std::setprecision(6)
          << worldOrigin[axis] << " mm";
     m_coordinateText->SetInput(text.str().c_str());
     m_coordinateText->VisibilityOn();
@@ -725,6 +733,10 @@ bool SliceStrategy::GetMaskWorkingPixelsValid() const
 void SliceStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> ren) {
     BaseVisualStrategy::AttachRenderer(ren); //
     m_renderer = ren;
+    // 数据框外沿用视口背景色，切片范围内的背景峰也映射到同一灰度，消除矩形边界。
+    if (m_slice && ren) {
+        m_slice->GetProperty()->SetBackingColor(ren->GetBackground());
+    }
 }
 
 void SliceStrategy::SetCrosshair(const double focusWorld[3],
@@ -767,6 +779,16 @@ bool SliceStrategy::SetVisualState(
     const RenderParams& params,
     const UpdateFlags flags)
 {
+    if ((flags & UpdateFlags::RenderRate) != UpdateFlags::None
+        && m_mapper) {
+        // 交互帧允许 VTK 自动降质；静止帧关闭自动调整并还原全分辨率采样。
+        // 不能只依赖宿主下发的帧率：宿主可能始终按交互帧率请求渲染。
+        m_mapper->SetAutoAdjustImageQuality(params.isInteracting ? 1 : 0);
+        if (!params.isInteracting) {
+            m_mapper->ResampleToScreenPixelsOn();
+            m_mapper->SetImageSampleFactor(1);
+        }
+    }
     if ((flags & UpdateFlags::WindowLevel) != UpdateFlags::None
         || (flags & UpdateFlags::Material) != UpdateFlags::None) {
         if (m_slice && m_slice->GetProperty()) {
@@ -812,6 +834,9 @@ bool SliceStrategy::SetVisualState(
                     })) {
                 return false;
             }
+            const double determinant = vtkMatrix4x4::Determinant(params.modelMatrix.data());
+            if (!std::isfinite(determinant) || determinant == 0.0) return false;
+
             std::array<double, 16> worldToInput{};
             vtkMatrix4x4::Invert(
                 params.modelMatrix.data(), worldToInput.data());
@@ -861,6 +886,9 @@ bool SliceStrategy::SetVisualState(
             (params.visibilityMask & VisFlags::Crosshair) ? 1 : 0;
         if (m_vLineActor) m_vLineActor->SetVisibility(visibility);
         if (m_hLineActor) m_hLineActor->SetVisibility(visibility);
+        // 灰度图像可单独隐藏，表面轮廓由 SurfaceOverlay 独立叠加，互不影响。
+        if (m_slice) m_slice->SetVisibility(
+            (params.visibilityMask & VisFlags::GrayImage) ? 1 : 0);
     }
     return true;
 }

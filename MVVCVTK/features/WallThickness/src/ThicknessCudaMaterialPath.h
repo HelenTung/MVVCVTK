@@ -1,4 +1,5 @@
 #pragma once
+#include "ThicknessCudaCompat.h"
 #include "ThicknessPositivePath.h"
 #include "ThicknessCudaExactPolynomial.h"
 
@@ -8,7 +9,7 @@ struct Result {bool valid=false;double front=0,back=0;};
 struct State {
     bool material=false,ended=false,event=false;
     int lastSign=0;double first=0,last=0;
-    __device__ bool Span(int sign,double low,double high) {
+    WALL_DEVICE bool Span(int sign,double low,double high) {
         if(event){if(!lastSign || sign==lastSign)return false;event=false;}
         lastSign=sign;
         if(sign>0){if(ended)return false;if(!material)first=low;material=true;last=high;}
@@ -16,7 +17,7 @@ struct State {
         return true;
     }
 };
-__device__ inline bool Isolate(std::array<Interval,4> b,double low,double high,double tolerance,
+WALL_DEVICE inline bool Isolate(std::array<Interval,4> b,double low,double high,double tolerance,
                               std::size_t& visited,State& state)
 {
     struct Pending {std::array<Interval,4> b;double low,high;unsigned depth;};
@@ -41,7 +42,7 @@ __device__ inline bool Isolate(std::array<Interval,4> b,double low,double high,d
     }
 }
 template<class Field>
-__device__ Result Get(const Field& field,const std::array<double,3>& from,const std::array<double,3>& delta,
+WALL_DEVICE Result Get(const Field& field,const std::array<double,3>& from,const std::array<double,3>& delta,
                      double length,double epsilon,double maximumTrim,double tolerance)
 {
     Result result;

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Data/DataService.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Data/Internal/RoiPreparedCandidate.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 
 #include <array>
 #include <memory>
@@ -8,7 +11,11 @@
 
 class ImageGrid3DPayload;
 
-class BaseDataManager : public AbstractDataManager {
+class BaseDataManager
+    : public AbstractDataManager
+    , public FeatureInternal::DataLifetimePort
+    , public FeatureInternal::RoiOperationPort
+    , public FeatureInternal::PreparedDataViewPort {
 protected:
     class Impl;
     std::unique_ptr<Impl> m_impl;
@@ -34,7 +41,11 @@ public:
     RoiOperationResult GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const override;
     RoiReadResult GetRoiPreview(const DataGraphSnapshot& graph,const RoiDefinition& definition) const override;
     RoiOperationResult SetRoiOperation(const RoiOperationRequest& request) override;
-    RoiOperationResult SetRoiOperationCommit(const RoiOperationRequest& request,RoiOperationResult candidate) override;
+    FeatureInternal::RoiPrepareResult PrepareRoiOperation(
+        const DataGraphSnapshot& graph, const RoiOperationRequest& request) const override;
+    RoiOperationResult CommitRoiOperation(
+        const RoiOperationRequest& request,
+        const std::shared_ptr<const RoiPreparedCandidate>& candidate) override;
     RoiArchiveRestoreResult LoadRoiArchiveReader(const RoiArchiveReader&,const std::vector<RoiSourceMapping>&,const RoiArchiveRestoreOptions& options) override;
     DataGraphSnapshot GetDataGraph() const override;
     DataSnapshot GetData(
@@ -62,11 +73,17 @@ public:
     VtkSurfaceMeshSnapshot GetSurfaceMesh(
         const DataGraphSnapshot& graph,
         const DataRevisionRef& ref) const override;
-    DataLifetimeState GetDataLifetime(const DataEntityId& scopeId) const override;
-    DataLifetimeState SetDataRelease(const DataEntityId& scopeId) override;
+    DataInternal::DataLifetimeState GetLifetimeState(const DataEntityId& scopeId) const override;
+    DataReleaseResult ReleaseData(const DataEntityId& scopeId) override;
+    std::weak_ptr<DataInternal::DataLifetimeAccess> GetLifetimeAccess(
+        const DataEntityId& scopeId) const override;
     std::unique_ptr<DataChangeBatch> StartDataChanges() override;
-    std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared) override;
+    // Prepared views bind their render resources to the next publication.
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+        const DataRevisionRef& ref,
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared) override;
+    bool AttachPreparedResource(const DataEntityId& outputEntity,
+        DataInternal::PreparedResource resource) override;
     DataEntityId CreateDataEntityId() override;
     bool SetDataType(DataTypeDescriptor descriptor) override;
     DataCommitResult SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt = nullptr) override;
@@ -98,9 +115,9 @@ public:
     bool SetFromBuffer(const VolumeBuffer& buffer) override;
     DataLoadStageSnapshot GetLoadStage() const override;
     // 接纳正式修订；此步骤不切换 primary binding 或视图。
-    DataLoadState GetLoadState() const override;
+    DataInternal::LoadState GetLoadState() const override;
     bool SetLoadActivation(const DataRevisionRef&, DataBindingRevision) override;
-    void SetLoadStatus(const DataRevisionRef&, DataLoadStatus) override;
+    void SetLoadStatus(const DataRevisionRef&, DataInternal::LoadStatus) override;
     bool SetLoadAccepted(const DataLoadStageSnapshot& stage) override;
     bool SetLoadCommit(
         const DataLoadStageSnapshot& expectedStage,

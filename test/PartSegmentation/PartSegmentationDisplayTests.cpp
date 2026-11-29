@@ -534,6 +534,78 @@ int GetPartDisplayFailCount()
         "DVR geometry picking accepts unselected labels and rejects business-hidden parts without mutating the actor") ? 0 : 1;
     pickWindow->RemoveRenderer(markerRenderer);
     marker->DetachRenderer(markerRenderer);
+
+    // Primary3D：全部零件业务隐藏时整个表面 prop 必须离场，任一可见零件恢复时重新进入渲染。
+    auto primarySurface = std::make_shared<PartSurfaceOverlayStrategy>(false);
+    primarySurface->SetInputData(sharedSurface);
+    vtkNew<vtkRenderer> primaryRenderer;
+    primarySurface->AttachRenderer(primaryRenderer);
+    vtkNew<vtkRenderWindow> primaryWindow;
+    primaryWindow->SetSize(256, 256);
+    primaryWindow->AddRenderer(primaryRenderer);
+    if (sharedSurface) primaryRenderer->ResetCamera(sharedSurface->GetBounds());
+    primaryRenderer->GetViewProps()->InitTraversal();
+    auto* primaryActor = vtkActor::SafeDownCast(primaryRenderer->GetViewProps()->GetNextProp());
+    auto* primaryOutline = vtkActor::SafeDownCast(primaryRenderer->GetViewProps()->GetNextProp());
+    const bool didShowPrimary = primarySurface->SetPartStates(*firstStates)
+        && primaryActor && primaryActor->GetVisibility();
+    const bool didHidePrimary = primarySurface->SetPartStates(*hiddenStates)
+        && primaryActor && !primaryActor->GetVisibility()
+        && primaryOutline && !primaryOutline->GetVisibility()
+        && !primarySurface->GetPickedLabel(128, 128, primaryRenderer);
+    const bool didRestorePrimary = primarySurface->SetPartStates(*firstStates)
+        && primaryActor && primaryActor->GetVisibility()
+        && primarySurface->GetPickedLabel(128, 128, primaryRenderer) == std::optional<PartLabelId>(1);
+    failureCount += GetCaseResult(didShowPrimary && didHidePrimary && didRestorePrimary,
+        "Primary3D surface overlay leaves rendering for fully hidden parts and restores with picking")
+        ? 0 : 1;
+    primaryWindow->RemoveRenderer(primaryRenderer);
+    primarySurface->DetachRenderer(primaryRenderer);
+
+    // 2D：切片填充与 3D 同步离场/恢复，拾取在离场时拒绝命中；差分轮廓独立于该可见性。
+    auto stateSlice = std::make_shared<PartSliceOverlayStrategy>(Orientation::Top_down);
+    stateSlice->SetInputData(labels);
+    FeatureOverlayState stateSliceState;
+    stateSliceState.cursor = { 1.0, 2.0, 3.0 };
+    stateSlice->SetOverlayState(stateSliceState);
+    vtkNew<vtkRenderer> stateSliceRenderer;
+    stateSlice->AttachRenderer(stateSliceRenderer);
+    stateSliceRenderer->GetViewProps()->InitTraversal();
+    auto* stateSliceProp = vtkImageSlice::SafeDownCast(
+        stateSliceRenderer->GetViewProps()->GetNextProp());
+    auto* stateSliceOutline = vtkActor::SafeDownCast(
+        stateSliceRenderer->GetViewProps()->GetNextProp());
+    const bool didShowSlice = stateSliceProp && stateSliceProp->GetVisibility()
+        && stateSlice->SetPartStates(*firstStates)
+        && stateSliceProp->GetVisibility();
+    const bool didHideSlice = stateSlice->SetPartStates(*hiddenStates)
+        && stateSliceProp && !stateSliceProp->GetVisibility()
+        && stateSliceOutline && !stateSliceOutline->GetVisibility()
+        && !stateSlice->GetPickedLabel(128, 128, stateSliceRenderer);
+    const bool didRestoreSlice = stateSlice->SetPartStates(*firstStates)
+        && stateSliceProp && stateSliceProp->GetVisibility();
+    failureCount += GetCaseResult(didShowSlice && didHideSlice && didRestoreSlice,
+        "Slice overlay fill follows all-hidden departure and restoration without changing picking semantics")
+        ? 0 : 1;
+    stateSlice->DetachRenderer(stateSliceRenderer);
+
+    auto differenceSlice = std::make_shared<PartSliceOverlayStrategy>(
+        Orientation::Top_down, previous);
+    differenceSlice->SetInputData(edited);
+    const bool didHideDifference = differenceSlice->SetPartStates(*hiddenStates);
+    vtkNew<vtkRenderer> differenceRenderer;
+    differenceSlice->AttachRenderer(differenceRenderer);
+    differenceRenderer->GetViewProps()->InitTraversal();
+    auto* differenceProp = vtkImageSlice::SafeDownCast(
+        differenceRenderer->GetViewProps()->GetNextProp());
+    auto* differenceOutline = vtkActor::SafeDownCast(
+        differenceRenderer->GetViewProps()->GetNextProp());
+    failureCount += GetCaseResult(didHideDifference
+        && differenceProp && !differenceProp->GetVisibility()
+        && differenceOutline && differenceOutline->GetVisibility(),
+        "Edit difference outline stays visible while every part is business-hidden")
+        ? 0 : 1;
+    differenceSlice->DetachRenderer(differenceRenderer);
     failureCount += GetCaseResult(
         selectedStates
             && selectedStates->statesByLabel[1].isSelected

@@ -1,4 +1,5 @@
 // 测试用途：核验色带方向、稀疏标签、正式数据只读性和变换后的轮廓。
+#include "../VtkTestDiagnostics.h"
 #include "Render/GapDisplayData.h"
 #include "Render/Strategies/GapOverlayStrategies.h"
 #include "Render/CropGeometryOverlay.h"
@@ -34,7 +35,7 @@ void Capture(vtkRenderer* renderer,const char* path) {
     vtkNew<vtkPNGWriter> writer;writer->SetFileName(path);writer->SetInputConnection(pixels->GetOutputPort());writer->Write();
 }
 }
-int main()
+static int Run()
 {
     auto thickness=AnalysisColorStyle::BuildRamp({0,5},true);
     double low[3],high[3];thickness->GetColor(0,low);thickness->GetColor(5,high);
@@ -273,8 +274,10 @@ int main()
         mesh->AttachRenderer(renderer);Capture(renderer,"RenderParity-Gap3D.png");
         mesh->DetachRenderer(renderer);Check(renderer->GetViewProps()->GetNumberOfItems()==0,"gap legend and mesh clean up together");
         auto slice=std::make_shared<GapSliceOverlayStrategy>(Orientation::Top_down,display);
+        slice->AttachRenderer(renderer);
+        Capture(renderer, "RenderParity-EmptyGapSlice.png");
         slice->SetInputData(image);slice->SetOverlayState({{6,20.5,36}});
-        slice->AttachRenderer(renderer);Capture(renderer,"RenderParity-GapSlice.png");
+        Capture(renderer,"RenderParity-GapSlice.png");
         slice->DetachRenderer(renderer);Check(renderer->GetViewProps()->GetNumberOfItems()==0,"gap slice colour, outline and legend clean up together");
     }
     stopping=true;Check(!GapDisplayData::Build(image,{a,c},stopping),"cancelled display has no partial candidate");
@@ -282,9 +285,14 @@ int main()
     Check(!GapDisplayData::Build(image,{bad},stopping),"out-of-source bbox is rejected before allocation");
     vtkNew<vtkCubeSource> cube;cube->Update();vtkNew<vtkRenderer> renderer;
     auto surface=std::make_shared<SurfaceSliceOverlayStrategy>(std::array<double,3>{0,0,1});
+    surface->AttachRenderer(renderer);
+    SurfaceOverlayStrategy emptySurface;
+    emptySurface.AttachRenderer(renderer);
+    Capture(renderer, "RenderParity-EmptySurfaceSlice.png");
+    emptySurface.DetachRenderer(renderer);
     surface->SetInputData(cube->GetOutput());FeatureOverlayState state;
     state.cursor={10,20,30};state.modelToWorld={0,-2,0,10,3,0,0,20,0,0,4,30,0,0,0,1};
-    surface->SetOverlayState(state);surface->AttachRenderer(renderer);
+    surface->SetOverlayState(state);
     renderer->GetViewProps()->InitTraversal();
     auto* actor=vtkActor::SafeDownCast(renderer->GetViewProps()->GetNextProp());
     auto* mapper=actor?vtkPolyDataMapper::SafeDownCast(actor->GetMapper()):nullptr;
@@ -308,6 +316,24 @@ int main()
             && label.find(u8"半径")!=std::string::npos && label.find("mm")!=std::string::npos;
     }
     Check(hasDimensionOnly,"geometry annotations keep dimensions and units without business titles");
+    auto* props = renderer->GetViewProps();
+    auto* section = vtkActor2D::SafeDownCast(props->GetItemAsObject(0));
+    operation.geometryType = CropShape::Plane;
+    operation.planeNormalInInputModel = {0, 0, 1};
+    crop->SetOperation(operation, {0, 0, 0, 0, 0, 0});
+    crop->SetOverlayState({{0, 0, 0}});
+    Check(section && !section->GetVisibility(), "coincident crop bounds hide the invalid plane section");
+    crop->SetOperation(operation, {-5, 5, -5, 5, -5, 5});
+    crop->SetOverlayState({{0, 0, 0}});
+    Check(section && section->GetVisibility(), "valid bounds restore the plane section");
+    operation.planeNormalInInputModel = {0, 0, 0};
+    crop->SetOperation(operation, {-5, 5, -5, 5, -5, 5});
+    Check(section && !section->GetVisibility(), "zero crop normal never enters the plane pipeline");
     crop->DetachRenderer(renderer);Check(renderer->GetViewProps()->GetNumberOfItems()==0,"crop annotations leave no residue");
     return failures?1:0;
+}
+
+int main()
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(); });
 }

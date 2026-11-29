@@ -102,7 +102,7 @@ struct GapSurfaceConfig {
     double dataRangeRatio = 0.0;
     // AbsoluteValue 下直接使用输入标量域中的阈值。
     double absoluteIsoValue = 0.0;
-    // DefX 材料定义的背景与材料均值；Feature 只做请求映射。
+    // 输入标量域中的背景均值与材料均值。
     float backgroundMean = 0.0f;
     float materialMean = 0.0f;
 };
@@ -158,7 +158,6 @@ struct GapDisplayParams final {
     GapDisplayStyle style=GapDisplayStyle::Constant;
     // 按本 Feature 当前体积范围渐变的相对叠加强度，仍乘以各视图原有透明度。
     std::array<double,2> opacityRange{0.15,1.0};
-    // 当前视域的精确几何批次驻留目标，不限制正式对象数量。
 };
 
 struct GapObjectSelection final {
@@ -179,12 +178,10 @@ struct GapHostState final {
     DataRevisionRef statisticsData;
     DataRevisionRef resultSet;
     bool isViewActive = false;
-    bool isExitPending = false;
     bool isOverlayVisible = false;
     GapDisplayParams display;
     std::optional<std::array<double,2>> displayRange;
     bool isDisplayComplete=true,hasDisplayFailure=false;
-    std::uint64_t displayRequestedBatches=0,displayLoadedBatches=0;
     std::string displayMessage;
     DataRevisionRef selectionResult;
     std::optional<std::int32_t> selectedObject;

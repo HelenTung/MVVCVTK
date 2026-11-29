@@ -1,5 +1,7 @@
 #pragma once
 #include "Host/HostFeature.h"
+#include "Host/HostFeatureEntry.h"
+#include "Host/Internal/FeatureOperationState.h"
 #include <functional>
 #include <memory>
 #include <optional>
@@ -33,11 +35,11 @@ public:
     HostFeatureRuntime& operator=(const HostFeatureRuntime&) = delete;
     bool StartOwner(Ports ports);
     bool StopOwner();
-    bool AttachFeature(const std::shared_ptr<HostFeature>& feature);
-    DetachResult DetachFeature(const HostFeature& feature);
+    bool AttachFeature(const std::shared_ptr<HostFeatureEntry>& feature);
+    DetachResult DetachFeature(const HostFeatureEntry& feature);
     bool DetachFeatures();
     void SendFeatureTicks() noexcept;
-    std::optional<std::vector<FeatureOperationState>> GetOperationStates() const;
+    std::optional<std::vector<HostInternal::FeatureOperationState>> GetOperationStates() const;
     bool GetIsEmpty() const noexcept;
     bool GetIsChanging() const noexcept;
 private:

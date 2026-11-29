@@ -72,8 +72,12 @@ public:
         BackgroundColor background;
         WindowLevelParams windowLevel;
         WindowLevelMode windowLevelMode = WindowLevelMode::Auto;
+        // 与窗宽窗位同处 shadow/commit 事务：失败更新不会留下来源偏差。
+        WindowFieldSource windowWidthSource = WindowFieldSource::Auto;
+        WindowFieldSource windowCenterSource = WindowFieldSource::Auto;
         uint32_t visibilityMask = VisFlags::Planes3D
-            | VisFlags::Crosshair | VisFlags::Ruler;
+            | VisFlags::Crosshair
+            | VisFlags::GrayImage;
         std::array<double, 3> cursorWorld = { 0.0, 0.0, 0.0 };
         std::array<double, 3> cursorRawWorld = { 0.0, 0.0, 0.0 };
         int cursorAxis = -1;
@@ -360,6 +364,8 @@ public:
     std::optional<TransformCandidate> m_transformFrozen;
     std::thread::id m_transformThread;
     bool m_isTransformFrameValid = true;
+    // 提交帧产生的 Transform 刷新延后到下一帧 collect 之前广播。
+    bool m_transformRefreshPending = false;
 };
 
 // 展示状态复用同一套值比较与 shadow/revision 事务实现，但持有独立存储和独立事件出口。
@@ -810,6 +816,8 @@ void SharedInteractionState::SetPreInitConfig(const PreInitConfig& config)
             const bool hasModeChanged =
                 view.windowLevelMode != WindowLevelMode::Manual;
             view.windowLevelMode = WindowLevelMode::Manual;
+            view.windowWidthSource = WindowFieldSource::Manual;
+            view.windowCenterSource = WindowFieldSource::Manual;
             const bool hasValueChanged = Impl::SetWindowLevel(
                 view.windowLevel, config.windowLevel);
             if (hasModeChanged || hasValueChanged) {
@@ -957,22 +965,47 @@ bool SharedInteractionState::GetTransformFrameValid() const
 
 bool SharedInteractionState::SetTransformFrameCommit() noexcept
 {
-    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
-    if (!m_impl->m_transformFrozen) return true;
-    if (!m_impl->m_isTransformFrameValid) return false;
-    const auto candidate = *m_impl->m_transformFrozen;
-    if (m_impl->m_modelMatrix != candidate.matrix) ++m_impl->m_transformRevision;
-    m_impl->m_modelMatrix = candidate.matrix;
-    m_impl->m_modelInverse = candidate.inverse;
-    m_impl->m_transformFrozen.reset();
-    m_impl->m_transformPending.reset();
-    if (candidate.boundary == ModelTransformStatus::Committed) {
-        m_impl->m_committedMatrix = candidate.matrix;
-        m_impl->m_committedInverse = candidate.inverse;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (!m_impl->m_transformFrozen) return true;
+        if (!m_impl->m_isTransformFrameValid) return false;
+        const auto candidate = *m_impl->m_transformFrozen;
+        if (m_impl->m_modelMatrix != candidate.matrix) ++m_impl->m_transformRevision;
+        m_impl->m_modelMatrix = candidate.matrix;
+        m_impl->m_modelInverse = candidate.inverse;
+        m_impl->m_transformFrozen.reset();
+        m_impl->m_transformPending.reset();
+        if (candidate.boundary == ModelTransformStatus::Committed) {
+            m_impl->m_committedMatrix = candidate.matrix;
+            m_impl->m_committedInverse = candidate.inverse;
+            m_impl->m_transformRefreshPending = true;
+        }
+        if (candidate.boundary != ModelTransformStatus::None)
+            m_impl->ClearTransformEdit(candidate.boundary);
     }
-    if (candidate.boundary != ModelTransformStatus::None)
-        m_impl->ClearTransformEdit(candidate.boundary);
+    // 提交帧之后 modelToWorld 才成为 committed；刷新不能在本帧末尾直接广播，
+    // 否则调用方紧随的宿主帧绘制 会先看到未消费的 dirty 而 Deferred。
+    // 改由宿主在下一帧 collect 之前 ConsumeTransformRefresh() 发出：
+    // 策略仍会在下一帧用新快照重建 actor，最终画面不变。
     return true;
+}
+
+bool SharedInteractionState::ConsumeTransformRefresh()
+{
+    bool isPending = false;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        isPending = std::exchange(m_impl->m_transformRefreshPending, false);
+    }
+    // 观察者可能回读状态，刷新事件必须在状态锁外广播。
+    if (isPending) m_impl->SendFlags(UpdateFlags::Transform);
+    return isPending;
+}
+
+bool SharedInteractionState::HasTransformRefreshPending() const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->m_transformRefreshPending;
 }
 
 bool SharedInteractionState::ClearTransformFrame() noexcept
@@ -1243,6 +1276,8 @@ void SharedInteractionState::SetWindowLevel(double windowWidth, double windowCen
         const bool hasModeChanged =
             view.windowLevelMode != WindowLevelMode::Manual;
         view.windowLevelMode = WindowLevelMode::Manual;
+        view.windowWidthSource = WindowFieldSource::Manual;
+        view.windowCenterSource = WindowFieldSource::Manual;
         const bool hasValueChanged = Impl::SetWindowLevel(
             view.windowLevel,
             { windowWidth, windowCenter });
@@ -1273,7 +1308,9 @@ bool SharedInteractionState::SetAutoWindowLevel(
 }
 
 bool SharedInteractionState::ResetWindowLevel(
-    const WindowLevelParams& windowLevel)
+    const WindowLevelParams& windowLevel,
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
 {
     bool hasChanged = false;
     {
@@ -1282,14 +1319,42 @@ bool SharedInteractionState::ResetWindowLevel(
         const bool hasModeChanged =
             view.windowLevelMode != WindowLevelMode::Auto;
         view.windowLevelMode = WindowLevelMode::Auto;
+        // 来源与值同事务写入；失败事务丢弃整个 shadow，不会留下偏差。
+        const bool hasSourceChanged =
+            view.windowWidthSource != windowWidthSource
+            || view.windowCenterSource != windowCenterSource;
+        view.windowWidthSource = windowWidthSource;
+        view.windowCenterSource = windowCenterSource;
         const bool hasValueChanged = Impl::SetWindowLevel(
             view.windowLevel, windowLevel);
-        hasChanged = hasModeChanged || hasValueChanged;
+        hasChanged = hasModeChanged || hasSourceChanged || hasValueChanged;
         m_impl->SetViewChanged(
             UpdateFlags::WindowLevel, hasChanged);
     }
     if (hasChanged) m_impl->SendFlags(UpdateFlags::WindowLevel);
     return true;
+}
+
+void SharedInteractionState::SetWindowFieldSources(
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    auto& view = m_impl->GetViewValues();
+    view.windowWidthSource = windowWidthSource;
+    view.windowCenterSource = windowCenterSource;
+}
+
+WindowFieldSource SharedInteractionState::GetWindowWidthSource() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->GetViewValues().windowWidthSource;
+}
+
+WindowFieldSource SharedInteractionState::GetWindowCenterSource() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->GetViewValues().windowCenterSource;
 }
 
 WindowLevelParams SharedInteractionState::GetWindowLevel() const
@@ -1527,9 +1592,30 @@ bool ViewPresentationState::SetAutoWindowLevel(
 }
 
 bool ViewPresentationState::ResetWindowLevel(
-    const WindowLevelParams& windowLevel)
+    const WindowLevelParams& windowLevel,
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
 {
-    return m_impl->storage.ResetWindowLevel(windowLevel);
+    return m_impl->storage.ResetWindowLevel(
+        windowLevel, windowWidthSource, windowCenterSource);
+}
+
+void ViewPresentationState::SetWindowFieldSources(
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
+{
+    m_impl->storage.SetWindowFieldSources(
+        windowWidthSource, windowCenterSource);
+}
+
+WindowFieldSource ViewPresentationState::GetWindowWidthSource() const
+{
+    return m_impl->storage.GetWindowWidthSource();
+}
+
+WindowFieldSource ViewPresentationState::GetWindowCenterSource() const
+{
+    return m_impl->storage.GetWindowCenterSource();
 }
 
 WindowLevelParams ViewPresentationState::GetWindowLevel() const

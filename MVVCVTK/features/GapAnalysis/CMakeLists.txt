@@ -6,6 +6,7 @@ set(MVVCVTK_GAP_SOURCES
     include/Render/Strategies/GapOverlayStrategies.h
     include/Services/GapAnalysisService.h
     src/GapParentRecord.h
+    src/Host/GapHostDiagnostics.h
     src/Host/GapHostFeature.cpp
     src/GapResultReader.cpp
     src/GapResultReader.h
@@ -45,12 +46,40 @@ set_target_properties(
 )
 # build tree 与 SDK install tree 都让私有 kernel 和 DefX runtime 成对出现；
 # C++ 加载器据此解析唯一绝对路径，不修改外部供应商根中的原始工件。
+# The imported DLL can change independently of the kernel link inputs.
+function(_gap_refresh_defx config runtime_dir)
+    string(TOUPPER "${config}" import_config)
+    if(NOT import_config STREQUAL "DEBUG")
+        set(import_config RELEASE)
+    endif()
+    get_target_property(defx DefX::Analysis "IMPORTED_LOCATION_${import_config}")
+    configure_file("${defx}" "${runtime_dir}/DefXAnalysis.dll" COPYONLY)
+endfunction()
+
+set(_gap_runtime_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+if(CMAKE_CONFIGURATION_TYPES)
+    foreach(_gap_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        _gap_refresh_defx("${_gap_config}" "${_gap_runtime_dir}/${_gap_config}")
+    endforeach()
+    string(APPEND _gap_runtime_dir "/$<CONFIG>")
+else()
+    _gap_refresh_defx("${CMAKE_BUILD_TYPE}" "${_gap_runtime_dir}")
+endif()
+
+# Track the DLL as an output so deleting it repairs even an up-to-date kernel.
+set(_gap_defx_output "${_gap_runtime_dir}/DefXAnalysis.dll")
 add_custom_command(
-    TARGET gap_kernel
-    POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "$<TARGET_FILE:DefX::Analysis>"
-        "$<TARGET_FILE_DIR:gap_kernel>"
+    OUTPUT "${_gap_defx_output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_gap_runtime_dir}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:DefX::Analysis>" "${_gap_defx_output}"
+    DEPENDS "$<TARGET_FILE:DefX::Analysis>"
+    VERBATIM
+)
+set_source_files_properties("${_gap_defx_output}" PROPERTIES HEADER_FILE_ONLY TRUE)
+target_sources(gap_kernel PRIVATE "${_gap_defx_output}")
+add_custom_command(
+    TARGET gap_kernel POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:DefX::Analysis>" "$<TARGET_FILE_DIR:gap_kernel>"
     VERBATIM
 )
 source_group(
@@ -148,9 +177,10 @@ SetApiDefaults(gap_analysis)
 target_link_libraries(
     gap_analysis
     PUBLIC
-        MVVCVTK::FeatureSPI
+        MVVCVTK::HostAPI
         ${MVVCVTK_VTK_PUBLIC_TARGETS}
     PRIVATE
+        MVVCVTK::FeatureSPI
         "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>"
         ${MVVCVTK_VTK_TARGETS}
 )

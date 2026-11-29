@@ -5,6 +5,7 @@
 #include "Algorithms/PartLabelEditor.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/DataPayloads.h"
+#include "Host/Internal/FeatureOperationState.h"
 #include "Host/PartSegmentationHostTypes.h"
 #include "Model/PartLineageMatcher.h"
 #include "Render/Internal/PartSurfaceProductBuilder.h"
@@ -46,6 +47,9 @@ struct PartLabelCandidate final {
     std::shared_ptr<const PartCatalog> catalog;
     std::uint64_t expectedResultRevision = 0;
     std::uint64_t expectedCatalogRevision = 0;
+    // 独立 Start（无 previous）允许在已有 catalog 上发布新 PartSet；
+    // 编辑/撤销仍走 expected 版本校验。
+    bool isIndependentStart = false;
     std::shared_ptr<const PartSurfaceProduct> surface;
     std::size_t surfaceBytes = 0;
     std::size_t requiredBytes = 0;
@@ -100,7 +104,7 @@ public:
         std::uint64_t requestId) const noexcept;
     bool GetIsBusy() const; // 业务准入；可选显示工作可被后续业务替换。
     bool GetIsSurfaceBusy() const;
-    std::optional<FeatureOperationState> GetExecutionState(std::uint64_t requestId) const;
+    std::optional<HostInternal::FeatureOperationState> GetExecutionState(std::uint64_t requestId) const;
     bool Stop(std::chrono::steady_clock::time_point deadline) noexcept;
 
 private:
@@ -112,6 +116,7 @@ private:
         PartHistorySnapshot previous;
         std::uint64_t expectedResultRevision = 0;
         std::uint64_t expectedCatalogRevision = 0;
+        bool isIndependentStart = false;
         std::size_t retainedSurfaceBytes = 0;
         std::optional<PartEditJob> edit;
     };

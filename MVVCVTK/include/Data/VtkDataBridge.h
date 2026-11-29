@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Data/DataPayloads.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 #include "Host/TrustedDataPort.h"
 
 #include <memory>
@@ -28,11 +29,11 @@ public:
     std::shared_ptr<const SurfaceMeshPayload> CreateMeshPayload(
         vtkPolyData* mesh, std::string coordinateFrame = "RAS") const;
 
-    // Large copies/array enumeration run on the worker. A matching image source shares its scalar array.
-    static std::shared_ptr<const VtkPreparedDataView> BuildDataView(
-        std::shared_ptr<const IDataPayload> payload, VtkImageGridSnapshot source = {});
-    std::shared_ptr<const VtkPreparedDataView> SetPreparedDataView(
-        const DataRevisionRef& ref, std::shared_ptr<const VtkPreparedDataView> prepared);
+    // Source-only prepared view registration; the public projection was removed in B4.
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> SetPreparedDataView(
+        const DataRevisionRef& ref,
+        std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared);
+
     VtkImageGridSnapshot GetImageGrid(DataSnapshot data) const;
     VtkLabelMapSnapshot GetLabelMap(DataSnapshot data) const;
     VtkSurfaceMeshSnapshot GetSurfaceMesh(DataSnapshot data) const;

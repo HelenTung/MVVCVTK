@@ -1,5 +1,6 @@
 #include "Algorithms/CropMeshAlgorithm.h"
 #include "Algorithms/CropMeshExact.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 #include <vtkCellArray.h>
 #include <vtkCellData.h>
 #include <vtkDataArray.h>
@@ -123,7 +124,7 @@ public:
     {
         CheckStop();
         // The trusted worker factory validates lossless attributes and isolates VTK traversal state.
-        const auto input=m_canonical?VtkPreparedDataView::BuildDataView(m_canonical):VtkPreparedDataView::BuildDataView(m_source);
+        const auto input=m_canonical?DataInternal::VtkPreparedDataView::BuildDataView(m_canonical):DataInternal::VtkPreparedDataView::BuildDataView(m_source);
         if(!input||!input->mesh||!input->mesh->mesh)throw Failure{CropFailure::BadInput,"Mesh input cannot be frozen without attribute or geometry loss."};
         m_input=input->mesh->mesh;
         m_output->GetPointData()->InterpolateAllocate(m_input->GetPointData());

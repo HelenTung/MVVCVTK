@@ -2,11 +2,13 @@
 #include "JsonInput.h"
 #include "MappedArrayStorage.h"
 #include <QSaveFile>
+#include <QCryptographicHash>
 #include <QTextStream>
 #include <QDir>
 #include <QFileInfo>
 #include <QLocale>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 namespace Manual {
 namespace {
@@ -30,10 +32,12 @@ std::shared_ptr<const SurfaceMeasurementSelection> ReadSurfaceMeasurement(
     const auto& points=*snapshot.points;const auto& triangles=*snapshot.triangleIndices;
     if(triangles.size()%3 || snapshot.triangleValidity->size()!=triangles.size()/3)
         throw std::invalid_argument("三角形质量信息与拓扑不一致");
-    ResultArrayScope storage;auto result=std::make_shared<SurfaceMeasurementSelection>();
+    ResultArrayStorage storage;auto result=std::make_shared<SurfaceMeasurementSelection>();
     result->generation=snapshot.dataRevision;result->source=snapshot.sourceRevision;result->mesh=snapshot.meshRevision;
+    result->vertices=DataArray<std::uint64_t>(storage.GetStorage());
+    result->triangles=DataArray<std::uint64_t>(storage.GetStorage());
     result->totalVertices=points.size();result->totalTriangles=triangles.size()/3;
-    DataArray<std::uint8_t> used(points.size(),0);
+    DataArray<std::uint8_t> used(storage.GetStorage());used.resize(points.size(),0);
     const auto valid=[&](std::uint32_t id){const auto& point=points[id];return static_cast<int>(point.flags)==0
         &&point.validSupportRatio>=criteria.support&&point.estimatedLocalizationSigma<=criteria.sigma&&point.fitResidual<=criteria.residual;};
     for(std::size_t i=0;i<result->totalTriangles;++i) {
@@ -97,5 +101,76 @@ std::uint64_t ExportSurfaceFixture(const QString& path,const SurfaceGenerationSn
     }
     if(!triangleCount)throw std::runtime_error("参考表面选区为空");
     text<<"endsolid measured_surface_regression\n";Finish(file,text,checkpoint,commit);return triangleCount;
+}
+
+// 逐位校验：用与文件导出完全相同的列、顺序和 17 位精度，流式写入 SHA-256，不落盘、不拼整段内存。
+class ShaSink final : public QIODevice {
+public:
+    explicit ShaSink(QCryptographicHash::Algorithm algorithm=QCryptographicHash::Sha256):m_hash(algorithm){open(QIODevice::WriteOnly);}
+    QByteArray HexDigest()const{return m_hash.result().toHex();}
+protected:
+    qint64 readData(char*,qint64)override{return -1;}
+    qint64 writeData(const char* data,qint64 length)override{
+        // 文件导出使用 QIODevice::Text，Windows 上把 LF 写成 CRLF；哈希必须复现同一字节流。
+        qint64 consumed=0;
+        while(consumed<length){
+            const auto begin=data+consumed;const auto end=data+length;
+            const auto* newline=static_cast<const char*>(std::memchr(begin,'\n',static_cast<std::size_t>(end-begin)));
+            if(!newline){m_hash.addData(begin,int(end-begin));break;}
+            if(newline>begin)m_hash.addData(begin,int(newline-begin));
+            m_hash.addData("\r\n",2);
+            consumed=static_cast<qint64>(newline-data)+1;
+        }
+        return length;
+    }
+private:
+    QCryptographicHash m_hash;
+};
+
+QByteArray DigestSurfaceComparisonBody(const SurfaceGenerationSnapshot& snapshot,const ReportCheckpoint& checkpoint)
+{
+    if(!snapshot.points)throw std::invalid_argument("表面点不可用");
+    Check(checkpoint);
+    ShaSink sink;
+    QTextStream out(&sink);out.setLocale(QLocale::c());out.setRealNumberPrecision(17);
+    std::uint64_t i=0;
+    for(const auto& v:*snapshot.points) {
+        if(i%1024==0)Check(checkpoint);
+        out<<qulonglong(v.objectIndex)<<','<<qulonglong(i++);
+        for(auto x:v.positionModel)out<<','<<x;for(auto x:v.normalModel)out<<','<<x;
+        out<<','<<int(v.flags)<<','<<v.validSupportRatio<<','<<v.fitResidual<<','<<v.estimatedLocalizationSigma<<'\n';
+    }
+    out.flush();if(out.status()!=QTextStream::Ok)throw std::runtime_error("表面导出写入失败");
+    return sink.HexDigest();
+}
+
+QByteArray DigestSurfaceFixture(const SurfaceGenerationSnapshot& snapshot,
+    const std::array<double,16>& transform,bool selectionOnly,const ReportCheckpoint& checkpoint)
+{
+    if(!snapshot.points||!snapshot.triangleIndices)throw std::invalid_argument("正式测量表面不可用");
+    const auto& triangles=*snapshot.triangleIndices;
+    if(triangles.size()%3)throw std::runtime_error("正式表面三角形索引不完整");
+    Check(checkpoint);
+    ShaSink sink;
+    QTextStream text(&sink);text.setLocale(QLocale::c());text.setRealNumberPrecision(17);
+    text<<"solid measured_surface_regression\n";std::uint64_t triangleCount=0;
+    const auto facet=[&](const std::array<std::array<double,3>,3>& points){
+        if(triangleCount%1024==0)Check(checkpoint);
+        text<<"facet normal 0 0 0\nouter loop\n";
+        for(const auto& point:points){text<<"vertex";for(int row=0;row<3;++row)
+            text<<' '<<transform[row*4]*point[0]+transform[row*4+1]*point[1]+transform[row*4+2]*point[2]+transform[row*4+3];text<<'\n';}
+        text<<"endloop\nendfacet\n";++triangleCount;
+    };
+    if(selectionOnly&&snapshot.selection){for(const auto& piece:*snapshot.selection)facet(piece.points);}
+    else for(std::size_t face=0;face<triangles.size();face+=3){
+        std::array<std::array<double,3>,3> points;
+        for(std::size_t corner=0;corner<3;++corner){const auto index=triangles[face+corner];
+            if(index>=snapshot.points->size())throw std::runtime_error("正式表面三角形索引越界");points[corner]=(*snapshot.points)[index].positionModel;}
+        facet(points);
+    }
+    if(!triangleCount)throw std::runtime_error("参考表面选区为空");
+    text<<"endsolid measured_surface_regression\n";text.flush();
+    if(text.status()!=QTextStream::Ok)throw std::runtime_error("参考网格哈希写入失败");
+    return sink.HexDigest();
 }
 }

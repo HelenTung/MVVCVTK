@@ -1,18 +1,25 @@
 #pragma once
 
 #include "Host/HostCoreServices.h"
+#include "Host/Internal/HostFrameControl.h"
 #include "Host/HostFeature.h"
 #include "Host/HostFrameCoordinator.h"
+#include "Host/Internal/FeatureDataTransition.h"
+#include "Host/Internal/HostFrameTracking.h"
 #include "Host/Types/HostSessionTypes.h"
 #include "Interaction/NavigationBindings.h"
 
 #include <array>
+#include <chrono>
+#include <map>
 #include <memory>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace HostInternal { class FeatureViewLease; }
 
 class AbstractViewContext;
 class AppTaskExecutor;
@@ -22,6 +29,7 @@ class AppViewPort;
 class FeatureViewService;
 class OverlayService;
 class RenderUpdatePort;
+namespace HostInternal { class SharedUploadContext; }
 
 struct HostDataRoute final {
     std::string id;
@@ -87,6 +95,11 @@ public:
         const std::vector<HostRenderViewConfig>& configs,
         const NavigationBindings* bindings = nullptr);
 
+    // 仅供 VtkAppHostSession::BuildSession 在构建前注入；viewId 取
+    // HostRenderViewConfig::id。构建开始后调用无效。
+    bool SetSharedUploadContexts(
+        std::map<std::string, std::shared_ptr<HostInternal::SharedUploadContext>> contexts);
+
     // 返回目标视图的独立业务状态快照；调用方不获得 runtime/service 所有权。
     std::optional<HostRenderViewState> GetViewState(
         const HostViewTarget& target) const;
@@ -97,6 +110,12 @@ public:
         const HostViewTarget& target);
     // 按 topology 顺序返回全部 View；不可用项不读取 App 或 VTK 状态。
     std::vector<HostSceneViewState> GetSceneViewStates() const;
+    std::optional<HostInternal::FrameSceneState> GetFrameScene(const HostViewTarget& target) const;
+    std::vector<HostInternal::FrameSceneState> GetFrameScenes() const;
+    // Source-only B3 (D-01) frame identity for exact view; the public scene
+    // snapshot stays as the deprecated Phase 1 projection.
+    std::optional<HostInternal::FrameTracking> GetFrameTracking(
+        const std::string& viewId) const;
     std::weak_ptr<IHostViewDirectory> GetViewDirectory() const;
     std::vector<HostFeatureView> GetFeatureViews(
         const HostViewTargets& targets) const;
@@ -106,10 +125,15 @@ public:
         const std::string& viewId) const;
     std::optional<HostInputView> GetInputView(
         const HostViewTarget& target) const;
-    FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
-        FeatureDataTransitionRequest request);
-    FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
-    FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    // Source-only D-14 lease for one exact view. Empty for an unknown view,
+    // an inactive lease or a non-owner caller; the caller still checks
+    // GetIsActive/GetIsOwnerThread on the returned lease.
+    std::weak_ptr<const HostInternal::FeatureViewLease> GetViewLease(
+        const std::string& viewId) const;
+    HostInternal::FeatureDataTransitionState StartDataTransition(std::uint64_t ownerId,
+        HostInternal::FeatureDataTransitionRequest request);
+    HostInternal::FeatureDataTransitionState SetDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
+    HostInternal::FeatureDataTransitionState StopDataTransition(std::uint64_t ownerId, std::uint64_t requestId);
     // 非空 ids 绑定 Feature 的精确活动视图，空 ids 解除绑定。
     bool SetFeatureViews(
         const std::string& featureId,
@@ -140,9 +164,10 @@ public:
     HostFrameStageStatus BuildFrameStage(std::uint64_t nextEpoch);
     void SetFrameCommit(std::uint64_t epoch) noexcept;
     bool SendFrameRender(std::uint64_t epoch);
-    HostRenderResult SendFrameRender(const HostRenderRequest& request,
+    HostInternal::RenderResult SendFrameRender(const HostInternal::RenderRequest& request,
         const std::function<bool()>& getIsRunning);
     std::vector<std::string> GetRenderViewIds() const;
+    // Source-only last-frame duration for the internal result projection.
     bool GetFrameRenderPending() const noexcept;
     void SendFrameCompletions() noexcept;
     void ClearFrameStage() noexcept;
@@ -150,11 +175,13 @@ public:
         const HostViewTarget& target,
         const std::array<double, 16>& modelToWorld) const;
     bool SendViewUpdates(const HostViewTarget& target) const;
-    bool StartStandaloneView() const;
     // 仅供 Session 提交有界后台读取；调用方不能直接管理 worker 生命周期。
     std::shared_ptr<AppTaskExecutor> GetTaskExecutor() const;
     // Feature 已清理全部借用对象后，由 owner thread 失效本轮 view lease。
     bool SetDataTasksStopping();
+    // Feature 退休前停止 render/data 任务 lane，释放 lane 请求持有的输入租约。
+    // 不要求 featureViews 为空；仍校验 owner thread、frame busy 与固定 deadline。
+    bool StopRenderTasks(std::chrono::steady_clock::time_point deadline);
     bool StopLease();
 
     bool SetInitialVisibility() const;

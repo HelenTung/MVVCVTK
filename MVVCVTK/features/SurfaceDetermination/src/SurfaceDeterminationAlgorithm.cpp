@@ -2,12 +2,14 @@
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceContracts.h"
 #include "SurfaceSeedBuilder.h"
+#include "SurfaceEdgeKey.h"
 #include "SurfaceHistogramEstimator.h"
 #include "SurfaceCpuSampling.h"
 #include "SurfaceEdgeTopology.h"
 #include "SurfaceCudaCompute.h"
 #include "SurfaceGpuFinalizer.h"
 #include "SurfaceBackendCost.h"
+#include "SurfaceValidityRules.h"
 #include <chrono>
 #include "Data/DataPayloads.h"
 
@@ -45,6 +47,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xmmintrin.h>
@@ -52,6 +55,29 @@
 namespace {
 
 using Point3 = std::array<double, 3>;
+
+// 诊断开关：默认关闭；仅 MVVCVTK_SURFACE_DIAGNOSTICS=1 时输出阶段哈希/线程信息。
+bool GetSurfaceDiagnosticsEnabled()
+{
+    char value[8]{};
+    return GetEnvironmentVariableA("MVVCVTK_SURFACE_DIAGNOSTICS", value, sizeof(value)) == 1 &&
+        value[0] == '1';
+}
+
+template <class Array>
+std::uint64_t HashPointArray(const Array &points)
+{
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        const auto &point = points[index];
+        for (const double value : point) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash = (hash ^ bits) * 1099511628211ULL;
+        }
+    }
+    return hash;
+}
 
 constexpr std::uint32_t algorithmRevision = surfaceAlgorithmRevision;
 constexpr double geometryEpsilon = 1.0e-12;
@@ -63,6 +89,31 @@ void CheckCancellation(std::size_t &count, const SurfaceCancelCheck &cancelled)
 {
     if ((count++ & 1023U) == 0 && cancelled && cancelled())
         throw SurfaceCancelled{};
+}
+
+// P5：按连续下标区间并行。段内只写各自下标，合并按段序进行，
+// 整数计数与 min/max 与串行结果逐位一致；浮点累加仍在调用方串行完成。
+// 调用方按固定槽位收集每 worker 的统计；线程数由共享配额函数钳制在槽位数内，
+// 否则 worker 下标会越过调用方数组。
+template<class Body> void RunPointRanges(std::size_t count, unsigned threadLimit, Body&& body)
+{
+    const auto threads=SurfaceCpu::GetPointRangeThreadCount(count,threadLimit);
+    if(threads<=1){body(std::size_t(0),count,0u);return;}
+    std::vector<std::pair<std::size_t,std::size_t>> ranges;ranges.reserve(threads);
+    const auto width=count/threads,extra=count%threads;std::size_t begin=0;
+    for(unsigned worker=0;worker<threads;++worker){const auto length=width+(worker<extra?1:0);ranges.emplace_back(begin,begin+length);begin+=length;}
+    std::vector<std::thread> workers;workers.reserve(threads-1);
+    std::vector<std::exception_ptr> failures(threads);
+    const auto run=[&](unsigned worker) noexcept {
+        try{body(ranges[worker].first,ranges[worker].second,worker);}
+        catch(...){failures[worker]=std::current_exception();}
+    };
+    unsigned started=1;
+    for(;started<threads;++started){try{workers.emplace_back(run,started);}catch(...){break;}}
+    run(0);
+    for(;started<threads;++started)run(started);
+    for(auto& worker:workers)if(worker.joinable())worker.join();
+    for(auto& failure:failures)if(failure)std::rethrow_exception(failure);
 }
 
 using SurfaceCpu::CpuSamplingPlan;
@@ -213,12 +264,20 @@ struct ResolvedParams final
     std::size_t histogramWorkingBytes = 0;
     SurfaceComponentSelection componentSelection = SurfaceComponentSelection::Largest;
     SurfaceDeterminationMethod method = SurfaceDeterminationMethod::GlobalAutomatic;
+    SurfaceRoiMode surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
     double initialIsoValue = 0.0;
     double boundaryToleranceModel = 0.0, haloModel = 0.0;
+    // LocalSurface 的有效搜索距离（模型单位）：显式 0 表示紧贴 ROI；
+    // 请求缺省时由 ResolveParams 填为既有 4 体素 halo。
+    double searchDistanceModel = 0.0;
     std::optional<SurfaceIsoEstimate> isoEstimate;
     std::optional<Point3> seedModelPoint;
     RoiReadSnapshot roi;
+    RoiReadSnapshot backgroundSampleRoi, materialSampleRoi;
     std::vector<RoiPlane> clipPlanes;
+    // LocalSurface 的有效裁剪面：clipPlanes 外扩 searchDistance；用于种子裁剪
+    // 与边界点判定，保证 RoiBoundary 标记与实际网格边界一致。
+    std::vector<RoiPlane> localClipPlanes;
     std::uint64_t minimumObjectVoxels = 1;
     double sharpCornerAngleDeg = 75.0;
 };
@@ -240,6 +299,8 @@ struct TopologyMetrics final {
     std::uint64_t nonManifoldEdgeCount = 0;
     std::uint64_t degenerateTriangleCount = 0;
     bool isOrientationValid = true;
+    // P2 路径标识（内部审计）：本组件是否走了 8 字节打包边键排序。
+    bool usedPackedEdgeKeys = false;
 };
 
 
@@ -277,6 +338,9 @@ struct ComponentSet final {
     PagedArray<MeshComponent> records;
     std::shared_ptr<PagedArray<std::uint32_t>> pointIds=std::make_shared<PagedArray<std::uint32_t>>();
     std::shared_ptr<PagedArray<Triangle>> triangleStore=std::make_shared<PagedArray<Triangle>>();
+    // P2 路径标识（内部审计）：组件排序是否走 8 字节打包键、拓扑是否走打包边键。
+    bool usedPackedOrder=false;
+    bool usedPackedEdgeKeys=false;
     std::size_t size()const noexcept{return records.size();}
     MeshComponent& operator[](std::size_t i){return records[i];}
     const MeshComponent& operator[](std::size_t i)const{return records[i];}
@@ -771,6 +835,18 @@ void AddFingerprint(
     }
 }
 
+SurfaceHistogramInput GetSurfaceHistogramInput(const VolumeView& volume)
+{
+    SurfaceHistogramInput input{volume.geometry.dimensions, volume.scalars.values,
+        volume.scalars.read, volume.validity, true};
+    input.extentMinimum = {volume.geometry.extent[0], volume.geometry.extent[2],
+        volume.geometry.extent[4]};
+    input.origin = volume.geometry.origin;
+    input.indexToModel = volume.geometry.indexToModel;
+    input.modelToIndex = volume.geometry.modelToIndex;
+    return input;
+}
+
 SurfaceFailureReason ResolveParams(
     const VolumeView& volume,
     const SurfaceDeterminationStartParams& input,
@@ -783,6 +859,7 @@ SurfaceFailureReason ResolveParams(
         return SurfaceFailureReason::InvalidGeometry;
     params.sharpCornerAngleDeg = input.sharpCornerAngleDeg;
     params.method = input.method;
+    params.surfaceRoiMode = input.surfaceRoiMode;
     params.componentSelection = input.componentSelection;
     params.seedModelPoint = input.seedModelPoint;
 
@@ -804,10 +881,64 @@ SurfaceFailureReason ResolveParams(
         const auto planes=params.roi->GetClipPlanes();
         if (planes.error==RoiError::None) params.clipPlanes=planes.planes;
     }
-
+    // BuildVolumeView 已把间距校验为有限正数；halo 必须先于搜索距离缺省值计算。
     params.boundaryToleranceModel = 0.25 * *std::min_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
     params.haloModel = 4 * *std::max_element(volume.geometry.spacing.begin(), volume.geometry.spacing.end());
-    if (input.method == SurfaceDeterminationMethod::GlobalAutomatic)
+    // LocalSurface 未填搜索距离时沿用既有 4 体素 halo；显式 0.0 严格紧贴 ROI。
+    params.searchDistanceModel = input.searchDistanceMm.value_or(params.haloModel);
+    if (!std::isfinite(params.searchDistanceModel) || params.searchDistanceModel < 0.0) {
+        message = "Surface search distance must be finite and non-negative.";
+        return SurfaceFailureReason::InvalidGeometry;
+    }
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface) {
+        // 局部起轮廓不允许无 ROI 整卷回退；裁剪域必须是可精确求交的凸平面区域。
+        if (!params.roi) {
+            message = "Local surface measurement requires an analysis ROI.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        if (params.clipPlanes.empty()) {
+            message = "Local surface measurement requires a convex ROI clip region.";
+            return SurfaceFailureReason::UnsupportedRoi;
+        }
+        params.localClipPlanes = params.clipPlanes;
+        if (params.searchDistanceModel > 0.0) {
+            for (auto& plane : params.localClipPlanes) {
+                double normal2 = 0.0;
+                for (const double value : plane.normal) normal2 += value * value;
+                if (!std::isfinite(normal2) || normal2 <= 0.0) {
+                    message = "Surface local ROI clip plane is degenerate.";
+                    return SurfaceFailureReason::InvalidRoi;
+                }
+                const double scale = params.searchDistanceModel / std::sqrt(normal2);
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    plane.origin[axis] -= plane.normal[axis] * scale;
+            }
+        }
+    }
+
+    const auto histogram = GetSurfaceHistogramInput(volume);
+    if (input.method == SurfaceDeterminationMethod::RoiMeanIso50)
+    {
+        // 样本 ROI 定阈值：两个样本都必须存在且互不相同，均值必须真正分离背景/材料。
+        if (!params.backgroundSampleRoi || !params.materialSampleRoi) {
+            message = "RoiMeanIso50 requires background and material sample ROIs.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        if (params.backgroundSampleRoi->GetRevision() == params.materialSampleRoi->GetRevision()) {
+            message = "Background and material sample ROIs must be different.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        SurfaceIsoEstimate estimate;
+        SurfaceHistogramStats histogramStats;
+        const auto status = SurfaceHistogramEstimator::BuildRoiMeanEstimate(histogram,
+            *params.backgroundSampleRoi, *params.materialSampleRoi, getCancelled, estimate,
+            message, &histogramStats);
+        params.histogramWorkingBytes = histogramStats.workingBytes;
+        if (status != SurfaceFailureReason::None)
+            return status;
+        params.isoEstimate = std::move(estimate);
+    }
+    else if (input.method == SurfaceDeterminationMethod::GlobalAutomatic)
     {
         if (input.materialRange)
         {
@@ -827,11 +958,21 @@ SurfaceFailureReason ResolveParams(
                 return SurfaceFailureReason::ThresholdUnreliable;
             params.isoEstimate = estimate;
         }
+        else if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface)
+        {
+            // 局部起轮廓：同一自动阈值口径，但直方图只覆盖 analysisRoi 内有效体素。
+            auto localHistogram = histogram;
+            localHistogram.roi = params.roi.get();
+            SurfaceHistogramStats histogramStats;
+            const auto status = SurfaceHistogramEstimator::BuildRoiEstimate(
+                localHistogram, getCancelled, params.isoEstimate, message, &histogramStats);
+            params.histogramWorkingBytes = histogramStats.workingBytes;
+            if (status != SurfaceFailureReason::None)
+                return status;
+        }
         else
         {
             // ROI 是评价选区；直方图只按正式输入的原始标量及有效域统计。
-            const SurfaceHistogramInput histogram{volume.geometry.dimensions, volume.scalars.values,
-                volume.scalars.read, volume.validity, true};
             SurfaceHistogramStats histogramStats;
             const auto status = SurfaceHistogramEstimator::BuildEstimate(
                 histogram, getCancelled, params.isoEstimate, message, &histogramStats);
@@ -839,21 +980,28 @@ SurfaceFailureReason ResolveParams(
             if (status != SurfaceFailureReason::None)
                 return status;
         }
-        if (!params.isoEstimate)
-            return SurfaceFailureReason::ThresholdUnreliable;
-        auto &estimate = *params.isoEstimate;
-        params.initialIsoValue = input.initialIsoValue.value_or(
-            (1 - input.seedFraction) * estimate.backgroundValue + input.seedFraction * estimate.materialValue);
-        if (!(estimate.backgroundValue < params.initialIsoValue &&
-              params.initialIsoValue < estimate.materialValue))
-        {
-            message = "Material ISO threshold must lie strictly between the material values.";
-            return SurfaceFailureReason::ThresholdUnreliable;
-        }
-        estimate.isoValue = params.initialIsoValue;
-        return SurfaceFailureReason::None;
     }
-    return SurfaceFailureReason::InvalidGeometry;
+    else
+    {
+        return SurfaceFailureReason::InvalidGeometry;
+    }
+    if (!params.isoEstimate)
+        return SurfaceFailureReason::ThresholdUnreliable;
+    auto &estimate = *params.isoEstimate;
+    // RoiMeanIso50 的阈值恒定由样本均值按 seedFraction 生成，显式初值不覆盖；
+    // 其它方法保持既有“显式初值优先、否则按估计值”的语义。
+    params.initialIsoValue = input.method == SurfaceDeterminationMethod::RoiMeanIso50
+        ? (1 - input.seedFraction) * estimate.backgroundValue + input.seedFraction * estimate.materialValue
+        : input.initialIsoValue.value_or(
+            (1 - input.seedFraction) * estimate.backgroundValue + input.seedFraction * estimate.materialValue);
+    if (!(estimate.backgroundValue < params.initialIsoValue &&
+          params.initialIsoValue < estimate.materialValue))
+    {
+        message = "Material ISO threshold must lie strictly between the material values.";
+        return SurfaceFailureReason::ThresholdUnreliable;
+    }
+    estimate.isoValue = params.initialIsoValue;
+    return SurfaceFailureReason::None;
 }
 
 bool AddWorkingBytes(
@@ -927,51 +1075,155 @@ std::uint64_t GetEdgeKey(
 }
 
 
+// 64 位键的 LSD 基数排序；稳定排序，同键元素相对次序不影响后续聚合。
+// 仅在键数量足够大时启用，避免小分量为 65536 个桶付出固定清零代价。
+void SortPackedEdgeKeys(std::vector<std::uint64_t>& values,const SurfaceCancelCheck& cancelled)
+{
+    constexpr unsigned bits=16;
+    constexpr std::size_t bucketCount=std::size_t{1}<<bits;
+    constexpr std::uint64_t bucketMask=bucketCount-1;
+    if(values.size()<65536){
+        std::sort(values.begin(),values.end());
+        return;
+    }
+    std::vector<std::uint64_t> buffer(values.size());
+    std::vector<std::size_t> counts(bucketCount);
+    for(unsigned pass=0;pass<4;++pass){
+        const unsigned shift=pass*bits;
+        std::fill(counts.begin(),counts.end(),std::size_t{0});
+        for(std::size_t i=0;i<values.size();++i){
+            if((i&((std::size_t{1}<<20)-1))==0 && cancelled && cancelled())throw SurfaceCancelled{};
+            ++counts[(values[i]>>shift)&bucketMask];
+        }
+        std::size_t offset=0;
+        for(auto& count:counts){const auto size=count;count=offset;offset+=size;}
+        for(std::size_t i=0;i<values.size();++i){
+            if((i&((std::size_t{1}<<20)-1))==0 && cancelled && cancelled())throw SurfaceCancelled{};
+            buffer[counts[(values[i]>>shift)&bucketMask]++]=values[i];
+        }
+        values.swap(buffer);
+    }
+}
+
 template<class PointArray,class TriangleArray>
 TopologyMetrics GetTopologyMetrics(const PointArray& points,const TriangleArray& triangles,
-                                   const SurfaceCancelCheck& cancelled={})
+                                   const SurfaceCancelCheck& cancelled={},
+                                   const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     std::size_t cancellationBatch=0;
-    struct Edge final {std::uint64_t key=0;int direction=0;};
-    PagedArray<Edge> edges;
-    if(triangles.size()>edges.max_size()/3U)throw std::bad_alloc{};
-    edges.reserve(triangles.size()*3U);
     TopologyMetrics metrics;
-    for(const Triangle& triangle:triangles){
-        CheckCancellation(cancellationBatch,cancelled);
+    // 退化三角形只统计，不产生边；点编号越界时整条三角形跳过。
+    const auto accumulateTriangle=[&](const Triangle& triangle) {
         const auto& ids=triangle.vertices;
         if(ids[0]>=points.size() || ids[1]>=points.size() || ids[2]>=points.size()){
-            ++metrics.degenerateTriangleCount;metrics.isOrientationValid=false;continue;
+            ++metrics.degenerateTriangleCount;metrics.isOrientationValid=false;return false;
         }
         const Point3 edge01=Subtract(points[ids[1]],points[ids[0]]);
         const Point3 edge02=Subtract(points[ids[2]],points[ids[0]]);
         const double doubleArea=GetLength(Cross(edge01,edge02));
         if(!std::isfinite(doubleArea) || doubleArea<=geometryEpsilon)++metrics.degenerateTriangleCount;
         else metrics.signedVolume+=Dot(points[ids[0]],Cross(points[ids[1]],points[ids[2]]))/6.0;
-        for(std::size_t i=0;i<3;++i){
+        return true;
+    };
+    const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
+    bool packedCompleted=false;
+    if(SurfaceEdgeKey::UsesPacked(points.size())) {
+        try {
+        // 每条无向边压成 8 字节：低位为 (min<<32|max)<<1，最低位保存方向（from<to 为 0，否则 1）。
+        // 聚合只看同一键的条数与方向总和，元素内部顺序不影响结果。
+        std::vector<std::uint64_t> edges;
+        if(triangles.size()>edges.max_size()/3U)throw std::bad_alloc{};
+        edges.reserve(triangles.size()*3U);
+        for(const Triangle& triangle:triangles){
             CheckCancellation(cancellationBatch,cancelled);
-            const auto from=ids[i],to=ids[(i+1)%3];
-            edges.push_back({GetEdgeKey(from,to),from<to?1:-1});
+            if(!accumulateTriangle(triangle))continue;
+            const auto& ids=triangle.vertices;
+            for(std::size_t i=0;i<3;++i){
+                CheckCancellation(cancellationBatch,cancelled);
+                const std::uint32_t from=ids[i],to=ids[(i+1)%3];
+                // 方向放在最低位，保证同一无向键的所有边在排序后相邻。
+                edges.push_back(SurfaceEdgeKey::Pack(from,to));
+            }
+        }
+        SortPackedEdgeKeys(edges,cancelled);
+        for(std::size_t first=0;first<edges.size();){
+            CheckCancellation(cancellationBatch,cancelled);
+            const auto key=SurfaceEdgeKey::UnpackKey(edges[first]);
+            auto end=first;std::int64_t direction=0;
+            while(end<edges.size() && SurfaceEdgeKey::UnpackKey(edges[end])==key){
+                CheckCancellation(cancellationBatch,cancelled);
+                direction+=SurfaceEdgeKey::UnpackDirection(edges[end]);++end;
+            }
+            const auto count=end-first;
+            if(count==1)++metrics.boundaryEdgeCount;
+            if(count>2){++metrics.nonManifoldEdgeCount;metrics.isOrientationValid=false;}
+            if(count==2 && direction!=0)metrics.isOrientationValid=false;
+            first=end;
+        }
+            packedCompleted=true;
+        } catch (const std::bad_alloc&) {
+            // 连续分配失败时回退到文件后备的 16 字节路径；度量从零重算，结果与打包路径一致。
+            metrics=TopologyMetrics{};
         }
     }
-    const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
-    SortPagedArray(edges,[](const Edge& a,const Edge& b){return a.key<b.key || (a.key==b.key && a.direction<b.direction);},checkpoint);
-    for(std::size_t first=0;first<edges.size();){
-        CheckCancellation(cancellationBatch,cancelled);
-        auto end=first;std::int64_t direction=0;
-        while(end<edges.size() && edges[end].key==edges[first].key){CheckCancellation(cancellationBatch,cancelled);direction+=edges[end++].direction;}
-        const auto count=end-first;
-        if(count==1)++metrics.boundaryEdgeCount;
-        if(count>2){++metrics.nonManifoldEdgeCount;metrics.isOrientationValid=false;}
-        if(count==2 && direction!=0)metrics.isOrientationValid=false;
-        first=end;
+    metrics.usedPackedEdgeKeys=packedCompleted;
+    if(!packedCompleted) {
+        struct Edge final {std::uint64_t key=0;int direction=0;};
+        PagedArray<Edge> edges;
+        if(triangles.size()>edges.max_size()/3U)throw std::bad_alloc{};
+        edges.reserve(triangles.size()*3U);
+        for(const Triangle& triangle:triangles){
+            CheckCancellation(cancellationBatch,cancelled);
+            if(!accumulateTriangle(triangle))continue;
+            const auto& ids=triangle.vertices;
+            for(std::size_t i=0;i<3;++i){
+                CheckCancellation(cancellationBatch,cancelled);
+                const auto from=ids[i],to=ids[(i+1)%3];
+                edges.push_back({GetEdgeKey(from,to),from<to?1:-1});
+            }
+        }
+        SortPagedArray(edges,[](const Edge& a,const Edge& b){return a.key<b.key || (a.key==b.key && a.direction<b.direction);},checkpoint,
+            64U*1024U*1024U,flushPolicy);
+        for(std::size_t first=0;first<edges.size();){
+            CheckCancellation(cancellationBatch,cancelled);
+            auto end=first;std::int64_t direction=0;
+            while(end<edges.size() && edges[end].key==edges[first].key){CheckCancellation(cancellationBatch,cancelled);direction+=edges[end++].direction;}
+            const auto count=end-first;
+            if(count==1)++metrics.boundaryEdgeCount;
+            if(count>2){++metrics.nonManifoldEdgeCount;metrics.isOrientationValid=false;}
+            if(count==2 && direction!=0)metrics.isOrientationValid=false;
+            first=end;
+        }
     }
     if(metrics.degenerateTriangleCount)metrics.isOrientationValid=false;
     return metrics;
 }
 
+// 组件顺序的内存排序峰值是两份 64 位键（键 + 基数排序暂存 = 16 B/三角形），排序后保留 8 B/三角形。
+// 只在可用物理内存与“剩余工作上限”都允许时驻留；不足时退回文件后备路径，两条路径全序一致。
+bool GetFitsMemoryComponentOrder(const std::size_t count, const std::uint64_t availableBytes,
+                                 const WorkLimit remainingBudget)
+{
+    if (count == 0) return true;
+    if (count > SIZE_MAX / (2U * sizeof(std::uint64_t))) return false;
+    const auto peakBytes = std::uint64_t(count) * 2U * std::uint64_t(sizeof(std::uint64_t));
+    if (availableBytes / 8U < peakBytes) return false;
+    const auto remaining = remainingBudget.GetValue();
+    return !remaining || peakBytes <= std::uint64_t(*remaining);
+}
+
+std::uint64_t GetAvailablePhysicalBytes()
+{
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    return GlobalMemoryStatusEx(&memory) ? memory.ullAvailPhys : 0;
+}
+
 ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<Triangle>& triangles,
-                             const double voxelVolume,const SurfaceCancelCheck& cancelled={})
+                             const double voxelVolume,const SurfaceCancelCheck& cancelled={},
+                             const std::uint64_t packedOrderAvailableBytes=0,
+                             const WorkLimit remainingBudget={},
+                             const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     std::size_t cancellationBatch=0;
     const auto checkpoint=[&]{if(cancelled && cancelled())throw SurfaceCancelled{};};
@@ -982,52 +1234,139 @@ ComponentSet BuildComponents(const PagedArray<Point3>& points,const PagedArray<T
         sets.SetJoined(triangle.vertices[1],triangle.vertices[2]);
     }
     struct RootTriangle final {std::uint32_t root=0;std::uint64_t index=0;};
-    PagedArray<RootTriangle> order;order.reserve(triangles.size());
-    for(std::size_t i=0;i<triangles.size();++i){CheckCancellation(cancellationBatch,cancelled);order.push_back({sets.GetRoot(triangles[i].vertices[0]),i});}
-    // 根编号与原三角形序号共同决定顺序，组件内的浮点累加次序不变。
-    SortPagedArray(order,[](const RootTriangle& a,const RootTriangle& b){return a.root<b.root || (a.root==b.root && a.index<b.index);},checkpoint);
-    auto localIds=sets.ReleaseParents();auto seen=sets.ReleaseRanks();
-    for(auto& marker:seen){CheckCancellation(cancellationBatch,cancelled);marker=0;}
-    ComponentSet components;components.triangleStore->reserve(triangles.size());
-    for(std::size_t first=0;first<order.size();){
-        auto end=first+1;
-        while(end<order.size() && order[end].root==order[first].root){CheckCancellation(cancellationBatch,cancelled);++end;}
-        PagedArray<std::uint32_t> ids;
-        for(auto i=first;i<end;++i){
-            CheckCancellation(cancellationBatch,cancelled);
-            for(auto id:triangles[std::size_t(order[i].index)].vertices)if(!seen[id]){seen[id]=1;ids.push_back(id);}
+    // 根编号与三角形序号打包成 64 位键（根在高 32 位）后排序：(root,index) 全序与逐位结果不变。
+    // 可用内存不足或分配失败时退回文件后备路径，两条路径输出一致。
+    PagedArray<RootTriangle> order;
+    std::vector<std::uint64_t> packed;
+    bool packedOrder=false;
+    if(triangles.size()<=UINT32_MAX &&
+        GetFitsMemoryComponentOrder(triangles.size(),
+            packedOrderAvailableBytes?packedOrderAvailableBytes:GetAvailablePhysicalBytes(),
+            remainingBudget)) {
+        try {
+            packed.resize(triangles.size());
+            for(std::size_t i=0;i<triangles.size();++i){
+                CheckCancellation(cancellationBatch,cancelled);
+                packed[i]=(std::uint64_t(sets.GetRoot(triangles[i].vertices[0]))<<32U)|std::uint64_t(i);
+            }
+            SortPackedEdgeKeys(packed,cancelled);
+            packedOrder=true;
+        } catch(const std::bad_alloc&) {
+            // 与临时 buffer 交换后立即释放；只 clear/shrink 不保证峰值内存回收。
+            std::vector<std::uint64_t>().swap(packed);
         }
-        SortPagedArray(ids,std::less<std::uint32_t>{},checkpoint);
-        MeshComponent component;
-        component.sourcePointIds={components.pointIds.get(),components.pointIds->size(),ids.size()};
-        component.minimumPointId=ids.front();
-        const bool hasAllPoints=ids.size()==points.size();
-        PagedArray<Point3> localPoints;
-        if(!hasAllPoints)localPoints.reserve(ids.size());
-        for(std::size_t i=0;i<ids.size();++i){
-            CheckCancellation(cancellationBatch,cancelled);
-            const auto id=ids[i];localIds[id]=static_cast<std::uint32_t>(i);
-            components.pointIds->push_back(id);
-            if(!hasAllPoints)localPoints.push_back(points[id]);
-        }
-        component.triangles={components.triangleStore.get(),components.triangleStore->size(),end-first};
-        for(auto i=first;i<end;++i){
-            CheckCancellation(cancellationBatch,cancelled);
-            auto triangle=triangles[std::size_t(order[i].index)];
-            for(auto& id:triangle.vertices)id=localIds[id];
-            components.triangleStore->push_back(triangle);
-        }
-        component.topology=GetTopologyMetrics(hasAllPoints?points:localPoints,component.triangles,cancelled);
-        const auto& topology=component.topology;
-        component.isClosed=topology.boundaryEdgeCount==0 && topology.nonManifoldEdgeCount==0;
-        if(component.isClosed && voxelVolume>geometryEpsilon){
-            const double voxelCount=std::abs(topology.signedVolume)/voxelVolume;
-            if(std::isfinite(voxelCount) && voxelCount>=1.0)component.estimatedVoxelCount=voxelCount>=static_cast<double>(std::numeric_limits<long long>::max())?
-                std::numeric_limits<std::uint64_t>::max():static_cast<std::uint64_t>(std::llround(voxelCount));
-        }
-        components.records.push_back(component);first=end;
     }
-    components.pointIds->ReleasePages();components.triangleStore->ReleasePages();components.records.ReleasePages();
+    if(!packedOrder) {
+        order.reserve(triangles.size());
+        for(std::size_t i=0;i<triangles.size();++i){CheckCancellation(cancellationBatch,cancelled);order.push_back({sets.GetRoot(triangles[i].vertices[0]),i});}
+        // 根编号与原三角形序号共同决定顺序，组件内的浮点累加次序不变。
+        SortPagedArray(order,[](const RootTriangle& a,const RootTriangle& b){return a.root<b.root || (a.root==b.root && a.index<b.index);},checkpoint,
+            2U*1024U*1024U,flushPolicy);
+    }
+    const auto orderSize=packedOrder?packed.size():order.size();
+    const auto rootAt=[&](const std::size_t position) {
+        return packedOrder?static_cast<std::uint32_t>(packed[position]>>32U):order[position].root;
+    };
+    const auto faceAt=[&](const std::size_t position) {
+        return packedOrder?static_cast<std::size_t>(packed[position]&UINT64_C(0xffffffff)):static_cast<std::size_t>(order[position].index);
+    };
+    auto localIds=sets.ReleaseParents();auto seen=sets.ReleaseRanks();
+    // F4：组件物化改为按组件并行（点去重、局部编号、三角形重编号），再按 root 顺序串行拼接。
+    // 每个组件的产物只依赖自身三角形；拼接顺序就是原 root 顺序，点/面数组与编号逐位不变。
+    std::vector<std::pair<std::size_t,std::size_t>> componentRanges;
+    for(std::size_t first=0;first<orderSize;){
+        auto end=first+1;
+        while(end<orderSize && rootAt(end)==rootAt(first)){CheckCancellation(cancellationBatch,cancelled);++end;}
+        componentRanges.emplace_back(first,end);first=end;
+    }
+    const auto materializePlan=GetCpuSamplingPlan();
+    const auto materializeThreads=static_cast<unsigned>(std::max<std::size_t>(1,
+        std::min<std::size_t>(materializePlan.threadLimit,componentRanges.size())));
+    std::vector<std::vector<std::uint32_t>> componentIds(componentRanges.size());
+    std::vector<std::vector<Triangle>> componentTriangles(componentRanges.size());
+    std::vector<std::uint32_t> componentMinimum(componentRanges.size(),UINT32_MAX);
+    // 每 worker 一份点去重标记；只清本组件写过的编号，避免每组都整表清零。
+    std::vector<std::vector<std::uint8_t>> workerMarkers(materializeThreads);
+    for(auto& markers:workerMarkers)markers.assign(points.size(),0);
+    const auto materialize=[&](std::size_t position,unsigned worker){
+        std::size_t localBatch=0;
+        auto& markers=workerMarkers[worker];
+        auto& ids=componentIds[position];
+        auto& localTriangles=componentTriangles[position];
+        const auto first=componentRanges[position].first;
+        const auto end=componentRanges[position].second;
+        ids.reserve((end-first)*2);
+        for(auto i=first;i<end;++i){
+            CheckCancellation(localBatch,cancelled);
+            for(auto id:triangles[faceAt(i)].vertices)if(!markers[id]){markers[id]=1;ids.push_back(id);}
+        }
+        std::sort(ids.begin(),ids.end());
+        ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+        componentMinimum[position]=ids.front();
+        localTriangles.resize(end-first);
+        for(auto i=first;i<end;++i){
+            CheckCancellation(localBatch,cancelled);
+            auto triangle=triangles[faceAt(i)];
+            for(auto& id:triangle.vertices)
+                id=static_cast<std::uint32_t>(std::lower_bound(ids.begin(),ids.end(),id)-ids.begin());
+            localTriangles[i-first]=triangle;
+        }
+        for(const auto id:ids)markers[id]=0;
+    };
+    if(materializeThreads>1)
+        RunComponentJobs(0,componentRanges.size(),materializeThreads,cancelled,materialize);
+    else
+        for(std::size_t position=0;position<componentRanges.size();++position)materialize(position,0);
+    (void)localIds;(void)seen;
+    ComponentSet components;components.triangleStore->reserve(triangles.size());
+    components.usedPackedOrder=packedOrder;
+    for(std::size_t position=0;position<componentRanges.size();++position){
+        CheckCancellation(cancellationBatch,cancelled);
+        MeshComponent component;
+        component.sourcePointIds={components.pointIds.get(),components.pointIds->size(),componentIds[position].size()};
+        component.minimumPointId=componentMinimum[position];
+        for(const auto id:componentIds[position])components.pointIds->push_back(id);
+        component.triangles={components.triangleStore.get(),components.triangleStore->size(),componentTriangles[position].size()};
+        for(const auto& triangle:componentTriangles[position])components.triangleStore->push_back(triangle);
+        components.records.push_back(component);
+    }
+    // 拓扑度量按组件独立且只读输入/只写本组件：并行计算后按原顺序回填，结果与串行逐位一致。
+    if(!components.records.empty()){
+        const auto plan=GetCpuSamplingPlan();
+        const auto requested=std::max<unsigned>(1,std::min<unsigned>(plan.threadLimit,
+            static_cast<unsigned>(std::min<std::size_t>(components.records.size(),std::numeric_limits<unsigned>::max()))));
+        std::vector<TopologyMetrics> metrics(components.records.size());
+        const auto measure=[&](std::size_t position,unsigned){
+            auto& component=components.records[position];
+            if(component.sourcePointIds.size()==points.size()){
+                metrics[position]=GetTopologyMetrics(points,component.triangles,cancelled,flushPolicy);
+                return;
+            }
+            std::vector<Point3> localPoints(component.sourcePointIds.size());
+            for(std::size_t i=0;i<component.sourcePointIds.size();++i)
+                localPoints[i]=points[component.sourcePointIds[i]];
+            metrics[position]=GetTopologyMetrics(localPoints,component.triangles,cancelled,flushPolicy);
+        };
+        if(requested>1)
+            RunComponentJobs(0,components.records.size(),requested,cancelled,
+                [&](std::size_t position,unsigned worker){measure(position,worker);});
+        else
+            for(std::size_t position=0;position<components.records.size();++position)measure(position,0);
+        CheckCancellation(cancellationBatch,cancelled);
+        for(std::size_t position=0;position<components.records.size();++position){
+            auto& component=components.records[position];
+            component.topology=std::move(metrics[position]);
+            components.usedPackedEdgeKeys=components.usedPackedEdgeKeys||component.topology.usedPackedEdgeKeys;
+            const auto& topology=component.topology;
+            component.isClosed=topology.boundaryEdgeCount==0 && topology.nonManifoldEdgeCount==0;
+            if(component.isClosed && voxelVolume>geometryEpsilon){
+                const double voxelCount=std::abs(topology.signedVolume)/voxelVolume;
+                if(std::isfinite(voxelCount) && voxelCount>=1.0)component.estimatedVoxelCount=voxelCount>=static_cast<double>(std::numeric_limits<long long>::max())?
+                    std::numeric_limits<std::uint64_t>::max():static_cast<std::uint64_t>(std::llround(voxelCount));
+            }
+        }
+    }
+    components.pointIds->ReleasePages(flushPolicy);components.triangleStore->ReleasePages(flushPolicy);components.records.ReleasePages(flushPolicy);
     return components;
 }
 
@@ -1050,7 +1389,8 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
                                                const PagedArray<Point3> &points,
                                                const ResolvedParams &params,
                                                const SurfaceCancelCheck &cancelled,
-                                               std::uint64_t &candidateCount,std::uint64_t &pointVisits)
+                                               std::uint64_t &candidateCount,std::uint64_t &pointVisits,
+                                               const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
 {
     std::size_t cancellationBatch = 0;
     PagedArray<std::size_t> eligible;
@@ -1061,6 +1401,17 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
     };
     const auto stableOrder = [&components, &score](const std::size_t left,const std::size_t right) {
         if (score(left) != score(right)) return score(left) > score(right);
+        return components[left].minimumPointId < components[right].minimumPointId;
+    };
+    // Largest 的主键是三角形数（最大连通面片的面积代理），体积只作次键：
+    // 开放截断主体没有可信体积，不能因此让闭合小碎片胜出。
+    const auto largestScore = [&components](const std::size_t index) {
+        const MeshComponent& component = components[index];
+        return std::make_pair(static_cast<std::uint64_t>(component.triangles.size()),
+                              component.estimatedVoxelCount);
+    };
+    const auto largestOrder = [&components, &largestScore](const std::size_t left,const std::size_t right) {
+        if (largestScore(left) != largestScore(right)) return largestScore(left) > largestScore(right);
         return components[left].minimumPointId < components[right].minimumPointId;
     };
     std::optional<std::size_t> best;
@@ -1078,8 +1429,8 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
         }
         if (!best) { best = index; continue; }
         if (params.componentSelection == SurfaceComponentSelection::Largest) {
-            // 与原 sort 的首项比较器相同；只输出一项时不存储、排序其余候选。
-            if (stableOrder(index,*best)) best=index;
+            // 只输出一项时不存储、排序其余候选；开放大组件按面数胜过闭合小碎片。
+            if (largestOrder(index,*best)) best=index;
             continue;
         }
         // 仅一个候选时无需计算距离；存在竞争时，每件组件至多扫描一次。
@@ -1097,7 +1448,8 @@ PagedArray<std::size_t> GetSelectedComponents(const ComponentSet &components,
     if (params.componentSelection != SurfaceComponentSelection::All)
         return best?PagedArray<std::size_t>{*best}:PagedArray<std::size_t>{};
     // All 仍按原规则排序，保留全部对象和点、面的发布顺序。
-    SortPagedArray(eligible,stableOrder,[&]{if(cancelled && cancelled())throw SurfaceCancelled{};});
+    SortPagedArray(eligible,stableOrder,[&]{if(cancelled && cancelled())throw SurfaceCancelled{};},
+        2U*1024U*1024U,flushPolicy);
     return eligible;
 }
 
@@ -1212,7 +1564,8 @@ bool SetMaterialPoint(const VolumeView &volume, const ResolvedParams &params, co
     auto normal = initialNormal;
     Point3 gradient{};
     double magnitude = 0;
-    // ROI 边缘不改变材料点细化或测量资格。
+    // SelectionOnly 的 ROI 边缘不改变材料点细化或测量资格；LocalSurface 的
+    // 裁剪边界在下面单独标记 RoiBoundary。
     Point3 center{};
     bool hasGradient = false;
     if (deviceSample) {
@@ -1231,6 +1584,22 @@ bool SetMaterialPoint(const VolumeView &volume, const ResolvedParams &params, co
         return false;
     }
     record.seedNormalModel = normal;
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !params.localClipPlanes.empty()) {
+        // 局部起轮廓的开放边界：点落在任一有效裁剪面 tolerance 内即属 ROI 截断边界。
+        double distance = std::numeric_limits<double>::infinity();
+        for (const auto& plane : params.localClipPlanes) {
+            double normal2 = 0.0;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                normal2 += plane.normal[axis] * plane.normal[axis];
+            if (!std::isfinite(normal2) || normal2 <= 0.0) continue;
+            double offset = 0.0;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                offset += (initialPoint[axis] - plane.origin[axis]) * plane.normal[axis];
+            distance = std::min(distance, offset / std::sqrt(normal2));
+        }
+        if (std::isfinite(distance) && distance <= params.boundaryToleranceModel)
+            record.flags |= SurfacePointFlags::RoiBoundary;
+    }
     // 原始分支的饱和节点梯度、位置和支持规则；不再保留局部剖面拟合路径。
     // 不可变输入下首次采样已给出相同 magnitude，无需重复 6 次插值。
     record.normalModel = {GetFiniteFloat(normal[0]), GetFiniteFloat(normal[1]), GetFiniteFloat(normal[2])};
@@ -1304,19 +1673,12 @@ SurfaceMetricValidity GetVolumeValidity(
     const bool isTruncated,
     const bool hasQuality)
 {
-    if (topology.nonManifoldEdgeCount != 0) {
-        return SurfaceMetricValidity::NonManifold;
-    }
-    if (isTruncated) return SurfaceMetricValidity::Truncated;
-    if (topology.boundaryEdgeCount != 0) {
-        return SurfaceMetricValidity::OpenSurface;
-    }
-    if (!topology.isOrientationValid
-        || topology.degenerateTriangleCount != 0) {
-        return SurfaceMetricValidity::NonManifold;
-    }
-    if (!hasQuality || !std::isfinite(topology.signedVolume)) return SurfaceMetricValidity::InsufficientQuality;
-    return SurfaceMetricValidity::Valid;
+    // 规则实现放在内部头中由测试直接覆盖；此处只做字段投影，判定顺序不变。
+    const SurfaceTopologyGate gate{
+        topology.boundaryEdgeCount, topology.nonManifoldEdgeCount,
+        topology.degenerateTriangleCount, topology.isOrientationValid,
+        topology.signedVolume};
+    return GetVolumeValidityRule(gate, isTruncated, hasQuality);
 }
 
 SurfaceMetricValidity GetAreaValidity(
@@ -1335,6 +1697,210 @@ SurfaceMetricValidity GetAreaValidity(
         return SurfaceMetricValidity::OpenSurface;
     }
     return SurfaceMetricValidity::Valid;
+}
+
+// 裁切/有效域的开放边界：采样点所在体素或其六邻域不属于有效域时视为 ROI 边界。
+// 只读查询，不改变掩膜或采样结果。
+bool GetPointAtRoiBoundary(const VolumeView& volume, const Point3& modelPoint)
+{
+    if (!volume.validity) return false;
+    const auto index = GetContinuousIndex(volume.geometry, modelPoint);
+    const auto& extent = volume.geometry.extent;
+    std::int64_t center[3]{};
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(index[axis])) return true;
+        const auto rounded = std::llround(index[axis]);
+        if (rounded < extent[axis * 2] || rounded > extent[axis * 2 + 1]) return true;
+        center[axis] = rounded;
+    }
+    const auto isInvalid = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        if (x < extent[0] || x > extent[1] || y < extent[2] || y > extent[3]
+            || z < extent[4] || z > extent[5]) return true;
+        return volume.validity[GetTupleIndex(volume.geometry, static_cast<int>(x), static_cast<int>(y), static_cast<int>(z))] == 0;
+    };
+    if (isInvalid(center[0], center[1], center[2])) return true;
+    static constexpr int offsets[6][3] = {
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const auto& offset : offsets)
+        if (isInvalid(center[0] + offset[0], center[1] + offset[1], center[2] + offset[2])) return true;
+    return false;
+}
+
+// 开放/截断对象的体素法体积：在对象点包围盒内按材料阈值建行段，取与表面点相邻的
+// 材料连通段并累计体素数。只用于发布/对照，不改变拓扑有效性或网格。
+std::optional<double> GetObjectVoxelVolume(
+    const VolumeView& volume, const ResolvedParams& params,
+    const SurfaceRecordRange& records, const SurfaceCancelCheck& cancelled)
+{
+    const double iso = params.initialIsoValue;
+    if (!std::isfinite(iso) || records.empty() || volume.geometry.voxelVolume <= 0
+        || !(volume.sourceRange[0] < iso && iso < volume.sourceRange[1])) return std::nullopt;
+    const auto& extent = volume.geometry.extent;
+    std::array<std::int64_t, 6> bounds{
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::lowest(),
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::lowest(),
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::lowest()};
+    for (const auto& record : records) {
+        const auto index = GetContinuousIndex(volume.geometry, record.positionModel);
+        for (int axis = 0; axis < 3; ++axis) {
+            if (!std::isfinite(index[axis])) return std::nullopt;
+            const auto low = static_cast<std::int64_t>(std::floor(index[axis])) - 1;
+            const auto high = static_cast<std::int64_t>(std::ceil(index[axis])) + 1;
+            bounds[axis * 2] = std::min(bounds[axis * 2], low);
+            bounds[axis * 2 + 1] = std::max(bounds[axis * 2 + 1], high);
+        }
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        bounds[axis * 2] = std::max<std::int64_t>(bounds[axis * 2], extent[axis * 2]);
+        bounds[axis * 2 + 1] = std::min<std::int64_t>(bounds[axis * 2 + 1], extent[axis * 2 + 1]);
+        if (bounds[axis * 2] > bounds[axis * 2 + 1]) return std::nullopt;
+    }
+    const auto nx = static_cast<std::size_t>(bounds[1] - bounds[0] + 1);
+    const auto ny = static_cast<std::size_t>(bounds[3] - bounds[2] + 1);
+    const auto nz = static_cast<std::size_t>(bounds[5] - bounds[4] + 1);
+    constexpr std::size_t voxelLimit = 2500000000ULL;
+    if (ny > voxelLimit / nx || nz > voxelLimit / (nx * ny)) return std::nullopt;
+    const auto isMaterial = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        const auto tuple = GetTupleIndex(volume.geometry, static_cast<int>(x), static_cast<int>(y), static_cast<int>(z));
+        if (volume.validity && volume.validity[tuple] == 0) return false;
+        const auto value = volume.scalars.GetValue(tuple);
+        return std::isfinite(value) && value >= iso;
+    };
+    using Run = std::pair<std::int64_t, std::int64_t>;
+    std::vector<std::vector<Run>> rows(ny * nz);
+    std::size_t cancellationBatch = 0;
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        CheckCancellation(cancellationBatch, cancelled);
+        const auto y = bounds[2] + static_cast<std::int64_t>(row / nz);
+        const auto z = bounds[4] + static_cast<std::int64_t>(row % nz);
+        auto& runs = rows[row];
+        bool inRun = false;
+        Run current{};
+        for (std::int64_t x = bounds[0]; x <= bounds[1]; ++x) {
+            if (isMaterial(x, y, z)) {
+                if (!inRun) { current = {x, x}; inRun = true; }
+                else current.second = x;
+            } else if (inRun) {
+                runs.push_back(current);
+                inRun = false;
+            }
+        }
+        if (inRun) runs.push_back(current);
+    }
+    const auto findRun = [](const std::vector<Run>& runs, const std::int64_t x) -> std::optional<std::size_t> {
+        for (std::size_t index = 0; index < runs.size(); ++index)
+            if (x >= runs[index].first && x <= runs[index].second) return index;
+        return std::nullopt;
+    };
+    std::optional<std::pair<std::size_t, std::size_t>> seed;
+    double seedValue = -std::numeric_limits<double>::infinity();
+    static constexpr int seedOffsets[7][3] = {
+        {0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const auto& record : records) {
+        const auto index = GetContinuousIndex(volume.geometry, record.positionModel);
+        const std::int64_t x = std::llround(index[0]);
+        const std::int64_t y = std::llround(index[1]);
+        const std::int64_t z = std::llround(index[2]);
+        for (const auto& offset : seedOffsets) {
+            const auto sx = x + offset[0], sy = y + offset[1], sz = z + offset[2];
+            if (sx < bounds[0] || sx > bounds[1] || sy < bounds[2] || sy > bounds[3]
+                || sz < bounds[4] || sz > bounds[5] || !isMaterial(sx, sy, sz)) continue;
+            const auto row = static_cast<std::size_t>(sy - bounds[2]) * nz
+                + static_cast<std::size_t>(sz - bounds[4]);
+            const auto run = findRun(rows[row], sx);
+            if (!run) continue;
+            const auto value = volume.scalars.GetValue(GetTupleIndex(volume.geometry,
+                static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(sz)));
+            if (value > seedValue) { seedValue = value; seed = std::make_pair(row, *run); }
+        }
+        if (seed) break;
+    }
+    if (!seed) return std::nullopt;
+    std::vector<std::vector<std::uint8_t>> visited(rows.size());
+    for (std::size_t row = 0; row < rows.size(); ++row) visited[row].assign(rows[row].size(), 0);
+    std::vector<std::pair<std::size_t, std::size_t>> stack{*seed};
+    visited[seed->first][seed->second] = 1;
+    // 部分体积权重：体素中心到等值面的有符号距离由灰度/梯度估计，
+    // 体素占有率为 clamp(0.5 + (v-iso)/|grad v|, 0, 1)，比二值计数更接近真实体积。
+    const double background = params.isoEstimate
+        ? params.isoEstimate->backgroundValue : volume.sourceRange[0];
+    const double material = params.isoEstimate
+        ? params.isoEstimate->materialValue : volume.sourceRange[1];
+    const bool hasPartialVolume = std::isfinite(background) && std::isfinite(material)
+        && background < iso && iso < material;
+    const auto valueAt = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        if (x < extent[0] || x > extent[1] || y < extent[2] || y > extent[3]
+            || z < extent[4] || z > extent[5]) return background;
+        const auto tuple = GetTupleIndex(volume.geometry,
+            static_cast<int>(x), static_cast<int>(y), static_cast<int>(z));
+        if (volume.validity && volume.validity[tuple] == 0) return background;
+        const auto value = volume.scalars.GetValue(tuple);
+        return std::isfinite(value) ? value : background;
+    };
+    const auto occupancy = [&](const std::int64_t x, const std::int64_t y, const std::int64_t z) {
+        const double value = valueAt(x, y, z);
+        if (!hasPartialVolume) return value >= iso ? 1.0 : 0.0;
+        const double gx = 0.5 * (valueAt(x + 1, y, z) - valueAt(x - 1, y, z));
+        const double gy = 0.5 * (valueAt(x, y + 1, z) - valueAt(x, y - 1, z));
+        const double gz = 0.5 * (valueAt(x, y, z + 1) - valueAt(x, y, z - 1));
+        const double gradient = std::sqrt(gx * gx + gy * gy + gz * gz);
+        if (!(gradient > 1.0e-12)) return value >= iso ? 1.0 : 0.0;
+        return std::clamp(0.5 + (value - iso) / gradient, 0.0, 1.0);
+    };
+    std::unordered_set<std::size_t> countedBackground;
+    double materialVolumeVoxels = 0.0;
+    std::size_t cancellationChecks = 0;
+    static constexpr int neighbourOffsets[6][3] = {
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    while (!stack.empty()) {
+        CheckCancellation(cancellationBatch, cancelled);
+        const auto [row, runIndex] = stack.back();
+        stack.pop_back();
+        const auto& run = rows[row][runIndex];
+        const auto yIndex = static_cast<std::int64_t>(row / nz);
+        const auto zIndex = static_cast<std::int64_t>(row % nz);
+        const auto y = bounds[2] + yIndex;
+        const auto z = bounds[4] + zIndex;
+        for (std::int64_t x = run.first; x <= run.second; ++x) {
+            CheckCancellation(cancellationChecks, cancelled);
+            bool isBoundary = false;
+            for (const auto& offset : neighbourOffsets) {
+                const auto nx = x + offset[0], ny = y + offset[1], nz2 = z + offset[2];
+                const bool inExtent = nx >= extent[0] && nx <= extent[1]
+                    && ny >= extent[2] && ny <= extent[3]
+                    && nz2 >= extent[4] && nz2 <= extent[5];
+                if (!inExtent || !isMaterial(nx, ny, nz2)) {
+                    isBoundary = true;
+                    // 背景侧紧邻体素只在其物理边界内计入；同一体素只加一次。
+                    if (inExtent) {
+                        const auto tuple = GetTupleIndex(volume.geometry,
+                            static_cast<int>(nx), static_cast<int>(ny), static_cast<int>(nz2));
+                        if ((!volume.validity || volume.validity[tuple] != 0)
+                            && countedBackground.insert(tuple).second)
+                            materialVolumeVoxels += occupancy(nx, ny, nz2);
+                    }
+                }
+            }
+            materialVolumeVoxels += isBoundary ? occupancy(x, y, z) : 1.0;
+        }
+        // 六邻接：同行的 x 方向由 run 自身覆盖；只扩散 y±1 和 z±1 两行。
+        const std::array<std::pair<std::int64_t, std::int64_t>, 4> adjacent{{
+            {yIndex + 1, zIndex}, {yIndex - 1, zIndex},
+            {yIndex, zIndex + 1}, {yIndex, zIndex - 1}}};
+        for (const auto& [ay, az] : adjacent) {
+            if (ay < 0 || az < 0 || ay >= static_cast<std::int64_t>(ny)
+                || az >= static_cast<std::int64_t>(nz)) continue;
+            const auto nextRow = static_cast<std::size_t>(ay) * nz + static_cast<std::size_t>(az);
+            for (std::size_t index = 0; index < rows[nextRow].size(); ++index) {
+                if (visited[nextRow][index]) continue;
+                const auto& next = rows[nextRow][index];
+                if (next.second < run.first || next.first > run.second) continue;
+                visited[nextRow][index] = 1;
+                stack.emplace_back(nextRow, index);
+            }
+        }
+    }
+    return materialVolumeVoxels * volume.geometry.voxelVolume;
 }
 
 void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, const std::uint32_t objectIndex,
@@ -1365,46 +1931,70 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
         std::numeric_limits<double>::max(),
         std::numeric_limits<double>::lowest()
     };
-    std::size_t pointIndex=0;
-    for (SurfacePointRecord& record : records) {
-        CheckCancellation(cancellationBatch, cancelled);
-        // 风险已在三角面准备时判定；恢复仍在采样后执行，使用采样完成的 seedNormalModel。
-        if (GetSurfaceFlag(record.flags,SurfacePointFlags::TriangleFlipRisk)) {
-            record.positionModel=originalPoints[pointIndex];
-            record.offsetFromSeed=0;
-            record.normalModel={GetFiniteFloat(record.seedNormalModel[0]),
-                                GetFiniteFloat(record.seedNormalModel[1]),
-                                GetFiniteFloat(record.seedNormalModel[2])};
+    struct PointRangeTotals final {
+        std::uint64_t accepted=0, lowContrast=0, truncated=0;
+        bool isTruncated=false;
+        std::array<double,6> bounds{
+            std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(),
+            std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(),
+            std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()};
+    };
+    const auto pointCount = records.size();
+    // 固定 SurfaceCpu::kPointRangeSlotCount 个槽位：RunPointRanges 保证 worker 下标不越界，
+    // 未使用的槽保持中性值，按区间顺序合并不会改变结果。
+    std::vector<PointRangeTotals> rangeTotals(SurfaceCpu::kPointRangeSlotCount);
+    const auto outputThreads=GetCpuSamplingPlan().threadLimit;
+    RunPointRanges(pointCount,outputThreads,[&](std::size_t first,std::size_t last,unsigned worker){
+        std::size_t localBatch=0;
+        auto& acc=rangeTotals[worker];
+        for(std::size_t pointIndex=first;pointIndex<last;++pointIndex){
+            CheckCancellation(localBatch,cancelled);
+            SurfacePointRecord& record=records[pointIndex];
+            // 风险已在三角面准备时判定；恢复仍在采样后执行，使用采样完成的 seedNormalModel。
+            if (GetSurfaceFlag(record.flags,SurfacePointFlags::TriangleFlipRisk)) {
+                record.positionModel=originalPoints[pointIndex];
+                record.offsetFromSeed=0;
+                record.normalModel={GetFiniteFloat(record.seedNormalModel[0]),
+                                    GetFiniteFloat(record.seedNormalModel[1]),
+                                    GetFiniteFloat(record.seedNormalModel[2])};
+            }
+            record.objectIndex = objectIndex;
+            const bool roiBoundary = GetPointAtRoiBoundary(volume, record.positionModel);
+            auto& classified=classifications[pointIndex];
+            classified={SurfaceContract::GetPointValid(record,params.method)?1.:0.,
+                GetPointAtDataBoundary(volume.geometry,record.positionModel,boundaryTolerance)?1.:0.,
+                roiBoundary?1.:0.};
+            if (classified[0]!=0) ++acc.accepted;
+            if (GetSurfaceFlag(
+                    record.flags, SurfacePointFlags::LowContrast)) {
+                ++acc.lowContrast;
+            }
+            if (GetSurfaceFlag(record.flags, SurfacePointFlags::ProfileClipped) ||
+                GetSurfaceFlag(record.flags, SurfacePointFlags::RoiBoundary) ||
+                classified[1]!=0 || classified[2]!=0)
+            {
+                acc.isTruncated = true;
+                ++acc.truncated;
+            }
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                acc.bounds[axis * 2] = std::min(acc.bounds[axis * 2], record.positionModel[axis]);
+                acc.bounds[axis * 2 + 1] = std::max(acc.bounds[axis * 2 + 1], record.positionModel[axis]);
+            }
         }
-        record.objectIndex = objectIndex;
-        bool roiBoundary=false;
-        auto& classified=classifications[pointIndex++];
-        classified={SurfaceContract::GetPointValid(record,params.method)?1.:0.,
-            GetPointAtDataBoundary(volume.geometry,record.positionModel,boundaryTolerance)?1.:0.,
-            roiBoundary?1.:0.};
-        if (classified[0]!=0) ++acceptedCount;
-        if (GetSurfaceFlag(
-                record.flags, SurfacePointFlags::LowContrast)) {
-            ++lowContrastCount;
-        }
-        if (GetSurfaceFlag(record.flags, SurfacePointFlags::ProfileClipped) ||
-            GetSurfaceFlag(record.flags, SurfacePointFlags::RoiBoundary) ||
-            classified[1]!=0 || classified[2]!=0)
-        {
-            isTruncated = true;
-            ++totals.truncated;
-        }
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            CheckCancellation(cancellationBatch, cancelled);
-            bounds[axis * 2] = std::min(
-                bounds[axis * 2], record.positionModel[axis]);
-            bounds[axis * 2 + 1] = std::max(
-                bounds[axis * 2 + 1], record.positionModel[axis]);
+    });
+    // 合并严格按区间顺序：整数求和与 min/max 均与串行逐位一致。
+    for(const auto& acc:rangeTotals){
+        acceptedCount+=acc.accepted;
+        lowContrastCount+=acc.lowContrast;
+        totals.truncated+=acc.truncated;
+        isTruncated=isTruncated||acc.isTruncated;
+        for(std::size_t axis=0;axis<3;++axis){
+            bounds[axis*2]=std::min(bounds[axis*2],acc.bounds[axis*2]);
+            bounds[axis*2+1]=std::max(bounds[axis*2+1],acc.bounds[axis*2+1]);
         }
     }
     double validArea = 0.0;
     double totalArea = 0.0;
-    bool hasCompleteSupport = !triangles.empty();
     // 无体积输出的对象不再累加体积；面积、质量判定和有效体积的顺序保持原样。
     const bool calculateVolume = topology.nonManifoldEdgeCount == 0 && !isTruncated &&
         topology.boundaryEdgeCount == 0 && topology.isOrientationValid && topology.degenerateTriangleCount == 0;
@@ -1416,7 +2006,9 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
         const auto edgeB = Subtract(records[ids[2]].positionModel, records[ids[0]].positionModel);
         const double doubleArea=GetLength(Cross(edgeA,edgeB));
         const double area = 0.5 * doubleArea;
-        if(calculateVolume && hasCompleteSupport && std::isfinite(doubleArea)&&doubleArea>geometryEpsilon)
+        // 体积按全体三角形完整累加，不再被“所有顶点通过质量检查”的前缀门控截断；
+        // 有效性仍由 GetVolumeValidity 的拓扑与质量条件统一判定。
+        if(calculateVolume && std::isfinite(doubleArea)&&doubleArea>geometryEpsilon)
             topology.signedVolume+=Dot(refinedPoints[ids[0]],Cross(refinedPoints[ids[1]],refinedPoints[ids[2]]))/6.0;
         bool isValid = std::isfinite(area) && area > geometryEpsilon;
         for (const auto id : ids) {
@@ -1424,12 +2016,10 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
             isValid = isValid && classifications[id][0]!=0 && classifications[id][1]==0 && classifications[id][2]==0;
         }
         if (std::isfinite(area)) { totalArea += area; if (isValid) validArea += area; }
-        hasCompleteSupport = hasCompleteSupport && isValid;
         result.triangleValidity[std::size_t(firstTriangle)+triangleIndex++]=isValid ? 1 : 0;
     }
     const bool hasFiniteArea = std::isfinite(totalArea) && std::isfinite(validArea);
     const double validAreaRatio = hasFiniteArea && totalArea > 0.0 ? validArea / totalArea : 0.0;
-    hasCompleteSupport = hasCompleteSupport && hasFiniteArea;
     const bool hasQuality = hasFiniteArea && validAreaRatio >= qualityRatioThreshold;
 
     SurfaceObjectRecord object;
@@ -1447,14 +2037,22 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
     object.isOrientationValid = topology.isOrientationValid;
     object.areaValidity = GetAreaValidity(
         topology, isTruncated, hasQuality);
+    object.totalAreaModelUnit2 = totalArea;
     if (object.areaValidity != SurfaceMetricValidity::InsufficientQuality
         && object.areaValidity != SurfaceMetricValidity::NonManifold) {
         object.areaModelUnit2 = validArea;
     }
     object.volumeValidity = GetVolumeValidity(
-        topology, isTruncated, hasCompleteSupport);
+        topology, isTruncated, hasQuality);
+    const auto voxelVolume = GetObjectVoxelVolume(volume, params, records, cancelled);
+    if (voxelVolume) object.voxelVolumeModelUnit3 = *voxelVolume;
     if (object.volumeValidity == SurfaceMetricValidity::Valid) {
         object.volumeModelUnit3 = std::abs(topology.signedVolume);
+        object.volumeMethod = SurfaceVolumeMethod::Signed;
+    } else if (voxelVolume) {
+        // 开放/截断对象用体素法给出可比较的体积，但有效性仍保持原判定，不冒充认证值。
+        object.volumeModelUnit3 = *voxelVolume;
+        object.volumeMethod = SurfaceVolumeMethod::Voxel;
     }
 
     if (!object.isManifold) ++totals.nonManifold;
@@ -1462,14 +2060,19 @@ void WriteObjectResult(const VolumeView &volume, const ResolvedParams &params, c
     totals.lowContrast+=lowContrastCount;
     totals.rejected+=records.size()-acceptedCount;
     const auto pointOffset=static_cast<std::uint32_t>(firstPoint);
-    auto indexOffset=std::size_t(firstTriangle)*3;
-    for (const auto &triangle : triangles) {
-        CheckCancellation(cancellationBatch,cancelled);
-        for (const auto pointId : triangle.vertices) {
-            CheckCancellation(cancellationBatch,cancelled);
-            result.triangleIndices[indexOffset++]=pointOffset+pointId;
+    const auto indexBase=std::size_t(firstTriangle)*3;
+    const auto triangleCount=triangles.size();
+    RunPointRanges(triangleCount,outputThreads,[&](std::size_t first,std::size_t last,unsigned){
+        std::size_t localBatch=0;
+        for(std::size_t triangleIndex=first;triangleIndex<last;++triangleIndex){
+            CheckCancellation(localBatch,cancelled);
+            const auto& triangle=triangles[triangleIndex];
+            for(unsigned corner=0;corner<3;++corner){
+                CheckCancellation(localBatch,cancelled);
+                result.triangleIndices[indexBase+triangleIndex*3+corner]=pointOffset+triangle.vertices[corner];
+            }
         }
-    }
+    });
     result.objects[objectIndex]=std::move(object);
 }
 
@@ -1484,6 +2087,35 @@ SurfaceFailureReason SetAdditionalInputs(const VtkImageGridSnapshot &source,
         message = "Surface ROI snapshot does not match the request/source.";
         return SurfaceFailureReason::InvalidRoi;
     }
+    const auto sampleValid = [&](const std::optional<DataRevisionRef>& ref,
+                                 const RoiReadSnapshot& snapshot) {
+        if (ref.has_value() != static_cast<bool>(snapshot)) return false;
+        return !snapshot
+            || (snapshot->GetRevision() == *ref && snapshot->GetSource() == source->data->self);
+    };
+    if (!sampleValid(params.backgroundSampleRoi, inputs.backgroundSampleRoi)
+        || !sampleValid(params.materialSampleRoi, inputs.materialSampleRoi)) {
+        message = "Surface sample ROI snapshot does not match the request/source.";
+        return SurfaceFailureReason::InvalidRoi;
+    }
+    if (params.method == SurfaceDeterminationMethod::RoiMeanIso50) {
+        if (!inputs.backgroundSampleRoi || !inputs.materialSampleRoi) {
+            message = "RoiMeanIso50 requires both sample ROI snapshots.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+        if (inputs.backgroundSampleRoi->GetRevision() == inputs.materialSampleRoi->GetRevision()) {
+            message = "Background and material sample ROIs must be different.";
+            return SurfaceFailureReason::InvalidRoi;
+        }
+    }
+    else if (inputs.backgroundSampleRoi || inputs.materialSampleRoi) {
+        message = "Sample ROIs are only valid for RoiMeanIso50.";
+        return SurfaceFailureReason::InvalidRoi;
+    }
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !inputs.roi) {
+        message = "Local surface measurement requires an analysis ROI.";
+        return SurfaceFailureReason::InvalidRoi;
+    }
     return SurfaceFailureReason::None;
 }
 
@@ -1493,7 +2125,10 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                                         const WorkLimit maxWorkingBytes,
                                         const SurfaceCancelCheck &getCancelled,
                                         const SurfaceProgressCallback &onProgress,
-                                        const SurfaceAlgorithmInputs &inputs)
+                                        const SurfaceAlgorithmInputs &inputs,
+                                        const std::uint64_t availableBytesForComponentOrder,
+                                        const std::uint64_t denseEdgesAvailableBytes,
+                                        const MeshStorage::FlushPolicy flushPolicy)
 {
     SurfaceAlgorithmResult result;
     std::optional<std::pair<SurfaceBackendCalibrationCache::Key,SurfaceBackendCalibration>> completedCalibration;
@@ -1539,23 +2174,29 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
     if (reason != SurfaceFailureReason::None)
         return fail(reason, result.message);
     result.requiredBytes = 64 * 1024;
-    if (!inputParams.initialIsoValue && !inputParams.materialRange)
+    if (inputParams.method == SurfaceDeterminationMethod::RoiMeanIso50
+        || (!inputParams.initialIsoValue && !inputParams.materialRange))
         result.requiredBytes = SurfaceHistogramEstimator::GetWorkingBytes();
     SendProgress(onProgress, SurfaceDeterminationStage::ThresholdEstimation, 0.05);
     ResolvedParams params;
     params.roi = inputs.roi;
+    params.backgroundSampleRoi = inputs.backgroundSampleRoi;
+    params.materialSampleRoi = inputs.materialSampleRoi;
     reason = ResolveParams(volume, inputParams, getCancelled, params, result.message);
     result.requiredBytes = std::max(result.requiredBytes, params.histogramWorkingBytes);
     if (reason != SurfaceFailureReason::None)
         return fail(reason, result.message);
     result.resolvedParams = inputParams;
-    if (inputParams.method == SurfaceDeterminationMethod::GlobalAutomatic)
+    if (inputParams.method == SurfaceDeterminationMethod::GlobalAutomatic
+        || inputParams.method == SurfaceDeterminationMethod::RoiMeanIso50)
     {
         // 估计必须先读原始灰度；此后种子、梯度和诊断统一读同一饱和节点场。
         volume.scalars.materialRange = std::array<double, 2>{params.isoEstimate->backgroundValue,
                                                             params.isoEstimate->materialValue};
         result.resolvedParams.materialRange = volume.scalars.materialRange;
     }
+    // 局部起轮廓的 ROI+搜索距离参与指纹：同一几何但不同邻域不能复用结果。
+    result.hasSelection = inputs.roi && inputParams.surfaceRoiMode == SurfaceRoiMode::SelectionOnly;
     result.resolvedParams.targetViews = {};
     auto &resolved = result.resolvedParams;
     resolved.purpose = SurfaceContract::GetPurpose(inputParams);
@@ -1578,7 +2219,31 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
             AddFingerprint(result.parameterFingerprint, byte);
         AddFingerprint(result.parameterFingerprint, params.roi->GetRevision().generation);
     }
+    const auto addSampleFingerprint = [&](const RoiReadSnapshot& sample) {
+        // 历史无样本路径不追加任何字节，既有参数指纹保持不变。
+        if (!sample) return;
+        AddFingerprint(result.parameterFingerprint, roiSchemaVersion);
+        for (const auto byte : sample->GetRevision().entityId.bytes)
+            AddFingerprint(result.parameterFingerprint, byte);
+        AddFingerprint(result.parameterFingerprint, sample->GetRevision().generation);
+    };
+    addSampleFingerprint(params.backgroundSampleRoi);
+    addSampleFingerprint(params.materialSampleRoi);
     const double halo = params.haloModel;
+    // 局部起轮廓：扫描 AABB 收紧到 ROI + 搜索距离 + 既有 halo，并把裁剪面
+    // 外扩搜索距离。SelectionOnly 完全保持历史整卷零裁剪路径。
+    const bool localSurface = params.surfaceRoiMode == SurfaceRoiMode::LocalSurface;
+    const double searchDistance = localSurface ? params.searchDistanceModel : 0.0;
+    std::vector<RoiPlane> seedClipPlanes;
+    std::array<double, 6> seedBounds{};
+    if (localSurface) {
+        seedClipPlanes = params.localClipPlanes;
+        seedBounds = params.roi->GetBounds();
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            seedBounds[axis * 2] -= searchDistance;
+            seedBounds[axis * 2 + 1] += searchDistance;
+        }
+    }
     SurfaceSeedGrid grid;
     grid.extent = volume.geometry.extent;
     grid.dimensions = volume.geometry.dimensions;
@@ -1593,6 +2258,9 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         return static_cast<const ScalarView *>(view)->GetValue(index);
     };
     grid.validity = volume.validity;
+    // 仅 LocalSurface 用膨胀后的 ROI 域；SeedBuilder 缺省仍用 ROI 自身平面/包围盒。
+    grid.roiClipPlanes = localSurface ? &seedClipPlanes : nullptr;
+    grid.roiBounds = localSurface ? &seedBounds : nullptr;
     constexpr std::size_t pairIndex = 0, pairCount = 1;
     {
         SurfaceInterfaceRecord interfaceRecord;
@@ -1614,9 +2282,9 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         SurfaceSeedAudit seedAudit;
         grid.audit = &seedAudit;
         const auto seedStatus = SurfaceSeedBuilder::BuildMesh(
-            grid, params.initialIsoValue, {}, halo,
+            grid, params.initialIsoValue, localSurface ? params.roi : RoiReadSnapshot{}, halo,
             inputParams.seedBlockDepth, maxWorkingBytes, getCancelled, meshPoints,
-            meshTriangles, statistics);
+            meshTriangles, statistics, denseEdgesAvailableBytes, flushPolicy);
         result.requiredBytes =
             std::max(result.requiredBytes, statistics.estimatedWorkingBytes + retained);
         result.seedClassificationCacheBytes = std::max(result.seedClassificationCacheBytes,
@@ -1624,6 +2292,10 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         result.seedClassifiedNodeCount += seedAudit.classifiedNodeCount;
         result.seedUniformCellCount += seedAudit.uniformCellCount;
         result.seedCacheBudgetFallbackCount += seedAudit.budgetFallbackCount;
+        result.seedDenseEdgeActive = seedAudit.denseEdgeActive;
+        result.seedDenseEdgeBytes = seedAudit.denseEdgeBytes;
+        result.seedRequestedBlockDepth = seedAudit.requestedBlockDepth;
+        result.seedEffectiveBlockDepth = seedAudit.effectiveBlockDepth;
         result.execution.scannedCellCount += statistics.scannedCellCount;
         result.execution.skippedCellCount += statistics.skippedCellCount;
         result.execution.blockCount += statistics.blockCount;
@@ -1639,19 +2311,35 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                         "Surface seed extraction failed (status=" +
                             std::to_string(static_cast<unsigned>(seedStatus)) + ").");
         }
+        // 仅在种子成功终态散列，避免取消后对部分点数组输出无状态的 seed 行。
+        if (GetSurfaceDiagnosticsEnabled()) {
+            GROUP_AFFINITY threadAffinity{};
+            GetThreadGroupAffinity(GetCurrentThread(), &threadAffinity);
+            std::fprintf(stderr, "POS_DIAG stage=seed count=%zu hash=%016llx\n",
+                         meshPoints.size(), (unsigned long long)HashPointArray(meshPoints));
+            std::fprintf(stderr, "CPU_DIAG stage=seed plannedThreads=%u affinityMask=%llx group=%u\n",
+                         cpuPlan.threadLimit, (unsigned long long)threadAffinity.Mask,
+                         (unsigned)threadAffinity.Group);
+            std::fflush(stderr);
+        }
         if (meshPoints.size() > UINT32_MAX - result.points.size())
             return fail(SurfaceFailureReason::BudgetExceeded, "Surface output exceeds uint32 topology.");
         const auto started = std::chrono::steady_clock::now();
         SendProgress(onProgress, SurfaceDeterminationStage::SubvoxelRefinement,
                      .1 + .8 * (pairIndex + .25) / pairCount);
         auto components =
-            BuildComponents(meshPoints, meshTriangles, volume.geometry.voxelVolume, getCancelled);
+            BuildComponents(meshPoints, meshTriangles, volume.geometry.voxelVolume, getCancelled,
+                availableBytesForComponentOrder,
+                // 与现有工作量估算同一口径：组件排序的峰值内存占用剩余工作上限。
+                maxWorkingBytes - result.requiredBytes, flushPolicy);
         result.componentsMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        result.componentOrderPacked=components.usedPackedOrder;
+        result.topologyEdgeKeysPacked=components.usedPackedEdgeKeys;
         [[maybe_unused]] const auto meshTriangleLogicalBytes=meshTriangles.size()*sizeof(Triangle);
         PagedArray<Triangle>().swap(meshTriangles);
         const auto selectionStarted=std::chrono::steady_clock::now();
         const auto selected = GetSelectedComponents(components, meshPoints, params, getCancelled,
-            result.componentCandidateCount,result.componentSelectionPointVisits);
+            result.componentCandidateCount,result.componentSelectionPointVisits,flushPolicy);
         result.componentSelectionMs+=std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-selectionStarted).count();
         // 数量已确定后一次预留最终产物，避免追加时同时存活的新旧大数组。
@@ -1785,6 +2473,11 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                         (maxWorkingBytes-result.requiredBytes).GetBound(SIZE_MAX),std::min(memory.ullAvailPhys,memory.ullAvailPageFile)):0;
                     if (points.size() >= surfaceCudaBatchCapacity && meshTriangleLogicalBytes > surfaceCudaHostBufferBytes &&
                         !GetCancelled(getCancelled)) {
+                        result.cudaStartAttempted = true;
+                        result.cudaHostCreditBytes = hostCredit;
+                        result.cudaDeviceLimitBytes = maxWorkingBytes.GetBound(MVVCVTK_SURFACE_CUDA_DEVICE_BYTES);
+                        result.cudaBatchCapacity = surfaceCudaBatchCapacity;
+                        result.cudaSlotCount = surfaceCudaSlotCount;
                         char adaptiveSetting[8]{},backendSetting[16]{};
                         GetEnvironmentVariableA("MVVCVTK_SURFACE_COMPUTE_BACKEND",backendSetting,sizeof(backendSetting));
                         adaptive=MVVCVTK_SURFACE_ADAPTIVE_BACKEND && std::string(backendSetting)!="cpu" &&
@@ -1862,6 +2555,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
 #endif
                         const bool active=cpuPrefix<points.size() && !result.adaptiveSkippedStartup && startAllowed && cuda.Start(input,hostCredit,
                             maxWorkingBytes.GetBound(MVVCVTK_SURFACE_CUDA_DEVICE_BYTES));
+                        result.cudaStartActive = active;
                         profileRecord(result.cudaStartMs,started);
                         if(adaptive)result.adaptiveStartupMs+=std::chrono::duration<double,std::milli>(
                             std::chrono::steady_clock::now()-adaptiveStart).count();
@@ -1975,6 +2669,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
                             auto *indices=cuda.Prepare(slot);
                             if (!indices) {profileRecord(result.cudaIndexMs,indexStart);healthy=false;break;}
                             const auto count=std::min(surfaceCudaBatchCapacity,points.size()-cursor);
+                            result.cudaBatchMaxPoints=std::max(result.cudaBatchMaxPoints,std::size_t(count));
                             for (std::size_t i=0;i<count;++i) {
                                 const auto index=GetContinuousIndex(volume.geometry,points[cursor+i]);
                                 std::copy(index.begin(),index.end(),indices+i*3);
@@ -2147,7 +2842,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
         return fail(SurfaceFailureReason::Cancelled, "Surface validation was cancelled.");
     if (result.points.empty() || result.triangleIndices.empty())
         return fail(SurfaceFailureReason::NoSurface, "Surface output is empty.");
-    if (inputs.roi) {
+    if (inputs.roi && params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly) {
         // 在完整正式表面上选片，保留父三角形及重心来源，不生成封口或移动新点。
         for (std::size_t i=0;i<result.triangleIndices.size();i+=3) {
             if (GetCancelled(getCancelled)) return fail(SurfaceFailureReason::Cancelled,"ROI surface selection cancelled.");
@@ -2174,7 +2869,7 @@ SurfaceAlgorithmResult BuildSurfaceImpl(const VtkImageGridSnapshot &source,
     result.execution.estimatedWorkingBytes = result.requiredBytes;
     result.execution.retainedBytes=result.points.GetResidentBytes()+result.triangleIndices.GetResidentBytes()
         +result.triangleValidity.GetResidentBytes()+result.objects.GetResidentBytes()+result.selection.GetResidentBytes();
-    result.points.ReleasePages();result.triangleIndices.ReleasePages();result.triangleValidity.ReleasePages();result.objects.ReleasePages();result.selection.ReleasePages();
+    result.points.ReleasePages(flushPolicy);result.triangleIndices.ReleasePages(flushPolicy);result.triangleValidity.ReleasePages(flushPolicy);result.objects.ReleasePages(flushPolicy);result.selection.ReleasePages(flushPolicy);
     result.status = SurfaceResultStatus::Succeeded;
     result.failureReason = SurfaceFailureReason::None;
     result.message = "Surface determination succeeded: points=" + std::to_string(result.points.size()) +
@@ -2191,7 +2886,9 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
     const auto fail=[&](SurfaceFailureReason reason,const std::string& message){result.failureReason=reason;result.status=reason==SurfaceFailureReason::Cancelled?SurfaceResultStatus::Cancelled:SurfaceResultStatus::Failed;result.message=message;return std::move(result);};
     const auto& parent=*inputs.parent;
     if(!source || !source->data || parent.sourceRevision!=source->data->self || !parent.points || !parent.triangleIndices || !parent.objects || !parent.triangleValidity
-        || !params.parentGeneration || parent.dataRevision!=*params.parentGeneration || parent.algorithmRevision!=surfaceAlgorithmRevision)
+        || !params.parentGeneration || parent.dataRevision!=*params.parentGeneration || parent.algorithmRevision!=surfaceAlgorithmRevision
+        || parent.requestedParams.backgroundSampleRoi!=params.backgroundSampleRoi
+        || parent.requestedParams.materialSampleRoi!=params.materialSampleRoi)
         return fail(SurfaceFailureReason::InvalidGeometry,"Parent surface does not match the source/revision.");
     if(GetCancelled(getCancelled))return fail(SurfaceFailureReason::Cancelled,"Surface selection cancelled.");
     const auto inputError=SurfaceDeterminationAlgorithm::GetInputFailure(source,params,inputs);
@@ -2202,6 +2899,11 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
         return fail(SurfaceFailureReason::BudgetExceeded,"Parent surface selection count overflows.");
     result.sourceRevision=parent.sourceRevision;result.algorithmRevision=parent.algorithmRevision;result.method=parent.method;result.isoEstimate=parent.isoEstimate;
     result.resolvedParams=parent.resolvedParams;result.resolvedParams.analysisRoi=params.analysisRoi;result.resolvedParams.parentGeneration=params.parentGeneration;
+    result.resolvedParams.surfaceRoiMode=params.surfaceRoiMode;
+    result.resolvedParams.searchDistanceMm=params.searchDistanceMm;
+    result.resolvedParams.backgroundSampleRoi=params.backgroundSampleRoi;
+    result.resolvedParams.materialSampleRoi=params.materialSampleRoi;
+    result.hasSelection = inputs.roi && params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly;
     result.points=MeshPayloadBuilder::ShareFrozen(*parent.points,getCancelled);result.triangleIndices=MeshPayloadBuilder::ShareFrozen(*parent.triangleIndices,getCancelled);result.objects=MeshPayloadBuilder::ShareFrozen(*parent.objects,getCancelled);result.triangleValidity=MeshPayloadBuilder::ShareFrozen(*parent.triangleValidity,getCancelled);
     if(parent.interfaces)result.interfaces=*parent.interfaces;
     result.parameterFingerprint=parent.parameterFingerprint;
@@ -2210,7 +2912,7 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
     const auto& points=result.points;const auto& triangles=result.triangleIndices;
     std::size_t checked=0;
     for(const auto& point:points){CheckCancellation(checked,getCancelled);if(SurfaceContract::GetPointValid(point,parent.method))++result.acceptedPointCount;else ++result.rejectedPointCount;if(GetSurfaceFlag(point.flags,SurfacePointFlags::LowContrast))++result.lowContrastPointCount;}
-    if (inputs.roi) {
+    if (inputs.roi && params.surfaceRoiMode == SurfaceRoiMode::SelectionOnly) {
         // 在完整正式表面上选片，保留父三角形及重心来源，不生成封口或移动新点。
         for (std::size_t i=0;i<triangles.size();i+=3) {
             if (GetCancelled(getCancelled)) return fail(SurfaceFailureReason::Cancelled,"ROI surface selection cancelled.");
@@ -2244,11 +2946,15 @@ SurfaceAlgorithmResult SelectParentSurface(const VtkImageGridSnapshot& source,co
 SurfaceAlgorithmResult SurfaceDeterminationAlgorithm::BuildSurface(
     const VtkImageGridSnapshot &source, const SurfaceDeterminationStartParams &params,
     const WorkLimit maxWorkingBytes, const SurfaceCancelCheck &getCancelled,
-    const SurfaceProgressCallback &onProgress, const SurfaceAlgorithmInputs &inputs)
+    const SurfaceProgressCallback &onProgress, const SurfaceAlgorithmInputs &inputs,
+    const std::uint64_t availableBytesForComponentOrder,
+    const std::uint64_t denseEdgesAvailableBytes,
+    const MeshStorage::FlushPolicy flushPolicy)
 {
     try {
         if(inputs.parent)return SelectParentSurface(source,params,maxWorkingBytes,getCancelled,inputs);
-        return BuildSurfaceImpl(source, params, maxWorkingBytes, getCancelled, onProgress, inputs);
+        return BuildSurfaceImpl(source, params, maxWorkingBytes, getCancelled, onProgress, inputs,
+            availableBytesForComponentOrder, denseEdgesAvailableBytes, flushPolicy);
     }
     catch (const SurfaceCancelled &)
     {
@@ -2297,9 +3003,12 @@ SurfacePointDiagnostic SurfaceDeterminationAlgorithm::GetPointDiagnostic(
         }
         ResolvedParams params;
         params.roi = inputs.roi;
+        params.backgroundSampleRoi = inputs.backgroundSampleRoi;
+        params.materialSampleRoi = inputs.materialSampleRoi;
         if (ResolveParams(volume, resolved, {}, params, diagnostic.message) != SurfaceFailureReason::None)
             return diagnostic;
-        if (resolved.method == SurfaceDeterminationMethod::GlobalAutomatic)
+        if (resolved.method == SurfaceDeterminationMethod::GlobalAutomatic
+            || resolved.method == SurfaceDeterminationMethod::RoiMeanIso50)
             volume.scalars.materialRange = std::array<double, 2>{params.isoEstimate->backgroundValue,
                                                                 params.isoEstimate->materialValue};
         SurfacePointRecord replay;

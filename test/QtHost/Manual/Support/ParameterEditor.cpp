@@ -176,7 +176,7 @@ QJsonValue Shape(const QString& key)
     if (key == "transfer") return QJsonObject{{"colorNodes", QJsonArray{}}, {"opacityNodes", QJsonArray{}}};
     if (key == "grayPair") return QJsonObject{{"sideA", QJsonArray{-1.0, 0.0}}, {"sideB", QJsonArray{1.0, 2.0}}};
     if (key == "slice") return QJsonObject{{"origin", QJsonArray{0,0,0}}, {"normal", QJsonArray{0,0,1}}, {"thicknessMM", 1.0}};
-    if (key == "axes" || (key.startsWith("is") && key.size() > 2 && key[2].isUpper()) || key == "planes" || key == "crosshair" || key == "ruler") return false;
+    if (key == "axes" || (key.startsWith("is") && key.size() > 2 && key[2].isUpper()) || key == "planes" || key == "crosshair") return false;
     if (key == "iso" || key == "threshold" || key == "absoluteIsoValue" || key == "backgroundMean" || key == "materialMean" || key == "materialThreshold"
         || key == "sampleSpacing" || key == "maxBoundaryError" || key == "maxDistance"
         || key == "lower" || key == "upper"
@@ -357,13 +357,16 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         const auto shape=m_fields.find("shape");
         const auto selected=shape==m_fields.end()?QString("Box"):shape->second->GetValue().toString();
         const bool affine=selected=="Box" || selected=="Ellipsoid";
-        if(key=="boxToSource" || key=="sizeMM" || key=="direction3D")return affine;
-        if(key=="radius")return selected=="Sphere" || selected=="Cylinder" || selected=="Brush";
-        if(key=="axis")return selected=="Cylinder" || selected=="HalfSpace";
-        if(key=="height")return selected=="Cylinder";
+        if(key=="boxToSource" || key=="direction3D")return affine;
+        if(key=="sizeMM")return affine || selected=="EllipticCylinder";
+        if(key=="radius")return selected=="Sphere" || selected=="Cylinder" || selected=="Cone" || selected=="Brush";
+        if(key=="axis")return selected=="Cylinder" || selected=="Cone" || selected=="HalfSpace" || selected=="EllipticCylinder";
+        if(key=="height")return selected=="Cylinder" || selected=="Cone";
+        if(key=="roundedSizeMM" || key=="cornerRadiusMM")return selected=="RoundedRectangle";
+        if(key=="centerMM")return selected!="RoundedRectangle";
         if(key=="contours")return selected=="Contour" || selected=="ProjectedContour";
-        if(key=="planeToSource")return selected=="Contour" || selected=="Brush" || selected=="EllipticCylinder";
-        if(key=="depthMM")return selected=="Contour" || selected=="ProjectedContour" || selected=="Brush" || selected=="EllipticCylinder";
+        if(key=="planeToSource")return selected=="Contour" || selected=="RoundedRectangle" || selected=="Brush" || selected=="EllipticCylinder";
+        if(key=="depthMM")return selected=="Contour" || selected=="RoundedRectangle" || selected=="ProjectedContour" || selected=="Brush" || selected=="EllipticCylinder";
         if(key=="sourceToView" || key=="viewToClip")return selected=="ProjectedContour";
         if(key=="pathMM" || key=="isSliceBrush")return selected=="Brush";
         if(key=="mask" || key=="labels")return selected=="MaskReference";
@@ -380,18 +383,28 @@ bool ParameterEditor::GetFieldApplicable(const QString& key) const
         const auto action=m_action;
         if(key=="roi" || key=="outputMode")return true;
         if(key=="operands")return QStringList{"Union","Intersection","Difference","Merge"}.contains(action);
-        if(key=="radius" || key=="radiusUnit")return QStringList{"Dilate","Erode","Open","Close"}.contains(action);
-        if(key=="connectivity")return QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Grow"}.contains(action);
+        if(key=="radius" || key=="radiusUnit" || key=="kernelShape")return QStringList{"Dilate","Erode","Open","Close"}.contains(action);
+        if(key=="connectivity")return QStringList{"RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Grow","Crack"}.contains(action);
         if(key=="minimumVolumeMM3")return action=="RemoveSmall";
         if(key=="maximumHoleVolumeMM3")return action=="FillHoles";
         if(key=="componentLabels")return action=="KeepSelected";
         if(key=="keepInput")return action=="Split";
-        if(key=="grayRange")return action=="Threshold" || action=="Grow";
-        if(key=="seedsMM")return action=="Grow";
+        const auto enabled=[&](const QString& field){const auto found=m_fields.find(field);return found!=m_fields.end() && found->second->GetValue().toBool();};
+        if(key=="useVgGrowth")return action=="Grow";
+        if(QStringList{"growMode","tolerancePercent","limitGrowRadius","isGrow2D","stayRoi","excludedRois","avoidVisibleRois","localRadiusVoxels"}.contains(key))return action=="Grow" && enabled("useVgGrowth");
+        if(key=="maximumRadiusMM")return action=="Grow" && enabled("useVgGrowth") && enabled("limitGrowRadius");
+        if(key=="growSlice")return action=="Grow" && enabled("useVgGrowth") && enabled("isGrow2D");
+        if(key=="grayRange")return action=="Threshold" || (action=="Grow" && !enabled("useVgGrowth"));
+        if(key=="seedsMM")return action=="Grow" || action=="Crack";
+        if(key=="adaptiveIso" || key=="adaptiveIterations" || key=="voidSizeVoxels")return action=="AdaptiveRectangle";
+        if(key=="searchDistanceMM" || key=="edgeThreshold")return action=="AdaptivePolygon" || action=="AdaptiveLine" || action=="Refinement";
+        if(key=="edgeSmoothing")return action=="AdaptivePolygon" || action=="AdaptiveLine";
+        if(key=="smoothStrength")return action=="Smoothing";
+        if(key=="lineRadiusMM")return action=="AdaptiveLine";
+        if(key=="crackType" || key=="crackQuality" || key=="limitCrackBox" || key=="seedRoi")return action=="Crack";
+        if(key=="crackBounds")return action=="Crack" && enabled("limitCrackBox");
         if(key=="domainRoi")return action=="Invert";
         if(key=="sourceToTarget" || key=="rasterize" || key=="targetSource")return action=="Transform";
-        if(key=="mesh" || key=="meshToSource")return action=="SurfaceInterior" || action=="SurfaceLayer";
-        if(key=="inwardMM" || key=="outwardMM" || key=="hasOrientation")return action=="SurfaceLayer";
     }
     if (m_key.isEmpty() && m_module == "Surface" && key == "seedModelPoint") {
         const auto selection = m_fields.find("componentSelection");
@@ -695,7 +708,7 @@ void ParameterEditor::BuildValue(const QJsonValue& value)
         const bool indexList = m_key == "vertexIds" || m_key == "sourceTriangles" || m_key == "referenceTriangles" || m_key == "triangleIds";
         if (indexList && array.size()>128) {
             auto* layout = new QVBoxLayout(m_body); layout->setContentsMargins(0,0,0,0);
-            auto* count = new QLabel(QString("批量索引：%1 项；完整数组保留，可整体编辑。").arg(array.size()),m_body);
+            auto* count = new QLabel(QString("批量索引：%1 项").arg(array.size()),m_body);
             auto* input = new QPlainTextEdit(m_body); input->setObjectName("bulkIndices");
             input->setLineWrapMode(QPlainTextEdit::NoWrap); input->setMaximumHeight(120);
             input->setPlainText(QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
@@ -743,6 +756,8 @@ void ParameterEditor::BuildValue(const QJsonValue& value)
     }
     auto* layout = new QHBoxLayout(m_body); layout->setContentsMargins(0,0,0,0);
     auto choices = GetParameterChoices(m_module, m_key);
+    if (m_module == "Alignment" && m_action == "EvaluateVoxelVolume" && m_key == "method")
+        choices = {{"Count", "体素计数"}, {"LabelVolume", "标签体积"}};
     if (m_module == "Alignment" && m_key == "kind") {
         if (m_action == "InspectGeometry" || m_action=="InspectPair") choices = {{"Point","点"},{"Line","直线"},{"Plane","平面"},{"Circle", "圆"}, {"Sphere", "球"}, {"Cylinder", "圆柱"}};
         else if (value == "Hard" || value == "Soft" || value == "Check") choices = {{"Hard", "硬约束"}, {"Soft", "软约束"}, {"Check", "校验约束"}};

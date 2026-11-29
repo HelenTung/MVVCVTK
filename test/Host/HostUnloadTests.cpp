@@ -1,6 +1,9 @@
 // 测试用途：普通消费者无 autoinit 创建/绘制，卸载历史卷及当前卷，再次加载。
 #include "Host/VtkAppHostSession.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Host/HostFeature.h"
+#include "../HostRenderWait.h"
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 #include <chrono>
@@ -37,19 +40,27 @@ int main()
             bool done=false,success=false;
             check(host.SendRequest(std::move(request),[&](HostResult result){done=true;success=result.isSucceeded;}).status==HostAdmissionStatus::Accepted,"load accepted");
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
-            while(!done && std::chrono::steady_clock::now()<deadline) { host.SendUpdates(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            while(!done && std::chrono::steady_clock::now()<deadline) { HostInternal::UpdateFrame(host); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
             check(done&&success,"load completes");
             const auto image=host.GetImageDescriptor(); check(bool(image),"loaded descriptor exists");
             check(image->spacing[0]==.153712345678 && image->origin[0]==-100000.003-.153712345678,"layout and VTK preserve double geometry");
             return image->dataRevision;
         };
+        // 首帧必须真正绘制：公共 helper 在 Deferred 时有界泵送；Unchanged
+        // （没有 pending）和 Failed/Stopped 立即诊断失败，不空转至 5 s 上限。
+        const auto waitRendered=[&](const char* message) {
+            const auto renderWait=TestHostRenderWait::Wait(
+                host,{view.id});
+            const auto detail=TestHostRenderWait::Describe(message,renderWait);
+            check(renderWait.ok,detail.c_str());
+        };
         const auto first=load("first"), second=load("second");
-        check(host.SendRender({{view.id}}).status==HostRenderStatus::Rendered,"first render without autoinit");
+        waitRendered("first render without autoinit");
         const auto unload=[&](DataRevisionRef ref,bool expected) {
             HostDataUnloadRequest request; request.dataRevision=ref; bool done=false,success=false;
             const auto admission=host.SendRequest(std::move(request),[&](HostResult result){done=true;success=result.isSucceeded;});
             check(admission.status==HostAdmissionStatus::Accepted,"unload completion admitted");
-            for(int i=0;i<3&&!done;++i)host.SendUpdates();
+            for(int i=0;i<3&&!done;++i)HostInternal::UpdateFrame(host);
             check(done&&success==expected,"unload completion matches transaction");
         };
         unload({first.entityId,first.generation+1},false);
@@ -71,7 +82,7 @@ int main()
         };
         const auto roiA=createRoi(first,0,"first-roi");
         const auto roiB=createRoi(second,roiA.catalogRevision,"second-roi");
-        auto reader=source->lifetime.lock()->StartResourceUse(first,"test-unload-reader");
+        auto reader=DataInternal::RevisionLifetime::Get(source)->StartResourceUse(first,"test-unload-reader");
         unload(first,false);
         check(host.GetImageDescriptor()->dataRevision==second && host.GetImageDescriptor(first),"blocked unload preserves selected and historical data");
         DataTransaction unbind; unbind.bindings.push_back({"test.unload.output",1,true,output,{}});
@@ -89,16 +100,17 @@ int main()
         bool spacingDone=false,spacingSucceeded=false;
         check(host.SendRequest(std::move(spacing),[&](HostResult result){spacingDone=true;spacingSucceeded=result.isSucceeded;}).status==HostAdmissionStatus::Accepted,"spacing creates another generation");
         const auto spacingDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
-        while(!spacingDone && std::chrono::steady_clock::now()<spacingDeadline){host.SendUpdates();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+        while(!spacingDone && std::chrono::steady_clock::now()<spacingDeadline){HostInternal::UpdateFrame(host);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         check(spacingDone&&spacingSucceeded,"spacing display preparation completes");
-        host.SendUpdates(); const auto changed=host.GetImageDescriptor(); check(bool(changed),"updated generation exists");
+        HostInternal::UpdateFrame(host); const auto changed=host.GetImageDescriptor(); check(bool(changed),"updated generation exists");
         unload(changed->dataRevision,true);
         check(!host.GetImageDescriptor(second) && !host.GetImageDescriptor(changed->dataRevision)
             && !host.GetImageDescriptor() && host.GetRoiDescriptors().empty()
             && host.GetDataCatalog()->data.empty(),"all dataset generations and their ROI retire without orphan catalog scopes");
-        host.SendUpdates();
+        HostInternal::UpdateFrame(host);
         const auto third=load("third");
-        check(bool(host.GetImageDescriptor(third)) && host.SendRender({{view.id}}).status==HostRenderStatus::Rendered,"session renders after unload and reload");
+        check(bool(host.GetImageDescriptor(third)),"session image after unload and reload");
+        waitRendered("session renders after unload and reload");
         check(host.Stop(),"stop"); return 0;
     } catch(const std::exception& error) { std::cerr<<error.what()<<'\n'; return 1; }
 }

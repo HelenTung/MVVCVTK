@@ -119,6 +119,19 @@ bool SetLookupTable(
     return true;
 }
 
+// 背景槽位 0 不参与可见性；requireSelected 仅供 DVR 选择标记只保留选中目标。
+bool HasVisiblePart(
+    const PartRenderStateTable& states,
+    const bool requireSelected = false) noexcept
+{
+    for (std::size_t i = 1; i < states.statesByLabel.size(); ++i) {
+        const auto& state = states.statesByLabel[i];
+        if (state.color[3] > 0.0 && (!requireSelected || state.isSelected))
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 std::optional<PartRenderStateTable> BuildPartRenderStateTable(
@@ -273,10 +286,10 @@ bool PartSurfaceOverlayStrategy::SetPartStates(
     try {
         if (!m_mapper->GetInput() || !SetLookupTable(*m_lut, states, m_partStates, false, m_isSelectionOnly)
             || !SetLookupTable(*m_pickLut, states, m_pickStates)) return false;
-        // DVR 仅叠加选中位置，不以整套不透明表面覆盖真实体渲染。
-        // 拾取仍使用完整目录的可见性，不能把“未高亮”误判为“业务隐藏”。
-        m_actor->SetVisibility(!m_isSelectionOnly || std::any_of(states.statesByLabel.begin(), states.statesByLabel.end(),
-            [](const auto& state) { return state.isSelected && state.color[3] > 0.0; }));
+        // Primary3D 下全部零件业务隐藏时整表表面必须离场，否则零透明全量几何仍会
+        // 进入深度剥离并吞没其他叠加层；DVR 仅显示选中目标，但拾取仍使用完整目录，
+        // 不能把“未高亮”误判为“业务隐藏”。
+        m_actor->SetVisibility(HasVisiblePart(states, m_isSelectionOnly) ? 1 : 0);
         const auto partCount = static_cast<std::uint32_t>(
             states.statesByLabel.size() - 1U);
         m_mapper->SetScalarRange(
@@ -377,6 +390,15 @@ void PartSliceOverlayStrategy::SetInputData(
 void PartSliceOverlayStrategy::SetOverlayState(
     const FeatureOverlayState& state)
 {
+    vtkNew<vtkMatrix4x4> model;
+    model->DeepCopy(state.modelToWorld.data());
+    const double determinant = model->Determinant();
+    if (!std::isfinite(determinant) || determinant == 0.0) return;
+    vtkNew<vtkMatrix4x4> inverse;
+    vtkMatrix4x4::Invert(model, inverse);
+    for (int index = 0; index < 16; ++index) {
+        if (!std::isfinite(inverse->GetData()[index])) return;
+    }
     Set3DPropsTransform(state.modelToWorld);
 
     constexpr double sliceOffset = 0.001;
@@ -391,8 +413,7 @@ void PartSliceOverlayStrategy::SetOverlayState(
     axes->SetElement((axis + 2) % 3, 1, 1);
     axes->SetElement(axis, 2, 1);
     for (int i = 0; i < 3; ++i) axes->SetElement(i, 3, plane.worldOrigin[i]);
-    vtkNew<vtkMatrix4x4> model; model->DeepCopy(state.modelToWorld.data());
-    vtkNew<vtkMatrix4x4> inverse; vtkMatrix4x4::Invert(model, inverse);
+
     vtkNew<vtkMatrix4x4> dataAxes; vtkMatrix4x4::Multiply4x4(inverse, axes, dataAxes);
     m_reslice->SetResliceAxes(dataAxes);
     if (m_previousReslice) {
@@ -414,6 +435,9 @@ bool PartSliceOverlayStrategy::SetPartStates(
     try {
         // 保留灰度切片细节，选中零件才加强填充。
         if (!SetLookupTable(*m_lut, states, m_partStates, true)) return false;
+        // 与 3D 叠加层一致：全部零件业务隐藏时切片填充离场，任一可见零件恢复时重新显示。
+        // 编辑差分轮廓由 m_difference 独立决定，不受该可见性影响。
+        m_slice->SetVisibility(HasVisiblePart(states) ? 1 : 0);
         int selected = -1;
         for (std::size_t i = 1; i < states.statesByLabel.size(); ++i)
             if (states.statesByLabel[i].isSelected && states.statesByLabel[i].color[3] > 0) {

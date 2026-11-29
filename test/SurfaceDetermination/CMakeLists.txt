@@ -10,6 +10,7 @@ add_executable(
     SurfaceDeterminationOptimizationTests.cpp
     SurfaceDeterminationBusinessTests.cpp
     SurfaceDeterminationContractTests.cpp
+    SurfaceRoiModeTests.cpp
     SurfaceDeterminationDisplayTests.cpp
     SurfaceDeterminationGeometryTests.cpp
     SurfaceDeterminationLifecycleTests.cpp
@@ -74,6 +75,11 @@ foreach(_mvvcvtk_surface_suite IN ITEMS algorithm histogram geometry lifecycle d
     SetTestRuntime(
         "SurfaceDetermination.${_mvvcvtk_surface_suite}"
         mvvcvtk_surface_determination_tests
+    )
+    # 套件内部等待均已改为有界条件等待；进程级再设 600s 兜底，挂住即判失败。
+    set_tests_properties(
+        "SurfaceDetermination.${_mvvcvtk_surface_suite}"
+        PROPERTIES TIMEOUT 600
     )
 endforeach()
 unset(_mvvcvtk_surface_suite)

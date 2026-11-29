@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <vector>
 #include "OrthogonalCropTypes.h"
 // 球与圆柱复用视锥裁剪和局部屏幕弦差；不参与业务几何判定。
@@ -20,6 +21,43 @@ inline P Project(vtkRenderer* renderer,vtkMatrix4x4* matrix,const P& p) {
     const double in[4]{p[0],p[1],p[2],1};double w[4];matrix->MultiplyPoint(in,w);
     renderer->SetWorldPoint(w);renderer->WorldToDisplay();const auto* d=renderer->GetDisplayPoint();return {d[0],d[1],d[2]};
 }
+struct OutlinePick {
+    P point;
+    P first;
+    P last;
+};
+
+inline std::optional<OutlinePick> PickOutline(vtkRenderer* renderer, vtkMatrix4x4* modelToWorld,
+    vtkPolyData& outline, int x, int y, double tolerance)
+{
+    std::optional<OutlinePick> hit;
+    double best = tolerance * tolerance;
+    auto* lines = outline.GetLines();
+    vtkIdType count = 0;
+    const vtkIdType* ids = nullptr;
+    for (lines->InitTraversal(); lines->GetNextCell(count, ids);) {
+        for (vtkIdType index = 1; index < count; ++index) {
+            P first{}, last{};
+            outline.GetPoint(ids[index - 1], first.data());
+            outline.GetPoint(ids[index], last.data());
+            const auto a = Project(renderer, modelToWorld, first);
+            const auto b = Project(renderer, modelToWorld, last);
+            if (a[2] < 0.0 || a[2] > 1.0 || b[2] < 0.0 || b[2] > 1.0) continue;
+            const double dx = b[0] - a[0], dy = b[1] - a[1];
+            const double length = dx * dx + dy * dy;
+            if (!(length > 0.0)) continue;
+            const double t = std::clamp(((x - a[0]) * dx + (y - a[1]) * dy) / length, 0.0, 1.0);
+            const double rx = x - a[0] - t * dx, ry = y - a[1] - t * dy;
+            const double distance = rx * rx + ry * ry;
+            if (!(distance <= best)) continue;
+            best = distance;
+            hit = OutlinePick{{first[0] + t * (last[0] - first[0]), first[1] + t * (last[1] - first[1]),
+                              first[2] + t * (last[2] - first[2])}, first, last};
+        }
+    }
+    return hit;
+}
+
 template<class Curve>
 inline void AppendSpan(vtkRenderer* renderer,vtkMatrix4x4* matrix,vtkPolyData& output,
     const Curve& point,double low,double high,int segments,bool closed=false) {

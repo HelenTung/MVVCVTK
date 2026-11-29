@@ -2,6 +2,7 @@
 #include <vtkMatrix4x4.h>
 #include <vtkNew.h>
 #include <vtkPlane.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -19,7 +20,11 @@ inline bool SetPlane(vtkPlane& plane, const std::array<double,3>& origin,
     std::array<double,3> n{};
     for(int col=0;col<3;++col) for(int row=0;row<3;++row)
         n[col]+=matrix->GetElement(row,col)*normal[row];
-    plane.SetOrigin(model); plane.SetNormal(n.data());
+    const double length = std::hypot(n[0], n[1], n[2]);
+    if (!std::all_of(model, model + 3, [](double value) { return std::isfinite(value); })
+        || !std::isfinite(length) || length == 0.0) return false;
+    plane.SetOrigin(model);
+    plane.SetNormal(n.data());
     return true;
 }
 }

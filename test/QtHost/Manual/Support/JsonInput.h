@@ -5,7 +5,9 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 #include <array>
+#include <cstdint>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -15,13 +17,26 @@ namespace Manual {
 QJsonObject GetJson(const QString& text);
 QJsonObject LoadJson(const QString& path);
 void ExportJson(const QString& path, const QJsonObject& value);
+// TIFF 序列文件夹扫描：与 MVVCVTK/src/Data/DataManager.cpp 的扩展名过滤、
+// 自然排序和首张尺寸/标量类型读取口径一致；只用于测试端导入，不改变产品加载器。
+struct TiffSeriesScan final {
+    int width = 0, height = 0;
+    int files = 0;
+    std::uint64_t sourceBytes = 0;
+    QString firstPath;
+    QStringList paths;
+    // 首张 TIFF 的 VTK 标量类型名与映射后的 Host 源类型名；仅用于提示与类型选择。
+    QString sourceTypeText;
+    QString valueTypeText;
+};
+TiffSeriesScan ScanTiffSeriesFolder(const QString& folder);
 QString GetText(const QJsonObject& object, const char* key);
 double GetNumber(const QJsonObject& object, const char* key);
 double GetScalarMidpoint(const ImageDescriptor& image);
 double GetInputNumber(const QJsonObject& object, const char* key, double defaultValue);
 std::array<double, 16> GetAffineMatrix(const QJsonValue& value, bool rigid = false);
 std::array<double, 9> GetDirectionMatrix(const QJsonValue& value);
-std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& value);
+std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& value, int valueBytes = 4);
 double GetVoxelSpacing(const ImageDescriptor& image);
 double GetInputDiagonal(const ImageDescriptor& image);
 bool GetBool(const QJsonObject& object, const char* key);

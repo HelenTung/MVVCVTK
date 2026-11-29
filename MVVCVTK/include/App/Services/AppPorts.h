@@ -1,7 +1,7 @@
 #pragma once
 
 #include "App/AppTypes.h"
-#include "Render/Internal/RulerMetrics.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "App/Services/DataCommitTypes.h"
 #include "Host/TrustedDataPort.h"
 #include "Data/VolumeTypes.h"
@@ -63,7 +63,7 @@ public:
 struct AppVisibilityUpdate final {
     std::optional<bool> isPlanes3DVisible;
     std::optional<bool> isCrosshairVisible;
-    std::optional<bool> isRulerVisible;
+    std::optional<bool> isGrayImageVisible;
 };
 
 // App 内部使用类型化轴语义；Qt/Host DTO 的既有 int 字段只在 Router 边界校验并转换。
@@ -86,10 +86,14 @@ struct AppViewUpdate final {
     std::optional<WindowLevelParams> windowLevel;
     std::optional<WindowLevelMode> windowLevelMode;
     std::optional<VolumeQuality> volumeQuality;
+    std::optional<VolumeQuality> isoQuality;
     std::optional<std::vector<GradientOpacityNode>> gradientOpacity;
     std::optional<bool> isDenoiseOn;
     std::optional<AppVisibilityUpdate> visibility;
-    std::optional<RulerParams> ruler;
+    // 视图重置：除窗宽窗位回 Auto 外，把传递函数恢复为按当前数据计算的默认节点。
+    bool resetTransfer = false;
+    // 把 ISO 恢复为按当前数据自动推导的默认值；清除“用户显式阈值”来源。
+    bool resetIso = false;
 };
 
 struct AppViewState final {
@@ -100,12 +104,17 @@ struct AppViewState final {
     double isoThreshold = 0.0;
     // 私有补偿快照保留阈值来源，避免回滚把默认值变成显式输入。
     bool hasExplicitIso = false;
+    // 当前输入自动推导的展示默认值；未计算或输入不匹配时为空。只读，不参与写入。
+    std::optional<double> autoIsoThreshold;
+    std::optional<double> autoBackgroundValue;
+    std::optional<double> autoMaterialValue;
     BackgroundColor background;
     std::array<double, 3> spacing{};
     WindowLevelParams windowLevel;
     WindowLevelMode windowLevelMode = WindowLevelMode::Auto;
     std::array<double, 2> scalarRange{};
     VolumeQuality volumeQuality = VolumeQuality::Low;
+    VolumeQuality isoQuality = VolumeQuality::Low;
     std::vector<GradientOpacityNode> gradientOpacity;
     bool isFeatureActive = false;
     bool isDenoiseOn = false;
@@ -113,8 +122,6 @@ struct AppViewState final {
     std::array<double, 3> cursorWorld{};
     AppCursorAxis cursorAxis = AppCursorAxis::Free;
     std::uint32_t visibilityMask = 0;
-    RulerParams ruler;
-    RulerState rulerState;
     // 当前 View 已提交 Strategy 使用的数据版本；允许 Host 诊断发布顺序，不暴露 Strategy 对象。
     DataRevisionRef dataRevision;
     DataBindingRevision bindingRevision = 0;
@@ -153,9 +160,6 @@ public:
         const AppViewState& state,
         std::uint64_t expectedRevision) = 0;
     virtual AppViewState GetViewState() const = 0;
-    // draw 完成阶段只读取有界标尺值，避免为标尺复制整组传输函数。
-    // 未提供标尺的内部 View 实现返回 NoData。
-    virtual RulerState GetRulerState() const { return {}; }
 };
 
 class AppFeaturePort {

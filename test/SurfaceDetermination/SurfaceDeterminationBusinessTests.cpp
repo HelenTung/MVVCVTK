@@ -182,8 +182,11 @@ void TestMultipleInterfacesAndLocality(Checks &c)
             ++count;
         }
     c.Get(count > 0 && error / count < .1 && !cylindrical.objects.empty() &&
-              !cylindrical.objects[0].isClosed && !cylindrical.objects[0].volumeModelUnit3,
-          "open cylinder reaches subvoxel radial tolerance without a fabricated closed volume");
+              !cylindrical.objects[0].isClosed
+              && cylindrical.objects[0].volumeValidity != SurfaceMetricValidity::Valid
+              && cylindrical.objects[0].volumeMethod == SurfaceVolumeMethod::Voxel
+              && cylindrical.objects[0].volumeModelUnit3.has_value(),
+          "open cylinder reaches subvoxel radial tolerance and reports a voxel volume without certifying it closed");
 }
 
 } // namespace

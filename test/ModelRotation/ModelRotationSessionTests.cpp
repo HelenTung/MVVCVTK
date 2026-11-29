@@ -1,7 +1,9 @@
 // 测试用途：验证旋转会话的输入、帧提交、取消、恢复以及宿主驱动失败路径。
 #include "Host/ModelRotationHostFeature.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/FeatureModelTransformPort.h"
 #include "Host/VtkAppHostSession.h"
+#include "../HostRenderWait.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/FeatureOverlay.h"
@@ -87,7 +89,6 @@ void TestRotationSession()
         view.window.viewInit.viewMode = modes[index];
         view.window.viewInit.hasIso = true; view.window.viewInit.isoThreshold = 50;
         view.renderWindow = window;
-        view.isEventLoopEnabled = index == 0;
         view.inputMode = index == 0 ? HostInputMode::HostInjected : HostInputMode::NativeInteractor;
         config.renderViews.push_back(view);
     }
@@ -102,7 +103,7 @@ void TestRotationSession()
     VERIFY(session.AttachFeature(probe));
     VERIFY(session.AttachFeature(feature));
     VERIFY(!session.AttachFeature(feature));
-    VERIFY(session.Start());
+    VERIFY(HostInternal::ActivateSession(session));
     const auto port = std::dynamic_pointer_cast<FeatureModelTransformPort>(probe->context.host);
     VERIFY(port);
     const auto tick = [&] {
@@ -190,7 +191,7 @@ void TestRotationSession()
         auto* props = endpoint.renderer->GetViewProps();
         props->InitTraversal();
         while (auto* item = props->GetNextProp()) {
-            // 标尺等二维 prop 也在同一集合内；继续遍历，检查实际三维模型的矩阵。
+            // 二维 prop 也在同一集合内；继续遍历，检查实际三维模型的矩阵。
             auto* prop = vtkProp3D::SafeDownCast(item);
             if (!prop) continue;
             if (auto* matrix = prop->GetUserMatrix()) {
@@ -209,12 +210,12 @@ void TestRotationSession()
     tick();
     failureOverlay->matrices.clear();
     failureOverlay->failures = 2;
-    const auto epochBeforeFailure = session.GetSceneViewState({"rotation-0"})->renderedEpoch;
+    const auto epochBeforeFailure = HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch;
     numeric.angleDeg = 15;
     VERIFY((feature->SendRequest(numeric).status == ModelRotationAdmissionStatus::Accepted));
     tick();
     VERIFY(port->GetTransformState()->modelToWorld == rotated.modelToWorld);
-    VERIFY(session.GetSceneViewState({"rotation-0"})->renderedEpoch == epochBeforeFailure);
+    VERIFY(HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch == epochBeforeFailure);
     VERIFY(failureOverlay->matrices.size()==2);
     tick();
     VERIFY(failureOverlay->matrices.size()>=4);
@@ -259,12 +260,11 @@ void TestRotationSession()
     send(HostInputKind::PrimaryPress,170,128);
     const auto gestureToken = port->GetTransformState()->editToken;
     VERIFY(gestureToken != 0);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
-    const auto renderEpoch = session.GetSceneViewState({"rotation-0"})->renderedEpoch;
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
+    const auto renderEpoch = HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch;
     for (int index=0;index<1000;++index) send(HostInputKind::PointerMove,180,130);
     VERIFY(port->GetTransformState()->hasPending);
-    VERIFY(session.GetSceneViewState({"rotation-0"})->renderedEpoch == renderEpoch);
+    VERIFY(HostInternal::GetFrameScene(session, {"rotation-0"})->renderedEpoch == renderEpoch);
     tick();
     const auto preview = port->GetTransformState()->modelToWorld;
     VERIFY(preview != rotated.modelToWorld);
@@ -287,12 +287,10 @@ void TestRotationSession()
         std::string(ModelRotationBindingKeys::EnabledDrag),
         InputBindingOverride::Replace,
         { InputTriggerKind::Drag, InputMouseButton::Secondary, alt, 0, 0 });
-    VERIFY(session.GetInteractionController()->ImportBindings(rotationBindings).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(rotationBindings).GetIsSucceeded());
     send(HostInputKind::SecondaryPress,170,128,false,false,true);
     VERIFY(port->GetTransformState()->editToken != 0);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
     send(HostInputKind::PointerMove,128,180,false,false,true);
     tick();
     send(HostInputKind::SecondaryRelease,128,180,false,false,true);
@@ -301,14 +299,12 @@ void TestRotationSession()
     VERIFY((feature->SendRequest(reboundUndo).status == ModelRotationAdmissionStatus::Accepted));
     wait([&]{return feature->GetState().status == ModelRotationStatus::Succeeded;});
     VERIFY(port->GetTransformState()->modelToWorld == rotated.modelToWorld);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
     ConfigurableInputBindings cancelBindings;
     cancelBindings.SetOverride(std::string("interaction.cancel.key"),
         InputBindingOverride::Replace,
         { InputTriggerKind::KeyPress, InputMouseButton::None, 0, 0, 'q' });
-    VERIFY(session.GetInteractionController()->ImportBindings(cancelBindings).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(cancelBindings).GetIsSucceeded());
     send(HostInputKind::PrimaryPress,170,128);
     HostInputEvent key;
     key.viewId="rotation-0";
@@ -325,8 +321,7 @@ void TestRotationSession()
     releaseAfterCancel.viewId="rotation-0";
     releaseAfterCancel.kind=HostInputKind::PrimaryRelease;
     VERIFY(input->SendInput(releaseAfterCancel).isSucceeded);
-    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).status
-        == InputBindingStatus::Applied);
+    VERIFY(session.GetInteractionController()->ImportBindings(ConfigurableInputBindings{}).GetIsSucceeded());
 
     // 原生切片 Ctrl+拖拽只由 Feature 消费；Esc 恢复开始姿态，保留既有撤销项。
     auto* native = interactors[1].GetPointer();
@@ -418,7 +413,7 @@ void TestRotationSession()
     VERIFY(session.BuildSession());
     VERIFY(session.AttachFeature(probe));
     VERIFY(session.AttachFeature(feature));
-    VERIFY(session.Start());
+    VERIFY(HostInternal::ActivateSession(session));
     const auto rebuiltPort = std::dynamic_pointer_cast<FeatureModelTransformPort>(probe->context.host);
     VERIFY(rebuiltPort && rebuiltPort->GetTransformState());
     VERIFY(rebuiltPort->GetTransformState()->sessionGeneration != initial.sessionGeneration);
@@ -462,10 +457,17 @@ void TestRotationHostDriven()
     auto port = std::dynamic_pointer_cast<FeatureModelTransformPort>(probe->context.host);
     VERIFY(port && interactor->timerId == 0);
     const auto update = [&] {
-        const auto result = session.SendUpdates();
-        VERIFY(result.status == HostUpdateStatus::Completed);
-        if (!result.renderViewIds.empty())
-            VERIFY(session.SendRender({result.renderViewIds, 0.001}).status == HostRenderStatus::Rendered);
+        const auto result = HostInternal::UpdateFrame(session);
+        VERIFY(result.status == HostInternal::UpdateStatus::Completed);
+        if (!result.renderViewIds.empty()) {
+            // renderViewIds 非空即表示这些 view 有 pending；若仍返回 Unchanged，
+            // 说明 pending 丢失，必须真正绘制：立即失败而不是空转等待。
+            const auto renderWait=TestHostRenderWait::Wait(
+                session,result.renderViewIds);
+            if (!renderWait.ok)
+                throw std::runtime_error(
+                    TestHostRenderWait::Describe("pending render after SendUpdates",renderWait));
+        }
     };
     const auto drain = [&] {
         for (int attempt = 0; attempt < 100; ++attempt) {

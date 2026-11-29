@@ -13,6 +13,7 @@
 #include "Data/VtkDataBridge.h"
 #include "Data/VolumeTypes.h"
 #include "Host/HostCommandRouter.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
@@ -180,11 +181,21 @@ private:
     std::shared_ptr<VisualStateCapture> m_capture;
 };
 
+// 质量拒绝夹具的观测槽：失败时打印收到的合并 flags 与目标质量，便于后续
+// 任意一次复现直接锁定失效项。
+struct QualityRejectProbe final {
+    std::atomic<int> rejectCount{0};
+    std::atomic<int> lastFlags{0};
+    std::atomic<int> rejectedFlags{0};
+    std::atomic<int> lastRequestedQuality{static_cast<int>(VolumeQuality::Auto)};
+    std::atomic<int> rejectedRequestedQuality{static_cast<int>(VolumeQuality::Auto)};
+};
+
 class RejectQualityStrategy final : public VolumeStrategy {
 public:
     explicit RejectQualityStrategy(
-        std::shared_ptr<std::atomic<int>> rejectCount)
-        : m_rejectCount(std::move(rejectCount))
+        std::shared_ptr<QualityRejectProbe> probe)
+        : m_probe(std::move(probe))
     {
     }
 
@@ -192,15 +203,33 @@ public:
         const RenderParams& params,
         const UpdateFlags flags) override
     {
-        if (flags == UpdateFlags::Quality) {
-            if (m_rejectCount) ++(*m_rejectCount);
+        const int rawFlags = static_cast<int>(flags);
+        if (m_probe) {
+            m_probe->lastFlags.store(rawFlags);
+            m_probe->lastRequestedQuality.store(
+                static_cast<int>(params.volumeQuality));
+        }
+        // 产品 tick 会把同一帧的 Quality 与迟到增量位（如自动默认值产生的
+        // WindowLevel）合并下发；只按 flags == Quality 精确相等判断会把合法
+        // 合并批误判为接受。本夹具的意图是拒绝“目标 Ultra”，因此任一含
+        // Quality 且目标为 Ultra 的批都拒绝；初始提交批（UpdateFlags::All）
+        // 的目标质量仍是 Auto，不受影响。AppRuntime 失败路径会把非 Quality
+        // 位重新排队（retryFlags = flags & ~Quality），不会丢 WindowLevel。
+        if ((flags & UpdateFlags::Quality) != UpdateFlags::None
+            && params.volumeQuality == VolumeQuality::Ultra) {
+            if (m_probe) {
+                ++m_probe->rejectCount;
+                m_probe->rejectedFlags.store(rawFlags);
+                m_probe->rejectedRequestedQuality.store(
+                    static_cast<int>(params.volumeQuality));
+            }
             return false;
         }
         return VolumeStrategy::SetVisualState(params, flags);
     }
 
 private:
-    std::shared_ptr<std::atomic<int>> m_rejectCount;
+    std::shared_ptr<QualityRejectProbe> m_probe;
 };
 
 struct QualitySwitchGate final {
@@ -1790,6 +1819,25 @@ void StartCandidateParams(int& failureCount)
         && sharedHistogram->GetBuildCount() == 0;
     const bool isSecondCleared = secondPorts.dataStage
         && secondPorts.dataStage->ClearDataStage(2);
+    // 默认传递函数已改为“按分布估计材料区间 + 固定折点”，不再按 min/max 映射；
+    // H051 后默认不透明度为 {0,0.35,0.65,0.8}。这里校验结构不变量：四个折点、
+    // 严格递增、落在数据值域内、不透明度斜坡固定。
+    const auto& defaultTf = capture->params.volumeTransferFunction;
+    bool isRampedDefault = defaultTf.colorNodes.size() == 4
+        && defaultTf.opacityNodes.size() == 4;
+    for (std::size_t index = 0; isRampedDefault && index < 4; ++index) {
+        const double colorScalar = defaultTf.colorNodes[index].scalar;
+        const double opacityScalar = defaultTf.opacityNodes[index].scalar;
+        isRampedDefault = std::abs(colorScalar - opacityScalar) < 1e-12
+            && colorScalar >= -3.0 - 1e-9 && colorScalar <= 5.0 + 1e-9
+            && (index == 0 || colorScalar
+                > defaultTf.colorNodes[index - 1].scalar);
+    }
+    isRampedDefault = isRampedDefault
+        && defaultTf.opacityNodes[0].opacity == 0.0
+        && defaultTf.opacityNodes[1].opacity == 0.35
+        && defaultTf.opacityNodes[2].opacity == 0.65
+        && defaultTf.opacityNodes[3].opacity == 0.8;
     const bool hasNextParams = capture->setCount > 0
         && capture->flags != UpdateFlags::None
         && capture->params.scalarRange[0] == -3.0
@@ -1801,25 +1849,7 @@ void StartCandidateParams(int& failureCount)
         && capture->params.cursorAxis == -1
         && capture->params.windowLevel.windowWidth == 8.0
         && capture->params.windowLevel.windowCenter == 1.0
-        && capture->params.volumeTransferFunction.colorNodes.size() == 4
-        && capture->params.volumeTransferFunction.opacityNodes.size() == 4
-        && capture->params.volumeTransferFunction.colorNodes[0].scalar
-            == -3.0
-        && capture->params.volumeTransferFunction.colorNodes[1].scalar
-            == 1.0
-        && std::abs(
-            capture->params.volumeTransferFunction.colorNodes[2].scalar
-                - 3.8) < 1e-12
-        && capture->params.volumeTransferFunction.colorNodes[3].scalar
-            == 5.0
-        && capture->params.volumeTransferFunction.opacityNodes[0].opacity
-            == 0.0
-        && capture->params.volumeTransferFunction.opacityNodes[1].opacity
-            == 0.0
-        && capture->params.volumeTransferFunction.opacityNodes[2].opacity
-            == 0.8
-        && capture->params.volumeTransferFunction.opacityNodes[3].opacity
-            == 1.0;
+        && isRampedDefault;
     const bool isSharedUnchanged =
         state->GetScalarRange()
             == std::array<double, 2>{ 100.0, 200.0 }
@@ -1854,7 +1884,71 @@ void StartCandidateParams(int& failureCount)
     const bool isConstantCleared = ports.dataStage
         && ports.dataStage->ClearDataStage(3);
 
-    SetExpect(isBound
+    // bottle 类分布：96% 背景 + 材料平台 + 一个离群极大值（最大值只出现在 1 个
+    // 体素上）。默认传递函数必须让材料可见，不能因离群值把材料整体映射到全透明。
+    auto bottle = vtkSmartPointer<vtkImageData>::New();
+    bottle->SetDimensions(16, 16, 16);
+    bottle->SetSpacing(1.0, 1.0, 1.0);
+    bottle->AllocateScalars(VTK_FLOAT, 1);
+    auto* bottleValues = static_cast<float*>(bottle->GetScalarPointer());
+    std::fill_n(bottleValues, 16 * 16 * 16, 0.0f);
+    for (int z = 4; z < 12; ++z)
+        for (int y = 4; y < 12; ++y)
+            for (int x = 4; x < 12; ++x)
+                bottleValues[x + 16 * (y + 16 * z)] = 5000.0f;
+    bottleValues[0] = 44545.0f;
+    bottle->GetPointData()->GetScalars()->Modified();
+    bottle->Modified();
+    (void)dataManager->SetPrimaryForTest(bottle);
+    const auto bottleSnapshot = dataManager->GetPrimaryImage();
+    const int oldBottleCount = capture->setCount;
+    const bool isBottleBuilt = ports.dataStage
+        && ports.dataStage->StartDataStage(bottleSnapshot, 4)
+            == DataStageStatus::Preparing
+        && ports.dataStage->SetDataStageReady(bottleSnapshot, 4)
+            == DataStageStatus::Ready;
+    const auto& bottleOpacity =
+        capture->params.volumeTransferFunction.opacityNodes;
+    const auto opacityAt = [&bottleOpacity](const double scalar) {
+        if (bottleOpacity.empty()) return 0.0;
+        if (scalar <= bottleOpacity.front().scalar)
+            return bottleOpacity.front().opacity;
+        if (scalar >= bottleOpacity.back().scalar)
+            return bottleOpacity.back().opacity;
+        for (std::size_t index = 1; index < bottleOpacity.size(); ++index) {
+            const auto& lower = bottleOpacity[index - 1];
+            const auto& upper = bottleOpacity[index];
+            if (scalar > upper.scalar) continue;
+            const double width = upper.scalar - lower.scalar;
+            if (width <= 0.0) return upper.opacity;
+            const double t = (scalar - lower.scalar) / width;
+            return lower.opacity + (upper.opacity - lower.opacity) * t;
+        }
+        return bottleOpacity.back().opacity;
+    };
+    // 提交阶段按完整值域回退，后台稳健值域完成后迟到替换（见 Host.AutoDisplayDefaults）。
+    // 这里走真实发布/完成事务并驱动 owner tick，验证最终默认传递函数仍让瓶体材料可见。
+    const bool isBottlePublished = ports.dataStage
+        && ports.dataStage->SetViewStage(bottleSnapshot, 4);
+    if (isBottlePublished) ports.dataStage->SetDataStageComplete(4);
+    const auto bottleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (isBottlePublished
+        && (opacityAt(5000.0) <= 0.3 || opacityAt(0.0) >= 1e-9)
+        && std::chrono::steady_clock::now() < bottleDeadline) {
+        (void)ports.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // H051 默认 ramp 已改为 {0,0.35,0.65,0.8}，材料点约 0.42；阈值仍只证明
+    // “材料非全透明”（背景仍须近零），不因产品默认值下调而放宽到 0。
+    const bool hasBottleMaterial = isBottlePublished
+        && capture->setCount > oldBottleCount
+        && opacityAt(5000.0) > 0.3
+        && opacityAt(0.0) < 1e-9;
+    const bool isBottleCleared = ports.dataStage
+        && ports.dataStage->ClearDataStage(4);
+
+    const bool isCandidateParamsOk = isBound
             && isBuilt
             && isSecondBound
             && isSecondBuilt
@@ -1866,8 +1960,30 @@ void StartCandidateParams(int& failureCount)
             && isConstantBuilt
             && hasConstantWindow
             && isConstantScanSkipped
-            && isConstantCleared,
-        "candidate strategy must use a range-mapped default TF without scanning the volume",
+            && isConstantCleared
+            && isBottleBuilt
+            && hasBottleMaterial
+            && isBottleCleared;
+    if (!isCandidateParamsOk) {
+        // 失败时给出分项，避免共享断言只报一条汇总信息、无法定位产品默认值变化。
+        std::cerr << "CANDIDATE_PARAMS_FAIL"
+                  << " bound=" << isBound << " built=" << isBuilt
+                  << " secondBound=" << isSecondBound << " secondBuilt=" << isSecondBuilt
+                  << " histSkipped=" << isHistogramSkipped << " secondCleared=" << isSecondCleared
+                  << " nextParams=" << hasNextParams << " sharedUnchanged=" << isSharedUnchanged
+                  << " cleared=" << isCleared << " constantBuilt=" << isConstantBuilt
+                  << " constantWindow=" << hasConstantWindow
+                  << " constantScanSkipped=" << isConstantScanSkipped
+                  << " constantCleared=" << isConstantCleared
+                  << " bottleBuilt=" << isBottleBuilt << " bottleMaterial=" << hasBottleMaterial
+                  << " bottleCleared=" << isBottleCleared
+                  << " opacity5000=" << opacityAt(5000.0) << " opacity0=" << opacityAt(0.0)
+                  << " setCount=" << capture->setCount << " oldBottleCount=" << oldBottleCount
+                  << " bottleOpacityNodes=" << bottleOpacity.size()
+                  << '\n';
+    }
+    SetExpect(isCandidateParamsOk,
+        "candidate strategy uses a capped-sample default TF; bottle-like material is not fully transparent",
         failureCount);
 }
 
@@ -2060,6 +2176,18 @@ void StartQualityRollback(int& failureCount)
     auto image = vtkSmartPointer<vtkImageData>::New();
     image->SetDimensions(4, 4, 4);
     image->AllocateScalars(VTK_FLOAT, 1);
+    // AllocateScalars 只分配不初始化标量；数据发布链会立即读取范围并要求
+    // 有限值。写入确定模式，避免分配器旧内存的 NaN/Inf 提前终止用例，也
+    // 避免迟到窗宽窗位统计依赖未初始化内容。
+    for (int z = 0; z < 4; ++z) {
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                image->SetScalarComponentFromFloat(
+                    x, y, z, 0,
+                    static_cast<float>(x + y + z));
+            }
+        }
+    }
     if (!dataManager->SetInitial(image)) {
         SetExpect(false,
             "quality rollback needs an initial image",
@@ -2069,15 +2197,15 @@ void StartQualityRollback(int& failureCount)
 
     auto broadcaster = std::make_shared<SharedStateBroadcaster>();
     auto state = std::make_shared<SharedInteractionState>(broadcaster);
-    auto rejectCount = std::make_shared<std::atomic<int>>(0);
+    auto qualityProbe = std::make_shared<QualityRejectProbe>();
     AppServiceArgs args;
     args.dataManager = dataManager;
     args.interactionState = state;
     args.eventSource = broadcaster;
-    args.strategyCreate = [rejectCount](const VizMode mode)
+    args.strategyCreate = [qualityProbe](const VizMode mode)
         -> std::shared_ptr<AbstractVisualStrategy> {
         return mode == VizMode::Volume
-            ? std::make_shared<RejectQualityStrategy>(rejectCount)
+            ? std::make_shared<RejectQualityStrategy>(qualityProbe)
             : nullptr;
     };
     auto ports = CreateAppPorts(std::move(args));
@@ -2113,13 +2241,46 @@ void StartQualityRollback(int& failureCount)
     const auto restored = ports.app.view->GetViewState();
     const bool isNotRetried =
         ports.interaction.update->SendUpdates();
-    SetExpect(isAccepted
-            && isRejected
-            && isNotRetried
-            && rejectCount->load() == 1
-            && baseline.volumeQuality == VolumeQuality::Auto
-            && restored.volumeQuality == baseline.volumeQuality
-            && renderWindow->GetDesiredUpdateRate() == oldRate,
+    const int rejectCount = qualityProbe->rejectCount.load();
+    const bool isAcceptedValue = isAccepted;
+    const bool isRejectedValue = isRejected;
+    const bool isNotRetriedValue = isNotRetried;
+    const bool isRejectCountExpected = rejectCount == 1;
+    const bool isBaselineAuto =
+        baseline.volumeQuality == VolumeQuality::Auto;
+    const bool isQualityRestored =
+        restored.volumeQuality == baseline.volumeQuality;
+    const bool isRateRestored =
+        renderWindow->GetDesiredUpdateRate() == oldRate;
+    const bool isPassed = isAcceptedValue
+        && isRejectedValue
+        && isNotRetriedValue
+        && isRejectCountExpected
+        && isBaselineAuto
+        && isQualityRestored
+        && isRateRestored;
+    if (!isPassed) {
+        // 失败时逐项打印，任何一次复现都能一行锁定失效项与策略收到的合并位掩码。
+        std::cerr << "[AppTaskTests] rejected Ultra diagnostics"
+            << " isAccepted=" << isAcceptedValue
+            << " isRejected=" << isRejectedValue
+            << " isNotRetried=" << isNotRetriedValue
+            << " rejectCount=" << rejectCount
+            << " baselineQuality=" << static_cast<int>(baseline.volumeQuality)
+            << " restoredQuality=" << static_cast<int>(restored.volumeQuality)
+            << " desiredRate=" << renderWindow->GetDesiredUpdateRate()
+            << " oldRate=" << oldRate
+            << " rejectedFlags=0x" << std::hex
+            << qualityProbe->rejectedFlags.load()
+            << " lastFlags=0x" << qualityProbe->lastFlags.load()
+            << std::dec
+            << " rejectedRequestedQuality="
+            << qualityProbe->rejectedRequestedQuality.load()
+            << " lastRequestedQuality="
+            << qualityProbe->lastRequestedQuality.load()
+            << '\n';
+    }
+    SetExpect(isPassed,
         "rejected Ultra must keep the applied quality and render rate without fallback or retry",
         failureCount);
 }
@@ -2388,7 +2549,7 @@ void StartInputSwap(int& failureCount)
     SetExpect(ports.interaction.update->SendUpdates()
             && ports.interaction.model->GetMainProp() == committedProp
             && cropEffect->GetState().status
-                != RenderEffectStatus::Failed,
+                != RenderInternal::EffectStatus::Failed,
         "input replacement must wait while keeping the current crop binding valid",
         failureCount);
     SetExpect(cropEffect->ClearCropStage(
@@ -3204,7 +3365,7 @@ void StartVisualConfigGetters(int& failureCount)
     const InteractionSource source{ "getter-test", "view" };
     AppViewUpdate update;
     AppVisibilityUpdate visibility;
-    visibility.isRulerVisible = false;
+    visibility.isCrosshairVisible = false;
     update.visibility = visibility;
     const bool isStateSet =
         ports.interaction.state->SetInteracting(source, true)
@@ -3212,7 +3373,7 @@ void StartVisualConfigGetters(int& failureCount)
     viewState = ports.app.view->GetViewState();
     SetExpect(isStateSet
             && viewState.isInteracting
-            && (viewState.visibilityMask & VisFlags::Ruler) == 0,
+            && (viewState.visibilityMask & VisFlags::Crosshair) == 0,
         "narrow state and view ports must mirror interaction visibility",
         failureCount);
     update = {};

@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$Preset,
     [string]$PackageRevision,
@@ -8,7 +8,8 @@ param(
     [string]$MetrologyMesh,
     [string]$MetrologyMeshSha256,
     [switch]$SkipTests,
-    [switch]$SkipCleanRoom
+    [switch]$SkipCleanRoom,
+    [string]$OutputRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +73,34 @@ function Get-IsPathWithin(
     return $candidatePath.StartsWith(
         $prefix,
         [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-SafeVerifyRoot([string]$repoRoot, [string]$verifyBase)
+{
+    $probeRoot = Join-Path $verifyBase 'cmake'
+    $oldEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $entries = & git.exe -C $repoRoot worktree list --porcelain -z
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not enumerate registered worktrees for clean-room verification.'
+        }
+    }
+    finally {
+        [Console]::OutputEncoding = $oldEncoding
+    }
+    $worktrees = @(($entries -join "`n").Split([char]0) | Where-Object { $_.StartsWith('worktree ') })
+    if ($worktrees.Count -eq 0) {
+        throw 'No registered worktrees found for clean-room verification.'
+    }
+    foreach ($entry in $worktrees) {
+        $worktree = $entry.Substring('worktree '.Length)
+        if ((Get-IsPathWithin $worktree $verifyBase) -or
+            (Get-IsPathWithin $probeRoot $worktree)) {
+            throw "Clean-room verification overlaps a registered worktree: $worktree"
+        }
+    }
+    Get-SafeAncestors $probeRoot
 }
 
 function Get-SafeAncestors([string]$path)
@@ -263,29 +292,23 @@ if(NOT EXISTS "${MVVCVTK_VERIFY_SURFACE_FILE}")
 endif()
 
 set(_mvvcvtk_components Host)
-set(_mvvcvtk_links MVVCVTK::Host)
-set(_mvvcvtk_surface_categories HostAPI HostSupport)
-if(MVVCVTK_PROBE_CROP OR MVVCVTK_PROBE_GAP OR MVVCVTK_PROBE_METROLOGY)
-    list(APPEND
-        _mvvcvtk_surface_categories
-        FeatureSPI
-        FeatureSupport
-    )
-endif()
+set(_mvvcvtk_api_links MVVCVTK::HostAPI MVVCVTK::Host)
+set(_mvvcvtk_api_surface_categories HostAPI HostSupport)
+set(_mvvcvtk_spi_surface_categories FeatureSPI FeatureSupport)
 if(MVVCVTK_PROBE_CROP)
     list(APPEND _mvvcvtk_components OrthogonalCrop)
-    list(APPEND _mvvcvtk_links MVVCVTK::OrthogonalCrop)
-    list(APPEND _mvvcvtk_surface_categories OrthogonalCrop)
+    list(APPEND _mvvcvtk_api_links MVVCVTK::OrthogonalCrop)
+    list(APPEND _mvvcvtk_api_surface_categories OrthogonalCrop)
 endif()
 if(MVVCVTK_PROBE_GAP)
     list(APPEND _mvvcvtk_components GapAnalysis)
-    list(APPEND _mvvcvtk_links MVVCVTK::GapAnalysis)
-    list(APPEND _mvvcvtk_surface_categories GapAnalysis)
+    list(APPEND _mvvcvtk_api_links MVVCVTK::GapAnalysis)
+    list(APPEND _mvvcvtk_api_surface_categories GapAnalysis)
 endif()
 if(MVVCVTK_PROBE_METROLOGY)
     list(APPEND _mvvcvtk_components MetrologyAlignment)
-    list(APPEND _mvvcvtk_links MVVCVTK::MetrologyAlignment)
-    list(APPEND _mvvcvtk_surface_categories MetrologyAlignment)
+    list(APPEND _mvvcvtk_api_links MVVCVTK::MetrologyAlignment)
+    list(APPEND _mvvcvtk_api_surface_categories MetrologyAlignment)
 endif()
 
 find_package(
@@ -302,42 +325,72 @@ get_filename_component(
     ABSOLUTE
 )
 
-add_executable(mvvcvtk_clean_room_probe main.cpp)
-target_compile_features(mvvcvtk_clean_room_probe PRIVATE cxx_std_17)
+set(_mvvcvtk_api_dependency_dir
+    "${CMAKE_CURRENT_BINARY_DIR}/source-dependencies/$<CONFIG>/api")
+set(_mvvcvtk_metrology_dependency_dir
+    "${CMAKE_CURRENT_BINARY_DIR}/source-dependencies/$<CONFIG>/metrology")
+foreach(_mvvcvtk_config IN ITEMS Debug Release)
+    file(MAKE_DIRECTORY
+        "${CMAKE_CURRENT_BINARY_DIR}/source-dependencies/${_mvvcvtk_config}/api"
+        "${CMAKE_CURRENT_BINARY_DIR}/source-dependencies/${_mvvcvtk_config}/metrology"
+    )
+endforeach()
+
+# API-only consumer: public API headers plus HostFeatureEntry identity only.
+add_executable(mvvcvtk_api_only_consumer main-api.cpp)
+target_compile_features(mvvcvtk_api_only_consumer PRIVATE cxx_std_17)
 target_link_libraries(
-    mvvcvtk_clean_room_probe
-    PRIVATE ${_mvvcvtk_links} opencv_world
+    mvvcvtk_api_only_consumer
+    PRIVATE ${_mvvcvtk_api_links} opencv_world
+)
+target_compile_options(
+    mvvcvtk_api_only_consumer
+    PRIVATE /sourceDependencies "${_mvvcvtk_api_dependency_dir}"
 )
 if(MVVCVTK_PROBE_CROP)
     target_compile_definitions(
-        mvvcvtk_clean_room_probe
+        mvvcvtk_api_only_consumer
         PRIVATE MVVCVTK_PROBE_CROP=1
     )
 else()
     target_compile_definitions(
-        mvvcvtk_clean_room_probe
+        mvvcvtk_api_only_consumer
         PRIVATE MVVCVTK_PROBE_CROP=0
     )
 endif()
 if(MVVCVTK_PROBE_GAP)
     target_compile_definitions(
-        mvvcvtk_clean_room_probe
+        mvvcvtk_api_only_consumer
         PRIVATE MVVCVTK_PROBE_GAP=1
     )
 else()
     target_compile_definitions(
-        mvvcvtk_clean_room_probe
+        mvvcvtk_api_only_consumer
         PRIVATE MVVCVTK_PROBE_GAP=0
     )
 endif()
+target_compile_definitions(mvvcvtk_api_only_consumer PRIVATE MVVCVTK_PROBE_METROLOGY=$<BOOL:${MVVCVTK_PROBE_METROLOGY}>)
 
-target_compile_definitions(mvvcvtk_clean_room_probe PRIVATE MVVCVTK_PROBE_METROLOGY=$<BOOL:${MVVCVTK_PROBE_METROLOGY}>)
+# SPI extension probe: an external plugin explicitly includes the SPI contract.
+add_executable(mvvcvtk_spi_extension_probe main-spi.cpp)
+target_compile_features(mvvcvtk_spi_extension_probe PRIVATE cxx_std_17)
+target_link_libraries(
+    mvvcvtk_spi_extension_probe
+    PRIVATE
+        MVVCVTK::HostAPI
+        MVVCVTK::Host
+        MVVCVTK::FeatureSPI
+        opencv_world
+)
+
 set(MVVCVTK_VERIFY_METROLOGY_MESH "" CACHE FILEPATH "Frozen real C3 mesh used only by verification")
 if(MVVCVTK_PROBE_METROLOGY AND MVVCVTK_VERIFY_METROLOGY_MESH)
     add_executable(mvvcvtk_metrology_sdk_pipeline MetrologySdkPipeline.cpp)
     target_compile_features(mvvcvtk_metrology_sdk_pipeline PRIVATE cxx_std_17)
-    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE ${_mvvcvtk_links}
+    target_link_libraries(mvvcvtk_metrology_sdk_pipeline PRIVATE ${_mvvcvtk_api_links}
         VTK::IOXML VTK::RenderingOpenGL2 VTK::InteractionStyle bcrypt)
+    target_compile_options(mvvcvtk_metrology_sdk_pipeline
+        PRIVATE /sourceDependencies "${_mvvcvtk_metrology_dependency_dir}")
     vtk_module_autoinit(TARGETS mvvcvtk_metrology_sdk_pipeline MODULES VTK::RenderingOpenGL2 VTK::InteractionStyle)
 endif()
 file(STRINGS
@@ -345,8 +398,10 @@ file(STRINGS
     _mvvcvtk_surface_entries
     ENCODING UTF-8
 )
-set(_mvvcvtk_entry_headers)
-set(_mvvcvtk_entry_keys)
+set(_mvvcvtk_api_entry_headers)
+set(_mvvcvtk_api_entry_keys)
+set(_mvvcvtk_spi_entry_headers)
+set(_mvvcvtk_spi_entry_keys)
 foreach(_mvvcvtk_surface_entry IN LISTS _mvvcvtk_surface_entries)
     if(NOT _mvvcvtk_surface_entry MATCHES "^([^|]+)\\|([^|]+)$")
         message(FATAL_ERROR
@@ -361,48 +416,88 @@ foreach(_mvvcvtk_surface_entry IN LISTS _mvvcvtk_surface_entries)
             "Unpartitioned MVVCVTK SDK header: ${_mvvcvtk_surface_header}"
         )
     endif()
-    if(_mvvcvtk_surface_category IN_LIST _mvvcvtk_surface_categories)
+    if(_mvvcvtk_surface_category IN_LIST _mvvcvtk_api_surface_categories)
         string(TOLOWER "${_mvvcvtk_surface_header}" _mvvcvtk_surface_key)
         list(FIND
-            _mvvcvtk_entry_keys
+            _mvvcvtk_api_entry_keys
             "${_mvvcvtk_surface_key}"
             _mvvcvtk_key_index
         )
         if(_mvvcvtk_key_index EQUAL -1)
-            list(APPEND _mvvcvtk_entry_headers "${_mvvcvtk_surface_header}")
-            list(APPEND _mvvcvtk_entry_keys "${_mvvcvtk_surface_key}")
+            list(APPEND _mvvcvtk_api_entry_headers "${_mvvcvtk_surface_header}")
+            list(APPEND _mvvcvtk_api_entry_keys "${_mvvcvtk_surface_key}")
+        endif()
+    elseif(_mvvcvtk_surface_category IN_LIST _mvvcvtk_spi_surface_categories)
+        string(TOLOWER "${_mvvcvtk_surface_header}" _mvvcvtk_surface_key)
+        list(FIND
+            _mvvcvtk_spi_entry_keys
+            "${_mvvcvtk_surface_key}"
+            _mvvcvtk_key_index
+        )
+        if(_mvvcvtk_key_index EQUAL -1)
+            list(APPEND _mvvcvtk_spi_entry_headers "${_mvvcvtk_surface_header}")
+            list(APPEND _mvvcvtk_spi_entry_keys "${_mvvcvtk_surface_key}")
         endif()
     endif()
 endforeach()
-if(NOT _mvvcvtk_entry_headers)
-    message(FATAL_ERROR "MVVCVTK probe selected no public headers.")
+if(NOT _mvvcvtk_api_entry_headers)
+    message(FATAL_ERROR "MVVCVTK API probe selected no public headers.")
 endif()
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/headers")
-set(_mvvcvtk_header_sources)
-foreach(_mvvcvtk_header IN LISTS _mvvcvtk_entry_headers)
+set(_mvvcvtk_api_header_sources)
+foreach(_mvvcvtk_header IN LISTS _mvvcvtk_api_entry_headers)
     string(MAKE_C_IDENTIFIER "${_mvvcvtk_header}" _mvvcvtk_source_name)
     set(
         _mvvcvtk_source
-        "${CMAKE_CURRENT_BINARY_DIR}/headers/${_mvvcvtk_source_name}.cpp"
+        "${CMAKE_CURRENT_BINARY_DIR}/headers/api-${_mvvcvtk_source_name}.cpp"
     )
     file(CONFIGURE
         OUTPUT "${_mvvcvtk_source}"
         CONTENT "#include <${_mvvcvtk_header}>\n"
         NEWLINE_STYLE UNIX
     )
-    list(APPEND _mvvcvtk_header_sources "${_mvvcvtk_source}")
+    list(APPEND _mvvcvtk_api_header_sources "${_mvvcvtk_source}")
 endforeach()
 add_library(
-    mvvcvtk_installed_headers
+    mvvcvtk_api_installed_headers
     OBJECT
-    ${_mvvcvtk_header_sources}
+    ${_mvvcvtk_api_header_sources}
 )
 target_link_libraries(
-    mvvcvtk_installed_headers
-    PRIVATE ${_mvvcvtk_links}
+    mvvcvtk_api_installed_headers
+    PRIVATE ${_mvvcvtk_api_links}
 )
-add_dependencies(mvvcvtk_clean_room_probe mvvcvtk_installed_headers)
+target_compile_options(
+    mvvcvtk_api_installed_headers
+    PRIVATE /sourceDependencies "${_mvvcvtk_api_dependency_dir}"
+)
+add_dependencies(mvvcvtk_api_only_consumer mvvcvtk_api_installed_headers)
+
+set(_mvvcvtk_spi_header_sources)
+foreach(_mvvcvtk_header IN LISTS _mvvcvtk_spi_entry_headers)
+    string(MAKE_C_IDENTIFIER "${_mvvcvtk_header}" _mvvcvtk_source_name)
+    set(
+        _mvvcvtk_source
+        "${CMAKE_CURRENT_BINARY_DIR}/headers/spi-${_mvvcvtk_source_name}.cpp"
+    )
+    file(CONFIGURE
+        OUTPUT "${_mvvcvtk_source}"
+        CONTENT "#include <${_mvvcvtk_header}>\n"
+        NEWLINE_STYLE UNIX
+    )
+    list(APPEND _mvvcvtk_spi_header_sources "${_mvvcvtk_source}")
+endforeach()
+add_library(
+    mvvcvtk_spi_installed_headers
+    OBJECT
+    ${_mvvcvtk_spi_header_sources}
+)
+target_link_libraries(
+    mvvcvtk_spi_installed_headers
+    PRIVATE MVVCVTK::HostAPI MVVCVTK::FeatureSPI
+)
+add_dependencies(mvvcvtk_spi_extension_probe mvvcvtk_spi_installed_headers)
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/forbidden")
 function(SetForbiddenHeader headerName)
@@ -428,7 +523,7 @@ function(SetForbiddenHeader headerName)
             "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
         COMPILE_DEFINITIONS
             "/utf-8"
-        LINK_LIBRARIES ${_mvvcvtk_links}
+        LINK_LIBRARIES ${_mvvcvtk_api_links}
         CXX_STANDARD 17
         CXX_STANDARD_REQUIRED ON
         OUTPUT_VARIABLE forbiddenCompileOutput
@@ -448,6 +543,14 @@ function(SetForbiddenHeader headerName)
 endfunction()
 SetForbiddenHeader(Data/DataManager.h)
 SetForbiddenHeader(Host/HostViewRuntimeRegistry.h)
+SetForbiddenHeader(Host/Internal/HostLoadActivationRequest.h)
+SetForbiddenHeader(Render/Contracts/SharedUploadContext.h)
+SetForbiddenHeader(MVVCVTK/API/Render/Contracts/SharedUploadContext.h)
+# API-only 消费者在任何 Feature 组合下都不能解析 SPI 头。
+SetForbiddenHeader(Host/HostFeature.h)
+SetForbiddenHeader(SPI/Host/HostFeature.h)
+SetForbiddenHeader(Data/DataPayloads.h)
+SetForbiddenHeader(Data/DataTransactionTypes.h)
 SetForbiddenHeader(Render/Strategies/SliceStrategy.h)
 SetForbiddenHeader(Render/Support/FeatureOverlayBase.h)
 if(MVVCVTK_PROBE_CROP)
@@ -466,6 +569,7 @@ endif()
 
     $mainContent = @'
 #include "MVVCVTK/API/Host/VtkAppHostSession.h"
+#include "MVVCVTK/API/Host/HostFeatureEntry.h"
 #include "MVVCVTK/API/Host/Types/HostRequestTypes.h"
 #include <opencv2/core/utility.hpp>
 #if MVVCVTK_PROBE_METROLOGY
@@ -474,11 +578,9 @@ endif()
 
 #if MVVCVTK_PROBE_CROP
 #include "MVVCVTK/API/Features/OrthogonalCrop/Host/CropHostFeature.h"
-#include "MVVCVTK/SPI/Host/HostFeature.h"
 #endif
 #if MVVCVTK_PROBE_GAP
 #include "MVVCVTK/API/Features/GapAnalysis/Host/GapHostFeature.h"
-#include "MVVCVTK/SPI/Host/HostFeature.h"
 #endif
 
 #include <memory>
@@ -496,19 +598,6 @@ public:
         return request;
     }
 };
-
-#if MVVCVTK_PROBE_CROP || MVVCVTK_PROBE_GAP
-class CleanRoomFeature final : public HostFeature {
-public:
-    std::string_view GetFeatureId() const noexcept override
-    {
-        return "CleanRoomFeature";
-    }
-    bool AttachHost(const HostFeatureContext&) override { return true; }
-    bool DetachHost() override { return true; }
-    bool OnHostTick() override { return true; }
-};
-#endif
 
 int main()
 {
@@ -529,16 +618,16 @@ int main()
     if(!interaction||!interaction->GetNavigation("navigation-probe")||interaction->GetNavigation("missing"))return 10;
     if(interaction->SetNavigation("navigation-probe",customNavigation)!=NavigationStatus::Applied)return 11;
     BindingPatch bindings;bindings.Disable("navigation.camera.zoom.forward");
-    if(interaction->ApplyBindings(bindings).status!=InputBindingStatus::Applied)return 12;
+    if(!interaction->ApplyBindings(bindings).GetIsSucceeded())return 12;
     if(customNavigation->ZoomBy(1.2)!=NavigationStatus::Applied)return 13;
     ActionContext navigationAction;navigationAction.viewId="navigation-probe";
     navigationAction.input.isWheel=true;navigationAction.input.wheelDelta=1;
-    if(interaction->Trigger("navigation.zoom",navigationAction).status!=ActionTriggerStatus::Completed)return 14;
+    if(interaction->Trigger("navigation.zoom",navigationAction).GetFinalStatus()!=ActionFinalStatus::Completed)return 14;
     const auto navigationState=customNavigation->GetState();
     if(!navigationState||std::abs(navigationState->zoomRatio-1.2*1.08*1.08)>1e-9)return 15;
     if(!navigationSession.Stop()||customNavigation->ZoomBy(1.2)!=NavigationStatus::Unbound)return 16;
     VtkAppHostSession session{ HostSessionConfig{} };
-    if (!session.GetIsStopped()) {
+    if (!session.GetIsStopped() || session.SendUpdates() || session.SendRender()) {
         return 1;
     }
 
@@ -560,31 +649,31 @@ int main()
     };
     viewRequest.volumeTransferFunction = volumeTransferFunction;
     viewRequest.volumeQuality = HostVolumeQuality::High;
-    bool isFeatureContractValid = true;
-#if MVVCVTK_PROBE_CROP || MVVCVTK_PROBE_GAP
-    isFeatureContractValid = CleanRoomFeature{}.GetFeatureId()
-        == std::string_view{ "CleanRoomFeature" };
-#endif
     if (!viewRequest.volumeTransferFunction
         || !viewRequest.volumeQuality
         || *viewRequest.volumeQuality != HostVolumeQuality::High
-        || viewRequest.volumeTransferFunction->colorNodes.size() != 2
-        || !isFeatureContractValid) {
+        || viewRequest.volumeTransferFunction->colorNodes.size() != 2) {
         return 4;
     }
 
 #if MVVCVTK_PROBE_CROP
-    const std::shared_ptr<HostFeature> crop =
+    const std::shared_ptr<HostFeatureEntry> crop =
         std::make_shared<CropHostFeature>();
     if (!crop || crop->GetFeatureId()
             != std::string_view{ "OrthogonalCrop" }) {
         return 2;
     }
+    // 普通上位机只经身份基类挂接；未构建会话时结果为 false，不作为失败条件。
+    (void)session.AttachFeature(crop);
+    (void)session.DetachFeature(*crop);
 #endif
 
 #if MVVCVTK_PROBE_METROLOGY
-    auto metrology = std::make_shared<MetrologyAlignmentHostFeature>(AlignmentConfig{});
-    if (metrology->GetFeatureId() != std::string_view{"metrology-alignment"}) return 7;
+    const std::shared_ptr<HostFeatureEntry> metrology =
+        std::make_shared<MetrologyAlignmentHostFeature>(AlignmentConfig{});
+    if (!metrology || metrology->GetFeatureId() != std::string_view{"metrology-alignment"}) return 7;
+    (void)session.AttachFeature(metrology);
+    (void)session.DetachFeature(*metrology);
 #endif
 
 #if MVVCVTK_PROBE_GAP
@@ -594,6 +683,8 @@ int main()
             != std::string_view{ "GapAnalysis" }) {
         return 3;
     }
+    (void)session.AttachFeature(gap);
+    (void)session.DetachFeature(*gap);
     // 安装态必须实际链接新增 reader/选择入口；无 Host 时保持 Unavailable 契约。
     if(gap->GetResultReader({}))return 17;
     GapHostRequest selection;selection.action=GapHostAction::SelectObject;
@@ -607,8 +698,40 @@ int main()
 }
 '@
 
+    $spiContent = @'
+#include "MVVCVTK/API/Host/VtkAppHostSession.h"
+#include "MVVCVTK/API/Host/HostFeatureEntry.h"
+#include "MVVCVTK/SPI/Host/HostFeature.h"
+
+#include <memory>
+#include <string_view>
+
+class CleanRoomFeature final : public HostFeature {
+public:
+    std::string_view GetFeatureId() const noexcept override
+    {
+        return "CleanRoomFeature";
+    }
+    bool AttachHost(const HostFeatureContext&) override { return true; }
+    bool DetachHost() override { return true; }
+    bool OnHostTick() override { return true; }
+};
+
+int main()
+{
+    auto plugin = std::make_shared<CleanRoomFeature>();
+    std::shared_ptr<HostFeatureEntry> entry = plugin;
+    VtkAppHostSession session{ HostSessionConfig{} };
+    (void)session.AttachFeature(plugin);
+    (void)session.DetachFeature(*plugin);
+    return entry && entry->GetFeatureId()
+        == std::string_view{ "CleanRoomFeature" } ? 0 : 1;
+}
+'@
+
     Set-Utf8File (Join-Path $sourceRoot 'CMakeLists.txt') $cmakeContent
-    Set-Utf8File (Join-Path $sourceRoot 'main.cpp') $mainContent
+    Set-Utf8File (Join-Path $sourceRoot 'main-api.cpp') $mainContent
+    Set-Utf8File (Join-Path $sourceRoot 'main-spi.cpp') $spiContent
     Set-Utf8File (Join-Path $sourceRoot 'MetrologySdkPipeline.cpp') ([IO.File]::ReadAllText(
         (Join-Path $repoRoot 'test/SdkBoundary/MetrologySdkPipeline.cpp'), [Text.Encoding]::UTF8))
     $null = @(Get-SafeTreeItems $sourceRoot)
@@ -768,12 +891,62 @@ function Start-RuntimeExecutable(
     }
 }
 
+function Assert-CleanRoomApiOnlyDependencies(
+    [string]$dependencyRoot,
+    [string]$requiredDependencyFile = '')
+{
+    if (-not [IO.Directory]::Exists($dependencyRoot)) {
+        throw "Clean-room source dependency directory is missing: $dependencyRoot"
+    }
+    $dependencyFiles = @(
+        Get-ChildItem -LiteralPath $dependencyRoot -Recurse -File `
+            -Filter '*.json' -Force
+    )
+    if ($dependencyFiles.Count -eq 0) {
+        throw "Clean-room source dependency scan found no translation units: $dependencyRoot"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($requiredDependencyFile)) {
+        $requiredDependency = @(
+            $dependencyFiles | Where-Object {
+                $_.Name -ieq $requiredDependencyFile
+            }
+        )
+        if ($requiredDependency.Count -eq 0) {
+            throw ("Clean-room dependency scan is missing the required " +
+                "translation unit '$requiredDependencyFile': $dependencyRoot")
+        }
+    }
+    $spiHits = [Collections.Generic.List[string]]::new()
+    foreach ($dependencyFile in $dependencyFiles) {
+        $dependencyJson = Get-Content -LiteralPath $dependencyFile.FullName `
+            -Raw | ConvertFrom-Json
+        foreach ($includePath in @($dependencyJson.Data.Includes)) {
+            $includeText = [string]$includePath
+            if ([string]::IsNullOrWhiteSpace($includeText)) { continue }
+            $normalizedInclude = $includeText.Replace('\', '/')
+            if ($normalizedInclude.IndexOf(
+                    'MVVCVTK/SPI/',
+                    [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $spiHits.Add("$($dependencyFile.FullName): $includeText")
+            }
+        }
+    }
+    if ($spiHits.Count -ne 0) {
+        throw ("Clean-room API-only dependencies include MVVCVTK/SPI headers " +
+            "($($spiHits.Count) hits): $($spiHits -join '; ')")
+    }
+    Write-Output ("Clean-room API-only dependency scan: " +
+        "$($dependencyFiles.Count) TUs, 0 MVVCVTK/SPI/ includes: " +
+        "$dependencyRoot")
+}
+
 function Start-CleanRoomProbe(
     [string]$verifyBase,
     [string]$stage,
     [string]$productBuildRoot)
 {
     $probeRoot = Join-Path $verifyBase 'cmake'
+    Assert-SafeVerifyRoot $repoRoot $verifyBase
     Clear-SafeDirectory $verifyBase $probeRoot
     $sourceRoot = Join-Path $probeRoot 'src'
     Build-CleanRoomSource $sourceRoot
@@ -806,16 +979,30 @@ function Start-CleanRoomProbe(
             Start-Command $script:cmakePath @(
                 '--build', $caseBuildRoot,
                 '--config', $configuration,
-                '--parallel'
+                '--', '/nr:false', '/m:6'
             )
             Start-RuntimeExecutable (
                 Join-Path $caseBuildRoot `
-                    "$configuration\mvvcvtk_clean_room_probe.exe") (
+                    "$configuration\mvvcvtk_api_only_consumer.exe") (
+                Join-Path $stage 'deps') $configuration (
+                $probeCase.gap -eq 'ON')
+            Start-RuntimeExecutable (
+                Join-Path $caseBuildRoot `
+                    "$configuration\mvvcvtk_spi_extension_probe.exe") (
                 Join-Path $stage 'deps') $configuration (
                 $probeCase.gap -eq 'ON')
             if ($probeCase.metrology -eq 'ON' -and -not [string]::IsNullOrWhiteSpace($MetrologyMesh)) {
                 Start-RuntimeExecutable (Join-Path $caseBuildRoot "$configuration\mvvcvtk_metrology_sdk_pipeline.exe") (
                     Join-Path $stage 'deps') $configuration ($probeCase.gap -eq 'ON') @($MetrologyMesh, $MetrologyMeshSha256)
+            }
+            Assert-CleanRoomApiOnlyDependencies (
+                Join-Path $caseBuildRoot "source-dependencies\$configuration\api") `
+                'main-api.cpp.json'
+            if ($probeCase.metrology -eq 'ON' -and
+                -not [string]::IsNullOrWhiteSpace($MetrologyMesh)) {
+                Assert-CleanRoomApiOnlyDependencies (
+                    Join-Path $caseBuildRoot "source-dependencies\$configuration\metrology") `
+                    'metrologysdkpipeline.cpp.json'
             }
         }
     }
@@ -850,7 +1037,14 @@ if ($buildRoot -eq $repoRoot -or -not (Get-IsPathWithin $repoRoot $buildRoot)) {
     throw "SDK preset binaryDir must belong to this worktree: $buildRoot"
 }
 Get-SafeAncestors $buildRoot
-$stageBase = Join-Path $repoRoot 'out\stage'
+$outputBase = Join-Path $repoRoot 'out'
+if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
+    $outputBase = [IO.Path]::GetFullPath($OutputRoot)
+    Assert-SafeVerifyRoot $repoRoot $outputBase
+    $buildRoot = Join-Path $outputBase "build\$Preset"
+    Get-SafeAncestors $buildRoot
+}
+$stageBase = Join-Path $outputBase 'stage'
 $verifyBase = if ([string]::IsNullOrWhiteSpace($VerifyRoot)) {
     Join-Path (Split-Path -Parent $repoRoot) 'MVVCVTK-sdk-verify'
 }
@@ -858,10 +1052,8 @@ else {
     # 并行工作树显式隔离 clean-room；不改变 SDK stage/ZIP 的闭包。
     [IO.Path]::GetFullPath($VerifyRoot)
 }
-if (Get-IsPathWithin $repoRoot $verifyBase) {
-    throw 'Clean-room verification must run outside the source repository.'
-}
-$packageRoot = Join-Path $repoRoot 'out\packages'
+Assert-SafeVerifyRoot $repoRoot $verifyBase
+$packageRoot = Join-Path $outputBase 'packages'
 if ([string]::IsNullOrWhiteSpace($DepsRoot)) {
     $DepsRoot = Join-Path $repoRoot 'deps\official'
 }
@@ -919,7 +1111,8 @@ if ((Get-IsPathWithin $stage $originalLocation) -or
 try {
     Set-Location -LiteralPath $repoRoot
     Clear-BuildEnv
-    $configure = @('--preset', $Preset,
+    $env:MSBUILDDISABLENODEREUSE = '1'
+    $configure = @('--preset', $Preset, '-B', $buildRoot,
         "-DMVVCVTK_DEPS_ROOT=$depsRootPath", "-DMVVCVTK_DEFX_ROOT=$defxRootPath",
         "-DMVVCVTK_METROLOGY_SDK_MESH=$MetrologyMesh", "-DMVVCVTK_METROLOGY_SDK_MESH_SHA256=$MetrologyMeshSha256")
     Start-Command $script:cmakePath $configure
@@ -934,14 +1127,14 @@ try {
                 'orthogonal_crop',
                 'gap_analysis',
                 'metrology_alignment',
-                '--parallel'
+                '--', '/nr:false', '/m:6'
             )
         }
         else {
             Start-Command $script:cmakePath @(
                 '--build', $buildRoot,
                 '--config', $configuration,
-                '--parallel'
+                '--', '/nr:false', '/m:6'
             )
         }
         if (-not $SkipTests) {

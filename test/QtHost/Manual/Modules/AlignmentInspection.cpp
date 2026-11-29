@@ -6,8 +6,54 @@
 #include "Support/RoiSelection.h"
 #include "Host/MetrologyAlignmentHostFeature.h"
 #include <QPointer>
+#include <QRegularExpression>
+#include <algorithm>
+#include <cmath>
 namespace Manual {
 namespace {
+VoxelVolumeRequest GetVoxelVolumeRequest(ModulePanel& panel, const QJsonObject& parameters)
+{
+    const auto session = panel.GetSession();
+    if (!session) throw std::invalid_argument("需要数据会话");
+    VoxelVolumeRequest request;
+    request.id = GetText(parameters, "id").toStdString();
+    if (!parameters["extent"].isNull() && !parameters["extent"].isUndefined())
+        request.extent = GetArray<int, 6>(parameters["extent"]);
+    request.requireEnclosedSelection = parameters.value("requireEnclosedSelection").toBool(false);
+    const auto method = parameters["method"].toString("Count");
+    if (method == "LabelVolume") {
+        request.method = VoxelVolumeMethod::Labels;
+        const auto labels = parameters["labelSource"].toString("parts");
+        const auto& current = panel.GetContext().workflow.getPartLabels;
+        request.source = labels == "parts" ? (current ? current() : DataRevisionRef{}) : GetRef(labels);
+        const auto catalog = session->GetDataCatalog();
+        if (!catalog || std::none_of(catalog->data.begin(), catalog->data.end(), [&](const auto& node) {
+            return node.revision == request.source && node.type == DataTypes::labelMap3D;
+        })) throw std::invalid_argument("请选择可用的标签图");
+        const auto ids = parameters["labels"];
+        if (ids.isArray()) {
+            for (const auto id : ids.toArray()) request.labels.push_back(GetId(id));
+        } else {
+            const auto entries = ids.toString().split(QRegularExpression("[,，\\s]+"), Qt::SkipEmptyParts);
+            for (const auto& id : entries) request.labels.push_back(GetId(id));
+        }
+        if (request.labels.empty()) throw std::invalid_argument("请输入至少一个标签 ID");
+    } else if (method == "Count") {
+        const auto source = parameters["source"];
+        const auto image = source == "current" || source.toString().isEmpty()
+            ? session->GetImageDescriptor() : session->GetImageDescriptor(GetRef(source));
+        if (!image) throw std::invalid_argument("请选择可用的灰度数据");
+        request.source = image->dataRevision;
+        request.storedValueRange = GetArray<double, 2>(parameters["storedValueRange"]);
+        if (!std::isfinite((*request.storedValueRange)[0]) || !std::isfinite((*request.storedValueRange)[1])
+            || (*request.storedValueRange)[0] > (*request.storedValueRange)[1])
+            throw std::invalid_argument("请输入有效的存储值区间");
+    } else {
+        throw std::invalid_argument("体素体积方法无效");
+    }
+    return request;
+}
+
 QString Verdict(AlignmentInspectionVerdict value)
 {
     switch (value) {
@@ -55,6 +101,14 @@ QJsonObject Statistics(const AlignmentDeviationField& field)
         {"absoluteP95", s.hasValues ? QJsonValue(s.absoluteP95) : QJsonValue()}};
 }
 }
+static QJsonObject VoxelVolumePayload(const VoxelVolumeSnapshot& snapshot, const DataRevisionRef& ref)
+{
+    const auto& s = snapshot.statistics;
+    return {{"voxelVolume", GetRefText(ref)}, {"source", GetRefText(snapshot.source)},
+        {"isCurrent", snapshot.isCurrent}, {"selected", QString::number(s.selected)}, {"total", QString::number(s.total)},
+        {"volumeMm3", Value(s.volumeMm3)}, {"observedVolumeMm3", s.observedVolumeMm3},
+        {"cellVolumeMm3", s.cellVolumeMm3}, {"validity", static_cast<int>(s.validity)}, {"touchesRegionBoundary", s.touchesRegionBoundary}};
+}
 void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignmentHostFeature> feature,
     std::function<DataRevisionRef()> currentAlignment)
 {
@@ -66,16 +120,24 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
         return ref;
     };
     const auto send = [owner = QPointer<ModulePanel>(panel), feature, selected](std::uint64_t id, AlignmentRequest request) {
-        const auto admission = feature->SendRequest(std::move(request), [owner, selected, id](AlignmentResult result) {
+        const auto admission = feature->SendRequest(std::move(request), [owner, selected, feature, id](AlignmentResult result) {
             if (!owner) return;
             if (GetDataRevisionRefValid(result.inspectionResult)) selected->inspection = result.inspectionResult;
             if (GetDataRevisionRefValid(result.deviationResult)) selected->deviation = result.deviationResult;
             if (GetDataRevisionRefValid(result.voxelVolumeResult)) selected->voxelVolume = result.voxelVolumeResult;
             if(result.status==AlignmentStatus::FullyDetermined) {const auto record=owner->GetContext().records.GetRecord(id);selected->successfulParameters[record["action"].toString()]=record["parameters"].toObject();}
             auto json = GetAlignmentResult(result);
+            if (GetDataRevisionRefValid(result.deviationResult))
+                if (const auto deviation = feature->GetDeviation(result.deviationResult); deviation && deviation->forward)
+                    json["surfaceDeviation"] = Statistics(*deviation->forward);
             json["inspection"] = GetRefText(result.inspectionResult);
             json["deviation"] = GetRefText(result.deviationResult);
             json["voxelVolume"] = GetRefText(result.voxelVolumeResult);
+            if (GetDataRevisionRefValid(result.voxelVolumeResult))
+                if (const auto snapshot = feature->GetVoxelVolume(result.voxelVolumeResult)) {
+                    const auto details = VoxelVolumePayload(*snapshot, result.voxelVolumeResult);
+                    for (auto it = details.constBegin(); it != details.constEnd(); ++it) json[it.key()] = it.value();
+                }
             json["isModelPoseApplied"] = result.isModelPoseApplied;
             owner->SetComplete(id, result.status == AlignmentStatus::FullyDetermined ? "FullyDetermined"
                 : result.status == AlignmentStatus::Cancelled ? "Cancelled" : result.status == AlignmentStatus::Unavailable ? "Unavailable" : "Failed", json);
@@ -241,26 +303,24 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
     panel->AttachAction("ApplyModelPose", {{"result", "current"}}, [alignment, send](auto id, const auto& p) {
         AlignmentRequest request; request.action = AlignmentAction::ApplyModelPose; request.resultRef = alignment(p); send(id, std::move(request));
     }, TestPolicy::View, true);
-    panel->AttachAction("EvaluateVoxelVolume", GetJson(R"({"id":"voxel-volume","source":"current","extent":null,"storedValueRange":[0,1],"requireEnclosedSelection":false})"),
+    panel->AttachAction("EvaluateVoxelVolume", GetJson(R"({"id":"voxel-volume","method":"Count","source":"current","labelSource":"parts","labels":"","extent":null,"storedValueRange":[0,1],"requireEnclosedSelection":false})"),
         [panel, send](auto id, const auto& p) {
-            const auto image = panel->GetSession()->GetImageDescriptor();
-            if (!image) throw std::invalid_argument("需要源体数据");
-            VoxelVolumeRequest volume; volume.id = GetText(p, "id").toStdString();
-            volume.source = p["source"] == "current" ? image->dataRevision : GetRef(p["source"]);
-            if (!p["extent"].isNull()) volume.extent = GetArray<int, 6>(p["extent"]);
-            volume.storedValueRange = GetArray<double, 2>(p["storedValueRange"]);
-            volume.requireEnclosedSelection = GetBool(p, "requireEnclosedSelection");
-            AlignmentRequest request; request.action = AlignmentAction::EvaluateVoxelVolume; request.voxelVolume = volume; send(id, std::move(request));
+            AlignmentRequest request;
+            request.action = AlignmentAction::EvaluateVoxelVolume;
+            request.voxelVolume = GetVoxelVolumeRequest(*panel, p);
+            send(id, std::move(request));
         }, TestPolicy::Compute, true);
+    panel->validateAction = [panel, previous = panel->validateAction](const QString& action, const QJsonObject& p) {
+        if (action != "EvaluateVoxelVolume") return previous ? previous(action, p) : QString();
+        try { (void)GetVoxelVolumeRequest(*panel, p); }
+        catch (const std::exception& e) { return QString::fromUtf8(e.what()); }
+        return QString();
+    };
     panel->AttachAction("VoxelVolumeResult", {{"voxelVolume", "current"}}, [panel, feature, selected](auto id, const auto& p) {
         const auto ref = p["voxelVolume"] == "current" ? selected->voxelVolume : GetRef(p["voxelVolume"]);
         const auto snapshot = feature->GetVoxelVolume(ref);
         if (!snapshot) throw std::invalid_argument("体素体积结果不存在");
-        const auto& s = snapshot->statistics;
-        panel->SetComplete(id, "Observed", {{"voxelVolume", GetRefText(ref)}, {"source", GetRefText(snapshot->source)},
-            {"isCurrent", snapshot->isCurrent}, {"selected", QString::number(s.selected)}, {"total", QString::number(s.total)},
-            {"volumeMm3", Value(s.volumeMm3)}, {"observedVolumeMm3", s.observedVolumeMm3},
-            {"cellVolumeMm3", s.cellVolumeMm3}, {"validity", static_cast<int>(s.validity)}, {"touchesRegionBoundary", s.touchesRegionBoundary}});
+        panel->SetComplete(id, "Observed", VoxelVolumePayload(*snapshot, ref));
     }, TestPolicy::Read);
     panel->AttachAction("SetSceneDisplay", GetJson(R"({"result":"current","inspection":null,"isVisible":true,"showMeasured":true,"showReference":true,"selectedItem":null,"roiMarkerLimit":"256"})"),
         [alignment, selected, send](auto id, const auto& p) {
@@ -325,7 +385,7 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
                 (metric==AlignmentDeviationMetric::UnsignedDistance ? "无符号距离 / " : "法向投影 / ")+unit,"有效面积 / "+unit+"²",
                 [field,ref,verdict=snapshot->verdict](std::size_t offset) {
                     StatisticsSamples result;result.total=field->samples.size();result.next=std::min(result.total,offset+4096);
-                    result.description="偏差修订 "+GetRefText(ref)+" · 实测 → 名义 · 全量面积加权 · 判定 "+Verdict(verdict)
+                    result.description="实测 → 名义 · 全量面积加权 · 判定 "+Verdict(verdict)
                         +QString(" · 有效覆盖 %1 / %2 · 另列未评估面积；反向覆盖为独立无符号距离").arg(field->statistics.evaluatedArea).arg(field->statistics.selectedArea);
                     for(std::size_t i=offset;i<result.next;++i){const auto& sample=field->samples[i];
                         if(sample.state==AlignmentDeviationState::Valid && std::isfinite(sample.value) && std::isfinite(sample.area) && sample.area>0){result.values.push_back(sample.value);result.weights.push_back(sample.area);}else ++result.excluded;}
@@ -350,7 +410,7 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
                 rows.append(QJsonArray{QString::fromStdString(geometry.fitted.id),valid ? QJsonValue(geometry.fitted.fitRms) : QJsonValue(),valid ? QJsonValue(geometry.fitted.fitMax) : QJsonValue(),QString::number(geometry.fitted.sampleCount)});
             }
             panel->GetStatisticsWidget()->SetHistogram(BuildHistogram(rms,{},"逐特征几何拟合残差 RMS",
-                "检测修订 "+GetRefText(inspectedRef)+" · 逐特征汇总；拟合残差与配准 RMS、偏差场 RMS 分别命名","拟合 RMS（结果长度单位）","特征数量"));
+                "逐特征汇总；拟合残差与配准 RMS、偏差场 RMS 分别命名","拟合 RMS（结果长度单位）","特征数量"));
             panel->GetStatisticsWidget()->SetTable({"特征","拟合 RMS","拟合 Max","样本数"},rows);return true;
         }
         return false;
@@ -374,6 +434,23 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
         choices("deviation", deviations, {"DeviationResult", "SetDeviationDisplay", "ExportReport"});
         choices("voxelVolume", volumes, {"VoxelVolumeResult", "ExportReport"});
         auto summary=panel->GetObservedState();
+        const auto currentResult = currentAlignment();
+        const auto result = feature->GetResult(currentResult);
+        const bool usable = result && result->isCurrent && result->diagnostics.isQualityPassed;
+        summary["hasMeasurementAlignment"] = usable;
+        bool hasReferenceMesh = false;
+        if (usable) {
+            const auto archive = feature->GetArchive(currentResult);
+            const auto catalog = panel->GetSession()->GetDataCatalog();
+            if (archive) {
+                const auto nominal = archive->recipe.nominalData;
+                hasReferenceMesh = feature->GetReference(nominal).has_value()
+                    || (catalog && std::any_of(catalog->data.begin(), catalog->data.end(), [&](const auto& node) {
+                        return node.revision == nominal && node.type == DataTypes::surfaceMesh;
+                    }));
+            }
+        }
+        summary["hasDeviationAlignment"] = hasReferenceMesh;
         const auto matches=[panel,selected](const QString& action){try{return selected->successfulParameters.contains(action) && selected->successfulParameters[action]==panel->GetActionParameters(action);}catch(const std::exception&){return false;}};
         const auto action=panel->GetParameterAction();
         const auto bindingMatches=[panel,currentAlignment](const char* action,DataRevisionRef binding){try{const QJsonValue value=panel->GetActionParameters(action)["result"];if(value=="current" && !panel->GetObservedState()["isReferenceCurrent"].toBool())return false;return binding==(value=="current"?currentAlignment():GetRef(value));}catch(const std::exception&){return false;}};
@@ -381,7 +458,10 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
         summary["inspectionContext"]=QJsonObject{{"action",action},{"isReadable",inspection.has_value()},{"isCurrent",inspection && inspection->isCurrent},{"parametersMatch",matches(action)},{"bindingMatch",inspection && bindingMatches(action.toUtf8().constData(),inspection->alignmentResult)}};
         summary["inspectionMatchesDraft"]=(action=="InspectGeometry" || action=="InspectSection" || action=="InspectPair") && inspection && inspection->isCurrent && matches(action) && bindingMatches(action.toUtf8().constData(),inspection->alignmentResult);
         summary["deviationMatchesDraft"]=deviation && deviation->isCurrent && matches("EvaluateSurface") && bindingMatches("EvaluateSurface",deviation->alignmentResult);
-        const auto volume=feature->GetVoxelVolume(selected->voxelVolume);const auto image=panel->GetSession()->GetImageDescriptor();DataRevisionRef volumeSource;try{const QJsonValue value=panel->GetActionParameters("EvaluateVoxelVolume")["source"];volumeSource=value=="current" && image?image->dataRevision:GetRef(value);}catch(const std::exception&){}
+        const auto volume = feature->GetVoxelVolume(selected->voxelVolume);
+        DataRevisionRef volumeSource;
+        try { volumeSource = GetVoxelVolumeRequest(*panel, panel->GetActionParameters("EvaluateVoxelVolume")).source; }
+        catch (const std::exception&) {}
         summary["voxelMatchesDraft"]=volume && volume->source==volumeSource && matches("EvaluateVoxelVolume");
         if(QStringList{"InspectGeometry","InspectSection","InspectPair"}.contains(action))try {
             const auto p=panel->GetActionParameters(action);const auto allowed=MeasurementChoices(action=="InspectSection"?"Circle":action=="InspectPair"?p["first"].toObject()["kind"].toString():p["kind"].toString(),action=="InspectPair"?p["second"].toObject()["kind"].toString():QString(),action!="InspectSection" && GetBool(p,"useSectionPlane"));

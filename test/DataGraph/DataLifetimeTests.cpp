@@ -1,5 +1,7 @@
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 
 #include <iostream>
 #include <thread>
@@ -38,7 +40,8 @@ bool GetAllocationReleased()
     source.outputs.push_back({sourceId,0,DataTypes::imageGrid3D,{},BuildImage(),{}});
     auto sourceResult=store.SetDataCommit(std::move(source));
     const auto original=std::dynamic_pointer_cast<const ImageGrid3DPayload>(sourceResult.published.at(0)->payload);
-    auto candidate=original->CreateMaskSnapshot(std::vector<std::uint8_t>{1,0});
+    auto candidate=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*original,
+        std::vector<std::uint8_t>{1,0});
     DataBytes heldMask=candidate->GetValidityMask();
     const auto scope=store.CreateDataEntityId();
     const auto outputId=store.CreateDataEntityId();
@@ -56,11 +59,11 @@ bool GetAllocationReleased()
         "retire with legacy owning snapshot")) return false;
     if (!Check(!oldGraph.view->GetData(outputRef),"old graph regained retired payload")) return false;
     if (!Check(oldSnapshot && oldSnapshot->payload,"issued snapshot was mutated")) return false;
-    if (!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Releasing,"live snapshot falsely released")) return false;
+    if (!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::StillInUse,"live snapshot falsely released")) return false;
     oldSnapshot.reset();
-    if (!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Releasing,"nested shared bytes falsely released")) return false;
+    if (!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::StillInUse,"nested shared bytes falsely released")) return false;
     heldMask.reset();
-    if (!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Released,"old metadata or shared Root scalar retained result")) return false;
+    if (!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::Released,"old metadata or shared Root scalar retained result")) return false;
     if (!Check(oldGraph.view->GetData(sourceRef)!=nullptr,"retirement damaged persistent Root")) return false;
     DataTransaction reactivate;
     reactivate.policy=DataPublishPolicy::AllowHistoricalResult;
@@ -91,7 +94,7 @@ bool GetDependenciesProtected()
     create.bindings.push_back({"result",0,false,{},ref});
     auto result=store.SetDataCommit(std::move(create));
     auto snapshot=result.published.at(0);
-    auto lease=snapshot->lifetime.lock()->StartResourceUse(ref,"ExportTask");
+    auto lease=DataInternal::RevisionLifetime::Get(snapshot)->StartResourceUse(ref,"ExportTask");
     const auto before=store.GetDataGraph().commitId;
     const auto rejected=store.SetDataCommit(BuildRetirement(scope,ref));
     if (!Check(rejected.failureReason==DataCommitFailure::ResultInUse && rejected.blockers.size()==1
@@ -108,7 +111,7 @@ bool GetDependenciesProtected()
     if (!Check(store.SetDataCommit(std::move(derive)).status==DataCommitStatus::Succeeded,"publish dependency")) return false;
     const auto blocked=store.SetDataCommit(BuildRetirement(scope,ref));
     return Check(blocked.failureReason==DataCommitFailure::ResultInUse && !blocked.blockers.empty()
-        && store.GetDataLifetime(scope).status==DataLifetimeStatus::Published,
+        && store.GetLifetimeState(scope).status==DataLifetimeStatus::Published,
         "downstream dependency was silently broken");
 }
 
@@ -137,7 +140,7 @@ bool GetScopeClosureValid()
     DataTransaction complete;
     complete.retireScopes.push_back({scope,DataLifetimeStatus::Published,{b,a}});
     if (!Check(store.SetDataCommit(std::move(complete)).status==DataCommitStatus::Succeeded,"internal scope edges blocked retirement")) return false;
-    return Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Released,"scope closure did not release");
+    return Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::Released,"scope closure did not release");
 }
 
 bool GetBatchNotificationsValid()
@@ -167,8 +170,56 @@ bool GetBatchNotificationsValid()
 }
 }
 
+bool GetReleaseDataCommandTests()
+{
+    // B3 (D-03c): explicit release command; NotFound is not success, live
+    // blockers report StillInUse, only a real release reports Released.
+    DataGraphStore store;
+    if (!Check(store.ReleaseData(store.CreateDataEntityId()).outcome
+            == DataReleaseOutcome::NotFound,
+        "unknown scope was not NotFound")) return false;
+
+    const auto sourceId = store.CreateDataEntityId();
+    const DataRevisionRef sourceRef{sourceId, 1};
+    DataTransaction source;
+    source.outputs.push_back({sourceId, 0, DataTypes::imageGrid3D, {}, BuildImage(), {}});
+    if (!Check(store.SetDataCommit(std::move(source)).status
+            == DataCommitStatus::Succeeded,
+        "release source publish failed")) return false;
+
+    const auto scope = store.CreateDataEntityId();
+    const auto outputId = store.CreateDataEntityId();
+    const DataRevisionRef outputRef{outputId, 1};
+    auto candidate = DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
+        *BuildImage(), std::vector<std::uint8_t>{1, 0});
+    DataTransaction output;
+    output.outputs.push_back({outputId, 0, DataTypes::imageGrid3D,
+        {{"source", sourceRef}}, candidate, {}, scope});
+    output.bindings.push_back({"result", 0, false, {}, outputRef});
+    auto published = store.SetDataCommit(std::move(output));
+    if (!Check(published.status == DataCommitStatus::Succeeded,
+        "release scoped publish failed")) return false;
+    auto held = published.graph.view->GetData(outputRef);
+    candidate.reset();
+    if (!Check(store.SetDataCommit(BuildRetirement(scope, outputRef)).status
+            == DataCommitStatus::Succeeded,
+        "release retirement failed")) return false;
+    // Drop the published graph view so only the explicitly held snapshot keeps
+    // the scope in use.
+    published = {};
+    if (!Check(store.ReleaseData(scope).outcome
+            == DataReleaseOutcome::StillInUse,
+        "live snapshot was reported as Released")) return false;
+    held.reset();
+    if (!Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::Released,
+        "unblocked scope was not Released")) return false;
+    return Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::Released,
+        "released scope was not idempotent");
+}
+
 bool GetDataLifetimeTests()
 {
     return GetAllocationReleased() && GetDependenciesProtected()
-        && GetScopeClosureValid() && GetBatchNotificationsValid();
+        && GetScopeClosureValid() && GetBatchNotificationsValid()
+        && GetReleaseDataCommandTests();
 }

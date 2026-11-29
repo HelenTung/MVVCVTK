@@ -6,6 +6,7 @@
 #include <vtkRenderer.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -108,6 +109,10 @@ private:
     double GetDenoiseThreshold(vtkImageData* image) const;
     double GetQualityStep(
         const LodEntry& lod) const;
+    // 体渲染的物理量按输入数据 spacing 推导：不透明度单位距离取原生最小间距，
+    // 尚无 LOD 时采样步长按当前质量档的比例乘最小间距；换数据时重算。
+    double GetMinInputSpacing() const;
+    void ApplyInputSpacingDerived();
     bool BuildLodPlan();
     std::optional<VolumeLodBuildRequest> BuildRequest(
         std::uint64_t requestRevision,
@@ -161,6 +166,32 @@ private:
     std::shared_ptr<AsyncState> m_asyncState;
     // 只保留已提交的不可变 CPU 产品；候选由 worker mailbox 暂存。
     std::unique_ptr<LodEntry> m_activeLod;
+    // 方案 3 首帧分段提交：0.25 预览档 → 首帧后异步升级到目标挡。
+    enum class PreviewState {
+        None,
+        PreviewPending,
+        PreviewActive,
+        UpgradePending,
+        // 单次升级意图失败终态：保留已可见预览，不自动重试；
+        // 只有新的显式输入/挡位/denoise 意图才会重新启动。
+        UpgradeFailed
+    };
+    bool ShouldPreviewFirst(
+        double targetRatio,
+        const std::array<int, 3>& targetDimensions) const;
+    // 目标档意图失败：回退内部质量意图到 applied，保留预览可见且不自动重试。
+    void RollbackDeferredUpgrade() noexcept;
+    void StartDeferredUpgrade() noexcept;
+    PreviewState m_previewState = PreviewState::None;
+    std::array<int, 3> m_previewDimensions{};
+    std::array<int, 3> m_targetDimensions{};
+    double m_targetRatio = 0.5;
+    std::uint64_t m_previewRevision = 0;
+    std::uint64_t m_upgradeRevision = 0;
+    // 预览首帧已呈现；升级只在之后的 tick 发起，避免阻塞首帧。
+    bool m_previewFrameRendered = false;
+    // 预览提交时刻；250 ms 无首帧兜底使用 steady_clock。
+    std::chrono::steady_clock::time_point m_previewActiveAt{};
     // 最近一次有效输入的强引用和身份缓存；只避免重复绑定，不冻结 vtkImageData 内部内容。
     vtkSmartPointer<vtkDataObject> m_lastInput;
     vtkSmartPointer<vtkImageData> m_lastMask;

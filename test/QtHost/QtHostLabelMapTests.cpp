@@ -1,5 +1,7 @@
 // 测试用途：验证标签图读取、VTK 桥接和宿主标签显示流程。
 #include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "QtHostMethodCases.h"
 
 #include "Host/HostFeature.h"
@@ -25,6 +27,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -273,11 +276,11 @@ bool GetLabelMapLifecycleValid()
     const auto* endpoint = session.GetPrimaryEndpoint();
     if (!endpoint || !endpoint->interactor) return false;
     endpoint->interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "label-map-primary";
-    if (!session.AttachTimer(timer)
-        || !session.Start()
+    if (!HostInternal::SetSessionTimer(session, timer)
+        || !HostInternal::ActivateSession(session)
         || !Reload(
             session, endpoint->interactor,
             "label-map-dataset-a", 0.0f)) {
@@ -454,6 +457,34 @@ bool GetIntegerLabelsValid()
 
 
 } // namespace
+
+void CheckRealDerivedLabelSnapshot(const ImageDescriptor& image, const std::vector<std::int32_t>& values,
+    const std::function<void(bool, const char*)>& check)
+{
+    auto labels = vtkSmartPointer<vtkImageData>::New();
+    labels->SetExtent(image.extent[0], image.extent[1], image.extent[2], image.extent[3], image.extent[4], image.extent[5]);
+    labels->SetSpacing(image.spacing.data());
+    labels->SetOrigin(image.origin.data());
+    labels->SetDirectionMatrix(image.direction.data());
+    labels->AllocateScalars(VTK_INT, 1);
+    auto* labelValues = static_cast<std::int32_t*>(labels->GetScalarPointer());
+    std::copy(values.begin(), values.end(), labelValues);
+
+    VtkDataBridge bridge;
+    const auto frozen = bridge.CreateLabelPayload(labels);
+    if (!frozen || frozen->GetValueType() != ImageValueType::Int32) {
+        throw std::runtime_error("real-derived label import failed");
+    }
+    const auto& geometry = frozen->GetGeometry();
+    check(geometry.extent == image.extent && geometry.origin == image.origin
+        && geometry.spacing == image.spacing && geometry.direction == image.direction,
+        "real-derived label import preserves CT geometry");
+    std::fill_n(labelValues, values.size(), 99);
+    const auto* imported = static_cast<const std::int32_t*>(frozen->GetValueData());
+    if (!std::equal(values.begin(), values.end(), imported)) {
+        throw std::runtime_error("real-derived label snapshot isolation changed");
+    }
+}
 
 int GetLabelMapFailCount()
 {

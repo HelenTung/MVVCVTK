@@ -1,5 +1,6 @@
 // 测试用途：通过公开 Feature 请求测试壁厚计算、评估、显示、结果激活与采样定位。
 #include "ModuleFactories.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Support/ColorSegmentInput.h"
 #include "Support/ParameterEditor.h"
 #include "Support/RoiSelection.h"
@@ -10,6 +11,8 @@
 #include <QFile>
 #include <QTextStream>
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <iostream>
 #include <limits>
 namespace Manual {
@@ -42,6 +45,12 @@ QJsonObject Statistics(const ThicknessSnapshot& result)
         reasonCounts[reasons[index]] = QString::number(s.reasonCounts[index]);
         reasonAreas[reasons[index]] = s.reasonAreas[index];
     }
+    std::size_t belowRegionCount = 0, aboveRegionCount = 0;
+    double belowRegionArea = 0.0, aboveRegionArea = 0.0;
+    for (const auto& region : result.regions) {
+        if (region.isBelowLower) { ++belowRegionCount; belowRegionArea += region.area; }
+        else { ++aboveRegionCount; aboveRegionArea += region.area; }
+    }
     return {{"result", GetRefText(result.result)}, {"isCurrent", result.isCurrent},
         {"source",GetRefText(result.archive.input.source)},{"labels",GetRefText(result.archive.input.labels)},
         {"mesh",GetRefText(result.archive.input.mesh)},
@@ -53,6 +62,9 @@ QJsonObject Statistics(const ThicknessSnapshot& result)
         {"coverage", s.coverage}, {"minimum", s.minimum ? QJsonValue(*s.minimum) : QJsonValue()},
         {"minimumSampleIndex", s.minimumSample ? QJsonValue(QString::number(*s.minimumSample)) : QJsonValue()},
         {"maximum", s.maximum ? QJsonValue(*s.maximum) : QJsonValue()}, {"mean", s.mean ? QJsonValue(*s.mean) : QJsonValue()},
+        {"evaluationLower", result.archive.evaluation.lower}, {"evaluationUpper", result.archive.evaluation.upper},
+        {"belowRegionCount", QString::number(belowRegionCount)}, {"aboveRegionCount", QString::number(aboveRegionCount)},
+        {"belowRegionArea", belowRegionArea}, {"aboveRegionArea", aboveRegionArea},
         {"regionCount", QString::number(result.regions.size())}, {"reasonCounts", reasonCounts}, {"reasonAreas", reasonAreas}};
 }
 ThicknessEvaluation Evaluation(const QJsonObject& p)
@@ -96,7 +108,6 @@ ThicknessDisplay Display(const QJsonObject& p)
 ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHostFeature> feature, QWidget* parent)
 {
     auto* panel = new ModulePanel(context, "Wall", parent);
-    panel->SetNotice("CUDA 并行计算原始灰度场中的局部壁厚。测量采用固定九点积分；显示按各三角形局部边长细分，不受全网格最大边长影响。网格无需整体闭合或流形，缺支撑区域保留未测并计入覆盖率。可选择已有输入与结果；长度单位为 mm。");
     auto visible = std::make_shared<bool>(true);
     const auto resolveResult = [feature](const QJsonObject& p) {
         return GetText(p, "result") == "current" ? feature->GetState().result : GetRef(p["result"]);
@@ -111,43 +122,51 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
     };
     auto lease=std::make_shared<std::shared_ptr<ViewLease>>();
     const QPointer<ModulePanel> wallOwner(panel);
-    const auto afterUpdates=[wallOwner](std::function<void()> next) {
-        // Host 写入回调与已提交的场景快照不是同一时钟；退出当前回调栈后推进展示事务。
-        if(wallOwner)QMetaObject::invokeMethod(wallOwner,[wallOwner,next]{
-            if(!wallOwner)return;
-            if(const auto session=wallOwner->GetSession())(void)session->SendUpdates();
-            next();
-        },Qt::QueuedConnection);
+    const auto post=[wallOwner](std::function<void()> next) {
+        if (wallOwner) QMetaObject::invokeMethod(wallOwner, std::move(next), Qt::QueuedConnection);
     };
-    const auto restore=[wallOwner,lease,afterUpdates](std::uint64_t id,std::function<void(bool)> done) {
+    const auto afterUpdates=[wallOwner,post](std::function<void()> next) {
+        // CUDA 准入前须完成模式切换及体纹理释放。
+        post([wallOwner, next=std::move(next)] {
+            if(!wallOwner)return;
+            if(const auto session=wallOwner->GetSession())(void)HostInternal::UpdateFrame(*session);
+            next();
+        });
+    };
+    const auto restore=[wallOwner,lease,post](std::uint64_t id,std::function<void(bool)> done) {
         if(!wallOwner || !*lease || (*lease)->action!=id) {done(true);return;}
         const auto saved=*lease;
-        const auto finish=[lease,saved,done](bool succeeded){if(*lease==saved)*lease={};done(succeeded);};
-        afterUpdates([wallOwner,saved,finish,afterUpdates]{
+        QElapsedTimer clock;
+        clock.start();
+        const auto finish=[wallOwner,lease,saved,done,clock](bool succeeded) {
+            if (wallOwner) wallOwner->GetContext().records.AddTiming("Wall.Restore", clock.nsecsElapsed());
+            if (*lease == saved) *lease = {};
+            done(succeeded);
+        };
+        // 恢复命令交给 QtHostPump，避免结果回调再同步推进一轮显示/切片。
+        post([wallOwner,saved,finish,post]{
         if(!wallOwner) {finish(false);return;}
         const auto session=wallOwner->GetSession();
         if(!session) {finish(false);return;}
-        const auto scenes=session->GetSceneViewStates();
-        const auto current=std::find_if(scenes.begin(),scenes.end(),[](const auto& view){return view.id=="primary-3d";});
+        const auto current=session->GetRenderViewState({"primary-3d"});
         // 用户改变展示或输入后保留其选择；只撤销本次测量取得的显示资源租约。
         const auto preparedMode=saved->original==HostRenderMode::Volume?HostRenderMode::IsoSurface:HostRenderMode::CompositeIsoSurface;
-        if(current==scenes.end() || wallOwner->GetContext().workflow.primaryPresentationCommand!=saved->presentationCommand
-            || !current->presentation || current->presentation->dataRevision!=saved->source
-            || current->presentation->viewMode!=preparedMode) {finish(true);return;}
+        if(!current || wallOwner->GetContext().workflow.primaryPresentationCommand!=saved->presentationCommand
+            || current->dataRevision!=saved->source || current->viewMode!=preparedMode) {finish(true);return;}
         HostViewSetRequest request;request.targetView.viewId="primary-3d";request.mode=saved->original;
-        const auto admission=session->SendRequest(std::move(request),[wallOwner,saved,finish,afterUpdates](HostResult result){
-            afterUpdates([wallOwner,saved,finish,result]{
+        const auto admission=session->SendRequest(std::move(request),[wallOwner,saved,finish,post](HostResult result){
+            post([wallOwner,saved,finish,result]{
                 if(!result.isSucceeded) {
                     std::cerr<<"[Wall] View restore failed action="<<saved->action<<" error="<<static_cast<int>(result.errorCode)
                         <<" message="<<result.message<<" targetMode="<<static_cast<int>(saved->original)
-                        <<" source="<<GetRefText(saved->source).toStdString()<<std::endl;
-                    if(wallOwner)if(const auto session=wallOwner->GetSession())for(const auto& view:session->GetSceneViewStates())if(view.id=="primary-3d") {
-                        std::cerr<<"[Wall] Restore scene presentationRevision="<<view.presentationRevision<<" sceneEpoch="<<view.sceneEpoch
+                        <<" source="<<GetRefText(saved->source).toStdString()<<'\n';
+                    if(wallOwner)if(const auto session=wallOwner->GetSession())for(const auto& view:HostInternal::GetFrameScenes(*session))if(view.scene.id=="primary-3d") {
+                        std::cerr<<"[Wall] Restore scene presentationRevision="<<view.scene.presentationRevision<<" sceneEpoch="<<view.sceneEpoch
                             <<" renderedEpoch="<<view.renderedEpoch<<" command="<<wallOwner->GetContext().workflow.primaryPresentationCommand
                             <<" expectedCommand="<<saved->presentationCommand;
-                        if(view.presentation)std::cerr<<" mode="<<static_cast<int>(view.presentation->viewMode)
-                            <<" source="<<GetRefText(view.presentation->dataRevision).toStdString();
-                        std::cerr<<std::endl;
+                        if(view.scene.presentation)std::cerr<<" mode="<<static_cast<int>(view.scene.presentation->viewMode)
+                            <<" source="<<GetRefText(view.scene.presentation->dataRevision).toStdString();
+                        std::cerr<<'\n';
                     }
                 }
                 finish(result.isSucceeded);
@@ -155,23 +174,63 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         });
         if(admission.status!=HostAdmissionStatus::Accepted) {
             std::cerr<<"[Wall] View restore rejected action="<<saved->action<<" error="<<static_cast<int>(admission.errorCode)
-                <<" message="<<admission.message<<std::endl;
+                <<" message="<<admission.message<<'\n';
             finish(false);
         }
         });
     };
-    const auto send = [panel, feature, visible,appliedDisplays,restore](std::uint64_t id, ThicknessRequest request) {
+    // 选中样本 → 三向切片游标：Feature 只负责样本白点高亮，切片定位属于上位机契约。
+    // 只在快照、索引、有效样本、有限来源、同源当前输入、模型变换与有限世界坐标全部
+    // 满足时发送 HostSessionSetRequest；否则安全跳过。done 恰好调用一次。
+    const auto locateSample = [wallOwner, feature, post](const ThicknessSampleRequest& selection,
+        std::function<void(bool)> done) {
+        post([wallOwner, feature, selection, done = std::move(done)] {
+            if (!wallOwner) return;
+            const auto session = wallOwner->GetSession();
+            const auto snapshot = feature->GetResult(selection.resultRevision);
+            const auto getWorld = wallOwner->GetContext().workflow.getModelWorldPosition;
+            if (!session || !snapshot || !snapshot->samples || !getWorld
+                || selection.sampleIndex >= snapshot->samples->size()) { done(false); return; }
+            const auto& sample = (*snapshot->samples)[selection.sampleIndex];
+            const auto image = session->GetImageDescriptor();
+            if (sample.validity != ThicknessValidity::Valid
+                || !std::isfinite(sample.source[0]) || !std::isfinite(sample.source[1])
+                || !std::isfinite(sample.source[2])
+                || !image || image->dataRevision != snapshot->archive.input.source) { done(false); return; }
+            std::array<double, 3> world{};
+            try { world = getWorld(snapshot->archive.input.source, sample.source); }
+            catch (...) { done(false); return; }
+            if (!std::isfinite(world[0]) || !std::isfinite(world[1]) || !std::isfinite(world[2])) {
+                done(false); return;
+            }
+            HostSessionSetRequest request;
+            request.cursor = HostCursorParams{world, -1};
+            const QPointer<ModulePanel> owner(wallOwner);
+            const auto admission = session->SendRequest(std::move(request),
+                [owner, done](HostResult result) { if (owner) done(result.isSucceeded); });
+            if (admission.status != HostAdmissionStatus::Accepted) done(false);
+        });
+    };
+    const auto send = [panel, feature, visible,appliedDisplays,restore,post,locateSample](std::uint64_t id, ThicknessRequest request) {
         std::optional<ThicknessDisplay> display;
         if (const auto* value = std::get_if<ThicknessStartRequest>(&request)) display = value->display;
         else if (const auto* value = std::get_if<ThicknessDisplayRequest>(&request)) display = value->display;
         else if (const auto* value = std::get_if<ThicknessActivationRequest>(&request)) display = value->display;
+        std::optional<ThicknessSampleRequest> sampleSelection;
+        if (const auto* value = std::get_if<ThicknessSampleRequest>(&request)) sampleSelection = *value;
         const QPointer<ModulePanel> owner(panel);
-        const auto admission = feature->SendRequest(std::move(request), [owner, feature, visible, display, id,appliedDisplays,restore](const ThicknessResult& result) {
+        const auto complete = [owner](std::uint64_t completeId, QString status, QJsonObject info, bool restored) {
+            info["viewRestoreSucceeded"] = restored;
+            if (!restored && status == "Succeeded") status = "SucceededWithDisplayFailure";
+            if (owner) owner->SetComplete(completeId, status, info);
+        };
+        const auto admission = feature->SendRequest(std::move(request), [owner, feature, visible, display, id,appliedDisplays,restore,post,locateSample,sampleSelection,complete](const ThicknessResult& result) {
             if (!owner) return;
             if (display && result.status == ThicknessStatus::Succeeded) *visible = display->isVisible;
             const auto record=owner->GetContext().records.GetRecord(id);
             if(result.status==ThicknessStatus::Succeeded && record["action"]=="SetDisplay")(*appliedDisplays)[GetRefText(feature->GetState().result)]=record["parameters"].toObject();
             if(result.status==ThicknessStatus::Succeeded && record["action"]=="SetEvaluation")owner->SetParameterPatch("Result",{{"result",GetRefText(result.result)}});
+            QString status=Status(result.status);
             QJsonObject info{{"requestId", QString::number(result.requestId)}, {"result", GetRefText(result.result)},
                 {"statusCode", static_cast<int>(result.status)}, {"message", QString::fromStdString(result.message)},
                 {"isActivated", result.isActivated}, {"isDisplayReady", result.isDisplayReady}};
@@ -179,10 +238,21 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
             if (const auto snapshot = feature->GetResult(result.result)) {
                 const auto stats = Statistics(*snapshot); for (auto it = stats.begin(); it != stats.end(); ++it) info[it.key()] = it.value();
             }
-            restore(id,[owner,id,status=Status(result.status),info](bool restored) mutable {
-                info["viewRestoreSucceeded"]=restored;
-                if(!restored && status=="Succeeded")status="SucceededWithDisplayFailure";
-                if(owner)owner->SetComplete(id,status,info);
+            if (!sampleSelection || result.status != ThicknessStatus::Succeeded) {
+                restore(id,[complete,id,status=std::move(status),info=std::move(info)](bool restored) mutable {
+                    complete(id,std::move(status),std::move(info),restored);
+                });
+                return;
+            }
+            // ThicknessSampleRequest 同步回调；游标请求排到事件循环，等其完成后再发布唯一终态，
+            // 既不在 Feature 回调里重入 Host 请求，也不产生第二次完成。
+            post([complete,id,status=std::move(status),info=std::move(info),restore,locateSample,selection=*sampleSelection]() mutable {
+                locateSample(selection,[complete,id,status=std::move(status),info=std::move(info),restore](bool located) mutable {
+                    info["cursorLocateSucceeded"]=located;
+                    restore(id,[complete,id,status=std::move(status),info=std::move(info)](bool restored) mutable {
+                        complete(id,std::move(status),std::move(info),restored);
+                    });
+                });
             });
         });
         panel->SetAdmission(id, admission.status == ThicknessAdmissionStatus::Accepted,
@@ -205,7 +275,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         ThicknessParams params;
         params.maxDistance = GetInputNumber(p,"maxDistance",GetInputDiagonal(*source));
         params.sampleSpacing = GetInputNumber(p,"sampleSpacing",2.0 * GetVoxelSpacing(*source));
-        const auto surface = workflow.GetMeasurementSurface();
+        const auto surface = workflow.GetMeasurementSurface(selection.mesh, source->dataRevision);
         params.materialThreshold = p["materialThreshold"].isNull()
             ? (surface && surface->source == source->dataRevision
                 && (!selection.mesh || *selection.mesh == surface->mesh) && surface->threshold
@@ -363,9 +433,11 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
         const auto state = feature->GetState();
         QJsonObject summary{{"isBusy", state.isBusy || bool(*lease)}, {"isCurrent", state.isCurrent}, {"requestId", QString::number(state.requestId)},
             {"result", GetRefText(state.result)}, {"isDisplayReady", state.isDisplayReady}, {"isVisible", *visible}};
-        const auto result = feature->GetResult(viewed()); summary["hasResult"] = result.has_value();
+        const auto viewedRef = viewed();
+        const auto result = feature->GetResult(viewedRef);
+        summary["hasResult"] = result.has_value();
         summary["activeResult"]=GetDataRevisionRefValid(state.result)?GetRefText(state.result):QString();
-        summary["viewedResult"]=GetDataRevisionRefValid(viewed())?GetRefText(viewed()):QString();summary["viewedIsActive"]=viewed()==state.result;
+        summary["viewedResult"]=GetDataRevisionRefValid(viewedRef)?GetRefText(viewedRef):QString();summary["viewedIsActive"]=viewedRef==state.result;
         if(result){summary["viewedSource"]=GetRefText(result->archive.input.source);summary["viewedIsCurrent"]=result->isCurrent;summary["isCurrent"]=result->isCurrent;}
         const auto action=panel->GetParameterAction();
         try {
@@ -379,7 +451,17 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
             const auto node = value.toObject();
             if (node["producer"] != "wall-thickness") continue;
             const auto ref = GetRef(node["ref"]);
-            if (feature->GetResult(ref)) results.append({GetRefText(ref),"壁厚结果 · #" + node["order"].toString()});
+            if (!feature->GetArchive(ref)) continue;
+            const auto order = node["order"].toString();
+            results.append({GetRefText(ref),"壁厚结果 · #" + order});
+            if (ref == state.result) summary["activeResultOrder"] = order;
+        }
+        const auto active = viewedRef == state.result && result
+            ? std::optional<ThicknessArchive>(result->archive) : feature->GetArchive(state.result);
+        if (active) {
+            summary["activeSampleSpacing"] = active->params.sampleSpacing;
+            summary["activeSampleUnit"] = active->input.unit == ThicknessUnit::Meter ? "m" : "mm";
+            summary["activeResultIsCurrent"] = state.isCurrent;
         }
         summary["hasReadableResult"] = !results.isEmpty() || result.has_value();
         QJsonObject selectedResults;
@@ -388,7 +470,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
                 if (auto* field = form->GetField("result")) {
                     field->SetReferenceChoices(results);
                     const auto chosen = field->GetValue();
-                    try { selectedResults[action] = feature->GetResult(chosen == "current" ? state.result : GetRef(chosen)).has_value(); }
+                    try { selectedResults[action] = feature->GetArchive(chosen == "current" ? state.result : GetRef(chosen)).has_value(); }
                     catch (const std::invalid_argument&) { selectedResults[action] = false; }
                 }
         summary["selectedResults"] = selectedResults;
@@ -402,11 +484,14 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
             summary["source"]=GetRefText(image->dataRevision);
             auto* form = panel->GetParameterEditor("Start");
             auto& workflow = panel->GetContext().workflow;
-            const auto surface = workflow.GetMeasurementSurface();
-            const auto meshChoice = form->GetField("mesh")->GetValue();
-            bool matchedSurface = meshChoice == "surface";
-            if (!matchedSurface) try { matchedSurface = surface && GetRef(meshChoice) == surface->mesh; }
-                catch (const std::invalid_argument&) {}
+            const auto meshChoice = form->GetField("mesh")->GetValue().toString();
+            std::optional<DataRevisionRef> selectedMesh;
+            if (meshChoice != "surface" && !meshChoice.isEmpty())
+                try { selectedMesh = GetRef(meshChoice); } catch (const std::invalid_argument&) {}
+            // 显式历史/同源网格按 (mesh, source) 查正式表面；外部或跨源网格回退中值。
+            const auto surface = workflow.GetMeasurementSurface(selectedMesh, image->dataRevision);
+            const bool matchedSurface = meshChoice == "surface"
+                || (selectedMesh && surface && surface->mesh == *selectedMesh);
             const auto threshold = matchedSurface && surface && image->dataRevision == surface->source && surface->threshold
                 ? *surface->threshold : GetScalarMidpoint(*image);
             form->GetField("materialThreshold")->SetDefaultValue(threshold);
@@ -448,6 +533,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
     },TestPolicy::Read);
     panel->onStop = [panel] { panel->SendAction("Cancel", {{"targetRequestId", "0"}}); };
     panel->onStatistics=[panel,feature] {
+        const TestTiming timing(panel->GetContext().records, "Wall.Histogram");
         const auto selected=panel->GetActionParameters("Result");
         const auto ref=selected["result"]=="current" ? feature->GetState().result : GetRef(selected["result"]);
         const auto result=feature->GetResult(ref);if(!result)return false;

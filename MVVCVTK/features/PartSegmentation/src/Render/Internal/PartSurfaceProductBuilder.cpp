@@ -236,6 +236,7 @@ PartSurfaceBuildResult PartSurfaceProductBuilder::BuildProduct(
         indexImage->GetPointData()->SetScalars(scalars);
         auto surface = vtkSmartPointer<vtkPolyData>::New();
         auto points = vtkSmartPointer<vtkPoints>::New();
+        points->SetDataTypeToDouble();
         auto polys = vtkSmartPointer<vtkCellArray>::New();
         auto cellLabels = vtkSmartPointer<vtkFloatArray>::New();
         cellLabels->SetNumberOfComponents(1);

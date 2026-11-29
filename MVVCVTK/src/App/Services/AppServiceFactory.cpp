@@ -1,4 +1,5 @@
 #include "../AppRuntime.h"
+#include "Host/Internal/FeatureRenderResourcePoll.h"
 
 class DataPortAdapter final : public AppDataPort {
 public:
@@ -288,16 +289,9 @@ public:
         return GetState();
     }
 
-    RulerState GetRulerState() const override
-    {
-        const std::lock_guard<std::mutex> lock(m_mutex);
-        return m_service ? m_service->m_ruler.GetState() : RulerState{};
-    }
-
 private:
     bool GetUpdateValid(const AppViewUpdate& update) const
     {
-        if (update.ruler && !RulerMetrics::GetParamsValid(*update.ruler)) return false;
         const auto isUnit = [](const double value) {
             return std::isfinite(value) && value >= 0.0 && value <= 1.0;
         };
@@ -366,6 +360,18 @@ private:
                 return false;
             }
         }
+        if (update.isoQuality) {
+            switch (*update.isoQuality) {
+            case VolumeQuality::Auto:
+            case VolumeQuality::Low:
+            case VolumeQuality::High:
+            case VolumeQuality::XHigh:
+            case VolumeQuality::Ultra:
+                break;
+            default:
+                return false;
+            }
+        }
         return true;
     }
 
@@ -374,6 +380,10 @@ private:
         // 先执行可能拒绝输入的写入；调用方持有完整快照并负责失败补偿。
         if (update.volumeQuality
             && !m_service->SetVolumeQuality(*update.volumeQuality)) {
+            return false;
+        }
+        if (update.isoQuality
+            && !m_service->SetIsoQuality(*update.isoQuality)) {
             return false;
         }
         if (update.gradientOpacity
@@ -406,11 +416,6 @@ private:
                 update.windowLevel->windowCenter);
         }
 
-        if (update.ruler) {
-            m_service->m_rulerParams = *update.ruler;
-            m_service->SendViewUpdateFlags(UpdateFlags::Visibility);
-        }
-
         // 其余写入只在所有可失败字段通过后提交；optional 缺省保持当前状态。
         if (update.mode) m_service->SetVizMode(*update.mode);
         if (update.material) m_service->SetMaterial(*update.material);
@@ -420,12 +425,21 @@ private:
                 *update.volumeTransferFunction)) {
             return false;
         }
+        if (update.resetTransfer
+            && (!m_service->ResetTransferToDefault()
+                || !m_service->SetGradientOpacity({}))) {
+            return false;
+        }
         if (update.isoThreshold) {
             m_service->SetIsoThreshold(*update.isoThreshold);
         }
+        if (update.resetIso && !m_service->ResetIsoToAuto()) return false;
         if (update.background) m_service->SetBackground(*update.background);
         if (update.visibility) {
             const auto& visibility = *update.visibility;
+            const bool hasVisibilityChange = visibility.isPlanes3DVisible.has_value()
+                || visibility.isCrosshairVisible.has_value()
+                || visibility.isGrayImageVisible.has_value();
             if (visibility.isPlanes3DVisible) {
                 m_service->SetElementVisible(
                     VisFlags::Planes3D,
@@ -436,10 +450,15 @@ private:
                     VisFlags::Crosshair,
                     *visibility.isCrosshairVisible);
             }
-            if (visibility.isRulerVisible) {
+            if (visibility.isGrayImageVisible) {
                 m_service->SetElementVisible(
-                    VisFlags::Ruler,
-                    *visibility.isRulerVisible);
+                    VisFlags::GrayImage,
+                    *visibility.isGrayImageVisible);
+            }
+            // 可见性写入在视图事务里只落状态；必须显式发布本帧增量，否则
+            // 平面/十字线等叠加层不会重算，界面开关看起来无效。
+            if (hasVisibilityChange) {
+                m_service->SendViewUpdateFlags(UpdateFlags::Visibility);
             }
         }
         return true;
@@ -461,16 +480,16 @@ private:
         update.windowLevel = state.windowLevel;
         update.windowLevelMode = state.windowLevelMode;
         update.volumeQuality = state.volumeQuality;
+        update.isoQuality = state.isoQuality;
         update.gradientOpacity = state.gradientOpacity;
         update.isDenoiseOn = state.isDenoiseOn;
-        update.ruler = state.ruler;
         AppVisibilityUpdate visibility;
         visibility.isPlanes3DVisible =
             (state.visibilityMask & VisFlags::Planes3D) != 0;
         visibility.isCrosshairVisible =
             (state.visibilityMask & VisFlags::Crosshair) != 0;
-        visibility.isRulerVisible =
-            (state.visibilityMask & VisFlags::Ruler) != 0;
+        visibility.isGrayImageVisible =
+            (state.visibilityMask & VisFlags::GrayImage) != 0;
         update.visibility = visibility;
         if (!GetUpdateValid(update) || !SetUpdate(update)) {
             return false;
@@ -495,6 +514,12 @@ private:
         state.isTransferAuto = m_service->GetTransferAuto();
         state.isoThreshold = m_service->GetIsoThreshold();
         {
+            const auto autoValues = m_service->GetAutoDisplayValues();
+            state.autoIsoThreshold = autoValues.isoValue;
+            state.autoBackgroundValue = autoValues.backgroundValue;
+            state.autoMaterialValue = autoValues.materialValue;
+        }
+        {
             std::lock_guard<std::mutex> lock(m_service->m_transitionMutex);
             state.hasExplicitIso = m_service->m_hasExplicitIso;
         }
@@ -504,6 +529,7 @@ private:
         state.windowLevelMode = m_service->GetWindowLevelMode();
         state.scalarRange = m_service->GetScalarRange();
         state.volumeQuality = m_service->GetVolumeQuality();
+        state.isoQuality = m_service->GetIsoQuality();
         state.gradientOpacity = m_service->GetGradientOpacity();
         state.isFeatureActive = m_service->GetIsFeatureActive();
         state.isDenoiseOn = m_service->GetDenoiseOn();
@@ -511,8 +537,6 @@ private:
         state.cursorWorld = m_service->GetCursorWorld();
         state.cursorAxis = m_service->GetCursorAxis();
         state.visibilityMask = m_service->GetVisibilityMask();
-        state.ruler = m_service->m_rulerParams;
-        state.rulerState = m_service->m_ruler.GetState();
         state.dataRevision = m_service->GetRenderInputStamp().dataRevision;
         state.bindingRevision = m_service->m_renderSnapshot
             && m_service->m_renderSnapshot->binding
@@ -824,7 +848,9 @@ private:
     std::shared_ptr<AppRuntime> m_service;
 };
 
-class FeatureViewAdapter final : public FeatureViewService {
+class FeatureViewAdapter final
+    : public FeatureViewService
+    , public HostInternal::RenderResourcePollPort {
 public:
     bool PollRenderResources() override {return m_service&&RenderFrameLifetime::PollAll();}
     explicit FeatureViewAdapter(std::shared_ptr<AppRuntime> service)

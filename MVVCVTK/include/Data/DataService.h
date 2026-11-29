@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Data/Internal/DataLoadState.h"
 #include "App/AppTypes.h"
 #include "Data/ImageReadTypes.h"
 #include "Data/VolumeTypes.h"
@@ -72,9 +73,9 @@ public:
 
     virtual DataLoadStageSnapshot GetLoadStage() const = 0;
     // 接纳正式修订；此步骤不切换 primary binding 或视图。
-    virtual DataLoadState GetLoadState() const = 0;
+    virtual DataInternal::LoadState GetLoadState() const = 0;
     virtual bool SetLoadActivation(const DataRevisionRef&, DataBindingRevision) = 0;
-    virtual void SetLoadStatus(const DataRevisionRef&, DataLoadStatus) = 0;
+    virtual void SetLoadStatus(const DataRevisionRef&, DataInternal::LoadStatus) = 0;
     virtual bool SetLoadAccepted(const DataLoadStageSnapshot& stage) = 0;
     virtual bool SetLoadCommit(
         const DataLoadStageSnapshot& expectedStage,

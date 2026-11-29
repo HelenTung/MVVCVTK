@@ -4,15 +4,26 @@
 #include "ThicknessData.h"
 #include "ThicknessOverlay.h"
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureOperationState.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/FeatureViewLeaseAccess.h"
 #include "Render/Contracts/OverlayService.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <thread>
 #include <stdexcept>
 #include <utility>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <vtkPolyData.h>
 
 namespace
 {
@@ -26,6 +37,29 @@ bool GetDisplayValid(const ThicknessDisplay& requested) noexcept
     return ThicknessOverlay::GetColorValid(display) && ThicknessAlgorithm::GetDisplayValid(display);
     } catch(...) { return false; }
 }
+bool ResolveDisplay(ThicknessDisplay& display, const ThicknessStatistics& statistics,
+                    const ThicknessEvaluation& evaluation)
+{
+    if (display.rangeMode == ThicknessRangeMode::Result) {
+        display.range = statistics.minimum && statistics.maximum
+            ? std::array<double, 2>{*statistics.minimum, *statistics.maximum}
+            : std::array<double, 2>{0, 0};
+    } else if (display.rangeMode == ThicknessRangeMode::Histogram) {
+        display.range = evaluation.histogramRange;
+    }
+    if (display.range[0] != display.range[1])
+        return ThicknessAlgorithm::GetDisplayValid(display);
+    auto checked = display;
+    checked.range = {0, 1};
+    return ThicknessAlgorithm::GetDisplayValid(checked);
+}
+
+bool HasDisplayTargets(const ThicknessDisplay& display)
+{
+    return display.isVisible &&
+           (!display.targetViews.viewIds.empty() || !display.targetViews.viewRoles.empty());
+}
+
 void SendComplete(ThicknessCallback callback, const ThicknessResult &result) noexcept
 {
     try
@@ -38,7 +72,7 @@ void SendComplete(ThicknessCallback callback, const ThicknessResult &result) noe
     }
 }
 } // namespace
-class WallThicknessHostFeature::Impl final
+class WallThicknessHostFeature::Impl final : public FeatureInternal::OperationStateProvider
 {
     struct Signal final
     {
@@ -60,6 +94,18 @@ class WallThicknessHostFeature::Impl final
         complete->isSent = true;
         SendComplete(std::move(complete->callback), result);
     }
+    struct DisplayWork final
+    {
+        ThicknessDisplay requested;
+        ThicknessDisplay resolved;
+        ThicknessResult terminal;
+        std::shared_ptr<const ThicknessData::ResultPayload> payload;
+        std::shared_ptr<const SurfaceMeshPayload> mesh;
+        std::uint64_t generation = 0;
+        std::uint64_t serial = 0;
+        bool isControl = false;
+        std::optional<ThicknessDisplayData> previous;
+    };
     struct Task final
     {
         std::uint64_t requestId = 0;
@@ -70,10 +116,39 @@ class WallThicknessHostFeature::Impl final
         std::shared_ptr<Completion> completion;
         std::optional<ThicknessDisplay> display;
         ThicknessAlgorithm::Candidate candidate;
+        std::optional<ThicknessDisplayData> precomputedDisplay;
+        std::optional<DisplayWork> displayWork;
+        bool GetWorkerExited() {
+            return !worker.joinable() || WaitForSingleObject(worker.native_handle(), 0) == WAIT_OBJECT_0;
+        }
         std::atomic<bool> isDone{false};
         std::thread worker;
         bool isStale = false;
     };
+    static void PrecomputeDisplay(Task& task)
+    {
+        const auto& candidate = task.candidate;
+        const auto isCancelled = [&] { return task.work.cancelled->load(std::memory_order_relaxed); };
+        if ((candidate.status != ThicknessStatus::Succeeded &&
+             candidate.status != ThicknessStatus::NoValidSamples) ||
+            isCancelled() || !task.display || !HasDisplayTargets(*task.display) || !task.work.mesh)
+            return;
+
+        auto display = *task.display;
+        const auto& evaluation = task.work.archive.evaluation;
+        if (!ThicknessOverlay::GetColorValid(display) ||
+            !ResolveDisplay(display, candidate.statistics, evaluation))
+            return;
+
+        ThicknessData::Record record{};
+        record.archive.evaluation.lower = evaluation.lower;
+        record.archive.evaluation.upper = evaluation.upper;
+        record.field.samples = candidate.field.samples;
+        record.statistics.validCount = candidate.statistics.validCount;
+        auto prepared = ThicknessOverlay::BuildData(record, *task.work.mesh, display, nullptr, isCancelled);
+        if (prepared.mesh && !isCancelled())
+            task.precomputedDisplay.emplace(std::move(prepared));
+    }
     struct Binding final
     {
         std::string viewId;
@@ -84,7 +159,7 @@ class WallThicknessHostFeature::Impl final
     HostFeatureContext m_context;
     FeatureInternal::ResultScopes m_resultScopes;
     ThicknessState m_state;
-    FeatureOperationState m_operation, m_displayOperation;
+    HostInternal::FeatureOperationState m_operation, m_displayOperation;
     std::vector<std::pair<DataRevisionRef,ThicknessDisplay>> m_resultDisplays;
     ThicknessDisplayData m_displayData;
     DataRevisionRef m_geometryMesh;
@@ -105,6 +180,8 @@ class WallThicknessHostFeature::Impl final
     bool m_hasInput = false;
     std::uint64_t m_nextId = 1, m_generation = 0;
     std::unique_ptr<Task> m_task;
+    std::unique_ptr<Task> m_pendingDisplay;
+    std::uint64_t m_displaySerial = 0;
     std::shared_ptr<Completion> m_completing;
     std::vector<Binding> m_bindings;
     std::shared_ptr<const ThicknessData::ResultPayload> m_active;
@@ -115,6 +192,14 @@ class WallThicknessHostFeature::Impl final
     bool GetOwner() const
     {
         return m_state.isAttached && m_ownerThread == std::this_thread::get_id();
+    }
+    bool GetLeaseReady(const std::string& viewId) const
+    {
+        if (!m_context.views) return false;
+        const auto* port = dynamic_cast<FeatureInternal::ViewLeasePort*>(m_context.views.get());
+        if (!port) return true;
+        const auto lease = port->GetLease(viewId).lock();
+        return lease && lease->GetIsActive() && lease->GetIsOwnerThread();
     }
     std::uint64_t NextId()
     {
@@ -186,7 +271,7 @@ class WallThicknessHostFeature::Impl final
         m_state.isDisplayReady = false;
         m_state.displayResult={};
     }
-    bool SetDisplay(const ThicknessDisplay &requested)
+    bool SetDisplay(const ThicknessDisplay &requested, const ThicknessDisplayData* prebuilt = nullptr)
     {
         if (!m_active || !ThicknessOverlay::GetColorValid(requested) || !m_context.views)
             return false;
@@ -203,20 +288,12 @@ class WallThicknessHostFeature::Impl final
         auto saved=requested;AnalysisColorStyle::SetTailColors(saved.colorBand);
         if(std::none_of(m_resultDisplays.begin(),m_resultDisplays.end(),[&](const auto& e){return e.first==resultRef;}))
             m_resultDisplays.reserve(m_resultDisplays.size()+1);
-        if (display.rangeMode == ThicknessRangeMode::Result) {
-            display.range=record.statistics.minimum && record.statistics.maximum
-                ? std::array<double,2>{*record.statistics.minimum,*record.statistics.maximum}:std::array<double,2>{0,0};
-        } else if (display.rangeMode == ThicknessRangeMode::Histogram)
-            display.range = record.archive.evaluation.histogramRange;
-        auto checked=display;
-        if(checked.range[0]==checked.range[1])checked.range={0,1};
-        if (!ThicknessAlgorithm::GetDisplayValid(checked)) return false;
+        if (!ResolveDisplay(display, record.statistics, record.archive.evaluation)) return false;
         const auto graph = m_context.data->GetDataGraph();
         if (ThicknessData::GetBinding(graph).target != m_state.result ||
             !ThicknessData::GetCurrent(graph, m_active->GetRecord().expectations))
             return false;
-        if (!display.isVisible ||
-            (display.targetViews.viewIds.empty() && display.targetViews.viewRoles.empty()))
+        if (!HasDisplayTargets(display))
         {
             RemoveDisplay();
             SaveDisplay(std::move(saved),display.range);
@@ -233,8 +310,11 @@ class WallThicknessHostFeature::Impl final
         if (!mesh)
             return false;
         const bool reuse=m_displayData.mesh && m_geometryMesh==meshRef && m_geometrySamples==record.field.samples;
-        auto ramp=ThicknessOverlay::BuildData; // 只用同一结果的几何；发布新结果时失效。
-        auto prepared=ramp(record,*mesh,display,reuse ? &m_displayData:nullptr);
+        const auto* product = prebuilt && ThicknessOverlay::MatchesDisplay(*prebuilt, record, display)
+            ? prebuilt : reuse && ThicknessOverlay::MatchesDisplay(m_displayData, record, display)
+                ? &m_displayData : nullptr;
+        if (!product) return false;
+        auto prepared = *product;
         prepared.resultLabel=AnalysisColorStyle::GetResultLabel(m_state.result);
         const bool sameViews=reuse && views.size()==m_bindings.size() && std::equal(views.begin(),views.end(),m_bindings.begin(),
             [](const auto& view,const auto& binding){return view.id==binding.viewId;});
@@ -284,6 +364,133 @@ class WallThicknessHostFeature::Impl final
         m_state.isDisplayReady = true;
         return true;
     }
+    bool NeedsDisplayWork(const ThicknessDisplay& requested, const ThicknessDisplayData* prebuilt = nullptr) const
+    {
+        if (!m_active || !HasDisplayTargets(requested)) return false;
+        const auto& record = m_active->GetRecord();
+        auto resolved = requested;
+        if (!ResolveDisplay(resolved, record.statistics, record.archive.evaluation)) return false;
+        if (prebuilt && ThicknessOverlay::MatchesDisplay(*prebuilt, record, resolved)) return false;
+        return m_geometryMesh != record.archive.input.mesh || m_geometrySamples != record.field.samples
+            || !ThicknessOverlay::MatchesDisplay(m_displayData, record, resolved);
+    }
+
+    void CancelSupersededDisplay()
+    {
+        ++m_displaySerial;
+        if (m_task && m_task->displayWork)
+            m_task->work.cancelled->store(true);
+        if (auto previous = std::move(m_pendingDisplay)) {
+            auto terminal = previous->displayWork->terminal;
+            terminal.status = ThicknessStatus::Cancelled;
+            terminal.isDisplayReady = false;
+            SendCompletion(previous->completion, terminal);
+        }
+    }
+
+    bool QueueDisplay(const ThicknessDisplay& requested, ThicknessResult terminal,
+                      std::shared_ptr<Completion> completion, bool isControl)
+    {
+        if (!m_active || !m_context.views) return false;
+        auto resolved = requested;
+        const auto& record = m_active->GetRecord();
+        const auto graph = m_context.data->GetDataGraph();
+        if (!ResolveDisplay(resolved, record.statistics, record.archive.evaluation) ||
+            ThicknessData::GetBinding(graph).target != terminal.result ||
+            !ThicknessData::GetCurrent(graph, record.expectations)) return false;
+        const auto meshNode = graph.view->GetData(record.archive.input.mesh);
+        auto mesh = meshNode ? std::dynamic_pointer_cast<const SurfaceMeshPayload>(meshNode->payload) : nullptr;
+        auto readers = FeatureInternal::StartInputReads(graph, record.expectations, "wall-thickness-display-reader");
+        if (!mesh || !readers) return false;
+
+        auto task = std::make_unique<Task>();
+        task->requestId = terminal.requestId;
+        task->expectations = record.expectations;
+        task->readers = std::move(*readers);
+        task->completion = std::move(completion);
+        task->work.cancelled = std::make_shared<std::atomic<bool>>(false);
+        task->displayWork = DisplayWork{requested, std::move(resolved), std::move(terminal),
+            m_active, std::move(mesh), m_generation, m_displaySerial + 1, isControl};
+        if (m_displayData.mesh && m_geometryMesh == record.archive.input.mesh &&
+            m_geometrySamples == record.field.samples) {
+            // The worker owns the dataset and field containers. Geometry and sample IDs
+            // remain immutable and shared with the applied overlay.
+            auto frozen = m_displayData;
+            frozen.mesh = vtkSmartPointer<vtkPolyData>::New();
+            frozen.mesh->ShallowCopy(m_displayData.mesh);
+            task->displayWork->previous = std::move(frozen);
+        }
+        auto previous = std::move(m_pendingDisplay);
+        ++m_displaySerial;
+        if (m_task && m_task->displayWork) m_task->work.cancelled->store(true);
+        m_pendingDisplay = std::move(task);
+        try { (void)m_context.host->SendWorkAvailable(); } catch (...) {}
+        if (previous) {
+            auto cancelled = previous->displayWork->terminal;
+            cancelled.status = ThicknessStatus::Cancelled;
+            SendCompletion(previous->completion, cancelled);
+        }
+        return true;
+    }
+
+    void StartPendingDisplay()
+    {
+        if (m_task || !m_pendingDisplay) return;
+        m_task = std::move(m_pendingDisplay);
+        const auto raw = m_task.get();
+        const std::weak_ptr<FeatureHostControl> host = m_context.host;
+        try {
+            raw->worker = std::thread([raw, host] {
+                try {
+                    const auto& job = *raw->displayWork;
+                    const auto cancelled = [&] { return raw->work.cancelled->load(std::memory_order_relaxed); };
+                    if (!cancelled()) {
+                        auto product = ThicknessOverlay::BuildData(job.payload->GetRecord(),
+                            *job.mesh, job.resolved, job.previous ? &*job.previous : nullptr, cancelled);
+                        if (product.mesh && !cancelled()) raw->precomputedDisplay.emplace(std::move(product));
+                    }
+                } catch (...) {
+                    // The owner publishes a display failure without changing the measurement.
+                }
+                raw->isDone.store(true, std::memory_order_release);
+                if (const auto h = host.lock()) {
+                    try { (void)h->SendWorkAvailable(); } catch (...) {}
+                }
+            });
+        } catch (...) {
+            raw->isDone.store(true, std::memory_order_release);
+        }
+    }
+
+    void FinishDisplay(Task& task)
+    {
+        auto& job = *task.displayWork;
+        auto& terminal = job.terminal;
+        const bool current = job.generation == m_generation && job.payload == m_active &&
+            terminal.result == m_state.result && GetState().isCurrent;
+        const bool stale = !current || task.isStale;
+        if (stale || job.serial != m_displaySerial || task.work.cancelled->load()) {
+            terminal.status = stale ? ThicknessStatus::StaleInput : ThicknessStatus::Cancelled;
+            if (stale) terminal.isActivated = false;
+            if (m_state.displayResult != m_state.result) RemoveDisplay();
+        } else {
+            bool applied = false;
+            try {
+                applied = task.precomputedDisplay && SetDisplay(job.requested, &*task.precomputedDisplay);
+            } catch (...) {
+                // A failed attach keeps the previous display for a display-only request.
+            }
+            terminal.isDisplayReady = applied && m_state.isDisplayReady;
+            if (!applied) {
+                terminal.message = "Result is ready; display is not ready.";
+                if (job.isControl) terminal.status = ThicknessStatus::DisplayFailed;
+                if (m_state.displayResult != m_state.result) RemoveDisplay();
+            }
+        }
+        task.readers.clear();
+        SendCompletion(task.completion, terminal);
+    }
+
     bool SelectSample(const DataRevisionRef &ref, std::size_t id)
     {
         if (!m_active || !GetState().isCurrent || ref != m_state.result ||
@@ -313,8 +520,7 @@ class WallThicknessHostFeature::Impl final
             return {};
         const auto view =
             m_context.views->GetInputView({event.viewId, false, HostRenderViewRole::Auxiliary});
-        const auto lease = view ? view->lease.lock() : nullptr;
-        if (!view || !lease || !lease->GetIsActive() || !lease->GetIsOwnerThread())
+        if (!view || !GetLeaseReady(event.viewId))
             return {};
         for (auto &b : m_bindings)
             if (b.viewId == event.viewId)
@@ -375,12 +581,12 @@ class WallThicknessHostFeature::Impl final
             RemoveDisplay();
         }
     }
-    FeatureOperationState BuildOperation(std::uint64_t id, const ThicknessArchive &archive)
+    HostInternal::FeatureOperationState BuildOperation(std::uint64_t id, const ThicknessArchive &archive)
     {
-        FeatureOperationState operation;
+        HostInternal::FeatureOperationState operation;
         operation.operation = {std::string(featureId), m_context.host->GetAttachmentId(), id};
         operation.stateRevision = 1;
-        operation.status = FeatureRunStatus::Running;
+        operation.status = HostInternal::FeatureRunStatus::Running;
         operation.progress = 0;
         operation.inputs = {{"source-volume", archive.input.source},
                             {"labels", archive.input.labels},
@@ -389,9 +595,12 @@ class WallThicknessHostFeature::Impl final
     }
 
   public:
+    bool GetIsAttached() const noexcept { return m_state.isAttached; }
     explicit Impl(ThicknessConfig config) : m_config(config) {}
     ~Impl() noexcept
     {
+        if (m_registeredFeature && m_attachmentId != 0)
+            FeatureInternal::UnregisterOperationStateProvider(m_registeredFeature, m_attachmentId);
         if (m_task)
         {
             m_task->work.cancelled->store(true);
@@ -403,22 +612,46 @@ class WallThicknessHostFeature::Impl final
         if (m_signal)
             m_signal->owner = nullptr;
     }
+    void RollbackFreshAttach() noexcept
+    {
+        // Fresh-attach failure: release only this attempt's data observer/input;
+        // no host view callbacks or completion delivery.
+        if (m_context.data && m_observer != 0)
+        {
+            try { (void)m_context.data->DetachDataChange(m_observer); }
+            catch (...) {}
+        }
+        if (m_hasInput && m_context.host)
+        {
+            try { (void)m_context.host->DetachInput(featureId); }
+            catch (...) {}
+        }
+        m_observer = 0;
+        m_hasInput = false;
+        m_signal.reset();
+        m_context = {};
+        m_ownerThread = {};
+        m_state = {};
+        m_isClickActive = false;
+        m_clickReleaseKind = InteractionEventKind::None;
+        m_operation = {};
+        m_displayOperation = {};
+    }
     bool AttachHost(const HostFeatureContext &context)
     {
         if (m_state.isAttached || !context.data || !context.host ||
             !ThicknessAlgorithm::GetConfigValid(m_config))
             return false;
-        DataObserverId observer = 0;
-        bool inputAttempted = false;
         try
         {
             if (!ThicknessData::SetType(*context.data))
                 return false;
+            m_context = context;
             auto signal = std::make_shared<Signal>();
             signal->owner = this;
             const std::weak_ptr<Signal> weak = signal;
             const std::weak_ptr<FeatureHostControl> host = context.host;
-            observer = context.data->AttachDataChange(
+            m_observer = context.data->AttachDataChange(
                 [weak, host](const DataChangeSet &)
                 {
                     if (const auto s = weak.lock())
@@ -432,8 +665,11 @@ class WallThicknessHostFeature::Impl final
                         {
                         }
                 });
-            if (observer == 0)
+            if (m_observer == 0)
+            {
+                RollbackFreshAttach();
                 return false;
+            }
             HostInputBinding input;
             input.featureId = std::string(featureId);
             input.targetViews.viewRoles = {
@@ -458,17 +694,18 @@ class WallThicknessHostFeature::Impl final
             input.getIsCaptureActive=[weak](std::string_view){const auto f=weak.lock();return f&&f->owner&&f->owner->m_isClickActive;};
             const auto targetCallback=input.onTargetInput;
             input.onAction=[targetCallback](std::string_view,const InteractionEvent& e,const std::optional<HostSemanticTarget>& target){return target?targetCallback(e,*target):InteractionResult{};};
-            inputAttempted = true;
+            // Mark the attempt before the call: a host that stores the binding
+            // and then throws must still be unbound by RollbackFreshAttach.
+            m_hasInput = true;
             if (!context.host->AttachInput(std::move(input)))
             {
-                inputAttempted = false;
-                context.data->DetachDataChange(observer);
+                // False means the host did not publish this binding; never
+                // detach by id here because another owner may hold the same id.
+                m_hasInput = false;
+                RollbackFreshAttach();
                 return false;
             }
-            m_context = context;
             m_signal = std::move(signal);
-            m_observer = observer;
-            m_hasInput = true;
             m_ownerThread = std::this_thread::get_id();
             ++m_generation;
             m_state = {};
@@ -478,22 +715,7 @@ class WallThicknessHostFeature::Impl final
         }
         catch (...)
         {
-            try
-            {
-                if (inputAttempted)
-                    context.host->DetachInput(featureId);
-            }
-            catch (...)
-            {
-            }
-            try
-            {
-                if (observer)
-                    context.data->DetachDataChange(observer);
-            }
-            catch (...)
-            {
-            }
+            RollbackFreshAttach();
             return false;
         }
     }
@@ -507,14 +729,11 @@ class WallThicknessHostFeature::Impl final
         if (m_task)
         {
             m_task->work.cancelled->store(true);
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(m_config.stopTimeoutMilliseconds);
-            while (!m_task->isDone.load(std::memory_order_acquire) &&
-                   std::chrono::steady_clock::now() < deadline)
-                std::this_thread::yield();
-            if (!m_task->isDone.load(std::memory_order_acquire))
-                return false;
+            if (!m_task->GetWorkerExited()) return false;
+            if (m_task->worker.joinable()) m_task->worker.join();
+            m_task->readers.clear();
         }
+        if (m_pendingDisplay) m_pendingDisplay->readers.clear();
         RemoveDisplay();
         m_active.reset();
         // 先释放自身的几何/采样缓存；外部快照仍由 scope 的 Reader/probe 门禁保护。
@@ -527,8 +746,7 @@ class WallThicknessHostFeature::Impl final
             return false;
         m_observer = 0;
         auto task = std::move(m_task);
-        if (task && task->worker.joinable())
-            task->worker.join();
+        auto pendingDisplay = std::move(m_pendingDisplay);
         auto completing = std::move(m_completing);
         DataRevisionRef publishedDuringDetach;
         if (completing && GetDataRevisionRefValid(completing->result) &&
@@ -554,6 +772,9 @@ class WallThicknessHostFeature::Impl final
                                               false,
                                               false,
                                               "Feature detached."});
+        if (pendingDisplay)
+            SendCompletion(pendingDisplay->completion, {pendingDisplay->requestId, ThicknessStatus::Cancelled,
+                pendingDisplay->displayWork->terminal.result, false, false, "Feature detached."});
         if (completing)
             SendCompletion(completing, {completing->requestId, ThicknessStatus::Cancelled,
                                         publishedDuringDetach, false, false,
@@ -584,7 +805,7 @@ class WallThicknessHostFeature::Impl final
             (evaluationParams && !ThicknessAlgorithm::GetEvaluationValid(*evaluationParams)) ||
             (display && !GetDisplayValid(*display)))
             return {};
-        if ((m_task || m_completing) && !cancel && !displayRequest && !sample)
+        if ((m_task || m_pendingDisplay || m_completing) && !cancel && !displayRequest && !sample)
             return {ThicknessAdmissionStatus::Busy, 0};
         try
         {
@@ -638,6 +859,14 @@ class WallThicknessHostFeature::Impl final
                                 : ThicknessAlgorithm::BuildField(raw->work);
                         if (previous)
                             raw->candidate.field = previous->GetRecord().field;
+                        try
+                            {
+                                PrecomputeDisplay(*raw);
+                            }
+                            catch (...)
+                            {
+                                // Display preparation is optional; publication owns the measurement status.
+                            }
                         raw->isDone.store(true, std::memory_order_release);
                         if (const auto h = host.lock())
                             try
@@ -662,15 +891,30 @@ class WallThicknessHostFeature::Impl final
             std::optional<DataRevisionRef> controlRef;
             if (cancel)
             {
-                if (!m_task ||
-                    (cancel->targetRequestId && cancel->targetRequestId != m_task->requestId))
-                    return {};
-                m_task->work.cancelled->store(true);
+                auto* target = m_task.get();
+                if (target && cancel->targetRequestId && cancel->targetRequestId != target->requestId)
+                    target = nullptr;
+                if (!target && m_pendingDisplay &&
+                    (!cancel->targetRequestId || cancel->targetRequestId == m_pendingDisplay->requestId))
+                    target = m_pendingDisplay.get();
+                if (!target) return {};
+                target->work.cancelled->store(true);
                 succeeded = true;
             }
             else if (displayRequest) {
                 if(!GetDataRevisionRefValid(displayRequest->result) || displayRequest->result!=m_state.result)return {};
-                succeeded=SetDisplay(displayRequest->display);
+                if (NeedsDisplayWork(displayRequest->display)) {
+                    auto completion = std::make_shared<Completion>();
+                    completion->requestId = id;
+                    completion->result = m_state.result;
+                    completion->callback = std::move(callback);
+                    if (!QueueDisplay(displayRequest->display,
+                        {id, ThicknessStatus::Succeeded, m_state.result, true, false, {}}, completion, true))
+                        return {};
+                    return {ThicknessAdmissionStatus::Accepted, id};
+                }
+                succeeded = SetDisplay(displayRequest->display);
+                if (succeeded) CancelSupersededDisplay();
             }
             else if (sample)
                 succeeded = SelectSample(sample->resultRevision, sample->sampleIndex);
@@ -733,14 +977,26 @@ class WallThicknessHostFeature::Impl final
                     {
                         m_active = result;
                         m_state.result = activation->resultRevision;
+                        if (GetDataRevisionRefValid(m_state.displayResult) && m_state.displayResult != m_state.result)
+                            RemoveDisplay();
                         m_state.isCurrent = true;
                         m_state.selectedSample.reset();
                         m_displayOperation = BuildOperation(id, result->GetRecord().archive);
-                        m_displayOperation.status = FeatureRunStatus::Succeeded;
+                        m_displayOperation.status = HostInternal::FeatureRunStatus::Succeeded;
                         m_displayOperation.outputs = {activation->resultRevision};
                         m_displayOperation.progress = 1;
                         m_state.isDisplayReady=false;m_state.appliedDisplay.reset();m_state.displayRange.reset();
-                        if (!SetDisplay(activation->display.value_or(GetSavedDisplay(activation->resultRevision)))) {
+                        const auto requested = activation->display.value_or(GetSavedDisplay(activation->resultRevision));
+                        if (NeedsDisplayWork(requested)) {
+                            auto completion = std::make_shared<Completion>();
+                            completion->requestId = id;
+                            completion->result = activation->resultRevision;
+                            completion->callback = callback;
+                            if (QueueDisplay(requested, {id, ThicknessStatus::Succeeded, activation->resultRevision,
+                                true, false, {}}, completion, true))
+                                return {ThicknessAdmissionStatus::Accepted, id};
+                        }
+                        if (!SetDisplay(requested)) {
                             RemoveDisplay();controlStatus=ThicknessStatus::DisplayFailed;
                         }
                     }
@@ -785,11 +1041,20 @@ class WallThicknessHostFeature::Impl final
                 m_task->work.cancelled->store(true);
             }
         }
+        StartPendingDisplay();
         if (!m_task || !m_task->isDone.load(std::memory_order_acquire))
             return true;
+        if (!m_task->GetWorkerExited()) {
+            (void)m_context.host->SendWorkAvailable();
+            return true;
+        }
         auto task = std::move(m_task);
-        if (task->worker.joinable())
-            task->worker.join();
+        if (task->worker.joinable()) task->worker.join();
+        if (task->displayWork) {
+            FinishDisplay(*task);
+            if (m_pendingDisplay && GetOwner()) (void)m_context.host->SendWorkAvailable();
+            return true;
+        }
         m_completing = task->completion;
         const auto completion = task->completion;
         const auto generation = m_generation;
@@ -801,6 +1066,7 @@ class WallThicknessHostFeature::Impl final
                                false,
                                std::move(task->candidate.message)};
         DataRevisionRef pendingRef;
+        bool isDisplayQueued = false;
         try
         {
             auto status = task->candidate.status;
@@ -862,9 +1128,11 @@ class WallThicknessHostFeature::Impl final
                     {
                         m_active = published;
                         m_state.result = ref;
+                        if (GetDataRevisionRefValid(m_state.displayResult) && m_state.displayResult != m_state.result)
+                            RemoveDisplay();
                         m_state.isCurrent = true;
                         m_state.selectedSample.reset();
-                        m_operation.status = FeatureRunStatus::Succeeded;
+                        m_operation.status = HostInternal::FeatureRunStatus::Succeeded;
                         m_operation.outputs = {ref};
                         m_operation.progress = 1;
                         ++m_operation.stateRevision;
@@ -872,9 +1140,15 @@ class WallThicknessHostFeature::Impl final
                         try
                         {
                             m_state.isDisplayReady=false;m_state.appliedDisplay.reset();m_state.displayRange.reset();
-                            const bool applied=SetDisplay(task->display.value_or(ThicknessDisplay{}));
-                            result.isDisplayReady=applied && m_state.isDisplayReady && m_state.displayResult==ref;
-                            if(!applied)result.message="Result is ready; display is not ready.";
+                            const auto requested = task->display.value_or(ThicknessDisplay{});
+                            const auto* prepared = task->precomputedDisplay ? &*task->precomputedDisplay : nullptr;
+                            if (NeedsDisplayWork(requested, prepared))
+                                isDisplayQueued = QueueDisplay(requested, result, completion, false);
+                            if (!isDisplayQueued) {
+                                const bool applied = SetDisplay(requested, prepared);
+                                result.isDisplayReady=applied && m_state.isDisplayReady && m_state.displayResult==ref;
+                                if(!applied)result.message="Result is ready; display is not ready.";
+                            }
                         }
                         catch (...)
                         {
@@ -901,10 +1175,10 @@ class WallThicknessHostFeature::Impl final
                 m_state.status = result.status;
                 m_operation.status = (result.status == ThicknessStatus::Succeeded ||
                                       result.status == ThicknessStatus::NoValidSamples)
-                                         ? FeatureRunStatus::Succeeded
+                                         ? HostInternal::FeatureRunStatus::Succeeded
                                      : result.status == ThicknessStatus::Cancelled
-                                         ? FeatureRunStatus::Cancelled
-                                         : FeatureRunStatus::Failed;
+                                         ? HostInternal::FeatureRunStatus::Cancelled
+                                         : HostInternal::FeatureRunStatus::Failed;
                 ++m_operation.stateRevision;
             }
         }
@@ -934,7 +1208,8 @@ class WallThicknessHostFeature::Impl final
             if (m_completing == completion)
                 m_completing.reset();
         }
-        SendCompletion(completion, result);
+        if (!isDisplayQueued) SendCompletion(completion, result);
+        if (m_pendingDisplay && GetOwner()) (void)m_context.host->SendWorkAvailable();
         return true;
     }
     ThicknessState GetState() const
@@ -973,11 +1248,24 @@ class WallThicknessHostFeature::Impl final
                                      return {};
                                  }()};
     }
-    std::vector<FeatureOperationState> GetOperations() const
+    std::optional<ThicknessArchive> GetArchive(const DataRevisionRef& ref) const
     {
-        return m_operation.operation.requestId ? std::vector<FeatureOperationState>{m_operation}
-                                               : std::vector<FeatureOperationState>{};
+        if (!GetOwner()) return {};
+        const auto payload = ThicknessData::GetResult(m_context.data->GetDataGraph(), ref);
+        return payload ? std::optional<ThicknessArchive>(payload->GetRecord().archive) : std::nullopt;
     }
+    std::vector<HostInternal::FeatureOperationState> GetOperations() const
+    {
+        return m_operation.operation.requestId
+            ? std::vector<HostInternal::FeatureOperationState>{m_operation}
+            : std::vector<HostInternal::FeatureOperationState>{};
+    }
+    std::vector<HostInternal::FeatureOperationState> GetOperationStates() const override
+    {
+        return GetOperations();
+    }
+    const HostFeature* m_registeredFeature = nullptr;
+    std::uint64_t m_attachmentId = 0;
     std::optional<double> GetThicknessValue(const DataRevisionRef &ref, const ThicknessPoint &point) const
     {
         if (!GetOwner()) return {};
@@ -1014,18 +1302,75 @@ FeatureDataContract WallThicknessHostFeature::GetDataContract() const
              {"evaluation-roi", DataFacets::roiGeometry, false}},
             {{"result", ThicknessData::resultType, {ThicknessData::resultFacet}}}};
 }
-std::vector<FeatureOperationState> WallThicknessHostFeature::GetOperationStates() const
-{
-    return m_impl->GetOperations();
-}
 bool WallThicknessHostFeature::AttachHost(const HostFeatureContext &context)
 {
-    return m_impl->AttachHost(context);
+    [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
+    if (!m_impl) return false;
+    const auto attachmentId = context.host ? context.host->GetAttachmentId() : 0;
+    // B5 attach transaction: zero id is rejected before any attach-side effect.
+    if (attachmentId == 0) {
+        std::cerr << "[WallThickness] Attach rejected: attachment id is 0.\n";
+        return false;
+    }
+    // An active mount owns the provider/input/business state. Only the same
+    // attachment may follow the reentry contract; a different ID is rejected
+    // before reserving B or rolling back A.
+    if (m_impl->GetIsAttached()
+        || (m_impl->m_registeredFeature == this && m_impl->m_attachmentId != 0)) {
+        if (m_impl->m_registeredFeature == this
+            && m_impl->m_attachmentId == attachmentId) {
+            return m_impl->AttachHost(context);
+        }
+        return false;
+    }
+    // Exception-safe reservation: unwinding before commit revokes the provider.
+    struct Reservation final {
+        const HostFeature* feature;
+        const std::uint64_t id;
+        bool hasProvider = false;
+        bool committed = false;
+        ~Reservation()
+        {
+            if (committed || !hasProvider) return;
+            FeatureInternal::UnregisterOperationStateProvider(feature, id);
+        }
+    } reservation{this, attachmentId};
+    if (!FeatureInternal::RegisterOperationStateProvider(this, attachmentId, m_impl.get())) {
+        std::cerr << "[WallThickness] Attach rejected: operation-state provider registration failed.\n";
+        return false;
+    }
+    reservation.hasProvider = true;
+    bool isAttached = false;
+    try {
+        isAttached = m_impl->AttachHost(context);
+    }
+    catch (...) {
+        std::cerr << "[WallThickness] Attach rejected: exception during fresh attach; rolled back.\n";
+        isAttached = false;
+    }
+    if (!isAttached) {
+        m_impl->RollbackFreshAttach();
+        return false;
+    }
+    m_impl->m_registeredFeature = this;
+    m_impl->m_attachmentId = attachmentId;
+    reservation.committed = true;
+    return true;
 }
 bool WallThicknessHostFeature::DetachHost()
 {
     auto keep = weak_from_this().lock();
-    return m_impl->DetachHost();
+    if (!m_impl) return true;
+    const bool result = m_impl->DetachHost();
+    if (result) {
+        if (m_impl->m_registeredFeature && m_impl->m_attachmentId != 0) {
+            FeatureInternal::UnregisterOperationStateProvider(
+                m_impl->m_registeredFeature, m_impl->m_attachmentId);
+        }
+        m_impl->m_registeredFeature = nullptr;
+        m_impl->m_attachmentId = 0;
+    }
+    return result;
 }
 bool WallThicknessHostFeature::OnHostTick()
 {
@@ -1055,6 +1400,5 @@ WallThicknessHostFeature::GetResult(const DataRevisionRef &ref) const
 std::optional<ThicknessArchive>
 WallThicknessHostFeature::GetArchive(const DataRevisionRef &ref) const
 {
-    const auto result = GetResult(ref);
-    return result ? std::optional<ThicknessArchive>(result->archive) : std::nullopt;
+    return m_impl->GetArchive(ref);
 }

@@ -27,18 +27,19 @@ struct IsoSurfaceKey final {
     double isoValue = 0.0;
 };
 
-// 可选CPU上传缓存独立于不可变几何；取走后的只读缓冲保持产品owner，
-// 最后上传读者先释放内存，再同步归还预算。其余读者沿VTK原路径绘制。
+// 可选CPU上传缓存独立于不可变几何；索引缓冲由产品缓存常驻持有，
+// 每次上传首帧取得同一只读共享视图，产品及缓存释放时才归还预算。
+// 不支持的表示、上下文变化或上传失败仍沿VTK原路径绘制。
 class IsoSurfaceIndexCache final {
 public:
-    IsoSurfaceIndexCache(std::vector<unsigned int> indices,
-        std::weak_ptr<const void> owner, std::function<void()> onReleased);
+    explicit IsoSurfaceIndexCache(std::vector<unsigned int> indices);
     ~IsoSurfaceIndexCache();
+    // 返回常驻索引的共享只读视图；缓存继续持有同一缓冲，可重复取得。
+    // 窄契约：调用方在使用该视图期间必须同时持有其所属产品（由产品owner
+    // 保证几何与租约生命周期）；缓存不单独追踪直接取用者的生命周期。
     std::shared_ptr<const std::vector<unsigned int>> TakeIndices();
     bool GetHasIndices() const;
     std::uint64_t GetExpectedBytes() const noexcept;
-    // 仅owner提交后台重装配的独立缓冲；该缓冲由自己的任务租约计费。
-    void SetPreparedIndices(std::shared_ptr<const std::vector<unsigned int>> indices);
     std::uint64_t GetBytes() const noexcept;
 private:
     class Impl;
@@ -76,7 +77,6 @@ struct IsoSurfaceBuildRequest final {
 struct IsoSurfaceBuildResult final {
     RenderProductFailure failureReason = RenderProductFailure::None;
     std::shared_ptr<const IsoSurfaceProduct> product;
-    std::shared_ptr<const std::vector<unsigned int>> preparedIndices;
     std::string message;
 };
 
@@ -85,12 +85,6 @@ public:
     // 首段只准入图像/计数工作区；worker 计数后、提取网格前追加网格预留。
     static std::optional<std::uint64_t> GetEstimatedBytes(
         const IsoSurfaceBuildRequest& request);
-    static std::optional<std::uint64_t> GetIndexEstimatedBytes(
-        const std::shared_ptr<const IsoSurfaceProduct>& product);
-    // 复用不可变几何，只在worker私有壳上装配；失败只丢可选索引。
-    std::shared_ptr<const std::vector<unsigned int>> BuildIndexCandidate(
-        const std::shared_ptr<const IsoSurfaceProduct>& product,
-        const RenderTaskToken& stopToken) const;
     IsoSurfaceBuildResult BuildProduct(
         const IsoSurfaceBuildRequest& request,
         const RenderTaskToken& stopToken) const;

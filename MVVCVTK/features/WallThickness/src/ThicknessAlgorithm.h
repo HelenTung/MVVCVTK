@@ -49,6 +49,7 @@ Candidate BuildEvaluation(const Field &field, const ThicknessEvaluation &evaluat
                           const ThicknessParams &params, const ThicknessConfig &config,
                           const std::shared_ptr<std::atomic<bool>> &cancelled,
                           std::chrono::steady_clock::time_point deadline) noexcept;
+std::array<ThicknessPoint, 3> GetSampleCorners(const SurfaceMeshPayload& mesh, const ThicknessSample& sample);
 ThicknessPoint GetSampleCorner(const SurfaceMeshPayload &mesh, const ThicknessSample &sample,
                                std::size_t corner);
 } // namespace ThicknessAlgorithm

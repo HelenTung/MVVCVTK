@@ -1,6 +1,8 @@
 #include "Data/DataGraphStore.h"
 
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/DataTransactionResources.h"
 #include "Geometry/RoiEvaluator.h"
 
 #include <algorithm>
@@ -18,16 +20,106 @@
 
 namespace {
 
+std::vector<DataTypeDescriptor> GetBuiltInDataTypes()
+{
+    return {
+        DataTypeDescriptor{
+            DataTypes::imageGrid3D,
+            { DataFacets::scalarGrid3D },
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* image =
+                    dynamic_cast<const ImageGrid3DPayload*>(&payload);
+                if (!image || !image->GetValid()) {
+                    message = "ImageGrid3D payload is invalid.";
+                    return false;
+                }
+                return true;
+            } },
+        DataTypeDescriptor{
+            DataTypes::labelMap3D,
+            { DataFacets::labelMap3D },
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* labels =
+                    dynamic_cast<const LabelMap3DPayload*>(&payload);
+                if (!labels || !labels->GetValid()) {
+                    message = "LabelMap3D payload is invalid.";
+                    return false;
+                }
+                return true;
+            } },
+        DataTypeDescriptor{
+            DataTypes::surfaceMesh,
+            { DataFacets::surfaceMesh },
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* mesh =
+                    dynamic_cast<const SurfaceMeshPayload*>(&payload);
+                if (!mesh || !mesh->GetValid()) {
+                    message = "SurfaceMesh payload is invalid.";
+                    return false;
+                }
+                return true;
+            } },
+        GetRecordTableDescriptor(DataTypes::recordTable),
+        DataTypeDescriptor{
+            DataTypes::roiGeometry,
+            { DataFacets::roiGeometry },
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* roi =
+                    dynamic_cast<const RoiGeometryPayload*>(&payload);
+                if (!roi || !roi->GetValid()) {
+                    message = "RoiGeometry payload is invalid.";
+                    return false;
+                }
+                return true;
+            } },
+        DataTypeDescriptor{
+            DataTypes::roiCatalog, {},
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* catalog = dynamic_cast<const RoiCatalogPayload*>(&payload);
+                if (!catalog || !catalog->GetValid()) {
+                    message = "RoiCatalog payload is invalid.";
+                    return false;
+                }
+                return true;
+            } },
+        DataTypeDescriptor{
+            DataTypes::transform3D,
+            { DataFacets::transform3D },
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* transform =
+                    dynamic_cast<const Transform3DPayload*>(&payload);
+                if (!transform || !transform->GetValid()) {
+                    message = "Transform3D payload is invalid.";
+                    return false;
+                }
+                return true;
+            } },
+        GetDataCollectionDescriptor(DataTypes::dataCollection),
+        DataTypeDescriptor{
+            DataTypes::binaryMask3D,
+            { DataFacets::binaryMask3D },
+            [](const IDataPayload& payload, std::string& message) {
+                const auto* mask =
+                    dynamic_cast<const BinaryMask3DPayload*>(&payload);
+                if (!mask || !mask->GetValid()) {
+                    message = "BinaryMask3D payload is invalid.";
+                    return false;
+                }
+                return true;
+            } }
+    };
+}
+
 using ResultKey = std::set<std::tuple<std::string, std::string, DataTypeId>>;
 
-class DataLifetimeScope final : public DataLifetimeAccess {
+class DataLifetimeScope final : public DataInternal::DataLifetimeAccess {
 public:
-    struct ResourceUse final : DataResourceLease {};
+    struct ResourceUse final : DataInternal::DataResourceLease {};
     struct Probe final {
         DataRevisionRef revision;
         std::string owner;
         std::weak_ptr<const void> resource;
-        DataResourceKind kind = DataResourceKind::Reader;
+        DataInternal::DataResourceKind kind = DataInternal::DataResourceKind::Reader;
     };
 
     bool GetIsPublished() const override
@@ -36,12 +128,12 @@ public:
         return status == DataLifetimeStatus::Published;
     }
 
-    std::shared_ptr<const DataResourceLease> StartResourceUse(
-        const DataRevisionRef& revision, std::string owner, DataResourceKind kind) override
+    std::shared_ptr<const DataInternal::DataResourceLease> StartResourceUse(
+        const DataRevisionRef& revision, std::string owner, DataInternal::DataResourceKind kind) override
     {
         const std::lock_guard<std::mutex> lock(mutex);
         if (status != DataLifetimeStatus::Published || owner.empty()
-            || (kind != DataResourceKind::Reader && kind != DataResourceKind::RenderObject)
+            || (kind != DataInternal::DataResourceKind::Reader && kind != DataInternal::DataResourceKind::RenderObject)
             || std::find(revisions.begin(), revisions.end(), revision)
                 == revisions.end()) return {};
         auto lease = std::make_shared<const ResourceUse>();
@@ -58,9 +150,9 @@ public:
     }
 
     // 调用方必须持 mutex；实际 allocation 的探针不持有载荷。
-    DataLifetimeState GetState() const
+    DataInternal::DataLifetimeState GetState() const
     {
-        DataLifetimeState result{ id, status, revisions, {} };
+        DataInternal::DataLifetimeState result{ id, status, revisions, {} };
         for (const auto& use : uses) {
             if (!use.resource.expired()) result.blockers.push_back({use.revision, use.owner});
         }
@@ -253,7 +345,7 @@ public:
             const auto& scope = entry.second;
             if (scope->status != DataLifetimeStatus::Published || retiring.count(entry.first)) continue;
             const bool hasReader = std::any_of(scope->uses.begin(), scope->uses.end(), [](const auto& use) {
-                return use.kind == DataResourceKind::Reader && !use.resource.expired();
+                return use.kind == DataInternal::DataResourceKind::Reader && !use.resource.expired();
             });
             if (scope->resultKey.empty() || created.count(entry.first) || hasReader)
                 pending.insert(pending.end(), scope->revisions.begin(), scope->revisions.end());
@@ -538,7 +630,7 @@ std::unique_ptr<DataChangeBatch> DataGraphStore::StartDataChanges()
     return batch;
 }
 
-DataLifetimeState DataGraphStore::GetDataLifetime(const DataEntityId& scopeId) const
+DataInternal::DataLifetimeState DataGraphStore::GetLifetimeState(const DataEntityId& scopeId) const
 {
     std::shared_ptr<DataLifetimeScope> scope;
     {
@@ -551,9 +643,10 @@ DataLifetimeState DataGraphStore::GetDataLifetime(const DataEntityId& scopeId) c
     return scope->GetState();
 }
 
-DataLifetimeState DataGraphStore::SetDataRelease(const DataEntityId& scopeId)
+DataInternal::DataLifetimeState DataGraphStore::CompleteRelease(const DataEntityId& scopeId)
 {
-    DataLifetimeState result;
+    DataInternal::DataLifetimeState result;
+    std::vector<DataRevisionRef> releasedRevisions;
     {
         const std::lock_guard<std::mutex> stateLock(m_impl->m_stateMutex);
         const auto found = m_impl->m_state->lifetimes.find(scopeId);
@@ -568,11 +661,82 @@ DataLifetimeState DataGraphStore::SetDataRelease(const DataEntityId& scopeId)
         const std::lock_guard<std::mutex> changeLock(m_impl->m_changeMutex);
         m_impl->m_changes.push_back({ std::move(change), true });
         scope->status = result.status = DataLifetimeStatus::Released;
+        releasedRevisions = scope->revisions;
         scope->probes.clear();
         scope->uses.clear();
     }
+    // 观察者回调必须在全部 Store 锁释放后执行，避免与缓存/注册表形成锁序反转。
+    for (const auto& revision : releasedRevisions)
+        DataInternal::RevisionLifetime::Erase(revision);
     m_impl->DrainChanges();
     return result;
+}
+
+std::weak_ptr<DataInternal::DataLifetimeAccess> DataGraphStore::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
+    const auto found = m_impl->m_state->lifetimes.find(scopeId);
+    return found == m_impl->m_state->lifetimes.end()
+        ? std::weak_ptr<DataInternal::DataLifetimeAccess>{}
+        : std::weak_ptr<DataInternal::DataLifetimeAccess>{found->second};
+}
+
+DataReleaseResult DataGraphStore::ReleaseData(const DataEntityId& scopeId)
+{
+    DataReleaseResult result;
+    try {
+        DataInternal::DataLifetimeState state;
+        {
+            const std::lock_guard<std::mutex> lock(m_impl->m_stateMutex);
+            const auto found = m_impl->m_state->lifetimes.find(scopeId);
+            if (found == m_impl->m_state->lifetimes.end()) {
+                result.outcome = DataReleaseOutcome::NotFound;
+                result.message = "Data lifetime scope does not exist.";
+                return result;
+            }
+        }
+        state = GetLifetimeState(scopeId);
+        if (state.status == DataLifetimeStatus::Released) {
+            result.outcome = DataReleaseOutcome::Released;
+            return result;
+        }
+        if (state.status == DataLifetimeStatus::Unknown) {
+            result.outcome = DataReleaseOutcome::NotFound;
+            result.message = "Data lifetime scope was not resolved.";
+            return result;
+        }
+        // Published scopes need the normal retirement transaction before the
+        // release transition; the store accepts release only from Releasing.
+        if (state.status == DataLifetimeStatus::Published) {
+            DataTransaction retirement;
+            retirement.retireScopes.push_back(
+                DataLifetimeRetirement{ scopeId, DataLifetimeStatus::Published, state.ownedRevisions });
+            const auto committed = SetDataCommit(std::move(retirement));
+            if (committed.status != DataCommitStatus::Succeeded) {
+                result.outcome = DataReleaseOutcome::Rejected;
+                result.message = "Data scope retirement was rejected.";
+                return result;
+            }
+            state = GetLifetimeState(scopeId);
+        }
+        if (state.status == DataLifetimeStatus::Releasing && !state.blockers.empty()) {
+            result.outcome = DataReleaseOutcome::StillInUse;
+            result.message = "Data scope still has live blockers.";
+            return result;
+        }
+        const auto released = CompleteRelease(scopeId);
+        result.outcome = released.status == DataLifetimeStatus::Released
+            ? DataReleaseOutcome::Released : DataReleaseOutcome::StillInUse;
+        if (result.outcome != DataReleaseOutcome::Released)
+            result.message = "Data scope was not released.";
+        return result;
+    }
+    catch (...) {
+        result.outcome = DataReleaseOutcome::Rejected;
+        result.message = "Data release failed.";
+        return result;
+    }
 }
 
 DataGraphSnapshot DataGraphStore::GetDataGraph() const
@@ -663,7 +827,8 @@ bool DataGraphStore::SetDataType(DataTypeDescriptor descriptor)
 
 DataCommitResult DataGraphStore::SetDataCommit(
     DataTransaction transaction, void* receiptContext,
-    void (*receiveCommitted)(void*, const DataCommitResult&) noexcept)
+    void (*receiveCommitted)(void*, const DataCommitResult&) noexcept,
+    const std::map<DataEntityId, DataInternal::TransactionResources>* preparedResources)
 {
     if (transaction.outputs.empty() && transaction.bindings.empty()
         && transaction.retireScopes.empty()) {
@@ -681,7 +846,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
         std::optional<DataProvenance> provenance;
         std::optional<DataEntityId> lifetimeScope;
         std::vector<std::shared_ptr<const void>> resources;
-        std::vector<DataPreparedResource> preparedResources;
+        DataInternal::TransactionResources preparedResources;
         DataLifetimePolicy lifetimePolicy = DataLifetimePolicy::OwnerRetirement;
     };
 
@@ -733,10 +898,17 @@ DataCommitResult DataGraphStore::SetDataCommit(
             if (output.lifetimeScope && !GetDataEntityIdValid(*output.lifetimeScope)) {
                 return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid lifetime scope.");
             }
-            for (const auto& resource : output.preparedResources) {
-                if (!resource.lease || resource.owner.empty()
-                    || (resource.kind != DataResourceKind::Reader && resource.kind != DataResourceKind::RenderObject))
-                    return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid prepared resource.");
+            DataInternal::TransactionResources prepared;
+            if (preparedResources) {
+                const auto found = preparedResources->find(output.entityId);
+                if (found != preparedResources->end()) {
+                    for (const auto& resource : found->second.preparedResources) {
+                        if (!resource.lease || resource.owner.empty()
+                            || (resource.kind != DataInternal::DataResourceKind::Reader && resource.kind != DataInternal::DataResourceKind::RenderObject))
+                            return GetRejected(DataCommitFailure::InvalidTransaction, "Invalid prepared resource.");
+                        prepared.preparedResources.push_back(resource);
+                    }
+                }
             }
             drafts.push_back(FrozenDraft{
                 output.entityId,
@@ -746,7 +918,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
                 std::move(payload),
                 std::move(output.provenance),
                 output.lifetimeScope,
-                std::move(resources), std::move(output.preparedResources), output.lifetimePolicy });
+                std::move(resources), std::move(prepared), output.lifetimePolicy });
         }
     }
     catch (...) {
@@ -1006,7 +1178,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
             }
             retiredRefs.insert(actual.begin(), actual.end());
             for (const auto& use : scope->uses) {
-                if (!use.resource.expired() && (!retirement.isResourceTransition || use.kind == DataResourceKind::Reader)) {
+                if (!use.resource.expired() && (!retirement.isResourceTransition || use.kind == DataInternal::DataResourceKind::Reader)) {
                     result.blockers.push_back({ use.revision, use.owner });
                 }
             }
@@ -1061,9 +1233,11 @@ DataCommitResult DataGraphStore::SetDataCommit(
                 }
                 scope = slot;
             }
-            auto snapshot = std::make_shared<const DataRevision>(DataRevision{
+            auto value = std::make_shared<DataRevision>(
                 ref, draft.type, draft.inputs, draft.payload, draft.provenance,
-                scope ? scope->id : DataEntityId{}, scope, draft.lifetimePolicy });
+                scope ? scope->id : DataEntityId{}, draft.lifetimePolicy);
+            DataInternal::RevisionLifetime::Set(value->self, scope);
+            DataSnapshot snapshot = std::move(value);
             RevisionEntry entry{ snapshot, {}, scope, {} };
             for (const auto& resource : draft.resources) entry.resources.push_back(resource);
             if (scope) {
@@ -1073,7 +1247,7 @@ DataCommitResult DataGraphStore::SetDataCommit(
                 entry.value = snapshot;
                 scope->revisions.push_back(ref);
                 scope->owned.push_back(snapshot);
-                for (const auto& resource : draft.preparedResources)
+                for (const auto& resource : draft.preparedResources.preparedResources)
                     scope->uses.push_back({ref, resource.owner, resource.lease, resource.kind});
                 scope->probes.push_back({ ref, "LegacyOwner:revision", snapshot });
                 scope->probes.push_back({ ref, "LegacyOwner:payload", draft.payload });
@@ -1135,6 +1309,11 @@ DataCommitResult DataGraphStore::SetDataCommit(
             }
         }
         next->SetResultRetirements(result.published, isActivated, retiring, scopeLocks);
+        // 采集必须在本调用之后：自动退休的作用域也会追加进 retiring。
+        std::vector<DataRevisionRef> retiringRevisions;
+        for (const auto& retirement : retiring)
+            retiringRevisions.insert(retiringRevisions.end(),
+                retirement.second->revisions.begin(), retirement.second->revisions.end());
         for (const auto& retirement : retiring) change.retiredScopes.push_back(retirement.first);
         std::vector<std::vector<DataSnapshot>> retiredOwners(retiring.size());
         next->commitId = change.commitId;
@@ -1173,6 +1352,10 @@ DataCommitResult DataGraphStore::SetDataCommit(
         }
         // 最后一个 payload owner 的析构可能重入，必须在全部内部锁外释放。
         retiredOwners.clear();
+        // 退休通知在全部 Store 锁释放后发出；缓存按修订立即释放大对象，
+        // 使后续 ReleaseData 的 Releasing 阻塞检查能观察到已清空的资源。
+        for (const auto& revision : retiringRevisions)
+            DataInternal::RevisionLifetime::NotifyRetiring(revision);
         m_impl->DrainChanges();
         return result;
     }

@@ -2,6 +2,7 @@
 #include "Data/DataGraphStore.h"
 #include "Data/DataManager.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "Data/VtkDataBridge.h"
 #include "BackedVtkArray.h"
 #include "MappedArrayStorage.h"
@@ -152,8 +153,10 @@ bool GetScalarRangeReuseValid()
         a->GetRange(range);
         if (!Check(range[0] == -3 && range[1] == 9, "range after invalidation changed")) return false;
 
-        const auto geometryCopy = payload->CreateGeometrySnapshot(payload->GetGeometry());
-        const auto maskCopy = geometryCopy->CreateMaskSnapshot(std::vector<std::uint8_t>(4, 255));
+        const auto geometryCopy = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(
+            *payload, payload->GetGeometry());
+        const auto maskCopy = DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(
+            *geometryCopy, std::vector<std::uint8_t>(4, 255));
         const auto copied = bridge.GetImageGrid(SetPayload(store, maskCopy));
         if (!Check(copied && GetRangeCachePresent(copied->image->GetPointData()->GetScalars()),
             "geometry or mask snapshot lost verified scalar range")) return false;
@@ -171,12 +174,12 @@ bool GetScalarRangeReuseValid()
             if (!Check(checkUntrusted(std::make_shared<const ImageGrid3DPayload>(payload->GetGeometry(),
                 ImageValueType::Float32, 1, bytes, DataBytes{}, std::array<double,2>{100,200})),
                 "caller-declared range was installed as verified cache")) return false;
-            if (!Check(checkUntrusted(std::make_shared<const ImageGrid3DPayload>(payload->GetGeometry(),
+            if (!Check(checkUntrusted(ImageGrid3DPayload::CreateFromFrozen(payload->GetGeometry(),
                 ImageValueType::Int32, 1, payload->GetValues(), DataBytes{}, std::array<double,2>{100,200})),
                 "range survived scalar type reinterpretation")) return false;
             auto geometry = payload->GetGeometry();
             geometry.dimensions[0] = 2; geometry.extent[1] = 1;
-            if (!Check(checkUntrusted(std::make_shared<const ImageGrid3DPayload>(geometry,
+            if (!Check(checkUntrusted(ImageGrid3DPayload::CreateFromFrozen(geometry,
                 ImageValueType::Float32, 2, payload->GetValues(), DataBytes{}, std::array<double,2>{100,200})),
                 "range survived component layout reinterpretation")) return false;
         }
@@ -432,10 +435,10 @@ bool GetArrayLeaseValid()
         "prepared resource transition could not retire the result")) return false;
     if (!Check(!bridge.GetImageGrid(snapshot), "old DataSnapshot recreated retired VTK resources")) return false;
     snapshot.reset();
-    if (!Check(store.SetDataRelease(scope).status == DataLifetimeStatus::Releasing,
+    if (!Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::StillInUse,
         "resource transition ignored its live VTK array")) return false;
     heldArray = nullptr;
-    return Check(store.SetDataRelease(scope).status == DataLifetimeStatus::Released,
+    return Check(store.ReleaseData(scope).outcome == DataReleaseOutcome::Released,
         "scoped VTK payload did not release");
 }
 
@@ -452,19 +455,22 @@ bool GetBorrowedRenderResourceReleased()
     auto array=vtkSmartPointer<vtkUnsignedIntArray>::New();
     array->SetArray(const_cast<std::uint32_t*>(backing->data()),2,1);
     image->GetPointData()->SetScalars(array);
-    auto resource=VtkPreparedDataView::BuildResourceUse(image,nullptr,backing);
+    auto resource=DataInternal::VtkPreparedDataView::BuildResourceUse(image,nullptr,backing);
     const auto scope=store.CreateDataEntityId(),id=store.CreateDataEntityId();const DataRevisionRef ref{id,1};
     DataTransaction transaction;
-    transaction.outputs.push_back({id,0,DataTypes::labelMap3D,{},payload,{},scope,{resource}});
-    auto committed=store.SetDataCommit(std::move(transaction));
+    transaction.outputs.push_back({id,0,DataTypes::labelMap3D,{},payload,{},scope});
+    std::map<DataEntityId,DataInternal::TransactionResources> preparedResources;
+    preparedResources[id].preparedResources.push_back(resource);
+    auto committed=store.SetDataCommit(std::move(transaction),nullptr,nullptr,&preparedResources);
+    preparedResources.clear();
     if(committed.status!=DataCommitStatus::Succeeded)return false;
     DataTransaction retirement;retirement.retireScopes.push_back({scope,DataLifetimeStatus::Published,{ref},true});
     if(store.SetDataCommit(std::move(retirement)).status!=DataCommitStatus::Succeeded)return false;
     committed={};payload.reset();backing.reset();image=nullptr;resource={};
-    if(!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Releasing
+    if(!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::StillInUse
         &&!probe.expired()&&array->GetValue(1)==42,"borrowed bare array lost its backing allocation or release probe"))return false;
     array=nullptr;
-    return Check(probe.expired()&&store.SetDataRelease(scope).status==DataLifetimeStatus::Released,
+    return Check(probe.expired()&&store.ReleaseData(scope).outcome==DataReleaseOutcome::Released,
         "borrowed array backing remained pinned after its last VTK owner ended");
 }
 
@@ -478,8 +484,9 @@ bool GetPreparedResultReleased()
     const auto source=SetPayload(store,bridge.CreateImagePayload(image));
     const auto root=bridge.GetImageGrid(source);
     const auto rootPayload=std::dynamic_pointer_cast<const ImageGrid3DPayload>(source->payload);
-    auto output=rootPayload->CreateMaskSnapshot(std::vector<std::uint8_t>{255,0});
-    auto prepared=VtkDataBridge::BuildDataView(output,root);
+    auto output=DataInternal::ImageGridPayloadFactory::CreateMaskSnapshot(*rootPayload,
+        std::vector<std::uint8_t>{255,0});
+    auto prepared=DataInternal::VtkPreparedDataView::BuildDataView(output,root);
     if (!Check(prepared && prepared->image
         && prepared->image->image->GetScalarPointer()==root->image->GetScalarPointer()
         && prepared->image->validityMask->GetScalarPointer()!=output->GetValidityMask()->data(),
@@ -489,8 +496,11 @@ bool GetPreparedResultReleased()
     prepared=bridge.SetPreparedDataView(ref,std::move(prepared));
     if(!prepared)return false;
     DataTransaction transaction;
-    transaction.outputs.push_back({id,0,DataTypes::imageGrid3D,{{"root",source->self}},output,{},scope,{prepared->resourceUse}});
-    auto committed=store.SetDataCommit(std::move(transaction));
+    transaction.outputs.push_back({id,0,DataTypes::imageGrid3D,{{"root",source->self}},output,{},scope});
+    std::map<DataEntityId,DataInternal::TransactionResources> preparedResources;
+    preparedResources[id].preparedResources.push_back(prepared->resourceUse);
+    auto committed=store.SetDataCommit(std::move(transaction),nullptr,nullptr,&preparedResources);
+    preparedResources.clear();
     if(!Check(committed.status==DataCommitStatus::Succeeded,"prepared result publication"))return false;
     auto view=bridge.GetImageGrid(committed.published.at(0));
     if(!Check(view&&view->data.get()==committed.published.at(0).get()
@@ -505,9 +515,9 @@ bool GetPreparedResultReleased()
     if(!Check(store.SetDataCommit(std::move(retire)).status==DataCommitStatus::Succeeded,"prepared retirement"))return false;
     if(!Check(!bridge.GetImageGrid(committed.published.at(0)),"retired prepared cache remained readable"))return false;
     view.reset();prepared.reset();output.reset();committed={};
-    if(!Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Releasing,"bare prepared mask did not retain scope"))return false;
+    if(!Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::StillInUse,"bare prepared mask did not retain scope"))return false;
     heldMask=nullptr;
-    return Check(store.SetDataRelease(scope).status==DataLifetimeStatus::Released
+    return Check(store.ReleaseData(scope).outcome==DataReleaseOutcome::Released
         &&static_cast<unsigned char*>(root->image->GetScalarPointer())[1]==8,
         "Root scalar incorrectly retained the prepared result scope");
 }
@@ -559,8 +569,9 @@ bool GetBackedArrayShallowCopyValid()
     std::weak_ptr<DataArrayStorage> owner;
     auto alias=vtkSmartPointer<vtkIntArray>::New();
     {
-        ResultArrayScope scope(0);
-        DataArray<std::int32_t> values{33554433,17,INT32_MAX};
+        ResultArrayStorage scope(0);
+        DataArray<std::int32_t> values(scope.GetStorage());
+        values.assign({33554433,17,INT32_MAX});
         owner=values.get_allocator().storage;
         auto original=vtkSmartPointer<BackedVtkArray<std::int32_t,vtkIntArray>>::New();
         original->SetValues(std::move(values));alias->ShallowCopy(original);
@@ -578,8 +589,9 @@ bool GetBackedCellsValid()
     std::weak_ptr<DataArrayStorage> owner;
     auto cells=vtkSmartPointer<vtkCellArray>::New();
     {
-        ResultArrayScope scope(0);
-        DataArray<std::uint64_t> faces{0,1,2},offsets{0,3};owner=faces.get_allocator().storage;
+        ResultArrayStorage scope(0);
+        DataArray<std::uint64_t> faces(scope.GetStorage()),offsets(scope.GetStorage());
+        faces.assign({0,1,2});offsets.assign({0,3});owner=faces.get_allocator().storage;
         auto vertices=vtkSmartPointer<BackedVtkArray<std::uint64_t,vtkTypeInt64Array>>::New();
         auto ends=vtkSmartPointer<BackedVtkArray<std::uint64_t,vtkTypeInt64Array>>::New();
         vertices->SetValues(std::move(faces));ends->SetValues(std::move(offsets));

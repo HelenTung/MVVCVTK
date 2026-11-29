@@ -4,9 +4,7 @@
 
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <string>
 
 class vtkObject;
 class vtkRenderer;
@@ -43,41 +41,6 @@ enum class RenderBindingUse {
     Candidate
 };
 
-enum class RenderEffectStatus {
-    Idle,
-    Staged,
-    Ready,
-    Failed,
-    Committed
-};
-
-enum class RenderEffectFailure {
-    None,
-    Unsupported,
-    InputMismatch,
-    ContextLost,
-    CompileFailed,
-    TextureFailed,
-    PrecisionNotMet,
-    ResourceLimit
-};
-
-struct RenderEffectState final {
-    RenderEffectStatus status = RenderEffectStatus::Idle;
-    RenderEffectFailure failureReason = RenderEffectFailure::None;
-    std::uint64_t stagedRevision = 0;
-    std::uint64_t activeRevision = 0;
-    std::string message;
-    std::uint64_t renderedRevision = 0;
-    bool isRenderPending = false;
-};
-
-struct RenderFrameOutcome final {
-    std::uint64_t frameId = 0;
-    bool isSucceeded = false;
-    bool isPresented = false;
-};
-
 struct RenderEffectTarget final {
     RenderTargetKind targetKind = RenderTargetKind::Unknown;
     vtkObject* mapper = nullptr;
@@ -89,9 +52,6 @@ struct RenderEffectTarget final {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 0.0, 1.0
     };
-    // Accepted completions run once after the real window frame and GPU fence.
-    // Candidate/back-buffer validation reports isPresented=false.
-    std::function<bool(std::function<void(RenderFrameOutcome)>)> queueFrameCompletion;
 };
 
 // 一个 binding 只服务一个 mapper/context。context 或 window 替换时，
@@ -102,7 +62,6 @@ public:
 
     virtual RenderInputStamp GetInputStamp() const = 0;
     virtual RenderBindingUse GetBindingUse() const = 0;
-    virtual RenderEffectState GetEffectState() const = 0;
     virtual bool SetBindingUse(RenderBindingUse bindingUse) = 0;
     virtual bool SetEffectCommit(std::uint64_t revision) = 0;
     virtual bool ClearEffectStage(std::uint64_t revision) = 0;
@@ -119,22 +78,8 @@ public:
 class RenderEffect {
 public:
     virtual ~RenderEffect() = default;
-    // Business picks follow the last presented predicate for this input.
-    // A temporarily unproven/mixed preview may reject a pick until rendered.
-    virtual bool GetPointVisible(RenderInputStamp,const std::array<double,3>&) const { return true; }
 
     virtual std::shared_ptr<RenderEffectBinding> BuildEffectBinding(
         const RenderEffectTarget& target,
         RenderBindingUse bindingUse) = 0;
-};
-
-// Conditional replacement carried by one data transaction. Null replacement
-// removes the effect; null expected requires a view with no current effect.
-struct RenderEffectChange final {
-    std::shared_ptr<RenderEffect> expected;
-    std::shared_ptr<RenderEffect> replacement;
-    bool operator==(const RenderEffectChange& other) const noexcept {
-        return expected==other.expected&&replacement==other.replacement;
-    }
-    bool operator!=(const RenderEffectChange& other) const noexcept {return !(*this==other);}
 };

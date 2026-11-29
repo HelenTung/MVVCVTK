@@ -8,6 +8,7 @@
 #include "GapAnalysisTypes.h"
 #include "Host/TrustedDataPort.h"
 #include "Host/Types/HostViewTypes.h"
+#include "Host/Internal/FeatureOperationState.h"
 
 #include <functional>
 #include <memory>
@@ -29,11 +30,11 @@ struct GapViewRequest final {
     VtkImageGridSnapshot graphInput;
     // 低层直接调用使用的可变输入；StartView 同步 DeepCopy image/mask 后才接纳 worker。
     vtkSmartPointer<vtkImageData> inputImage;
-    // 非零表示有效体素；DefX 暂无对应入口，worker 会在私有 float 副本中以有效体素最小值填充无效域。
+    // 非零表示有效体素；内核不接收掩膜，worker 会在私有 float 副本中以有效体素最小值填充无效域。
     vtkSmartPointer<vtkImageData> validityMask;
     std::map<OverlayService*,std::string> viewIds;
-    GapSurfaceConfig surface; // DefX 材料均值与等值面阈值配置快照。
-    GapVoidParams voidParams; // DefX 过滤开关与最小体积参数快照。
+    GapSurfaceConfig surface;
+    GapVoidParams voidParams;
     RoiReadSnapshot evaluationRoi, detectionRoi;
     GapRoiPolicy roiPolicy = GapRoiPolicy::WholeIfIntersects;
     bool isEvaluationOnly = false;
@@ -74,7 +75,7 @@ public:
     void SendCallback();
 
     GapAnalysisState GetAnalysisState() const;
-    FeatureOperationState GetExecutionState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
     bool GetDisplayOn() const;
     std::vector<VoidRegion> GetVoidRegions() const;
     GapStatistics GetStatistics() const;
@@ -97,7 +98,8 @@ public:
     std::optional<std::array<double,2>> GetDisplayRange() const;
     // 清除显示会话与已挂载 overlay；若 worker 正在执行，仅发布停止请求。
     bool ExitView();
-    void ClearView();
+    bool ClearView();
+    bool GetWorkerExited();
     bool GetViewOn() const;
     bool GetDisplayTickNeeded() const;
     std::shared_ptr<FeatureInternal::ReadTaskQueue> GetReadQueue() const;

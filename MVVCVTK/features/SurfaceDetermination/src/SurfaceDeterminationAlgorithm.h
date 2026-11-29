@@ -25,6 +25,9 @@ struct SurfacePreparedGeometry;
 struct SurfaceAlgorithmInputs final
 {
     RoiReadSnapshot roi;
+    // RoiMeanIso50 的两个样本 ROI；其余方法必须为空。
+    RoiReadSnapshot backgroundSampleRoi;
+    RoiReadSnapshot materialSampleRoi;
     std::shared_ptr<const SurfaceGenerationSnapshot> parent;
     std::shared_ptr<const SurfacePreparedGeometry> parentStorage;
     std::shared_ptr<const SurfaceMeshPayload> parentMesh;
@@ -52,6 +55,8 @@ struct SurfaceAlgorithmResult final {
     PagedArray<SurfacePointRecord> points;
     PagedArray<std::uint32_t> triangleIndices;
     PagedArray<SurfaceSelectionPiece> selection;
+    // 只有 SelectionOnly + analysisRoi 生成选片；LocalSurface 的 ROI 是起轮廓域。
+    bool hasSelection = false;
     double selectedAreaMM2 = 0, selectionToleranceMM = 0;
     PagedArray<SurfaceObjectRecord> objects;
     std::uint64_t acceptedPointCount = 0;
@@ -64,6 +69,14 @@ struct SurfaceAlgorithmResult final {
     std::uint64_t seedClassifiedNodeCount = 0;
     std::uint64_t seedUniformCellCount = 0;
     std::size_t seedCacheBudgetFallbackCount = 0;
+    // P2 路径标识（内部审计，不进入 generation/API/SPI）：只记录本次实际走的分支。
+    bool seedDenseEdgeActive = false;
+    std::size_t seedDenseEdgeBytes = 0;
+    unsigned seedRequestedBlockDepth = 0, seedEffectiveBlockDepth = 0;
+    bool topologyEdgeKeysPacked = false, componentOrderPacked = false;
+    std::size_t cudaBatchCapacity = 0, cudaSlotCount = 0, cudaBatchMaxPoints = 0;
+    bool cudaStartAttempted = false, cudaStartActive = false;
+    std::size_t cudaHostCreditBytes = 0, cudaDeviceLimitBytes = 0;
     std::size_t cudaPointCount = 0;
     std::size_t cudaDeviceBytes = 0;
     std::size_t cudaHostBufferBytes = 0;
@@ -111,7 +124,17 @@ public:
                                              WorkLimit maxWorkingBytes,
                                              const SurfaceCancelCheck &getCancelled,
                                              const SurfaceProgressCallback &onProgress,
-                                             const SurfaceAlgorithmInputs &inputs = {});
+                                             const SurfaceAlgorithmInputs &inputs = {},
+                                             // 0=按系统可用物理内存决定组件顺序是否驻留排序；
+                                             // 单元测试可传很小的值强制文件后备路径，两条路径结果逐位一致。
+                                             std::uint64_t availableBytesForComponentOrder = 0,
+                                             // 0=按系统可用物理内存与工作上限决定种子稠密边表；
+                                             // 单元测试可传很小的值强制原 PagedMap 路径，结果逐位一致。
+                                             std::uint64_t denseEdgesAvailableBytes = 0,
+                                             // 内部刷盘策略；默认 Sync 与既有行为一致，
+                                             // 仅 Surface worker 的显式验证模式传 UnlockOnly。
+                                             MeshStorage::FlushPolicy flushPolicy =
+                                                 MeshStorage::FlushPolicy::Sync);
   static SurfacePointDiagnostic GetPointDiagnostic(const VtkImageGridSnapshot &source,
                                                        const SurfaceDeterminationStartParams &resolved,
                                                        const SurfacePointRecord &point,

@@ -89,7 +89,12 @@ void NavigationBindings::RegisterActions(InteractionController& c,std::function<
             else if(id=="navigation.pan")s=n->PanByPixels(ctx.input.deltaX,ctx.input.deltaY);
             else if(id=="navigation.rotate")s=n->RotateBy(ctx.input.deltaX,ctx.input.deltaY,0);
             else if(id=="navigation.sliceScroll")s=n->ScrollSlices(static_cast<int>(ctx.input.wheelDelta));
-            return ActionTriggerResult{s==NavigationStatus::Applied?ActionTriggerStatus::Completed:ActionTriggerStatus::Failed,0};
+            return MakeActionTriggerResult(
+                s==NavigationStatus::Applied
+                    ? ActionAdmissionStatus::Accepted : ActionAdmissionStatus::Rejected,
+                s==NavigationStatus::Applied
+                    ? std::optional<ActionFinalStatus>(ActionFinalStatus::Completed) : std::nullopt,
+                0);
         });
     }
 }

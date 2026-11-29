@@ -108,18 +108,16 @@ private:
     std::vector<std::unique_ptr<Page>> m_pages;
 };
 
-// 仅当前计算作用域选择 allocator；每个数组保存自己的 owner，离开作用域不影响读者。
-class ResultArrayScope final {
+// 结果数组的后备存储 owner：调用方在构造每个 DataArray 时显式传入 GetStorage()；
+// 数组各自保存 allocator owner，本对象离开作用域不影响读者。没有隐式线程上下文。
+class ResultArrayStorage final {
 public:
-    explicit ResultArrayScope(std::size_t heapLimit = 8 * 1024 * 1024)
-        : m_previous(DataArrayStorage::GetCurrent()), m_storage(std::make_shared<MappedArrayStorage>(heapLimit)) {
-        DataArrayStorage::GetCurrent() = m_storage;
-    }
-    ~ResultArrayScope() { DataArrayStorage::GetCurrent() = std::move(m_previous); }
-    ResultArrayScope(const ResultArrayScope&) = delete;
-    ResultArrayScope& operator=(const ResultArrayScope&) = delete;
+    explicit ResultArrayStorage(std::size_t heapLimit = 8 * 1024 * 1024)
+        : m_storage(std::make_shared<MappedArrayStorage>(heapLimit)) {}
+    ResultArrayStorage(const ResultArrayStorage&) = delete;
+    ResultArrayStorage& operator=(const ResultArrayStorage&) = delete;
+    std::shared_ptr<DataArrayStorage> GetStorage() const noexcept { return m_storage; }
     void Finish() { m_storage->Finish(); }
 private:
-    std::shared_ptr<DataArrayStorage> m_previous;
     std::shared_ptr<MappedArrayStorage> m_storage;
 };

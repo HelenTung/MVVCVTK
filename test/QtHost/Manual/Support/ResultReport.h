@@ -14,7 +14,9 @@ class QTabWidget;
 class QTableWidget;
 class QPushButton;
 class QLabel;
+#include <QHash>
 class QTreeWidget;
+class QTreeWidgetItem;
 class QTableView;
 class QLineEdit;
 class QCheckBox;
@@ -25,6 +27,7 @@ class QAction;
 namespace Manual {
 struct ReportRow final { QString section, field, type, value; };
 QVector<ReportRow> GetReportRows(const QJsonObject& record);
+QStringList GetReportResultRefs(const QJsonObject& record);
 QString GetReportCsv(const QJsonObject& record);
 void ExportReportCsv(const QString& path, const QJsonObject& record);
 class ResultReport final : public QWidget {
@@ -35,7 +38,9 @@ public:
     QJsonObject GetSelectedRecord() const;
     void AddReport(ReportDocument document, bool select = true);
     bool SelectReport(const QString& id);
-    void ShowReports(const QString& source = {}, const QString& result = {}, const QString& module = {});
+    void ShowReports(const QString& source = {}, const QString& result = {}, const QString& module = {},
+        const QString& operationKey = {});
+    void ShowRecordReport(const QJsonObject& record, const QString& result);
     void ImportReport(const QString& path);
     // 在 owner 线程接纳并冻结输入；同步拒绝抛异常，异步终态由 reportTask*/reportExport* 属性和界面反馈。
     void ExportReportFile(const QString& path, bool filtered = false);
@@ -89,6 +94,7 @@ private:
     void ContinueTask();
     QMap<QString, QJsonObject> m_records;
     QMap<QString, ReportDocument> m_documents;
+    QHash<QString, QTreeWidgetItem*> m_reportItems;
     QMap<QString, QJsonObject> m_pendingReports;
     QMap<QString, QString> m_failedReports;
     QSet<QString> m_completedOperations, m_removedReports;
@@ -112,7 +118,8 @@ private:
     QComboBox* m_failedReport = nullptr;
     QPushButton* m_retryReport = nullptr;
     ReportDocument m_selected;
-    QString m_baseline, m_sourceFilter, m_resultFilter, m_moduleFilter;
+    QString m_baseline, m_sourceFilter, m_resultFilter, m_moduleFilter, m_operationFilter;
+    bool MatchesFilters(const ReportDocument& doc) const;
     QTreeWidget* m_reports = nullptr;
     QTableView* m_table = nullptr;
     QLineEdit *m_search = nullptr, *m_minimum = nullptr, *m_maximum = nullptr;

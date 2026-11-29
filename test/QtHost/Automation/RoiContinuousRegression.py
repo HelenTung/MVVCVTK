@@ -305,8 +305,7 @@ write('11-interleaved-old-chain',steps)
 # 正式测量表面自身的已知刚体变换参考，只验证流程和几何回归。
 steps=start();roi(steps,'A',A);roi(steps,'B',((190,330,290),(229,369,329)))
 operation(steps,'Union',ref('A'),'D',operands=[ref('B')]);surface(steps,ref('D'),'surface0')
-operation(steps,'SurfaceLayer','','shell',mesh='$surface0.result.selectionMesh',meshToSource=I,
-          inwardMM=2*S,outwardMM=2*S,hasOrientation=False)
+operation(steps,'Dilate',ref('D'),'shell',radius=2*S,radiusUnit='Millimetres')
 operation(steps,'Intersection',ref('shell'),'local',operands=[ref('D')])
 transform=I.copy();transform[3]=0.2;transform[7]=-0.1;transform[11]=0.05
 folder=ROOT/'10-surface-metrology-cycle'

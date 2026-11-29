@@ -1,4 +1,4 @@
-#include "Host/MetrologyReport.h"
+#include "MetrologyReportFileInternal.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -211,9 +211,12 @@ void Commit(Temporary &file, const std::filesystem::path &destination) {
 } // namespace
 
 MetrologyReportFileResult
-WriteMetrologyReportFile(const MetrologyReport &report,
-                         const std::string &utf8Path,
-                         const MetrologyReportWriteOptions &options) {
+MetrologyInternal::WriteReportFile(const MetrologyReport &report,
+                                   const std::string &utf8Path,
+                                   const MetrologyReportWriteOptions &options,
+                                   std::string *remainingTemporaryPath) {
+  if (remainingTemporaryPath)
+    remainingTemporaryPath->clear();
   MetrologyReportFileResult result;
   Temporary file;
   try {
@@ -254,8 +257,16 @@ WriteMetrologyReportFile(const MetrologyReport &report,
     result.write.message = "Report file writer failed.";
   }
   if (!file.committed && !file.Discard()) {
-    result.remainingTemporaryPath = std::move(file.utf8Path);
+    if (remainingTemporaryPath)
+      *remainingTemporaryPath = std::move(file.utf8Path);
     result.write.message += " Temporary file cleanup failed.";
   }
   return result;
+}
+
+MetrologyReportFileResult
+WriteMetrologyReportFile(const MetrologyReport &report,
+                         const std::string &utf8Path,
+                         const MetrologyReportWriteOptions &options) {
+  return MetrologyInternal::WriteReportFile(report, utf8Path, options, nullptr);
 }

@@ -1,4 +1,6 @@
 #include "Render/Internal/RenderResourceCoordinator.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Data/DataService.h"
 #include "Data/Internal/DataResourceUse.h"
 #include "Render/Internal/IsoSurfaceProductBuilder.h"
@@ -1225,7 +1227,7 @@ RenderResourceCoordinator::RenderResourceCoordinator(
         if (!source) return;
         std::vector<DataRevisionRef> retired;
         for (const auto& scope : change.retiredScopes) {
-            const auto state = source->GetDataLifetime(scope);
+            const auto state = FeatureInternal::GetLifetimeState(*source, scope);
             retired.insert(retired.end(), state.ownedRevisions.begin(), state.ownedRevisions.end());
         }
         // 将强所有权移出锁后释放，VTK DeleteEvent 不得在协调器锁内回调。
@@ -1266,9 +1268,9 @@ std::optional<RenderInputUse> RenderResourceCoordinator::StartDataUse(const Rend
         if (pending && pending->image && pending->image->data
             && pending->image->data->self == input.dataRevision) data = pending->image->data;
     }
-    auto lease = StartDataResourceUse(data, "render-product", DataResourceKind::RenderObject);
+    auto lease = StartDataResourceUse(data, "render-product", DataInternal::DataResourceKind::RenderObject);
     if (!lease) return std::nullopt;
-    return RenderInputUse{data->lifetime.lock(), std::move(*lease)};
+    return RenderInputUse{DataInternal::RevisionLifetime::Get(data), std::move(*lease)};
 }
 
 RenderResourceCoordinator::~RenderResourceCoordinator() noexcept
@@ -1577,7 +1579,9 @@ bool RenderResourceCoordinator::SetVolumeProduct(
     }
     std::lock_guard<std::mutex> lock(m_impl->state->mutex);
     auto& state = *m_impl->state;
-    if (!product->inputUse.GetIsPublished()) return false;
+    // A worker may finish after StartStop has drained the caches. Keep
+    // publication and the stop gate under the same lock.
+    if (state.isStopping || !product->inputUse.GetIsPublished()) return false;
     const auto existing = std::find_if(
         state.volumeCache.begin(), state.volumeCache.end(),
         [&key](const VolumeCacheEntry& candidate) {
@@ -1650,7 +1654,9 @@ bool RenderResourceCoordinator::SetIsoSurfaceProduct(
     }
     std::lock_guard<std::mutex> lock(m_impl->state->mutex);
     auto& state = *m_impl->state;
-    if (!product->inputUse.GetIsPublished()) return false;
+    // A worker may finish after StartStop has drained the caches. Keep
+    // publication and the stop gate under the same lock.
+    if (state.isStopping || !product->inputUse.GetIsPublished()) return false;
     const void* const productIdentity = product.get();
     const std::weak_ptr<const void> productOwner = product;
     const std::weak_ptr<const IsoSurfaceProduct> isoProduct = product;

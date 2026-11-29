@@ -1,4 +1,5 @@
 #pragma once
+#include "ThicknessCudaCompat.h"
 #include <cstdint>
 
 namespace ThicknessCudaExactSign {
@@ -8,29 +9,29 @@ struct Integer {
     // 低位整字的零通过 offset 表示；只复制/清零有效字，保持完全相同的整数值。
     std::uint32_t digits[512];
     unsigned used=0,offset=0;int sign=0;
-    __device__ Integer()=default;
-    __device__ Integer(const Integer& other) { *this=other; }
-    __device__ Integer& operator=(const Integer& other) {
+    WALL_DEVICE Integer()=default;
+    WALL_DEVICE Integer(const Integer& other) { *this=other; }
+    WALL_DEVICE Integer& operator=(const Integer& other) {
         used=other.used;offset=other.offset;sign=other.sign;
         for(unsigned i=0;i<used;++i)digits[i]=other.digits[i];return *this;
     }
 };
-__device__ inline std::uint32_t Word(const Integer& a,unsigned index) {
+WALL_DEVICE inline std::uint32_t Word(const Integer& a,unsigned index) {
     return index>=a.offset && index-a.offset<a.used?a.digits[index-a.offset]:0;
 }
-__device__ inline int Compare(const Integer& a,const Integer& b) {
+WALL_DEVICE inline int Compare(const Integer& a,const Integer& b) {
     const auto na=a.used?a.offset+a.used:0,nb=b.used?b.offset+b.used:0;
     if(na!=nb)return na>nb?1:-1;
     for(unsigned i=na;i;--i)if(Word(a,i-1)!=Word(b,i-1))return Word(a,i-1)>Word(b,i-1)?1:-1;
     return 0;
 }
-__device__ inline void Normalize(Integer& a) {
+WALL_DEVICE inline void Normalize(Integer& a) {
     while(a.used && !a.digits[a.used-1])--a.used;
     if(!a.used){a.sign=0;a.offset=0;return;}
     unsigned first=0;while(!a.digits[first])++first;
     if(first){a.used-=first;a.offset+=first;for(unsigned i=0;i<a.used;++i)a.digits[i]=a.digits[i+first];}
 }
-__device__ __noinline__ Integer Add(const Integer& a,const Integer& b) {
+WALL_DEVICE WALL_NOINLINE Integer Add(const Integer& a,const Integer& b) {
     if(!a.sign)return b;if(!b.sign)return a;
     Integer r;
     r.offset=a.offset<b.offset?a.offset:b.offset;
@@ -46,28 +47,28 @@ __device__ __noinline__ Integer Add(const Integer& a,const Integer& b) {
     }
     Normalize(r);return r;
 }
-__device__ __noinline__ Integer Subtract(const Integer& a,Integer b) {b.sign=-b.sign;return Add(a,b);}
-__device__ __noinline__ Integer Shift(const Integer& a,unsigned bits) {
+WALL_DEVICE WALL_NOINLINE Integer Subtract(const Integer& a,Integer b) {b.sign=-b.sign;return Add(a,b);}
+WALL_DEVICE WALL_NOINLINE Integer Shift(const Integer& a,unsigned bits) {
     Integer r;if(!a.sign)return r;r.sign=a.sign;const unsigned words=bits/32,part=bits%32;
     r.offset=a.offset+words;r.used=a.used+(part?1:0);for(unsigned i=0;i<r.used;++i)r.digits[i]=0;
     for(unsigned i=0;i<a.used;++i){const auto value=std::uint64_t(a.digits[i])<<part;r.digits[i]|=std::uint32_t(value);if(part)r.digits[i+1]|=std::uint32_t(value>>32);}
     Normalize(r);return r;
 }
-__device__ __noinline__ Integer Multiply(const Integer& a,const Integer& b) {
+WALL_DEVICE WALL_NOINLINE Integer Multiply(const Integer& a,const Integer& b) {
     Integer r;if(!a.sign||!b.sign)return r;r.sign=a.sign*b.sign;r.used=a.used+b.used;r.offset=a.offset+b.offset;
     for(unsigned i=0;i<r.used;++i)r.digits[i]=0;
     for(unsigned i=0;i<a.used;++i){if(!a.digits[i])continue;std::uint64_t carry=0;for(unsigned j=0;j<b.used;++j){const auto value=std::uint64_t(a.digits[i])*b.digits[j]+r.digits[i+j]+carry;r.digits[i+j]=std::uint32_t(value);carry=value>>32;}r.digits[i+b.used]=std::uint32_t(carry);}
     Normalize(r);return r;
 }
-__device__ __noinline__ Integer Decode(double value) {
-    const auto bits=static_cast<std::uint64_t>(__double_as_longlong(value));
+WALL_DEVICE WALL_NOINLINE Integer Decode(double value) {
+    const auto bits=static_cast<std::uint64_t>(WallDoubleBits(value));
     const unsigned exponent=unsigned((bits>>52)&2047);
     const auto mantissa=(bits&((std::uint64_t(1)<<52)-1))+(exponent?(std::uint64_t(1)<<52):0);
     Integer r;if(!mantissa)return r;r.sign=bits>>63?-1:1;r.used=2;r.digits[0]=std::uint32_t(mantissa);r.digits[1]=std::uint32_t(mantissa>>32);Normalize(r);
     return Shift(r,exponent?exponent-1:0);
 }
 template<class Field>
-__device__ __noinline__ int GetSign(const Field& field,const std::array<double,3>& point,const std::array<std::int64_t,3>& cell) {
+WALL_DEVICE WALL_NOINLINE int GetSign(const Field& field,const std::array<double,3>& point,const std::array<std::int64_t,3>& cell) {
     const auto one=Decode(1.0);Integer factors[3][2];
     for(unsigned axis=0;axis<3;++axis){factors[axis][1]=Subtract(Decode(point[axis]),Decode(double(cell[axis])));factors[axis][0]=Subtract(one,factors[axis][1]);}
     Integer sum;

@@ -8,6 +8,7 @@ target_sources(
     mvvcvtk_feature_support
     INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/FeatureOverlayBase.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/RenderFrameLifetime.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/SpatialMeshView.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/SpatialMeshMapper.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Support/AnalysisColorStyle.h"
@@ -23,10 +24,10 @@ target_sources(
         "${CMAKE_CURRENT_SOURCE_DIR}/include/FeatureSupport/RoutedWidgets.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/LabelMapBuilder.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/PagedArray.h"
+        "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MeshStorageUsage.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MeshVtkStorage.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MappedArrayStorage.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/BackedVtkArray.h"
-        "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/MeshPayloadBuilder.h"
         "${PROJECT_SOURCE_DIR}/MVVCVTK/src/Data/Support/VtkDataResourceLease.h"
 )
 target_include_directories(

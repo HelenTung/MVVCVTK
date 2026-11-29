@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "Host/TrustedDataPort.h"
 #include <algorithm>
 #include <cstddef>
@@ -14,6 +15,17 @@
 #include <vector>
 
 namespace FeatureInternal {
+inline DataReleaseOutcome ReleaseScope(
+    TrustedDataPort& data, const DataEntityId& scopeId) noexcept
+{
+    try {
+        return data.ReleaseData(scopeId).outcome;
+    }
+    catch (...) {
+        return DataReleaseOutcome::Rejected;
+    }
+}
+
 // 数据图是生命周期真源；账本只保留本生产者尚未释放的退役所有权。
 class ResultScopes final {
     using ResultKey = std::set<std::tuple<std::string, std::string, DataTypeId>>;
@@ -25,6 +37,8 @@ class ResultScopes final {
         bool hasBoundResult = false;
         bool isSuperseded = false;
         bool isPublicationPending = false;
+        // 独立结果：不再被后续发布自动退役，保留到显式卸载/Clear。
+        bool keepUntilExplicitRelease = false;
     };
     struct Guard final {
         bool& flag;
@@ -176,7 +190,7 @@ class ResultScopes final {
             auto& scope = m_scopes[index];
             if (!scope.isPublicationPending) { ++index; continue; }
             try {
-                const auto state = data.GetDataLifetime(scope.retirement.scopeId);
+                const auto state = FeatureInternal::GetLifetimeState(data, scope.retirement.scopeId);
                 if (state.status == DataLifetimeStatus::Unknown) {
                     // 只有未确认候选可由 Unknown 排除；它从未成为需要退役的正式 scope。
                     m_scopes.erase(m_scopes.begin() + index);
@@ -215,7 +229,8 @@ class ResultScopes final {
             auto& scope = m_scopes[--index];
             if (scope.isPublicationPending) continue;
             try {
-                auto state = data.GetDataLifetime(scope.retirement.scopeId);
+                if (scope.keepUntilExplicitRelease) continue;
+                auto state = FeatureInternal::GetLifetimeState(data, scope.retirement.scopeId);
                 if (state.status == DataLifetimeStatus::Published) {
                     const auto graph = data.GetDataGraph();
                     if (!graph.view) continue; // 无法取得正式图时保留已有绑定时钟，不能按缺失绑定收敛。
@@ -230,8 +245,12 @@ class ResultScopes final {
                         state.status = DataLifetimeStatus::Releasing;
                     }
                 }
-                if (state.status == DataLifetimeStatus::Releasing)
-                    state = data.SetDataRelease(scope.retirement.scopeId);
+                if (state.status == DataLifetimeStatus::Releasing) {
+                    if (ReleaseScope(data, scope.retirement.scopeId)
+                            == DataReleaseOutcome::Released)
+                        m_scopes.erase(m_scopes.begin() + index);
+                    continue;
+                }
                 if (state.status == DataLifetimeStatus::Released)
                     m_scopes.erase(m_scopes.begin() + index);
             } catch (...) {
@@ -252,7 +271,8 @@ public:
         } catch (...) {}
     }
 
-    DataCommitResult Commit(TrustedDataPort& data, DataTransaction transaction, const DataSnapshot& policySource = {}) {
+    DataCommitResult Commit(TrustedDataPort& data, DataTransaction transaction,
+        const DataSnapshot& policySource = {}, const bool keepPreviousScopes = false) {
         if (m_busy) return {};
         bool scoped = false, explicitRetirement = false;
         const auto graph = data.GetDataGraph();
@@ -318,6 +338,9 @@ public:
         if (committed.status == DataCommitStatus::Succeeded || committed.status == DataCommitStatus::SucceededHistorical) {
             if (scoped) next.back().isPublicationPending = false;
             if (committed.status == DataCommitStatus::Succeeded && committed.isActivated) {
+                if (keepPreviousScopes)
+                    for (std::size_t index = 0; index + (scoped ? 1 : 0) < next.size(); ++index)
+                        next[index].keepUntilExplicitRelease = true;
                 SetSuperseded(next, next.size() - (scoped ? 1 : 0), resultKey);
                 AcceptBindings(next, committed.bindings);
             }
@@ -340,7 +363,7 @@ public:
         std::set<DataRevisionRef> refs;
         const auto graph = data.GetDataGraph();
         for (const auto& scope : m_scopes) {
-            const auto state = data.GetDataLifetime(scope.retirement.scopeId);
+            const auto state = FeatureInternal::GetLifetimeState(data, scope.retirement.scopeId);
             if (state.status == DataLifetimeStatus::Published) transaction.retireScopes.push_back(scope.retirement);
             else if (state.status != DataLifetimeStatus::Releasing && state.status != DataLifetimeStatus::Released) return false;
             for (const auto& clock : scope.bindings) if (clock.second) bindings.insert(clock.first);
@@ -353,7 +376,8 @@ public:
         if ((!transaction.retireScopes.empty() || !transaction.bindings.empty())
             && data.SetDataCommit(std::move(transaction)).status != DataCommitStatus::Succeeded) return false;
         for (auto scope = m_scopes.begin(); scope != m_scopes.end();)
-            if (data.SetDataRelease(scope->retirement.scopeId).status == DataLifetimeStatus::Released) scope = m_scopes.erase(scope);
+            if (ReleaseScope(data, scope->retirement.scopeId)
+                    == DataReleaseOutcome::Released) scope = m_scopes.erase(scope);
             else ++scope;
         return m_scopes.empty();
     }

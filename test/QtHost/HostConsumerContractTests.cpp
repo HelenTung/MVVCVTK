@@ -1,8 +1,6 @@
 // 测试用途：从普通 Host API 验证接纳/完成边界、历史值查询和快照独立性。
 #include "QtHostMethodCases.h"
 #include "Host/VtkAppHostSession.h"
-#include "Data/VtkDataBridge.h"
-#include <vtkImageData.h>
 #include <vtkRenderWindow.h>
 #include <algorithm>
 #include <chrono>
@@ -58,19 +56,21 @@ void CheckRealRoiOperations(VtkAppHostSession& session,const ImageDescriptor& im
     request.params=RoiThresholdParams{RoiThresholdMode::Threshold,{0,image.scalarRange[1]}};
     const auto threshold=session.SetRoiOperation(request);require(threshold.error==RoiError::None && threshold.rois.size()==1,"real threshold failed");
     check(members(threshold.rois.front())==expected,"real CT threshold preserves independently selected RAW membership");
-    // 真实 CT 派生的标签输入验证通用 VTK 转换；外部数组修改后仍保持正式快照。
-    auto labels=vtkSmartPointer<vtkImageData>::New();labels->SetExtent(image.extent[0],image.extent[1],image.extent[2],image.extent[3],image.extent[4],image.extent[5]);
-    labels->SetSpacing(image.spacing[0],image.spacing[1],image.spacing[2]);labels->SetOrigin(image.origin[0],image.origin[1],image.origin[2]);
-    labels->SetDirectionMatrix(image.direction.data());labels->AllocateScalars(VTK_INT,1);
-    auto* labelValues=static_cast<std::int32_t*>(labels->GetScalarPointer());
-    std::fill(labelValues,labelValues+index,0);
-    for(const auto& cell:expected){const auto at=std::size_t(cell[0]-image.extent[0])+std::size_t(image.dims[0])*(std::size_t(cell[1]-image.extent[2])+std::size_t(image.dims[1])*std::size_t(cell[2]-image.extent[4]));labelValues[at]=1;}
-    VtkDataBridge bridge;const auto frozenLabels=bridge.CreateLabelPayload(labels);require(frozenLabels && frozenLabels->GetValueType()==ImageValueType::Int32,"real-derived label import failed");
-    check(frozenLabels->GetGeometry().extent==image.extent && frozenLabels->GetGeometry().origin==image.origin
-        && frozenLabels->GetGeometry().spacing==image.spacing && frozenLabels->GetGeometry().direction==image.direction,"real-derived label import preserves CT geometry");
-    std::fill(labelValues,labelValues+index,99);const auto* imported=static_cast<const std::int32_t*>(frozenLabels->GetValueData());
-    std::size_t foreground=0;for(std::size_t i=0;i<index;++i){const float value=rawValue(i);const bool selected=value>=0 && value<=image.scalarRange[1];require(imported[i]==int(selected),"real-derived label membership or snapshot isolation changed");foreground+=selected;}
-    check(foreground==expected.size(),"real-derived labels preserve the complete CT selection");
+    std::vector<std::int32_t> labelValues(index);
+    for (const auto& cell : expected) {
+        const auto voxelOffset = std::size_t(cell[0] - image.extent[0]) + std::size_t(image.dims[0])
+            * (std::size_t(cell[1] - image.extent[2]) + std::size_t(image.dims[1]) * std::size_t(cell[2] - image.extent[4]));
+        labelValues[voxelOffset] = 1;
+    }
+    CheckRealDerivedLabelSnapshot(image, labelValues, check);
+    std::size_t foreground = 0;
+    for (std::size_t i = 0; i < index; ++i) {
+        const float value = rawValue(i);
+        const bool selected = value >= 0 && value <= image.scalarRange[1];
+        require(labelValues[i] == static_cast<std::int32_t>(selected), "real-derived label membership changed");
+        foreground += selected;
+    }
+    check(foreground == expected.size(), "real-derived labels preserve the complete CT selection");
     request.target=threshold.rois.front().revision;
     const auto morph=[&](const Cells& cells,bool dilate){Cells result;
         for(const auto& cell:cells){bool keep=true;for(const auto& delta:kernel){const auto point=offset(cell,delta);if(dilate)result.insert(point);else if(!cells.count(point))keep=false;}if(!dilate && keep)result.insert(cell);}return result;};
@@ -206,6 +206,8 @@ int GetConsumerContractFailCount()
         return *session.GetImageDescriptor();
     };
     try {
+        check(session.SendRender(), "an empty render request is a successful no-op");
+        check(!session.SendRender({"missing-view"}), "an unknown render view is rejected");
         const auto first = load("consumer-first", 7.F);
         const auto frozen = session.GetDataCatalog();
         check(frozen && std::any_of(frozen->data.begin(), frozen->data.end(), [&](const auto& item) {
@@ -258,6 +260,7 @@ int GetConsumerContractFailCount()
         check(rejected.status == HostAdmissionStatus::Rejected && rejected.errorCode == HostErrorCode::RequestRejected
             && rejectedCompletions == 0, "invalid request has admission diagnostics and no later completion");
         check(session.Stop(), "consumer Session stops");
+        check(!session.SendUpdates() && !session.SendRender(), "stopped Session rejects both frame pumps");
         check(!session.GetDataCatalog() && !session.GetImageDescriptor(first.dataRevision), "stopped Session rejects historical queries");
         check(frozen && std::any_of(frozen->data.begin(), frozen->data.end(), [&](const auto& item) {
             return item.revision == first.dataRevision;

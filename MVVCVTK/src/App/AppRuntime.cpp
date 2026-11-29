@@ -1,4 +1,179 @@
+#include "../Render/Internal/IsoInputRetirement.h"
+#include "../Render/Internal/VtkErrorEvent.h"
+#include "../Render/Internal/VtkRuntimeOutputWindow.h"
 #include "AppRuntime.h"
+#include "Data/DataPayloads.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
+#include "../Data/Support/RobustScalarRangeEstimator.h"
+#include <vtkDataArray.h>
+#include <vtkImageData.h>
+#include <vtkPointData.h>
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+namespace {
+
+RenderInternal::EffectState GetStrategyEffectState(
+    const AbstractVisualStrategy* strategy)
+{
+    if (!strategy) return {};
+    const auto* provider =
+        dynamic_cast<const RenderInternal::EffectStateProvider*>(strategy);
+    return provider ? provider->GetEffectStateInternal()
+                    : RenderInternal::EffectState{};
+}
+
+// 来源文件身份：同一 uri/数据集身份、同一内容（摘要或字节数）与同维度的重载
+// 才视为同一来源；值域/spacing/origin 的变化不改变来源身份（同源重载按新值域
+// 校验显式节点）。空 uri 与摘要/维度变化一律按换源处理。
+bool GetSameSourceIdentity(
+    const VtkRenderInputSnapshot& left,
+    const VtkRenderInputSnapshot& right)
+{
+    if (!left || !right || !left->data || !right->data) return false;
+    const auto* leftPayload = dynamic_cast<const ImageGrid3DPayload*>(
+        left->data->payload.get());
+    const auto* rightPayload = dynamic_cast<const ImageGrid3DPayload*>(
+        right->data->payload.get());
+    if (!leftPayload || !rightPayload) return false;
+    const auto& leftMetadata = leftPayload->GetMetadata();
+    const auto& rightMetadata = rightPayload->GetMetadata();
+    if (leftMetadata.source.uri.empty()
+        || leftMetadata.source.uri != rightMetadata.source.uri
+        || leftMetadata.identity.datasetId != rightMetadata.identity.datasetId
+        || leftMetadata.identity.inspectionId
+            != rightMetadata.identity.inspectionId
+        || leftMetadata.identity.objectId != rightMetadata.identity.objectId
+        || leftMetadata.identity.batchId != rightMetadata.identity.batchId) {
+        return false;
+    }
+    // 有摘要时摘要必须一致；无摘要时退回字节数比较（零值不参与）。
+    if (leftMetadata.source.digest.has_value()
+        != rightMetadata.source.digest.has_value()) {
+        return false;
+    }
+    if (leftMetadata.source.digest) {
+        if (*leftMetadata.source.digest != *rightMetadata.source.digest)
+            return false;
+    }
+    else if (leftMetadata.source.byteSize != 0
+        && rightMetadata.source.byteSize != 0
+        && leftMetadata.source.byteSize != rightMetadata.source.byteSize) {
+        return false;
+    }
+    // 维度变化表示重新导入/替换，按换源处理。
+    return leftPayload->GetGeometry().dimensions
+        == rightPayload->GetGeometry().dimensions;
+}
+
+// 传递函数节点逐项比较，用于判断加载期间用户是否又改过节点。
+bool GetTransferEqual(
+    const VolumeTransferFunction& left,
+    const VolumeTransferFunction& right)
+{
+    if (left.colorNodes.size() != right.colorNodes.size()
+        || left.opacityNodes.size() != right.opacityNodes.size()) {
+        return false;
+    }
+    const auto isSame = [](const double a, const double b) {
+        return std::abs(a - b) <= 1e-9;
+    };
+    for (std::size_t index = 0; index < left.colorNodes.size(); ++index) {
+        const auto& a = left.colorNodes[index];
+        const auto& b = right.colorNodes[index];
+        if (!isSame(a.scalar, b.scalar) || !isSame(a.r, b.r)
+            || !isSame(a.g, b.g) || !isSame(a.b, b.b)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < left.opacityNodes.size(); ++index) {
+        if (!isSame(left.opacityNodes[index].scalar,
+                right.opacityNodes[index].scalar)
+            || !isSame(left.opacityNodes[index].opacity,
+                right.opacityNodes[index].opacity)) {
+            return false;
+        }
+    }
+    return true;
+}
+// 浮点元素的逐位相等（按 IEEE 位模式比较，不做容差）。用于判断“仍是提交时写入的
+// 默认传递函数”，来源（自动/显式）另行校验；数值近似相等不能替代来源判断。
+bool GetTransferBitsEqual(
+    const VolumeTransferFunction& left,
+    const VolumeTransferFunction& right)
+{
+    if (left.colorNodes.size() != right.colorNodes.size()
+        || left.opacityNodes.size() != right.opacityNodes.size()) {
+        return false;
+    }
+    const auto isSame = [](const double a, const double b) {
+        return std::memcmp(&a, &b, sizeof(double)) == 0;
+    };
+    for (std::size_t index = 0; index < left.colorNodes.size(); ++index) {
+        const auto& a = left.colorNodes[index];
+        const auto& b = right.colorNodes[index];
+        if (!isSame(a.scalar, b.scalar) || !isSame(a.r, b.r)
+            || !isSame(a.g, b.g) || !isSame(a.b, b.b)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < left.opacityNodes.size(); ++index) {
+        if (!isSame(left.opacityNodes[index].scalar,
+                right.opacityNodes[index].scalar)
+            || !isSame(left.opacityNodes[index].opacity,
+                right.opacityNodes[index].opacity)) {
+            return false;
+        }
+    }
+    return true;
+}
+// 梯度不透明度节点逐项比较，用于同口径判断换源与加载期编辑。
+bool GetGradientEqual(
+    const std::vector<GradientOpacityNode>& left,
+    const std::vector<GradientOpacityNode>& right)
+{
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (std::abs(left[index].gradient - right[index].gradient) > 1e-9
+            || std::abs(left[index].opacity - right[index].opacity) > 1e-9) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+namespace {
+// 默认灰度映射：背景峰落到视口背景亮度，材料峰落到 80% 亮度，
+// 材料以上的高值留出余量，避免纯黑框和材料饱和截断。
+constexpr double kMaterialDisplayFraction = 0.80;
+
+std::optional<WindowLevelParams> MakePeakWindowLevel(
+    const double background,
+    const double material,
+    const double backgroundFraction)
+{
+    const double span = material - background;
+    const double lowFraction =
+        std::clamp(backgroundFraction, 0.02, 0.30);
+    if (!std::isfinite(span) || span <= 0.0
+        || lowFraction >= kMaterialDisplayFraction) {
+        return std::nullopt;
+    }
+    const double width =
+        span / (kMaterialDisplayFraction - lowFraction);
+    const double center = background + width * (0.5 - lowFraction);
+    if (!std::isfinite(width) || !std::isfinite(center)) {
+        return std::nullopt;
+    }
+    return WindowLevelParams{width, center};
+}
+}
 
 AppRuntime::AppRuntime(AppServiceArgs args)
     : m_dataManager(std::move(args.dataManager))
@@ -14,6 +189,7 @@ AppRuntime::AppRuntime(AppServiceArgs args)
     , m_setLoadCancelled(std::move(args.setLoadCancelled))
     , m_onWorkAvailable(std::move(args.onWorkAvailable))
 {
+    RenderInternal::InstallVtkStderrForWin32Default();
     m_taskExecutor = args.taskExecutor
         ? std::move(args.taskExecutor)
         : CreateAppTaskExecutor(std::move(args.workerStart), m_onWorkAvailable);
@@ -85,6 +261,8 @@ bool AppRuntime::SetDataTaskStopping()
 {
     m_isAccepting = false;
     m_autoDisplayDefaults.reset();
+    ResetRobustRangeDefaults();
+    ClearDefaultTransferPlans();
     if (m_pendingLoadCommit) {
         PendingLoadCommit pending = std::move(*m_pendingLoadCommit);
         m_pendingLoadCommit.reset();
@@ -195,7 +373,6 @@ bool AppRuntime::StopTasks(
         sendCancelled(std::move(completion.callback));
     }
     sendCancelled(std::move(ownedCallback));
-    m_ruler.DetachRenderer();
     return true;
 }
 
@@ -334,10 +511,58 @@ bool AppRuntime::SetModeCamera(
     case VizMode::IsoSurface:
     case VizMode::CompositeVolume:
     case VizMode::CompositeIsoSurface:
+    {
         camera->ParallelProjectionOff();
-        m_renderer->ResetCamera();
-        m_renderer->ResetCameraClippingRange();
+        // 用体数据范围而不是可见 actor 范围适配：等值面为空（阈值过高）时
+        // ResetCamera() 会得到退化相机，后续改 ISO 也不会自动恢复。
+        if (snapshot && (snapshot->image || snapshot->mesh)) {
+            double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            if (snapshot->image) snapshot->image->GetBounds(bounds);
+            else snapshot->mesh->GetBounds(bounds);
+            m_renderer->ResetCamera(bounds);
+            // 默认沿世界 AABB 最短轴观察，使投影面最大；最短轴并列时按 Z、Y、X
+            // 顺序取第一个（不引入 PCA/数据本征轴语义）。ResetCamera(bounds) 会
+            // 保留上一次的 view plane normal（从切片返回或先看过其它轴时不一定
+            // 回到 Z），所以无论选中哪条轴都显式设置位置与 up。
+            const std::array<double, 3> extents{
+                bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4] };
+            const double shortest = *std::min_element(extents.begin(), extents.end());
+            const auto isShortest = [&](const int axis) {
+                return extents[axis] <= shortest * (1.0 + 1e-9) + 1e-12;
+            };
+            const int viewAxis = isShortest(2) ? 2 : (isShortest(1) ? 1 : 0);
+            {
+                // 保持 ResetCamera 的焦点与距离，只改位置与 up。up 取其余两轴
+                // 中较长者；Z 视野沿用原本的 Y 向上，避免改变 600/1000³ 观感。
+                double focalPoint[3]{};
+                camera->GetFocalPoint(focalPoint);
+                const double distance = camera->GetDistance();
+                double position[3]{ focalPoint[0], focalPoint[1], focalPoint[2] };
+                position[viewAxis] += distance;
+                double viewUp[3]{ 0.0, 0.0, 0.0 };
+                if (viewAxis == 2) {
+                    viewUp[1] = 1.0;
+                }
+                else {
+                    const int otherA = viewAxis == 0 ? 1 : 0;
+                    const int otherB = viewAxis == 2 ? 1 : 2;
+                    viewUp[extents[otherA] >= extents[otherB] ? otherA : otherB] = 1.0;
+                }
+                camera->SetPosition(position);
+                camera->SetViewUp(viewUp);
+            }
+            // 裁剪范围也按同一世界 bounds 计算：此刻可能只挂着很小的初始
+            // 等值面碎片，按可见 prop 计算会把范围锁死在碎片深度，完整产品
+            // 提交后瓶子等主体会被裁掉（bottle 默认视角只剩一个圆盘）。
+            // 放在相机方向设置之后，按新视线计算深度。
+            m_renderer->ResetCameraClippingRange(bounds);
+        }
+        else {
+            m_renderer->ResetCamera();
+            m_renderer->ResetCameraClippingRange();
+        }
         return true;
+    }
     case VizMode::SliceTop_down:
     case VizMode::SliceFront_back:
     case VizMode::SliceLeft_right:
@@ -352,8 +577,20 @@ bool AppRuntime::SetModeCamera(
     }
 
     double imageCenter[3] = { 0.0, 0.0, 0.0 };
-    if(snapshot->image)snapshot->image->GetCenter(imageCenter);else snapshot->mesh->GetCenter(imageCenter);
-    const double distance = (std::max)(camera->GetDistance(), 1e-6);
+    double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    if(snapshot->image){
+        snapshot->image->GetCenter(imageCenter);
+        snapshot->image->GetBounds(bounds);
+    }else{
+        snapshot->mesh->GetCenter(imageCenter);
+        snapshot->mesh->GetBounds(bounds);
+    }
+    // 平行投影距离只影响裁剪：把相机放到体外，避免细长体沿切片轴贴得太近。
+    const double halfX = (bounds[1] - bounds[0]) * 0.5;
+    const double halfY = (bounds[3] - bounds[2]) * 0.5;
+    const double halfZ = (bounds[5] - bounds[4]) * 0.5;
+    const double radius = std::sqrt(halfX * halfX + halfY * halfY + halfZ * halfZ);
+    const double distance = (std::max)(radius * 3.0, 1e-6);
     camera->SetFocalPoint(imageCenter);
     if (mode == VizMode::SliceTop_down) {
         camera->SetPosition(
@@ -370,7 +607,29 @@ bool AppRuntime::SetModeCamera(
             imageCenter[0] + distance, imageCenter[1], imageCenter[2]);
         camera->SetViewUp(0.0, 0.0, 1.0);
     }
-    m_renderer->ResetCamera();
+    // 切片适配要按切片平面范围而不是三维包围球：细长体用包围球会把切片缩得很小。
+    double halfWidth = halfX, halfHeight = halfY;
+    if (mode == VizMode::SliceFront_back) {
+        halfWidth = halfX;
+        halfHeight = halfZ;
+    }
+    else if (mode == VizMode::SliceLeft_right) {
+        halfWidth = halfY;
+        halfHeight = halfZ;
+    }
+    const int* viewport = m_renderer->GetSize();
+    const double aspect = viewport && viewport[1] > 0
+        ? static_cast<double>(viewport[0]) / static_cast<double>(viewport[1])
+        : 1.0;
+    constexpr double fitMargin = 1.02;
+    const double scale = (std::max)(halfHeight,
+        aspect > 0.0 ? halfWidth / aspect : halfWidth) * fitMargin;
+    if (std::isfinite(scale) && scale > 0.0) {
+        camera->SetParallelScale(scale);
+    }
+    else {
+        m_renderer->ResetCamera();
+    }
     m_renderer->ResetCameraClippingRange();
     return true;
 }
@@ -469,7 +728,7 @@ void AppRuntime::SetCurrentStrategy(
             GetRenderInputStamp());
         const auto nextEffect=m_dataStage&&m_dataStage->nextStrategy==m_currentStrategy?m_dataStage->nextEffect:effect;
         if (nextEffect) {
-            const auto state = m_currentStrategy->GetRenderEffectState();
+            const auto state = GetStrategyEffectState(m_currentStrategy.get());
             const bool hasBinding =
                 state.failureReason != RenderEffectFailure::Unsupported;
             if (hasBinding) {
@@ -609,7 +868,8 @@ bool AppRuntime::GetPointVisible(const std::array<double,3>& world) const
         }
     }
     const auto effect=m_renderEffect.lock();
-    return !effect||effect->GetPointVisible(GetRenderInputStamp(),point);
+    const auto* visibility = dynamic_cast<const RenderInternal::PickVisibility*>(effect.get());
+    return !visibility || visibility->GetPointVisible(GetRenderInputStamp(), point);
 }
 
 bool AppRuntime::AttachRenderEffect(
@@ -659,11 +919,13 @@ void AppRuntime::ClearStrategies()
             (void)m_currentStrategy->DetachRenderEffect(effect.get());
         }
     }
+    // During session Stop, a parked window may still own the detached ISO
+    // actor. Return the mapper's input before retiring the source scope.
+    if (m_currentStrategy && !m_isAccepting.load())
+        RenderInternal::RetireIsoMapperInput(*m_currentStrategy);
     m_currentStrategy.reset();
     m_renderNeededProductRevision = 0;
     m_currentMode.reset();
-    m_rulerInput = {};
-    m_ruler.ClearInput();
 
     ClearOverlays();
 }
@@ -753,7 +1015,6 @@ bool AppRuntime::SetRenderBinding(
                     "Renderer rebind mode camera initialization failed.");
             }
         }
-        m_ruler.AttachRenderer(m_renderer);
         SetDirty();
         return true;
     }
@@ -1050,6 +1311,21 @@ bool AppRuntime::ResetTransfer(
         && m_viewState->ResetTransfer(function);
 }
 
+bool AppRuntime::ResetTransferToDefault()
+{
+    if (!m_viewState) return false;
+    // 空载或暂时算不出默认节点时保持原值，不阻断视图 Reset 原有语义。
+    if (!m_renderSnapshot) return true;
+    // 值域不在界面线程扫描：已完成的稳健值域直接复用，否则先用完整值域提交，
+    // 后台结果迟到后只在传递函数仍为该回退值时替换。
+    const auto robustRange = GetReadyRobustRange(m_renderSnapshot);
+    const auto function = GetDefaultVolumeTransfer(
+        m_renderSnapshot, robustRange ? &*robustRange : nullptr);
+    if (!function) return true;
+    SetDefaultTransferPlan(m_renderSnapshot, *function);
+    return m_viewState->ResetTransfer(*function);
+}
+
 VolumeTransferFunction AppRuntime::GetVolumeTransferFunction() const
 {
     return m_viewState
@@ -1072,6 +1348,53 @@ void AppRuntime::SetIsoThreshold(double val)
 double AppRuntime::GetIsoThreshold() const
 {
     return m_viewState->GetIsoValue();
+}
+
+bool AppRuntime::ResetIsoToAuto()
+{
+    if (!m_viewState) return false;
+    std::optional<double> isoValue;
+    {
+        std::lock_guard<std::mutex> lock(m_transitionMutex);
+        // 清除“用户显式阈值”，并把来源锚定到当前已提交输入；同一数据的晚到峰值
+        // 因此可以继续覆盖，而不会把自动值当成新的显式输入。
+        if (m_renderSnapshot && m_renderSnapshot->data)
+            m_isoSource = m_renderSnapshot->data->self;
+        m_hasExplicitIso = false;
+        // 与数据提交路径共用同一自动默认值来源（峰值优先；无峰时由该函数统一回退）。
+        // 自动重置使用当前共享范围（Data.Select/换源后即为新范围），与 A1 的自动窗宽窗位口径一致。
+        if (m_renderSnapshot && m_renderSnapshot->data) {
+            if (const auto peak = GetAutoDisplayIso(m_renderSnapshot)) {
+                isoValue = peak;
+            } else if (m_stageDefaultIso
+                && m_stageDefaultIsoSource == m_renderSnapshot->data->self) {
+                // 复用数据提交阶段实际采用的默认 ISO：与提交路径同一来源，
+                // 即使共享范围尚未推进或与 readyState 不一致也不会得到不同数值。
+                isoValue = m_stageDefaultIso;
+            } else if (m_sharedState) {
+                isoValue = GetAutomaticIsoDefault(m_renderSnapshot, m_sharedState->GetScalarRange());
+            }
+        }
+    }
+    if (!isoValue) return false;
+    m_viewState->SetIsoValue(*isoValue);
+    SetDirty();
+    return true;
+}
+
+AppRuntime::AutoDisplayValues AppRuntime::GetAutoDisplayValues() const
+{
+    AutoDisplayValues values;
+    const std::lock_guard<std::mutex> lock(m_transitionMutex);
+    if (!m_autoDisplayDefaults || !m_autoDisplayDefaults->hasResult
+        || !m_renderSnapshot
+        || !GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)) {
+        return values;
+    }
+    values.isoValue = m_autoDisplayDefaults->isoValue;
+    values.backgroundValue = m_autoDisplayDefaults->backgroundValue;
+    values.materialValue = m_autoDisplayDefaults->materialValue;
+    return values;
 }
 
 void AppRuntime::SetBackground(const BackgroundColor& bg)
@@ -1123,6 +1446,7 @@ std::array<double, 3> AppRuntime::GetSpacing() const
 
 void AppRuntime::SetWindowLevel(double ww, double wc)
 {
+    // 展示状态同步记录两个字段都来自用户写入；事务失败时随 shadow 一起回滚。
     m_viewState->SetWindowLevel(ww, wc);
 }
 
@@ -1131,19 +1455,37 @@ bool AppRuntime::ResetWindowLevel()
     if (!m_sharedState || !m_viewState) return false;
     auto windowLevel = GetAutoWindowLevel(
         m_sharedState->GetScalarRange());
-    // Data.Select 可已更新共享范围，而当前 View 仍显示旧输入；不能拼接两源参数。
-    if (GetIsOwnerThread() && windowLevel && m_renderSnapshot && m_renderSnapshot->data
-        && m_sharedState->GetDataRevision() == m_renderSnapshot->data->self) {
-        if (const auto iso = GetAutoDisplayIso(m_renderSnapshot))
-            windowLevel->windowCenter = *iso;
+    const bool sameInput = GetIsOwnerThread() && m_renderSnapshot
+        && m_renderSnapshot->data
+        && m_sharedState->GetDataRevision() == m_renderSnapshot->data->self;
+    const bool peakBased = windowLevel && !m_dataStage && sameInput
+        && m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)
+        && m_autoDisplayDefaults->backgroundValue
+        && m_autoDisplayDefaults->materialValue;
+    if (peakBased) {
+        if (const auto peakLevel = MakePeakWindowLevel(
+                *m_autoDisplayDefaults->backgroundValue,
+                *m_autoDisplayDefaults->materialValue,
+                GetViewportBackgroundFraction())) {
+            windowLevel->windowWidth = peakLevel->windowWidth;
+        }
     }
+    // 共享范围可能已被 Data.Select 更新而 View 仍显示旧输入；
+    // 只有两者指向同一修订时，缓存峰值才属于本次重置使用的输入。
+    std::optional<double> isoValue;
+    if (sameInput && m_renderSnapshot && m_autoDisplayDefaults
+        && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, m_renderSnapshot)
+        && m_autoDisplayDefaults->isoValue) {
+        isoValue = m_autoDisplayDefaults->isoValue;
+    }
+    if (!isoValue && sameInput) isoValue = GetAutoDisplayIso(m_renderSnapshot);
+    if (isoValue) windowLevel->windowCenter = *isoValue;
     if (!windowLevel) return false;
-    {
-        const std::lock_guard<std::mutex> lock(m_transitionMutex);
-        if (!m_viewState->ResetWindowLevel(*windowLevel)) return false;
-        if (m_hasViewUpdate) m_suppliedAutoWindowUpdate = false;
-        else m_hasSuppliedAutoWindow = false;
-    }
+    // 重置让宽度与中心都回到自动来源；晚到峰值可以继续更新这两个字段。
+    if (!m_viewState->ResetWindowLevel(*windowLevel,
+            WindowFieldSource::Auto, WindowFieldSource::Auto)) return false;
     m_hasAutoWindowReset = true;
     SetDirty();
     return true;
@@ -1154,13 +1496,9 @@ bool AppRuntime::ResetWindowLevel(
 {
     if (!m_viewState || !std::isfinite(windowLevel.windowWidth)
         || windowLevel.windowWidth <= 0.0 || !std::isfinite(windowLevel.windowCenter)) return false;
-    {
-        const std::lock_guard<std::mutex> lock(m_transitionMutex);
-        if (!m_viewState->ResetWindowLevel(windowLevel)) return false;
-        // Auto 加具体值（含快照恢复）是已确定的本次请求，不能被后台默认重写。
-        if (m_hasViewUpdate) m_suppliedAutoWindowUpdate = true;
-        else m_hasSuppliedAutoWindow = true;
-    }
+    // 带参 Auto 是调用方/快照给出的确定值，两个字段都不被后台默认重写。
+    if (!m_viewState->ResetWindowLevel(windowLevel,
+            WindowFieldSource::Supplied, WindowFieldSource::Supplied)) return false;
     SetDirty();
     return true;
 }
@@ -1255,6 +1593,42 @@ VolumeQuality AppRuntime::GetTargetQuality() const
 {
     std::lock_guard<std::mutex> lock(m_viewConfigMutex);
     return m_requestedQuality;
+}
+
+bool AppRuntime::SetIsoQuality(const VolumeQuality quality)
+{
+    std::lock_guard<std::mutex> transitionLock(m_transitionMutex);
+    switch (quality) {
+    case VolumeQuality::Auto:
+    case VolumeQuality::Low:
+    case VolumeQuality::High:
+    case VolumeQuality::XHigh:
+    case VolumeQuality::Ultra:
+        break;
+    default:
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+        if (m_requestedIsoQuality == quality
+            && quality != VolumeQuality::Auto) return true;
+        m_requestedIsoQuality = quality;
+    }
+    SetPendingFlags(UpdateFlags::Quality);
+    SetSyncNeeded();
+    return true;
+}
+
+VolumeQuality AppRuntime::GetIsoQuality() const
+{
+    std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+    return m_appliedIsoQuality;
+}
+
+VolumeQuality AppRuntime::GetTargetIsoQuality() const
+{
+    std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+    return m_requestedIsoQuality;
 }
 
 bool AppRuntime::SetFeatureActive(
@@ -1817,6 +2191,39 @@ std::optional<WindowLevelParams> AppRuntime::GetAutoWindowLevel(
         std::max(rangeWidth, safeWidth), windowCenter };
 }
 
+std::optional<WindowLevelParams> AppRuntime::GetAutoDisplayWindowLevel(
+    const VtkRenderInputSnapshot& snapshot,
+    const std::array<double, 2>& scalarRange) const
+{
+    // 背景/材料峰可用时，默认窗宽窗位按峰到灰度的落点：空气与视口背景同灰，
+    // 材料约 80% 亮度；仅在统计结果对应同一输入时使用，否则回退全范围。
+    if (m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
+        && m_autoDisplayDefaults->backgroundValue
+        && m_autoDisplayDefaults->materialValue) {
+        if (const auto peakLevel = MakePeakWindowLevel(
+                *m_autoDisplayDefaults->backgroundValue,
+                *m_autoDisplayDefaults->materialValue,
+                GetViewportBackgroundFraction())) {
+            return peakLevel;
+        }
+    }
+    return GetAutoWindowLevel(scalarRange);
+}
+
+double AppRuntime::GetViewportBackgroundFraction() const
+{
+    // 2D 视口背景由渲染器背景色决定；背景峰按同一亮度显示，矩形边界才会消失。
+    if (GetIsOwnerThread() && m_renderer) {
+        const double* color = m_renderer->GetBackground();
+        const double luminance =
+            0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+        if (std::isfinite(luminance))
+            return std::clamp(luminance, 0.02, 0.30);
+    }
+    return 27.0 / 255.0;
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // 主线程更新编排入口
 // ─────────────────────────────────────────────────────────────────────
@@ -1844,6 +2251,8 @@ bool AppRuntime::SendUpdates()
 
     // 默认结果只由完整 owner 更新领取，不能进入 frame freeze 的 pending-only 路径。
     SendAutoDisplayDefaults();
+    // 稳健值域在后台估计；迟到结果只替换仍为默认派生的传递函数。
+    SendRobustRangeDefaults();
     const bool isPendingSet = SendPendingUpdates();
     // 普通刷新可刚刚正式提交新输入；只接纳后台统计，不在本轮回读或等待结果。
     StartAutoDisplayDefaults();
@@ -2019,8 +2428,8 @@ void AppRuntime::SendLoadCommit()
     const bool isSuccess = result.status == LoadCommitStatus::Succeeded;
     if (m_dataManager && terminal.pending && terminal.pending->data)
         m_dataManager->SetLoadStatus(terminal.pending->data->self,
-            isSuccess ? DataLoadStatus::Active
-                : result.status == LoadCommitStatus::Cancelled ? DataLoadStatus::Cancelled : DataLoadStatus::Failed);
+            isSuccess ? DataInternal::LoadStatus::Active
+                : result.status == LoadCommitStatus::Cancelled ? DataInternal::LoadStatus::Cancelled : DataInternal::LoadStatus::Failed);
     // 显示失败保留正式数据修订和可重试候选。
     m_ownedCallback = std::move(terminal.callback);
     if (!m_sharedState || !m_dataManager) return;
@@ -2155,7 +2564,6 @@ bool AppRuntime::StartViewUpdate()
     const std::lock_guard<std::mutex> lock(m_transitionMutex);
     if (!m_viewState || !m_viewState->StartUpdate()) return false;
     m_hasViewUpdate = true;
-    m_suppliedAutoWindowUpdate.reset();
     return true;
 }
 
@@ -2168,15 +2576,12 @@ bool AppRuntime::SetViewUpdateCommit(
         const bool isRetry = isCommitted && m_transitionFailure.has_value();
         if (isRetry && m_transitionRevision == (std::numeric_limits<std::uint64_t>::max)()) return false;
         if (!m_viewState || !m_viewState->SetUpdateCommit(isCommitted, pendingFlags)) return false;
-        if (isCommitted && m_suppliedAutoWindowUpdate.has_value())
-            m_hasSuppliedAutoWindow = *m_suppliedAutoWindowUpdate;
         if (isRetry) {
             // 推进请求身份，使已终结候选与旧失败立即失效，而非只清查询标记。
             // 保留旧值至新候选冻结，清理重入期间接受的后续重试也须有独立代数。
             ++m_transitionRevision;
             m_hasDataRefreshNeed = true;
         }
-        m_suppliedAutoWindowUpdate.reset();
         m_hasViewUpdate = false;
     }
     // 事务期间到达的默认保留原门铃，关闭后在完整 owner 更新恢复，锁外通知。
@@ -2207,6 +2612,8 @@ bool AppRuntime::ClearRenderInput(const DataEntityId& entity) noexcept
         ClearStrategies();
         m_renderSnapshot.reset();
         m_autoDisplayDefaults.reset();
+        ResetRobustRangeDefaults();
+        ClearDefaultTransferPlans();
         m_hasDataRefreshNeed = false;
         {
             const std::lock_guard<std::mutex> lock(m_transitionMutex);
@@ -2388,7 +2795,11 @@ bool AppRuntime::GetStageCurrent(const DataStage& stage) const
     if (stage.transitionRevision != m_transitionRevision
         || stage.mode != static_cast<VizMode>(m_pendingVizModeInt.load())) return false;
     // 只比较候选实际依赖的生产参数；颜色、游标等增量不会取消 CPU 产品。
-    return stage.nextParams.volumeQuality == GetTargetQuality()
+    const bool isIsoMode = stage.mode == VizMode::IsoSurface
+        || stage.mode == VizMode::CompositeIsoSurface;
+    return (isIsoMode
+            ? stage.nextParams.isoQuality == GetTargetIsoQuality()
+            : stage.nextParams.volumeQuality == GetTargetQuality())
         && stage.nextParams.isDenoiseOn == GetDenoiseOn()
         && (stage.hasDefaultIso
             ? !m_hasExplicitIso && stage.previousIso == GetIsoThreshold()
@@ -2507,6 +2918,20 @@ std::optional<double> AppRuntime::GetAutoDisplayIso(const VtkRenderInputSnapshot
         ? m_autoDisplayDefaults->isoValue : std::nullopt;
 }
 
+std::optional<double> AppRuntime::GetAutomaticIsoDefault(
+    const VtkRenderInputSnapshot& snapshot,
+    const std::array<double, 2>& scalarRange) const
+{
+    if (const auto iso = GetAutoDisplayIso(snapshot)) return iso;
+    if (!std::isfinite(scalarRange[0]) || !std::isfinite(scalarRange[1])
+        || scalarRange[1] < scalarRange[0]) {
+        return std::nullopt;
+    }
+    // 无可靠双峰时的共享回退；执行者17 的单峰/无峰中位数规则在此统一生效，
+    // 数据提交与“自动 ISO”请求自动跟随同一来源。
+    return scalarRange[0] * 0.5 + scalarRange[1] * 0.5;
+}
+
 void AppRuntime::StartAutoDisplayDefaults() noexcept
 {
     if (!m_isAccepting.load() || !m_autoDisplayDefaults
@@ -2517,7 +2942,28 @@ void AppRuntime::StartAutoDisplayDefaults() noexcept
         const auto admission = m_histogram->StartAutoIso(defaults.snapshot->data->self, payload,
             [this](RenderLaneWork work) {
                 // 复用通用后台 lane；统计绝不占用 load/render 的 worker 或提交槽。
-                return m_taskExecutor->SendTask(std::move(work), LoadEventKind::None);
+                // 完成时把本视图标脏并通知宿主：否则界面已空闲时不会再有 owner
+                // tick，迟到的默认值永远不会被应用。
+                auto inner = std::make_shared<RenderLaneWork>(std::move(work));
+                RenderLaneWork wrapped([this, inner](TaskStopToken token) {
+                    bool isOk = true;
+                    try { (*inner)(token); }
+                    catch (const std::exception& error) {
+                        std::cerr << "[AutoIso] worker exception: " << error.what() << '\n';
+                        isOk = false;
+                    }
+                    catch (...) {
+                        std::cerr << "[AutoIso] worker exception: unknown\n";
+                        isOk = false;
+                    }
+                    // SetDirty 只写 atomic 并投递宿主队列，可由 worker 线程调用；
+                    // AppRuntime 析构时先停并 join m_taskExecutor（声明顺序在
+                    // m_viewState 之前，见 AppRuntime.h:464），本 lambda 不会
+                    // 在析构后的成员上运行。
+                    SetDirty();
+                    return isOk;
+                });
+                return m_taskExecutor->SendTask(std::move(wrapped), LoadEventKind::None);
             }, defaults.task);
         if (admission == TaskAdmissionResult::Accepted || admission == TaskAdmissionResult::QueueFull) return;
         defaults.hasResult = true;
@@ -2533,7 +2979,19 @@ void AppRuntime::StartAutoDisplayDefaults() noexcept
 
 void AppRuntime::SendAutoDisplayDefaults()
 {
+    // 视图可能直接以已发布数据创建（没有自己的提交事务）：此时也要为当前
+    // renderSnapshot 建立候选容器，否则迟到的默认值任务永远不会启动。
+    // 口径与 SetDataStageComplete 一致：非图像快照（纯网格）不建候选，
+    // 否则网格提交后在下一个 tick 会把刚清掉的候选又建回来并尝试峰值估计。
+    if (!m_autoDisplayDefaults && m_renderSnapshot && m_renderSnapshot->image
+        && m_isAccepting.load()) {
+        m_autoDisplayDefaults = AutoDisplayDefaults{m_renderSnapshot};
+        m_autoDefaultsCancelRetries = 0;
+    }
     if (!m_isAccepting.load() || !m_autoDisplayDefaults) return;
+    // 数据阶段进行中不应用也不销毁候选默认值：提交时按新快照接管/保留，
+    // 避免每次布局或模式刷新都取消正在进行的峰值估计（大数据上永远算不完）。
+    if (m_dataStage) return;
     if (m_hasAutoWindowReset.exchange(false)) m_autoDisplayDefaults->needsApply = true;
     const auto snapshot = m_autoDisplayDefaults->snapshot;
     const auto sharedSource = m_sharedState->GetDataRevision();
@@ -2547,14 +3005,37 @@ void AppRuntime::SendAutoDisplayDefaults()
         if (!m_autoDisplayDefaults->task) return;
         const auto result = m_autoDisplayDefaults->task->GetResult();
         if (!result) return;
+        if (result->isCancelled) {
+            // 统计被取消（会话重建/换源）：只在输入未变且仍接受时有限次重试，
+            // 持续取消时不再自我唤醒，避免空转。
+            m_autoDisplayDefaults->task.reset();
+            m_autoDisplayDefaults->needsApply = true;
+            if (m_isAccepting.load() && GetSameInput(snapshot, m_renderSnapshot)
+                && m_autoDefaultsCancelRetries < 3) {
+                ++m_autoDefaultsCancelRetries;
+                if (m_onWorkAvailable) m_onWorkAvailable();
+            }
+            else {
+                m_autoDisplayDefaults->hasResult = true;
+                m_autoDisplayDefaults->needsApply = false;
+                std::cerr << "[AutoIso] 自动峰值重试耗尽 reason=cancelled retries="
+                          << m_autoDefaultsCancelRetries << "，沿用范围中点\n";
+            }
+            return;
+        }
+        m_autoDefaultsCancelRetries = 0;
         m_autoDisplayDefaults->hasResult = true;
-        if (!result->isCancelled) m_autoDisplayDefaults->isoValue = result->isoValue;
+        m_autoDisplayDefaults->isoValue = result->isoValue;
+        m_autoDisplayDefaults->backgroundValue = result->backgroundValue;
+        m_autoDisplayDefaults->materialValue = result->materialValue;
         m_autoDisplayDefaults->task.reset();
     }
     // 其他数据事务仍可使用原候选参数；迟到默认不使它失效或重启。
-    if (m_dataStage || !m_autoDisplayDefaults->needsApply) return;
+    if (!m_autoDisplayDefaults->needsApply) return;
     const std::lock_guard<std::mutex> lock(m_transitionMutex);
     if (m_hasViewUpdate) {
+        // 视图更新在途：只置位，由 SetViewUpdateCommit 在更新结束后统一
+        // SetDirty 再应用；不在锁内回调宿主，也不每个 tick 自我唤醒。
         m_hasAutoWindowReset = true;
         return;
     }
@@ -2564,12 +3045,329 @@ void AppRuntime::SendAutoDisplayDefaults()
     if (!m_hasExplicitIso && m_isoSource == snapshot->data->self
         && (m_currentMode == VizMode::IsoSurface || m_currentMode == VizMode::CompositeIsoSurface))
         m_viewState->SetIsoValue(*iso);
-    if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) return;
-    if (!m_hasSuppliedAutoWindow) {
-        auto windowLevel = m_viewState->GetWindowLevel();
-        windowLevel.windowCenter = *iso;
-        (void)m_viewState->SetAutoWindowLevel(windowLevel);
+    if (!m_isAccepting.load() || !GetSameInput(snapshot, m_renderSnapshot)) {
+        // 输入已变化：这一轮结果不再属于当前输入，丢弃而不是重试。
+        m_autoDisplayDefaults.reset();
+        return;
     }
+    // 晚到峰值按字段来源更新：只有仍为“自动”的字段允许被替换；
+    // 调用方或用户已给出的字段保持不动。
+    if (m_viewState->GetWindowLevelMode() == WindowLevelMode::Auto) {
+        if (m_autoDisplayDefaults->backgroundValue
+            && m_autoDisplayDefaults->materialValue) {
+            if (const auto peakLevel = MakePeakWindowLevel(
+                    *m_autoDisplayDefaults->backgroundValue,
+                    *m_autoDisplayDefaults->materialValue,
+                    GetViewportBackgroundFraction())) {
+                auto windowLevel = m_viewState->GetWindowLevel();
+                bool changed = false;
+                if (m_viewState->GetWindowWidthSource() == WindowFieldSource::Auto) {
+                    windowLevel.windowWidth = peakLevel->windowWidth;
+                    changed = true;
+                }
+                if (m_viewState->GetWindowCenterSource() == WindowFieldSource::Auto) {
+                    windowLevel.windowCenter = *iso;
+                    changed = true;
+                }
+                if (changed) (void)m_viewState->SetAutoWindowLevel(windowLevel);
+            }
+        } else {
+            auto windowLevel = m_viewState->GetWindowLevel();
+            if (m_viewState->GetWindowCenterSource() == WindowFieldSource::Auto) {
+                windowLevel.windowCenter = *iso;
+                (void)m_viewState->SetAutoWindowLevel(windowLevel);
+            }
+        }
+    }
+}
+
+bool AppRuntime::GetSameInputIdentity(
+    const TransferInputIdentity& identity,
+    const VtkRenderInputSnapshot& snapshot)
+{
+    if (!snapshot || !snapshot->data || identity.data != snapshot->data->self
+        || identity.binding.has_value() != snapshot->binding.has_value()) {
+        return false;
+    }
+    return !identity.binding
+        || (identity.binding->name == snapshot->binding->name
+            && identity.binding->revision == snapshot->binding->revision
+            && identity.binding->target == snapshot->binding->target);
+}
+
+std::optional<AppRuntime::DefaultTransferPlan> AppRuntime::GetDefaultTransferPlan(
+    const VtkRenderInputSnapshot& snapshot) const
+{
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    const auto plan = std::find_if(
+        m_defaultTransferPlans.begin(), m_defaultTransferPlans.end(),
+        [&](const DefaultTransferPlan& entry) {
+            return GetSameInputIdentity(entry.input, snapshot);
+        });
+    return plan != m_defaultTransferPlans.end()
+        ? std::optional<DefaultTransferPlan>(*plan) : std::nullopt;
+}
+
+void AppRuntime::SetDefaultTransferPlan(
+    const VtkRenderInputSnapshot& snapshot,
+    const VolumeTransferFunction& function)
+{
+    if (!snapshot || !snapshot->data) return;
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    const TransferInputIdentity input{ snapshot->data->self, snapshot->binding };
+    const auto plan = std::find_if(
+        m_defaultTransferPlans.begin(), m_defaultTransferPlans.end(),
+        [&](const DefaultTransferPlan& entry) {
+            return GetSameInputIdentity(entry.input, snapshot);
+        });
+    if (plan != m_defaultTransferPlans.end()) {
+        plan->input = input;
+        plan->function = function;
+        return;
+    }
+    // 新候选准备期间仍须保留已提交输入的迟到应用计划。
+    constexpr std::size_t planLimit = 2;
+    if (m_defaultTransferPlans.size() >= planLimit)
+        m_defaultTransferPlans.erase(m_defaultTransferPlans.begin());
+    m_defaultTransferPlans.push_back(
+        DefaultTransferPlan{ input, function });
+}
+
+void AppRuntime::RemoveDefaultTransferPlan(
+    const VtkRenderInputSnapshot& snapshot)
+{
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    m_defaultTransferPlans.erase(
+        std::remove_if(
+            m_defaultTransferPlans.begin(), m_defaultTransferPlans.end(),
+            [&](const DefaultTransferPlan& entry) {
+                return GetSameInputIdentity(entry.input, snapshot);
+            }),
+        m_defaultTransferPlans.end());
+}
+
+void AppRuntime::ClearDefaultTransferPlans() noexcept
+{
+    const std::lock_guard<std::mutex> lock(m_defaultTransferPlanMutex);
+    m_defaultTransferPlans.clear();
+}
+
+std::optional<RobustScalarRange> AppRuntime::GetReadyRobustRange(
+    const VtkRenderInputSnapshot& snapshot) const
+{
+    if (!snapshot || !snapshot->data) return std::nullopt;
+    const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
+    const auto data = snapshot->data->self;
+    if (m_robustRange && m_robustRange->data == data
+        && m_robustRange->hasResult && m_robustRange->result) {
+        return m_robustRange->result;
+    }
+    for (const auto& entry : m_robustRangeCache) {
+        if (entry.data == data) return entry.range;
+    }
+    return std::nullopt;
+}
+
+void AppRuntime::CacheRobustRangeLocked(
+    const DataRevisionRef& data,
+    const RobustScalarRange& range)
+{
+    const auto found = std::find_if(
+        m_robustRangeCache.begin(), m_robustRangeCache.end(),
+        [&](const CachedRobustRange& entry) { return entry.data == data; });
+    if (found != m_robustRangeCache.end()) {
+        found->range = range;
+        return;
+    }
+    constexpr std::size_t cacheLimit = 4;
+    if (m_robustRangeCache.size() >= cacheLimit)
+        m_robustRangeCache.erase(m_robustRangeCache.begin());
+    m_robustRangeCache.push_back(CachedRobustRange{ data, range });
+}
+
+void AppRuntime::ResetRobustRangeDefaults() noexcept
+{
+    const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
+    ResetRobustRangeDefaultsLocked();
+    // 停止或清空显示输入后不再保留历史结果与诊断。
+    m_robustRangeCache.clear();
+    m_robustRangeDiagnostic.clear();
+}
+
+void AppRuntime::ResetRobustRangeDefaultsLocked() noexcept
+{
+    if (m_robustRange && m_robustRange->state)
+        m_robustRange->state->isCancelled.store(
+            true, std::memory_order_release);
+    m_robustRange.reset();
+}
+
+AppRuntime::RobustRangeStart AppRuntime::StartRobustRangeEstimatorLocked(
+    const VtkRenderInputSnapshot& snapshot) noexcept
+{
+    if (!m_isAccepting.load() || !m_robustRange || m_robustRange->hasResult
+        || m_robustRange->state) return RobustRangeStart::Unavailable;
+    if (!snapshot || !snapshot->data || !snapshot->image
+        || m_robustRange->data != snapshot->data->self
+        || !m_taskExecutor) return RobustRangeStart::Unavailable;
+    const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(
+        snapshot->data->payload);
+    const auto values = payload ? payload->GetValues() : ImageScalarBytes{};
+    if (!values || !values->data()) return RobustRangeStart::Unavailable;
+    const auto type = payload->GetValueType();
+    // RAW Float16 在加载边界统一转成 float32 载荷（RawVolumeDataManager::
+    // SetDataLoaded 分配 VTK_FLOAT 并由 SetRasScalarsF16 转换，CreateImagePayload
+    // 记录 Float32），此处只防御异常载荷，避免用错误宽度读出 NaN 采样。
+    if (type == ImageValueType::Unknown
+        || type == ImageValueType::Float16) return RobustRangeStart::Unavailable;
+    const auto components = payload->GetComponentCount();
+    const auto scalarBytes = GetImageValueBytes(type);
+    const auto* scalars = snapshot->image->GetPointData()
+        ? snapshot->image->GetPointData()->GetScalars() : nullptr;
+    if (!scalars) return RobustRangeStart::Unavailable;
+    const auto tupleCount = static_cast<std::size_t>(
+        scalars->GetNumberOfTuples());
+    if (components == 0 || scalarBytes == 0 || tupleCount == 0
+        || tupleCount > values->size() / scalarBytes / components) {
+        return RobustRangeStart::Unavailable;
+    }
+    try {
+        // 状态分配与任务构造都纳入异常回退：本函数标 noexcept，分配失败
+        // 只能落到“沿用完整值域”，不能让 terminate 中止界面线程。
+        auto state = std::make_shared<RobustScalarRangeState>();
+        RenderLaneWork work(
+            [values, type, components, tupleCount, state](TaskStopToken stop) {
+                // 私有统计执行期限（ENGINEERING.core 10.3）：固定 30 s，从 worker
+                // 开始执行起算；排队由既有有界 lane 与停止治理，不改 TaskStopToken。
+                // 依据：700 全流程（含 4.76 GB 加载）实测 7.6 s，2M 采样 Release
+                // 亚秒级，30 s 是保守的固定上限且与数据量无关。
+                const auto deadline = std::chrono::steady_clock::now()
+                    + std::chrono::seconds(30);
+                const auto isStopped = [&] {
+                    return stop.GetIsStopped()
+                        || state->isCancelled.load(std::memory_order_acquire);
+                };
+                std::optional<RobustScalarRange> result;
+                std::string message;
+                try {
+                    if (!isStopped()) {
+                        // 与提交路径同一抽样实现；只读取不可变载荷，不触碰 VTK 对象。
+                        // 超时在采样检查与最终写结果前各核一次，返回空结果。
+                        result = EstimateRobustScalarRange(
+                            tupleCount,
+                            [&](const std::size_t index) {
+                                return ReadRobustScalarRangeValue(
+                                    type, values->data(), index * components);
+                            },
+                            isStopped, deadline);
+                        if (!result && !isStopped()
+                            && std::chrono::steady_clock::now() >= deadline) {
+                            message = "robust range deadline";
+                        }
+                    }
+                }
+                catch (const std::exception& error) {
+                    message = error.what();
+                }
+                catch (...) {
+                    message = "robust scalar range estimation failed";
+                }
+                // 诊断只随结果带回；worker 与 owner 都不在界面线程写日志。
+                {
+                    const std::lock_guard<std::mutex> lock(state->mutex);
+                    state->result = std::move(result);
+                    state->message = std::move(message);
+                    state->isFinished = true;
+                }
+                return true;
+            });
+        const auto admission = m_taskExecutor->SendTask(
+            std::move(work), LoadEventKind::None);
+        if (admission == TaskAdmissionResult::Accepted) {
+            m_robustRange->state = std::move(state);
+            return RobustRangeStart::Started;
+        }
+        // QueueFull 不保留请求：等现有任务完成通知后按同一输入重试。
+        if (admission == TaskAdmissionResult::QueueFull)
+            return RobustRangeStart::RetryLater;
+    }
+    catch (...) {
+    }
+    // 后台 lane 不可用时不回退到界面线程扫描，保持完整值域默认。
+    return RobustRangeStart::Unavailable;
+}
+
+void AppRuntime::SendRobustRangeDefaults()
+{
+    const std::lock_guard<std::mutex> lock(m_robustRangeMutex);
+    if (!m_isAccepting.load()) {
+        ResetRobustRangeDefaultsLocked();
+        return;
+    }
+    const auto committed = m_renderSnapshot;
+    if (!committed || !committed->image) {
+        ResetRobustRangeDefaultsLocked();
+        return;
+    }
+    // 只按数据修订失效：绑定重排、切页或同数据重绑都复用后台结果。
+    if (m_robustRange && m_robustRange->data != committed->data->self)
+        ResetRobustRangeDefaultsLocked();
+    const auto plan = GetDefaultTransferPlan(committed);
+    if (!plan) return;
+    if (!m_robustRange) {
+        m_robustRange = RobustRangeDefaults{};
+        m_robustRange->data = committed->data->self;
+    }
+    auto& range = *m_robustRange;
+    if (!range.hasResult) {
+        if (!range.state) {
+            const auto start = StartRobustRangeEstimatorLocked(committed);
+            if (start == RobustRangeStart::RetryLater) return;
+            if (start == RobustRangeStart::Unavailable) {
+                // 同一修订的非 QueueFull 失败最多重试固定次数，耗尽后永久沿用
+                // 完整值域；只在状态里记录诊断，不在界面线程写同步日志。
+                constexpr int admissionFailureLimit = 3;
+                if (++range.admissionFailures >= admissionFailureLimit) {
+                    range.hasResult = true;
+                    m_robustRangeDiagnostic =
+                        "RobustRange: statistics task unavailable";
+                }
+                return;
+            }
+            if (!range.state) return;
+        }
+        bool isFinished = false;
+        std::optional<RobustScalarRange> result;
+        std::string message;
+        {
+            const std::lock_guard<std::mutex> lock(range.state->mutex);
+            isFinished = range.state->isFinished;
+            result = range.state->result;
+            message = range.state->message;
+        }
+        if (!isFinished) return;
+        range.state.reset();
+        range.hasResult = true;
+        range.result = std::move(result);
+        if (range.result) CacheRobustRangeLocked(range.data, *range.result);
+        // 值域不可分辨属于正常回退；真正失败只记录状态，不写同步日志。
+        if (!range.result && !message.empty())
+            m_robustRangeDiagnostic = "RobustRange: " + message;
+    }
+    // 数据事务期间不改展示真源；下一轮本函数会在同一输入上继续尝试。
+    if (range.isApplied || !range.result || m_dataStage) return;
+    if (!GetSameInput(committed, m_renderSnapshot)) return;
+    // 来源标记是首要条件；数值按 IEEE 位模式精确比较，不使用 1e-9 近似。
+    if (!m_viewState->GetTransferAuto()
+        || !GetTransferBitsEqual(
+            m_viewState->GetVolumeTransferFunction(), plan->function)) {
+        return;
+    }
+    const auto function = GetDefaultVolumeTransfer(committed, &*range.result);
+    if (!function) return;
+    // 只有实际写入成功才记为已应用；SetAutoTransfer 内部对来源的拒绝不吞掉
+    // 将来的自动恢复（届时仍可再次应用），也不提前结束本修订的迟到窗口。
+    if (m_viewState->SetAutoTransfer(*function)) range.isApplied = true;
 }
 
 DataStageStatus AppRuntime::StartDataStage(
@@ -2614,6 +3412,8 @@ DataStageStatus AppRuntime::StartDataStage(
         stage.mode = static_cast<VizMode>(m_pendingVizModeInt.load());
         stage.transitionRevision = m_transitionRevision;
         stage.nextParams = GetRenderParams(UpdateFlags::All);
+        stage.startTransfer = stage.nextParams.volumeTransferFunction;
+        stage.startGradient = GetGradientOpacity();
         if (m_dataStageIdentity
             && m_dataStageIdentity->serial == (std::numeric_limits<std::uint64_t>::max)())
             return DataStageStatus::Failed;
@@ -2658,8 +3458,14 @@ DataStageStatus AppRuntime::StartDataStage(
                 return finish(DataStageStatus::Failed);
             }
             // 统计尚未完成时保持原同步默认；后台结果不进入数据准备关键路径。
+            // 自动默认值与“自动 ISO”请求共用 GetAutomaticIsoDefault 的同一回退。
             stage.previousIso = stage.nextParams.isoValue;
-            stage.nextParams.isoValue = GetAutoDisplayIso(snapshot).value_or(low * 0.5 + high * 0.5);
+            const auto automaticIso = GetAutomaticIsoDefault(snapshot, {low, high});
+            if (!automaticIso) {
+                lock.unlock();
+                return finish(DataStageStatus::Failed);
+            }
+            stage.nextParams.isoValue = *automaticIso;
             stage.hasDefaultIso = true;
         }
     }
@@ -2670,11 +3476,21 @@ DataStageStatus AppRuntime::StartDataStage(
         !stage.nextParams.volumeTransferFunction.colorNodes.empty();
     const bool hasOpacityTransfer =
         !stage.nextParams.volumeTransferFunction.opacityNodes.empty();
-    if (m_viewState->GetTransferAuto()) {
-        const auto function = GetDefaultVolumeTransfer(snapshot);
+    // 同源重载保留用户显式节点（按新值域校验）；真正的换源才使用按新数据
+    // 计算的默认节点，并在提交时决定是否覆盖（加载期间的显式编辑仍然保留）。
+    const bool isNewSource = m_autoDisplayDefaults
+        && !GetSameSourceIdentity(m_autoDisplayDefaults->snapshot, snapshot);
+    if (m_viewState->GetTransferAuto() || isNewSource) {
+        // 值域不在界面线程扫描：同一输入已完成的后台结果直接复用，否则先用
+        // 完整值域完成提交，稳健值域由 SendRobustRangeDefaults 迟到替换。
+        const auto robustRange = GetReadyRobustRange(snapshot);
+        const auto function = GetDefaultVolumeTransfer(
+            snapshot, robustRange ? &*robustRange : nullptr);
         if (!function) return finish(DataStageStatus::Failed);
         stage.nextParams.volumeTransferFunction = *function;
         stage.hasDefaultTransfer = true;
+        // 记录本次实际写入的默认值，供迟到值域核对“仍未被改写”。
+        SetDefaultTransferPlan(snapshot, *function);
     }
     else if (hasColorTransfer != hasOpacityTransfer
         || !hasColorTransfer
@@ -2685,11 +3501,23 @@ DataStageStatus AppRuntime::StartDataStage(
             stage.readyState.scalarRange)) {
         return finish(DataStageStatus::Failed);
     }
-    const auto autoWindowLevel = GetAutoWindowLevel(
-        stage.readyState.scalarRange);
+    else {
+        // 显式节点不是默认派生值，后台值域不得替换。
+        RemoveDefaultTransferPlan(snapshot);
+    }
+    const auto autoWindowLevel = GetAutoDisplayWindowLevel(
+        snapshot, stage.readyState.scalarRange);
     if (!autoWindowLevel) return finish(DataStageStatus::Failed);
     stage.autoWindowLevel = *autoWindowLevel;
-    if (const auto iso = GetAutoDisplayIso(snapshot)) stage.autoWindowLevel.windowCenter = *iso;
+    // 峰映射已按背景/材料确定窗位；只有回退全范围时才用自动 ISO 作为窗位。
+    const bool peakBased = m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
+        && m_autoDisplayDefaults->backgroundValue
+        && m_autoDisplayDefaults->materialValue;
+    if (!peakBased) {
+        if (const auto iso = GetAutoDisplayIso(snapshot))
+            stage.autoWindowLevel.windowCenter = *iso;
+    }
     if (m_viewState->GetWindowLevelMode()
         == WindowLevelMode::Auto) {
         stage.nextParams.windowLevel = stage.autoWindowLevel;
@@ -2701,10 +3529,12 @@ DataStageStatus AppRuntime::StartDataStage(
         && (!stage.oldSnapshot || !stage.oldSnapshot->data
             || stage.oldSnapshot->data->self != snapshot->data->self)) {
         const auto effectState =
-            stage.oldStrategy->GetRenderEffectState();
-        if (effectState.status == RenderEffectStatus::Staged
-            || effectState.status == RenderEffectStatus::Ready) {
-            // 旧输入上的正式 effect 事务尚未结束，只能等待，不能冻结为永久失败。
+            GetStrategyEffectState(stage.oldStrategy.get());
+        // 只等待“已渲染、待提交”的 effect 事务：它下一帧就会推进。
+        // 尚未渲染的 Staged 事务在换源期间拿不到帧（Pending 的数据阶段不做绘制），
+        // 继续等待会与绘制互锁；让换源完成，effect 随新策略重建 binding。
+        if (effectState.status == RenderInternal::EffectStatus::Ready
+            && effectState.stagedRevision != 0) {
             return DataStageStatus::Preparing;
         }
     }
@@ -2815,12 +3645,13 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 "Candidate visual state was rejected.");
         }
         if (effect) {
-            auto effectState = stage.nextStrategy->GetRenderEffectState();
-            if (effectState.status==RenderEffectStatus::Staged) {
+            auto effectState = GetStrategyEffectState(stage.nextStrategy.get());
+            if (effectState.status==RenderInternal::EffectStatus::Staged) {
                 auto window=m_renderWindow;
                 auto* generic=vtkGenericOpenGLRenderWindow::SafeDownCast(window);
                 if (!window || window->CheckInRenderStatus() || (!window->GetDoubleBuffer() && !window->GetOffScreenRendering())
-                    || (generic && !generic->GetReadyForRendering()))
+                    || (generic && (!generic->GetReadyForRendering()
+                        || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0)))
                     throw std::runtime_error("Candidate render context is unavailable.");
                 struct RenderWatch final {
                     vtkSmartPointer<vtkRenderWindow> window;
@@ -2838,30 +3669,52 @@ DataStageStatus AppRuntime::SetDataStageReady(
                 watch.window=window;watch.swapBuffers=window->GetSwapBuffers();
                 watch.callback=vtkSmartPointer<vtkCallbackCommand>::New();
                 watch.callback->SetClientData(&watch);
-                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void*) {
+                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void* message) {
                     auto& value=*static_cast<RenderWatch*>(data);
                     if(event==vtkCommand::EndEvent)value.ended=true;
-                    if(event==vtkCommand::ErrorEvent)value.failed=true;
+                    if (event == vtkCommand::ErrorEvent) {
+                        value.failed = true;
+                        RenderInternal::ForwardVtkErrorEvent(message);
+                    }
                 });
                 watch.endTag=window->AddObserver(vtkCommand::EndEvent,watch.callback);
                 watch.errorTag=window->AddObserver(vtkCommand::ErrorEvent,watch.callback);
-                // Prepare shader resources in the back buffer; no candidate frame is presented.
-                window->SwapBuffersOff();window->Render();
-                if(!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
-                effectState=stage.nextStrategy->GetRenderEffectState();
+                // Hidden iso actors skip the mapper and its shader callbacks. Draw the
+                // candidate in the back buffer to validate the replay, then restore visibility.
+                const bool needsVisibleProbe = stage.nextParams.material.opacity == 0.0
+                    && (stage.mode == VizMode::IsoSurface || stage.mode == VizMode::CompositeIsoSurface);
+                if (needsVisibleProbe) {
+                    auto probeParams = stage.nextParams;
+                    probeParams.material.opacity = 1.0;
+                    if (!stage.nextStrategy->SetVisualState(probeParams, UpdateFlags::Material))
+                        throw std::runtime_error("Candidate shader probe material was rejected.");
+                }
+                window->SwapBuffersOff();
+                window->Render();
+                if (needsVisibleProbe && !stage.nextStrategy->SetVisualState(stage.nextParams, UpdateFlags::Material))
+                    throw std::runtime_error("Candidate visual state could not be restored after shader validation.");
+                if (!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
+                effectState=GetStrategyEffectState(stage.nextStrategy.get());
             }
             const bool hasNoReplay =
-                effectState.status == RenderEffectStatus::Idle;
+                effectState.status == RenderInternal::EffectStatus::Idle;
             const bool isCommitted =
-                effectState.status == RenderEffectStatus::Committed;
+                effectState.status == RenderInternal::EffectStatus::Committed;
             const bool isReadyCommitted =
-                effectState.status == RenderEffectStatus::Ready
+                effectState.status == RenderInternal::EffectStatus::Ready
                 && effectState.stagedRevision != 0
                 && stage.nextStrategy->SetRenderEffectCommit(
                     effectState.stagedRevision);
-            if ((!hasNoReplay && !isCommitted && !isReadyCommitted)
+            const bool isUnsupported =
+                effectState.status == RenderInternal::EffectStatus::Failed
+                && effectState.failureReason == RenderEffectFailure::Unsupported;
+            if ((!hasNoReplay && !isCommitted && !isReadyCommitted && !isUnsupported)
                 || !stage.nextStrategy->SetRenderEffectUse(
                     RenderBindingUse::Current)) {
+                std::cerr << "[SetDataStageReady] Effect commit rejected: mode="
+                    << static_cast<int>(stage.mode) << " status=" << static_cast<int>(effectState.status)
+                    << " reason=" << static_cast<int>(effectState.failureReason)
+                    << " staged=" << effectState.stagedRevision << ' ' << effectState.message << '\n';
                 throw std::runtime_error(
                     "Candidate render effect commit failed.");
             }
@@ -2915,13 +3768,16 @@ bool AppRuntime::SetViewStage(
         return false;
     }
 
-    // 候选准备期间旧主图仍可接受展示变换；回滚值必须在真正切换前冻结。
-    m_dataStage->oldRulerInput = m_rulerInput;
     try {
         if (!m_dataStage->nextStrategy->SetRenderInputStamp({
                 snapshot->data->self })) {
             throw std::runtime_error(
                 "Committed input stamp was rejected.");
+        }
+        {
+            const std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+            m_dataStage->oldAppliedQuality = m_appliedQuality;
+            m_dataStage->oldAppliedIsoQuality = m_appliedIsoQuality;
         }
         m_renderSnapshot = snapshot;
         SetCurrentStrategy(
@@ -2929,15 +3785,25 @@ bool AppRuntime::SetViewStage(
         m_renderEffect=m_dataStage->nextEffect;
         m_renderModelMatrix=m_dataStage->nextParams.modelMatrix;
         {
+            // 只确认本 stage 对应模式的 applied 槽；另一模式的 applied
+            // 必须由该模式自己的产品提交更新，不能被这里的请求值提前写入。
+            const bool isIsoStage =
+                m_dataStage->mode == VizMode::IsoSurface
+                || m_dataStage->mode == VizMode::CompositeIsoSurface;
             std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-            m_appliedQuality =
-                m_dataStage->nextParams.volumeQuality;
+            if (isIsoStage) {
+                m_appliedIsoQuality =
+                    m_dataStage->nextParams.isoQuality;
+            }
+            else {
+                m_appliedQuality =
+                    m_dataStage->nextParams.volumeQuality;
+            }
         }
         SetRendererBg();
         SetPendingFlags(UpdateFlags::All);
         SetSyncNeeded();
         m_dataStage->isCommitted = true;
-        SetRulerInput(m_dataStage->nextParams, UpdateFlags::All);
         return true;
     }
     catch (const std::exception& error) {
@@ -2978,6 +3844,11 @@ bool AppRuntime::ResetViewStage(
             m_renderModelMatrix=stage.oldModelMatrix;
             m_currentStrategy = stage.oldStrategy;
             m_currentMode = stage.oldMode;
+            {
+                const std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+                m_appliedQuality = stage.oldAppliedQuality;
+                m_appliedIsoQuality = stage.oldAppliedIsoQuality;
+            }
             if (stage.oldStrategy) {
                 isReset = stage.oldStrategy->SetRenderInputStamp(
                     GetRenderInputStamp()) && isReset;
@@ -2996,9 +3867,6 @@ bool AppRuntime::ResetViewStage(
         isReset = false;
     }
     stage.isCommitted = false;
-    if (isCandidateCurrent) m_rulerInput = stage.oldRulerInput;
-    if (!isReset) m_rulerInput.hasData = false;
-    m_ruler.SetInput(m_rulerInput, m_rulerParams);
     SetDirty();
     return isReset;
 }
@@ -3031,7 +3899,7 @@ bool AppRuntime::ClearDataStage(
         if (m_dataStage->nextStrategy && effect
             && m_dataStage->isEffectAttached) {
             const auto effectState =
-                m_dataStage->nextStrategy->GetRenderEffectState();
+                GetStrategyEffectState(m_dataStage->nextStrategy.get());
             if (effectState.stagedRevision != 0) {
                 isCleared = m_dataStage->nextStrategy
                     ->ClearRenderEffectStage(effectState.stagedRevision)
@@ -3062,6 +3930,10 @@ void AppRuntime::SetDataStageComplete(
     }
     if (m_dataStage->hasDefaultIso) {
         std::lock_guard<std::mutex> lock(m_transitionMutex);
+        // 记录本次提交采用的默认 ISO（与 StartDataStage 的 GetAutomaticIsoDefault 同源），
+        // 供之后的“自动 ISO”重置复用，不按可能滞后的共享范围重新计算。
+        m_stageDefaultIso = m_dataStage->nextParams.isoValue;
+        m_stageDefaultIsoSource = m_dataStage->nextSnapshot->data->self;
         if (!m_hasExplicitIso && GetIsoThreshold() == m_dataStage->previousIso) {
             m_isoSource = m_dataStage->nextSnapshot->data->self;
             m_viewState->SetIsoValue(m_dataStage->nextParams.isoValue);
@@ -3073,16 +3945,39 @@ void AppRuntime::SetDataStageComplete(
         // 候选阶段不改展示真源；只有数据已不可逆发布后才提交自动值。
         // 若期间出现显式设置/拖拽，SetAutoWindowLevel 会保留新的 Manual 意图。
         const std::lock_guard<std::mutex> lock(m_transitionMutex);
-        if (m_viewState->SetAutoWindowLevel(m_dataStage->autoWindowLevel)) {
-            // 正常数据提交仍执行 c722 的 Auto 重置；旧的带参请求不跨该重置固化。
-            m_hasSuppliedAutoWindow = false;
-        }
+        (void)m_viewState->SetAutoWindowLevel(m_dataStage->autoWindowLevel);
+        // 正常数据提交仍执行 c722 的 Auto 重置；带参请求不跨该重置固化。
+        m_viewState->SetWindowFieldSources(
+            WindowFieldSource::Auto, WindowFieldSource::Auto);
     }
     if (m_dataStage->hasDefaultTransfer && m_viewState) {
-        // 自动值只在 Auto 意图仍有效时写回；加载期间到达的显式 TF
-        // 已经把来源切为 Explicit，不能被旧候选覆盖。
-        (void)m_viewState->SetAutoTransfer(
-            m_dataStage->nextParams.volumeTransferFunction);
+        // 同源重载：SetAutoTransfer 只作用于自动来源，用户显式节点保持不变。
+        // 换源：加载期间用户改过节点则保留该编辑，否则重置为新数据默认节点。
+        const bool isSameSource = m_autoDisplayDefaults
+            && GetSameSourceIdentity(
+                m_autoDisplayDefaults->snapshot,
+                m_dataStage->nextSnapshot);
+        if (isSameSource) {
+            (void)m_viewState->SetAutoTransfer(
+                m_dataStage->nextParams.volumeTransferFunction);
+        }
+        else {
+            const bool wasEditedDuringLoad =
+                !m_viewState->GetTransferAuto()
+                && !GetTransferEqual(
+                    m_viewState->GetVolumeTransferFunction(),
+                    m_dataStage->startTransfer);
+            if (!wasEditedDuringLoad) {
+                (void)m_viewState->ResetTransfer(
+                    m_dataStage->nextParams.volumeTransferFunction);
+            }
+            // 梯度节点与灰度节点同一来源口径：换源且用户未在本轮加载期间改过时，
+            // 清空为用户默认（随新数据重新推导），避免残留旧数据量纲的节点。
+            if (GetGradientEqual(
+                    GetGradientOpacity(), m_dataStage->startGradient)) {
+                (void)SetGradientOpacity({});
+            }
+        }
     }
     const auto committed = m_dataStage->nextSnapshot;
     m_dataStage.reset();
@@ -3090,14 +3985,38 @@ void AppRuntime::SetDataStageComplete(
         m_autoDisplayDefaults.reset();
         return;
     }
-    if (!m_autoDisplayDefaults || !GetSameInput(m_autoDisplayDefaults->snapshot, committed))
-        m_autoDisplayDefaults = AutoDisplayDefaults{committed};
+    if (!m_autoDisplayDefaults || !GetSameInput(m_autoDisplayDefaults->snapshot, committed)) {
+        AutoDisplayDefaults next{committed};
+        // 同一底层载荷的刷新提交（布局/模式切换）保留正在进行的峰值估计；
+        // 否则每次提交都会销毁任务并在统计完成前取消，大数据上永远算不出结果。
+        const auto* previousPayload = m_autoDisplayDefaults
+            && m_autoDisplayDefaults->snapshot
+            && m_autoDisplayDefaults->snapshot->data
+            ? dynamic_cast<const ImageGrid3DPayload*>(
+                m_autoDisplayDefaults->snapshot->data->payload.get())
+            : nullptr;
+        const auto* nextPayload = committed->data
+            ? dynamic_cast<const ImageGrid3DPayload*>(
+                committed->data->payload.get())
+            : nullptr;
+        if (previousPayload && nextPayload
+            && previousPayload->GetValues() == nextPayload->GetValues()) {
+            next.task = std::move(m_autoDisplayDefaults->task);
+            next.isoValue = m_autoDisplayDefaults->isoValue;
+            next.backgroundValue = m_autoDisplayDefaults->backgroundValue;
+            next.materialValue = m_autoDisplayDefaults->materialValue;
+            next.hasResult = m_autoDisplayDefaults->hasResult;
+        }
+        m_autoDisplayDefaults = std::move(next);
+        m_autoDefaultsCancelRetries = 0;
+    }
     m_autoDisplayDefaults->needsApply = true;
 }
 
 std::optional<VolumeTransferFunction>
 AppRuntime::GetDefaultVolumeTransfer(
-    const VtkRenderInputSnapshot& snapshot)
+    const VtkRenderInputSnapshot& snapshot,
+    const RobustScalarRange* robustRange)
 {
     if (!snapshot || !snapshot->image || !snapshot->data) {
         return std::nullopt;
@@ -3105,8 +4024,19 @@ AppRuntime::GetDefaultVolumeTransfer(
 
     double scalarRange[2] = {};
     snapshot->image->GetScalarRange(scalarRange);
-    const double rangeMin = scalarRange[0];
-    const double rangeMax = scalarRange[1];
+    // 优先使用按分布估计的稳健值域，避免孤立极大值把材料推到透明区。
+    // 估计由后台完成；未就绪时先用完整值域，结果迟到后再替换。
+    const double rangeMin = robustRange ? robustRange->lower : scalarRange[0];
+    double rangeMax = robustRange ? robustRange->upper : scalarRange[1];
+    // 与 2D 窗宽窗位对齐：传递函数顶部取材料峰，而不是稳健上界。
+    // 稳健上界常高于材料峰（pedal 21178 vs 62207），整段被抬到饱和后 3D 呈白色块。
+    if (m_autoDisplayDefaults && m_autoDisplayDefaults->hasResult
+        && GetSameInput(m_autoDisplayDefaults->snapshot, snapshot)
+        && m_autoDisplayDefaults->materialValue) {
+        const double materialPeak = *m_autoDisplayDefaults->materialValue;
+        if (std::isfinite(materialPeak) && materialPeak > rangeMin)
+            rangeMax = materialPeak;
+    }
     const double rangeWidth = rangeMax - rangeMin;
     if (!std::isfinite(rangeWidth) || rangeWidth < 0.0) {
         return std::nullopt;
@@ -3138,11 +4068,14 @@ AppRuntime::GetDefaultVolumeTransfer(
         return function;
     }
 
+    // 稳健值域已经裁到材料区间，这里只需在材料内部做透明->不透明的过渡：
+    // 最暗材料接近全透明，亮部保留层次；顶部不再压到全不透明，
+    // 避免材料峰以上整段饱和成白色块（用户反馈的 3D 过曝）。
     constexpr std::array<double, 4> positions{
-        0.0, 0.5, 0.85, 1.0
+        0.0, 0.3, 0.7, 1.0
     };
     constexpr std::array<double, 4> opacities{
-        0.0, 0.0, 0.8, 1.0
+        0.0, 0.35, 0.65, 0.8
     };
     constexpr double defaultColor = 0.75;
     std::array<double, 4> scalars{};
@@ -3151,6 +4084,20 @@ AppRuntime::GetDefaultVolumeTransfer(
             : index + 1 == positions.size() ? rangeMax
             : rangeMin + positions[index] * rangeWidth;
         if (!std::isfinite(scalars[index])) return std::nullopt;
+    }
+    // 背景噪声带：只把 (rangeMin, 噪声带上界) 置透明，材料段的节点位置与
+    // 不透明度保持不变——首节点移到噪声带上界；若原 30% 节点落在带内，
+    // 按 30:70 的比例在噪声带上界与 70% 节点之间重排，保持斜坡连续。
+    if (robustRange && robustRange->hasNoiseBand) {
+        const double noiseUpper = robustRange->noiseUpper;
+        if (noiseUpper > rangeMin && noiseUpper < scalars[2]) {
+            if (scalars[1] <= noiseUpper) {
+                scalars[1] = noiseUpper
+                    + (scalars[2] - noiseUpper)
+                        * (positions[1] / positions[2]);
+            }
+            scalars[0] = noiseUpper;
+        }
     }
     const bool hasDistinctScalars = std::adjacent_find(
         scalars.begin(), scalars.end(),
@@ -3246,6 +4193,44 @@ bool AppRuntime::SetStrategyState()
                     overlay->SetOverlayState(overlayState);
                 }
             }
+            // 等值面阈值更新后若相机仍停在退化尺度（历史空面适配），用体数据
+            // 范围恢复；正常缩放不会触发。避免后到的 ISO 变化继续留下黑屏。
+            if (isVisualSet
+                && (strategyFlags & UpdateFlags::IsoValue) != UpdateFlags::None
+                && m_currentMode && m_renderer
+                && (*m_currentMode == VizMode::IsoSurface
+                    || *m_currentMode == VizMode::CompositeIsoSurface)
+                && m_renderSnapshot
+                && (m_renderSnapshot->image || m_renderSnapshot->mesh)) {
+                double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+                if (m_renderSnapshot->image)
+                    m_renderSnapshot->image->GetBounds(bounds);
+                else
+                    m_renderSnapshot->mesh->GetBounds(bounds);
+                const double dx = bounds[1] - bounds[0];
+                const double dy = bounds[3] - bounds[2];
+                const double dz = bounds[5] - bounds[4];
+                const double diagonal = std::sqrt(dx * dx + dy * dy + dz * dz);
+                auto* camera = m_renderer->GetActiveCamera();
+                if (camera && diagonal > 0.0) {
+                    constexpr double pi = 3.14159265358979323846;
+                    const double framed = camera->GetParallelProjection()
+                        ? 2.0 * camera->GetParallelScale()
+                        : 2.0 * camera->GetDistance()
+                            * std::tan(camera->GetViewAngle() * pi / 360.0);
+                    // 裁剪范围也要覆盖数据 bounds：产品替换后取景尺度可能正常，
+                    // 但 clip 仍锁在初始碎片深度，主体会被裁掉。当前 clip 已覆盖
+                    // 时不改，用户/回滚设置的裁剪范围保持原值。
+                    if (!(framed > diagonal * 0.05)) {
+                        m_renderer->ResetCamera(bounds);
+                        m_renderer->ResetCameraClippingRange(bounds);
+                    }
+                    else if (!ClipCoversBounds(bounds)) {
+                        // 只重算裁剪范围，不移动相机位置/焦点。
+                        m_renderer->ResetCameraClippingRange(bounds);
+                    }
+                }
+            }
         }
     }
     catch (...) {
@@ -3253,8 +4238,6 @@ bool AppRuntime::SetStrategyState()
         isVisualSet = false;
     }
     if (!isVisualSet) {
-        // 自定义策略可能已部分应用状态，无法证明匹配时隐藏比例尺。
-        m_ruler.ClearInput();
         if (m_renderWindow && !m_renderServices->isHostDriven) {
             m_renderWindow->SetDesiredUpdateRate(oldDesiredRate);
         }
@@ -3262,7 +4245,18 @@ bool AppRuntime::SetStrategyState()
         if ((strategyFlags & UpdateFlags::Quality)
             != UpdateFlags::None) {
             std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-            if (m_requestedQuality == params.volumeQuality) {
+            const bool isIsoMode = m_currentMode
+                && (*m_currentMode == VizMode::IsoSurface
+                    || *m_currentMode == VizMode::CompositeIsoSurface);
+            if (isIsoMode) {
+                if (m_requestedIsoQuality == params.isoQuality) {
+                    m_requestedIsoQuality = m_appliedIsoQuality;
+                }
+                else {
+                    hasNewQuality = true;
+                }
+            }
+            else if (m_requestedQuality == params.volumeQuality) {
                 m_requestedQuality = m_appliedQuality;
             }
             else {
@@ -3290,13 +4284,20 @@ bool AppRuntime::SetStrategyState()
             || transition.status == RenderProductStatus::Active) {
             bool hasNewQuality = false;
             std::lock_guard<std::mutex> lock(m_viewConfigMutex);
+            const bool isIsoMode = m_currentMode
+                && (*m_currentMode == VizMode::IsoSurface
+                    || *m_currentMode == VizMode::CompositeIsoSurface);
             // 同步策略立即更新；异步策略的 Preparing 只接纳 requested，
-            // applied 由后续 owner commit 更新。
-            m_appliedQuality = transition.status
+            // applied 由后续 owner commit 更新。两组质量各写各的槽。
+            const VolumeQuality appliedQuality = transition.status
                 == RenderProductStatus::Active
                 ? transition.appliedQuality
-                : params.volumeQuality;
-            hasNewQuality = m_requestedQuality != m_appliedQuality;
+                : (isIsoMode ? params.isoQuality : params.volumeQuality);
+            if (isIsoMode) m_appliedIsoQuality = appliedQuality;
+            else m_appliedQuality = appliedQuality;
+            hasNewQuality = isIsoMode
+                ? m_requestedIsoQuality != m_appliedIsoQuality
+                : m_requestedQuality != m_appliedQuality;
             if (hasNewQuality) {
                 m_pendingFlags.fetch_or(
                     static_cast<int>(UpdateFlags::Quality));
@@ -3323,38 +4324,87 @@ bool AppRuntime::SetStrategyState()
         }
     }
 
-    if (strategyFlags != UpdateFlags::None) SetRulerInput(params, strategyFlags);
-
     // Strategy 已消费本次快照，发布本帧 Render 请求；Timer 随后用 ResetDirty() 领取。
     SetDirty();
     return true;
 }
 
-void AppRuntime::SetRulerInput(const RenderParams& params, const UpdateFlags flags)
+void AppRuntime::RefreshCameraClippingRange()
 {
-    // snapshot 只从本 View 已提交输入读取；绝不使用 DataManager 的最新 primary。
-    const auto payload = m_renderSnapshot && m_renderSnapshot->data
-        ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(m_renderSnapshot->data->payload)
-        : nullptr;
-    m_rulerInput.hasData = payload && m_currentStrategy && m_currentMode.has_value();
-    if (payload) m_rulerInput.geometry = payload->GetGeometry();
-    m_rulerInput.dataRevision = GetRenderInputStamp().dataRevision;
-    m_rulerInput.bindingRevision = m_renderSnapshot && m_renderSnapshot->binding
-        ? m_renderSnapshot->binding->revision : 0;
-    if (m_currentMode) m_rulerInput.mode = *m_currentMode;
-    // RenderParams 是增量快照，未携带的字段不能用默认值覆盖已应用的变换/显隐。
-    if ((flags & UpdateFlags::Transform) != UpdateFlags::None) {
-        m_rulerInput.modelToWorld = params.modelMatrix;
+    // 产品替换（初始碎片 → 完整网格）后按“数据 bounds ∪ 可见 prop bounds”
+    // 重算裁剪范围；只写 clip，不移动相机位置/焦点，用户缩放与视角保持不变。
+    if (!m_renderer || !m_renderer->GetActiveCamera() || !m_renderSnapshot) return;
+    double bounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    if (m_renderSnapshot->image) m_renderSnapshot->image->GetBounds(bounds);
+    else if (m_renderSnapshot->mesh) m_renderSnapshot->mesh->GetBounds(bounds);
+    else return;
+    double visible[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    m_renderer->ComputeVisiblePropBounds(visible);
+    // 无可见 prop 时 VTK 返回 ±VTK_DOUBLE_MAX，不能并进 bounds。
+    const bool hasVisible = std::isfinite(visible[0]) && std::isfinite(visible[1])
+        && std::abs(visible[0]) < 1e30 && std::abs(visible[1]) < 1e30
+        && visible[1] >= visible[0] && visible[3] >= visible[2]
+        && visible[5] >= visible[4];
+    if (hasVisible) {
+        for (int axis = 0; axis < 3; ++axis) {
+            bounds[2 * axis] = std::min(bounds[2 * axis], visible[2 * axis]);
+            bounds[2 * axis + 1] = std::max(bounds[2 * axis + 1], visible[2 * axis + 1]);
+        }
     }
-    if ((flags & UpdateFlags::Visibility) != UpdateFlags::None) {
-        m_rulerInput.isVisible = (params.visibilityMask & VisFlags::Ruler) != 0;
+    // 当前裁剪范围已经覆盖目标 bounds 时保持原值：用户手动设置或回滚恢复的
+    // clip 不应被产品修订覆盖；只有确实覆盖不到时才扩大。
+    if (ClipCoversBounds(bounds)) return;
+    m_renderer->ResetCameraClippingRange(bounds);
+}
+
+bool AppRuntime::ClipCoversBounds(const double bounds[6]) const
+{
+    auto* camera = m_renderer ? m_renderer->GetActiveCamera() : nullptr;
+    if (!camera || !bounds) return true;
+    double clip[2] = { 0.0, 0.0 };
+    camera->GetClippingRange(clip);
+    double direction[3] = { 0.0, 0.0, 0.0 };
+    camera->GetDirectionOfProjection(direction);
+    const double* position = camera->GetPosition();
+    bool hasFrontCorner = false;
+    for (int corner = 0; corner < 8; ++corner) {
+        const double point[3] = {
+            bounds[(corner & 1) ? 1 : 0],
+            bounds[(corner & 2) ? 3 : 2],
+            bounds[(corner & 4) ? 5 : 4]};
+        // DirectionOfProjection 的定义是“相机位置 → 焦点”，沿视线进入场景；
+        // 相机前方角点的深度为正。
+        const double depth =
+            (point[0] - position[0]) * direction[0]
+            + (point[1] - position[1]) * direction[1]
+            + (point[2] - position[2]) * direction[2];
+        if (depth <= 0.0) continue;
+        hasFrontCorner = true;
+        if (depth < clip[0] - 1e-6 || depth > clip[1] + 1e-6) return false;
     }
-    m_ruler.SetInput(m_rulerInput, m_rulerParams);
+    // 没有任何角点在相机前方时无法证明覆盖（相机退化/朝向背离数据），
+    // 按未覆盖处理，让调用方按数据 bounds 重算。
+    return hasFrontCorner;
 }
 
 bool AppRuntime::SetProductState()
 {
     if (!m_currentStrategy) return true;
+    // 新产品生效时重算裁剪范围：初始等值面碎片可能已被完整网格替换，
+    // 但 SetModeCamera 时刻的裁剪范围仍锁在碎片深度（只改 clip，不动相机）。
+    const auto refreshClipForProduct = [this] {
+        if (!m_currentMode) return;
+        switch (*m_currentMode) {
+        case VizMode::Volume:
+        case VizMode::IsoSurface:
+        case VizMode::CompositeVolume:
+        case VizMode::CompositeIsoSurface:
+            RefreshCameraClippingRange();
+            break;
+        default:
+            break;
+        }
+    };
     const auto transition =
         m_currentStrategy->GetTransitionState();
     if (transition.status == RenderProductStatus::Idle) {
@@ -3369,11 +4419,19 @@ bool AppRuntime::SetProductState()
             != transition.stats.activeRevision) {
             m_renderNeededProductRevision =
                 transition.stats.activeRevision;
+            refreshClipForProduct();
             SetDirty();
         }
         std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-        m_appliedQuality = transition.appliedQuality;
-        if (m_requestedQuality != m_appliedQuality) {
+        const bool isIsoMode = m_currentMode
+            && (*m_currentMode == VizMode::IsoSurface
+                || *m_currentMode == VizMode::CompositeIsoSurface);
+        if (isIsoMode) m_appliedIsoQuality = transition.appliedQuality;
+        else m_appliedQuality = transition.appliedQuality;
+        const bool hasQualityMismatch = isIsoMode
+            ? m_requestedIsoQuality != m_appliedIsoQuality
+            : m_requestedQuality != m_appliedQuality;
+        if (hasQualityMismatch) {
             m_pendingFlags.fetch_or(
                 static_cast<int>(UpdateFlags::Quality));
             m_hasSyncNeed = true;
@@ -3387,14 +4445,21 @@ bool AppRuntime::SetProductState()
         && m_renderNeededProductRevision
             != transition.stats.activeRevision) {
         m_renderNeededProductRevision = transition.stats.activeRevision;
+        refreshClipForProduct();
         SetDirty();
     }
 
     if (transition.status == RenderProductStatus::Failed
         || transition.status == RenderProductStatus::Cancelled) {
         std::lock_guard<std::mutex> lock(m_viewConfigMutex);
-        if (m_requestedQuality == transition.requestedQuality) {
-            m_requestedQuality = m_appliedQuality;
+        const bool isIsoMode = m_currentMode
+            && (*m_currentMode == VizMode::IsoSurface
+                || *m_currentMode == VizMode::CompositeIsoSurface);
+        if (isIsoMode
+            ? m_requestedIsoQuality == transition.requestedQuality
+            : m_requestedQuality == transition.requestedQuality) {
+            if (isIsoMode) m_requestedIsoQuality = m_appliedIsoQuality;
+            else m_requestedQuality = m_appliedQuality;
         }
         return transition.status != RenderProductStatus::Failed;
     }
@@ -3469,6 +4534,7 @@ RenderParams AppRuntime::GetRenderParams(UpdateFlags flags) const
         p.isFeatureActive = GetIsFeatureActive();
         p.isInteracting = m_sharedState->GetIsInteracting();
         p.volumeQuality = GetTargetQuality();
+        p.isoQuality = GetTargetIsoQuality();
     }
 
     if ((flags & UpdateFlags::GradientOpacity) != UpdateFlags::None) {

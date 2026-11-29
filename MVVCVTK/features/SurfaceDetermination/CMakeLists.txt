@@ -7,6 +7,7 @@ set(MVVCVTK_SURFACE_SOURCES
     src/SurfaceSeedBuilder.h
     src/SurfaceSeedBuilder.cpp
     src/SurfaceEdgeTopology.h
+    src/SurfaceEdgeKey.h
     src/SurfaceCudaTypes.h
     src/SurfaceCudaCompute.h
     src/SurfaceCudaCompute.cpp
@@ -15,6 +16,7 @@ set(MVVCVTK_SURFACE_SOURCES
     src/SurfaceRecipeCodec.cpp
     src/SurfaceContracts.h
     src/SurfaceContracts.cpp
+    src/SurfaceValidityRules.h
     src/SurfaceDeterminationAlgorithm.h
     src/SurfaceGeometryStorage.h
     src/SurfaceDeterminationAlgorithm.cpp
@@ -63,6 +65,7 @@ target_link_libraries(
         VTK::CommonDataModel
         VTK::FiltersCore
         VTK::FiltersGeneral
+        VTK::ImagingCore
         VTK::RenderingCore
 )
 SetTargetDefaults(surface_determination)
@@ -71,13 +74,15 @@ option(MVVCVTK_SURFACE_CPU_PARALLEL "Plan request-local CPU sampling from availa
 option(MVVCVTK_SURFACE_COMPONENT_PARALLEL "Dynamically schedule bounded Surface components within the shared CPU quota" ON)
 option(MVVCVTK_SURFACE_GPU_FINALIZE_PARALLEL "Overlap bounded CPU sample finalization with the Surface CUDA owner" OFF)
 option(MVVCVTK_SURFACE_ADAPTIVE_BACKEND "Experiment with bounded CPU/GPU cost probes and reuse computed records" OFF)
+option(MVVCVTK_SURFACE_DIAGNOSTIC_THREADS "Test-only explicit Surface thread override (1/12/24); never a product default" OFF)
 target_compile_definitions(surface_determination PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN MVVCVTK_SURFACE_CPU_PARALLEL=$<BOOL:${MVVCVTK_SURFACE_CPU_PARALLEL}>
     MVVCVTK_SURFACE_COMPONENT_PARALLEL=$<BOOL:${MVVCVTK_SURFACE_COMPONENT_PARALLEL}>
     MVVCVTK_SURFACE_GPU_FINALIZE_PARALLEL=$<BOOL:${MVVCVTK_SURFACE_GPU_FINALIZE_PARALLEL}>
-    MVVCVTK_SURFACE_ADAPTIVE_BACKEND=$<BOOL:${MVVCVTK_SURFACE_ADAPTIVE_BACKEND}>)
+    MVVCVTK_SURFACE_ADAPTIVE_BACKEND=$<BOOL:${MVVCVTK_SURFACE_ADAPTIVE_BACKEND}>
+    MVVCVTK_SURFACE_DIAGNOSTIC_THREADS=$<BOOL:${MVVCVTK_SURFACE_DIAGNOSTIC_THREADS}>)
 
-set(MVVCVTK_SURFACE_SEED_CACHE_MIB 16 CACHE STRING "Bound for optional seed classification workspace in MiB; 0 disables")
+set(MVVCVTK_SURFACE_SEED_CACHE_MIB 256 CACHE STRING "Bound for optional seed classification workspace in MiB; 0 disables")
 if(NOT MVVCVTK_SURFACE_SEED_CACHE_MIB MATCHES "^(0|[1-9][0-9]*)$")
     message(FATAL_ERROR "MVVCVTK_SURFACE_SEED_CACHE_MIB must be a non-negative integer")
 endif()
@@ -146,6 +151,11 @@ if(MVVCVTK_SURFACE_CUDA)
     else()
         message(STATUS "Surface CUDA: Toolkit unavailable, CPU backend retained")
     endif()
+endif()
+if(NOT TARGET surface_cuda_backend)
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        file(REMOVE "${CMAKE_BINARY_DIR}/bin/${config}/SurfaceCudaBackend.dll")
+    endforeach()
 endif()
 set_target_properties(
     surface_determination

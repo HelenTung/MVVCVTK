@@ -9,21 +9,32 @@
 #include "AlignmentReference.h"
 #include "AlignmentDeviationData.h"
 #include "AlignmentDeviationDisplay.h"
+#include "AlignmentDeviationColors.h"
 #include "AlignmentInspectionData.h"
 #include "AlignmentReport.h"
 #include "AlignmentVoxelVolumeData.h"
 #include "AlignmentModelPose.h"
+#include "MetrologyHostDiagnostics.h"
 #include "AlignmentSceneDisplay.h"
+#include "AlignmentResultSource.h"
+#include "Host/Internal/SdkFeatureAdapterRegistry.h"
+#include <tuple>
 #include "Render/Contracts/OverlayService.h"
 #include <vtkPolyData.h>
+#include <atomic>
 #include <limits>
 #include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <Windows.h>
 
 namespace {
+// Each feature constructor binds the same accessor before returning to the caller.
+using SceneBytesReader = std::size_t (*)(const MetrologyAlignmentHostFeature&);
+std::atomic<SceneBytesReader> sceneBytesReader{nullptr};
+
 void NotifyOwner(const std::weak_ptr<FeatureHostControl>& weakHost) noexcept {
     try { if (const auto host = weakHost.lock()) (void)host->SendWorkAvailable(); }
     catch (...) {}
@@ -67,8 +78,17 @@ bool GetSourceRelated(const DataGraphSnapshot &graph, const DataRevisionRef &mes
 }
 } // namespace
 
-class MetrologyAlignmentHostFeature::Impl final {
+class MetrologyAlignmentHostFeature::Impl final : public HostFeature {
   public:
+    // SDK 适配器登记：只做一次，先于任何宿主挂接。
+    bool RegisterOwner(MetrologyAlignmentHostFeature& owner) {
+        m_entryOwner = &owner;
+        return HostInternal::RegisterSdkFeatureAdapter(&owner, this);
+    }
+    std::string_view GetFeatureId() const noexcept override {
+        return "metrology-alignment";
+    }
+    FeatureDataContract GetDataContract() const override;
     explicit Impl(AlignmentConfig config) : m_config(std::move(config)) {
         if (!std::isfinite(m_config.axisLength) ||
             m_config.axisLength <= 0)
@@ -76,6 +96,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         m_state.isOverlayVisible = m_config.isOverlayVisible;
     }
     ~Impl() {
+        HostInternal::UnregisterSdkFeatureAdapter(m_entryOwner);
         if (m_task) {
             m_task->work.cancelled->store(true);
             if (m_task->worker.joinable())
@@ -92,7 +113,10 @@ class MetrologyAlignmentHostFeature::Impl final {
     bool GetIsOwner() const {
         return m_owner == std::this_thread::get_id();
     }
-    bool AttachHost(const HostFeatureContext &context) {
+    bool AttachHost(const HostFeatureContext &context) override {
+        [[maybe_unused]] const auto keepAlive = m_entryOwner
+            ? m_entryOwner->weak_from_this().lock()
+            : std::shared_ptr<MetrologyAlignmentHostFeature>{};
         if (m_state.isAttached || !context.data)
             return false;
         m_owner = std::this_thread::get_id();
@@ -119,12 +143,15 @@ class MetrologyAlignmentHostFeature::Impl final {
             return false;
         }
     }
-    bool DetachHost() {
+    bool DetachHost() override {
+        [[maybe_unused]] const auto keepAlive = m_entryOwner
+            ? m_entryOwner->weak_from_this().lock()
+            : std::shared_ptr<MetrologyAlignmentHostFeature>{};
         if (!m_state.isAttached)
             return true;
         if (!GetIsOwner() || m_isCommitting)
             return false;
-        m_state.isStopping = true;
+        m_isStopping = true;
         if(m_modelPose.GetPending()) {
             (void)m_modelPose.Cancel();OnHostTick();
             if(!m_state.isAttached)return true;
@@ -137,6 +164,8 @@ class MetrologyAlignmentHostFeature::Impl final {
             OnHostTick();
             if (!m_state.isAttached)
                 return true;
+            if (m_task)
+                return false;
         }
         CommitGuard guard(m_isCommitting);
         if (m_observer && !m_data->DetachDataChange(m_observer))
@@ -152,7 +181,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         m_modelPose.Clear();
         m_dirty.reset();
         m_state.isAttached = false;
-        m_state.isStopping = false;
+        m_isStopping = false;
         m_state.isCurrent = false;
         return true;
     }
@@ -160,12 +189,15 @@ class MetrologyAlignmentHostFeature::Impl final {
         if(!GetIsOwner() || !m_data || !AlignmentDeviationDataStore::GetResult(m_data->GetDataGraph(),ref))return {};
         return m_deviationDisplay.GetSaved(ref);
     }
+    std::size_t GetSceneWorkingBytes() const {
+        return GetIsOwner() ? m_sceneDisplay.GetWorkingBytes() : 0;
+    }
     AlignmentState GetState() const {
         if (!GetIsOwner())
             return {};
         auto state = m_state;
         if(m_data)state.modelPose=m_modelPose.GetState(m_data->GetDataGraph());
-        state.sceneDisplay=m_sceneDisplay.GetRequest();state.sceneWorkingBytes=m_sceneDisplay.GetWorkingBytes();
+        state.sceneDisplay=m_sceneDisplay.GetRequest();
         state.isSceneDisplayReady=m_data && m_sceneDisplay.GetReady(m_data->GetDataGraph());
         state.deviationDisplay = m_deviationDisplay.GetRequest();
         state.deviationDisplayRange=m_deviationDisplay.GetRange();
@@ -301,7 +333,7 @@ class MetrologyAlignmentHostFeature::Impl final {
         return value;
     }
     AlignmentAdmission SendRequest(AlignmentRequest request, AlignmentCallback callback) {
-        if (!GetIsOwner() || !m_state.isAttached || m_state.isStopping)
+        if (!GetIsOwner() || !m_state.isAttached || m_isStopping)
             return {AlignmentAdmissionStatus::Unavailable, 0};
         if (m_isCommitting)
             return {AlignmentAdmissionStatus::Busy, 0};
@@ -431,6 +463,12 @@ class MetrologyAlignmentHostFeature::Impl final {
                                     *task->deviationContext->snapshot.parameters, task->deviationContext->snapshot.sourceToTarget);
                                 task->candidate.diagnostics.status = task->deviationData.status;
                                 task->candidate.diagnostics.message = task->deviationData.message;
+                                if (task->deviationData.status == AlignmentStatus::FullyDetermined) {
+                                    // The context owns request metadata; use the same cancellation token as evaluation.
+                                    task->deviationContext->work.cancelled = task->work.cancelled;
+                                    if (!AlignmentDeviationDataStore::ValidateFieldData(*task->deviationContext, task->deviationData))
+                                        task->candidate.diagnostics.status = AlignmentStatus::InternalError;
+                                }
                             } else if (task->referenceRequest) {
                                 task->referenceData = AlignmentReferenceLoader::Load(*task->referenceRequest, task->work);
                                 task->candidate.diagnostics.status = task->referenceData.status;
@@ -452,9 +490,19 @@ class MetrologyAlignmentHostFeature::Impl final {
             }
             if(request.action==AlignmentAction::SetSceneDisplay) {
                 if(!request.sceneDisplay || request.input || request.recipe || request.archive || request.isVisible)return {};
-                CommitGuard guard(m_isCommitting);result=m_sceneDisplay.Set(*m_data,m_views.get(),m_config,*request.sceneDisplay);result.requestId=id;
+                const auto graph = m_data->GetDataGraph();
+                if (request.sceneDisplay->isVisible && !m_sceneDisplay.CanReuse(graph, *request.sceneDisplay))
+                    return StartDisplay(id, graph, std::move(request), std::move(callback));
+                CommitGuard guard(m_isCommitting);
+                result = m_sceneDisplay.Set(*m_data, m_views.get(), m_config, *request.sceneDisplay);
+                result.requestId = id;
             } else if (request.action == AlignmentAction::SetDeviationDisplay) {
                 if (!request.deviationDisplay || request.input || request.recipe || request.archive || request.isVisible) return {};
+                const auto graph = m_data->GetDataGraph();
+                const auto deviation = AlignmentDeviationDataStore::GetResult(graph, request.deviationDisplay->result);
+                if (!deviation) return {};
+                if (deviation->isCurrent && !m_deviationDisplay.CanReuse(*deviation, *request.deviationDisplay))
+                    return StartDisplay(id, graph, std::move(request), std::move(callback), deviation);
                 CommitGuard guard(m_isCommitting);
                 result = m_deviationDisplay.Set(*m_data,m_views.get(),m_config,*request.deviationDisplay);
                 result.requestId = id;
@@ -583,7 +631,10 @@ class MetrologyAlignmentHostFeature::Impl final {
         SendComplete(std::move(callback), std::move(result));
         return {AlignmentAdmissionStatus::Accepted, id};
     }
-    bool OnHostTick() {
+    bool OnHostTick() override {
+        [[maybe_unused]] const auto keepAlive = m_entryOwner
+            ? m_entryOwner->weak_from_this().lock()
+            : std::shared_ptr<MetrologyAlignmentHostFeature>{};
         if (!GetIsOwner() || !m_state.isAttached || m_isCommitting)
             return false;
         if (m_dirty && m_dirty->exchange(false, std::memory_order_acq_rel)) {
@@ -611,6 +662,10 @@ class MetrologyAlignmentHostFeature::Impl final {
         }
         if (!m_task || !m_task->isDone.load(std::memory_order_acquire))
             return true;
+        if (!m_task->GetWorkerExited()) {
+            NotifyOwner(m_host);
+            return true;
+        }
         auto task = std::move(m_task);
         if (task->worker.joinable())
             task->worker.join();
@@ -623,8 +678,31 @@ class MetrologyAlignmentHostFeature::Impl final {
         if (task->isStale ||
             !AlignmentData::GetExpectationsCurrent(m_data->GetDataGraph(), task->expectations))
             result.status = AlignmentStatus::Stale;
-        else if (task->work.cancelled->load() || m_state.isStopping)
+        else if (task->work.cancelled->load() || m_isStopping)
             result.status = AlignmentStatus::Cancelled;
+        else if (task->sceneDisplay || task->deviationDisplay) {
+            if (result.status == AlignmentStatus::FullyDetermined) {
+                try {
+                    CommitGuard guard(m_isCommitting);
+                    if (GetDisplayTargets() != task->displayTargets) {
+                        result.status = AlignmentStatus::Stale;
+                    } else if (task->sceneDisplay) {
+                        result = m_sceneDisplay.Set(*m_data, m_views.get(), m_config,
+                            *task->sceneDisplay, std::move(task->sceneProduct));
+                    } else {
+                        result = m_deviationDisplay.Set(*m_data, m_views.get(), m_config,
+                            *task->deviationDisplay, std::move(task->deviationProduct));
+                    }
+                } catch (const std::invalid_argument& error) {
+                    result.status = AlignmentStatus::InvalidInput;
+                    result.diagnostics.message = error.what();
+                } catch (...) {
+                    result.status = AlignmentStatus::InternalError;
+                }
+                result.requestId = task->id;
+                if (result.diagnostics.message.empty()) result.diagnostics.message = result.message;
+            }
+        }
         else if(task->volumeContext) {
             if(result.status==AlignmentStatus::FullyDetermined)SetVoxelVolume(*task,result);
         }
@@ -632,7 +710,8 @@ class MetrologyAlignmentHostFeature::Impl final {
             if (result.status==AlignmentStatus::FullyDetermined) SetInspection(*task,result);
         }
         else if (task->deviationContext) {
-            if (result.status == AlignmentStatus::FullyDetermined) SetDeviation(*task, result);
+            if (result.status == AlignmentStatus::FullyDetermined)
+                SetDeviation(*task, result);
         }
         else if (task->referenceRequest) {
             if (result.status == AlignmentStatus::FullyDetermined)
@@ -701,6 +780,17 @@ class MetrologyAlignmentHostFeature::Impl final {
     }
 
   private:
+    using DisplayTarget = std::tuple<std::string, HostRenderViewRole, std::shared_ptr<OverlayService>>;
+
+    std::vector<DisplayTarget> GetDisplayTargets() const {
+        std::vector<DisplayTarget> targets;
+        if (m_views) {
+            for (const auto& view : m_views->GetViews(m_config.targetViews))
+                targets.emplace_back(view.id, view.role, m_views->GetOverlayPort(view.id));
+        }
+        return targets;
+    }
+
     struct Task final {
         std::uint64_t id = 0;
         AlignmentWork work;
@@ -710,6 +800,11 @@ class MetrologyAlignmentHostFeature::Impl final {
         DataBinding active;
         AlignmentCallback callback;
         AlignmentCandidate candidate;
+        std::optional<AlignmentSceneDisplay> sceneDisplay;
+        std::optional<AlignmentDeviationDisplay> deviationDisplay;
+        std::vector<DisplayTarget> displayTargets;
+        std::shared_ptr<const AlignmentSceneProduct> sceneProduct;
+        std::shared_ptr<const AlignmentDeviationRenderData> deviationProduct;
         std::optional<AlignmentReferenceRequest> referenceRequest;
         AlignmentReferenceData referenceData;
         std::optional<AlignmentDeviationDataStore::Context> deviationContext;
@@ -721,7 +816,111 @@ class MetrologyAlignmentHostFeature::Impl final {
         std::atomic<bool> isDone{false};
         bool isStale = false, isActivationRequested = true;
         std::thread worker;
+
+        bool GetWorkerExited() {
+            return !worker.joinable() || WaitForSingleObject(worker.native_handle(), 0) == WAIT_OBJECT_0;
+        }
     };
+    AlignmentAdmission StartDisplay(std::uint64_t id, const DataGraphSnapshot& graph,
+        AlignmentRequest request, AlignmentCallback callback,
+        std::optional<AlignmentDeviationSnapshot> deviation = {})
+    {
+        auto task = std::make_shared<Task>();
+        task->id = id;
+        task->callback = std::move(callback);
+        task->work.cancelled = std::make_shared<std::atomic<bool>>(false);
+        task->displayTargets = GetDisplayTargets();
+        if (task->displayTargets.empty()) return {AlignmentAdmissionStatus::Unavailable, 0};
+        if (deviation) {
+            const auto node = graph.view->GetData(deviation->result);
+            const auto payload = node ? std::dynamic_pointer_cast<const AlignmentDeviationDataStore::Payload>(node->payload) : nullptr;
+            if (!payload) return {};
+            task->expectations = payload->expectations;
+            task->expectations.push_back({DataExpectationKind::EntityHead, DataExpectationUse::Required, deviation->result.entityId,
+                deviation->result.generation});
+            const auto& display = *request.deviationDisplay;
+            const std::optional<std::array<double, 2>> range = std::array<double, 2>{0, 0};
+            if (!AlignmentDeviationColors::GetResolvedDisplay(display, *deviation, &range)) return {};
+            task->deviationDisplay = std::move(request.deviationDisplay);
+        } else {
+            const auto& display = *request.sceneDisplay;
+            const auto anchor = AlignmentResultSource::Read(graph, display.anchorAlignment, false);
+            if (!anchor || display.parts.empty()) return {};
+            task->expectations = anchor->expectations;
+            const auto anchorTransform = std::dynamic_pointer_cast<const Transform3DPayload>(
+                graph.view->GetData(anchor->transform)->payload);
+            std::set<std::string> ids;
+            std::set<DataRevisionRef> alignments;
+            for (const auto& part : display.parts) {
+                if (part.id.empty() || !ids.insert(part.id).second || !alignments.insert(part.alignmentResult).second ||
+                    (!part.showMeasured && !part.showReference && !part.inspection) ||
+                    (part.selectedItem && !part.inspection)) return {};
+                const auto source = AlignmentResultSource::Read(graph, part.alignmentResult, part.showReference);
+                if (!source) return {};
+                const auto transform = std::dynamic_pointer_cast<const Transform3DPayload>(
+                    graph.view->GetData(source->transform)->payload);
+                if (source->input.unit != anchor->input.unit ||
+                    source->input.coordinateFrame != anchor->input.coordinateFrame ||
+                    transform->GetTargetFrame() != anchorTransform->GetTargetFrame()) return {};
+                task->expectations.insert(task->expectations.end(), source->expectations.begin(), source->expectations.end());
+                if (part.inspection) {
+                    const auto inspection = AlignmentInspectionData::GetResult(graph, *part.inspection);
+                    if (!inspection || !inspection->isCurrent || inspection->alignmentResult != part.alignmentResult ||
+                        (part.selectedItem && std::none_of(inspection->plan->items.begin(), inspection->plan->items.end(),
+                            [&](const auto& item) { return item.id == *part.selectedItem; }))) return {};
+                    const auto node = graph.view->GetData(*part.inspection);
+                    const auto payload = std::dynamic_pointer_cast<const AlignmentInspectionData::Payload>(node->payload);
+                    task->expectations.insert(task->expectations.end(), payload->expectations.begin(), payload->expectations.end());
+                    task->expectations.push_back({DataExpectationKind::EntityHead, DataExpectationUse::Required, part.inspection->entityId,
+                        part.inspection->generation});
+                }
+            }
+            if (display.selectedPart && !ids.count(*display.selectedPart)) return {};
+            task->sceneDisplay = std::move(request.sceneDisplay);
+        }
+        auto readers = FeatureInternal::StartInputReads(graph, task->expectations, "metrology-display-reader");
+        if (!readers) return {};
+        task->readers = std::move(*readers);
+        const auto retained = m_sceneDisplay.GetWorkingBytes();
+        try {
+            task->worker = std::thread([task, graph, deviation = std::move(deviation), config = m_config,
+                                       retained, host = std::weak_ptr<FeatureHostControl>(m_host)] {
+                auto& diagnostics = task->candidate.diagnostics;
+                const auto cancelled = [&] { return task->work.cancelled->load(std::memory_order_relaxed); };
+                try {
+                    if (task->sceneDisplay) {
+                        task->sceneProduct = AlignmentSceneDisplayController::Prepare(graph, config,
+                            *task->sceneDisplay, task->displayTargets.size(), retained, cancelled);
+                    } else {
+                        task->deviationProduct = AlignmentDeviationDisplayController::Prepare(graph, *deviation,
+                            *task->deviationDisplay, cancelled);
+                    }
+                    diagnostics.status = task->sceneProduct || task->deviationProduct
+                        ? AlignmentStatus::FullyDetermined : AlignmentStatus::Stale;
+                } catch (const std::invalid_argument& error) {
+                    diagnostics.status = AlignmentStatus::InvalidInput;
+                    diagnostics.message = error.what();
+                } catch (const std::length_error& error) {
+                    diagnostics.status = AlignmentStatus::ResourceExhausted;
+                    diagnostics.message = error.what();
+                } catch (const std::bad_alloc&) {
+                    diagnostics.status = AlignmentStatus::ResourceExhausted;
+                } catch (...) {
+                    diagnostics.status = AlignmentStatus::InternalError;
+                }
+                task->isDone.store(true, std::memory_order_release);
+                NotifyOwner(host);
+            });
+        } catch (...) {
+            return {AlignmentAdmissionStatus::Unavailable, 0};
+        }
+        m_task = std::move(task);
+        m_nextRequest = id;
+        m_state.requestId = id;
+        m_state.isBusy = true;
+        return {AlignmentAdmissionStatus::Accepted, id};
+    }
+
     void SetVoxelVolume(Task &task,AlignmentResult &result) {
         try {
             auto tx=AlignmentVoxelVolumeData::BuildTransaction(*m_data,*task.volumeContext,task.volumeData,result.voxelVolumeResult);
@@ -1026,7 +1225,11 @@ class MetrologyAlignmentHostFeature::Impl final {
     }
     AlignmentConfig m_config;
     AlignmentState m_state;
+    bool m_isStopping = false;
     std::thread::id m_owner;
+    // 公开 entry 恒等指针；不随 Detach 清空，供适配器注销与保活使用。
+    // 构造期不能取 weak_from_this()（shared_ptr 尚未建立），保活在每次调用内取。
+    MetrologyAlignmentHostFeature* m_entryOwner = nullptr;
     std::shared_ptr<TrustedDataPort> m_data;
     FeatureInternal::ResultScopes m_resultScopes;
     std::shared_ptr<FeatureViewDirectory> m_views;
@@ -1044,12 +1247,20 @@ class MetrologyAlignmentHostFeature::Impl final {
 };
 
 MetrologyAlignmentHostFeature::MetrologyAlignmentHostFeature(AlignmentConfig config)
-    : m_impl(std::make_unique<Impl>(std::move(config))) {}
+    : m_impl(std::make_unique<Impl>(std::move(config))) {
+    if (!m_impl->RegisterOwner(*this)) throw std::bad_alloc();
+    sceneBytesReader.store([](const MetrologyAlignmentHostFeature& feature) {
+        return feature.m_impl->GetSceneWorkingBytes();
+    }, std::memory_order_relaxed);
+}
+std::size_t MetrologyInternal::GetSceneWorkingBytes(const MetrologyAlignmentHostFeature& feature) {
+    return sceneBytesReader.load(std::memory_order_relaxed)(feature);
+}
 MetrologyAlignmentHostFeature::~MetrologyAlignmentHostFeature() noexcept = default;
 std::string_view MetrologyAlignmentHostFeature::GetFeatureId() const noexcept {
     return "metrology-alignment";
 }
-FeatureDataContract MetrologyAlignmentHostFeature::GetDataContract() const {
+FeatureDataContract MetrologyAlignmentHostFeature::Impl::GetDataContract() const {
     return {{{"mesh", DataFacets::surfaceMesh, true},
              {"recipe", {"org.mvvcvtk.metrology-alignment.recipe"}, true},
              {"volume", DataFacets::scalarGrid3D, false},
@@ -1064,17 +1275,6 @@ FeatureDataContract MetrologyAlignmentHostFeature::GetDataContract() const {
              {"deviation", AlignmentDeviationDataStore::resultType, {{"org.mvvcvtk.metrology-alignment.deviation"}}},
              {"inspection", AlignmentInspectionData::resultType, {{"org.mvvcvtk.metrology-alignment.inspection"}}},
              {"voxel-volume", AlignmentVoxelVolumeData::resultType, {{"org.mvvcvtk.metrology-alignment.voxel-volume"}}}}};
-}
-bool MetrologyAlignmentHostFeature::AttachHost(const HostFeatureContext &context) {
-    return m_impl->AttachHost(context);
-}
-bool MetrologyAlignmentHostFeature::DetachHost() {
-    const auto keepAlive = weak_from_this().lock();
-    return m_impl->DetachHost();
-}
-bool MetrologyAlignmentHostFeature::OnHostTick() {
-    const auto keepAlive = weak_from_this().lock();
-    return m_impl->OnHostTick();
 }
 AlignmentAdmission MetrologyAlignmentHostFeature::SendRequest(AlignmentRequest request,
                                                               AlignmentCallback onComplete) {

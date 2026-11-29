@@ -70,9 +70,15 @@ CropSphereVisual::CropSphereVisual() {
     m_ringMapper->SetColorModeToDirectScalars(); m_ringMapper->SetScalarModeToUsePointData();
     m_ringActor=vtkSmartPointer<vtkActor>::New(); m_ringActor->SetMapper(m_ringMapper);
     m_outlineActor=vtkSmartPointer<vtkActor>::New(); m_outlineActor->SetMapper(m_outlineMapper);
-    for(auto* actor:{m_ringActor.GetPointer(),m_outlineActor.GetPointer()}) {
+    // 透视遍与实线共用 mapper：覆盖阶段只画被模型遮挡的片元，屏幕空间虚线。
+    m_xrayRing=vtkSmartPointer<CropXrayActor>::New(); m_xrayOutline=vtkSmartPointer<CropXrayActor>::New();
+    m_xrayRing->source=m_ringActor; m_xrayRing->SetMapper(m_ringMapper);
+    m_xrayOutline->source=m_outlineActor; m_xrayOutline->SetMapper(m_outlineMapper);
+    for(auto* actor:{m_ringActor.GetPointer(),m_outlineActor.GetPointer(),
+            static_cast<vtkActor*>(m_xrayRing.GetPointer()),static_cast<vtkActor*>(m_xrayOutline.GetPointer())}) {
         actor->PickableOff(); actor->UseBoundsOff(); actor->GetProperty()->LightingOff(); actor->SetUserMatrix(m_modelToWorld);
     }
+    CropXrayActor::ApplyDashStyle(m_xrayRing); CropXrayActor::ApplyDashStyle(m_xrayOutline);
     m_renderObserver=vtkSmartPointer<vtkCallbackCommand>::New(); m_renderObserver->SetClientData(this);
     m_renderObserver->SetCallback([](vtkObject*,unsigned long,void* data,void*) { static_cast<CropSphereVisual*>(data)->UpdateView(); });
     ApplyStyle();
@@ -83,6 +89,7 @@ void CropSphereVisual::AttachRenderer(vtkRenderer* renderer) {
     DetachRenderer(); m_renderer=renderer;
     if(!renderer)return;
     renderer->AddActor(m_ringActor); renderer->AddActor(m_outlineActor);
+    renderer->AddActor(m_xrayRing); renderer->AddActor(m_xrayOutline);
     m_renderTag=renderer->AddObserver(vtkCommand::StartEvent,m_renderObserver,1.0f);
     m_viewDirty=true; UpdateView();
 }
@@ -90,16 +97,25 @@ void CropSphereVisual::DetachRenderer() {
     if(m_renderer) {
         m_renderer->RemoveObserver(m_renderTag);
         m_renderer->RemoveActor(m_ringActor); m_renderer->RemoveActor(m_outlineActor);
+        m_renderer->RemoveActor(m_xrayRing); m_renderer->RemoveActor(m_xrayOutline);
     }
     m_renderTag=0; m_renderer=nullptr; m_camera=nullptr; m_viewDirty=true;
 }
 void CropSphereVisual::SetGeometry(const P& center, double radius, vtkMatrix4x4* modelToWorld) {
+    if (!modelToWorld || !std::isfinite(radius) || radius <= 0.0
+        || !std::all_of(center.begin(), center.end(), [](double value) { return std::isfinite(value); })) return;
     bool same=center==m_center&&radius==m_radius;
     for(int row=0;row<4&&same;++row)for(int col=0;col<4;++col)
         same=same&&modelToWorld->GetElement(row,col)==m_modelToWorld->GetElement(row,col);
     if(same){UpdateView();return;}
+    const double determinant = modelToWorld->Determinant();
+    if (!std::isfinite(determinant) || determinant == 0.0) return;
+    vtkNew<vtkMatrix4x4> inverse;
+    vtkMatrix4x4::Invert(modelToWorld, inverse);
+    if (!std::all_of(inverse->GetData(), inverse->GetData() + 16,
+            [](double value) { return std::isfinite(value); })) return;
     m_center=center; m_radius=radius; m_modelToWorld->DeepCopy(modelToWorld);
-    vtkMatrix4x4::Invert(m_modelToWorld,m_worldToModel);
+    m_worldToModel->DeepCopy(inverse);
     const auto direction=m_hasHandleDirection?m_handleDirection:P{1,0,0};
     for(int i=0;i<3;++i)m_radiusHandle[i]=center[i]+radius*direction[i];
     m_viewDirty=true; UpdateView();
@@ -133,6 +149,8 @@ void CropSphereVisual::ApplyStyle() {
     m_outlineActor->GetProperty()->SetOpacity(1);
     m_outlineActor->GetProperty()->SetLineWidth(hover||dragging?2.4f:2.1f);
     m_ringActor->SetVisibility(m_visible); m_outlineActor->SetVisibility(m_visible&&m_outline->GetNumberOfPoints()>0);
+    // 透视遍与实线共用 mapper；显隐随实线同步，避免隐藏后 xray 遍仍被视为可见。
+    m_xrayRing->SetVisibility(m_ringActor->GetVisibility()); m_xrayOutline->SetVisibility(m_outlineActor->GetVisibility());
 }
 P CropSphereVisual::Project(const P& point) const {
     const auto world=Transform(*m_modelToWorld,point,1);
@@ -242,22 +260,11 @@ void CropSphereVisual::UpdateView() {
     ApplyStyle();
 }
 P CropSphereVisual::GetRadiusHandle() const { return m_radiusHandle; }
-bool CropSphereVisual::GetNearOutline(int x,int y) const {
-    if(!m_visible||!m_renderer||!m_outlineActor->GetVisibility())return false;
-    const auto project=[this](vtkIdType id) {
-        P p{}; m_outline->GetPoint(id,p.data()); p=Transform(*m_modelToWorld,p,1);
-        m_renderer->SetWorldPoint(p[0],p[1],p[2],1); m_renderer->WorldToDisplay();
-        const auto* display=m_renderer->GetDisplayPoint(); return P{display[0],display[1],display[2]};
-    };
-    auto* lines=m_outline->GetLines();lines->InitTraversal();vtkIdType count=0;const vtkIdType* ids=nullptr;
-    while(lines->GetNextCell(count,ids))for(vtkIdType i=1;i<count;++i) {
-        const auto a=project(ids[i-1]), b=project(ids[i]);
-        if(a[2]<0||a[2]>1||b[2]<0||b[2]>1)continue;
-        const double dx=b[0]-a[0],dy=b[1]-a[1],length=dx*dx+dy*dy;
-        const double t=length>0?std::clamp(((x-a[0])*dx+(y-a[1])*dy)/length,0.0,1.0):0;
-        if(std::hypot(x-a[0]-t*dx,y-a[1]-t*dy)<=8)return true;
-    }
-    return false;
+std::optional<P> CropSphereVisual::PickOutline(int x, int y) const
+{
+    if (!m_visible || !m_renderer || !m_outlineActor->GetVisibility()) return std::nullopt;
+    const auto hit = CropCurveProjection::PickOutline(m_renderer, m_modelToWorld, *m_outline, x, y, 8.0);
+    return hit ? std::optional<P>{hit->point} : std::nullopt;
 }
 void CropSphereVisual::BuildSection(vtkPolyData& output,const P& center,double radius,vtkPlane& plane) {
     // 本输出由交圆管线独占。一次分配全部容器，避免修改 GetLines/GetVerts 返回的共享空数组。

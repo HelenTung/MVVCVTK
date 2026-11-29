@@ -1,4 +1,5 @@
 // 测试用途：汇总正交裁剪的算法、着色器预览、桥接与应用任务回归。
+#include "../VtkTestDiagnostics.h"
 #include "CropBridgeTests.h"
 #include "PlanarTestSuites.h"
 
@@ -12,7 +13,7 @@ int GetCropCurveWidgetFailures();
 int GetCropSphereVisualFailures();
 int GetCropCylinderVisualFailures();
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     const std::string_view suite =
         argc > 1 && argv[1] ? argv[1] : "all";
@@ -22,6 +23,8 @@ int main(int argc, char* argv[])
     if (suite == "history") return GetCropHistoryFailures() == 0 ? 0 : 1;
     if (suite == "mesh") return GetCropMeshFailures() == 0 ? 0 : 1;
     if (suite == "geometry") return GetCropGeometryFailures() == 0 ? 0 : 1;
+    // 性能/回归基准：需要显式 --dims 与真实规模内存，不注册为常规 CTest 用例。
+    if (suite == "bench") return RunCropAlgorithmBenchmark(argc, argv);
     if (suite == "algorithm") {
         return CropAlgorithmSuite().GetFailCount() == 0
             ? 0 : 1;
@@ -58,4 +61,9 @@ int main(int argc, char* argv[])
 
     std::cout << "PlanarCropTests passed.\n";
     return 0;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

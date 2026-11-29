@@ -26,6 +26,9 @@ struct SurfaceDeterminationStartParams final : SurfaceRecipe
     // 省略只在接纳时解析主卷，计算不再查询当前选择。
     std::optional<DataRevisionRef> sourceVolume;
     std::optional<DataRevisionRef> analysisRoi;
+    // RoiMeanIso50 的两个样本 ROI；只来自数据图，不进入配方文本。
+    std::optional<DataRevisionRef> backgroundSampleRoi;
+    std::optional<DataRevisionRef> materialSampleRoi;
     // 显式复用已验证的完整父表面；只重新选择面片，不重新测量。
     std::optional<DataRevisionRef> parentGeneration;
     // 执行分块不降低分辨率，不影响算法结果的参数指纹。
@@ -157,8 +160,17 @@ struct SurfaceStopRequest final {
     // Stop 时为 0 表示当前最新请求，否则必须与仍在执行的请求匹配。
     std::uint64_t targetRequestId = 0;
 };
-struct SurfaceVisibilityRequest final { bool isVisible = true; };
+struct SurfaceVisibilityRequest final {
+    bool isVisible = true;
+    // 分视图类型显隐：3D 网格与 2D 切片截线可独立开关；缺省沿用当前值。
+    std::optional<bool> is3DVisible;
+    std::optional<bool> isSliceVisible;
+    // 缺省作用于当前显示代；指定正式代时不改变当前选择。
+    DataRevisionRef generation{};
+};
 struct SurfaceClearRequest final {};
+// 契约：仅清除瞬态预览，统一清除所有已挂接轮廓平面。无预览时必须成功返回且
+// 不改变正式结果的 state/显示；页面或模式控件退出只允许使用本请求，不得借此销毁正式算法结果。
 struct SurfaceClearPreviewRequest final {};
 struct SurfaceObjectSelectionRequest final {
     DataRevisionRef generation;
@@ -168,9 +180,22 @@ struct SurfaceObjectSelectionRequest final {
     HostViewTargets targetViews;
 };
 struct SurfaceObjectPickModeRequest final {bool isEnabled=false;};
+// 轻量预览：只按当前阈值提取切片平面的 2D 等值线；
+// 不做完整表面提取、不写数据图、不产生结果节点。
+// targetViews 可含 1–3 个切片视图：单视图只更新该轴，多视图只更新所列轴，
+// 均不清除未列轴；清空三轴由 ClearPreview/正式发布/正式显示打开/外部绑定重新激活/
+// 源失效/Detach 触发。planeRole 仅作为 targetViews 为空时的单平面回退。
+struct SurfaceContourPreviewRequest final {
+    DataRevisionRef source;
+    double iso = 0.0;
+    HostRenderViewRole planeRole = HostRenderViewRole::TopDownSlice;
+    std::array<double, 3> cursorWorld{ 0.0, 0.0, 0.0 };
+    HostViewTargets targetViews;
+};
 namespace SurfaceObjectBindingKeys {inline constexpr std::string_view Select="surface.object.select.pointer";}
 using SurfaceDeterminationRequest = std::variant<SurfaceStartRequest, SurfaceStopRequest,
     SurfaceVisibilityRequest, SurfaceClearRequest, SurfaceClearPreviewRequest,
+    SurfaceContourPreviewRequest,
     SurfaceObjectSelectionRequest,SurfaceObjectPickModeRequest>;
 
 enum class SurfaceAdmissionStatus : std::uint8_t {
@@ -240,6 +265,15 @@ struct SurfaceDeterminationResult final {
     std::uint64_t resultRevision = 0;
     std::uint64_t pointCount = 0;
     std::uint32_t objectCount = 0;
+    // 整面量值：total 为全部对象的三角网面积/可用体积；valid 只含按既有有效性规则可认证的子集。
+    double totalAreaModelUnit2 = 0.0;
+    double validAreaModelUnit2 = 0.0;
+    double totalVolumeModelUnit3 = 0.0;
+    double validVolumeModelUnit3 = 0.0;
+    std::uint32_t areaObjectCount = 0;
+    std::uint32_t validAreaObjectCount = 0;
+    std::uint32_t volumeObjectCount = 0;
+    std::uint32_t validVolumeObjectCount = 0;
     std::string message;
     std::optional<SurfaceIsoEstimate> isoEstimate;
 };
@@ -266,6 +300,9 @@ struct SurfaceDeterminationState final {
     std::uint32_t objectCount = 0;
     std::uint32_t nonManifoldObjectCount = 0;
     bool isOverlayVisible = true;
+    // 表面结果的 3D 网格 / 2D 截线各自显隐；默认都显示。
+    bool is3DVisible = true;
+    bool isSliceVisible = true;
     std::string errorMessage;
     // 正式测定终态与当前视域几何的准备状态分开。
     bool isDisplayComplete=true,hasDisplayFailure=false;

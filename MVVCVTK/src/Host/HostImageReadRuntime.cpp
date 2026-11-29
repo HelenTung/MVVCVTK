@@ -1,4 +1,5 @@
 #include "Host/Internal/HostImageReadRuntime.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "App/Services/AppServiceFactory.h"
 #include "Data/DataService.h"
 #include "Data/Internal/DataResourceUse.h"
@@ -22,22 +23,22 @@ struct HostImageReadRuntime::State final {
 HostImageReadRuntime::HostImageReadRuntime() : m_state(std::make_shared<State>()) {}
 HostImageReadRuntime::~HostImageReadRuntime() = default;
 
-ImageReadAdmission HostImageReadRuntime::StartImageRead(
+HostInternal::ImageReadAdmission HostImageReadRuntime::StartImageRead(
     const std::shared_ptr<AbstractDataManager>& data,
     const std::shared_ptr<AppTaskExecutor>& executor,
     ImageReadRequest request,
     ImageReadCallback onComplete)
 {
-    if (!onComplete) return ImageReadAdmission::InvalidRequest;
-    if (!data || !executor) return ImageReadAdmission::Unavailable;
+    if (!onComplete) return HostInternal::ImageReadAdmission::InvalidRequest;
+    if (!data || !executor) return HostInternal::ImageReadAdmission::Unavailable;
     VtkImageGridSnapshot input;
-    std::shared_ptr<const DataResourceLease> readLease;
+    std::shared_ptr<const DataInternal::DataResourceLease> readLease;
     std::shared_ptr<State::ImageReadEntry> entry;
     try {
         input = data->GetPrimaryImage();
         if (input) {
             auto lease = StartDataResourceUse(input->data, "queued-image-read");
-            if (!lease) return ImageReadAdmission::Unavailable;
+            if (!lease) return HostInternal::ImageReadAdmission::Unavailable;
             readLease = std::move(*lease);
         }
         entry = std::make_shared<
@@ -45,16 +46,16 @@ ImageReadAdmission HostImageReadRuntime::StartImageRead(
         entry->callback = std::move(onComplete);
     }
     catch (...) {
-        return ImageReadAdmission::Unavailable;
+        return HostInternal::ImageReadAdmission::Unavailable;
     }
     {
         const std::lock_guard<std::mutex> completeLock(
             m_state->mutex);
         if (!m_state->isActive) {
-            return ImageReadAdmission::Stopping;
+            return HostInternal::ImageReadAdmission::Stopping;
         }
         if (m_state->imageRead) {
-            return ImageReadAdmission::Busy;
+            return HostInternal::ImageReadAdmission::Busy;
         }
         m_state->imageRead = entry;
     }
@@ -102,12 +103,12 @@ ImageReadAdmission HostImageReadRuntime::StartImageRead(
         if (m_state->imageRead == entry) {
             m_state->imageRead.reset();
         }
-        return ImageReadAdmission::Unavailable;
+        return HostInternal::ImageReadAdmission::Unavailable;
     }
 
     const auto admission = SendReadTask(executor, std::move(work));
     if (admission == TaskAdmissionResult::Accepted) {
-        return ImageReadAdmission::Accepted;
+        return HostInternal::ImageReadAdmission::Accepted;
     }
     {
         const std::lock_guard<std::mutex> completeLock(
@@ -118,15 +119,15 @@ ImageReadAdmission HostImageReadRuntime::StartImageRead(
     }
     switch (admission) {
     case TaskAdmissionResult::InvalidRequest:
-        return ImageReadAdmission::InvalidRequest;
+        return HostInternal::ImageReadAdmission::InvalidRequest;
     case TaskAdmissionResult::Busy:
-        return ImageReadAdmission::Busy;
+        return HostInternal::ImageReadAdmission::Busy;
     case TaskAdmissionResult::QueueFull:
-        return ImageReadAdmission::QueueFull;
+        return HostInternal::ImageReadAdmission::QueueFull;
     case TaskAdmissionResult::Stopping:
-        return ImageReadAdmission::Stopping;
+        return HostInternal::ImageReadAdmission::Stopping;
     default:
-        return ImageReadAdmission::Unavailable;
+        return HostInternal::ImageReadAdmission::Unavailable;
     }
 }
 

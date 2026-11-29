@@ -2,6 +2,8 @@ add_executable(
     mvvcvtk_crop_tests
     AppTaskServiceTests.cpp
     CropAlgorithmTests.cpp
+    # 整卷裁切确认段基准（bench 套件，不注册为常规 CTest 用例）。
+    CropAlgorithmBenchmark.cpp
     CropHistoryTests.cpp
     CropHistoryQueueTests.cpp
     CropGeometryTests.cpp

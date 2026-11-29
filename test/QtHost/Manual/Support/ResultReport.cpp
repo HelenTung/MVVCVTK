@@ -118,7 +118,7 @@ bool IsMatrix(const QString& key)
 }
 bool MatchesResult(const ReportDocument& doc,const QString& result)
 {
-    return result.isEmpty() || doc.result==result || doc.relatedResults.contains(result);
+    return result.isEmpty() || doc.result==result || doc.identityResult==result || doc.relatedResults.contains(result);
 }
 bool MatchesSource(const ReportDocument& doc,const QString& source)
 {
@@ -128,7 +128,16 @@ bool MatchesModule(const ReportDocument& doc,const QString& module)
 {
     return module.isEmpty() || doc.module==module || doc.relatedModules.contains(module);
 }
-QStringList GetPendingResults(const QJsonObject& record)
+QString GetReportOperationKey(const QJsonObject& record)
+{
+    const auto operation=record["operationId"].toString();
+    auto source=record["reportRuntimeKey"].toString();
+    if(source.isEmpty())source=record["reportSourceDatasetId"].toString();
+    if(operation.isEmpty() || source.isEmpty())return operation;
+    return source+QChar(ushort(0x1f))+operation;
+}
+}
+QStringList GetReportResultRefs(const QJsonObject& record)
 {
     const auto module=record["module"].toString();const auto result=record["result"].toObject();QStringList keys,refs;
     // 这里只列报告生产者的输出；mesh/source 等字段在壁厚、计量记录中是输入。
@@ -139,7 +148,6 @@ QStringList GetPendingResults(const QJsonObject& record)
     else if(module=="Alignment")keys=QStringList{"inspection","deviation","voxelVolume"};
     for(const auto& key:keys){const auto ref=result[key].toString();if(!ref.isEmpty() && !ref.endsWith(":0"))refs.append(ref);}
     return refs;
-}
 }
 QVector<ReportRow> GetReportRows(const QJsonObject& record)
 {
@@ -288,6 +296,8 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
 {
     setObjectName("resultReport");
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(14,12,14,12);
+    layout->setSpacing(10);
     auto* toolbar = new QHBoxLayout;
     auto* import = new QPushButton("导入 CSV…",this); import->setObjectName("importReportCsv"); toolbar->addWidget(import);
     m_export = new QPushButton("导出全部…",this); m_export->setObjectName("exportReportCsv"); m_export->setProperty("primaryCommand",true); toolbar->addWidget(m_export);
@@ -351,7 +361,7 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
     m_follow=new QCheckBox("跟随最新结果",list);m_follow->setObjectName("followLatestReport");choices->addWidget(m_follow);
     m_baselineLabel=new ReportLineLabel("尚未选择基准",list);choices->addWidget(m_baselineLabel);
     auto* content = new QWidget(split); auto* body = new QVBoxLayout(content); body->setContentsMargins(0,0,0,0);
-    m_summary = new ReportLineLabel("可直接导入并查看报告，无需加载体数据。",content);body->addWidget(m_summary);
+    m_summary = new ReportLineLabel("可直接导入并查看报告，无需加载体数据。",content);m_summary->setObjectName("reportSummary");body->addWidget(m_summary);
     auto* filters = new QHBoxLayout;
     m_search = new QLineEdit(content); m_search->setObjectName("reportSearch"); m_search->setPlaceholderText("搜索整个报告"); m_search->setClearButtonEnabled(true);m_search->setMinimumWidth(60);filters->addWidget(m_search,1);
     m_filterColumn = new QComboBox(content); m_filterColumn->setObjectName("reportFilterColumn");m_filterColumn->setMinimumContentsLength(8);m_filterColumn->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);filters->addWidget(m_filterColumn);
@@ -363,6 +373,7 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
     connect(m_cancelScan,&QPushButton::clicked,this,[this]{CancelRows();m_range->setText("筛选 / 排序已停止");});
     auto* tabs = new QTabWidget(content); body->addWidget(tabs,1);
     m_table = new ReportTableView(tabs); m_table->setObjectName("reportTable"); m_table->setAlternatingRowColors(true);
+    m_table->verticalHeader()->setDefaultSectionSize(28);m_table->setShowGrid(false);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows); m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers); m_table->horizontalHeader()->setSectionsClickable(true);
     m_table->horizontalHeader()->setSortIndicatorShown(true); tabs->addTab(m_table,"明细 / 比较");
@@ -419,9 +430,14 @@ void ResultReport::SetRecord(const QJsonObject& record)
     if(m_records.value(id)==record)return;
     m_records[id] = record;
     ReportDocument doc;doc.id="operation:"+id;doc.title=GetModuleText(record["module"].toString())+" · "+GetActionText(record["module"].toString(),record["action"].toString())+" · "+record["status"].toString();
-    doc.category="运行记录";doc.source=record["source"].toObject()["dataRevision"].toString();doc.table=std::make_shared<ReportTable>();
+    doc.category="运行记录";doc.source=record["source"].toObject()["dataRevision"].toString();
     doc.columns={{"分组",{},{},false},{"字段",{},{},false},{"类型",{},{},false},{"值",{},{},false}};
-    for(const auto& row:GetReportRows(record))doc.table->Append({row.section,row.field,row.type,row.value});
+    // 运行记录只在内存保留，避免在界面线程创建并刷新 QTemporaryFile；
+    // 单条最大约数千行、MB 级，读取/导出口径不变。
+    QVector<QStringList> rows;
+    for(const auto& row:GetReportRows(record))rows.append({row.section,row.field,row.type,row.value});
+    doc.table=std::make_shared<ReportTable>(static_cast<quint64>(rows.size()),
+        [rows](ReportRowId row){return rows.value(static_cast<int>(row));});
     AddReport(std::move(doc));
 }
 QJsonObject ResultReport::GetSelectedRecord() const { return m_records.value(m_selected.id.startsWith("operation:")?m_selected.id.mid(10):QString()); }
@@ -471,13 +487,15 @@ void ResultReport::AddReport(ReportDocument doc,bool select)
     QTreeWidgetItem* group=nullptr;
     for(int i=0;i<m_reports->topLevelItemCount();++i)if(m_reports->topLevelItem(i)->text(0)==doc.category)group=m_reports->topLevelItem(i);
     if(!group){group=new QTreeWidgetItem(m_reports,{doc.category});group->setExpanded(true);group->setHidden(true);}
-    QTreeWidgetItem* item=nullptr;
-    for(int i=0;i<group->childCount();++i)if(group->child(i)->data(0,Qt::UserRole)==doc.id)item=group->child(i);
-    if(!item)item=new QTreeWidgetItem(group);
+    auto* item=m_reportItems.value(doc.id);
+    if (!item){
+        item=new QTreeWidgetItem(group);
+        m_reportItems.insert(doc.id,item);
+    }
     item->setText(0,doc.title);item->setData(0,Qt::UserRole,doc.id);
-    item->setToolTip(0,doc.description+"\n结果修订："+doc.result+"\n数据："+doc.source);
-    item->setHidden(!MatchesSource(doc,m_sourceFilter)
-        || !MatchesModule(doc,m_moduleFilter) || !MatchesResult(doc,m_resultFilter));
+    // 悬停说明只保留可读描述；结果/数据修订号不进入界面。
+    item->setToolTip(0,doc.description);
+    item->setHidden(!MatchesFilters(doc));
     if(!item->isHidden())group->setHidden(false);
     if(select && !item->isHidden() && (m_selected.id.isEmpty() || (added && m_follow->isChecked()))) {
         m_reports->setCurrentItem(item);
@@ -487,33 +505,48 @@ void ResultReport::AddReport(ReportDocument doc,bool select)
 bool ResultReport::SelectReport(const QString& id)
 {
     if(!m_documents.contains(id))return false;
-    if(!MatchesSource(m_documents[id],m_sourceFilter)
-        || !MatchesModule(m_documents[id],m_moduleFilter) || !MatchesResult(m_documents[id],m_resultFilter))ShowReports();
+    if(!MatchesFilters(m_documents[id]))ShowReports();
     for(int i=0;i<m_reports->topLevelItemCount();++i)for(int j=0;j<m_reports->topLevelItem(i)->childCount();++j) {
         auto* item=m_reports->topLevelItem(i)->child(j);
         if(item->data(0,Qt::UserRole)==id){m_reports->setCurrentItem(item);SelectCurrent();return true;}
     }
     return false;
 }
-void ResultReport::ShowReports(const QString& source,const QString& result,const QString& module)
+bool ResultReport::MatchesFilters(const ReportDocument& doc) const
+{
+    return MatchesSource(doc,m_sourceFilter) && MatchesModule(doc,m_moduleFilter)
+        && MatchesResult(doc,m_resultFilter)
+        && (m_operationFilter.isEmpty() || doc.operationKey==m_operationFilter);
+}
+void ResultReport::ShowRecordReport(const QJsonObject& record,const QString& result)
+{
+    QueueReport(record);
+    ShowReports({},result,record["module"].toString(),GetReportOperationKey(record));
+}
+void ResultReport::ShowReports(const QString& source,const QString& result,const QString& module,
+    const QString& operationKey)
 {
     ++m_viewRevision;
-    if(source!=m_sourceFilter || result!=m_resultFilter || module!=m_moduleFilter) {
+    if(source!=m_sourceFilter || result!=m_resultFilter || module!=m_moduleFilter || operationKey!=m_operationFilter) {
         m_buildTimer->stop();setProperty("reportGenerationBusy",false);
     }
-    m_sourceFilter=source;m_resultFilter=result;m_moduleFilter=module;QString select;
+    m_sourceFilter=source;m_resultFilter=result;m_moduleFilter=module;m_operationFilter=operationKey;
+    QString select;
+    bool exact=false;
     for(int i=0;i<m_reports->topLevelItemCount();++i) {
         auto* group=m_reports->topLevelItem(i);bool visible=false;
         for(int j=0;j<group->childCount();++j) {
             auto* item=group->child(j);const auto doc=m_documents.value(item->data(0,Qt::UserRole).toString());
-            const bool match=MatchesSource(doc,source) && MatchesModule(doc,module)
-                && MatchesResult(doc,result);item->setHidden(!match);visible=visible||match;
-            if(select.isEmpty() && match && !result.isEmpty() && doc.category!="运行记录")select=doc.id;
+            const bool match=MatchesFilters(doc);item->setHidden(!match);visible=visible||match;
+            if(match && !result.isEmpty() && doc.category!="运行记录"){
+                const bool direct=doc.result==result || doc.identityResult==result;
+                if(select.isEmpty() || (direct && !exact)){select=doc.id;exact=direct;}
+            }
         }
         group->setHidden(!visible);
     }
     if(!select.isEmpty())SelectReport(select);
-    else if(!m_selected.id.isEmpty() && (!MatchesSource(m_selected,source) || !MatchesModule(m_selected,module))) {
+    else if(!m_selected.id.isEmpty() && !MatchesFilters(m_selected)) {
         ClearSelection();m_summary->setText("所选数据的已有报告；尚无匹配项时，可先完成相应业务计算。");
     }
     if(!result.isEmpty() && select.isEmpty()) {
@@ -643,7 +676,7 @@ QVector<ReportDocument> ResultReport::GetReports(const QString& module,const QSe
 }
 void ResultReport::QueueReport(const QJsonObject& record)
 {
-    const auto id=record["operationId"].toString();
+    const auto id=GetReportOperationKey(record);
     if(id.isEmpty() || m_completedOperations.contains(id) || m_pendingReports.value(id)==record)return;
     m_pendingReports[id]=record;
     m_failedReports.remove(id);RefreshFailures();
@@ -653,7 +686,7 @@ bool ResultReport::GetReportAvailable(const QString& module,const QString& resul
 {
     if(!GetReports(module,{result}).isEmpty())return true;
     if(result.isEmpty())return false;
-    for(const auto& record:m_pendingReports)if(record["module"].toString()==module && GetPendingResults(record).contains(result))return true;
+    for(const auto& record:m_pendingReports)if(record["module"].toString()==module && GetReportResultRefs(record).contains(result))return true;
     return false;
 }
 bool ResultReport::GetGenerationPending() const {return m_buildTimer->isActive() || !m_buildingOperation.isEmpty() || bool(m_task);}
@@ -661,8 +694,10 @@ void ResultReport::RefreshFailures()
 {
     const auto selected=m_failedReport->currentData().toString();m_failedReport->clear();
     for(auto it=m_failedReports.cbegin();it!=m_failedReports.cend();++it) {
-        const auto module=m_pendingReports.value(it.key())["module"].toString();
-        m_failedReport->addItem(QString("%1 · 操作 %2 · %3").arg(GetModuleText(module),it.key(),it.value()),it.key());
+        const auto record=m_pendingReports.value(it.key());
+        const auto module=record["module"].toString();
+        m_failedReport->addItem(QString("%1 · 操作 %2 · %3")
+            .arg(GetModuleText(module),record["operationId"].toString(),it.value()),it.key());
     }
     const int index=m_failedReport->findData(selected);if(index>=0)m_failedReport->setCurrentIndex(index);
     const bool failed=!m_failedReports.isEmpty();m_failedReport->setVisible(failed);m_retryReport->setVisible(failed);
@@ -679,8 +714,9 @@ void ResultReport::ContinueGeneration()
             for(auto it=m_pendingReports.cbegin();it!=m_pendingReports.cend();++it) {
                 if(m_failedReports.contains(it.key()))continue;
                 const auto record=it.value();
+                if(!m_operationFilter.isEmpty() && it.key()!=m_operationFilter)continue;
                 if(!m_moduleFilter.isEmpty()&&record["module"].toString()!=m_moduleFilter)continue;
-                const bool resultHint=m_resultFilter.isEmpty()||GetPendingResults(record).contains(m_resultFilter);
+                const bool resultHint=m_resultFilter.isEmpty()||GetReportResultRefs(record).contains(m_resultFilter);
                 const bool sourceHint=m_sourceFilter.isEmpty()||record["source"].toObject()["dataRevision"].toString()==m_sourceFilter
                     ||record["result"].toObject()["source"].toString()==m_sourceFilter;
                 if((!resultHint||!sourceHint)&&record["module"].toString()!="Alignment")continue;
@@ -723,13 +759,18 @@ void ResultReport::ContinueGeneration()
         if(m_buildingIndex<m_buildingReports.size()){m_buildTimer->start(0);return;}
         auto documents=std::move(m_buildingReports);m_buildingReports.clear();
         const bool select=m_buildingViewRevision==m_viewRevision&&(m_selected.id.isEmpty()||m_follow->isChecked());
-        m_completedOperations.insert(m_buildingOperation);m_pendingReports.remove(m_buildingOperation);m_buildingOperation.clear();
+        const auto operation=m_buildingOperation;
+        m_completedOperations.insert(operation);m_pendingReports.remove(operation);m_buildingOperation.clear();
         QString firstNew;
         for(auto& doc:documents){
-            if(firstNew.isEmpty()&&!m_documents.contains(doc.id)&&MatchesSource(doc,m_sourceFilter)&&MatchesResult(doc,m_resultFilter)&&MatchesModule(doc,m_moduleFilter))firstNew=doc.id;
+            doc.operationKey=operation;
+            if(firstNew.isEmpty()&&!m_documents.contains(doc.id)&&MatchesFilters(doc))firstNew=doc.id;
             AddReport(std::move(doc),false);
         }
-        if(select&&!firstNew.isEmpty())SelectReport(firstNew);
+        if(select&&!firstNew.isEmpty()){
+            if(m_operationFilter.isEmpty())SelectReport(firstNew);
+            else ShowReports(m_sourceFilter,m_resultFilter,m_moduleFilter,m_operationFilter);
+        }
         setProperty("reportGenerationBusy",false);m_cancelTask->setEnabled(false);m_buildTimer->start(0);
     }catch(const std::exception& error) {
         const auto operation=m_buildingOperation;m_buildingReports.clear();m_buildingOperation.clear();
@@ -823,8 +864,14 @@ void ResultReport::ContinueTask()
         if(!cancelled) {
             if(!operation.isEmpty()){m_completedOperations.insert(operation);m_pendingReports.remove(operation);}
             else if(select&&!documents.isEmpty())ShowReports();
-            for(auto& document:documents){const auto id=document.id;AddReport(std::move(document),select);if(select&&operation.isEmpty())SelectReport(id);}
-            if(select&&!operation.isEmpty()&&!documents.isEmpty())ShowReports(m_sourceFilter,m_resultFilter,m_moduleFilter);
+            for(auto& document:documents){
+                const auto id=document.id;
+                if(!operation.isEmpty())document.operationKey=operation;
+                AddReport(std::move(document),select);
+                if(select&&operation.isEmpty())SelectReport(id);
+            }
+            if(select&&!operation.isEmpty()&&!documents.isEmpty())
+                ShowReports(m_sourceFilter,m_resultFilter,m_moduleFilter,m_operationFilter);
         }
         if(exportState && exportState->committed.load()){
             setProperty("reportExportStatus","completed");setProperty("reportExportPath",exportState->path);setProperty("reportExportRows",qlonglong(exportState->rowCount));
@@ -877,9 +924,10 @@ void ResultReport::RemoveReport(QString id)
     if(id==m_baseline){m_baseline.clear();m_baselineLabel->setText("尚未选择基准");}
     if(id==m_selected.id)ClearSelection();
     m_documents.remove(id);if(id.startsWith("operation:"))m_records.remove(id.mid(10));
-    for(int i=0;i<m_reports->topLevelItemCount();++i){auto* group=m_reports->topLevelItem(i);
-        for(int j=group->childCount()-1;j>=0;--j)if(group->child(j)->data(0,Qt::UserRole).toString()==id)delete group->takeChild(j);
-        if(!group->childCount())group->setHidden(true);
+    if (auto* item=m_reportItems.take(id)){
+        auto* group=item->parent();
+        delete item;
+        if(group && !group->childCount())group->setHidden(true);
     }
     m_summary->setText("报告已移除；用户原始 CSV 和业务结果保留。");
 }
@@ -887,8 +935,8 @@ void ResultReport::SetReportSource(const QString& id,const QString& source)
 {
     auto found=m_documents.find(id);if(found==m_documents.end() || found->category!="导入报告")return;
     found->source=source;found->relatedSources.clear();
-    const auto filter=m_sourceFilter,result=m_resultFilter,module=m_moduleFilter;
-    if(m_selected.id==id)m_selected=found.value();ShowReports(filter,result,module);
+    const auto filter=m_sourceFilter,result=m_resultFilter,module=m_moduleFilter,operation=m_operationFilter;
+    if(m_selected.id==id)m_selected=found.value();ShowReports(filter,result,module,operation);
 }
 void ResultReport::RefreshRows()
 {
@@ -978,8 +1026,11 @@ void ResultReport::CompareSelected()
         if(m_acceptingRequests&&isVisible()&&!m_task&&!m_pendingReports.isEmpty())m_buildTimer->start(0);
     });
     m_buildTimer->stop();
-    QDialog dialog(this);dialog.setWindowTitle("核对比较指标、单位与匹配依据");auto* layout=new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel("A · "+a.title+"\nB · "+b.title+"\n编号只有在确认为同一业务对象时才能配对；空间匹配需要同一坐标系。",&dialog));
+    QDialog dialog(this);dialog.setWindowTitle("核对比较指标、单位与匹配依据");dialog.setObjectName("reportCompareDialog");auto* layout=new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18,16,18,16);layout->setSpacing(10);
+    auto* mappingIntro=new QLabel("A · "+a.title+"\nB · "+b.title,&dialog);
+    mappingIntro->setToolTip("编号只有在确认为同一业务对象时才能配对；空间匹配需要同一坐标系。");
+    layout->addWidget(mappingIntro);
     struct Mapping { QComboBox *value,*identity,*validity,*x,*y,*z,*unit,*coordinateUnit;QLineEdit *quantity,*validValues; };
     const auto addMapping=[&](const QString& title,const ReportDocument& doc,const QString& prefix) {
         auto* box=new QWidget(&dialog);auto* form=new QFormLayout(box);form->addRow(new QLabel(title,box));Mapping m;

@@ -27,8 +27,8 @@ private:
 class ViewNavigationHandler final : public IInteractionHandler {
 public:
     ViewNavigationHandler(std::shared_ptr<ViewNavigationExecutor>,const NavigationBindings&);
-    InteractionResult Send(const InteractionEvent&) override;
-    InteractionDispatch Route(const InteractionEvent&) override;
+    InteractionInternal::RouterInteractionResult Send(const InteractionInternal::RouterEvent&) override;
+    InteractionDispatch Route(const InteractionInternal::RouterEvent&) override;
 private:
     std::shared_ptr<ViewNavigationExecutor> m_executor;
     const NavigationBindings& m_bindings;

@@ -55,6 +55,47 @@ enum class ImagePeakFailure {
     Cancelled
 };
 
+// 内部分析原因码：只用于日志/诊断，不改变任何数值；默认不传则不产生开销。
+enum class ImagePeakReason : std::uint8_t {
+    NotRun,
+    InvalidSource,
+    InvalidGeometry,
+    InsufficientSamples,
+    DegenerateRange,
+    TooFewPeaks,
+    NoMaterialGroup,
+    RefinementUnsupported,
+    Cancelled,
+    Succeeded
+};
+
+inline const char* GetImagePeakReasonName(const ImagePeakReason reason) noexcept
+{
+    switch (reason) {
+    case ImagePeakReason::NotRun: return "not-run";
+    case ImagePeakReason::InvalidSource: return "invalid-source";
+    case ImagePeakReason::InvalidGeometry: return "invalid-geometry";
+    case ImagePeakReason::InsufficientSamples: return "insufficient-samples";
+    case ImagePeakReason::DegenerateRange: return "degenerate-range";
+    case ImagePeakReason::TooFewPeaks: return "too-few-peaks";
+    case ImagePeakReason::NoMaterialGroup: return "no-material-group";
+    case ImagePeakReason::RefinementUnsupported: return "refinement-unsupported";
+    case ImagePeakReason::Cancelled: return "cancelled";
+    case ImagePeakReason::Succeeded: return "succeeded";
+    }
+    return "unknown";
+}
+
+struct ImagePeakDiagnostics final {
+    ImagePeakReason reason = ImagePeakReason::NotRun;
+    std::uint64_t validSamples = 0;
+    std::uint64_t excludedSamples = 0;
+    std::size_t peakCount = 0;
+    std::size_t groupCount = 0;
+    double minimum = 0.0;
+    double maximum = 0.0;
+};
+
 using ImagePeakDispatch = std::function<unsigned(std::size_t, unsigned,
     const std::function<bool()>&, const std::function<void(std::size_t, std::size_t)>&)>;
 namespace ImagePeakDetail {
@@ -98,7 +139,8 @@ public:
         const std::function<bool()>& cancelled,
         std::optional<ImagePeakEstimate>& estimate, std::string& message, ImagePeakStats* statistics = nullptr,
         unsigned threadLimit = 1, ImagePeakDispatch dispatch = {},
-        const std::function<unsigned()>& getThreadLimit = {})
+        const std::function<unsigned()>& getThreadLimit = {},
+        ImagePeakDiagnostics* diagnostics = nullptr)
     {
         using ImagePeakDetail::GetIndex;
         using ImagePeakDetail::GetSmoothCount;
@@ -112,16 +154,23 @@ public:
             ImagePeakStats& value; ImagePeakStats* output;
             ~StatsGuard() { if (output) *output=value; }
         } statsGuard{stats,statistics};
+        ImagePeakDiagnostics diag;
+        struct DiagGuard final {
+            ImagePeakDiagnostics& value; ImagePeakDiagnostics* output;
+            ~DiagGuard() { if (output) *output = value; }
+        } diagGuard{diag,diagnostics};
         estimate.reset();
         message.clear();
-        if (!input.values || !input.readScalar) return ImagePeakFailure::InvalidSource;
+        if (!input.values || !input.readScalar) { diag.reason = ImagePeakReason::InvalidSource; return ImagePeakFailure::InvalidSource; }
         std::size_t count = 1;
         for (const auto dimension : input.dimensions) {
-            if (dimension < 2 || count > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dimension))
+            if (dimension < 2 || count > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dimension)) {
+                diag.reason = ImagePeakReason::InvalidGeometry;
                 return ImagePeakFailure::InvalidGeometry;
+            }
             count *= static_cast<std::size_t>(dimension);
         }
-        if (cancelled && cancelled()) return ImagePeakFailure::Cancelled;
+        if (cancelled && cancelled()) { diag.reason = ImagePeakReason::Cancelled; return ImagePeakFailure::Cancelled; }
         double isoValue = 0;
         double minimum = std::numeric_limits<double>::max(), maximum = std::numeric_limits<double>::lowest();
         std::uint64_t validCount = 0, excludedCount = 0;
@@ -141,8 +190,10 @@ public:
         for (std::int64_t z = extent[4] + sampleSteps[2] / 2; z <= extent[5]; z += sampleSteps[2])
             for (std::int64_t y = extent[2] + sampleSteps[1] / 2; y <= extent[3]; y += sampleSteps[1])
             {
-                if (cancelled && cancelled())
+                if (cancelled && cancelled()) {
+                    diag.reason = ImagePeakReason::Cancelled;
                     return ImagePeakFailure::Cancelled;
+                }
                 for (std::int64_t x = extent[0] + sampleSteps[0] / 2; x <= extent[1]; x += sampleSteps[0])
                 {
                     const auto id = GetIndex(input, x, y, z);
@@ -171,6 +222,8 @@ public:
             || !std::isfinite(maximum) || !std::isfinite(maximum - minimum)
             || maximum - minimum <= geometryEpsilon
                 * std::max({ 1.0, std::abs(minimum), std::abs(maximum) })) {
+            diag.reason = validCount < 64 ? ImagePeakReason::InsufficientSamples : ImagePeakReason::DegenerateRange;
+            diag.validSamples = validCount;
             message = "Surface material range estimation requires a non-degenerate bimodal histogram.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
@@ -239,9 +292,14 @@ public:
             }
         }
         if (wasCancelled.load(std::memory_order_relaxed)) {
+            diag.reason = ImagePeakReason::Cancelled;
             message="Surface histogram estimation was cancelled.";
             return ImagePeakFailure::Cancelled;
         }
+        diag.validSamples = validCount;
+        diag.excludedSamples = excludedCount;
+        diag.minimum = minimum;
+        diag.maximum = maximum;
         const auto countFinished=std::chrono::steady_clock::now();
         stats.countMs=std::chrono::duration<double,std::milli>(countFinished-rangeFinished).count();
 
@@ -253,6 +311,8 @@ public:
             std::size_t index = 0;
             double height = 0.0;
             std::size_t left = 0, right = histogramBinCount;
+            // 拆分背景群得到的子群不是材料候选，避免把空气细分选成材料。
+            bool materialCandidate = true;
         };
         std::vector<Peak> peaks;
         peaks.reserve(histogramBinCount);
@@ -274,10 +334,10 @@ public:
         const std::size_t minimumSeparation = histogramBinCount / 10;
         const double minimumPeakHeight = std::max(
             2.0, static_cast<double>(validCount) * 1.0e-5);
+        std::vector<Peak> groups;
         if (!peaks.empty()) {
             // 按谷分群；近背景起伏和同一材料上的小尖峰合并，
             // 非空气材料按原始直方图积分样本数比较，而不是按峰高或离背景的距离比较。
-            std::vector<Peak> groups;
             for (const auto& peak : peaks) {
                 if (peak.height < minimumPeakHeight) continue;
                 const bool separated = std::all_of(groups.begin(), groups.end(), [&](const Peak& group) {
@@ -292,7 +352,83 @@ public:
                 if (separated) groups.push_back(peak);
             }
             std::sort(groups.begin(), groups.end(), [](const Peak& a, const Peak& b) { return a.index < b.index; });
-            std::vector<std::uint64_t> counts;
+        }
+
+        // P1′：成功路径上检查被选中的群内部是否仍有“近邻深谷”而被 51 桶规则掩盖。
+        // 用 radius=1 轮廓（压掉单桶量化毛刺，又保留 10 桶级双峰）；最多拆 3 次。
+        std::array<double, histogramBinCount> smoothInternal{};
+        bool hasInternalProfile = false;
+        const auto ensureInternalProfile = [&] {
+            if (hasInternalProfile) return;
+            for (std::size_t i = 0; i < histogramBinCount; ++i)
+                smoothInternal[i] = GetSmoothCount(histogram, i, 1);
+            hasInternalProfile = true;
+        };
+        struct InternalSplit final {
+            std::size_t first = 0, valley = 0, second = 0;
+        };
+        const auto findInternalSplit = [&](const Peak& group) -> std::optional<InternalSplit> {
+            if (group.right <= group.left + 8) return std::nullopt;
+            ensureInternalProfile();
+            std::vector<std::size_t> maxima;
+            for (auto i = group.left + 1; i + 1 < group.right; ++i)
+                if (smoothInternal[i] > 0 && smoothInternal[i] > smoothInternal[i-1]
+                    && smoothInternal[i] >= smoothInternal[i+1])
+                    maxima.push_back(i);
+            if (maxima.size() < 2) return std::nullopt;
+            const auto groupMax = *std::max_element(smoothInternal.begin()+std::ptrdiff_t(group.left),
+                smoothInternal.begin()+std::ptrdiff_t(group.right));
+            const auto keepAbove = std::max(2.0, groupMax * 0.005);
+            std::vector<std::size_t> kept;
+            for (const auto m : maxima) if (smoothInternal[m] >= keepAbove) kept.push_back(m);
+            std::optional<InternalSplit> best;
+            double bestRatio = 1.0;
+            for (std::size_t i = 0; i + 1 < kept.size(); ++i) {
+                const auto first = kept[i], second = kept[i+1];
+                const auto valleyAt = std::min_element(smoothInternal.begin()+std::ptrdiff_t(first),
+                    smoothInternal.begin()+std::ptrdiff_t(second)+1);
+                const double lower = std::min(smoothInternal[first], smoothInternal[second]);
+                if (lower <= 0) continue;
+                const double valley = *valleyAt;
+                const double ratio = valley / lower;
+                if (ratio <= 0.25
+                    && (lower - valley) >= peakCountMargin * std::sqrt(lower + valley)
+                    && ratio < bestRatio) {
+                    bestRatio = ratio;
+                    best = InternalSplit{first, std::size_t(valleyAt - smoothInternal.begin()), second};
+                }
+            }
+            return best;
+        };
+        const auto splitSelectedGroup = [&](const Peak& target, const bool isBackground,
+                                            const bool airLikeBackground) {
+            const auto at = std::find_if(groups.begin(), groups.end(), [&](const Peak& group) {
+                return group.index == target.index; });
+            if (at == groups.end()) return false;
+            const auto split = findInternalSplit(*at);
+            if (!split) return false;
+            // 峰高统一使用默认半径的 smooth[]，与其余群同一尺度参与背景/材料判定。
+            Peak first{split->first, smooth[split->first], at->left, split->valley};
+            Peak second{split->second, smooth[split->second], split->valley, at->right};
+            // 背景群位于值域最低 10% 桶时视为空气/低密度分布的细分：其子群只能作为背景，
+            // 不得被选成材料。若背景群在值域中部（可能是与背景灰度接近的真实材料被 51 桶
+            // 规则合并，如 95/105），则保留上半子群作为材料候选。
+            if (isBackground && at->index < histogramBinCount / 10) {
+                first.materialCandidate = false;
+                second.materialCandidate = false;
+            } else if (airLikeBackground) {
+                // 空气背景的邻域内被合并进材料群的子峰（例如 14 灰度并入下一个群的支撑）
+                // 同样属于空气细分，不能作为材料候选。
+                if (split->first < histogramBinCount / 10) first.materialCandidate = false;
+                if (split->second < histogramBinCount / 10) second.materialCandidate = false;
+            }
+            const auto position = std::size_t(at - groups.begin());
+            groups[position] = first;
+            groups.insert(groups.begin() + std::ptrdiff_t(position + 1), second);
+            return true;
+        };
+        for (int pass = 0; !groups.empty(); ++pass) {
+            std::vector<std::uint64_t> counts(groups.size());
             for (std::size_t i = 0; i < groups.size(); ++i) {
                 const auto left = i == 0 ? std::ptrdiff_t{0}
                     : std::min_element(smooth.begin()+groups[i-1].index, smooth.begin()+groups[i].index+1)-smooth.begin();
@@ -301,8 +437,9 @@ public:
                     : static_cast<std::ptrdiff_t>(histogramBinCount);
                 groups[i].left = static_cast<std::size_t>(left);
                 groups[i].right = static_cast<std::size_t>(right);
-                counts.push_back(std::accumulate(histogram.begin()+left, histogram.begin()+right, std::uint64_t{0}));
+                counts[i] = std::accumulate(histogram.begin()+left, histogram.begin()+right, std::uint64_t{0});
             }
+            selected.reset();
             if (!counts.empty()) {
                 // 背景取有显著峰高与样本支持的最低灰度群；最高峰可能属于材料。
                 // 低值小伪影不能顶替空气。范围需包含足够背景，才能识别这对灰度群。
@@ -312,12 +449,29 @@ public:
                     && (groups[background].height < 0.01*peaks.front().height || counts[background] < 0.05*maximumCount)) ++background;
                 std::uint64_t largestCount = 0;
                 for (std::size_t i = background+1; i < groups.size(); ++i) {
+                    if (!groups[i].materialCandidate) continue;
                     if (counts[i] > largestCount) { largestCount = counts[i]; selected = std::make_pair(groups[background], groups[i]); }
                 }
             }
+            if (!selected) break;
+            // 最多 3 次拆分；第 3 次拆完后再选一次（下一轮）才退出。
+            if (pass >= 3) break;
+            // 每轮只拆一个群，下一轮重算边界/计数并重新选择；背景优先。
+            const bool airLikeBackground = selected->first.index < histogramBinCount / 10;
+            const bool splitBackground = splitSelectedGroup(selected->first, true, airLikeBackground);
+            const bool splitMaterial = splitBackground ? false
+                : splitSelectedGroup(selected->second, false, airLikeBackground);
+            if (!splitBackground && !splitMaterial) break;
         }
         if (!selected) {
-            message = "Surface material range estimation could not identify two reliable peaks.";
+            diag.peakCount = peaks.size();
+            diag.groupCount = groups.size();
+            diag.reason = groups.size() < 2 ? ImagePeakReason::TooFewPeaks : ImagePeakReason::NoMaterialGroup;
+            // 保留冻结英文前缀供既有文案/诊断匹配；追加峰群数量与可操作提示，不改任何数值。
+            message = "Surface material range estimation could not identify two reliable peaks."
+                " (peaks=" + std::to_string(peaks.size())
+                + ", groups=" + std::to_string(groups.size())
+                + "; set the ISO threshold manually.)";
             return ImagePeakFailure::ThresholdUnreliable;
         }
 
@@ -356,16 +510,19 @@ public:
         };
         const auto backgroundPeak = getPeakValue(selected->first), materialPeak = getPeakValue(selected->second);
         if (refinementCancelled) {
+            diag.reason = ImagePeakReason::Cancelled;
             message="Surface peak refinement was cancelled.";
             return ImagePeakFailure::Cancelled;
         }
         if (!backgroundPeak || !materialPeak) {
+            diag.reason = ImagePeakReason::RefinementUnsupported;
             message = "Selected material groups have no finite full-volume histogram support.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
         const double background = *backgroundPeak, material = *materialPeak;
         isoValue = 0.5 * background + 0.5 * material;
         if (!std::isfinite(isoValue) || material <= background) {
+            diag.reason = ImagePeakReason::RefinementUnsupported;
             message = "Surface material range estimation produced an invalid threshold.";
             return ImagePeakFailure::ThresholdUnreliable;
         }
@@ -378,6 +535,13 @@ public:
         estimate->histogramEdges.back()=maximum;
         for(std::size_t i=1;i<histogramBinCount;++i) estimate->histogramEdges[i]=minimum+(static_cast<double>(i)-0.5)*binWidth;
         estimate->histogramSampleSteps = {1,1,1};
+        diag.reason = ImagePeakReason::Succeeded;
+        diag.validSamples = validCount;
+        diag.excludedSamples = excludedCount;
+        diag.peakCount = peaks.size();
+        diag.groupCount = groups.size();
+        diag.minimum = minimum;
+        diag.maximum = maximum;
         stats.peakMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-countFinished).count();
         return ImagePeakFailure::None;
     }

@@ -1,5 +1,6 @@
 #pragma once
 #include "Data/DataPayloads.h"
+#include "MeshStorageUsage.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -15,6 +16,10 @@
 #include <initializer_list>
 
 namespace MeshStorage {
+// 刷盘策略：默认 Sync 与既有行为逐字节一致；UnlockOnly 仅由宿主/算法在
+// 明确知道“无需同步刷盘、数据仍经映射可读”的调用链上显式传入。
+// 无环境变量/TLS 推断，非 Surface 调用方默认 Sync。
+enum class FlushPolicy { Sync, UnlockOnly };
 // 仅仓内：可写阶段由算法拥有。文件跟随最后一个只读快照关闭，不暴露临时路径。
 class File final {
 public:
@@ -49,14 +54,16 @@ public:
     }
     // 算法阶段边界才刷盘和回收工作集。读写热循环交给系统按需换页，
     // 不按元素维护 LRU，也不在仍有随机访问时反复驱逐脏页。
-    void Release()const {
-        if(m_data && !m_frozen && !FlushViewOfFile(m_data,m_capacity))throw std::runtime_error("Mesh storage flush failed.");
+    void Release(FlushPolicy policy=FlushPolicy::Sync)const {
+        // UnlockOnly：不主动写回脏页，交系统在换出/解除映射时懒写回；
+        // 映射内容与读取一致性不变，仅把写盘移出当前调用路径。
+        if(policy==FlushPolicy::Sync && m_data && !m_frozen && !FlushViewOfFile(m_data,m_capacity))throw std::runtime_error("Mesh storage flush failed.");
         if(m_data)VirtualUnlock(m_data,m_capacity);
     }
     // 写入者必须先结束全部算法任务。冻结后旧的私有写指针也不能修改已发布数据。
-    void Freeze() {
+    void Freeze(FlushPolicy policy=FlushPolicy::Sync) {
         if(m_frozen)return;
-        Release();DWORD previous=0;
+        Release(policy);DWORD previous=0;
         if(m_data && !VirtualProtect(m_data,m_capacity,PAGE_READONLY,&previous))throw std::runtime_error("Mesh storage freeze failed.");
         m_frozen=true;
     }
@@ -97,7 +104,7 @@ private:
     void* m_data=nullptr;std::size_t m_capacity=0;bool m_frozen=false;
 };
 
-template<class Value> class Source final : public MeshValueSource<Value> {
+template<class Value> class Source final : public FeatureInternal::ResidentBytesSource<Value> {
 public:
     Source(std::shared_ptr<const File> file,std::size_t count):m_file(std::move(file)),m_count(count){
         if(!m_file || count>m_file->GetCapacity()/sizeof(Value))throw std::out_of_range("Mesh source count is outside the file.");
@@ -120,6 +127,7 @@ private:
 template<class Value> class PagedArray final {
     static_assert(std::is_trivially_copyable<Value>::value,"Paged mesh records must be value records.");
 public:
+    using FlushPolicy=MeshStorage::FlushPolicy;
     using value_type=Value;using size_type=std::size_t;
     PagedArray()=default;
     static PagedArray ShareFile(std::shared_ptr<const MeshStorage::File> file,std::size_t count){
@@ -179,7 +187,7 @@ public:
     Value* data()noexcept{return m_file?static_cast<Value*>(m_file->GetData()):m_small.data();}
     const Value* data()const noexcept{return m_file?static_cast<const Value*>(m_file->GetData()):m_small.data();}
     void swap(PagedArray& other)noexcept{m_file.swap(other.m_file);m_small.swap(other.m_small);std::swap(m_size,other.m_size);}
-    void ReleasePages()const{if(m_file)m_file->Release();}
+    void ReleasePages(FlushPolicy policy=MeshStorage::FlushPolicy::Sync)const{if(m_file)m_file->Release(policy);}
     // 只复制请求范围；调用方提供有界工作区，文件读取保留 I/O 错误转换。
     void CopyValues(std::size_t offset,std::size_t count,Value* target)const {
         if(offset>m_size || count>m_size-offset)throw std::out_of_range("Paged value range is invalid.");
@@ -187,14 +195,14 @@ public:
         if(m_file)m_file->Copy(offset*sizeof(Value),count*sizeof(Value),target);
         else std::copy_n(m_small.begin()+offset,count,target);
     }
-    MeshReadArray<Value> GetReadSnapshot()const {
+    MeshReadArray<Value> GetReadSnapshot(FlushPolicy policy=MeshStorage::FlushPolicy::Sync)const {
         if(!m_size)return {};
         if(!m_file)return MeshReadArray<Value>(m_small);
-        m_file->Freeze();return MeshReadArray<Value>(std::make_shared<const MeshStorage::Source<Value>>(m_file,m_size));
+        m_file->Freeze(policy);return MeshReadArray<Value>(std::make_shared<const MeshStorage::Source<Value>>(m_file,m_size));
     }
-    MeshReadArray<Value> Finish() {
+    MeshReadArray<Value> Finish(FlushPolicy policy=MeshStorage::FlushPolicy::Sync) {
         if(!m_file){auto result=MeshReadArray<Value>(std::move(m_small));m_size=0;return result;}
-        auto result=GetReadSnapshot();
+        auto result=GetReadSnapshot(policy);
         m_file.reset();m_size=0;return result;
     }
     template<bool Const> class Iterator final {
@@ -257,7 +265,9 @@ template<class Value,std::size_t Count> struct PagedArrayHash final {
 template<class Key,class Value,class Hash=std::hash<Key>> class PagedMap final {
     struct Slot final {Key key{};Value value{};bool occupied=false;};
 public:
-    explicit PagedMap(std::function<void()> checkpoint={}):m_checkpoint(std::move(checkpoint)){}
+    explicit PagedMap(std::function<void()> checkpoint={},
+        const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync)
+        :m_checkpoint(std::move(checkpoint)),m_flushPolicy(flushPolicy){}
     std::optional<Value> Find(const Key& key)const {
         if(m_slots.empty()){for(std::size_t i=0;i<m_smallCount;++i)if(m_small[i].key==key)return m_small[i].value;return {};}
         auto index=Hash{}(key)&(m_slots.size()-1);
@@ -282,14 +292,16 @@ private:
         PagedArray<Slot> next;next.resize(m_slots.empty()?1024:m_slots.size()*2);
         for(std::size_t i=0;i<m_smallCount;++i)SetSlot(next,m_small[i].key,m_small[i].value);
         for(std::size_t i=0;i<m_slots.size();++i){if((i&1023U)==0 && m_checkpoint)m_checkpoint();const auto slot=m_slots[i];if(slot.occupied)SetSlot(next,slot.key,slot.value);}
-        m_slots.swap(next);m_smallCount=0;m_slots.ReleasePages();
+        m_slots.swap(next);m_smallCount=0;m_slots.ReleasePages(m_flushPolicy);
     }
     PagedArray<Slot> m_slots;std::array<Slot,32> m_small{};std::size_t m_count=0,m_smallCount=0;std::function<void()> m_checkpoint;
+    MeshStorage::FlushPolicy m_flushPolicy=MeshStorage::FlushPolicy::Sync;
 };
 
 // 固定大小排序工作区，随后以两个游标逐段归并；文件大小不计为驻留内存。
 template<class Value,class Less> void SortPagedArray(PagedArray<Value>& values,Less less,
-    const std::function<void()>& checkpoint={},std::size_t workspaceBytes=2*1024*1024) {
+    const std::function<void()>& checkpoint={},std::size_t workspaceBytes=2*1024*1024,
+    const MeshStorage::FlushPolicy flushPolicy=MeshStorage::FlushPolicy::Sync) {
     const auto run=std::max<std::size_t>(1,workspaceBytes/sizeof(Value));
     std::vector<Value> buffer;buffer.reserve(std::min(run,values.size()));
     std::size_t work=0;
@@ -301,7 +313,7 @@ template<class Value,class Less> void SortPagedArray(PagedArray<Value>& values,L
         for(std::size_t i=0;i<count;++i){check();values[first+i]=buffer[i];}
         first+=count;
     }
-    std::vector<Value>().swap(buffer);values.ReleasePages();
+    std::vector<Value>().swap(buffer);values.ReleasePages(flushPolicy);
     for(std::size_t width=run;width<values.size();) {
         PagedArray<Value> output;output.ResizeUninitialized(values.size());
         for(std::size_t first=0;first<values.size();) {
@@ -315,14 +327,14 @@ template<class Value,class Less> void SortPagedArray(PagedArray<Value>& values,L
             }
             first=last;
         }
-        values.swap(output);values.ReleasePages();
+        values.swap(output);values.ReleasePages(flushPolicy);
         if(width>values.size()/2)break;width*=2;
     }
     if(checkpoint)checkpoint();
 }
 
 class MeshPayloadBuilder final {
-    template<class Value> class ArraySource final:public MeshValueSource<Value> {
+    template<class Value> class ArraySource final:public FeatureInternal::ResidentBytesSource<Value> {
     public:
         explicit ArraySource(std::shared_ptr<const DataArray<Value>> source):m_source(std::move(source)){}
         std::size_t GetCount()const noexcept override{return m_source->size();}
@@ -338,7 +350,13 @@ public:
     template<class Value> static void CopyValues(const MeshReadArray<Value>& source,
         std::size_t offset,std::size_t count,Value* target) {
         if(offset>source.size() || count>source.size()-offset)throw std::out_of_range("Mesh working range is invalid.");
-        if(count)source.m_source->ReadValues(offset,count,target);
+        if(count)source.GetValueSource()->ReadValues(offset,count,target);
+    }
+    static std::vector<MeshField> GetFields(std::vector<MeshAttribute> input) {
+        std::vector<MeshField> fields;fields.reserve(input.size());
+        for(auto& field:input)fields.push_back({std::move(field.name),field.componentCount,
+            MeshReadArray<double>(std::move(field.values)),field.activeRoles});
+        return fields;
     }
     static std::shared_ptr<const SurfaceMeshPayload> Build(
         std::shared_ptr<const DataArray<double>> points,std::shared_ptr<const DataArray<std::uint64_t>> faces,
@@ -347,10 +365,10 @@ public:
         if(!points||!faces)return {};
         return Build(MeshReadArray<double>(std::make_shared<const ArraySource<double>>(std::move(points))),
             MeshReadArray<std::uint64_t>(std::make_shared<const ArraySource<std::uint64_t>>(std::move(faces))),
-            SurfaceMeshPayload::GetFields(std::move(pointData)),std::move(frame),SurfaceMeshPayload::GetFields(std::move(cellData)),cancelled);
+            GetFields(std::move(pointData)),std::move(frame),GetFields(std::move(cellData)),cancelled);
     }
     template<class Value> static PagedArray<Value> ShareFrozen(const MeshReadArray<Value>& input,const std::function<bool()>& cancelled={}){
-        if(auto file=std::dynamic_pointer_cast<const MeshStorage::Source<Value>>(input.m_source))return PagedArray<Value>::ShareFile(file->GetFile(),input.size());
+        if(auto file=std::dynamic_pointer_cast<const MeshStorage::Source<Value>>(input.GetValueSource()))return PagedArray<Value>::ShareFile(file->GetFile(),input.size());
         PagedArray<Value> values;values.reserve(input.size());
         for(std::size_t offset=0;offset<input.size();){auto chunk=input.GetChunk(offset,65536/sizeof(Value)+1,cancelled);
             if(chunk.error!=MeshReadError::None)throw std::runtime_error("Parent mesh source read failed.");values.insert(values.end(),chunk.values.begin(),chunk.values.end());offset=chunk.nextOffset;}
@@ -358,20 +376,19 @@ public:
     }
     static std::shared_ptr<const SurfaceMeshPayload> Build(MeshReadArray<double> points,MeshReadArray<std::uint64_t> triangles,
         std::vector<MeshField> pointFields={},std::string frame="RAS",std::vector<MeshField> cellFields={},const std::function<bool()>& cancelled={}) {
-        auto value=std::shared_ptr<const SurfaceMeshPayload>(new SurfaceMeshPayload(std::move(points),std::move(triangles),
-            std::move(pointFields),std::move(frame),std::move(cellFields),SurfaceMeshPayload::ReadUse{cancelled}));
-        return value->GetValid()?value:nullptr;
+        return SurfaceMeshPayload::CreateValidated(std::move(points),std::move(triangles),
+            std::move(pointFields),std::move(frame),std::move(cellFields),cancelled);
     }
 };
 
-template<class Value> class MeshRangeSource final:public MeshValueSource<Value> {
+template<class Value> class MeshRangeSource final:public FeatureInternal::ResidentBytesSource<Value> {
 public:
     MeshRangeSource(MeshReadArray<Value> source,std::size_t offset,std::size_t count)
         :m_source(std::move(source)),m_offset(offset),m_count(count){
         if(offset>m_source.size() || count>m_source.size()-offset)throw std::out_of_range("Mesh range is invalid.");
     }
     std::size_t GetCount()const noexcept override{return m_count;}
-    std::size_t GetResidentBytes()const noexcept override{return m_source.GetResidentBytes();}
+    std::size_t GetResidentBytes()const noexcept override{return FeatureInternal::GetResidentBytes(m_source);}
     void ReadValues(std::size_t offset,std::size_t count,Value* target)const override {
         if(offset>m_count || count>m_count-offset)throw std::out_of_range("Mesh range block is invalid.");
         while(count){const auto chunk=m_source.GetChunk(m_offset+offset,count);
@@ -392,14 +409,14 @@ inline std::vector<MeshField> FinishMeshFields(std::vector<MeshFieldWriter> writ
     std::vector<MeshField> fields;fields.reserve(writers.size());for(auto& writer:writers)fields.push_back(writer.Finish());return fields;
 }
 
-template<class Input,class Value,class Convert> class MeshConvertedSource final:public MeshValueSource<Value> {
+template<class Input,class Value,class Convert> class MeshConvertedSource final:public FeatureInternal::ResidentBytesSource<Value> {
 public:
     MeshConvertedSource(MeshReadArray<Input> source,std::size_t components,Convert convert)
         :m_source(std::move(source)),m_components(components),m_convert(std::move(convert)) {
         if(!components || m_source.size()>SIZE_MAX/components)throw std::length_error("Mesh field count overflows.");
     }
     std::size_t GetCount()const noexcept override{return m_source.size()*m_components;}
-    std::size_t GetResidentBytes()const noexcept override{return m_source.GetResidentBytes();}
+    std::size_t GetResidentBytes()const noexcept override{return FeatureInternal::GetResidentBytes(m_source);}
     void ReadValues(std::size_t offset,std::size_t count,Value* target)const override {
         if(offset>GetCount() || count>GetCount()-offset)throw std::out_of_range("Converted mesh block is invalid.");
         if(count==1){const auto value=m_source[offset/m_components];*target=m_convert(value,offset%m_components);return;}

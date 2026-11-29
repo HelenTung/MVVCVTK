@@ -1,10 +1,22 @@
 // 测试用途：启动功能自动化测试，执行默认回归或指定 JSON 用例并导出记录。
+#include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
+#include "App/PrototypePages.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/UiText.h"
+#include "Support/PrototypePage.h"
+#include "Data/RoiTypes.h"
 #include "TestCaseRunner.h"
+#include "UiChainSimTests.h"
+#include "RecordWriterStress.h"
+#if defined(MANUAL_GAP)
+#include "GapReportTests.h"
+#endif
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
 #include <QApplication>
+#include <QAbstractButton>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QDir>
 #include <QCommandLineParser>
@@ -12,6 +24,7 @@
 #include <QMetaObject>
 #include <QVTKOpenGLNativeWidget.h>
 #include <iostream>
+#include <memory>
 #include <climits>
 #include <cstring>
 #include <string>
@@ -59,8 +72,77 @@ bool IsBackgroundDesktop(const std::string& token)
 #endif
 }
 
+static void CheckRoiWorkbenchPreferences(QApplication& app)
+{
+    QTemporaryDir profiles;
+    if (!profiles.isValid()) throw std::runtime_error("Cannot create isolated ROI configurations");
+
+    const auto pageFor = [&](const QString& profile) {
+        app.setProperty("workbenchLayoutPath", profiles.filePath(profile));
+        return std::unique_ptr<Manual::PrototypePage>(Manual::BuildPrototypePage("roi", nullptr));
+    };
+    const auto button = [](const Manual::PrototypePage& page, const char* name) {
+        auto* control = page.findChild<QAbstractButton*>(QString::fromLatin1(name));
+        if (!control) throw std::runtime_error(name);
+        return control;
+    };
+
+    auto first = pageFor("first.ini");
+    button(*first, "roi-tier-intermediate")->click();
+    QSettings persisted(profiles.filePath("first.ini"), QSettings::IniFormat);
+    persisted.sync();
+    if (!button(*first, "roi-tier-intermediate")->isChecked()
+        || persisted.value("roi/tier").toString() != "intermediate")
+        throw std::runtime_error("ROI tier did not persist to the workbench configuration");
+
+    auto second = pageFor("second.ini");
+    if (!button(*second, "roi-tier-basic")->isChecked())
+        throw std::runtime_error("ROI tier leaked across independent workbench configurations");
+
+    first = pageFor("first.ini");
+    auto* sphere = button(*first, "roi-mode-shape-Sphere");
+    if (!button(*first, "roi-tier-intermediate")->isChecked() || sphere->property("tierVisible").toBool())
+        throw std::runtime_error("ROI tier was not restored from the original configuration");
+    sphere->click();
+    if (!button(*first, "roi-tier-basic")->isChecked() || !sphere->isChecked()
+        || !sphere->property("tierVisible").toBool())
+        throw std::runtime_error("Explicit Sphere selection was replaced during ROI tier normalization");
+    persisted.sync();
+    std::cout << "ROI_WORKBENCH_PREFERENCES passed\n";
+}
+
+static int RunWorkbench(int argc, char* argv[]);
+
 int main(int argc, char* argv[])
 {
+    // 纯文本映射不需要QApplication、窗口或GL上下文。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--roi-ui-text-only")==0){
+        try{
+            for(int code=1;code<=int(RoiError::DeadlineExceeded);++code){
+                const auto reason=Manual::GetRoiErrorText(code);
+                if(reason.isEmpty() || reason.contains("未知"))throw std::runtime_error("RoiError lacks a concrete UI reason");
+                QJsonObject record{{"module","Roi"},{"action","AdaptivePolygon"},{"status","Failed"},{"isTerminal",true},{"result",QJsonObject{{"error",code}}}};
+                if(!Manual::GetFlowText(record,false).contains(reason))throw std::runtime_error("integer-only ROI error missing from normal feedback");
+            }
+            if(!Manual::GetRoiErrorText(0).isEmpty() || !Manual::GetRoiErrorText(255).contains("255"))throw std::runtime_error("ROI success/unknown mapping is misleading");
+            std::cout<<"RoiUiText: 13 error mappings, success and unknown passed\n";return 0;
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    // 并发记录分发压力：同样不需要 QApplication，只用 QtCore 与记录写入器。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--record-writer-stress")==0){
+        try{return Manual::RunRecordWriterStress();}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    // 回调重入契约：onChanged 内查询/新增/StopPending 不持锁死锁，终态身份稳定。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--record-writer-reentry")==0){
+        try{return Manual::RunRecordWriterReentry();}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    // 渐进显示增量合并：只命中同一 requestId 的成功 Surface 终态记录。
+    for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--record-writer-surface-sync")==0){
+        try{return Manual::RunRecordWriterSurfaceSync();}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
     bool background=false;std::string childDesktop;
     for(int i=1;i<argc;++i){
         background=background || std::strcmp(argv[i],"--background")==0;
@@ -76,49 +158,152 @@ int main(int argc, char* argv[])
         std::cerr<<"Background Qt tests require Windows desktop isolation."<<std::endl;return 2;
 #endif
     }else if(!childDesktop.empty()){std::cerr<<"Background child requires desktop isolation."<<std::endl;return 2;}
+    return TestSupport::RunWithVtkDiagnostics([&] { return RunWorkbench(argc, argv); });
+}
+
+static int RunWorkbench(int argc, char* argv[])
+{
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+    // 自动化不弹原生文件对话框，控件级回归才能从测试进程接管浏览选择。
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
     auto format = QVTKOpenGLNativeWidget::defaultFormat(); format.setSamples(0); format.setAlphaBufferSize(8);
     QSurfaceFormat::setDefaultFormat(format);
     QApplication app(argc, argv);
     app.setStyleSheet(Manual::GetWorkbenchStyle());
+    Manual::InstallWorkbenchWindowTheme();
     QCommandLineParser parser;
     parser.setApplicationDescription("功能自动化测试；默认执行合成数据、界面分派和生命周期回归。");
     parser.addHelpOption();
     parser.addOption({"case", "执行指定的 JSON 用例文件", "path"});
     parser.addOption({"record", "导出自动化操作记录", "path"});
+    parser.addOption({"roi-workbench-preferences", "Check profile-scoped ROI tiers and explicit shape selection"});
     parser.addOption({"capture-consistency-only", "仅验证四视图整组截图的绑定切换、重拍和保存失败"});
     parser.addOption({"capture-output", "四视图截图守卫的输出根目录，每次保留独立 attempt", "path"});
     parser.addOption({"report-spatial-only", "仅复跑完整 CSV 的空间配对阶段"});
     parser.addOption({"report-csv", "复用已保存的完整 CSV 验证生产配对", "path"});
-    parser.addOption({"gap-boundary-reports-only", "仅验证 Gap 边界对象的实际报告、列表、统计及 CSV"});
-    parser.addOption({"gap-report-output", "Gap 报告定向验证输出目录", "path"});
-    parser.addOption({"gap-report-real-input", "可选的32立方真实 float32 小样本", "path"});
+    parser.addOption({"volume-mode-pixels", "验证显示页切换体渲染后的实际三维像素"});
+    parser.addOption({"ui-dataset-sessions", "验证正式 UI 导入、切换与关闭独立数据集"});
+    parser.addOption({"remediation3h-ui", "执行 Stage 2C 报告/导入/TIFF/裁切/表面显示 UI 回归"});
+    parser.addOption({"remediation3h-output", "Stage 2C UI 回归输出目录", "path"});
+    parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
+    parser.addOption({"part-catalog-pedal", "在真实 pedal RAW 上运行大目录回归", "path"});
+    parser.addOption({"wall-pedal", "在真实 pedal RAW 上验证默认测厚和 owner tick 耗时", "path"});
+    parser.addOption({"wall-workflow", "验证壁厚样本定位同步移动三向切片游标"});
     parser.addOption({"reports-only", "仅执行独立报告导入、比较、分页与选择回归，不创建业务会话"});
+    parser.addOption({"gap-report-contract", "仅验证孔隙边界/混合报告、历史分页身份与 CSV 单元格，不创建旧工作台窗口"});
+    parser.addOption({"gap-report-real-input", "孔隙报告契约使用的真实 32^3 float32 输入", "path"});
+    parser.addOption({"gap-report-real-spacing", "真实输入的等距体素间距 mm（必须与数据契约一致）", "mm"});
+    parser.addOption({"gap-report-real-iso", "真实输入的绝对 ISO 阈值", "value"});
+    parser.addOption({"gap-report-real-background", "真实输入使用的背景灰度均值", "value"});
+    parser.addOption({"gap-report-real-material", "真实输入使用的材料灰度均值", "value"});
     parser.addOption({"layout-config", "自动化独立布局配置文件", "path"});
     parser.addOption({"background", "在独立后台桌面运行实际 Qt/VTK 窗口，不显示在用户桌面"});
     parser.addOption({"background-child", "内部测试子进程桌面标识", "name"});
     parser.addOption({"memory-budget-mib", "算法工作集上限（MiB），0 为不启用估算工作集硬限额", "MiB", "0"});
+    parser.addOption({"ui-chain-sim", "Batch 17 前台实操前全链路全尺寸 CT 程序化模拟（pedal/pocketwatch）", "leg"});
+    parser.addOption({"ui-chain-sim-output", "UI 链模拟结构化 CSV/JSON 输出目录", "dir"});
+    parser.addOption({"ui-chain-sim-console", "UI 链模拟进程 stdout 重定向文件（读取 Feature 直接日志）", "file"});
+    parser.addOption({"ui-chain-sim-phases", "仅执行指定阶段（逗号分隔；开发用，最终验收不传）", "list"});
+    parser.addOption({"ui-chain-sim-fresh", "截断旧 CSV/JSON 后开始（正式双卷终跑第一条腿使用）"});
     parser.process(app);
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
     try {
+    if (parser.isSet("roi-workbench-preferences")) { CheckRoiWorkbenchPreferences(app); return 0; }
     if(parser.isSet("report-csv")){Manual::CheckSavedReportComparisons(parser.value("report-csv"),parser.isSet("report-spatial-only"));return 0;}
-    if(parser.isSet("gap-boundary-reports-only")){Manual::CheckGapBoundaryReports(parser.value("gap-report-output"),parser.value("gap-report-real-input"));return 0;}
-    if(parser.isSet("reports-only")){Manual::CheckReportWorkflow();return 0;}
+    if(parser.isSet("reports-only")){Manual::CheckImportFooterGate();Manual::CheckReportWorkflow();return 0;}
+#if defined(MANUAL_GAP)
+    if(parser.isSet("gap-report-contract")){
+        Manual::GapRealReportInput real;
+        real.path=parser.value("gap-report-real-input");
+        const auto readNumber=[&](const char* name,double& value) {
+            if(!parser.isSet(name)) return true;
+            bool valid=false;value=parser.value(name).toDouble(&valid);
+            if(!valid){std::cerr<<"invalid numeric value for --"<<name<<std::endl;return false;}
+            return true;
+        };
+        if(!readNumber("gap-report-real-spacing",real.spacingMM)
+            || !readNumber("gap-report-real-iso",real.isoValue)
+            || !readNumber("gap-report-real-background",real.backgroundMean)
+            || !readNumber("gap-report-real-material",real.materialMean)) return 2;
+        real.spacingProvided=parser.isSet("gap-report-real-spacing");
+        real.isoProvided=parser.isSet("gap-report-real-iso");
+        real.backgroundProvided=parser.isSet("gap-report-real-background");
+        real.materialProvided=parser.isSet("gap-report-real-material");
+        Manual::CheckGapBoundaryReport(real);
+        return 0;
+    }
+#endif
     QTemporaryDir layoutDirectory(QDir::tempPath()+"/qt-workbench-XXXXXX");
     if(!layoutDirectory.isValid())throw std::runtime_error("cannot isolate workbench layout");
     app.setProperty("workbenchLayoutPath",parser.isSet("layout-config")?parser.value("layout-config"):layoutDirectory.filePath("layout.ini"));
     app.setProperty("measureUiResponsiveness",true);
+    app.setProperty("measureWallPublication", parser.isSet("wall-pedal"));
     Manual::TestWindow window(budget);
     window.setWindowTitle("功能自动化测试");
     if(parser.isSet("background")){window.setAttribute(Qt::WA_ShowWithoutActivating,true);window.setWindowFlag(Qt::WindowDoesNotAcceptFocus,true);window.setWindowFlag(Qt::WindowTransparentForInput,true);}
     window.show();
     QMetaObject::invokeMethod(&window, [&] {
-        const auto result = parser.isSet("capture-consistency-only")
-            ? Manual::StartCaptureConsistencyTest(window,parser.value("capture-output"),parser.value("record"))
-            : Manual::StartTestCase(window, parser.value("case"), parser.value("record"), !parser.isSet("case"));
+        if (parser.isSet("wall-pedal")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckPedalWall(window, parser.value("wall-pedal")));
+            return;
+        }
+        if (parser.isSet("ui-chain-sim")) {
+            app.setQuitOnLastWindowClosed(false);
+            const auto phases = parser.value("ui-chain-sim-phases")
+                .split(',', Qt::SkipEmptyParts);
+            app.exit(Manual::RunUiChainSim(window, parser.value("ui-chain-sim"),
+                parser.value("ui-chain-sim-output"), parser.value("ui-chain-sim-console"), phases,
+                parser.isSet("ui-chain-sim-fresh")));
+            return;
+        }
+        if (parser.isSet("volume-mode-pixels")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckVolumeModePixels(window));
+            return;
+        }
+#if defined(MANUAL_WALL)
+        if (parser.isSet("wall-workflow")) {
+            app.setQuitOnLastWindowClosed(false);
+            QTemporaryDir wallDirectory(QDir::tempPath()+"/qt-wall-workflow-XXXXXX");
+            if(!wallDirectory.isValid()){std::cerr<<"cannot isolate wall workflow fixture"<<std::endl;app.exit(2);return;}
+            app.exit(Manual::RunWallWorkflow(window,wallDirectory.path()));
+            return;
+        }
+#endif
+        if (parser.isSet("part-opacity-intent") || parser.isSet("part-catalog-pedal")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckPartOpacityIntent(window, parser.value("part-catalog-pedal")));
+            return;
+        }
+        if (parser.isSet("ui-dataset-sessions")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckUiDatasetSessions(window));
+            return;
+        }
+        if (parser.isSet("remediation3h-ui")) {
+            const auto output = parser.isSet("remediation3h-output")
+                ? parser.value("remediation3h-output")
+                : QDir(QDir::tempPath()).filePath(QStringLiteral("remediation3h-ui"));
+            QDir().mkpath(output);
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckRemediation3hUi(window, output));
+            return;
+        }
+        if(parser.isSet("capture-consistency-only")) {
+            const auto result = Manual::StartCaptureConsistencyTest(window,parser.value("capture-output"),parser.value("record"));
+            if (!window.GetSession()) app.exit(result);
+            return;
+        }
+        if(parser.value("case").isEmpty()) {
+            std::cerr << "no test selected" << std::endl;
+            app.exit(2);
+            return;
+        }
+        const auto result = Manual::StartTestCase(window, parser.value("case"), parser.value("record"));
         if (!window.GetSession()) app.exit(result);
     }, Qt::QueuedConnection);
     return app.exec();

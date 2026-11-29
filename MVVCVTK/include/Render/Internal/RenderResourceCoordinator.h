@@ -1,6 +1,7 @@
 #pragma once
 
 #include "App/AppTypes.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Platform/TaskStopToken.h"
 #include "Render/Contracts/RenderEffect.h"
 
@@ -15,10 +16,11 @@
 #include <string>
 
 class AbstractDataManager;
+namespace HostInternal { class SharedUploadContext; }
 
 struct RenderInputUse final {
-    std::shared_ptr<DataLifetimeAccess> lifetime;
-    std::shared_ptr<const DataResourceLease> resource;
+    std::shared_ptr<DataInternal::DataLifetimeAccess> lifetime;
+    std::shared_ptr<const DataInternal::DataResourceLease> resource;
     bool GetIsPublished() const { return !lifetime || lifetime->GetIsPublished(); }
 };
 
@@ -256,4 +258,7 @@ private:
 struct RenderStrategyServices final {
     bool isHostDriven = false;
     std::shared_ptr<RenderResourceCoordinator> resources;
+    // 可选：仅当宿主为该视图注入了共享上传上下文且已 Start 时才非空。
+    // 未注入时策略完全走原有主线程上传路径。
+    std::shared_ptr<HostInternal::SharedUploadContext> uploadContext;
 };

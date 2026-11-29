@@ -1,7 +1,7 @@
 #pragma once
+#include "Data/DataTransactionTypes.h"
 #include "Host/MetrologyAlignmentHostTypes.h"
 #include "Host/FeatureModelTransformPort.h"
-#include <chrono>
 
 // 当前 Host 模型的姿态桥接；不拥有体素/网格，不更改计量结果或 active binding。
 class AlignmentModelPose final {
@@ -25,6 +25,9 @@ public:
   void Clear() {
     m_port.reset();
     m_state = {};
+    m_transformRevision = 0;
+    m_sessionGeneration = 0;
+    m_bindingRevision = 0;
   }
 
 private:
@@ -39,4 +42,7 @@ private:
   std::shared_ptr<FeatureModelTransformPort> m_port;
   std::optional<Pending> m_pending;
   AlignmentModelPoseState m_state;
+  std::uint64_t m_transformRevision = 0;
+  std::uint64_t m_sessionGeneration = 0;
+  DataBindingRevision m_bindingRevision = 0;
 };

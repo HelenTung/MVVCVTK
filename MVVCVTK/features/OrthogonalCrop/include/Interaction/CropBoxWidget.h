@@ -8,13 +8,14 @@
 // 控制器只维护 widget 生命周期、bounds 和交互阶段；
 // 它不生成 request、不执行算法、不刷新 preview，让交互桥基于纯状态决定何时刷新裁切预览。
 
-#include "OrthogonalCropTypes.h"
+#include "Internal/CropPipelineTypes.h"
 #include "Interaction/InputBindings.h"
 
 #include <array>
 #include <functional>
 #include <memory>
 
+class vtkRenderer;
 class vtkRenderWindowInteractor;
 
 // 只管理 widget 生命周期、bounds 与交互事件，不关心裁切算法与结果投递。
@@ -32,13 +33,17 @@ public:
     CropBoxWidget& operator=(CropBoxWidget&&) noexcept;
 
     // 绑定非拥有的 interactor；调用方须保证它在 widget 启用期间有效。
-    void SetInteractor(vtkRenderWindowInteractor* interactor);
+    // Keep the new binding disabled on failure and allow a retry once its renderer exists.
+    bool SetInteractor(vtkRenderWindowInteractor* interactor, vtkRenderer* renderer);
+    bool PrepareContext(CropBoxWidget& staged, vtkRenderWindowInteractor* interactor, vtkRenderer* renderer) const;
+    void CommitContext(CropBoxWidget& staged) noexcept;
 
     // 设置参考 world bounds；当前 world bounds 无效时会回退到它。
     void SetReferenceWorldBounds(const std::array<double, 6>& worldBounds);
 
     // 直接设置当前 widget world bounds。
     void SetWidgetWorldBounds(const std::array<double, 6>& worldBounds);
+    void SetWidgetWorldBox(const CropMatrixDouble16Array& boxToWorld);
 
     // 返回当前缓存的 widget world AABB；调用方用它做状态显示、回调同步和下一次 PlaceWidget 的兜底来源。
     const std::array<double, 6>& GetCurrentWorldBounds() const;

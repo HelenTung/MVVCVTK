@@ -30,13 +30,18 @@ public:
 
     std::string_view GetFeatureId() const noexcept override;
     FeatureDataContract GetDataContract() const override;
-    std::vector<FeatureOperationState> GetOperationStates() const override;
     bool AttachHost(const HostFeatureContext& context) override;
     bool DetachHost() override;
     bool OnHostTick() override;
 
     PartSegmentationAdmission SendRequest(
         PartSegmentationRequest request,
+        PartSegmentationCallback onComplete = nullptr);
+    // 激活历史零件结果集并重建显示；同一时刻只显示一个结果，切换时先移除旧叠加层。
+    // 失败保持旧显示。Accepted 后由 OnHostTick 恰好回调一次（与 SendRequest 契约一致）；
+    // 不改变 PartSegmentationRequest/枚举布局。
+    PartSegmentationAdmission SendActivateResult(
+        DataRevisionRef resultSet,
         PartSegmentationCallback onComplete = nullptr);
     PartSegmentationState GetState() const;
     // owner thread：Accepted 后由 OnHostTick/owner dispatcher 恰好完成一次。

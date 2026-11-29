@@ -11,10 +11,13 @@
 #include <vtkRenderWindow.h>
 #include "Data/DataManager.h"
 #include "Data/VtkDataBridge.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 
 #include <vtkImageData.h>
+#include <array>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 class StageProbe final : public AppDataStagePort {
@@ -54,11 +57,15 @@ bool Check(bool condition,const char* name)
     return condition;
 }
 
-VtkImageGridSnapshot BuildInput(const std::shared_ptr<BaseDataManager>& data)
+VtkImageGridSnapshot BuildInput(const std::shared_ptr<BaseDataManager>& data,
+    const std::array<int, 3>& dimensions = {2, 1, 1})
 {
     auto image=vtkSmartPointer<vtkImageData>::New();
-    image->SetDimensions(2,1,1);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
-    auto* values=static_cast<unsigned char*>(image->GetScalarPointer()); values[0]=3;values[1]=9;
+    image->SetDimensions(dimensions[0], dimensions[1], dimensions[2]);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+    auto* values = static_cast<unsigned char*>(image->GetScalarPointer());
+    for (vtkIdType index = 0; index < image->GetNumberOfPoints(); ++index)
+        values[index] = index % 2 ? 9 : 3;
     VtkDataBridge bridge;
     const auto id=data->CreateDataEntityId();
     const DataRevisionRef ref{id,1};
@@ -88,7 +95,7 @@ bool GetAcceptedLoadRetry()
     if (coordinator.SetLoadCommit(request).status != LoadCommitStatus::Preparing) return false;
     const auto cancelled = coordinator.SetLoadCancelled(40, LoadCommitFailure::Cancelled);
     if (!Check(cancelled.status == LoadCommitStatus::Cancelled
-        && data->GetLoadState().status == DataLoadStatus::Cancelled
+        && data->GetLoadState().status == DataInternal::LoadStatus::Cancelled
         && data->GetData(data->GetDataGraph(), pending->outputRef)
         && data->GetPrimaryImage()->data->self == old->data->self,
         "activation cancellation keeps accepted data and the old primary")) return false;
@@ -98,7 +105,7 @@ bool GetAcceptedLoadRetry()
     if (!Check(failed.status == LoadCommitStatus::Failed && !first->committed
         && data->GetData(data->GetDataGraph(), pending->outputRef)
         && data->GetPrimaryImage()->data->self == old->data->self
-        && data->GetLoadState().status == DataLoadStatus::Failed, "display failure retains accepted data and coherent old group")) return false;
+        && data->GetLoadState().status == DataInternal::LoadStatus::Failed, "display failure retains accepted data and coherent old group")) return false;
     second->failCommit = false; request.transactionRevision = 42;
     const auto beforeRetry = data->GetDataGraph().commitId;
     if (coordinator.SetLoadCommit(request).status != LoadCommitStatus::Preparing) return false;
@@ -107,7 +114,7 @@ bool GetAcceptedLoadRetry()
     return Check(active && active->data->self == pending->outputRef
         && active->image->GetScalarPointer() == pending->image->image->GetScalarPointer()
         && data->GetDataGraph().commitId == beforeRetry + 1
-        && data->GetLoadState().status == DataLoadStatus::Active, "retry only switches binding; no re-read, copy or republish");
+        && data->GetLoadState().status == DataInternal::LoadStatus::Active, "retry only switches binding; no re-read, copy or republish");
 }
 
 bool GetLoadedSnapshotIdentity()
@@ -134,7 +141,7 @@ bool GetRealMeshTransitions()
     auto data=std::make_shared<RawVolumeDataManager>();auto image=BuildInput(data);if(!image)return false;
     auto plane=vtkSmartPointer<vtkPlaneSource>::New();plane->SetOrigin(-1,-1,-1);plane->SetPoint1(1,-1,0);plane->SetPoint2(-1,1,1);plane->Update();
     const auto entity=data->CreateDataEntityId();const DataRevisionRef meshRef{entity,1};
-    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()),{}});
+    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},DataInternal::VtkPreparedDataView::BuildMeshPayload(plane->GetOutput()),{}});
     if(data->SetDataCommit(std::move(create)).status!=DataCommitStatus::Succeeded)return false;
     auto events=std::make_shared<SharedStateBroadcaster>();auto state=std::make_shared<SharedInteractionState>(events);
     std::vector<AppFactoryResult> views;std::vector<vtkSmartPointer<vtkRenderWindow>> windows;
@@ -187,8 +194,10 @@ bool GetRealMeshTransitions()
         return data->SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded;};
     if(coordinator.SetLoadCommit(restore).status!=LoadCommitStatus::Preparing)return false;
     auto result=coordinator.SetLoadCommit(restore);
-    for(int tick=0;tick<1000&&result.status==LoadCommitStatus::Preparing;++tick) {
+    const auto restoreDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(result.status==LoadCommitStatus::Preparing&&std::chrono::steady_clock::now()<restoreDeadline) {
         for(auto& view:views)view.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         result=coordinator.SetLoadCommit(restore);
     }
     const bool passed=result.status==LoadCommitStatus::Succeeded&&data->GetPrimaryImage()!=nullptr;
@@ -198,15 +207,18 @@ bool GetRealMeshTransitions()
 }
 
 // Generic Host test double: the product layer never includes a Crop type.
-class PickEffect final : public RenderEffect {
+class PickEffect final : public RenderEffect,
+    public RenderInternal::EffectInternal, public RenderInternal::PickVisibility {
 public:
-    class Binding final : public RenderEffectBinding {
+    class Binding final : public RenderEffectBinding,
+        public RenderInternal::EffectStateProvider {
     public:
         RenderInputStamp input;RenderBindingUse use;
         explicit Binding(RenderInputStamp stamp,RenderBindingUse role):input(stamp),use(role){}
         RenderInputStamp GetInputStamp() const override {return input;}
         RenderBindingUse GetBindingUse() const override {return use;}
-        RenderEffectState GetEffectState() const override {return {};}
+        RenderInternal::EffectState state;
+        RenderInternal::EffectState GetEffectStateInternal() const override { return state; }
         bool SetBindingUse(RenderBindingUse role) override {use=role;return true;}
         bool SetEffectCommit(std::uint64_t) override {return true;}
         bool ClearEffectStage(std::uint64_t) override {return true;}
@@ -216,10 +228,26 @@ public:
         bool OnRenderStart(vtkRenderer*) override {return true;}
         bool OnRenderStop() override {return true;}
     };
-    bool visible=false,fail=false;
+    bool visible=false;
+    bool volumeOnly = false;
+    RenderEffectFailure candidateFailure = RenderEffectFailure::None;
+    int nonVolumeCandidates = 0;
     bool GetPointVisible(RenderInputStamp,const std::array<double,3>&) const override {return visible;}
     std::shared_ptr<RenderEffectBinding> BuildEffectBinding(const RenderEffectTarget& target,RenderBindingUse use) override {
-        return fail?nullptr:std::make_shared<Binding>(target.inputStamp,use);
+        if (use == RenderBindingUse::Candidate && target.targetKind != RenderTargetKind::Volume)
+            ++nonVolumeCandidates;
+        if (volumeOnly && target.targetKind != RenderTargetKind::Volume) return {};
+        auto binding = std::make_shared<Binding>(target.inputStamp, use);
+        if (use == RenderBindingUse::Candidate && candidateFailure != RenderEffectFailure::None) {
+            binding->state.status = RenderInternal::EffectStatus::Failed;
+            binding->state.failureReason = candidateFailure;
+        }
+        return binding;
+    }
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(
+        const RenderEffectTarget& target, RenderBindingUse use,
+        std::shared_ptr<RenderInternal::FrameCompletionPort>) override {
+        return BuildEffectBinding(target, use);
     }
 };
 
@@ -249,19 +277,37 @@ bool GetEffectTransitions()
     auto bad=request;bad.effects[1]->expected=newEffect;
     if(!Check(coordinator.SetLoadCommit(bad).status==LoadCommitStatus::Failed&&!coordinator.GetIsPending(),
         "effect compare-and-swap accepted a stale owner"))return false;
+    std::vector<AppViewState> oldQualities;
+    for (const auto& view : views) {
+        oldQualities.push_back(view.app.view->GetViewState());
+        AppViewUpdate quality;
+        quality.volumeQuality = oldQualities.back().volumeQuality == VolumeQuality::High
+            ? VolumeQuality::Low : VolumeQuality::High;
+        if (!view.app.view->SendViewUpdate(quality)) return false;
+    }
     if(coordinator.SetLoadCommit(request).status!=LoadCommitStatus::Preparing)return false;
     for(const auto& view:views)if(!Check(!view.interaction.model->GetPointVisible({0,0,0})
         &&!view.featureView->DetachRenderEffect(oldEffect.get()),"prepared effect changed current picks or allowed detach"))return false;
     auto result=coordinator.SetLoadCommit(request);
     if(!Check(result.status==LoadCommitStatus::Failed&&publications==1,"effect candidate did not reach publication failure"))return false;
     for(const auto& view:views)if(!Check(!view.interaction.model->GetPointVisible({0,0,0}),"rollback did not restore the old picking effect"))return false;
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        const auto state = views[i].app.view->GetViewState();
+        if (!Check(state.volumeQuality == oldQualities[i].volumeQuality &&
+            state.isoQuality == oldQualities[i].isoQuality, "publication failure restores applied view qualities"))
+            return false;
+    }
     ++request.transactionRevision;request.onPublish=[&]{++publications;return true;};
     if(coordinator.SetLoadCommit(request).status!=LoadCommitStatus::Preparing)return false;
     // View configuration changes must restart with the same frozen replacement.
     AppViewUpdate changed;changed.background=BackgroundColor{0.1,0.2,0.3};
     if(!views.front().app.view->SendViewUpdate(changed))return false;
     result=coordinator.SetLoadCommit(request);
-    for(int tick=0;tick<50&&result.status==LoadCommitStatus::Preparing;++tick)result=coordinator.SetLoadCommit(request);
+    const auto refreshDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(result.status==LoadCommitStatus::Preparing&&std::chrono::steady_clock::now()<refreshDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        result=coordinator.SetLoadCommit(request);
+    }
     if(!Check(result.status==LoadCommitStatus::Succeeded,"effect candidate did not survive view-intent refresh"))return false;
     for(const auto& view:views)if(!Check(view.interaction.model->GetPointVisible({0,0,0})
         &&!view.featureView->DetachRenderEffect(oldEffect.get()),"successful replacement retained the old effect identity"))return false;
@@ -272,6 +318,72 @@ bool GetEffectTransitions()
         &&!view.interaction.model->GetPointVisible({0,0,0}),"null replacement silently reattached the previous effect"))return false;
     for(auto& view:views)view.taskControl->StopTasks(std::chrono::steady_clock::now()+std::chrono::seconds(3));
     for(const auto& window:windows)window->Finalize();return true;
+}
+
+bool GetIsoEffectTransition(VizMode mode)
+{
+    auto data = std::make_shared<RawVolumeDataManager>();
+    const auto image = BuildInput(data, {4, 4, 4});
+    if (!image) return false;
+    auto events = std::make_shared<SharedStateBroadcaster>();
+    auto interaction = std::make_shared<SharedInteractionState>(events);
+    AppServiceArgs args;
+    args.dataManager = data;
+    args.interactionState = interaction;
+    args.eventSource = events;
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetSize(40, 40);
+    auto ports = CreateAppPorts(std::move(args));
+    if (!ports.renderBind->SetRenderTarget(window, vtkSmartPointer<vtkRenderer>::New()))
+        return false;
+    auto roiEffect = std::make_shared<PickEffect>();
+    roiEffect->volumeOnly = true;
+    if (!Check(ports.featureView->AttachRenderEffect(roiEffect), "attach the volume-only effect")) return false;
+    AppViewUpdate update;
+    update.mode = mode;
+    if (!Check(ports.app.view->SendViewUpdate(update), "select the ISO candidate mode")) return false;
+
+    // Match RoiVolumeEffect's target gate. A second effect supplies an explicit
+    // texture failure so the candidate cannot be committed in the same modes.
+    auto textureFailure = std::make_shared<PickEffect>();
+    textureFailure->candidateFailure = RenderEffectFailure::TextureFailed;
+    LoadCommitCoordinator coordinator(data);
+    LoadCommitRequest request;
+    request.ownerId = 7;
+    request.sourceRevision = image->data->self;
+    request.renderInput = VtkRenderInputView::FromImage(image);
+    request.stages = {ports.dataStage};
+    int publications = 0;
+    request.onPublish = [&] { ++publications; return true; };
+    const auto settle = [&] {
+        auto result = coordinator.SetLoadCommit(request);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (result.status == LoadCommitStatus::Preparing && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            result = coordinator.SetLoadCommit(request);
+        }
+        return result.status;
+    };
+
+    request.transactionRevision = 150;
+    request.effects = {RenderEffectChange{roiEffect, textureFailure}};
+    const bool rejected = settle() == LoadCommitStatus::Failed
+        && textureFailure->nonVolumeCandidates == 1 && publications == 0 && !coordinator.GetIsPending();
+    ++request.transactionRevision;
+    request.effects.clear();
+    const bool committed = settle() == LoadCommitStatus::Succeeded
+        && roiEffect->nonVolumeCandidates == 1 && publications == 1 && !coordinator.GetIsPending();
+    ports.taskControl->StopTasks(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    window->Finalize();
+
+    const auto modeName = mode == VizMode::IsoSurface ? "IsoSurface" : "CompositeIsoSurface";
+    if (!rejected || !committed) std::cerr << "R2C-P1-01 " << modeName << '\n';
+    Check(rejected, "texture failure rejects and clears the candidate");
+    Check(committed, "volume-only effect permits an unbound ISO candidate to publish");
+    if (rejected && committed) std::cout << "[PASS] R2C-P1-01 " << modeName
+        << " published without a volume binding and rejected TextureFailed\n";
+    return rejected && committed;
 }
 
 bool GetMaskedPickCoordinates()
@@ -381,6 +493,8 @@ bool GetDataTransitionTests()
     passed=GetRealMeshTransitions()&&passed;
     passed=GetMaskedPickCoordinates()&&passed;
     passed=GetEffectTransitions()&&passed;
+    passed = GetIsoEffectTransition(VizMode::IsoSurface) && passed;
+    passed = GetIsoEffectTransition(VizMode::CompositeIsoSurface) && passed;
     for(int failure=0;failure<=10;++failure)passed=GetTransitionCase(failure)&&passed;
     return passed;
 }

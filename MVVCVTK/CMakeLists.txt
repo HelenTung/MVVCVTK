@@ -102,6 +102,7 @@ endfunction()
 
 SetSdkHeaderMap(
     "include/Host/VtkAppHostSession.h|MVVCVTK/API/Host/VtkAppHostSession.h"
+    "include/Host/HostFeatureEntry.h|MVVCVTK/API/Host/HostFeatureEntry.h"
     "include/Interaction/InputBindings.h|MVVCVTK/API/Interaction/InputBindings.h"
     "include/Interaction/InteractionController.h|MVVCVTK/API/Interaction/InteractionController.h"
     "include/Interaction/ViewNavigation.h|MVVCVTK/API/Interaction/ViewNavigation.h"
@@ -111,6 +112,7 @@ SetSdkHeaderMap(
     "include/Host/Types/HostValueTypes.h|MVVCVTK/API/Host/Types/HostValueTypes.h"
     "include/Host/Types/HostViewTypes.h|MVVCVTK/API/Host/Types/HostViewTypes.h"
     "include/Data/DataGraphTypes.h|MVVCVTK/API/Data/DataGraphTypes.h"
+    "include/Data/GridGeometryTypes.h|MVVCVTK/API/Data/GridGeometryTypes.h"
     "include/Data/ImageReadTypes.h|MVVCVTK/API/Data/ImageReadTypes.h"
     "include/Data/RoiTypes.h|MVVCVTK/API/Data/RoiTypes.h"
     "include/Host/RoiReadTypes.h|MVVCVTK/SPI/Host/RoiReadTypes.h"
@@ -122,6 +124,7 @@ SetSdkHeaderMap(
     "include/App/FeatureTypes.h|MVVCVTK/SPI/App/FeatureTypes.h"
     "include/App/ViewTypes.h|MVVCVTK/SPI/App/ViewTypes.h"
     "include/Data/DataPayloads.h|MVVCVTK/SPI/Data/DataPayloads.h"
+    "include/Data/DataTransactionTypes.h|MVVCVTK/SPI/Data/DataTransactionTypes.h"
     "include/Host/TrustedDataPort.h|MVVCVTK/SPI/Host/TrustedDataPort.h"
     "include/Interaction/InteractionTypes.h|MVVCVTK/SPI/Interaction/InteractionTypes.h"
     "include/Host/CropHostFeature.h|MVVCVTK/API/Features/OrthogonalCrop/Host/CropHostFeature.h"
@@ -406,11 +409,6 @@ set_property(
 )
 
 set(MVVCVTK_HOST_SOURCES
-    include/Host/Internal/HostRulerCodec.h
-    include/Render/Internal/RulerMetrics.h
-    include/Render/Internal/RulerOverlay.h
-    src/Render/Internal/RulerMetrics.cpp
-    src/Render/Internal/RulerOverlay.cpp
     include/Host/Internal/HostRenderViewRuntime.h
     src/Host/HostRenderViewRuntime.cpp
     include/Host/Internal/HostFrameRuntime.h
@@ -419,11 +417,41 @@ set(MVVCVTK_HOST_SOURCES
     src/App/Services/PrimaryDataActivation.cpp
     src/Host/HostCoreServices.cpp
     include/Host/Internal/HostFeatureRuntime.h
+    include/Host/Internal/SdkFeatureAdapterRegistry.h
     src/Host/HostFeatureRuntime.cpp
     include/Host/Internal/HostImageReadRuntime.h
     src/Host/HostImageReadRuntime.cpp
     include/Host/Internal/HostViewTransaction.h
     src/Host/HostViewTransaction.cpp
+    include/Host/Internal/FeatureDataTransition.h
+    include/Host/Internal/FeatureDataPortAccess.h
+    include/Host/Internal/FeatureOperationState.h
+    include/Host/Internal/FeatureRuntimePort.h
+    include/Host/Internal/FeatureViewLease.h
+    include/Host/Internal/FeatureViewLeaseAccess.h
+    include/Host/Internal/HostFrameControl.h
+    include/Host/Internal/HostFrameTracking.h
+    include/Host/Internal/HostLoadActivationRequest.h
+    include/Host/Internal/HostSessionAccess.h
+    include/Host/Internal/HostSharedUpload.h
+    include/Host/Internal/HostStateSnapshot.h
+    include/Host/Internal/HostStopControl.h
+    include/Host/Internal/HostTimerConfig.h
+    include/Host/Internal/HostTimerControl.h
+    include/Host/Internal/ImageReadAdmissionInternal.h
+    include/Host/Internal/PartCaptureGuard.h
+    include/Host/Internal/SharedUploadContext.h
+    src/Render/Internal/IsoInputRetirement.h
+    src/Host/Internal/B1InternalHeaders.cpp
+    include/Data/Internal/DataLifetimeAccess.h
+    include/Data/Internal/DataLoadState.h
+    include/Data/Internal/DataTransactionResources.h
+    include/Data/Internal/PayloadFactories.h
+    include/Data/Internal/RoiPreparedCandidate.h
+    include/Data/Internal/VtkPreparedDataView.h
+    include/Render/Internal/RenderEffectStateInternal.h
+    include/Interaction/Internal/BindingDiagnostics.h
+    include/Interaction/Internal/InteractionRoutingTypes.h
     include/App/AppState.h
     include/App/AppStateEvents.h
     include/App/Services/AppPorts.h
@@ -494,7 +522,6 @@ set(MVVCVTK_HOST_SOURCES
     src/Data/Support/MeshVtkStorage.h
     src/Data/Support/MappedArrayStorage.h
     src/Data/Support/BackedVtkArray.h
-    src/Data/Support/MeshPayloadBuilder.h
     src/Data/Support/VtkDataResourceLease.h
     include/Geometry/RoiEvaluator.h
     src/Geometry/RoiVoxelSet.cpp
@@ -539,8 +566,7 @@ set(MVVCVTK_HOST_SOURCES
     src/Render/Strategies/VolumeLodController.cpp
     include/Render/Internal/VolumeLodController.h
     src/Render/Strategies/VolumeStrategy.cpp
-    include/Render/Support/RenderFrameLifetime.h
-    src/Render/Support/RenderFrameLifetime.cpp
+    features/Support/src/RenderFrameLifetime.cpp
     src/Render/Support/BaseVisualStrategy.cpp
 )
 # 普通 Host consumer 被正式允许直接包含的稳定入口与请求定义。
@@ -548,6 +574,7 @@ SetHeaderSurface(
     MVVCVTK_HOST_PUBLIC_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     include/Host/VtkAppHostSession.h
+    include/Host/HostFeatureEntry.h
     include/Interaction/InputBindings.h
     include/Interaction/InteractionController.h
     include/Interaction/ViewNavigation.h
@@ -559,6 +586,7 @@ SetHeaderSurface(
     MVVCVTK_HOST_CLOSURE_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}"
     include/Data/DataGraphTypes.h
+    include/Data/GridGeometryTypes.h
     include/Data/ImageReadTypes.h
     include/Data/RoiTypes.h
     include/Host/Types/HostSessionTypes.h
@@ -572,6 +600,7 @@ SetHeaderSurface(
     include/Host/HostFeature.h
     include/Host/TrustedDataPort.h
     include/Host/RoiReadTypes.h
+    include/Data/DataTransactionTypes.h
     include/App/Services/FeatureViewService.h
     include/Render/Contracts/FeatureOverlay.h
     include/Render/Contracts/OverlayService.h
@@ -585,8 +614,10 @@ SetHeaderSurface(
     include/App/ViewTypes.h
     include/Data/DataGraphTypes.h
     include/Data/DataPayloads.h
+    include/Data/GridGeometryTypes.h
     include/Data/ImageReadTypes.h
     include/Data/RoiTypes.h
+    include/Host/HostFeatureEntry.h
     include/Host/Types/HostViewTypes.h
     include/Interaction/InputBindings.h
     include/Interaction/InteractionController.h
@@ -664,6 +695,23 @@ BuildSourceHeaders(
     ${_mvvcvtk_spi_stage_headers}
     include/Host/FeatureModelTransformPort.h
     include/Render/Contracts/SlicePlaneState.h
+    include/Data/Internal/DataLifetimeAccess.h
+    include/Data/Internal/DataTransactionResources.h
+    include/Data/Internal/PayloadFactories.h
+    include/Data/Internal/RoiPreparedCandidate.h
+    include/Data/Internal/VtkPreparedDataView.h
+    include/Host/Internal/FeatureDataPortAccess.h
+    include/Host/Internal/FeatureDataTransition.h
+    include/Host/Internal/SdkFeatureAdapterRegistry.h
+    include/Host/Internal/FeatureOperationState.h
+    include/Host/Internal/FeatureRenderResourcePoll.h
+    include/Host/Internal/FeatureViewLease.h
+    include/Host/Internal/FeatureViewLeaseAccess.h
+    include/Host/Internal/FeatureRuntimePort.h
+    include/Host/Internal/PartCaptureGuard.h
+    include/Interaction/Internal/InteractionPalette.h
+    include/Interaction/Internal/InteractionRoutingTypes.h
+    include/Render/Internal/RenderEffectStateInternal.h
 )
 GetSdkHeaderPaths(
     MVVCVTK_FEATURE_STAGED_SPI_HEADERS

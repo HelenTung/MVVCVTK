@@ -9,6 +9,8 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
+#include <cstdlib>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <mutex>
@@ -16,6 +18,9 @@
 #include <system_error>
 #include <thread>
 #include <xmmintrin.h>
+#ifndef MVVCVTK_SURFACE_DIAGNOSTIC_THREADS
+#define MVVCVTK_SURFACE_DIAGNOSTIC_THREADS 0
+#endif
 namespace SurfaceCpu {
 struct SurfaceCancelled final {};
 using SurfaceCancelCheck = std::function<bool()>;
@@ -24,6 +29,17 @@ struct CpuSamplingPlan final {
     unsigned logicalThreads = 0;
     unsigned threadLimit = 1;
 };
+
+// 逐对象点区间并行的固定统计槽位。调用方按 worker 下标写槽，
+// 因此线程数必须与槽位数共用同一上界，避免未来提高 threadLimit 时越界。
+inline constexpr std::size_t kPointRangeSlotCount = 24;
+inline unsigned GetPointRangeThreadCount(std::size_t count, unsigned threadLimit)
+{
+    const auto limit = std::max(1U, threadLimit);
+    return static_cast<unsigned>(std::max<std::size_t>(1,
+        std::min<std::size_t>(std::size_t(limit),
+            std::min<std::size_t>(kPointRangeSlotCount, count / 65536))));
+}
 
 inline CpuSamplingPlan GetCpuSamplingPlan()
 {
@@ -78,6 +94,16 @@ inline CpuSamplingPlan GetCpuSamplingPlan()
         (_mm_getcsr() & 0xffc0U) != 0x1f80U ||
         (GetEnvironmentVariableA("MVVCVTK_SURFACE_CPU_PARALLEL", setting, sizeof(setting)) == 1 && setting[0] == '0'))
         plan.threadLimit = 1;
+#if MVVCVTK_SURFACE_DIAGNOSTIC_THREADS
+    // 仅测试构建：显式 1/12/24 覆盖；默认构建不编译此分支，不进入产品行为。
+    char diagnosticSetting[8]{};
+    if (GetEnvironmentVariableA("MVVCVTK_SURFACE_PERF_THREADS",
+            diagnosticSetting, sizeof(diagnosticSetting)) != 0) {
+        const int requested = std::atoi(diagnosticSetting);
+        if (requested == 1 || requested == 12 || requested == 24)
+            plan.threadLimit = static_cast<unsigned>(requested);
+    }
+#endif
     return plan;
 }
 
@@ -167,6 +193,124 @@ unsigned RunPointSampling(const std::size_t pointCount, const unsigned threadLim
     for (const auto &failure : failures)
         if (failure) std::rethrow_exception(failure);
     return started;
+}
+
+// 常驻线程池：线程只创建一次，任务按调用方给定的区间分派；
+// 实际并发仍由 CpuSamplingLease 限制，不改变现有配额语义。
+class SurfaceWorkerPool final {
+public:
+    static SurfaceWorkerPool &Get()
+    {
+        static SurfaceWorkerPool pool;
+        return pool;
+    }
+    template <class Body>
+    unsigned RunRanges(std::size_t count, unsigned threadLimit, bool requireMinimumWork,
+                       const SurfaceCancelCheck &cancelled, const Body &body)
+    {
+        const auto requested = unsigned(std::min<std::size_t>(threadLimit,
+            std::max<std::size_t>(1, requireMinimumWork ? count / 8192 : count)));
+        CpuSamplingLease lease(requested, threadLimit, cancelled);
+        auto active = lease.GetThreadCount();
+        if (active <= 1 || m_workers.empty()) {
+            body(std::size_t(0), count, 0u);
+            return 1;
+        }
+        active = std::min<unsigned>(active, static_cast<unsigned>(m_workers.size()));
+        if (active <= 1) {
+            body(std::size_t(0), count, 0u);
+            return 1;
+        }
+        std::vector<std::exception_ptr> failures(active);
+        std::mutex doneMutex;
+        std::condition_variable done;
+        unsigned remaining = active;
+        const auto run = [&](unsigned worker) {
+            try {
+                const auto width = count / active, extra = count % active;
+                const auto begin = worker * width + std::min<std::size_t>(worker, extra);
+                body(begin, begin + width + (worker < extra ? 1 : 0), worker);
+            } catch (...) {
+                failures[worker] = std::current_exception();
+            }
+            {
+                const std::lock_guard<std::mutex> lock(doneMutex);
+                --remaining;
+            }
+            done.notify_one();
+        };
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stopping) {
+                body(std::size_t(0), count, 0u);
+                return 1;
+            }
+            for (unsigned worker = 0; worker < active; ++worker)
+                m_tasks.emplace_back([&run, worker] { run(worker); });
+        }
+        m_work.notify_all();
+        {
+            std::unique_lock<std::mutex> lock(doneMutex);
+            done.wait(lock, [&remaining] { return remaining == 0; });
+        }
+        for (const auto &failure : failures)
+            if (failure) std::rethrow_exception(failure);
+        return active;
+    }
+private:
+    SurfaceWorkerPool()
+    {
+        // 池大小覆盖诊断 24 线程上限；实际并发由租约决定，空闲线程不参与计算。
+        const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+        const auto size = std::max(1U, std::min(24U, hardware));
+        m_workers.reserve(size);
+        for (unsigned worker = 0; worker < size; ++worker)
+            m_workers.emplace_back([this] { Loop(); });
+    }
+    ~SurfaceWorkerPool()
+    {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopping = true;
+        }
+        m_work.notify_all();
+        for (auto &worker : m_workers)
+            if (worker.joinable()) worker.join();
+    }
+    void Loop()
+    {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_work.wait(lock, [this] { return m_stopping || !m_tasks.empty(); });
+                if (m_stopping && m_tasks.empty()) return;
+                task = std::move(m_tasks.front());
+                m_tasks.pop_front();
+            }
+            task();
+        }
+    }
+    std::vector<std::thread> m_workers;
+    std::deque<std::function<void()>> m_tasks;
+    std::mutex m_mutex;
+    std::condition_variable m_work;
+    bool m_stopping = false;
+};
+
+template <class Body>
+unsigned RunPooledPointSampling(const std::size_t pointCount, const unsigned threadLimit,
+                                const SurfaceCancelCheck &cancelled, const Body &body)
+{
+    return SurfaceWorkerPool::Get().RunRanges(pointCount, threadLimit, true, cancelled,
+        [&body](std::size_t begin, std::size_t finish, unsigned) { body(begin, finish); });
+}
+
+template <class Body>
+unsigned RunPooledTasks(const std::size_t count, const unsigned threadLimit,
+                        const SurfaceCancelCheck &cancelled, const Body &body)
+{
+    return SurfaceWorkerPool::Get().RunRanges(count, threadLimit, false, cancelled, body);
 }
 
 

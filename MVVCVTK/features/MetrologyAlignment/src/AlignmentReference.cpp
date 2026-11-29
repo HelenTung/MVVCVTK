@@ -1,5 +1,6 @@
 #include "AlignmentReference.h"
 #include "AlignmentMath.h"
+#include "../../../src/Data/Support/PagedArray.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -175,8 +176,15 @@ class MeshBuilder final {
     std::shared_ptr<const SurfaceMeshPayload> Finish(const std::string &frame) {
         Require(!m_triangles.empty(), "STL contains no triangles.");
         std::vector<std::uint64_t>().swap(m_slots);
-        return std::make_shared<const SurfaceMeshPayload>(std::move(m_vertices), std::move(m_triangles),
-                                                         std::vector<MeshAttribute>{}, frame);
+        auto payload = MeshPayloadBuilder::Build(
+            std::make_shared<const DataArray<double>>(std::move(m_vertices)),
+            std::make_shared<const DataArray<std::uint64_t>>(std::move(m_triangles)),
+            {}, frame, {}, [&] {
+                return AlignmentGeometryFit::GetWorkStatus(m_work) != AlignmentStatus::FullyDetermined;
+            });
+        CheckWork(m_work);
+        Require(bool(payload), "STL mesh payload validation failed.");
+        return payload;
     }
   private:
     void CheckBytes(std::size_t extra) const {

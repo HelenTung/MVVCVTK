@@ -4,7 +4,10 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <cstdint>
 #include <utility>
+
+struct RoiSourceInfo;
 
 namespace Manual {
 bool IsPartEditAction(const QString& action);
@@ -18,5 +21,18 @@ QString GetParameterGroup(const QString& module, const QString& key);
 using ParameterChoices = QVector<std::pair<QString, QString>>;
 ParameterChoices GetParameterChoices(const QString& module, const QString& key);
 QStringList GetBoundParameters(const QString& module, const QString& action);
+QString GetRoiErrorText(int error);
+enum class RoiSourceKind : std::uint8_t {
+    Unknown = 0,
+    Manual = 1,
+    Crop = 2,
+    Surface = 3,
+    Part = 4,
+    Alignment = 5,
+    Gap = 6
+};
+
+RoiSourceKind GetRoiSourceKind(const RoiSourceInfo& source);
+QString GetRoiSourceKindText(int kind);
 QString GetFlowText(const QJsonObject& record,bool detailed=true);
 }

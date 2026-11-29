@@ -55,9 +55,130 @@ void AlignmentSceneDisplayController::Refresh(const DataGraphSnapshot &graph) {
   if (m_product && !GetReady(graph))
     Clear();
 }
+bool AlignmentSceneDisplayController::CanReuse(
+    const DataGraphSnapshot& graph, const AlignmentSceneDisplay& request) const {
+  return m_product && GetReady(graph) && Same(*m_product->request, request);
+}
+
+std::shared_ptr<const AlignmentSceneProduct> AlignmentSceneDisplayController::Prepare(
+    const DataGraphSnapshot& graph, const AlignmentConfig& config,
+    const AlignmentSceneDisplay& request, std::size_t targetCount, std::size_t retained,
+    const std::function<bool()>& cancelled) {
+  Budget budget{std::numeric_limits<std::size_t>::max()};
+  budget.Add(8192);
+  budget.Add(request.parts.size(), 4096);
+  budget.Add(targetCount, 4096);
+  budget.Add(retained);
+  auto anchor =
+      AlignmentResultSource::Read(graph, request.anchorAlignment, false);
+  if (!anchor || cancelled()) return {};
+  const auto anchorTransform =
+      std::dynamic_pointer_cast<const Transform3DPayload>(
+          graph.view->GetData(anchor->transform)->payload);
+  auto product = std::make_shared<AlignmentSceneProduct>();
+  product->targetToModel = AlignmentMath::Inverse(anchor->sourceToTarget);
+  product->unit = anchor->input.unit;
+  product->expectations = anchor->expectations;
+  std::vector<std::pair<DataRevisionRef, VtkSurfaceMeshSnapshot>> geometry;
+  std::set<DataRevisionRef> drawnReferences;
+  const auto meshView = [&](const DataRevisionRef &ref,
+                            const SurfaceMeshPayload &mesh) {
+    for (const auto &entry : geometry)
+      if (entry.first == ref)
+        return entry.second;
+    Require((mesh.GetTriangleIndices().size() / 3) > 0,
+            "Scene display requires triangle surfaces.");
+    // 保守缓存计账，含各视图并存的顶点/索引/GPU打包余量；不宣称驱动显存硬上限。
+    for (std::size_t i = 0; i < targetCount; ++i) {
+      budget.Add(mesh.GetPointValues().size() / 3, 128);
+      budget.Add((mesh.GetTriangleIndices().size() / 3), 64);
+    }
+    const auto view = AlignmentResultSource::PrepareMesh(graph.view->GetData(ref), mesh, cancelled);
+    if (!view)
+      throw std::runtime_error("Scene mesh view unavailable.");
+    geometry.push_back({ref, view});
+    return view;
+  };
+  for (const auto &part : request.parts) {
+    if (cancelled()) return {};
+    const auto source = AlignmentResultSource::Read(
+        graph, part.alignmentResult, part.showReference);
+    if (!source) return {};
+    const auto transform =
+        std::dynamic_pointer_cast<const Transform3DPayload>(
+            graph.view->GetData(source->transform)->payload);
+    Require(
+        source->input.unit == product->unit &&
+            source->input.coordinateFrame == anchor->input.coordinateFrame &&
+            transform->GetTargetFrame() == anchorTransform->GetTargetFrame(),
+        "Scene parts must use the same target frame, axis convention and "
+        "unit.");
+    budget.Add(source->expectations.size(), 4 * sizeof(DataExpectation));
+    product->expectations.insert(product->expectations.end(),
+                                 source->expectations.begin(),
+                                 source->expectations.end());
+    product->parts.push_back({part.alignmentResult, source->input.mesh,
+                              source->nominal, source->sourceToTarget});
+    if (part.showMeasured) {
+      budget.Add(targetCount, 16384);
+      product->surfaces.push_back(
+          {meshView(source->input.mesh, *source->measuredMesh),
+           AlignmentMath::Multiply(product->targetToModel,
+                                   source->sourceToTarget),
+           request.selectedPart && *request.selectedPart == part.id
+               ? std::array<double, 3>{1, .8, .1}
+               : request.measuredColor,
+           1, false});
+    }
+    if (part.inspection) {
+      const auto inspection =
+          AlignmentInspectionData::GetResult(graph, *part.inspection);
+      if (!inspection || !inspection->isCurrent) return {};
+      Require(inspection->alignmentResult == part.alignmentResult,
+              "Scene inspection belongs to a different alignment.");
+      const auto payload =
+          std::dynamic_pointer_cast<const AlignmentInspectionData::Payload>(
+              graph.view->GetData(*part.inspection)->payload);
+      budget.Add(payload->expectations.size() + 1,
+                 4 * sizeof(DataExpectation));
+      product->expectations.insert(product->expectations.end(),
+                                   payload->expectations.begin(),
+                                   payload->expectations.end());
+      DataExpectation e;
+      e.kind = DataExpectationKind::EntityHead;
+      e.entityId = part.inspection->entityId;
+      e.expectedGeneration = part.inspection->generation;
+      product->expectations.push_back(e);
+      product->parts.back().inspection = inspection;
+      AlignmentSceneGeometry::Build(
+          *product, product->parts.back(), part, *source->measuredMesh,
+          source->referenceMesh.get(), config.axisLength,
+          request.roiMarkerLimit, targetCount,
+          [&](std::size_t count, std::size_t width) {
+            budget.Add(count, width);
+          });
+    }
+    if (part.showReference &&
+        drawnReferences.insert(source->nominal).second) {
+      budget.Add(targetCount, 16384);
+      product->surfaces.push_back(
+          {meshView(source->nominal, *source->referenceMesh),
+           product->targetToModel, request.referenceColor,
+           request.referenceOpacity, request.referenceWireframe});
+    }
+  }
+  Require(!product->surfaces.empty() || !product->glyphs.empty(),
+          "Scene has no drawable surfaces or inspection geometry.");
+  product->request = std::make_shared<const AlignmentSceneDisplay>(request);
+  product->workingBytes = budget.used - retained;
+  if (cancelled()) return {};
+  return product;
+}
+
 AlignmentResult AlignmentSceneDisplayController::Set(
     TrustedDataPort &data, FeatureViewDirectory *views,
-    const AlignmentConfig &config, const AlignmentSceneDisplay &request) {
+    const AlignmentConfig &config, const AlignmentSceneDisplay &request,
+    std::shared_ptr<const AlignmentSceneProduct> product) {
   AlignmentResult result;
   if (!request.isVisible) {
     Clear();
@@ -86,7 +207,6 @@ AlignmentResult AlignmentSceneDisplayController::Set(
     }
     Budget budget{
         std::numeric_limits<std::size_t>::max()};
-    const auto retained = GetWorkingBytes();
     budget.Add(8192);
     budget.Add(request.parts.size(), 4096);
     budget.Add(targets.size(), 4096);
@@ -127,117 +247,12 @@ AlignmentResult AlignmentSceneDisplayController::Set(
       result.isDisplayReady = true;
       return result;
     }
-    budget.Add(retained);
-    auto anchor =
-        AlignmentResultSource::Read(graph, request.anchorAlignment, false);
-    if (!anchor) {
+    if (!product && CanReuse(graph, request)) product = m_product;
+    if (!product || !Same(*product->request, request) ||
+        !AlignmentData::GetExpectationsCurrent(graph, product->expectations)) {
       result.status = AlignmentStatus::Stale;
       return result;
     }
-    const auto anchorTransform =
-        std::dynamic_pointer_cast<const Transform3DPayload>(
-            graph.view->GetData(anchor->transform)->payload);
-    auto product = std::make_shared<AlignmentSceneProduct>();
-    product->targetToModel = AlignmentMath::Inverse(anchor->sourceToTarget);
-    product->unit = anchor->input.unit;
-    product->expectations = anchor->expectations;
-    std::vector<std::pair<DataRevisionRef, VtkSurfaceMeshSnapshot>> geometry;
-    std::set<DataRevisionRef> drawnReferences;
-    const auto meshView = [&](const DataRevisionRef &ref,
-                              const SurfaceMeshPayload &mesh) {
-      for (const auto &entry : geometry)
-        if (entry.first == ref)
-          return entry.second;
-      Require((mesh.GetTriangleIndices().size() / 3) > 0,
-              "Scene display requires triangle surfaces.");
-      // 保守缓存计账，含各视图并存的顶点/索引/GPU打包余量；不宣称驱动显存硬上限。
-      for (std::size_t i = 0; i < targets.size(); ++i) {
-        budget.Add(mesh.GetPointValues().size() / 3, 128);
-        budget.Add((mesh.GetTriangleIndices().size() / 3), 64);
-      }
-      const auto view = data.GetSurfaceMesh(graph, ref);
-      if (!view || !view->mesh)
-        throw std::runtime_error("Scene mesh view unavailable.");
-      geometry.push_back({ref, view});
-      return view;
-    };
-    for (const auto &part : request.parts) {
-      const auto source = AlignmentResultSource::Read(
-          graph, part.alignmentResult, part.showReference);
-      if (!source) {
-        result.status = AlignmentStatus::Stale;
-        return result;
-      }
-      const auto transform =
-          std::dynamic_pointer_cast<const Transform3DPayload>(
-              graph.view->GetData(source->transform)->payload);
-      Require(
-          source->input.unit == product->unit &&
-              source->input.coordinateFrame == anchor->input.coordinateFrame &&
-              transform->GetTargetFrame() == anchorTransform->GetTargetFrame(),
-          "Scene parts must use the same target frame, axis convention and "
-          "unit.");
-      budget.Add(source->expectations.size(), 4 * sizeof(DataExpectation));
-      product->expectations.insert(product->expectations.end(),
-                                   source->expectations.begin(),
-                                   source->expectations.end());
-      product->parts.push_back({part.alignmentResult, source->input.mesh,
-                                source->nominal, source->sourceToTarget});
-      if (part.showMeasured) {
-        budget.Add(targets.size(), 16384);
-        product->surfaces.push_back(
-            {meshView(source->input.mesh, *source->measuredMesh),
-             AlignmentMath::Multiply(product->targetToModel,
-                                     source->sourceToTarget),
-             request.selectedPart && *request.selectedPart == part.id
-                 ? std::array<double, 3>{1, .8, .1}
-                 : request.measuredColor,
-             1, false});
-      }
-      if (part.inspection) {
-        const auto inspection =
-            AlignmentInspectionData::GetResult(graph, *part.inspection);
-        if (!inspection || !inspection->isCurrent) {
-          result.status = AlignmentStatus::Stale;
-          return result;
-        }
-        Require(inspection->alignmentResult == part.alignmentResult,
-                "Scene inspection belongs to a different alignment.");
-        const auto payload =
-            std::dynamic_pointer_cast<const AlignmentInspectionData::Payload>(
-                graph.view->GetData(*part.inspection)->payload);
-        budget.Add(payload->expectations.size() + 1,
-                   4 * sizeof(DataExpectation));
-        product->expectations.insert(product->expectations.end(),
-                                     payload->expectations.begin(),
-                                     payload->expectations.end());
-        DataExpectation e;
-        e.kind = DataExpectationKind::EntityHead;
-        e.entityId = part.inspection->entityId;
-        e.expectedGeneration = part.inspection->generation;
-        product->expectations.push_back(e);
-        product->parts.back().inspection = inspection;
-        AlignmentSceneGeometry::Build(
-            *product, product->parts.back(), part, *source->measuredMesh,
-            source->referenceMesh.get(), config.axisLength,
-            request.roiMarkerLimit, targets.size(),
-            [&](std::size_t count, std::size_t width) {
-              budget.Add(count, width);
-            });
-      }
-      if (part.showReference &&
-          drawnReferences.insert(source->nominal).second) {
-        budget.Add(targets.size(), 16384);
-        product->surfaces.push_back(
-            {meshView(source->nominal, *source->referenceMesh),
-             product->targetToModel, request.referenceColor,
-             request.referenceOpacity, request.referenceWireframe});
-      }
-    }
-    Require(!product->surfaces.empty() || !product->glyphs.empty(),
-            "Scene has no drawable surfaces or inspection geometry.");
-    product->request = std::make_shared<const AlignmentSceneDisplay>(request);
-    product->workingBytes = budget.used - retained;
     for (auto &binding : next) {
       binding.overlay = std::make_shared<AlignmentSceneOverlay>(product);
       if (!binding.port->AttachOverlay(binding.overlay))

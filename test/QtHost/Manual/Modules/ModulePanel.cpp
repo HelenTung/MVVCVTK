@@ -1,6 +1,11 @@
 // 测试用途：用场景节点选择对象，通过业务按钮直接分派请求并编辑紧凑参数。
 #include "ModulePanel.h"
+#if defined(MANUAL_PART)
+#include "PartInput.h"
+#endif
+#include <iostream>
 #include "Support/ColorLegendEditor.h"
+#include "Support/ReferenceDataSource.h"
 #include "Support/UiText.h"
 #include "Support/ActionPolicy.h"
 #include "Support/SceneNodes.h"
@@ -8,6 +13,7 @@
 #include "Support/SceneGraph.h"
 #include "Support/PathInput.h"
 #include "Support/ParameterEditor.h"
+#include "Support/CsvFormat.h"
 #include "Support/RoiSelection.h"
 #include "Support/BusinessStep.h"
 #include <QCheckBox>
@@ -36,6 +42,7 @@
 #include <QHash>
 #include <QStyle>
 #include <QApplication>
+#include <QScreen>
 #include <QClipboard>
 #include <QSplitter>
 #include <QToolButton>
@@ -44,11 +51,24 @@
 #include <QTabBar>
 #include <QTimer>
 #include <QResizeEvent>
+#include <QSaveFile>
 #include <atomic>
 #include <future>
 #include <algorithm>
 namespace Manual {
-namespace { struct ReadTaskCancelled {}; struct ReadTaskExpired {}; }
+namespace {
+struct ReadTaskCancelled {};
+struct ReadTaskExpired {};
+
+bool SetsPrimaryOpacity(const QJsonObject& record)
+{
+    if (record["module"] != "View") return false;
+    const auto action = record["action"].toString();
+    const auto params = record["parameters"].toObject();
+    return action == "SetVolumeVisible" || action == "SetContentVisible"
+        || (action == "Set" && params["viewId"] == "primary-3d" && params["opacity"].isDouble());
+}
+}
 class ModulePanel::ReadTask final {
 public:
     using Clock=std::chrono::steady_clock;
@@ -75,7 +95,7 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
         m_noticeLabel->setVisible((visible || m_entries.empty()) && !m_notice.isEmpty());
         m_hasRefreshed=false;RefreshWorkflow();
     });
-    if(m_name=="Data"){auto* format=new QLabel("RAW · Float32 · 小端 · X 轴最快",this);format->setObjectName("inputFormat");format->setWordWrap(true);layout->addWidget(format);}
+    if(m_name=="Data"){auto* format=new QLabel("RAW · Float32 / UInt16 / Float16 · 小端 · X 轴最快",this);format->setObjectName("inputFormat");format->setWordWrap(true);layout->addWidget(format);}
     m_businessStage = new QLabel(this); m_businessStage->setObjectName("businessStage"); m_businessStage->setWordWrap(true); m_businessStage->hide();
     m_feedback=new QLabel(this);m_feedback->setObjectName("moduleFeedback");m_feedback->setWordWrap(true);
     m_feedback->setTextFormat(Qt::PlainText);m_feedback->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
@@ -93,9 +113,14 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
     if(m_name=="Surface"){
         auto* preview=new QPushButton("预览",commandFooter);preview->setObjectName("previewSurface");primaryRow->insertWidget(0,preview);
         connect(preview,&QPushButton::clicked,this,[this]{SendBusinessAction("Preview");});
-        auto* estimate=new QLabel("初始阈值尚未估计；预览后查看背景、材料与初值。",this);estimate->setObjectName("surfaceEstimateStatus");estimate->setWordWrap(true);layout->addWidget(estimate);
+        auto* estimate=new QLabel("初始阈值尚未估计。",this);estimate->setObjectName("surfaceEstimateStatus");estimate->setWordWrap(true);layout->addWidget(estimate);
     }
     m_executionMessage = new QLabel(commandFooter); m_executionMessage->setObjectName("businessRecovery"); m_executionMessage->setWordWrap(true); m_executionMessage->hide(); footerLayout->addWidget(m_executionMessage);
+    // 与 m_feedback 相同的高度换行契约：SetCommandHeight 需要按宽度计算可见行高度，
+    // 否则长失败提示只按单行高度入账，底栏仍会把它裁掉。
+    m_executionMessage->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    auto executionPolicy=m_executionMessage->sizePolicy();executionPolicy.setHeightForWidth(true);
+    m_executionMessage->setSizePolicy(executionPolicy);
     m_viewReport=new QPushButton("查看结果明细",commandFooter);m_viewReport->setObjectName("viewBusinessReport");m_viewReport->hide();footerLayout->addWidget(m_viewReport);
     connect(m_viewReport,&QPushButton::clicked,this,[this]{if(m_context.workflow.onShowBusinessReport)m_context.workflow.onShowBusinessReport(m_name,m_viewReport->property("reportResult").toString());});
     // 保留动作的同一个按钮入口供菜单与自动化使用，不再把次要出口排成挤窄的按钮网格。
@@ -172,15 +197,31 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
         m_nodeSearch->setPlaceholderText("搜索零件名称或标签"); m_nodeSearch->setClearButtonEnabled(true);
         catalogLayout->addWidget(m_nodeSearch);
         auto* tools = new QHBoxLayout;
-        for (const auto& entry : {std::pair<QString,QString>{"高亮零件", "part-highlights"}, {"编辑对象", "part-edit-targets"}}) {
-            auto* button = new QPushButton(entry.first, this); button->setObjectName("focus_" + entry.second);
+        struct PartLocator { const char* label; const char* objectName; bool isHighlight; };
+        for (const auto& entry : {PartLocator{"高亮零件", "focus_part-highlights", true},
+            PartLocator{"编辑对象", "focus_part-edit-targets", false}}) {
+            auto* button = new QPushButton(QString::fromUtf8(entry.label), this); button->setObjectName(entry.objectName);
             tools->addWidget(button);
+            // 定位动作只选择唯一零件节点，不复制高亮/编辑投影目录。
             connect(button, &QPushButton::clicked, this, [this, entry] {
-                if (!SelectNodeGroup(entry.second) && onMessage) onMessage("当前没有可定位的" + entry.first + "。");
+                QTreeWidgetItem* target = nullptr;
+                for (QTreeWidgetItemIterator it(m_nodes); *it; ++it) {
+                    const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+                    if (node["binding"].toObject().isEmpty()) continue;
+                    const bool marked = entry.isHighlight
+                        ? node["isHighlighted"].toBool() : node["isEditingTarget"].toBool();
+                    if (!marked) continue;
+                    target = *it; break;
+                }
+                if (target) SelectSceneItem(target);
+                else if (onMessage) onMessage("当前没有可定位的" + QString::fromUtf8(entry.label) + "。");
             });
         }
         catalogLayout->addLayout(tools);
-        connect(m_nodeSearch, &QLineEdit::textChanged, this, [this] { FilterNodes(); });
+        connect(m_nodeSearch, &QLineEdit::textChanged, this, [this] {
+            if (m_name == "Part") RefreshWorkflow();
+            FilterNodes();
+        });
     }
     m_nodes = new SceneGraphTree(this); m_nodes->setObjectName("resultCatalog");
     m_nodes->setAlternatingRowColors(true);
@@ -297,7 +338,7 @@ void ModulePanel::SetFeedback(const QString& text,const char* tone)
     SetCommandHeight();
 }
 QString ModulePanel::GetFeedback() const { return m_feedbackText; }
-ModulePanel::~ModulePanel(){CancelReadTasks();m_readTasks.clear();m_statistics->Cancel();m_grayStatistics->Cancel();delete m_statistics;delete m_grayStatistics;}
+ModulePanel::~ModulePanel(){if(m_colorEditor)m_colorEditor->close();CancelReadTasks();m_readTasks.clear();CancelBackgroundReadTask();m_backgroundTasks.clear();m_statistics->Cancel();m_grayStatistics->Cancel();delete m_statistics;delete m_grayStatistics;}
 void ModulePanel::StartReadTask(std::uint64_t id, QString status,
     std::function<QJsonObject(const ReadTaskContext&)> work, std::function<void()> onSucceeded, ReadTaskConfig config)
 {
@@ -365,12 +406,88 @@ void ModulePanel::StartReadTask(std::uint64_t id, QString status,
             {"timeoutMs",QString::number(config.timeout.count())}};
         // timer 的信号回调仍在执行，延迟销毁 QObject。
         task.timer->stop();task.timer->deleteLater();task.timer=nullptr;m_readTasks.erase(found);
-        setProperty("readTasksBusy",!m_readTasks.empty());m_context.records.SetReadTaskTimings(id,measured);
+        setProperty("readTasksBusy",!m_readTasks.empty());
+        if (config.onFinished) config.onFinished();
+        m_context.records.SetReadTaskTimings(id,measured);
         SetComplete(id,terminal,std::move(result));
     });
     task->timer->start();m_readTasks.emplace(id,std::move(task));setProperty("readTasksBusy",true);
 }
 std::size_t ModulePanel::CancelReadTasks(){std::size_t accepted=0;for(auto& item:m_readTasks){int running=0;if(item.second->phase->compare_exchange_strong(running,1))++accepted;}return accepted;}
+
+void ModulePanel::StartBackgroundReadTask(std::function<QJsonObject(const ReadTaskContext&)> work,
+    BackgroundReadCompletion onFinished, ReadTaskConfig config)
+{
+    if (!work) throw std::invalid_argument("后台读取任务缺少工作函数");
+    using Clock=ReadTask::Clock;
+    if(config.timeout.count()<=0 || config.timeout>std::chrono::duration_cast<std::chrono::milliseconds>(Clock::duration::max())
+        || (config.preparationTime && config.preparationTime->count()<0))throw std::invalid_argument("读取任务需要有效的有限期限");
+    const auto budget=std::chrono::duration_cast<Clock::duration>(config.timeout);
+    const auto now=config.getNow?config.getNow():Clock::now();
+    if(now>Clock::time_point::max()-budget)throw std::invalid_argument("读取任务期限超出时钟范围");
+    const auto deadline=now+budget;
+    // 新任务取代旧任务：先请求取消，旧任务在各自定时器里等到 worker 退出后再回收。
+    for(auto& item:m_backgroundTasks){int running=0;item.second->phase->compare_exchange_strong(running,1);}
+    const auto serial=++m_backgroundSerial;
+    auto task=std::make_unique<ReadTask>();const auto phase=task->phase;const auto timings=task->timings;
+    task->future=std::async(std::launch::async,[work=std::move(work),phase,timings,deadline,getNow=config.getNow] {
+        timings->started=Clock::now();
+        struct FinishTiming {ReadTask::Timings& values;~FinishTiming(){values.finished=Clock::now();}} finish{*timings};
+        ReadTaskContext context;
+        context.getCancelled=[phase,deadline,getNow] {
+            auto state=phase->load();
+            if(state==0 && (getNow?getNow():Clock::now())>=deadline) {
+                int running=0;phase->compare_exchange_strong(running,3);state=phase->load();
+            }
+            return state==1 || state==3;
+        };
+        context.checkpoint=[phase,getCancelled=context.getCancelled] {
+            if(getCancelled()) {if(phase->load()==3)throw ReadTaskExpired{};throw ReadTaskCancelled{};}
+        };
+        context.commit=[phase,checkpoint=context.checkpoint](const std::function<void()>& publish){
+            checkpoint();
+            int running=0;
+            if(!phase->compare_exchange_strong(running,2)){
+                if(running==1)throw ReadTaskCancelled{};
+                if(running==3)throw ReadTaskExpired{};
+                throw std::logic_error("读取任务不能重复提交");
+            }
+            publish();
+        };
+        context.checkpoint();auto result=work(context);
+        context.checkpoint();
+        int running=0;
+        if(!phase->compare_exchange_strong(running,2)) {
+            if(running==1)throw ReadTaskCancelled{};
+            if(running==3)throw ReadTaskExpired{};
+        }
+        return result;
+    });
+    task->timer=new QTimer(this);task->timer->setTimerType(Qt::CoarseTimer);task->timer->setInterval(20);
+    connect(task->timer,&QTimer::timeout,this,[this,serial,onFinished=std::move(onFinished),config] {
+        auto found=m_backgroundTasks.find(serial);if(found==m_backgroundTasks.end())return;
+        auto& task=*found->second;
+        if(task.future.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
+        QJsonObject result;bool succeeded=true;
+        try {result=task.future.get();}
+        catch(const ReadTaskCancelled&){succeeded=false;result={{"message","读取任务已取消"}};}
+        catch(const ReadTaskExpired&){succeeded=false;result={{"message","读取任务已达到配置期限"},{"failureReason","DeadlineExceeded"}};}
+        catch(const std::exception& error){succeeded=false;result={{"message",QString::fromUtf8(error.what())}};}
+        task.timer->stop();task.timer->deleteLater();task.timer=nullptr;m_backgroundTasks.erase(found);
+        if(config.onFinished) config.onFinished();
+        // 已被新任务取代或显式取消：旧代次不再改变页面状态。
+        if(serial!=m_backgroundSerial) return;
+        if(onFinished) onFinished(succeeded,result);
+    });
+    task->timer->start();m_backgroundTasks.emplace(serial,std::move(task));
+}
+void ModulePanel::CancelBackgroundReadTask()
+{
+    if(m_backgroundTasks.empty())return;
+    // 代次先失效：即使工作函数不响应取消，其完成结果也不会回调到页面。
+    ++m_backgroundSerial;
+    for(auto& item:m_backgroundTasks){int running=0;item.second->phase->compare_exchange_strong(running,1);}
+}
 
 void ModulePanel::SelectSceneItem(QTreeWidgetItem* item)
 {
@@ -400,9 +517,9 @@ bool ModulePanel::SelectPartTarget(const QJsonObject& binding)
     Observe(); QTreeWidgetItem* target = nullptr;
     for (QTreeWidgetItemIterator it(m_nodes); *it; ++it) {
         const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+        // 零件只投影一个真实节点；高亮/编辑状态是该节点上的标记字段。
         if (node["binding"] != binding) continue;
-        if (!target) target = *it;
-        if (node["id"].toString().startsWith("editing-part:")) { target = *it; break; }
+        target = *it; break;
     }
     if (!target) return false;
     SelectSceneItem(target); return true;
@@ -444,7 +561,7 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
             if(name=="GraphInfo")m_sourceRoot.clear();
             m_parameterAction=name;
             if (onParametersEdited) try {onParametersEdited(name,GetActionParameters(name));} catch (const std::exception&) {}
-            if (m_currentAction != name) { m_currentAction = name; if (onMessage) onMessage(GetDisplayName() + " · " + GetActionDescription(m_name, name)); }
+            if (m_currentAction != name) { m_currentAction = name; if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, name)); }
             Observe();
             QueueFocusOrder();
         };
@@ -489,13 +606,30 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
                 const auto ref=GetRef(data(params)["ref"]);
                 complete(id,m_context.workflow.setResultRetained(ref,action=="KeepResult"));
             },TestPolicy::Change);
-        AttachAction("UnloadResult",{{"graphRevision",""}},[this,data,complete](auto id,const auto& params) {
+        AttachAction("UnloadResult",{{"graphRevision",""},{"releaseRetained",false}},[this,data,complete](auto id,const auto& params) {
             const auto node=data(params); const auto ref=GetRef(node["ref"]);
             if (node["producer"]=="org.mvvcvtk.host") {
                 HostDataUnloadRequest request; request.dataRevision=ref; SendHost(id,std::move(request));
-            } else complete(id,m_context.workflow.unloadResult(ref));
+            } else complete(id,m_context.workflow.unloadResult(ref,params["releaseRetained"].toBool()));
         },TestPolicy::Input,true);
     }
+}
+QString ModulePanel::GetUiActionDisabledReason(const QString& action, bool checkRequirements) const
+{
+    if (m_context.workflow.GetIsClosing()) return QStringLiteral("测试会话正在关闭。");
+    const auto entry = m_entries.find(action);
+    if (entry == m_entries.end())
+        return m_entries.empty() && !m_notice.isEmpty() ? m_notice : QStringLiteral("当前构建未启用此操作。");
+    const auto session = GetSession();
+    if (!session) return QStringLiteral("测试会话尚未就绪。");
+    if (m_context.workflow.GetBusyOperation() && entry->second.policy != TestPolicy::Read
+        && entry->second.policy != TestPolicy::View && entry->second.policy != TestPolicy::Stop)
+        return QStringLiteral("当前任务未完成，请等待或取消。");
+    if (checkRequirements)
+        return GetActionRequirement(m_name, action, m_observed, session->GetImageDescriptor().has_value());
+    if (m_name != "Data" && !session->GetImageDescriptor())
+        return QStringLiteral("请先加载输入数据。");
+    return {};
 }
 void ModulePanel::ShowColorEditor(const QPoint& position,const QString& viewId)
 {
@@ -516,17 +650,54 @@ void ModulePanel::ShowColorEditor(const QPoint& position,const QString& viewId)
                 if(owner->m_colorEditor)owner->m_colorEditor->SetApplied(status+"\n"+text);
                 if(status=="Rejected" || status=="Failed")if(owner->onMessage)owner->onMessage("色标更新失败，保留此前生效配置。"+text);
             });
-        },this);
+        },window());
         m_colorEditor->SetApplied(getColorDescription ? getColorDescription():QString());
-        m_colorEditor->move(position);m_colorEditor->show();
+        auto* screen = QGuiApplication::screenAt(position);
+        if (!screen) screen = window()->screen();
+        // Let Qt own the native tool window and its screen transition.
+        const auto place = [&](const QScreen* screen) {
+            if (!screen) { m_colorEditor->move(position); return; }
+            const auto available = screen->availableGeometry();
+            const auto decorations = m_colorEditor->frameGeometry().size() - m_colorEditor->size();
+            const auto fitted = m_colorEditor->size().boundedTo(available.size() - decorations);
+            if (fitted != m_colorEditor->size()) m_colorEditor->resize(fitted);
+            const auto frame = m_colorEditor->frameGeometry().size();
+            m_colorEditor->move(
+                qBound(available.left(), position.x(),
+                       qMax(available.left(), available.right() - frame.width() + 1)),
+                qBound(available.top(), position.y(),
+                       qMax(available.top(), available.bottom() - frame.height() + 1)));
+        };
+        place(screen);
+        m_colorEditor->show();
+        // Frame margins and device pixel ratio can change when the tool becomes visible.
+        place(m_colorEditor->screen());
     } catch(const std::exception& e){if(onMessage)onMessage(QString::fromUtf8(e.what()));}
+}
+std::optional<std::array<float, 2>> ModulePanel::GetGapScalarRange(const ImageDescriptor& input) const
+{
+    const auto reference = std::dynamic_pointer_cast<ReferenceDataSource>(
+        m_context.runtime.GetTestFeature("manual.reference-input"));
+    return reference ? reference->ReadGapScalarRange(input.dataRevision) : std::nullopt;
+}
+void ModulePanel::UpdateActionDraftSilently(const QString& action, const QJsonObject& patch)
+{
+    if (patch.isEmpty()) return;
+    // 只更新参数编辑器草稿：不改 m_currentAction/m_parameterAction，不 Observe、
+    // 不 RefreshWorkflow、不 QueueParameterFocus，避免后台默认值抢走用户当前页签/焦点。
+    // GetActionParameters/Collect 直接读 form 值，因此静默补丁对提交与直方图立即可见。
+    try {
+        if (auto* form = GetParameterEditor(action)) form->SetPatch(patch);
+    } catch (const std::exception&) {
+        // 默认值投影失败不能中断业务状态刷新；提交时仍由表单校验兜底。
+    }
 }
 void ModulePanel::SelectAction(const QString& action)
 {
     if (action.isEmpty()) return;
     try {
-        SetParameterPatch(action, m_node["patches"].toObject()[action].toObject());
-        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action) + " ｜ " + GetActionDescription(m_name, action));
+        SetParameterPatch(action, GetNodeActionPatch(m_node, action));
+        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action));
     } catch (const std::exception& e) { SetState({{"inputError", QString::fromUtf8(e.what())}}); }
 }
 void ModulePanel::SetInitialAction(const QString& action)
@@ -570,13 +741,13 @@ void ModulePanel::SendButton(const QString& action, const QJsonObject& context)
             const auto id = m_context.records.StartRecord(m_name, action, {}, GetDescriptor(GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}));
             SetComplete(id, "Rejected", {{"message", "所选场景节点已变化，请重新选择对象"}}); return;
         }
-        auto patch = node["patches"].toObject()[action].toObject();
+        auto patch = GetNodeActionPatch(node, action);
         if (context.isEmpty()) {
             const auto bound = GetBoundParameters(m_name, action);
             for (const auto& key : patch.keys()) if (!bound.contains(key)) patch.remove(key);
         }
         SetParameterPatch(action, patch);
-        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action) + " ｜ " + GetActionDescription(m_name, action));
+        if (onMessage) onMessage(GetDisplayName() + " · " + GetActionText(m_name, action));
         SendAction(action, GetParameters());
     } catch (const std::exception& e) { SetState({{"inputError", QString::fromUtf8(e.what())}}); }
 }
@@ -598,7 +769,14 @@ void ModulePanel::SetNode(QTreeWidgetItem* item)
         }
         if (parts.size() > 1) node = {{"id", "part-selection"}, {"actions", QJsonArray{"Merge"}}, {"patches", QJsonObject{{"Merge", QJsonObject{{"parts", parts}}}}}};
     }
-    const auto patches = node["patches"].toObject();
+    auto patches = node["patches"].toObject();
+    if (node.contains("binding")) {
+        for (const auto value : node["actions"].toArray()) {
+            const auto action = value.toString();
+            const auto patch = GetNodeActionPatch(node, action);
+            if (!patch.isEmpty()) patches[action] = patch;
+        }
+    }
     // 先检查整组字段，避免后面的无参/未知字段错误留下部分已切换的目标。
     for (auto it = patches.begin(); it != patches.end(); ++it) if (m_entries.count(it.key())) {
         const auto& defaults = m_entries.at(it.key()).defaults;
@@ -631,6 +809,21 @@ void ModulePanel::SetNode(QTreeWidgetItem* item)
         SetState({{"inputError", QString::fromUtf8(e.what())}});
     }
 }
+QJsonArray ModulePanel::GetObjectNodes(const QString& partSearch, const QSet<QString>& retainedParts) const
+{
+    if (m_name != "Part" || (partSearch.isEmpty() && retainedParts.isEmpty())) return m_sceneNodes;
+    return ProjectParts(partSearch, retainedParts);
+}
+
+QJsonArray ModulePanel::ProjectParts(const QString& search, const QSet<QString>& retained) const
+{
+    const auto session = GetSession();
+    const auto graph = m_context.workflow.getPublishedGraph ? m_context.workflow.getPublishedGraph() : QJsonObject();
+    return GetCatalogNodes(m_name, m_observed,
+        GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{}),
+        GetActions(), m_lastResult, graph, search, retained);
+}
+
 void ModulePanel::RefreshWorkflow()
 {
     if (m_isObserving) return;
@@ -645,7 +838,8 @@ void ModulePanel::RefreshWorkflow()
     ParameterChoices sources, labels, meshes;
     for (const auto value : graph["nodes"].toArray()) {
         const auto node = value.toObject(); const auto ref = node["ref"].toString();
-        const auto label = QString("%1 · #%2 · %3").arg(node["producer"].toString("数据"), node["order"].toString(), ref.right(10));
+        // 引用下拉只显示可读名称；不拼接内部序号与修订哈希。
+        const auto label = QString("%1 · #%2").arg(node["producer"].toString("数据"), node["order"].toString());
         if (node["isVolume"].toBool()) sources.append({ref,label});
         if (node["type"].toString().contains("label",Qt::CaseInsensitive)) labels.append({ref,label});
         if (node["type"] == "org.mvvcvtk.surface-mesh") meshes.append({ref,label});
@@ -659,7 +853,7 @@ void ModulePanel::RefreshWorkflow()
         if (session) {
             std::vector<std::pair<QString,ParameterEditor*>> roiFields;
             for (const auto* key : {"analysisRoi", "processingRoi", "protectionRoi", "qualityRoi",
-                "editRoi", "evaluationRoi", "inputRoi", "roi","domainRoi","operands"})
+                "editRoi", "evaluationRoi", "inputRoi", "roi","domainRoi","operands","stayRoi","excludedRois","seedRoi"})
                 if(auto* field=form.second->GetField(key))roiFields.emplace_back(key,field);
             if(roiFields.empty())continue;
             auto source = descriptor ? descriptor->dataRevision : DataRevisionRef{};
@@ -691,11 +885,24 @@ void ModulePanel::RefreshWorkflow()
     const auto busy = m_context.workflow.GetBusyOperation(); const bool closing = m_context.workflow.GetIsClosing();
     RefreshBusinessStep(state,input);
     if (m_browser->currentIndex()==2) RefreshSources(graph,input);
-    if (m_hasRefreshed && m_refreshState.state == state && m_refreshState.input == input
+    const auto partSearch = m_name == "Part" && m_nodeSearch ? m_nodeSearch->text().trimmed() : QString();
+    if (m_hasRefreshed && m_refreshState.partSearch == partSearch && m_refreshState.state == state && m_refreshState.input == input
         && m_refreshState.node == m_node && m_refreshState.result == m_lastResult && m_refreshState.graph == graph && m_refreshState.action == m_currentAction
         && m_refreshState.busy == busy && m_refreshState.closing == closing
         && actions.size() == m_refreshState.actions.size() && std::equal(actions.cbegin(), actions.cend(), m_refreshState.actions.cbegin())) return;
-    const auto displayNodes = GetSceneNodes(m_name, state, input, actions);
+    QSet<QString> retained;
+#if defined(MANUAL_PART)
+    if (m_name == "Part") {
+        for (auto* item : m_nodes->selectedItems()) {
+            const auto binding = item->data(0, Qt::UserRole).toJsonObject()["binding"].toObject();
+            if (!binding.isEmpty()) retained.insert(GetPartStableKey(binding));
+        }
+    }
+#endif
+    const auto nodes = GetCatalogNodes(m_name, state, input, actions, m_lastResult, graph, partSearch, retained);
+    m_sceneNodes = partSearch.isEmpty() ? nodes
+        : GetCatalogNodes(m_name, state, input, actions, m_lastResult, graph, {}, retained);
+    const auto displayNodes = GetSceneNodes(m_name, state, input, actions, m_sceneNodes);
     if (displayNodes != m_displayNodes) {
         m_displayNodes = displayNodes;
         const auto selected = m_scene->currentItem() ? m_scene->currentItem()->data(0, Qt::UserRole).toJsonObject()["id"].toString() : "root";
@@ -719,15 +926,14 @@ void ModulePanel::RefreshWorkflow()
         };
         update(m_scene->invisibleRootItem(), displayNodes); m_scene->verticalScrollBar()->setValue(scroll);
     }
-    const auto nodes = GetCatalogNodes(m_name, state, input, actions, m_lastResult, graph);
-    if (nodes != m_sceneNodes) {
+    if (nodes != m_catalogNodes) {
         const TestTiming treeTiming(m_context.records, "Tree.Update." + m_name);
-        m_sceneNodes = nodes; const QSignalBlocker blocker(m_nodes);
+        m_catalogNodes = nodes; const QSignalBlocker blocker(m_nodes);
         const auto selected = m_nodes->currentItem() ? m_nodes->currentItem()->data(0, Qt::UserRole).toJsonObject()["id"].toString() : "root";
         QSet<QString> selectedKeys;
         for (auto* item : m_nodes->selectedItems()) selectedKeys.insert(item->data(0, Qt::UserRole).toJsonObject()["id"].toString());
         const auto scroll = m_nodes->verticalScrollBar()->value();
-        // 按稳定 ID 原位协调子节点；增加一个高亮投影不重建全部零件目录。
+        // 按稳定 ID 原位协调子节点；高亮/编辑状态只更新唯一零件节点，不重建目录。
         const std::function<void(QTreeWidgetItem*, const QJsonArray&)> reconcile = [&](QTreeWidgetItem* parent, const QJsonArray& values) {
             QMap<QString,QTreeWidgetItem*> previous;
             for (int i = 0; i < parent->childCount(); ++i) {
@@ -828,7 +1034,7 @@ void ModulePanel::RefreshWorkflow()
     }
     const TestTiming actionTiming(m_context.records, "Actions." + m_name);
     for (const auto& name : m_actionOrder) {
-        auto* button = m_buttons.at(name); const auto& entry = m_entries.at(name);
+        auto* button = m_buttons.at(name);
         const bool shown = m_cards.at(name) == button ? visible.contains(name) : name == m_parameterAction;
         if(shown&&m_forms.count(name)&&!m_forms.at(name)->GetFieldsBuilt()){
             const TestTiming fieldTiming(m_context.records,"UI.BuildFields."+m_name+"."+name);
@@ -836,9 +1042,7 @@ void ModulePanel::RefreshWorkflow()
         }
         m_cards.at(name)->setVisible(shown);
         button->setVisible(shown && !(m_name=="Surface"&&name=="GlobalAutomatic") && (name!=m_primary->property("businessAction").toString() || m_primary->property("usesOutput").toBool()));
-        auto reason = GetActionRequirement(m_name, name, state, descriptor.has_value());
-        if (m_context.workflow.GetBusyOperation() && entry.policy != TestPolicy::Read && entry.policy != TestPolicy::View && entry.policy != TestPolicy::Stop)
-            reason = "当前任务未完成，请等待或取消。";
+        auto reason = GetUiActionDisabledReason(name);
         if (!allowed.contains(name) && reason.isEmpty()) reason = "请在左侧选择适用对象，或先完成所需步骤。";
         if (closing) reason = "测试会话正在关闭。";
         // 控件投影已有历史计数；不改变请求入口和 Feature 的拒绝规则。
@@ -891,11 +1095,9 @@ void ModulePanel::RefreshWorkflow()
     m_noticeLabel->setVisible((m_help->isChecked() || m_entries.empty()) && !m_notice.isEmpty());
     m_parameterScroll->setVisible(!m_commandRows.empty());
     m_operationTitle->setText(GetActionText(m_name, m_parameterAction));
-    m_operationDescription->setText(GetActionDescription(m_name, m_parameterAction));
-    if(m_name=="Roi" && m_parameterAction=="Difference") {
-        const auto params=GetActionParameters("Difference");
-        m_operationDescription->setText("结果：输入 A − 输入 B。A 为本次编辑草稿或明确所选 ROI；B 为下方操作数，提交后输出目标固定。\n输出："+params["outputMode"].toString());
-    }
+    m_operationDescription->clear();
+    if(m_name=="Roi" && m_parameterAction=="Difference")
+        m_operationDescription->setText("输出：A − B");
     // 区域编辑的名称已在标签页中显示；专门运算的定义和前置条件仍保持可见。
     m_operationTitle->hide();m_operationDescription->setVisible(!m_parameterAction.isEmpty() && (m_help->isChecked() || (m_name=="Roi" && m_parameterAction=="Difference")));
     // QMenu::clear 不负责销毁子菜单；刷新前显式回收原分类容器。
@@ -908,7 +1110,8 @@ void ModulePanel::RefreshWorkflow()
         const auto name=m_parameterAction;
         auto* parameters=m_operationMenu->addMenu("当前操作参数");
         parameters->addAction("导入参数…",this,[this,name]{const auto path=QFileDialog::getOpenFileName(this,"导入参数",{},"JSON (*.json)");if(path.isEmpty())return;try{SetParameters(name,LoadJson(path));}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
-        parameters->addAction("导出参数…",this,[this,name]{const auto path=QFileDialog::getSaveFileName(this,"导出参数",{},"JSON (*.json)");if(path.isEmpty())return;try{ExportJson(path,m_forms.at(name)->GetValue().toObject());}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
+        parameters->addAction("导出参数（JSON）…",this,[this,name]{const auto path=QFileDialog::getSaveFileName(this,"导出参数",{},"JSON (*.json)");if(path.isEmpty())return;try{if(!ExportParameters(name,path,"json"))throw std::runtime_error("当前操作没有可导出的参数");}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
+        parameters->addAction("导出参数（CSV）…",this,[this,name]{const auto path=QFileDialog::getSaveFileName(this,"导出参数",{},"CSV (*.csv)");if(path.isEmpty())return;try{if(!ExportParameters(name,path,"csv"))throw std::runtime_error("当前操作没有可导出的参数");}catch(const std::exception& e){SetState({{"inputError",QString::fromUtf8(e.what())}});}});
         parameters->addAction("恢复默认",this,[this,name]{SetParameters(name,m_entries.at(name).defaults);});m_operationMenu->addSeparator();
     }
     for(const auto& action:m_nextActionIds) {
@@ -935,7 +1138,7 @@ void ModulePanel::RefreshWorkflow()
         entry->setCheckable(parameter); entry->setChecked(parameter && name == m_parameterAction);
         entry->setEnabled(parameter ? !closing : m_buttons.at(name)->isEnabled()); entry->setToolTip(m_buttons.at(name)->toolTip());
     }
-    m_refreshState = {state, input, m_node, m_lastResult, graph, actions, m_currentAction, busy, closing};
+    m_refreshState = {state, input, m_node, m_lastResult, graph, actions, m_currentAction, busy, closing, partSearch};
     m_hasRefreshed = true;
     QueueFocusOrder();
     SetCommandHeight();
@@ -943,10 +1146,11 @@ void ModulePanel::RefreshWorkflow()
 QString ModulePanel::GetActionGroup(const QString& action) const
 {
     if(m_name=="Roi") {
-        if(action=="Begin" || action.startsWith("Draw") || QStringList{"PickSeed","Threshold","Grow","SurfaceInterior","SurfaceLayer"}.contains(action))return "创建";
+        if(action=="Begin" || action.startsWith("Draw") || QStringList{"PickSeed","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack"}.contains(action))return "创建";
         if(QStringList{"SetDraft","Edit","EditControlPoint","EndDrawing","ApplySelection","Undo","Redo"}.contains(action))return "编辑";
         if(QStringList{"SetMetadata","Copy","Visibility","Remove","OpenCrop","OpenGap"}.contains(action))return "管理";
-        if(QStringList{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Invert","Clear","Transform","ApplyOperation","CancelOperation"}.contains(action))return "运算";
+        if(action=="SetPresentation")return "显示";
+        if(QStringList{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","Refinement","Smoothing","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Invert","Clear","Transform","ApplyOperation","CancelOperation"}.contains(action))return "运算";
     }
     if (m_name == "Alignment") {
         if (action.startsWith("Export") && action.endsWith("Template")) return "对齐";
@@ -960,7 +1164,7 @@ QString ModulePanel::GetActionGroup(const QString& action) const
     }
     if (m_name == "Crop") {
         if (QStringList{"Start", "FinishEditing", "BuildResult", "SelectOutput", "Exit", "ResetPreview"}.contains(action)) return "预览与发布";
-        if (QStringList{"Mode", "AppendExact", "Box", "Plane", "Sphere", "Cylinder", "KeepInside", "RemoveInside", "PositionOnly", "SetPolyData", "ClearPolyData"}.contains(action)) return "裁剪工具";
+        if (QStringList{"Mode", "AppendExact", "Box", "Plane", "Sphere", "Cylinder", "KeepInside", "RemoveInside", "PositionOnly", "SetMeshInput", "ClearMeshInput"}.contains(action)) return "裁剪工具";
         if (action == "SaveRoi") return "数据与导出";
         if (action != "GraphInfo" && action != "UseData" && action != "KeepResult" && action != "ReleaseResult" && action != "UnloadResult") return "文档与历史";
     }
@@ -970,9 +1174,15 @@ QString ModulePanel::GetActionGroup(const QString& action) const
     if (QStringList{"Paint", "Erase", "Fill", "Island", "Grow", "Undo", "Redo", "Split", "Merge", "EditSelected", "Catalog"}.contains(action)) return "对象与编辑";
     return m_commandRows.count(action) ? "参数操作" : "其他命令";
 }
+void ModulePanel::ObserveIfChanged()
+{
+    if (m_lastObservedRevision == m_observeRevision) return;
+    Observe(false);
+}
 void ModulePanel::Observe(bool refresh)
 {
     if (!onObserve || m_context.workflow.GetIsClosing() || m_isObserving) return;
+    m_lastObservedRevision = m_observeRevision;
     m_isObserving = true;
     try { onObserve(); } catch (...) { m_isObserving = false; throw; }
     m_isObserving = false;
@@ -1001,7 +1211,7 @@ void ModulePanel::SetDroppedPath(const QString& path)
             input->setText(QString(key) == "outputDir" && file.isFile() ? file.absolutePath() : file.absoluteFilePath());
             if (onMessage) onMessage("已填入路径：" + input->text()); return;
         }
-        QString action = m_name == "Data" ? "Load" : m_name == "Crop" ? "SetPolyData" : m_name == "Alignment" ? "ImportReference" : QString();
+        QString action = m_name == "Data" ? "Load" : m_name == "Crop" ? "SetMeshInput" : m_name == "Alignment" ? "ImportReference" : QString();
         if (!action.isEmpty() && m_entries.count(action)) {
             SetParameterPatch(action, {{m_name == "Crop" ? "plyPath" : "filePath", file.absoluteFilePath()}});
             if (onMessage) onMessage("已填入路径：" + file.absoluteFilePath() + "，请核对参数后点击对应业务按钮。");
@@ -1073,6 +1283,114 @@ void ModulePanel::QueueParameterFocus()
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
+namespace {
+enum class AlgorithmVerb { Calculate, Segment, Measure };
+struct AlgorithmSpec final {
+    const char* module;
+    const char* action;
+    const char* name;
+    AlgorithmVerb verb;
+    const char* cancel = "";
+    bool targetRequest = false;
+};
+
+const AlgorithmSpec* FindAlgorithm(const QString& module, const QString& action)
+{
+    using V = AlgorithmVerb;
+    // 动作白名单独立于 TestPolicy。PartEdit 动作注册在 Part 面板。
+    static const AlgorithmSpec actions[]{
+        {"Surface", "GlobalAutomatic", "表面测定", V::Measure, "Stop", true},
+        {"Surface", "Determine", "表面测定", V::Measure, "Stop", true},
+        {"Surface", "Preview", "表面测定", V::Measure, "Stop", true},
+        {"Part", "Start", "零件分割", V::Segment, "Stop"},
+        {"Part", "Grow", "区域生长", V::Segment, "Stop"},
+        {"Part", "Split", "零件拆分", V::Segment, "Stop"},
+        {"Part", "Merge", "零件合并", V::Segment, "Stop"},
+        {"Part", "Fill", "孔洞填充", V::Segment, "Stop"},
+        {"Part", "Island", "孤岛移除", V::Segment, "Stop"},
+        {"Part", "Paint", "零件画笔", V::Segment, "Stop"},
+        {"Part", "Erase", "零件擦除", V::Segment, "Stop"},
+        {"Part", "Remove", "零件移除", V::Segment, "Stop"},
+        {"Part", "Undo", "零件撤销", V::Segment, "Stop"},
+        {"Part", "Redo", "零件重做", V::Segment, "Stop"},
+        {"Part", "Commit", "零件编辑", V::Segment},
+        {"Roi", "Threshold", "阈值分割", V::Segment, "CancelOperation"},
+        {"Roi", "Grow", "区域生长", V::Segment, "CancelOperation"},
+        {"Roi", "Crack", "暗裂纹", V::Segment, "CancelOperation"},
+        {"Roi", "Split", "连通域分割", V::Segment, "CancelOperation"},
+        {"Roi", "KeepLargest", "保留最大连通域", V::Segment, "CancelOperation"},
+        {"Roi", "KeepSelected", "保留选定连通域", V::Segment, "CancelOperation"},
+        {"Roi", "RemoveSmall", "移除小连通域", V::Segment, "CancelOperation"},
+        {"Roi", "SurfaceMesh", "表面选区", V::Segment, "CancelOperation"},
+        {"Roi", "AdaptiveRectangle", "自适应矩形", V::Segment, "CancelOperation"},
+        {"Roi", "AdaptivePolygon", "自适应多边形", V::Segment, "CancelOperation"},
+        {"Roi", "AdaptiveLine", "自适应线", V::Segment, "CancelOperation"},
+        {"Roi", "Union", "布尔并集", V::Calculate, "CancelOperation"},
+        {"Roi", "Intersection", "布尔交集", V::Calculate, "CancelOperation"},
+        {"Roi", "Difference", "布尔差集", V::Calculate, "CancelOperation"},
+        {"Roi", "Merge", "区域合并", V::Calculate, "CancelOperation"},
+        {"Roi", "Dilate", "区域膨胀", V::Calculate, "CancelOperation"},
+        {"Roi", "Erode", "区域腐蚀", V::Calculate, "CancelOperation"},
+        {"Roi", "Open", "形态学开运算", V::Calculate, "CancelOperation"},
+        {"Roi", "Close", "形态学闭运算", V::Calculate, "CancelOperation"},
+        {"Roi", "Refinement", "轮廓优化", V::Calculate, "CancelOperation"},
+        {"Roi", "Smoothing", "轮廓平滑", V::Calculate, "CancelOperation"},
+        {"Roi", "FillHoles", "区域填孔", V::Calculate, "CancelOperation"},
+        {"Roi", "Invert", "区域反选", V::Calculate, "CancelOperation"},
+        {"Roi", "Clear", "区域清除", V::Calculate, "CancelOperation"},
+        {"Roi", "Transform", "区域变换", V::Calculate, "CancelOperation"},
+        {"Wall", "Start", "壁厚分析", V::Calculate, "Cancel", true},
+        {"Wall", "SetEvaluation", "壁厚分析", V::Calculate, "Cancel", true},
+        {"Gap", "Start", "间隙分析", V::Calculate, "Exit"},
+        {"Gap", "Evaluate", "间隙分析", V::Calculate, "Exit"},
+        {"Artifact", "Ring", "伪影去除", V::Calculate, "Cancel"},
+        {"Artifact", "Diffusion", "伪影去除", V::Calculate, "Cancel"},
+        {"Artifact", "Combined", "伪影去除", V::Calculate, "Cancel"},
+        {"Artifact", "Recompute", "伪影去除", V::Calculate, "Cancel"},
+        {"Alignment", "Start", "配准对齐", V::Calculate, "Cancel", true},
+        {"Alignment", "EvaluateSurface", "表面偏差", V::Calculate, "Cancel", true},
+        {"Alignment", "InspectGeometry", "几何拟合", V::Calculate, "Cancel", true},
+        {"Alignment", "InspectSection", "截面与尺寸", V::Calculate, "Cancel", true},
+        {"Alignment", "InspectPair", "截面与尺寸", V::Calculate, "Cancel", true},
+        {"Alignment", "EvaluateVoxelVolume", "体素体积", V::Calculate, "Cancel", true},
+        {"Crop", "BuildResult", "正交裁切", V::Calculate},
+    };
+    for (const auto& spec : actions)
+        if (module == QLatin1String(spec.module) && action == QLatin1String(spec.action)) return &spec;
+    return nullptr;
+}
+}
+
+std::optional<AlgorithmActivity> ModulePanel::GetAlgorithmActivity() const
+{
+    if (m_context.workflow.GetIsClosing()) return std::nullopt;
+    const auto record = m_algorithmId ? m_context.records.GetRecord(m_algorithmId) : QJsonObject{};
+    const auto action = getRunningRoiAction ? getRunningRoiAction() : record["action"].toString();
+    if (action.isEmpty()) return std::nullopt;
+    const auto* spec = FindAlgorithm(m_name, action);
+    if (!spec) return std::nullopt;
+
+    AlgorithmActivity activity;
+    activity.operationId = m_algorithmId;
+    activity.message = QString::fromUtf8(spec->name);
+    switch (spec->verb) {
+    case AlgorithmVerb::Calculate: activity.message += QStringLiteral("正在计算中…"); break;
+    case AlgorithmVerb::Segment: activity.message += QStringLiteral("正在分割中…"); break;
+    case AlgorithmVerb::Measure: activity.message += QStringLiteral("正在测定中…"); break;
+    }
+    const auto requestId = record["admission"].toObject()["requestId"].toString();
+    activity.action = action;
+    activity.requestId = requestId;
+    const auto cancel = QString::fromLatin1(spec->cancel);
+    if (activity.operationId && m_entries.count(cancel)
+        && (!spec->targetRequest || (!requestId.isEmpty() && requestId != "0"))) {
+        activity.cancelAction = cancel;
+        if (spec->targetRequest) activity.cancelParameters["targetRequestId"] = requestId;
+    }
+    if (getAlgorithmProgress) activity.progress01 = getAlgorithmProgress(requestId);
+    return activity;
+}
+
 std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& params, Completion onComplete)
 {
     Observe();
@@ -1085,11 +1403,18 @@ std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& pa
         return id;
     }
     const auto& entry = m_entries.at(name);
-    auto reason = GetActionRequirement(m_name, name, m_observed, session->GetImageDescriptor().has_value());
+    auto reason = GetActionRequirement(m_name, name, m_observed, session->GetImageDescriptor().has_value(), params);
     try { if (reason.isEmpty() && validateAction) reason = validateAction(name, params); }
     catch (const std::exception& error) { SetComplete(id, "InvalidInput", {{"message", QString::fromUtf8(error.what())}}); return id; }
     if (!reason.isEmpty()) { SetComplete(id, "Rejected", {{"message", reason}}); return id; }
     if (!m_context.workflow.StartOperation(id, entry.policy, entry.exitTools, m_name)) {
+        const auto busy=m_context.workflow.GetBusyOperation();
+        const auto record=busy?m_context.records.GetRecord(busy):QJsonObject{};
+        std::cout<<"ACTION_REJECT module="<<m_name.toStdString()<<" action="<<name.toStdString()
+                 <<" busy="<<QString::number(busy).toStdString()
+                 <<" busyModule="<<record["module"].toString().toStdString()
+                 <<" busyAction="<<record["action"].toString().toStdString()
+                 <<" closing="<<(m_context.workflow.GetIsClosing()?1:0)<<std::endl;
         SetComplete(id, "Rejected", {{"message", "正在关闭、计算占用或交互尚未收口"}});
         return id;
     }
@@ -1103,9 +1428,87 @@ std::uint64_t ModulePanel::SendAction(const QString& name, const QJsonObject& pa
     RefreshWorkflow();
     return id;
 }
-void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result)
+bool ModulePanel::ExportParameters(const QString& action, const QString& path, const QString& format)
 {
+    const auto form = m_forms.find(action);
+    if (form == m_forms.end() || !form->second) return false;
+    const auto value = form->second->GetValue().toObject();
+    if (format != "csv") {
+        ExportJson(path, value);
+        return true;
+    }
+    QVector<Csv::Row> rows;
+    for (auto it = value.begin(); it != value.end(); ++it)
+        Csv::AppendRows("参数", it.key(), it.value(), rows);
+    QString text = Csv::Line({"参数", "值", "类型"});
+    for (const auto& row : rows) text += Csv::Line({row.field, row.value, row.type});
+    // UTF-8 BOM 便于 Excel 识别中文；正文 CRLF。
+    const auto bytes = QByteArray("\xEF\xBB\xBF") + text.toUtf8();
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        throw std::runtime_error("参数 CSV 保存失败");
+    std::cout << "PARAMEXPORT action=" << action.toStdString() << " format=csv rows="
+              << rows.size() << " path=" << path.toStdString() << '\n';
+    return true;
+}
+QString ModulePanel::GetExecutionFailureText(const QString& moduleName, const QString& status,
+    const QJsonObject& result)
+{
+    Q_UNUSED(status)
+    const auto detail = result.value("message").toString();
+    // 表面峰估失败（ThresholdUnreliable=6）与英文峰估原文要变成可操作的中文引导，
+    // 不能吞成笼统兜底句；其它模块只给对应业务的简明中文。
+    const bool peakEstimateFailure = (moduleName == "Surface" && result.value("failureReason").toInt(-1) == 6)
+        || detail.contains("could not identify two reliable peaks",Qt::CaseInsensitive)
+        || detail.contains("Material ISO threshold must lie strictly",Qt::CaseInsensitive)
+        || detail.contains("无法识别可靠双峰");
+    if(peakEstimateFailure) {
+        return moduleName=="Surface"
+            ? QStringLiteral("表面材料灰度区间估计未能识别可靠的背景/材料双峰；请在“灰度模式”把阈值来源切换为“手动设置”，填写初始 ISO 或背景/材料灰度后重试。")
+            : QStringLiteral("灰度直方图未能识别可靠的背景/材料双峰；请手动填写背景/材料灰度或检出阈值后重试。");
+    }
+    bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
+    const bool technical=detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive)
+        || detail.contains("revision",Qt::CaseInsensitive);
+    if(moduleName=="Surface") {
+        // 表面页的失败必须落到可执行的下一步，不能显示通用“操作未完成”。
+        if(hasCjk && !technical && !detail.trimmed().isEmpty())
+            return QStringLiteral("表面测定未完成：") + detail;
+        return QStringLiteral("表面测定未完成；请检查当前输入与参数后重试；若使用自动阈值，可在“灰度模式”切换为“手动设置”并填写初始 ISO 或背景/材料灰度。");
+    }
+    if(!hasCjk || technical)
+        return QStringLiteral("操作未完成，请检查输入与前置条件。");
+    return detail;
+}
+void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObject result){
+    if (m_name == "View") {
+        auto& workflow = m_context.workflow;
+        const auto pending = workflow.pendingOpacityIntents.extract(id);
+        auto& intent = workflow.primaryOpacityIntent;
+        if (status == "Succeeded" && id > intent.operation) {
+            if (!pending.empty()) intent = pending.mapped();
+            else {
+                // SendRequest 可以在返回接纳前同步完成，此时尚无在途记录。
+                const auto record = m_context.records.GetRecord(id);
+                const auto session = GetSession();
+                if (session && !record["isTerminal"].toBool() && SetsPrimaryOpacity(record)) {
+                    if (const auto view = session->GetRenderViewState({"primary-3d"}))
+                        intent = {id, view->dataRevision};
+                }
+            }
+        }
+    }
     m_pending.erase(id);
+    if (m_algorithmId == id) {
+        m_algorithmId = 0;
+        if (onAlgorithmActivityChanged) onAlgorithmActivityChanged();
+    } else if (getRunningRoiAction && onAlgorithmActivityChanged) {
+        const auto action = m_context.records.GetRecord(id)["action"].toString();
+        // 取种预览没有独立动作记录，用户取消时仍在本轮关闭浮窗。
+        if (action == "Cancel" || action == "CancelOperation") onAlgorithmActivityChanged();
+    }
+    // 最后一个在途请求结束：只发一次通知，由接收方经既有队列合并后再观察/回读。
+    if (m_pending.empty() && onPendingDrained) onPendingDrained();
     const auto session = GetSession();
     m_context.records.SetComplete(id, status, result,
         GetDescriptor(session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{}));
@@ -1123,12 +1526,22 @@ void ModulePanel::SetComplete(std::uint64_t id, const QString& status, QJsonObje
         }
     }
     if(QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status)) {
-        m_executionMessage->setText("上次操作 · "+result["message"].toString("操作未完成，请检查输入与前置条件。")); m_executionMessage->show();
-    } else if(status!="Observed" && status!="ParametersCopied") { m_executionMessage->clear(); m_executionMessage->hide(); }
+        // 后端原文只进日志与诊断面板；界面只保留中文可读说明。
+        const auto detail = GetExecutionFailureText(m_name, status, result);
+        m_executionMessage->setText("上次操作 · "+detail); m_executionMessage->show();
+        // 底栏高度按可见行重算；否则 maximumHeight 仍锁在无消息高度，提示被裁剪。
+        SetCommandHeight();
+    } else if(status!="Observed" && status!="ParametersCopied") {
+        const bool wasVisible = m_executionMessage->isVisible();
+        m_executionMessage->clear(); m_executionMessage->hide();
+        // 成功/普通观察后收起提示，同时把底栏高度还给内容区。
+        if (wasVisible) SetCommandHeight();
+    }
     SetState(m_context.records.GetRecord(id));
     const auto found=m_completions.find(id);
     if(found!=m_completions.end()) {
         auto complete=std::move(found->second); m_completions.erase(found);
+        // The receiver owns delivery; consumers with replaceable requests validate their epoch hereafter.
         QMetaObject::invokeMethod(this,[complete=std::move(complete),status,result]{complete(status,result);},Qt::QueuedConnection);
     }
 }
@@ -1136,16 +1549,34 @@ void ModulePanel::SetAdmission(std::uint64_t id, bool accepted, QJsonObject raw)
 {
     raw["isAccepted"] = accepted;
     m_context.records.SetAdmission(id, raw);
-    if (!accepted && !m_context.records.GetRecord(id)["isTerminal"].toBool()) SetComplete(id, "Rejected", raw);
+    const auto record = m_context.records.GetRecord(id);
+    if (!accepted && !record["isTerminal"].toBool()) SetComplete(id, "Rejected", raw);
+    if (accepted && !record["isTerminal"].toBool() && SetsPrimaryOpacity(record)) {
+        if (const auto session = GetSession()) {
+            if (const auto view = session->GetRenderViewState({"primary-3d"}))
+                m_context.workflow.pendingOpacityIntents.insert_or_assign(id, TestWorkflow::OpacityIntent{id, view->dataRevision});
+        }
+    }
+    if (accepted && m_pending.count(id) && FindAlgorithm(m_name, record["action"].toString())) {
+        m_algorithmId = id;
+        // 在派发栈返回后再呈现，同步终态会先清除该 id。
+        QMetaObject::invokeMethod(this, [this] {
+            if (onAlgorithmActivityChanged) onAlgorithmActivityChanged();
+        }, Qt::QueuedConnection);
+    }
     RefreshWorkflow();
 }
 void ModulePanel::SetState(const QJsonObject& value)
 {
+    ++m_observeRevision;
     if (value.contains("operationId") && value["isTerminal"].toBool()) {
         const auto result = value["result"].toObject();
         if (result.contains("mask") || result.contains("samples") || result.contains("residuals")) m_lastResult = result;
     }
-    if (!value.contains("operationId") && !value.contains("inputError")) m_observed = value;
+    if (!value.contains("operationId") && !value.contains("inputError")) {
+        m_observed = value;
+        if (onStateChanged) onStateChanged(m_observed);
+    }
     if (value.contains("inputError")) {
         const auto message=GetDisplayName() + " ｜ 参数错误：" + value["inputError"].toString();
         if(onMessage)onMessage(message);SetFeedback(message,"error");
@@ -1178,7 +1609,7 @@ QStringList ModulePanel::GetActions() const
     for (const auto& entry : m_entries) result.append(entry.first);
     return result;
 }
-void ModulePanel::SendHost(std::uint64_t id, HostRequest&& request)
+void ModulePanel::SendHost(std::uint64_t id, HostRequest&& request, const QString& admissionTarget)
 {
     const auto session = GetSession();
     if (!session) { SetComplete(id, "Rejected", {{"message", "会话已停止"}}); return; }
@@ -1187,8 +1618,9 @@ void ModulePanel::SendHost(std::uint64_t id, HostRequest&& request)
         if (owner) owner->SetComplete(id, result.isSucceeded ? "Succeeded" : "Failed",
             {{"errorCode", static_cast<int>(result.errorCode)}, {"message", QString::fromStdString(result.message)}});
     });
-    SetAdmission(id, admission.status == HostAdmissionStatus::Accepted,
-        {{"errorCode", static_cast<int>(admission.errorCode)}, {"message", QString::fromStdString(admission.message)}});
+    QJsonObject raw{{"errorCode", static_cast<int>(admission.errorCode)}, {"message", QString::fromStdString(admission.message)}};
+    if (!admissionTarget.isEmpty()) raw["target"] = admissionTarget;
+    SetAdmission(id, admission.status == HostAdmissionStatus::Accepted, raw);
 }
 void ModulePanel::SetInput(std::uint64_t id, const DataRevisionRef& revision)
 {

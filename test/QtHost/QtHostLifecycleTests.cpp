@@ -1,5 +1,7 @@
 // 测试用途：验证宿主会话、视图与观察者的创建、挂载、停止和资源释放。
 #include "../TestTimer.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 
 #include "App/AppState.h"
@@ -14,9 +16,11 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkWeakPointer.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -154,6 +158,21 @@ HostSessionConfig GetSessionConfig()
     HostSessionConfig config;
     config.renderViews.push_back(std::move(view));
     return config;
+}
+
+// 提供 sendOwnerTask 的会话走异步关闭契约：首次 Stop 只提交取消并返回
+// StopPending，需由 owner 侧按节奏泵送。测试用有界循环模拟宿主节奏，
+// 只把“泵送到真正 Stopped”作为成功，不降低任何既有断言。
+bool PumpPendingStopsUntil(const std::size_t expectedCount)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (HostInternal::HostSessionAccess::GetPendingSessionStopCount() > expectedCount
+        && std::chrono::steady_clock::now() < deadline) {
+        (void)HostInternal::HostSessionAccess::DrainPendingStops();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return HostInternal::HostSessionAccess::GetPendingSessionStopCount() == expectedCount;
 }
 
 HostCoreServices GetCoreServices()
@@ -431,7 +450,7 @@ int GetLifecycleFailCount()
         isWorkerStopAccepted = stopSession.Stop();
     });
     stopWorker.join();
-    const auto workerStopState = stopSession.GetStopState();
+    const auto workerStopState = HostInternal::GetSessionStopState(stopSession);
     HostViewTarget stoppedTarget;
     stoppedTarget.viewId = "lifecycle";
     const auto requestedStopScene =
@@ -442,12 +461,12 @@ int GetLifecycleFailCount()
     failureCount += GetCaseResult(
         isStopBuilt
             && !isWorkerStopAccepted
-            && workerStopState == HostStopState::StopRequested
+            && workerStopState == HostInternal::StopState::StopRequested
             && !requestedStopScene
             && requestedStopScenes.empty()
             && isOwnerStopAccepted
             && stopSession.GetIsStopped()
-            && stopSession.GetStopState() == HostStopState::Stopped
+            && HostInternal::GetSessionStopState(stopSession) == HostInternal::StopState::Stopped
             && stopSession.GetRenderViewEndpoints().empty()
             && !stopSession.GetRenderViewEndpoint("lifecycle")
             && !stopSession.GetPrimaryEndpoint()
@@ -459,7 +478,7 @@ int GetLifecycleFailCount()
             && stoppedRead.error == ImageReadError::NoImage
             && stoppedRead.requiredBytes == 0
             && !stoppedRead.state
-            && stopSession.GetStopState() == HostStopState::Stopped
+            && HostInternal::GetSessionStopState(stopSession) == HostInternal::StopState::Stopped
             && stopSession.Stop(),
         "Session Stop is retryable, idempotent, and getters do not rebuild it") ? 0 : 1;
 
@@ -492,15 +511,17 @@ int GetLifecycleFailCount()
         ownerTasks.clear();
         ownerTask();
     }
+    // 异步关闭契约下 owner 任务的首次 Stop 可能仍是 StopPending；按宿主节奏泵送。
+    const bool isDeferredReleased = PumpPendingStopsUntil(0);
     failureCount += GetCaseResult(
         isDeferredBuilt
             && isDeferredQueued
             && !deferredInteractor
-            && VtkAppHostSession::GetPendingStopCount() == 0,
+            && isDeferredReleased,
         "Wrong-thread destruction delegates final Stop to the Qt owner executor") ? 0 : 1;
 
     const auto staleInitialCount =
-        VtkAppHostSession::GetPendingStopCount();
+        HostInternal::HostSessionAccess::GetPendingSessionStopCount();
     std::vector<std::function<void()>> staleTasks;
     auto staleConfig = GetSessionConfig();
     staleConfig.sendOwnerTask = [&staleTasks](
@@ -521,10 +542,10 @@ int GetLifecycleFailCount()
         });
     staleWorker.join();
     const bool isStaleQueued = staleTasks.size() == 1
-        && VtkAppHostSession::GetPendingStopCount()
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
             == staleInitialCount + 1;
     const bool isStalePumped =
-        VtkAppHostSession::SendPendingStops();
+        PumpPendingStopsUntil(staleInitialCount);
     auto liveSession = std::make_unique<VtkAppHostSession>(
         GetSessionConfig());
     const bool isLiveBuilt = liveSession->BuildSession();
@@ -548,19 +569,25 @@ int GetLifecycleFailCount()
             && isLiveRetained
             && isLiveStopped
             && !liveInteractor
-            && VtkAppHostSession::GetPendingStopCount()
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == staleInitialCount,
         "A delayed Stop callback is token-idempotent and cannot stop a newer Session") ? 0 : 1;
 
     const auto getReaperValid = [](
         const std::optional<bool> isDispatcherThrowing) {
         const auto initialCount =
-            VtkAppHostSession::GetPendingStopCount();
-        int diagnosticCount = 0;
+            HostInternal::HostSessionAccess::GetPendingSessionStopCount();
         auto config = GetSessionConfig();
-        config.sendDiagnostic = [&diagnosticCount](const std::string&) {
-            ++diagnosticCount;
-        };
+        // B4 removed the public diagnostic hook; the host still writes the same
+        // message to stderr. RAII keeps the global stream restored on throw.
+        struct StderrCapture final {
+            std::ostringstream stream;
+            std::streambuf* previous = std::cerr.rdbuf(stream.rdbuf());
+            StderrCapture() = default;
+            ~StderrCapture() { std::cerr.rdbuf(previous); }
+            StderrCapture(const StderrCapture&) = delete;
+            StderrCapture& operator=(const StderrCapture&) = delete;
+        } capture;
         if (isDispatcherThrowing) {
             config.sendOwnerTask = [isDispatcherThrowing](
                 std::function<void()>) {
@@ -581,16 +608,18 @@ int GetLifecycleFailCount()
                 session.reset();
             });
         worker.join();
+        const bool hasDiagnostic =
+            capture.stream.str().find("StopPending") != std::string::npos;
         const bool isRetained = interactor
-            && VtkAppHostSession::GetPendingStopCount()
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == initialCount + 1;
         const bool isReleased =
-            VtkAppHostSession::SendPendingStops();
+            PumpPendingStopsUntil(initialCount);
         return isRetained
             && isReleased
             && !interactor
-            && diagnosticCount > 0
-            && VtkAppHostSession::GetPendingStopCount()
+            && hasDiagnostic
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == initialCount;
     };
     failureCount += GetCaseResult(
@@ -604,7 +633,7 @@ int GetLifecycleFailCount()
         "Throwing owner dispatch remains recoverable by the owner reaper") ? 0 : 1;
 
     const auto pendingBaseCount =
-        VtkAppHostSession::GetPendingStopCount();
+        HostInternal::HostSessionAccess::GetPendingSessionStopCount();
     std::vector<std::function<void()>> retryTasks;
     auto retryConfig = GetSessionConfig();
     retryConfig.sendOwnerTask = [&retryTasks](
@@ -630,19 +659,33 @@ int GetLifecycleFailCount()
     retryWorker.join();
     const bool isRetryQueued = retryTasks.size() == 1
         && retryInteractor
-        && VtkAppHostSession::GetPendingStopCount()
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
             == pendingBaseCount + 1;
     if (!retryTasks.empty()) {
         auto ownerTask = std::move(retryTasks.front());
         retryTasks.clear();
         ownerTask();
     }
+    // 异步 Stop 在 owner 派发模式下 0 ms 返回；render lane 未收口时会先停在
+    // render tasks 而不进入 Feature 退休。保持 isDetachFailing，按 owner 节奏
+    // 泵到第一次真实 detach 尝试，再验证 StopPending 被保留。
+    const auto detachDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (retryInteractor
+        && reaperFeature->detachTryCount == 0
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
+            == pendingBaseCount + 1
+        && std::chrono::steady_clock::now() < detachDeadline) {
+        (void)HostInternal::HostSessionAccess::DrainPendingStops();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const bool isFirstStopRetained = retryInteractor
-        && VtkAppHostSession::GetPendingStopCount()
+        && reaperFeature->detachTryCount >= 1
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
             == pendingBaseCount + 1;
     reaperFeature->isDetachFailing = false;
     const bool isRetryReleased =
-        VtkAppHostSession::SendPendingStops();
+        PumpPendingStopsUntil(pendingBaseCount);
     failureCount += GetCaseResult(
         isRetryBuilt
             && isRetryQueued
@@ -651,7 +694,7 @@ int GetLifecycleFailCount()
             && !retryInteractor
             && reaperFeature->detachTryCount >= 2
             && reaperFeature->detachCount == 1
-            && VtkAppHostSession::GetPendingStopCount()
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == pendingBaseCount,
         "Deferred Stop failure remains owned and succeeds through owner retry") ? 0 : 1;
 
@@ -688,7 +731,7 @@ int GetLifecycleFailCount()
         "Scene getters reject an unbuilt Session") ? 0 : 1;
     const bool isLifecycleBuilt = session->BuildSession();
     const bool isLifecycleStarted =
-        isLifecycleBuilt && session->Start();
+        isLifecycleBuilt && HostInternal::ActivateSession(*session);
     failureCount += GetCaseResult(
         isLifecycleBuilt && isLifecycleStarted,
         "Lifecycle fixture builds a Session") ? 0 : 1;
@@ -831,7 +874,7 @@ int GetLifecycleFailCount()
             && !session->AttachFeature(emptyId),
         "Feature registry rejects duplicate object, duplicate ID and empty ID") ? 0 : 1;
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "lifecycle", false,
@@ -852,7 +895,7 @@ int GetLifecycleFailCount()
     failureCount += GetCaseResult(
         isQueued && !isComplete,
         "Feature completion is queued without running on the worker thread") ? 0 : 1;
-    if (session->AttachTimer(timer)
+    if (HostInternal::SetSessionTimer(*session, timer)
         && endpoint
         && endpoint->interactor) {
         (void)SendTimer(endpoint->interactor, 1);

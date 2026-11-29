@@ -1,7 +1,8 @@
 #pragma once
 
-#include "OrthogonalCropTypes.h"
-#include "Algorithms/CropGeometry.h"
+#include "Internal/CropPipelineTypes.h"
+#include "Data/DataPayloads.h"
+#include "Data/Internal/VtkPreparedDataView.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,14 +14,6 @@
 #include <vtkImageData.h>
 #include <vtkPolyData.h>
 #include <vtkSmartPointer.h>
-
-// Canonical double predicates are authoritative; rgbaValues is their derived GPU encoding.
-struct CropPredicateTable final {
-    std::uint32_t schemaVersion = 1;
-    std::vector<CropGeometry> geometry;
-    std::vector<float> rgbaValues;
-    std::size_t operationCount = 0;
-};
 
 struct CropTableResult final {
     bool isSucceeded = false;
@@ -48,7 +41,7 @@ struct CropMaterializationCandidate final {
     std::string message;
     std::shared_ptr<const IDataPayload> outputPayload;
     std::shared_ptr<const RoiGeometryPayload> recipePayload;
-    std::shared_ptr<const VtkPreparedDataView> preparedView;
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> preparedView;
     vtkSmartPointer<vtkImageData> imageData;
     vtkSmartPointer<vtkImageData> maskImage;
     vtkSmartPointer<vtkPolyData> polyData;
@@ -87,7 +80,7 @@ public:
         const CropInputSnapshot& right);
 
     static CropMaterializationCandidate GetRoiResult(
-        const CropInputSnapshot& input, RoiReadSnapshot roi,
+        const CropInputSnapshot& input, const CropBuildParams& params, RoiReadSnapshot roi,
         const std::function<bool()>& getStopRequested);
 
     static CropMaterializationCandidate GetResult(

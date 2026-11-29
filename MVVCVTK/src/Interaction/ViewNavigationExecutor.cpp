@@ -13,7 +13,7 @@
 namespace {
 bool Finite(const std::array<double,3>& p) { return std::all_of(p.begin(),p.end(),[](double x){return std::isfinite(x);}); }
 InteractionResult Result(NavigationStatus s) {
-    return {true,true,s==NavigationStatus::Applied,s==NavigationStatus::Applied?InteractionFailureReason::None:InteractionFailureReason::StateRejected};
+    return {true,true,s==NavigationStatus::Applied};
 }
 bool IsWheel(InteractionEventKind k) { return k==InteractionEventKind::WheelForward||k==InteractionEventKind::WheelBackward; }
 }
@@ -35,6 +35,7 @@ public:
     std::array<double,2> lastPosition{};
     std::optional<std::array<double,2>> pointerPosition;
     bool isWheelGesture=false;
+    bool isInteracting=false;
     InteractionSource source{"ViewNavigation",{}};
     explicit Impl(InteractionPorts p,vtkRenderer* r,std::function<bool()> valid,std::function<bool()> captured):ports(std::move(p)),renderer(r) {
         source.channelId=std::to_string(reinterpret_cast<std::uintptr_t>(this));
@@ -181,7 +182,10 @@ public:
     }
     NavigationStatus Cleanup() {
         if(action==NavigationAction::Count)return NavigationStatus::Applied;
-        if(!ports.state->SetInteracting(source,false))return NavigationStatus::Failed;
+        if (isInteracting) {
+            if (!ports.state->SetInteracting(source, false)) return NavigationStatus::Failed;
+            isInteracting = false;
+        }
         action=NavigationAction::Count;release=InteractionEventKind::None;isWheelGesture=false;return NavigationStatus::Applied;
     }
     NavigationContext Context() {
@@ -243,6 +247,20 @@ InteractionResult ViewNavigationExecutor::Send(const InteractionEvent& e,const N
     if(!p.Valid()||e.area!=InputArea::View)return {};
     p.currentMode=e.vizMode;
     const bool wheel=IsWheel(e.eventKind);
+    // 连续滚轮手势在 End 或同视图非滚轮输入时收口。
+    // 离散滚轮没有配对的 End，不能依赖指针再次进入该视图。
+    if(GetIsActive()&&p.isWheelGesture&&!wheel) {
+        (void)p.Cleanup();
+        p.isWheelGesture=false;
+        if(e.eventKind==InteractionEventKind::PrimaryPress
+            ||e.eventKind==InteractionEventKind::SecondaryPress
+            ||e.eventKind==InteractionEventKind::MiddlePress) {
+            // 结束滚动后继续按新的按下事件启动对应手势。
+        }
+        else {
+            return {};
+        }
+    }
     const bool active=GetIsActive();
     if(active&&!wheel&&e.eventKind!=InteractionEventKind::PointerMove)return {true,true};
     if(!active) {
@@ -257,7 +275,14 @@ InteractionResult ViewNavigationExecutor::Send(const InteractionEvent& e,const N
         p.options=p.navigation->GetOptions();{const auto wl=p.ports.slice->GetWindowLevel();p.initialWindowLevel={wl.windowWidth,wl.windowCenter};}p.precisionBinding=bindings.GetInputBinding(NavigationAction::Precision);p.acceleratedBinding=bindings.GetInputBinding(NavigationAction::Accelerated);p.isWheelGesture=wheel&&e.phase!=InputPhase::Discrete;
         p.release=wheel?InteractionEventKind::None:e.eventKind==InteractionEventKind::MiddlePress?InteractionEventKind::MiddleRelease
             :e.eventKind==InteractionEventKind::SecondaryPress?InteractionEventKind::SecondaryRelease:InteractionEventKind::PrimaryRelease;
-        if(!p.ports.state->SetInteracting(p.source,true)){p.action=NavigationAction::Count;return Result(NavigationStatus::Failed);}
+        // 单次滚轮直接应用导航，避免为四视图反复切换交互画质。
+        if (!wheel || p.isWheelGesture) {
+            if (!p.ports.state->SetInteracting(p.source, true)) {
+                p.action = NavigationAction::Count;
+                return Result(NavigationStatus::Failed);
+            }
+            p.isInteracting = true;
+        }
     }
     const auto position=e.displayPosition.value_or(std::array<double,2>{static_cast<double>(e.x),static_cast<double>(e.y)});
     if(!std::isfinite(e.displayScale)||e.displayScale<=0){(void)p.Cleanup();return Result(NavigationStatus::Invalid);}
@@ -296,13 +321,18 @@ public:
     InteractionCaptureKey GetKey() const noexcept override{return m_executor->GetCaptureKey();}
     InteractionEventKind GetReleaseKind() const noexcept override{return m_executor->GetReleaseKind();}
     bool GetIsActive() const noexcept override{return m_executor->GetIsActive();}
-    InteractionResult Send(const InteractionEvent& e) override{return m_executor->Send(e,m_bindings);}
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& e) override{return m_executor->Send(e,m_bindings);}
 private:std::shared_ptr<ViewNavigationExecutor> m_executor;const NavigationBindings& m_bindings;
 };
 }
 ViewNavigationHandler::ViewNavigationHandler(std::shared_ptr<ViewNavigationExecutor> e,const NavigationBindings& b):m_executor(std::move(e)),m_bindings(b){}
-InteractionResult ViewNavigationHandler::Send(const InteractionEvent& e){return m_executor->Send(e,m_bindings);}
-InteractionDispatch ViewNavigationHandler::Route(const InteractionEvent& e){
-    const auto result=Send(e);
+InteractionInternal::RouterInteractionResult ViewNavigationHandler::Send(
+    const InteractionInternal::RouterEvent& route)
+{
+    return m_executor->Send(route.event,m_bindings);
+}
+InteractionDispatch ViewNavigationHandler::Route(
+    const InteractionInternal::RouterEvent& route){
+    const auto result=Send(route);
     return {result,result.isHandled&&m_executor->GetIsActive()?std::make_unique<ViewNavigationCapture>(m_executor,m_bindings):nullptr,!result.isSucceeded&&m_executor->GetIsActive()};
 }

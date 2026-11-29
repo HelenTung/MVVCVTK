@@ -2,7 +2,6 @@
 #include "Interaction/NavigationTypes.h"
 #include <memory>
 
-class NavigationAccess;
 // owner thread 控制句柄；弱关联实际视图，不持有整个 Session。
 class ViewNavigation {
 public:
@@ -10,6 +9,8 @@ public:
     virtual ~ViewNavigation();
     ViewNavigation(const ViewNavigation&)=delete;
     ViewNavigation& operator=(const ViewNavigation&)=delete;
+    ViewNavigation(ViewNavigation&&) noexcept;
+    ViewNavigation& operator=(ViewNavigation&&) noexcept;
     NavigationStatus SetOptions(const NavigationOptions& options);
     NavigationOptions GetOptions() const;
     std::optional<NavigationState> GetState() const;
@@ -27,7 +28,6 @@ public:
     virtual SliceScrollRequest BuildSliceScroll(const NavigationInput&,const NavigationContext&) const;
     virtual WindowLevelRequest BuildWindowLevel(const NavigationInput&,const NavigationContext&) const;
 private:
-    friend class NavigationAccess;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

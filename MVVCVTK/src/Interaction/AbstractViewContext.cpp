@@ -9,11 +9,14 @@
 #endif
 
 #include "Interaction/AbstractViewContext.h"
+#include "../Render/Internal/IsoSurfaceShareWindowHook.h"
 
 #include <vtkCamera.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkOpenGLRenderWindow.h>
+#include "../Render/Internal/VtkErrorEvent.h"
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #if defined(_WIN32)
@@ -46,7 +49,18 @@ AbstractViewContext::AbstractViewContext()
 AbstractViewContext::~AbstractViewContext()
 {
     if (GetIsOwnerThread() && m_renderWindow && m_renderer) {
+        // 视图上下文销毁即窗口级失效，但只在能证明原生上下文 current 时
+        // 释放 GL，否则只退役。先摘除 renderer：其 mapper 在释放链上归还
+        // 共享引用，之后再做唯一一次失效扫描，刚归零的同代条目此时才有
+        // 机会按真实上下文释放；避免在归还之前就不可逆退役。
+        auto* context = vtkOpenGLRenderWindow::SafeDownCast(
+            m_renderWindow.GetPointer());
         m_renderWindow->RemoveRenderer(m_renderer);
+        if (context) {
+            mvvcvtk_share_detail::InvalidateWindowForContext(
+                context,
+                mvvcvtk_share_detail::IsWindowContextCurrent(context));
+        }
     }
 }
 
@@ -58,6 +72,11 @@ bool AbstractViewContext::SetRenderWindow(
         return true;
     }
     if (m_renderWindow && m_renderer) {
+        // 单个 renderer 换绑只解除本 context 与旧窗口的绑定，不得把整窗
+        // 共享索引缓存当作旧窗销毁：同一外部窗口上其他 renderer 的条目
+        // 仍须可用。仍在旧窗绘制的 mapper 由各自 RenderPiece 的窗口/
+        // 代际校验归还并强制重建；窗口真正销毁由缓存自己的 DeleteEvent
+        // 节点回收。
         m_renderWindow->RemoveRenderer(m_renderer);
     }
     m_renderWindow = std::move(renderWindow);
@@ -74,7 +93,12 @@ bool AbstractViewContext::SendRender()
     // Generic 窗口由宿主建立上下文；原生窗口首次 Render 可以自行初始化。
     auto window = m_renderWindow;
     auto* genericWindow = vtkGenericOpenGLRenderWindow::SafeDownCast(window);
+    if (!m_renderer || m_renderer->GetRenderWindow() != window.GetPointer()) return false;
     if (genericWindow && !genericWindow->GetReadyForRendering()) return false;
+    if (genericWindow || !window->GetNeverRendered()) {
+        const auto* size = m_renderer->GetSize();
+        if (size[0] <= 0 || size[1] <= 0) return false;
+    }
 
     struct RenderWatch final {
         vtkSmartPointer<vtkRenderWindow> window;
@@ -96,10 +120,15 @@ bool AbstractViewContext::SendRender()
     watch.callback = vtkSmartPointer<vtkCallbackCommand>::New();
     watch.callback->SetClientData(&watch);
     watch.callback->SetCallback([](vtkObject*, unsigned long eventId,
-        void* clientData, void*) {
+        void* clientData, void* message) {
         auto& state = *static_cast<RenderWatch*>(clientData);
         if (eventId == vtkCommand::EndEvent) state.hasEnded = true;
-        if (eventId == vtkCommand::ErrorEvent) state.hasError = true;
+        if (eventId == vtkCommand::ErrorEvent) {
+            state.hasError = true;
+            // VTK delivers macro diagnostics only to ErrorEvent observers
+            // when installed. Keep the original text visible to the host.
+            RenderInternal::ForwardVtkErrorEvent(message);
+        }
     });
     watch.endTag = window->AddObserver(vtkCommand::EndEvent, watch.callback);
     watch.errorTag = window->AddObserver(vtkCommand::ErrorEvent, watch.callback);
@@ -172,6 +201,15 @@ vtkRenderer* AbstractViewContext::GetRenderer() const
 vtkRenderWindow* AbstractViewContext::GetRenderWindow() const
 {
     return GetIsOwnerThread() ? m_renderWindow.GetPointer() : nullptr;
+}
+
+bool AbstractViewContext::SetRenderAntialiasing(const bool isEnabled)
+{
+    if (!GetIsOwnerThread() || !m_renderer) return false;
+    // FXAA 是渲染器级后处理，只供 3D 视图使用；切片灰度不做模糊。
+    if (isEnabled) m_renderer->UseFXAAOn();
+    else m_renderer->UseFXAAOff();
+    return true;
 }
 
 bool AbstractViewContext::SetWindowSize(

@@ -2,6 +2,7 @@
 #include "Host/Types/HostRequestTypes.h"
 #include "Data/ImageReadTypes.h"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -93,5 +94,29 @@ int main()
     descriptor.origin[0] -= 1;
     descriptor.valueType = ImageValueType::UInt32;
     check(!GetFeatureInputValid(request, descriptor), "Same byte width does not substitute for the scalar type");
+
+    // TIFF 序列入口：只声明源类型，尺寸仍由调用方扫描后显式提供。
+    auto tiffArguments = valid;
+    for (auto& argument : tiffArguments)
+        if (argument.rfind("--input-format=", 0) == 0) argument = "--input-format=tiff-series";
+    const auto tiffRequest = GetFeatureLoadRequest(Parse(tiffArguments), true);
+    check(tiffRequest.metadata.source.kind == ImageSourceKind::TiffSeries
+        && tiffRequest.metadata.source.uri == tiffRequest.filePath
+        && tiffRequest.geometry.dimensions == std::array<int, 3>{3, 2, 2},
+        "TIFF series format keeps explicit geometry and source kind");
+
+    // 自然排序必须与 DataManager 的 TIFF 序列规则一致：数值段忽略前导零、先比长度。
+    std::vector<std::string> names{
+        "C:/scan/slice100.tif", "C:/scan/slice10.tif", "C:/scan/slice1.tif",
+        "C:/scan/slice20.tif", "C:/scan/slice2.tif"};
+    std::sort(names.begin(), names.end(), GetTiffSeriesPathLess);
+    check(names == std::vector<std::string>{
+            "C:/scan/slice1.tif", "C:/scan/slice2.tif", "C:/scan/slice10.tif",
+            "C:/scan/slice20.tif", "C:/scan/slice100.tif"},
+        "TIFF series natural sort orders numeric runs like DataManager");
+    check(GetTiffSeriesPathLess("C:/scan/slice01.tif", "C:/scan/slice1a.tif")
+            && GetTiffSeriesPathLess("C:/scan/scan", "C:/scan/scan1")
+            && !GetTiffSeriesPathLess("C:/scan/slice2.tif", "C:/scan/slice2.tif"),
+        "TIFF series natural sort handles leading zeros, prefixes and equality");
     return failures == 0 ? 0 : 1;
 }

@@ -1,6 +1,5 @@
 #include "App/Services/FeatureViewService.h"
 #include "Host/Internal/HostFrameRuntime.h"
-#include "Host/Internal/HostRulerCodec.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Data/DataPayloads.h"
 #include <vtkMatrix3x3.h>
@@ -32,7 +31,7 @@ void HostFrameRuntime::SetDriveMode(const HostDriveMode mode) noexcept
 }
 
 HostFrameRuntime::HostFrameRuntime(std::vector<HostRenderViewRuntime>& views,
-    const std::shared_ptr<FeatureViewLease>& lease,
+    const std::shared_ptr<HostInternal::FeatureViewLease>& lease,
     std::function<std::vector<std::string>(const HostRenderViewRuntime&)> onFeatureIds)
     : m_views(views), m_lease(lease), m_onFeatureIds(std::move(onFeatureIds))
 {
@@ -46,8 +45,12 @@ void HostFrameRuntime::BuildSceneStates()
 {
     Clear();
     m_sceneStates.reserve(m_views.size());
-    for (const auto& view : m_views)
-        m_sceneStates.push_back(view.BuildSceneViewState(m_onFeatureIds(view)));
+    for (const auto& view : m_views) {
+        m_sceneStates.push_back({
+            view.BuildSceneViewState(m_onFeatureIds(view)),
+            view.appliedEpoch,
+            view.renderedEpoch});
+    }
 }
 void HostFrameRuntime::Clear() noexcept
 {
@@ -62,12 +65,12 @@ void HostFrameRuntime::Clear() noexcept
     m_sessionGeneration = 0;
     m_committedEpoch = 0;
 }
-std::optional<HostSceneViewState> HostFrameRuntime::GetSceneState(const std::size_t index) const
+std::optional<HostInternal::FrameSceneState> HostFrameRuntime::GetSceneState(const std::size_t index) const
 {
     return index < m_sceneStates.size()
-        ? std::optional<HostSceneViewState>(m_sceneStates[index]) : std::nullopt;
+        ? std::optional<HostInternal::FrameSceneState>(m_sceneStates[index]) : std::nullopt;
 }
-std::vector<HostSceneViewState> HostFrameRuntime::GetSceneStates() const
+std::vector<HostInternal::FrameSceneState> HostFrameRuntime::GetSceneStates() const
 {
     return m_sceneStates;
 }
@@ -78,9 +81,10 @@ void HostFrameRuntime::SetViewUnavailable(const std::size_t index) noexcept
     view.isFrameRenderNeeded = false;
     view.pendingRenderEpoch = 0;
     view.renderedEpoch = view.appliedEpoch;
-    const auto setUnavailable = [&view](HostSceneViewState& state) {
+    const auto setUnavailable = [&view](HostInternal::FrameSceneState& frame) {
+        auto& state = frame.scene;
         state.isAvailable = false;
-        state.renderedEpoch = view.renderedEpoch;
+        frame.renderedEpoch = view.renderedEpoch;
         state.presentation.reset();
         state.camera.reset();
         state.activeFeatureIds.clear();
@@ -562,7 +566,7 @@ HostFrameStageStatus HostFrameRuntime::BuildFrameStage(
             return source;
         };
         for (std::size_t index = 0; index < m_views.size(); ++index) {
-            const auto* previousState = index < m_sceneStates.size() ? &m_sceneStates[index] : nullptr;
+            const auto* previousState = index < m_sceneStates.size() ? &m_sceneStates[index].scene : nullptr;
             bool isPending = false, hasFailed = false;
             auto state = m_views[index].BuildSceneViewState(std::move(activeFeatures[index]),
                 previousState, &isPending, &hasFailed);
@@ -617,7 +621,6 @@ HostFrameStageStatus HostFrameRuntime::BuildFrameStage(
                     return HostFrameStageStatus::Failed;
                 }
             }
-            state.sceneEpoch = nextEpoch;
             state.graphCommitId = stage.graph.commitId;
             if (stage.bindings) for (auto current = stage.bindings->lower_bound({ state.id, {} });
                 current != stage.bindings->end() && current->first.first == state.id; ++current) {
@@ -657,9 +660,9 @@ HostFrameStageStatus HostFrameRuntime::BuildFrameStage(
                     if (display.viewId == state.id) state.displays.push_back(display);
                 }
             }
-            state.renderedEpoch = (m_isHostDriven || stage.renderNeeded[index])
+            const auto renderedEpoch = (m_isHostDriven || stage.renderNeeded[index])
                 ? m_views[index].renderedEpoch : nextEpoch;
-            stage.sceneStates.push_back(std::move(state));
+            stage.sceneStates.push_back({std::move(state), nextEpoch, renderedEpoch});
         }
         bool hasPendingInputs = false;
         for (const auto& [group, input] : sceneInputs) {
@@ -679,8 +682,8 @@ HostFrameStageStatus HostFrameRuntime::BuildFrameStage(
         std::stable_sort(
             stage.renderOrder.begin(), stage.renderOrder.end(),
             [&stage](const std::size_t left, const std::size_t right) {
-                return GetRenderPriority(stage.sceneStates[left])
-                    < GetRenderPriority(stage.sceneStates[right]);
+                return GetRenderPriority(stage.sceneStates[left].scene)
+                    < GetRenderPriority(stage.sceneStates[right].scene);
             });
         m_frameStage = std::move(stage);
         return HostFrameStageStatus::Ready;
@@ -721,27 +724,6 @@ void HostFrameRuntime::SetFrameCommit(
     m_frameStage.reset();
 }
 
-void HostFrameRuntime::SetRulerState(const std::size_t index) noexcept
-{
-    if (index >= m_sceneStates.size() || index >= m_views.size()
-        || !m_sceneStates[index].presentation || !m_views[index].app.view) return;
-    auto& presentation = *m_sceneStates[index].presentation;
-    // 场景值在提交时冻结，但标尺只有真正 draw 后才有尺度；这里只补齐该绘制结果，
-    // 不重新采集场景图、不改变 presentationRevision，也不让查询产生副作用。
-    try {
-        auto ruler = HostRulerCodec::GetState(m_views[index].app.view->GetRulerState());
-        if (ruler.dataRevision == presentation.dataRevision
-            && ruler.bindingRevision == presentation.bindingRevision) {
-            presentation.rulerState = std::move(ruler);
-            return;
-        }
-    } catch (...) {}
-    presentation.rulerState = {};
-    presentation.rulerState.status = HostRulerStatus::Pending;
-    presentation.rulerState.dataRevision = presentation.dataRevision;
-    presentation.rulerState.bindingRevision = presentation.bindingRevision;
-}
-
 bool HostFrameRuntime::SendFrameRender(
     const std::uint64_t epoch)
 {
@@ -760,7 +742,6 @@ bool HostFrameRuntime::SendFrameRender(
         if (!view.SendRender(epoch)) continue;
         if (index < m_sceneStates.size()) {
             m_sceneStates[index].renderedEpoch = epoch;
-            SetRulerState(index);
         }
     }
 
@@ -781,11 +762,11 @@ HostFrameRuntime::GetRenderViewIds() const
     return ids;
 }
 
-HostRenderResult HostFrameRuntime::SendFrameRender(
-    const HostRenderRequest& request,
+HostInternal::RenderResult HostFrameRuntime::SendFrameRender(
+    const HostInternal::RenderRequest& request,
     const std::function<bool()>& getIsRunning)
 {
-    HostRenderResult result;
+    HostInternal::RenderResult result;
     if (!m_isHostDriven || !m_lease || !m_lease->GetIsActive()
         || !m_lease->GetIsOwnerThread() || m_frameStage
         || !std::isfinite(request.desiredUpdateRate)
@@ -799,7 +780,7 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 != indices.end()) return result;
         indices.push_back(*index);
     }
-    result.status = HostRenderStatus::Unchanged;
+    result.status = HostInternal::RenderStatus::Unchanged;
     result.views.reserve(indices.size());
     const auto epoch = m_committedEpoch;
     // 任一 View 存在尚未提交的更改时，不绘制混合状态。
@@ -809,22 +790,23 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
         });
     for (const auto index : indices) {
         auto& view = m_views[index];
-        HostViewRenderResult output;
+        HostInternal::ViewRenderResult output;
         output.viewId = view.config.id;
         output.sceneEpoch = epoch;
-        output.status = HostRenderStatus::Unchanged;
+        output.status = HostInternal::RenderStatus::Unchanged;
         auto* window = view.context ? view.context->GetRenderWindow() : nullptr;
         auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(window);
         if (getIsRunning && !getIsRunning()) {
-            output.status = HostRenderStatus::Stopped;
+            output.status = HostInternal::RenderStatus::Stopped;
         }
         else if (!view.isAvailable || !window) {
-            output.status = HostRenderStatus::Failed;
+            output.status = HostInternal::RenderStatus::Failed;
         }
         else if (hasUncommitted || (generic && !generic->GetReadyForRendering())) {
-            output.status = HostRenderStatus::Deferred;
+            output.status = HostInternal::RenderStatus::Deferred;
         }
         else if (view.pendingRenderEpoch != 0) {
+            std::uint64_t durationUs = 0;
             // 状态由 VTK observer 自身拥有；异常路径不留下指向调用栈的 clientData。
             auto observer = vtkSmartPointer<RenderObserver>::New();
             const auto tag = window->AddObserver(vtkCommand::EndEvent, observer);
@@ -837,35 +819,35 @@ HostRenderResult HostFrameRuntime::SendFrameRender(
                 }
                 const auto start = std::chrono::steady_clock::now();
                 const bool isSent = tag != 0 && view.context->SendRender();
-                output.durationUs = static_cast<std::uint64_t>(
+                durationUs = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - start).count());
+                output.durationUs = durationUs;
                 output.status = isSent && observer->isComplete
-                    ? HostRenderStatus::Rendered : HostRenderStatus::Deferred;
+                    ? HostInternal::RenderStatus::Rendered : HostInternal::RenderStatus::Deferred;
             }
-            catch (...) { output.status = HostRenderStatus::Failed; }
+            catch (...) { output.status = HostInternal::RenderStatus::Failed; }
             if (tag != 0) window->RemoveObserver(tag);
-            if (output.status == HostRenderStatus::Rendered) {
+            if (output.status == HostInternal::RenderStatus::Rendered) {
                 view.pendingRenderEpoch = 0;
                 view.renderedEpoch = epoch;
                 m_sceneStates[index].renderedEpoch = epoch;
-                SetRulerState(index);
                 if (view.interaction.update) view.interaction.update->SetRenderComplete(
-                    std::max<std::uint64_t>(1, output.durationUs));
+                    std::max<std::uint64_t>(1, durationUs));
             }
         }
-        if (output.status == HostRenderStatus::Stopped)
-            result.status = HostRenderStatus::Stopped;
-        else if (output.status == HostRenderStatus::Failed
-            && result.status != HostRenderStatus::Stopped)
-            result.status = HostRenderStatus::Failed;
-        else if (output.status == HostRenderStatus::Deferred
-            && result.status != HostRenderStatus::Failed
-            && result.status != HostRenderStatus::Stopped)
-            result.status = HostRenderStatus::Deferred;
-        else if (output.status == HostRenderStatus::Rendered
-            && result.status == HostRenderStatus::Unchanged)
-            result.status = HostRenderStatus::Rendered;
+        if (output.status == HostInternal::RenderStatus::Stopped)
+            result.status = HostInternal::RenderStatus::Stopped;
+        else if (output.status == HostInternal::RenderStatus::Failed
+            && result.status != HostInternal::RenderStatus::Stopped)
+            result.status = HostInternal::RenderStatus::Failed;
+        else if (output.status == HostInternal::RenderStatus::Deferred
+            && result.status != HostInternal::RenderStatus::Failed
+            && result.status != HostInternal::RenderStatus::Stopped)
+            result.status = HostInternal::RenderStatus::Deferred;
+        else if (output.status == HostInternal::RenderStatus::Rendered
+            && result.status == HostInternal::RenderStatus::Unchanged)
+            result.status = HostInternal::RenderStatus::Rendered;
         result.views.push_back(std::move(output));
     }
     return result;

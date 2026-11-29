@@ -1,6 +1,7 @@
 #include "FeatureSupport/WorkLimit.h"
 #include "SurfaceDeterminationService.h"
 #include "SurfaceContracts.h"
+#include "SurfaceFlushPolicy.h"
 #include "SurfaceGeometryStorage.h"
 #include <vtkImageData.h>
 
@@ -16,7 +17,23 @@ SurfaceDeterminationService::SurfaceDeterminationService(std::function<void()> o
 {
     // 所有成员就绪后才启动线程；完成槽位由 Start 在接纳前预留。
     m_activeScope.reserve(128);
-    m_worker = std::thread([this] { WorkerLoop(); });
+    try {
+        m_readWorkers.reserve(readWorkerCount);
+        for (std::size_t worker = 0; worker < readWorkerCount; ++worker)
+            m_readWorkers.emplace_back([this] { ReadWorkerLoop(); });
+        m_worker = std::thread([this] { WorkerLoop(); });
+    }
+    catch (...) {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_isStopping = true;
+            m_reads->StopLocked();
+        }
+        m_workReady.notify_all();
+        if (m_worker.joinable()) m_worker.join();
+        for (auto& worker : m_readWorkers) if (worker.joinable()) worker.join();
+        throw;
+    }
 }
 
 SurfaceDeterminationService::~SurfaceDeterminationService() noexcept
@@ -36,6 +53,7 @@ SurfaceDeterminationService::~SurfaceDeterminationService() noexcept
         }
         m_workReady.notify_all();
         if (m_worker.joinable()) m_worker.join();
+        for (auto& worker : m_readWorkers) if (worker.joinable()) worker.join();
     }
 }
 
@@ -72,6 +90,8 @@ SurfaceAdmissionStatus SurfaceDeterminationService::Start(VtkImageGridSnapshot s
     Job nextJob{std::move(inputs), std::move(source), std::move(params),
                 maxWorkingBytes,   requestId,         std::move(cancel)};
 
+    // 刷盘策略在作业接纳时冻结，后续执行/快照一律使用同一策略。
+    nextJob.flushPolicy = SurfaceFlushPolicy::FromEnvironment();
     // 同通道替代，其余工件/用途保持 FIFO；分配成功后才取消旧任务。
     const auto scope = nextJob.params.resultScope;
     const auto purpose = SurfaceContract::GetPurpose(nextJob.params);
@@ -108,7 +128,8 @@ SurfaceAdmissionStatus SurfaceDeterminationService::Start(VtkImageGridSnapshot s
         static_cast<std::uint8_t>(SurfaceDeterminationStage::Preparing),
         std::memory_order_relaxed);
     m_progressRequestId.store(requestId, std::memory_order_release);
-    m_workReady.notify_one();
+    // 读取 worker 与计算 worker 共用同一条件变量；唤醒全部，避免只唤醒读取侧而遗漏新作业。
+    m_workReady.notify_all();
     ++m_executionRevision;
     return SurfaceAdmissionStatus::Accepted;
 }
@@ -144,10 +165,10 @@ bool SurfaceDeterminationService::StopRequest(
     return didStop;
 }
 
-FeatureOperationState SurfaceDeterminationService::GetExecutionState(const std::uint64_t requestId) const
+HostInternal::FeatureOperationState SurfaceDeterminationService::GetExecutionState(const std::uint64_t requestId) const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
-    FeatureOperationState state;
+    HostInternal::FeatureOperationState state;
     state.operation.requestId = requestId;
     state.stateRevision = m_executionRevision;
     if (m_progressRequestId.load() == requestId)
@@ -155,17 +176,17 @@ FeatureOperationState SurfaceDeterminationService::GetExecutionState(const std::
     const auto complete = std::find_if(m_complete.begin(), m_complete.end(),
         [requestId](const auto& value) { return value.requestId == requestId; });
     if (complete != m_complete.end()) {
-        state.status = complete->result.status == SurfaceResultStatus::Succeeded ? FeatureRunStatus::Ready
-            : complete->result.status == SurfaceResultStatus::Cancelled ? FeatureRunStatus::Cancelled
-            : FeatureRunStatus::Failed;
+        state.status = complete->result.status == SurfaceResultStatus::Succeeded ? HostInternal::FeatureRunStatus::Ready
+            : complete->result.status == SurfaceResultStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
     }
     else if (m_activeRequestId == requestId) {
         state.status = m_activeCancel && m_activeCancel->load()
-            ? FeatureRunStatus::Stopping : FeatureRunStatus::Running;
+            ? HostInternal::FeatureRunStatus::Stopping : HostInternal::FeatureRunStatus::Running;
     }
     else {
         for (const auto& job : m_pendingJobs) if (job.requestId == requestId)
-            state.status = job.isCancelled->load() ? FeatureRunStatus::Stopping : FeatureRunStatus::Preparing;
+            state.status = job.isCancelled->load() ? HostInternal::FeatureRunStatus::Stopping : HostInternal::FeatureRunStatus::Preparing;
     }
     return state;
 }
@@ -225,11 +246,14 @@ bool SurfaceDeterminationService::Stop(
 
     std::unique_lock<std::mutex> lock(m_mutex);
     if (!m_workerExited.wait_until(
-            lock, deadline, [this] { return m_hasExited; })) {
+            lock, deadline, [this] {
+                return m_hasExited && m_readersExited == m_readWorkers.size();
+            })) {
         return false;
     }
     lock.unlock();
     if (m_worker.joinable()) m_worker.join();
+    for (auto& worker : m_readWorkers) if (worker.joinable()) worker.join();
     return true;
 }
 
@@ -274,6 +298,35 @@ void SurfaceDeterminationService::SetProgress(
     if (current < target || previousStage != static_cast<std::uint8_t>(stage)) ++m_executionRevision;
 }
 
+void SurfaceDeterminationService::ReadWorkerLoop() noexcept
+{
+    // 只读 worker 仅消费显示批次/查询任务；正式计算作业始终由唯一的计算 worker 执行。
+    for (;;) {
+        std::optional<FeatureInternal::ReadTaskQueue::Job> read;
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_workReady.wait(lock, [this] {
+                return m_isStopping || m_reads->GetHasPendingLocked();
+            });
+            if (m_isStopping) break;
+            read = m_reads->TakeLocked();
+        }
+        if (!read) continue;
+        try { read->task([token = read->cancelled] { return token->load(std::memory_order_acquire); }); }
+        catch (...) {}
+        // 读取任务自身持有视图查询的在途票据；先退票再唤醒 owner，owner 可立即重试。
+        read.reset();
+        { const std::lock_guard<std::mutex> lock(m_mutex); m_reads->FinishLocked(); }
+        try { if (m_onWorkAvailable) m_onWorkAvailable(); }
+        catch (...) {}
+    }
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_readersExited;
+    }
+    m_workerExited.notify_all();
+}
+
 void SurfaceDeterminationService::WorkerLoop() noexcept
 {
     for (;;) {
@@ -298,6 +351,9 @@ void SurfaceDeterminationService::WorkerLoop() noexcept
         }
         if(read) {
             try {read->task([token=read->cancelled]{return token->load(std::memory_order_acquire);});}catch(...){}
+            // The read closure owns the view query's in-flight token. Retire
+            // it before waking the owner, which may immediately queue a retry.
+            read.reset();
             {const std::lock_guard<std::mutex> lock(m_mutex);m_reads->FinishLocked();}
             try {if(m_onWorkAvailable)m_onWorkAvailable();}catch(...){}
             continue;
@@ -318,13 +374,19 @@ void SurfaceDeterminationService::WorkerLoop() noexcept
                                                   const double progress) {
                     SetProgress(requestId, stage, progress);
                 },
-                job.inputs);
+                job.inputs, 0, 0, job.flushPolicy);
             if(complete.result.status==SurfaceResultStatus::Succeeded){
                 try {
                     const auto* image=dynamic_cast<const ImageGrid3DPayload*>(job.source->data->payload.get());
+                    // RoiMeanIso50 与 LocalSurface 必须保留有界裁剪语义，不能走
+                    // “无 ROI 整卷零裁剪”快路。
+                    const bool completeBoundary = job.params.componentSelection==SurfaceComponentSelection::All
+                        && !job.params.analysisRoi && job.params.minimumObjectVoxels<=1
+                        && job.params.method==SurfaceDeterminationMethod::GlobalAutomatic
+                        && job.params.surfaceRoiMode==SurfaceRoiMode::SelectionOnly;
                     complete.result.prepared=image?PrepareSurfaceGeometry(complete.result,image->GetGeometry().coordinateFrame,
-                        job.params.componentSelection==SurfaceComponentSelection::All && !job.params.analysisRoi && job.params.minimumObjectVoxels<=1,
-                        [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage):nullptr;
+                        completeBoundary,
+                        [cancel=job.isCancelled]{return cancel->load();},job.inputs.parentStorage,job.maxWorkingBytes,job.flushPolicy):nullptr;
                     if(!complete.result.prepared){
                         if(job.isCancelled->load())complete=BuildCancelled(job);
                         else {complete.result.status=SurfaceResultStatus::Failed;complete.result.failureReason=SurfaceFailureReason::InvalidGeometry;complete.result.message="Surface storage preparation failed.";}

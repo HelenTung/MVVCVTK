@@ -1,6 +1,8 @@
 // 测试用途：验证重复发布的真实 allocation 释放、显式保留和跨业务依赖保护。
 #include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
 #include "../../MVVCVTK/features/common/FeatureInputReads.h"
 #include <iostream>
 #include <stdexcept>
@@ -84,7 +86,7 @@ bool GetReadersAndSnapshotsProtected()
     if (!Check(!store.GetData(store.GetDataGraph(),first.ref) && snapshot->payload
         && !first.allocation.expired(),"legacy snapshot was invalidated or retired revision revived")) return false;
     snapshot.reset();
-    return Check(first.allocation.expired() && store.SetDataRelease(first.scope).status==DataLifetimeStatus::Released,
+    return Check(first.allocation.expired() && store.ReleaseData(first.scope).outcome==DataReleaseOutcome::Released,
         "legacy allocation was not released after last owner");
 }
 bool GetFailedPublicationAtomic()
@@ -105,7 +107,8 @@ bool GetBatchAndFinalReaderReleased()
     const auto sourceImage=std::dynamic_pointer_cast<const ImageGrid3DPayload>(store.GetData(store.GetDataGraph(),source.ref)->payload);
     Output outputs[2]; DataTransaction batch;
     for (auto& output : outputs) {
-        auto image=sourceImage->CreateFloatSnapshot(std::make_unique<std::vector<float>>(2,3.0f),{3,3},{});
+        auto image=DataInternal::ImageGridPayloadFactory::CreateFloatSnapshot(*sourceImage,
+            std::make_unique<std::vector<float>>(2,3.0f),{3,3},{});
         output={{store.CreateDataEntityId(),1},store.CreateDataEntityId(),image->GetValues()};
         DataRevisionDraft draft{output.ref.entityId,0,DataTypes::imageGrid3D,{{"source",source.ref}},image,
             DataProvenance{"retention-test","correct","1","{}"}};
@@ -117,7 +120,7 @@ bool GetBatchAndFinalReaderReleased()
     for (const auto& output : outputs)
         if (!Check(!output.allocation.expired(),"one member of a current batch was retired")) return false;
     auto snapshot=store.GetData(store.GetDataGraph(),outputs[0].ref);
-    auto reader=snapshot->lifetime.lock()->StartResourceUse(outputs[0].ref,"last-reader");
+    auto reader=DataInternal::RevisionLifetime::Get(snapshot)->StartResourceUse(outputs[0].ref,"last-reader");
     const auto current=Publish(store,source.ref);
     if (!Check(outputs[1].allocation.expired() && !outputs[0].allocation.expired(),"batch replacement ignored reader protection")) return false;
     DataTransaction unload;

@@ -1,4 +1,5 @@
 #include "Host/HostCommandRouter.h"
+#include "Host/Internal/HostLoadActivationRequest.h"
 #include "Host/Internal/HostViewTransaction.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Platform/Path.h"
@@ -7,7 +8,6 @@
 #include "App/Services/AppPorts.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Internal/HostTransferCodec.h"
-#include "Host/Internal/HostRulerCodec.h"
 #include "Interaction/AbstractViewContext.h"
 #include "Interaction/InteractionPorts.h"
 #include "Data/VolumeTypes.h"
@@ -50,12 +50,14 @@ private:
         std::optional<double> opacity;
         std::optional<VolumeTransferFunction>
             volumeTransferFunction;
+        std::optional<std::vector<GradientOpacityNode>>
+            gradientOpacity;
         std::optional<double> iso;
         std::optional<BackgroundColor> background;
         std::optional<WindowLevelParams> windowLevel;
         std::optional<VolumeQuality> volumeQuality;
+        std::optional<VolumeQuality> isoQuality;
         std::optional<HostVisibilityParams> visibility;
-        std::optional<RulerParams> ruler;
         std::optional<bool> isAxesVisible;
     };
 
@@ -90,7 +92,8 @@ private:
     bool GetUnitValid(double value) const;
     DisplayCheck BuildDisplayCheck(
         const HostViewTarget* target,
-        std::optional<VolumeQuality> quality = std::nullopt) const;
+        std::optional<VolumeQuality> volumeQuality = std::nullopt,
+        std::optional<VolumeQuality> isoQuality = std::nullopt) const;
 
     std::weak_ptr<IHostViewDirectory> m_directory;
 };
@@ -110,17 +113,18 @@ bool HostCommandRouter::Impl::Dispatch(
     };
     const auto sendDisplay = [&](const bool isSucceeded,
         const HostViewTarget* target,
-        const std::optional<VolumeQuality> quality = std::nullopt) {
+        const std::optional<VolumeQuality> volumeQuality = std::nullopt,
+        const std::optional<VolumeQuality> isoQuality = std::nullopt) {
         if (!isSucceeded || !onComplete || !onDisplay) return sendSync(isSucceeded);
         try {
-            if (onDisplay(BuildDisplayCheck(target, quality), onComplete)) return true;
+            if (onDisplay(BuildDisplayCheck(target, volumeQuality, isoQuality), onComplete)) return true;
         }
         catch (...) {}
         // 状态事务已经接纳；完成队列拒绝不能丢弃终态或反报 admission。
         return sendSync(false);
     };
 
-    if (const auto* value = dynamic_cast<const HostLoadActivationRequest*>(&request)) {
+    if (const auto* value = dynamic_cast<const HostInternal::HostLoadActivationRequest*>(&request)) {
         const auto route = GetDataRoute(HostViewTarget{});
         const auto data = route ? route->data.lock() : nullptr;
         return data && data->StartDataActivation(value->dataRevision, value->expectedBindingRevision,
@@ -153,7 +157,8 @@ bool HostCommandRouter::Impl::Dispatch(
     if (const auto* value = dynamic_cast<const HostViewSetRequest*>(
         &request)) {
         return sendDisplay(SetView(*value), &value->targetView,
-            value->volumeQuality ? GetAppQuality(*value->volumeQuality) : std::nullopt);
+            value->volumeQuality ? GetAppQuality(*value->volumeQuality) : std::nullopt,
+            value->isoQuality ? GetAppQuality(*value->isoQuality) : std::nullopt);
     }
     if (const auto* value = dynamic_cast<const HostSessionSetRequest*>(
         &request)) {
@@ -180,7 +185,8 @@ bool HostCommandRouter::Impl::Dispatch(
 
 HostCommandRouter::DisplayCheck HostCommandRouter::Impl::BuildDisplayCheck(
     const HostViewTarget* target,
-    const std::optional<VolumeQuality> quality) const
+    const std::optional<VolumeQuality> volumeQuality,
+    const std::optional<VolumeQuality> isoQuality) const
 {
     const auto directory = m_directory.lock();
     if (!directory) return []() -> std::optional<bool> { return false; };
@@ -210,7 +216,7 @@ HostCommandRouter::DisplayCheck HostCommandRouter::Impl::BuildDisplayCheck(
     }
     const bool isSession = target == nullptr;
     return [weakDirectory = m_directory, expected = std::move(expected),
-        quality, isSession]() -> std::optional<bool> {
+        volumeQuality, isoQuality, isSession]() -> std::optional<bool> {
         const auto current = weakDirectory.lock();
         if (!current || expected.empty()) return false;
         bool isPending = false;
@@ -225,8 +231,10 @@ HostCommandRouter::DisplayCheck HostCommandRouter::Impl::BuildDisplayCheck(
                 || state.cursorAxis != item.second.cursorAxis)) return false;
             isPending = isPending || state.isPresentationPending;
             if (!state.isPresentationPending && state.hasPresentationFailed) return false;
-            if (!state.isPresentationPending && quality && *quality != VolumeQuality::Auto
-                && state.volumeQuality != *quality) return false;
+            if (!state.isPresentationPending && volumeQuality && *volumeQuality != VolumeQuality::Auto
+                && state.volumeQuality != *volumeQuality) return false;
+            if (!state.isPresentationPending && isoQuality && *isoQuality != VolumeQuality::Auto
+                && state.isoQuality != *isoQuality) return false;
         }
         return isPending ? std::nullopt : std::optional<bool>{ true };
     };
@@ -303,6 +311,15 @@ std::optional<VolumeLayout> HostCommandRouter::Impl::BuildLoadLayout(
     const HostLoadRequest& request) const
 {
     auto dimensions = request.geometry.dimensions;
+    if (request.metadata.source.kind == ImageSourceKind::RawFile) {
+        // RAW 只接受显式声明的受支持标量类型；加载后内部统一为 float32。
+        const auto sourceType = request.metadata.sourceValueType;
+        if (sourceType != ImageValueType::Float32
+            && sourceType != ImageValueType::UInt16
+            && sourceType != ImageValueType::Float16) {
+            return std::nullopt;
+        }
+    }
     if (dimensions == std::array<int, 3>{ 0, 0, 0 }) {
         if (request.metadata.source.kind
             != ImageSourceKind::RawFile) {
@@ -570,6 +587,23 @@ HostCommandRouter::Impl::BuildViewCandidate(
         ? HostTransferCodec::BuildVolumeTransferFunction(
             *request.volumeTransferFunction)
         : std::optional<VolumeTransferFunction>{};
+    if (request.gradientOpacity) {
+        std::vector<GradientOpacityNode> nodes;
+        nodes.reserve(request.gradientOpacity->size());
+        double previousGradient = 0.0;
+        for (std::size_t index = 0;
+            index < request.gradientOpacity->size(); ++index) {
+            const auto& node = (*request.gradientOpacity)[index];
+            if (!std::isfinite(node.gradient) || node.gradient < 0.0
+                || !GetUnitValid(node.opacity)
+                || (index > 0 && node.gradient < previousGradient)) {
+                return std::nullopt;
+            }
+            nodes.push_back({ node.gradient, node.opacity });
+            previousGradient = node.gradient;
+        }
+        candidate.gradientOpacity = std::move(nodes);
+    }
     candidate.iso = request.iso;
     candidate.background = request.background
         ? BuildAppBackground(*request.background)
@@ -580,7 +614,9 @@ HostCommandRouter::Impl::BuildViewCandidate(
     candidate.volumeQuality = request.volumeQuality
         ? GetAppQuality(*request.volumeQuality)
         : std::optional<VolumeQuality>{};
-    candidate.ruler = request.ruler ? HostRulerCodec::BuildParams(*request.ruler) : std::nullopt;
+    candidate.isoQuality = request.isoQuality
+        ? GetAppQuality(*request.isoQuality)
+        : std::optional<VolumeQuality>{};
     candidate.visibility = request.visibility;
     candidate.isAxesVisible = request.isAxesVisible;
 
@@ -594,7 +630,7 @@ HostCommandRouter::Impl::BuildViewCandidate(
         || (request.background && !candidate.background)
         || (request.windowLevel && !candidate.windowLevel)
         || (request.volumeQuality && !candidate.volumeQuality)
-        || (request.ruler && !candidate.ruler)
+        || (request.isoQuality && !candidate.isoQuality)
         || (request.isAxesVisible && !candidate.context)) {
         return std::nullopt;
     }
@@ -616,7 +652,7 @@ HostCommandRouter::Impl::BuildViewCandidate(
         || effectiveMode == VizMode::IsoSurface
         || effectiveMode == VizMode::CompositeIsoSurface;
     if (!isQualityMode
-        && candidate.volumeQuality) {
+        && (candidate.volumeQuality || candidate.isoQuality)) {
         return std::nullopt;
     }
 
@@ -678,6 +714,10 @@ bool HostCommandRouter::Impl::SetSession(
 bool HostCommandRouter::Impl::SetView(
     const HostViewSetRequest& request) const
 {
+    // iso 与 isoAuto 同时提供时无法判断用户意图，整次请求拒绝。
+    if (request.isoAuto && *request.isoAuto && request.iso) return false;
+    // windowLevel 与 windowLevelAuto 同时提供同样视为歧义。
+    if (request.windowLevelAuto && *request.windowLevelAuto && request.windowLevel) return false;
     // 1. 先在局部候选中解析目标并完成所有字段校验。
     // 2. 将已解析的更新交给私有跨组件事务。
     auto candidate = BuildViewCandidate(request);
@@ -689,11 +729,15 @@ bool HostCommandRouter::Impl::SetView(
     update.opacity = candidate->opacity;
     update.volumeTransferFunction =
         candidate->volumeTransferFunction;
+    update.gradientOpacity = candidate->gradientOpacity;
     update.isoThreshold = candidate->iso;
+    update.resetIso = request.isoAuto.value_or(false);
     update.background = candidate->background;
     update.windowLevel = candidate->windowLevel;
+    if (request.windowLevelAuto && *request.windowLevelAuto)
+        update.windowLevelMode = WindowLevelMode::Auto;
     update.volumeQuality = candidate->volumeQuality;
-    update.ruler = candidate->ruler;
+    update.isoQuality = candidate->isoQuality;
     if (candidate->visibility) {
         const auto& visibility = *candidate->visibility;
         AppVisibilityUpdate appVisibility;
@@ -701,8 +745,8 @@ bool HostCommandRouter::Impl::SetView(
             visibility.isPlanes3DVisible;
         appVisibility.isCrosshairVisible =
             visibility.isCrosshairVisible;
-        appVisibility.isRulerVisible =
-            visibility.isRulerVisible;
+        appVisibility.isGrayImageVisible =
+            visibility.isGrayImageVisible;
         update.visibility = std::move(appVisibility);
     }
 
@@ -721,7 +765,7 @@ bool HostCommandRouter::Impl::ResetView(
         return false;
     }
 
-    return HostViewTransaction(view, update, context, route->stopView).ResetView();
+    return HostViewTransaction(view, update, context, route->stopView).ResetView(request.resetIso);
 }
 
 bool HostCommandRouter::Impl::SetTool(

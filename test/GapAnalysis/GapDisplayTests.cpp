@@ -1,7 +1,13 @@
+#include "FeatureSupport/ReadTaskQueue.h"
+#include <array>
+#include <condition_variable>
+#include <future>
 // 测试用途：验证孔隙结果显示、视图切换、退出清理、失败重试和回调边界。
 #include "GapDisplayTests.h"
 #include "../TestDataPort.h"
 #include "Host/GapHostFeature.h"
+#include "Host/Internal/SdkFeatureTestAccess.h"
+#include "../../MVVCVTK/features/GapAnalysis/src/Host/GapHostDiagnostics.h"
 
 #include "Services/GapAnalysisService.h"
 #include "Render/GapDisplayData.h"
@@ -61,7 +67,7 @@ public:
     bool AttachOverlay(
         std::shared_ptr<FeatureOverlay> overlay) override
     {
-        if (!overlay) {
+        if (!overlay || rejectsBeforeAttach) {
             return false;
         }
         m_overlay = std::move(overlay);
@@ -96,6 +102,7 @@ public:
     int GetRemoveCount() const { return m_removeCount; }
     int GetPropCount() const { return m_renderer->GetViewProps()->GetNumberOfItems(); }
     bool isAttachRejected = false;
+    bool rejectsBeforeAttach = false;
     std::shared_ptr<FeatureOverlay> GetOverlay() const { return m_overlay; }
     vtkDataObject* GetInput(const std::size_t index) const
     {
@@ -208,7 +215,7 @@ bool StartDisplay(
 
     const auto deadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(5);
-    while (service.GetAnalysisState() == GapAnalysisState::Running
+    while ((service.GetAnalysisState() == GapAnalysisState::Running || !service.GetWorkerExited())
         && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -220,6 +227,65 @@ bool StartDisplay(
         && isCompleted && isSucceeded;
 }
 
+}
+
+namespace {
+bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image);
+bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image);
+bool GetKeepAliveOnCompletionRelease(vtkSmartPointer<vtkImageData> image);
+
+class ReadExitNotificationGate final {
+public:
+    void Notify()
+    {
+        if (std::this_thread::get_id() == owner) return;
+        if (isReadWorker) {
+            if (++readNotifications == 2) {
+                tailEntered.set_value();
+                tailRelease.wait();
+            }
+        } else if (expectExitWake.load() && !hasWake.exchange(true)) {
+            wakeEntered.set_value();
+            wakeRelease.wait_for(std::chrono::seconds(5));
+            wakeFinished.set_value();
+        }
+    }
+
+    template<class Tick, class Retire>
+    bool Verify(const std::shared_ptr<FeatureInternal::ReadTaskQueue>& queue, Tick tick, Retire retire)
+    {
+        const auto active = queue->Submit([](const auto&) { isReadWorker = true; });
+        tick();
+        const bool workerAtExit = tailEntered.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready;
+        const auto pending = queue->Submit([](const auto&) {});
+        tick(); // Only arms the native wait because the original worker is still alive.
+        expectExitWake.store(true);
+        releaseTail.set_value();
+
+        const bool hostNotified = wakeEntered.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready;
+        auto finished = wakeFinished.get_future();
+        const bool retired = hostNotified && retire();
+        const bool wakeStillBlocked = finished.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        releaseWake.set_value();
+        const bool drained = hostNotified && finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        const bool ok = active && pending && workerAtExit && retired && wakeStillBlocked && drained;
+        if (!ok) std::cerr << "Read exit gate: workerAtExit=" << workerAtExit
+            << " hostNotified=" << hostNotified << " retired=" << retired
+            << " wakeStillBlocked=" << wakeStillBlocked << " drained=" << drained << '\n';
+        return ok;
+    }
+
+private:
+    inline static thread_local bool isReadWorker = false;
+    const std::thread::id owner = std::this_thread::get_id();
+    int readNotifications = 0;
+    std::atomic<bool> expectExitWake{false}, hasWake{false};
+    std::promise<void> tailEntered, releaseTail, wakeEntered, releaseWake, wakeFinished;
+    std::future<void> tailRelease = releaseTail.get_future();
+    std::future<void> wakeRelease = releaseWake.get_future();
+};
 }
 
 int GapDisplaySuite::GetFailCount() const
@@ -272,7 +338,7 @@ int GapDisplaySuite::GetFailCount() const
 
     const auto deadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(5);
-    while (service.GetAnalysisState() == GapAnalysisState::Running
+    while ((service.GetAnalysisState() == GapAnalysisState::Running || !service.GetWorkerExited())
         && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -888,7 +954,13 @@ int GapDisplaySuite::GetFailCount() const
     teardownRequest.sliceTargets = sliceTargets;
     expect(teardownService->StartView(std::move(teardownRequest)),
         "Teardown view should bind its owner thread.");
-    teardownService->ClearView();
+    const auto teardownDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool cleared = teardownService->ClearView();
+    while (!cleared && std::chrono::steady_clock::now() < teardownDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        cleared = teardownService->ClearView();
+    }
+    expect(cleared && teardownService->GetWorkerExited(), "Teardown retries until the native worker exits.");
     std::thread releaseThread([serviceOwner = std::move(teardownService)]() mutable {
         serviceOwner.reset();
     });
@@ -923,7 +995,7 @@ int GapDisplaySuite::GetFailCount() const
     blockedRequest.sliceTargets = sliceTargets;
     expect(!callbackService.StartView(std::move(blockedRequest)),
         "Pending service callback should reject a new view before state changes.");
-    callbackService.ClearView();
+    expect(callbackService.ClearView(), "Completed service clears without waiting for active work.");
     expect(!callbackService.GetDoneEvent(),
         "ClearView should clear the service-level callback doorbell.");
     callbackService.SendCallback();
@@ -937,11 +1009,173 @@ int GapDisplaySuite::GetFailCount() const
     retryRequest.sliceTargets = sliceTargets;
     expect(callbackService.StartView(std::move(retryRequest)),
         "ClearView should release worker and callback slots for a new view.");
-    callbackService.ClearView();
+    const auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!callbackService.ClearView() && std::chrono::steady_clock::now() < retryDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    GapAnalysisService readService;
+    GapViewRequest readRequest;
+    readRequest.inputImage = image;
+    readRequest.surface = surfaceConfig;
+    readRequest.voidParams = voidParams;
+    readRequest.sliceTargets = sliceTargets;
+    if (StartDisplay(readService, std::move(readRequest), image)) {
+        std::promise<void> started;
+        std::promise<void> release;
+        auto entered = started.get_future();
+        auto gate = release.get_future().share();
+        const auto token = readService.GetReadQueue()->Submit([&started, gate](const auto&) {
+            started.set_value();
+            gate.wait();
+        }, true);
+        readService.OnDisplayTick(image);
+        const bool active = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        const bool pending = active && !readService.ClearView();
+        release.set_value();
+        const auto readDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool finished = readService.ClearView();
+        while (!finished && std::chrono::steady_clock::now() < readDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            finished = readService.ClearView();
+        }
+        expect(token && token->load() && pending && finished && readService.GetWorkerExited(),
+            "ClearView cancels an active read, returns pending, and clears after native exit.");
+    } else {
+        expect(false, "Read cancellation fixture starts a committed display.");
+    }
+
+    {
+        // A coalescing, notification-only owner. No ticks occur while waiting for a wake.
+        std::mutex wakeMutex;
+        std::condition_variable wakeCondition;
+        bool pendingWake = false;
+        static thread_local int readBatch = -1;
+        std::promise<void> enteredRead, releaseRead;
+        std::array<std::promise<void>, 2> enteredTail, releaseTail;
+        auto readGate = releaseRead.get_future().share();
+        const std::array tailGates{releaseTail[0].get_future().share(), releaseTail[1].get_future().share()};
+        GapAnalysisService service;
+        const auto makeRequest = [&] {
+            GapViewRequest request;
+            request.inputImage = image;
+            request.surface = surfaceConfig;
+            request.voidParams = voidParams;
+            request.sliceTargets = sliceTargets;
+            return request;
+        };
+        if (StartDisplay(service, makeRequest(), image)) {
+            service.SetWorkAvailable([&] {
+                {
+                    const std::lock_guard<std::mutex> lock(wakeMutex);
+                    pendingWake = true;
+                }
+                wakeCondition.notify_one();
+                static thread_local int readNotices = 0;
+                if (readBatch >= 0 && readBatch < 2 && ++readNotices == 2) {
+                    enteredTail[readBatch].set_value();
+                    tailGates[readBatch].wait();
+                }
+            });
+            const auto queue = service.GetReadQueue();
+            const auto first = queue->Submit([&](const auto&) {
+                readBatch = 0;
+                enteredRead.set_value();
+                readGate.wait();
+            });
+            service.OnDisplayTick(image);
+            const bool reading = enteredRead.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+            expect(reading && !service.StartAsync(nullptr) && !service.StartView(makeRequest()) &&
+                first && !first->load(), "Analysis rejection must preserve the running read token.");
+            releaseRead.set_value();
+            for (int batch = 0; batch < 2; ++batch) {
+                const bool exiting = enteredTail[batch].get_future().wait_for(std::chrono::seconds(2))
+                    == std::future_status::ready;
+                auto nextRan = std::make_shared<std::promise<void>>();
+                auto nextComplete = nextRan->get_future();
+                const auto next = queue->Submit([batch, nextRan](const auto& cancelled) {
+                    readBatch = batch + 1;
+                    if (!cancelled()) nextRan->set_value();
+                });
+                queue->SendPending();
+                {
+                    const std::lock_guard<std::mutex> lock(wakeMutex);
+                    pendingWake = false;
+                }
+                service.OnDisplayTick(image);
+                expect(exiting && next && nextComplete.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+                    "Owner consumed the merged notification while the original thread was still in flight.");
+                releaseTail[batch].set_value();
+                const auto wakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                if (batch == 0) {
+                    // Collect the first native thread outside the display pump.
+                    bool joined = service.GetWorkerExited();
+                    while (!joined && std::chrono::steady_clock::now() < wakeDeadline) {
+                        std::this_thread::yield();
+                        joined = service.GetWorkerExited();
+                    }
+                    expect(joined, "GetWorkerExited collects the first read with an armed exit wait.");
+                }
+                bool woke;
+                {
+                    std::unique_lock<std::mutex> lock(wakeMutex);
+                    woke = wakeCondition.wait_until(lock, wakeDeadline, [&] { return pendingWake; });
+                }
+                if (woke) service.OnDisplayTick(image);
+                expect(woke && nextComplete.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                    batch == 0 ? "Worker retirement preserves a fresh wake without periodic ticks."
+                        : "The next read worker can arm a fresh exit wake after GetWorkerExited retires the previous one.");
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!service.ClearView() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            expect(false, "Read handover fixture starts a committed display.");
+        }
+    }
+
+    for (const auto& operation : {std::string_view("OnDisplayTick"), std::string_view("GetWorkerExited"),
+                                 std::string_view("ClearView"), std::string_view("Destruction")}) {
+        auto service = std::make_unique<GapAnalysisService>();
+        GapViewRequest request;
+        request.inputImage = image;
+        request.surface = surfaceConfig;
+        request.voidParams = voidParams;
+        request.sliceTargets = sliceTargets;
+        if (!StartDisplay(*service, std::move(request), image)) {
+            expect(false, "Read exit notification fixture starts a committed display.");
+            continue;
+        }
+        const auto gate = std::make_shared<ReadExitNotificationGate>();
+        service->SetWorkAvailable([gate] { gate->Notify(); });
+        const auto queue = service->GetReadQueue();
+        const auto tick = [&] { service->OnDisplayTick(image); };
+        const bool ok = gate->Verify(queue, tick, [&] {
+            if (operation == "OnDisplayTick") { tick(); return true; }
+            if (operation == "GetWorkerExited") return service->GetWorkerExited();
+            if (operation == "ClearView") return service->ClearView();
+            service.reset();
+            return true;
+        });
+        std::cout << (ok ? "PASS" : "FAIL") << " GapDisplay.ReadExitNotification." << operation << '\n';
+        expect(ok, "A blocked read exit notification must not delay the owner.");
+        if (service) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!service->ClearView() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    expect(GetDetachReturnsDuringReadExitWake(image),
+        "GapHostFeature::DetachHost must return while the read exit notification is blocked.");
+    expect(GetRejectedViewLeavesWorkerIdle(image),
+        "Rejected view admission cannot start analysis or accept a completion.");
+    expect(GetKeepAliveOnCompletionRelease(image),
+        "SDK adapter keepAlive survives a completion releasing the last external owner.");
 
     // 掩膜结果已采用边界不确定契约；原有“等同最小值填充”的循环不再是正确预期。
     // 以独立整数几何覆盖有效域、边界、统计和显示，All 与路径回归共同执行。
     failureCount += GetGapMaskGeometryFailCount();
+    failureCount += GetGapCancellationTerminalFailCount();
     return failureCount;
 }
 
@@ -1160,9 +1394,25 @@ public:
 };
 class GapRealControl final : public FeatureHostControl {
 public:
+    std::uint64_t GetAttachmentId() const noexcept override { return 1; }
     bool AttachInput(HostInputBinding) override { return true; }
     bool DetachInput(std::string_view) override { return true; }
-    bool SetActiveViews(const std::vector<std::string>&) override { return true; }
+    bool SetActiveViews(const std::vector<std::string>& ids) override {
+        if (rejectsViews && !ids.empty()) {
+            ++rejectedViews;
+            return false;
+        }
+        return true;
+    }
+    bool SendWorkAvailable() override {
+        ++workAvailable;
+        if (onWork) onWork();
+        return true;
+    }
+    std::function<void()> onWork;
+    bool rejectsViews = false;
+    unsigned rejectedViews = 0;
+    std::atomic<unsigned> workAvailable{0};
     bool SetViewStatus(const std::vector<std::string>&, const std::string&) override { return true; }
     bool SendSceneDelta(FeatureSceneDelta) override { return true; }
     bool SendOwnerComplete(std::function<void()> complete) override {
@@ -1177,6 +1427,264 @@ public:
 private:
     std::vector<std::function<void()>> pending;
 };
+bool GetDetachReturnsDuringReadExitWake(vtkSmartPointer<vtkImageData> image)
+{
+    auto data = std::make_shared<TestDataPort>();
+    if (!data->SetPrimaryImage(image)) return false;
+    auto views = std::make_shared<GapRealViews>();
+    // Leave the committed read lane active without scheduling any renderer batches.
+    views->overlay->rejectsBeforeAttach = true;
+    auto control = std::make_shared<GapRealControl>();
+    GapHostConfig config;
+    config.inputViews.viewIds = {"gap-real"};
+    config.defaultStart.targetViews = config.inputViews;
+    config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+    config.defaultStart.surface.absoluteIsoValue = 50;
+    config.defaultStart.surface.backgroundMean = 0;
+    config.defaultStart.surface.materialMean = 100;
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    auto feature = std::make_shared<GapHostFeature>(config);
+    HostFeatureContext context;
+    context.data = data;
+    context.views = views;
+    context.host = control;
+    if (!HostTestSupport::Attach(feature, context)) return false;
+
+    GapHostRequest request;
+    request.action = GapHostAction::Start;
+    request.start = config.defaultStart;
+    std::optional<GapHostResult> completion;
+    const auto admission = feature->SendRequest(std::move(request),
+        [&](GapHostResult result) { completion = std::move(result); });
+    const auto tick = [&] { HostTestSupport::Tick(feature); control->Drain(); };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (admission.status == GapAdmissionStatus::Accepted && !completion &&
+        std::chrono::steady_clock::now() < deadline) {
+        tick();
+        if (!completion) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto queue = GapInternal::GetHostDiagnostics(*feature).readQueue.lock();
+    if (!completion || (completion->status != GapResultStatus::Succeeded
+        && completion->status != GapResultStatus::SucceededWithDisplayFailure) || !queue) {
+        std::cerr << "Gap Detach fixture did not reach a committed view: "
+            << (completion ? completion->message : "no completion") << '\n';
+        HostTestSupport::Detach(feature);
+        return false;
+    }
+    const auto gate = std::make_shared<ReadExitNotificationGate>();
+    control->onWork = [gate] { gate->Notify(); };
+    const bool ok = gate->Verify(queue, tick, [&] { return HostTestSupport::Detach(feature); });
+    const auto cleanupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!HostTestSupport::Detach(feature) && std::chrono::steady_clock::now() < cleanupDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::cout << (ok ? "PASS" : "FAIL") << " GapDisplay.ReadExitNotification.DetachHost\n";
+    return ok;
+}
+
+bool GetRejectedViewLeavesWorkerIdle(vtkSmartPointer<vtkImageData> image)
+{
+    auto data = std::make_shared<TestDataPort>();
+    if (!data->SetPrimaryImage(image)) return false;
+    auto views = std::make_shared<GapRealViews>();
+    auto control = std::make_shared<GapRealControl>();
+    GapHostConfig config;
+    config.inputViews.viewIds = {"gap-real"};
+    config.defaultStart.targetViews = config.inputViews;
+    config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+    config.defaultStart.surface.absoluteIsoValue = 50;
+    config.defaultStart.surface.backgroundMean = 0;
+    config.defaultStart.surface.materialMean = 100;
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    auto feature = std::make_shared<GapHostFeature>(config);
+    HostFeatureContext context;
+    context.data = data;
+    context.views = views;
+    context.host = control;
+    if (!HostTestSupport::Attach(feature, context)) return false;
+    control->rejectsViews = true;
+    const auto wakes = control->workAvailable.load();
+    GapHostRequest request;
+    request.action = GapHostAction::Start;
+    request.start = config.defaultStart;
+    int completions = 0;
+    const auto admission = feature->SendRequest(std::move(request),
+        [&](GapHostResult) { ++completions; });
+    control->Drain();
+    const bool detached = HostTestSupport::Detach(feature);
+    return admission.status != GapAdmissionStatus::Accepted && control->rejectedViews == 1
+        && control->workAvailable.load() == wakes && completions == 0 && detached;
+}
+
+// SDK 适配器保活：完成回调释放最后一个外部 shared_ptr 时，Impl 必须在本次
+// OnHostTick 返回前保持 owner 存活；否则回调返回后即 UAF。
+bool GetKeepAliveOnCompletionRelease(vtkSmartPointer<vtkImageData> image)
+{
+    auto data = std::make_shared<TestDataPort>();
+    if (!data->SetPrimaryImage(image)) return false;
+    auto views = std::make_shared<GapRealViews>();
+    auto control = std::make_shared<GapRealControl>();
+    GapHostConfig config;
+    config.inputViews.viewIds = {"gap-real"};
+    config.defaultStart.targetViews = config.inputViews;
+    config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+    config.defaultStart.surface.absoluteIsoValue = 50;
+    config.defaultStart.surface.backgroundMean = 0;
+    config.defaultStart.surface.materialMean = 100;
+    config.keys.switchOverlay.keyCode = 'j';
+    config.keys.exit.keySym = "Escape";
+    auto feature = std::make_shared<GapHostFeature>(config);
+    HostFeatureContext context;
+    context.data = data;
+    context.views = views;
+    context.host = control;
+    if (!HostTestSupport::Attach(feature, context)) return false;
+    auto* const adapter = HostTestSupport::GetAdapter(feature);
+    if (!adapter) return false;
+    GapHostRequest request;
+    request.action = GapHostAction::Start;
+    request.start = config.defaultStart;
+    bool callbackRan = false;
+    const auto admission = feature->SendRequest(std::move(request),
+        [&feature, &callbackRan](GapHostResult) {
+            callbackRan = true;
+            feature.reset();
+        });
+    if (admission.status != GapAdmissionStatus::Accepted) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!callbackRan && std::chrono::steady_clock::now() < deadline) {
+        adapter->OnHostTick();
+        if (!callbackRan) control->Drain();
+        else break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return callbackRan && !feature;
+}
+}
+
+// DEF-3H-08 方案 A：取消终态由内部诊断标记，公开结果枚举保持兼容；
+// ClearComplete 不得覆盖 ExitView 已写入的终态消息；非取消失败不得误标取消。
+int GetGapCancellationTerminalFailCount()
+{
+    int failures = 0;
+    const auto expect = [&](const bool value, const char* message) {
+        if (!value) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+        return value;
+    };
+    const auto makeImage = [] {
+        auto image = vtkSmartPointer<vtkImageData>::New();
+        image->SetDimensions(48, 48, 48);
+        image->SetSpacing(1, 1, 1);
+        image->AllocateScalars(VTK_FLOAT, 1);
+        auto* values = static_cast<float*>(image->GetScalarPointer());
+        std::fill_n(values, 48 * 48 * 48, 100.0f);
+        values[24 + 48 * (24 + 48 * 24)] = 0.0f;
+        return image;
+    };
+    const auto makeConfig = [] {
+        GapHostConfig config;
+        config.inputViews.viewIds = { "gap-real" };
+        config.defaultStart.targetViews = config.inputViews;
+        config.defaultStart.surface.isoMode = GapIsoMode::AbsoluteValue;
+        config.defaultStart.surface.absoluteIsoValue = 50;
+        config.defaultStart.surface.backgroundMean = 0;
+        config.defaultStart.surface.materialMean = 100;
+        config.keys.switchOverlay.keyCode = 'j';
+        config.keys.exit.keySym = "Escape";
+        return config;
+    };
+    {
+        const auto config = makeConfig();
+        auto data = std::make_shared<TestDataPort>();
+        const auto image = makeImage();
+        if (!expect(bool(data->SetPrimaryImage(image)), "cancellation fixture accepts the primary image")) return failures;
+        auto views = std::make_shared<GapRealViews>();
+        auto control = std::make_shared<GapRealControl>();
+        auto feature = std::make_shared<GapHostFeature>(config);
+        HostFeatureContext context;
+        context.data = data;
+        context.views = views;
+        context.host = control;
+        if (!expect(HostTestSupport::Attach(feature, context), "cancellation fixture attaches")) return failures;
+        std::optional<GapHostResult> completion;
+        bool cancelledAtCallback = false;
+        GapHostRequest start;
+        start.action = GapHostAction::Start;
+        start.start = config.defaultStart;
+        const auto admission = feature->SendRequest(std::move(start), [&](GapHostResult result) {
+            cancelledAtCallback = GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal;
+            completion = std::move(result);
+        });
+        GapHostRequest exit;
+        exit.action = GapHostAction::Exit;
+        const auto exitAdmission = feature->SendRequest(std::move(exit));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!completion && std::chrono::steady_clock::now() < deadline) {
+            HostTestSupport::Tick(feature);
+            control->Drain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(admission.status == GapAdmissionStatus::Accepted
+                && exitAdmission.status == GapAdmissionStatus::Accepted,
+            "cancellation fixture admits Start and Exit");
+        expect(completion && completion->status == GapResultStatus::Failed,
+            "cancelled analysis keeps the legacy Failed result enum for publications compatibility");
+        expect(completion && completion->message == "Gap analysis was cancelled before publication.",
+            "ClearComplete never overwrites the ExitView cancellation terminal message");
+        expect(cancelledAtCallback,
+            "GetHostDiagnostics marks the cancelled terminal inside the completion callback");
+        expect(GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal,
+            "cancelled terminal stays observable after the completion callback");
+        const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!HostTestSupport::Detach(feature) && std::chrono::steady_clock::now() < detachDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        expect(!feature->GetState().isViewActive, "cancelled fixture detaches cleanly");
+    }
+    {
+        // 源在结果发布前变化：终态是 SourceChanged，操作状态不是 Cancelled。
+        const auto config = makeConfig();
+        auto data = std::make_shared<TestDataPort>();
+        const auto image = makeImage();
+        if (!expect(bool(data->SetPrimaryImage(image)), "source-change fixture accepts the primary image")) return failures;
+        auto views = std::make_shared<GapRealViews>();
+        auto control = std::make_shared<GapRealControl>();
+        auto feature = std::make_shared<GapHostFeature>(config);
+        HostFeatureContext context;
+        context.data = data;
+        context.views = views;
+        context.host = control;
+        if (!expect(HostTestSupport::Attach(feature, context), "source-change fixture attaches")) return failures;
+        std::optional<GapHostResult> completion;
+        bool cancelledAtCallback = true;
+        GapHostRequest start;
+        start.action = GapHostAction::Start;
+        start.start = config.defaultStart;
+        const auto admission = feature->SendRequest(std::move(start), [&](GapHostResult result) {
+            cancelledAtCallback = GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal;
+            completion = std::move(result);
+        });
+        const auto replacement = makeImage();
+        if (!expect(bool(data->SetPrimaryImage(replacement)), "source-change fixture replaces the primary image"))
+            return failures;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!completion && std::chrono::steady_clock::now() < deadline) {
+            HostTestSupport::Tick(feature);
+            control->Drain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(admission.status == GapAdmissionStatus::Accepted,
+            "source-change fixture admits the analysis");
+        expect(completion && completion->status == GapResultStatus::SourceChanged,
+            "source change before publication publishes SourceChanged");
+        expect(!cancelledAtCallback && !GapInternal::GetHostDiagnostics(*feature).isCancelledTerminal,
+            "a non-cancelled failure is never reported as cancelled");
+        const auto detachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!HostTestSupport::Detach(feature) && std::chrono::steady_clock::now() < detachDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::cout << (failures == 0 ? "PASS" : "FAIL") << " GapDisplay.CancellationTerminal\n";
+    return failures;
 }
 
 // 输入规格来自 integration-20261011/host/consumer-real-input.json；只验证真实小样本公共请求链。
@@ -1223,7 +1731,7 @@ int GetGapRealSmallFailCount(const char* rawPath, const char* referencePath, boo
         context.views = std::make_shared<GapRealViews>();
         auto control = std::make_shared<GapRealControl>();
         context.host = control;
-        if (!expect(feature->AttachHost(context), "real ROI feature attaches through existing SPI")) continue;
+        if (!expect(HostTestSupport::Attach(feature, context), "real ROI feature attaches through existing SPI")) continue;
         GapHostRequest request; request.action=GapHostAction::Start; request.start=config.defaultStart;
         GapHostResult completed;
         int callbacks = 0;
@@ -1233,7 +1741,7 @@ int GetGapRealSmallFailCount(const char* rawPath, const char* referencePath, boo
         expect(accepted, "real ROI public Gap Start is accepted");
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         while (accepted && callbacks==0 && std::chrono::steady_clock::now()<deadline) {
-            feature->OnHostTick();
+            HostTestSupport::Tick(feature);
             control->Drain();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -1327,13 +1835,13 @@ int GetGapRealSmallFailCount(const char* rawPath, const char* referencePath, boo
             expect(exitAccepted, "real ROI public Exit is accepted");
             const auto exitDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
             while (exitAccepted && exitCallbacks==0 && std::chrono::steady_clock::now()<exitDeadline) {
-                feature->OnHostTick(); control->Drain();
+                HostTestSupport::Tick(feature); control->Drain();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             if (exitAccepted && exitCallbacks==0) { expect(false,"real ROI Exit timed out"); std::abort(); }
             expect(exitCallbacks==1 && !feature->GetState().isViewActive, "real ROI Exit clears the view exactly once");
         }
-        expect(feature->DetachHost(),"real ROI feature detaches after completion");
+        expect(HostTestSupport::Detach(feature),"real ROI feature detaches after completion");
     }
     return failures;
 }

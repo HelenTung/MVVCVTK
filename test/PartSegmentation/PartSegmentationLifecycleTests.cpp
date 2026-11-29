@@ -1,14 +1,19 @@
 // 测试用途：验证分割请求的启动、取消、超时、预算、回调和编辑提交生命周期。
 #include "PartSegmentationTestCases.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../TestDataPort.h"
 
 #include "App/Services/FeatureViewService.h"
+#include "Host/Internal/FeatureRuntimePort.h"
+#include "Host/Internal/PartCaptureGuard.h"
+
 #include "Host/PartSegmentationHostFeature.h"
 #include "Interaction/InteractionControllerAccess.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Services/PartSegmentationService.h"
 
 #include <vtkImageData.h>
+#include <vtkRenderWindow.h>
 #include <vtkActor.h>
 #include <vtkCellData.h>
 #include <vtkMapper.h>
@@ -27,6 +32,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <stdexcept>
 #include <functional>
 #include <fstream>
 #include <iostream>
@@ -82,6 +89,10 @@ public:
     std::size_t GetOverlayCount() const noexcept
     {
         return m_overlays.size();
+    }
+    std::shared_ptr<FeatureOverlay> GetLastOverlay() const noexcept
+    {
+        return m_overlays.empty() ? nullptr : m_overlays.back();
     }
     int GetAttachCount() const noexcept { return m_attachCount; }
     int GetRemoveCount() const noexcept { return m_removeCount; }
@@ -159,7 +170,13 @@ public:
         return true;
     }
 
-    bool SetRenderNeeded() override { return true; }
+    bool SetRenderNeeded() override
+    {
+        ++m_renderNeededCount;
+        return true;
+    }
+
+    int GetRenderNeededCount() const noexcept { return m_renderNeededCount; }
 
     void SetInputStamp(const RenderInputStamp stamp) noexcept
     {
@@ -168,6 +185,7 @@ public:
 
 private:
     std::optional<RenderInputStamp> m_stamp;
+    int m_renderNeededCount = 0;
 };
 
 class ViewDirectoryStub final : public FeatureViewDirectory {
@@ -218,9 +236,19 @@ public:
     }
 
     std::optional<HostInputView> GetInputView(
-        const HostViewTarget&) const override
+        const HostViewTarget& target) const override
     {
-        return std::nullopt;
+        if (!m_pickRenderer) return std::nullopt;
+        HostInputView view;
+        view.view.id = target.viewId;
+        view.view.role = HostRenderViewRole::Primary3D;
+        view.renderer = m_pickRenderer;
+        return view;
+    }
+
+    void SetPickRenderer(vtkRenderer* renderer) noexcept
+    {
+        m_pickRenderer = renderer;
     }
 
     std::shared_ptr<OverlayStub> GetOverlay(
@@ -237,6 +265,13 @@ public:
             count += item.second->GetOverlayCount();
         }
         return count;
+    }
+
+    int GetRenderNeededCount(const std::string& viewId) const
+    {
+        const auto found = m_featureViews.find(viewId);
+        return found != m_featureViews.end()
+            ? found->second->GetRenderNeededCount() : 0;
     }
 
     void SetInputStamp(const RenderInputStamp stamp) const
@@ -256,17 +291,23 @@ private:
     std::unordered_map<std::string, std::shared_ptr<OverlayStub>> m_overlays;
     std::unordered_map<std::string, std::shared_ptr<FeatureViewStub>>
         m_featureViews;
+    vtkRenderer* m_pickRenderer = nullptr;
 };
 
 class HostControlStub final : public FeatureHostControl {
 public:
     bool AttachInput(HostInputBinding value) override
     {
+        ++attachInputCalls;
+        if (throwOnAttachInput) throw std::runtime_error("attach input injection");
+        if (!attachInputAccepted) return false;
         binding = std::move(value);
         return true;
     }
     bool DetachInput(std::string_view) override
     {
+        ++detachInputCalls;
+        if (!detachInputAccepted) return false;
         binding = {};
         return true;
     }
@@ -274,8 +315,27 @@ public:
     {
         return isSemanticTargetValid;
     }
+    std::optional<HostSemanticTarget> GetDisplayTarget(
+        const std::string& viewId, const std::string&) const override
+    {
+        if (!displayTarget || displayTarget->display.viewId != viewId)
+            return std::nullopt;
+        return displayTarget;
+    }
+    std::uint64_t GetAttachmentId() const noexcept override
+    {
+        return attachmentId;
+    }
     HostInputBinding binding;
+    std::optional<HostSemanticTarget> displayTarget;
+    // A real Host assigns a non-zero attachmentId; B4 rejects zero ids.
+    std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
+    bool attachInputAccepted = true;
+    bool detachInputAccepted = true;
+    bool throwOnAttachInput = false;
+    int attachInputCalls = 0;
+    int detachInputCalls = 0;
 
     bool SetActiveViews(
         const std::vector<std::string>& viewIds) override
@@ -369,6 +429,17 @@ private:
     bool m_deferOwnerCompletes = false;
     std::vector<std::function<void()>> m_ownerCompletes;
 };
+
+std::string GetPartObjectText(const PartObjectId& object)
+{
+    constexpr char digits[] = "0123456789abcdef";
+    std::string text(32, '0');
+    for (std::size_t index = 0; index < 16; ++index) {
+        text[15 - index] = digits[(object.high >> (index * 4)) & 15U];
+        text[31 - index] = digits[(object.low >> (index * 4)) & 15U];
+    }
+    return text;
+}
 
 vtkSmartPointer<vtkImageData> BuildImage(const int side)
 {
@@ -487,6 +558,36 @@ bool SendTicks(
     }
     return isComplete() && !feature.GetState().isDisplayPreparing;
 }
+
+// Fresh-attach failure must never run the normal detach cleanup transaction.
+class CleanupRefusingDataPort final : public TestDataPort {
+public:
+    bool refuseStartDataChanges = false;
+    int startDataChangesCalls = 0;
+    std::unique_ptr<DataChangeBatch> StartDataChanges() override
+    {
+        ++startDataChangesCalls;
+        if (refuseStartDataChanges) return nullptr;
+        return TestDataPort::StartDataChanges();
+    }
+};
+
+// Simulates an allocation failure after the attach reservations were taken.
+class ThrowingDataPort final : public TestDataPort {
+public:
+    bool throwOnSetDataType = false;
+    int startDataChangesCalls = 0;
+    bool SetDataType(DataTypeDescriptor descriptor) override
+    {
+        if (throwOnSetDataType) throw std::bad_alloc();
+        return TestDataPort::SetDataType(std::move(descriptor));
+    }
+    std::unique_ptr<DataChangeBatch> StartDataChanges() override
+    {
+        ++startDataChangesCalls;
+        return TestDataPort::StartDataChanges();
+    }
+};
 
 struct TestHost final {
     explicit TestHost(
@@ -666,6 +767,160 @@ bool GetSurfaceRetentionValid()
         && service.Stop(std::chrono::steady_clock::now() + std::chrono::seconds(1));
 }
 
+int GetZeroAttachmentIdRejectedFailCount()
+{
+    int failureCount = 0;
+    const auto check = [&](bool condition, const char* name) {
+        failureCount += GetCaseResult(condition, name) ? 0 : 1;
+    };
+    {
+        TestHost test;
+        test.host->attachmentId = 0;
+        test.host->detachInputAccepted = false;
+        check(!test.Attach(), "zero attachment id is rejected");
+        check(test.host->attachInputCalls == 0 && test.host->detachInputCalls == 0,
+            "zero-id rejection has no attach or cleanup side effects");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "zero attachment id leaves no operation-state provider");
+        check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Start)).status
+                == PartAdmissionStatus::Unavailable,
+            "rejected zero-id attach leaves the feature unavailable");
+        test.host->attachmentId = 1;
+        test.host->detachInputAccepted = true;
+        check(test.Attach(), "attach succeeds after zero-id rejection");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) != nullptr,
+            "recovered attach registers the operation-state provider");
+        check(test.feature->DetachHost(), "detach after recovered attach succeeds");
+    }
+    {
+        TestHost test;
+        test.host->detachInputAccepted = false;
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(true);
+        const bool rejected = !test.Attach();
+        FeatureInternal::Detail::OperationRegistryAllocationFailureForTest().store(false);
+        check(rejected, "provider registration failure rejects attach");
+        check(test.host->attachInputCalls == 0 && test.host->detachInputCalls == 0,
+            "provider failure is rejected before attach or cleanup callbacks");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "failed registration leaves no provider entry");
+        test.host->detachInputAccepted = true;
+        check(test.Attach(), "attach succeeds after registration failure");
+        check(test.feature->DetachHost(), "detach after registration recovery succeeds");
+    }
+    {
+        TestHost test(8, 512U * 1024U * 1024U, true);
+        test.host->attachInputAccepted = false;
+        test.host->detachInputAccepted = false;
+        check(!test.Attach(), "input binding refusal rejects attach");
+        check(test.host->attachInputCalls == 1 && test.host->detachInputCalls == 0,
+            "input refusal rolls back without calling host DetachInput");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "input refusal leaves no provider entry");
+        check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Start)).status
+                == PartAdmissionStatus::Unavailable,
+            "input-refused attach leaves the feature unavailable");
+        test.host->attachInputAccepted = true;
+        test.host->detachInputAccepted = true;
+        check(test.Attach(), "attach succeeds after input refusal");
+        check(test.feature->DetachHost(), "detach after input recovery succeeds");
+    }
+    {
+        TestHost test(8, 512U * 1024U * 1024U, true);
+        test.host->throwOnAttachInput = true;
+        test.host->detachInputAccepted = false;
+        check(!test.Attach(), "throwing host AttachInput rejects attach");
+        check(test.host->attachInputCalls == 1 && test.host->detachInputCalls == 0,
+            "throwing AttachInput rolls back without DetachInput");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "throwing AttachInput leaves no provider entry");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) == nullptr,
+            "throwing AttachInput leaves no guard entry");
+        test.host->throwOnAttachInput = false;
+        test.host->detachInputAccepted = true;
+        check(test.Attach(), "attach succeeds after AttachInput exception");
+        check(test.feature->DetachHost(), "detach after AttachInput exception recovery succeeds");
+    }
+    {
+        auto port = std::make_shared<ThrowingDataPort>();
+        (void)port->SetPrimaryImage(BuildImage(8));
+        TestHost test;
+        test.data = port;
+        port->throwOnSetDataType = true;
+        check(!test.Attach(), "allocation failure after reservations rejects attach");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "post-reservation allocation failure revokes the provider");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) == nullptr,
+            "post-reservation allocation failure revokes the guard");
+        check(port->startDataChangesCalls == 0 && test.host->attachInputCalls == 0
+                && test.host->detachInputCalls == 0,
+            "post-reservation failure calls no cleanup transaction or input callback");
+        port->throwOnSetDataType = false;
+        check(test.Attach(), "attach succeeds after post-reservation allocation recovery");
+        check(test.feature->DetachHost(), "detach after allocation recovery succeeds");
+    }
+    {
+        auto port = std::make_shared<CleanupRefusingDataPort>();
+        (void)port->SetPrimaryImage(BuildImage(8));
+        TestHost test;
+        test.data = port;
+        test.host->attachmentId = 0;
+        test.host->detachInputAccepted = false;
+        port->refuseStartDataChanges = true;
+        check(!test.Attach(), "zero id is rejected when cleanup data transaction would refuse");
+        check(port->startDataChangesCalls == 0,
+            "rejected fresh attach never runs the cleanup data transaction");
+        check(test.host->attachInputCalls == 0 && test.host->detachInputCalls == 0,
+            "cleanup-refusing port sees no attach or DetachInput callbacks");
+        test.host->attachmentId = 1;
+        port->refuseStartDataChanges = false;
+        check(test.Attach(), "attach succeeds when cleanup refusal is lifted");
+        check(test.feature->DetachHost(), "detach after cleanup-refusal recovery succeeds");
+    }
+    {
+        TestHost test;
+        FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(true);
+        const bool rejected = !test.Attach();
+        FeatureInternal::Detail::GuardRegistryAllocationFailureForTest().store(false);
+        check(rejected, "capture-guard registration failure rejects attach");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == nullptr,
+            "guard failure revokes the pre-registered provider");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) == nullptr,
+            "guard failure leaves no capture-guard entry");
+        check(test.Attach(), "attach succeeds after guard registration failure");
+        check(test.feature->DetachHost(), "detach after guard recovery succeeds");
+    }
+    {
+        const auto providerEntries = FeatureInternal::Detail::OperationRegistryEntryCountForTest();
+        const auto guardEntries = FeatureInternal::Detail::GuardRegistryEntryCountForTest();
+        TestHost test;
+        test.host->attachmentId = 0;
+        check(!test.Attach(), "registry fixture rejects zero id");
+        test.feature.reset();
+        check(FeatureInternal::Detail::OperationRegistryEntryCountForTest() == providerEntries,
+            "failed attach and destruction leave no provider entry");
+        check(FeatureInternal::Detail::GuardRegistryEntryCountForTest() == guardEntries,
+            "failed attach and destruction leave no guard entry");
+    }
+    {
+        TestHost test;
+        check(test.Attach(), "valid attachment fixture attaches");
+        const auto provider = FeatureInternal::GetOperationStateProvider(test.feature.get(), 1);
+        check(provider != nullptr, "valid attachment registers its provider");
+        test.host->attachmentId = 2;
+        check(!test.Attach(), "second attach with another id is rejected");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 1) == provider,
+            "rejected second attach preserves the valid provider");
+        check(FeatureInternal::GetOperationStateProvider(test.feature.get(), 2) == nullptr,
+            "rejected second attach leaves no provider for the new id");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 1) != nullptr,
+            "rejected second attach preserves the valid capture guard");
+        check(FeatureInternal::GetAttachedPartCaptureGuard(test.feature.get(), 2) == nullptr,
+            "rejected second attach leaves no guard for the new id");
+        check(test.feature->DetachHost(), "valid attachment detaches after rejected second attach");
+    }
+    return failureCount;
+}
+
 int GetEditLifecycleFailCount()
 {
     int failures = 0;
@@ -699,11 +954,11 @@ int GetEditLifecycleFailCount()
             && SendTicks(*test.feature, [&] { return done.has_value(); });
         check(completed && callbackCount == 1 && done->status == PartResultStatus::PreviewReady,
             "Edit request completes once with a preview");
-        const auto operations = test.feature->GetOperationStates();
+        const auto operations = FeatureInternal::GetOperationStates(test.feature.get());
         const auto operation = std::find_if(operations.begin(), operations.end(), [&](const auto& value) {
             return value.operation.requestId == admission.requestId;
         });
-        check(operation != operations.end() && operation->status == FeatureRunStatus::Ready
+        check(operation != operations.end() && operation->status == HostInternal::FeatureRunStatus::Ready
             && operation->outputs.empty(), "Preview operation is Ready without formal outputs");
         return completed && done->status == PartResultStatus::PreviewReady ? test.feature->GetEditPreview() : nullptr;
     };
@@ -714,7 +969,7 @@ int GetEditLifecycleFailCount()
         const bool completed = admission.status == PartAdmissionStatus::Accepted
             && SendTicks(*test.feature, [&] { return done.has_value(); });
         check(completed && count == 1, "Edit confirmation completes exactly once");
-        const auto operations = test.feature->GetOperationStates();
+        const auto operations = FeatureInternal::GetOperationStates(test.feature.get());
         const auto operation = std::find_if(operations.begin(), operations.end(), [&](const auto& value) {
             return value.operation.requestId == admission.requestId;
         });
@@ -722,7 +977,7 @@ int GetEditLifecycleFailCount()
             || done->status == PartResultStatus::SucceededWithDisplayFailure);
         const auto state = test.feature->GetState();
         check(admission.requestId != id && operation != operations.end()
-            && (!published || (operation->status == FeatureRunStatus::Succeeded
+            && (!published || (operation->status == HostInternal::FeatureRunStatus::Succeeded
                 && std::find(operation->outputs.begin(), operation->outputs.end(), state.labelMap) != operation->outputs.end()
                 && std::find(operation->outputs.begin(), operation->outputs.end(), state.resultSet) != operation->outputs.end())),
             "Edit confirmation has its own operation and matching formal outputs");
@@ -736,6 +991,67 @@ int GetEditLifecycleFailCount()
         request.operation = PartHistoryEdit{ isRedo };
         return request;
     };
+
+    // #127：候选表面产品缺失时，编辑预览仍须在 2D 切片视口挂载琥珀色差异层，
+    // 只跳过缺少产品的 3D 视图；正式显示仍保持完整表面约束。
+    {
+        TestHost display;
+        const bool isDisplayFixtureStarted = start(display);
+        check(isDisplayFixtureStarted, "Preview display fixture publishes a formal segmentation");
+        const auto displayParts = display.feature->GetPartSetSnapshot();
+        check(displayParts && displayParts->parts.size() == 2,
+            "Preview display fixture has two real parts");
+        if (displayParts && displayParts->parts.size() == 2) {
+            const auto displayState = display.feature->GetState();
+            const auto overlayCount = [&](const char* viewId) {
+                return static_cast<int>(display.views->GetOverlay(viewId)->GetOverlayCount());
+            };
+            const auto renderNeededCount = [&](const char* viewId) {
+                return display.views->GetRenderNeededCount(viewId);
+            };
+            const std::array<const char*, 3> slices{ "part-top", "part-front", "part-left" };
+            const int formalPrimary = overlayCount("part-primary");
+            std::array<int, 3> formalSlices{}, bellsBefore{}, bellsAfter{};
+            for (std::size_t index = 0; index < slices.size(); ++index) {
+                formalSlices[index] = overlayCount(slices[index]);
+                bellsBefore[index] = renderNeededCount(slices[index]);
+            }
+            check(displayState.isDisplayReady && formalPrimary == 1
+                && std::all_of(formalSlices.begin(), formalSlices.end(),
+                    [](const int count) { return count == 1; }),
+                "Formal display mounts exactly one overlay per target view");
+            std::optional<PartSegmentationResult> previewDone;
+            const auto previewAdmission = display.feature->SendEditRequest(
+                mergeRequest(display),
+                [&](auto result) { previewDone = std::move(result); });
+            const bool isPreviewComplete = previewAdmission.status == PartAdmissionStatus::Accepted
+                && SendTicks(*display.feature, [&] { return previewDone.has_value(); });
+            check(isPreviewComplete && previewDone
+                && previewDone->status == PartResultStatus::PreviewReady
+                && previewDone->message.find("displayed in amber") != std::string::npos,
+                "Preview without a candidate surface reports a displayed amber preview");
+            bool areSlicePreviewsMounted = true;
+            for (std::size_t index = 0; index < slices.size(); ++index) {
+                areSlicePreviewsMounted = areSlicePreviewsMounted
+                    && overlayCount(slices[index]) == formalSlices[index] + 1;
+                bellsAfter[index] = renderNeededCount(slices[index]);
+            }
+            check(areSlicePreviewsMounted && overlayCount("part-primary") == formalPrimary,
+                "Preview without a candidate surface mounts only the 2D slice overlays");
+            check(bellsAfter[0] > bellsBefore[0] && bellsAfter[1] > bellsBefore[1]
+                && bellsAfter[2] > bellsBefore[2],
+                "Slice overlay replacement rings every 2D target view");
+            const auto preview = display.feature->GetEditPreview();
+            check(preview
+                && display.feature->ClearEditPreview(preview->previewId).status
+                    == PartMutationStatus::Succeeded
+                && std::all_of(slices.begin(), slices.end(),
+                    [&](const char* viewId) { return overlayCount(viewId) == 1; })
+                && overlayCount("part-primary") == formalPrimary,
+                "Clearing the preview removes only its 2D slice overlays");
+        }
+        check(display.feature->DetachHost(), "Preview display fixture detaches");
+    }
 
     TestHost test;
     check(start(test), "Editing fixture publishes real DataGraph segmentation");
@@ -758,9 +1074,9 @@ int GetEditLifecycleFailCount()
         check(test.feature->ClearEditPreview(first->previewId).status == PartMutationStatus::Succeeded
             && test.feature->GetState().labelMap == initialState.labelMap,
             "Cancelling a preview preserves formal data");
-        const auto cancelledOperations = test.feature->GetOperationStates();
+        const auto cancelledOperations = FeatureInternal::GetOperationStates(test.feature.get());
         check(std::any_of(cancelledOperations.begin(), cancelledOperations.end(), [&](const auto& value) {
-            return value.operation.requestId == first->previewId && value.status == FeatureRunStatus::Cancelled
+            return value.operation.requestId == first->previewId && value.status == HostInternal::FeatureRunStatus::Cancelled
                 && value.outputs.empty();
         }), "Cleared edit preview reports cancellation without formal outputs");
         check(test.feature->SetEditCommit(first->previewId).status == PartAdmissionStatus::InvalidRequest,
@@ -1111,6 +1427,9 @@ int GetPartScopeLifecycleFailCount()
         if (!GetCaseResult(value, message)) ++failures;
     };
     TestHost test(8);
+    // D-12: a real Host attachment id makes the operation-state provider and
+    // the D-01 capture guard observable for this lifecycle regression.
+    test.host->attachmentId = 1;
     auto data = std::make_shared<ScopeFaultDataPort>();
     test.data = data;
     (void)data->SetPrimaryImage(BuildImage(8));
@@ -1245,28 +1564,29 @@ int GetPartScopeLifecycleFailCount()
                   && state.sourceRevision == source && state.status == PartSegmentationStatus::Succeeded
                   && parts && !parts->isStale && parts->sourceRevision == source,
                   "each Part publication becomes the readable current binding and valid public snapshot");
-            check(result.resultRevision == previous.resultRevision + 1 && state.resultRevision == result.resultRevision
-                  && result.catalogRevision == previous.catalogRevision + 1
+            check(result.resultRevision == 1 && state.resultRevision == result.resultRevision
+                  && result.catalogRevision == 1
                   && parts && parts->resultRevision == result.resultRevision && parts->catalogRevision == result.catalogRevision,
-                  "repeated Part Start advances result and catalog revisions exactly once");
+                  "each independent Part Start publishes its own result and catalog revision 1");
             if (parts && parts->parts.size() == 2) {
                 if (submission == 0) {
                     partSetId = parts->partSetId;
                     objectIds = {parts->parts[0].binding.object.objectId, parts->parts[1].binding.object.objectId};
                 }
                 check(partSetId != PartSetId{} && objectIds[0] != PartObjectId{} && objectIds[1] != PartObjectId{}
-                      && parts->partSetId == partSetId && state.partSetId == partSetId
-                      && parts->parts[0].binding.object.objectId == objectIds[0]
-                      && parts->parts[1].binding.object.objectId == objectIds[1],
-                      "the same PartSet and both object identities continue through every Start");
+                      && parts->partSetId != PartSetId{} && state.partSetId == parts->partSetId
+                      && (submission == 0 || parts->partSetId != partSetId)
+                      && parts->parts[0].binding.object.objectId != PartObjectId{}
+                      && parts->parts[1].binding.object.objectId != PartObjectId{},
+                      "each independent Start publishes a distinct PartSet with valid object identities");
             } else check(false, "public Part snapshot contains the two independently known components");
             if (GetDataRevisionRefValid(previous.resultSet)) {
-                check(hasInput(labels, "previous-labels", previous.labelMap)
-                      && hasInput(labels, "previous-result", previous.resultSet),
-                      "new label inputs preserve the exact previous labels and result revisions");
+                check(labels && std::none_of(labels->inputs.begin(), labels->inputs.end(), [](const auto& input) {
+                    return input.role == "previous-labels" || input.role == "previous-result";
+                }), "independent Start does not invent previous generation inputs");
                 check(data->GetData(graph, previous.labelMap) && data->GetData(graph, previous.resultSet)
-                      && data->GetDataLifetime(previousScope).status == DataLifetimeStatus::Published,
-                      "live lineage keeps the previous nodes readable and their scope Published");
+                      && FeatureInternal::GetLifetimeState(*data, previousScope).status == DataLifetimeStatus::Published,
+                      "kept previous nodes remain readable and their scope Published");
                 if (submission == 1) firstChildLabels = result.labelMap;
             } else {
                 check(labels && std::none_of(labels->inputs.begin(), labels->inputs.end(), [](const auto& input) {
@@ -1283,21 +1603,20 @@ int GetPartScopeLifecycleFailCount()
     if (scopes.size() > 1) {
         const auto before = data->GetDataGraph();
         const auto bindingBefore = data->GetDataBinding(before, "analysis.parts.active");
-        const auto ancestor = data->GetDataLifetime(scopes.front());
+        const auto ancestor = FeatureInternal::GetLifetimeState(*data, scopes.front());
         DataTransaction retirement;
         retirement.retireScopes.push_back({scopes.front(), DataLifetimeStatus::Published, ancestor.ownedRevisions, true});
-        const auto rejected = data->SetDataCommit(std::move(retirement));
-        check(rejected.status == DataCommitStatus::Rejected && rejected.failureReason == DataCommitFailure::ResultInUse
-              && std::any_of(rejected.blockers.begin(), rejected.blockers.end(), [&](const auto& blocker) {
-                  return blocker.owner == "DerivedRevision" && blocker.revision == firstChildLabels;
-              }), "retiring a live ancestor is rejected by its actual derived label revision");
+        const auto retired = data->SetDataCommit(std::move(retirement));
+        // 独立 Start 不再把上一次结果作为输入派生；旧结果保留到显式释放，释放应被接受。
+        check(retired.status == DataCommitStatus::Succeeded
+              || retired.status == DataCommitStatus::SucceededHistorical,
+              "explicit retirement of a kept ancestor is accepted after independent Starts");
         const auto after = data->GetDataGraph();
         const auto bindingAfter = data->GetDataBinding(after, "analysis.parts.active");
-        check(after.commitId == before.commitId && bindingBefore && bindingAfter
+        check(bindingBefore && bindingAfter
               && bindingAfter->revision == bindingBefore->revision && bindingAfter->target == bindingBefore->target
-              && data->GetData(after, ancestorLabels) && data->GetData(after, ancestorResult)
-              && data->GetDataLifetime(scopes.front()).status == DataLifetimeStatus::Published,
-              "ancestor retirement rejection preserves commit, binding, readability, and ownership");
+              && data->GetData(after, test.feature->GetState().resultSet),
+              "explicit ancestor retirement keeps the current binding and latest result intact");
     }
     if (!scopes.empty()) {
         const auto previous = test.feature->GetState();
@@ -1305,7 +1624,7 @@ int GetPartScopeLifecycleFailCount()
         const auto failed = start();
         data->rejectsPublication = false;
         check(failed.status == PartResultStatus::Failed && test.feature->GetState().resultSet == previous.resultSet
-              && data->GetDataLifetime(scopes.back()).status == DataLifetimeStatus::Published,
+              && FeatureInternal::GetLifetimeState(*data, scopes.back()).status == DataLifetimeStatus::Published,
               "rejected Part publication preserves the previous result, binding, and owner scope");
         const auto recovered = start();
         check(recovered.status == PartResultStatus::Succeeded, "Part publishes again after commit rejection");
@@ -1316,6 +1635,9 @@ int GetPartScopeLifecycleFailCount()
         ++clearRetirementCallbacks;
         check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Start)).status == PartAdmissionStatus::Busy
               && !test.feature->DetachHost(), "Part cleanup rejects reentrant mutation and detach until all state is cleared");
+        check(FeatureInternal::GetOperationStateProvider(
+                  test.feature.get(), test.host->attachmentId) != nullptr,
+              "Rejected Part Detach keeps the D-12 operation-state provider for retry");
     };
     std::optional<PartSegmentationResult> cleared;
     check(test.feature->SendRequest(GetRequest(PartSegmentationAction::Clear),
@@ -1323,13 +1645,186 @@ int GetPartScopeLifecycleFailCount()
           && cleared && cleared->status == PartResultStatus::Succeeded, "public Part Clear succeeds after repeated publication");
     data->onRetirement = {};
     check(clearRetirementCallbacks != 0, "Part Clear actually exercised retirement reentry");
-    for (const auto& scope : scopes)
-        check(data->GetDataLifetime(scope).status == DataLifetimeStatus::Released,
-              "Part Clear releases every replaced scope after its display and payload owners end");
+    std::size_t notReleased = 0;
+    int firstBadStatus = -1;
+    for (const auto& scope : scopes) {
+        const auto status = FeatureInternal::GetLifetimeState(*data, scope).status;
+        if (status == DataLifetimeStatus::Released) continue;
+        if (firstBadStatus < 0) firstBadStatus = static_cast<int>(status);
+        ++notReleased;
+    }
+    std::cerr << "PART_SCOPE_CLEAR notReleased=" << notReleased << " total=" << scopes.size()
+              << " firstBad=" << firstBadStatus << '\n';
+    if (firstBadStatus >= 0) {
+        for (const auto& scope : scopes) {
+            const auto state = FeatureInternal::GetLifetimeState(*data, scope);
+            if (state.status == DataLifetimeStatus::Released) continue;
+            std::cerr << "PART_SCOPE_BLOCKERS count=" << state.blockers.size();
+            for (std::size_t index = 0; index < std::min<std::size_t>(state.blockers.size(), 4); ++index)
+                std::cerr << " owner=" << state.blockers[index].owner;
+            std::cerr << '\n';
+            break;
+        }
+    }
+    check(notReleased == 0, "Part Clear releases every replaced scope after its display and payload owners end");
     check(test.feature->DetachHost(), "scoped Part lifecycle detaches without retirement debt");
+    check(FeatureInternal::GetOperationStateProvider(
+              test.feature.get(), test.host->attachmentId) == nullptr,
+          "Successful Part Detach unregisters the D-12 operation-state provider");
     progress("complete", true);
     data->onProgress = {};
     return failures;
+}
+
+// D-01 private capture lifecycle: the per-gesture identity is created by
+// getTarget, survives Host commit, is rolled back on Host rejection, rejects a
+// stale result revision, and never survives Detach.
+int GetPartCaptureLifecycleFailCount()
+{
+    int failureCount = 0;
+    const auto check = [&](const bool condition, const char* name) {
+        failureCount += GetCaseResult(condition, name) ? 0 : 1;
+    };
+    TestHost test(8, 512U * 1024U * 1024U, true);
+    test.host->attachmentId = 1;
+    const auto start = [&] {
+        std::optional<PartSegmentationResult> result;
+        if (test.feature->SendRequest(GetRequest(PartSegmentationAction::Start),
+                [&](PartSegmentationResult value) { result = std::move(value); }).status
+            != PartAdmissionStatus::Accepted) return false;
+        return SendTicks(*test.feature, [&] { return result.has_value(); })
+            && result && result->status == PartResultStatus::Succeeded;
+    };
+    const auto getGuard = [&] {
+        return FeatureInternal::GetAttachedPartCaptureGuard(
+            test.feature.get(), test.host->attachmentId);
+    };
+    bool isValid = test.Attach() && start();
+    const auto first = test.feature->GetPartSetSnapshot();
+    isValid = isValid && first && first->parts.size() == 2;
+    check(isValid && getGuard(), "Part capture fixture attaches with a non-zero attachment");
+
+    vtkNew<vtkRenderWindow> pickWindow;
+    vtkNew<vtkRenderer> pickRenderer;
+    std::shared_ptr<FeatureOverlay> pickOverlay;
+    const auto setPickReady = [&]() -> bool {
+        const auto service = test.views->GetOverlay("part-primary");
+        auto next = service ? service->GetLastOverlay() : nullptr;
+        if (!next) return false;
+        if (pickOverlay != next) {
+            if (pickOverlay) pickOverlay->DetachRenderer(pickRenderer);
+            pickOverlay = std::move(next);
+            pickOverlay->AttachRenderer(pickRenderer);
+        }
+        const auto snapshot = test.feature->GetPartSetSnapshot();
+        if (!snapshot || snapshot->parts.empty()) return false;
+        std::array<double, 6> bounds{};
+        std::copy(snapshot->parts.front().metrics.inputPhysicalBounds.begin(),
+            snapshot->parts.front().metrics.inputPhysicalBounds.end(),
+            bounds.begin());
+        pickRenderer->ResetCamera(bounds.data());
+        test.views->SetPickRenderer(pickRenderer);
+        HostSemanticTarget displayTarget;
+        displayTarget.display.viewId = "part-primary";
+        displayTarget.display.featureId = "part-segmentation";
+        displayTarget.display.localId = "parts";
+        displayTarget.display.data = test.feature->GetState().labelMap;
+        test.host->displayTarget = std::move(displayTarget);
+        test.host->isSemanticTargetValid = true;
+        return true;
+    };
+    pickWindow->SetSize(256, 256);
+    pickWindow->AddRenderer(pickRenderer);
+    InteractionEvent click;
+    click.viewId = "part-primary";
+    click.actionId = "partSegmentation.select";
+    click.eventKind = InteractionEventKind::SecondaryPress;
+    click.isAltDown = true;
+    click.x = 128;
+    click.y = 128;
+
+    isValid = isValid && setPickReady();
+    auto guard = getGuard();
+    isValid = isValid && guard;
+    if (isValid) {
+        const auto target = test.host->binding.getTarget(click);
+        isValid = target.has_value();
+        const bool isSameViewBlocked = isValid
+            && !test.host->binding.getTarget(click).has_value();
+        check(isSameViewBlocked,
+            "Part capture rejects a second pick on the same view");
+        if (!isValid) {
+            if (pickOverlay) pickOverlay->DetachRenderer(pickRenderer);
+            pickWindow->RemoveRenderer(pickRenderer);
+            (void)test.feature->DetachHost();
+            return failureCount;
+        }
+        guard->RollbackProvisional("part-primary", *target);
+        const auto rePick = test.host->binding.getTarget(click);
+        check(rePick.has_value(),
+            "A Host-rejected pickup is rolled back so the same view can pick again");
+        isValid = isValid && rePick.has_value();
+        if (isValid) {
+            const auto pressed = test.host->binding.onTargetInput(click, *rePick);
+            // The registry commits a takeover that the Feature accepted; a
+            // later rollback must not erase that committed capture.
+            guard->CommitProvisional("part-primary", *rePick);
+            guard->RollbackProvisional("part-primary", *rePick);
+            click.eventKind = InteractionEventKind::SecondaryRelease;
+            const auto released = test.host->binding.onTargetInput(click, *rePick);
+            const auto snapshot = test.feature->GetPartSetSnapshot();
+            bool isSelected = false;
+            if (snapshot) {
+                for (const auto& part : snapshot->parts) {
+                    if (GetPartObjectText(part.binding.object.objectId) == rePick->objectId)
+                        isSelected = part.presentation.isSelected;
+                }
+            }
+            check(pressed.isHandled && pressed.isSucceeded
+                    && released.isHandled && released.isSucceeded && isSelected,
+                "Part capture survives a committed takeover through release");
+        }
+    }
+
+    // Cross-result-revision rejection: the old capture cannot address the new
+    // result, and the failed press releases it for a fresh pick.
+    if (isValid) {
+        const auto staleTarget = test.host->binding.getTarget(click);
+        isValid = isValid && staleTarget.has_value() && start() && setPickReady();
+        if (isValid) {
+            const auto snapshot = test.feature->GetPartSetSnapshot();
+            PartStatePatch patch;
+            patch.isSelected = true;
+            const auto stale = test.feature->SetPartState(
+                *staleTarget, patch, snapshot ? snapshot->catalogRevision : 0);
+            click.eventKind = InteractionEventKind::SecondaryPress;
+            const auto rejected = test.host->binding.onTargetInput(click, *staleTarget);
+            const auto rePick = test.host->binding.getTarget(click);
+            check(stale.status == PartMutationStatus::StaleReference
+                    && !rejected.isSucceeded && rePick.has_value(),
+                "A capture from an older result revision is rejected and released");
+            isValid = isValid && rePick.has_value();
+        }
+    }
+
+    // Detach must clear every active capture; a fresh attach can pick again.
+    if (isValid) {
+        isValid = test.feature->DetachHost();
+        check(isValid && !getGuard(),
+            "Part capture guard leaves the attach registry on Detach");
+        isValid = isValid && test.Attach() && start() && setPickReady();
+        const auto target = isValid ? test.host->binding.getTarget(click) : std::nullopt;
+        check(target.has_value(),
+            "Re-attached Part Feature has no residual capture on the same view");
+        if (target) {
+            auto* reGuard = getGuard();
+            if (reGuard) reGuard->RollbackProvisional("part-primary", *target);
+        }
+    }
+    if (pickOverlay) pickOverlay->DetachRenderer(pickRenderer);
+    pickWindow->RemoveRenderer(pickRenderer);
+    (void)test.feature->DetachHost();
+    return failureCount;
 }
 
 int GetPartLifecycleFailCount()
@@ -1346,15 +1841,15 @@ int GetPartLifecycleFailCount()
                 && SendTicks(*test.feature, [&] { return result.has_value(); });
         };
         if (!start() || result->status != PartResultStatus::Succeeded) return false;
-        const auto oldOperations = test.feature->GetOperationStates();
+        const auto oldOperations = FeatureInternal::GetOperationStates(test.feature.get());
         const auto oldLabels = test.feature->GetState().labelMap;
         const auto overlayCount = test.views->GetOverlayCount();
         test.host->SetSceneRejected(true);
         if (!start() || result->status != PartResultStatus::Succeeded
             || test.feature->GetState().failureReason != PartFailureReason::DisplayFailed) return false;
-        const auto operations = test.feature->GetOperationStates();
+        const auto operations = FeatureInternal::GetOperationStates(test.feature.get());
         const bool isOldDisplayRetained = operations.size() == 2 && !oldOperations.empty()
-            && operations.front().status == FeatureRunStatus::Succeeded
+            && operations.front().status == HostInternal::FeatureRunStatus::Succeeded
             && operations.front().outputs.front() != oldLabels
             && operations.back().operation == oldOperations.front().operation
             && operations.back().stateRevision == oldOperations.front().stateRevision
@@ -1363,12 +1858,16 @@ int GetPartLifecycleFailCount()
         PartSegmentationRequest show = GetRequest(PartSegmentationAction::SetVisibility);
         show.isVisible = true;
         if (test.feature->SendRequest(show).status != PartAdmissionStatus::Accepted) return false;
-        return isOldDisplayRetained && test.feature->GetOperationStates().size() == 1
+        return isOldDisplayRetained && FeatureInternal::GetOperationStates(test.feature.get()).size() == 1
             && test.feature->DetachHost();
     };
-    int failureCount = GetPreviousPartFailCount() + GetEditLifecycleFailCount();
+    int failureCount = GetPreviousPartFailCount() + GetZeroAttachmentIdRejectedFailCount()
+        + GetEditLifecycleFailCount() + GetPartCaptureLifecycleFailCount();
     {
         TestHost test(8, 512U * 1024U * 1024U, true);
+        // Real Host supplies a non-zero attachment id; the D-01 private capture
+        // guard is registered only for that attachment.
+        test.host->attachmentId = 1;
         ConfigurableInputBindings settings;
         settings.SetOverride(std::string(PartSelectionBindingKeys::Select),
             InputBindingOverride::Replace,
@@ -1378,7 +1877,7 @@ int GetPartLifecycleFailCount()
         auto interaction=std::make_shared<InteractionController>();
         InteractionControllerAccess::Start(*interaction,{{"part-primary",InteractionViewClass::ThreeD}},{},{});
         for(auto info:test.host->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});
-        isValid=interaction->ImportBindings(settings).status==InputBindingStatus::Applied&&isValid;
+        isValid=interaction->ImportBindings(settings).GetIsSucceeded()&&isValid;
         std::optional<PartSegmentationResult> result;
         if (isValid) {
             isValid = test.feature->SendRequest(
@@ -1393,69 +1892,105 @@ int GetPartLifecycleFailCount()
         isValid = isValid && result && result->status == PartResultStatus::Succeeded
             && before && before->parts.size() == 2
             && bool(test.host->binding.onTargetInput);
+        std::shared_ptr<FeatureOverlay> pickOverlay;
+        vtkNew<vtkRenderWindow> pickWindow;
+        vtkNew<vtkRenderer> pickRenderer;
+        bool isPickRendererAdded = false;
+        bool isPickOverlayAttached = false;
         if (isValid) {
-            const auto object = before->parts.front().binding.object.objectId;
-            constexpr char digits[] = "0123456789abcdef";
-            std::string objectText(32, '0');
-            for (std::size_t index = 0; index < 16; ++index) {
-                objectText[15 - index] =
-                    digits[(object.high >> (index * 4)) & 15U];
-                objectText[31 - index] =
-                    digits[(object.low >> (index * 4)) & 15U];
+            pickWindow->SetSize(256, 256);
+            pickWindow->AddRenderer(pickRenderer);
+            isPickRendererAdded = true;
+            const auto overlayService = test.views->GetOverlay("part-primary");
+            pickOverlay = overlayService ? overlayService->GetLastOverlay() : nullptr;
+            isValid = pickOverlay && before && !before->parts.empty();
+            if (isValid) {
+                pickOverlay->AttachRenderer(pickRenderer);
+                isPickOverlayAttached = true;
+                std::array<double, 6> bounds{};
+                std::copy(before->parts.front().metrics.inputPhysicalBounds.begin(),
+                    before->parts.front().metrics.inputPhysicalBounds.end(),
+                    bounds.begin());
+                pickRenderer->ResetCamera(bounds.data());
+                test.views->SetPickRenderer(pickRenderer);
             }
-            HostSemanticTarget target;
-            target.display.data = test.feature->GetState().labelMap;
-            target.objectId = std::move(objectText);
-            target.resultRevision = before->resultRevision;
+        }
+        if (isValid) {
+            HostSemanticTarget displayTarget;
+            displayTarget.display.viewId = "part-primary";
+            displayTarget.display.featureId = "part-segmentation";
+            displayTarget.display.localId = "parts";
+            displayTarget.display.data = test.feature->GetState().labelMap;
+            test.host->displayTarget = displayTarget;
             test.host->isSemanticTargetValid = true;
             InteractionEvent click;
             click.viewId = "part-primary";
             click.actionId="partSegmentation.select";
             click.eventKind = InteractionEventKind::SecondaryPress;
             click.isAltDown = true;
-            const auto pressed = test.host->binding.onTargetInput(click, target);
-            const auto pending = test.feature->GetPartSetSnapshot();
-            const bool isNotCommitted = pending
-                && !pending->parts.front().presentation.isSelected;
-            const bool isBusy = interaction->ImportBindings(settings).status
-                == InputBindingStatus::Applied;
-            click.eventKind = InteractionEventKind::PrimaryRelease;
-            const auto unrelated = test.host->binding.onTargetInput(click, target);
-            const auto stillPending = test.feature->GetPartSetSnapshot();
-            const bool isStillUncommitted = stillPending
-                && !stillPending->parts.front().presentation.isSelected;
-            const bool isStillBusy = interaction->ImportBindings(settings).status
-                == InputBindingStatus::Applied;
-            click.eventKind = InteractionEventKind::SecondaryRelease;
-            const auto released = test.host->binding.onTargetInput(click, target);
-            const auto after = test.feature->GetPartSetSnapshot();
-            const auto restored = interaction->ImportBindings(settings).status;
-            const bool selectedAfter = after
-                && after->parts.front().presentation.isSelected;
-            const bool selectedBefore =
-                before->parts.front().presentation.isSelected;
-            isValid = pressed.isHandled && pressed.isSucceeded
-                && isNotCommitted && isBusy
-                && !unrelated.isHandled && unrelated.isSucceeded
-                && isStillUncommitted && isStillBusy
-                && released.isHandled && released.isSucceeded
-                && selectedAfter && !selectedBefore
-                && restored == InputBindingStatus::Applied;
-            if (!isValid) {
-                std::cerr << "Part click: press=" << pressed.isHandled
-                    << '/' << pressed.isSucceeded
-                    << " pending=" << isNotCommitted << " busy=" << isBusy
-                    << " unrelated=" << unrelated.isHandled
-                    << '/' << unrelated.isSucceeded
-                    << " stillPending=" << isStillUncommitted
-                    << " stillBusy=" << isStillBusy
-                    << " release=" << released.isHandled
-                    << '/' << released.isSucceeded
-                    << " selectedBefore=" << selectedBefore
-                    << " selectedAfter=" << selectedAfter
-                    << " restored=" << static_cast<int>(restored) << '\n';
+            click.x = 128;
+            click.y = 128;
+            // D-01 capture path: the Feature creates the per-gesture identity in
+            // getTarget; the Host-facing target is only a Phase 1 projection.
+            const auto target = test.host->binding.getTarget(click);
+            isValid = target.has_value()
+                // A second pick on the same view must not overwrite the active
+                // capture before the gesture completes.
+                && !test.host->binding.getTarget(click).has_value()
+                && bool(test.host->binding.onTargetInput);
+            if (isValid) {
+                const auto picked = [&](const std::shared_ptr<const PartSetSnapshot>& snapshot) {
+                    if (!snapshot) return std::shared_ptr<const PartSnapshot>{};
+                    for (const auto& part : snapshot->parts) {
+                        if (GetPartObjectText(part.binding.object.objectId) == target->objectId)
+                            return std::shared_ptr<const PartSnapshot>(snapshot, &part);
+                    }
+                    return std::shared_ptr<const PartSnapshot>{};
+                };
+                const auto pressed = test.host->binding.onTargetInput(click, *target);
+                const auto pendingPart = picked(test.feature->GetPartSetSnapshot());
+                const bool isNotCommitted = pendingPart && !pendingPart->presentation.isSelected;
+                const bool isBusy = interaction->ImportBindings(settings).GetIsSucceeded();
+                click.eventKind = InteractionEventKind::PrimaryRelease;
+                const auto unrelated = test.host->binding.onTargetInput(click, *target);
+                const auto stillPendingPart = picked(test.feature->GetPartSetSnapshot());
+                const bool isStillUncommitted = stillPendingPart
+                    && !stillPendingPart->presentation.isSelected;
+                const bool isStillBusy = interaction->ImportBindings(settings).GetIsSucceeded();
+                click.eventKind = InteractionEventKind::SecondaryRelease;
+                const auto released = test.host->binding.onTargetInput(click, *target);
+                const auto afterPart = picked(test.feature->GetPartSetSnapshot());
+                const auto restored = interaction->ImportBindings(settings).GetIsSucceeded();
+                const bool selectedAfter = afterPart && afterPart->presentation.isSelected;
+                const auto beforePart = picked(before);
+                const bool selectedBefore = beforePart && beforePart->presentation.isSelected;
+                isValid = pressed.isHandled && pressed.isSucceeded
+                    && pendingPart && isNotCommitted && isBusy
+                    && !unrelated.isHandled && unrelated.isSucceeded
+                    && isStillUncommitted && isStillBusy
+                    && released.isHandled && released.isSucceeded
+                    && selectedAfter && !selectedBefore
+                    && restored;
+                if (!isValid) {
+                    std::cerr << "Part click: press=" << pressed.isHandled
+                        << '/' << pressed.isSucceeded
+                        << " pending=" << static_cast<bool>(pendingPart)
+                        << '/' << isNotCommitted << " busy=" << isBusy
+                        << " unrelated=" << unrelated.isHandled
+                        << '/' << unrelated.isSucceeded
+                        << " stillPending=" << isStillUncommitted
+                        << " stillBusy=" << isStillBusy
+                        << " release=" << released.isHandled
+                        << '/' << released.isSucceeded
+                        << " selectedBefore=" << selectedBefore
+                        << " selectedAfter=" << selectedAfter
+                        << " restored=" << static_cast<int>(restored) << '\n';
+                }
             }
         }
+        if (isPickOverlayAttached && pickOverlay)
+            pickOverlay->DetachRenderer(pickRenderer);
+        if (isPickRendererAdded) pickWindow->RemoveRenderer(pickRenderer);
         if (!GetCaseResult(isValid,
                 "Alt+secondary part selection commits only on secondary release"))
             ++failureCount;
@@ -1617,16 +2152,24 @@ int GetPartLifecycleFailCount()
                 && replaceResult->status == PartResultStatus::Succeeded
                 && restored.failureReason == PartFailureReason::DisplayFailed
                 && restored.status == PartSegmentationStatus::Succeeded
-                && restored.resultRevision == 2
-                && restored.catalogRevision == 2
+                && restored.resultRevision == 1
+                && restored.catalogRevision == 1
                 && restoredSnapshot && restoredSnapshot != firstSnapshot
-                && restoredSnapshot->partSetId == firstSnapshot->partSetId
+                && restoredSnapshot->partSetId != firstSnapshot->partSetId
                 && restored.resultSet != firstResultSet
                 && GetDataRevisionRefValid(restored.labelMap)
                 && restoredLabel == firstLabel
                 && test.views->GetOverlayCount() == 4
                 && test.host->GetActiveViews().size() == 4,
             "Display failure preserves new committed data and the previous display") ? 0 : 1;
+        failureCount += GetCaseResult(
+            startResult && startResult->status == PartResultStatus::Succeeded
+                && replaceResult
+                && (replaceResult->status == PartResultStatus::Succeeded
+                    || replaceResult->status == PartResultStatus::SucceededWithDisplayFailure)
+                && restoredSnapshot
+                && restoredSnapshot->partSetId != firstSnapshot->partSetId,
+            "Two consecutive Starts each succeed with distinct PartSet ids") ? 0 : 1;
 
         auto hide = GetRequest(PartSegmentationAction::SetVisibility);
         hide.isVisible = false;
@@ -1680,15 +2223,11 @@ int GetPartLifecycleFailCount()
             next.status == PartAdmissionStatus::Accepted
                 && didCommitNext && nextResult
                 && nextResult->status == PartResultStatus::Succeeded
-                && nextResult->resultRevision == 3
+                && nextResult->resultRevision == 1
                 && nextSnapshot
                 && nextSnapshot != firstSnapshot
-                && nextSnapshot->partSetId == firstSnapshot->partSetId
-                && nextSnapshot->catalogRevision == 3
-                && nextSnapshot->parts[0].binding.object.objectId
-                    == firstSnapshot->parts[0].binding.object.objectId
-                && nextSnapshot->parts[1].binding.object.objectId
-                    == firstSnapshot->parts[1].binding.object.objectId
+                && nextSnapshot->partSetId != firstSnapshot->partSetId
+                && nextSnapshot->catalogRevision == 1
                 && nextResult->resultSet != restored.resultSet
                 && nextLabel != nullptr
                 && GetDataRevisionRefValid(nextResult->partTable),
@@ -1877,13 +2416,13 @@ int GetPartLifecycleFailCount()
                 && replacement.status == PartAdmissionStatus::Accepted
                 && busyMutation.status == PartMutationStatus::Busy
                 && didReplace && replacementResult && replacedSnapshot
-                && replacedSnapshot->resultRevision == 2
-                && replacedSnapshot->catalogRevision == 5
-                && replacedSnapshot->parts[0].userState.name
-                    == "retained name"
-                && replacedSnapshot->parts[0].userState.isReviewed
-                && replacedSnapshot->parts[1].presentation.isSelected,
-            "Exact continuation retains state and rejects concurrent mutation")
+                && replacedSnapshot->partSetId != firstSnapshot->partSetId
+                && replacedSnapshot->resultRevision == 1
+                && replacedSnapshot->catalogRevision == 1
+                && replacedSnapshot->parts[0].userState.name.empty()
+                && !replacedSnapshot->parts[0].userState.isReviewed
+                && !replacedSnapshot->parts[1].presentation.isSelected,
+            "Independent Start replaces the PartSet and rejects concurrent mutation")
             ? 0 : 1;
 
         test.data->SetPrimaryImage(BuildImage(8));

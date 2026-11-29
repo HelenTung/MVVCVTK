@@ -5,22 +5,31 @@
 #include "ThicknessMath.h"
 #include "ThicknessDisplaySampling.h"
 #include "ThicknessData.h"
+#include "ThicknessCudaBackendLoader.h"
+#include "ThicknessCudaBackendApi.h"
+#include "ThicknessCpuPath.h"
 #include "ThicknessOverlay.h"
 #include "FeatureSupport/WorkLimit.h"
 #include "App/Services/FeatureViewService.h"
 #include "Render/Contracts/OverlayService.h"
+#include "Render/Support/SliceContourPlane.h"
+#include <vtkCutter.h>
+#include <vtkNew.h>
 #include <vtkActorCollection.h>
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <vtkCamera.h>
 #include <vtkCell.h>
 #include <vtkIdTypeArray.h>
+#include <vtkImageData.h>
+#include <vtkUnsignedCharArray.h>
 #include <vtkLegendBoxActor.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkCellData.h>
 #include <vtkDataArray.h>
 #include <vtkDoubleArray.h>
 #include <vtkPointData.h>
+#include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPropCollection.h>
 #include <vtkRenderer.h>
@@ -30,15 +39,41 @@
 #include <vtkSphereSource.h>
 #include <vtkIdList.h>
 #include <vtkCellArray.h>
+#include <vtkCellArrayIterator.h>
+#include <map>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <new>
 #include <stdexcept>
 #include <set>
 #include <thread>
+#include <utility>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
+namespace {
+thread_local bool failNextCudaWrapperAllocation = false;
+}
+
+void* operator new(std::size_t size)
+{
+    if (std::exchange(failNextCudaWrapperAllocation, false)) throw std::bad_alloc{};
+    while (true) {
+        if (auto* p = std::malloc(size ? size : 1)) return p;
+        const auto handler = std::get_new_handler();
+        if (!handler) throw std::bad_alloc{};
+        handler();
+    }
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
 
 int GetMaterialFieldTestFailures();
 int GetGrayRayTestFailures();
@@ -54,6 +89,7 @@ void Check(bool condition, const char *message)
         std::cerr << "FAILED: " << message << '\n';
     }
 }
+void TestCpuEngineParity();
 ThicknessAlgorithm::Work BuildSlab(double origin = 0.0, double scale = 1.0)
 {
     GridGeometry3D g;
@@ -483,8 +519,11 @@ void Algorithm()
         vertices[i + 2] = 30 + 3 * z;
     }
     rotated.labels = std::make_shared<const LabelMap3DPayload>(g, rotated.labels->GetValues());
-    rotated.source = std::make_shared<const ImageGrid3DPayload>(g, ImageValueType::UInt8, 1,
-                                                                rotated.source->GetValues());
+    // 冻结存储路径：values 已是 SPI 冻结存储，不能再走 DataBytes 构造（会触发重拷贝/类型不匹配）。
+    rotated.source = ImageGrid3DPayload::CreateFromFrozen(
+        g, rotated.source->GetValueType(), rotated.source->GetComponentCount(),
+        rotated.source->GetValues(), rotated.source->GetValidityMask(),
+        rotated.source->GetScalarRange(), rotated.source->GetMetadata());
     rotated.mesh = std::make_shared<const SurfaceMeshPayload>(
         MeshReadArray<double>(std::move(vertices)), rotated.mesh->GetTriangleIndices(),
         rotated.mesh->GetPointFields(), rotated.mesh->GetCoordinateFrame());
@@ -580,6 +619,7 @@ void Algorithm()
     Check(foreign.status == ThicknessStatus::IncompleteBoundary ||
               (foreign.status == ThicknessStatus::Succeeded && validMass(foreign) < validMass(result)),
           "foreign material nodes cannot support the selected material path");
+    TestCpuEngineParity();
 }
 void Evaluation()
 {
@@ -616,6 +656,8 @@ class Control final : public FeatureHostControl
   public:
     bool AttachInput(HostInputBinding input) override
     {
+        if (isRejectAttach)
+            return false;
         binding = std::move(input);
         if (isThrowAttach)
             throw std::runtime_error("Injected attach failure");
@@ -623,6 +665,7 @@ class Control final : public FeatureHostControl
     }
     bool DetachInput(std::string_view) override
     {
+        ++detachCalls;
         binding = {};
         return true;
     }
@@ -650,14 +693,17 @@ class Control final : public FeatureHostControl
     }
     std::uint64_t GetAttachmentId() const noexcept override
     {
-        return 1;
+        return attachmentId;
     }
     bool GetSemanticTargetValid(const HostSemanticTarget&) const override
     {
         return isSemanticTargetValid;
     }
+    std::uint64_t attachmentId = 1;
     bool isSemanticTargetValid = false;
     bool isThrowAttach = false;
+    bool isRejectAttach = false;
+    int detachCalls = 0;
     HostInputBinding binding;
     FeatureSceneDelta delta;
 };
@@ -719,6 +765,439 @@ class CountedData final : public TestDataPort
     }
     int count = 0;
 };
+void TestExactSurfaceVolume()
+{
+    const auto data = std::make_shared<TestDataPort>();
+    const auto work = BuildSlab();
+    const auto original = Publish(data, work);
+    const DataRevisionRef crop{data->CreateDataEntityId(), 1};
+    const DataRevisionRef nestedCrop{data->CreateDataEntityId(), 1};
+    const DataRevisionRef mesh{data->CreateDataEntityId(), 1};
+    const DataRevisionRef labels{data->CreateDataEntityId(), 1};
+    DataTransaction transaction;
+    transaction.outputs = {
+        {crop.entityId, 0, DataTypes::imageGrid3D, {{"source-data", original.source}}, work.source, {}},
+        {nestedCrop.entityId, 0, DataTypes::imageGrid3D, {{"crop-parent-output", crop}}, work.source, {}},
+        {mesh.entityId, 0, DataTypes::surfaceMesh, {{"source-volume", nestedCrop}}, work.mesh, {}},
+        {labels.entityId, 0, DataTypes::labelMap3D, {{"source-volume", nestedCrop}}, work.labels, {}}
+    };
+    Check(data->SetDataCommit(std::move(transaction)).status == DataCommitStatus::Succeeded,
+        "publish A -> B -> C volumes and C's formal surface");
+    auto archive = work.archive;
+    archive.input = original;
+    archive.input.mesh = mesh;
+    std::vector<DataExpectation> expectations;
+    bool rejected = false;
+    try { (void)ThicknessData::BuildWork(*data, data->GetDataGraph(), archive, expectations); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Check(rejected, "B4-03: ancestor A with A labels and C surface is rejected");
+    archive.input.source = nestedCrop;
+    archive.input.labels = labels;
+    bool accepted = false;
+    try { accepted = ThicknessData::BuildWork(*data, data->GetDataGraph(), archive, expectations).mesh != nullptr; }
+    catch (const std::exception&) {}
+    Check(accepted, "B4-03: exact C volume, labels and C surface remain legal");
+    if (!failures) std::cout << "PASS B4-03 exact surface source and lineage\n";
+}
+
+struct RoiLineageFixture
+{
+    std::shared_ptr<TestDataPort> data;
+    ThicknessAlgorithm::Work work;
+    ThicknessInput input;
+    DataRevisionRef source, labels, mesh, roi;
+    RoiDefinition initial, updated;
+};
+
+RoiLineageFixture BuildRoiLineageFixture()
+{
+    RoiLineageFixture fixture;
+    fixture.data = std::make_shared<TestDataPort>();
+    fixture.work = BuildSlab();
+    fixture.input = Publish(fixture.data, fixture.work);
+    fixture.source = fixture.input.source;
+    fixture.roi = {fixture.data->CreateDataEntityId(), 1};
+    const auto makeBox = [](double scale) {
+        RoiNode node;
+        node.kind = RoiNodeKind::Primitive;
+        node.primitive.shape = RoiShape::Box;
+        node.primitive.localToSource = {scale, 0, 0, 3.5,
+                                        0, scale, 0, 3.5,
+                                        0, 0, scale, 3.5,
+                                        0, 0, 0, 1};
+        return node;
+    };
+    fixture.initial.source = fixture.source;
+    fixture.initial.nodes = {makeBox(2.5)};
+    fixture.updated.source = fixture.source;
+    fixture.updated.nodes = {makeBox(2.0)};
+    DataTransaction roiTransaction;
+    roiTransaction.outputs.push_back(
+        {fixture.roi.entityId, 0, DataTypes::roiGeometry,
+         RoiEvaluator::GetInputs(fixture.initial),
+         std::make_shared<const RoiGeometryPayload>(fixture.initial), {}});
+    Check(fixture.data->SetDataCommit(std::move(roiTransaction)).status ==
+              DataCommitStatus::Succeeded,
+          "#489 publish ROI v1");
+    fixture.labels = {fixture.data->CreateDataEntityId(), 1};
+    fixture.mesh = {fixture.data->CreateDataEntityId(), 1};
+    DataTransaction derived;
+    derived.outputs = {
+        {fixture.labels.entityId, 0, DataTypes::labelMap3D,
+         {{"source-volume", fixture.source}, {"analysis-roi", fixture.roi}},
+         fixture.work.labels, {}},
+        {fixture.mesh.entityId, 0, DataTypes::surfaceMesh,
+         {{"source-volume", fixture.source}, {"analysis-roi", fixture.roi}},
+         fixture.work.mesh, {}}};
+    Check(fixture.data->SetDataCommit(std::move(derived)).status ==
+              DataCommitStatus::Succeeded,
+          "#489 publish labels/mesh derived from ROI v1");
+    fixture.work.archive.input.source = fixture.source;
+    fixture.work.archive.input.labels = fixture.labels;
+    fixture.work.archive.input.mesh = fixture.mesh;
+    return fixture;
+}
+
+bool PublishRoiGeneration(const RoiLineageFixture &fixture, const RoiDefinition &definition,
+                          DataGeneration expectedGeneration)
+{
+    DataTransaction transaction;
+    transaction.outputs.push_back(
+        {fixture.roi.entityId, expectedGeneration, DataTypes::roiGeometry,
+         RoiEvaluator::GetInputs(definition),
+         std::make_shared<const RoiGeometryPayload>(definition), {}});
+    return fixture.data->SetDataCommit(std::move(transaction)).status ==
+           DataCommitStatus::Succeeded;
+}
+
+bool PublishHead(const RoiLineageFixture &fixture, const DataRevisionRef &head, DataTypeId type,
+                 std::vector<DataInputRef> inputs, std::shared_ptr<const IDataPayload> payload)
+{
+    DataTransaction transaction;
+    transaction.outputs.push_back(
+        {head.entityId, head.generation, type, std::move(inputs), std::move(payload), {}});
+    return fixture.data->SetDataCommit(std::move(transaction)).status ==
+           DataCommitStatus::Succeeded;
+}
+
+void TestHistoricalRoiLineage()
+{
+    // #489：标签/表面按 ROI v1 冻结派生，随后 ROI 经 UpdateTarget 升到 v2。
+    // 历史 ROI 祖先不能作为实体头断言使结果陈旧；精确源/标签/表面仍严格。
+    auto fixture = BuildRoiLineageFixture();
+    std::vector<DataExpectation> expectations;
+    bool accepted = false;
+    try
+    {
+        accepted = ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(),
+                                            fixture.work.archive, expectations)
+                       .mesh != nullptr;
+    }
+    catch (const std::exception &) {}
+    Check(accepted, "#489 exact source with historical ROI ancestry is accepted");
+    Check(ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 historical ROI ancestry keeps the input lineage current");
+
+    Check(PublishRoiGeneration(fixture, fixture.updated, 1), "#489 update ROI v1 to v2");
+    expectations.clear();
+    accepted = false;
+    try
+    {
+        accepted = ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(),
+                                            fixture.work.archive, expectations)
+                       .mesh != nullptr;
+    }
+    catch (const std::exception &) {}
+    Check(accepted, "#489 ROI UpdateTarget keeps frozen labels/mesh current");
+    Check(ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 historical ROI ancestor is not asserted as an entity head");
+
+    auto explicitRoi = fixture.work.archive;
+    explicitRoi.params.evaluationRoi = DataRevisionRef{fixture.roi.entityId, 2};
+    expectations.clear();
+    accepted = false;
+    try
+    {
+        accepted = ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(),
+                                            explicitRoi, expectations)
+                       .mesh != nullptr;
+    }
+    catch (const std::exception &) {}
+    Check(accepted, "#489 explicit current evaluation ROI accepts historical ancestry");
+    Check(ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 explicit current evaluation ROI keeps the lineage current");
+
+    Check(PublishRoiGeneration(fixture, fixture.initial, 2), "#489 update ROI v2 to v3");
+    Check(!ThicknessData::GetCurrent(fixture.data->GetDataGraph(), expectations),
+          "#489 superseded explicit evaluation ROI still invalidates");
+    bool stale = false;
+    try
+    {
+        (void)ThicknessData::BuildWork(*fixture.data, fixture.data->GetDataGraph(), explicitRoi,
+                                       expectations);
+    }
+    catch (const std::invalid_argument &error)
+    {
+        stale = std::string(error.what()) == "Input lineage is stale.";
+    }
+    Check(stale, "#489 explicit evaluation ROI generation change is rejected");
+
+    const auto checkNewHead = [](RoiLineageFixture &fresh, const std::string &name,
+                                 const std::function<bool()> &publish)
+    {
+        std::vector<DataExpectation> captured;
+        bool baseline = false;
+        try
+        {
+            baseline = ThicknessData::BuildWork(*fresh.data, fresh.data->GetDataGraph(),
+                                                fresh.work.archive, captured)
+                           .mesh != nullptr;
+        }
+        catch (const std::exception &) {}
+        Check(baseline, ("#489 baseline before " + name + " generation change").c_str());
+        Check(publish(), ("#489 publish " + name + " generation 2").c_str());
+        Check(!ThicknessData::GetCurrent(fresh.data->GetDataGraph(), captured),
+              ("#489 " + name + " generation change is stale").c_str());
+        bool rejected = false;
+        try
+        {
+            (void)ThicknessData::BuildWork(*fresh.data, fresh.data->GetDataGraph(),
+                                           fresh.work.archive, captured);
+        }
+        catch (const std::invalid_argument &error)
+        {
+            rejected = std::string(error.what()) == "Input lineage is stale.";
+        }
+        Check(rejected, ("#489 BuildWork rejects after " + name + " generation change").c_str());
+    };
+    {
+        auto fresh = BuildRoiLineageFixture();
+        checkNewHead(fresh, "source", [&fresh] {
+            return PublishHead(fresh, fresh.source, DataTypes::imageGrid3D, {}, fresh.work.source);
+        });
+    }
+    {
+        auto fresh = BuildRoiLineageFixture();
+        checkNewHead(fresh, "labels", [&fresh] {
+            return PublishHead(fresh, fresh.labels, DataTypes::labelMap3D,
+                {{"source-volume", fresh.source}, {"analysis-roi", fresh.roi}},
+                fresh.work.labels);
+        });
+    }
+    {
+        auto fresh = BuildRoiLineageFixture();
+        checkNewHead(fresh, "mesh", [&fresh] {
+            return PublishHead(fresh, fresh.mesh, DataTypes::surfaceMesh,
+                {{"source-volume", fresh.source}, {"analysis-roi", fresh.roi}},
+                fresh.work.mesh);
+        });
+    }
+    if (!failures) std::cout << "PASS #489 historical ROI ancestry and stale heads\n";
+}
+
+bool SameThicknessValues(const std::vector<ThicknessCudaPath::Value> &left,
+                         const std::vector<ThicknessCudaPath::Value> &right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (std::size_t i = 0; i < left.size(); ++i)
+        if (left[i].valid != right[i].valid ||
+            std::memcmp(&left[i].thickness, &right[i].thickness, sizeof(double)) != 0)
+            return false;
+    return true;
+}
+
+void TestCpuEngineParity()
+{
+    constexpr double pi = 3.14159265358979323846;
+    auto slab = BuildSlab();
+    ThicknessCudaPath::Input input;
+    input.extent = slab.labels->GetGeometry().extent;
+    input.blocks = {1, 1, 1};
+    input.threshold = *slab.archive.params.materialThreshold;
+    input.scalarType = ThicknessCudaPath::ScalarType::UInt8;
+    input.values = slab.source->GetValues()->data();
+    input.valueBytes = slab.source->GetValues()->size();
+    ThicknessCudaPath::Params params;
+    params.spacing = slab.labels->GetGeometry().spacing;
+    params.direction = slab.labels->GetGeometry().direction;
+    params.epsilon = 1e-8;
+    params.maxDistance = slab.archive.params.maxDistance;
+    params.maxBoundaryError = slab.archive.params.maxBoundaryError;
+    params.tolerance = 1e-9;
+    params.directionCount = 9;
+    params.coneCos = std::cos(30 * pi / 180);
+    params.coneSin = std::sin(30 * pi / 180);
+    for (unsigned di = 1; di < params.directionCount; ++di)
+    {
+        const double phi = 2 * pi * (di - 1) / (params.directionCount - 1);
+        params.phiCos[di] = std::cos(phi);
+        params.phiSin[di] = std::sin(phi);
+    }
+    params.sourceLocal = true;
+    std::vector<ThicknessCudaPath::Measurement> requests;
+    const std::array<double, 4> heights{1.2, 1.4, 1.6, 1.8};
+    for (double z : heights)
+        for (double y = 1.5; y <= 6.5; y += 1)
+            for (double x = 1.5; x <= 6.5; x += 1)
+                requests.push_back({{x, y, z}});
+    auto serial = ThicknessCpuPath::Create(input, 1);
+    auto parallel = ThicknessCpuPath::Create(input, 8);
+    const auto serialValues = serial->Measure(requests, params, [] {});
+    const auto parallelValues = parallel->Measure(requests, params, [] {});
+    std::size_t valid = 0;
+    for (const auto &value : serialValues)
+        if (value.valid) ++valid;
+    Check(valid > 0, "CPU engine fixture yields valid thickness values");
+    Check(SameThicknessValues(serialValues, parallelValues),
+          "CPU single-thread and multi-thread measurements are bit-identical");
+    std::string reason;
+    std::unique_ptr<ThicknessCudaPath::Client> gpu;
+    try
+    {
+        gpu = ThicknessCudaBackendLoader::Create(input, reason, [] {});
+    }
+    catch (const std::exception &error)
+    {
+        reason = error.what();
+    }
+    if (!gpu)
+    {
+        std::cout << "CPU/CUDA parity skipped: "
+                  << (reason.empty() ? "CUDA wall backend unavailable" : reason) << '\n';
+        return;
+    }
+    std::vector<ThicknessCudaPath::Value> gpuValues;
+    try
+    {
+        gpuValues = gpu->Measure(requests, params, [] {});
+    }
+    catch (const std::exception &error)
+    {
+        std::cout << "CPU/CUDA parity skipped: " << error.what() << '\n';
+        return;
+    }
+    bool same = gpuValues.size() == serialValues.size();
+    double maxDelta = 0;
+    std::size_t compared = 0;
+    for (std::size_t i = 0; same && i < serialValues.size(); ++i)
+    {
+        if (gpuValues[i].valid != serialValues[i].valid)
+            same = false;
+        else if (serialValues[i].valid)
+        {
+            maxDelta = std::max(maxDelta,
+                std::abs(gpuValues[i].thickness - serialValues[i].thickness));
+            ++compared;
+        }
+    }
+    Check(same && maxDelta <= 1e-9, "CPU and CUDA backends agree on the test volume");
+    if (!failures)
+        std::cout << "PASS CPU/CUDA parity compared=" << compared << " maxDelta=" << maxDelta
+                  << '\n';
+}
+
+void TestCudaUploadCheckpoints()
+{
+    constexpr std::size_t mib = 1024 * 1024;
+    std::vector<std::pair<std::size_t, std::size_t>> writes;
+    struct Cancelled {};
+    bool cancelled = false;
+    try {
+        ThicknessCudaPath::UploadChunks(40 * mib, [&] { if (writes.size() == 2) throw Cancelled{}; },
+            [&](auto offset, auto length) { writes.emplace_back(offset, length); });
+    } catch (const Cancelled&) { cancelled = true; }
+    Check(cancelled && writes == decltype(writes){{0, 16 * mib}, {16 * mib, 16 * mib}},
+        "B4-05: cancellation after the second copy prevents the remaining upload");
+    writes.clear();
+    ThicknessCudaPath::UploadChunks(12, {}, [&](auto offset, auto length) { writes.emplace_back(offset, length); });
+    Check(writes == decltype(writes){{0, 12}}, "B4-05: small uploads still perform one copy");
+    if (!failures) std::cout << "PASS B4-05 pure upload checkpoints\n";
+}
+
+void TestCudaWrapperAllocationFailure(const ThicknessCudaPath::Input& input, int armAt)
+{
+    std::string reason;
+    int calls = 0;
+    bool threw = false;
+    try {
+        (void)ThicknessCudaBackendLoader::Create(input, reason, [&] {
+            if (++calls == armAt) failNextCudaWrapperAllocation = true;
+        });
+    } catch (const std::bad_alloc&) { threw = true; }
+    const bool armed = std::exchange(failNextCudaWrapperAllocation, false);
+    Check(threw && !armed && calls == armAt, "B4-04: host allocation fails after CUDA client creation");
+    Check(!GetModuleHandleW(L"WallThicknessCudaBackend.dll"), "B4-04: failed wrapper releases its DLL reference");
+}
+
+void TestMockCudaAllocationFailure()
+{
+    const HANDLE destroyed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Check(destroyed != nullptr, "create mock client destruction event");
+    if (!destroyed) return;
+    ThicknessCudaPath::Input input;
+    input.values = &destroyed;
+    input.valueBytes = sizeof(destroyed);
+    TestCudaWrapperAllocationFailure(input, 1);
+    Check(WaitForSingleObject(destroyed, 0) == WAIT_OBJECT_0,
+        "B4-04: mock CUDA client destroyed before the module unloads");
+    CloseHandle(destroyed);
+    if (!failures) std::cout << "PASS B4-04 mock DLL allocation failure and client/module reclamation\n";
+}
+
+void TestRealCudaUploadAndAllocationFailure()
+{
+    std::vector<std::uint8_t> values(40 * 1024 * 1024, 1);
+    ThicknessCudaPath::Input input;
+    input.values = values.data();
+    input.valueBytes = values.size();
+    input.extent = {0, 1023, 0, 1023, 0, 39};
+    input.scalarType = ThicknessCudaPath::ScalarType::UInt8;
+    input.threshold = 0.5;
+    const auto loadRuntime = LoadLibraryExW(L"cudart64_13.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const auto synchronize = loadRuntime ? reinterpret_cast<int (*)()>(GetProcAddress(loadRuntime, "cudaDeviceSynchronize")) : nullptr;
+    const auto memInfo = loadRuntime ? reinterpret_cast<int (*)(std::size_t*, std::size_t*)>(GetProcAddress(loadRuntime, "cudaMemGetInfo")) : nullptr;
+    const auto freeBytes = [&] {
+        std::size_t free = 0, total = 0;
+        if (synchronize && memInfo && synchronize() == 0 && memInfo(&free, &total) == 0) return free;
+        return std::size_t{0};
+    };
+    std::string reason;
+    int checks = 0;
+    auto warm = ThicknessCudaBackendLoader::Create(input, reason, [&] { ++checks; });
+    Check(warm != nullptr && checks >= 7, "B4-05: real CUDA client uploads a multi-chunk volume");
+    if (warm) {
+        // A second client has an independent set of device resources.
+        const auto before = freeBytes();
+        const auto module = GetModuleHandleW(L"WallThicknessCudaBackend.dll");
+        const auto create = reinterpret_cast<WallCudaCreateFn>(GetProcAddress(module, "WallCudaCreate"));
+        const auto destroy = reinterpret_cast<WallCudaDestroyFn>(GetProcAddress(module, "WallCudaDestroy"));
+        WallCudaInput api;
+        std::copy(input.extent.begin(), input.extent.end(), api.extent);
+        api.scalarType = static_cast<int>(input.scalarType);
+        api.threshold = input.threshold;
+        api.values = input.values;
+        api.valueBytes = input.valueBytes;
+        void* partial = nullptr;
+        char error[256]{};
+        int callbacks = 0;
+        const auto stop = [](void* count) -> int { return ++*static_cast<int*>(count) == 3; };
+        const auto status = create(&api, &partial, error, sizeof(error), stop, &callbacks);
+        Check(status == WallCudaCancelled && callbacks == 3 && partial == nullptr,
+            "B4-05: actual backend returns WallCudaCancelled after one H2D chunk");
+        if (partial) destroy(partial);
+        Check(before != 0 && freeBytes() == before, "B4-05: cancelled upload releases its device memory");
+    }
+    warm.reset();
+    if (checks >= 7) {
+        const auto before = freeBytes();
+        TestCudaWrapperAllocationFailure(input, checks);
+        Check(before != 0 && freeBytes() == before, "B4-04: actual CUDA wrapper failure releases device memory");
+    }
+    if (loadRuntime) FreeLibrary(loadRuntime);
+    if (!failures) std::cout << "PASS B4-04 and B4-05 real CUDA allocation failure and chunk cancellation\n";
+}
+
 void Lifecycle()
 {
     auto data = std::make_shared<TestDataPort>();
@@ -738,11 +1217,26 @@ void Lifecycle()
     Check(feature->SendRequest(request).status == ThicknessAdmissionStatus::Unavailable,
           "unattached rejected");
     Check(feature->AttachHost({{}, {}, data, control}), "attach headless feature");
+    auto otherControl = std::make_shared<Control>();
+    otherControl->attachmentId = 2;
+    HostFeatureContext otherContext;
+    otherContext.data = data;
+    otherContext.host = otherControl;
+    Check(!feature->AttachHost(otherContext)
+              && !control->binding.featureId.empty()
+              && otherControl->binding.featureId.empty(),
+          "different attachment id rejected without disturbing the active mount");
     auto interaction=std::make_shared<InteractionController>();
     InteractionControllerAccess::Start(*interaction,{{"sample",InteractionViewClass::ThreeD}},{},{});
     for(auto info:control->binding.actions)InteractionControllerAccess::Register(*interaction,std::move(info),{},{});
-    Check(interaction->ImportBindings(settings).status==InputBindingStatus::Applied,"统一样本选择改键");
+    Check(interaction->ImportBindings(settings).GetIsSucceeded(),"统一样本选择改键");
     Check(!feature->AttachHost({{}, {}, data, control}), "duplicate attach rejected");
+    auto zeroIdControl = std::make_shared<Control>();
+    zeroIdControl->attachmentId = 0;
+    auto zeroIdFeature = std::make_shared<WallThicknessHostFeature>();
+    Check(!zeroIdFeature->AttachHost({{}, {}, data, zeroIdControl})
+              && zeroIdControl->binding.onAction == nullptr,
+          "zero attachment id rejected before input attach");
     int completions = 0;
     ThicknessResult outcome;
     Check(feature->SendRequest(request,
@@ -785,15 +1279,15 @@ void Lifecycle()
                 && feature->GetState().selectedSample
                     == snapshot->statistics.minimumSample,
               "Alt+secondary sample click selects the expected sample");
-        Check(interaction->ImportBindings(settings).status == InputBindingStatus::Applied,
+        Check(interaction->ImportBindings(settings).GetIsSucceeded(),
               "active sample click rejects rebinding");
         click.eventKind = InteractionEventKind::PrimaryRelease;
         Check(control->binding.onTargetInput(click, clickTarget).isSucceeded
-                && interaction->ImportBindings(settings).status == InputBindingStatus::Applied,
+                && interaction->ImportBindings(settings).GetIsSucceeded(),
               "unrelated primary release leaves secondary click active");
         click.eventKind = InteractionEventKind::SecondaryRelease;
         Check(control->binding.onTargetInput(click, clickTarget).isSucceeded
-                && interaction->ImportBindings(settings).status == InputBindingStatus::Applied
+                && interaction->ImportBindings(settings).GetIsSucceeded()
                 && feature->GetState().selectedSample
                     == snapshot->statistics.minimumSample,
               "secondary release clears click state and retains selection");
@@ -839,7 +1333,27 @@ void Lifecycle()
           "cancel admitted");
     Wait(feature, completions);
     Check(outcome.status == ThicknessStatus::Cancelled, "cancel completes once");
-    Check(feature->DetachHost() && feature->DetachHost(), "detach idempotent");
+    ThicknessDisplay visible;
+    visible.targetViews.viewIds = {"sample"};
+    std::get<ThicknessStartRequest>(request).display = visible;
+    completions = 0;
+    Check(feature->SendRequest(request, [&](const auto& result) {
+        ++completions;
+        outcome = result;
+    }).status == ThicknessAdmissionStatus::Accepted, "displayable request starts before detach");
+    const auto detachStart = std::chrono::steady_clock::now();
+    bool detached = feature->DetachHost();
+    const auto firstDetach = std::chrono::steady_clock::now() - detachStart;
+    Check(firstDetach < std::chrono::milliseconds(100), "detach admission does not wait for live work");
+    while (!detached && std::chrono::steady_clock::now() - detachStart < std::chrono::seconds(5)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        detached = feature->DetachHost();
+    }
+    Check(detached && feature->DetachHost(), "detach retries until exit and stays idempotent");
+    Check(std::chrono::steady_clock::now() - detachStart < std::chrono::seconds(5) &&
+          completions == 1 && outcome.status == ThicknessStatus::Cancelled,
+          "detach cancels and joins a displayable measurement within five seconds");
+    std::get<ThicknessStartRequest>(request).display.reset();
     auto counted = std::make_shared<CountedData>();
     auto failing = std::make_shared<Control>();
     failing->isThrowAttach = true;
@@ -847,6 +1361,14 @@ void Lifecycle()
     Check(!rejected->AttachHost({{}, {}, counted, failing}) && counted->count == 0 &&
               failing->binding.featureId.empty(),
           "throwing input attach reverses observer and partial input registration");
+    auto rejecting = std::make_shared<Control>();
+    rejecting->isRejectAttach = true;
+    rejecting->binding.featureId = "existing.owner";
+    auto rejectedByInput = std::make_shared<WallThicknessHostFeature>();
+    Check(!rejectedByInput->AttachHost({{}, {}, counted, rejecting})
+              && rejecting->detachCalls == 0
+              && rejecting->binding.featureId == "existing.owner",
+          "input rejection without a write keeps the existing owner binding");
     Check(feature->AttachHost({{}, {}, data, control}), "reattach for observer reentry");
     std::get<ThicknessStartRequest>(request).input = Publish(data, work);
     completions = 0;
@@ -966,6 +1488,25 @@ void Lifecycle()
     data->DetachDataChange(eraseObserver);
     Check(feature->DetachHost(), "post-commit conflict cleanup");
 }
+void CheckDisplayCancellation(const ThicknessData::Record& record, const SurfaceMeshPayload& mesh,
+                              const ThicknessDisplay& display)
+{
+    auto many = record;
+    auto samples = std::make_shared<std::vector<ThicknessSample>>(8193, record.field.samples->front());
+    many.field.samples = samples;
+    // Checks occur at entry, every 4096 samples in each pass, and between the two passes.
+    for (const int stopAt : {3, 7}) {
+        int checks = 0;
+        const auto start = std::chrono::steady_clock::now();
+        const auto cancelled = ThicknessOverlay::BuildData(many, mesh, display, nullptr,
+            [&] { return ++checks == stopAt; });
+        Check(!cancelled.mesh && checks == stopAt &&
+              std::chrono::steady_clock::now() - start < std::chrono::seconds(5),
+              stopAt == 3 ? "cancelling the count discards the display"
+                          : "cancelling geometry assembly discards the partial display");
+    }
+}
+
 void Display()
 {
     auto w = BuildSlab();
@@ -986,8 +1527,30 @@ void Display()
     ThicknessDisplay display;
     display.range = {0, 4};
     auto prepared = ThicknessOverlay::BuildData(record, *w.mesh, display);
+    CheckDisplayCancellation(record, *w.mesh, display);
+    auto sparse = record;
+    auto sparseSamples = std::make_shared<std::vector<ThicknessSample>>(2, mixed->front());
+    (*sparseSamples)[0].validity = ThicknessValidity::OutsideEvaluation;
+    (*sparseSamples)[1].validity = ThicknessValidity::NoValidSource;
+    sparse.field.samples = sparseSamples;
+    sparse.statistics.validCount = 0;
+    const auto sparseData = ThicknessOverlay::BuildData(sparse, *w.mesh, display);
+    auto* sparseIds = vtkIdTypeArray::SafeDownCast(sparseData.mesh->GetCellData()->GetArray("thickness.sample"));
+    Check(!sparseData.hasValues && sparseData.mesh->GetNumberOfCells() == 1 &&
+          sparseData.mesh->GetNumberOfPoints() == 3 && sparseData.mesh->GetPoints()->GetDataType() == VTK_DOUBLE &&
+          sparseIds && sparseIds->GetValue(0) == 1,
+          "outside samples consume no geometry and remaining IDs preserve their source indices");
+    Check(ThicknessOverlay::MatchesDisplay(prepared, record, display), "matching display can reuse worker data");
+    auto missingValues = prepared;
+    missingValues.hasValues = !prepared.hasValues;
+    Check(!ThicknessOverlay::MatchesDisplay(missingValues, record, display), "value availability guards worker data");
     auto recolor=display;recolor.colorBand.mode=ThicknessColorMode::Gradient;
+    recolor.range = {1, 3};
+    Check(!ThicknessOverlay::MatchesDisplay(prepared, record, recolor), "changed range and ramp invalidate worker colors");
     const auto recolored=ThicknessOverlay::BuildData(record,*w.mesh,recolor,&prepared);
+    Check(recolored.range == recolor.range &&
+          recolored.mesh->GetCellData()->GetScalars() != prepared.mesh->GetCellData()->GetScalars(),
+          "changed colors and range replace the cell scalars");
     Check(recolored.mesh->GetPoints()==prepared.mesh->GetPoints() && recolored.mesh->GetPolys()==prepared.mesh->GetPolys()
         && recolored.mesh->GetCellData()->GetArray("thickness.sample")==prepared.mesh->GetCellData()->GetArray("thickness.sample"),
         "recolor preserves points, cells and sample IDs without reconstructing footprints");
@@ -1240,6 +1803,295 @@ void Display()
     Check(!hasVisibleStaleQueries,"replacement display mesh retires prior query markers");
     slice->DetachRenderer(renderer);
 }
+void CheckCellTextureCache()
+{
+    const SurfaceMeshPayload mesh({-1., -1., 0., 1., -1., 0., 1., 1., 0., -1., 1., 0.},
+        {0, 1, 2, 0, 2, 3}, {});
+    auto samples = std::make_shared<std::vector<ThicknessSample>>(2);
+    for (std::size_t i = 0; i < samples->size(); ++i) {
+        auto& sample = (*samples)[i];
+        sample.sourceTriangle = i;
+        sample.barycentricCorners = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+        sample.thickness = .5;
+        sample.validity = ThicknessValidity::Valid;
+    }
+    ThicknessData::Record record{};
+    record.field.samples = samples;
+    record.statistics.validCount = samples->size();
+    ThicknessDisplay red;
+    red.hasLegend = false;
+    red.colorBand.mode = ThicknessColorMode::Constant;
+    red.colorBand.constantColor = {1., 0., 0.};
+    auto blue = red;
+    blue.colorBand.constantColor = {0., 0., 1.};
+    auto fallback = ThicknessOverlay::BuildData(record, mesh, red);
+    const auto prepared = ThicknessOverlay::BuildData(record, mesh, blue);
+    Check(prepared.hasDirectTriangleBuffers, "blue fixture qualifies for the direct buffer path");
+    fallback.hasDirectTriangleBuffers = false;
+
+    vtkNew<vtkRenderer> renderer;
+    vtkNew<vtkRenderWindow> window;
+    window->SetOffScreenRendering(1);
+    window->SetSize(128, 128);
+    window->SetMultiSamples(0);
+    window->SwapBuffersOff();
+    window->AddRenderer(renderer);
+    ThicknessOverlay overlay(fallback, red, ThicknessUnit::Millimeter, HostRenderViewRole::Primary3D);
+    overlay.AttachRenderer(renderer);
+    renderer->ResetCamera();
+    const auto render = [&] {
+        window->Render();
+        vtkNew<vtkWindowToImageFilter> capture;
+        capture->SetInput(window);
+        capture->ReadFrontBufferOff();
+        capture->ShouldRerenderOff();
+        capture->Update();
+        auto* rgba = vtkUnsignedCharArray::SafeDownCast(capture->GetOutput()->GetPointData()->GetScalars());
+        return std::vector<unsigned char>(rgba->GetPointer(0), rgba->GetPointer(0) + rgba->GetNumberOfValues());
+    };
+    const auto firstRed = render();
+    overlay.SetDisplayData(prepared, blue);
+    const auto firstBlue = render();
+    overlay.SetDisplayData(fallback, red);
+    const auto restoredRed = render();
+    const auto getDominantPixels = [](const std::vector<unsigned char>& image) {
+        std::array<std::size_t, 2> counts{};
+        for (std::size_t i = 0; i + 2 < image.size(); i += 3) {
+            counts[0] += image[i] > 200 && image[i + 1] < 20 && image[i + 2] < 20;
+            counts[1] += image[i] < 20 && image[i + 1] < 20 && image[i + 2] > 200;
+        }
+        return counts;
+    };
+    const auto before = getDominantPixels(firstRed);
+    const auto during = getDominantPixels(firstBlue);
+    const auto after = getDominantPixels(restoredRed);
+    Check(before[0] > 0 && before[1] == 0 && during[0] == 0 && during[1] > 0,
+        "fallback A renders red and direct B renders blue");
+    Check(restoredRed == firstRed, "fallback A restores its exact pixels after the direct B upload");
+    std::cout << "WALL_COLOR_CACHE pixels_A=" << before[0] << "," << before[1]
+        << " pixels_B=" << during[0] << "," << during[1] << " pixels_A_again=" << after[0] << "," << after[1] << '\n';
+    overlay.DetachRenderer(renderer);
+}
+
+void LargeDisplay()
+{
+    constexpr int side = 480;
+    std::vector<double> vertices;
+    std::vector<std::uint64_t> triangles;
+    auto samples = std::make_shared<std::vector<ThicknessSample>>();
+    for (int y = 0; y <= side; ++y)
+        for (int x = 0; x <= side; ++x)
+            vertices.insert(vertices.end(), {double(x), double(y), double((x + 2 * y) % 8) / 8});
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const auto first = static_cast<std::uint64_t>(y * (side + 1) + x);
+            const auto nextRow = first + side + 1;
+            triangles.insert(triangles.end(), {first, first + 1, nextRow, nextRow, first + 1, nextRow + 1});
+            for (int half = 0; half < 2; ++half) {
+                ThicknessSample sample;
+                sample.sourceTriangle = samples->size();
+                sample.barycentricCorners = {{{1,0,0}, {0,1,0}, {0,0,1}}};
+                sample.thickness = (x % 16) + 1;
+                sample.validity = x % 5 ? ThicknessValidity::Valid : ThicknessValidity::LowSurfaceQuality;
+                samples->push_back(sample);
+            }
+        }
+    const SurfaceMeshPayload mesh(std::move(vertices), std::move(triangles), {});
+    ThicknessData::Record record;
+    record.field.samples = samples;
+    record.statistics.validCount = samples->size();
+    ThicknessDisplay display;
+    display.range = {0, 16};
+    display.hasLegend = false;
+
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const auto buildStart = Clock::now();
+    const auto displayData = ThicknessOverlay::BuildData(record, mesh, display);
+    const auto buildMs = elapsed(buildStart);
+    Check(displayData.mesh->GetNumberOfPoints() == (side + 1) * (side + 1), "triangle corners use a shared point index");
+    Check(displayData.mesh->GetNumberOfPolys() == samples->size(), "sharing does not change input cell order or count");
+
+    // Reference replicates the original one-point-per-corner topology independently of the new index.
+    vtkNew<vtkPolyData> unshared;
+    vtkNew<vtkPoints> points;
+    points->SetDataTypeToDouble();
+    points->Allocate(3 * samples->size());
+    vtkNew<vtkCellArray> cells;
+    cells->AllocateExact(samples->size(), 3 * samples->size());
+    const auto unsharedStart = Clock::now();
+    for (const auto& sample : *samples) {
+        vtkIdType ids[3];
+        for (std::size_t k = 0; k < 3; ++k)
+            ids[k] = points->InsertNextPoint(ThicknessAlgorithm::GetSampleCorner(mesh, sample, k).data());
+        cells->InsertNextCell(3, ids);
+    }
+    unshared->SetPoints(points);
+    unshared->SetPolys(cells);
+    unshared->GetCellData()->ShallowCopy(displayData.mesh->GetCellData());
+    const auto unsharedGeometryMs = elapsed(unsharedStart);
+
+    struct Segment {
+        std::array<ThicknessPoint, 2> endpoints;
+        std::array<double, 3> rgb;
+    };
+    const auto collect = [](vtkPolyData& cut) {
+        std::map<vtkIdType, Segment> segments;
+        auto* ids = vtkIdTypeArray::SafeDownCast(cut.GetCellData()->GetArray("thickness.sample"));
+        auto* colors = cut.GetCellData()->GetScalars();
+        Check(ids && colors && cut.GetNumberOfCells() == cut.GetNumberOfLines(), "colored cut preserves sample and RGB arrays");
+        if (!ids || !colors) return segments;
+        auto lines = vtk::TakeSmartPointer(cut.GetLines()->NewIterator());
+        for (lines->GoToFirstCell(); !lines->IsDoneWithTraversal(); lines->GoToNextCell()) {
+            vtkIdType count;
+            const vtkIdType* points;
+            lines->GetCurrentCell(count, points);
+            if (count != 2) { Check(false, "cut cell is a two-point segment"); continue; }
+            Segment segment{};
+            cut.GetPoint(points[0], segment.endpoints[0].data());
+            cut.GetPoint(points[1], segment.endpoints[1].data());
+            if (segment.endpoints[1] < segment.endpoints[0])
+                std::swap(segment.endpoints[0], segment.endpoints[1]);
+            const auto cell = lines->GetCurrentCellId();
+            colors->GetTuple(cell, segment.rgb.data());
+            Check(segments.emplace(ids->GetValue(cell), segment).second, "sample appears at most once in the slice");
+        }
+        return segments;
+    };
+    vtkNew<vtkRenderer> renderer;
+    const auto overlayStart = Clock::now();
+    ThicknessOverlay slice(displayData, display, ThicknessUnit::Millimeter, HostRenderViewRole::LeftRightSlice);
+    slice.AttachRenderer(renderer);
+    const auto attachMs = elapsed(overlayStart);
+    auto* actors = renderer->GetActors();
+    actors->InitTraversal();
+    auto* contour = vtkPolyDataMapper::SafeDownCast(actors->GetNextActor()->GetMapper());
+    auto* mapper = vtkPolyDataMapper::SafeDownCast(actors->GetNextActor()->GetMapper());
+    double totalReference = 0;
+    double totalIndexed = 0;
+    double firstReference = 0, firstIndexed = 0;
+    for (int i = 0; i < 5; ++i) {
+        FeatureOverlayState state;
+        // Affine transform with translation, anisotropic scale and a sheared axis.
+        state.modelToWorld = {1.25, .05, 0, 20, 0, .75, 0, -5, 0, 0, 2, 9, 0,0,0,1};
+        state.cursor = {250.375 + i * 17, 66, 9.5};
+        vtkNew<vtkPlane> plane;
+        Check(SliceContourPlane::SetPlane(*plane, state.cursor, {1, 0, 0}, state.modelToWorld), "affine slice plane is valid");
+        vtkNew<vtkCutter> cutter;
+        cutter->SetCutFunction(plane);
+        cutter->SetInputData(unshared);
+        cutter->GenerateTrianglesOff();
+        const auto referenceStart = Clock::now();
+        cutter->Update();
+        totalReference += elapsed(referenceStart);
+        const auto indexedStart = Clock::now();
+        slice.SetOverlayState(state);
+        mapper->Update();
+        contour->Update();
+        totalIndexed += elapsed(indexedStart);
+        if (i == 0) {
+            firstReference = totalReference;
+            firstIndexed = totalIndexed;
+        }
+        auto* cut = mapper->GetInput();
+        auto* reference = cutter->GetOutput();
+        Check(cut == contour->GetInput() && !contour->GetScalarVisibility(), "white outline uses the same slice");
+        Check(cut->GetNumberOfLines() == reference->GetNumberOfLines() && cut->GetNumberOfLines() > 0,
+            "indexed and full cutters return equal nonempty line counts");
+        const auto expected = collect(*reference);
+        const auto actual = collect(*cut);
+        bool same = expected.size() == actual.size();
+        constexpr double tolerance = 1e-10;
+        for (const auto& [id, segment] : expected) {
+            const auto it = actual.find(id);
+            if (it == actual.end() || it->second.rgb != segment.rgb) { same = false; break; }
+            for (std::size_t endpoint = 0; endpoint < 2; ++endpoint)
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    same &= std::abs(it->second.endpoints[endpoint][axis] - segment.endpoints[endpoint][axis]) <= tolerance;
+        }
+        Check(same, "indexed contours preserve endpoint coordinates, sample IDs and cell RGB");
+        double actualBounds[6], expectedBounds[6];
+        cut->GetBounds(actualBounds);
+        reference->GetBounds(expectedBounds);
+        Check(std::equal(actualBounds, actualBounds + 6, expectedBounds,
+            [&](double a, double b) { return std::abs(a - b) <= tolerance; }), "cut bounds match for transformed planes");
+        if (i == 0 && !actual.empty()) {
+            const auto& [id, segment] = *actual.begin();
+            double model[4]{0, 0, 0, 1};
+            for (int axis = 0; axis < 3; ++axis)
+                model[axis] = (segment.endpoints[0][axis] + segment.endpoints[1][axis]) * 0.5;
+            vtkNew<vtkMatrix4x4> matrix;
+            matrix->DeepCopy(state.modelToWorld.data());
+            double center[4]{};
+            matrix->MultiplyPoint(model, center);
+            vtkNew<vtkRenderWindow> window;
+            window->SetOffScreenRendering(1);
+            window->SetSize(400, 400);
+            window->AddRenderer(renderer);
+            auto* camera = renderer->GetActiveCamera();
+            camera->ParallelProjectionOn();
+            camera->SetParallelScale(0.2);
+            camera->SetViewUp(0, 0, 1);
+            camera->SetFocalPoint(center[0], center[1], center[2]);
+            camera->SetPosition(center[0] + 10, center[1], center[2]);
+            renderer->ResetCameraClippingRange();
+            window->Render();
+            renderer->SetWorldPoint(center);
+            renderer->WorldToDisplay();
+            const auto* pixel = renderer->GetDisplayPoint();
+            Check(slice.GetPickedSample(static_cast<int>(std::lround(pixel[0])),
+                      static_cast<int>(std::lround(pixel[1])), renderer) == static_cast<std::size_t>(id),
+                "the transformed indexed slice picks the original sample");
+            window->RemoveRenderer(renderer);
+            renderer->SetActiveCamera(nullptr);
+        }
+    }
+    slice.DetachRenderer(renderer);
+
+    const auto firstRender = [&](const ThicknessDisplayData& data) {
+        vtkNew<vtkRenderWindow> window;
+        window->SetOffScreenRendering(1);
+        window->SetSize(320, 320);
+        window->SetMultiSamples(0);
+        window->AddRenderer(renderer);
+        // Prime the context separately from the overlay's first draw.
+        window->Render();
+        ThicknessOverlay overlay(data, display, ThicknessUnit::Millimeter, HostRenderViewRole::Primary3D);
+        overlay.AttachRenderer(renderer);
+        renderer->ResetCamera();
+        const auto started = Clock::now();
+        window->Render();
+        window->WaitForCompletion();
+        const auto ms = elapsed(started);
+        vtkNew<vtkWindowToImageFilter> capture;
+        capture->SetInput(window);
+        capture->ReadFrontBufferOff();
+        capture->ShouldRerenderOff();
+        capture->Update();
+        auto* pixels = vtkUnsignedCharArray::SafeDownCast(capture->GetOutput()->GetPointData()->GetScalars());
+        std::vector<unsigned char> rgb(pixels->GetPointer(0), pixels->GetPointer(0) + pixels->GetNumberOfValues());
+        overlay.DetachRenderer(renderer);
+        window->RemoveRenderer(renderer);
+        return std::make_pair(ms, std::move(rgb));
+    };
+    auto reference = displayData;
+    reference.mesh = unshared;
+    reference.hasDirectTriangleBuffers = false;
+    const auto [legacyRender, legacyPixels] = firstRender(reference);
+    const auto [sharedRender, sharedPixels] = firstRender(displayData);
+    const auto shades = std::minmax_element(legacyPixels.begin(), legacyPixels.end());
+    Check(!legacyPixels.empty() && *shades.first != *shades.second, "reference draw contains colored geometry");
+    Check(legacyPixels == sharedPixels, "prepared triangle and RGBA buffers render the original pixels");
+    std::cout << "WALL_DISPLAY_TIMING triangles=" << samples->size() << " points_before=" << points->GetNumberOfPoints()
+        << " points_after=" << displayData.mesh->GetNumberOfPoints() << " legacy_geometry_ms=" << unsharedGeometryMs
+        << " build_and_index_ms=" << buildMs << " attach_ms=" << attachMs << " reference_5_cuts_ms=" << totalReference
+        << " indexed_5_cuts_ms=" << totalIndexed << " reference_first_cut_ms=" << firstReference
+        << " indexed_first_cut_ms=" << firstIndexed << " first_render_legacy_ms=" << legacyRender
+        << " first_render_shared_ms=" << sharedRender << '\n';
+    CheckCellTextureCache();
+}
 } // namespace
 int main(int argc, char **argv)
 {
@@ -1248,14 +2100,36 @@ int main(int argc, char **argv)
     const std::string suite = argv[1];
     if (suite == "algorithm")
     {
+        TestCudaUploadCheckpoints();
         Algorithm();SamplingReadFailures();
     }
     else if (suite == "evaluation")
         Evaluation();
     else if (suite == "lifecycle")
+    {
+        TestHistoricalRoiLineage();
+        TestExactSurfaceVolume();
         Lifecycle();
+    }
+    else if (suite == "cuda-disabled") {
+        std::string reason;
+        int checks = 0;
+        auto client = ThicknessCudaBackendLoader::Create({}, reason, [&] { ++checks; });
+        Check(!client && checks == 0 && reason == "CUDA wall backend is disabled in this build",
+            "OFF loader returns the compile-time reason without entering the backend");
+        Check(!GetModuleHandleW(L"WallThicknessCudaBackend.dll"), "OFF loader retains no backend module");
+        std::cout << "WallThickness cuda-disabled: " << reason << '\n';
+    }
+    else if (suite == "cuda-upload-checkpoints")
+        TestCudaUploadCheckpoints();
+    else if (suite == "cuda-mock-alloc")
+        TestMockCudaAllocationFailure();
+    else if (suite == "cuda-real-alloc")
+        TestRealCudaUploadAndAllocationFailure();
     else if (suite == "display")
         Display();
+    else if (suite == "large-display")
+        LargeDisplay();
     else
         return 2;
     std::cout << "WallThickness " << suite << ": " << failures

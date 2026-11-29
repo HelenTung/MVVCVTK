@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -36,5 +37,19 @@ public:
     virtual ~Client()=default;
     virtual std::vector<Value> Measure(const std::vector<Measurement>& requests,const Params& params,const std::function<void()>& check)=0;
 };
-std::unique_ptr<Client> Create(const Input& input);
+// Keep small uploads in one copy while bounding the interval between checkpoints.
+template<class Copy>
+void UploadChunks(std::size_t bytes, const std::function<void()>& check, Copy copy)
+{
+    constexpr std::size_t chunkBytes = 16 * 1024 * 1024;
+    for (std::size_t offset = 0; offset < bytes;)
+    {
+        if (check) check();
+        const auto count = std::min(chunkBytes, bytes - offset);
+        copy(offset, count);
+        offset += count;
+    }
+    if (check) check();
+}
+std::unique_ptr<Client> Create(const Input& input, const std::function<void()>& check = {});
 }

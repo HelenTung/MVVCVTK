@@ -1,3 +1,5 @@
+#include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/CropHostFeature.h"
 #include "Host/ArtifactReductionHostFeature.h"
@@ -33,7 +35,7 @@ void Pump(VtkAppHostSession& session,const std::function<bool()>& done)
 {
     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
     while (!done() && std::chrono::steady_clock::now()<until) {
-        session.SendUpdates(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        HostInternal::UpdateFrame(session); std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Check(done(),"owner 完成回调/工作状态在期限内兑现");
 }
@@ -301,7 +303,7 @@ void Run(const char* sample, double spacing, const std::array<double, 3>& origin
         << " surfacePoints=" << mesh->points->size() << " real=" << bool(sample) << std::endl;
 }
 }
-int main(int argc,char** argv)
+static int Run(int argc,char** argv)
 {
     try {
         Check(argc == 1 || argc == 2 || argc == 6,
@@ -315,4 +317,9 @@ int main(int argc,char** argv)
         Run(argc>1 ? argv[1]:nullptr, spacing, origin); return 0;
     }
     catch (const std::exception& e) { std::cerr << "[FAIL] " << e.what() << std::endl; return 1; }
+}
+
+int main(int argc,char** argv)
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

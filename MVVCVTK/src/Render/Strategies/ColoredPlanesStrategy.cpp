@@ -1,6 +1,7 @@
 #include "ColoredPlanesStrategy.h"
 
 #include <vtkImageData.h>
+#include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 
@@ -8,12 +9,44 @@
 #include <cmath>
 #include <limits>
 
+namespace {
+
+void SetPlaneGeometry(vtkActor& actor, vtkPlaneSource& source,
+    const std::array<double, 3>& origin, const std::array<double, 3>& point1,
+    const std::array<double, 3>& point2, std::size_t axis)
+{
+    auto* mapper = vtkPolyDataMapper::SafeDownCast(actor.GetMapper());
+    auto* port = source.GetOutputPort();
+    const double width = point1[(axis == 0) ? 1 : 0] - origin[(axis == 0) ? 1 : 0];
+    const auto heightAxis = (axis == 2) ? 1 : 2;
+    const double height = point2[heightAxis] - origin[heightAxis];
+    const auto area = width * height;
+    if (!(width > 0) || !(height > 0) || !std::isfinite(area) || !(area > 0)
+        || !std::isfinite(origin[axis])) {
+        // A single-slice image can support only the plane parallel to that slice.
+        // Keep user visibility independent of whether this plane has geometry.
+        if (mapper->GetInputConnection(0, 0) == port) {
+            mapper->SetInputData(vtkSmartPointer<vtkPolyData>::New());
+        }
+        return;
+    }
+    source.SetOrigin(origin.data());
+    source.SetPoint1(point1[0], point1[1], point1[2]);
+    source.SetPoint2(point2[0], point2[1], point2[2]);
+    if (mapper->GetInputConnection(0, 0) != port) mapper->SetInputConnection(port);
+}
+
+} // namespace
+
 bool ColoredPlanesStrategy::BuildWorldBounds(
     const double bounds[6],
     const std::array<double, 16>& modelMatrix,
     std::array<double, 6>& worldBounds)
 {
-    if (!bounds || !std::all_of(
+    if (!bounds || !std::all_of(bounds, bounds + 6,
+            [](double value) { return std::isfinite(value); })
+        || bounds[0] > bounds[1] || bounds[2] > bounds[3] || bounds[4] > bounds[5]
+        || !std::all_of(
             modelMatrix.begin(), modelMatrix.end(),
             [](const double value) { return std::isfinite(value); })) {
         return false;
@@ -69,8 +102,7 @@ ColoredPlanesStrategy::ColoredPlanesStrategy()
     for (int index = 0; index < 3; ++index) {
         m_planeSources[index] = vtkSmartPointer<vtkPlaneSource>::New();
         auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
-        mapper->SetInputConnection(
-            m_planeSources[index]->GetOutputPort());
+        mapper->SetInputData(vtkSmartPointer<vtkPolyData>::New());
         m_planeActors[index] = vtkSmartPointer<vtkActor>::New();
         m_planeActors[index]->SetMapper(mapper);
         m_planeActors[index]->GetProperty()->SetColor(
@@ -106,24 +138,18 @@ void ColoredPlanesStrategy::SetInputData(
     image->GetSpacing(m_spacing);
     m_hasTransformCache = false;
 
-    m_planeSources[0]->SetOrigin(
-        m_origin[0], m_bounds[2], m_bounds[4]);
-    m_planeSources[0]->SetPoint1(
-        m_origin[0], m_bounds[3], m_bounds[4]);
-    m_planeSources[0]->SetPoint2(
-        m_origin[0], m_bounds[2], m_bounds[5]);
-    m_planeSources[1]->SetOrigin(
-        m_bounds[0], m_origin[1], m_bounds[4]);
-    m_planeSources[1]->SetPoint1(
-        m_bounds[1], m_origin[1], m_bounds[4]);
-    m_planeSources[1]->SetPoint2(
-        m_bounds[0], m_origin[1], m_bounds[5]);
-    m_planeSources[2]->SetOrigin(
-        m_bounds[0], m_bounds[2], m_origin[2]);
-    m_planeSources[2]->SetPoint1(
-        m_bounds[1], m_bounds[2], m_origin[2]);
-    m_planeSources[2]->SetPoint2(
-        m_bounds[0], m_bounds[3], m_origin[2]);
+    SetPlaneGeometry(*m_planeActors[0], *m_planeSources[0],
+        { m_origin[0], m_bounds[2], m_bounds[4] },
+        { m_origin[0], m_bounds[3], m_bounds[4] },
+        { m_origin[0], m_bounds[2], m_bounds[5] }, 0);
+    SetPlaneGeometry(*m_planeActors[1], *m_planeSources[1],
+        { m_bounds[0], m_origin[1], m_bounds[4] },
+        { m_bounds[1], m_origin[1], m_bounds[4] },
+        { m_bounds[0], m_origin[1], m_bounds[5] }, 1);
+    SetPlaneGeometry(*m_planeActors[2], *m_planeSources[2],
+        { m_bounds[0], m_bounds[2], m_origin[2] },
+        { m_bounds[1], m_bounds[2], m_origin[2] },
+        { m_bounds[0], m_bounds[3], m_origin[2] }, 2);
     for (auto& actor : m_planeActors) {
         actor->SetPosition(0.0, 0.0, 0.0);
     }
@@ -200,18 +226,8 @@ bool ColoredPlanesStrategy::SetVisualCommit(
 {
     if (stage.hasGeometry) {
         for (std::size_t index = 0; index < 3; ++index) {
-            m_planeSources[index]->SetOrigin(
-                stage.origins[index][0],
-                stage.origins[index][1],
-                stage.origins[index][2]);
-            m_planeSources[index]->SetPoint1(
-                stage.point1[index][0],
-                stage.point1[index][1],
-                stage.point1[index][2]);
-            m_planeSources[index]->SetPoint2(
-                stage.point2[index][0],
-                stage.point2[index][1],
-                stage.point2[index][2]);
+            SetPlaneGeometry(*m_planeActors[index], *m_planeSources[index],
+                stage.origins[index], stage.point1[index], stage.point2[index], index);
             m_planeActors[index]->SetUserMatrix(nullptr);
         }
     }

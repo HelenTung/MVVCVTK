@@ -45,8 +45,22 @@ SurfaceTaskPurpose GetPurpose(const SurfaceDeterminationStartParams& params)
 bool GetInputValid(const SurfaceDeterminationStartParams& p)
 {
     if (!SurfaceRecipeCodec::GetError(p).empty() || p.seedBlockDepth == 0 || p.seedBlockDepth > 4096 ||
-        (p.analysisRoi && !GetDataRevisionRefValid(*p.analysisRoi)) || (p.parentGeneration && !GetDataRevisionRefValid(*p.parentGeneration)))
+        (p.analysisRoi && !GetDataRevisionRefValid(*p.analysisRoi)) || (p.parentGeneration && !GetDataRevisionRefValid(*p.parentGeneration)) ||
+        (p.backgroundSampleRoi && !GetDataRevisionRefValid(*p.backgroundSampleRoi)) ||
+        (p.materialSampleRoi && !GetDataRevisionRefValid(*p.materialSampleRoi)))
         return false;
+    // 样本 ROI 只属于 RoiMeanIso50：缺失、同一修订或带到其它方法都显式拒绝，
+    // 不允许静默回退全卷估计。
+    if (p.method == SurfaceDeterminationMethod::RoiMeanIso50) {
+        if (!p.backgroundSampleRoi || !p.materialSampleRoi
+            || *p.backgroundSampleRoi == *p.materialSampleRoi)
+            return false;
+    }
+    else if (p.backgroundSampleRoi || p.materialSampleRoi) {
+        return false;
+    }
+    // 局部起轮廓必须有 analysisRoi；缺省不得退化为整卷。
+    if (p.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !p.analysisRoi) return false;
     const auto purpose = GetPurpose(p);
     if (purpose != SurfaceTaskPurpose::Preview
         && purpose != SurfaceTaskPurpose::Determine) return false;
@@ -60,7 +74,14 @@ bool GetInputValid(const SurfaceDeterminationStartParams& p)
 
 bool GetPointValid(const SurfacePointRecord& point, const SurfaceDeterminationMethod method)
 {
-    if (method != SurfaceDeterminationMethod::GlobalAutomatic || point.flags != SurfacePointFlags::None) return false;
+    if (method != SurfaceDeterminationMethod::GlobalAutomatic
+        && method != SurfaceDeterminationMethod::RoiMeanIso50) return false;
+    // 纯几何/诊断标志不否定定位与法向证据：锐边与材料交界仍是有效测量点。
+    // 采样失败、种子回退、边界与截断类标志继续判无效。
+    constexpr std::uint32_t tolerated =
+        static_cast<std::uint32_t>(SurfacePointFlags::SharpCorner)
+        | static_cast<std::uint32_t>(SurfacePointFlags::MaterialJunction);
+    if ((static_cast<std::uint32_t>(point.flags) & ~tolerated) != 0) return false;
     double normal2 = 0.0;
     for (const auto x : point.positionModel) if (!std::isfinite(x)) return false;
     for (const auto x : point.normalModel) normal2 += double(x) * x;

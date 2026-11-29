@@ -1,5 +1,6 @@
 #include "Data/DataPayloads.h"
 #include "PagedArray.h"
+#include "MeshStorageUsage.h"
 #include <iostream>
 #include <future>
 #include <stdexcept>
@@ -68,7 +69,7 @@ bool GetMeshPagedStorageTests()
             auto backward=std::async(std::launch::async,[&]{return windows(true);});
             require(forward.get()&&backward.get(),"frozen mapped-page eviction changed shared converted field values");
             const auto bound=2000000*sizeof(double);
-            require(large.GetResidentBytes()<=bound && converted.GetResidentBytes()<=bound,
+            require(FeatureInternal::GetResidentBytes(large)<=bound && FeatureInternal::GetResidentBytes(converted)<=bound,
                 "mapped residency exceeded its allocated storage");}
         {const std::size_t count=2000000;PagedArray<std::uint64_t> values(count,7);
             std::vector<std::uint64_t> expected(count,7);

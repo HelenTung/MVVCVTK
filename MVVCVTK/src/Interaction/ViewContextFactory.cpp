@@ -89,7 +89,7 @@ private:
 
 } // namespace
 
-class StdViewContext final : public AbstractViewContext {
+class StdViewContext final : public AbstractViewContext, public InteractionInternal::ViewNavigationFallbackPort {
 public:
     StdViewContext(InteractionPorts ports, bool isHostInjected,
         bool isHostDriven, const NavigationBindings* bindings);
@@ -105,7 +105,7 @@ public:
         if(!m_navigation)return NavigationStatus::Unbound;m_navigation->SetMode(m_currentMode);return m_navigation->Trigger(id,input);
     }
     InteractionResult CancelCurrentCapture() override {
-        if(!GetIsOwnerThread())return {true,true,false,InteractionFailureReason::StateRejected};
+        if(!GetIsOwnerThread())return {true,true,false};
         if(!m_interactionRouter.GetHasCapture())return {};
         InteractionEvent cancel;cancel.eventKind=InteractionEventKind::Cancel;cancel.isUserCancel=true;
         cancel.viewId=m_viewId;cancel.vizMode=m_currentMode;cancel.toolMode=m_toolMode;
@@ -126,6 +126,7 @@ public:
         return GetIsOwnerThread() && m_isAxesVisible;
     }
     bool SetToolMode(ToolMode mode) override;
+    bool RequestNavigationFallback() override;
     ToolMode GetToolMode() const override
     {
         return GetIsOwnerThread()
@@ -172,6 +173,8 @@ private:
     bool SetInputStyle();
     double GetRenderRate(bool isInteracting) const noexcept;
     InteractionEventKind GetEventKind(unsigned long eventId) const;
+    std::optional<InteractionInternal::RouterEventKind> GetRouterEventKind(
+        unsigned long eventId) const;
     void BuildInteractionEvent(
         InteractionEvent& event,
         vtkRenderWindowInteractor* interactor,
@@ -188,6 +191,8 @@ private:
     vtkSmartPointer<vtkPropPicker> m_picker;
     VizMode m_currentMode = VizMode::Volume;
     ToolMode m_toolMode = ToolMode::Navigation;
+    bool m_restoreNavigationPending = false;
+    bool m_canDeferNavigationFallback = false;
     NavigationBindings m_defaultBindings;
     const NavigationBindings* m_bindings = nullptr;
     InteractionRouter m_interactionRouter;
@@ -267,6 +272,9 @@ StdViewContext::StdViewContext(
 
 StdViewContext::~StdViewContext()
 {
+    if (GetIsOwnerThread() && m_axesWidget && m_axesWidget->GetEnabled()) {
+        m_axesWidget->SetEnabled(0);
+    }
     if (m_eventCallback) {
         m_eventCallback->SetClientData(nullptr);
     }
@@ -313,6 +321,7 @@ bool StdViewContext::AttachInteractor(
         m_interactor->SetDesiredUpdateRate(m_oldDesiredRate);
         m_interactor->SetStillUpdateRate(m_oldStillRate);
     }
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     m_interactor = std::move(interactor);
     m_oldEnableRender = m_interactor->GetEnableRender();
     m_oldDesiredRate = m_interactor->GetDesiredUpdateRate();
@@ -328,14 +337,7 @@ bool StdViewContext::AttachInteractor(
     }
     if (!SetInputStyle()) return false;
 
-    if (m_axesWidget) {
-        m_axesWidget->SetEnabled(0);
-        m_axesWidget->SetInteractor(m_interactor);
-        if (m_isAxesVisible) {
-            m_axesWidget->SetEnabled(1);
-            m_axesWidget->InteractiveOff();
-        }
-    }
+    if (m_isAxesVisible && !SetOrientationAxesVisible(true)) return false;
 
     // 3. router 和 observer 只引用当前端口与当前 VTK 对象。
     if (wasReady) return SetInteractorReady();
@@ -625,8 +627,13 @@ bool StdViewContext::SetRenderWindow(
         interactor = renderWindow->GetInteractor();
     }
 
+    // VTK removes the widget's overlay renderer through CurrentRenderer's
+    // window. Unbind while that renderer still belongs to the old window.
+    const bool axesWereEnabled = m_axesWidget && m_axesWidget->GetEnabled();
+    if (axesWereEnabled) m_axesWidget->SetEnabled(0);
     if (!AbstractViewContext::SetRenderWindow(
             std::move(renderWindow))) {
+        if (axesWereEnabled) (void)SetOrientationAxesVisible(true);
         return false;
     }
 
@@ -636,6 +643,7 @@ bool StdViewContext::SetRenderWindow(
 
     // Context 自己保证换绑失败不遗留半绑定；Host 仍负责 Render port
     // 失败时的跨端口事务回滚。
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     (void)AbstractViewContext::SetRenderWindow(oldWindow);
     const bool isRolledBack = AttachInteractor(oldInteractor)
         && (!wasReady || SetInteractorReady());
@@ -726,7 +734,7 @@ bool StdViewContext::SetOrientationAxesVisible(
 
     m_isAxesVisible = isVisible;
     if (!isVisible) {
-        if (m_axesWidget) m_axesWidget->SetEnabled(0);
+        if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
         return true;
     }
 
@@ -738,9 +746,21 @@ bool StdViewContext::SetOrientationAxesVisible(
         m_axesWidget->SetViewport(0.0, 0.0, 0.2, 0.2);
     }
     m_axesWidget->SetInteractor(m_interactor);
+    m_axesWidget->SetCurrentRenderer(m_renderer);
     m_axesWidget->SetEnabled(1);
     m_axesWidget->InteractiveOff();
     return true;
+}
+
+bool StdViewContext::RequestNavigationFallback()
+{
+    if (!GetIsOwnerThread() || !m_interactor || !m_ports.update) return false;
+    if (m_canDeferNavigationFallback) {
+        m_restoreNavigationPending = true;
+        return true;
+    }
+    if (m_isRoutingInput) return false;
+    return SetToolMode(ToolMode::Navigation);
 }
 
 bool StdViewContext::SetToolMode(const ToolMode mode)
@@ -805,8 +825,7 @@ InteractionResult StdViewContext::SendCancel(
         return {
             true,
             true,
-            false,
-            InteractionFailureReason::CleanupRejected };
+            false };
     }
     if (!result.isSucceeded || !m_isStyleInteracting) {
         return result;
@@ -819,8 +838,6 @@ InteractionResult StdViewContext::SendCancel(
                 || !m_ports.state->SetInteracting(source, false)) {
                 result.isHandled = true;
                 result.isSucceeded = false;
-                result.failureReason =
-                    InteractionFailureReason::CleanupRejected;
                 return result;
             }
             m_isStyleStateCleared = true;
@@ -846,16 +863,12 @@ InteractionResult StdViewContext::SendCancel(
         if (!m_ports.update || !m_ports.update->SetRenderNeeded()) {
             result.isHandled = true;
             result.isSucceeded = false;
-            result.failureReason =
-                InteractionFailureReason::RenderRejected;
             return result;
         }
     }
     catch (...) {
         result.isHandled = true;
         result.isSucceeded = false;
-        result.failureReason =
-            InteractionFailureReason::CleanupRejected;
         return result;
     }
     m_isStyleInteracting = false;
@@ -873,8 +886,7 @@ InteractionResult StdViewContext::SendInput(
         return InteractionResult{
             true,
             true,
-            false,
-            InteractionFailureReason::StateRejected };
+            false };
     };
     if (!GetIsOwnerThread()
         || !m_isInteractorReady || !m_interactor
@@ -961,8 +973,7 @@ InteractionResult StdViewContext::CancelInput(
         return {
             true,
             true,
-            false,
-            InteractionFailureReason::StateRejected };
+            false };
     }
     InteractionEvent event;
     event.eventKind = InteractionEventKind::Cancel;
@@ -1006,8 +1017,6 @@ InteractionEventKind StdViewContext::GetEventKind(
     const unsigned long eventId) const
 {
     switch (eventId) {
-    case vtkCommand::TimerEvent:
-        return InteractionEventKind::Timer;
     case vtkCommand::MouseWheelForwardEvent:
         return InteractionEventKind::WheelForward;
     case vtkCommand::MouseWheelBackwardEvent:
@@ -1030,12 +1039,23 @@ InteractionEventKind StdViewContext::GetEventKind(
         return InteractionEventKind::KeyRelease;
     case vtkCommand::CharEvent:
         return InteractionEventKind::TextInput;
-    case vtkCommand::InteractionEvent:
-        return InteractionEventKind::ViewInteraction;
-    case vtkCommand::ExitEvent:
-        return InteractionEventKind::Exit;
     default:
         return InteractionEventKind::None;
+    }
+}
+
+std::optional<InteractionInternal::RouterEventKind>
+StdViewContext::GetRouterEventKind(const unsigned long eventId) const
+{
+    switch (eventId) {
+    case vtkCommand::TimerEvent:
+        return InteractionInternal::RouterEventKind::Timer;
+    case vtkCommand::InteractionEvent:
+        return InteractionInternal::RouterEventKind::ViewInteraction;
+    case vtkCommand::ExitEvent:
+        return InteractionInternal::RouterEventKind::Exit;
+    default:
+        return std::nullopt;
     }
 }
 
@@ -1060,7 +1080,11 @@ void StdViewContext::BuildInteractionEvent(
     event.keySym = interactor->GetKeySym()
         ? interactor->GetKeySym()
         : "";
-    if(!m_injectedEvent)event.isAutoRepeat=interactor->GetRepeatCount()!=0;
+    // Qt includes the first key press in its key event count. Track pressed
+    // keys below and keep VTK's repeat value for pointer double-clicks.
+    if(!m_injectedEvent && eventKind!=InteractionEventKind::KeyPress
+        && eventKind!=InteractionEventKind::KeyRelease && eventKind!=InteractionEventKind::TextInput)
+        event.isAutoRepeat=interactor->GetRepeatCount()!=0;
     event.vizMode = m_currentMode;
     event.toolMode = m_toolMode;
 }
@@ -1099,6 +1123,7 @@ void StdViewContext::OnVTKEvent(
             return;
         }
     }
+    const auto routerKind = GetRouterEventKind(eventId);
     const auto eventKind = GetEventKind(eventId);
     if(GetIsRoutedInputEvent(eventKind)&&!m_isInputEnabled){if(m_eventCallback)m_eventCallback->SetAbortFlag(1);return;}
     // 注入模式在启动前也保持原生事件隔离；关闭门禁不能让重复事件下落到 VTK。
@@ -1111,7 +1136,10 @@ void StdViewContext::OnVTKEvent(
     // Session 为每个 View 安装唯一 frame handler。存在该 handler 时，
     // Timer 不再进入单 View TimeUpdateHandler，避免同一心跳重复 apply/render。
     if (eventId == vtkCommand::TimerEvent && m_timerHandler) {
-        try { m_timerHandler(); }
+        try {
+            const auto handler = m_timerHandler;
+            handler();
+        }
         catch (...) {}
         return;
     }
@@ -1173,11 +1201,11 @@ void StdViewContext::OnVTKEvent(
         }
     }
 
-    if (eventKind == InteractionEventKind::Exit) {
+    if (routerKind == InteractionInternal::RouterEventKind::Exit) {
         (void)StopInput();
         return;
     }
-    if (eventKind == InteractionEventKind::None) return;
+    if (!routerKind && eventKind == InteractionEventKind::None) return;
 
     auto* interactor =
         vtkRenderWindowInteractor::SafeDownCast(caller);
@@ -1186,7 +1214,13 @@ void StdViewContext::OnVTKEvent(
     if(GetIsRoutedInputEvent(eventKind)&&m_isRoutingInput){if(m_eventCallback)m_eventCallback->SetAbortFlag(1);return;}
     BooleanGuard routing(m_isRoutingInput);
     InteractionEvent event;
-    BuildInteractionEvent(event, interactor, eventKind);
+    if (routerKind) {
+        event.viewId=m_viewId;
+        event.vizMode=m_currentMode;
+        event.toolMode=m_toolMode;
+    } else {
+        BuildInteractionEvent(event, interactor, eventKind);
+    }
     // 在捕获分发前保存 display 坐标；业务捕获期间也不丢失最新指针位置。
     if(m_navigation&&event.area==InputArea::View&&GetIsRoutedInputEvent(eventKind)
         &&eventKind!=InteractionEventKind::KeyPress&&eventKind!=InteractionEventKind::KeyRelease&&eventKind!=InteractionEventKind::TextInput)
@@ -1206,22 +1240,36 @@ void StdViewContext::OnVTKEvent(
         return;
     }
     const auto dispatchMode =
-        eventKind == InteractionEventKind::Timer
+        routerKind == InteractionInternal::RouterEventKind::Timer
         ? RouterDispatchMode::Broadcast
         : RouterDispatchMode::FirstMatch;
     InteractionResult result;
+    bool restoreNavigation = false;
     try {
-        result = m_interactionRouter.Dispatch(event, dispatchMode);
+        // Only this dispatch can enqueue a reset. Drop it on unwind; a
+        // successful dispatch transfers the request to this event's cleanup.
+        struct ClearPending final {
+            bool& pending;
+            ~ClearPending() { pending = false; }
+        } clearPending{m_restoreNavigationPending};
+        {
+            const BooleanGuard canDefer(m_canDeferNavigationFallback);
+            result = m_interactionRouter.Dispatch(
+                InteractionInternal::RouterEvent{event, routerKind}, dispatchMode);
+        }
+        restoreNavigation = std::exchange(m_restoreNavigationPending, false);
     }
     catch (...) {
         result = {
             true,
             true,
-            false,
-            InteractionFailureReason::StateRejected };
+            false };
+    }
+    if (restoreNavigation) {
+        result.isSucceeded = SetToolMode(ToolMode::Navigation) && result.isSucceeded;
     }
     if(const auto c=m_controller.lock())InteractionControllerAccess::SetKeyHandled(*c,event,result.isHandled);
-    if (m_isSendingInput&&m_injectedEvent&&eventKind==m_injectedEvent->eventKind) {
+    if (!routerKind && m_isSendingInput&&m_injectedEvent&&eventKind==m_injectedEvent->eventKind) {
         m_injectedResult = result;
         m_hasInjectedResult = true;
     }

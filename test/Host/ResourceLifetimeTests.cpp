@@ -1,4 +1,7 @@
 #include "../TestDataPort.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Data/Internal/DataLifetimeAccess.h"
+#include "Host/Internal/FeatureDataPortAccess.h"
 #include "../../MVVCVTK/features/common/FeatureResultScopes.h"
 #include "Data/DataManager.h"
 #include "Data/RoiService.h"
@@ -100,7 +103,7 @@ bool GetQueuedExportsProtected()
         "queued exports followed a later primary input"))return false;
     // callable 与 future 仍在作用域内，工作结束必须已经归还源占用。
     if(!Check(Retire(data,result).status==DataCommitStatus::Succeeded,"completed exports retained Reader leases"))return false;
-    return Check(data->SetDataRelease(result.scope).status==DataLifetimeStatus::Released,
+    return Check(data->ReleaseData(result.scope).outcome==DataReleaseOutcome::Released,
         "completed export callable retained source resources");
 }
 
@@ -117,10 +120,10 @@ bool GetFrozenReadsProtected()
     if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded,"finished synchronous read retained lease"))return false;
     if(!Check(data->GetImageReadResult(snapshot,ImageReadRequest{},TaskStopToken{}).error==ImageReadError::ResultRetired,
         "old snapshot reopened a retired source"))return false;
-    if(!Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Releasing,
+    if(!Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::StillInUse,
         "owning VTK snapshot was not tracked"))return false;
     snapshot.reset();
-    return Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,
+    return Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,
         "copied image read bytes retained source allocation");
 }
 
@@ -142,14 +145,14 @@ bool GetQueuedReadProtected()
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     while(done.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready
         &&std::chrono::steady_clock::now()<deadline)reader.SendComplete(false);
-    if(!Check(admission==ImageReadAdmission::Accepted&&switched
+    if(!Check(admission==HostInternal::ImageReadAdmission::Accepted&&switched
         &&blocked.failureReason==DataCommitFailure::ResultInUse,"queued image reader not protected"))return false;
     if(!Check(done.wait_for(std::chrono::seconds(0))==std::future_status::ready,"image read completion missing"))return false;
     const auto value=done.get();
     if(!Check(value.error==ImageReadError::None&&value.state&&value.state->dataRevision==source.ref,
         "queued image read followed a later primary"))return false;
     if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded,"finished image read retained lease"))return false;
-    return Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,"image reader source not released");
+    return Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,"image reader source not released");
 }
 
 bool GetConsumerStopKeepsRenderReady()
@@ -158,7 +161,7 @@ bool GetConsumerStopKeepsRenderReady()
     const auto source=Publish(data,true),root=Publish(data,false);
     if(!SetPrimary(data,root))return false;
     auto input=data->GetImageGrid(data->GetDataGraph(),source.ref);
-    auto lease=input->data->lifetime.lock()->StartResourceUse(source.ref,"stopping-reader");
+    auto lease=DataInternal::RevisionLifetime::Get(input->data)->StartResourceUse(source.ref,"stopping-reader");
     auto executor=CreateAppTaskExecutor();
     auto broadcaster=std::make_shared<SharedStateBroadcaster>();
     AppServiceArgs args;args.dataManager=data;args.interactionState=std::make_shared<SharedInteractionState>(broadcaster);
@@ -178,7 +181,7 @@ bool GetConsumerStopKeepsRenderReady()
     if(!Check(ports.taskControl->SetDataTaskStopping()&&readDone.wait_for(std::chrono::seconds(3))==std::future_status::ready
         &&readDone.get(),"consumer stop did not cancel an active/queued Reader"))return false;
     if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded
-        &&data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,
+        &&data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,
         "stopped reader kept its source lease"))return false;
     AppTaskWork rejected([](TaskStopToken){return true;});
     if(!Check(SendReadTask(executor,std::move(rejected))==TaskAdmissionResult::Stopping,"consumer stop admitted new read work"))return false;
@@ -244,7 +247,7 @@ bool GetLoadedGenerationsReleased()
     const auto first=active->data->self;const auto firstScope=active->data->lifetimeScope;
     const auto* payload=dynamic_cast<const ImageGrid3DPayload*>(active->data->payload.get());
     std::weak_ptr<const void> allocation=payload->GetValues();
-    auto reader=active->data->lifetime.lock()->StartResourceUse(first,"test-loaded-reader");
+    auto reader=DataInternal::RevisionLifetime::Get(active->data)->StartResourceUse(first,"test-loaded-reader");
     stage.reset();active.reset();data->ClearLoadStage();
     if(!data->SetSpacing({2,2,2}))return false;
     auto next=data->GetPrimaryImage();const auto second=next->data->self;const auto secondScope=next->data->lifetimeScope;
@@ -258,8 +261,8 @@ bool GetLoadedGenerationsReleased()
         && data->GetPrimaryImage()!=nullptr,"reader blocks unload without changing selected data"))return false;
     reader.reset();
     if(!Check(data->SetDataCommit(retire).status==DataCommitStatus::Succeeded,"retire all loaded generations"))return false;
-    return Check(allocation.expired() && data->SetDataRelease(firstScope).status==DataLifetimeStatus::Released
-        && data->SetDataRelease(secondScope).status==DataLifetimeStatus::Released,"loaded scalar allocation releases while graph remains alive");
+    return Check(allocation.expired() && data->ReleaseData(firstScope).outcome==DataReleaseOutcome::Released
+        && data->ReleaseData(secondScope).outcome==DataReleaseOutcome::Released,"loaded scalar allocation releases while graph remains alive");
 }
 
 bool GetGpuFrameResourcesProtected()
@@ -281,7 +284,7 @@ bool GetGpuFrameResourcesProtected()
         auto& value=*static_cast<EndProbe*>(pointer);
         value.retired=Retire(value.data,value.source).status==DataCommitStatus::Succeeded;
         (*value.actor)->SetInputData(nullptr);value.renderer->RemoveViewProp(*value.actor);*value.actor=nullptr;value.image->reset();
-        value.held=value.data->GetDataLifetime(value.source.scope).status==DataLifetimeStatus::Releasing;
+        value.held=FeatureInternal::GetLifetimeState(*value.data, value.source.scope).status==DataLifetimeStatus::Releasing;
     });
     // Retire and remove the actual input before the generic frame-end observer.
     const auto tag=window->AddObserver(vtkCommand::EndEvent,observer,1.0);
@@ -289,10 +292,10 @@ bool GetGpuFrameResourcesProtected()
     if(!Check(probe.retired&&probe.held,"draw arrays disappeared before the GPU frame lifetime could finish"))return false;
     bool released=false;
     for(int poll=0;poll<1000&&!released;++poll) {
-        RenderFrameLifetime::PollAll();released=data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released;
+        RenderFrameLifetime::PollAll();released=data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released;
         if(!released)std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if(!released)for(const auto& blocker:data->GetDataLifetime(source.scope).blockers)std::cerr<<"Frame release blocker: "<<blocker.owner<<'\n';
+    if(!released)for(const auto& blocker:FeatureInternal::GetLifetimeState(*data, source.scope).blockers)std::cerr<<"Frame release blocker: "<<blocker.owner<<'\n';
     frames.reset();window->Finalize();RenderFrameLifetime::PollAll();
     return Check(released,"GPU fence completion did not release the retired draw allocations");
 }
@@ -314,7 +317,7 @@ bool GetLargeFrameCollectionValid()
     auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(&probe);
     observer->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
         auto& value=*static_cast<Probe*>(data);
-        value.queued=value.tracker->QueueCompletion([&value](RenderFrameOutcome result){value.done=true;value.success=result.isSucceeded;});
+        value.queued=value.tracker->QueueCompletion([&value](RenderInternal::FrameOutcome result){value.done=true;value.success=result.isSucceeded;});
     });
     const auto tag=renderer->AddObserver(vtkCommand::StartEvent,observer,-1.0);
     window->Render();renderer->RemoveObserver(tag);
@@ -335,14 +338,14 @@ bool GetNestedFrameCompletions()
         std::shared_ptr<RenderFrameLifetime> frames;vtkRenderWindow* nested=nullptr;
         int queued=0,completed=0;bool valid=true;
         std::set<std::uint64_t> frameIds;
-        std::vector<RenderFrameOutcome> outcomes;
+        std::vector<RenderInternal::FrameOutcome> outcomes;
         int pendingRenders = 0;
     } pa{fa,b},pb{fb};
     const auto observe=[](vtkRenderer* renderer,Probe* value) {
         auto observer=vtkSmartPointer<vtkCallbackCommand>::New();observer->SetClientData(value);
         observer->SetCallback([](vtkObject*,unsigned long,void* data,void*) {
             auto* probe=static_cast<Probe*>(data);
-            probe->valid=probe->frames->QueueCompletion([probe](RenderFrameOutcome outcome) {
+            probe->valid=probe->frames->QueueCompletion([probe](RenderInternal::FrameOutcome outcome) {
                 probe->outcomes.push_back(outcome);
                 // 跨 OpenGL context 的 fence 完成可乱序；验证非零、唯一身份及真实成功呈现。
                 ++probe->completed;probe->valid=probe->valid&&outcome.isSucceeded&&outcome.isPresented
@@ -409,27 +412,38 @@ bool GetDerivedProductsProtected()
     vtkSmartPointer<vtkDataArray> volumeArray=builtVolume.product->volume->GetPointData()->GetScalars();
     vtkSmartPointer<vtkDataArray> meshPoints=builtIso.product->surface->GetPoints()->GetData();
     const auto volumeKey=volume.key;const auto isoKey=iso.key;
+    // A finishing worker can reach cache publication just after StartStop
+    // drains the cache. Leave the data scope published until detach begins.
+    if (!Check(resources.StartStop(), "render lane begins stopping")) return false;
+    const bool volumeReinserted = resources.SetVolumeProduct(volume.key, builtVolume.product);
+    const bool isoReinserted = resources.SetIsoSurfaceProduct(iso.key, builtIso.product);
+    if (!Check(resources.Stop(std::chrono::steady_clock::now()) && !volumeReinserted
+            && !isoReinserted && resources.GetResourceState().cacheBytes == 0,
+        "R3B-P0-01 stopped render lane rejects late cache publication")) return false;
+    RenderResourceCoordinator retirementResources([](RenderLaneWork) {return false;}, data);
+    if (!Check(retirementResources.SetVolumeProduct(volumeKey, builtVolume.product)
+        && retirementResources.SetIsoSurfaceProduct(isoKey, builtIso.product), "cache with live source")) return false;
     // 模拟批处理通知尚未派发：即使缓存还在，退役后也不能重新读出。
     {
         auto batch=data->StartDataChanges();
         if(!Check(Retire(data,source).status==DataCommitStatus::Succeeded,"prepared render transition retirement"))return false;
-        if(!Check(!resources.GetVolumeProduct(volumeKey)&&!resources.GetIsoSurfaceProduct(isoKey)
-            &&!resources.SetVolumeProduct(volumeKey,builtVolume.product)
-            &&!resources.SetIsoSurfaceProduct(isoKey,builtIso.product)
-            &&!resources.StartDataUse({source.ref}),"retired cache/late product reactivation"))return false;
+        if(!Check(!retirementResources.GetVolumeProduct(volumeKey)&&!retirementResources.GetIsoSurfaceProduct(isoKey)
+            &&!retirementResources.SetVolumeProduct(volumeKey,builtVolume.product)
+            &&!retirementResources.SetIsoSurfaceProduct(isoKey,builtIso.product)
+            &&!retirementResources.StartDataUse({source.ref}),"retired cache/late product reactivation"))return false;
     }
-    if(!Check(resources.GetResourceState().cacheBytes==0,"retirement did not evict derived caches"))return false;
+    if(!Check(retirementResources.GetResourceState().cacheBytes==0,"retirement did not evict derived caches"))return false;
     if(!Check(VolumeLodProductBuilder().BuildProduct(volume,RenderTaskToken{}).failureReason==RenderProductFailure::StaleInput
         &&IsoSurfaceProductBuilder().BuildProduct(iso,RenderTaskToken{}).failureReason==RenderProductFailure::StaleInput,
         "queued retired source still built a product"))return false;
     input.reset();inputUse.reset();volume={};iso={};builtVolume={};builtIso={};
-    if(!Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Releasing,
+    if(!Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::StillInUse,
         "standalone derived VTK arrays were not retained"))return false;
     volumeArray=nullptr;
-    if(!Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Releasing,
+    if(!Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::StillInUse,
         "iso points escaped resource accounting"))return false;
     meshPoints=nullptr;
-    return Check(data->SetDataRelease(source.scope).status==DataLifetimeStatus::Released,
+    return Check(data->ReleaseData(source.scope).outcome==DataReleaseOutcome::Released,
         "last derived allocation release not acknowledged");
 }
 bool GetScopedConsumerChainReleased()
@@ -456,7 +470,7 @@ bool GetScopedConsumerChainReleased()
     if(!Check(!wall.Clear(data)&&!data.GetData(data.GetDataGraph(),wallRef),"retired consumer must await held allocation and revoke new reads"))return false;
     held.reset();if(!Check(wall.Clear(data)&&surface.Clear(data),"consumers release in dependency order"))return false;
     if(!Check(data.SetDataCommit(retire).status==DataCommitStatus::Succeeded
-        &&data.SetDataRelease(rootScope).status==DataLifetimeStatus::Released,"consumer graph edges must not permanently block Crop"))return false;
+        &&data.ReleaseData(rootScope).outcome==DataReleaseOutcome::Released,"consumer graph edges must not permanently block Crop"))return false;
     // 普通输入的结果不会因该功能关闭而丢失。
     const DataRevisionRef persistent{data.CreateDataEntityId(),1};DataTransaction ordinary;
     ordinary.outputs.push_back({persistent.entityId,0,DataTypes::surfaceMesh,{},mesh(3)});
@@ -475,7 +489,7 @@ bool GetRoiExplicitClosureReleased()
     const auto publish=[&](DataRevisionRef input,DataLifetimePolicy policy,const std::string& binding) {
         Source result{{data->CreateDataEntityId(),1},data->CreateDataEntityId()};
         DataTransaction tx;tx.outputs.push_back({result.ref.entityId,0,DataTypes::surfaceMesh,
-            {{"source",input}},mesh(),DataProvenance{"test.feature","derived","1",{}},result.scope,{},policy});
+            {{"source",input}},mesh(),DataProvenance{"test.feature","derived","1",{}},result.scope,policy});
         if(!binding.empty())tx.bindings.push_back({binding,0,true,{},result.ref});
         if(data->SetDataCommit(std::move(tx)).status!=DataCommitStatus::Succeeded)return Source{};
         return result;
@@ -507,7 +521,7 @@ bool GetRoiExplicitClosureReleased()
         &&data->GetData(data->GetDataGraph(),activeOwner.ref)
         &&data->GetData(data->GetDataGraph(),first),"active owner consumer must not be retired by ROI cleanup"))return false;
     if(!Check(Retire(data,activeOwner).status==DataCommitStatus::Succeeded
-        &&data->SetDataRelease(activeOwner.scope).status==DataLifetimeStatus::Released,
+        &&data->ReleaseData(activeOwner.scope).outcome==DataReleaseOutcome::Released,
         "owner consumer releases before its explicit inputs"))return false;
     if(!Check(!RoiService::ReleaseTransientScopes(*data,releasing)
         &&!data->GetData(data->GetDataGraph(),deviation.ref)
@@ -522,7 +536,7 @@ bool GetRoiExplicitClosureReleased()
         &&data->GetData(data->GetDataGraph(),ordinary)&&data->GetData(data->GetDataGraph(),unrelated.ref),
         "ordinary ROI and unrelated explicit feature result are preserved"))return false;
     return Check(Retire(data,feature).status==DataCommitStatus::Succeeded
-        &&data->SetDataRelease(feature.scope).status==DataLifetimeStatus::Released,
+        &&data->ReleaseData(feature.scope).outcome==DataReleaseOutcome::Released,
         "ROI closure no longer permanently blocks its producer");
 }
 
@@ -544,13 +558,14 @@ public:
         const auto binding=data->GetDataBinding(data->GetDataGraph(),primaryVolumeBinding);
         primaryAtDetach=binding?binding->target:std::nullopt;
         for(auto it=outputs.rbegin();it!=outputs.rend();++it)if(GetDataEntityIdValid(it->scope)) {
-            if(data->GetDataLifetime(it->scope).status==DataLifetimeStatus::Published) {
+            if(FeatureInternal::GetLifetimeState(*data, it->scope).status==DataLifetimeStatus::Published) {
                 DataTransaction tx;tx.retireScopes.push_back({it->scope,DataLifetimeStatus::Published,{it->ref},true});
                 const auto result=data->SetDataCommit(std::move(tx));failure=result.failureReason;blockers=result.blockers;
                 if(result.status!=DataCommitStatus::Succeeded)return false;
             }
-            const auto result=data->SetDataRelease(it->scope);blockers=result.blockers;
-            if(result.status!=DataLifetimeStatus::Released)return false;
+            const auto result = data->ReleaseData(it->scope);
+            blockers = FeatureInternal::GetLifetimeState(*data, it->scope).blockers;
+            if (result.outcome != DataReleaseOutcome::Released) return false;
         }
         released=true;view.reset();data.reset();return true;
     }
@@ -605,7 +620,7 @@ bool GetOwnedPrimaryStopValid()
         const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         bool presented=false;
         do {
-            session.SendUpdates();
+            HostInternal::UpdateFrame(session);
             const auto scenes=session.GetSceneViewStates();
             const auto stamp=feature->view->GetRenderInputStamp();
             presented=!scenes.empty()&&scenes.front().presentation
@@ -626,11 +641,11 @@ bool GetOwnedPrimaryStopValid()
             if(!Check(admitted.status==HostAdmissionStatus::Accepted&&chosen&&chosen->target==feature->output.ref&&stamp&&stamp->dataRevision==previous,
                 "new primary is adopted while the actual Host mirror still holds the previous owner"))return false;
         }
-        std::shared_ptr<const DataResourceLease> reader;
+        std::shared_ptr<const DataInternal::DataResourceLease> reader;
         std::shared_ptr<const void> legacyBytes;
         if(protection==1) {
             const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
-            const auto access=snapshot?snapshot->lifetime.lock():nullptr;
+            const auto access=snapshot?DataInternal::RevisionLifetime::Get(snapshot):nullptr;
             if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
             if(!Check(bool(reader),"external Reader admission"))return false;
         }
@@ -662,14 +677,158 @@ bool GetOwnedPrimaryStopValid()
         if(!stopped) {
             if(protection==2)(void)bind("test.external-consumer",{});
             (void)bind(std::string(primaryVolumeBinding),{});
-            const bool cleaned=session.Stop();passed=Check(cleaned,"owned primary Stop fixture cleanup")&&passed;
-            // 红测保留失败结论后放弃仅属于本 fixture 的 scope 退休，令 Host 能销毁现场。
+            // 已授权 B（仅 cleanup）：先保持 outputs 不动，有界重试 Stop 直至同一后置条件。
+            // 不改变主断言 passed（646 主红保留），不触碰 1/2/4 外部阻塞判定。
+            // 2 s 有界、10 ms 间隔：layer-b 必然阻塞，仅给 layer-a 在途产品留释放窗口并降噪。
+            const auto cleanupDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            bool cleaned=session.Stop();
+            while(!cleaned&&std::chrono::steady_clock::now()<cleanupDeadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                cleaned=session.Stop();
+            }
+            passed=Check(cleaned,"owned primary Stop fixture cleanup")&&passed;
+            // 强重试仍失败：保留原弱 fallback，消息区分；不得把弱路径计入强 Check。
             if(!cleaned){feature->outputs.clear();passed=Check(session.Stop(),"failed fixture releases its private runtime")&&passed;}
         }
     }
     return passed;
 }
 
+bool GetStopPendingRetryValid()
+{
+    bool passed=true;
+    HostRenderViewConfig view;view.id="primary";view.role=HostRenderViewRole::Primary3D;
+    view.window.viewInit.viewMode=HostRenderMode::Volume;view.inputMode=HostInputMode::HostInjected;
+    view.renderWindow=vtkSmartPointer<vtkRenderWindow>::New();view.renderWindow->SetOffScreenRendering(1);view.renderWindow->SetSize(64,64);
+    HostSessionConfig config;config.renderViews={view};config.driveMode=HostDriveMode::HostDriven;config.onWorkAvailable=[]{};
+    VtkAppHostSession session(config);auto feature=std::make_shared<OwnedStopFeature>();
+    if(!Check(session.BuildSession()&&session.AttachFeature(feature)&&feature->Publish(true),
+        "stop-pending fixture"))return false;
+    const auto port=feature->data;
+    // 外部 reader 阻止 owned 结果退休；首停必须留下 StopPending，而不是 Stopping。
+    std::shared_ptr<const DataInternal::DataResourceLease> reader;
+    const auto snapshot=port->GetData(port->GetDataGraph(),feature->output.ref);
+    const auto access=snapshot?DataInternal::RevisionLifetime::Get(snapshot):nullptr;
+    if(access)reader=access->StartResourceUse(feature->output.ref,"test.external-reader");
+    if(!Check(bool(reader),"stop-pending external reader admission"))return false;
+    const bool isBlockedStop=session.Stop();
+    std::cerr<<"[g5a] first stopped="<<(isBlockedStop?1:0)
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(session))
+        <<" released="<<(feature->released?1:0)
+        <<" blockers="<<feature->blockers.size()<<'\n';
+    for(const auto& blocker:feature->blockers)std::cerr<<"[g5a] first-blocker="<<blocker.owner<<'\n';
+    passed=Check(!isBlockedStop&&HostInternal::GetSessionStopState(session)==HostInternal::StopState::StopPending,
+        "blocked Stop leaves the session StopPending")&&passed;
+    reader.reset();
+    std::cerr<<"[g5a] released reader\n";
+    const bool isRetriedStop=session.Stop();
+    std::cerr<<"[g5a] second stopped="<<(isRetriedStop?1:0)
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(session))
+        <<" released="<<(feature->released?1:0)
+        <<" blockers="<<feature->blockers.size()<<'\n';
+    for(const auto& blocker:feature->blockers)std::cerr<<"[g5a] second-blocker="<<blocker.owner<<'\n';
+    passed=Check(isRetriedStop&&feature->released
+        &&HostInternal::GetSessionStopState(session)==HostInternal::StopState::Stopped,
+        "released blocker allows Stop retry")&&passed;
+    (void)session.Stop();
+    std::cerr<<"[g5a] third state="<<static_cast<int>(HostInternal::GetSessionStopState(session))
+        <<" isStopped="<<(session.GetIsStopped()?1:0)<<'\n';
+    passed=Check(session.GetIsStopped()&&HostInternal::GetSessionStopState(session)==HostInternal::StopState::Stopped,
+        "repeated Stop keeps the stopped state")&&passed;
+    return passed;
+}
+
+bool GetAsyncShutdownStopValid()
+{
+    bool passed=true;
+    HostRenderViewConfig view;view.id="primary";view.role=HostRenderViewRole::Primary3D;
+    view.window.viewInit.viewMode=HostRenderMode::Volume;view.inputMode=HostInputMode::HostInjected;
+    view.renderWindow=vtkSmartPointer<vtkRenderWindow>::New();view.renderWindow->SetOffScreenRendering(1);view.renderWindow->SetSize(64,64);
+
+    // 异步关闭契约：提供 sendOwnerTask 表示宿主承诺在 owner 线程持续泵送停止重试。
+    // 首停只提交取消并做 0 ms 状态查询；未完成即 StopPending，不得等待 render worker。
+    HostSessionConfig asyncConfig;asyncConfig.renderViews={view};
+    asyncConfig.driveMode=HostDriveMode::HostDriven;asyncConfig.onWorkAvailable=[]{};
+    // 这里只验证“是否提供派发器”选择异步语义；Stop 本身不投递 owner 任务，
+    // 故仅接受任务不内联执行，避免测试内递归调用 Stop。
+    asyncConfig.sendOwnerTask=[](std::function<void()>){return true;};
+    VtkAppHostSession asyncSession(asyncConfig);
+    if(!Check(asyncSession.BuildSession(),"async shutdown fixture build"))return false;
+    const auto firstStart=std::chrono::steady_clock::now();
+    const bool isFirstStopped=asyncSession.Stop();
+    const auto firstMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-firstStart).count();
+    std::cerr<<"[async-stop] first stopped="<<(isFirstStopped?1:0)
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(asyncSession))
+        <<" elapsedMs="<<firstMs<<'\n';
+    // 该夹具没有在途 render task 时，Stop 可能在首轮即完成；异步契约的核心是
+    // “不等待 worker”：首轮必须在 100 ms 内返回，未完成则必须是 StopPending。
+    const bool isFirstStateValid = isFirstStopped
+        ? HostInternal::GetSessionStopState(asyncSession)==HostInternal::StopState::Stopped
+        : HostInternal::GetSessionStopState(asyncSession)==HostInternal::StopState::StopPending;
+    passed=Check(isFirstStateValid,
+        "async Stop leaves a consistent state when not waiting")&&passed;
+    passed=Check(firstMs<100,"async Stop does not wait on render workers")&&passed;
+
+    // 重试节奏由 owner/UI 侧驱动；这里用有界 10 ms 间隔模拟，直至真正 Stopped。
+    bool isRetriedStopped=isFirstStopped;
+    const auto retryDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(!isRetriedStopped&&std::chrono::steady_clock::now()<retryDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        isRetriedStopped=asyncSession.Stop();
+    }
+    std::cerr<<"[async-stop] retried stopped="<<(isRetriedStopped?1:0)
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(asyncSession))<<'\n';
+    passed=Check(isRetriedStopped&&HostInternal::GetSessionStopState(asyncSession)==HostInternal::StopState::Stopped,
+        "async Stop retry reaches Stopped")&&passed;
+
+    // 未提供 sendOwnerTask 的旧调用保持原语义：一次 Stop 完成，不引入 StopPending。
+    HostSessionConfig legacyConfig;legacyConfig.renderViews={view};
+    legacyConfig.driveMode=HostDriveMode::HostDriven;legacyConfig.onWorkAvailable=[]{};
+    VtkAppHostSession legacySession(legacyConfig);
+    passed=Check(legacySession.BuildSession(),"legacy shutdown fixture build")&&passed;
+    const bool isLegacyStopped=legacySession.Stop();
+    std::cerr<<"[async-stop] legacy stopped="<<(isLegacyStopped?1:0)
+        <<" state="<<static_cast<int>(HostInternal::GetSessionStopState(legacySession))<<'\n';
+    passed=Check(isLegacyStopped&&legacySession.GetIsStopped(),
+        "legacy Stop without sendOwnerTask keeps one-call semantics")&&passed;
+    return passed;
+}
+
+bool GetBuildFailureRollbackValid()
+{
+    bool passed=true;
+    HostRenderViewConfig view;view.id="primary";view.role=HostRenderViewRole::Primary3D;
+    view.window.viewInit.viewMode=HostRenderMode::Volume;
+    // 非单位材质由 BuildAppInit 拒绝，BuildView 失败后必须走 clearBuild 回滚。
+    view.window.viewInit.material.ambient=2.0;
+    view.inputMode=HostInputMode::HostInjected;
+    view.renderWindow=vtkSmartPointer<vtkRenderWindow>::New();view.renderWindow->SetOffScreenRendering(1);view.renderWindow->SetSize(64,64);
+    HostSessionConfig invalidConfig;invalidConfig.renderViews={view};invalidConfig.driveMode=HostDriveMode::HostDriven;invalidConfig.onWorkAvailable=[]{};
+    {
+        VtkAppHostSession session(invalidConfig);
+        passed=Check(!session.BuildSession(),"invalid view config rejects BuildSession")&&passed;
+        passed=Check(session.GetIsStopped()&&HostInternal::GetSessionStopState(session)==HostInternal::StopState::Stopped,
+            "failed BuildSession rolls back to Stopped")&&passed;
+    }
+    // 回滚后另建有效 Session，证明失败构建未污染后续构建/停止。
+    view.window.viewInit.material.ambient=0.1;
+    HostSessionConfig validConfig;validConfig.renderViews={view};validConfig.driveMode=HostDriveMode::HostDriven;validConfig.onWorkAvailable=[]{};
+    VtkAppHostSession session(validConfig);
+    passed=Check(session.BuildSession(),"valid session builds after rollback")&&passed;
+    passed=Check(session.Stop(),"valid session stops after rollback")&&passed;
+    return passed;
+}
+
+}
+
+// 已知 GAP：StopPending 在“发布 owned、不 adopt、持外部 reader、释放后
+// 重试”的原始场景下不可恢复（c1/pre/post 三方 3/3 一致，见
+// executor82r-g5a-compare-20261108）。默认测试集不运行；仅由
+// `mvvcvtk_host_runtime_tests stop-retry` 显式执行并如实记录 FAIL。
+bool GetStopRetryTests()
+{
+    return GetStopPendingRetryValid();
 }
 
 bool GetResourceLifetimeTests()
@@ -678,6 +837,8 @@ bool GetResourceLifetimeTests()
     passed=GetScopedConsumerChainReleased()&&passed;
     passed=GetRoiExplicitClosureReleased()&&passed;
     passed=GetOwnedPrimaryStopValid()&&passed;
+    passed=GetAsyncShutdownStopValid()&&passed;
+    passed=GetBuildFailureRollbackValid()&&passed;
     passed=GetQueuedExportsProtected()&&passed;
     passed=GetFrozenReadsProtected()&&passed;
     passed=GetQueuedReadProtected()&&passed;

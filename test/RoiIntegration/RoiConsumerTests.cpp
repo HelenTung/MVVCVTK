@@ -1,9 +1,11 @@
 #include "../DataGraph/RoiArchiveTestReader.h"
+#include "Host/Internal/HostSessionAccess.h"
 // 测试用途：真实公共 ROI 读取驱动大父三角形内的局部选择，核对面积、来源与无盖面语义。
 #include "Data/RoiService.h"
 #include "Geometry/RoiEvaluator.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/GapHostFeature.h"
+#include "Host/HostFeature.h"
 #include "MVVCVTK/features/OrthogonalCrop/include/Algorithms/CropAlgorithm.h"
 #include "MVVCVTK/features/GapAnalysis/src/GapParentRecord.h"
 #include <vtkRenderWindow.h>
@@ -58,9 +60,11 @@ void MeshCrop(){Fixture f;const DataRevisionRef source{f.store.CreateDataEntityI
     const auto archive=RoiService::GetArchiveReader(f.store.GetDataGraph(),{{created.roi->revision,"mesh"}});Require(archive.reader && archive.reader->GetMetadata().rois[0].source.meshGeometryDigest=="77d72606163286d4011ae3be991abe3aba30542be67fd5d92ea50c7bbadf7455","mesh archive geometry SHA-256 is incorrect");
     std::vector<double> altered(payload->GetPointValues().begin(),payload->GetPointValues().end());altered[0]=1;const DataRevisionRef other{f.store.CreateDataEntityId(),1};tx={};tx.outputs.push_back({other.entityId,0,DataTypes::surfaceMesh,{},std::make_shared<const SurfaceMeshPayload>(MeshReadArray<double>(std::move(altered)),payload->GetTriangleIndices(),std::vector<MeshField>{},payload->GetCoordinateFrame())});Require(f.store.SetDataCommit(tx).status==DataCommitStatus::Succeeded,"changed mesh source failed");const auto beforeRestore=f.store.GetDataGraph().commitId;Require(f.service.LoadArchiveReader(*archive.reader,{{"mesh",other}}).error==RoiError::SourceMismatch && f.store.GetDataGraph().commitId==beforeRestore,"same bounds/counts hid different mesh geometry at restore");
     const auto graph=f.store.GetDataGraph();CropInputSnapshot input;input.graph=graph;input.data=f.store.GetData(graph,source);
-    const auto prepared=VtkPreparedDataView::BuildDataView(payload);input.mesh=std::make_shared<const VtkSurfaceMeshView>(VtkSurfaceMeshView{input.data,prepared->mesh->mesh});input.inputModelBounds={.5,6,.5,6,2,2};
+    const auto prepared=DataInternal::VtkPreparedDataView::BuildDataView(payload);input.mesh=std::make_shared<const VtkSurfaceMeshView>(VtkSurfaceMeshView{input.data,prepared->mesh->mesh});input.inputModelBounds={.5,6,.5,6,2,2};
     const auto roi=RoiEvaluator::GetRoi(graph,created.roi->revision,source).roi;
-    const auto result=CropAlgorithm::GetRoiResult(input,roi,{});const auto output=std::dynamic_pointer_cast<const SurfaceMeshPayload>(result.outputPayload);
+    CropBuildParams params;
+    params.availableRamBytes=128*1024*1024;
+    const auto result=CropAlgorithm::GetRoiResult(input,params,roi,{});const auto output=std::dynamic_pointer_cast<const SurfaceMeshPayload>(result.outputPayload);
     Require(result.isSucceeded && output && output->GetCoordinateFrame()=="RAS" && result.meshTriangleCount>0 && result.meshErrorBound>0,"generic mesh crop missed ROI wholly inside a parent triangle");
     const auto& points=output->GetPointValues();const auto& attributes=output->GetPointFields();Require(attributes.size()==3,"mesh crop lost point attributes");
     const auto& cells=output->GetCellFields();Require(cells.size()==2,"mesh crop lost cell attributes");
@@ -74,7 +78,7 @@ void GapSavedParent(){
     HostSessionConfig config;config.renderViews={view};config.driveMode=HostDriveMode::HostDriven;config.onWorkAvailable=[]{};VtkAppHostSession session(config);struct Stop{VtkAppHostSession& s;~Stop(){s.Stop();}}stop{session};
     auto probe=std::make_shared<Probe>();GapHostConfig gapConfig;gapConfig.keys.switchOverlay.keySym="g";gapConfig.keys.exit.keySym="Escape";gapConfig.inputViews.viewIds={"primary"};gapConfig.defaultStart.targetViews.viewIds={"primary"};gapConfig.defaultStart.surface.isoMode=GapIsoMode::AbsoluteValue;gapConfig.defaultStart.surface.absoluteIsoValue=50;gapConfig.defaultStart.surface.backgroundMean=0;gapConfig.defaultStart.surface.materialMean=100;
     auto gap=std::make_shared<GapHostFeature>(gapConfig);Require(session.BuildSession() && session.AttachFeature(probe) && session.AttachFeature(gap),"gap host fixture failed");
-    auto pump=[&](const std::function<bool()>& done){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);while(!done() && std::chrono::steady_clock::now()<until){session.SendUpdates();std::this_thread::sleep_for(std::chrono::milliseconds(1));}Require(done(),"gap callback timed out");};
+    auto pump=[&](const std::function<bool()>& done){const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);while(!done() && std::chrono::steady_clock::now()<until){HostInternal::UpdateFrame(session);std::this_thread::sleep_for(std::chrono::milliseconds(1));}Require(done(),"gap callback timed out");};
     HostReloadRequest load;load.geometry.dimensions={24,24,24};load.geometry.spacing={1,1,1};load.metadata.source.kind=ImageSourceKind::Memory;load.metadata.source.uri="memory://gap-saved-parent";load.metadata.identity.datasetId="gap-saved-parent";load.voxels.resize(24*24*24);
     for(int z=0;z<24;++z)for(int y=0;y<24;++y)for(int x=0;x<24;++x){const bool solid=x>=3 && x<=20 && y>=3 && y<=20 && z>=3 && z<=20;const bool cavity=(x-12)*(x-12)+(y-12)*(y-12)+(z-12)*(z-12)<=9;load.voxels[x+24*(y+24*z)]=solid&&!cavity?100.F:0.F;}
     bool loaded=false;HostResult loadResult;Require(session.SendRequest(std::move(load),[&](HostResult r){loadResult=r;loaded=true;}).status==HostAdmissionStatus::Accepted,"gap source refused");pump([&]{return loaded;});Require(loadResult.isSucceeded,"gap source failed");

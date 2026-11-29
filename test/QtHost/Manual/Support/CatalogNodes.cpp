@@ -1,6 +1,8 @@
 // 测试用途：显示输入、视图、裁剪历史、零件、候选、网格及对齐对象，供按钮选择准确目标。
 #include "CatalogNodes.h"
+#include "Modules/PartInput.h"
 #include "UiText.h"
+#include <QHash>
 #include <QJsonDocument>
 #include <QMap>
 #include <QSet>
@@ -23,20 +25,30 @@ QJsonArray Quality(const QJsonObject& quality)
     return {Node("quality-change", "变化体素", quality["changedCount"].toString()), Node("quality-mean", "平均灰度变化", QString::number(quality["meanDelta"].toDouble(), 'g', 6)),
         Node("quality-rms", "灰度变化 RMS", QString::number(quality["rmsDelta"].toDouble(), 'g', 6)), Node("quality-fidelity", "校正保真", quality["fidelityVerified"].toBool() ? "已核验" : "待核验")};
 }
+QString PartTitle(const QJsonObject& part)
+{
+    const auto name = part["name"].toString();
+    return name.isEmpty() ? "零件 " + part["labelId"].toString() : name;
+}
+QString PartStatus(const QJsonObject& part, bool current)
+{
+    if (!current) return "已过期";
+    if (part["selected"].toBool()) return "视图中高亮";
+    const auto volume = part["volumeMM3"].toDouble();
+    return volume > 0.0 ? QString("%1 mm³").arg(volume, 0, 'f', 2)
+        : part["voxelCount"].toString() + " 体素";
+}
 QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefix = "part:")
 {
     const auto binding = part["binding"].toObject();
     const auto id = QString::fromUtf8(QJsonDocument(binding).toJson(QJsonDocument::Compact));
-    QJsonObject patches;
-    const QStringList actions{"Highlight", "ClearHighlight", "EditSelected", "SetState", "Catalog", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo"};
-    const QStringList targeted{"Highlight", "ClearHighlight", "EditSelected", "SetState", "Paint", "Erase", "Fill", "Island", "Grow", "Split"};
-    for (const auto& action : targeted) patches[action] = QJsonObject{{"target", binding}};
-    const auto name = part["name"].toString().isEmpty() ? "零件 " + part["labelId"].toString() : part["name"].toString();
-    auto node = Node(prefix + id, name + " · 标签 " + part["labelId"].toString(),
-        current ? (part["selected"].toBool() ? "视图中高亮" : part["voxelCount"].toString() + " 体素") : "已过期", actions, patches);
-    node["binding"] = binding; return node;
+    QStringList actions{"Highlight", "ClearHighlight", "EditSelected", "SetState", "SetPartVisible", "Catalog", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo"};
+    // 只有正式零件支持从目录删除。
+    if (prefix == "part:") actions.append("Remove");
+    auto node = Node(prefix + id, PartTitle(part), PartStatus(part, current), actions);
+    node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true); return node;
 }
-QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current)
+QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current, const QJsonObject& ordinals)
 {
     static const QMap<QString, QString> producers{{"Crop", "OrthogonalCrop"}, {"Gap", "GapAnalysis"}, {"Part", "part-segmentation"},
         {"Artifact", "artifact-reduction"}, {"Surface", "surface-determination"}, {"Alignment", "metrology-alignment"}, {"Wall", "wall-thickness"}};
@@ -77,10 +89,50 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
         actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
         actions.append("UnloadResult");
         const QJsonObject target{{"graphRevision", ref}};
-        auto row = Node("published:" + ref, QString("%1 · %2 #%3").arg(feature, kind, data["order"].toString()),
+        QString generation;
+        QStringList generationRefs;
+        if (type == QStringLiteral("org.mvvcvtk.surface-mesh")) {
+            // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；mesh.parents 不含 generation。
+            // 只有唯一 generation 才能把 mesh 与 generation 成对交给“生成 ROI”；多代/无代不加入口。
+            for (auto it = all.cbegin(); it != all.cend(); ++it) {
+                const auto candidate = it.value();
+                if (candidate.value("type").toString()
+                    != QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+                    continue;
+                for (const auto parent : candidate.value("parents").toArray())
+                    if (parent.toString() == ref) {
+                        if (!generationRefs.contains(it.key())) generationRefs.append(it.key());
+                        break;
+                    }
+            }
+        }
+        // I-04：产品序号优先显示“表面N”（首次发布顺序，删除不重排/不复用）。
+        const auto ordinal=ordinals.value(ref).toInt();
+        const auto title=module=="Surface"&&ordinal>0
+            &&(type==QStringLiteral("org.mvvcvtk.surface-mesh")
+                ||type==QStringLiteral("org.mvvcvtk.surface-determination.generation"))
+            ? QStringLiteral("表面%1").arg(ordinal)
+            : QString("%1 · %2 #%3").arg(feature, kind, data["order"].toString());
+        QJsonObject patches{{"UseData", target}, {"GraphInfo", target}, {"KeepResult",target}, {"ReleaseResult",target}, {"UnloadResult",target}};
+        if (type == QStringLiteral("org.mvvcvtk.surface-mesh")) {
+            // SEC-214：只有唯一 generation 的历史表面才提供整删入口/patch；
+            // 空或歧义时移除通用 Data 卸载，避免落到错误 scope。
+            // B：同一唯一 generation 才能与 mesh 成对提供树端“生成 ROI”入口，多代/无代不加入口。
+            if (generationRefs.size() == 1) {
+                generation = generationRefs.first();
+                actions.append("CreateRoiFromSurface");
+                patches["CreateRoiFromSurface"] = QJsonObject{{"mesh", ref}, {"generation", generation}};
+                patches["UnloadResult"] = QJsonObject{{"graphRevision", ref}, {"isResult", true},
+                    {"resultKind", "surface"}, {"generation", generation}};
+            } else {
+                actions.removeAll("UnloadResult");
+                patches.remove("UnloadResult");
+            }
+        }
+        auto row = Node("published:" + ref, title,
             (ref == current ? "当前输入" : data["isVolume"].toBool() ? "可继续处理" : "已发布")
                 + (data["isRetained"].toBool()?QString(" · 长期保留"):QString()) + (omitted ? QString(" · %1 个来源未展开").arg(omitted) : QString()),
-            actions, {{"UseData", target}, {"GraphInfo", target}, {"KeepResult",target}, {"ReleaseResult",target}, {"UnloadResult",target}});
+            actions, patches);
         row["parents"] = parents; row["current"] = ref == current;
         row["description"] = QString("修订 %1；来源 %2；业务 %3 / %4。%5").arg(ref, QString::fromUtf8(QJsonDocument(data["parents"].toArray()).toJson(QJsonDocument::Compact)), data["producer"].toString(), data["operation"].toString(),
             data["isVolume"].toBool() ? "从此数据继续会切换当前输入；长期需要的结果请先保留。" : "连线表示输入依赖；长期需要的结果请先保留。");
@@ -90,13 +142,43 @@ QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, cons
     group["defaultExpanded"] = false; return group;
 }
 }
+QString GetRoiOriginText(const QJsonObject& roi,const QJsonObject& revision)
+{
+    // 只保留可读中文来源说明与派生标记；原始修订/父修订串不进入界面。
+    QString text=QStringLiteral("来源：")+GetRoiSourceKindText(roi["sourceKind"].toInt());
+    const auto source=roi["sourceRevision"].toString(roi["source"].toString());
+    bool hasDerivedInput=false;
+    for(const auto value:revision["parents"].toArray()){
+        const auto ref=value.toString();
+        if(!ref.isEmpty() && ref!=source){hasDerivedInput=true;break;}
+    }
+    if(revision["producer"]=="Host.Roi" && hasDerivedInput)text+=QStringLiteral(" · 派生");
+    return text;
+}
+
+QJsonObject GetNodeActionPatch(const QJsonObject& node, const QString& action)
+{
+    auto patch = node["patches"].toObject().value(action).toObject();
+    static const QSet<QString> partTargetActions{"Highlight", "ClearHighlight", "EditSelected",
+        "SetState", "SetPartVisible", "Paint", "Erase", "Fill", "Island", "Grow", "Split", "Remove"};
+    if (node.contains("binding") && !patch.contains("target") && partTargetActions.contains(action))
+        patch["target"] = node["binding"];
+    return patch;
+}
+
 QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJsonObject& input,
-    const QStringList& availableActions, const QJsonObject& result, const QJsonObject& publishedGraph)
+    const QStringList& availableActions, const QJsonObject& result, const QJsonObject& publishedGraph,
+    const QString& partSearch, const QSet<QString>& retainedParts)
 {
     auto actions = availableActions;
     actions.removeAll("UseData"); actions.removeAll("GraphInfo");
     if (module == "Crop") { actions.removeAll("Node"); actions.removeAll("PruneSubtree"); actions.removeAll("PruneDescendants"); actions.removeAll("PruneOutsidePaths"); }
     QJsonArray children;
+    QHash<QString,QJsonObject> roiRevisions;
+    if(module=="Roi")for(const auto value:publishedGraph["nodes"].toArray()){
+        const auto revision=value.toObject();
+        roiRevisions.insert(revision["ref"].toString(),revision);
+    }
     if(module=="Roi") for(const auto value:s["regions"].toArray()) {
         const auto roi=value.toObject();const auto ref=roi["roi"].toString();
         QJsonObject metadata=roi;metadata.remove("source");
@@ -105,7 +187,12 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if(!roi["isArchived"].toBool() && roi["source"]==input["dataRevision"] && availableActions.contains("OpenCrop")) {
             regionActions.append("OpenCrop");patches["OpenCrop"]=QJsonObject{{"roi",ref}};
         }
-        children.append(Node("roi:"+ref,roi["name"].toString(),roi["isArchived"].toBool()?"已归档":"已保存，可用于分析",regionActions,patches));
+        const auto revision=roiRevisions.value(ref);
+        QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("已保存，可用于分析");
+        status+=QStringLiteral(" · ")+GetRoiOriginText(roi,revision);
+        auto node=Node("roi:"+ref,roi["name"].toString(),status,regionActions,patches);
+        node["tooltip"]=revision["isRetained"].toBool()?status+QStringLiteral("\n长期保留"):status;
+        children.append(node);
     }
     if (input["available"].toBool()) children.append(Node("input:" + input["dataRevision"].toString(), input["datasetId"].toString("当前体数据"), "当前输入",
         module == "Data" ? QStringList{"Descriptor", "ExportData", "ExportSlices", "CreateMask", "Select"} : actions,
@@ -128,13 +215,22 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         }
         children.append(Node("crop-documents","裁剪文档",QString::number(documents.size()),{"CreateDocument","CloseDocument"},{},documents));
         QJsonArray history;const auto prefix="crop-history:"+s["documentId"].toString()+":";
+        // 结果记录归属于产生它的裁切节点：有已发布结果的节点是确认节点，
+        // 当前节点尚无结果时是预览节点。两者用文本/状态区分，不新增节点类型。
+        QSet<QString> publishedNodes;
+        for(const auto value:s["results"].toArray())publishedNodes.insert(value.toObject()["node"].toString());
         for(const auto value:s["nodes"].toArray()) {
             const auto item=value.toObject();const auto id=item["nodeId"].toString();const auto parent=item["parentNodeId"].toString();
             const bool root=parent=="0",current=id==s["appliedHead"].toString();
+            const bool confirmed=!root&&publishedNodes.contains(id);
             QStringList nodeActions{"Node","BuildResult","PruneDescendants","PruneOutsidePaths"};
             if(!root)nodeActions.append("PruneSubtree");
             QJsonObject patches;for(const auto& action:nodeActions)patches[action]=QJsonObject{{"nodeId",id}};
-            auto node=Node(prefix+id,root?"原始状态":"裁剪节点 "+id,current?"当前节点":"历史分支",nodeActions,patches);
+            const auto title=root?QString("原始状态")
+                :confirmed?QString("确认节点 ")+id:current?QString("预览节点 ")+id:QString("裁剪节点 ")+id;
+            const auto status=root?(current?QString("当前节点"):QString("原始状态"))
+                :confirmed?QString("确认节点 · 已发布"):current?QString("预览节点 · 未确认"):QString("历史分支");
+            auto node=Node(prefix+id,title,status,nodeActions,patches);
             node["parents"]=root?QJsonArray{}:QJsonArray{prefix+parent};node["current"]=current;
             node["pending"]=current&&id!=s["renderedHead"].toString();
             node["description"]="节点和父关系保持不变；从历史节点继续编辑会形成独立分支。";
@@ -142,44 +238,203 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         }
         if(!history.isEmpty())children.append(Node("crop-history","裁剪历史",s["nextPageAfter"].toString()!="0"?"部分历史，后续可翻页":"当前页",
             {"Previous","Next","ResetPreview","FinishEditing","BuildResult","SaveRoi","FirstHistoryPage","NextHistoryPage"},{},history));
-        for(const auto value:s["results"].toArray()) {const auto result=value.toObject();const auto ref=result["output"].toString();children.append(Node("crop-output:"+ref,"裁剪结果 · 节点 "+result["node"].toString(),s["viewedOutput"]==ref?"正在读取此记录与统计":"历史已发布",{"ViewOutput","SelectOutput","RestoreSource"},{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}}}));}
+        for (const auto value : s["catalogResults"].toArray()) {
+            const auto result = value.toObject();
+            const auto ref = result["output"].toString();
+            const bool selected = result["isInputSource"].toBool();
+            QStringList actions{"ViewOutput","SelectOutput"};
+            QJsonObject patches{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}}};
+            if (result["canSetInputSource"].toBool()) {
+                const bool pinned = result["isPinnedInput"].toBool();
+                const auto action = pinned ? QStringLiteral("ResetInputSource") : QStringLiteral("SetInputSource");
+                actions.append(action);
+                QJsonObject patch{{"documentId",result["documentId"]}};
+                if (!pinned) patch["revision"] = ref;
+                patches[action] = patch;
+            }
+            if (result["documentId"] == s["documentId"]) actions.append("RestoreSource");
+            auto title = result["title"].toString();
+            if (selected) title += QStringLiteral(" · 裁切输入源");
+            auto node = Node("crop-output:"+ref,title,selected?"裁切输入源":s["viewedOutput"]==ref?"正在读取此记录与统计":"历史已发布",actions,patches);
+            node["parentOutput"] = result["parentOutput"];
+            children.append(node);
+        }
     }
     if (module == "Part") {
         const bool current = s["hasCurrentParts"].toBool();
-        QJsonArray highlighted, editing;
-        if (current) {
-            for (const auto value : s["parts"].toArray()) if (value.toObject()["selected"].toBool())
-                highlighted.append(PartNode(value.toObject(), true, "highlight-part:"));
-            for (const auto value : s["editingParts"].toArray())
-                editing.append(PartNode(value.toObject(), true, "editing-part:"));
-        }
-        children.append(Node("part-highlights", QString("高亮零件 · %1").arg(highlighted.size()),
-            highlighted.isEmpty() ? "当前没有高亮" : s["isOverlayVisible"].toBool() ? "视图中高亮" : "预览已关闭", {}, {}, highlighted));
-        auto editGroup = Node("part-edit-targets", QString("编辑对象 · %1").arg(editing.size()),
-            editing.isEmpty() ? "尚无当前目标" : s["editingStatus"].toString(), {}, {}, editing);
-        editGroup["description"] = "这里保留已进入编辑或已接纳操作的实际对象，与临时选中、高亮状态分别显示。";
-        children.append(editGroup);
-        QJsonArray parts;
-        QMap<QString, QJsonObject> previous;
         QMap<QString, QJsonArray> parents;
         QMap<QString, QStringList> kinds;
+        QMap<QString, int> lineageCounts;
         auto bindingId = [](const QJsonValue& value) { return "part:" + QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact)); };
         for (const auto value : s["relations"].toArray()) {
             const auto relation = value.toObject(); const auto from = bindingId(relation["previous"]), to = bindingId(relation["current"]);
             if (!parents[to].contains(from)) parents[to].append(from);
             if (!kinds[to].contains(relation["kind"].toString())) kinds[to].append(relation["kind"].toString());
-            auto node = Node(from, "上版零件 · " + relation["previous"].toObject()["objectLow"].toString(), "来源记录");
-            node["parents"] = QJsonArray{};
-            node["description"] = "上一版目录的来源零件，仅展示真实拆分、合并或延续关系；历史来源不支持单独恢复或编辑。";
-            previous[from] = node;
+            ++lineageCounts[relation["kind"].toString()];
         }
-        for (const auto p : s["parts"].toArray()) {
-            auto node = PartNode(p.toObject(), s["hasCurrentParts"].toBool()); const auto id = node["id"].toString();
-            node["parents"] = parents.value(id); node["current"] = p.toObject()["selected"].toBool();
+        struct CatalogPart {
+            QJsonObject value;
+            QString key;
+            double volume;
+            qulonglong voxels;
+            bool emitNode = false;
+            bool batched = false;
+        };
+        const auto parts = s["parts"].toArray();
+        std::vector<CatalogPart> partValues;
+        partValues.reserve(parts.size());
+        for (const auto value : parts) {
+            const auto part = value.toObject();
+            partValues.push_back({part, GetPartStableKey(part["binding"].toObject()),
+                part["volumeMM3"].toDouble(), part["voxelCount"].toString().toULongLong()});
+        }
+        std::stable_sort(partValues.begin(), partValues.end(), [](const CatalogPart& a, const CatalogPart& b) {
+            return a.volume != b.volume ? a.volume > b.volume : a.voxels > b.voxels;
+        });
+        const auto listLimit = s["partListLimit"];
+        bool stringLimitOk = false;
+        const int stringLimit = listLimit.toString().toInt(&stringLimitOk);
+        const int limit = std::max(1, stringLimitOk ? stringLimit : listLimit.toInt(100));
+        auto retained = retainedParts;
+        QSet<QString> editingKeys;
+        for (const auto value : s["editingParts"].toArray()) {
+            const auto key = GetPartStableKey(value.toObject()["binding"].toObject());
+            editingKeys.insert(key);
+            retained.insert(key);
+        }
+        QHash<QString, int> partByKey;
+        partByKey.reserve(parts.size());
+        int admitted = 0;
+        int omitted = 0;
+        for (int index = 0; index < parts.size(); ++index) {
+            auto& part = partValues[index];
+            partByKey.insert(part.key, index);
+            const bool matches = partSearch.isEmpty()
+                || PartTitle(part.value).contains(partSearch, Qt::CaseInsensitive)
+                || PartStatus(part.value, current).contains(partSearch, Qt::CaseInsensitive);
+            const bool withinLimit = matches && admitted < limit;
+            if (withinLimit) ++admitted;
+            part.emitNode = parts.size() <= limit || withinLimit
+                || retained.contains(part.key) || part.value["selected"].toBool();
+            if (matches && !part.emitNode) ++omitted;
+        }
+        const auto makePartNode = [&](const QJsonObject& part) {
+            auto node = PartNode(part, current);
+            const auto id = node["id"].toString();
+            node["parents"] = parents.value(id);
+            node["current"] = part["selected"].toBool();
             if (!kinds.value(id).isEmpty()) node["description"] = "与上一版零件目录的关系：" + kinds.value(id).join("、") + "。当前零件可执行节点菜单中的业务操作。";
-            parts.append(node);
+            // 唯一真实零件节点直接承载高亮与编辑对象状态，不再复制投影目录。
+            node["isHighlighted"] = current && part["selected"].toBool();
+            const auto key = GetPartStableKey(part["binding"].toObject());
+            node["isEditingTarget"] = editingKeys.contains(key);
+            if (node["isEditingTarget"].toBool()) {
+                const auto status = node["status"].toString();
+                if (!status.contains(QStringLiteral("编辑对象")))
+                    node["status"] = status.isEmpty() ? QStringLiteral("编辑对象")
+                        : status + QStringLiteral(" · 编辑对象");
+            }
+            return node;
+        };
+        struct BatchStats {
+            int count = 0;
+            int visible = 0;
+            int selected = 0;
+            double volume = 0;
+            QMap<QString, int> lineage;
+            void Add(const CatalogPart& part)
+            {
+                ++count;
+                visible += part.value["visible"].toBool(true);
+                selected += part.value["selected"].toBool();
+                volume += part.volume;
+            }
+            void Apply(QJsonObject& node, const QString& title, const QString& source) const
+            {
+                node["kind"] = "part-batch";
+                node["childCount"] = count;
+                node["isVisible"] = visible == count;
+                node["checkState"] = visible == 0 ? 0 : visible == count ? 2 : 1;
+                // 来源只显示可读数据集名；为空时整行省略，不拼接原始修订号。
+                auto tooltip = QString("批次：%1").arg(title);
+                if (!source.isEmpty()) tooltip += QString("\n来源：%1").arg(source);
+                tooltip += QString("\n件数：%1\n总体积：%2 mm³\n可见：%3 / %4\n高亮：%5")
+                    .arg(count).arg(volume, 0, 'f', 2).arg(visible).arg(count).arg(selected);
+                if (!lineage.isEmpty()) {
+                    QStringList relationText;
+                    for (auto it = lineage.cbegin(); it != lineage.cend(); ++it)
+                        relationText.append(QString("%1 %2").arg(it.key()).arg(it.value()));
+                    tooltip += QString("\n上版来源：%1").arg(relationText.join("、"));
+                }
+                node["tooltip"] = tooltip;
+            }
+        };
+        QJsonArray batchGroups;
+        std::vector<QJsonObject> batchValues;
+        for (const auto value : s["batches"].toArray()) batchValues.push_back(value.toObject());
+        // 序号按数值排序；同序号不同模式用 kind、id 兜底，刷新之间顺序稳定。
+        std::sort(batchValues.begin(), batchValues.end(), [](const QJsonObject& a, const QJsonObject& b) {
+            const int as = a["sequence"].toInt(), bs = b["sequence"].toInt();
+            if (as != bs) return as < bs;
+            if (a["kind"].toString() != b["kind"].toString()) return a["kind"].toString() < b["kind"].toString();
+            return a["id"].toString() < b["id"].toString(); });
+        const auto source = s["source"].toString();
+        // 批次 tooltip 只显示可读数据集名，不拼接原始修订号。
+        const auto sourceLabel = input["datasetId"].toString();
+        for (const auto& batch : batchValues) {
+            if (batch["source"].toString() != source) continue;
+            if (batch["setHigh"].toString() != s["setHigh"].toString() || batch["setLow"].toString() != s["setLow"].toString()) continue;
+            QJsonArray members;
+            BatchStats stats;
+            for (const auto value : batch["members"].toArray()) {
+                const auto found = partByKey.constFind(value.toString());
+                if (found == partByKey.constEnd()) continue;
+                auto& part = partValues[*found];
+                if (part.batched) continue;
+                part.batched = true;
+                stats.Add(part);
+                // 上版来源/血缘摘要留在批次 tooltip，不再平铺来源副本节点。
+                if (const auto relationKinds = kinds.constFind(bindingId(part.value["binding"]));
+                    relationKinds != kinds.constEnd()) {
+                    for (const auto& kind : *relationKinds) ++stats.lineage[kind];
+                }
+                if (part.emitNode) members.append(makePartNode(part.value));
+            }
+            if (!stats.count) continue;
+            const auto countText = QString("%1 件").arg(stats.count);
+            auto node = Node("part-batch:" + batch["id"].toString(),
+                batch["name"].toString() + " · " + countText, countText, {"RenameBatch", "SetBatchVisible"},
+                {{"RenameBatch", QJsonObject{{"batchId", batch["id"]}}},
+                    {"SetBatchVisible", QJsonObject{{"batchId", batch["id"]}}}}, members);
+            stats.Apply(node, batch["name"].toString(), sourceLabel);
+            node["batchId"] = batch["id"];
+            node["batchName"] = batch["name"];
+            batchGroups.append(node);
         }
-        for (const auto& node : previous) parts.append(node);
+        QJsonArray unbatched;
+        BatchStats unbatchedStats;
+        for (const auto& part : partValues) {
+            if (part.batched) continue;
+            unbatchedStats.Add(part);
+            if (const auto relationKinds = kinds.constFind(bindingId(part.value["binding"]));
+                relationKinds != kinds.constEnd()) {
+                for (const auto& kind : *relationKinds) ++unbatchedStats.lineage[kind];
+            }
+            if (part.emitNode) unbatched.append(makePartNode(part.value));
+        }
+        if (unbatchedStats.count) {
+            auto node = Node("parts-unbatched", QString("其他零件 · %1 件").arg(unbatchedStats.count),
+                QString("%1 件 · 未分批").arg(unbatchedStats.count), {"SetBatchVisible"},
+                {{"SetBatchVisible", QJsonObject{{"batchId", "parts-unbatched"}}}}, unbatched);
+            unbatchedStats.Apply(node, "其他零件", sourceLabel);
+            batchGroups.append(node);
+        }
+        if (omitted > 0) {
+            auto more = Node("parts-show-more", QString("显示更多（+100） · 其余 %1 个").arg(omitted),
+                "按体积从大到小", {"ShowMoreParts"});
+            more["module"]="Part";
+            batchGroups.append(more);
+        }
         if (s["hasPreview"].toBool()) {
             QJsonArray candidates;
             const QJsonObject patches{{"Commit", QJsonObject{{"previewId", s["previewId"]}}}, {"Discard", QJsonObject{{"previewId", s["previewId"]}}}};
@@ -201,30 +456,54 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 QString("编辑候选 · 影响 %1 件 / 结果共 %2 件").arg(candidates.size()).arg(s["candidatePartCount"].toString()),
                 "待确认", {"Commit", "Discard"}, patches, candidates));
         }
-        if (!parts.isEmpty()) {
-            auto all = Node("parts-all", QString("全部零件 · %1").arg(s["parts"].toArray().size()),
-                current ? "当前目录与来源" : "已过期", actions, {}, parts);
-            all["defaultExpanded"] = false; children.append(all);
+        if (!batchGroups.isEmpty()) {
+            auto all = Node("parts-all", QString("全部零件 · %1").arg(parts.size()),
+                current ? "当前目录与来源" : "已过期", actions, {}, batchGroups);
+            all["defaultExpanded"] = false; all["childCount"] = parts.size();
+            // 目录节点只保留可读血缘摘要；逐件来源见批次 tooltip 与“来源”页签。
+            if (!lineageCounts.isEmpty()) {
+                QStringList relationText;
+                for (auto it = lineageCounts.cbegin(); it != lineageCounts.cend(); ++it)
+                    relationText.append(QString("%1 %2").arg(it.key()).arg(it.value()));
+                all["tooltip"] = QString("上版来源关系：%1\n逐件血缘保留在批次提示与“来源”页签。")
+                    .arg(relationText.join("、"));
+            }
+            children.append(all);
         }
     }
     if (module == "Artifact") {
         if (s["hasCandidate"].toBool()) children.append(Node("artifact-candidate:" + s["requestId"].toString(), "校正候选", s["isCandidateCurrent"].toBool() ? "待发布" : "源输入已变化", {"Commit", "Discard"}, {{"Commit", QJsonObject{{"requestId", s["requestId"]}}}}, Quality(s["quality"].toObject())));
         if (!Ref(s["output"]).isEmpty()) children.append(Node("artifact-output:" + Ref(s["output"]), "校正体数据", s["isOutputCurrent"].toBool() ? "当前输入" : s["canSelectOutput"].toBool() ? "已发布" : "源输入已变化", {"SelectOutput", "RestoreSource"}));
     }
-    if (module == "Surface" && s["hasPreview"].toBool()) children.append(Node("surface-preview:" + s["previewRequestId"].toString(),
-        "等值面预览 · "+s["previewPoints"].toString()+" 点", s["isOverlayVisible"].toBool() ? "显示" : "隐藏", {"Visibility", "ClearPreview"}));
-    if (module == "Surface" && !Ref(s["mesh"]).isEmpty()) {
-        QJsonArray objects{Node("surface-accepted", "有效测量点", s["acceptedPoints"].toString()), Node("surface-rejected", "无效点", s["rejectedPoints"].toString())};
-        for (const auto value : s["objects"].toArray()) { const auto object = value.toObject(); objects.append(Node("surface-object:" + Ref(s["mesh"]) + ":" + QString::number(object["objectIndex"].toInt()),
-            "表面对象 " + QString::number(object["objectIndex"].toInt()), object["closed"].toBool() ? "闭合" : "开放")); }
-        if (result["mesh"] == s["mesh"] && result["samples"].isArray()) {
-            QJsonArray samples; const auto values = result["samples"].toArray();
-            for (int i = 0; i < qMin(128, values.size()); ++i) { const auto point = values[i].toObject(); samples.append(Node("sample:" + Ref(s["mesh"]) + ":" + point["vertexId"].toString(),
-                "采样点 " + point["vertexId"].toString(), Values(point["sourcePoint"]).replace(" × ", ", "))); }
-            objects.append(Node("samples:" + Ref(s["mesh"]), QString("采样点 · 显示 %1 / %2").arg(samples.size()).arg(values.size()), "源坐标", {"SamplePoints"}, {}, samples));
+    if (module == "Surface") {
+        // 每个正式代走同一个节点模板；数据图中的辅助 mesh 不参与 surfaceResults。
+        for (const auto& value : s["surfaceResults"].toArray()) {
+            const auto result = value.toObject();
+            const auto mesh = result["mesh"].toString();
+            const auto generation = result["generation"].toString();
+            const auto treeRef = result["treeRef"].toString();
+            if (mesh.isEmpty() || generation.isEmpty() || treeRef.isEmpty()) continue;
+            const auto ordinal = result["ordinal"].toInt();
+            const auto title = ordinal > 0 ? QStringLiteral("表面%1").arg(ordinal)
+                : QStringLiteral("正式表面网格");
+            const QStringList surfaceActions{"Visibility", "SurfaceProperties", "SamplePoints",
+                "OpenAlignment", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart",
+                "CreateRoiFromSurface", "UnloadResult"};
+            const QJsonObject target{{"generation", generation}};
+            QJsonObject patches;
+            for (const auto& action : surfaceActions) patches[action] = target;
+            patches["CreateRoiFromSurface"] = QJsonObject{{"mesh", mesh}, {"generation", generation}};
+            patches["UnloadResult"] = QJsonObject{{"graphRevision", mesh}, {"isResult", true},
+                {"resultKind", "surface"}, {"generation", generation}};
+            auto node = Node("surface:" + treeRef, title,
+                result["isStale"].toBool() ? "旧来源的正式网格"
+                : result["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
+                surfaceActions, patches);
+            node["surfaceOrdinal"] = ordinal;
+            node["mesh"] = mesh;
+            node["isVisible"] = result["isVisible"];
+            children.append(node);
         }
-        children.append(Node("surface:" + Ref(s["mesh"]), (s["hasPreview"].toBool()?"保留的正式表面 · ":"正式表面网格 · ") + s["points"].toString() + " 点", !s["isFormalCurrent"].toBool() ? "旧来源的正式网格" : s["hasMeasurement"].toBool() ? "测量表面" : "测量资格不足",
-            {"SamplePoints", "Visibility", "OpenAlignment", "Clear", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"}, {}, objects));
     }
     if (module == "Surface" && s["hasIso"].toBool()) children.append(Node("surface-iso", "材料阈值 · " + QString::number(s["isoEstimate"].toObject()["iso"].toDouble()), "当前结果", {"GlobalAutomatic", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart"},
         {{"GlobalAutomatic", QJsonObject{{"initialIsoValue", s["isoEstimate"].toObject()["iso"]},
@@ -238,24 +517,39 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         if (s["hasReference"].toBool()) children.append(Node("alignment-reference:" + Ref(s["nominal"]), "名义参考", s["isReferenceCurrent"].toBool() ? "当前输入" : "已过期", {"ImportReference", "SaveRecipe", "Restore"}));
         if (s["hasRecipe"].toBool()) children.append(Node("alignment-recipe:" + Ref(s["savedRecipe"]), "对齐方案", s["isReferenceCurrent"].toBool() ? "已保存" : "源输入已变化", {"Start", "SaveRecipe", "Restore", "Cancel"}));
         if (s["hasResult"].toBool()) children.append(Node("alignment-result:" + Ref(s["lastResult"]), "对齐结果", !s["isResultCurrent"].toBool() ? "已过期" : s["isApplied"].toBool() ? "已应用" : "待应用",
-            {"Result", "InspectSection", "InspectGeometry", "EvaluateSurface", "ApplyModelPose", "SetSceneDisplay", "ExportReport", "Activate", "Deactivate", "ExportArchive", "Visibility"},
+            {"Result", "InspectSection", "InspectGeometry", "EvaluateSurface", "ApplyModelPose", "SetSceneDisplay", "SetDeviationDisplay", "ExportReport", "Activate", "Deactivate", "ExportArchive", "Visibility"},
             {{"Result", QJsonObject{{"result", s["lastResult"]}}}, {"Activate", QJsonObject{{"result", s["lastResult"]}}}, {"ExportArchive", QJsonObject{{"result", s["lastResult"]}}},
              {"InspectSection", QJsonObject{{"result", s["lastResult"]}}}, {"InspectGeometry", QJsonObject{{"result", s["lastResult"]}}},
              {"EvaluateSurface", QJsonObject{{"result", s["lastResult"]}}}, {"ApplyModelPose", QJsonObject{{"result", s["lastResult"]}}}}, details));
     }
-    if (module == "Gap" && s["hasResult"].toBool()) children.append(Node("gap-result:" + Ref(s["resultSet"]), "孔隙分析结果", s["isCurrent"].toBool() ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", {"Overlay", "SetDisplay", "Exit", "Start"}, {},
+    if (module == "Gap" && s["hasResult"].toBool()) children.append(Node("gap-result:" + Ref(s["resultSet"]), s["gapBatchName"].toString().isEmpty()?QString("孔隙分析结果"):s["gapBatchName"].toString(), s["isCurrent"].toBool() ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", {"Overlay", "SetDisplay", "Exit", "Start"}, {},
         {Node("gap-volume", "孔隙体积（mm³）", QString::number(s["voidVolumeMM3"].toDouble(), 'g', 7)), Node("gap-object-volume", "对象体积（mm³）", QString::number(s["objectVolumeMM3"].toDouble(), 'g', 7)), Node("gap-voxels", "孔隙体素", s["voidVoxels"].toString())}));
-    if (module == "Wall" && s["hasResult"].toBool()) {
-        const auto ref = s["result"].toString();
+    if (module == "Wall" && !s["activeResult"].toString().isEmpty()) {
+        const auto ref = s["activeResult"].toString();
         const QJsonObject patch{{"result", ref}};
-        const auto value = [&](const char* key) { return s[key].isDouble() ? QString::number(s[key].toDouble(), 'g', 7) : QString("无有效值"); };
-        children.append(Node("wall-result:" + ref, "壁厚结果", s["isCurrent"].toBool() ? "当前结果" : "已过期",
+        const auto order = s["activeResultOrder"].toString();
+        const auto label = order.isEmpty() ? QString() : QStringLiteral("#") + order;
+        const auto spacing = s["activeSampleSpacing"];
+        const auto identity = spacing.isDouble() && !label.isEmpty()
+            ? QStringLiteral("%1 · %2 %3").arg(label, QString::number(spacing.toDouble(), 'g', 12),
+                s["activeSampleUnit"].toString()) : label;
+        QJsonArray details;
+        if (s["viewedResult"] == ref) {
+            const auto value = [&](const char* key) {
+                return s[key].isDouble() ? QString::number(s[key].toDouble(), 'g', 7) : QStringLiteral("无有效值");
+            };
+            details = {Node("wall-valid", "有效采样", s["validCount"].toString() + " / " + s["sampleCount"].toString()),
+                Node("wall-coverage", "覆盖率", QString::number(s["coverage"].toDouble() * 100., 'f', 1) + "%"),
+                Node("wall-minimum", "最小壁厚", value("minimum")), Node("wall-maximum", "最大壁厚", value("maximum")),
+                Node("wall-mean", "平均壁厚", value("mean"))};
+        }
+        auto node = Node("wall-result:" + ref, identity.isEmpty() ? QStringLiteral("壁厚结果")
+                : QStringLiteral("壁厚结果 ") + identity,
+            s["activeResultIsCurrent"].toBool() ? "当前结果" : "已过期",
             {"Result", "SetEvaluation", "SetDisplay", "SetActive", "SelectSample", "Clear"},
-            {{"Result", patch}, {"SetActive", patch}},
-            {Node("wall-valid", "有效采样", s["validCount"].toString() + " / " + s["sampleCount"].toString()),
-             Node("wall-coverage", "覆盖率", QString::number(s["coverage"].toDouble() * 100., 'f', 1) + "%"),
-             Node("wall-minimum", "最小壁厚", value("minimum")), Node("wall-maximum", "最大壁厚", value("maximum")),
-             Node("wall-mean", "平均壁厚", value("mean"))}));
+            {{"Result", patch}, {"SetActive", patch}}, details);
+        node["wallPublication"] = identity;
+        children.append(node);
     }
     if (module == "Rotation") children.append(Node("rotation", "模型变换", "可撤销 " + s["undoCount"].toString("0") + " 次", {"Rotate", "Undo", "SetEnabled", "Cancel"}));
     if (s["isBusy"].toBool()) children.append(Node("running", "正在处理", s.contains("progress") ? QString::number(s["progress"].toDouble()*100., 'f', 0) + "%" : "等待结果", {"Stop", "Cancel", "Exit"}));
@@ -263,7 +557,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         for (const auto value : s["labels"].toArray()) { const auto label = value.toObject(); children.append(Node("label:" + Ref(label["revision"]), "标签 · " + label["id"].toString(), label["source"] == input["dataRevision"] ? "当前标签" : "旧输入标签", {"ReadLabelRegion", "LabelDescriptors"}, {{"ReadLabelRegion", QJsonObject{{"id", label["id"]}, {"revision", label["revision"]}}}})); }
         if (!Ref(result["mask"]).isEmpty() && result["source"] == input["dataRevision"]) children.append(Node("mask:" + Ref(result["mask"]), "测试掩码", "已发布", {"CreateMask"}));
     }
-    const auto published = actions.isEmpty() ? QJsonObject() : PublishedNodes(module, publishedGraph, input["dataRevision"].toString());
+    const auto published = actions.isEmpty() ? QJsonObject() : PublishedNodes(module, publishedGraph, input["dataRevision"].toString(), s["surfaceOrdinals"].toObject());
     if (!published.isEmpty()) children.append(published);
     return {Node("root", GetModuleText(module), actions.isEmpty() ? "当前构建未启用" : input["available"].toBool() ? "结果目录" : "等待输入", actions, {}, children)};
 }

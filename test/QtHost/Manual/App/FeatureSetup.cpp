@@ -3,11 +3,15 @@
 #include "Modules/ModuleFactories.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/ResultRetention.h"
+#include "Support/JsonInput.h"
 #include "Support/BusinessReport.h"
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
+#include <cstdint>
+#include <algorithm>
 #include <limits>
+#include <optional>
 #if defined(MANUAL_CROP)
 #include "Host/CropHostFeature.h"
 #endif
@@ -28,11 +32,89 @@
 #endif
 #if defined(MANUAL_WALL)
 #include "Host/WallThicknessHostFeature.h"
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <iostream>
 #endif
 #if defined(MANUAL_ALIGNMENT)
 #include "Host/MetrologyAlignmentHostFeature.h"
 #endif
 namespace Manual {
+#if defined(MANUAL_WALL)
+namespace {
+class TimedWallFeature final : public HostFeature
+{
+public:
+    explicit TimedWallFeature(std::shared_ptr<WallThicknessHostFeature> wall) : m_wall(std::move(wall)) {}
+    std::string_view GetFeatureId() const noexcept override { return m_wall->GetFeatureId(); }
+    FeatureDataContract GetDataContract() const override { return m_wall->GetDataContract(); }
+    bool AttachHost(const HostFeatureContext& context) override { return m_wall->AttachHost(context); }
+    bool DetachHost() override { return m_wall->DetachHost(); }
+    bool OnHostTick() override
+    {
+        const bool wasBusy = m_wall->GetState().isBusy;
+        QElapsedTimer timer;
+        timer.start();
+        const bool ok = m_wall->OnHostTick();
+        const auto elapsed = timer.nsecsElapsed();
+        if (wasBusy && !m_wall->GetState().isBusy)
+            std::cout << "WALL_PUBLISH_TICK_NS=" << elapsed << std::endl;
+        return ok;
+    }
+
+private:
+    std::shared_ptr<WallThicknessHostFeature> m_wall;
+};
+}
+#endif
+
+#if defined(MANUAL_PART)
+DataRevisionRef ResolvePartLabels(
+    const std::shared_ptr<const PartSetSnapshot>& partSet,
+    const DataRevisionRef labelMap,
+    const std::optional<ImageDescriptor>& image,
+    const std::vector<LabelMapDescriptor>& labelMaps,
+    const std::optional<HostDataCatalog>& catalog)
+{
+    if (!partSet || partSet->isStale) return DataRevisionRef{};
+    if (!GetDataRevisionRefValid(labelMap) || !image) return DataRevisionRef{};
+    // 快照自身记录的来源必须就是当前输入；切到新体数据后旧标签图不得继续下发。
+    if (partSet->sourceRevision != image->dataRevision) return DataRevisionRef{};
+    // 标签目录描述能给出精确 source-volume 时以它为准；不一致同样是跨源。
+    for (const auto& descriptor : labelMaps) {
+        if (descriptor.dataRevision != labelMap) continue;
+        return descriptor.sourceRevision == image->dataRevision ? labelMap : DataRevisionRef{};
+    }
+    // 描述尚未投影时退回数据图的 source-volume 边（零件发布契约同时写该输入）。
+    if (catalog) {
+        for (const auto& entry : catalog->data) {
+            if (entry.revision != labelMap) continue;
+            const bool matched = std::any_of(entry.inputs.begin(), entry.inputs.end(),
+                [&image](const DataInputRef& input) {
+                    return input.role == "source-volume" && input.source == image->dataRevision;
+                });
+            return matched ? labelMap : DataRevisionRef{};
+        }
+    }
+    // 目录尚不含该标签时，上面的快照来源校验已证明同源。
+    return labelMap;
+}
+
+DataRevisionRef GetCurrentPartLabels(
+    const std::shared_ptr<PartSegmentationHostFeature>& part,
+    const std::weak_ptr<VtkAppHostSession>& session)
+{
+    if (!part) return DataRevisionRef{};
+    const auto partSet = part->GetPartSetSnapshot();
+    if (!partSet || partSet->isStale) return DataRevisionRef{};
+    const auto host = session.lock();
+    const auto image = host ? host->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!host || !image) return DataRevisionRef{};
+    return ResolvePartLabels(partSet, part->GetState().labelMap, image,
+        host->GetLabelMapDescriptors(), host->GetDataCatalog());
+}
+#endif
+
 std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
 {
     std::vector<ModulePanel*> modules;
@@ -43,7 +125,14 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     if (!context.runtime.AttachFeature(retention)) throw std::runtime_error("结果保留入口挂载失败");
     context.workflow.getResultRetained = [retention](DataRevisionRef ref) { return retention->GetRetained(ref); };
     context.workflow.setResultRetained = [retention](DataRevisionRef ref, bool retained) { return retention->SetRetained(ref,retained); };
-    context.workflow.unloadResult = [retention](DataRevisionRef ref) { return retention->UnloadResult(ref); };
+    context.workflow.unloadResult = [retention](DataRevisionRef ref, bool releaseRetained) {
+        return retention->UnloadResult(ref,releaseRetained);
+    };
+    context.workflow.restoreResultBinding = [retention](const std::string& name, DataRevisionRef target) {
+        return retention->RestoreBinding(name,target);
+    };
+    context.workflow.getResultLifetime = [retention](DataRevisionRef ref) { return retention->GetRevisionLifetime(ref); };
+    context.workflow.getScopeLifetime = [retention](const QString& scope) { return retention->GetScopeLifetime(scope); };
     context.workflow.getPublishedGraph = [session, &workflow = context.workflow] {
         const auto host = session.lock();
         return host ? workflow.GetPublishedGraph(*host) : QJsonObject{};
@@ -74,7 +163,7 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         auto* page = new ModulePanel(context, name, parent);
         page->SetNotice("当前构建未启用此功能。"); modules.push_back(page);
     };
-    const auto attach = [&](const std::shared_ptr<HostFeature>& feature) {
+    const auto attach = [&](const std::shared_ptr<HostFeatureEntry>& feature) {
         if (!context.runtime.AttachFeature(feature)) throw std::runtime_error("功能挂载失败：" + std::string(feature->GetFeatureId()));
     };
 #if defined(MANUAL_CROP)
@@ -107,10 +196,7 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     }
     // 整卷编辑的时限包含表面重建和不可变标签冻结，测试宿主显式给出完整阶段预算。
     auto part = std::make_shared<PartSegmentationHostFeature>(partConfig); attach(part);
-    context.workflow.getPartLabels = [part] {
-        const auto catalog = part->GetPartSetSnapshot();
-        return catalog && !catalog->isStale ? part->GetState().labelMap : DataRevisionRef{};
-    };
+    context.workflow.getPartLabels = [part, session] { return GetCurrentPartLabels(part, session); };
     modules.push_back(CreatePartTest(context, part, parent));
 #else
     unavailable("Part");
@@ -119,13 +205,65 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     SurfaceDeterminationConfig surfaceConfig; surfaceConfig.defaultStart.targetViews = GetAllViews();
     if (context.workflow.resources.hasExplicitWorkingLimit) surfaceConfig.maxWorkingBytes = context.workflow.resources.workingBytes;
     auto surface = std::make_shared<SurfaceDeterminationHostFeature>(surfaceConfig); attach(surface);
-    context.workflow.getMeasurementSurface = [surface]() -> std::optional<MeasurementSurface> {
-        const auto snapshot = surface->GetSurfaceSnapshot();
-        if (!snapshot || snapshot->purpose != SurfaceTaskPurpose::Determine
-            || !GetDataRevisionRefValid(snapshot->meshRevision)
-            || !surface->GetResultValidity(snapshot->dataRevision).canMeasure) return {};
-        return MeasurementSurface{snapshot->sourceRevision, snapshot->meshRevision,
-            snapshot->resolvedParams.initialIsoValue};
+    // I-04：图节点标题使用产品序号；查询失败时保持无序号（树回退旧标题）。
+    context.workflow.getSurfaceOrdinal = [surface](const QString& ref) {
+        try { return surface->GetSurfaceDisplayOrdinal(GetRef(ref)); }
+        catch(const std::exception&) { return std::optional<std::uint64_t>{}; }
+    };
+    context.workflow.getMeasurementSurface = [surface, session](
+        std::optional<DataRevisionRef> preferredMesh,
+        std::optional<DataRevisionRef> preferredSource) -> std::optional<MeasurementSurface> {
+        const auto isMeasureable = [&surface](const std::shared_ptr<const SurfaceGenerationSnapshot>& snapshot) {
+            return snapshot && snapshot->purpose == SurfaceTaskPurpose::Determine
+                && GetDataRevisionRefValid(snapshot->meshRevision)
+                && surface->GetResultValidity(snapshot->dataRevision).canMeasure;
+        };
+        const auto describe = [](const std::shared_ptr<const SurfaceGenerationSnapshot>& snapshot) {
+            return MeasurementSurface{snapshot->sourceRevision, snapshot->meshRevision,
+                snapshot->resolvedParams.initialIsoValue};
+        };
+        const auto host = session.lock();
+        const auto image = host ? host->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        const auto targetSource = preferredSource && GetDataRevisionRefValid(*preferredSource)
+            ? preferredSource
+            : (image ? std::optional<DataRevisionRef>(image->dataRevision) : std::nullopt);
+        // 显式选择的历史/其它网格：只在数据目录里按同源正式测量表面查表。
+        // 外部网格、非正式表面或跨源网格一律不猜（调用方回退灰度中值）。
+        if (preferredMesh && GetDataRevisionRefValid(*preferredMesh)) {
+            if (!host || !targetSource) return std::nullopt;
+            const auto catalog = host->GetDataCatalog();
+            if (!catalog) return std::nullopt;
+            for (const auto& data : catalog->data) {
+                if (data.type.name != "org.mvvcvtk.surface-determination.generation") continue;
+                const auto snapshot = surface->GetSurfaceSnapshot(data.revision);
+                if (!isMeasureable(snapshot) || snapshot->meshRevision != *preferredMesh) continue;
+                if (snapshot->sourceRevision != *targetSource) continue;
+                return describe(snapshot);
+            }
+            return std::nullopt;
+        }
+        // 活跃表面仍是目标体数据的有效正式表面时直接采用（原契约）。
+        const auto active = surface->GetSurfaceSnapshot();
+        if (isMeasureable(active) && (!targetSource || active->sourceRevision == *targetSource))
+            return describe(active);
+        // Data.UseData 切回旧体数据后，活跃表面仍可能属于上一代数据：按目录取
+        // 当前体数据的最新有效同源正式测量表面，避免壁厚页误取另一代的正式表面。
+        if (!host || !targetSource) return std::nullopt;
+        const auto catalog = host->GetDataCatalog();
+        if (!catalog) return std::nullopt;
+        std::shared_ptr<const SurfaceGenerationSnapshot> best;
+        std::optional<std::uint64_t> bestOrdinal;
+        for (const auto& data : catalog->data) {
+            if (data.type.name != "org.mvvcvtk.surface-determination.generation") continue;
+            const auto snapshot = surface->GetSurfaceSnapshot(data.revision);
+            if (!isMeasureable(snapshot) || snapshot->sourceRevision != *targetSource) continue;
+            const auto ordinal = surface->GetSurfaceDisplayOrdinal(data.revision);
+            if (!best || (ordinal && (!bestOrdinal || *ordinal > *bestOrdinal))) {
+                best = snapshot;
+                bestOrdinal = ordinal;
+            }
+        }
+        return best ? std::optional<MeasurementSurface>{describe(best)} : std::nullopt;
     };
     modules.push_back(CreateSurfaceTest(context, surface, parent));
 #else
@@ -152,7 +290,11 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
 #endif
 #if defined(MANUAL_WALL)
     ThicknessConfig thicknessConfig; if (context.workflow.resources.hasExplicitWorkingLimit) thicknessConfig.maxWorkingBytes = context.workflow.resources.workingBytes;
-    auto wall = std::make_shared<WallThicknessHostFeature>(thicknessConfig); attach(wall);
+    auto wall = std::make_shared<WallThicknessHostFeature>(thicknessConfig);
+    if (QCoreApplication::instance()->property("measureWallPublication").toBool())
+        attach(std::make_shared<TimedWallFeature>(wall));
+    else
+        attach(wall);
     modules.push_back(CreateWallTest(context, wall, parent));
 #else
     unavailable("Wall");

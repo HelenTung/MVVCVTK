@@ -66,7 +66,8 @@ target_sources(metrology_alignment
         src/AlignmentVoxelVolume.h src/AlignmentVoxelVolume.cpp
         src/AlignmentVoxelVolumeData.h src/AlignmentVoxelVolumeData.cpp
         src/MetrologyReportWriter.cpp
-        src/MetrologyReportFile.cpp
+        src/MetrologyReportFileInternal.h src/MetrologyReportFile.cpp
+        src/MetrologyHostDiagnostics.h
         src/AlignmentData.h src/AlignmentData.cpp
         src/AlignmentOverlay.h src/AlignmentOverlay.cpp
         src/MetrologyAlignmentHostFeature.cpp)
@@ -85,8 +86,8 @@ target_include_directories(metrology_alignment
     PUBLIC "$<BUILD_INTERFACE:${MVVCVTK_METROLOGY_SOURCE_API_INCLUDE_DIR}>"
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(metrology_alignment PUBLIC MVVCVTK::FeatureSPI
-    PRIVATE opencv_world bcrypt "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>" VTK::CommonCore
+target_link_libraries(metrology_alignment PUBLIC MVVCVTK::HostAPI
+    PRIVATE MVVCVTK::FeatureSPI opencv_world bcrypt "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>" VTK::CommonCore
         VTK::CommonDataModel VTK::RenderingCore VTK::RenderingAnnotation)
 SetTargetDefaults(metrology_alignment)
 set_target_properties(metrology_alignment PROPERTIES

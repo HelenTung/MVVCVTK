@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Data/ImageReadTypes.h"
+#include "Host/HostFeatureEntry.h"
 #include "Host/TrustedDataPort.h"
 #include "Host/Types/HostViewTypes.h"
+#include "Interaction/InputBindings.h"
 #include "Interaction/InteractionTypes.h"
 #include "Interaction/InteractionController.h"
 #include "Render/Contracts/RenderEffect.h"
@@ -17,7 +19,6 @@
 #include <vector>
 
 class FeatureViewService;
-class FeatureViewLease;
 class OverlayService;
 class vtkRenderer;
 class vtkRenderWindowInteractor;
@@ -31,16 +32,6 @@ struct HostInputView final {
     HostFeatureView view;
     vtkRenderer* renderer = nullptr;
     vtkRenderWindowInteractor* interactor = nullptr;
-    std::weak_ptr<const FeatureViewLease> lease;
-};
-
-// 所有 Feature 共用一份输入基元；具体 Feature 的按键集合留在各自模块。
-struct HostKeyChord {
-    char keyCode = 0;
-    std::string keySym;
-    bool isCtrlDown = false;
-    bool isAltDown = false;
-    bool isShiftDown = false;
 };
 
 struct HostInputBinding final {
@@ -131,48 +122,9 @@ struct FeatureSceneDelta final {
     std::vector<HostDisplayRef> displays;
 };
 
-// 仅保存已经完成全部分配/校验的 Feature 状态；Host 发布成功后无失败接管。
-class FeatureDataCommit {
-public:
-    virtual ~FeatureDataCommit() noexcept = default;
-    virtual void SetCommit() noexcept = 0;
-    // Receives the actual commit identity without a post-publication allocation/query.
-    virtual void SetDataCommitted(const DataCommitResult&) noexcept { SetCommit(); }
-};
-
-struct FeatureRenderEffectChange final {
-    std::string viewId;
-    RenderEffectChange change;
-};
-struct FeatureDataTransitionRequest final {
-    std::uint64_t requestId = 0;
-    VtkImageGridSnapshot input;
-    DataTransaction transaction;
-    std::shared_ptr<FeatureDataCommit> commit;
-    // Use either the legacy image input or this generic render input, never both.
-    VtkRenderInputSnapshot renderInput;
-    std::vector<FeatureRenderEffectChange> effects;
-};
-
-struct FeatureDataTransitionState final {
-    FeatureRunStatus status = FeatureRunStatus::Failed;
-    DataCommitFailure commitFailure = DataCommitFailure::InvalidTransaction;
-    std::vector<DataLifetimeBlocker> blockers;
-    RenderEffectFailure effectFailure=RenderEffectFailure::None;
-};
-
 class FeatureHostControl : public HostInputPort {
 public:
     ~FeatureHostControl() noexcept override = default;
-
-    // 全部 Session View 的候选输入事务；不取得 AppRuntime/Strategy identity。
-    // 首次 Start 冻结请求；后续 Set 只推进同一身份。未支持的端口明确拒绝。
-    virtual FeatureDataTransitionState StartDataTransition(FeatureDataTransitionRequest)
-    { return {}; }
-    virtual FeatureDataTransitionState SetDataTransition(std::uint64_t)
-    { return {}; }
-    virtual FeatureDataTransitionState StopDataTransition(std::uint64_t)
-    { return {}; }
 
     // Feature 只提交稳定 view id；Host 验证归属并维护活动来源事务。
     virtual bool SetActiveViews(
@@ -200,15 +152,15 @@ struct HostFeatureContext final {
     std::shared_ptr<FeatureHostControl> host;
 };
 
-class HostFeature {
+// SPI 扩展基类：恒等身份来自公开 HostFeatureEntry，上下文/数据契约/渲染端口
+// 仍是可信 Feature 扩展契约；外部插件可直接继承本类。
+class HostFeature : public HostFeatureEntry {
 public:
-    virtual ~HostFeature() noexcept = default;
+    ~HostFeature() noexcept override = default;
 
-    virtual std::string_view GetFeatureId() const noexcept = 0;
     // 纯控制/展示 Feature 可以没有数据契约；产生或消费正式数据的 Feature 显式覆盖。
     virtual FeatureDataContract GetDataContract() const { return {}; }
     // 只投影实际执行事实；不得 tick、发布数据、执行回调或修改 VTK。
-    virtual std::vector<FeatureOperationState> GetOperationStates() const { return {}; }
     virtual bool AttachHost(const HostFeatureContext& context) = 0;
     virtual bool DetachHost() = 0;
     virtual bool OnHostTick() = 0;

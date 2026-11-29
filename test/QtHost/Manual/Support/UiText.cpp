@@ -1,5 +1,6 @@
 // 测试用途：为功能测试界面提供中文业务名称、操作和参数说明，并格式化业务流程日志。
 #include "UiText.h"
+#include "Data/RoiTypes.h"
 #include <QHash>
 #include <QJsonArray>
 #include <QStringList>
@@ -7,7 +8,7 @@
 namespace Manual {
 bool IsPartEditAction(const QString& action)
 {
-    static const QStringList actions{"Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Undo", "Redo", "Commit", "Discard"};
+    static const QStringList actions{"Paint", "Erase", "Fill", "Island", "Grow", "Split", "Merge", "Remove", "Undo", "Redo", "Commit", "Discard"};
     return actions.contains(action);
 }
 QString GetActionDescription(const QString& module, const QString& action)
@@ -17,6 +18,7 @@ QString GetActionDescription(const QString& module, const QString& action)
     if((module=="Surface"||module=="Gap")&&action=="IsolateObject")return "只显示所选对象并高亮；对象编号、正式几何及统计不变。";
     if((module=="Surface"||module=="Gap")&&action=="ClearObjectSelection")return "清除当前对象高亮与隔离，恢复完整结果的按需显示。";
     if(module=="Roi") {
+        if(action=="SetPresentation")return "在当前CT体渲染中设置区域颜色和不透明度，边界显示独立控制。当前视图被其他效果占用时请先停用该效果。";
         if(action=="EndDrawing")return "完成当前轮廓绘制并形成选择；与形态学闭运算不同。";
         if(action=="Close")return "按给定半径先膨胀再腐蚀；不是结束轮廓绘制。";
         if(action=="Clear")return "清空范围并保留 ROI 对象；保存后生成新的范围修订。";
@@ -24,11 +26,12 @@ QString GetActionDescription(const QString& module, const QString& action)
         if(action=="DrawContour3D")return "基于冻结投影视角和有限深度进行体积圈选；不是任意三维折线闭合成体。";
     }
     if (action == "UseData") return "将所选已发布体数据设为当前输入，再执行所需业务；需要长期保留的旧结果请先选择保留。";
+    if (module == "Surface" && action == "UnloadResult") return "删除当前正式表面结果并释放显示缓存与数据图内存；壁厚、对齐等下游结果或长期保留仍依赖时拒绝并保留。";
     if (action == "KeepResult") return "长期保留所选结果及其输入依赖，重复计算不会自动回收它。";
     if (action == "ReleaseResult") return "取消长期保留；当前结果和仍被业务依赖的结果继续保留，其余旧结果可以回收。";
     if (action == "UnloadResult") return "卸载所选数据或结果。若当前显示、下游业务、读取任务或长期保留仍依赖它，将拒绝卸载。";
     if (action == "GraphInfo") return "读取所选发布修订的真实类型、来源和业务记录；该记录不修改数据。";
-    if (module == "View" && action == "Visibility") return "按辅助显示作用范围更新十字线、三维切片平面和标尺；所有视图会逐个接收请求，完成后回读实际状态。";
+    if (module == "View" && action == "Visibility") return "按辅助显示作用范围更新十字线、三维切片平面和切片灰度；所有视图会逐个接收请求，完成后回读实际状态。";
     static const QHash<QString, QString> descriptions{
         {"Data.Load", "加载路径指向的体数据。RAW 的尺寸、间距和方向须与文件相符；可直接拖入文件填路径。"},
         {"Crop.Box", "直接启用盒裁剪。拖动主三维中的盒面或控制点调整范围，松开后生成历史节点。"},
@@ -51,6 +54,7 @@ QString GetActionDescription(const QString& module, const QString& action)
         {"Part.Commit", "确认所选编辑候选，替换正式标签与零件目录。"},
         {"Artifact.Commit", "发布已计算的校正候选；后续算法输入由“使用校正数据”显式切换。"},
         {"Surface.OpenAlignment", "使用当前有效测量表面进入对齐页，仍需导入名义参考文件。"},
+        {"Surface.SurfaceProperties", "查看正式表面网格的测量点、对象状态、面积体积与来源修订；对象明细按页读取，不改变业务结果。"},
         {"Alignment.Restore", "从归档恢复对齐方案，随后需重新求解，不会自动应用旧位姿。"},
         {"Alignment.Activate", "将所选有效对齐结果应用到当前作用域。"},
         {"Alignment.SaveRecipe", "保存参考约束方案，原求解结果将失效；保存不等于完成求解。"},
@@ -89,12 +93,13 @@ QString GetActionText(const QString& module, const QString& action)
         if(action=="ObjectPicking")return "对象拾取模式";
     }
     if(action=="SetVolumeVisible")return "设置当前三维体数据显隐";
+    if(module=="Roi" && action=="SetPresentation")return "区域体渲染与边界显示";
     if(module=="Roi" && action=="EndDrawing")return "完成轮廓";
     if(module=="Roi" && action=="Clear")return "清空范围";
     if(action=="PrepareRoi")return "选用已有区域";
     if(action=="OpenCrop")return "进入裁剪";
     if(module=="Roi"){
-        static const QHash<QString,QString> names{{"Union","并集"},{"Intersection","交集"},{"Difference","差集"},{"Merge","合并为新区域"},{"Dilate","膨胀"},{"Erode","腐蚀"},{"Open","开运算"},{"Close","闭运算"},{"RemoveSmall","删除小分量"},{"KeepLargest","保留最大分量"},{"KeepSelected","保留指定分量"},{"Split","拆分区域"},{"FillHoles","填孔"},{"Threshold","灰度选区"},{"Grow","连通生长"},{"Invert","反选"},{"Transform","变换或跨源复制"},{"SurfaceInterior","闭合表面内部"},{"SurfaceLayer","表面薄层"},{"ApplySelection","应用当前选区"},{"ApplyOperation","应用当前运算"},{"CancelOperation","取消当前运算"},{"Undo","撤销"},{"Redo","重做"},{"DrawRectangle2D","切片矩形"},{"DrawCircle2D","切片圆形"},{"DrawEllipse2D","切片椭圆"},{"DrawContour2D","切片绘制轮廓"},{"DrawBrush2D","切片画笔"},{"DrawContour3D","三维体积圈选"},{"DrawBrush3D","三维可见表面画笔"},{"PickSeed","点击添加种子"},{"EditControlPoint","拖动区域控制点"},{"EndDrawing","结束绘制"},{"Remove","删除区域"}};
+        static const QHash<QString,QString> names{{"Union","并集"},{"Intersection","交集"},{"Difference","差集"},{"Merge","合并为新区域"},{"Dilate","膨胀"},{"Erode","腐蚀"},{"Open","开运算"},{"Close","闭运算"},{"Refinement","边界精修"},{"Smoothing","区域平滑"},{"RemoveSmall","删除小分量"},{"KeepLargest","保留最大分量"},{"KeepSelected","保留指定分量"},{"Split","拆分区域"},{"FillHoles","填孔"},{"Threshold","灰度选区"},{"Grow","连通生长"},{"AdaptiveRectangle","自适应矩形"},{"AdaptivePolygon","自适应多边形"},{"AdaptiveLine","自适应线"},{"Crack","暗裂纹分割"},{"Invert","反选"},{"Transform","变换或跨源复制"},{"ApplySelection","应用当前选区"},{"ApplyOperation","应用当前运算"},{"CancelOperation","取消当前运算"},{"Undo","撤销"},{"Redo","重做"},{"DrawRectangle2D","切片矩形"},{"DrawCircle2D","切片圆形"},{"DrawEllipse2D","切片椭圆"},{"DrawContour2D","切片绘制轮廓"},{"DrawBrush2D","切片画笔"},{"DrawContour3D","三维体积圈选"},{"DrawBrush3D","三维可见表面画笔"},{"PickSeed","点击添加种子"},{"EditControlPoint","拖动区域控制点"},{"EndDrawing","结束绘制"},{"Remove","删除区域"}};
         const auto found=names.find(action);if(found!=names.end())return found.value();
     }
     if(action=="OpenGap")return "进入孔隙分析";
@@ -110,7 +115,7 @@ QString GetActionText(const QString& module, const QString& action)
     if(action=="LocateDefect")return "定位孔隙缺陷";
     if(action=="LocateDefectById")return "按原始编号定位孔隙";
     if(action=="ReadDefectGeometry")return "读取孔隙几何页";
-    if(action=="NextObjectPage")return "下一页表面对象";
+    if(action=="NextObjectPage")return "显示更多（+100）";
     if(action=="LocateObject")return "定位表面对象";
     if(action=="ReadObjectPoints")return "读取对象点页";
     if(action=="ReadObjectTriangles")return "读取对象三角形页";
@@ -129,10 +134,14 @@ QString GetActionText(const QString& module, const QString& action)
         {"Alignment.ApplyModelPose", "应用模型显示姿态"}, {"Alignment.SetSceneDisplay", "显示检测场景"},
         {"Alignment.EvaluateVoxelVolume", "统计体素体积"}, {"Alignment.VoxelVolumeResult", "查看体素体积"}, {"Alignment.ExportReport", "导出计量报告"},
         {"Wall.ExportComparison", "导出壁厚明细"},
+        {"Surface.UnloadResult", "删除结果…"},
+        {"Surface.CreateRoiFromSurface", "生成 ROI…"},
+        {"SurfaceMesh", "表面选区"},
         {"Wall.Start", "计算局部壁厚"}, {"Wall.Result", "查看壁厚结果"}, {"Wall.SetEvaluation", "更新壁厚公差"},
         {"Wall.SetDisplay", "应用壁厚显示"}, {"Wall.SetActive", "激活壁厚结果"}, {"Wall.SelectSample", "定位壁厚采样"},
         {"Crop.Start", "开始裁剪"}, {"Gap.Start", "开始孔隙分析"}, {"Part.Start", "开始分割"},
-        {"Alignment.Start", "开始对齐"}, {"Crop.Exit", "退出裁剪编辑"}, {"Gap.Exit", "退出孔隙分析"},
+        {"Alignment.Start", "开始对齐"}, {"Crop.Exit", "退出裁剪编辑"},
+        {"Crop.SetInputSource", "设置作为裁切输入源"}, {"Crop.ResetInputSource", "恢复默认原始体输入源"}, {"Gap.Exit", "退出孔隙分析"},
         {"Part.Commit", "确认编辑"}, {"Artifact.Commit", "发布校正结果"}, {"Roi.Commit", "提交区域"},
         {"Roi.Cancel", "取消区域草稿"},
         {"Roi.SetDraft", "更新区域草稿"},
@@ -153,28 +162,36 @@ QString GetActionText(const QString& module, const QString& action)
         {"CreateDocument", "新建裁剪文档"}, {"ActivateDocument", "切换裁剪文档"}, {"CloseDocument", "关闭裁剪文档"},
         {"PruneSubtree", "删除此子树"}, {"PruneDescendants", "删除后续分支"}, {"PruneOutsidePaths", "保留指定路径"}, {"SaveRoi", "保存为区域"},
         {"NextHistoryPage", "下一页裁剪历史"}, {"FirstHistoryPage", "回到历史首页"}, {"Mode", "设置裁剪保留模式"}, {"Node", "切换裁剪历史节点"},
-        {"ClearPolyData", "清除裁剪网格"}, {"SetPolyData", "导入裁剪网格"}, {"BuildResult", "发布裁剪结果"},
+        {"ClearMeshInput", "清除裁剪网格"}, {"SetMeshInput", "导入裁剪网格"}, {"BuildResult", "发布裁剪结果"},
         {"RestoreSource", "恢复源数据"}, {"FinishEditing", "确认裁剪预览"}, {"ResetPreview", "撤销全部裁剪"},
         {"EditSelected", "编辑选定零件"}, {"OpenAlignment", "进入计量对齐"},
         {"KeepInside", "保留内部"}, {"RemoveInside", "移除内部"}, {"PositionOnly", "仅定位"},
         {"Overlay", "切换结果叠加显示"}, {"Stop", "停止计算"},
         {"Visibility", "设置结果可见性"}, {"Clear", "清除结果"}, {"ClearPreview", "清除表面预览"}, {"SetState", "设置零件状态"}, {"Catalog", "查看零件目录"},
+        {"SetPartVisible", "设置此零件显隐"}, {"SetBatchVisible", "设置整批显隐"}, {"RenameBatch", "重命名批次"},
         {"Highlight", "高亮此零件"}, {"ClearHighlight", "取消此零件高亮"},
         {"Paint", "涂绘标签"}, {"Erase", "擦除标签"}, {"Fill", "填充区域"}, {"Island", "处理孤岛"},
-        {"Grow", "区域生长"}, {"Split", "拆分零件"}, {"Merge", "合并零件"}, {"Undo", "撤销"}, {"Redo", "重做"},
+        {"Grow", "区域生长"}, {"Split", "拆分零件"}, {"Merge", "合并零件"}, {"Remove", "删除零件"}, {"Undo", "撤销"}, {"Redo", "重做"},
         {"Discard", "丢弃候选"}, {"Cancel", "取消计算"},
         {"GlobalAutomatic", "全局自动表面测定"},
         {"CopyIsoToDisplay", "将阈值复制到视图"}, {"CopyIsoToGap", "将阈值复制到孔隙分析"},
         {"CopyIsoToPart", "将阈值复制到零件分割"}, {"SamplePoints", "读取表面采样点"},
+        {"SurfaceProperties", "属性"},
         {"MeasurementSelection", "读取有效计量选区"},
         {"ReadMeasurementSelection", "查看计量选区编号"}, {"CancelRead", "取消读取或导出"},
         {"Ring", "环形伪影校正"}, {"Diffusion", "扩散滤波"}, {"Combined", "环形校正与扩散滤波"},
-        {"SetEnabled", "设置旋转启用状态"}, {"Rotate", "旋转模型"},
+        {"SetEnabled", "设置旋转启用状态"}, {"Rotate", "旋转模型"}, {"SetMatrix", "设置姿态矩阵"},
         {"ExportSequentialPlanesTemplate", "导出顺序平面对齐模板"}, {"ExportPlaneTwoHolesTemplate", "导出一面两孔对齐模板"},
         {"ExportRpsTemplate", "导出参考点系统对齐模板"}, {"ExportConstrainedBestFitTemplate", "导出约束最佳拟合模板"},
         {"ImportReference", "导入名义参考"}, {"SaveRecipe", "保存对齐方案"}, {"Activate", "应用对齐结果"},
         {"Deactivate", "停用对齐结果"}, {"ExportArchive", "导出对齐归档"}, {"Restore", "恢复对齐归档"}, {"Result", "查看对齐结果"}};
-    return specific.value(module + "." + action, labels.value(action, action));
+    const auto specificText = specific.value(module + "." + action);
+    if (!specificText.isEmpty()) return specificText;
+    const auto text = labels.value(action);
+    if (!text.isEmpty()) return text;
+    for (const QChar ch : action)
+        if (ch.isLetter() && ch.unicode() < 128) return "执行操作";
+    return action;
 }
 QString GetParameterSectionText(const QString& module, const QString& action)
 {
@@ -190,12 +207,28 @@ QString GetParameterSectionText(const QString& module, const QString& action)
 }
 QString GetParameterText(const QString& key)
 {
+    if(key=="volumeEnabled")return "启用独立区域体渲染";
+    if(key=="roiColour")return "区域体渲染颜色RGB（0–1）";
+    if(key=="roiOpacity")return "区域采样不透明度倍率（0–1）";
+    if(key=="boundaryDisplay")return "区域边界显示";
+    // 表面测定的样本阈值与 ROI 语义（Track 3 跨轨键）。
+    if(key=="roiUsage")return "ROI 作用方式";
+    if(key=="backgroundSampleRoi")return "背景样本 ROI";
+    if(key=="materialSampleRoi")return "材料样本 ROI";
     if(key=="description")return "说明";
     static const QHash<QString,QString> regionLabels{{"analysisRoi","分析范围"},{"processingRoi","处理范围"},
         {"protectionRoi","保护范围"},{"qualityRoi","质量统计范围"},{"editRoi","编辑范围"},
         {"evaluationRoi","评价范围"},{"detectionRoi","检测候选范围"},{"parentResult","完整检测父结果"},{"parentGeneration","完整测量父结果"},{"roiPolicy","缺陷选取方式"},{"meshToRoi","网格到区域坐标变换"},{"inputRoi","已有区域"},{"roi","区域对象"},{"group","区域分组"}};
     if(regionLabels.contains(key))return regionLabels.value(key);
     static const QHash<QString,QString> operationLabels{{"selectionMode","区域作用方式"},{"planeToSource","轮廓平面到源坐标变换"},{"sourceToView","冻结源到视图变换"},{"viewToClip","冻结投影变换"},{"depthMM","有限深度（毫米）"},{"contours","轮廓环与孔"},{"pathMM","画笔路径（源坐标毫米）"},{"isSliceBrush","限制到切片厚度"},{"outputMode","输出区域方式"},{"operands","操作数区域"},{"radiusUnit","半径单位"},{"connectivity","邻接方式"},{"minimumVolumeMM3","最小分量体积（立方毫米）"},{"maximumHoleVolumeMM3","最大填孔体积（零表示全部）"},{"componentLabels","保留的分量标签"},{"keepInput","保留原区域"},{"grayRange","闭区间灰度范围"},{"seedsMM","生长种子（源坐标毫米）"},{"domainRoi","反选允许域"},{"rasterize","显式按目标网格重采样"},{"sourceToTarget","源到目标坐标变换"},{"targetSource","目标源修订"},{"meshToSource","网格到源坐标变换"},{"inwardMM","向内厚度（毫米）"},{"outwardMM","向外厚度（毫米）"},{"hasOrientation","按内外侧分别取薄层"}};
+    static const QHash<QString,QString> growLabels{{"useVgGrowth","启用参考灰度生长"},{"growMode","参考灰度模式"},{"tolerancePercent","数据集灰度范围容差（%）"},{"limitGrowRadius","限制种子球半径"},{"maximumRadiusMM","最大球半径（毫米）"},{"isGrow2D","仅指定索引切片"},{"growSlice","源索引切片 [轴,索引]"},{"localRadiusVoxels","自适应局部半径（体素）"},{"stayRoi","限制在已有区域"},{"excludedRois","排除区域"},{"avoidVisibleRois","避开其他可见区域"}};
+    if(key=="smoothStrength")return "平滑强度（Gaussian σ体素）";
+    if(key=="kernelShape")return "结构元形状";
+    if(key=="cornerRadiusMM")return "圆角半径（局部毫米）";
+    if(key=="roundedSizeMM")return "矩形尺寸（局部毫米）";
+    static const QHash<QString,QString> adaptiveLabels{{"adaptiveIso","等值面灰度"},{"adaptiveIterations","边界搜索迭代次数"},{"voidSizeVoxels","跨越空隙尺度（体素）"},{"searchDistanceMM","边缘／局部搜索距离（毫米）"},{"edgeThreshold","物理灰度梯度阈值"},{"edgeSmoothing","控制折线刚度（0至1）"},{"lineRadiusMM","线半宽（毫米）"},{"crackType","裂纹梯度准则"},{"crackQuality","质量代价上限（项目归一化）"},{"limitCrackBox","限制裂纹索引框"},{"crackBounds","索引框[minX,maxX,minY,maxY,minZ,maxZ]"},{"seedRoi","裂纹种子区域"}};
+    if(adaptiveLabels.contains(key))return adaptiveLabels.value(key);
+    if(growLabels.contains(key))return growLabels.value(key);
     if(operationLabels.contains(key))return operationLabels.value(key);
     if(key=="generation")return "正式表面结果修订（留空使用当前结果）";
     if(key=="objectIndex")return "表面对象编号";
@@ -249,6 +282,7 @@ QString GetParameterText(const QString& key)
         {"offset", "区域起始偏移（体素）"}, {"size", "区域尺寸（体素）"}, {"defaultValue", "掩码默认值"},
         {"boxValue", "盒内掩码值"}, {"indexBoxes", "体素索引盒列表"}, {"purpose", "用途"},
         {"mode", "显示模式"}, {"iso", "显示等值阈值"}, {"opacity", "不透明度（0～1）"}, {"quality", "显示质量"},
+        {"qualityIso", "等值面质量"}, {"qualityVolume", "体渲染质量"},
         {"legendPosition","视窗内色标位置"},{"isReversed","反转色带"}, {"palette", "色带类型"}, {"rangeMode", "色标范围来源"}, {"constantColor", "恒定颜色"},
         {"segments","分段色带（按值域从低到高）"},{"segmentFrom","从值（不提供为负无穷）"},
         {"segmentTo","至值（不提供为正无穷）"},{"displayStyle","叠加显示方式"},{"opacityRange","渐变叠加强度范围"},
@@ -282,7 +316,7 @@ QString GetParameterText(const QString& key)
         {"reference", "名义参考与约束模板"}, {"mesh", "测量网格修订"}, {"recipe", "对齐方案"},
         {"initialPoses", "初始位姿矩阵列表"}, {"result", "业务结果修订"},
         {"imageIndex", "种子体素索引"}, {"origin", "原点"}, {"normal", "法向"}, {"thicknessMM", "厚度（mm）"},
-        {"colorNodes", "颜色节点"}, {"opacityNodes", "透明度节点"}, {"planes", "三维切片平面"}, {"crosshair", "十字线"}, {"ruler", "标尺"},
+        {"colorNodes", "颜色节点"}, {"opacityNodes", "透明度节点"}, {"planes", "三维切片平面"}, {"crosshair", "十字线"},
         {"setHigh", "零件集标识高位"}, {"setLow", "零件集标识低位"}, {"objectHigh", "零件标识高位"}, {"objectLow", "零件标识低位"}, {"resultRevision", "结果修订"},
         {"centerIndex", "截面中心索引"}, {"threshMin", "灰度下限"}, {"threshMax", "灰度上限"}, {"angularMin", "最小角度"}, {"ringWidth", "环宽"},
         {"strength", "校正强度"}, {"maxCorrection", "最大校正量"}, {"iterations", "迭代次数"}, {"factor", "扩散系数"}, {"slabDepth", "分块层数"},
@@ -307,6 +341,10 @@ QString GetParameterHelp(const QString& key)
         {"displayStyle","控制结果叠加的强度。倾斜／反向倾斜按量值渐变；当前采用统一风格实现，不表示改变切片或模型的空间角度。"},
         {"centerIndex", "未提供时使用当前源数据的截面中心；显式提供可逐项输入两个索引。"},
         {"initialIsoValue", "未提供时使用当前灰度范围（或已指定背景/材料范围）的中值作为初始阈值；表面业务继续定位和检查质量。显式值使用原始灰度单位。"},
+        {"roiUsage", "决定表面选区 ROI 的作用：仅裁切完整表面，或从选区起轮廓后做局部表面测定。"},
+        {"backgroundSampleRoi", "样本阈值方式下用于估计背景灰度的 ROI；与材料样本 ROI 一起决定 ISO50 阈值。"},
+        {"materialSampleRoi", "样本阈值方式下用于估计材料灰度的 ROI；与背景样本 ROI 一起决定 ISO50 阈值。"},
+        {"searchDistanceMM", "从轮廓向两侧搜索真实边界的距离（毫米，≥0）；未提供时按各业务默认值（表面测定为 4 体素）。"},
         {"iso", "未提供时，在当前体数据首次进入等值面时按灰度最小值与最大值的中值初始化一次；提供参数后保留手动阈值。"},
         {"minPartVoxels", "小于此体素数的连通域不生成零件。默认 1 保留全部非空连通域；需要噪声过滤时显式提高阈值。"},
         {"threshold", "未提供时使用当前体数据的灰度范围中值；提供后使用原始灰度单位，不随换页或观察覆盖。"},
@@ -328,7 +366,7 @@ QString GetParameterHelp(const QString& key)
         {"worldAxis", "分别填写旋转轴方向的 X、Y、Z 分量，不能全部为零。"},
         {"windowLevel", "分别填写窗宽和窗位；不勾选“指定”时不修改。"},
         {"transfer", "颜色节点逐行填写灰度及红、绿、蓝分量；透明度节点逐行填写灰度和透明度。"},
-        {"visibility", "分别指定是否修改三维切片平面、十字线和标尺，再设置启用状态。"},
+        {"visibility", "分别指定是否修改三维切片平面、十字线和切片灰度，再设置启用状态。"},
         {"indexBoxes", "每行定义一个索引盒，分别填写三个轴的最小与最大索引。"},
         {"extent", "分别填写各轴最小与最大索引；不勾选“指定”时不额外限制。"},
         {"target", "selected 表示当前选中零件；也可填零件目录返回的完整绑定对象。"},
@@ -357,8 +395,10 @@ QString GetParameterHelp(const QString& key)
 }
 ParameterChoices GetParameterChoices(const QString& module, const QString& key)
 {
+    if(module=="Roi" && key=="boundaryDisplay")return {{"Default","原型默认"},{"AllOnTop","边界始终置顶"},{"Off","关闭边界"}};
+    if(module=="Roi" && key=="seedRoi")return {{"","使用当前草稿或显式种子"}};
     if (key.endsWith("Roi")) return {{"", key == "protectionRoi" ? "不附加保护区域" : "全部有效数据"}};
-    if (module == "Roi" && (key == "roi" || key=="operands" || key=="domainRoi")) return {{"", key=="domainRoi"?"源有效域":"请选择正式区域"}};
+    if (module == "Roi" && (key == "roi" || key=="operands" || key=="domainRoi" || key=="stayRoi" || key=="excludedRois")) return {{"", key=="domainRoi"?"源有效域":"请选择正式区域"}};
     if (module == "Alignment") {
         if (key == "computeBackend") return {{"Cpu", "CPU"}, {"Cuda", "CUDA（显式）"}};
         if (key == "metric") return {{"UnsignedDistance", "无符号最近距离"}, {"NominalNormalProjection", "名义面法向投影"}};
@@ -399,10 +439,13 @@ ParameterChoices GetParameterChoices(const QString& module, const QString& key)
     if (key == "method") return {{"SequentialPlanes", "依次拟合平面"}, {"PlaneTwoHoles", "一面两孔"}, {"Rps", "参考点系统"}, {"ConstrainedBestFit", "约束最佳拟合"}};
     if (key == "association") return {{"LeastSquares", "最小二乘"}, {"SequentialLeastSquares", "顺序最小二乘"}};
     if (module=="Gap" && key=="roiPolicy")return {{"InsideOnly","只评价区域内部分"},{"WholeIfIntersects","相交后保留整个缺陷"}};
-    if (module == "Roi" && key == "shape") return {{"Box","区域盒"},{"Sphere","球形区域"},{"Cylinder","有限圆柱"},{"Ellipsoid","椭球"},{"EllipticCylinder","有限厚度椭圆区域"},{"HalfSpace","半空间"},{"Contour","平面轮廓与有限厚度"},{"ProjectedContour","冻结视图体积圈选"},{"Brush","画笔路径"},{"MaskReference","已有标签或掩膜"}};
+    if (module == "Roi" && key == "shape") return {{"Box","区域盒"},{"RoundedRectangle","圆角矩形"},{"Cone","圆锥"},{"Sphere","球形区域"},{"Cylinder","有限圆柱"},{"Ellipsoid","椭球"},{"EllipticCylinder","有限厚度椭圆区域"},{"HalfSpace","半空间"},{"Contour","平面轮廓与有限厚度"},{"ProjectedContour","冻结视图体积圈选"},{"Brush","画笔路径"},{"MaskReference","已有标签或掩膜"}};
     if (module=="Roi" && key=="selectionMode") return {{"Replace","替换目标全部范围"},{"Add","添加本次选区"},{"Subtract","扣除本次选区"},{"Intersect","与本次选区求交"}};
     if (module=="Roi" && key=="outputMode") return {{"UpdateTarget","更新原区域"},{"CreateNew","建立新区域"}};
     if (module=="Roi" && key=="radiusUnit") return {{"Millimetres","毫米"},{"Voxels","索引体素"}};
+    if (module=="Roi" && key=="crackType")return {{"Free","无方向限制"},{"Planar","面状裂纹"},{"Linear","线状裂纹"}};
+    if (module=="Roi" && key=="kernelShape")return {{"Sphere","球 / 物理椭球核"},{"Box","立方体核"}};
+    if (module=="Roi" && key=="growMode")return {{"Static","种子灰度"},{"Dynamic","当前区域均值"},{"Adaptive","局部区域均值"}};
     if (module=="Roi" && key=="connectivity") return {{"Faces","6 邻接"},{"Full","26 邻接"}};
     if (module == "Crop" && key == "shape") return {{"Box", "盒裁剪"}, {"Plane", "平面裁剪"}, {"Sphere", "球裁剪"}, {"Cylinder", "圆柱裁剪"}};
     if (key == "viewId") return {{"primary-3d", "三维视窗"}, {"slice-top-down", "上下切片"},
@@ -412,7 +455,7 @@ ParameterChoices GetParameterChoices(const QString& module, const QString& key)
     if (key == "removalMode") return {{"None", "不移除"}, {"KeepInside", "保留内部"}, {"RemoveInside", "移除内部"}};
     if (key == "format") return {{"Raw", "原始体数据（RAW）"}, {"Ply", "多边形网格（PLY）"}, {"Stl", "三角网格（STL）"}, {"Obj", "网格模型（OBJ）"}};
     if (key == "evidenceKind") return {{"real-data", "真实数据"}, {"synthetic-regression", "合成回归数据"}};
-    if (module == "View" && key == "quality") return {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra（既有最高质量档）"}};
+    if (module == "View" && (key == "quality" || key == "qualityIso" || key == "qualityVolume")) return {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra（既有最高质量档）"}};
     if (module == "View" && key == "mode") return {{"CompositeIsoSurface", "等值面"}, {"CompositeVolume", "体渲染"},
         {"IsoSurface", "等值面（无参考平面）"}, {"Volume", "体渲染（无参考平面）"}};
     return {};
@@ -443,7 +486,7 @@ QString GetParameterGroup(const QString& module, const QString& key)
         if(key=="viewId" || key=="viewScope")return "目标视图";
         if(key=="mode")return "呈现模式";
         if(QStringList{"iso","windowLevel","transfer"}.contains(key))return "阈值与灰度";
-        if(key=="quality" || key=="opacity")return "显示质量";
+        if(key=="quality" || key=="qualityIso" || key=="qualityVolume" || key=="opacity")return "显示质量";
         return "显示辅助";
     }
     if(module=="Roi" && key=="name")return "输出命名";
@@ -463,6 +506,7 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if(module=="Roi" && QStringList{"group","description","isArchived"}.contains(key))return "精确参数";
     if(module=="Roi")return QStringList{"name","group","description","shape","selectionMode","isArchived"}.contains(key)?"区域信息":"区域几何";
     if(module=="Surface") {
+        if(QStringList{"roiUsage","backgroundSampleRoi","materialSampleRoi","searchDistanceMM","method"}.contains(key))return "样本与选区";
         if(key=="parentGeneration")return "高级设置";
         if(QStringList{"componentSelection","seedModelPoint","minimumObjectVoxels"}.contains(key))return "高级设置";
     }
@@ -478,11 +522,76 @@ QString GetParameterGroup(const QString& module, const QString& key)
     if (key == "diffusion") return "扩散校正";
     if (key == "filter" || key == "minVolumeMM3") return "孔隙筛选";
     if (key == "outputPath" || key == "outputDir" || key == "plyPath" || key == "count" || key.endsWith("RequestId")) return "导出与诊断";
-    if (QStringList{"palette", "range", "rangeMode", "displayStyle", "opacity", "opacityRange", "segments", "constantColor", "lowColor", "highColor", "belowColor", "aboveColor", "visibility", "isVisible", "axes", "viewId", "viewScope", "planes", "crosshair", "ruler", "windowLevel", "transfer", "hasLegend", "quality"}.contains(key)
+    if (QStringList{"palette", "range", "rangeMode", "displayStyle", "opacity", "opacityRange", "segments", "constantColor", "lowColor", "highColor", "belowColor", "aboveColor", "visibility", "isVisible", "axes", "viewId", "viewScope", "planes", "crosshair", "windowLevel", "transfer", "hasLegend", "quality", "qualityIso", "qualityVolume"}.contains(key)
         || (key == "mode" && (module == "Wall" || module == "View" || module == "Gap")))
         return "显示设置";
     if (module == "Part" && QStringList{"name", "colorRGBA", "isSelected", "isReviewed"}.contains(key)) return "零件属性";
     return "算法参数";
+}
+namespace {
+// 后端原文只进日志/诊断面板；界面只显示含中文的简明消息。
+bool IsUserFacingMessage(const QString& text)
+{
+    if (text.isEmpty() || text.size() > 160) return false;
+    bool hasCjk = false;
+    for (const QChar ch : text)
+        if (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF) { hasCjk = true; break; }
+    if (!hasCjk) return false;
+    const auto lower = text.toLower();
+    for (const auto* token : {"=", "bytes", "ms=", "revision", "token", "binding", "peakworking", "labelbytes"})
+        if (lower.contains(QString::fromLatin1(token))) return false;
+    return true;
+}
+} // namespace
+QString GetRoiErrorText(int error)
+{
+    switch(static_cast<RoiError>(error)){
+    case RoiError::None:return {};
+    case RoiError::Unavailable:return "区域服务当前不可用";
+    case RoiError::WrongThread:return "区域操作必须在宿主所属线程执行";
+    case RoiError::InvalidRequest:return "区域请求参数无效或组合不适用";
+    case RoiError::InvalidGeometry:return "区域几何无效或包含非有限坐标";
+    case RoiError::UnsupportedRoi:return "当前图元或方向不支持此操作，请检查工具要求";
+    case RoiError::MissingInput:return "缺少源数据、目标区域或必需种子";
+    case RoiError::SourceMismatch:return "区域与当前源数据不一致";
+    case RoiError::SourceUnresolved:return "无法解析区域引用的源数据";
+    case RoiError::RevisionConflict:return "区域或输入修订已变化，请重新准备操作";
+    case RoiError::TooLarge:return "区域计算或资源需求超过可支持范围";
+    case RoiError::Cancelled:return "区域操作已取消";
+    case RoiError::CommitFailed:return "区域结果提交失败";
+    case RoiError::DeadlineExceeded:return "区域操作超过截止时间";
+    }
+    return QString("未知区域错误（%1）").arg(error);
+}
+
+RoiSourceKind GetRoiSourceKind(const RoiSourceInfo& source)
+{
+    const auto& producerId = source.producerId;
+    const auto& operationId = source.operationId;
+    if (producerId == "org.mvvcvtk.host") return RoiSourceKind::Manual;
+    if (producerId == "OrthogonalCrop") return RoiSourceKind::Crop;
+    // Global surface publications append a per-generation suffix.
+    if (producerId == "surface-determination"
+        && operationId.rfind("global-automatic-surface", 0) == 0)
+        return RoiSourceKind::Surface;
+    if (producerId == "part-segmentation") return RoiSourceKind::Part;
+    if (producerId == "metrology-alignment") return RoiSourceKind::Alignment;
+    if (producerId == "GapAnalysis") return RoiSourceKind::Gap;
+    return RoiSourceKind::Unknown;
+}
+
+QString GetRoiSourceKindText(int kind)
+{
+    switch(static_cast<RoiSourceKind>(kind)){
+    case RoiSourceKind::Manual:return QStringLiteral("手动");
+    case RoiSourceKind::Crop:return QStringLiteral("裁切");
+    case RoiSourceKind::Surface:return QStringLiteral("表面");
+    case RoiSourceKind::Part:return QStringLiteral("零件");
+    case RoiSourceKind::Alignment:return QStringLiteral("配准/测量");
+    case RoiSourceKind::Gap:return QStringLiteral("孔隙");
+    case RoiSourceKind::Unknown:return QStringLiteral("未知");
+    }
+    return QStringLiteral("未知");
 }
 QString GetFlowText(const QJsonObject& record,bool detailed)
 {
@@ -511,20 +620,33 @@ QString GetFlowText(const QJsonObject& record,bool detailed)
             {"InspectGeometry","尺寸检测完成"},{"InspectSection","截面检测完成"},{"InspectPair","双几何检测完成"},{"EvaluateSurface","表面偏差检测完成"},{"EvaluateVoxelVolume","体素体积统计完成"},
             {"Deactivate", "对齐结果已停用"}, {"Restore", "归档方案已恢复，下一步重新求解"}, {"Visibility", "结果可见性已设置"}};
         parts << completed.value(action, "对齐操作完成");
-    } else parts << statuses.value(status, status);
+    } else parts << statuses.value(status, "操作状态已更新");
     const auto result = record["result"].toObject();
+    if(module=="Roi" && result["error"].isDouble()){
+        const auto reason=GetRoiErrorText(result["error"].toInt());if(!reason.isEmpty())parts<<reason;
+    }
     for (const auto* key : {"message", "error", "hint"}) {
-        if (result[key].isString() && !result[key].toString().isEmpty()) parts << result[key].toString().simplified().left(300);
+        if (!result[key].isString() || result[key].toString().isEmpty()) continue;
+        const auto text = result[key].toString().simplified();
+        if (QString::fromLatin1(key) == "message" && !detailed && !IsUserFacingMessage(text)) continue;
+        parts << text.left(detailed ? 2000 : 160);
     }
     if (record["isTerminal"].toBool()) {
         for (const auto& field : QVector<std::pair<QString, QString>>{{"partCount", "零件数"}, {"pointCount", "网格点数"},
-            {"points", "网格点数"}, {"objectCount", "对象数"}, {"voidVolumeMM3", "孔隙体积（mm³）"}, {"porosityRatio", "孔隙率"},
+            {"points", "网格点数"}, {"objectCount", "对象数"}, {"surfaceAreaMM2", "表面积 / mm²"},
+            {"surfaceVolumeMM3", "体积 / mm³"},
+            {"totalSurfaceAreaMM2", "总面积 / mm²"}, {"validSurfaceAreaMM2", "有效面积 / mm²"},
+            {"totalSurfaceVolumeMM3", "总体积 / mm³"}, {"validSurfaceVolumeMM3", "有效体积 / mm³"},
+            {"surfaceAreaObjectCount", "面积对象数"}, {"validSurfaceAreaObjectCount", "面积有效对象数"},
+            {"surfaceVolumeObjectCount", "体积对象数"}, {"validSurfaceVolumeObjectCount", "体积有效对象数"},
+            {"voidVolumeMM3", "孔隙体积（mm³）"}, {"porosityRatio", "孔隙率"},
             {"previewId", "候选编号"}, {"errorCode", "错误码"}, {"failureReason", "失败原因码"}}) {
             const auto value = result[field.first];
             if(!detailed && (field.first=="errorCode" || field.first=="failureReason" || field.first=="previewId"))continue;
-            if (value.isString() && !value.toString().isEmpty()) parts << field.second + "=" + value.toString();
+            const auto separator = detailed ? QStringLiteral("=") : QStringLiteral(" ");
+            if (value.isString() && !value.toString().isEmpty()) parts << field.second + separator + value.toString();
             else if (value.isDouble() && ((!field.first.contains("Code") && field.first != "failureReason") || value.toDouble() != 0))
-                parts << field.second + "=" + QString::number(value.toDouble(), 'g', 8);
+                parts << field.second + separator + QString::number(value.toDouble(), 'g', 8);
         }
         if (module == "Artifact" && status == "Published") parts << "可选择“使用校正数据”切换当前输入";
         if (module == "Crop" && status == "Published") parts << "可选择“使用裁剪结果”切换当前输入";

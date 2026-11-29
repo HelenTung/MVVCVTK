@@ -3,6 +3,7 @@
 #include "Data/ImageReadTypes.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -32,6 +33,35 @@ std::array<double, Count> GetNumbers(const std::string& text)
     return values;
 }
 } // namespace
+
+bool GetTiffSeriesPathLess(const std::string& s1, const std::string& s2)
+{
+    // 规则同步自 DataManager 的 TIFF 序列 naturalSort：不要按文件名另写近似版本，
+    // 否则 slice10 与 slice2 的顺序会随目录枚举方式漂移。
+    std::size_t i = 0, j = 0;
+    const auto isDigit = [](char value) {
+        return std::isdigit(static_cast<unsigned char>(value)) != 0;
+    };
+    while (i < s1.size() && j < s2.size()) {
+        if (isDigit(s1[i]) && isDigit(s2[j])) {
+            const std::size_t digitStart1 = i, digitStart2 = j;
+            while (i < s1.size() && isDigit(s1[i])) ++i;
+            while (j < s2.size() && isDigit(s2[j])) ++j;
+            std::size_t significant1 = digitStart1, significant2 = digitStart2;
+            while (significant1 < i && s1[significant1] == '0') ++significant1;
+            while (significant2 < j && s2[significant2] == '0') ++significant2;
+            const std::size_t length1 = i - significant1, length2 = j - significant2;
+            if (length1 != length2) return length1 < length2;
+            const int digitCompare = s1.compare(significant1, length1, s2, significant2, length2);
+            if (digitCompare != 0) return digitCompare < 0;
+        } else {
+            if (s1[i] != s2[j]) return s1[i] < s2[j];
+            ++i;
+            ++j;
+        }
+    }
+    return s1.size() < s2.size();
+}
 
 FeatureTestOptions GetFeatureTestOptions(const int argc, char* argv[]) {
     FeatureTestOptions options;
@@ -134,8 +164,20 @@ HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool is
         throw std::invalid_argument("真实输入需要显式dimensions/spacing/origin/direction");
     if (options.inputFrame != "LPS" || options.inputUnit != "mm")
         throw std::invalid_argument("真实加载边界要求input-frame=LPS、input-unit=mm；内部由Host转换为RAS");
-    if (options.inputFormat != "float32-le-xfastest")
-        throw std::invalid_argument("当前RAW入口仅支持float32-le-xfastest单分量无头数据");
+    const bool isTiffSeries = options.inputFormat == "tiff-series";
+    ImageValueType sourceValueType = ImageValueType::Float32;
+    if (isTiffSeries) {
+        // TIFF 序列的源标量类型由文件头决定；此处只声明测试端入口，
+        // 具体 X/Y/Z 仍由调用方扫描后显式提供。
+        sourceValueType = ImageValueType::Float32;
+    } else if (options.inputFormat == "float32-le-xfastest")
+        sourceValueType = ImageValueType::Float32;
+    else if (options.inputFormat == "uint16-le-xfastest")
+        sourceValueType = ImageValueType::UInt16;
+    else if (options.inputFormat == "float16-le-xfastest")
+        sourceValueType = ImageValueType::Float16;
+    else
+        throw std::invalid_argument("当前RAW入口仅支持 float32/uint16/float16 单分量无头数据");
     if (options.datasetId.empty() || options.datasetId.size() > imageDatasetIdByteLimit)
         throw std::invalid_argument("真实输入需要有效dataset-id");
     if ((isAudit || !options.inputDigest.empty())
@@ -150,8 +192,9 @@ HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool is
     request.geometry.origin = *options.origin;
     request.geometry.direction = *options.direction;
     request.metadata.identity.datasetId = options.datasetId;
-    request.metadata.source.kind = ImageSourceKind::RawFile;
+    request.metadata.source.kind = isTiffSeries ? ImageSourceKind::TiffSeries : ImageSourceKind::RawFile;
     request.metadata.source.uri = request.filePath;
+    request.metadata.sourceValueType = sourceValueType;
     if (!options.inputDigest.empty()) request.metadata.source.digest = "sha256:" + options.inputDigest;
     request.metadata.attributes = {
         {"input-coordinate-frame", std::string{"LPS"}},
@@ -164,8 +207,16 @@ HostLoadRequest GetFeatureLoadRequest(const FeatureTestOptions& options, bool is
 
 bool GetFeatureInputValid(const HostLoadRequest& request, const ImageDescriptor& descriptor)
 {
-    if (descriptor.dims != request.geometry.dimensions || descriptor.valueType != ImageValueType::Float32
-        || descriptor.componentCount != 1 || descriptor.componentBytes != sizeof(float)
+    // TIFF 序列保留文件头的标量类型（如 UInt16），不经过 RAW 的 float32 统一；
+    // 两种入口都要求单分量，且 descriptor 的标量宽度必须与声明类型一致。
+    const bool tiffSeries = request.metadata.source.kind == ImageSourceKind::TiffSeries;
+    const auto expectedValueBytes = tiffSeries
+        ? GetImageValueBytes(descriptor.valueType) : sizeof(float);
+    const bool valueTypeValid = tiffSeries
+        ? (expectedValueBytes != 0 && descriptor.componentBytes == expectedValueBytes)
+        : (descriptor.valueType == ImageValueType::Float32 && descriptor.componentBytes == sizeof(float));
+    if (descriptor.dims != request.geometry.dimensions || !valueTypeValid
+        || descriptor.componentCount != 1
         || descriptor.metadata.identity.datasetId != request.metadata.identity.datasetId
         || descriptor.metadata.source.kind != request.metadata.source.kind
         || descriptor.metadata.source.uri != request.metadata.source.uri
@@ -190,7 +241,11 @@ bool GetFeatureInputValid(const HostLoadRequest& request, const ImageDescriptor&
         if (descriptor.extent[axis * 2] != 0 || descriptor.extent[axis * 2 + 1] != descriptor.dims[axis] - 1
             || descriptor.spacing[axis] != static_cast<double>(request.geometry.spacing[axis])) return false;
     }
-    if (descriptor.metadata.source.byteSize != expectedBytes) return false;
+    // TIFF 序列的源字节数是各文件大小之和，不等于加载后 float32 存储字节数；
+    // 只要求源字节数非零，RAW 仍按精确文件长度核对。
+    if (request.metadata.source.kind == ImageSourceKind::TiffSeries) {
+        if (descriptor.metadata.source.byteSize == 0) return false;
+    } else if (descriptor.metadata.source.byteSize != expectedBytes) return false;
     // 从8个角点核对物理位置：Host RAW加载翻转X/Y索引，再由LPS变换到RAS。
     // 这是仓内验收断言，不对请求执行第二次几何转换。
     for (int corner = 0; corner < 8; ++corner) {

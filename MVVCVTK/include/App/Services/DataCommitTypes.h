@@ -1,6 +1,7 @@
 #pragma once
 
 #include "App/AppTypes.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Render/Contracts/RenderEffect.h"
 
 #include <array>

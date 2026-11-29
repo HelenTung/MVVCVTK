@@ -1,0 +1,76 @@
+#pragma once
+
+#include "OrthogonalCropTypes.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+class CropHostFeature;
+class vtkPolyData;
+struct CropDocumentAdmission;
+struct CropDocumentOutcome;
+struct CropDocumentRequest;
+struct CropHostTarget;
+
+// Source-only preview state used by in-tree tests/Manual. This header is not
+// part of the installed/SDK header closure; CropBridge.h may include it for
+// the optional<CropViewPreviewInternal> return type.
+struct CropViewPreviewInternal final {
+    std::string viewId;
+    CropNodeId requestedHead = 0;
+    CropNodeId appliedHead = 0;
+    CropNodeId renderedHead = 0;
+    RenderInternal::EffectState effect;
+    CropCoordinatePrecision precision;
+    bool isRenderPending = false;
+};
+
+enum class CropOpeningPhase { None, Pending, Active, Closing };
+
+class CropHostTestAccess final {
+public:
+    // In-tree workbench controls. Selection leaves navigation and the
+    // published SDK request schema intact. On the owner thread, an empty
+    // output restores the original document source.
+    static bool SetInputSource(CropHostFeature& feature, CropDocumentId document,
+        std::optional<DataRevisionRef> output);
+    static std::optional<CropResultRecord> GetInputSource(const CropHostFeature& feature);
+    static std::optional<DataRevisionRef> GetParentOutput(const CropHostFeature& feature,
+        CropDocumentId document, CropNodeId nodeId);
+    static std::optional<CropShape> GetNodeShape(const CropHostFeature& feature,
+        CropDocumentId document, CropNodeId nodeId);
+    static CropNodeId GetAppliedPageDraftAnchor(const CropHostFeature& feature);
+    static CropEditAdmission SendPagePreview(CropHostFeature& feature, CropEditRequest request,
+        std::function<void(CropEditOutcome)> onComplete);
+    static CropEditAdmission DiscardPreview(CropHostFeature& feature, CropDocumentId document,
+        CropNodeId node, std::function<void(CropEditOutcome)> onComplete);
+    static void SetViewCancelHandler(CropHostFeature& feature, std::function<void()> handler);
+    static CropDocumentAdmission StartInitialDocument(CropHostFeature& feature, CropDocumentRequest request,
+        std::function<void(CropDocumentOutcome)> onComplete);
+    static CropOpeningPhase GetOpeningPhase(const CropHostFeature& feature, CropDocumentId document);
+    static void SetPendingViewCancelHandler(CropHostFeature& feature,
+        std::function<bool(CropDocumentId,std::uint64_t)> handler);
+    static std::vector<CropViewPreviewInternal> GetViewPreviews(
+        const CropHostFeature& feature);
+    // Source-only test seam: reactivate two non-current documents on the same
+    // view and drop the current document's match so the defensive ambiguity
+    // branch can be exercised through the real controller/Host path. It only
+    // rewrites test-constructed document state and never runs in production.
+    static bool ForceAmbiguousViewForTest(
+        CropHostFeature& feature, const std::string& viewId);
+    // 仓内工作台控件：进入/恢复裁切 widget，可同时选择形状或移除模式。
+    // 不是 SDK 请求面；文档创建/激活仍走公开 CropDocumentRequest。
+    static bool StartWidget(CropHostFeature& feature, const CropHostTarget& target,
+        std::optional<CropShape> shape = std::nullopt,
+        std::optional<CropRemovalMode> removalMode = std::nullopt);
+    static bool ExitWidget(CropHostFeature& feature);
+    static bool SelectPreviousNode(CropHostFeature& feature);
+    static bool SelectNextNode(CropHostFeature& feature);
+    // 仓内工作台网格输入：只发布隔离网格修订并维护 feature.crop.input 绑定。
+    // 公开 SDK 消费者使用 HostMeshImportRequest 导入网格数据。
+    static bool SetMeshInput(CropHostFeature& feature, vtkPolyData* mesh);
+    static bool ClearMeshInput(CropHostFeature& feature);
+};

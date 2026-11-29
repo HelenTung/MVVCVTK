@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "sec215Schema": 1,
+  "mode": "scheduled-incremental",
+  "actionGateMode": "degraded",
+  "eventQueryMode": "scheduled-incremental",
+  "eventQueryIntervalMs": 30000,
+  "queryTimeoutMs": 20000,
+  "eventQueryGapWarnMs": 45000,
+  "eventQueryGapRecordMs": 120000,
+  "workerReadyGraceMs": 30000,
+  "finalQueryWaitMs": 30000,
+  "workerStopGraceMs": 5000,
+  "observerStartGraceMs": 45000,
+  "observerSampleGapStopMs": 6000,
+  "gatePollMs": 500,
+  "processPollMs": 850,
+  "stopGraceMs": 10000,
+  "corePackageRoot": "..",
+  "runtimeManifest": "MANIFEST_RUNTIME.json",
+  "obsoleteParameters": [
+    "EventQueryGapStopMs",
+    "MaxEventQueryGapMs"
+  ]
+}

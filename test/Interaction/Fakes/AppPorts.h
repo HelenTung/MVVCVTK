@@ -69,6 +69,10 @@ public:
     {
         return m_volumeQuality;
     }
+    VolumeQuality GetIsoQuality() const
+    {
+        return m_isoQuality;
+    }
     const std::vector<GradientOpacityNode>& GetGradientOpacity() const
     {
         return m_gradientOpacity;
@@ -93,6 +97,7 @@ public:
     void SetPresentationPending(bool value) { m_isPresentationPending = value; }
     void SetPresentationFailed(bool value) { m_hasPresentationFailed = value; }
     void SetAppliedQuality(VolumeQuality value) { m_volumeQuality = value; }
+    void SetAppliedIsoQuality(VolumeQuality value) { m_isoQuality = value; }
     bool StopView()
     {
         m_isViewAvailable = false;
@@ -166,6 +171,7 @@ private:
     double m_isoThreshold = 0.0;
     MaterialParams m_material;
     VolumeQuality m_volumeQuality = VolumeQuality::Auto;
+    VolumeQuality m_isoQuality = VolumeQuality::Auto;
     std::vector<GradientOpacityNode> m_gradientOpacity;
     VolumeTransferFunction m_volumeTransferFunction;
     BackgroundColor m_background;
@@ -268,6 +274,12 @@ public:
             m_state->m_volumeQuality = *update.volumeQuality;
             ++m_state->m_viewSetCount;
         }
+        if (update.isoQuality) {
+            ++m_state->m_qualitySetCount;
+            if (!m_state->m_isQualityAccepted) return reject();
+            m_state->m_isoQuality = *update.isoQuality;
+            ++m_state->m_viewSetCount;
+        }
         if (update.gradientOpacity) {
             ++m_state->m_gradientSetCount;
             if (!m_state->m_isGradientAccepted) return reject();
@@ -338,9 +350,6 @@ public:
             setVisibility(
                 update.visibility->isCrosshairVisible,
                 VisFlags::Crosshair);
-            setVisibility(
-                update.visibility->isRulerVisible,
-                VisFlags::Ruler);
         }
         // AppViewPort 自身的内部 dirty 不属于 Router 显式 RenderUpdatePort
         // 调用次数；测试只统计跨端口补帧（方向轴、相机复位）。
@@ -375,6 +384,7 @@ public:
         state.windowLevel = m_state->m_windowLevel;
         state.windowLevelMode = m_state->m_windowLevelMode;
         state.volumeQuality = m_state->m_volumeQuality;
+        state.isoQuality = m_state->m_isoQuality;
         state.gradientOpacity = m_state->m_gradientOpacity;
         state.isDenoiseOn = m_state->m_isDenoiseOn;
         state.cursorWorld = m_state->m_cursorWorld;
@@ -399,6 +409,7 @@ private:
         m_state->m_windowLevel = state.windowLevel;
         m_state->m_windowLevelMode = state.windowLevelMode;
         m_state->m_volumeQuality = state.volumeQuality;
+        m_state->m_isoQuality = state.isoQuality;
         m_state->m_gradientOpacity = state.gradientOpacity;
         m_state->m_isDenoiseOn = state.isDenoiseOn;
         m_state->m_cursorWorld = state.cursorWorld;

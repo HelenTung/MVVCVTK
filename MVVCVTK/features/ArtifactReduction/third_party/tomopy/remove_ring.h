@@ -49,7 +49,8 @@ extern "C" {
 #endif
 
 enum { MVVCVTK_TOMOPY_OK = 0, MVVCVTK_TOMOPY_INVALID = 1,
-       MVVCVTK_TOMOPY_ALLOCATION_FAILED = 2, MVVCVTK_TOMOPY_NUMERICAL_FAILED = 3 };
+       MVVCVTK_TOMOPY_ALLOCATION_FAILED = 2, MVVCVTK_TOMOPY_NUMERICAL_FAILED = 3,
+       MVVCVTK_TOMOPY_CANCELLED = 4 };
 
 typedef struct MvvcvtkTomoPyAllocator {
     void* context;
@@ -70,6 +71,10 @@ int mvvcvtk_tomopy_get_layout(int width, int height, float center_x, float cente
 int mvvcvtk_tomopy_remove_ring(float* data, int width, int height,
     float center_x, float center_y, float thresh_max, float thresh_min, float threshold,
     int angular_min, int ring_width, int int_mode, const MvvcvtkTomoPyAllocator* allocator);
+int mvvcvtk_tomopy_remove_ring_interruptible(float* data, int width, int height,
+    float center_x, float center_y, float thresh_max, float thresh_min, float threshold,
+    int angular_min, int ring_width, int int_mode, const MvvcvtkTomoPyAllocator* allocator,
+    int (*is_cancelled)(void*), void* cancellation_context);
 #ifdef __cplusplus
 }
 #endif

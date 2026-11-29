@@ -12,7 +12,19 @@
 enum class SurfaceDeterminationMethod : std::uint8_t
 {
     // 全局自动表面测定：先饱和原始节点再定位；未来高级计算方法需显式登记。
-    GlobalAutomatic = 7
+    GlobalAutomatic = 7,
+    // 样本 ROI 定阈值：背景/材料样本 ROI 的体素均值定 ISO，等价 VGStudio MAX
+    // “Automatic with ROIs”；历史 7 不变，供既有 static_assert 与配方文本兼容。
+    RoiMeanIso50 = 8
+};
+
+// analysisRoi 的用途：SelectionOnly 保持既有“完整表面上的选片”语义；
+// LocalSurface 将 ROI 作为局部起轮廓域（等价 VGStudio MAX Advanced ->
+// Starting contour = ROI），表面提取只覆盖 ROI + 搜索距离邻域。
+enum class SurfaceRoiMode : std::uint8_t
+{
+    SelectionOnly = 0,
+    LocalSurface = 1
 };
 
 enum class SurfaceTaskPurpose : std::uint8_t
@@ -105,6 +117,14 @@ struct SurfacePointRecord final
     SurfacePointFlags flags = SurfacePointFlags::None;
 };
 
+// 体积的计算口径：Signed 为闭合网格的带符号体积；Voxel 为开放/截断对象的体素计数体积。
+enum class SurfaceVolumeMethod : std::uint8_t
+{
+    None,
+    Signed,
+    Voxel
+};
+
 struct SurfaceObjectRecord final
 {
     std::uint32_t objectIndex = 0;
@@ -121,8 +141,13 @@ struct SurfaceObjectRecord final
     bool isOrientationValid = false;
     SurfaceMetricValidity areaValidity = SurfaceMetricValidity::InsufficientQuality;
     SurfaceMetricValidity volumeValidity = SurfaceMetricValidity::InsufficientQuality;
+    // areaModelUnit2 保持既有口径：完整有效支撑三角形的面积；totalAreaModelUnit2 为整对象三角网面积。
     std::optional<double> areaModelUnit2;
+    std::optional<double> totalAreaModelUnit2;
+    // volumeModelUnit3 为对外发布的体积；voxelVolumeModelUnit3 保留体素法结果供口径对照。
     std::optional<double> volumeModelUnit3;
+    std::optional<double> voxelVolumeModelUnit3;
+    SurfaceVolumeMethod volumeMethod = SurfaceVolumeMethod::None;
 };
 
 struct SurfaceIsoEstimate final
@@ -156,6 +181,12 @@ struct SurfaceRecipe
     std::uint64_t minimumObjectVoxels = 0;
     double seedFraction = 0.5;
     double sharpCornerAngleDeg = 75.0;
+    // 默认保持历史语义；仅 LocalSurface 把 analysisRoi 用作起轮廓域。
+    SurfaceRoiMode surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
+    // 模型单位长度（mm）；LocalSurface 下把起轮廓/局部邻域限制在
+    // analysisRoi + 该距离内。std::nullopt 表示沿用既有 4 体素 halo
+    // （4 * max(spacing)）；显式 0.0 表示严格紧贴 ROI 边界。
+    std::optional<double> searchDistanceMm;
 };
 
 struct SurfacePointDiagnostic final

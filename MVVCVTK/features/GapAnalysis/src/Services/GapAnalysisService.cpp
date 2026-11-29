@@ -1,11 +1,12 @@
 #include "../GapParentRecord.h"
+#include "../Host/GapHostDiagnostics.h"
 #include "Services/GapAnalysisService.h"
 
 #include "Data/DataPayloads.h"
 #include "LabelMapBuilder.h"
 #include "MappedArrayStorage.h"
 #include "BackedVtkArray.h"
-#include "MeshPayloadBuilder.h"
+#include "PagedArray.h"
 #include "FeatureSupport/ReadTaskQueue.h"
 #include <numeric>
 #include "GapInputBuffer.h"
@@ -84,6 +85,93 @@ private:
 };
 
 vtkStandardNewMacro(KernelOwnedIntArray);
+
+// The wait callback only submits work. Retirement drains that bounded handoff;
+// the independently owned work can still be inside the host notification.
+class WorkerExitWait final {
+public:
+    explicit WorkerExitWait(std::shared_ptr<FeatureInternal::ReadTaskQueue> reads,
+        std::function<void()> onClosingExit = {})
+        : m_state(std::make_shared<Notification>(std::move(reads), std::move(onClosingExit)))
+        , m_context(std::make_unique<NotificationOwner>(m_state)) {}
+
+    bool GetIsClosingWake() const noexcept { return bool(m_state->onClosingExit); }
+
+    bool Arm(HANDLE worker)
+    {
+        using Failure = GapInternal::WorkerExitArmFailure;
+        const auto failure = GapInternal::workerExitArmFailureForTest;
+        if (failure) {
+            GapInternal::workerExitArmFailureForTest = nullptr;
+            if (*failure == Failure::CreateWork) return false;
+        }
+        m_notification = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+            const std::unique_ptr<NotificationOwner> owner(static_cast<NotificationOwner*>(context));
+            const auto& state = **owner;
+            if (!state.onClosingExit) {
+                state.reads->SendPendingIfNeeded();
+                return;
+            }
+            try {
+                if (!state.reads->GetIsStopping() && !state.isRetired.load())
+                    state.onClosingExit();
+            } catch (...) {}
+        }, m_context.get(), nullptr);
+        if (!m_notification) return false;
+
+        const auto process = GetCurrentProcess();
+        if (failure && *failure == Failure::DuplicateHandle) return false;
+        if (!DuplicateHandle(process, worker, process, &m_handle, SYNCHRONIZE, FALSE, 0))
+            return false;
+        if (failure && *failure == Failure::CreateWait) return false;
+        m_wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+            static_cast<WorkerExitWait*>(context)->Dispatch();
+        }, this, nullptr);
+        if (!m_wait) return false;
+        SetThreadpoolWait(m_wait, m_handle, nullptr);
+        return true;
+    }
+
+    ~WorkerExitWait()
+    {
+        m_state->isRetired.store(true);
+        if (m_wait) {
+            SetThreadpoolWait(m_wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
+            CloseThreadpoolWait(m_wait);
+            // Only an installed wait can replay a retired read wake.
+            if (!GetIsClosingWake()) Dispatch();
+        }
+        if (m_handle) CloseHandle(m_handle);
+        if (m_notification) CloseThreadpoolWork(m_notification);
+    }
+
+private:
+    struct Notification {
+        Notification(std::shared_ptr<FeatureInternal::ReadTaskQueue> queue,
+            std::function<void()> notify)
+            : reads(std::move(queue)), onClosingExit(std::move(notify)) {}
+
+        const std::shared_ptr<FeatureInternal::ReadTaskQueue> reads;
+        const std::function<void()> onClosingExit;
+        std::atomic<bool> isRetired{false};
+    };
+    using NotificationOwner = std::shared_ptr<Notification>;
+
+    void Dispatch() noexcept
+    {
+        if (!m_context) return;
+        // Exactly one dispatch, from the wait or after its callbacks drain.
+        (void)m_context.release();
+        SubmitThreadpoolWork(m_notification);
+    }
+
+    const NotificationOwner m_state;
+    std::unique_ptr<NotificationOwner> m_context;
+    HANDLE m_handle = nullptr;
+    PTP_WAIT m_wait = nullptr;
+    PTP_WORK m_notification = nullptr;
+};
 }
 
 // GapAnalysis 的并发与显示编排边界：后台 worker 只消费不可变体素/参数快照并一次性提交结果；
@@ -107,8 +195,8 @@ public:
     bool GetDoneEvent();
     void SendCallback();
     GapAnalysisState GetAnalysisState() const;
-    FeatureOperationState GetExecutionState() const;
-    void SetExecutionState(FeatureRunStatus status);
+    HostInternal::FeatureOperationState GetExecutionState() const;
+    void SetExecutionState(HostInternal::FeatureRunStatus status);
     bool GetDisplayOn() const { return GetViewThread() && !m_displayOverlayBindings.empty(); }
     std::vector<VoidRegion> GetVoidRegions() const;
     GapStatistics GetStatistics() const;
@@ -126,7 +214,8 @@ public:
     GapDisplayParams GetDisplayParams() const
     { return GetViewThread() && m_displayData ? m_displayData->params : GapDisplayParams{}; }
     bool ExitView();
-    void ClearView();
+    bool ClearView();
+    bool GetWorkerExited(bool wakeClosingOwner = false);
     bool GetViewOn() const;
     bool GetDisplayTickNeeded() const;
     void PumpReads();
@@ -264,8 +353,10 @@ private:
         KernelBatch& batch,
         vtkImageData* inputImage,
         const GapVoidParams& voidParams,
-        GapAnalysisResult& result) const;
-    bool SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result) const;
+        GapAnalysisResult& result,
+        const std::shared_ptr<DataArrayStorage>& storage) const;
+    bool SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result,
+        const std::shared_ptr<DataArrayStorage>& storage) const;
     bool GetRequestValid(
         const GapSurfaceConfig& surface,
         const GapVoidParams& voidParams) const;
@@ -287,6 +378,7 @@ private:
     static std::shared_ptr<const RecordTablePayload> CreateStatisticsTable(
         const GapStatistics&);
     void StopWorker();
+    bool JoinExitedWorker(std::unique_ptr<WorkerExitWait>& retiredWake);
     void SetAnalysisState(GapAnalysisState state);
 
     bool SetOverlayOff() noexcept;
@@ -337,6 +429,7 @@ private:
     std::thread m_workerThread;
     const std::shared_ptr<FeatureInternal::ReadTaskQueue> m_reads=std::make_shared<FeatureInternal::ReadTaskQueue>();
     std::atomic<bool> m_isReading{false};
+    std::unique_ptr<WorkerExitWait> m_workerExitWake;
     // stopMutex 只线性化取消与终态发布；算法内部仍通过原子值协作式观察。
     mutable std::mutex m_stopMutex;
     // 取消请求轴：StopAsync 置位，下一次被接受的 StartAsync 清零。
@@ -344,7 +437,7 @@ private:
     // 分析执行轴：入口发布 Idle/Running/前置失败，worker 发布终态；它不表达 view/overlay 是否开启。
     std::atomic<int> m_analysisState{ static_cast<int>(GapAnalysisState::Idle) };
     mutable std::mutex m_executionMutex;
-    FeatureOperationState m_execution;
+    HostInternal::FeatureOperationState m_execution;
 
     // 显示会话只允许绑定的宿主线程访问；线程 id 由独立 mutex 保护，VTK/overlay 调用不持该锁。
     mutable std::mutex m_viewThreadMutex;
@@ -639,7 +732,7 @@ GapAnalysisState GapAnalysisService::GetAnalysisState() const
     return m_impl->GetAnalysisState();
 }
 
-FeatureOperationState GapAnalysisService::GetExecutionState() const
+HostInternal::FeatureOperationState GapAnalysisService::GetExecutionState() const
 {
     return m_impl->GetExecutionState();
 }
@@ -703,9 +796,14 @@ bool GapAnalysisService::ExitView()
     return m_impl->ExitView();
 }
 
-void GapAnalysisService::ClearView()
+bool GapAnalysisService::ClearView()
 {
-    m_impl->ClearView();
+    return m_impl->ClearView();
+}
+
+bool GapAnalysisService::GetWorkerExited()
+{
+    return m_impl->GetWorkerExited();
 }
 
 bool GapAnalysisService::GetViewOn() const
@@ -811,6 +909,7 @@ void GapAnalysisService::Impl::SetVoid(const GapVoidParams& params) {
 }
 
 bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> onComplete) {
+    std::unique_ptr<WorkerExitWait> retiredWake;
     // 1. workerMutex 串行化线程对象接管；Running 请求不替换当前任务或 callback。
     std::lock_guard<std::mutex> workerLock(m_workerMutex);
     if (GetAnalysisState() == GapAnalysisState::Running) {
@@ -826,10 +925,7 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
     }
 
     // 2. 上一轮已结束线程在复用 std::thread 前必须 join；此处不会与新 worker 并行。
-    {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
-    }
+    if (!JoinExitedWorker(retiredWake)) return false;
 
     // 回调先进入任务槽；输入校验失败时，若存在回调也按同一 pending 通道发布 false。
     SetCompletionCallback(std::move(onComplete));
@@ -871,6 +967,10 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
         SetCallbackReady(false);
         return false;
     }
+    {
+        const std::lock_guard<std::mutex> lock(m_reads->mutex);
+        m_reads->CancelLocked();
+    }
     return true;
 }
 
@@ -880,22 +980,22 @@ void GapAnalysisService::Impl::StopAsync() {
     std::lock_guard<std::mutex> stopLock(m_stopMutex);
     m_isStopping.store(true);
     const auto state = GetExecutionState().status;
-    if (state == FeatureRunStatus::Preparing || state == FeatureRunStatus::Running)
-        SetExecutionState(FeatureRunStatus::Stopping);
+    if (state == HostInternal::FeatureRunStatus::Preparing || state == HostInternal::FeatureRunStatus::Running)
+        SetExecutionState(HostInternal::FeatureRunStatus::Stopping);
 }
 
-FeatureOperationState GapAnalysisService::Impl::GetExecutionState() const
+HostInternal::FeatureOperationState GapAnalysisService::Impl::GetExecutionState() const
 {
     const std::lock_guard<std::mutex> lock(m_executionMutex);
     return m_execution;
 }
 
-void GapAnalysisService::Impl::SetExecutionState(const FeatureRunStatus status)
+void GapAnalysisService::Impl::SetExecutionState(const HostInternal::FeatureRunStatus status)
 {
     const std::lock_guard<std::mutex> lock(m_executionMutex);
     if (m_execution.status == status) return;
     m_execution.status = status;
-    m_execution.progress = status == FeatureRunStatus::Ready ? 1.0 : 0.0;
+    m_execution.progress = status == HostInternal::FeatureRunStatus::Ready ? 1.0 : 0.0;
     ++m_execution.stateRevision;
 }
 
@@ -1042,6 +1142,7 @@ bool GapAnalysisService::Impl::StartView(
     }
 
     GapAnalysisResult retiredResult;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     {
         std::lock_guard<std::mutex> workerLock(m_workerMutex);
         if (GetAnalysisState() == GapAnalysisState::Running
@@ -1053,9 +1154,9 @@ bool GapAnalysisService::Impl::StartView(
             return false;
         }
 
-        {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
-        if (m_workerThread.joinable()) {
-            m_workerThread.join();
+        if (!JoinExitedWorker(retiredWake)) {
+            if (!wasViewBound) ClearViewThread();
+            return false;
         }
 
         {
@@ -1101,7 +1202,12 @@ bool GapAnalysisService::Impl::StartView(
             }
             return false;
         }
+        {
+            const std::lock_guard<std::mutex> lock(m_reads->mutex);
+            m_reads->CancelLocked();
+        }
     }
+    retiredWake.reset();
 
     // worker 已被接纳；RemoveOverlay 的 noexcept 契约保证旧 overlay 清理不会重新
     // 打开异常出口，因此从这里开始可以连续提交新会话且不再返回 false。
@@ -1264,17 +1370,15 @@ std::optional<std::int32_t> GapAnalysisService::Impl::GetPickedRegion(const std:
     return id>0&&id<=INT_MAX&&std::trunc(id)==id?std::optional<std::int32_t>{static_cast<std::int32_t>(id)}:std::nullopt;
 }
 
-void GapAnalysisService::Impl::ClearView()
+bool GapAnalysisService::Impl::ClearView()
 {
     if (GetViewBound() && !GetViewThread()) {
         std::cerr << "[GapAnalysis] ClearView rejected: view thread mismatch." << std::endl;
-        return;
+        return false;
     }
 
-    // 清理顺序：先请求取消并 join worker，确认不再写结果后卸载 overlay；随后释放 callback、
-    // 输入快照、显示缓存和 view 线程绑定。调用方必须在已绑定的宿主线程协调活动显示会话。
     StopAsync();
-    StopWorker();
+    if (!GetWorkerExited(true)) return false;
     SetOverlayOff();
     m_viewCallback = nullptr;
     {
@@ -1298,6 +1402,7 @@ void GapAnalysisService::Impl::ClearView()
     if (GetViewBound()) {
         ClearViewThread();
     }
+    return true;
 }
 
 bool GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage) {
@@ -1326,7 +1431,10 @@ bool GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> input
     if (state == GapAnalysisState::Running) {
         return false;
     }
-    StopWorker();
+    if (!GetWorkerExited()) {
+        try { if (onWorkAvailable) onWorkAvailable(); } catch (...) {}
+        return false;
+    }
 
     if (m_isExitPending || state == GapAnalysisState::Idle) {
         auto callback = std::move(m_viewCallback);
@@ -1362,7 +1470,7 @@ bool GapAnalysisService::Impl::GetCompletedResult(
         || GetAnalysisState() != GapAnalysisState::Succeeded) {
         return false;
     }
-    StopWorker();
+    if (!GetWorkerExited()) return false;
     std::lock_guard<std::mutex> resultLock(m_resultMutex);
     if (!m_result.isSucceeded || !m_result.labelImage || !m_result.voidMesh) {
         return false;
@@ -1465,7 +1573,7 @@ void GapAnalysisService::Impl::StartWorker(
     {
         const std::lock_guard<std::mutex> lock(m_stopMutex);
         SetExecutionState(m_isStopping.load()
-            ? FeatureRunStatus::Stopping : FeatureRunStatus::Running);
+            ? HostInternal::FeatureRunStatus::Stopping : HostInternal::FeatureRunStatus::Running);
     }
     // worker 只使用按值参数和共享只读输入快照；中间产物保持局部，完整结果在 resultMutex 下单次发布。
     // DefX 同步调用前后及 DTO 投影阶段观察取消；取消和算法异常都映射为 Failed。
@@ -1476,18 +1584,19 @@ void GapAnalysisService::Impl::StartWorker(
     if (!inputSnapshot || !inputSnapshot->volume.GetVoxelReady()
         || !inputSnapshot->image || m_isStopping.load()) {
         SetAnalysisState(GapAnalysisState::Idle);
-        SetExecutionState(m_isStopping.load() ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed);
+        SetExecutionState(m_isStopping.load() ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed);
         SetCallbackReady(false);
         return;
     }
 
     try {
         bool hasPayload = false;
-        ResultArrayScope summariesStorage;
-        result.voids=DataArray<VoidRegion>{};
+        ResultArrayStorage summariesStorage;
+        result.voids=DataArray<VoidRegion>(summariesStorage.GetStorage());
         if(params.parentVoids) {
             auto parent=std::make_shared<GapAnalysisResult>(*params.parent);
-            parent->voids=DataArray<VoidRegion>(params.parentVoids->begin(),params.parentVoids->end());
+            parent->voids=DataArray<VoidRegion>(summariesStorage.GetStorage());
+            parent->voids.assign(params.parentVoids->begin(),params.parentVoids->end());
             params.parent=std::move(parent);
         }
         if (params.parent) {result=*params.parent;result.display.reset();result.displayError.clear();result.payloads.reset();hasPayload=true;}
@@ -1518,27 +1627,28 @@ void GapAnalysisService::Impl::StartWorker(
                     batch,
                     kernelImage,
                     GapVoidParams{},
-                    result)
+                    result,
+                    summariesStorage.GetStorage())
                 && !m_isStopping.load();
             if (hasPayload) {result.sourceRevision=inputSnapshot->graphOwner ? inputSnapshot->graphOwner->data->self:DataRevisionRef{};result.detectionParameters=params.surfParams;}
         }
         if (hasPayload) {
             stage = "roi-evaluation";
-            hasPayload=SetRoiEvaluation(params,inputSnapshot->validityMask,result) && !m_isStopping.load();
+            hasPayload=SetRoiEvaluation(params,inputSnapshot->validityMask,result,summariesStorage.GetStorage()) && !m_isStopping.load();
         }
 
         // KernelBatch 在进入全分辨率 mesh 构建前已释放，避免 region 中间量继续叠加峰值。
         if (hasPayload) {
             stage = "void-mesh";
             // SurfaceMesh 是正式输出；无 3D target 也必须在 worker 内构建候选。
-            DataArray<GapSurfaceRange> geometryRanges;
+            DataArray<GapSurfaceRange> geometryRanges(summariesStorage.GetStorage());
             std::shared_ptr<const SurfaceMeshPayload> surfacePayload;
             try {
                 const bool clipped=params.evaluationRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly&&result.parent;
                 const auto* grid=inputSnapshot->graphOwner?dynamic_cast<const ImageGrid3DPayload*>(inputSnapshot->graphOwner->data->payload.get()):nullptr;
                 surfacePayload=GapSurfaceBuilder::BuildPayload(clipped?result.parent->labelImage:result.labelImage,
                     result.voids,m_isStopping,clipped?params.evaluationRoi:RoiReadSnapshot{},clipped?&result.parent->voids:nullptr,
-                    grid?grid->GetGeometry().coordinateFrame:"RAS",&geometryRanges);
+                    grid?grid->GetGeometry().coordinateFrame:"RAS",&geometryRanges,true,summariesStorage.GetStorage());
                 std::sort(geometryRanges.begin(),geometryRanges.end(),[&](const auto& a,const auto& b){
                     if(m_isStopping.load())throw std::runtime_error("Gap result preparation cancelled.");return a.id<b.id;});
                 result.voidMesh=surfacePayload?MeshVtkStorage::Build(*surfacePayload,[&]{return m_isStopping.load();}):nullptr;
@@ -1575,7 +1685,7 @@ void GapAnalysisService::Impl::StartWorker(
                                     "GapAnalysis.parent-labels", "Gap parent detection")
                                 : CreateLabelPayload(result.parent->labelImage,source->GetGeometry(),m_isStopping,"GapAnalysis.parent-labels");
                             payloads->parentVoids=CreateVoidTable(result.parent->voids,m_isStopping);
-                            auto parent=std::make_shared<GapParentRecord>();parent->source=result.parent->sourceRevision;parent->parameters=result.parent->detectionParameters;parent->statistics=result.parent->statistics;parent->labels=payloads->parentLabels;parent->voids=std::make_shared<const DataArray<VoidRegion>>(result.parent->voids.begin(),result.parent->voids.end());if(parent->GetValid())payloads->parentRecord=std::move(parent);
+                            auto parent=std::make_shared<GapParentRecord>();parent->source=result.parent->sourceRevision;parent->parameters=result.parent->detectionParameters;parent->statistics=result.parent->statistics;parent->labels=payloads->parentLabels;auto parentVoids=std::make_shared<DataArray<VoidRegion>>(summariesStorage.GetStorage());parentVoids->assign(result.parent->voids.begin(),result.parent->voids.end());parent->voids=std::move(parentVoids);if(parent->GetValid())payloads->parentRecord=std::move(parent);
                         }
                     }
                 }
@@ -1638,27 +1748,84 @@ void GapAnalysisService::Impl::StartWorker(
             m_result = std::move(result);
         }
         SetAnalysisState(isSuccess ? GapAnalysisState::Succeeded : GapAnalysisState::Failed);
-        SetExecutionState(isSuccess ? FeatureRunStatus::Ready
-            : m_isStopping.load() ? FeatureRunStatus::Cancelled : FeatureRunStatus::Failed);
+        SetExecutionState(isSuccess ? HostInternal::FeatureRunStatus::Ready
+            : m_isStopping.load() ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed);
         SetCallbackReady(isSuccess);
     }
 }
-void GapAnalysisService::Impl::StopWorker() {
-    std::lock_guard<std::mutex> lk(m_workerMutex);
-    if (m_workerThread.joinable()) {
-        // join 只由 owner 接管点调用，确保 Impl 销毁或复用线程槽前 worker 已结束。
-        m_workerThread.join();
+void GapAnalysisService::Impl::StopWorker()
+{
+    std::unique_ptr<WorkerExitWait> retiredWake;
+    std::thread worker;
+    {
+        const std::lock_guard<std::mutex> lock(m_workerMutex);
+        retiredWake = std::move(m_workerExitWake);
+        worker = std::move(m_workerThread);
     }
+    if (worker.joinable()) worker.join();
+}
+
+bool GapAnalysisService::Impl::JoinExitedWorker(std::unique_ptr<WorkerExitWait>& retiredWake)
+{
+    if (!m_workerThread.joinable()) return true;
+    // Terminal result publication and work notification precede thread exit.
+    if (WaitForSingleObject(m_workerThread.native_handle(), 0) != WAIT_OBJECT_0)
+        return false;
+    retiredWake = std::move(m_workerExitWake);
+    m_workerThread.join();
+    return true;
+}
+
+bool GapAnalysisService::Impl::GetWorkerExited(bool wakeClosingOwner)
+{
+    std::unique_ptr<WorkerExitWait> retiredWake;
+    std::unique_lock<std::mutex> workerLock(m_workerMutex);
+    if (JoinExitedWorker(retiredWake)) return true;
+    if (wakeClosingOwner && onWorkAvailable
+        && (!m_workerExitWake || !m_workerExitWake->GetIsClosingWake())) {
+        // Cancellation empties the read queue, but the closing owner still
+        // needs a notification after the native thread has actually exited.
+        auto closingWake = std::make_unique<WorkerExitWait>(m_reads, onWorkAvailable);
+        if (closingWake->Arm(m_workerThread.native_handle())) {
+            retiredWake = std::move(m_workerExitWake);
+            m_workerExitWake = std::move(closingWake);
+        } else {
+            closingWake.reset();
+            workerLock.unlock();
+            try {
+                if (!m_reads->GetIsStopping()) {
+                    const auto notify = onWorkAvailable;
+                    if (notify) notify();
+                }
+            } catch (...) {}
+        }
+    }
+    return false;
 }
 
 void GapAnalysisService::Impl::PumpReads()
 {
     // 与检测复用同一个线程槽；检测优先，读取最多保留八个在途批次。
-    if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending)return;
-    const std::lock_guard<std::mutex> workerLock(m_workerMutex);
+    if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending||m_isStopping.load())return;
+    std::unique_ptr<WorkerExitWait> retiredWake;
+    std::unique_lock<std::mutex> workerLock(m_workerMutex);
     if(m_isReading.load(std::memory_order_acquire))return;
     {const std::lock_guard<std::mutex> lock(m_reads->mutex);if(!m_reads->GetHasPendingLocked())return;}
-    if(m_workerThread.joinable())m_workerThread.join();
+    if (!JoinExitedWorker(retiredWake)) {
+        // The in-thread notification can be consumed before the native handle is signaled.
+        // Arm one notification on actual thread exit, even for hosts without periodic frames.
+        if (m_workerExitWake) return;
+        retiredWake = std::make_unique<WorkerExitWait>(m_reads);
+        if (retiredWake->Arm(m_workerThread.native_handle())) {
+            m_workerExitWake = std::move(retiredWake);
+        } else {
+            retiredWake.reset();
+            workerLock.unlock();
+            const auto reads = m_reads;
+            if (!reads->GetIsStopping()) reads->SendPending();
+        }
+        return;
+    }
     m_isReading.store(true,std::memory_order_release);
     try {
         m_workerThread=std::thread([this,onWork=onWorkAvailable]{
@@ -1682,7 +1849,7 @@ void GapAnalysisService::Impl::PumpReads()
 }
 
 void GapAnalysisService::Impl::SetAnalysisState(GapAnalysisState state) {
-    if (state == GapAnalysisState::Running) SetExecutionState(FeatureRunStatus::Preparing);
+    if (state == GapAnalysisState::Running) SetExecutionState(HostInternal::FeatureRunStatus::Preparing);
     m_analysisState.store(static_cast<int>(state));
 }
 
@@ -2241,7 +2408,8 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     KernelBatch& batch,
     vtkImageData* inputImage,
     const GapVoidParams& voidParams,
-    GapAnalysisResult& result) const
+    GapAnalysisResult& result,
+    const std::shared_ptr<DataArrayStorage>& storage) const
 {
     result = {};
     if (!inputImage
@@ -2315,8 +2483,9 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     }
 
     GapAnalysisResult candidate;
+    candidate.voids=DataArray<VoidRegion>(storage);
     candidate.voids.reserve(batch.regions.size());
-    std::unordered_set<std::int32_t,std::hash<std::int32_t>,std::equal_to<std::int32_t>,DataArrayAllocator<std::int32_t>> regionIds;
+    std::unordered_set<std::int32_t,std::hash<std::int32_t>,std::equal_to<std::int32_t>,DataArrayAllocator<std::int32_t>> regionIds(0,std::hash<std::int32_t>{},std::equal_to<std::int32_t>{},DataArrayAllocator<std::int32_t>(storage));
     std::uint64_t voidVoxelCount = 0;
     for (const auto& source : batch.regions) {
         if (m_isStopping.load()) {
@@ -2533,7 +2702,8 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     return true;
 }
 
-bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result) const
+bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result,
+    const std::shared_ptr<DataArrayStorage>& storage) const
 {
     if (!result.labelImage) return false;
     const auto* labels=static_cast<const int*>(result.labelImage->GetScalarPointer());
@@ -2546,9 +2716,11 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
     result.statistics.actualSupportVoxelCount=validity ? static_cast<std::size_t>(std::count_if(validity,validity+count,[](auto value){return value!=0;})):count;
     result.parent=params.parent ? params.parent:std::make_shared<const GapAnalysisResult>(result);
     struct Intersection {std::size_t count=0;std::array<int,6> bounds{INT_MAX,INT_MIN,INT_MAX,INT_MIN,INT_MAX,INT_MIN};};
-    std::unordered_map<int,Intersection,std::hash<int>,std::equal_to<int>,DataArrayAllocator<std::pair<const int,Intersection>>> intersections;
+    using IntersectionMap=std::unordered_map<int,Intersection,std::hash<int>,std::equal_to<int>,DataArrayAllocator<std::pair<const int,Intersection>>>;
+    IntersectionMap intersections(0,std::hash<int>{},std::equal_to<int>{},
+        DataArrayAllocator<std::pair<const int,Intersection>>(storage));
     using RegionSet=std::unordered_set<int,std::hash<int>,std::equal_to<int>,DataArrayAllocator<int>>;
-    RegionSet detected;
+    RegionSet detected(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
     std::size_t evaluated=0;int extent[6];result.labelImage->GetExtent(extent);
     auto evaluation=params.evaluationRoi?params.evaluationRoi->GetQuery():RoiQueryResult{};
     auto detection=params.detectionRoi?params.detectionRoi->GetQuery():RoiQueryResult{};
@@ -2570,7 +2742,8 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
     }
     double spacing[3];result.labelImage->GetSpacing(spacing);
     const double voxelVolume=spacing[0]*spacing[1]*spacing[2]*std::abs(result.labelImage->GetDirectionMatrix()->Determinant());
-    RegionSet kept;DataArray<VoidRegion> selectedRegions;std::size_t selectedVoxels=0,formalCount=0,boundaryCount=0,boundaryVoxels=0;double selectedVolume=0,boundaryVolume=0;
+    RegionSet kept(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
+    DataArray<VoidRegion> selectedRegions(storage);std::size_t selectedVoxels=0,formalCount=0,boundaryCount=0,boundaryVoxels=0;double selectedVolume=0,boundaryVolume=0;
     for (auto region:result.voids) {
         if (params.detectionRoi && !detected.count(region.id)) continue;
         const auto found=intersections.find(region.id);if (params.evaluationRoi && found==intersections.end()) continue;
@@ -2870,35 +3043,36 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
     const DataArray<VoidRegion>& regions,
     const std::atomic<bool>& isStopping,const DataArray<GapSurfaceRange>* ranges)
 {
-    ResultArrayScope columnsStorage;
+    ResultArrayStorage columnsStorage;
+    const auto storage=columnsStorage.GetStorage();
 
-    DataArray<std::int64_t> ids;
-    DataArray<std::int64_t> voxelCounts;
-    DataArray<double> volumes;
-    DataArray<double> equivalentDiameters;
-    DataArray<double> radii;
-    DataArray<double> diameters;
-    DataArray<std::array<double, 3>> centers;
-    DataArray<std::array<std::int64_t, 3>> centroids;
-    DataArray<std::array<std::int64_t, 6>> boxes;
-    DataArray<std::array<std::int64_t, 3>> seeds;
-    DataArray<double> minimumGrayValues;
-    DataArray<double> maximumGrayValues;
-    DataArray<double> meanGrayValues;
-    DataArray<double> grayStandardDeviations;
-    DataArray<double> grayDeviations;
-    DataArray<double> gaps;
-    DataArray<double> compactnessValues;
-    DataArray<double> surfaceAreas;
-    DataArray<double> sphericityValues;
-    DataArray<std::array<double, 3>> pcaDeviations;
-    DataArray<double> pcaMaximumDeviationRatios;
-    DataArray<double> pcaMinimumDeviationRatios;
-    DataArray<double> projectedAreasX;
-    DataArray<double> projectedAreasY;
-    DataArray<double> projectedAreasZ;
-    DataArray<std::array<double, 3>> projectedSizes;
-    DataArray<double> probabilities;
+    DataArray<std::int64_t> ids(storage);
+    DataArray<std::int64_t> voxelCounts(storage);
+    DataArray<double> volumes(storage);
+    DataArray<double> equivalentDiameters(storage);
+    DataArray<double> radii(storage);
+    DataArray<double> diameters(storage);
+    DataArray<std::array<double, 3>> centers(storage);
+    DataArray<std::array<std::int64_t, 3>> centroids(storage);
+    DataArray<std::array<std::int64_t, 6>> boxes(storage);
+    DataArray<std::array<std::int64_t, 3>> seeds(storage);
+    DataArray<double> minimumGrayValues(storage);
+    DataArray<double> maximumGrayValues(storage);
+    DataArray<double> meanGrayValues(storage);
+    DataArray<double> grayStandardDeviations(storage);
+    DataArray<double> grayDeviations(storage);
+    DataArray<double> gaps(storage);
+    DataArray<double> compactnessValues(storage);
+    DataArray<double> surfaceAreas(storage);
+    DataArray<double> sphericityValues(storage);
+    DataArray<std::array<double, 3>> pcaDeviations(storage);
+    DataArray<double> pcaMaximumDeviationRatios(storage);
+    DataArray<double> pcaMinimumDeviationRatios(storage);
+    DataArray<double> projectedAreasX(storage);
+    DataArray<double> projectedAreasY(storage);
+    DataArray<double> projectedAreasZ(storage);
+    DataArray<std::array<double, 3>> projectedSizes(storage);
+    DataArray<double> probabilities(storage);
     ids.reserve(regions.size());
     voxelCounts.reserve(regions.size());
     volumes.reserve(regions.size());
@@ -2983,11 +3157,11 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
             static_cast<double>(region.projectedSize[2]) });
         probabilities.push_back(region.defectProbability);
     }
-    DataArray<std::uint64_t> sortedRows(regions.size());std::iota(sortedRows.begin(),sortedRows.end(),0);
+    DataArray<std::uint64_t> sortedRows(storage);sortedRows.resize(regions.size());std::iota(sortedRows.begin(),sortedRows.end(),0);
     std::sort(sortedRows.begin(),sortedRows.end(),[&](auto a,auto b){
         if(isStopping.load())throw std::runtime_error("Gap object indexing cancelled.");return regions[a].id<regions[b].id;});
-    DataArray<std::uint64_t> pointFirst,pointCounts,triangleFirst,triangleCounts;
-    DataArray<std::uint8_t> hasGeometry;
+    DataArray<std::uint64_t> pointFirst(storage),pointCounts(storage),triangleFirst(storage),triangleCounts(storage);
+    DataArray<std::uint8_t> hasGeometry(storage);
     for(const auto& region:regions) {
         if(isStopping.load())return {};
         const GapSurfaceRange* range=nullptr;
@@ -3002,7 +3176,7 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
         "gap-analysis.void-regions",
         std::vector<RecordColumn>{
             { "void-id", std::move(ids) },
-            { "boundary-status",[&]{DataArray<std::uint64_t> v;for(const auto& r:regions)v.push_back(static_cast<std::uint64_t>(r.boundaryStatus));return v;}() },
+            { "boundary-status",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(static_cast<std::uint64_t>(r.boundaryStatus));return v;}() },
             { "voxel-count", std::move(voxelCounts) },
             { "volume-mm3", std::move(volumes) },
             { "equivalent-diameter-mm", std::move(equivalentDiameters) },
@@ -3032,12 +3206,12 @@ std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTa
             { "projected-area-z-mm2", std::move(projectedAreasZ) },
             { "projected-size-voxel", std::move(projectedSizes) },
             { "defect-probability", std::move(probabilities) },
-            { "parent-voxel-count",[&]{DataArray<std::int64_t> v;for(const auto& r:regions)v.push_back(r.parentVoxelCount);return v;}() },
-            { "intersection-voxel-count",[&]{DataArray<std::int64_t> v;for(const auto& r:regions)v.push_back(r.intersectionVoxelCount);return v;}() },
-            { "parent-volume-mm3",[&]{DataArray<double> v;for(const auto& r:regions)v.push_back(r.parentVolumeMM3);return v;}() },
-            { "intersection-volume-mm3",[&]{DataArray<double> v;for(const auto& r:regions)v.push_back(r.intersectionVolumeMM3);return v;}() },
-            { "roi-partial",[&]{DataArray<std::uint64_t> v;for(const auto& r:regions)v.push_back(r.isRoiPartial?1:0);return v;}() },
-            { "whole-object-geometry",[&]{DataArray<std::uint64_t> v;for(const auto& r:regions)v.push_back(r.hasWholeObjectGeometry?1:0);return v;}() },
+            { "parent-voxel-count",[&]{DataArray<std::int64_t> v(storage);for(const auto& r:regions)v.push_back(r.parentVoxelCount);return v;}() },
+            { "intersection-voxel-count",[&]{DataArray<std::int64_t> v(storage);for(const auto& r:regions)v.push_back(r.intersectionVoxelCount);return v;}() },
+            { "parent-volume-mm3",[&]{DataArray<double> v(storage);for(const auto& r:regions)v.push_back(r.parentVolumeMM3);return v;}() },
+            { "intersection-volume-mm3",[&]{DataArray<double> v(storage);for(const auto& r:regions)v.push_back(r.intersectionVolumeMM3);return v;}() },
+            { "roi-partial",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(r.isRoiPartial?1:0);return v;}() },
+            { "whole-object-geometry",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(r.hasWholeObjectGeometry?1:0);return v;}() },
             { "object-row-by-id",std::move(sortedRows) },
             { "mesh-first-point",std::move(pointFirst) },{ "mesh-point-count",std::move(pointCounts) },
             { "mesh-first-triangle",std::move(triangleFirst) },{ "mesh-triangle-count",std::move(triangleCounts) },

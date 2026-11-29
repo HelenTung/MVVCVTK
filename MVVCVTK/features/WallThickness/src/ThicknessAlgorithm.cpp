@@ -3,11 +3,12 @@
 #include "ThicknessMath.h"
 #include "ThicknessGrayField.h"
 #include "ThicknessProfile.h"
+#include <iostream>
 #include "ThicknessDisplaySampling.h"
-#include "MeshPayloadBuilder.h"
-#ifdef MVVCVTK_HAS_WALL_CUDA
+#include "PagedArray.h"
 #include "ThicknessCudaPath.h"
-#endif
+#include "ThicknessCpuPath.h"
+#include "ThicknessCudaBackendLoader.h"
 #include <exception>
 #include <thread>
 #include <algorithm>
@@ -90,11 +91,12 @@ class Kernel final
     std::size_t m_sampleCount = 0;
     double m_epsilon = 0, m_minSpacing = 0;
     struct SourceMeasurement { std::size_t triangle = 0; unsigned rule = 0; std::optional<double> value; };
-#ifdef MVVCVTK_HAS_WALL_CUDA
-    std::unique_ptr<ThicknessCudaPath::Client> m_cuda;
+    std::unique_ptr<ThicknessCudaPath::Client> m_cpu;
+    std::unique_ptr<ThicknessCudaPath::Client> m_gpu;
+    ThicknessCudaPath::Client *m_measure = nullptr;
     std::vector<std::uint8_t> m_cudaSupport;
-    void BuildCuda() {
-
+    bool m_allowGpu = true;
+    ThicknessCudaPath::Input BuildInput() {
         ThicknessCudaPath::Input input;
         input.extent=m_geometry.extent;input.blocks=m_uniformDimensions;input.threshold=*m_params.materialThreshold;
         switch (m_work.source->GetValueType()) {
@@ -106,7 +108,7 @@ class Kernel final
         case ImageValueType::UInt32:input.scalarType=ThicknessCudaPath::ScalarType::UInt32;break;
         case ImageValueType::Float32:input.scalarType=ThicknessCudaPath::ScalarType::Float32;break;
         case ImageValueType::Float64:input.scalarType=ThicknessCudaPath::ScalarType::Float64;break;
-        default:return;
+        default:break;
         }
         input.values=m_work.source->GetValues()->data();input.valueBytes=m_work.source->GetValues()->size();
         if (const auto& mask=m_work.source->GetValidityMask()) {input.mask=mask->data();input.maskBytes=mask->size();}
@@ -132,9 +134,22 @@ class Kernel final
             input.offsets=m_uniformChildOffsets.data();input.offsetCount=m_uniformChildOffsets.size();
             input.children=m_uniformChildren.data();input.childBytes=m_uniformChildren.size()*sizeof(m_uniformChildren[0]);
         }
-        m_cuda=ThicknessCudaPath::Create(input);Profile(m_cuda?"cuda-ready":"cuda-unavailable");
+        return input;
     }
-#endif
+    void BuildMeasureBackend() {
+        const auto input=BuildInput();
+        m_cpu=ThicknessCpuPath::Create(input,m_workerCount);
+        m_gpu.reset();
+        std::string gpuReason;
+        if(m_allowGpu) {
+            try { m_gpu=ThicknessCudaBackendLoader::Create(input,gpuReason,[this] { CheckWork(m_work); }); }
+            catch (const std::exception&) { m_gpu.reset(); }
+        }
+        m_measure=m_gpu?m_gpu.get():m_cpu.get();
+        Profile(m_gpu?"cuda-ready":"cpu-ready");
+        if (m_profile && !gpuReason.empty())
+            std::clog << "[WallThickness] cpu-ready reason=" << gpuReason << '\n';
+    }
     WorkLimit m_nodeBudget;
     std::size_t m_sourceCapacity = 0, m_workerCount = 1;
     bool m_profile = GetProfileEnabled();
@@ -636,26 +651,33 @@ class Kernel final
         std::unordered_map<std::array<int,3>,Accumulator,IndexHash> accumulators;
         std::vector<SourceMeasurement> sources;
         sources.reserve(std::min(m_sourceCapacity,std::size_t(4096U*9U)));
+        // 本批每条源的插值点与节点权重只算一次即可复用；独立于
+        // SourceMeasurement 暂存，保持显式工作预算的批次字节口径不变。
+        struct SourceCache { ThicknessPoint point; std::array<NodeWeight,8> support; };
+        std::vector<SourceCache> caches;
+        caches.reserve(std::min(m_sourceCapacity,std::size_t(4096U*9U)));
         std::size_t totalSources=0;
         // 保持原三角形/九点顺序归并，只保留当前有界批次的射线结果。
         for (std::size_t begin=0;begin<m_areas.size();begin+=4096U) {
             sources.clear();
+            caches.clear();
             const auto end=std::min(m_areas.size(),begin+4096U);
             for (std::size_t triangle=begin;triangle<end;++triangle) {
                 if (m_areas[triangle]<=0) continue;
                 for (unsigned rule=0;rule<rules.size();++rule) {
                     CheckWork(m_work);
-                    const auto support=GetNodeWeights(Interpolate(triangle,rules[rule].bary));
+                    const auto point=Interpolate(triangle,rules[rule].bary);
+                    const auto support=GetNodeWeights(point);
                     if (std::none_of(support.begin(),support.end(),[](const auto& w){return w.weight>0;})) continue;
                     if (totalSources==m_sourceCapacity)
                         throw Failure{ThicknessStatus::BudgetExceeded,"Source quadrature count limit exceeded."};
                     ++totalSources;sources.push_back({triangle,rule,{}});
+                    caches.push_back({point,support});
                 }
             }
-#ifdef MVVCVTK_HAS_WALL_CUDA
-            if (!m_cuda) throw Failure{ThicknessStatus::InternalError,"CUDA wall engine is unavailable; no CPU measurement fallback is configured."};
+            if (!m_measure) throw Failure{ThicknessStatus::InternalError,"Wall measurement backend is unavailable."};
             std::vector<ThicknessCudaPath::Measurement> measurements;measurements.reserve(sources.size());
-            for (const auto& source:sources) measurements.push_back({Interpolate(source.triangle,rules[source.rule].bary)});
+            for (std::size_t i=0;i<sources.size();++i) measurements.push_back({caches[i].point});
             ThicknessCudaPath::Params params;
             params.spacing=m_geometry.spacing;params.direction=m_geometry.direction;params.epsilon=m_epsilon;
             params.maxDistance=m_params.maxDistance;params.maxBoundaryError=m_params.maxBoundaryError;
@@ -666,17 +688,28 @@ class Kernel final
             for (unsigned di=1;di<m_params.directionCount;++di) {
                 const double phi=2*pi*(di-1)/(m_params.directionCount-1);params.phiCos[di]=std::cos(phi);params.phiSin[di]=std::sin(phi);
             }
-            const auto values=m_cuda->Measure(measurements,params,[this]{CheckWork(m_work);});
-            if (values.size()!=sources.size()) throw Failure{ThicknessStatus::InternalError,"Invalid CUDA measurement output size."};
+            std::vector<ThicknessCudaPath::Value> values;
+            try {
+                values=m_measure->Measure(measurements,params,[this]{CheckWork(m_work);});
+            } catch (const ThicknessCudaBackendLoader::GpuFailure&) {
+                CheckWork(m_work);
+                throw;
+            } catch (const Failure&) {
+                throw;
+            } catch (const std::exception& exception) {
+                if (m_measure==m_gpu.get()) {
+                    CheckWork(m_work);
+                    throw ThicknessCudaBackendLoader::GpuFailure(exception.what());
+                }
+                throw;
+            }
+            if (values.size()!=sources.size()) throw Failure{ThicknessStatus::InternalError,"Invalid wall measurement output size."};
             for(std::size_t i=0;i<sources.size();++i) if(values[i].valid) sources[i].value=values[i].thickness;
             if(m_profile) m_profileData.counts[ThicknessProfile::Sources]+=sources.size();
-#else
-            throw Failure{ThicknessStatus::InternalError,"WallThickness requires the CUDA build preset; CPU measurement is not supported."};
-#endif
-            for (const auto& source:sources) {
+            for (std::size_t i=0;i<sources.size();++i) {
+                const auto& source=sources[i];
                 CheckWork(m_work);const auto& rule=rules[source.rule];
-                const auto support=GetNodeWeights(Interpolate(source.triangle,rule.bary));
-                for (const auto& node:support) {
+                for (const auto& node:caches[i].support) {
                     if (node.weight<=0) continue;
                     auto found=accumulators.find(node.index);
                     if (found==accumulators.end()) {
@@ -711,10 +744,11 @@ class Kernel final
     }
 
   public:
-    explicit Kernel(const Work &work)
+    explicit Kernel(const Work &work, bool allowGpu = true)
         : m_work(work), m_params(work.archive.params), m_geometry(work.labels->GetGeometry()),
           m_mesh(*work.mesh)
     {
+        m_allowGpu = allowGpu;
     }
     Candidate Build()
     {
@@ -725,9 +759,7 @@ class Kernel final
         BuildSampling();
         Profile("sampling",0,m_areas.size());
         BuildUniformGrid();
-#ifdef MVVCVTK_HAS_WALL_CUDA
-        BuildCuda();
-#endif
+        BuildMeasureBackend();
         Profile("uniform",std::count_if(m_uniformSigns.begin(),m_uniformSigns.end(),[](auto sign){return sign!=0;}),m_uniformSigns.size());
         Field field;
         field.geometry = m_geometry;
@@ -927,7 +959,16 @@ Candidate BuildField(const Work &w) noexcept
             std::find(w.archive.input.materialLabels.begin(), w.archive.input.materialLabels.end(), 0) != w.archive.input.materialLabels.end() || static_cast<unsigned>(w.archive.input.unit) < 1 ||
             static_cast<unsigned>(w.archive.input.unit) > 2)
             return {ThicknessStatus::InvalidInput, {}, {}, {}, "Invalid thickness work input."};
-        return Kernel(w).Build();
+        try
+        {
+            return Kernel(w).Build();
+        }
+        catch (const ThicknessCudaBackendLoader::GpuFailure &)
+        {
+            // Discard the whole GPU field and rebuild it with the same CPU
+            // exact math; never publish a partially GPU/CPU-mixed result.
+            return Kernel(w, false).Build();
+        }
     }
     catch (const Failure &f)
     {
@@ -946,23 +987,43 @@ Candidate BuildField(const Work &w) noexcept
         return {ThicknessStatus::InternalError, {}, {}, {}, "Unexpected thickness failure."};
     }
 }
-ThicknessPoint GetSampleCorner(const SurfaceMeshPayload &mesh, const ThicknessSample &sample,
-                               std::size_t corner)
+std::array<ThicknessPoint, 3> GetSampleCorners(const SurfaceMeshPayload& mesh, const ThicknessSample& sample)
 {
     // 先减局部参考再加回，避免大原点重心和的放大误差。
     if(sample.sourceTriangle>=mesh.GetTriangleIndices().size()/3)throw std::out_of_range("Sample triangle is outside the mesh.");
     std::array<std::uint64_t,3> vertices{};
     MeshPayloadBuilder::CopyValues(mesh.GetTriangleIndices(),static_cast<std::size_t>(sample.sourceTriangle)*3,3,vertices.data());
     const auto& values=mesh.GetPointValues();
+    std::array<ThicknessPoint, 3> source{};
+    for (std::size_t k = 0; k < source.size(); ++k)
+        MeshPayloadBuilder::CopyValues(values, static_cast<std::size_t>(vertices[k]) * 3, 3, source[k].data());
+    const auto& origin = source.front();
+    auto corners = std::array<ThicknessPoint, 3>{origin, origin, origin};
+    for (std::size_t k = 0; k < source.size(); ++k)
+        for (std::size_t a = 0; a < 3; ++a) {
+            const auto offset = source[k][a] - origin[a];
+            for (std::size_t c = 0; c < corners.size(); ++c)
+                corners[c][a] += offset * sample.barycentricCorners[c][k];
+        }
+    return corners;
+}
+ThicknessPoint GetSampleCorner(const SurfaceMeshPayload& mesh, const ThicknessSample& sample, std::size_t corner)
+{
+    // Use the legacy evaluation order as the scalar reference for display geometry.
+    if (sample.sourceTriangle >= mesh.GetTriangleIndices().size() / 3)
+        throw std::out_of_range("Sample triangle is outside the mesh.");
+    std::array<std::uint64_t, 3> vertices{};
+    MeshPayloadBuilder::CopyValues(mesh.GetTriangleIndices(), static_cast<std::size_t>(sample.sourceTriangle) * 3,
+        3, vertices.data());
+    const auto& values = mesh.GetPointValues();
     ThicknessPoint origin{};
-    MeshPayloadBuilder::CopyValues(values,static_cast<std::size_t>(vertices[0])*3,3,origin.data());
-    ThicknessPoint point{origin[0], origin[1], origin[2]};
-    for (std::size_t k = 0; k < 3; ++k)
-    {
+    MeshPayloadBuilder::CopyValues(values, static_cast<std::size_t>(vertices[0]) * 3, 3, origin.data());
+    auto point = origin;
+    for (std::size_t k = 0; k < vertices.size(); ++k) {
         ThicknessPoint vertex{};
-        MeshPayloadBuilder::CopyValues(values,static_cast<std::size_t>(vertices[k])*3,3,vertex.data());
-        for (std::size_t a = 0; a < 3; ++a)
-            point[a] += (vertex[a] - origin[a]) * sample.barycentricCorners.at(corner)[k];
+        MeshPayloadBuilder::CopyValues(values, static_cast<std::size_t>(vertices[k]) * 3, 3, vertex.data());
+        for (std::size_t axis = 0; axis < point.size(); ++axis)
+            point[axis] += (vertex[axis] - origin[axis]) * sample.barycentricCorners.at(corner)[k];
     }
     return point;
 }

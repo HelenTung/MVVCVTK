@@ -1,7 +1,77 @@
 #pragma once
 #include "Host/MetrologyAlignmentHostTypes.h"
-#include "Data/DataPayloads.h"
+#include "Data/DataGraphTypes.h"
+#include "Data/GridGeometryTypes.h"
+#include "Data/ImageReadTypes.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <iosfwd>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+// 纯值残差表：列类型、行数与有效性契约与 SPI RecordTablePayload/RecordColumn
+// 同构，但不依赖数据图载荷、分配存储或任何 Host 内部机制。
+using MetrologyRecordValue = std::variant<
+    std::vector<std::int64_t>,
+    std::vector<std::uint64_t>,
+    std::vector<double>,
+    std::vector<std::string>,
+    std::vector<std::array<std::int64_t, 3>>,
+    std::vector<std::array<std::int64_t, 6>>,
+    std::vector<std::array<double, 3>>,
+    std::vector<std::array<double, 6>>,
+    std::vector<std::uint8_t>>;
+
+struct MetrologyRecordColumn final {
+    std::string name;
+    MetrologyRecordValue values;
+};
+
+inline std::size_t GetMetrologyRecordColumnSize(
+    const MetrologyRecordColumn& column) noexcept
+{
+    return std::visit(
+        [](const auto& values) { return values.size(); }, column.values);
+}
+
+struct MetrologyRecordTable final {
+    DataTypeId type;
+    std::string schemaName;
+    std::vector<MetrologyRecordColumn> columns;
+
+    std::size_t GetRowCount() const noexcept
+    {
+        return columns.empty() ? 0 : GetMetrologyRecordColumnSize(columns.front());
+    }
+
+    bool GetValid() const noexcept
+    {
+        if (!GetDataTypeIdValid(type)
+            || schemaName.empty() || columns.empty()) {
+            return false;
+        }
+        const auto rowCount = GetRowCount();
+        std::vector<std::string> names;
+        names.reserve(columns.size());
+        for (const auto& column : columns) {
+            if (column.name.empty()
+                || GetMetrologyRecordColumnSize(column) != rowCount
+                || std::find(names.begin(), names.end(), column.name)
+                    != names.end()) {
+                return false;
+            }
+            names.push_back(column.name);
+        }
+        return true;
+    }
+};
 
 struct MetrologyReportRequest final {
     std::string id, title;
@@ -21,7 +91,7 @@ struct MetrologyReportAlignment final {
     // 共享已冻结结果，组合报告不复制配准选区、配对点、拟合几何或残差表。
     std::shared_ptr<const AlignmentRecipe> recipe;
     std::shared_ptr<const std::vector<AlignmentGeometry>> geometries;
-    std::shared_ptr<const RecordTablePayload> residuals;
+    std::shared_ptr<const MetrologyRecordTable> residuals;
     std::shared_ptr<const AlignmentDiagnostics> diagnostics;
     std::shared_ptr<const std::vector<AlignmentMatrix>> initialPoses;
     std::shared_ptr<const AlignmentReferenceSnapshot> reference;
@@ -103,13 +173,13 @@ struct MetrologyReportWriteOptions final {
 };
 struct MetrologyReportWriteResult final {
     MetrologyReportWriteStatus status=MetrologyReportWriteStatus::InvalidInput;
-    // 已由 streambuf 确认接收的字节；流抛异常时不能推断异常调用内部已写多少字节。
+    // 输出已确认写入的字节数。
     std::size_t bytesWritten=0;
     std::string message;
 };
-// 可在后台只读写出 GetReport 返回的冻结对象；不访问 Host/VTK，不构造整份字符串。
+// 在任意线程写出 GetReport 返回的冻结对象。
 // UTF-8 JSON 保留完整上下文；非有限浮点数用 {"numericState":"NaN|PositiveInfinity|NegativeInfinity"} 表达。
-// JSON/CSV schema 4 冻结显式范围模式、色带与实际映射范围；CSV configuration_json 列流式保留完整配置。
+// CSV 的 configuration_json 列包含完整显示配置。
 // 体素行无对齐归属，空矩阵不代表单位矩阵；显示配置行不产生测量值或公差判定。
 // CSV 是尺寸/偏差/体素统计视图（偏差行 verdict 属于整个评价）；以空白、公式前缀或单引号起始的文本前加单引号，JSON 保留原文。
 // 逐点偏差默认省略并明确标记；CSV 明细的非 Valid 测量值留空。失败可能留下前缀，调用方负责丢弃/原子提交。
@@ -118,12 +188,8 @@ MetrologyReportWriteResult WriteMetrologyReport(const MetrologyReport &report,st
 struct MetrologyReportFileResult final {
     MetrologyReportWriteResult write;
     bool isCommitted=false;
-    // 仅清理失败时非空；标识本次创建的临时文件，不授权调用方盲目删除该路径的后来文件。
-    std::string remainingTemporaryPath;
 };
-// Windows x64：UTF-8 常规文件路径，父目录必须存在；不支持设备名/ADS，不覆盖已有目标。
-// 在目标目录独占创建临时文件，写出并 FlushFileBuffers 后通过句柄重命名提交；可在后台调用。
-// 失败按句柄清理；write.bytesWritten 可能是未提交的临时字节。只有 isCommitted=true 表示目标已提交。
-// 提交成功后不因稍后到达的取消而回滚；不承诺掉电时目录项的持久性。
+// 接收 UTF-8 常规文件路径。父目录必须存在，已有目标不会被覆盖。
+// 可在后台调用。isCommitted 表示目标文件已提交，之后到达的取消不回滚文件。
 MetrologyReportFileResult WriteMetrologyReportFile(const MetrologyReport &report,const std::string &utf8Path,
                                                   const MetrologyReportWriteOptions &options={});

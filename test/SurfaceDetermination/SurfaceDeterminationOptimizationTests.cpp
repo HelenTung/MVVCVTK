@@ -3,10 +3,13 @@
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceSeedBuilder.h"
 #include "SurfaceEdgeTopology.h"
+#include "SurfaceEdgeKey.h"
 #include "SurfaceGpuFinalizer.h"
+#include "SurfaceCpuSampling.h"
 #include "SurfaceBackendCost.h"
 #include "SurfaceMeasurementSerialization.h"
 #include <sstream>
+#include <iomanip>
 #include "SurfaceDeterminationTestSupport.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +24,7 @@
 #include <tuple>
 #include <type_traits>
 #include <atomic>
+#include <cstring>
 
 namespace {
 using namespace SurfaceTest;
@@ -577,6 +581,47 @@ void TestSparseTopology(Checks &checks)
         "early local topology estimates still select the independently largest component");
 }
 
+void TestEdgeKeyLimit(Checks &checks)
+{
+    // 打包键要求点编号 < 2^31；上界处必须退回 16 字节键+方向路径。
+    checks.Get(SurfaceEdgeKey::UsesPacked(SurfaceEdgeKey::PackedPointLimit - 1),
+        "packed edge keys cover every id below 2^31");
+    checks.Get(!SurfaceEdgeKey::UsesPacked(SurfaceEdgeKey::PackedPointLimit),
+        "ids at 2^31 fall back to the wide edge path");
+    const auto high = static_cast<std::uint32_t>(SurfaceEdgeKey::PackedPointLimit - 2);
+    const auto lower = static_cast<std::uint32_t>(SurfaceEdgeKey::PackedPointLimit - 3);
+    const auto nearLimit = SurfaceEdgeKey::Pack(high, lower);
+    checks.Get(SurfaceEdgeKey::UnpackKey(nearLimit) == SurfaceEdgeKey::Key(high, lower) &&
+            SurfaceEdgeKey::UnpackKey(nearLimit) < (std::uint64_t{1} << 63U) &&
+            SurfaceEdgeKey::UnpackDirection(nearLimit) == -1 &&
+            SurfaceEdgeKey::UnpackDirection(SurfaceEdgeKey::Pack(lower, high)) == 1,
+        "max-id edge keeps bit 63 free and preserves direction");
+    // 打包分组与独立参考分组（键+有向边逐条聚合）在最大编号附近一致。
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> directed{
+        {high, lower}, {lower, high}, {high, lower}, {0, 1}, {1, 0}, {0, 1}, {lower, lower}, {high, 7}, {7, high}};
+    std::map<std::uint64_t, std::pair<std::size_t, std::int64_t>> reference;
+    for (const auto& edge : directed) {
+        ++reference[SurfaceEdgeKey::Key(edge.first, edge.second)].first;
+        reference[SurfaceEdgeKey::Key(edge.first, edge.second)].second += edge.first < edge.second ? 1 : -1;
+    }
+    std::vector<std::uint64_t> packed;
+    for (const auto& edge : directed) packed.push_back(SurfaceEdgeKey::Pack(edge.first, edge.second));
+    std::sort(packed.begin(), packed.end());
+    std::map<std::uint64_t, std::pair<std::size_t, std::int64_t>> grouped;
+    for (std::size_t first = 0; first < packed.size();) {
+        const auto key = SurfaceEdgeKey::UnpackKey(packed[first]);
+        std::int64_t direction = 0;
+        auto end = first;
+        while (end < packed.size() && SurfaceEdgeKey::UnpackKey(packed[end]) == key) {
+            direction += SurfaceEdgeKey::UnpackDirection(packed[end]);
+            ++end;
+        }
+        grouped[key] = {end - first, direction};
+        first = end;
+    }
+    checks.Get(grouped == reference, "packed grouping near the id limit matches the reference aggregation");
+}
+
 void TestBackendCostChoice(Checks &checks)
 {
     SurfaceBackendProbe probe{100,100,1000,1000,100,100,10,5,40};
@@ -712,9 +757,13 @@ struct SeedReadCounter final {
     const std::array<double,2> *range = nullptr;
 };
 std::size_t cacheAllocationCount = 0, failCacheAllocation = 0;
+bool throwLengthAllocation = false;
 void CheckCacheAllocation(std::size_t)
 {
-    if (++cacheAllocationCount == failCacheAllocation) throw std::bad_alloc{};
+    if (++cacheAllocationCount == failCacheAllocation) {
+        if (throwLengthAllocation) throw std::length_error("seed cache allocation probe");
+        throw std::bad_alloc{};
+    }
 }
 
 template<class T>
@@ -801,21 +850,130 @@ void TestSeedClassificationCache(Checks &checks)
             a.stats.scannedCellCount==b.stats.scannedCellCount&&a.stats.skippedCellCount==b.stats.skippedCellCount&&
             a.stats.blockCount==b.stats.blockCount&&a.stats.processedExtent==b.stats.processedExtent;
     };
-    const auto reference=build(false,SIZE_MAX,WorkLimit{},2);
-    const auto cached=build(true,SIZE_MAX,WorkLimit{},2);
+    // 诊断/验收子条件：网格、连通分量（对象）、表面积、体积、块数分别判断。
+    const auto meshEqual=[&](const Mesh&a,const Mesh&b){
+        return a.status==b.status&&a.points==b.points&&a.triangles.size()==b.triangles.size()&&
+            std::equal(a.triangles.begin(),a.triangles.end(),b.triangles.begin(),
+                       [](const auto&a,const auto&b){return a.vertices==b.vertices;});
+    };
+    const auto metrics=[&](const Mesh&mesh){
+        struct Result final { std::size_t points=0,triangles=0,components=0; double area=0,volume=0; };
+        Result result; result.points=mesh.points.size(); result.triangles=mesh.triangles.size();
+        std::vector<std::size_t> parent(mesh.points.size());
+        std::iota(parent.begin(),parent.end(),std::size_t(0));
+        const auto findRoot=[&](std::size_t value){
+            while(parent[value]!=value){parent[value]=parent[parent[value]];value=parent[value];}
+            return value;
+        };
+        const auto unite=[&](std::size_t left,std::size_t right){
+            left=findRoot(left);right=findRoot(right);
+            if(left!=right)parent[right]=left;
+        };
+        for(const auto& triangle:mesh.triangles){
+            const auto&a=mesh.points[triangle.vertices[0]];
+            const auto&b=mesh.points[triangle.vertices[1]];
+            const auto&c=mesh.points[triangle.vertices[2]];
+            const double ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2];
+            const double vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+            const double cx=uy*vz-uz*vy,cy=uz*vx-ux*vz,cz=ux*vy-uy*vx;
+            result.area+=0.5*std::sqrt(cx*cx+cy*cy+cz*cz);
+            result.volume+=(a[0]*(b[1]*c[2]-b[2]*c[1])
+                -a[1]*(b[0]*c[2]-b[2]*c[0])
+                +a[2]*(b[0]*c[1]-b[1]*c[0]))/6.0;
+            unite(triangle.vertices[0],triangle.vertices[1]);
+            unite(triangle.vertices[1],triangle.vertices[2]);
+        }
+        std::vector<unsigned char> used(mesh.points.size(),0),roots(mesh.points.size(),0);
+        for(const auto& triangle:mesh.triangles)for(const auto vertex:triangle.vertices)used[vertex]=1;
+        for(std::size_t i=0;i<mesh.points.size();++i){
+            if(!used[i])continue;
+            const auto root=findRoot(i);
+            if(!roots[root]){roots[root]=1;++result.components;}
+        }
+        return result;
+    };
+    const auto compareAndPrint=[&](const char* tag,const Mesh&baseline,const Mesh&candidate){
+        const auto referenceMetrics=metrics(baseline);
+        const auto candidateMetrics=metrics(candidate);
+        const bool pointsEqual=baseline.points==candidate.points;
+        const bool trianglesEqual=baseline.triangles.size()==candidate.triangles.size()&&
+            std::equal(baseline.triangles.begin(),baseline.triangles.end(),candidate.triangles.begin(),
+                       [](const auto&a,const auto&b){return a.vertices==b.vertices;});
+        const bool componentsEqual=referenceMetrics.components==candidateMetrics.components;
+        const bool areaEqual=std::abs(referenceMetrics.area-candidateMetrics.area)<=
+            1e-9*std::max({1.0,std::abs(referenceMetrics.area),std::abs(candidateMetrics.area)});
+        const bool volumeEqual=std::abs(referenceMetrics.volume-candidateMetrics.volume)<=
+            1e-9*std::max({1.0,std::abs(referenceMetrics.volume),std::abs(candidateMetrics.volume)});
+        const bool blockCountEqual=baseline.stats.blockCount==candidate.stats.blockCount;
+        std::cout<<"SEED_CACHE_COMPARE tag="<<tag
+            <<" mesh_equal="<<(meshEqual(baseline,candidate)?1:0)
+            <<" points_equal="<<(pointsEqual?1:0)
+            <<" triangles_equal="<<(trianglesEqual?1:0)
+            <<" components_equal="<<(componentsEqual?1:0)
+            <<" area_equal="<<(areaEqual?1:0)
+            <<" volume_equal="<<(volumeEqual?1:0)
+            <<" block_count_equal="<<(blockCountEqual?1:0)
+            <<" ref_points="<<referenceMetrics.points
+            <<" ref_triangles="<<referenceMetrics.triangles
+            <<" ref_components="<<referenceMetrics.components
+            <<" ref_area="<<std::setprecision(17)<<referenceMetrics.area
+            <<" ref_volume="<<referenceMetrics.volume
+            <<" cand_points="<<candidateMetrics.points
+            <<" cand_triangles="<<candidateMetrics.triangles
+            <<" cand_components="<<candidateMetrics.components
+            <<" cand_area="<<candidateMetrics.area
+            <<" cand_volume="<<candidateMetrics.volume
+            <<" ref_blocks="<<baseline.stats.blockCount
+            <<" cand_blocks="<<candidate.stats.blockCount<<'\n';
+        if(!pointsEqual){
+            for(std::size_t i=0;i<baseline.points.size()&&i<candidate.points.size();++i)
+                if(!(baseline.points[i]==candidate.points[i])){
+                    std::cout<<"SEED_CACHE_DIFF tag="<<tag<<" kind=point index="<<i<<'\n';break;
+                }
+        }
+        if(!trianglesEqual){
+            for(std::size_t i=0;i<baseline.triangles.size()&&i<candidate.triangles.size();++i)
+                if(!(baseline.triangles[i].vertices==candidate.triangles[i].vertices)){
+                    std::cout<<"SEED_CACHE_DIFF tag="<<tag<<" kind=triangle index="<<i<<'\n';break;
+                }
+        }
+         if(!componentsEqual||!areaEqual||!volumeEqual)
+            std::cout<<"SEED_CACHE_DIFF tag="<<tag<<" kind=measurement components="
+                <<referenceMetrics.components<<"/"<<candidateMetrics.components
+                <<" area="<<referenceMetrics.area<<"/"<<candidateMetrics.area
+                <<" volume="<<referenceMetrics.volume<<"/"<<candidateMetrics.volume<<'\n';
+    };
+    constexpr std::uint32_t seedBlockDepth=2;   // 本用例的 blockDepth，批量路径按 depth+1 层分配
+    const auto reference=build(false,SIZE_MAX,WorkLimit{},seedBlockDepth);
+    const auto cached=build(true,SIZE_MAX,WorkLimit{},seedBlockDepth);
     checks.Get(equal(reference,cached)&&cached.callbackReads==0&&reference.callbackReads==7104,
                "rolling tags preserve geometry/statistics and callback scan read count");
     checks.Get(reference.points.size()==35&&reference.triangles.size()==48&&
                std::all_of(cached.points.begin(),cached.points.end(),[](const auto&p){return p[0]==22.375;}),
                "uniform-run transitions retain the independent interpolated plane");
     const bool cacheEnabled=cached.audit.classificationCacheBytes!=0;
-    if(cacheEnabled)checks.Get(cached.audit.classificationCacheBytes==2*width*height&&
+    // 批量路径常驻 = 块缓冲(blockDepth+1 层) + 边界平面(1 层)；放不下时回退两层滚动缓存。
+    const bool cacheBytesMatch=
+        cached.audit.classificationCacheBytes==std::size_t(seedBlockDepth+2)*width*height
+        || cached.audit.classificationCacheBytes==2*width*height;
+    if(cacheEnabled)checks.Get(cacheBytesMatch&&
         cached.audit.classifiedNodeCount==values.size()&&cached.audit.uniformCellCount>0,
         "two bounded planes classify each node once and skip valid same-side cells");
-    checks.Get(equal(reference,build(true,0,WorkLimit{},2))&&
-               equal(reference,build(true,1,WorkLimit{},2)),
-               "disabled and insufficient cache limits preserve baseline output");
-    const auto fallback=build(true,SIZE_MAX,reference.stats.estimatedWorkingBytes,2);
+    const auto cacheDisabled=build(true,0,WorkLimit{},seedBlockDepth);
+    const auto cacheInsufficient=build(true,1,WorkLimit{},seedBlockDepth);
+    compareAndPrint("limit0",reference,cacheDisabled);
+    compareAndPrint("limit1",reference,cacheInsufficient);
+    // 块数由自适应 blockDepth 决定，属存储实现细节；本用例只比较输出网格与量值。
+    const auto meshMetricsEqual=[&](const Mesh&a,const Mesh&b){
+        if(!meshEqual(a,b))return false;
+        const auto am=metrics(a),bm=metrics(b);
+        return am.components==bm.components&&
+            std::abs(am.area-bm.area)<=1e-9*std::max({1.0,std::abs(am.area),std::abs(bm.area)})&&
+            std::abs(am.volume-bm.volume)<=1e-9*std::max({1.0,std::abs(am.volume),std::abs(bm.volume)});
+    };
+    checks.Get(meshMetricsEqual(reference,cacheDisabled)&&meshMetricsEqual(reference,cacheInsufficient),
+               "disabled and insufficient cache limits preserve mesh/measurements; block count follows adaptive depth");
+    const auto fallback=build(true,SIZE_MAX,reference.stats.estimatedWorkingBytes,seedBlockDepth);
     checks.Get(equal(reference,fallback),"cache release keeps a mesh admitted at its original exact estimate");
     if(cacheEnabled)checks.Get(fallback.audit.budgetFallbackCount==1,
                               "exact mesh budget triggers one optional cache release");
@@ -823,7 +981,7 @@ void TestSeedClassificationCache(Checks &checks)
         grid.cacheAllocationCheckpoint=CheckCacheAllocation;
         for(std::size_t allocation=1;allocation<=2;++allocation){
             failCacheAllocation=allocation;
-            const auto recovered=build(true,SIZE_MAX,WorkLimit{},2);
+            const auto recovered=build(true,SIZE_MAX,WorkLimit{},seedBlockDepth);
             checks.Get(equal(reference,recovered)&&cacheAllocationCount==allocation&&
                 recovered.audit.classificationCacheBytes==0,"optional first/second cache allocation failure falls back");
         }
@@ -908,6 +1066,203 @@ void TestSortedTopology(Checks &checks)
     catch(const std::runtime_error&){interrupted=true;}
     checks.Get(interrupted,"edge sort propagates cancellation before returning partial statistics");
 }
+
+void TestPointRangeSlots(Checks &checks)
+{
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(1, 64) == 1,
+               "point-range workers stay single-threaded below 65536 points");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(24) * 65536, 64) == 24,
+               "point-range workers reach but never exceed the 24 fixed slots");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(25) * 65536, 64) == 24,
+               "point-range workers clamp a CPU plan above the fixed slots");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(100) * 65536, 12) == 12,
+               "point-range workers still honor a lower CPU plan");
+    checks.Get(SurfaceCpu::GetPointRangeThreadCount(std::size_t(100) * 65536, 0) == 1,
+               "an empty CPU plan degrades point-range dispatch to one worker");
+}
+
+// 种子缓存分配失败：块缓冲、边界平面、两层缓存分别注入 bad_alloc/length_error，
+// 必须成功返回、放弃缓存、点/面与无缓存参考一致，且不冒充 budgetFallback。
+void TestSeedCacheAllocationFallback(Checks &checks)
+{
+    constexpr std::size_t width=74,height=7,depth=5;
+    std::vector<float> values(width*height*depth);
+    for(std::size_t z=0;z<depth;++z)for(std::size_t y=0;y<height;++y)for(std::size_t x=0;x<width;++x)
+        values[(z*height+y)*width+x]=x<36?0.F:4.F;
+    SurfaceSeedGrid grid;
+    grid.extent={-13,60,4,10,-7,-3};grid.dimensions={74,7,5};
+    grid.indexToModel=grid.modelToIndex={1,0,0,0,1,0,0,0,1};
+    grid.scalarType=VTK_FLOAT;
+    // 参考路径用 values/readScalar 提供数据、scalarValues 置空以关闭缓存；
+    // 失败路径用 scalarValues 打开缓存。断言不变，只修夹具数据源。
+    grid.values=values.data();
+    grid.readScalar=[](const void *data,std::size_t index){
+        return double(static_cast<const float*>(data)[index]);
+    };
+    struct Mesh final {
+        SurfaceSeedStatus status;
+        PagedArray<Point3> points;
+        PagedArray<SurfaceSeedTriangle> triangles;
+        SurfaceExecutionStats stats;
+        SurfaceSeedAudit audit;
+    };
+    const auto build=[&](bool typed,std::size_t cacheLimit,std::uint32_t block){
+        Mesh mesh;
+        grid.scalarValues=typed?values.data():nullptr;
+        grid.classificationCacheLimit=cacheLimit;
+        grid.audit=&mesh.audit;
+        mesh.status=SurfaceSeedBuilder::BuildMesh(grid,1.5,{},0,block,WorkLimit{},
+            []{return false;},mesh.points,mesh.triangles,mesh.stats);
+        return mesh;
+    };
+    const auto equal=[&](const Mesh&a,const Mesh&b){
+        return a.status==b.status&&a.points==b.points&&a.triangles.size()==b.triangles.size()&&
+            std::equal(a.triangles.begin(),a.triangles.end(),b.triangles.begin(),
+                       [](const auto&a,const auto&b){return a.vertices==b.vertices;});
+    };
+    constexpr std::uint32_t blockDepth=2;
+    // 参考用同一 cacheLimit 但不提供 scalarValues：块划分一致，缓存路径关闭。
+    const auto referenceBatch=build(false,SIZE_MAX,blockDepth);
+    constexpr std::size_t twoLayerLimit=1500; // planeNodes=518；批量 4 层=2072 超限，两层 518<=750
+    const auto referenceTwoLayer=build(false,twoLayerLimit,blockDepth);
+    checks.Get(referenceBatch.status==SurfaceSeedStatus::Succeeded&&
+               referenceBatch.audit.classificationCacheBytes==0&&
+               referenceTwoLayer.status==SurfaceSeedStatus::Succeeded&&
+               referenceTwoLayer.audit.classificationCacheBytes==0,
+               "cache allocation fallback references run without cache");
+    grid.cacheAllocationCheckpoint=CheckCacheAllocation;
+    const auto verify=[&](const char* tag,const Mesh&reference,std::size_t cacheLimit,
+                          std::size_t allocation,bool isLength){
+        cacheAllocationCount=0;failCacheAllocation=allocation;throwLengthAllocation=isLength;
+        const auto recovered=build(true,cacheLimit,blockDepth);
+        cacheAllocationCount=0;failCacheAllocation=0;throwLengthAllocation=false;
+        checks.Get(recovered.status==SurfaceSeedStatus::Succeeded,
+                   std::string("cache allocation failure keeps success: ")+tag);
+        checks.Get(recovered.audit.classificationCacheBytes==0,
+                   std::string("cache allocation failure abandons cache: ")+tag);
+        checks.Get(equal(reference,recovered),
+                   std::string("cache allocation failure preserves mesh: ")+tag);
+        checks.Get(recovered.audit.budgetFallbackCount==0,
+                   std::string("cache allocation failure is not a budget fallback: ")+tag);
+    };
+    verify("batch-block-bad_alloc",referenceBatch,SIZE_MAX,1,false);
+    verify("batch-block-length_error",referenceBatch,SIZE_MAX,1,true);
+    verify("batch-carry-bad_alloc",referenceBatch,SIZE_MAX,2,false);
+    verify("batch-carry-length_error",referenceBatch,SIZE_MAX,2,true);
+    verify("two-layer-first-bad_alloc",referenceTwoLayer,twoLayerLimit,1,false);
+    verify("two-layer-first-length_error",referenceTwoLayer,twoLayerLimit,1,true);
+    verify("two-layer-second-bad_alloc",referenceTwoLayer,twoLayerLimit,2,false);
+    verify("two-layer-second-length_error",referenceTwoLayer,twoLayerLimit,2,true);
+    grid.cacheAllocationCheckpoint=nullptr;
+}
+
+// 种子标签分类：串行与多线程路径必须发布相同点/面与相同审计计数；多线程路径需实际 >=2 线程。
+void TestSeedTagParallelMatches(Checks& checks)
+{
+    constexpr std::size_t width=256,height=256,depth=8;
+    std::vector<float> values(width*height*depth);
+    std::vector<unsigned char> mask(values.size(),1);
+    for(std::size_t z=0;z<depth;++z)for(std::size_t y=0;y<height;++y)for(std::size_t x=0;x<width;++x)
+        values[(z*height+y)*width+x]=x<128?0.F:4.F;
+    SurfaceSeedGrid grid;
+    grid.extent={0,255,0,255,0,7};grid.dimensions={256,256,8};
+    grid.indexToModel=grid.modelToIndex={1,0,0,0,1,0,0,0,1};
+    grid.scalarType=VTK_FLOAT;
+    grid.scalarValues=values.data();
+    grid.validity=mask.data();
+    grid.classificationCacheLimit=SIZE_MAX;
+    struct Mesh final {
+        SurfaceSeedStatus status;
+        PagedArray<Point3> points;
+        PagedArray<SurfaceSeedTriangle> triangles;
+        SurfaceExecutionStats stats;
+        SurfaceSeedAudit audit;
+    };
+    const auto build=[&]{
+        Mesh mesh;grid.audit=&mesh.audit;
+        mesh.status=SurfaceSeedBuilder::BuildMesh(grid,1.5,{},0,4,WorkLimit{},
+            []{return false;},mesh.points,mesh.triangles,mesh.stats);
+        return mesh;
+    };
+    EnvironmentSwitch parallel("MVVCVTK_SURFACE_CPU_PARALLEL");
+    parallel.Set(false);
+    const auto serial=build();
+    parallel.Set(true);
+    const auto concurrent=build();
+    bool same = serial.status==SurfaceSeedStatus::Succeeded && concurrent.status==serial.status
+        && serial.points.size()==concurrent.points.size()
+        && serial.triangles.size()==concurrent.triangles.size()
+        && serial.audit.classifiedNodeCount==concurrent.audit.classifiedNodeCount;
+    for(std::size_t i=0;same && i<serial.triangles.size();++i)
+        same = serial.triangles[i].vertices==concurrent.triangles[i].vertices;
+    for(std::size_t i=0;same && i<serial.points.size();++i)
+        same = std::memcmp(serial.points[i].data(),concurrent.points[i].data(),sizeof(Point3))==0;
+    checks.Get(same,
+        "seed tag classification serial and parallel paths publish identical meshes and audit counts");
+    checks.Get(serial.audit.maxClassificationThreadsUsed<=1,
+        "serial seed classification reports at most one thread");
+    const auto expectedMinimum=std::thread::hardware_concurrency()>=2?2U:1U;
+    checks.Get(concurrent.audit.maxClassificationThreadsUsed>=expectedMinimum,
+        "parallel seed classification uses the requested workers");
+}
+
+// 无缓存（cacheBytes==0）且块数≥8 时启用 F1 块并行扫描；串行/并行必须发布相同点/面与审计计数。
+void TestSeedScanParallelMatches(Checks& checks)
+{
+    constexpr std::size_t width=64,height=64,depth=33;
+    std::vector<float> values(width*height*depth);
+    std::vector<unsigned char> mask(values.size(),1);
+    for(std::size_t z=0;z<depth;++z)for(std::size_t y=0;y<height;++y)for(std::size_t x=0;x<width;++x)
+        values[(z*height+y)*width+x]=x<32?0.F:4.F;
+    SurfaceSeedGrid grid;
+    grid.extent={0,63,0,63,0,32};grid.dimensions={64,64,33};
+    grid.indexToModel=grid.modelToIndex={1,0,0,0,1,0,0,0,1};
+    grid.scalarType=VTK_FLOAT;
+    grid.scalarValues=values.data();
+    grid.validity=mask.data();
+    // 0 使缓存不可用（cacheBytes==0），从而进入 F1 块并行扫描路径。
+    grid.classificationCacheLimit=0;
+    struct Mesh final {
+        SurfaceSeedStatus status;
+        PagedArray<Point3> points;
+        PagedArray<SurfaceSeedTriangle> triangles;
+        SurfaceExecutionStats stats;
+        SurfaceSeedAudit audit;
+    };
+    const auto build=[&]{
+        Mesh mesh;grid.audit=&mesh.audit;
+        mesh.status=SurfaceSeedBuilder::BuildMesh(grid,1.5,{},0,2,WorkLimit{},
+            []{return false;},mesh.points,mesh.triangles,mesh.stats);
+        return mesh;
+    };
+    EnvironmentSwitch parallel("MVVCVTK_SURFACE_CPU_PARALLEL");
+    parallel.Set(false);
+    const auto serial=build();
+    parallel.Set(true);
+    const auto concurrent=build();
+    bool same = serial.status==SurfaceSeedStatus::Succeeded && concurrent.status==serial.status
+        && serial.points.size()==concurrent.points.size()
+        && serial.triangles.size()==concurrent.triangles.size();
+    // 审计口径不同：串行无缓存路径逐格读值、不分类节点；并行扫描把整块标签分类计入。
+    const auto expectedClassified=static_cast<std::uint64_t>(depth)*width*height;
+    checks.Get(serial.audit.classifiedNodeCount==0,
+        "cache-off serial block scan does not classify nodes");
+    checks.Get(concurrent.audit.classifiedNodeCount==expectedClassified,
+        "parallel cache-off block scan classifies every node");
+    for(std::size_t i=0;same && i<serial.triangles.size();++i)
+        same = serial.triangles[i].vertices==concurrent.triangles[i].vertices;
+    for(std::size_t i=0;same && i<serial.points.size();++i)
+        same = std::memcmp(serial.points[i].data(),concurrent.points[i].data(),sizeof(Point3))==0;
+    checks.Get(serial.audit.classificationCacheBytes==0 && concurrent.audit.classificationCacheBytes==0,
+        "cache-off seed block scan runs without classification cache");
+    checks.Get(same,
+        "cache-off seed block scan serial and parallel paths publish identical meshes");
+    checks.Get(serial.audit.maxClassificationThreadsUsed<=1,
+        "serial cache-off block scan reports at most one thread");
+    const auto expectedMinimum=std::thread::hardware_concurrency()>=2?2U:1U;
+    checks.Get(concurrent.audit.maxClassificationThreadsUsed>=expectedMinimum,
+        "parallel cache-off block scan uses the requested workers");
+}
 } // namespace
 
 int GetSurfaceOptimizationFailCount()
@@ -921,14 +1276,19 @@ int GetSurfaceOptimizationFailCount()
     TestTypedSeed<unsigned long long>(checks,VTK_UNSIGNED_LONG_LONG);
     TestTypedSeed<float>(checks,VTK_FLOAT); TestTypedSeed<double>(checks,VTK_DOUBLE);
     TestEdgeAxes(checks); TestSortedTopology(checks); TestParallelSampling(checks);
+    TestPointRangeSlots(checks);
     TestPointSupportRules(checks); TestManyComponents(checks); TestMaterialTriangleQuality(checks); TestComponentPool(checks);
     TestSingleRoiDistance(checks); TestDiagonalRoiSeedClip(checks); TestSparseTopology(checks);
+    TestEdgeKeyLimit(checks);
     TestGpuFinalizerOwnership(checks);
     TestBackendCostChoice(checks);
     TestBackendCalibrationCache(checks);
     TestCompleteMeasurementSerialization(checks);
     TestSeedClassificationCache(checks);
+    TestSeedCacheAllocationFallback(checks);
     TestSeedCacheTails<float>(checks,VTK_FLOAT); TestSeedCacheTails<double>(checks,VTK_DOUBLE);
     TestSeedCacheTails<unsigned short>(checks,VTK_UNSIGNED_SHORT);
+    TestSeedTagParallelMatches(checks);
+    TestSeedScanParallelMatches(checks);
     return checks.failureCount;
 }

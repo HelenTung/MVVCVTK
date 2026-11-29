@@ -1,4 +1,5 @@
 #include "Data/LabelMapReader.h"
+#include "Data/Internal/DataLifetimeAccess.h"
 #include "Data/DataPayloads.h"
 #include "Data/Internal/DataResourceUse.h"
 #include "Data/Internal/ReadBudget.h"
@@ -114,7 +115,7 @@ bool GetCheckedProduct(
 
 struct ReadPlan final {
     LabelSnapshot snapshot;
-    std::shared_ptr<const DataResourceLease> readLease;
+    std::shared_ptr<const DataInternal::DataResourceLease> readLease;
     const void* values = nullptr;
     ImageReadRegion region;
     std::size_t regionVoxels = 0;
