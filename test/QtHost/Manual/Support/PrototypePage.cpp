@@ -7000,12 +7000,18 @@ void PrototypePage::SendAction(const QString& action, bool business, const QJson
             QPointer<PrototypePage> self(this);
             const auto module = m_panel->GetName();
             m_panel->SendAction(action, params,
-                [self, module](const QString& status, const QJsonObject& result) {
+                [self, module, action](const QString& status, const QJsonObject& result) {
                     if (!self) return;
                     if (QStringList{"Failed","Rejected","InvalidInput","SourceChanged"}.contains(status))
                         self->SetStatus(ModulePanel::GetExecutionFailureText(module, status, result), true);
                     else if (status != "Observed" && status != "ParametersCopied")
                         self->SetStatus(QString(), false);
+                    // 清除孔隙结果成功后立即复位本页（页码/计数/编号/显隐/动作按钮），
+                    // 不能等用户切页才刷新。
+                    if (module == QLatin1String("Gap") && action == QLatin1String("Clear")
+                        && status == QLatin1String("Succeeded")) {
+                        try { self->Refresh(); } catch (...) {}
+                    }
                 });
         }
         for (const auto& group : m_spec.groups)
@@ -10861,6 +10867,70 @@ void PrototypePage::Refresh()
                 QTimer::singleShot(0, this, [this] { RefreshGapDefects(0); });
             }
         }
+        // 统计口径摘要来自后端实际生效的 ROI/统计，不靠页内勾选推断；ROI 筛选与
+        // 评价体素/正式孔数变化立即可见，避免“设置了 ROI 却看不出作用”。
+        QString summary = QStringLiteral("尚无统计范围");
+        if (observed["hasResult"].toBool()) {
+            const bool hasDetectionRoi = !observed["detectionRoi"].toString().isEmpty();
+            const bool hasEvaluationRoi = !observed["evaluationRoi"].toString().isEmpty();
+            // 统计口径：评价 ROI 优先；仅检测 ROI 时明确“统计的是全部已检测孔隙”，
+            // 不能写成“全检测范围 · 检测已按 ROI 筛选”这种自相矛盾的措辞。
+            const QString scope = hasEvaluationRoi ? QStringLiteral("指定 ROI")
+                : hasDetectionRoi ? QStringLiteral("检测 ROI 范围（默认统计全部已检测孔隙）")
+                : QStringLiteral("全检测范围");
+            summary = QStringLiteral("统计范围：%1 · 评价体素 %2 · 正式孔隙 %3（边界不确定 %4）")
+                .arg(scope)
+                .arg(QString::number(observed["evaluationVoxels"].toVariant().toULongLong()))
+                .arg(QString::number(observed["voidCount"].toVariant().toULongLong()))
+                .arg(QString::number(observed["boundaryUncertainCount"].toVariant().toULongLong()));
+            if (observed["porosityAvailable"].toBool())
+                summary += QStringLiteral(" · 孔隙率 %1%")
+                    .arg(QString::number(observed["porosityRatio"].toDouble() * 100., 'g', 5));
+        }
+        for (auto& widgets : m_fields)
+            if (widgets.fieldId == "gap-statistics-summary" && widgets.label)
+                widgets.label->setText(summary);
+        // 显隐勾选跟随实际叠加层状态（对象树/快捷键切换后回到本页仍一致）。
+        if (auto* visibility = FindFieldWidgets(QStringLiteral("gap-result-visible"))) {
+            if (visibility->check) {
+                const QSignalBlocker blocker(visibility->check);
+                visibility->check->setChecked(observed["isOverlayVisible"].toBool());
+                visibility->check->setEnabled(observed["hasResult"].toBool()
+                    && observed["isViewActive"].toBool());
+            }
+        }
+        // 清除/结果退役后立即复位整页状态：页码、目录计数、编号输入、选择提示与动作按钮，
+        // 不依赖用户切页或重新读取目录。
+        const bool hasGapResult = observed["hasResult"].toBool();
+        if (!hasGapResult) {
+            m_gapPageSignature.clear();
+            m_gapPageTotal = 0;
+            m_gapPageOffset = 0;
+            if (auto* defect = FindFieldWidgets(QStringLiteral("gap-defect")); defect && defect->text) {
+                const QSignalBlocker blocker(defect->text);
+                defect->text->setText(QString());
+                m_values.insert(QStringLiteral("gap-defect"), QString());
+            }
+            if (auto* selection = FindFieldWidgets(QStringLiteral("gap-selection-state")); selection && selection->label)
+                selection->label->setText(QStringLiteral("未选择孔隙"));
+            if (auto* pick = FindFieldWidgets(QStringLiteral("gap-pick")); pick && pick->check) {
+                const QSignalBlocker blocker(pick->check);
+                pick->check->setChecked(false);
+            }
+            if (auto* dir = FindFieldWidgets(QStringLiteral("gap-result-dir")); dir && dir->combo) {
+                const QSignalBlocker blocker(dir->combo);
+                dir->combo->setCurrentIndex(0);
+                m_gapResultRef.clear();
+                m_values.insert(QStringLiteral("gap-result-dir"), QString());
+            }
+        }
+        for (const char* id : {"gap-locate", "gap-select", "gap-isolate",
+                 "gap-clear-selection", "gap-clear-result"}) {
+            if (auto* widgets = FindFieldWidgets(QString::fromLatin1(id)); widgets && widgets->button)
+                widgets->button->setEnabled(hasGapResult);
+        }
+        if (auto* pick = FindFieldWidgets(QStringLiteral("gap-pick")); pick && pick->check)
+            pick->check->setEnabled(hasGapResult && observed["isViewActive"].toBool());
         UpdateGapPager();
     }
     UpdateDynamicRanges();

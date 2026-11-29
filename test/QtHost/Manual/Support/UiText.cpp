@@ -92,6 +92,8 @@ QString GetActionText(const QString& module, const QString& action)
         if(action=="ClearObjectSelection")return "清除选择与隔离";
         if(action=="ObjectPicking")return "对象拾取模式";
     }
+    if(module=="Gap"&&action=="Visibility")return "显示或隐藏孔隙结果";
+    if(module=="Gap"&&action=="Clear")return "清除孔隙结果";
     if(action=="SetVolumeVisible")return "设置当前三维体数据显隐";
     if(module=="Roi" && action=="SetPresentation")return "区域体渲染与边界显示";
     if(module=="Roi" && action=="EndDrawing")return "完成轮廓";

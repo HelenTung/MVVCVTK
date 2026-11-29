@@ -721,6 +721,24 @@ bool GapHostFeature::Impl::OnHostTickCore()
         return true;
     }
     SetBindingStale();
+    // 外部（对象树“清除结果”/卸载）已退役当前结果集：不保留悬空的业务结果与叠加层，
+    // 让页面、对象树和下一次检测都回到干净空态。Exit 本身仍保留结果，不经由此分支。
+    if (!m_isRequestPending && m_data && GetDataRevisionRefValid(m_state.resultSet)) {
+        const auto graph = m_data->GetDataGraph();
+        if (graph.view && !m_data->GetData(graph, m_state.resultSet)) {
+            const auto retiredResult = m_state.resultSet;
+            (void)ClearResultBinding();
+            if (!m_isExitPending && m_service->GetViewOn() && m_service->ExitView()) {
+                m_isExitPending = true;
+            }
+            m_resultDisplays.erase(retiredResult);
+            m_state = {};
+            m_state.analysisState = GapAnalysisState::Idle;
+            m_resultBinding = {};
+            (void)SetObjectPicking(false);
+            (void)ClearComplete();
+        }
+    }
     if(m_pickOwnerActive&&!m_state.isObjectPickingEnabled)(void)SetObjectPicking(false);
     if (m_service->GetDisplayTickNeeded()) {
         if(m_service->OnDisplayTick(nullptr))(void)SendSceneDelta(FeatureScenePriority::Overlay);
