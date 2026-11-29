@@ -1559,6 +1559,288 @@ void TestFormalHideShowWhilePreparing(){
     Require(!GetReaderHeld(*data,scope,"roi-display-reader"),"fast-toggle worker/cache readers did not retire");std::cout<<"projection-fast-toggle: held old reads="<<oldRead->load()<<" replacement="<<replacementRead->load()<<" other="<<otherRead->load()<<" owner_returned_while_held="<<observation.returnedWhileHeld<<" two current images passed\n";
 }
 
+// 多 ROI 同时勾选：3D 与三张 2D 切片必须同时稳定叠加显示，单独隐藏其一不影响其余。
+// 两个 VoxelSet 在三个轴上都有交叠，因此三个切片平面都能同时切到两者。
+void TestMultiRoiSimultaneousDisplay()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(11,11,11);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),11*11*11,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    std::array<std::shared_ptr<View>,3> slices{std::make_shared<View>("top",HostRenderViewRole::TopDownSlice),
+        std::make_shared<View>("front",HostRenderViewRole::FrontBackSlice),
+        std::make_shared<View>("side",HostRenderViewRole::LeftRightSlice)};
+    views->views={{"main",main},{"top",slices[0]},{"front",slices[1]},{"side",slices[2]}};
+    for(const auto& item:views->views)item.second->source=source;
+    RoiEditingHostFeature editor({{"main"},{{"main","top","front","side"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"multi-roi attach failed");
+    std::array<DataRevisionRef,2> refs;
+    std::vector<RoiVoxel> first;
+    for(int z=2;z<=6;++z)for(int y=3;y<=4;++y)for(int x=3;x<=5;++x)first.push_back({{x,y,z},1});
+    std::vector<RoiVoxel> second;
+    for(int x=2;x<=6;++x)for(int y=3;y<=4;++y)second.push_back({{x,y,4},1});
+    const std::array<std::vector<RoiVoxel>,2> fixtures{first,second};
+    for(int i=0;i<2;++i){
+        RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(fixtures[std::size_t(i)]);
+        RoiRequest request;request.metadata.name=i?"multi-roi-b":"multi-roi-a";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};
+        const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"multi-roi fixture failed");refs[std::size_t(i)]=saved.roi->revision;
+    }
+    const auto shells=[&](const std::shared_ptr<View>& view){
+        int count=0;auto* props=view->renderer->GetViewProps();props->InitTraversal();
+        while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);
+            if(!actor || !actor->GetVisibility() || !actor->GetMapper() || !IsRoiShellActor(actor))continue;
+            auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+            if(mesh && mesh->GetNumberOfPolys()>0)++count;}
+        return count;};
+    const auto sliceLines=[&](const std::shared_ptr<View>& view){
+        int count=0;auto* actors=view->renderer->GetActors();actors->InitTraversal();
+        while(auto* actor=actors->GetNextActor()){
+            if(!actor->GetVisibility() || !actor->GetMapper() || !IsRoiBoundaryActor(actor))continue;
+            auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+            if(mesh && mesh->GetNumberOfLines()>0)++count;}
+        return count;};
+    const auto sliceCounts=[&]{return std::array<int,3>{sliceLines(slices[0]),sliceLines(slices[1]),sliceLines(slices[2])};};
+    // 真实视图在叠加层挂载时推送当前游标平面；两个 ROI 在三个轴上都覆盖 (4,3.5,4)。
+    for(const auto& view:slices)view->cursor={4.,3.5,4.};
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=refs[0];show.isVisible=true;
+    Require(editor.SendRequest(show).error==RoiError::None,"multi-roi first show failed");
+    // 模拟真实视图已推送的游标平面：两个 ROI 在三个轴上都覆盖 (4,3.5,4)。
+    FeatureOverlayState cursor;cursor.modelToWorld=roiIdentityMatrix;cursor.cursor={4.,3.5,4.};
+    for(const auto& view:slices)for(const auto& overlay:view->overlays)overlay->SetOverlayState(cursor);
+    show.roi=refs[1];
+    Require(editor.SendRequest(show).error==RoiError::None,"multi-roi second show failed");
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Displayed
+        && editor.GetState().visibleRois.size()==2 && shells(main)==2
+        && sliceCounts()==std::array<int,3>{2,2,2};});
+    Require(editor.GetState().visibleRois.size()==2 && shells(main)==2,"both checked ROIs are not displayed together in 3D");
+    Require(sliceCounts()==std::array<int,3>{2,2,2},"both checked ROIs are not overlaid in all three slice views");
+    // 单独隐藏第一个：其余 ROI 的 3D 与三张切片保持显示。
+    RoiEditingRequest hide;hide.action=RoiEditingAction::SetVisible;hide.roi=refs[0];hide.isVisible=false;
+    Require(editor.SendRequest(hide).error==RoiError::None,"multi-roi single hide failed");
+    PumpEditor(editor,[&]{return editor.GetState().visibleRois.size()==1 && shells(main)==1
+        && sliceCounts()==std::array<int,3>{1,1,1};});
+    Require(editor.GetState().visibleRois.size()==1 && editor.GetState().visibleRois.front()==refs[1],
+        "hiding one ROI removed or reordered the remaining visible ROI");
+    Require(shells(main)==1 && sliceCounts()==std::array<int,3>{1,1,1},"single hide also removed the other ROI's display");
+    // 再次勾选：两者重新同时显示。
+    show.roi=refs[0];show.isVisible=true;
+    Require(editor.SendRequest(show).error==RoiError::None,"multi-roi re-show failed");
+    PumpEditor(editor,[&]{return editor.GetState().visibleRois.size()==2 && shells(main)==2
+        && sliceCounts()==std::array<int,3>{2,2,2};});
+    Require(DetachEditor(editor),"multi-roi detach failed");
+    std::cout<<"multi-roi-display: remote=2/2 shells=2->1->2 slices=2/2/2 passed\n";
+}
+
+// 覆盖 displaySampleBudget 的块面降采样快路（step>1）：160^3 体数据上的
+// SourceDomain∩Sphere 表达式 ROI（≈2.9M 显示样本）必须真实走到块面 LOD，
+// 3D 外壳非空且不退化，切片轮廓同步生效，精确成员判定保持不变。
+void TestLargeRoiDisplayLod()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(160,160,160);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),160*160*160,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    auto top=std::make_shared<View>("top",HostRenderViewRole::TopDownSlice);
+    main->source=source;top->source=source;top->cursor={80.,80.,80.};
+    views->views={{"main",main},{"top",top}};
+    RoiEditingHostFeature editor({{"main"},{{"main","top"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"large-roi attach failed");
+    RoiDefinition definition;definition.source=source;
+    RoiNode domain;domain.kind=RoiNodeKind::SourceDomain;definition.nodes.push_back(domain);
+    RoiNode sphere;sphere.kind=RoiNodeKind::Primitive;sphere.primitive.shape=RoiShape::Sphere;
+    sphere.primitive.origin={80,80,80};sphere.primitive.radius=70;definition.nodes.push_back(sphere);
+    RoiNode both;both.kind=RoiNodeKind::Intersection;both.left=0;both.right=1;definition.nodes.push_back(both);
+    RoiRequest request;request.metadata.name="large-lod-roi";request.definition=definition;
+    const auto saved=data->SetRoi(request);
+    Require(saved.roi && saved.error==RoiError::None,"large-roi fixture failed");
+    const auto started=std::chrono::steady_clock::now();
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=saved.roi->revision;show.isVisible=true;
+    Require(editor.SendRequest(show).error==RoiError::None,"large-roi show failed");
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Displayed
+        && editor.GetState().visibleRois.size()==1;});
+    const auto elapsedMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    Require(editor.GetState().displayFailures.empty(),"large-roi reported a display failure");
+    vtkPolyData* surface=nullptr;
+    auto* props=main->renderer->GetViewProps();props->InitTraversal();
+    while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);
+        if(!actor || !actor->GetVisibility() || !actor->GetMapper() || !IsRoiShellActor(actor))continue;
+        auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+        if(mesh && mesh->GetNumberOfPolys()>0){surface=mesh;break;}}
+    const auto lodState=editor.GetState();
+    Require(surface!=nullptr,"large ROI LOD produced no visible 3D shell surface");
+    Require(lodState.displayError==RoiError::None && lodState.displayFailures.empty(),
+        "large ROI LOD reported a display error");
+    vtkIdType cellCount=0;double maxEdge=0;auto* polys=surface->GetPolys();
+    vtkIdType count=0;const vtkIdType* ids=nullptr;polys->InitTraversal();
+    while(polys->GetNextCell(count,ids)){
+        ++cellCount;
+        for(vtkIdType i=0;i<count;++i){double a[3],b[3];surface->GetPoint(ids[i],a);surface->GetPoint(ids[(i+1)%count],b);
+            const double dx=a[0]-b[0],dy=a[1]-b[1],dz=a[2]-b[2];maxEdge=std::max(maxEdge,std::sqrt(dx*dx+dy*dy+dz*dz));}
+    }
+    Require(cellCount>0,"large ROI LOD surface has no polygons");
+    // 步长 > 1 的直接证据：块面沿步长轴的边长大于单个体素（1.0）。
+    Require(maxEdge>1.5 && maxEdge<4.0,"large ROI display was not sampled at block stride");
+    double bounds[6];surface->GetBounds(bounds);
+    // 球心 80、半径 70 的索引包围盒为 [10,150]（含端点），体素面在 9.5..150.5。
+    const std::array<double,6> expected{9.5,150.5,9.5,150.5,9.5,150.5};
+    for(int a=0;a<6;++a)Require(std::abs(bounds[a]-expected[std::size_t(a)])<=2.5,"large ROI LOD bounds left its definition bounds");
+    int sliceLines=0;auto* actors=top->renderer->GetActors();actors->InitTraversal();
+    while(auto* actor=actors->GetNextActor()){
+        if(!actor->GetVisibility() || !actor->GetMapper() || !IsRoiBoundaryActor(actor))continue;
+        auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+        if(mesh && mesh->GetNumberOfLines()>0)++sliceLines;}
+    Require(sliceLines==1,"large ROI slice contour did not display alongside the LOD shell");
+    // 显示降采样不得改变分析用成员查询：中心点在内、球外点在外。
+    const auto read=data->GetRoi(data->GetDataGraph(),saved.roi->revision,source);
+    Require(read.error==RoiError::None && read.roi,"large-roi exact read failed");
+    Require(read.roi->GetContains({80,80,80}) && !read.roi->GetContains({80,80,5}),
+        "large ROI display LOD changed the exact membership query");
+    std::cout<<"large-roi-display-lod: polys="<<cellCount<<" maxEdge="<<maxEdge<<" bounds=["<<bounds[0]<<","<<bounds[1]<<"] elapsedMs="<<elapsedMs<<" passed\n";
+    Require(DetachEditor(editor),"large-roi detach failed");
+}
+
+// 空复杂正式 ROI（体数据外 Box ∩ SourceDomain）没有三维可构建，displayStatus
+// 必须收敛到 Empty，而不是因“缺 has3D”卡在 Updating。
+void TestEmptyComplexRoiDisplayStatus()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),9*9*9,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;
+    auto top=std::make_shared<View>("top",HostRenderViewRole::TopDownSlice);top->source=source;top->cursor={4.,4.,4.};
+    views->views={{"main",main},{"top",top}};
+    RoiEditingHostFeature editor({{"main"},{{"main","top"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"empty-complex attach failed");
+    RoiDefinition definition;definition.source=source;
+    RoiNode domain;domain.kind=RoiNodeKind::SourceDomain;definition.nodes.push_back(domain);
+    RoiNode box;box.kind=RoiNodeKind::Primitive;box.primitive.shape=RoiShape::Box;
+    box.primitive.localToSource={1,0,0,100.,0,1,0,100.,0,0,1,100.,0,0,0,1};
+    definition.nodes.push_back(box);
+    RoiNode both;both.kind=RoiNodeKind::Intersection;both.left=0;both.right=1;definition.nodes.push_back(both);
+    RoiRequest request;request.metadata.name="empty-complex";request.definition=definition;
+    const auto saved=data->SetRoi(request);
+    Require(saved.roi && saved.error==RoiError::None,"empty-complex fixture failed");
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=saved.roi->revision;show.isVisible=true;
+    Require(editor.SendRequest(show).error==RoiError::None,"empty-complex show failed");
+    // 守卫缺失时这里会停在 Updating，PumpEditor 超时即失败。
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Empty;});
+    const auto state=editor.GetState();
+    Require(state.displayStatus==RoiDisplayStatus::Empty && state.visibleRois.size()==1
+        && state.displayFailures.empty(),"empty complex ROI did not settle to Empty");
+    RoiEditingRequest hide;hide.action=RoiEditingAction::SetVisible;hide.roi=saved.roi->revision;hide.isVisible=false;
+    Require(editor.SendRequest(hide).error==RoiError::None,"empty-complex hide failed");
+    show.isVisible=true;Require(editor.SendRequest(show).error==RoiError::None,"empty-complex re-show failed");
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Empty;});
+    Require(editor.GetState().displayStatus==RoiDisplayStatus::Empty,"empty complex ROI re-show did not settle to Empty");
+    Require(DetachEditor(editor),"empty-complex detach failed");
+    std::cout<<"empty-complex-roi: status=Empty show/hide/re-show passed\n";
+}
+
+// 只含切片的完成产品（has3D=false）在新增需要三维的视图绑定时必须重新排队构建：
+// 移除 GetState 的“缺壳体仍 Updating”守卫会提前报 Displayed；移除 needsDisplay 的
+// 重排条件则永远不会安装 3D 壳体。
+void TestSliceOnlyProductRequires3DUpgrade()
+{
+    class Port final:public TestDataPort {
+    public:
+        std::shared_ptr<TaskInterleaving::Gate> gate;std::thread::id owner=std::this_thread::get_id();
+        RoiReadResult GetRoi(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source)const override{
+            auto result=TestDataPort::GetRoi(graph,ref,source);
+            if(result.roi)result.roi=std::make_shared<const GatedQueryRead>(result.roi,gate,owner);
+            return result;}
+    };
+    auto gate=std::make_shared<TaskInterleaving::Gate>(); // 初始不拦截：首轮切片正常完成
+    auto data=std::make_shared<Port>();data->gate=gate;
+    vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),9*9*9,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto top=std::make_shared<View>("top",HostRenderViewRole::TopDownSlice);top->source=source;top->cursor={2.,2.,3.};
+    views->views={{"top",top}};
+    RoiEditingHostFeature editor({{"main"},{{"main","top"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"slice-only-upgrade attach failed");
+    RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;
+    voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,3},1},{{3,2,3},1},{{2,3,3},1},{{3,3,3},1}});
+    RoiRequest request;request.metadata.name="slice-only";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};
+    const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"slice-only fixture failed");
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=saved.roi->revision;show.isVisible=true;
+    Require(editor.SendRequest(show).error==RoiError::None,"slice-only show failed");
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Displayed;});
+    // 新增 3D 视图：下一 tick 的 SetCommittedCurrent 会补绑定并重排三维构建。
+    gate->Arm();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;
+    views->views.emplace("main",main);
+    (void)editor.OnHostTick();
+    Require(editor.GetState().displayStatus==RoiDisplayStatus::Updating,
+        "slice-only product without 3D incorrectly reported as displayed");
+    gate->Release();
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Displayed;});
+    int shells=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();
+    while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);
+        if(!actor || !actor->GetVisibility() || !actor->GetMapper() || !IsRoiShellActor(actor))continue;
+        auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+        if(mesh && mesh->GetNumberOfPolys()>0)++shells;}
+    Require(shells>=1,"3D upgrade did not install the shell after the slice-only product");
+    Require(DetachEditor(editor),"slice-only-upgrade detach failed");
+    std::cout<<"slice-only-3d-upgrade: Updating while held, shell installed after release passed\n";
+}
+
+// 清草稿/开运算会 CancelDisplay 临时打断正式 ROI 的显示任务；被打断的任务必须
+// 按当前读取重新入队，不能在 ROI 仍勾选时永久丢失三维结果。
+void TestFormalDisplaySurvivesDraftPreemption()
+{
+    class Port final:public TestDataPort {
+    public:
+        std::shared_ptr<TaskInterleaving::Gate> gate;std::thread::id owner=std::this_thread::get_id();
+        RoiReadResult GetRoi(const DataGraphSnapshot& graph,const DataRevisionRef& ref,const DataRevisionRef& source)const override{
+            auto result=TestDataPort::GetRoi(graph,ref,source);
+            if(result.roi)result.roi=std::make_shared<const GatedQueryRead>(result.roi,gate,owner);
+            return result;}
+    };
+    auto gate=std::make_shared<TaskInterleaving::Gate>();gate->Arm();
+    auto data=std::make_shared<Port>();data->gate=gate;
+    vtkNew<vtkImageData> image;image->SetDimensions(9,9,9);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),9*9*9,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);main->source=source;
+    views->views={{"main",main}};
+    RoiEditingHostFeature editor({{"main"},{{"main"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"preemption attach failed");
+    RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;
+    voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,2},1},{{3,2,2},1},{{2,3,2},1},{{3,3,2},1}});
+    RoiRequest request;request.metadata.name="preempted";request.definition={source,{{RoiNodeKind::Primitive,voxel}}};
+    const auto saved=data->SetRoi(request);Require(saved.roi && saved.error==RoiError::None,"preemption fixture failed");
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=saved.roi->revision;show.isVisible=true;
+    Require(editor.SendRequest(show).error==RoiError::None && gate->WaitEntered(),"preempted display did not enter its query gate");
+    // 活跃草稿 + 取消：ClearDraft 的 CancelDisplay 会临时打断上面正在准备的显示。
+    RoiRequest draft;draft.definition.source=source;RoiNode node;node.primitive.shape=RoiShape::Sphere;
+    node.primitive.origin={4,4,4};node.primitive.radius=2;draft.definition.nodes={node};
+    Require(editor.SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"preemption draft begin failed");
+    Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"preemption cancel failed");
+    gate->Release();
+    PumpEditor(editor,[&]{return editor.GetState().displayStatus==RoiDisplayStatus::Displayed
+        && editor.GetState().visibleRois.size()==1;});
+    int shells=0;auto* props=main->renderer->GetViewProps();props->InitTraversal();
+    while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);
+        if(!actor || !actor->GetVisibility() || !actor->GetMapper() || !IsRoiShellActor(actor))continue;
+        auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+        if(mesh && mesh->GetNumberOfPolys()>0)++shells;}
+    Require(shells>=1,"preempted formal ROI display was cancelled and never re-queued");
+    Require(DetachEditor(editor),"preemption detach failed");
+    std::cout<<"multi-roi-preemption: cancelled formal display re-queued shells="<<shells<<" passed\n";
+}
+
 void TestSimpleSliceSourceIntersection()
 {
     using Point=RealSliceCoverage::Point;using Line=RealSliceCoverage::Line;
@@ -4534,6 +4816,7 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="projection-views"){TestSparseProjectionViews();return 0;}
         if(argc==2&&std::string(argv[1])=="selected-layer"){TestSelectedSurfaceLayerSections();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-fast-toggle"){TestFormalHideShowWhilePreparing();return 0;}
+        if(argc==2&&std::string(argv[1])=="multi-roi-display"){TestMultiRoiSimultaneousDisplay();TestLargeRoiDisplayLod();TestEmptyComplexRoiDisplayStatus();TestSliceOnlyProductRequires3DUpgrade();TestFormalDisplaySurvivesDraftPreemption();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-regression"){TestSparseProjectionViewport();TestFormalProjectionRetirement();return 0;}
         if(argc==2&&std::string(argv[1])=="sparse-geometry"){TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();return 0;}
         if(argc==3&&std::string(argv[1])=="real-ct"){TestHostEditing(argv[2]);return 0;}
@@ -4553,7 +4836,7 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestTrueRoiShellInnerCavity();TestShellContourOccludedBrush();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestTrueRoiShellInnerCavity();TestShellContourOccludedBrush();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestMultiRoiSimultaneousDisplay();TestLargeRoiDisplayLod();TestEmptyComplexRoiDisplayStatus();TestSliceOnlyProductRequires3DUpgrade();TestFormalDisplaySurvivesDraftPreemption();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

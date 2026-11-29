@@ -2091,6 +2091,11 @@ void TestWindow::BuildSceneDock()
                     }
                     RefreshObjects();
                 }
+                // ROI 显隐失败同样刷新一次：对象树按后端真实 visibleRois 拉回复选框，
+                // 不留下“树上是勾选、视图里没有”的虚假状态。
+                else if (module == "Roi" && action == "Visibility" && !m_isClosing) {
+                    RefreshObjects();
+                }
                 if (module == "Data" && action == "UseData" && !m_isClosing
                     && (status == "Succeeded" || status == "SucceededWithDisplayFailure")) {
                     if (auto* crop = GetModuleForRuntime(targetRuntime, "Crop")) crop->Observe(false);
@@ -19320,6 +19325,184 @@ bool SendDiscreteWheel(VtkAppHostSession& session, const char* viewId)
     endpoint->interactor->SetEventInformation(pixels[0] / 2, pixels[1] / 2);
     return endpoint->interactor->InvokeEvent(vtkCommand::MouseWheelForwardEvent) != 0;
 }
+}
+
+void TestWindow::RunMultiRoiShowProbe(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    int failures = 0;
+    const auto note = [](const QString& text) { std::cout << text.toStdString() << '\n'; std::cout.flush(); };
+    const auto check = [&](bool ok, const QString& label) {
+        if (!ok) ++failures;
+        note(QString("MULTIROI CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitUntil = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(100);
+        }
+        return predicate();
+    };
+    auto* crop = GetModule("Crop");
+    auto* roiModule = GetModule("Roi");
+    auto session = GetSession();
+    auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+    auto* objects = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!session || !input || !crop || !roiModule || !editor || !objects) {
+        note("MULTIROI missing session/module/feature");
+        m_automationExitCode = 2;
+        return;
+    }
+    const auto runAction = [&](ModulePanel* module, const QString& action, const QJsonObject& params,
+        QJsonObject* receipt = nullptr) {
+        auto terminal = std::make_shared<QString>();
+        module->SendAction(action, params, [terminal, receipt](const QString& status, const QJsonObject& result) {
+            *terminal = status;
+            if (receipt) *receipt = result;
+        });
+        waitUntil([&] { return !terminal->isEmpty(); }, 120000);
+        return *terminal;
+    };
+    // 输入模型坐标下的体积中心/范围：覆盖瓶体大部分，确保命中大范围显示路径。
+    std::array<double, 3> center{};
+    std::array<double, 3> span{};
+    for (int a = 0; a < 3; ++a) {
+        const double mid = (double(input->extent[a * 2]) + double(input->extent[a * 2 + 1])) * 0.5;
+        for (int r = 0; r < 3; ++r) center[r] += input->direction[r * 3 + a] * input->spacing[a] * mid;
+        center[a] += input->origin[a];
+        span[a] = input->spacing[a] * double(input->extent[a * 2 + 1] - input->extent[a * 2] + 1);
+    }
+    const auto knownRois = [&] {
+        QSet<QString> refs;
+        for (const auto& descriptor : session->GetRoiDescriptors(true)) refs.insert(GetRefText(descriptor.revision));
+        return refs;
+    };
+    const auto saveCropRoi = [&](const QString& shape) -> QString {
+        const auto before = knownRois();
+        const auto started = runAction(crop, "Start", {{"shape", shape}, {"removalMode", "KeepInside"}});
+        check(started == "Succeeded" || started == "ParametersCopied", "crop-start-" + shape);
+        check(waitUntil([&] {
+            crop->Observe(false);
+            return crop->GetObservedState()["documentId"].toString() != "0";
+        }, 30000), "crop-document-active-" + shape);
+        // 模块动作参数不自动合并默认表单；从当前默认值出发补齐 16 元矩阵等必填项。
+        QJsonObject append = crop->GetActionParameters("AppendExact");
+        append["parentNodeId"] = "Input";
+        append["shape"] = shape;
+        append["removalMode"] = "KeepInside";
+        if (shape == "Sphere") {
+            append["center"] = QJsonArray{center[0], center[1], center[2]};
+            append["radius"] = 0.40 * std::max({span[0], span[1], span[2]});
+        } else {
+            std::array<double, 16> matrix{};
+            for (int r = 0; r < 3; ++r) {
+                for (int a = 0; a < 3; ++a) matrix[r * 4 + a] = input->direction[r * 3 + a] * 0.45 * span[a];
+                matrix[r * 4 + 3] = center[r];
+            }
+            matrix[15] = 1;
+            QJsonArray matrixValues;
+            for (double value : matrix) matrixValues.append(value);
+            append["matrix"] = matrixValues;
+        }
+        QJsonObject appendReceipt;
+        const auto appendStatus = runAction(crop, "AppendExact", append, &appendReceipt);
+        note(QString("MULTIROI APPEND shape=%1 status=%2 receipt=%3").arg(shape, appendStatus,
+            QString::fromUtf8(QJsonDocument(appendReceipt).toJson(QJsonDocument::Compact))));
+        check(appendStatus == "Succeeded", "crop-append-" + shape);
+        QJsonObject saveReceipt;
+        const auto saved = runAction(crop, "SaveRoi", {{"name", "crop-roi"}}, &saveReceipt);
+        note(QString("MULTIROI SAVE shape=%1 status=%2 receipt=%3").arg(shape, saved,
+            QString::fromUtf8(QJsonDocument(saveReceipt).toJson(QJsonDocument::Compact))));
+        check(saved == "Succeeded", "crop-save-roi-" + shape);
+        check(runAction(crop, "CloseDocument", {}) == "Succeeded", "crop-close-" + shape);
+        for (const auto& descriptor : session->GetRoiDescriptors(true)) {
+            const auto ref = GetRefText(descriptor.revision);
+            if (!before.contains(ref)) return ref;
+        }
+        return {};
+    };
+    const auto sphereRef = saveCropRoi("Sphere");
+    const auto boxRef = saveCropRoi("Box");
+    check(!sphereRef.isEmpty() && !boxRef.isEmpty() && sphereRef != boxRef, "two-crop-rois-published");
+    if (sphereRef.isEmpty() || boxRef.isEmpty() || sphereRef == boxRef) {
+        note(QString("MULTIROI FAIL refs=%1|%2").arg(sphereRef, boxRef));
+        m_automationExitCode = 1;
+        return;
+    }
+    // 显式不同颜色：截图中可直接区分两个 ROI 的 3D 壳体与 2D 轮廓。
+    const auto setColour = [&](const QString& ref, double red, double green, double blue) {
+        const auto status = runAction(roiModule, "SetPresentation",
+            {{"roi", ref}, {"volumeEnabled", false}, {"colourByObject", false}, {"colourExplicit", true},
+             {"roiColour", QJsonArray{red, green, blue}}, {"roiOpacity", 1.0}, {"boundaryDisplay", "Default"}});
+        check(status == "Succeeded", "set-colour-" + ref.left(8));
+    };
+    setColour(sphereRef, 0.95, 0.25, 0.20);
+    setColour(boxRef, 0.20, 0.85, 0.30);
+    // 基线：两个 ROI 先全部隐藏，随后仅由真实复选框动作同时勾选。
+    roiModule->SendAction("Visibility", {{"isVisible", false}, {"roi", sphereRef}});
+    roiModule->SendAction("Visibility", {{"isVisible", false}, {"roi", boxRef}});
+    waitUntil([&] { return editor->GetState().visibleRois.empty(); }, 60000);
+    RefreshObjects();
+    const auto rowOf = [&](const QString& ref) -> QTreeWidgetItem* {
+        const auto id = "roi:" + ref;
+        for (QTreeWidgetItemIterator it(objects); *it; ++it)
+            if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString() == id) return *it;
+        return nullptr;
+    };
+    auto* sphereRow = rowOf(sphereRef);
+    auto* boxRow = rowOf(boxRef);
+    check(sphereRow != nullptr && boxRow != nullptr && sphereRow != boxRow, "both-crop-rois-in-object-tree");
+    if (!sphereRow || !boxRow) {
+        note("MULTIROI FAIL object tree rows missing");
+        m_automationExitCode = 1;
+        return;
+    }
+    // 同时勾选两个 ROI（真实 ObjectBrowser itemChanged → Roi.Visibility → Host）。
+    QElapsedTimer clock;
+    clock.start();
+    sphereRow->setCheckState(0, Qt::Checked);
+    boxRow->setCheckState(0, Qt::Checked);
+    const bool bothVisible = waitUntil([&] {
+        const auto state = editor->GetState();
+        return state.visibleRois.size() == 2 && state.displayStatus != RoiDisplayStatus::Updating;
+    }, 900000);
+    const qint64 bothMs = clock.elapsed();
+    const auto bothState = editor->GetState();
+    note(QString("MULTIROI TIMING both_visible_ms=%1 status=%2 failures=%3")
+        .arg(bothMs).arg(int(bothState.displayStatus)).arg(bothState.displayFailures.size()));
+    check(bothVisible && bothState.displayFailures.empty(), "both-rois-displayed");
+    pump(1500);
+    const auto bothPath = root.filePath(QStringLiteral("bottle-multi-roi-both-visible.png"));
+    check(grab().save(bothPath), "both-visible-screenshot");
+    note(QString("MULTIROI SHOT path=%1").arg(bothPath));
+    // 单独隐藏球体 ROI：盒体 ROI 必须继续显示。
+    sphereRow = rowOf(sphereRef);
+    if (sphereRow) sphereRow->setCheckState(0, Qt::Unchecked);
+    const bool oneRemains = waitUntil([&] {
+        const auto state = editor->GetState();
+        return state.visibleRois.size() == 1 && state.displayStatus != RoiDisplayStatus::Updating;
+    }, 300000);
+    const auto oneState = editor->GetState();
+    const bool kept = oneState.visibleRois.size() == 1 && oneState.visibleRois.front() == GetRef(boxRef);
+    note(QString("MULTIROI TIMING hide_one_ms=%1 remain=%2 kept_box=%3")
+        .arg(clock.elapsed()).arg(oneState.visibleRois.size()).arg(kept ? 1 : 0));
+    check(oneRemains && kept, "single-hide-keeps-other");
+    pump(1500);
+    const auto hidePath = root.filePath(QStringLiteral("bottle-multi-roi-hide-one.png"));
+    check(grab().save(hidePath), "hide-one-screenshot");
+    note(QString("MULTIROI SHOT path=%1").arg(hidePath));
+    note(QString("MULTIROI EXIT failures=%1 sphere=%2 box=%3").arg(failures).arg(sphereRef, boxRef));
+    m_automationExitCode = failures ? 1 : 0;
 }
 
 void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSwitchPublication)

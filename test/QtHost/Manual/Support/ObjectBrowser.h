@@ -137,6 +137,9 @@ private:
     // 每源模式输入；为空时保持既有单根行为，兼容既有探针/测试调用。
     QJsonArray m_lastSources;
     QSet<QString> m_knownSourceIds;
+    // 勾选后的动作可能失败并保持目录不变；下一次刷新必须重走一次差量协调，
+    // 把复选框拉回后端真实显隐，而不是按“目录未变化”提前返回留下虚假勾选。
+    QSet<QString> m_pendingVisibility;
     int m_unattributedCount = 0;
     ObjectSelectionContext m_selectionContext;
 };

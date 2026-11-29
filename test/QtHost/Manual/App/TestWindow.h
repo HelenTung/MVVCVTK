@@ -138,6 +138,9 @@ public:
     void RunChainCombo(const QString& outputDir, const QString& chainId);
     // 测试钩子：裁切勾选进入/取消/切换/重复/切页与圆柱 KeepInside/RemoveInside 取证。
     void RunCropCheckMatrix(const QString& outputDir, bool checkSourceSwitchPublication = false);
+    // Stage-14 路 D：真实大体积数据上建立两个大尺寸裁切 ROI，走对象树复选框
+    // 同时显示 → 截图 → 单独隐藏其一 → 截图，并记录 3D 完成耗时。
+    void RunMultiRoiShowProbe(const QString& outputDir);
     bool RunAlignmentUiProbe(const QString& outputDir, const QString& referencePath);
     // 真实数据表面结果删除：测定→删除→等待 Released，输出目录/内存/修订状态与截图。
     void RunSurfaceDeleteProbe(const QString& outputDir);
