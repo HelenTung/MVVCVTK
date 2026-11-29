@@ -2888,6 +2888,9 @@ public:
     void QueueDisplay(const RoiReadSnapshot& read,std::optional<DataRevisionRef> ref={},RegionMesh reuse={},bool slicePass=false)
     {
         if(!read)return;
+        // 本次请求是否真的要求三维：运行中/队列中的无 3D 全量任务不能吞掉它。
+        const auto& bindings=ref?m_shown.at(*ref).bindings:m_bindings;
+        const bool needs3DRequested=!slicePass && std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(read);});
         const auto matches=[&](const DisplayWork& work){
             if(work.ref!=ref || work.read!=read || (!ref && work.previewRevision!=m_state.previewRevision))return false;
             const auto& bindings=ref?m_shown.at(*ref).bindings:m_bindings;std::size_t count=0;
@@ -2899,8 +2902,8 @@ public:
         // 同一 ROI 需要的三维工作，因此该快路径只对非“三维请求”开放。
         if(m_displayRunning && !m_displayCancel->load() && m_displayRunning->ref==ref && m_displayRunning->read==read
             && (ref || m_displayRunning->previewRevision==m_state.previewRevision)
-            && (slicePass || !m_displayRunning->isSlicePass)){
-            const auto& bindings=ref?m_shown.at(*ref).bindings:m_bindings;
+            && (slicePass || !m_displayRunning->isSlicePass)
+            && (!needs3DRequested || m_displayRunning->needs3D)){
             // 平面更新由同一个 worker 在块边界优先处理，不取消正在构建的三维结果。
             std::lock_guard<std::mutex> lock(m_displayChannel->mutex);
             for(const auto& binding:bindings)if(binding.overlay->GetIsSlice()){
@@ -2914,20 +2917,23 @@ public:
         else {
             // 每类工作各自去重：已有三维工作不再追加三维；切片刷新也只在没有
             // 待处理切片刷新时入队，但允许它排在三维工作之前先行上屏。
+            // 需 3D 的请求只与“同样需要 3D”的现有全量工作去重；无 3D 的
+            // 运行中/排队全量任务（例如只含切片的首轮）不得吞掉 3D 升级请求。
             const auto same=[&](const DisplayWork& w,bool want){return w.ref==ref && w.isSlicePass==want;};
+            const auto sameFull=[&](const DisplayWork& w){return same(w,false) && (w.needs3D || !needs3DRequested);};
             if(slicePass ? std::any_of(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& w){return same(w,true);})
-                : ((m_displayRunning && m_displayRunning->ref==ref && !m_displayRunning->isSlicePass && !m_displayCancel->load())
-                    || std::any_of(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& w){return same(w,false);})))return;
+                : ((m_displayRunning && m_displayRunning->ref==ref && !m_displayRunning->isSlicePass
+                        && !m_displayCancel->load() && (m_displayRunning->needs3D || !needs3DRequested))
+                    || std::any_of(m_displayQueue.begin(),m_displayQueue.end(),sameFull)))return;
         }
         const auto graph=m_data->GetDataGraph();auto refs=read->GetDependencies();refs.push_back(read->GetSource());
         auto readers=FeatureInternal::StartInputReads(graph,refs,"roi-display-reader");if(!readers){if(ref)m_shown.at(*ref).displayError=RoiError::Unavailable;else{m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}return;}
         DisplayWork work{read,m_data->GetData(graph,read->GetSource()),std::make_shared<const FeatureInternal::InputReads>(std::move(*readers)),ref,m_state.previewRevision,std::move(reuse),{}};
         work.isSlicePass=slicePass;
-        const auto& bindings=ref?m_shown.at(*ref).bindings:m_bindings;
         work.isKnownEmpty=std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetReadEmpty(read);});
         for(const auto& binding:bindings)if(binding.overlay->GetIsSlice())work.planes.emplace(binding.viewId,binding.overlay->GetSlicePlane());
         // 只刷新切片的工作不再重复三维构建；完整三维由紧随其后的全量工作负责。
-        work.needs3D=!slicePass && std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(read);});
+        work.needs3D=needs3DRequested;
         m_displayQueue.push_back(std::move(work));if(!ref)m_state.displayStatus=RoiDisplayStatus::Updating;StartDisplay();
     }
     void StartDisplay()
@@ -3079,10 +3085,13 @@ public:
             if(work.ref && !m_isDetaching && m_state.isAttached
                 && (result.error==RoiError::None || result.error==RoiError::Cancelled)){
                 const auto found=m_shown.find(*work.ref);
+                // 用当前绑定实时判定 3D 需求：运行中的工作可能早于新增 3D 视图。
+                const bool needs3DNow=found!=m_shown.end() && std::any_of(found->second.bindings.begin(),found->second.bindings.end(),
+                    [&](const auto& binding){return binding.overlay->GetNeedsRegion3D(found->second.read);});
                 if(found!=m_shown.end() && found->second.isVisible && found->second.read
                     && found->second.displayError==RoiError::None
                     && (!found->second.mesh || !found->second.mesh->isComplete
-                        || (work.needs3D && !found->second.mesh->isEmpty && !found->second.mesh->has3D))
+                        || (needs3DNow && !found->second.mesh->isEmpty && !found->second.mesh->has3D))
                     && GetSourceVisible(found->second.read->GetSource()))
                     QueueDisplay(found->second.read,*work.ref);
             }
