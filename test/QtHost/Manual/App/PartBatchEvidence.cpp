@@ -111,8 +111,25 @@ void TestWindow::RunPartBatches(const QString& outputDir)
         }
         note(QString("START parts=%1").arg(count));
     }
+    // Stage-14：逐件复选框必须齐全，对象树不得再出现历史分割结果容器。
+    const auto notePartTree = [&](const QString& tag) {
+        if (!tree) { note(tag + " TREE missing"); return; }
+        int partRows = 0, checkable = 0, historyRows = 0;
+        for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+            if (node["kind"] == QStringLiteral("part-history")
+                || (*it)->text(0).startsWith(QStringLiteral("历史分割结果"))) ++historyRows;
+            if (node["kind"] == QStringLiteral("part")) {
+                ++partRows;
+                if ((*it)->flags() & Qt::ItemIsUserCheckable) ++checkable;
+            }
+        }
+        note(QString("%1 PART_TREE parts=%2 checkable=%3 history=%4")
+            .arg(tag).arg(partRows).arg(checkable).arg(historyRows));
+    };
     PumpFor(600);
     dumpTree("start");
+    notePartTree("start");
     shot("01-after-start");
 
     const auto splitOnce = [&](int attempt) {
@@ -190,6 +207,7 @@ void TestWindow::RunPartBatches(const QString& outputDir)
         shot(QString("02-split-%1").arg(splitRuns));
     }
     if (splitRuns < 2) note("SPLIT count short");
+    notePartTree("split");
 
     auto batches = batchItems();
     if (!batches.isEmpty()) {

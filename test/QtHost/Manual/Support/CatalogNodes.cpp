@@ -46,7 +46,17 @@ QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefi
     // 只有正式零件支持从目录删除。
     if (prefix == "part:") actions.append("Remove");
     auto node = Node(prefix + id, PartTitle(part), PartStatus(part, current), actions);
-    node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true); return node;
+    node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true);
+    // 正式零件叶节点直接承载逐件显隐：对象树勾选与批次三态都以此状态为准。
+    // 候选/编辑快照不是当前目录成员，不提供显隐开关；目录过期时后端会拒绝提交，
+    // 同样不给出可勾选控件，避免把过期状态伪装成可操作。
+    if (prefix == "part:" && current) {
+        const bool visible = part["visible"].toBool(true);
+        node["kind"] = "part";
+        node["isVisible"] = visible;
+        node["checkState"] = visible ? 2 : 0;
+    }
+    return node;
 }
 QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current, const QJsonObject& ordinals)
 {
