@@ -2879,7 +2879,7 @@ void TestSelectionHighlightDisplay(Checks& checks)
     }
 
     // 正式回调后显示投影仍可能跨 tick 完成；等到主表面与选区高亮都挂接。
-    checks.Get(WaitUntil(*feature, [&host, &generation] {
+    checks.Get(WaitUntil(*feature, ([&host, &generation] {
         bool main3d = false, selection3d = false, mainSlice = false, selectionSlice = false;
         for (const auto& overlay : host.views->overlay->overlays) {
             main3d = main3d || std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay) != nullptr;
@@ -2896,7 +2896,7 @@ void TestSelectionHighlightDisplay(Checks& checks)
             if (display.localId == "surface-selection"
                 && display.data == generation->selectionMeshRevision) declared = true;
         return main3d && selection3d && mainSlice && selectionSlice && declared;
-    }), "selection highlight overlays and display identity bind in every target view");
+    })), "selection highlight overlays and display identity bind in every target view");
     int main3d = 0, selection3d = 0, mainSlice = 0, selectionSlice = 0;
     std::shared_ptr<SurfaceSelectionOverlayStrategy> selection3dOverlay, selectionSliceOverlay;
     for (const auto& overlay : host.views->overlay->overlays) {

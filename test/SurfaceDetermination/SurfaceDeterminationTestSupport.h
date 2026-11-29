@@ -61,6 +61,14 @@ inline RoiReadSnapshot BuildSphereRoi(const VtkImageGridSnapshot& source,
     return RoiEvaluator::GetRoi(committed.graph,ref,source->data->self).roi;
 }
 
+inline Point3 GetModelPoint(
+    const std::array<double, 3>& origin,
+    const std::array<double, 3>& spacing,
+    const std::array<double, 9>& direction,
+    int x,
+    int y,
+    int z);
+
 // 与源网格同几何的二值掩码 ROI；索引顺序 x 最快，与 RoiEvaluator 的掩码读取一致。
 inline RoiReadSnapshot BuildMaskRoi(const VtkImageGridSnapshot& source,
     const std::function<bool(const Point3&)>& isInside)
