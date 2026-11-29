@@ -471,6 +471,10 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const QSignalBlocker blocker(m_tree);
             item->setCheckState(0, node["isVisible"].toBool() ? Qt::Checked : Qt::Unchecked);
         }
+        // ROI 没有同步回读：登记本次勾选，下一次目录刷新至少重走一次协调，
+        // 动作失败时复选框会回到后端真实显隐而不是停在用户点击值上。
+        if (node["kind"] == "roi")
+            m_pendingVisibility.insert(node["sourceDatasetId"].toString() + "\n" + node["id"].toString());
         SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),node["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
         // 分组眼睛递归向上：嵌套组按直接子项聚合为全选/半选/全不选。
         for (auto* parent = item->parent(); parent; parent = parent->parent()) {
@@ -1267,7 +1271,10 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
     if (m_unattributedCount > 0) ShowTreeStatus(projectionStatus(m_unattributedCount));
     else if (previousUnattributed > 0 && m_treeStatus && m_treeStatus->text() == projectionStatus(previousUnattributed))
         m_treeStatus->hide();
-    if(groups==m_objects) return;
+    // 目录未变化但刚有显隐动作在途/失败时仍重走一次协调：动作失败的 ROI 不能
+    // 因为“投影相同”而保留用户点击造成的虚假勾选。
+    if(groups==m_objects && m_pendingVisibility.isEmpty()) return;
+    m_pendingVisibility.clear();
     m_objects=groups;
     const auto rowKey=[](const QJsonObject& node) {
         if (node["kind"]!="roi") return NodeTreeKey(node);

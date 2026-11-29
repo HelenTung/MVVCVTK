@@ -5582,6 +5582,58 @@ int CheckUiDatasetSessions(TestWindow& window)
                 && Wait([&] { return matchesVisibility(visible); },timeoutMs),
                 "the workbench checkbox reads back the exact Host VisibleRois revision");
         }
+        // Stage-14 路 D：左树连续勾选 ≥2 个 ROI 时两者必须同时保持勾选与显示，
+        // 单独取消其一只影响自己。这里走真实的 ObjectBrowser 复选框路径
+        // （itemChanged → SendObjectAction → Roi.Visibility → Host SetVisible）。
+        RoiPrimitive second;second.shape=RoiShape::Sphere;second.origin={3.,3.,3.};second.radius=1.;
+        RoiRequest region2;region2.metadata.name="visible-rois-readback-2";
+        region2.definition={region.definition.source,{{RoiNodeKind::Primitive,second}}};
+        const auto created2=window.GetSession()->SetRoi(region2);
+        Check(created2.roi.has_value(),"A publishes a second formal ROI for the multi-show regression");
+        const auto revision2=created2.roi->revision;
+        const auto roiNodeId2="roi:"+GetRefText(revision2);
+        // 走真实动作完成后的目录刷新，让对象树投影出第二个 ROI。
+        window.GetModule("Roi")->SendAction("Visibility",{{"isVisible",false},{"roi",GetRefText(revision2)}});
+        Check(Wait([&] { return FindNode(tree,roiNodeId2)!=nullptr; },timeoutMs),
+            "the object tree projects the second formal ROI");
+        const auto rowChecked=[&](const QString& id,bool checked) {
+            const auto* row=FindNode(tree,id);
+            return row && row->checkState(0)==(checked?Qt::Checked:Qt::Unchecked);
+        };
+        // 两条 ROI 节点按实体唯一身份投影，不因同名元信息互相覆盖。
+        Check(FindNode(tree,roiNodeId)!=nullptr && FindNode(tree,roiNodeId2)!=nullptr
+            && FindNode(tree,roiNodeId)!=FindNode(tree,roiNodeId2),
+            "both formal ROIs keep distinct object-tree rows even with equal display names");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
+        if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.empty() && rowChecked(roiNodeId,false) && rowChecked(roiNodeId2,false);
+        },timeoutMs),"unchecking both ROI checkboxes clears Host visibleRois");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Checked);
+        if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.size()==2 && rowChecked(roiNodeId,true) && rowChecked(roiNodeId2,true);
+        },timeoutMs),"two ROIs checked in a row stay checked and visible together");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.size()==1 && std::find(host.begin(),host.end(),revision2)!=host.end()
+                && rowChecked(roiNodeId,false) && rowChecked(roiNodeId2,true);
+        },timeoutMs),"hiding one checked ROI keeps the other ROI checked and visible");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.size()==2 && rowChecked(roiNodeId,true) && rowChecked(roiNodeId2,true);
+        },timeoutMs),"re-checking the hidden ROI restores both ROIs together");
+        // 恢复本用例后续数据集切换步骤依赖的“ROI 未勾选”基线。
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
+        if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            return editor->GetState().visibleRois.empty()
+                && rowChecked(roiNodeId,false) && rowChecked(roiNodeId2,false);
+        },timeoutMs),"multi-ROI checks restore the hidden baseline");
 
         window.ShowPage("roi");
         auto* roiPage = window.GetPageWidgetForTest("roi");

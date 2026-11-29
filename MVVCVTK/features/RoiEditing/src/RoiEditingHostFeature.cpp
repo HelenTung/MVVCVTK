@@ -1453,6 +1453,14 @@ public:
         if(m_regionRead){const auto plane=GetSlicePlane();if(plane.origin!=m_slicePlane.origin || plane.normal!=m_slicePlane.normal){m_sliceDirty=true;m_actor->SetVisibility(false);}}
     }
     RoiPlane GetSlicePlane() const {RoiPlane p;std::copy_n(m_plane->GetOrigin(),3,p.origin.begin());std::copy_n(m_plane->GetNormal(),3,p.normal.begin());return p;}
+    // 同一视图上的切片叠加层共享同一个游标平面。新建层在收到 SetOverlayState
+    // 之前先沿用同级叠加层的平面，避免按默认原点生成一轮无用切片。
+    void AdoptSlicePlane(const RoiOverlay& source){
+        if(!GetIsSlice() || !source.GetIsSlice())return;
+        const auto plane=source.GetSlicePlane();
+        m_plane->SetOrigin(plane.origin.data());m_plane->SetNormal(plane.normal.data());
+        m_slicePlane=plane;
+    }
     void SetPrimitive(const RoiPrimitive& primitive,bool isVisible,bool isDraft=true,const RoiReadSnapshot& read={})
     {
         m_requestedVisible=isVisible;isVisible=isVisible && m_boundaryMode!=RoiBoundaryDisplay::Off;
@@ -1975,6 +1983,18 @@ public:
                 const auto existing=std::find_if(shown.bindings.begin(),shown.bindings.end(),[&](const auto& b){return b.view==port;});
                 if(existing!=shown.bindings.end()){existing->overlay->SetBoundaryMode(shown.presentation.boundary);ApplyPresentation(*existing->overlay,ref,shown);(void)port->SetRenderNeeded();if(!simple && shown.mesh){existing->overlay->SetRegion(shown.mesh,shown.read,true,false,view.id);(void)port->SetRenderNeeded();}continue;}
                 auto overlay=std::make_shared<RoiOverlay>(view.role);
+                // 同一视图上的叠加层共享游标平面：新层先沿用已挂载 ROI 或当前草稿
+                // 的切片平面，首个显示任务不会用默认平面白扫一轮再补一次。
+                if(overlay->GetIsSlice()){
+                    const auto adopt=[&](const RoiOverlay& source){overlay->AdoptSlicePlane(source);};
+                    bool adopted=false;
+                    for(const auto& item:m_shown)if(item.first!=ref){
+                        for(const auto& binding:item.second.bindings)if(binding.viewId==view.id && binding.overlay->GetIsSlice()){adopt(*binding.overlay);adopted=true;break;}
+                        if(adopted)break;
+                    }
+                    if(!adopted)for(const auto& binding:m_bindings)
+                        if(binding.viewId==view.id && binding.overlay->GetIsSlice()){adopt(*binding.overlay);break;}
+                }
                 overlay->SetSource(m_data->GetData(graph,shown.source));
                 if(overlay->GetReadEmpty(shown.read)){auto empty=std::make_shared<RegionProduct>();empty->isEmpty=true;empty->isComplete=true;shown.mesh=std::move(empty);}
                 overlay->SetErrorNotifier([host=std::weak_ptr<FeatureHostControl>(m_host)]{NotifyOwner(host);});
@@ -1986,7 +2006,13 @@ public:
                 shown.bindings.push_back({overlays,port,overlay,view.id});if (!overlays->AttachOverlay(overlay)) {overlays->RemoveOverlay(overlay);shown.bindings.pop_back();shown.displayError=RoiError::Unavailable;if(!m_state.hasDraft)m_state.displayError=shown.displayError;continue;}
                 (void)port->SetRenderNeeded();
             }
-            if(needsDisplay && !shown.bindings.empty())QueueDisplay(shown.read,ref);
+            if(needsDisplay && !shown.bindings.empty()){
+                // 先排队一次切片刷新，再排队完整的区域构建：调度会优先跑切片刷新，
+                // 多选时其余 ROI 的 2D 结果不会被前面的大区域三维扫描饿死。
+                const bool hasSlice=std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetIsSlice();});
+                if(hasSlice)QueueDisplay(shown.read,ref,{},/*slicePass=*/true);
+                QueueDisplay(shown.read,ref);
+            }
         }
         if (!visible) {for (auto& b:shown.bindings) {b.service->RemoveOverlay(b.overlay);(void)b.view->SetRenderNeeded();}shown.bindings.clear();
             // Hidden results have no live display use. Retire the CPU display
@@ -2077,11 +2103,6 @@ public:
         const auto& nodes=read->GetDefinition().nodes;
         const bool discrete=std::none_of(nodes.begin(),nodes.end(),[](const auto& node){return node.kind==RoiNodeKind::Primitive && node.primitive.shape!=RoiShape::MaskReference && node.primitive.shape!=RoiShape::VoxelSet;});
         for(int a=0;a<3;++a){const auto low=std::max(double(extent[a*2]),std::ceil(indexed[a*2])),high=std::min(double(extent[a*2+1]),std::floor(indexed[a*2+1]));if(low>high){if(!discrete)throw RoiError::UnsupportedRoi;return true;}extent[a*2]=int(low);extent[a*2+1]=int(high);}
-        if(faceBuilder)faceBuilder->BeginVoxelSolid(grid,extent);
-        // 全局整数边键消除共面内部边及跨块缝。四个有向法向位保留
-        // 共边非流形的全部邻接；不假设每条边恰好关联两个面。
-        using Vertex=std::array<std::int64_t,3>;using Key=std::pair<Vertex,Vertex>;
-        std::map<Key,unsigned> edges;
         // 单一 VoxelSet 定义（生长/阈值结果）：成员判定就是 run 覆盖，可直接按行段
         // 生成边界，不必对整个包围盒逐体素调用 GetContains。仅在没有有效性掩膜、
         // 没有标签筛选和局部域时走快路；其余定义保持逐体素语义。
@@ -2090,6 +2111,103 @@ public:
             && nodes[0].primitive.shape==RoiShape::VoxelSet && nodes[0].primitive.voxels
             && nodes[0].primitive.labels.empty() && nodes[0].domainConstraints.empty())
             fastVoxels=nodes[0].primitive.voxels.get();
+        // 显示降采样：整卷级 ROI（如裁切“保存为区域”的 SourceDomain+球/盒表达式）
+        // 的显示外壳按块中心采样，块面直接输出。这里只影响显示网格；精确成员判定
+        // 始终来自 RoiRead 查询，分析、掩膜与统计仍按全分辨率语义读取。
+        // 采样预算与 RoiSparseProjection 的显示样本预算保持一致；已有高效精确
+        // run 快路时不降级显示。
+        // 该路径与 BuildContourGeometry 一样只走 GeometryBuilder 的 quad 表面：
+        // 构造时已初始化 result/points/cells/sheetFaces，AddQuad/Finish 不依赖
+        // BeginVoxelSolid；相反，这里不能调用 BeginVoxelSolid——它会让 Finish
+        // 改走 VoxelSolid 显示路径并丢弃这些块面。
+        if(faceBuilder && !fastVoxels){
+            constexpr double displaySampleBudget=2000000.;
+            std::array<int,3> step{1,1,1};
+            const auto length=[&](int axis){return std::int64_t(extent[axis*2+1])-extent[axis*2]+1;};
+            const auto samples=[&](int axis){return int((length(axis)+step[axis]-1)/step[axis])+2;};
+            const auto total=[&]{double count=1;for(int axis=0;axis<3;++axis)count*=double(samples(axis));return count;};
+            while(total()>displaySampleBudget){
+                int axis=-1;for(int a=0;a<3;++a)if(step[a]<length(a) && (axis<0 || samples(a)>samples(axis)))axis=a;
+                if(axis<0)break;++step[axis];
+            }
+            if(step[0]>1 || step[1]>1 || step[2]>1){
+                std::array<int,3> counts{};
+                std::uint64_t blocks=1;
+                bool overflow=false;
+                for(int axis=0;axis<3;++axis){
+                    counts[axis]=int((length(axis)+step[axis]-1)/step[axis]);
+                    if(counts[axis]<=0){overflow=true;break;}
+                    if(blocks>std::numeric_limits<std::uint64_t>::max()/std::uint64_t(counts[axis])){overflow=true;break;}
+                    blocks*=std::uint64_t(counts[axis]);
+                }
+                // 块中心可能漏掉比一个显示块还薄的特征；没有任何内部块时退回精确扫描，
+                // 不用粗采样冒充“空区域”。
+                if(!overflow && blocks<=std::uint64_t(displaySampleBudget)){
+                    const auto blockLow=[&](int axis,int index){return std::int64_t(extent[axis*2])+std::int64_t(index)*step[axis];};
+                    const auto blockHigh=[&](int axis,int index){return std::min<std::int64_t>(extent[axis*2+1],blockLow(axis,index)+step[axis]-1);};
+                    const auto blockInside=[&](int bx,int by,int bz){
+                        const std::array<int,3> block{bx,by,bz};
+                        RoiSparse::Point index{};
+                        for(int axis=0;axis<3;++axis)index[axis]=double(std::min<std::int64_t>(blockHigh(axis,block[axis]),blockLow(axis,block[axis])+step[axis]/2));
+                        // 成员查询只用源坐标；索引必须经 point() 映射（spacing/origin 非单位时不可直传）。
+                        const auto sourcePoint=point(index);
+                        return prepared.query->GetContains(sourcePoint);
+                    };
+                    std::vector<std::uint8_t> inside(std::size_t(blocks),0);
+                    const auto at=[&](int bx,int by,int bz)->std::uint8_t&{return inside[(std::size_t(bz)*std::size_t(counts[1])+std::size_t(by))*std::size_t(counts[0])+std::size_t(bx)];};
+                    bool anyInside=false;
+                    for(int bz=0;bz<counts[2];++bz){
+                        for(int by=0;by<counts[1];++by)for(int bx=0;bx<counts[0];++bx){
+                            if(cancel->load())throw RoiError::Cancelled;
+                            const bool value=blockInside(bx,by,bz);
+                            at(bx,by,bz)=value?1:0;anyInside=anyInside || value;
+                        }
+                        if((bz&3)==3)onBlockComplete();
+                    }
+                    if(anyInside){
+                        const auto neighbourInside=[&](int bx,int by,int bz){return bx>=0 && by>=0 && bz>=0 && bx<counts[0] && by<counts[1] && bz<counts[2] && at(bx,by,bz)!=0;};
+                        auto emitted=false;
+                        for(int bz=0;bz<counts[2];++bz){
+                            for(int by=0;by<counts[1];++by)for(int bx=0;bx<counts[0];++bx){
+                                if(cancel->load())throw RoiError::Cancelled;
+                                if(!at(bx,by,bz))continue;
+                                const int block[3]{bx,by,bz};
+                                for(int axis=0;axis<3;++axis)for(int side=0;side<2;++side){
+                                    int neighbour[3]{bx,by,bz};neighbour[axis]+=side?1:-1;
+                                    if(neighbourInside(neighbour[0],neighbour[1],neighbour[2]))continue;
+                                    RoiSparse::Point low{},high{};
+                                    // 与逐体素路径一致地把顶点夹到源网格范围，外壳不越出数据域。
+                                    for(int a=0;a<3;++a){
+                                        low[a]=std::clamp(double(blockLow(a,block[a]))-.5,double(grid.extent[a*2]),double(grid.extent[a*2+1]));
+                                        high[a]=std::clamp(double(blockHigh(a,block[a]))+.5,double(grid.extent[a*2]),double(grid.extent[a*2+1]));
+                                    }
+                                    const int u=(axis+1)%3,v=(axis+2)%3;
+                                    std::array<RoiSparse::Point,4> quad{};
+                                    for(int corner=0;corner<4;++corner){
+                                        auto index=low;index[axis]=side?high[axis]:low[axis];
+                                        index[u]=(corner==1 || corner==2)?high[u]:low[u];
+                                        index[v]=corner>=2?high[v]:low[v];
+                                        quad[corner]=point(index);
+                                    }
+                                    if((side==0)!=reflectedGrid)std::swap(quad[1],quad[3]);
+                                    faceBuilder->AddQuad(quad);emitted=true;
+                                }
+                            }
+                            if(((bz+1)&7)==0)onBlockComplete();
+                        }
+                        onBlockComplete();
+                        const auto geometry=faceBuilder->Finish(!emitted);
+                        publishProjection(RoiSparseProjection::BuildDisplayGeometry(*geometry,checkpoint));
+                        return !emitted;
+                    }
+                }
+            }
+        }
+        if(faceBuilder)faceBuilder->BeginVoxelSolid(grid,extent);
+        // 全局整数边键消除共面内部边及跨块缝。四个有向法向位保留
+        // 共边非流形的全部邻接；不假设每条边恰好关联两个面。
+        using Vertex=std::array<std::int64_t,3>;using Key=std::pair<Vertex,Vertex>;
+        std::map<Key,unsigned> edges;
         if(fastVoxels){
             const auto& allRuns=fastVoxels->GetRuns();
             std::unordered_map<std::uint64_t,std::pair<std::size_t,std::size_t>> rowIndex;
@@ -2680,7 +2798,9 @@ public:
         }
     }
     struct VolumeWork {std::vector<RoiVolume::Input> inputs;std::uint64_t version=0;};
-    struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false;std::optional<RoiSparseProjection::CapWork> cap;std::optional<VolumeWork> volume;};
+    // isSlicePass 标记只刷新 2D 切片的工作；调度优先于三维构网，避免 N 个 ROI
+    // 同时勾选时后面的 ROI 的切片排在前面的大区域三维扫描之后。
+    struct DisplayWork {RoiReadSnapshot read;DataSnapshot source;std::shared_ptr<const FeatureInternal::InputReads> readers;std::optional<DataRevisionRef> ref;std::uint64_t previewRevision=0;RegionMesh reuse;std::map<std::string,RoiPlane> planes;bool needs3D=false,isKnownEmpty=false,isSlicePass=false;std::optional<RoiSparseProjection::CapWork> cap;std::optional<VolumeWork> volume;};
     struct DisplayResult {RoiError error=RoiError::None;bool isEmpty=false;bool has3D=false;std::shared_ptr<const RoiSparseProjection::PreparedCaps> caps;std::shared_ptr<const RoiVolume::Product> volume;};
     struct DisplayBatch {std::string viewId;RoiPlane plane;vtkSmartPointer<vtkPolyData> mesh;RoiSparseProjection::GeometrySnapshot projection;};
     struct DisplayChannel {
@@ -2757,7 +2877,7 @@ public:
         if(m_displayCancel)m_displayCancel->store(true);
         if(m_displayChannel)m_displayChannel->changed.notify_all();
     }
-    void QueueDisplay(const RoiReadSnapshot& read,std::optional<DataRevisionRef> ref={},RegionMesh reuse={})
+    void QueueDisplay(const RoiReadSnapshot& read,std::optional<DataRevisionRef> ref={},RegionMesh reuse={},bool slicePass=false)
     {
         if(!read)return;
         const auto matches=[&](const DisplayWork& work){
@@ -2767,8 +2887,11 @@ public:
             const bool needs3D=std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(read);});
             return count==work.planes.size() && needs3D==work.needs3D;
         };
+        // 运行中的全量工作可以就地接收切片平面变化；只刷新切片的工作不得吞掉
+        // 同一 ROI 需要的三维工作，因此该快路径只对非“三维请求”开放。
         if(m_displayRunning && !m_displayCancel->load() && m_displayRunning->ref==ref && m_displayRunning->read==read
-            && (ref || m_displayRunning->previewRevision==m_state.previewRevision)){
+            && (ref || m_displayRunning->previewRevision==m_state.previewRevision)
+            && (slicePass || !m_displayRunning->isSlicePass)){
             const auto& bindings=ref?m_shown.at(*ref).bindings:m_bindings;
             // 平面更新由同一个 worker 在块边界优先处理，不取消正在构建的三维结果。
             std::lock_guard<std::mutex> lock(m_displayChannel->mutex);
@@ -2780,21 +2903,46 @@ public:
         }
         if(!ref && std::any_of(m_displayQueue.begin(),m_displayQueue.end(),matches))return;
         if(!ref){m_displayQueue.erase(std::remove_if(m_displayQueue.begin(),m_displayQueue.end(),[](const auto& w){return !w.ref && !w.volume;}),m_displayQueue.end());if(m_displayRunning && !m_displayRunning->ref && !m_displayRunning->volume && !m_displayRunning->cap)CancelDisplay();}
-        else if((m_displayRunning && m_displayRunning->ref==ref && !m_displayCancel->load()) || std::any_of(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& w){return w.ref==ref;}))return;
+        else {
+            // 每类工作各自去重：已有三维工作不再追加三维；切片刷新也只在没有
+            // 待处理切片刷新时入队，但允许它排在三维工作之前先行上屏。
+            const auto same=[&](const DisplayWork& w,bool want){return w.ref==ref && w.isSlicePass==want;};
+            if(slicePass ? std::any_of(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& w){return same(w,true);})
+                : ((m_displayRunning && m_displayRunning->ref==ref && !m_displayRunning->isSlicePass && !m_displayCancel->load())
+                    || std::any_of(m_displayQueue.begin(),m_displayQueue.end(),[&](const auto& w){return same(w,false);})))return;
+        }
         const auto graph=m_data->GetDataGraph();auto refs=read->GetDependencies();refs.push_back(read->GetSource());
         auto readers=FeatureInternal::StartInputReads(graph,refs,"roi-display-reader");if(!readers){if(ref)m_shown.at(*ref).displayError=RoiError::Unavailable;else{m_state.displayError=RoiError::Unavailable;m_state.displayStatus=RoiDisplayStatus::Failed;}return;}
         DisplayWork work{read,m_data->GetData(graph,read->GetSource()),std::make_shared<const FeatureInternal::InputReads>(std::move(*readers)),ref,m_state.previewRevision,std::move(reuse),{}};
+        work.isSlicePass=slicePass;
         const auto& bindings=ref?m_shown.at(*ref).bindings:m_bindings;
         work.isKnownEmpty=std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetReadEmpty(read);});
         for(const auto& binding:bindings)if(binding.overlay->GetIsSlice())work.planes.emplace(binding.viewId,binding.overlay->GetSlicePlane());
-        work.needs3D=std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(read);});
+        // 只刷新切片的工作不再重复三维构建；完整三维由紧随其后的全量工作负责。
+        work.needs3D=!slicePass && std::any_of(bindings.begin(),bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(read);});
         m_displayQueue.push_back(std::move(work));if(!ref)m_state.displayStatus=RoiDisplayStatus::Updating;StartDisplay();
     }
     void StartDisplay()
     {
         if(m_isDetaching || m_future.valid() || m_pending || m_displayFuture.valid())return;
         m_capMailbox->Prune();if(m_displayQueue.empty() && m_capMailbox->pending.empty())return;
-        if(!m_displayQueue.empty()){m_displayRunning=std::move(m_displayQueue.front());m_displayQueue.erase(m_displayQueue.begin());}
+        if(!m_displayQueue.empty()){
+            // 先跑所有待处理的 2D 切片刷新：大区域三维扫描再慢，也不会让其余
+            // 已勾选 ROI 的切片排在它后面。
+            auto pick=m_displayQueue.begin();
+            for(auto it=m_displayQueue.begin();it!=m_displayQueue.end();++it)
+                if(it->isSlicePass && !it->volume && !it->cap){pick=it;break;}
+            m_displayRunning=std::move(*pick);m_displayQueue.erase(pick);
+            // 排队期间游标可能已移动：启动时按叠加层当前平面重建切片平面集，
+            // 避免用在入队时捕获的旧平面空扫一轮。
+            if(m_displayRunning->ref){
+                const auto found=m_shown.find(*m_displayRunning->ref);
+                if(found!=m_shown.end()){
+                    m_displayRunning->planes.clear();
+                    for(const auto& binding:found->second.bindings)if(binding.overlay->GetIsSlice())m_displayRunning->planes.emplace(binding.viewId,binding.overlay->GetSlicePlane());
+                }
+            }
+        }
         else{m_displayRunning=DisplayWork{};m_displayRunning->cap=std::move(m_capMailbox->pending.front());m_capMailbox->pending.pop_front();}
         m_displayCancel=std::make_shared<std::atomic<bool>>(false);const auto cancel=m_displayCancel;const std::weak_ptr<FeatureHostControl> host=m_host;
         const auto work=*m_displayRunning;
@@ -2914,7 +3062,24 @@ public:
             }
         }
         if(more && m_host)(void)m_host->SendWorkAvailable();
-        if(finished){m_displayRunning.reset();m_displayChannel.reset();m_displayProduct.reset();StartPendingOperation();StartDisplay();}
+        if(finished){
+            m_displayRunning.reset();m_displayChannel.reset();m_displayProduct.reset();
+            // 计算启动/清草稿/换档会 CancelDisplay 临时打断显示；被取消的正式
+            // ROI 显示任务不得就此丢失。ROI 仍勾选、源仍可见而网格仍未完成时，
+            // 按当前读取重新入队（显式隐藏/源不可见会由下面的状态检查排除）。
+            StartPendingOperation();
+            if(work.ref && !m_isDetaching && m_state.isAttached
+                && (result.error==RoiError::None || result.error==RoiError::Cancelled)){
+                const auto found=m_shown.find(*work.ref);
+                if(found!=m_shown.end() && found->second.isVisible && found->second.read
+                    && found->second.displayError==RoiError::None
+                    && (!found->second.mesh || !found->second.mesh->isComplete
+                        || (work.needs3D && !found->second.mesh->has3D))
+                    && GetSourceVisible(found->second.read->GetSource()))
+                    QueueDisplay(found->second.read,*work.ref);
+            }
+            StartDisplay();
+        }
       }catch(RoiError error){FailDisplay(error);}
        catch(const std::bad_alloc&){FailDisplay(RoiError::TooLarge);}
        catch(...){FailDisplay(RoiError::Unavailable);}
@@ -3008,7 +3173,7 @@ public:
     }
     void QueueSliceUpdates(){
         if(m_state.hasDraft && m_draftMesh && std::any_of(m_bindings.begin(),m_bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty();}))QueueDisplay(m_state.preview,{},m_draftMesh);
-        for(const auto& item:m_shown)if(item.second.read && item.second.mesh && item.second.displayError==RoiError::None && std::any_of(item.second.bindings.begin(),item.second.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty();}))QueueDisplay(item.second.read,item.first,item.second.mesh);
+        for(const auto& item:m_shown)if(item.second.read && item.second.mesh && item.second.displayError==RoiError::None && std::any_of(item.second.bindings.begin(),item.second.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty();}))QueueDisplay(item.second.read,item.first,item.second.mesh,/*slicePass=*/true);
     }
     bool PollWorker()
     {
@@ -4830,7 +4995,9 @@ RoiEditingState RoiEditingHostFeature::GetState() const
         if(!shown.isVisible || shown.bindings.empty() || !m_impl->GetSourceVisible(shown.source))continue;
         state.visibleRois.push_back(item.first);
         if(error!=RoiError::None)displayError=error;
-        updating=updating || (shown.mesh && !shown.mesh->isComplete) || std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty() || binding.overlay->GetProjectionPending();});
+        // 切片刷新会先发布一个只含切片的产品；它仍缺三维壳体时不能报 Displayed。
+        const bool needs3D=std::any_of(shown.bindings.begin(),shown.bindings.end(),[&](const auto& binding){return binding.overlay->GetNeedsRegion3D(shown.read);});
+        updating=updating || (shown.mesh && (!shown.mesh->isComplete || (needs3D && !shown.mesh->has3D))) || std::any_of(shown.bindings.begin(),shown.bindings.end(),[](const auto& binding){return binding.overlay->GetSliceDirty() || binding.overlay->GetProjectionPending();});
         nonEmpty=nonEmpty || !shown.mesh || !shown.mesh->isEmpty;
     }
     // 正式区域的异步显示有自己的生命周期，不能沿用已清除草稿的 Updating 状态。
