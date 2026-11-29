@@ -2080,6 +2080,17 @@ void TestWindow::BuildSceneDock()
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                // 表面/零件显隐的真实状态来自模块观察；节点所属页不在前台时后台 Observe(false)
+                // 只更新观察数据、不重建该模块的目录投影，左树勾选会停在旧值直到切页。
+                // 成功回执后立即刷新该模块投影与对象树，保证勾选蓝白与三维显隐同一时刻一致。
+                if ((status == "Succeeded" || status == "SucceededWithDisplayFailure")
+                    && (action == "Visibility" || action == "SetPartVisible" || action == "SetBatchVisible")
+                    && !m_isClosing) {
+                    if (auto* owner = GetModuleForRuntime(targetRuntime, module)) {
+                        try { owner->Observe(false); owner->RefreshWorkflow(); } catch (...) {}
+                    }
+                    RefreshObjects();
+                }
                 if (module == "Data" && action == "UseData" && !m_isClosing
                     && (status == "Succeeded" || status == "SucceededWithDisplayFailure")) {
                     if (auto* crop = GetModuleForRuntime(targetRuntime, "Crop")) crop->Observe(false);
@@ -2132,6 +2143,28 @@ void TestWindow::BuildSceneDock()
                 active->ShowSources(GetRef(values["graphRevision"]));m_objectDock->show();
                 if(auto* browser=qobject_cast<QTabWidget*>(m_browsers->currentWidget()))browser->setCurrentIndex(2);
             }
+        }else if(module=="Wall"&&action=="Clear"){
+            // 壁厚结果节点的“清除结果”必须真正提交 Wall.Clear；通用兜底只把参数写进草稿，
+            // 后端结果、场景渲染、对象树与报告下拉都不会变化。与正式表面清除共用确认样式。
+            if(QMessageBox::question(this,QStringLiteral("清除壁厚结果"),
+                QStringLiteral("清除后将移除当前壁厚结果与其显示，是否继续？"),
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+            auto params=page->GetActionParameters(action);
+            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            QPointer<ModulePanel> owner(page);
+            QPointer<TestWindow> self(this);
+            page->SendAction(action,params,[self,owner,module,action,objectId](const QString& status,const QJsonObject& result){
+                if(!self || self->m_isClosing)return;
+                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
+                         <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
+                if(status!="Succeeded"&&status!="SucceededWithDisplayFailure"){
+                    self->ShowMessage(result["message"].toString().isEmpty()?QStringLiteral("清除壁厚结果失败"):result["message"].toString());
+                    return;
+                }
+                // 清除后壁厚节点必须立即退出对象树，不能等用户切页触发活动页观察。
+                if(owner){try{owner->Observe(false);owner->RefreshWorkflow();}catch(...){}}
+                self->RefreshObjects();
+            });
         }else if(module=="Surface"&&(action=="SurfaceProperties"||action=="SamplePoints"||action=="OpenAlignment"
             ||action=="CopyIsoToDisplay"||action=="CopyIsoToGap"||action=="CopyIsoToPart"||action=="Clear"||action=="ClearPreview")){
             // 对象树通用兜底只填参数不执行；这些表面节点动作必须显式发送。

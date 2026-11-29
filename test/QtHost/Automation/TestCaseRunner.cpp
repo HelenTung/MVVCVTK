@@ -3886,7 +3886,163 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
         Check(!FindNode(wall->GetSceneTree(),"published-graph") && FindNode(wall->GetCatalogTree(),"published-graph"),
             "wall scene objects exclude the independent published-result catalog");
         window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();GrabWindow(window).save("wall-manual-ui.png");
-        GetComplete(window,Send(window,"Wall","Clear"),"Succeeded");
+        // Stage-11.5 靶向回归：以下三项都按对象树的真实动作入口派发，覆盖
+        // “左树勾选/右键 → ObjectBrowser::SendObjectAction → TestWindow 分派”链路。
+        auto* objects=window.GetObjectBrowserForTest();
+        auto* objectsTree=window.findChild<QTreeWidget*>("workbenchObjects");
+        Check(objects && objectsTree,"object browser exposes the tree-action regression entry");
+        const auto findNodeIf=[&](const std::function<bool(const QJsonObject&)>& hit) -> QTreeWidgetItem* {
+            for(QTreeWidgetItemIterator it(objectsTree);*it;++it)
+                if(hit((*it)->data(0,Qt::UserRole).toJsonObject()))return *it;
+            return nullptr;
+        };
+        const auto lastRecord=[&](const QString& module,const QString& action) {
+            const auto records=window.GetRecords().GetRecords()["records"].toArray();
+            for(auto it=records.constEnd();it!=records.constBegin();){const auto value=(*--it).toObject();
+                if(value["module"]==module && value["action"]==action)return value;}
+            return QJsonObject{};
+        };
+
+        // ② 正式表面显隐：先进入表面页让投影包含正式表面，再切到壁厚页操作左树，
+        // 复现“非表面页勾选眼睛”的场景；勾选状态必须立即与后端显隐一致。
+        window.GetWorkflow().onNavigate("Surface","GlobalAutomatic",{});QCoreApplication::processEvents();
+        auto* surfacePanel=window.GetModule("Surface");
+        surfacePanel->Observe(false);surfacePanel->RefreshWorkflow();
+        GetComplete(window,Send(window,"Wall","Result"),"Observed");
+        auto* surfaceRow=findNodeIf([](const QJsonObject& node) {
+            return node["kind"]==QStringLiteral("surface") && node["isVisible"].isBool()
+                && !node["patches"].toObject()["Visibility"].toObject()["generation"].toString().isEmpty();
+        });
+        Check(surfaceRow!=nullptr,"formal surface row exists in the object tree");
+        const auto surfaceNode=surfaceRow->data(0,Qt::UserRole).toJsonObject();
+        const auto surfaceId=surfaceNode["id"].toString();
+        const auto surfaceGeneration=surfaceNode["patches"].toObject()["Visibility"].toObject()["generation"].toString();
+        Check(surfaceRow->checkState(0)==Qt::Checked,"formal surface row starts checked");
+        window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();
+        Check(window.ActivePanel()==window.GetModule("Wall"),"surface eye regression runs outside the surface page");
+        const auto surfaceVisible=[&](bool expected) {
+            surfacePanel->Observe(false);
+            for(const auto& value:surfacePanel->GetObservedState()["surfaceResults"].toArray()) {
+                const auto result=value.toObject();
+                if(result["generation"].toString()==surfaceGeneration)return result["isVisible"].toBool()==expected;
+            }
+            return false;
+        };
+        surfaceRow->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==surfaceId; });
+            return row && row->checkState(0)==Qt::Unchecked && surfaceVisible(false);
+        },8000),"hiding a formal surface clears the tree checkbox immediately without leaving the page");
+        auto* surfaceRowShown=findNodeIf([&](const QJsonObject& node) { return node["id"]==surfaceId; });
+        Check(surfaceRowShown!=nullptr,"surface row stays current after the hide refresh");
+        surfaceRowShown->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==surfaceId; });
+            return row && row->checkState(0)==Qt::Checked && surfaceVisible(true);
+        },8000),"showing a formal surface restores the tree checkbox immediately without leaving the page");
+
+        // ③ 零件整批显隐：目录状态修订会以 edit-catalog 结果集写入数据图，但它复用现有
+        // 标签图、不是新的分割结果；左树历史归档只能显示真实分割结果，计数稳定不变。
+        window.GetWorkflow().onNavigate("Part","Catalog",{});QCoreApplication::processEvents();
+        auto* partPanel=window.GetModule("Part");
+        partPanel->Observe(false);partPanel->RefreshWorkflow();
+        GetComplete(window,Send(window,"Part","Catalog"),"Observed");
+        auto* batchRow=findNodeIf([](const QJsonObject& node) {
+            return node["kind"]==QStringLiteral("part-batch")
+                && node["actions"].toArray().contains(QStringLiteral("SetBatchVisible"));
+        });
+        Check(batchRow!=nullptr,"part batch row exposes batch visibility");
+        const auto batchNode=batchRow->data(0,Qt::UserRole).toJsonObject();
+        const auto batchId=batchNode["id"].toString();
+        const auto historyTitle=[&] {
+            auto* history=findNodeIf([](const QJsonObject& node) { return node["kind"]==QStringLiteral("part-history"); });
+            return history?history->text(0):QString();
+        };
+        Check(historyTitle().endsWith(QStringLiteral("· 1")),"part history starts with one segmentation result");
+        batchRow->setCheckState(0,Qt::Unchecked);
+        const auto batchRecord=Wait([&] {
+            const auto record=lastRecord(QStringLiteral("Part"),QStringLiteral("SetBatchVisible"));
+            return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded");
+        },8000);
+        Check(batchRecord,"batch eye visibility reaches a succeeded terminal");
+        const auto batch=lastRecord(QStringLiteral("Part"),QStringLiteral("SetBatchVisible"));
+        Check(batch["result"].toObject()["changed"].toInt()>0,"batch eye actually changes member visibility");
+        const auto batchMembersHidden=[&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+            if(!row || row->checkState(0)!=Qt::Unchecked)return false;
+            for(const auto& value:row->data(0,Qt::UserRole).toJsonObject()["children"].toArray()) {
+                const auto member=value.toObject();
+                if(member["partVisible"].isBool() && member["partVisible"].toBool())return false;
+            }
+            return true;
+        };
+        Check(Wait(batchMembersHidden,8000),"batch eye leaves its row unchecked and hides only member presentation");
+        const auto editCatalogPresent=[&] {
+            for(const auto& value:window.GetWorkflow().getPublishedGraph()["nodes"].toArray()) {
+                const auto node=value.toObject();
+                if(node["type"]==QStringLiteral("org.mvvcvtk.part-segmentation.result-set")
+                    && node["producer"]==QStringLiteral("part-segmentation")
+                    && node["operation"]==QStringLiteral("edit-catalog"))return true;
+            }
+            return false;
+        };
+        Check(Wait([&] { return editCatalogPresent(); },8000),
+            "catalog revision is committed to the data graph by the visibility toggle");
+        GetComplete(window,Send(window,"Part","Catalog"),"Observed");
+        Check(Wait([&] { return historyTitle().endsWith(QStringLiteral("· 1")); },8000),
+            "pure visibility toggle adds no segmentation history entry");
+        GetComplete(window,Send(window,"Part","Start",{{"threshold",500.},{"minPartVoxels","2"}}),"Succeeded");
+        partPanel->Observe(false);partPanel->RefreshWorkflow();
+        GetComplete(window,Send(window,"Part","Catalog"),"Observed");
+        Check(Wait([&] { return historyTitle().endsWith(QStringLiteral("· 2")); },8000),
+            "a real re-segmentation still adds its new history entry");
+
+        // ① 壁厚结果右键清除：必须真正提交 Wall.Clear，并立即把壁厚节点撤出对象树。
+        window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();
+        wall->Observe(false);wall->RefreshWorkflow();
+        GetComplete(window,Send(window,"Wall","Result"),"Observed");
+        const auto activeWall="published:"+wall->GetObservedState()["activeResult"].toString();
+        Check(Wait([&] {
+            return findNodeIf([&](const QJsonObject& node) { return node["id"]==activeWall; })!=nullptr;
+        },8000),"active wall result row exists before the tree clear");
+        auto* wallRow=findNodeIf([&](const QJsonObject& node) { return node["id"]==activeWall; });
+        const auto wallSource=wallRow->data(0,Qt::UserRole).toJsonObject()["sourceDatasetId"].toString();
+        const auto reportOptions=[&] {
+            QStringList entries;
+            for(auto* combo:window.findChildren<QComboBox*>(QStringLiteral("right-show-results")))
+                for(int index=0;index<combo->count();++index)entries.append(combo->itemText(index));
+            return entries;
+        };
+        window.ShowPage(QStringLiteral("results"));QCoreApplication::processEvents();
+        const auto reportBefore=reportOptions();
+        window.ShowPage(QStringLiteral("wall"));QCoreApplication::processEvents();
+        QTimer answerClear;
+        bool clearAsked=false;
+        QObject::connect(&answerClear,&QTimer::timeout,&answerClear,[&] {
+            if(auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                clearAsked=true;
+                if(auto* yes=box->button(QMessageBox::Yes))yes->click();
+            }
+        });
+        answerClear.start(20);
+        objects->onAction(QStringLiteral("Wall"),QStringLiteral("Clear"),
+            QJsonObject{{"$sourceDatasetId",wallSource},{"$objectId",activeWall}});
+        answerClear.stop();
+        Check(clearAsked,"wall result tree clear asks for confirmation");
+        Check(Wait([&] {
+            const auto record=lastRecord(QStringLiteral("Wall"),QStringLiteral("Clear"));
+            return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded");
+        },8000),"wall result tree clear reaches a succeeded backend action");
+        Check(Wait([&] {
+            return findNodeIf([&](const QJsonObject& node) { return node["id"]==activeWall; })==nullptr;
+        },8000),"wall result row leaves the object tree immediately after the tree clear");
+        // 报告页“查看结果”下拉只列真实测量记录：清除是管理动作，历史测量条目保留，
+        // 当前业务结果与对象树节点消失。把两组条目写入回执供操作手册核对。
+        window.ShowPage(QStringLiteral("results"));QCoreApplication::processEvents();
+        const auto reportAfter=reportOptions();
+        window.ShowPage(QStringLiteral("wall"));QCoreApplication::processEvents();
+        std::cout<<"REPORT_VIEW_RESULTS before="<<reportBefore.join('|').toStdString()
+                 <<" after="<<reportAfter.join('|').toStdString()<<std::endl;
         wall->Observe();Check(wall->GetObservedState()["activeResult"].toString().isEmpty() && !wall->GetObservedState()["viewedIsActive"].toBool(),
             "wall clear removes activation while retained historical results remain readable");
     } catch(const std::exception& error) {

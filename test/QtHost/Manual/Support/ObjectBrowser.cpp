@@ -1107,6 +1107,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool volume=data["isVolume"].toBool();
             const bool labelResult=type.contains("label",Qt::CaseInsensitive);
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
+            // 目录状态修订（显隐/选择/改名等，operation=edit-catalog）只改写目录并复用现有
+            // 标签图，不产生新的分割结果；它属于当前零件的内部修订，不是新的历史分割快照。
+            // 纯显隐切换不得在“历史分割结果”里伪造“零件分割结果 N”条目。
+            if (partResult && data["producer"].toString()==QStringLiteral("part-segmentation")
+                && data["operation"].toString()==QStringLiteral("edit-catalog")) continue;
             if (data["isSurfaceSelectionMesh"].toBool()
                 || data["isInternalAuxiliary"].toBool()) continue;
             const bool surfaceMesh=type==QStringLiteral("org.mvvcvtk.surface-mesh");
