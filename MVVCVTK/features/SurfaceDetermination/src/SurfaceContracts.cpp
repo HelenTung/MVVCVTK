@@ -59,8 +59,10 @@ bool GetInputValid(const SurfaceDeterminationStartParams& p)
     else if (p.backgroundSampleRoi || p.materialSampleRoi) {
         return false;
     }
-    // 局部起轮廓必须有 analysisRoi；缺省不得退化为整卷。
+    // 局部起轮廓必须有 analysisRoi；缺省不得退化为整卷。局部表面也不能复用完整
+    // 父表面：父复用只重新选片，无法把完整表面裁成新的局部起轮廓域。
     if (p.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !p.analysisRoi) return false;
+    if (p.surfaceRoiMode == SurfaceRoiMode::LocalSurface && p.parentGeneration) return false;
     const auto purpose = GetPurpose(p);
     if (purpose != SurfaceTaskPurpose::Preview
         && purpose != SurfaceTaskPurpose::Determine) return false;

@@ -897,7 +897,9 @@ SurfaceFailureReason ResolveParams(
             return SurfaceFailureReason::InvalidRoi;
         }
         if (params.clipPlanes.empty()) {
-            message = "Local surface measurement requires a convex ROI clip region.";
+            // 球/圆柱/掩码/Difference/平面裁切没有精确凸平面表示；局部起轮廓必须显式
+            // 拒绝，不能退化为整卷表面，也不能用近似裁剪冒充严格 ROI。
+            message = "Local surface measurement requires a convex plane-clippable ROI (box crop or closed half-space).";
             return SurfaceFailureReason::UnsupportedRoi;
         }
         params.localClipPlanes = params.clipPlanes;
@@ -2115,6 +2117,12 @@ SurfaceFailureReason SetAdditionalInputs(const VtkImageGridSnapshot &source,
     if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface && !inputs.roi) {
         message = "Local surface measurement requires an analysis ROI.";
         return SurfaceFailureReason::InvalidRoi;
+    }
+    // 父表面复用只允许 SelectionOnly 的重新选片；LocalSurface 若复用完整父表面
+    // 会绕过 ROI 裁剪输出整面表面。
+    if (params.surfaceRoiMode == SurfaceRoiMode::LocalSurface && params.parentGeneration) {
+        message = "Local surface measurement cannot reuse a complete parent surface.";
+        return SurfaceFailureReason::InvalidGeometry;
     }
     return SurfaceFailureReason::None;
 }

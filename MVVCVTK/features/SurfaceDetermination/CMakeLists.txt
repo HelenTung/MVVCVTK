@@ -33,6 +33,8 @@ set(MVVCVTK_SURFACE_SOURCES
     src/SurfaceGenerationStore.cpp
     src/SurfaceOverlayStrategy.h
     src/SurfaceOverlayStrategy.cpp
+    src/SurfaceSelectionOverlayStrategy.h
+    src/SurfaceSelectionOverlayStrategy.cpp
 )
 
 add_library(surface_determination STATIC)

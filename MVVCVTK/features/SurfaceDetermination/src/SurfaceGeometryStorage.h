@@ -1,6 +1,7 @@
 #pragma once
 #include "SurfaceDeterminationAlgorithm.h"
 #include "SurfaceContracts.h"
+#include "FeatureSupport/SpatialMeshSource.h"
 #include "PagedArray.h"
 #include "MeshVtkStorage.h"
 
@@ -16,6 +17,9 @@ struct SurfacePreparedGeometry final {
     MeshReadArray<SurfaceObjectRecord> objects;
     MeshReadArray<SurfaceSelectionPiece> selection;
     std::shared_ptr<const SurfaceMeshPayload> mesh,selectionMesh;
+    // SelectionOnly 的选区显示源；由计算 worker 预先把选片网格整理成可分批
+    // 读取的显示源，owner 线程只做缓存绑定，不在这里重建几何。
+    std::shared_ptr<const FeatureInternal::SpatialMeshSource> selectionDisplay;
 };
 
 inline std::shared_ptr<const SurfaceMeshPayload> BuildSurfaceObjectMesh(
@@ -239,6 +243,19 @@ inline std::shared_ptr<const SurfacePreparedGeometry> PrepareSurfaceGeometry(
         for(std::size_t i=0;i<stored->selection.size()*3;++i){if((i&1023U)==0 && cancelled && cancelled())return {};selectedTriangles.push_back(i);}
         stored->selectionMesh=MeshPayloadBuilder::Build(positions,selectedTriangles.Finish(flushPolicy),{{"selection.barycentric",3,barycentric,0}},frame,{{"selection.parent-triangle",1,parents,0}},cancelled);
         if(!stored->selectionMesh)return {};
+        // 选片显示源与正式结果同一 worker 构建；空选片或瞬态预览不建源，失败只
+        // 关闭高亮，不影响已测得表面。
+        if (!stored->selection.empty()
+            && result.resolvedParams.purpose != SurfaceTaskPurpose::Preview) {
+            try {
+                stored->selectionDisplay=FeatureInternal::SpatialMeshSource::Build(
+                    stored->selectionMesh,cancelled);
+            }
+            catch (...) {
+                if(cancelled && cancelled())return {};
+                stored->selectionDisplay.reset();
+            }
+        }
     }
     return stored;
 }

@@ -5,6 +5,7 @@
 #include "SurfaceDeterminationService.h"
 #include "SurfaceGenerationStore.h"
 #include "SurfaceOverlayStrategy.h"
+#include "SurfaceSelectionOverlayStrategy.h"
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkImageData.h>
@@ -12,6 +13,8 @@
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
+#include <vtkRenderWindow.h>
+#include <vtkSmartPointer.h>
 #include <vtkWin32OpenGLRenderWindow.h>
 #include <vtkWindowToImageFilter.h>
 #include "SurfaceContracts.h"
@@ -54,6 +57,9 @@ public:
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override
     {
         if (isAttachRejected || !overlay) return false;
+        // 默认不挂渲染器，保持既有纯逻辑用例；F1 用例注入真实 renderer，
+        // 让 SpatialMeshView 能在纯 OnHostTick 下完成查询与批次读取。
+        if (renderer) overlay->AttachRenderer(renderer);
         overlays.push_back(std::move(overlay));
         return true;
     }
@@ -61,18 +67,23 @@ public:
     void RemoveOverlay(
         std::shared_ptr<FeatureOverlay> overlay) noexcept override
     {
-        overlays.erase(
-            std::remove(overlays.begin(), overlays.end(), overlay),
-            overlays.end());
+        const auto found = std::find(overlays.begin(), overlays.end(), overlay);
+        if (found == overlays.end()) return;
+        if (renderer) (*found)->DetachRenderer(renderer);
+        overlays.erase(found);
     }
 
     void ClearOverlays() noexcept override
     {
+        if (renderer)
+            for (const auto& overlay : overlays)
+                if (overlay) overlay->DetachRenderer(renderer);
         overlays.clear();
     }
 
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     bool isAttachRejected = false;
+    vtkSmartPointer<vtkRenderer> renderer;
 };
 
 class ViewDirectoryStub final : public FeatureViewDirectory {
@@ -2791,6 +2802,211 @@ int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double is
 }
 
 namespace {
+std::optional<DataRevisionRef> CreateSelectionRoi(TestHost& host)
+{
+    const auto primary = host.data->GetPrimaryImage();
+    if (!primary || !primary->data) return std::nullopt;
+    RoiRequest request;
+    request.action = RoiAction::Create;
+    request.metadata.name = "selection-display-roi";
+    RoiPrimitive box;
+    box.shape = RoiShape::Box;
+    // BuildSphere 的 7.5..23.5 表面截出一段：中心 18、半宽 8 → [10,26]。
+    box.localToSource = { 8, 0, 0, 18, 0, 8, 0, 18, 0, 0, 8, 18, 0, 0, 0, 1 };
+    request.definition = { primary->data->self, { { RoiNodeKind::Primitive, box } } };
+    const auto created = host.data->SetRoi(request);
+    if (created.error != RoiError::None || !created.roi) return std::nullopt;
+    return created.roi->revision;
+}
+
+void TestSelectionHighlightDisplay(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    const auto roi = CreateSelectionRoi(host);
+    checks.Get(roi.has_value(), "selection highlight ROI fixture creates");
+    if (!roi) return;
+    // F1：给 3D/切片 stub 注入无窗口渲染器，但不调用 Render/StartEvent；显示只能由
+    // OnHostTick 的 SpatialMeshView::Refresh 推进。相机覆盖 BuildSphere 与 [10,26] ROI。
+    const auto makeRender = [](vtkSmartPointer<vtkRenderWindow>& window,
+                               vtkSmartPointer<vtkRenderer>& render) {
+        window = vtkSmartPointer<vtkRenderWindow>::New();
+        window->SetOffScreenRendering(1);
+        window->SetSize(600, 600);
+        render = vtkSmartPointer<vtkRenderer>::New();
+        window->AddRenderer(render);
+        auto* camera = render->GetActiveCamera();
+        camera->ParallelProjectionOn();
+        camera->SetPosition(16.0, 16.0, 80.0);
+        camera->SetFocalPoint(16.0, 16.0, 16.0);
+        camera->SetParallelScale(40.0);
+    };
+    vtkSmartPointer<vtkRenderWindow> window3d, windowSlice;
+    vtkSmartPointer<vtkRenderer> renderer3d, rendererSlice;
+    makeRender(window3d, renderer3d);
+    makeRender(windowSlice, rendererSlice);
+    host.views->overlay->renderer = renderer3d;
+    host.views->sliceOverlay->renderer = rendererSlice;
+    auto feature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+    checks.Get(feature->AttachHost(host.context), "selection highlight fixture attaches");
+
+    auto params = GetParams();
+    params.targetViews.viewRoles = { HostRenderViewRole::Primary3D,
+        HostRenderViewRole::TopDownSlice };
+    params.analysisRoi = *roi;
+    params.surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    SurfaceStartRequest request;
+    request.start = params;
+    checks.Get(feature->SendRequest(request, [done](auto) { done->store(true); }).status
+            == SurfaceAdmissionStatus::Accepted,
+        "selection highlight request is admitted");
+    checks.Get(WaitUntil(*feature, [done] { return done->load(); }),
+        "selection highlight request completes");
+    const auto generation = feature->GetSurfaceSnapshot();
+    checks.Get(generation && generation->selection && !generation->selection->empty()
+            && GetDataRevisionRefValid(generation->selectionMeshRevision),
+        "SelectionOnly publishes the selected fragment mesh");
+    // 父复用只允许重新选片；LocalSurface 复用完整父表面会绕过 ROI 裁剪，必须拒绝。
+    if (generation) {
+        SurfaceStartRequest reuseRequest;
+        reuseRequest.start = params;
+        reuseRequest.start->surfaceRoiMode = SurfaceRoiMode::LocalSurface;
+        reuseRequest.start->searchDistanceMm = 0.0;
+        reuseRequest.start->parentGeneration = generation->dataRevision;
+        checks.Get(feature->SendRequest(reuseRequest).status
+                == SurfaceAdmissionStatus::InvalidRequest,
+            "LocalSurface cannot reuse a complete parent surface and bypass ROI clipping");
+    }
+
+    // 正式回调后显示投影仍可能跨 tick 完成；等到主表面与选区高亮都挂接。
+    checks.Get(WaitUntil(*feature, [&host, &generation] {
+        bool main3d = false, selection3d = false, mainSlice = false, selectionSlice = false;
+        for (const auto& overlay : host.views->overlay->overlays) {
+            main3d = main3d || std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay) != nullptr;
+            selection3d = selection3d
+                || std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay) != nullptr;
+        }
+        for (const auto& overlay : host.views->sliceOverlay->overlays) {
+            mainSlice = mainSlice || std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay) != nullptr;
+            selectionSlice = selectionSlice
+                || std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay) != nullptr;
+        }
+        bool declared = false;
+        if (generation) for (const auto& display : host.host->lastDelta.displays)
+            if (display.localId == "surface-selection"
+                && display.data == generation->selectionMeshRevision) declared = true;
+        return main3d && selection3d && mainSlice && selectionSlice && declared;
+    }), "selection highlight overlays and display identity bind in every target view");
+    int main3d = 0, selection3d = 0, mainSlice = 0, selectionSlice = 0;
+    std::shared_ptr<SurfaceSelectionOverlayStrategy> selection3dOverlay, selectionSliceOverlay;
+    for (const auto& overlay : host.views->overlay->overlays) {
+        if (std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay)) ++main3d;
+        if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) {
+            ++selection3d;
+            selection3dOverlay = selection;
+        }
+    }
+    for (const auto& overlay : host.views->sliceOverlay->overlays) {
+        if (std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay)) ++mainSlice;
+        if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) {
+            ++selectionSlice;
+            selectionSliceOverlay = selection;
+        }
+    }
+    checks.Get(main3d == 1 && selection3d == 1,
+        "3D view binds one main surface and one selection highlight");
+    checks.Get(mainSlice == 1 && selectionSlice == 1,
+        "2D slice binds one main contour and one selection highlight");
+    checks.Get(selection3dOverlay && !selection3dOverlay->GetIsSlice()
+            && selectionSliceOverlay && selectionSliceOverlay->GetIsSlice(),
+        "selection highlight knows its 3D/slice rendering mode");
+
+    bool declared = false;
+    for (const auto& display : host.host->lastDelta.displays)
+        if (display.localId == "surface-selection"
+            && display.data == generation->selectionMeshRevision)
+            declared = true;
+    checks.Get(declared,
+        "scene delta declares the exact selection mesh for the highlight views");
+
+    // F1 回归：切片选区平面移到 z=16（穿过选区片），之后只靠 OnHostTick 推进。
+    // 修复前 OnHostTick 的 needsView/聚焦/兄弟循环跳过选区 overlay，进度永远不会完成。
+    checks.Get(selection3dOverlay && selectionSliceOverlay,
+        "selection highlight overlays are available for the F1 progress fixture");
+    if (selection3dOverlay && selectionSliceOverlay) {
+        FeatureOverlayState sliceState;
+        sliceState.cursor = { 0.0, 0.0, 16.0 };
+        selectionSliceOverlay->SetOverlayState(sliceState);
+        checks.Get(WaitUntil(*feature, [&] {
+            const auto& progress3d = selection3dOverlay->GetDisplay().GetProgress();
+            const auto& progressSlice = selectionSliceOverlay->GetDisplay().GetProgress();
+            return progress3d.isComplete && progress3d.loaded > 0
+                && progressSlice.isComplete && progressSlice.loaded > 0
+                && feature->GetState().isDisplayComplete;
+        }), "selection highlight display completes under OnHostTick without any StartEvent");
+    }
+
+    if (selection3dOverlay && selectionSliceOverlay) {
+
+        SurfaceVisibilityRequest hide3d;
+        hide3d.isVisible = true;
+        hide3d.is3DVisible = false;
+        checks.Get(feature->SendRequest(hide3d).status == SurfaceAdmissionStatus::Accepted,
+            "3D-only visibility change is accepted");
+        (void)feature->OnHostTick();
+        checks.Get(!selection3dOverlay->IsLayerVisible() && selectionSliceOverlay->IsLayerVisible(),
+            "selection highlight follows 3D/slice visibility toggles without leaking");
+    }
+    checks.Get(feature->DetachHost(), "selection highlight fixture detaches");
+
+    // LocalSurface 的主网格本身就是局部片：不得再挂选区高亮，2D 截线只能出现局部轮廓。
+    TestHost localHost(BuildSphere());
+    const auto localRoi = CreateSelectionRoi(localHost);
+    checks.Get(localRoi.has_value(), "local surface ROI fixture creates");
+    if (!localRoi) return;
+    auto localFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+    checks.Get(localFeature->AttachHost(localHost.context), "local surface highlight fixture attaches");
+    auto localParams = GetParams();
+    localParams.targetViews.viewRoles = { HostRenderViewRole::Primary3D,
+        HostRenderViewRole::TopDownSlice };
+    localParams.analysisRoi = *localRoi;
+    localParams.surfaceRoiMode = SurfaceRoiMode::LocalSurface;
+    localParams.searchDistanceMm = 0.0;
+    auto localDone = std::make_shared<std::atomic<bool>>(false);
+    SurfaceStartRequest localRequest;
+    localRequest.start = localParams;
+    checks.Get(localFeature->SendRequest(localRequest, [localDone](auto) { localDone->store(true); }).status
+            == SurfaceAdmissionStatus::Accepted,
+        "local surface highlight request is admitted");
+    checks.Get(WaitUntil(*localFeature, [localDone] { return localDone->load(); }),
+        "local surface highlight request completes");
+    checks.Get(WaitUntil(*localFeature, [&localHost] {
+        return !localHost.views->overlay->overlays.empty()
+            && !localHost.views->sliceOverlay->overlays.empty();
+    }), "local surface binds its main overlays");
+    const auto localGeneration = localFeature->GetSurfaceSnapshot();
+    checks.Get(localGeneration && !localGeneration->selection
+            && !GetDataRevisionRefValid(localGeneration->selectionMeshRevision),
+        "LocalSurface publishes no SelectionOnly fragment");
+    int localSelection3d = 0, localSelectionSlice = 0;
+    for (const auto& overlay : localHost.views->overlay->overlays)
+        if (std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) ++localSelection3d;
+    for (const auto& overlay : localHost.views->sliceOverlay->overlays)
+        if (std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) ++localSelectionSlice;
+    checks.Get(localSelection3d == 0 && localSelectionSlice == 0,
+        "LocalSurface shows only the local mesh and no full-surface selection highlight");
+    bool localSliceDeclared = false, localSelectionDeclared = false;
+    if (localGeneration) for (const auto& display : localHost.host->lastDelta.displays) {
+        if (display.viewId != "slice-top-down") continue;
+        if (display.localId == "surface" && display.data == localGeneration->meshRevision)
+            localSliceDeclared = true;
+        if (display.localId == "surface-selection") localSelectionDeclared = true;
+    }
+    checks.Get(localSliceDeclared && !localSelectionDeclared,
+        "LocalSurface 2D slice declares only the local mesh, so no out-of-ROI contour");
+    checks.Get(localFeature->DetachHost(), "local surface highlight fixture detaches");
+}
+
 void TestReadQueryRetiresBeforeOwnerWake(Checks& checks)
 {
     auto queryToken = std::make_shared<int>(0);
@@ -2814,6 +3030,7 @@ int GetSurfaceLifecycleFailCount()
 {
     Checks checks;
     TestReadQueryRetiresBeforeOwnerWake(checks);
+    TestSelectionHighlightDisplay(checks);
     TestConcurrentReadWorkersStop(checks);
     TestBusinessInputLifecycle(checks);
     TestAttachAndOwnerThread(checks);
