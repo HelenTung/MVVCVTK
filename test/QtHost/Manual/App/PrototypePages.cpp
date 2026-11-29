@@ -1099,6 +1099,13 @@ ProtoPageSpec BuildRoiSpec()
     opCaption.label = QStringLiteral("ROI 运算");
     opCaption.type = "label";
     operationGrid.fields << opCaption;
+    // 只读状态行：树端“设置为 ROI 输入”的当前运算输入及显式主 ROI；
+    // 不恢复已废弃的 roi-operand-a/b 输入框，也不新增选择入口。
+    ProtoField opInputSummary;
+    opInputSummary.id = "roi-op-input-summary";
+    opInputSummary.type = "label";
+    opInputSummary.text = QStringLiteral("当前运算输入：未设置");
+    operationGrid.fields << opInputSummary;
     ProtoField opFamily;
     opFamily.id = "roi-op-family";
     opFamily.type = "modes";

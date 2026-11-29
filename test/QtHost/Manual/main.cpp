@@ -7,6 +7,8 @@
 #include "Support/PrototypePage.h"
 #include "Support/JsonInput.h"
 #include "Support/RenderWindowRebindProbe.h"
+#include "Host/HostFeature.h"
+#include "Host/SurfaceDeterminationHostFeature.h"
 #include "Host/VtkAppHostSession.h"
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
@@ -15,6 +17,7 @@
 #include <QAction>
 #include <optional>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QDialog>
@@ -1010,6 +1013,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"dataset-b-spacing", "B 数据集间距 mm X,Y,Z", "X,Y,Z"});
     parser.addOption({"dataset-b-type", "B 数据集标量类型 UInt16/Float32", "type", "UInt16"});
     parser.addOption({"roi-color-states", "ROI 未选中/选中/拖动三态与多对象同屏截图（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"roi-input-summary-shot", "ROI 运算输入只读状态与集合运算实拍（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-editop", "ROI 编辑与运算页签点击闭环（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-control3d", "ROI 三维控制点逐形状真实拖动验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-control3d-cancel-only", "只跑 ROI 可见 Cancel 专项（配合 --roi-control3d，跳过 11 形状拖动）"});
@@ -1166,6 +1170,7 @@ static int RunWorkbench(int argc, char* argv[])
         const auto roiSourceMatrix = parser.value("roi-source-matrix");
         const auto cropCheckMatrix = parser.value("crop-check-matrix");
         const auto roiColorStates = parser.value("roi-color-states");
+        const auto roiInputSummaryShot = parser.value("roi-input-summary-shot");
         const auto roiEditOp = parser.value("roi-editop");
         const auto roiControl3D = parser.value("roi-control3d");
         const bool roiControl3DCancelOnly = parser.isSet("roi-control3d-cancel-only");
@@ -1318,7 +1323,7 @@ static int RunWorkbench(int argc, char* argv[])
             if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
         }
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, surfaceParentProbe, algorithmBusyProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, surfaceParentProbe, algorithmBusyProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiInputSummaryShot, roiEditOp, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
                 const auto elapsed = clock->elapsed();
                 if (!businessChain.isEmpty()) {
                     const auto uiTid = qint64(GetCurrentThreadId());
@@ -1487,7 +1492,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 }
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (algorithmBusyProbe || !clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !surfaceHistoryProbe.isEmpty() || !surfaceParentProbe.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty() || !benchBusyNegative.isEmpty() || !upgradeTeardownTiming.isEmpty()) {
+                if (algorithmBusyProbe || !clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !surfaceHistoryProbe.isEmpty() || !surfaceParentProbe.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiInputSummaryShot.isEmpty() || !roiEditOp.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty() || !benchBusyNegative.isEmpty() || !upgradeTeardownTiming.isEmpty()) {
                     // 本次加载/激活必须真实到终态且 descriptor 匹配、工作流空闲，
                     // 再进入任何数据依赖取证链；不能用 HasActiveData 提前开链。
                     QString evidenceReason;
@@ -1547,6 +1552,11 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                             return;
                         }
                         else if (!roiColorStates.isEmpty()) window.RunRoiColorStates(roiColorStates);
+                        else if (!roiInputSummaryShot.isEmpty()) {
+                            window.RunRoiInputSummaryShot(roiInputSummaryShot);
+                            window.close();
+                            return;
+                        }
                         else if (!roiLayout.isEmpty()) window.RunRoiLayoutSweep(roiLayout);
                         else if (!roiTiersShots.isEmpty()) window.RunRoiTierModeShots(roiTiersShots);
                         else if (!roiParamsShots.isEmpty()) window.RunRoiParamsShots(roiParamsShots);
@@ -1694,6 +1704,35 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                     } else if (interact.startsWith("display-mode-shots:")) {
                         // 显示组合取证：灰度/轮廓/体/表面各组合四视图截图。
                         window.CaptureDisplayModeShots(interact.mid(QString("display-mode-shots:").size()));
+                    } else if (interact == "surface-preview-contour") {
+                        // 测试钩子：勾选表面页“预览阈值截线”，由既有 toggled 信号走真实预览请求。
+                        if (auto* surfacePage = window.findChild<QWidget*>(QStringLiteral("prototypePage_surface")))
+                            if (auto* preview = surfacePage->findChild<QCheckBox*>(QStringLiteral("surface-preview-contour")))
+                                preview->setChecked(true);
+                        // 等三轴轮廓真正挂接后再让截图继续；先停主轮询，避免 processEvents
+                        // 递归进入本截图回调。这里按前端轮询同样的方式显式推进 OnHostTick，
+                        // 不依赖 worker 唤醒与宿主 update 的调度时序；判定用轻量轮廓自身
+                        // 的 plane count，hasPreview 是完整 3D 预览网格状态，不能混用。
+                        auto surfaceFeature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                            window.GetTestFeature("surface-determination"));
+                        poll->stop();
+                        QElapsedTimer previewWait; previewWait.start();
+                        int previewPlanes = -1;
+                        while (previewWait.elapsed() < 90000) {
+                            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                            if (surfaceFeature) {
+                                (void)surfaceFeature->OnHostTick();
+                                previewPlanes = static_cast<int>(
+                                    surfaceFeature->GetContourPreviewPlaneCount());
+                                if (surfaceFeature->GetHasContourPreview() && previewPlanes == 3) break;
+                            }
+                            QThread::msleep(20);
+                        }
+                        std::cout << "SURFACE_PREVIEW_INTERACT elapsed_ms=" << previewWait.elapsed()
+                                  << " planes=" << previewPlanes
+                                  << " hasContour=" << (surfaceFeature && surfaceFeature->GetHasContourPreview() ? 1 : 0)
+                                  << '\n';
+                        poll->start();
                     } else if (interact.startsWith("surface-mode-verify:")) {
                         // 表面模式进入预览、切页清理、重复进出与正式网格取证。
                         window.VerifySurfaceMode(interact.mid(QString("surface-mode-verify:").size()));

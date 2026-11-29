@@ -1102,6 +1102,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         }
         column->addWidget(label);
         if (field.id == "roi-target-current") m_roiTargetBadge = label;
+        if (field.id == "roi-op-input-summary") m_roiOpInputSummary = label;
         out.label = label;
         out.control = label;
     } else if (field.type == "file") {
@@ -8020,8 +8021,31 @@ void PrototypePage::SyncRoiTargetRow()
         break;
     }
 }
+void PrototypePage::RefreshRoiOpInputSummary()
+{
+    if (!m_roiOpInputSummary) return;
+    QString text;
+    if (m_roiInputRefs.isEmpty()) {
+        text = QStringLiteral("当前运算输入：未设置（请在左侧树选 1~2 个 ROI 后右键“设置为 ROI 输入”）");
+    } else {
+        QStringList parts;
+        for (int index = 0; index < m_roiInputRefs.size(); ++index) {
+            const auto name = m_roiInputNames.value(index, m_roiInputRefs.at(index));
+            const bool isPrimary = !m_roiInputPrimaryRef.isEmpty()
+                && m_roiInputRefs.at(index) == m_roiInputPrimaryRef;
+            parts << (isPrimary ? name + QStringLiteral("（主）") : name);
+        }
+        text = QStringLiteral("当前运算输入：") + parts.join(QStringLiteral("、"));
+        // 单选且没有显式主 ROI 时明确写出来，避免用户误以为差集已可直接执行。
+        if (m_roiInputPrimaryRef.isEmpty() && m_roiInputRefs.size() == 1)
+            text += QStringLiteral("（未指定主 ROI）");
+    }
+    m_roiOpInputSummary->setText(text);
+    m_roiOpInputSummary->setToolTip(text);
+}
 void PrototypePage::RefreshRoiChips()
 {
+    RefreshRoiOpInputSummary();
     // 可见“输入 ROI”块已移除时 chips 容器为空；refs 仍保存在 m_roiInputRefs，
     // 这里直接返回，不构造空容器/不占高度，也不清除已选输入。
     if (!m_roiChipsLayout) return;

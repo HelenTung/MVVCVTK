@@ -16,6 +16,7 @@
 #include "ReportLargeTests.h"
 #include <QApplication>
 #include <QAbstractButton>
+#include <QLabel>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QDir>
@@ -111,6 +112,36 @@ static void CheckRoiWorkbenchPreferences(QApplication& app)
     std::cout << "ROI_WORKBENCH_PREFERENCES passed\n";
 }
 
+static void CheckRoiInputSummary(QApplication& app)
+{
+    QTemporaryDir profiles;
+    if (!profiles.isValid()) throw std::runtime_error("Cannot create isolated ROI configurations");
+    app.setProperty("workbenchLayoutPath", profiles.filePath("roi-input-summary.ini"));
+    std::unique_ptr<Manual::PrototypePage> page(Manual::BuildPrototypePage("roi", nullptr));
+    if (!page) throw std::runtime_error("ROI page was not built");
+    const auto summary = [&]() -> QString {
+        auto* label = page->findChild<QLabel*>(QStringLiteral("roi-op-input-summary"));
+        if (!label) throw std::runtime_error("roi-op-input-summary label is missing");
+        return label->text();
+    };
+    const auto require = [](const bool condition, const char* text) {
+        if (!condition) throw std::runtime_error(text);
+    };
+    require(summary().startsWith(QStringLiteral("当前运算输入：未设置")),
+        "empty ROI input summary is not the unset hint");
+    page->SetRoiInputs({ QStringLiteral("区域 1"), QStringLiteral("区域 2") },
+        { QStringLiteral("roi:1"), QStringLiteral("roi:2") }, QStringLiteral("roi:1"));
+    require(summary() == QStringLiteral("当前运算输入：区域 1（主）、区域 2"),
+        "primary ROI input summary mismatch");
+    page->SetRoiInputs({ QStringLiteral("区域 1") }, { QStringLiteral("roi:1") }, QString());
+    require(summary() == QStringLiteral("当前运算输入：区域 1（未指定主 ROI）"),
+        "single ROI input summary mismatch");
+    page->SetRoiInputs({}, {}, {});
+    require(summary().startsWith(QStringLiteral("当前运算输入：未设置")),
+        "cleared ROI input summary did not reset");
+    std::cout << "ROI_INPUT_SUMMARY passed (unset, primary, single, clear)\n";
+}
+
 static int RunWorkbench(int argc, char* argv[]);
 
 int main(int argc, char* argv[])
@@ -179,6 +210,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"case", "执行指定的 JSON 用例文件", "path"});
     parser.addOption({"record", "导出自动化操作记录", "path"});
     parser.addOption({"roi-workbench-preferences", "Check profile-scoped ROI tiers and explicit shape selection"});
+    parser.addOption({"roi-input-summary", "Check ROI operation input summary binding, primary marker and reset"});
     parser.addOption({"capture-consistency-only", "仅验证四视图整组截图的绑定切换、重拍和保存失败"});
     parser.addOption({"capture-output", "四视图截图守卫的输出根目录，每次保留独立 attempt", "path"});
     parser.addOption({"report-spatial-only", "仅复跑完整 CSV 的空间配对阶段"});
@@ -212,6 +244,7 @@ static int RunWorkbench(int argc, char* argv[])
     if (!valid) parser.showHelp(2);
     try {
     if (parser.isSet("roi-workbench-preferences")) { CheckRoiWorkbenchPreferences(app); return 0; }
+    if (parser.isSet("roi-input-summary")) { CheckRoiInputSummary(app); return 0; }
     if(parser.isSet("report-csv")){Manual::CheckSavedReportComparisons(parser.value("report-csv"),parser.isSet("report-spatial-only"));return 0;}
     if(parser.isSet("reports-only")){Manual::CheckImportFooterGate();Manual::CheckReportWorkflow();return 0;}
 #if defined(MANUAL_GAP)

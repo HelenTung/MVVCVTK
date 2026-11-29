@@ -5,7 +5,15 @@
 #include "SurfaceDeterminationService.h"
 #include "SurfaceGenerationStore.h"
 #include "SurfaceOverlayStrategy.h"
+#include <vtkActor.h>
+#include <vtkCamera.h>
+#include <vtkImageData.h>
+#include <vtkPlaneSource.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkProperty.h>
 #include <vtkRenderer.h>
+#include <vtkWin32OpenGLRenderWindow.h>
+#include <vtkWindowToImageFilter.h>
 #include "SurfaceContracts.h"
 #include "SurfaceGeometryStorage.h"
 #include <vtkPolyData.h>
@@ -24,6 +32,7 @@
 #include <functional>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -202,6 +211,15 @@ public:
         return true;
     }
 
+    // 真实 Host 在 worker 发布 ready 后必须再次唤醒 owner；轮廓 job 的回归依赖该计数。
+    bool SendWorkAvailable() override
+    {
+        workAvailableCount.fetch_add(1, std::memory_order_relaxed);
+        if (std::this_thread::get_id() != ownerThread)
+            backgroundWorkAvailable.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
 
     std::vector<std::string> activeViews;
@@ -221,6 +239,10 @@ public:
     bool throwOnAttachInput = false;
     int attachInputCalls = 0;
     int detachInputCalls = 0;
+    std::atomic<int> workAvailableCount{ 0 };
+    // worker 线程发起的唤醒单独计数；owner 路径的唤醒不能冒充异步完成后补唤醒。
+    std::atomic<int> backgroundWorkAvailable{ 0 };
+    const std::thread::id ownerThread = std::this_thread::get_id();
 };
 
 struct TestHost final {
@@ -2091,6 +2113,183 @@ void TestContourThreePlanes(Checks& checks)
     checks.Get(feature.DetachHost(), "three-plane fixture detaches");
 }
 
+std::shared_ptr<SurfaceContourOverlayStrategy> FindLastContourOverlay(TestHost& host)
+{
+    for (auto item = host.views->sliceOverlay->overlays.rbegin();
+         item != host.views->sliceOverlay->overlays.rend(); ++item) {
+        if (auto contour = std::dynamic_pointer_cast<SurfaceContourOverlayStrategy>(*item))
+            return contour;
+    }
+    return {};
+}
+
+// 用真实相机+不透明灰阶切片替身渲染轮廓，统计黄色像素。
+// 这是 bottle 三轴可见性缺陷的深度测试复现：偏移为 0 时轮廓在切片背面。
+int RenderContourYellowPixels(SurfaceContourOverlayStrategy& contour, const int axis,
+    const double slicePlane, const std::array<double, 3>& offset)
+{
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    renderer->SetBackground(0.0, 0.0, 0.0);
+    constexpr double half = 0.6;
+    auto occluder = vtkSmartPointer<vtkPlaneSource>::New();
+    if (axis == 0) {
+        occluder->SetOrigin(slicePlane, -half, -half);
+        occluder->SetPoint1(slicePlane, half, -half);
+        occluder->SetPoint2(slicePlane, -half, half);
+    } else if (axis == 1) {
+        occluder->SetOrigin(-half, slicePlane, -half);
+        occluder->SetPoint1(half, slicePlane, -half);
+        occluder->SetPoint2(-half, slicePlane, half);
+    } else {
+        occluder->SetOrigin(-half, -half, slicePlane);
+        occluder->SetPoint1(half, -half, slicePlane);
+        occluder->SetPoint2(-half, half, slicePlane);
+    }
+    auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    mapper->SetInputConnection(occluder->GetOutputPort());
+    auto actor = vtkSmartPointer<vtkActor>::New();
+    actor->SetMapper(mapper);
+    actor->GetProperty()->SetColor(1.0, 1.0, 1.0);
+    actor->GetProperty()->SetLighting(false);
+    actor->SetPickable(false);
+    renderer->AddActor(actor);
+    contour.SetPlaneOffset(offset);
+    contour.AttachRenderer(renderer);
+    auto* camera = renderer->GetActiveCamera();
+    camera->ParallelProjectionOn();
+    camera->SetFocalPoint(0.0, 0.0, 0.0);
+    if (axis == 0) {
+        camera->SetPosition(2.0, 0.0, 0.0);
+        camera->SetViewUp(0.0, 0.0, 1.0);
+    } else if (axis == 1) {
+        camera->SetPosition(0.0, 2.0, 0.0);
+        camera->SetViewUp(0.0, 0.0, 1.0);
+    } else {
+        camera->SetPosition(0.0, 0.0, 2.0);
+        camera->SetViewUp(0.0, 1.0, 0.0);
+    }
+    camera->SetParallelScale(0.8);
+    camera->SetClippingRange(1.0, 3.0);
+    auto window = vtkSmartPointer<vtkWin32OpenGLRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetMultiSamples(0);
+    window->SetSize(200, 200);
+    window->AddRenderer(renderer);
+    window->Render();
+    auto grab = vtkSmartPointer<vtkWindowToImageFilter>::New();
+    grab->SetInput(window);
+    grab->ReadFrontBufferOff();
+    grab->SetInputBufferTypeToRGB();
+    grab->Update();
+    int yellow = -1;
+    if (auto* image = grab->GetOutput(); image && image->GetScalarPointer()) {
+        const int components = image->GetNumberOfScalarComponents();
+        const auto* data = static_cast<const unsigned char*>(image->GetScalarPointer());
+        const auto points = static_cast<std::size_t>(image->GetNumberOfPoints());
+        yellow = 0;
+        for (std::size_t index = 0; index < points; ++index) {
+            const auto* pixel = data + index * components;
+            // 预览轮廓为 (1,1,0)；FXAA 会混出过渡色，阈值覆盖主色即可。
+            if (pixel[0] > 150 && pixel[1] > 150 && pixel[2] < 120) ++yellow;
+        }
+    }
+    contour.DetachRenderer(renderer);
+    return yellow;
+}
+
+void TestContourHalfVoxelAlignmentAndWake(Checks& checks)
+{
+    // 根因数值：bottle 384×380×741 / 0.2 mm；cursor 世界坐标在数据中心时，
+    // X/Y 的连续索引略小于 x.5，lround 向下取整，轮廓落后灰阶切片约 0.1 mm。
+    {
+        auto bottle = vtkSmartPointer<vtkImageData>::New();
+        bottle->SetExtent(0, 383, 0, 379, 0, 740);
+        bottle->SetSpacing(0.2, 0.2, 0.2);
+        bottle->SetOrigin(0.0, 0.0, 0.0);
+        // 前端落位可比名义中心低 0.01 体素（实数据注册舍入即可造成）；
+        // X/Y 连续索引停在 x.5 下方，lround 因此向下取整，Z 仍精确共面。
+        double center[3]{};
+        bottle->GetCenter(center);
+        const std::array<double, 3> cursorWorld{
+            center[0] - 0.002, center[1] - 0.002, center[2] };
+        double continuous[3]{};
+        bottle->TransformPhysicalPointToContinuousIndex(cursorWorld.data(), continuous);
+        const std::array<int, 3> slice{
+            static_cast<int>(std::lround(continuous[0])),
+            static_cast<int>(std::lround(continuous[1])),
+            static_cast<int>(std::lround(continuous[2])) };
+        std::cout << std::setprecision(17)
+                  << "CONTOUR_BOTTLE_GEOMETRY dims=384x380x741 spacing=0.2"
+                  << " continuous=" << continuous[0] << ',' << continuous[1] << ',' << continuous[2]
+                  << " slice=" << slice[0] << ',' << slice[1] << ',' << slice[2]
+                  << " lround_delta_mm=" << (continuous[0] - slice[0]) * 0.2
+                  << ',' << (continuous[1] - slice[1]) * 0.2
+                  << ',' << (continuous[2] - slice[2]) * 0.2 << '\n';
+        checks.Get(slice[0] == 191 && slice[1] == 189 && slice[2] == 370
+                && continuous[0] < 191.5 && continuous[1] < 189.5
+                && std::abs(continuous[2] - 370.0) < 1e-9,
+            "bottle centre rounds X/Y down by half a voxel while Z stays coplanar");
+    }
+
+    TestHost host(BuildSnapshot({ 4, 4, 4 }, { 0.2, 0.2, 0.2 }, { 0.0, 0.0, 0.0 },
+        { 1,0,0, 0,1,0, 0,0,1 }, VTK_FLOAT, [](const Point3& point) {
+            return point[0] + 2.0 * point[1] + 3.0 * point[2];
+        }));
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "half-voxel contour fixture attaches");
+    const auto source = host.data->GetPrimaryImage()->data->self;
+    const std::array<const char*, 3> viewIds{
+        "slice-left-right", "slice-front-back", "slice-top-down" };
+    for (int axis = 0; axis < 3; ++axis) {
+        const int wakeBefore = host.host->backgroundWorkAvailable.load();
+        SurfaceContourPreviewRequest request;
+        request.source = source;
+        // 三个轴向切片在该 iso 下都有非退化截线；避开网格点精确命中。
+        request.iso = 0.9;
+        request.targetViews.viewIds = { viewIds[static_cast<std::size_t>(axis)] };
+        // 0.29 mm = 连续索引 1.45：lround 向下到体素平面 0.2，偏差 0.09 mm。
+        request.cursorWorld = { 0.29, 0.29, 0.29 };
+        const auto admission = feature.SendRequest(request);
+        const bool attached = admission.status == SurfaceAdmissionStatus::Accepted
+            && WaitUntil(feature, [&] { return feature.GetContourPreviewPlaneCount() == 1; });
+        auto contour = attached ? FindLastContourOverlay(host) : nullptr;
+        const auto offset = contour ? contour->GetPlaneOffset()
+            : std::array<double, 3>{ 0.0, 0.0, 0.0 };
+        const auto bounds = feature.GetContourPreviewBounds();
+        std::cout << std::setprecision(17) << "CONTOUR_ALIGN axis=" << axis
+                  << " bounds_axis=" << bounds[axis * 2] << ',' << bounds[axis * 2 + 1]
+                  << " offset=" << offset[0] << ',' << offset[1] << ',' << offset[2] << '\n';
+        // 轮廓点由 vtkContourFilter 以 float32 保存，0.2 平面实测 0.20000000298。
+        checks.Get(attached && contour
+                && std::abs(bounds[axis * 2] - 0.2) < 1e-6
+                && std::abs(bounds[axis * 2 + 1] - 0.2) < 1e-6,
+            "contour keeps the native voxel-plane bounds contract");
+        checks.Get(contour && offset[static_cast<std::size_t>(axis)] > 0.09
+                && offset[static_cast<std::size_t>(axis)] < 0.11
+                && std::abs(offset[static_cast<std::size_t>((axis + 1) % 3)]) < 1e-9
+                && std::abs(offset[static_cast<std::size_t>((axis + 2) % 3)]) < 1e-9,
+            "contour actor is shifted from the voxel plane onto the cursor plane");
+        checks.Get(WaitUntil(feature, [&] {
+                return host.host->backgroundWorkAvailable.load() > wakeBefore;
+            }),
+            "contour worker wakes the owner after publishing ready");
+        if (contour) {
+            const int hidden = RenderContourYellowPixels(*contour, axis, 0.29, { 0.0, 0.0, 0.0 });
+            const int visible = RenderContourYellowPixels(*contour, axis, 0.29, offset);
+            std::cout << "CONTOUR_DEPTH axis=" << axis
+                      << " without_offset_px=" << hidden
+                      << " with_offset_px=" << visible << '\n';
+            checks.Get(hidden == 0 && visible > 0,
+                "half-voxel contour is occluded without compensation and visible with it");
+        }
+        SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+        checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
+            && feature.GetContourPreviewPlaneCount() == 0,
+            "half-voxel contour clears before the next axis");
+    }
+    checks.Get(feature.DetachHost(), "half-voxel contour fixture detaches");
+}
+
 void TestContourClearedByExternalBinding(Checks& checks)
 {
     TestHost host(BuildSphere());
@@ -2659,6 +2858,7 @@ int GetSurfaceLifecycleFailCount()
     TestContourPendingVisibility(checks);
     TestContourPlaneSwitchOnlyOne(checks);
     TestContourThreePlanes(checks);
+    TestContourHalfVoxelAlignmentAndWake(checks);
     TestContourVisibilityPriority(checks);
     TestFormalPublicationClearsContour(checks);
     TestPreviewClearDuringFormalBusy(checks);

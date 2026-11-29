@@ -17,6 +17,8 @@
 #include "SurfaceGenerationStore.h"
 #include "SurfaceContracts.h"
 #include "SurfaceGeometryStorage.h"
+#include "SurfaceHistogramEstimator.h"
+#include "SurfaceRecipe.h"
 
 #include "MeshVtkStorage.h"
 #include "SurfaceOverlayStrategy.h"
@@ -28,6 +30,7 @@
 #include <vtkExtractCells.h>
 #include <vtkExtractVOI.h>
 #include <vtkIdList.h>
+#include <vtkMatrix3x3.h>
 #include <vtkUnstructuredGrid.h>
 #include "Render/Contracts/SlicePlaneState.h"
 #include <vtkPoints.h>
@@ -43,6 +46,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <exception>
 #include <functional>
@@ -60,6 +64,93 @@
 #include <vector>
 
 namespace {
+
+// 诊断开关：只在显式设置 MVVCVTK_CONTOUR_DIAG=1 时打印轮廓落位数值。
+bool GetContourDiagEnabled()
+{
+    char* value = nullptr;
+    size_t length = 0;
+    const bool found = _dupenv_s(&value, &length, "MVVCVTK_CONTOUR_DIAG") == 0
+        && value != nullptr;
+    const bool enabled = found && value[0] != '\0' && value[0] != '0';
+    std::free(value);
+    return enabled;
+}
+
+template <typename T>
+double ReadScalarTyped(const void* values, const std::size_t index)
+{
+    return static_cast<double>(static_cast<const T*>(values)[index]);
+}
+
+bool AssignContourReadScalar(SurfaceHistogramInput& input, const int scalarType)
+{
+    switch (scalarType) {
+    case VTK_UNSIGNED_CHAR: input.readScalar = &ReadScalarTyped<unsigned char>; return true;
+    case VTK_CHAR: input.readScalar = &ReadScalarTyped<char>; return true;
+    case VTK_SHORT: input.readScalar = &ReadScalarTyped<short>; return true;
+    case VTK_UNSIGNED_SHORT: input.readScalar = &ReadScalarTyped<unsigned short>; return true;
+    case VTK_INT: input.readScalar = &ReadScalarTyped<int>; return true;
+    case VTK_UNSIGNED_INT: input.readScalar = &ReadScalarTyped<unsigned int>; return true;
+    case VTK_FLOAT: input.readScalar = &ReadScalarTyped<float>; return true;
+    case VTK_DOUBLE: input.readScalar = &ReadScalarTyped<double>; return true;
+    default: return false;
+    }
+}
+
+// 轻量轮廓失败（请求阈值高于材料分布、抽线 0 条）时，用表面算法同一套
+// 直方图估计器求默认 ISO，再重试一次；不写结果、不改正式状态。
+std::optional<double> EstimateContourIso(vtkImageData* image, vtkImageData* mask,
+    const std::function<bool()>& isCancelled)
+{
+    if (!image || !image->GetPointData() || !image->GetPointData()->GetScalars())
+        return std::nullopt;
+    int extent[6]{};
+    image->GetExtent(extent);
+    SurfaceHistogramInput input;
+    input.dimensions = {
+        extent[1] - extent[0] + 1,
+        extent[3] - extent[2] + 1,
+        extent[5] - extent[4] + 1 };
+    if (std::any_of(input.dimensions.begin(), input.dimensions.end(),
+            [](const int value) { return value <= 0; })) return std::nullopt;
+    input.values = image->GetScalarPointer();
+    // 估计器只接受无捕获函数指针；按标量类型绑定模板实例，可并行采样。
+    if (!AssignContourReadScalar(input, image->GetScalarType())) return std::nullopt;
+    input.validity = mask
+        ? static_cast<const unsigned char*>(mask->GetScalarPointer()) : nullptr;
+    input.allowParallel = true;
+    input.extentMinimum = { extent[0], extent[2], extent[4] };
+    double origin[3]{};
+    image->GetOrigin(origin);
+    input.origin = { origin[0], origin[1], origin[2] };
+    double spacing[3]{ 1.0, 1.0, 1.0 };
+    image->GetSpacing(spacing);
+    const auto* direction = image->GetDirectionMatrix();
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const double element = direction
+                ? direction->GetElement(row, column) : (row == column ? 1.0 : 0.0);
+            input.indexToModel[row * 3 + column] = element * spacing[column];
+        }
+    }
+    auto indexToModel = vtkSmartPointer<vtkMatrix3x3>::New();
+    indexToModel->DeepCopy(input.indexToModel.data());
+    if (!indexToModel->Determinant()) return std::nullopt;
+    auto modelToIndex = vtkSmartPointer<vtkMatrix3x3>::New();
+    vtkMatrix3x3::Invert(indexToModel, modelToIndex);
+    for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column)
+            input.modelToIndex[row * 3 + column] = modelToIndex->GetElement(row, column);
+    std::optional<SurfaceIsoEstimate> estimate;
+    std::string message;
+    const auto failure = SurfaceHistogramEstimator::BuildEstimate(
+        input, isCancelled, estimate, message, nullptr);
+    if (failure != SurfaceFailureReason::None || !estimate
+        || !std::isfinite(estimate->isoValue) || estimate->isoValue <= 0.0)
+        return std::nullopt;
+    return estimate->isoValue;
+}
 
 constexpr std::string_view featureId = "surface-determination";
 constexpr std::size_t completionBatchLimit = 8;
@@ -263,12 +354,25 @@ private:
         std::vector<OverlayBinding> bindings;
     };
 
+    // 同一数据源/同一轮三轴共用一次直方图估计，避免 3 份 108M 体数据扫描。
+    struct ContourIsoShared final {
+        std::mutex mutex;
+        bool computed = false;
+        std::optional<double> iso;
+    };
     struct ContourJob final {
         std::uint64_t generation = 0;
+        std::shared_ptr<ContourIsoShared> isoShared;
         DataRevisionRef sourceRevision;
         HostFeatureView view;
         int axis = 0;
         int slice = 0;
+        // cursor 沿本轴的连续索引；slice 与它相差半个体素时，轮廓平面会在
+        // 不透明灰阶切片之后被 Z-Buffer 遮挡，挂接时需在模型空间补偿。
+        double continuous = 0.0;
+        std::array<double, 3> planeOffset{ 0.0, 0.0, 0.0 };
+        // 标量范围由宿主线程预计算；worker 只读，避免并发触发 VTK 懒缓存写。
+        bool allowFallback = false;
         vtkSmartPointer<vtkImageData> sourceImage, validityMask;
         int extent[6]{ 0, 0, 0, 0, 0, 0 };
         double iso = 0.0;
@@ -474,6 +578,9 @@ private:
     std::map<DataRevisionRef, std::vector<HostFeatureView>> m_formalViewIntents;
     // 预览轮廓按轴 0/1/2（LeftRight/FrontBack/TopDown）独立挂接，互不取消。
     std::array<ContourPlane,3> m_contourPlanes;
+    // 轮廓失败回退的 ISO 估计按源修订缓存；三轴共享，最多估计一次。
+    std::shared_ptr<ContourIsoShared> m_contourIsoShared;
+    DataRevisionRef m_contourIsoSource;
     std::vector<std::unique_ptr<ContourJob>> m_retiredContourJobs;
     bool m_hasContourPreview = false;
     std::array<double, 6> m_contourBounds{ 0, 0, 0, 0, 0, 0 };
@@ -2758,6 +2865,11 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     auto* image = source->image.GetPointer();
     int extent[6];
     image->GetExtent(extent);
+    // 标量范围在宿主线程只算一次，worker 只读结果，避免并发懒缓存写与重复扫描。
+    double scalarRange[2]{};
+    image->GetScalarRange(scalarRange);
+    const bool hasScalarRange = std::isfinite(scalarRange[0])
+        && std::isfinite(scalarRange[1]) && scalarRange[1] > scalarRange[0];
     const auto transform = std::dynamic_pointer_cast<FeatureModelTransformPort>(m_host);
     const auto pose = transform ? transform->GetTransformState() : std::nullopt;
     auto point = request.cursorWorld;
@@ -2774,23 +2886,83 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     image->TransformPhysicalPointToContinuousIndex(point.data(), continuous);
     if (!std::all_of(std::begin(continuous), std::end(continuous),
             [](double value) { return std::isfinite(value); })) return false;
+    // 临时诊断钩子：核对实数据三轴连续索引与半体素落侧，缺省关闭。
+    if (GetContourDiagEnabled()) {
+        std::cout << "CONTOUR_DIAG cursorWorld=" << request.cursorWorld[0] << ','
+                  << request.cursorWorld[1] << ',' << request.cursorWorld[2]
+                  << " modelPoint=" << point[0] << ',' << point[1] << ',' << point[2]
+                  << " continuous=" << continuous[0] << ',' << continuous[1] << ','
+                  << continuous[2] << " iso=" << request.iso
+                  << " pose=" << (pose ? 1 : 0) << '\n';
+    }
+
+    // 同一源修订复用同一估计缓存；源变化时换新对象（owner 线程独占写引用）。
+    if (!m_contourIsoShared || m_contourIsoSource != request.source) {
+        m_contourIsoShared = std::make_shared<ContourIsoShared>();
+        m_contourIsoSource = request.source;
+    }
+    const auto contourIsoShared = m_contourIsoShared;
 
     for (int axis = 0; axis < 3; ++axis) {
         if (!selectedAxis[axis] || extent[axis * 2] > extent[axis * 2 + 1]) continue;
         const auto& view = planeViews[axis];
-        const auto slice = static_cast<int>(std::lround(std::clamp(continuous[axis],
-            static_cast<double>(extent[axis * 2]), static_cast<double>(extent[axis * 2 + 1]))));
+        const double continuousOnAxis = std::clamp(continuous[axis],
+            static_cast<double>(extent[axis * 2]), static_cast<double>(extent[axis * 2 + 1]));
+        const auto slice = static_cast<int>(std::lround(continuousOnAxis));
+        // 轮廓只在整数体素切片上抽取，而灰阶切片停在 cursor 连续坐标；偶数尺寸
+        // 的体数据中心会得到 x.4999…，lround 向下后轮廓落到切片背面被 Z-Buffer
+        // 吞掉。这里把半体素差值折算成模型空间平移，并沿相机方向留极小余量。
+        double spacing[3]{ 1.0, 1.0, 1.0 };
+        image->GetSpacing(spacing);
+        const auto* direction = image->GetDirectionMatrix();
+        const double indexDelta = continuousOnAxis - static_cast<double>(slice);
+        std::array<double, 3> planeOffset{ 0.0, 0.0, 0.0 };
+        if (indexDelta != 0.0) {
+            for (int row = 0; row < 3; ++row) {
+                const double element = direction
+                    ? direction->GetElement(row, axis)
+                    : (row == axis ? 1.0 : 0.0);
+                planeOffset[row] = indexDelta * spacing[axis] * element;
+            }
+        }
+        // 三个 2D 视图的相机都在世界 +axis 方向；换算到模型空间后朝相机微偏。
+        std::array<double, 3> cameraModel{
+            axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, axis == 2 ? 1.0 : 0.0 };
+        if (pose) {
+            for (int row = 0; row < 3; ++row)
+                cameraModel[row] = pose->worldToModel[row * 4 + axis];
+        }
+        const double cameraLength = std::sqrt(
+            cameraModel[0] * cameraModel[0] + cameraModel[1] * cameraModel[1]
+            + cameraModel[2] * cameraModel[2]);
+        const double minSpacing = std::min({ spacing[0], spacing[1], spacing[2] });
+        if (std::isfinite(cameraLength) && cameraLength > 0.0
+            && std::isfinite(minSpacing) && minSpacing > 0.0) {
+            const double epsilon = minSpacing * 0.02;
+            for (int row = 0; row < 3; ++row)
+                planeOffset[row] += cameraModel[row] / cameraLength * epsilon;
+        }
+        if (GetContourDiagEnabled()) {
+            std::cout << "CONTOUR_DIAG axis=" << axis << " continuous=" << continuousOnAxis
+                      << " slice=" << slice << " indexDelta=" << indexDelta
+                      << " planeOffset=" << planeOffset[axis] << '\n';
+        }
         // 只替换本轴 job；其他两轴保持现有 job/binding，不互相取消。
         auto& plane = m_contourPlanes[axis];
         CancelContourJob(axis);
         ++plane.generation;
         auto job = std::make_unique<ContourJob>();
         job->generation = plane.generation;
+        job->isoShared = contourIsoShared;
         job->sourceRevision = request.source;
         job->view = view;
         job->axis = axis;
         job->slice = slice;
+        job->continuous = continuousOnAxis;
+        job->planeOffset = planeOffset;
         job->iso = request.iso;
+        job->allowFallback = hasScalarRange
+            && request.iso >= scalarRange[0] && request.iso <= scalarRange[1];
         job->sourceImage = source->image;
         job->validityMask = source->validityMask;
         std::copy_n(extent, 6, job->extent);
@@ -2798,7 +2970,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         job->extent[axis * 2 + 1] = slice;
         job->requestedAt = started;
         auto* rawJob = job.get();
-        job->worker = std::thread([rawJob] {
+        job->worker = std::thread([rawJob,
+            weakHost = std::weak_ptr<FeatureHostControl>(m_host)] {
             try {
                 auto voi = vtkSmartPointer<vtkExtractVOI>::New();
                 voi->SetInputData(rawJob->sourceImage);
@@ -2844,22 +3017,71 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
                         // The 2D contour filter consumes the slice's native extent.
                         contour->SetInputData(sliceImage);
                     }
-                    if (canContour) {
-                        contour->SetValue(0, rawJob->iso);
+                    const auto applyContour = [&](const double iso) {
+                        contour->SetValue(0, iso);
                         contour->Update();
                         auto* output = contour->GetOutput();
-                        if (output && output->GetNumberOfLines() && !rawJob->cancelled->load(std::memory_order_acquire)) {
+                        if (output && output->GetNumberOfLines()
+                            && !rawJob->cancelled->load(std::memory_order_acquire)) {
                             rawJob->data = output;
                             output->GetBounds(rawJob->bounds.data());
+                            return true;
+                        }
+                        return false;
+                    };
+                    if (canContour) (void)applyContour(rawJob->iso);
+                    // 只对落在原始灰度范围内的“偏高但合理”阈值回退；越界阈值
+                    // （如 1e9）保持失败语义，供既有失败/清轴契约使用。
+                    if (canContour && !rawJob->data && rawJob->iso > 0.0
+                        && rawJob->allowFallback
+                        && !rawJob->cancelled->load(std::memory_order_acquire)) {
+                        // 显示自动阈值偏高时首轮抽线为 0；用表面直方图估计的默认 ISO 重试。
+                        // 三轴共用同一缓存：持锁计算一次，其余轴等待后直接复用。
+                        std::optional<double> fallback;
+                        if (rawJob->isoShared) {
+                            const std::lock_guard<std::mutex> lock(rawJob->isoShared->mutex);
+                            if (!rawJob->isoShared->computed) {
+                                const auto estimate = EstimateContourIso(rawJob->sourceImage,
+                                    rawJob->validityMask, [&] {
+                                        return rawJob->cancelled->load(std::memory_order_acquire);
+                                    });
+                                // 取消且无结果时不置 computed，避免把空估计锁死在同一源修订。
+                                if (!rawJob->cancelled->load(std::memory_order_acquire) || estimate) {
+                                    rawJob->isoShared->iso = estimate;
+                                    rawJob->isoShared->computed = true;
+                                }
+                                fallback = estimate;
+                            } else {
+                                fallback = rawJob->isoShared->iso;
+                            }
+                        }
+                        if (fallback && GetContourDiagEnabled()) {
+                            std::cout << "CONTOUR_DIAG fallback axis=" << rawJob->axis
+                                      << " requestIso=" << rawJob->iso
+                                      << " estimateIso=" << *fallback << '\n';
+                        }
+                        if (fallback && std::abs(*fallback - rawJob->iso) > 1e-9) {
+                            rawJob->iso = *fallback;
+                            (void)applyContour(*fallback);
                         }
                     }
                 }
             } catch (...) {
                 rawJob->data = nullptr;
             }
+            if (GetContourDiagEnabled()) {
+                std::cout << "CONTOUR_DIAG worker axis=" << rawJob->axis
+                          << " slice=" << rawJob->slice << " iso=" << rawJob->iso
+                          << " lines=" << (rawJob->data ? rawJob->data->GetNumberOfLines() : 0)
+                          << " cancelled=" << (rawJob->cancelled->load(std::memory_order_acquire) ? 1 : 0)
+                          << '\n';
+            }
             rawJob->failed.store(!rawJob->data, std::memory_order_release);
             rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
+            // 大体积 X/Y 抽线可能超过前端 2 s 轮询窗口；ready 后再次唤醒 owner。
+            // weak_ptr 在 host 退场后失效，不会在析构竞争窗口触碰已销毁对象。
+            if (const auto host = weakHost.lock()) (void)host->SendWorkAvailable();
         });
         // plane.sourceRevision 只表示当前已挂接的显示源；pending B 的身份在
         // job.sourceRevision，不能提前覆盖仍显示的 A。
@@ -2901,6 +3123,12 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         if (!plane.job) continue;
         auto& job = *plane.job;
         if (!job.ready.load(std::memory_order_acquire)) continue;
+        if (GetContourDiagEnabled()) {
+            std::cout << "CONTOUR_DIAG poll axis=" << axis
+                      << " failed=" << (job.failed.load(std::memory_order_acquire) ? 1 : 0)
+                      << " cancelled=" << (job.cancelled->load(std::memory_order_acquire) ? 1 : 0)
+                      << " hasData=" << (job.data ? 1 : 0) << '\n';
+        }
         if (job.worker.joinable()) job.worker.join();
         const bool cancelled = job.cancelled->load(std::memory_order_acquire);
         const bool failed = job.failed.load(std::memory_order_acquire);
@@ -2909,8 +3137,20 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         auto data = job.data;
         const auto view = job.view;
         const auto bounds = job.bounds;
+        const auto planeOffset = job.planeOffset;
+        const auto jobIso = job.iso;
+        const auto jobSlice = job.slice;
+        const auto waitMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - job.requestedAt).count();
         plane.job.reset();
-        if (cancelled || generation != plane.generation) continue;
+        const auto diagDrop = [axis](const char* reason) {
+            if (GetContourDiagEnabled())
+                std::cout << "CONTOUR_DIAG drop axis=" << axis << " reason=" << reason << '\n';
+        };
+        if (cancelled || generation != plane.generation) {
+            diagDrop(cancelled ? "cancelled" : "generation");
+            continue;
+        }
         // 源在 job 在途时被卸载：即使 generation 匹配也不得挂回已退役 A。
         const bool isSourceRetired = m_retiredSourceRevisions.count(sourceRevision) != 0
             || (GetDataRevisionRefValid(sourceRevision) && m_data
@@ -2929,6 +3169,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
                 ClearContourDisplay(axis);
                 if (hadContour) (void)SendContourDelta({ contourView });
             }
+            diagDrop("source-retired");
             continue;
         }
         if (failed || !data) {
@@ -2936,6 +3177,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
             const auto contourView = view.id;
             RemoveContourPlane(axis);
             if (hadContour) (void)SendContourDelta({ contourView });
+            diagDrop("failed-or-empty");
             continue;
         }
         // 正式显示可能在本 job 在途时被重新打开：挂接前再次检查，正式优先。
@@ -2944,6 +3186,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
             const auto contourView = view.id;
             RemoveContourPlane(axis);
             if (hadContour) (void)SendContourDelta({ contourView });
+            diagDrop("formal-display");
             continue;
         }
 
@@ -2953,12 +3196,14 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
             const auto contourView = view.id;
             RemoveContourPlane(axis);
             if (hadContour) (void)SendContourDelta({ contourView });
+            diagDrop("no-overlay-service");
             continue;
         }
         std::shared_ptr<SurfaceContourOverlayStrategy> reuse;
         if (plane.binding && plane.binding->viewId == view.id)
             reuse = std::dynamic_pointer_cast<SurfaceContourOverlayStrategy>(plane.binding->overlay);
         if (reuse) {
+            reuse->SetPlaneOffset(planeOffset);
             reuse->SetInputData(data);
         } else {
             if (plane.binding) {
@@ -2968,10 +3213,12 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
                 RemoveBindings(removed);
             }
             auto overlay = std::make_shared<SurfaceContourOverlayStrategy>();
+            overlay->SetPlaneOffset(planeOffset);
             overlay->SetInputData(data);
             if (!service->AttachOverlay(overlay)) {
                 service->RemoveOverlay(overlay);
                 RemoveContourPlane(axis);
+                diagDrop("attach-rejected");
                 continue;
             }
             plane.binding = OverlayBinding{ service, overlay, view.id };
@@ -2981,6 +3228,11 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         plane.bounds = bounds;
         RecomputeContourSummary();
         attachedViews.push_back(view.id);
+        if (GetContourDiagEnabled()) {
+            std::cout << "CONTOUR_DIAG attach axis=" << axis << " view=" << view.id
+                      << " slice=" << jobSlice << " iso=" << jobIso
+                      << " wait_ms=" << waitMs << '\n';
+        }
     }
     if (attachedViews.empty()) return false;
     // 活动集合必须覆盖所有仍挂接的轮廓轴 + 正式/对象绑定；仅用本轮 attachedViews

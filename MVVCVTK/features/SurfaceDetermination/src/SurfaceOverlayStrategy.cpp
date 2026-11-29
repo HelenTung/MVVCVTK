@@ -4,6 +4,7 @@
 #include <vtkActor.h>
 #include <vtkCutter.h>
 #include <vtkDataObject.h>
+#include <vtkMatrix4x4.h>
 #include <vtkPlane.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
@@ -168,9 +169,34 @@ void SurfaceContourOverlayStrategy::SetInputData(vtkSmartPointer<vtkDataObject> 
     if (!contour) return;
     m_mapper->SetInputData(contour);
 }
+void SurfaceContourOverlayStrategy::SetPlaneOffset(
+    const std::array<double, 3>& offset)
+{
+    if (offset == m_planeOffset) return;
+    m_planeOffset = offset;
+    ApplyTransform();
+}
 void SurfaceContourOverlayStrategy::SetOverlayState(const FeatureOverlayState& state)
 {
-    Set3DPropsTransform(state.modelToWorld);
+    m_modelToWorld = state.modelToWorld;
+    ApplyTransform();
+}
+void SurfaceContourOverlayStrategy::ApplyTransform()
+{
+    // 轮廓数据仍在体素平面（bounds 契约不变）；只在 actor 变换中补偿半体素停靠，
+    // 并沿相机方向微偏，确保与不透明灰阶切片共面时仍能通过深度测试。
+    auto matrix = vtkSmartPointer<vtkMatrix4x4>::New();
+    matrix->DeepCopy(m_modelToWorld.data());
+    if (m_planeOffset[0] != 0.0 || m_planeOffset[1] != 0.0 || m_planeOffset[2] != 0.0) {
+        for (int row = 0; row < 3; ++row) {
+            matrix->SetElement(row, 3,
+                matrix->GetElement(row, 0) * m_planeOffset[0]
+                + matrix->GetElement(row, 1) * m_planeOffset[1]
+                + matrix->GetElement(row, 2) * m_planeOffset[2]
+                + matrix->GetElement(row, 3));
+        }
+    }
+    m_actor->SetUserMatrix(matrix);
 }
 void SurfaceContourOverlayStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> renderer)
 {

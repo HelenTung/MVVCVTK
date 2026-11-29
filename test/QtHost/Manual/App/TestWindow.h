@@ -169,6 +169,7 @@ public:
     void RunRoiSourceMatrix(const QString& outputDir);
     // 测试钩子：零件/孔隙批次收纳证据（分割、两次拆分、显隐耗时、重命名、截图）。
     void RunPartBatches(const QString& outputDir);    void RunRoiColorStates(const QString& outputDir);
+    void RunRoiInputSummaryShot(const QString& outputDir);
     // 测试钩子：ROI 编辑与运算页签的点击闭环（编辑/并交差/形态学）。
     void RunRoiEditOp(const QString& outputDir);
     // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言；cancelOnly 只跑可见 Cancel 专项。
@@ -327,6 +328,8 @@ private:
     void ConnectSurfacePreviewInputs();
     void RequestSurfacePreview();
     void SendSurfacePreview();
+    // 自动估计完成后用成熟 ISO 重新请求轻量轮廓；手动阈值不覆盖用户输入。
+    void SyncSurfacePreviewIso();
     bool IsCurrentSurfacePreview(const SessionRuntime* runtime, std::uint64_t epoch) const;
     void PollSurfaceContour(SessionRuntime* runtime, std::uint64_t epoch, int expected);
     void ClearSurfacePreviewDisplay();
@@ -593,6 +596,10 @@ private:
     QString m_surfaceTrackingActive;
     std::uint64_t m_surfacePreviewEpoch = 0;
     std::uint64_t m_discardedSurfacePreviewCompletions = 0;
+    // 最近一次轻量轮廓请求实际使用的 ISO；0 表示尚无有效请求。
+    double m_surfacePreviewRequestedIso = 0.0;
+    // 自动估计成熟后，下一次轻量轮廓请求优先使用的 ISO；>0 时消费一次。
+    double m_surfacePreviewIsoOverride = 0.0;
     bool m_surfaceDisplayedKnown = false;
     QLabel* m_startupFeedback = nullptr;
     bool m_settingsFailureReported = false;

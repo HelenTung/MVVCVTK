@@ -3628,21 +3628,45 @@ void TestWindow::SendSurfacePreview()
     // 这样首次进入模式无需先跑完整 Preview 也能立即出轮廓。
     const auto observed = surface->GetObservedState();
     double iso = 0.0;
-    try {
-        const auto requested = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"))
-            .value(QStringLiteral("initialIsoValue"));
-        if (requested.isDouble()) iso = requested.toDouble();
-    } catch (...) {}
-    if (!(iso > 0.0) || !std::isfinite(iso))
-        iso = observed.value(QStringLiteral("isoEstimate")).toObject()
-            .value(QStringLiteral("iso")).toDouble();
-    if (!(iso > 0.0) || !std::isfinite(iso)) {
-        const auto view = session->GetRenderViewState({"primary-3d"});
-        if (view) iso = view->autoIsoThreshold.value_or(view->isoThreshold);
+    if (m_surfacePreviewIsoOverride > 0.0 && std::isfinite(m_surfacePreviewIsoOverride)) {
+        // 自动估计成熟后的定向刷新：本次请求使用成熟 ISO，消费后回到常规来源。
+        iso = m_surfacePreviewIsoOverride;
+        m_surfacePreviewIsoOverride = 0.0;
+    } else {
+        try {
+            const auto requested = surface->GetActionParameters(QStringLiteral("GlobalAutomatic"))
+                .value(QStringLiteral("initialIsoValue"));
+            if (requested.isDouble()) iso = requested.toDouble();
+        } catch (...) {}
+        if (!(iso > 0.0) || !std::isfinite(iso))
+            iso = observed.value(QStringLiteral("isoEstimate")).toObject()
+                .value(QStringLiteral("iso")).toDouble();
+        if (!(iso > 0.0) || !std::isfinite(iso)) {
+            const auto view = session->GetRenderViewState({"primary-3d"});
+            if (view && view->autoBackgroundValue && view->autoMaterialValue
+                && *view->autoMaterialValue > *view->autoBackgroundValue) {
+                // 体积渲染自动阈值偏向致密材料，用作表面截线常为空（bottle 实测
+                // 22272.5 抽线 0 条）；表面阈值取背景/材料均值中点，与表面自动估计一致。
+                iso = (*view->autoBackgroundValue + *view->autoMaterialValue) * 0.5;
+            } else if (view) {
+                iso = view->autoIsoThreshold.value_or(view->isoThreshold);
+            }
+        }
     }
     if (!(iso > 0.0) || !std::isfinite(iso)) {
         QTimer::singleShot(300, this, retry);
         return;
+    }
+    m_surfacePreviewRequestedIso = iso;
+    if (const auto view = session->GetRenderViewState({"primary-3d"})) {
+        std::cout << "SURFACE_PREVIEW_ISO auto="
+                  << (view->autoIsoThreshold ? *view->autoIsoThreshold : -1.0)
+                  << " bg=" << (view->autoBackgroundValue ? *view->autoBackgroundValue : -1.0)
+                  << " mat=" << (view->autoMaterialValue ? *view->autoMaterialValue : -1.0)
+                  << " applied=" << view->isoThreshold
+                  << " estimate=" << observed.value(QStringLiteral("isoEstimate")).toObject()
+                      .value(QStringLiteral("iso")).toDouble()
+                  << " chosen=" << iso << '\n';
     }
     QJsonArray cursor{0.0, 0.0, 0.0};
     QString targetView = QStringLiteral("slice-top-down");
@@ -3693,6 +3717,38 @@ void TestWindow::SendSurfacePreview()
     QTimer::singleShot(8, this, [this, runtime, epoch, expected] {
         PollSurfaceContour(runtime, epoch, expected);
     });
+}
+
+void TestWindow::SyncSurfacePreviewIso()
+{
+    if (m_isClosing || !GetRuntime().surfaceModeActive
+        || GetRuntime().surfacePreviewBusy || GetRuntime().surfaceContourFramePending) return;
+    if (!CanAutoPreviewSurface()) return;
+    // 用户切到手动设置时，阈值以用户输入为准，不被自动估计改写。
+    if (auto* manual = findChild<QAbstractButton*>(QStringLiteral("surface-source-manual"));
+        manual && manual->isChecked()) return;
+    auto* surface = GetModule(QStringLiteral("Surface"));
+    if (!surface) return;
+    double wanted = surface->GetObservedState().value(QStringLiteral("isoEstimate"))
+        .toObject().value(QStringLiteral("iso")).toDouble();
+    if (!(wanted > 0.0) || !std::isfinite(wanted)) {
+        // 表面估计尚未生成时，用体积自动背景/材料中点作为轮廓默认阈值。
+        const auto session = GetSession();
+        const auto view = session ? session->GetRenderViewState({"primary-3d"})
+            : std::optional<HostRenderViewState>{};
+        if (view && view->autoBackgroundValue && view->autoMaterialValue
+            && *view->autoMaterialValue > *view->autoBackgroundValue)
+            wanted = (*view->autoBackgroundValue + *view->autoMaterialValue) * 0.5;
+    }
+    if (!(wanted > 0.0) || !std::isfinite(wanted)) return;
+    // 尚未首发时由进入页面负责；已用同一阈值时无需重复请求。
+    if (m_surfacePreviewRequestedIso <= 0.0) return;
+    const double tolerance = 1e-6 * (std::max)(1.0, std::abs(wanted));
+    if (std::abs(wanted - m_surfacePreviewRequestedIso) <= tolerance) return;
+    std::cout << "SURFACE_CONTOUR_ISO_REFRESH from=" << m_surfacePreviewRequestedIso
+              << " to=" << wanted << '\n';
+    m_surfacePreviewIsoOverride = wanted;
+    RequestSurfacePreview();
 }
 
 bool TestWindow::IsCurrentSurfacePreview(const SessionRuntime* runtime, std::uint64_t epoch) const
@@ -3746,6 +3802,8 @@ void TestWindow::ClearSurfacePreviewDisplay()
     runtime.surfacePreviewBusy = false;
     runtime.surfacePreviewRestart = false;
     runtime.surfaceContourCursorValid = false;
+    m_surfacePreviewRequestedIso = 0.0;
+    m_surfacePreviewIsoOverride = 0.0;
     if (runtime.surfacePreviewDebounce) runtime.surfacePreviewDebounce->stop();
     if (hadPreview) {
         InvalidateSurfaceDisplayTracking(QStringLiteral("preview-cleared"));
@@ -4789,6 +4847,8 @@ void TestWindow::QueueObserve()
             if (active || observesCompletion) panel->Observe(active);
             else panel->ObserveIfChanged();
         }
+        // 自动 ISO 估计成熟后，用成熟阈值刷新轻量轮廓，避免首次请求停留在视图回退值。
+        SyncSurfacePreviewIso();
         if (auto* page = ActivePage()) page->UpdateFooterState();
         RefreshAlgorithmBusyDialog();
         QElapsedTimer refreshClock;refreshClock.start();
@@ -15080,6 +15140,149 @@ void TestWindow::RunRoiColorStates(const QString& outputDir)
         .arg(feature->GetState().hasDraft?1:0).arg(feature->GetState().isDragging?1:0));
     std::cout << "ROI_COLOR_STATES_DONE" << '\n';
 }
+// 测试钩子：ROI 运算输入只读状态与集合运算实拍。
+// 用页面真实 Begin/Commit 建两个 ROI，经场景树 SetRoiInputs 绑定显式主 ROI，
+// 断言“当前运算输入”文案，再走页面真实集合运算入口生成新 ROI 并截图。
+void TestWindow::RunRoiInputSummaryShot(const QString& outputDir)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    const auto note = [&](const QString& text) {
+        lines << text;
+        std::cout << "ROI_INPUT_SHOT " << text.toStdString() << '\n';
+    };
+    const auto flush = [&]() {
+        QFile file(dir.filePath("roi-inputs-and-op.log"));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file);
+            stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+    };
+    const auto pump = [](int milliseconds) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < milliseconds) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitFor = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (predicate()) return true;
+            QThread::msleep(20);
+        }
+        return false;
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        const bool saved = grab().save(dir.filePath(name));
+        note(QStringLiteral("SHOT %1 saved=%2").arg(name).arg(saved ? 1 : 0));
+    };
+    ShowPage("roi");
+    pump(800);
+    auto* roiPage = dynamic_cast<PrototypePage*>(GetPageWidgetForTest("roi"));
+    auto* roiModule = GetModule(QStringLiteral("Roi"));
+    const auto session = GetSession();
+    const auto roiEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
+        GetTestFeature("roi-editing"));
+    if (!roiPage || !roiModule || !session || !roiEditor) {
+        note("SETUP failed page/module/session/editor");
+        flush();
+        std::cout << "ROI_INPUT_SHOT_DONE" << '\n';
+        return;
+    }
+    const auto descriptors = [&]() {
+        return session ? session->GetRoiDescriptors(true) : std::vector<RoiDescriptor>{};
+    };
+    const auto findByName = [&](const QString& name) -> std::optional<RoiDescriptor> {
+        for (const auto& roi : descriptors())
+            if (QString::fromStdString(roi.metadata.name) == name) return roi;
+        return std::nullopt;
+    };
+    const auto createRoi = [&](const QString& name) -> QString {
+        if (const auto existing = findByName(name)) return GetRefText(existing->revision);
+        if (roiEditor->GetState().hasDraft) {
+            roiModule->SendAction("Cancel", QJsonObject{});
+            (void)waitFor([&] { return !roiEditor->GetState().hasDraft; }, 15000);
+        }
+        roiModule->SendAction("Begin", QJsonObject{{"shape", "Box"}, {"name", name},
+            {"group", "probe"}, {"description", ""}, {"isArchived", false}});
+        if (!waitFor([&] { return roiEditor->GetState().hasDraft; }, 15000)) return {};
+        roiModule->SendAction("Commit", QJsonObject{});
+        QString ref;
+        (void)waitFor([&] {
+            const auto roi = findByName(name);
+            if (!roi) return false;
+            ref = GetRefText(roi->revision);
+            return true;
+        }, 30000);
+        return ref;
+    };
+    const QString refA = createRoi(QStringLiteral("运算输入甲"));
+    const QString refB = createRoi(QStringLiteral("运算输入乙"));
+    const auto roiA = refA.isEmpty() ? std::nullopt : findByName(QStringLiteral("运算输入甲"));
+    const auto roiB = refB.isEmpty() ? std::nullopt : findByName(QStringLiteral("运算输入乙"));
+    if (!roiA || !roiB) {
+        note(QStringLiteral("CREATE failed a=%1 b=%2").arg(refA, refB));
+        flush();
+        std::cout << "ROI_INPUT_SHOT_DONE" << '\n';
+        return;
+    }
+    const QString nameA = QString::fromStdString(roiA->metadata.name);
+    const QString nameB = QString::fromStdString(roiB->metadata.name);
+    auto* browser = GetObjectBrowserForTest();
+    const QString sourceId = SourceIdForRuntime(m_activeRuntime);
+    QJsonObject patch{{"refs", QJsonArray{refA, refB}}, {"names", QJsonArray{nameA, nameB}},
+        {"primaryRef", refA}};
+    if (!sourceId.isEmpty()) patch["$sourceDatasetId"] = sourceId;
+    if (browser) browser->onAction(QStringLiteral("Roi"), QStringLiteral("SetRoiInputs"), patch);
+    pump(400);
+    auto* summary = roiPage->findChild<QLabel*>(QStringLiteral("roi-op-input-summary"));
+    const QString expected = QStringLiteral("当前运算输入：%1（主）、%2").arg(nameA, nameB);
+    const QString actual = summary ? summary->text() : QStringLiteral("<missing>");
+    note(QStringLiteral("SUMMARY expected=\"%1\" actual=\"%2\" ok=%3")
+        .arg(expected, actual).arg(actual == expected ? 1 : 0));
+    if (auto* scroll = roiPage->findChild<QScrollArea*>())
+        if (summary) scroll->ensureWidgetVisible(summary, 16, 16);
+    pump(400);
+    shot(QStringLiteral("roi-inputs-bound.png"));
+    // 场景树绑定真实成员后，经页面真实模式按钮与页脚入口执行并集，生成新 ROI。
+    const auto clickMode = [&](const QString& objectName) {
+        auto* button = roiPage->findChild<QAbstractButton*>(objectName);
+        if (button && !button->isChecked()) button->click();
+        QCoreApplication::processEvents();
+        return button && button->isChecked();
+    };
+    const bool familySet = clickMode(QStringLiteral("roi-op-family-set"));
+    const bool unionMode = clickMode(QStringLiteral("roi-set-operation-union"));
+    const bool createMode = clickMode(QStringLiteral("roi-output-mode-CreateNew"));
+    std::set<QString> beforeRefs;
+    for (const auto& roi : descriptors()) beforeRefs.insert(GetRefText(roi.revision));
+    const int beforeCount = static_cast<int>(beforeRefs.size());
+    const bool started = roiPage->InvokePageAction(QStringLiteral("roi-run"));
+    std::optional<RoiDescriptor> created;
+    const bool settled = waitFor([&] {
+        for (const auto& roi : descriptors()) {
+            if (beforeRefs.count(GetRefText(roi.revision))) continue;
+            created = roi;
+            return true;
+        }
+        return false;
+    }, 60000);
+    note(QStringLiteral("OPERATION family=%1 union=%2 createNew=%3 started=%4 settled=%5 count=%6->%7 new=%8")
+        .arg(familySet ? 1 : 0).arg(unionMode ? 1 : 0).arg(createMode ? 1 : 0)
+        .arg(started ? 1 : 0).arg(settled ? 1 : 0)
+        .arg(beforeCount).arg(descriptors().size())
+        .arg(created ? QString::fromStdString(created->metadata.name) : QStringLiteral("<none>")));
+    pump(500);
+    shot(QStringLiteral("roi-inputs-and-op.png"));
+    std::cout << "ROI_INPUT_SHOT_DONE" << '\n';
+    flush();
+}
+
 // 测试钩子：ROI 遮挡证据。经既有 Begin/SetDraft/Commit 动作建立内部盒与包裹盒，
 // 再按相机方位切换等值面/体渲染并导出三维视图、切片视图与整窗截图。
 // 只读取会话描述符并使用显示页现有模式按钮，不改业务状态。
