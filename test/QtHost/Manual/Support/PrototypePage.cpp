@@ -6273,12 +6273,14 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
                     text = surface.isEmpty()
                         ? QStringLiteral("局部表面未生成")
                         : (points.isEmpty()
-                            ? QStringLiteral("局部表面测定：已生成局部表面")
-                            : QStringLiteral("局部表面测定：已生成局部表面（%1 个点）").arg(points));
+                            ? QStringLiteral("局部表面测定：已生成局部表面（网格仅覆盖 ROI 邻域）")
+                            : QStringLiteral("局部表面测定：已生成局部表面（%1 个点，网格仅覆盖 ROI 邻域）").arg(points));
                 } else {
+                    // 裁片模式不缩小网格：用户必须看到“完整表面 + 橙色选区”的明确说明，
+                    // 不能把一整瓶毫无区分的白表面当成 ROI 局部结果。
                     text = mesh.isEmpty()
                         ? QStringLiteral("选区未生成（面积 %1 mm²）").arg(area)
-                        : QStringLiteral("选区面积 %1 mm² ｜ 已生成选区网格").arg(area);
+                        : QStringLiteral("选区裁片：完整表面已生成，橙色高亮为选区（选区面积 %1 mm²）；如需网格仅保留 ROI，请切换到“局部表面（起轮廓）”。").arg(area);
                 }
                 self->SetLabelText("surface-selection-summary", text);
                 std::cout<<"SURFACE_SELECTION roi="<<roi.toStdString()
