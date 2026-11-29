@@ -43,6 +43,65 @@ inline RoiReadSnapshot BuildRoi(const VtkImageGridSnapshot& source,const std::ar
     return RoiEvaluator::GetRoi(committed.graph,ref,source->data->self).roi;
 }
 
+// 凸曲面 ROI：GetClipPlanes 不支持，用于证明 LocalSurface 会显式拒绝而不是退化为整卷。
+inline RoiReadSnapshot BuildSphereRoi(const VtkImageGridSnapshot& source,
+    const Point3& center, const double radius)
+{
+    DataGraphStore store;
+    RoiNode node;
+    node.primitive.shape=RoiShape::Sphere;
+    node.primitive.origin=center;
+    node.primitive.radius=radius;
+    RoiDefinition definition{source->data->self,{node}};
+    const DataRevisionRef ref{store.CreateDataEntityId(),1};
+    DataTransaction transaction;
+    transaction.outputs={{source->data->self.entityId,0,DataTypes::imageGrid3D,{},source->data->payload},
+        {ref.entityId,0,DataTypes::roiGeometry,RoiEvaluator::GetInputs(definition),std::make_shared<const RoiGeometryPayload>(definition)}};
+    const auto committed=store.SetDataCommit(transaction);
+    return RoiEvaluator::GetRoi(committed.graph,ref,source->data->self).roi;
+}
+
+inline Point3 GetModelPoint(
+    const std::array<double, 3>& origin,
+    const std::array<double, 3>& spacing,
+    const std::array<double, 9>& direction,
+    int x,
+    int y,
+    int z);
+
+// 与源网格同几何的二值掩码 ROI；索引顺序 x 最快，与 RoiEvaluator 的掩码读取一致。
+inline RoiReadSnapshot BuildMaskRoi(const VtkImageGridSnapshot& source,
+    const std::function<bool(const Point3&)>& isInside)
+{
+    const auto* image=source&&source->data
+        ?dynamic_cast<const ImageGrid3DPayload*>(source->data->payload.get()):nullptr;
+    if(!image)return {};
+    const auto grid=image->GetGeometry();
+    if(!GetGridGeometryValid(grid))return {};
+    const auto count=GetGridVoxelCount(grid);
+    if(!count)return {};
+    auto values=std::make_shared<std::vector<std::uint8_t>>(*count,0);
+    std::size_t index=0;
+    for(int z=grid.extent[4];z<=grid.extent[5];++z)
+        for(int y=grid.extent[2];y<=grid.extent[3];++y)
+            for(int x=grid.extent[0];x<=grid.extent[1];++x,++index)
+                (*values)[index]=isInside(GetModelPoint(grid.origin,grid.spacing,grid.direction,x,y,z))?1:0;
+    const std::shared_ptr<const std::vector<std::uint8_t>> maskBytes=values;
+    DataGraphStore store;
+    const DataRevisionRef maskRef{store.CreateDataEntityId(),1};
+    RoiNode node;
+    node.primitive.shape=RoiShape::MaskReference;
+    node.primitive.mask=maskRef;
+    RoiDefinition definition{source->data->self,{node}};
+    const DataRevisionRef ref{store.CreateDataEntityId(),1};
+    DataTransaction transaction;
+    transaction.outputs={{source->data->self.entityId,0,DataTypes::imageGrid3D,{},source->data->payload},
+        {maskRef.entityId,0,DataTypes::binaryMask3D,{},std::make_shared<const BinaryMask3DPayload>(grid,maskBytes)},
+        {ref.entityId,0,DataTypes::roiGeometry,RoiEvaluator::GetInputs(definition),std::make_shared<const RoiGeometryPayload>(definition)}};
+    const auto committed=store.SetDataCommit(transaction);
+    return RoiEvaluator::GetRoi(committed.graph,ref,source->data->self).roi;
+}
+
 struct Checks final {
     int failureCount = 0;
 

@@ -20,6 +20,7 @@
 
 #include "MeshVtkStorage.h"
 #include "SurfaceOverlayStrategy.h"
+#include "SurfaceSelectionOverlayStrategy.h"
 
 #include <vtkCellArray.h>
 #include <vtkImageData.h>
@@ -28,6 +29,7 @@
 #include <vtkExtractCells.h>
 #include <vtkExtractVOI.h>
 #include <vtkIdList.h>
+#include <vtkMatrix3x3.h>
 #include <vtkUnstructuredGrid.h>
 #include "Render/Contracts/SlicePlaneState.h"
 #include <vtkPoints.h>
@@ -114,6 +116,36 @@ std::shared_ptr<FeatureOverlay> CreateOverlay(
         return std::make_shared<SurfaceSliceOverlayStrategy>(
             GetSliceNormal(role), isPreview);
     }
+    return nullptr;
+}
+
+// SelectionOnly 的选片高亮：与主表面同一视图、同一变换，但独立流和高对比材质。
+std::shared_ptr<FeatureOverlay> CreateSelectionOverlay(const HostRenderViewRole role)
+{
+    if (role == HostRenderViewRole::Primary3D
+        || role == HostRenderViewRole::Composite3D) {
+        return std::make_shared<SurfaceSelectionOverlayStrategy>();
+    }
+    if (role == HostRenderViewRole::TopDownSlice
+        || role == HostRenderViewRole::FrontBackSlice
+        || role == HostRenderViewRole::LeftRightSlice) {
+        return std::make_shared<SurfaceSelectionOverlayStrategy>(
+            GetSliceNormal(role), true);
+    }
+    return nullptr;
+}
+
+// 显示推进的统一分发：主表面 3D、主表面切片与选区高亮都必须由 OnHostTick 刷新，
+// 否则选区缓存异步读完成时若主表面已就绪，选区快照会一直不被采纳。
+FeatureInternal::SpatialMeshView* GetBindingDisplay(
+    const std::shared_ptr<FeatureOverlay>& overlay)
+{
+    if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay))
+        return &mesh->GetDisplay();
+    if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay))
+        return &slice->GetDisplay();
+    if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay))
+        return &selection->GetDisplay();
     return nullptr;
 }
 
@@ -251,12 +283,15 @@ private:
         std::shared_ptr<OverlayService> service;
         std::shared_ptr<FeatureOverlay> overlay;
         std::string viewId;
+        // SelectionOnly 选区高亮；与主表面同显隐、同生命周期，但语义 display 独立。
+        bool isSelection = false;
     };
 
     struct FormalDisplay final {
         SurfaceVisibilityRequest visibility;
         DataRevisionRef source;
         DataRevisionRef mesh;
+        DataRevisionRef selectionMesh;
         HostInternal::FeatureOperationState operation;
         std::shared_ptr<FeatureInternal::SpatialMeshCache> cache;
         // The focused generation lends these bindings to m_bindings for object picking.
@@ -269,6 +304,10 @@ private:
         HostFeatureView view;
         int axis = 0;
         int slice = 0;
+        // cursor 沿本轴的连续索引；slice 与它相差半个体素时，轮廓平面会在
+        // 不透明灰阶切片之后被 Z-Buffer 遮挡，挂接时需在模型空间补偿。
+        double continuous = 0.0;
+        std::array<double, 3> planeOffset{ 0.0, 0.0, 0.0 };
         vtkSmartPointer<vtkImageData> sourceImage, validityMask;
         int extent[6]{ 0, 0, 0, 0, 0, 0 };
         double iso = 0.0;
@@ -399,7 +438,10 @@ private:
         std::shared_ptr<FeatureInternal::SpatialMeshCache> displayData,
         const std::vector<HostFeatureView>& views,
         const VtkImageGridSnapshot& source,
-        std::vector<OverlayBinding>& bindings, bool isPreview);
+        std::vector<OverlayBinding>& bindings, bool isPreview,
+        std::shared_ptr<const FeatureInternal::SpatialMeshSource> selectionSource = {});
+    std::shared_ptr<const FeatureInternal::SpatialMeshSource> GetSelectionDisplaySource(
+        const SurfaceGenerationSnapshot& generation) const;
     static void RemoveBindings(
         std::vector<OverlayBinding>& bindings) noexcept;
     bool RemoveDisplay(bool preserveObjectSelection = false);
@@ -669,6 +711,7 @@ void SurfaceDeterminationHostFeature::Impl::ClearDisplayCaches()
         for(const auto& binding:bindings){
             if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))mesh->CollectDisplayCaches(seen);
             else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))slice->CollectDisplayCaches(seen);
+            else if(auto selection=std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(binding.overlay))selection->CollectDisplayCaches(seen);
         }
     };
     collectBindings(m_bindings);
@@ -861,10 +904,8 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     if (!needsDisplay) {
         const auto needsView = [](auto& bindings) {
             for (auto& binding : bindings) {
-                FeatureInternal::SpatialMeshView* view = nullptr;
-                if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay)) view = &mesh->GetDisplay();
-                else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay)) view = &slice->GetDisplay();
-                if (view && view->NeedsRefresh()) return true;
+                if (auto* view = GetBindingDisplay(binding.overlay); view && view->NeedsRefresh())
+                    return true;
             }
             return false;
         };
@@ -876,9 +917,7 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     bool changed=false,displayComplete=!m_isDisplayPending,displayFailed=m_isDisplayPending&&!m_displayPrepareError.empty();
     std::uint64_t requested=0,loaded=0;std::string displayMessage=m_displayPrepareError;
     for(auto& binding:m_bindings) {
-        FeatureInternal::SpatialMeshView* view=nullptr;
-        if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))view=&mesh->GetDisplay();
-        else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))view=&slice->GetDisplay();
+        auto* view=GetBindingDisplay(binding.overlay);
         if(!view)continue;
         try {changed=view->Refresh()||changed;}catch(const std::exception& error){displayComplete=false;displayFailed=true;displayMessage=error.what();}
         const auto& progress=view->GetProgress();requested+=progress.requested;loaded+=progress.loaded;
@@ -899,10 +938,8 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
     for (const auto& [revision, display] : m_formalDisplays) {
         for (const auto& binding : display.bindings) {
             try {
-                if (auto mesh = std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))
-                    changed = mesh->GetDisplay().Refresh() || changed;
-                else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))
-                    changed = slice->GetDisplay().Refresh() || changed;
+                if (auto* view = GetBindingDisplay(binding.overlay))
+                    changed = view->Refresh() || changed;
             } catch (...) {
                 // A sibling's display failure must not change the focused result's progress.
             }
@@ -1423,6 +1460,8 @@ void SurfaceDeterminationHostFeature::Impl::ClearRetiredSources(
                 mesh->CollectDisplayCaches(boundCaches);
             else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))
                 slice->CollectDisplayCaches(boundCaches);
+            else if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(binding.overlay))
+                selection->CollectDisplayCaches(boundCaches);
         }
     };
     collectBindings(m_bindings);
@@ -1743,10 +1782,11 @@ bool SurfaceDeterminationHostFeature::Impl::BuildBindings(
     std::shared_ptr<FeatureInternal::SpatialMeshCache> displayData,
     const std::vector<HostFeatureView>& views,
     const VtkImageGridSnapshot& source,
-    std::vector<OverlayBinding>& bindings, bool isPreview)
+    std::vector<OverlayBinding>& bindings, bool isPreview,
+    std::shared_ptr<const FeatureInternal::SpatialMeshSource> selectionSource)
 {
     if (!displayData || !source || !source->image || !m_views) return false;
-    bindings.reserve(views.size());
+    bindings.reserve(views.size() * 2);
     for (const HostFeatureView& view : views) {
         auto service = m_views->GetOverlayPort(view.id);
         auto overlay = service
@@ -1771,7 +1811,61 @@ bool SurfaceDeterminationHostFeature::Impl::BuildBindings(
         }
         bindings.push_back(std::move(binding));
     }
+    if (!selectionSource || !m_service) return true;
+    // 选区与主表面共用同一视图列表；任一视图挂接失败时整体撤回，避免只亮一部分视图。
+    std::shared_ptr<FeatureInternal::SpatialMeshCache> selectionData;
+    try {
+        selectionData = std::make_shared<FeatureInternal::SpatialMeshCache>(
+            std::move(selectionSource), m_service->GetReadQueue(), 128);
+    }
+    catch (...) { return true; }
+    const auto firstSelection = bindings.size();
+    for (const HostFeatureView& view : views) {
+        auto service = m_views->GetOverlayPort(view.id);
+        auto overlay = service ? CreateSelectionOverlay(view.role) : nullptr;
+        if (!service || !overlay) break;
+        auto* selection = static_cast<SurfaceSelectionOverlayStrategy*>(overlay.get());
+        const std::weak_ptr<FeatureHostControl> weakHost=m_host;
+        auto notify=[weakHost]{if(const auto host=weakHost.lock())host->SendWorkAvailable();};
+        try { selection->SetDisplayCache(selectionData,128,notify); }
+        catch (...) { break; }
+        bool isAttached = false;
+        try { isAttached = service->AttachOverlay(overlay); }
+        catch (...) {}
+        if (!isAttached) {
+            service->RemoveOverlay(overlay);
+            break;
+        }
+        bindings.push_back(OverlayBinding{ service, overlay, view.id, true });
+    }
+    if (bindings.size() - firstSelection != views.size()) {
+        std::vector<OverlayBinding> failed;
+        failed.reserve(bindings.size() - firstSelection);
+        for (auto item = bindings.begin() + static_cast<std::ptrdiff_t>(firstSelection);
+             item != bindings.end(); ++item)
+            failed.push_back(std::move(*item));
+        bindings.resize(firstSelection);
+        RemoveBindings(failed);
+    }
     return true;
+}
+
+std::shared_ptr<const FeatureInternal::SpatialMeshSource>
+SurfaceDeterminationHostFeature::Impl::GetSelectionDisplaySource(
+    const SurfaceGenerationSnapshot& generation) const
+{
+    if (!m_data || !GetDataRevisionRefValid(generation.selectionMeshRevision))
+        return {};
+    const auto graph = m_data->GetDataGraph();
+    // 选区节点已被删除时不得再声明/绘制它；正式输入链会另行把该代标为过期。
+    if (!m_data->GetData(graph, generation.selectionMeshRevision)) return {};
+    const auto snapshot = m_data->GetData(graph, generation.dataRevision);
+    const auto* payload = snapshot
+        ? dynamic_cast<const SurfaceGenerationPayload*>(snapshot->payload.get()) : nullptr;
+    const auto storage = payload ? payload->GetStorage() : nullptr;
+    if (!storage || !storage->selectionDisplay
+        || storage->selectionDisplay->GetFaceCount() == 0) return {};
+    return storage->selectionDisplay;
 }
 
 void SurfaceDeterminationHostFeature::Impl::RemoveBindings(
@@ -1968,6 +2062,8 @@ SurfaceDeterminationHostFeature::Impl::GetOrCreateFormalDisplay(
         display.source = generation.sourceRevision;
         display.mesh = generation.meshRevision;
     }
+    // 同一 generation 的选区引用只由发布决定；重投影不会改变它。
+    display.selectionMesh = generation.selectionMeshRevision;
     if (display.operation.operation.requestId == 0) {
         HostInternal::FeatureOperationState operation;
         operation.operation = { std::string(featureId), m_host->GetAttachmentId(), GetNextRequestId() };
@@ -2285,9 +2381,24 @@ bool SurfaceDeterminationHostFeature::Impl::SendDisplayDelta(
         appendViews(m_objectBindings); // Preserve the view when clearing an object display.
         if (generation && !isPreview && !m_bindings.empty()) {
             delta.inputs.push_back({ "mesh", generation->meshRevision });
-            for (const auto& binding : m_bindings)
-                delta.displays.push_back({ binding.viewId, std::string(featureId), "surface",
-                    generation->meshRevision, m_displayOperation.operation });
+            const bool hasSelectionBinding = std::any_of(m_bindings.begin(), m_bindings.end(),
+                [](const OverlayBinding& binding) { return binding.isSelection; });
+            const bool selectionValid = hasSelectionBinding
+                && GetDataRevisionRefValid(generation->selectionMeshRevision);
+            if (selectionValid)
+                delta.inputs.push_back({ "selection-mesh", generation->selectionMeshRevision });
+            for (const auto& binding : m_bindings) {
+                if (binding.isSelection) {
+                    if (!selectionValid) continue;
+                    delta.displays.push_back({ binding.viewId, std::string(featureId),
+                        "surface-selection", generation->selectionMeshRevision,
+                        m_displayOperation.operation });
+                }
+                else {
+                    delta.displays.push_back({ binding.viewId, std::string(featureId), "surface",
+                        generation->meshRevision, m_displayOperation.operation });
+                }
+            }
         }
         for (const auto& [revision, display] : m_formalDisplays) {
             if (display.bindings.empty() || display.source != source->data->self) continue;
@@ -2295,9 +2406,24 @@ bool SurfaceDeterminationHostFeature::Impl::SendDisplayDelta(
             if (isPreview) continue;
             const auto id = "surface-" + std::to_string(display.operation.operation.requestId);
             delta.inputs.push_back({ id, display.mesh });
-            for (const auto& binding : display.bindings)
-                delta.displays.push_back({ binding.viewId, std::string(featureId), id,
-                    display.mesh, display.operation.operation });
+            const bool hasSelection = std::any_of(display.bindings.begin(), display.bindings.end(),
+                [](const OverlayBinding& binding) { return binding.isSelection; });
+            const bool selectionValid = hasSelection
+                && GetDataRevisionRefValid(display.selectionMesh);
+            if (selectionValid)
+                delta.inputs.push_back({ id + "-selection", display.selectionMesh });
+            for (const auto& binding : display.bindings) {
+                if (binding.isSelection) {
+                    if (!selectionValid) continue;
+                    delta.displays.push_back({ binding.viewId, std::string(featureId),
+                        id + "-selection", display.selectionMesh,
+                        display.operation.operation });
+                }
+                else {
+                    delta.displays.push_back({ binding.viewId, std::string(featureId), id,
+                        display.mesh, display.operation.operation });
+                }
+            }
         }
         if (m_objectGeneration && !m_objectBindings.empty()) {
             delta.inputs.push_back({"object-generation",m_objectGeneration->dataRevision});
@@ -2419,6 +2545,8 @@ InteractionResult SurfaceDeterminationHostFeature::Impl::OnObjectInput(const Int
     if(!view||!GetLeaseReady(event.viewId)||!view->renderer)return {true,true,true};
     std::optional<std::uint64_t> face;
     for(const auto& binding:m_bindings)if(binding.viewId==event.viewId) {
+        // 选区高亮不参与对象拾取；只查同视图的主表面几何。
+        if(binding.isSelection)continue;
         if(auto mesh=std::dynamic_pointer_cast<SurfaceOverlayStrategy>(binding.overlay))face=mesh->GetDisplay().GetPickedFace(event.x,event.y,view->renderer);
         else if(auto slice=std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))face=slice->GetDisplay().GetPickedFace(event.x,event.y,view->renderer);
         break;
@@ -2443,6 +2571,10 @@ void SurfaceDeterminationHostFeature::Impl::ApplyLayerVisibility(
             mesh->SetLayerVisible(visibility.isVisible && visibility.is3DVisible.value_or(true));
         else if (auto slice = std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(binding.overlay))
             slice->SetLayerVisible(visibility.isVisible && visibility.isSliceVisible.value_or(true));
+        else if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(binding.overlay))
+            selection->SetLayerVisible(visibility.isVisible
+                && (selection->GetIsSlice() ? visibility.isSliceVisible.value_or(true)
+                                            : visibility.is3DVisible.value_or(true)));
     }
 }
 
@@ -2503,7 +2635,9 @@ bool SurfaceDeterminationHostFeature::Impl::SetSiblingVisibility(const SurfaceVi
             if (!display.cache)
                 display.cache = std::make_shared<FeatureInternal::SpatialMeshCache>(
                     geometry, m_service->GetReadQueue(), 128);
-            if (!BuildBindings(display.cache, views, source, changed, false)) return false;
+            // 与主显示一致：空选片不挂高亮 overlay。
+            const auto selection = GetSelectionDisplaySource(*generation);
+            if (!BuildBindings(display.cache, views, source, changed, false, selection)) return false;
             display.bindings.swap(changed);
         }
         auto layer = next;
@@ -2778,8 +2912,42 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
     for (int axis = 0; axis < 3; ++axis) {
         if (!selectedAxis[axis] || extent[axis * 2] > extent[axis * 2 + 1]) continue;
         const auto& view = planeViews[axis];
-        const auto slice = static_cast<int>(std::lround(std::clamp(continuous[axis],
-            static_cast<double>(extent[axis * 2]), static_cast<double>(extent[axis * 2 + 1]))));
+        const double continuousOnAxis = std::clamp(continuous[axis],
+            static_cast<double>(extent[axis * 2]), static_cast<double>(extent[axis * 2 + 1]));
+        const auto slice = static_cast<int>(std::lround(continuousOnAxis));
+        // 轮廓只在整数体素切片上抽取，而灰阶切片停在 cursor 连续坐标；偶数尺寸
+        // 的体数据中心会得到 x.4999…，lround 向下后轮廓落到切片背面被 Z-Buffer
+        // 吞掉。这里把半体素差值折算成模型空间平移，并沿相机方向留极小余量。
+        double spacing[3]{ 1.0, 1.0, 1.0 };
+        image->GetSpacing(spacing);
+        const auto* direction = image->GetDirectionMatrix();
+        const double indexDelta = continuousOnAxis - static_cast<double>(slice);
+        std::array<double, 3> planeOffset{ 0.0, 0.0, 0.0 };
+        if (indexDelta != 0.0) {
+            for (int row = 0; row < 3; ++row) {
+                const double element = direction
+                    ? direction->GetElement(row, axis)
+                    : (row == axis ? 1.0 : 0.0);
+                planeOffset[row] = indexDelta * spacing[axis] * element;
+            }
+        }
+        // 三个 2D 视图的相机都在世界 +axis 方向；换算到模型空间后朝相机微偏。
+        std::array<double, 3> cameraModel{
+            axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, axis == 2 ? 1.0 : 0.0 };
+        if (pose) {
+            for (int row = 0; row < 3; ++row)
+                cameraModel[row] = pose->worldToModel[row * 4 + axis];
+        }
+        const double cameraLength = std::sqrt(
+            cameraModel[0] * cameraModel[0] + cameraModel[1] * cameraModel[1]
+            + cameraModel[2] * cameraModel[2]);
+        const double minSpacing = std::min({ spacing[0], spacing[1], spacing[2] });
+        if (std::isfinite(cameraLength) && cameraLength > 0.0
+            && std::isfinite(minSpacing) && minSpacing > 0.0) {
+            const double epsilon = minSpacing * 0.02;
+            for (int row = 0; row < 3; ++row)
+                planeOffset[row] += cameraModel[row] / cameraLength * epsilon;
+        }
         // 只替换本轴 job；其他两轴保持现有 job/binding，不互相取消。
         auto& plane = m_contourPlanes[axis];
         CancelContourJob(axis);
@@ -2790,6 +2958,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         job->view = view;
         job->axis = axis;
         job->slice = slice;
+        job->continuous = continuousOnAxis;
+        job->planeOffset = planeOffset;
         job->iso = request.iso;
         job->sourceImage = source->image;
         job->validityMask = source->validityMask;
@@ -2798,7 +2968,8 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
         job->extent[axis * 2 + 1] = slice;
         job->requestedAt = started;
         auto* rawJob = job.get();
-        job->worker = std::thread([rawJob] {
+        job->worker = std::thread([rawJob,
+            weakHost = std::weak_ptr<FeatureHostControl>(m_host)] {
             try {
                 auto voi = vtkSmartPointer<vtkExtractVOI>::New();
                 voi->SetInputData(rawJob->sourceImage);
@@ -2860,6 +3031,9 @@ bool SurfaceDeterminationHostFeature::Impl::SetContourPreview(
             rawJob->failed.store(!rawJob->data, std::memory_order_release);
             rawJob->completedAt = std::chrono::steady_clock::now();
             rawJob->ready.store(true, std::memory_order_release);
+            // 大体积 X/Y 抽线可能超过前端 2 s 轮询窗口；ready 后再次唤醒 owner。
+            // weak_ptr 在 host 退场后失效，不会在析构竞争窗口触碰已销毁对象。
+            if (const auto host = weakHost.lock()) (void)host->SendWorkAvailable();
         });
         // plane.sourceRevision 只表示当前已挂接的显示源；pending B 的身份在
         // job.sourceRevision，不能提前覆盖仍显示的 A。
@@ -2909,6 +3083,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         auto data = job.data;
         const auto view = job.view;
         const auto bounds = job.bounds;
+        const auto planeOffset = job.planeOffset;
         plane.job.reset();
         if (cancelled || generation != plane.generation) continue;
         // 源在 job 在途时被卸载：即使 generation 匹配也不得挂回已退役 A。
@@ -2959,6 +3134,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
         if (plane.binding && plane.binding->viewId == view.id)
             reuse = std::dynamic_pointer_cast<SurfaceContourOverlayStrategy>(plane.binding->overlay);
         if (reuse) {
+            reuse->SetPlaneOffset(planeOffset);
             reuse->SetInputData(data);
         } else {
             if (plane.binding) {
@@ -2968,6 +3144,7 @@ bool SurfaceDeterminationHostFeature::Impl::PollContourJobs()
                 RemoveBindings(removed);
             }
             auto overlay = std::make_shared<SurfaceContourOverlayStrategy>();
+            overlay->SetPlaneOffset(planeOffset);
             overlay->SetInputData(data);
             if (!service->AttachOverlay(overlay)) {
                 service->RemoveOverlay(overlay);
@@ -3459,7 +3636,10 @@ bool SurfaceDeterminationHostFeature::Impl::SetDisplayProjection(const bool pres
     if (m_bindings.empty()) {
         std::vector<OverlayBinding> bindings;
         try {
-            if (!BuildBindings(m_displayData, views, source, bindings, isPreview)) return false;
+            // 正式代才发布选区网格；预览的 selectionMeshRevision 为空，自动不挂高亮。
+            std::shared_ptr<const FeatureInternal::SpatialMeshSource> selection;
+            if (!isPreview) selection = GetSelectionDisplaySource(*generation);
+            if (!BuildBindings(m_displayData, views, source, bindings, isPreview, selection)) return false;
             m_bindings.swap(bindings);
             bindingsChanged = true;
             if (!m_host->SetActiveViews(GetBoundViewIds())) {

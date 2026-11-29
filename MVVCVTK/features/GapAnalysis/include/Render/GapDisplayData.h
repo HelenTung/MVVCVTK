@@ -23,9 +23,69 @@
 #include <limits>
 
 // 私有显示产物不发布到 DataGraph，正式标签、网格与供应商统计完全独立。
+// 2D 切片的标准表 LUT：值域按“整数 ID 落在表项正中心”布置，GPU 纹理与 CPU 查询
+// 必须命中同一表项；因此这里按 ID 直接换算表项，不复用 vtkLookupTable 的半格取整。
+class GapSliceLookupTable final : public vtkLookupTable {
+public:
+    static GapSliceLookupTable* New();
+    vtkTypeMacro(GapSliceLookupTable,vtkLookupTable);
+    const unsigned char* MapValue(double value) override
+    {
+        const auto count=this->GetNumberOfTableValues();
+        if(count<=0||!std::isfinite(value)||std::trunc(value)!=value)return this->GetPointer(0);
+        const auto* range=this->GetTableRange();
+        const auto minimum=static_cast<std::int64_t>(std::llround(range[0]+1.5));
+        const auto index=static_cast<std::int64_t>(std::llround(value))-minimum+1;
+        if(index<0||index>=count)return this->GetPointer(0);
+        return this->GetPointer(static_cast<vtkIdType>(index));
+    }
+    double GetOpacity(double value) override {return MapValue(value)[3]/255.0;}
+    void GetColor(double value,double rgb[3]) override
+    {
+        const auto* color=MapValue(value);
+        for(int component=0;component<3;++component)rgb[component]=color[component]/255.0;
+    }
+    // 软件重采样路径同样按整数 ID 定位表项，避免 vtkLookupTable 的半格取整差异。
+    void MapScalarsThroughTable2(void* input,unsigned char* output,int type,
+        int count,int increment,int format) override
+    {
+        if(format<VTK_LUMINANCE||format>VTK_RGBA) {
+            this->Superclass::MapScalarsThroughTable2(input,output,type,count,increment,format);return;
+        }
+        switch(type) {
+            vtkTemplateMacro(MapRows(static_cast<const VTK_TT*>(input),output,count,increment,format));
+        default:this->Superclass::MapScalarsThroughTable2(input,output,type,count,increment,format);break;
+        }
+    }
+protected:
+    template<class Value>
+    void MapRows(const Value* input,unsigned char* output,int count,int increment,int format)
+    {
+        const auto alpha=this->GetAlpha();
+        bool hasLast=false;double lastValue=0;std::array<unsigned char,4> cached{};
+        for(int index=0;index<count;++index,input+=increment,output+=format) {
+            const double value=static_cast<double>(*input);
+            if(!hasLast||value!=lastValue) {
+                std::copy_n(MapValue(value),4,cached.begin());hasLast=true;lastValue=value;
+            }
+            if(format==VTK_RGB||format==VTK_RGBA) {
+                std::copy_n(cached.data(),3,output);
+                if(format==VTK_RGBA)output[3]=static_cast<unsigned char>(cached[3]*alpha+.5);
+            }else {
+                output[0]=static_cast<unsigned char>(cached[0]*.30+cached[1]*.59+cached[2]*.11+.5);
+                if(format==VTK_LUMINANCE_ALPHA)output[1]=static_cast<unsigned char>(cached[3]*alpha+.5);
+            }
+        }
+    }
+};
+inline vtkStandardNewMacro(GapSliceLookupTable);
+
 struct GapDisplayData final {
     vtkSmartPointer<vtkPolyData> mesh;
     vtkSmartPointer<vtkLookupTable> labels;
+    // 2D 切片专用的标准表 LUT：VTK 图像映射按表纹理取值，不会调用 MapValue 覆盖；
+    // 仅当正式编号跨度可表化时生成，逐项颜色与 labels 的精确映射完全一致。
+    vtkSmartPointer<vtkLookupTable> sliceLabels;
     vtkSmartPointer<vtkLookupTable> volumes;
     std::shared_ptr<const FeatureInternal::SpatialMeshSource> spatial;
     bool hasRegions = false;
@@ -36,6 +96,42 @@ struct GapDisplayData final {
     std::array<double, 2> resultRange{0, 0};
     std::array<double,2> mappingRange{0,0};
     GapDisplayParams params;
+
+    // 表条目上限（约 4 MiB）：超限时保留稀疏 MapValue LUT，切片退回原行为。
+    static constexpr std::int64_t sliceTableEntryLimit = 1 << 20;
+
+    static void SetSliceTable(GapDisplayData& display,GapLabelLookupTable& labels)
+    {
+        display.sliceLabels=nullptr;
+        if(!display.regionVolumes||display.regionVolumes->empty()||!display.regionVolumes->front().first)return;
+        const auto minimum=static_cast<std::int64_t>(display.regionVolumes->front().first);
+        const auto maximum=static_cast<std::int64_t>(display.regionVolumes->back().first);
+        const auto span=maximum-minimum;
+        if(minimum<=0||span<0||span+2>sliceTableEntryLimit)return;
+        try {
+            auto table=vtkSmartPointer<GapSliceLookupTable>::New();
+            const auto entries=static_cast<vtkIdType>(span)+2;
+            table->SetNumberOfTableValues(entries);
+            // 值域向两侧各留半格：整数 ID 恰好落在对应表项中心（纹理过滤不跨格），
+            // 表索引 0 恒为背景/未知透明，索引 i+1 对应 minId+i。
+            table->SetTableRange(static_cast<double>(minimum)-1.5,static_cast<double>(maximum)+0.5);
+            for(vtkIdType index=0;index<entries;++index)table->SetTableValue(index,0,0,0,0);
+            for(const auto& entry:*display.regionVolumes) {
+                const auto offset=static_cast<std::int64_t>(entry.first)-minimum;
+                if(offset<0||offset+1>=entries)continue;
+                const auto* rgba=labels.MapValue(entry.first);
+                table->SetTableValue(static_cast<vtkIdType>(offset)+1,
+                    rgba[0]/255.0,rgba[1]/255.0,rgba[2]/255.0,rgba[3]/255.0);
+            }
+            table->SetBelowRangeColor(0,0,0,0);table->SetAboveRangeColor(0,0,0,0);
+            table->UseBelowRangeColorOn();table->UseAboveRangeColorOn();
+            table->SetNanColor(0,0,0,0);
+            table->Build();
+            display.sliceLabels=std::move(table);
+        } catch(...) {
+            display.sliceLabels=nullptr;
+        }
+    }
 
     static AnalysisColorStyle::RampMode GetRampMode(GapColorMode mode)
     {
@@ -90,6 +186,7 @@ struct GapDisplayData final {
         labels->SetRegions(source.regionVolumes,result->mappingRange,ramp);
         labels->SetBoundaryRegions(source.boundaryRegions);
         result->labels=labels;
+        SetSliceTable(*result,*labels);
         return result;
     }
 
@@ -143,6 +240,7 @@ struct GapDisplayData final {
         labels->SetRegions(result->regionVolumes,range,GetColorRamp(result->params),result->volumes);
         labels->SetBoundaryRegions(result->boundaryRegions);
         result->labels=labels;
+        SetSliceTable(*result,*labels);
         auto geometry=preparedMesh?vtkSmartPointer<vtkPolyData>(preparedMesh):GapSurfaceBuilder::Build(image,regions,isStopping,evaluationRoi,parentRegions,nullptr,true,directoryStorage.GetStorage());
         if(!geometry)return fail("Gap surface construction failed or was cancelled.");
         result->mesh=vtkSmartPointer<vtkPolyData>::New();result->mesh->ShallowCopy(geometry);

@@ -53,9 +53,11 @@ private:
     // 不叠线程的显式依据：
     // 1) 唯一调用链是 SpatialMeshSource::Build（SpatialMeshSource.h:61），
     //    其调用点为 SurfaceDeterminationHostFeature.cpp:613（显示准备）、
-    //    SurfaceMeshPreparation.cpp:20（PrepareSurfaceDisplay）和
-    //    GapDisplayData.h:155（Gap 显示准备）；均不在 SurfaceCpu 的
-    //    RunPointSampling/RunComponentJobs 线程内，也不在 CpuSamplingLease 持有期内。
+    //    SurfaceMeshPreparation.cpp:20（PrepareSurfaceDisplay）、
+    //    SurfaceGeometryStorage.h（SelectionOnly 选区显示源，同一计算 worker、
+    //    BuildSurface 返回之后）和 GapDisplayData.h:155（Gap 显示准备）；均不在
+    //    SurfaceCpu 的 RunPointSampling/RunComponentJobs 线程内，也不在
+    //    CpuSamplingLease 持有期内。
     // 2) 本分派自身最多 6 个 worker；SurfaceCpu 上限 12（24 核的一半）。
     //    即使两者并发，最坏 18/32 逻辑线程，仍保留一半以上核心。
     // 3) Support 层不能依赖 SurfaceDetermination 的私有 CpuSamplingLease；

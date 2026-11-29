@@ -337,6 +337,114 @@ void TestLocalSurfaceHistogram(Checks& checks)
         "LocalSurface automatic threshold extracts only the local interface");
 }
 
+void TestLocalSurfaceOpenComponentFiltering(Checks& checks)
+{
+    const auto source = BuildSphere();
+    SurfaceAlgorithmInputs inputs;
+    inputs.roi = BuildRoi(source, { 12.0, 24.0, 12.0, 24.0, 12.0, 24.0 });
+    checks.Get(bool(inputs.roi), "LocalSurface open-component ROI fixture builds");
+    if (!inputs.roi) return;
+    auto params = GetParams();
+    params.targetViews = {};
+    params.analysisRoi = inputs.roi->GetRevision();
+    params.surfaceRoiMode = SurfaceRoiMode::LocalSurface;
+    params.searchDistanceMm = 0.0;
+    // 截图默认“最小封闭部分/体素=100”：局部片是开放表面，没有可信体积，
+    // 不能被闭合组件的体积门槛误过滤为空。
+    params.minimumObjectVoxels = 100;
+    for (const auto selection : { SurfaceComponentSelection::All,
+             SurfaceComponentSelection::Largest }) {
+        auto local = params;
+        local.componentSelection = selection;
+        const auto result = Run(source, local, inputs);
+        checks.Get(result.status == SurfaceResultStatus::Succeeded && !result.points.empty(),
+            selection == SurfaceComponentSelection::All
+                ? "LocalSurface keeps open components under the closed-voxel filter (All)"
+                : "LocalSurface keeps the open patch under the closed-voxel filter (Largest)");
+        checks.Get(GetPointsInside(result, { 12.0, 24.0, 12.0, 24.0, 12.0, 24.0 }, 1e-9),
+            "LocalSurface open patch stays inside the ROI despite the voxel threshold");
+        checks.Get(std::any_of(result.points.begin(), result.points.end(), [](const auto& point) {
+            return GetSurfaceFlag(point.flags, SurfacePointFlags::RoiBoundary);
+        }), "LocalSurface open patch still marks the ROI boundary");
+    }
+}
+
+void TestNonPlanarRoiLocalSurfaceRejection(Checks& checks)
+{
+    const auto source = BuildSphere();
+    auto params = GetParams();
+    params.targetViews = {};
+    params.surfaceRoiMode = SurfaceRoiMode::LocalSurface;
+    params.searchDistanceMm = 0.0;
+
+    // 球/掩码 ROI 没有凸平面表示：必须显式拒绝，绝不能退化为整卷表面。
+    const auto sphereInputs = BuildSphereRoi(source, { 16.0, 16.0, 16.0 }, 8.0);
+    checks.Get(bool(sphereInputs), "sphere ROI fixture builds");
+    if (!sphereInputs) return;
+    auto sphere = params;
+    sphere.analysisRoi = sphereInputs->GetRevision();
+    const auto sphereResult = Run(source, sphere, SurfaceAlgorithmInputs{ sphereInputs });
+    checks.Get(sphereResult.status == SurfaceResultStatus::Failed
+        && sphereResult.failureReason == SurfaceFailureReason::UnsupportedRoi
+        && sphereResult.points.empty() && sphereResult.triangleIndices.empty(),
+        "LocalSurface rejects a non-plane (sphere) ROI without emitting any full-domain surface");
+
+    const auto maskInputs = BuildMaskRoi(source, [](const Point3& point) {
+        return point[0] >= 12.0 && point[0] <= 24.0
+            && point[1] >= 12.0 && point[1] <= 24.0 && point[2] >= 12.0 && point[2] <= 24.0;
+    });
+    checks.Get(bool(maskInputs), "mask ROI fixture builds");
+    if (!maskInputs) return;
+    auto mask = params;
+    mask.analysisRoi = maskInputs->GetRevision();
+    const auto maskResult = Run(source, mask, SurfaceAlgorithmInputs{ maskInputs });
+    checks.Get(maskResult.status == SurfaceResultStatus::Failed
+        && maskResult.failureReason == SurfaceFailureReason::UnsupportedRoi
+        && maskResult.points.empty() && maskResult.triangleIndices.empty(),
+        "LocalSurface rejects a mask ROI instead of silently outputting the full volume");
+
+    // 同一掩码 ROI 在 SelectionOnly 下必须得到真实选片，而不是空选或整面。
+    auto selected = GetParams();
+    selected.targetViews = {};
+    selected.analysisRoi = maskInputs->GetRevision();
+    const auto selectionResult = Run(source, selected, SurfaceAlgorithmInputs{ maskInputs });
+    checks.Get(selectionResult.status == SurfaceResultStatus::Succeeded
+        && selectionResult.hasSelection && !selectionResult.selection.empty()
+        && selectionResult.selectedAreaMM2 > 0.0,
+        "SelectionOnly still selects real fragments on a mask ROI");
+    // 离散掩码裁剪（RoiEvaluator::GetTriangleChunks 非平面路径）以“节点在掩码内的
+    // 单位单元”为单位输出：单元是以整数节点为中心、半宽 0.5 体素的盒子，单元面
+    // 恰好落在离散舍入分界（如 24.5）时会按 floor(index+0.5) 舍入到外侧节点。
+    // 因此不能要求每个顶点 GetContains 为真；这里验证每个片段的质心仍在掩码内，
+    // 且顶点不超出掩码包围盒外扩半个体素的离散上界。
+    double spacing[3]{};
+    source->image->GetSpacing(spacing);
+    const double margin = 0.5 * std::max({ spacing[0], spacing[1], spacing[2] }) + 1e-6;
+    bool centroidsInside = true, verticesWithinDiscreteBounds = true;
+    for (const auto& piece : selectionResult.selection) {
+        const auto& a = piece.points[0];
+        const auto& b = piece.points[1];
+        const auto& c = piece.points[2];
+        const Point3 centroid{ (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0 };
+        centroidsInside = centroidsInside && maskInputs->GetContains(centroid);
+        for (const auto& point : piece.points)
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                verticesWithinDiscreteBounds = verticesWithinDiscreteBounds
+                    && point[axis] >= 12.0 - margin && point[axis] <= 24.0 + margin;
+    }
+    checks.Get(centroidsInside,
+        "SelectionOnly mask fragment centroids stay inside the mask ROI");
+    checks.Get(verticesWithinDiscreteBounds,
+        "SelectionOnly mask fragment vertices stay within the half-voxel discrete ROI bound");
+    auto full = GetParams();
+    full.targetViews = {};
+    const auto baseline = Run(source, full);
+    checks.Get(baseline.status == SurfaceResultStatus::Succeeded
+        && selectionResult.points.size() == baseline.points.size(),
+        "SelectionOnly keeps the complete parent surface for any ROI kind");
+}
+
 void TestRecipeRoiRoundTrip(Checks& checks)
 {
     SurfaceRecipe recipe;
@@ -421,6 +529,8 @@ int GetSurfaceRoiModeFailCount()
     TestRoiMeanThreshold(checks);
     TestRoiMeanRejections(checks);
     TestLocalSurfaceExtent(checks);
+    TestLocalSurfaceOpenComponentFiltering(checks);
+    TestNonPlanarRoiLocalSurfaceRejection(checks);
     TestLocalSurfaceHistogram(checks);
     TestRecipeRoiRoundTrip(checks);
     TestContractRoiInputs(checks);

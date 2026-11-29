@@ -130,6 +130,9 @@ endif()
 if(MVVCVTK_BUILD_ROI_EDITING)
     add_test(NAME QtFeature.RoiWorkbenchPreferences COMMAND qt_feature_tests --background --roi-workbench-preferences)
     SetTestRuntime(QtFeature.RoiWorkbenchPreferences qt_feature_tests)
+    # ROI 运算输入只读状态：树端绑定、主 ROI 标注与清空复位。
+    add_test(NAME QtFeature.RoiInputSummary COMMAND qt_feature_tests --background --roi-input-summary)
+    SetTestRuntime(QtFeature.RoiInputSummary qt_feature_tests)
 endif()
 
 # 记录分发生命周期压力：多写者并发 StartRecord/SetProgress/SetComplete + 并发读者。

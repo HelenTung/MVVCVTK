@@ -46,7 +46,17 @@ QJsonObject PartNode(const QJsonObject& part, bool current, const QString& prefi
     // 只有正式零件支持从目录删除。
     if (prefix == "part:") actions.append("Remove");
     auto node = Node(prefix + id, PartTitle(part), PartStatus(part, current), actions);
-    node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true); return node;
+    node["binding"] = binding; node["partVisible"] = part["visible"].toBool(true);
+    // 正式零件叶节点直接承载逐件显隐：对象树勾选与批次三态都以此状态为准。
+    // 候选/编辑快照不是当前目录成员，不提供显隐开关；目录过期时后端会拒绝提交，
+    // 同样不给出可勾选控件，避免把过期状态伪装成可操作。
+    if (prefix == "part:" && current) {
+        const bool visible = part["visible"].toBool(true);
+        node["kind"] = "part";
+        node["isVisible"] = visible;
+        node["checkState"] = visible ? 2 : 0;
+    }
+    return node;
 }
 QJsonObject PublishedNodes(const QString& module, const QJsonObject& graph, const QString& current, const QJsonObject& ordinals)
 {
@@ -522,8 +532,20 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
              {"InspectSection", QJsonObject{{"result", s["lastResult"]}}}, {"InspectGeometry", QJsonObject{{"result", s["lastResult"]}}},
              {"EvaluateSurface", QJsonObject{{"result", s["lastResult"]}}}, {"ApplyModelPose", QJsonObject{{"result", s["lastResult"]}}}}, details));
     }
-    if (module == "Gap" && s["hasResult"].toBool()) children.append(Node("gap-result:" + Ref(s["resultSet"]), s["gapBatchName"].toString().isEmpty()?QString("孔隙分析结果"):s["gapBatchName"].toString(), s["isCurrent"].toBool() ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", {"Overlay", "SetDisplay", "Exit", "Start"}, {},
-        {Node("gap-volume", "孔隙体积（mm³）", QString::number(s["voidVolumeMM3"].toDouble(), 'g', 7)), Node("gap-object-volume", "对象体积（mm³）", QString::number(s["objectVolumeMM3"].toDouble(), 'g', 7)), Node("gap-voxels", "孔隙体素", s["voidVoxels"].toString())}));
+    if (module == "Gap" && s["hasResult"].toBool()) {
+        const auto gapResultRef = Ref(s["resultSet"]);
+        const bool isCurrentGap = s["isCurrent"].toBool();
+        // 只有当前结果才提供整组显隐动作与勾选框；历史结果若带 Visibility 会误控当前叠加层。
+        QStringList gapActions{"Overlay", "SetDisplay", "Exit", "Start", "Clear"};
+        if (isCurrentGap) gapActions.prepend("Visibility");
+        auto gapNode = Node("gap-result:" + gapResultRef, s["gapBatchName"].toString().isEmpty()?QString("孔隙分析结果"):s["gapBatchName"].toString(), isCurrentGap ? s["porosityAvailable"].toBool()?"孔隙率 " + QString::number(s["porosityRatio"].toDouble()*100., 'g', 5) + "%":"孔隙率 —（当前支撑不能形成分母）" : "已过期", gapActions,
+            {{"Clear", QJsonObject{{"result", gapResultRef}}}},
+            {Node("gap-volume", "孔隙体积（mm³）", QString::number(s["voidVolumeMM3"].toDouble(), 'g', 7)), Node("gap-object-volume", "对象体积（mm³）", QString::number(s["objectVolumeMM3"].toDouble(), 'g', 7)), Node("gap-voxels", "孔隙体素", s["voidVoxels"].toString())});
+        // 勾选与右键显隐读取叠加层实际可见状态；隐藏不会偷偷在切页时重开。
+        if (isCurrentGap) gapNode["isVisible"] = s["isOverlayVisible"].toBool();
+        gapNode["isViewActive"] = s["isViewActive"].toBool();
+        children.append(gapNode);
+    }
     if (module == "Wall" && !s["activeResult"].toString().isEmpty()) {
         const auto ref = s["activeResult"].toString();
         const QJsonObject patch{{"result", ref}};

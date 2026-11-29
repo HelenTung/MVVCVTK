@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <climits>
 #include <cstdint>
@@ -1580,6 +1581,15 @@ void GapAnalysisService::Impl::StartWorker(
     bool isSuccess = false;
     GapAnalysisResult result;
     const char* stage = "input";
+    // 分阶段计时只供性能对比诊断；不参与任何判定或结果构造。
+    auto stageClock = std::chrono::steady_clock::now();
+    const auto logStage = [&](const char* name) {
+        const auto now = std::chrono::steady_clock::now();
+        std::cerr << "[GapAnalysis][stage] " << name << '='
+            << std::chrono::duration<double, std::milli>(now - stageClock).count()
+            << "ms\n" << std::flush;
+        stageClock = now;
+    };
 
     if (!inputSnapshot || !inputSnapshot->volume.GetVoxelReady()
         || !inputSnapshot->image || m_isStopping.load()) {
@@ -1619,6 +1629,7 @@ void GapAnalysisService::Impl::StartWorker(
                     inputSnapshot->validityMask,
                     batch)
                 && !m_isStopping.load();
+            logStage("kernel-result");
 
             // 3. 验证原始 DTO 后，Gap 按自身尺寸条件选择结果；保留供应商检测值和区域编号。
             if (hasKernelResult) stage = "result-payload";
@@ -1630,11 +1641,13 @@ void GapAnalysisService::Impl::StartWorker(
                     result,
                     summariesStorage.GetStorage())
                 && !m_isStopping.load();
+            logStage("result-payload");
             if (hasPayload) {result.sourceRevision=inputSnapshot->graphOwner ? inputSnapshot->graphOwner->data->self:DataRevisionRef{};result.detectionParameters=params.surfParams;}
         }
         if (hasPayload) {
             stage = "roi-evaluation";
             hasPayload=SetRoiEvaluation(params,inputSnapshot->validityMask,result,summariesStorage.GetStorage()) && !m_isStopping.load();
+            logStage("roi-evaluation");
         }
 
         // KernelBatch 在进入全分辨率 mesh 构建前已释放，避免 region 中间量继续叠加峰值。
@@ -1644,7 +1657,10 @@ void GapAnalysisService::Impl::StartWorker(
             DataArray<GapSurfaceRange> geometryRanges(summariesStorage.GetStorage());
             std::shared_ptr<const SurfaceMeshPayload> surfacePayload;
             try {
-                const bool clipped=params.evaluationRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly&&result.parent;
+                // 检测 ROI 采用“仅 ROI 内”时标签已被裁到 ROI，网格必须从裁剪后的标签构建，
+                // 不能再走父标签 + 评价 ROI 的整孔几何路径，否则 ROI 外仍会外溢。
+                const bool detectionClipped=params.detectionRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly;
+                const bool clipped=!detectionClipped&&params.evaluationRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly&&result.parent;
                 const auto* grid=inputSnapshot->graphOwner?dynamic_cast<const ImageGrid3DPayload*>(inputSnapshot->graphOwner->data->payload.get()):nullptr;
                 surfacePayload=GapSurfaceBuilder::BuildPayload(clipped?result.parent->labelImage:result.labelImage,
                     result.voids,m_isStopping,clipped?params.evaluationRoi:RoiReadSnapshot{},clipped?&result.parent->voids:nullptr,
@@ -1661,6 +1677,7 @@ void GapAnalysisService::Impl::StartWorker(
                 std::cerr << "[GapAnalysis] Void mesh failed: unknown exception.\n";
                 result.voidMesh = nullptr;
             }
+            logStage("void-mesh");
             bool isPrepared = !m_isStopping.load() && result.voidMesh;
             if (isPrepared && inputSnapshot->graphOwner) {
                 const auto* source = dynamic_cast<const ImageGrid3DPayload*>(
@@ -1697,6 +1714,7 @@ void GapAnalysisService::Impl::StartWorker(
                         << " mesh=" << bool(payloads->mesh) << " voids=" << bool(payloads->voids)
                         << " statistics=" << bool(payloads->statistics) << " parentLabels=" << bool(payloads->parentLabels)
                         << " parentVoids=" << bool(payloads->parentVoids) << " parentRecord=" << bool(payloads->parentRecord) << '\n';
+                logStage("payloads");
             }
             if (isPrepared && !m_isStopping.load()) {
                 // 显示失败不把已经有效的正式数据改报为算法失败。
@@ -1718,6 +1736,7 @@ void GapAnalysisService::Impl::StartWorker(
                     result.display.reset();
                     result.displayError="Gap display preparation failed: unknown exception.";
                 }
+                logStage("display");
                 summariesStorage.Finish();
                 result.isSucceeded = true;
                 isSuccess = true;
@@ -2604,6 +2623,10 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     }
 
     std::unordered_map<std::int32_t, std::uint64_t> labelCounts;
+    // 整卷扫描按连续行程缓存标签判定：大连通腔只做一次集合/计数查询，不逐体素哈希。
+    std::int32_t cachedLabel = INT_MIN;
+    bool cachedIsKnown = false;
+    std::uint64_t* cachedCount = nullptr;
     for (std::size_t index = 0;
         index < static_cast<std::size_t>(voxelCount);
         ++index) {
@@ -2611,18 +2634,23 @@ bool GapAnalysisService::Impl::BuildResultPayload(
             return false;
         }
         const auto label = labels[index];
-        if (label < 0
-            || (label > 0
-                && regionIds.find(label) == regionIds.end())) {
+        if (label < 0) {
             return false;
         }
         if (label > 0) {
-            auto& count = labelCounts[label];
-            if (count
+            if (label != cachedLabel) {
+                cachedLabel = label;
+                cachedIsKnown = regionIds.find(label) != regionIds.end();
+                cachedCount = &labelCounts[label];
+            }
+            if (!cachedIsKnown) {
+                return false;
+            }
+            if (*cachedCount
                 == (std::numeric_limits<std::uint64_t>::max)()) {
                 return false;
             }
-            ++count;
+            ++*cachedCount;
         }
     }
     for (const auto& region : batch.regions) {
@@ -2668,9 +2696,17 @@ bool GapAnalysisService::Impl::BuildResultPayload(
             selectedLabels->AllocateScalars(VTK_INT, 1);
             auto* selected = static_cast<int*>(selectedLabels->GetScalarPointer());
             if (!selected) return false;
+            // 同一标签按连续行程缓存保留判定，避免逐体素哈希查询。
+            std::int32_t cachedLabel = INT_MIN;
+            bool cachedKept = false;
             for (std::size_t index = 0; index < static_cast<std::size_t>(voxelCount); ++index) {
                 if ((index & 4095U) == 0U && m_isStopping.load()) return false;
-                selected[index] = keptIds.empty() ? 0 : keptIds.count(labels[index]) ? labels[index] : 0;
+                const auto label = labels[index];
+                if (label > 0 && label != cachedLabel) {
+                    cachedLabel = label;
+                    cachedKept = keptIds.count(label) != 0;
+                }
+                selected[index] = label > 0 && cachedKept ? label : 0;
             }
             selectedLabels->Modified();
             candidate.labelImage = std::move(selectedLabels);
@@ -2707,7 +2743,7 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
 {
     if (!result.labelImage) return false;
     const auto* labels=static_cast<const int*>(result.labelImage->GetScalarPointer());
-    const auto count=static_cast<std::size_t>(result.labelImage->GetNumberOfPoints());if (!labels) return false;
+    const auto count=static_cast<std::size_t>(result.labelImage->GetNumberOfPoints());if (!labels || !count) return false;
     for (auto& region:result.voids) {
         region.parentVoxelCount=region.voxelCount;region.parentVolumeMM3=region.volumeMM3;
         region.intersectionVoxelCount=region.voxelCount;region.intersectionVolumeMM3=region.volumeMM3;
@@ -2725,31 +2761,219 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
     auto evaluation=params.evaluationRoi?params.evaluationRoi->GetQuery():RoiQueryResult{};
     auto detection=params.detectionRoi?params.detectionRoi->GetQuery():RoiQueryResult{};
     if((params.evaluationRoi && (evaluation.error!=RoiError::None || !evaluation.query)) || (params.detectionRoi && (detection.error!=RoiError::None || !detection.query)))return false;
-    const auto belongs=[&](const std::unique_ptr<RoiQuery>& roi,std::size_t index) {if (!roi) return true;double point[3];result.labelImage->GetPoint(static_cast<vtkIdType>(index),point);return roi->GetContains({point[0],point[1],point[2]});};
-    int dims[3];result.labelImage->GetDimensions(dims);
-    for (std::size_t i=0;i<count;++i) {
-        if (!(i%4096) && m_isStopping.load()) return false;
-        if(validity && !validity[i])continue;
-        const bool selected=belongs(evaluation.query,i);if (selected) ++evaluated;
-        if (labels[i]<=0) continue;
-        if (belongs(detection.query,i)) detected.insert(labels[i]);
-        if (selected) {auto& intersection=intersections[labels[i]];++intersection.count;
-            const std::array<int,3> index{extent[0]+static_cast<int>(i%static_cast<std::size_t>(dims[0])),
-                extent[2]+static_cast<int>((i/static_cast<std::size_t>(dims[0]))%static_cast<std::size_t>(dims[1])),
-                extent[4]+static_cast<int>(i/(static_cast<std::size_t>(dims[0])*dims[1]))};
-            for (int a=0;a<3;++a) {intersection.bounds[a*2]=std::min(intersection.bounds[a*2],index[a]);intersection.bounds[a*2+1]=std::max(intersection.bounds[a*2+1],index[a]);}
+    int dims[3]{};result.labelImage->GetDimensions(dims);
+    const auto dimensionX=dims[0]>0?static_cast<std::size_t>(dims[0]):0;
+    const auto dimensionY=dims[1]>0?static_cast<std::size_t>(dims[1]):0;
+    if(!dimensionX || !dimensionY || dims[2]<=0 || dimensionX>count/dimensionY
+        || dimensionX*dimensionY>count/static_cast<std::size_t>(dims[2]))return false;
+    const auto plane=dimensionX*dimensionY;
+    if(plane>std::numeric_limits<std::size_t>::max()/static_cast<std::size_t>(dims[2])
+        || plane*static_cast<std::size_t>(dims[2])!=count)return false;
+    // 体素索引到物理点与 vtkImageData::GetPoint 完全同式：origin + direction*(spacing.*index)；
+    // 步长只算一次，避免逐体素虚调用 GetPoint 的矩阵展开。
+    double spacing[3]{};result.labelImage->GetSpacing(spacing);
+    double originPoint[3]{};result.labelImage->GetOrigin(originPoint);
+    const auto* direction=result.labelImage->GetDirectionMatrix();
+    double axisDirection[3][3]{};
+    for(int axis=0;axis<3;++axis)for(int component=0;component<3;++component)
+        axisDirection[axis][component]=direction?direction->GetElement(component,axis)
+            :(axis==component?1.0:0.0);
+    const auto pointAt=[&](std::size_t x,std::size_t y,std::size_t z,double* point) {
+        // 与 vtkImageData 相同乘法顺序：direction * (spacing .* index)；index 为绝对索引，
+        // 必须加回 extent 低端（非零 extent 网格平移时与 GetPoint/RoiMaskChunk 语义一致）。
+        const double indexX=spacing[0]*(static_cast<double>(extent[0])+static_cast<double>(x));
+        const double indexY=spacing[1]*(static_cast<double>(extent[2])+static_cast<double>(y));
+        const double indexZ=spacing[2]*(static_cast<double>(extent[4])+static_cast<double>(z));
+        for(int component=0;component<3;++component)
+            point[component]=originPoint[component]+axisDirection[0][component]*indexX
+                +axisDirection[1][component]*indexY+axisDirection[2][component]*indexZ;
+    };
+    const auto containsAt=[&](const std::unique_ptr<RoiQuery>& roi,std::size_t x,std::size_t y,std::size_t z) {
+        if(!roi)return true;double point[3];pointAt(x,y,z,point);return roi->GetContains({point[0],point[1],point[2]});
+    };
+    Intersection* cachedIntersection=nullptr;std::int32_t cachedIntersectionLabel=INT_MIN;
+    const auto accumulateIntersection=[&](std::size_t index,int label) {
+        if(label!=cachedIntersectionLabel){cachedIntersectionLabel=label;cachedIntersection=&intersections[label];}
+        auto& intersection=*cachedIntersection;++intersection.count;
+        const std::array<int,3> voxel{extent[0]+static_cast<int>(index%dimensionX),
+            extent[2]+static_cast<int>((index/dimensionX)%dimensionY),
+            extent[4]+static_cast<int>(index/plane)};
+        for (int axis=0;axis<3;++axis) {intersection.bounds[axis*2]=std::min(intersection.bounds[axis*2],voxel[axis]);
+            intersection.bounds[axis*2+1]=std::max(intersection.bounds[axis*2+1],voxel[axis]);}
+    };
+    const bool hasRoi=params.evaluationRoi||params.detectionRoi;
+    // 检测 ROI 的“仅 ROI 内”口径：相交体素才进入对象体积/几何，杜绝整孔外溢到 ROI 外。
+    const bool clipByDetection=params.detectionRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly;
+    // ROI 世界包围盒 → 图像索引包围盒：扫描/重标只走该范围；包围盒外的体素不可能
+    // 落在任一 ROI 内，因此结果与逐体素查询完全等价，却避免整卷询点。
+    std::int64_t indexLow[3]{0,0,0},indexHigh[3]{-1,-1,-1};
+    bool hasRoiBounds=false;
+    const auto applyRoiBounds=[&](const RoiReadSnapshot& roi) {
+        if(!roi)return;
+        const auto bounds=roi->GetBounds();
+        double matrix[3][3]{},inverse[3][3]{};
+        for(int row=0;row<3;++row)for(int col=0;col<3;++col)
+            matrix[row][col]=direction?direction->GetElement(row,col):(row==col?1.0:0.0);
+        const double determinant=matrix[0][0]*(matrix[1][1]*matrix[2][2]-matrix[1][2]*matrix[2][1])
+            -matrix[0][1]*(matrix[1][0]*matrix[2][2]-matrix[1][2]*matrix[2][0])
+            +matrix[0][2]*(matrix[1][0]*matrix[2][1]-matrix[1][1]*matrix[2][0]);
+        if(!std::isfinite(determinant)||determinant==0)return;
+        inverse[0][0]=(matrix[1][1]*matrix[2][2]-matrix[1][2]*matrix[2][1])/determinant;
+        inverse[0][1]=(matrix[0][2]*matrix[2][1]-matrix[0][1]*matrix[2][2])/determinant;
+        inverse[0][2]=(matrix[0][1]*matrix[1][2]-matrix[0][2]*matrix[1][1])/determinant;
+        inverse[1][0]=(matrix[1][2]*matrix[2][0]-matrix[1][0]*matrix[2][2])/determinant;
+        inverse[1][1]=(matrix[0][0]*matrix[2][2]-matrix[0][2]*matrix[2][0])/determinant;
+        inverse[1][2]=(matrix[0][2]*matrix[1][0]-matrix[0][0]*matrix[1][2])/determinant;
+        inverse[2][0]=(matrix[1][0]*matrix[2][1]-matrix[1][1]*matrix[2][0])/determinant;
+        inverse[2][1]=(matrix[0][1]*matrix[2][0]-matrix[0][0]*matrix[2][1])/determinant;
+        inverse[2][2]=(matrix[0][0]*matrix[1][1]-matrix[0][1]*matrix[1][0])/determinant;
+        constexpr double kInfinity=std::numeric_limits<double>::infinity();
+        std::array<double,3> axisLow{kInfinity,kInfinity,kInfinity},axisHigh{-kInfinity,-kInfinity,-kInfinity};
+        for(unsigned corner=0;corner<8;++corner) {
+            const std::array<double,3> point{bounds[(corner&1)?1:0],bounds[(corner&2)?3:2],bounds[(corner&4)?5:4]};
+            for(int component=0;component<3;++component) {
+                double local=0;for(int row=0;row<3;++row)local+=inverse[component][row]*(point[row]-originPoint[row]);
+                const double value=local/spacing[component];
+                axisLow[component]=std::min(axisLow[component],value);
+                axisHigh[component]=std::max(axisHigh[component],value);
+            }
+        }
+        std::int64_t roiLow[3]{},roiHigh[3]{};
+        for(int axis=0;axis<3;++axis) {
+            if(!std::isfinite(axisLow[axis])||!std::isfinite(axisHigh[axis]))return;
+            const auto first=static_cast<double>(extent[axis*2]),last=static_cast<double>(extent[axis*2+1]);
+            roiLow[axis]=static_cast<std::int64_t>(std::max(first,std::floor(axisLow[axis])-1.0));
+            roiHigh[axis]=static_cast<std::int64_t>(std::min(last,std::ceil(axisHigh[axis])+1.0));
+        }
+        // 该 ROI 与网格无重叠：本身不贡献候选体素，但不得抹掉另一个 ROI 的包围盒。
+        for(int axis=0;axis<3;++axis)if(roiLow[axis]>roiHigh[axis])return;
+        if(!hasRoiBounds) {
+            std::copy_n(roiLow,3,indexLow);std::copy_n(roiHigh,3,indexHigh);hasRoiBounds=true;return;
+        }
+        // 双 ROI 时取两者包围盒的并集：各自独有的区间都必须进入扫描范围。
+        for(int axis=0;axis<3;++axis) {
+            indexLow[axis]=std::min(indexLow[axis],roiLow[axis]);
+            indexHigh[axis]=std::max(indexHigh[axis],roiHigh[axis]);
+        }
+    };
+    applyRoiBounds(params.evaluationRoi);
+    applyRoiBounds(params.detectionRoi);
+    if(!hasRoiBounds) {
+        for(int axis=0;axis<3;++axis) {
+            indexLow[axis]=static_cast<std::int64_t>(extent[axis*2]);
+            indexHigh[axis]=static_cast<std::int64_t>(extent[axis*2+1]);
         }
     }
-    double spacing[3];result.labelImage->GetSpacing(spacing);
+    const bool isScanEmpty=indexLow[0]>indexHigh[0]||indexLow[1]>indexHigh[1]||indexLow[2]>indexHigh[2];
+    const auto regionLowX=static_cast<std::size_t>(indexLow[0]-extent[0]);
+    const auto regionLowY=static_cast<std::size_t>(indexLow[1]-extent[2]);
+    const auto regionLowZ=static_cast<std::size_t>(indexLow[2]-extent[4]);
+    const auto regionSizeX=isScanEmpty?0:static_cast<std::size_t>(indexHigh[0]-indexLow[0])+1;
+    const auto regionSizeY=isScanEmpty?0:static_cast<std::size_t>(indexHigh[1]-indexLow[1])+1;
+    const auto regionSizeZ=isScanEmpty?0:static_cast<std::size_t>(indexHigh[2]-indexLow[2])+1;
+    const auto regionPlane=regionSizeX*regionSizeY;
+    const auto regionChunks=regionPlane*regionSizeZ;
+    bool isMaskPathTrusted=false;
+    if(!hasRoi) {
+        // 全卷评价且未筛选：评价体素就是有效域支撑，无需再扫整卷标签。
+        evaluated=result.statistics.actualSupportVoxelCount;
+    } else {
+        // ROI 分块掩膜：块内直接读 0/1 字节，Box/VoxelSet/SourceDomain 可整块填充；
+        // 首块用三次逐点查询核对索引映射，失败或几何不一致时整体退回逐体素路径。
+        RoiMaskRequest maskRequest;
+        maskRequest.region.offset={regionLowX,regionLowY,regionLowZ};
+        maskRequest.region.size={regionSizeX,regionSizeY,regionSizeZ};
+        maskRequest.getCancelled=[this]{return m_isStopping.load();};
+        bool isMaskUsable=!isScanEmpty,isEvaluationChecked=false,isDetectionChecked=false;
+        std::int32_t lastDetectedLabel=INT_MIN;
+        while(isMaskUsable) {
+            RoiMaskResult evaluationMask,detectionMask;
+            if(params.evaluationRoi){evaluationMask=params.evaluationRoi->GetMaskChunk(maskRequest);
+                if(evaluationMask.error!=RoiError::None){isMaskUsable=false;break;}}
+            if(params.detectionRoi){detectionMask=params.detectionRoi->GetMaskChunk(maskRequest);
+                if(detectionMask.error!=RoiError::None){isMaskUsable=false;break;}}
+            const auto& primary=params.evaluationRoi?evaluationMask:detectionMask;
+            const auto chunkBytes=primary.values.size();
+            if(!chunkBytes){isMaskUsable=false;break;}
+            const auto localOf=[&](std::size_t local,std::size_t& x,std::size_t& y,std::size_t& z) {
+                x=regionLowX+local%regionSizeX;
+                y=regionLowY+(local/regionSizeX)%regionSizeY;
+                z=regionLowZ+local/regionPlane;
+            };
+            const auto probeMatches=[&](const RoiMaskResult& mask,const std::unique_ptr<RoiQuery>& roi,bool& isChecked) {
+                if(isChecked||!roi)return true;isChecked=true;
+                const std::array<std::size_t,3> probes{0,chunkBytes/2,chunkBytes-1};
+                for(const auto probe:probes) {
+                    const auto local=maskRequest.voxelOffset+probe;if(local>=regionChunks)continue;
+                    std::size_t x=0,y=0,z=0;localOf(local,x,y,z);
+                    if((mask.values[probe]!=0)!=containsAt(roi,x,y,z))return false;
+                }
+                return true;
+            };
+            if(!probeMatches(evaluationMask,evaluation.query,isEvaluationChecked)
+                ||!probeMatches(detectionMask,detection.query,isDetectionChecked)){isMaskUsable=false;break;}
+            const auto offset=maskRequest.voxelOffset;
+            for(std::size_t k=0;k<chunkBytes;++k) {
+                std::size_t x=0,y=0,z=0;localOf(offset+k,x,y,z);
+                const auto index=(z*dimensionY+y)*dimensionX+x;
+                if(!(index&4095U)&&m_isStopping.load())return false;
+                if(validity&&!validity[index])continue;
+                const bool isSelected=!params.evaluationRoi||evaluationMask.values[k]!=0;
+                const bool isDetectionInside=!params.detectionRoi||detectionMask.values[k]!=0;
+                if(isSelected)++evaluated;
+                const auto label=labels[index];
+                if(label<=0)continue;
+                if(isDetectionInside&&label!=lastDetectedLabel) {
+                    detected.insert(label);lastDetectedLabel=label;
+                }
+                if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
+                    accumulateIntersection(index,label);
+            }
+            if(primary.isComplete)break;
+            if(primary.nextOffset<=maskRequest.voxelOffset){isMaskUsable=false;break;}
+            maskRequest.voxelOffset=primary.nextOffset;
+        }
+        if(isMaskUsable)isMaskPathTrusted=true;
+        else {
+            // 分块路径不可用：丢弃中间量，按逐体素 ROI 查询重算，结果与旧实现一致。
+            intersections.clear();detected.clear();evaluated=0;
+            cachedIntersection=nullptr;cachedIntersectionLabel=INT_MIN;
+            lastDetectedLabel=INT_MIN;
+            for(std::int64_t z=indexLow[2];z<=indexHigh[2];++z)
+                for(std::int64_t y=indexLow[1];y<=indexHigh[1];++y)
+                    for(std::int64_t x=indexLow[0];x<=indexHigh[0];++x) {
+                        const auto index=(static_cast<std::size_t>(z-extent[4])*dimensionY
+                            +static_cast<std::size_t>(y-extent[2]))*dimensionX+static_cast<std::size_t>(x-extent[0]);
+                        if(!(index&4095U)&&m_isStopping.load())return false;
+                        if(validity&&!validity[index])continue;
+                        const auto sx=static_cast<std::size_t>(x-extent[0]);
+                        const auto sy=static_cast<std::size_t>(y-extent[2]);
+                        const auto sz=static_cast<std::size_t>(z-extent[4]);
+                        const bool isSelected=containsAt(evaluation.query,sx,sy,sz);
+                        if(isSelected)++evaluated;
+                        const auto label=labels[index];
+                        if(label<=0)continue;
+                        const bool isDetectionInside=containsAt(detection.query,sx,sy,sz);
+                        if(isDetectionInside&&label!=lastDetectedLabel){detected.insert(label);lastDetectedLabel=label;}
+                        if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
+                            accumulateIntersection(index,label);
+                    }
+        }
+    }
     const double voxelVolume=spacing[0]*spacing[1]*spacing[2]*std::abs(result.labelImage->GetDirectionMatrix()->Determinant());
     RegionSet kept(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
     DataArray<VoidRegion> selectedRegions(storage);std::size_t selectedVoxels=0,formalCount=0,boundaryCount=0,boundaryVoxels=0;double selectedVolume=0,boundaryVolume=0;
     for (auto region:result.voids) {
         if (params.detectionRoi && !detected.count(region.id)) continue;
         const auto found=intersections.find(region.id);if (params.evaluationRoi && found==intersections.end()) continue;
-        region.intersectionVoxelCount=found==intersections.end()?0:static_cast<std::int64_t>(found->second.count);
-        region.intersectionVolumeMM3=region.intersectionVoxelCount*voxelVolume;
-        if (params.roiPolicy==GapRoiPolicy::InsideOnly && params.evaluationRoi) {
+        // 无 ROI 的整卷结果沿用父对象自身交集量；只有评价 ROI 或“仅 ROI 内”检测
+        // 才由扫描结果覆盖（整孔保留模式的交集量仍是完整对象量）。
+        if (params.evaluationRoi || clipByDetection) {
+            region.intersectionVoxelCount=found==intersections.end()?0:static_cast<std::int64_t>(found->second.count);
+            region.intersectionVolumeMM3=region.intersectionVoxelCount*voxelVolume;
+        }
+        if (params.roiPolicy==GapRoiPolicy::InsideOnly && (params.evaluationRoi || clipByDetection)
+            && found!=intersections.end()) {
             region.voxelCount=region.intersectionVoxelCount;region.volumeMM3=static_cast<float>(region.intersectionVolumeMM3);
             region.bbox=found->second.bounds;region.isRoiPartial=region.voxelCount!=region.parentVoxelCount;region.hasWholeObjectGeometry=region.hasWholeObjectGeometry && !region.isRoiPartial;
         }
@@ -2763,8 +2987,81 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
     const bool partial=std::any_of(selectedRegions.begin(),selectedRegions.end(),[](const auto& r){return r.isRoiPartial;});
     if (partial || selectedRegions.size()!=result.voids.size()) {
         auto image=vtkSmartPointer<vtkImageData>::New();image->CopyStructure(result.labelImage);image->AllocateScalars(VTK_INT,1);auto* selected=static_cast<int*>(image->GetScalarPointer());if (!selected) return false;
-        for (std::size_t i=0;i<count;++i) {if (!(i%4096) && m_isStopping.load()) return false;
-            selected[i]=kept.count(labels[i]) && (params.roiPolicy!=GapRoiPolicy::InsideOnly || belongs(evaluation.query,i)) ? labels[i]:0;}
+        const bool clipInside=params.roiPolicy==GapRoiPolicy::InsideOnly
+            && (params.evaluationRoi || clipByDetection);
+        // 同一标签的保留判定按连续行程缓存，避免逐体素 unordered_set 查询。
+        std::int32_t cachedLabel=INT_MIN;bool cachedKept=false;
+        const auto keepLabel=[&](int label) {
+            if(label<=0)return false;
+            if(label!=cachedLabel){cachedLabel=label;cachedKept=kept.count(label)!=0;}
+            return cachedKept;
+        };
+        const bool needsEvaluationMask=clipInside&&params.evaluationRoi!=nullptr;
+        const bool needsDetectionMask=clipInside&&clipByDetection;
+        bool isComplete=!clipInside;
+        if(clipInside) {
+            // 包围盒外不可能是 ROI 内：整体清零后只写 ROI 包围盒。
+            std::fill_n(selected,count,0);
+            if(isScanEmpty)isComplete=true;
+        }
+        if(clipInside&&!isScanEmpty&&isMaskPathTrusted) {
+            RoiMaskRequest maskRequest;
+            maskRequest.region.offset={regionLowX,regionLowY,regionLowZ};
+            maskRequest.region.size={regionSizeX,regionSizeY,regionSizeZ};
+            maskRequest.getCancelled=[this]{return m_isStopping.load();};
+            const auto localOf=[&](std::size_t local,std::size_t& x,std::size_t& y,std::size_t& z) {
+                x=regionLowX+local%regionSizeX;
+                y=regionLowY+(local/regionSizeX)%regionSizeY;
+                z=regionLowZ+local/regionPlane;
+            };
+            for(;;) {
+                RoiMaskResult evaluationMask,detectionMask;
+                if(needsEvaluationMask){evaluationMask=params.evaluationRoi->GetMaskChunk(maskRequest);
+                    if(evaluationMask.error!=RoiError::None)break;}
+                if(needsDetectionMask){detectionMask=params.detectionRoi->GetMaskChunk(maskRequest);
+                    if(detectionMask.error!=RoiError::None)break;}
+                const auto& primary=needsEvaluationMask?evaluationMask:detectionMask;
+                if(!primary.values.size())break;
+                const auto offset=maskRequest.voxelOffset;
+                for(std::size_t k=0;k<primary.values.size();++k) {
+                    const bool isInside=(!needsEvaluationMask||evaluationMask.values[k]!=0)
+                        &&(!needsDetectionMask||detectionMask.values[k]!=0);
+                    if(!isInside)continue;
+                    std::size_t x=0,y=0,z=0;localOf(offset+k,x,y,z);
+                    const auto index=(z*dimensionY+y)*dimensionX+x;
+                    if(!(index&4095U)&&m_isStopping.load())return false;
+                    const auto label=labels[index];
+                    selected[index]=keepLabel(label)?label:0;
+                }
+                if(primary.isComplete){isComplete=true;break;}
+                if(primary.nextOffset<=maskRequest.voxelOffset)break;
+                maskRequest.voxelOffset=primary.nextOffset;
+            }
+        }
+        if(clipInside&&!isComplete) {
+            // 掩膜分块不可用：在 ROI 包围盒内逐体素重算，保证“仅 ROI 内”语义不变。
+            for(std::int64_t z=indexLow[2];z<=indexHigh[2];++z)
+                for(std::int64_t y=indexLow[1];y<=indexHigh[1];++y)
+                    for(std::int64_t x=indexLow[0];x<=indexHigh[0];++x) {
+                        const auto index=(static_cast<std::size_t>(z-extent[4])*dimensionY
+                            +static_cast<std::size_t>(y-extent[2]))*dimensionX+static_cast<std::size_t>(x-extent[0]);
+                        if(!(index&4095U)&&m_isStopping.load())return false;
+                        const auto sx=static_cast<std::size_t>(x-extent[0]);
+                        const auto sy=static_cast<std::size_t>(y-extent[2]);
+                        const auto sz=static_cast<std::size_t>(z-extent[4]);
+                        const bool isInside=(!params.evaluationRoi||containsAt(evaluation.query,sx,sy,sz))
+                            &&(!clipByDetection||containsAt(detection.query,sx,sy,sz));
+                        const auto label=labels[index];
+                        selected[index]=(keepLabel(label)&&isInside)?label:0;
+                    }
+        } else if(!clipInside) {
+            // WholeIfIntersects 只清洗被移除对象的标签，不裁切保留对象的 ROI 外几何。
+            for (std::size_t i=0;i<count;++i) {
+                if (!(i%4096) && m_isStopping.load()) return false;
+                const auto label=labels[i];
+                selected[i]=keepLabel(label)?label:0;
+            }
+        }
         image->Modified();result.labelImage=std::move(image);
     }
     result.voids=std::move(selectedRegions);

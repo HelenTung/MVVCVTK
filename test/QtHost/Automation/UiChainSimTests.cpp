@@ -1981,6 +1981,12 @@ QJsonObject PhaseSurface(SimRun& run, LegState& state, const LegSpec& spec)
     SetText(run, page, QStringLiteral("surface-search-distance"), QString());
     SetText(run, page, QStringLiteral("surface-region"),
         spec.expectOpenSurface ? state.nestedRef : state.interiorRef);
+    if (auto* selectionMode = page->findChild<QAbstractButton*>(
+            QStringLiteral("surface-roi-mode-SelectionOnly"))) {
+        Require(selectionMode->text().contains(QStringLiteral("完整表面")),
+            QStringLiteral("选区裁片按钮未标注“完整表面”，用户会误以为网格被 ROI 裁剪：%1")
+                .arg(selectionMode->text()));
+    }
     ClickMode(run, page, QStringLiteral("surface-roi-mode"), QStringLiteral("SelectionOnly"));
     Pump(100);
     const auto selection = RunSurface(run, [](PrototypePage*) {}, 1800000,
@@ -1994,6 +2000,18 @@ QJsonObject PhaseSurface(SimRun& run, LegState& state, const LegSpec& spec)
         QStringLiteral("SelectionOnly 选区面积为 0"));
     Require(!selectionResult["selectionMesh"].toString().isEmpty(),
         QStringLiteral("SelectionOnly 未生成选区网格"));
+    // 裁片模式必须在结果文案里明确“完整表面 + 橙色高亮”，避免用户把整瓶白表面
+    // 误当成 ROI 局部结果；同时给出切到局部表面的下一步。
+    Pump(200);
+    auto* summaryPage = ShowPage(run, QStringLiteral("surface"));
+    const auto* selectionSummary = summaryPage
+        ? summaryPage->findChild<QLabel*>(QStringLiteral("surface-selection-summary")) : nullptr;
+    Require(selectionSummary
+            && selectionSummary->text().contains(QStringLiteral("完整表面"))
+            && selectionSummary->text().contains(QStringLiteral("橙色"))
+            && selectionSummary->text().contains(QStringLiteral("局部表面")),
+        QStringLiteral("选区裁片结果未明确标注完整表面/橙色选区/局部表面入口：%1")
+            .arg(selectionSummary ? selectionSummary->text() : QStringLiteral("<missing>")));
     // 选区片段包围盒必须落在组合 ROI 包围盒内（0.5 mm 容差覆盖离散边界）。
     const auto selectionBounds = SurfaceBounds(run, selectionResult["generation"].toString(), true);
     Require(!selectionBounds.isEmpty(), QStringLiteral("SelectionOnly 选区点集不可读"));

@@ -124,7 +124,9 @@ public:
         }
         m_lut->Build(); // 生效
         if (display) {
-            m_lut = display->labels;
+            // 图像切片的 VTK 映射走标准表纹理，不调用 GapLabelLookupTable 的 MapValue 覆盖；
+            // 有可表化的 sliceLabels 时优先用它，保证 2D 与 3D/图例颜色逐项一致。
+            m_lut = display->sliceLabels ? display->sliceLabels : display->labels;
             m_slice->GetProperty()->SetOpacity(0.35*display->params.opacity);
             m_legend=vtkSmartPointer<AnalysisLegend>::New();auto& legend=m_legend;
             legend->SetLookupTable(display->volumes);
@@ -143,9 +145,11 @@ public:
             contourMapper->ScalarVisibilityOff();
             m_contourActor = m_stream.GetActor();
             m_contourActor->SetMapper(contourMapper);
-            m_contourActor->GetProperty()->SetColor(1, 1, 1);
+            m_contourActor->GetProperty()->SetColor(.92, .96, 1.0);
             m_contourActor->GetProperty()->LightingOff();
-            m_contourActor->GetProperty()->SetLineWidth(1.5);
+            // 细小孔隙密集时白框不能盖死填色：单像素细线、略透明轮廓。
+            m_contourActor->GetProperty()->SetLineWidth(1.0);
+            m_contourActor->GetProperty()->SetOpacity(0.85);
             m_contourActor->PickableOff();
             m_contourActor->VisibilityOff();
             AttachProp(m_contourActor);
@@ -170,7 +174,20 @@ public:
     FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
     void SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,std::optional<std::int32_t> id,bool isolated) {
         vtkSmartPointer<vtkLookupTable> labels=m_baseLut;
-        if(isolated&&id){auto selected=vtkSmartPointer<GapLabelLookupTable>::New();selected->DeepCopy(m_baseLut);selected->SetOnlyRegion(id);labels=selected;}
+        if(isolated&&id){
+            if(auto* custom=GapLabelLookupTable::SafeDownCast(m_baseLut)){
+                auto selected=vtkSmartPointer<GapLabelLookupTable>::New();selected->DeepCopy(custom);selected->SetOnlyRegion(id);labels=selected;
+            }else if(auto* base=vtkLookupTable::SafeDownCast(m_baseLut)){
+                // 标准表按值域直接索引目标条目，其余条目透明，隔离语义与稀疏 LUT 相同。
+                auto selected=vtkSmartPointer<GapSliceLookupTable>::New();selected->DeepCopy(base);
+                const auto* tableRange=selected->GetTableRange();
+                const auto index=static_cast<vtkIdType>(static_cast<std::int64_t>(*id)
+                    -static_cast<std::int64_t>(std::llround(tableRange[0]+0.5)));
+                for(vtkIdType entry=0;entry<selected->GetNumberOfTableValues();++entry)
+                    if(entry!=index)selected->SetTableValue(entry,0,0,0,0);
+                selected->Build();labels=selected;
+            }
+        }
         m_stream.SetObjectRange(range,isolated);m_onlyRegion=isolated?id:std::nullopt;m_lut=labels;m_slice->GetProperty()->SetLookupTable(labels);
     }
     std::optional<std::int32_t> GetPickedRegion(int x,int y,vtkRenderer* renderer) {

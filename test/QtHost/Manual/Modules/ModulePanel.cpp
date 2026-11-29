@@ -1467,6 +1467,13 @@ QString ModulePanel::GetExecutionFailureText(const QString& moduleName, const QS
             ? QStringLiteral("表面材料灰度区间估计未能识别可靠的背景/材料双峰；请在“灰度模式”把阈值来源切换为“手动设置”，填写初始 ISO 或背景/材料灰度后重试。")
             : QStringLiteral("灰度直方图未能识别可靠的背景/材料双峰；请手动填写背景/材料灰度或检出阈值后重试。");
     }
+    // SurfaceFailureReason：4=InvalidRoi，5=UnsupportedRoi。ROI 原因必须给出可执行的
+    // 下一步，不能落成“请检查输入与参数”的笼统兜底。
+    const auto surfaceFailure = moduleName == "Surface" ? result.value("failureReason").toInt(-1) : -1;
+    if (surfaceFailure == 5)
+        return QStringLiteral("表面测定的 ROI 无法按当前方式处理：局部表面测定只支持盒形裁切等凸平面 ROI（球/圆柱/掩码/带挖除/平面裁切暂不支持），部分 ROI 形状也不支持选区裁片。请改用“裁片（完整表面）”，或把 ROI 改为盒形裁切后重试。");
+    if (surfaceFailure == 4)
+        return QStringLiteral("表面测定使用的 ROI 无效或与当前数据源不一致；请重新选择当前数据源的 ROI 后再生成表面。");
     bool hasCjk=false;for(const QChar ch:detail)if(ch.unicode()>=0x4E00&&ch.unicode()<=0x9FFF){hasCjk=true;break;}
     const bool technical=detail.contains('=') || detail.contains("bytes",Qt::CaseInsensitive)
         || detail.contains("revision",Qt::CaseInsensitive);

@@ -54,11 +54,25 @@ public:
     void SetOverlayState(const FeatureOverlayState& state) override;
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
     void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override;
+    // 轮廓来自最近整数体素切片，而灰阶切片停在 cursor 连续坐标；两者可差半体素。
+    // 这里在模型空间平移到 cursor 平面，并沿相机方向加微偏移，避免被不透明切片遮挡。
+    void SetPlaneOffset(const std::array<double, 3>& offset);
+    const std::array<double, 3>& GetPlaneOffset() const noexcept { return m_planeOffset; }
 
 private:
+    void ApplyTransform();
+
     vtkSmartPointer<vtkActor> m_actor;
     vtkSmartPointer<vtkPolyDataMapper> m_mapper;
     std::shared_ptr<SurfaceFxaaLease> m_fxaaLease;
+    std::array<double, 16> m_modelToWorld = {
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    };
+    // 模型空间平移到 cursor 平面 + 朝相机的微偏移；不改变轮廓数据本身及 bounds 契约。
+    std::array<double, 3> m_planeOffset = { 0.0, 0.0, 0.0 };
 };
 
 class SurfaceSliceOverlayStrategy final : public FeatureOverlayBase {

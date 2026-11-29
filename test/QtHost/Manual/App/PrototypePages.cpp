@@ -1099,6 +1099,13 @@ ProtoPageSpec BuildRoiSpec()
     opCaption.label = QStringLiteral("ROI 运算");
     opCaption.type = "label";
     operationGrid.fields << opCaption;
+    // 只读状态行：树端“设置为 ROI 输入”的当前运算输入及显式主 ROI；
+    // 不恢复已废弃的 roi-operand-a/b 输入框，也不新增选择入口。
+    ProtoField opInputSummary;
+    opInputSummary.id = "roi-op-input-summary";
+    opInputSummary.type = "label";
+    opInputSummary.text = QStringLiteral("当前运算输入：未设置");
+    operationGrid.fields << opInputSummary;
     ProtoField opFamily;
     opFamily.id = "roi-op-family";
     opFamily.type = "modes";
@@ -1390,7 +1397,9 @@ ProtoPageSpec BuildSurfaceSpec()
     // ROI 作用方式：只裁切完整表面（表面选区裁片）或从选区起轮廓后做局部表面测定。
     // 局部模式才显示搜索距离；显式 0 合法（紧贴 ROI），未填时下发 null 按 4 体素默认。
     auto& roiUsage = AddField(regionGroup, "surface-roi-mode", "ROI 作用方式", "modes", "SelectionOnly");
-    Options(roiUsage, {{"SelectionOnly", "表面选区裁片"}, {"LocalSurface", "局部表面测定（起轮廓）"}});
+    // 两个选项必须在按钮上就能区分结果：裁片保留完整表面并把选区橙色高亮；
+    // 局部表面只生成 ROI 邻域网格。
+    Options(roiUsage, {{"SelectionOnly", "裁片（完整表面）"}, {"LocalSurface", "局部表面（起轮廓）"}});
     roiUsage.columns = 2;
     auto& searchDistance = AddField(regionGroup, "surface-search-distance", "局部搜索距离 / mm", "text");
     searchDistance.placeholder = QStringLiteral("默认（4 体素）");
@@ -1655,7 +1664,7 @@ ProtoPageSpec BuildGapSpec()
     auto& source = AddField(input, "gap-source", "", "reference", "current");
     source.placeholder = "当前输入";
     source.kinds = "data";
-    AddField(input, "gap-use-detection-region", "按 ROI 筛选孔隙", "check", "false");
+    AddField(input, "gap-use-detection-region", "按 ROI 筛选孔隙（默认仅保留 ROI 内）", "check", "false");
     auto& detectionRoi = AddField(input, "gap-detection-roi", "孔隙筛选 ROI", "reference");
     detectionRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
     detectionRoi.when = WhenIs("gap-use-detection-region", "true");
@@ -1665,6 +1674,11 @@ ProtoPageSpec BuildGapSpec()
     detectionRoi.trailingButton = "从场景选取";
     detectionRoi.trailingAction = "pickReference";
     detectionRoi.trailingConstant = "gap-detection-roi";
+    // 检测 ROI 默认走“仅保留 ROI 内”：相交 1 体素即保留整孔会让穿过 ROI 的
+    // 巨型连通腔把 ROI 外几何（瓶盖/瓶底）一并带出。整孔保留作为显式选项。
+    auto& detectionPolicy = AddField(input, "gap-detection-policy", "ROI 筛选方式", "combo", "InsideOnly");
+    Options(detectionPolicy, {{"InsideOnly", "仅保留 ROI 内孔隙（推荐）"}, {"WholeIfIntersects", "保留与 ROI 相交的整孔"}});
+    detectionPolicy.when = WhenIs("gap-use-detection-region", "true");
     auto& thresholdGroup = AddGroup(spec.groups, "检测阈值", WhenIs("gap-tabs", "detect"));
     auto& threshold = AddField(thresholdGroup, "gap-threshold-slider", "阈值", "slider");
     threshold.row = "gap-threshold-row";
@@ -1691,6 +1705,10 @@ ProtoPageSpec BuildGapSpec()
     auto& resultDir = AddField(results, "gap-result-dir", "孔隙结果", "combo");
     resultDir.placeholder = "当前结果";
     AddField(results, "gap-result-count", "0 个目录对象", "label");
+    // 统计口径来源与实际生效范围：结果是否按 ROI 筛选、评价体素和正式孔隙数一眼可见。
+    AddField(results, "gap-statistics-summary", "尚无统计范围", "label");
+    // 显隐开关反映叠加层实际状态；取消勾选只隐藏，不结束分析会话，切页也不会私自重开。
+    AddField(results, "gap-result-visible", "显示孔隙叠加", "check", "true");
     // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变检测流程。
     AddField(results, "gap-has-legend", "显示图例", "check", "true");
     AddField(results, "gap-edit-colors", "编辑色标…", "button").bindKind = "colorEditor";
@@ -1708,6 +1726,8 @@ ProtoPageSpec BuildGapSpec()
     clear.alignLeft = true;
     AddField(results, "gap-pick", "拾取孔隙", "check", "false");
     AddField(results, "gap-selection-state", "未选择孔隙", "label");
+    auto& clearResult = AddField(results, "gap-clear-result", "清除孔隙结果…", "button");
+    clearResult.alignLeft = true;
     auto& prevPage = AddField(results, "gap-prev-page", "上一页", "button");
     prevPage.row = "gap-pager";
     auto& pageLabel = AddField(results, "gap-page-label", "第 0 / 0 页", "label");
@@ -1732,6 +1752,8 @@ ProtoPageSpec BuildGapSpec()
     Bind(groups, "gap-has-legend", "SetDisplay", "hasLegend", "bool");
     if (auto* field = FindField(groups, "gap-has-legend")) field->applyOnChange = true;
     Bind(groups, "gap-detection-roi", "Start", "detectionRoi", "string");
+    // 检测 ROI 的筛选口径随 Start 下发；未选 ROI 时后端忽略该策略。
+    Bind(groups, "gap-detection-policy", "Start", "roiPolicy", "string");
     // 统计现有结果同样需要当前阈值口径；只绑 Start 会让 Evaluate 丢参。
     Bind(groups, "gap-ratio", "Start|Evaluate", "dataRangeRatio", "ratio");
     Bind(groups, "gap-absolute", "Start|Evaluate", "absoluteIsoValue", "number");
@@ -1754,6 +1776,10 @@ ProtoPageSpec BuildGapSpec()
     if (auto* field = FindField(groups, "gap-clear-selection")) field->bindAction = "ClearObjectSelection";
     if (auto* field = FindField(groups, "gap-pick")) field->bindAction = "ObjectPicking";
     if (auto* field = FindField(groups, "gap-pick")) field->bindPath = "isEnabled";
+    // 显隐开关直接发送 Visibility；清除按钮发送带确认的 Clear（测试可传 confirm=false）。
+    Bind(groups, "gap-result-visible", "Visibility", "isVisible", "bool");
+    if (auto* field = FindField(groups, "gap-result-visible")) field->applyOnChange = true;
+    if (auto* field = FindField(groups, "gap-clear-result")) field->bindAction = "Clear";
     Bind(groups, "gap-evaluation-roi", "Evaluate", "evaluationRoi", "string");
     Bind(groups, "gap-policy", "Evaluate", "roiPolicy", "string");
     Bind(groups, "gap-filter", "Start|Evaluate", "filter", "bool");

@@ -5,7 +5,18 @@
 #include "SurfaceDeterminationService.h"
 #include "SurfaceGenerationStore.h"
 #include "SurfaceOverlayStrategy.h"
+#include "SurfaceSelectionOverlayStrategy.h"
+#include <vtkActor.h>
+#include <vtkCamera.h>
+#include <vtkImageData.h>
+#include <vtkPlaneSource.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkProperty.h>
 #include <vtkRenderer.h>
+#include <vtkRenderWindow.h>
+#include <vtkSmartPointer.h>
+#include <vtkWin32OpenGLRenderWindow.h>
+#include <vtkWindowToImageFilter.h>
 #include "SurfaceContracts.h"
 #include "SurfaceGeometryStorage.h"
 #include <vtkPolyData.h>
@@ -46,6 +57,9 @@ public:
     bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override
     {
         if (isAttachRejected || !overlay) return false;
+        // 默认不挂渲染器，保持既有纯逻辑用例；F1 用例注入真实 renderer，
+        // 让 SpatialMeshView 能在纯 OnHostTick 下完成查询与批次读取。
+        if (renderer) overlay->AttachRenderer(renderer);
         overlays.push_back(std::move(overlay));
         return true;
     }
@@ -53,18 +67,23 @@ public:
     void RemoveOverlay(
         std::shared_ptr<FeatureOverlay> overlay) noexcept override
     {
-        overlays.erase(
-            std::remove(overlays.begin(), overlays.end(), overlay),
-            overlays.end());
+        const auto found = std::find(overlays.begin(), overlays.end(), overlay);
+        if (found == overlays.end()) return;
+        if (renderer) (*found)->DetachRenderer(renderer);
+        overlays.erase(found);
     }
 
     void ClearOverlays() noexcept override
     {
+        if (renderer)
+            for (const auto& overlay : overlays)
+                if (overlay) overlay->DetachRenderer(renderer);
         overlays.clear();
     }
 
     std::vector<std::shared_ptr<FeatureOverlay>> overlays;
     bool isAttachRejected = false;
+    vtkSmartPointer<vtkRenderer> renderer;
 };
 
 class ViewDirectoryStub final : public FeatureViewDirectory {
@@ -202,6 +221,15 @@ public:
         return true;
     }
 
+    // 真实 Host 在 worker 发布 ready 后必须再次唤醒 owner；轮廓 job 的回归依赖该计数。
+    bool SendWorkAvailable() override
+    {
+        workAvailableCount.fetch_add(1, std::memory_order_relaxed);
+        if (std::this_thread::get_id() != ownerThread)
+            backgroundWorkAvailable.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     std::uint64_t GetAttachmentId() const noexcept override { return attachmentId; }
 
     std::vector<std::string> activeViews;
@@ -221,6 +249,10 @@ public:
     bool throwOnAttachInput = false;
     int attachInputCalls = 0;
     int detachInputCalls = 0;
+    std::atomic<int> workAvailableCount{ 0 };
+    // worker 线程发起的唤醒单独计数；owner 路径的唤醒不能冒充异步完成后补唤醒。
+    std::atomic<int> backgroundWorkAvailable{ 0 };
+    const std::thread::id ownerThread = std::this_thread::get_id();
 };
 
 struct TestHost final {
@@ -2091,6 +2123,170 @@ void TestContourThreePlanes(Checks& checks)
     checks.Get(feature.DetachHost(), "three-plane fixture detaches");
 }
 
+std::shared_ptr<SurfaceContourOverlayStrategy> FindLastContourOverlay(TestHost& host)
+{
+    for (auto item = host.views->sliceOverlay->overlays.rbegin();
+         item != host.views->sliceOverlay->overlays.rend(); ++item) {
+        if (auto contour = std::dynamic_pointer_cast<SurfaceContourOverlayStrategy>(*item))
+            return contour;
+    }
+    return {};
+}
+
+// 用真实相机+不透明灰阶切片替身渲染轮廓，统计黄色像素。
+// 这是 bottle 三轴可见性缺陷的深度测试复现：偏移为 0 时轮廓在切片背面。
+int RenderContourYellowPixels(SurfaceContourOverlayStrategy& contour, const int axis,
+    const double slicePlane, const std::array<double, 3>& offset)
+{
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    renderer->SetBackground(0.0, 0.0, 0.0);
+    constexpr double half = 0.6;
+    auto occluder = vtkSmartPointer<vtkPlaneSource>::New();
+    if (axis == 0) {
+        occluder->SetOrigin(slicePlane, -half, -half);
+        occluder->SetPoint1(slicePlane, half, -half);
+        occluder->SetPoint2(slicePlane, -half, half);
+    } else if (axis == 1) {
+        occluder->SetOrigin(-half, slicePlane, -half);
+        occluder->SetPoint1(half, slicePlane, -half);
+        occluder->SetPoint2(-half, slicePlane, half);
+    } else {
+        occluder->SetOrigin(-half, -half, slicePlane);
+        occluder->SetPoint1(half, -half, slicePlane);
+        occluder->SetPoint2(-half, half, slicePlane);
+    }
+    auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    mapper->SetInputConnection(occluder->GetOutputPort());
+    auto actor = vtkSmartPointer<vtkActor>::New();
+    actor->SetMapper(mapper);
+    actor->GetProperty()->SetColor(1.0, 1.0, 1.0);
+    actor->GetProperty()->SetLighting(false);
+    actor->SetPickable(false);
+    renderer->AddActor(actor);
+    contour.SetPlaneOffset(offset);
+    contour.AttachRenderer(renderer);
+    auto* camera = renderer->GetActiveCamera();
+    camera->ParallelProjectionOn();
+    camera->SetFocalPoint(0.0, 0.0, 0.0);
+    if (axis == 0) {
+        camera->SetPosition(2.0, 0.0, 0.0);
+        camera->SetViewUp(0.0, 0.0, 1.0);
+    } else if (axis == 1) {
+        camera->SetPosition(0.0, 2.0, 0.0);
+        camera->SetViewUp(0.0, 0.0, 1.0);
+    } else {
+        camera->SetPosition(0.0, 0.0, 2.0);
+        camera->SetViewUp(0.0, 1.0, 0.0);
+    }
+    camera->SetParallelScale(0.8);
+    camera->SetClippingRange(1.0, 3.0);
+    auto window = vtkSmartPointer<vtkWin32OpenGLRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetMultiSamples(0);
+    window->SetSize(200, 200);
+    window->AddRenderer(renderer);
+    window->Render();
+    auto grab = vtkSmartPointer<vtkWindowToImageFilter>::New();
+    grab->SetInput(window);
+    grab->ReadFrontBufferOff();
+    grab->SetInputBufferTypeToRGB();
+    grab->Update();
+    int yellow = -1;
+    if (auto* image = grab->GetOutput(); image && image->GetScalarPointer()) {
+        const int components = image->GetNumberOfScalarComponents();
+        const auto* data = static_cast<const unsigned char*>(image->GetScalarPointer());
+        const auto points = static_cast<std::size_t>(image->GetNumberOfPoints());
+        yellow = 0;
+        for (std::size_t index = 0; index < points; ++index) {
+            const auto* pixel = data + index * components;
+            // 预览轮廓为 (1,1,0)；FXAA 会混出过渡色，阈值覆盖主色即可。
+            if (pixel[0] > 150 && pixel[1] > 150 && pixel[2] < 120) ++yellow;
+        }
+    }
+    contour.DetachRenderer(renderer);
+    return yellow;
+}
+
+void TestContourHalfVoxelAlignmentAndWake(Checks& checks)
+{
+    // 根因数值：bottle 384×380×741 / 0.2 mm；cursor 世界坐标在数据中心时，
+    // X/Y 的连续索引略小于 x.5，lround 向下取整，轮廓落后灰阶切片约 0.1 mm。
+    {
+        auto bottle = vtkSmartPointer<vtkImageData>::New();
+        bottle->SetExtent(0, 383, 0, 379, 0, 740);
+        bottle->SetSpacing(0.2, 0.2, 0.2);
+        bottle->SetOrigin(0.0, 0.0, 0.0);
+        // 前端落位可比名义中心低 0.01 体素（实数据注册舍入即可造成）；
+        // X/Y 连续索引停在 x.5 下方，lround 因此向下取整，Z 仍精确共面。
+        double center[3]{};
+        bottle->GetCenter(center);
+        const std::array<double, 3> cursorWorld{
+            center[0] - 0.002, center[1] - 0.002, center[2] };
+        double continuous[3]{};
+        bottle->TransformPhysicalPointToContinuousIndex(cursorWorld.data(), continuous);
+        const std::array<int, 3> slice{
+            static_cast<int>(std::lround(continuous[0])),
+            static_cast<int>(std::lround(continuous[1])),
+            static_cast<int>(std::lround(continuous[2])) };
+        checks.Get(slice[0] == 191 && slice[1] == 189 && slice[2] == 370
+                && continuous[0] < 191.5 && continuous[1] < 189.5
+                && std::abs(continuous[2] - 370.0) < 1e-9,
+            "bottle centre rounds X/Y down by half a voxel while Z stays coplanar");
+    }
+
+    TestHost host(BuildSnapshot({ 4, 4, 4 }, { 0.2, 0.2, 0.2 }, { 0.0, 0.0, 0.0 },
+        { 1,0,0, 0,1,0, 0,0,1 }, VTK_FLOAT, [](const Point3& point) {
+            return point[0] + 2.0 * point[1] + 3.0 * point[2];
+        }));
+    SurfaceDeterminationHostFeature feature(GetConfig());
+    checks.Get(feature.AttachHost(host.context), "half-voxel contour fixture attaches");
+    const auto source = host.data->GetPrimaryImage()->data->self;
+    const std::array<const char*, 3> viewIds{
+        "slice-left-right", "slice-front-back", "slice-top-down" };
+    for (int axis = 0; axis < 3; ++axis) {
+        const int wakeBefore = host.host->backgroundWorkAvailable.load();
+        SurfaceContourPreviewRequest request;
+        request.source = source;
+        // 三个轴向切片在该 iso 下都有非退化截线；避开网格点精确命中。
+        request.iso = 0.9;
+        request.targetViews.viewIds = { viewIds[static_cast<std::size_t>(axis)] };
+        // 0.29 mm = 连续索引 1.45：lround 向下到体素平面 0.2，偏差 0.09 mm。
+        request.cursorWorld = { 0.29, 0.29, 0.29 };
+        const auto admission = feature.SendRequest(request);
+        const bool attached = admission.status == SurfaceAdmissionStatus::Accepted
+            && WaitUntil(feature, [&] { return feature.GetContourPreviewPlaneCount() == 1; });
+        auto contour = attached ? FindLastContourOverlay(host) : nullptr;
+        const auto offset = contour ? contour->GetPlaneOffset()
+            : std::array<double, 3>{ 0.0, 0.0, 0.0 };
+        const auto bounds = feature.GetContourPreviewBounds();
+        // 轮廓点由 vtkContourFilter 以 float32 保存，0.2 平面实测 0.20000000298。
+        checks.Get(attached && contour
+                && std::abs(bounds[axis * 2] - 0.2) < 1e-6
+                && std::abs(bounds[axis * 2 + 1] - 0.2) < 1e-6,
+            "contour keeps the native voxel-plane bounds contract");
+        checks.Get(contour && offset[static_cast<std::size_t>(axis)] > 0.09
+                && offset[static_cast<std::size_t>(axis)] < 0.11
+                && std::abs(offset[static_cast<std::size_t>((axis + 1) % 3)]) < 1e-9
+                && std::abs(offset[static_cast<std::size_t>((axis + 2) % 3)]) < 1e-9,
+            "contour actor is shifted from the voxel plane onto the cursor plane");
+        checks.Get(WaitUntil(feature, [&] {
+                return host.host->backgroundWorkAvailable.load() > wakeBefore;
+            }),
+            "contour worker wakes the owner after publishing ready");
+        if (contour) {
+            const int hidden = RenderContourYellowPixels(*contour, axis, 0.29, { 0.0, 0.0, 0.0 });
+            const int visible = RenderContourYellowPixels(*contour, axis, 0.29, offset);
+            checks.Get(hidden == 0 && visible > 0,
+                "half-voxel contour is occluded without compensation and visible with it");
+        }
+        SurfaceDeterminationRequest clear; clear = SurfaceClearPreviewRequest{};
+        checks.Get(feature.SendRequest(clear).status == SurfaceAdmissionStatus::Accepted
+            && feature.GetContourPreviewPlaneCount() == 0,
+            "half-voxel contour clears before the next axis");
+    }
+    checks.Get(feature.DetachHost(), "half-voxel contour fixture detaches");
+}
+
 void TestContourClearedByExternalBinding(Checks& checks)
 {
     TestHost host(BuildSphere());
@@ -2606,6 +2802,211 @@ int GetSurfaceRealInputFailCount(const char* path,int nx,int ny,int nz,double is
 }
 
 namespace {
+std::optional<DataRevisionRef> CreateSelectionRoi(TestHost& host)
+{
+    const auto primary = host.data->GetPrimaryImage();
+    if (!primary || !primary->data) return std::nullopt;
+    RoiRequest request;
+    request.action = RoiAction::Create;
+    request.metadata.name = "selection-display-roi";
+    RoiPrimitive box;
+    box.shape = RoiShape::Box;
+    // BuildSphere 的 7.5..23.5 表面截出一段：中心 18、半宽 8 → [10,26]。
+    box.localToSource = { 8, 0, 0, 18, 0, 8, 0, 18, 0, 0, 8, 18, 0, 0, 0, 1 };
+    request.definition = { primary->data->self, { { RoiNodeKind::Primitive, box } } };
+    const auto created = host.data->SetRoi(request);
+    if (created.error != RoiError::None || !created.roi) return std::nullopt;
+    return created.roi->revision;
+}
+
+void TestSelectionHighlightDisplay(Checks& checks)
+{
+    TestHost host(BuildSphere());
+    const auto roi = CreateSelectionRoi(host);
+    checks.Get(roi.has_value(), "selection highlight ROI fixture creates");
+    if (!roi) return;
+    // F1：给 3D/切片 stub 注入无窗口渲染器，但不调用 Render/StartEvent；显示只能由
+    // OnHostTick 的 SpatialMeshView::Refresh 推进。相机覆盖 BuildSphere 与 [10,26] ROI。
+    const auto makeRender = [](vtkSmartPointer<vtkRenderWindow>& window,
+                               vtkSmartPointer<vtkRenderer>& render) {
+        window = vtkSmartPointer<vtkRenderWindow>::New();
+        window->SetOffScreenRendering(1);
+        window->SetSize(600, 600);
+        render = vtkSmartPointer<vtkRenderer>::New();
+        window->AddRenderer(render);
+        auto* camera = render->GetActiveCamera();
+        camera->ParallelProjectionOn();
+        camera->SetPosition(16.0, 16.0, 80.0);
+        camera->SetFocalPoint(16.0, 16.0, 16.0);
+        camera->SetParallelScale(40.0);
+    };
+    vtkSmartPointer<vtkRenderWindow> window3d, windowSlice;
+    vtkSmartPointer<vtkRenderer> renderer3d, rendererSlice;
+    makeRender(window3d, renderer3d);
+    makeRender(windowSlice, rendererSlice);
+    host.views->overlay->renderer = renderer3d;
+    host.views->sliceOverlay->renderer = rendererSlice;
+    auto feature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+    checks.Get(feature->AttachHost(host.context), "selection highlight fixture attaches");
+
+    auto params = GetParams();
+    params.targetViews.viewRoles = { HostRenderViewRole::Primary3D,
+        HostRenderViewRole::TopDownSlice };
+    params.analysisRoi = *roi;
+    params.surfaceRoiMode = SurfaceRoiMode::SelectionOnly;
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    SurfaceStartRequest request;
+    request.start = params;
+    checks.Get(feature->SendRequest(request, [done](auto) { done->store(true); }).status
+            == SurfaceAdmissionStatus::Accepted,
+        "selection highlight request is admitted");
+    checks.Get(WaitUntil(*feature, [done] { return done->load(); }),
+        "selection highlight request completes");
+    const auto generation = feature->GetSurfaceSnapshot();
+    checks.Get(generation && generation->selection && !generation->selection->empty()
+            && GetDataRevisionRefValid(generation->selectionMeshRevision),
+        "SelectionOnly publishes the selected fragment mesh");
+    // 父复用只允许重新选片；LocalSurface 复用完整父表面会绕过 ROI 裁剪，必须拒绝。
+    if (generation) {
+        SurfaceStartRequest reuseRequest;
+        reuseRequest.start = params;
+        reuseRequest.start->surfaceRoiMode = SurfaceRoiMode::LocalSurface;
+        reuseRequest.start->searchDistanceMm = 0.0;
+        reuseRequest.start->parentGeneration = generation->dataRevision;
+        checks.Get(feature->SendRequest(reuseRequest).status
+                == SurfaceAdmissionStatus::InvalidRequest,
+            "LocalSurface cannot reuse a complete parent surface and bypass ROI clipping");
+    }
+
+    // 正式回调后显示投影仍可能跨 tick 完成；等到主表面与选区高亮都挂接。
+    checks.Get(WaitUntil(*feature, ([&host, &generation] {
+        bool main3d = false, selection3d = false, mainSlice = false, selectionSlice = false;
+        for (const auto& overlay : host.views->overlay->overlays) {
+            main3d = main3d || std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay) != nullptr;
+            selection3d = selection3d
+                || std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay) != nullptr;
+        }
+        for (const auto& overlay : host.views->sliceOverlay->overlays) {
+            mainSlice = mainSlice || std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay) != nullptr;
+            selectionSlice = selectionSlice
+                || std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay) != nullptr;
+        }
+        bool declared = false;
+        if (generation) for (const auto& display : host.host->lastDelta.displays)
+            if (display.localId == "surface-selection"
+                && display.data == generation->selectionMeshRevision) declared = true;
+        return main3d && selection3d && mainSlice && selectionSlice && declared;
+    })), "selection highlight overlays and display identity bind in every target view");
+    int main3d = 0, selection3d = 0, mainSlice = 0, selectionSlice = 0;
+    std::shared_ptr<SurfaceSelectionOverlayStrategy> selection3dOverlay, selectionSliceOverlay;
+    for (const auto& overlay : host.views->overlay->overlays) {
+        if (std::dynamic_pointer_cast<SurfaceOverlayStrategy>(overlay)) ++main3d;
+        if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) {
+            ++selection3d;
+            selection3dOverlay = selection;
+        }
+    }
+    for (const auto& overlay : host.views->sliceOverlay->overlays) {
+        if (std::dynamic_pointer_cast<SurfaceSliceOverlayStrategy>(overlay)) ++mainSlice;
+        if (auto selection = std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) {
+            ++selectionSlice;
+            selectionSliceOverlay = selection;
+        }
+    }
+    checks.Get(main3d == 1 && selection3d == 1,
+        "3D view binds one main surface and one selection highlight");
+    checks.Get(mainSlice == 1 && selectionSlice == 1,
+        "2D slice binds one main contour and one selection highlight");
+    checks.Get(selection3dOverlay && !selection3dOverlay->GetIsSlice()
+            && selectionSliceOverlay && selectionSliceOverlay->GetIsSlice(),
+        "selection highlight knows its 3D/slice rendering mode");
+
+    bool declared = false;
+    for (const auto& display : host.host->lastDelta.displays)
+        if (display.localId == "surface-selection"
+            && display.data == generation->selectionMeshRevision)
+            declared = true;
+    checks.Get(declared,
+        "scene delta declares the exact selection mesh for the highlight views");
+
+    // F1 回归：切片选区平面移到 z=16（穿过选区片），之后只靠 OnHostTick 推进。
+    // 修复前 OnHostTick 的 needsView/聚焦/兄弟循环跳过选区 overlay，进度永远不会完成。
+    checks.Get(selection3dOverlay && selectionSliceOverlay,
+        "selection highlight overlays are available for the F1 progress fixture");
+    if (selection3dOverlay && selectionSliceOverlay) {
+        FeatureOverlayState sliceState;
+        sliceState.cursor = { 0.0, 0.0, 16.0 };
+        selectionSliceOverlay->SetOverlayState(sliceState);
+        checks.Get(WaitUntil(*feature, [&] {
+            const auto& progress3d = selection3dOverlay->GetDisplay().GetProgress();
+            const auto& progressSlice = selectionSliceOverlay->GetDisplay().GetProgress();
+            return progress3d.isComplete && progress3d.loaded > 0
+                && progressSlice.isComplete && progressSlice.loaded > 0
+                && feature->GetState().isDisplayComplete;
+        }), "selection highlight display completes under OnHostTick without any StartEvent");
+    }
+
+    if (selection3dOverlay && selectionSliceOverlay) {
+
+        SurfaceVisibilityRequest hide3d;
+        hide3d.isVisible = true;
+        hide3d.is3DVisible = false;
+        checks.Get(feature->SendRequest(hide3d).status == SurfaceAdmissionStatus::Accepted,
+            "3D-only visibility change is accepted");
+        (void)feature->OnHostTick();
+        checks.Get(!selection3dOverlay->IsLayerVisible() && selectionSliceOverlay->IsLayerVisible(),
+            "selection highlight follows 3D/slice visibility toggles without leaking");
+    }
+    checks.Get(feature->DetachHost(), "selection highlight fixture detaches");
+
+    // LocalSurface 的主网格本身就是局部片：不得再挂选区高亮，2D 截线只能出现局部轮廓。
+    TestHost localHost(BuildSphere());
+    const auto localRoi = CreateSelectionRoi(localHost);
+    checks.Get(localRoi.has_value(), "local surface ROI fixture creates");
+    if (!localRoi) return;
+    auto localFeature = std::make_shared<SurfaceDeterminationHostFeature>(GetConfig());
+    checks.Get(localFeature->AttachHost(localHost.context), "local surface highlight fixture attaches");
+    auto localParams = GetParams();
+    localParams.targetViews.viewRoles = { HostRenderViewRole::Primary3D,
+        HostRenderViewRole::TopDownSlice };
+    localParams.analysisRoi = *localRoi;
+    localParams.surfaceRoiMode = SurfaceRoiMode::LocalSurface;
+    localParams.searchDistanceMm = 0.0;
+    auto localDone = std::make_shared<std::atomic<bool>>(false);
+    SurfaceStartRequest localRequest;
+    localRequest.start = localParams;
+    checks.Get(localFeature->SendRequest(localRequest, [localDone](auto) { localDone->store(true); }).status
+            == SurfaceAdmissionStatus::Accepted,
+        "local surface highlight request is admitted");
+    checks.Get(WaitUntil(*localFeature, [localDone] { return localDone->load(); }),
+        "local surface highlight request completes");
+    checks.Get(WaitUntil(*localFeature, [&localHost] {
+        return !localHost.views->overlay->overlays.empty()
+            && !localHost.views->sliceOverlay->overlays.empty();
+    }), "local surface binds its main overlays");
+    const auto localGeneration = localFeature->GetSurfaceSnapshot();
+    checks.Get(localGeneration && !localGeneration->selection
+            && !GetDataRevisionRefValid(localGeneration->selectionMeshRevision),
+        "LocalSurface publishes no SelectionOnly fragment");
+    int localSelection3d = 0, localSelectionSlice = 0;
+    for (const auto& overlay : localHost.views->overlay->overlays)
+        if (std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) ++localSelection3d;
+    for (const auto& overlay : localHost.views->sliceOverlay->overlays)
+        if (std::dynamic_pointer_cast<SurfaceSelectionOverlayStrategy>(overlay)) ++localSelectionSlice;
+    checks.Get(localSelection3d == 0 && localSelectionSlice == 0,
+        "LocalSurface shows only the local mesh and no full-surface selection highlight");
+    bool localSliceDeclared = false, localSelectionDeclared = false;
+    if (localGeneration) for (const auto& display : localHost.host->lastDelta.displays) {
+        if (display.viewId != "slice-top-down") continue;
+        if (display.localId == "surface" && display.data == localGeneration->meshRevision)
+            localSliceDeclared = true;
+        if (display.localId == "surface-selection") localSelectionDeclared = true;
+    }
+    checks.Get(localSliceDeclared && !localSelectionDeclared,
+        "LocalSurface 2D slice declares only the local mesh, so no out-of-ROI contour");
+    checks.Get(localFeature->DetachHost(), "local surface highlight fixture detaches");
+}
+
 void TestReadQueryRetiresBeforeOwnerWake(Checks& checks)
 {
     auto queryToken = std::make_shared<int>(0);
@@ -2629,6 +3030,7 @@ int GetSurfaceLifecycleFailCount()
 {
     Checks checks;
     TestReadQueryRetiresBeforeOwnerWake(checks);
+    TestSelectionHighlightDisplay(checks);
     TestConcurrentReadWorkersStop(checks);
     TestBusinessInputLifecycle(checks);
     TestAttachAndOwnerThread(checks);
@@ -2659,6 +3061,7 @@ int GetSurfaceLifecycleFailCount()
     TestContourPendingVisibility(checks);
     TestContourPlaneSwitchOnlyOne(checks);
     TestContourThreePlanes(checks);
+    TestContourHalfVoxelAlignmentAndWake(checks);
     TestContourVisibilityPriority(checks);
     TestFormalPublicationClearsContour(checks);
     TestPreviewClearDuringFormalBusy(checks);

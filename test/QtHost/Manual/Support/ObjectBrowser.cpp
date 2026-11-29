@@ -183,11 +183,9 @@ int CountGroupLeaves(const QJsonArray& children)
         const auto kind = node["kind"].toString();
         // 批次仍以批次为计数单位；裁切父结果和各子结果都属于正式产出。
         // 「显示更多」是分页动作行，不是业务叶子，不能计入零件/分组总数。
-        // 历史分割快照是折叠归档，既不算容器自身也不展开计入右侧目录徽章，
-        // 使计数只反映当前活跃业务对象。
         if (node["id"].toString() == "parts-show-more") continue;
         if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft"
-            && kind != "part-directory" && kind != "part-history") ++count;
+            && kind != "part-directory") ++count;
         if (kind == "group" || kind == "crop-result" || kind == "part-directory") count += CountGroupLeaves(node["children"].toArray());
     }
     return count;
@@ -362,7 +360,6 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         const auto kind=node["kind"].toString();
         if(kind==QStringLiteral("root")||kind==QStringLiteral("category")
             ||kind==QStringLiteral("group")||kind==QStringLiteral("part-batch")
-            ||kind==QStringLiteral("part-history")
             ||kind==QStringLiteral("roi-draft")||kind==QStringLiteral("empty"))return;
         const auto ref=node["ref"].toString();
         if(ref.isEmpty())return;
@@ -436,6 +433,29 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             for(const auto& target:targets)SendObjectAction(target.first,target.second,"SetPartVisible",{{"isVisible",visible}});
             return;
         }
+        // 具体零件行勾选：按该行绑定直接定位零件提交，不要求它正好是当前选中行；
+        // 未选中的其他零件行同样可独立显隐。批次三态先按已投影成员即时汇总，
+        // 后端回执刷新后再以全量目录（含未投影成员）为准。
+        if(node["kind"]==QStringLiteral("part") && node["binding"].isObject()){
+            const bool visible=item->checkState(0)==Qt::Checked;
+            SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),
+                QStringLiteral("SetPartVisible"),{{"isVisible",visible}});
+            for(auto* parent=item->parent();parent;parent=parent->parent()){
+                if(parent->data(0,Qt::UserRole).toJsonObject()["kind"].toString()
+                    !=QStringLiteral("part-batch"))continue;
+                int checked=0,partial=0;
+                for(int index=0;index<parent->childCount();++index){
+                    const auto state=parent->child(index)->checkState(0);
+                    if(state==Qt::Checked)++checked;
+                    else if(state==Qt::PartiallyChecked)++partial;
+                }
+                const auto aggregate=checked==parent->childCount()?Qt::Checked
+                    :(checked==0&&partial==0)?Qt::Unchecked:Qt::PartiallyChecked;
+                const QSignalBlocker blocker(m_tree);
+                parent->setCheckState(0,aggregate);
+            }
+            return;
+        }
         if(!node["isVisible"].isBool())return;
         const bool visible=item->checkState(0)==Qt::Checked;
         if(node["kind"]=="group"){
@@ -471,6 +491,10 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const QSignalBlocker blocker(m_tree);
             item->setCheckState(0, node["isVisible"].toBool() ? Qt::Checked : Qt::Unchecked);
         }
+        // ROI 没有同步回读：登记本次勾选，下一次目录刷新至少重走一次协调，
+        // 动作失败时复选框会回到后端真实显隐而不是停在用户点击值上。
+        if (node["kind"] == "roi")
+            m_pendingVisibility.insert(node["sourceDatasetId"].toString() + "\n" + node["id"].toString());
         SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),node["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",visible}});
         // 分组眼睛递归向上：嵌套组按直接子项聚合为全选/半选/全不选。
         for (auto* parent = item->parent(); parent; parent = parent->parent()) {
@@ -729,14 +753,14 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                     for(const auto& value:leaves){
                         const auto leaf=value.toObject();
                         if(!leaf["isVisible"].isBool())continue;
-                        SendObjectAction(leaf["sourceDatasetId"].toString(),leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",true}});
+                        SendObjectAction(leaf["sourceDatasetId"].toString(),leaf["id"].toString(),leaf["kind"].toString()==QStringLiteral("part")?"SetPartVisible":leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",true}});
                     }
                 });
                 menu.addAction(QStringLiteral("批量隐藏"),this,[this,leaves]{
                     for(const auto& value:leaves){
                         const auto leaf=value.toObject();
                         if(!leaf["isVisible"].isBool())continue;
-                        SendObjectAction(leaf["sourceDatasetId"].toString(),leaf["id"].toString(),leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",false}});
+                        SendObjectAction(leaf["sourceDatasetId"].toString(),leaf["id"].toString(),leaf["kind"].toString()==QStringLiteral("part")?"SetPartVisible":leaf["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",false}});
                     }
                 });
                 // 原型有批量高亮/取消高亮，但 Host 只有单 ROI ShowRoi；禁提交，不伪造显示状态。
@@ -759,12 +783,12 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             menu.addAction("批量显示",this,[this,selected] {
                 for(auto* entry:selected){const auto n=entry->data(0,Qt::UserRole).toJsonObject();
                     if(!n["isVisible"].isBool())continue;
-                    SendObjectAction(n["sourceDatasetId"].toString(),n["id"].toString(),n["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",true}});}
+                    SendObjectAction(n["sourceDatasetId"].toString(),n["id"].toString(),n["kind"].toString()==QStringLiteral("part")?"SetPartVisible":n["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",true}});}
             });
             menu.addAction("批量隐藏",this,[this,selected] {
                 for(auto* entry:selected){const auto n=entry->data(0,Qt::UserRole).toJsonObject();
                     if(!n["isVisible"].isBool())continue;
-                    SendObjectAction(n["sourceDatasetId"].toString(),n["id"].toString(),n["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",false}});}
+                    SendObjectAction(n["sourceDatasetId"].toString(),n["id"].toString(),n["kind"].toString()==QStringLiteral("part")?"SetPartVisible":n["isVolume"].toBool()?"SetVolumeVisible":"Visibility",{{"isVisible",false}});}
             });
             const auto allRoi=std::all_of(selected.begin(),selected.end(),[](QTreeWidgetItem* entry){
                 return entry->data(0,Qt::UserRole).toJsonObject()["kind"].toString()=="roi";});
@@ -813,6 +837,14 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             if(action=="Visibility") {
                 for(const bool visible:{true,false})menu.addAction(visible?"显示此对象":"隐藏此对象",this,[this,id,sourceId,visible] {
                     SendObjectAction(sourceId,id,"Visibility",{{"isVisible",visible}});
+                });
+                continue;
+            }
+            // 具体零件的显隐走 SetPartVisible；右键直接给出显示/隐藏两项，
+            // 不再落到带默认参数的“设置显隐”一次提交。
+            if(action=="SetPartVisible") {
+                for(const bool visible:{true,false})menu.addAction(visible?"显示此零件":"隐藏此零件",this,[this,id,sourceId,visible] {
+                    SendObjectAction(sourceId,id,"SetPartVisible",{{"isVisible",visible}});
                 });
                 continue;
             }
@@ -975,9 +1007,6 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             surfaceOrder.insert(data["ref"].toString(),data["order"].toString().toULongLong());
         }
         std::vector<std::pair<qulonglong,QJsonObject>> surfaceResults;
-        // 历史分割快照按来源保序分桶：多源时每源独立容器，单源时唯一容器。
-        QStringList partHistorySources;
-        QHash<QString,QJsonArray> partHistoryBySource;
         QJsonArray cropResults;
         QSet<QString> cropResultKeys;
         for(const auto value:moduleNodes) {
@@ -1069,7 +1098,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             else {
                 // 孔隙结果的整组管理能力（图信息/长期保留/释放/卸载）挂到结果集节点；
                 // 内部辅助标签/孔洞表面已由 isInternalAuxiliary 过滤，不再平铺。
-                // 历史结果切换 ActivateResult 只属于 Part，不挂到孔隙。
+                // 历史零件结果集已不再投影；孔隙节点也不得挂 Part 专属动作。
                 if (id.startsWith(QStringLiteral("gap-result:"))) {
                     const auto data = graphByRef.value(ref);
                     if (!data.isEmpty()) {
@@ -1107,11 +1136,10 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool volume=data["isVolume"].toBool();
             const bool labelResult=type.contains("label",Qt::CaseInsensitive);
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
-            // 目录状态修订（显隐/选择/改名等，operation=edit-catalog）只改写目录并复用现有
-            // 标签图，不产生新的分割结果；它属于当前零件的内部修订，不是新的历史分割快照。
-            // 纯显隐切换不得在“历史分割结果”里伪造“零件分割结果 N”条目。
-            if (partResult && data["producer"].toString()==QStringLiteral("part-segmentation")
-                && data["operation"].toString()==QStringLiteral("edit-catalog")) continue;
+            // 用户裁决（2026-11-29）：对象树只保留当前零件目录，历史零件分割结果集
+            // （含显隐/选择等目录修订快照）一律不投影；当前结果由
+            // “零件分割 → 全部零件 → 批次”承载，避免出现“历史分割结果”。
+            if (partResult) continue;
             if (data["isSurfaceSelectionMesh"].toBool()
                 || data["isInternalAuxiliary"].toBool()) continue;
             const bool surfaceMesh=type==QStringLiteral("org.mvvcvtk.surface-mesh");
@@ -1119,31 +1147,27 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             cropKey["id"] = "crop:" + ref;
             if (cropResultKeys.contains(NodeTreeKey(cropKey))) continue;
             if(!volume && (represented.contains(TreeRefKey(data["sourceDatasetId"].toString(), ref))
-                || (!surfaceMesh && !labelResult && !partResult))) continue;
+                || (!surfaceMesh && !labelResult))) continue;
             if(volume && ref==current) continue;
             const auto producer=data["producer"].toString();
             QString title=volume?(producer.contains("crop",Qt::CaseInsensitive)?"裁切体":producer.contains("artifact",Qt::CaseInsensitive)?"校正体":"原始体"):
-                surfaceMesh?"正式表面":partResult?"零件分割结果":"标签";
-            const QString category=volume?"数据":surfaceMesh?"表面测定":partResult?"分析结果":"标签结果";
+                surfaceMesh?"正式表面":"标签";
+            const QString category=volume?"数据":surfaceMesh?"表面测定":"标签结果";
             const QJsonObject target{{"graphRevision",ref}}; QJsonArray actions{"GraphInfo"};
             if(volume)actions.prepend("UseData");
-            if(volume || labelResult || partResult){
-                // 体数据沿用 Data 的长期保留/释放与卸载；标签与零件结果集同样可释放整组资源。
+            if(volume || labelResult){
+                // 体数据沿用 Data 的长期保留/释放与卸载；标签同样可释放整组资源。
                 actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
                 actions.append("UnloadResult");
             }
-            // 历史结果切换只属于零件分割结果集；标签（孔隙/零件内部辅助）和其它结果
-            // 不得挂 ActivateResult，避免把“显示此结果”落到无该动作的模块上。
-            if(partResult) actions.append("ActivateResult");
             QJsonObject unloadPatch{{"graphRevision",ref}};
-            if(labelResult || partResult){
+            if(labelResult){
                 // 显式删除在同一退役事务中处理保留绑定与依赖阻断。
                 unloadPatch["isRetained"]=data["isRetained"].toBool();
                 unloadPatch["isResult"]=true;
             }
             QJsonObject patches{{"GraphInfo",target},{"UseData",target},{"KeepResult",target},
-                {"ReleaseResult",target},{"UnloadResult",unloadPatch},
-                {"ActivateResult",QJsonObject{{"resultSet",ref}}}};
+                {"ReleaseResult",target},{"UnloadResult",unloadPatch}};
             if(surfaceMesh){
                 // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；不能从 mesh.parents 找 generation。
                 // 只有唯一 generation 才能把 mesh 与 generation 成对交给“生成 ROI”；多代/无代不加入口。
@@ -1174,40 +1198,15 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             }
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
                 {"baseTitle",title},{"order",data["order"].toString()},
-                {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":partResult?"result":"labels"},
-                {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":partResult?"已发布结果":"标签目录"},{"ref",ref},{"module","Data"},
+                {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":"labels"},
+                {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":"标签目录"},{"ref",ref},{"module","Data"},
                 {"isVolume",volume},{"isRetained",data["isRetained"].toBool()},{"source",data["parents"]},
                 {"sourceDatasetId",data["sourceDatasetId"]},{"producer",data["producer"].toString()},
                 {"surfaceOrdinal",data["surfaceOrdinal"]},
                 {"actions",actions},
                 {"patches",patches}};
             if(surfaceMesh) surfaceResults.emplace_back(data["order"].toString().toULongLong(),node);
-            // 零件分割历史快照按来源收拢到默认折叠归档，节点身份与恢复动作保持不变。
-            else if(partResult){
-                const auto sourceId=node["sourceDatasetId"].toString();
-                if(!partHistoryBySource.contains(sourceId)) partHistorySources.append(sourceId);
-                partHistoryBySource[sourceId].append(node);
-            }
             else categoryChildren[category].append(node);
-        }
-        for(const auto& sourceId:partHistorySources){
-            const auto results=partHistoryBySource.value(sourceId);
-            if(results.isEmpty())continue;
-            QJsonObject history{
-                {"id",sourceId.isEmpty()?QStringLiteral("part-history-results")
-                    :QStringLiteral("part-history-results:")+sourceId},
-                {"title",QStringLiteral("历史分割结果 · %1").arg(results.size())},
-                {"status",QStringLiteral("已发布快照")},
-                {"kind",QStringLiteral("part-history")},
-                {"selectable",false},
-                {"defaultExpanded",false},
-                {"defaultCollapsed",true},
-                {"actions",QJsonArray{}},
-                {"patches",QJsonObject{}},
-                {"children",results}};
-            // 保留真实来源，多源模式下各容器只携带本源快照。
-            if(!sourceId.isEmpty())history["sourceDatasetId"]=sourceId;
-            categoryChildren["分析结果"].append(history);
         }
         // “表面测定 → 表面N”：正式结果按发布顺序并列，旧结果仍保留在树中。
         std::stable_sort(surfaceResults.begin(),surfaceResults.end(),
@@ -1267,7 +1266,12 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
     if (m_unattributedCount > 0) ShowTreeStatus(projectionStatus(m_unattributedCount));
     else if (previousUnattributed > 0 && m_treeStatus && m_treeStatus->text() == projectionStatus(previousUnattributed))
         m_treeStatus->hide();
-    if(groups==m_objects) return;
+    // 目录未变化但刚有显隐动作在途/失败时仍重走一次协调：动作失败的 ROI 不能
+    // 因为“投影相同”而保留用户点击造成的虚假勾选。
+    if(groups==m_objects && m_pendingVisibility.isEmpty()) return;
+    // 保留本轮待回读行：动作失败时目录完全不变，差量块不会执行，仍需同步复选框。
+    const auto pendingVisibility=m_pendingVisibility;
+    m_pendingVisibility.clear();
     m_objects=groups;
     const auto rowKey=[](const QJsonObject& node) {
         if (node["kind"]!="roi") return NodeTreeKey(node);
@@ -1329,6 +1333,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                         (node["status"].toString().isEmpty()?QString():"\n"+node["status"].toString())
                     : node["tooltip"].toString());
                 item->setData(0,Qt::AccessibleTextRole,node["title"].toString());
+            }
+            // 目录未变（动作失败）时上面的差量块不会执行；本次勾选登记的行即使在
+            // previousNode == node 时也按后端真实显隐回读复选框。
+            if(node["kind"]=="roi" && pendingVisibility.contains(node["sourceDatasetId"].toString()+"\n"+node["id"].toString())
+                && node["isVisible"].isBool()){
+                const int state=node.contains("checkState")?node["checkState"].toInt():(node["isVisible"].toBool()?2:0);
+                item->setCheckState(0,static_cast<Qt::CheckState>(state));
             }
             reconcile(item,node["children"].toArray());
             // 组默认展开到真实成员；用户收起后，成员数不变时保持收起。
@@ -1591,21 +1602,20 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             child["sourceDatasetId"] = sourceId;
             child["parentKey"] = key;
             const bool cropResult = child["kind"].toString() == "crop-result";
-            const bool partHistory = child["kind"].toString() == "part-history";
-            if (cropResult || partHistory || child["kind"] == "part-batch" || child["kind"] == "part-directory") {
+            if (cropResult || child["kind"] == "part-batch" || child["kind"] == "part-directory") {
                 // 子结果沿所属源/分类路由，同一修订文本可在多个运行时出现。
                 const std::function<void(QJsonObject&)> inheritSource = [&](QJsonObject& node) {
                     QJsonArray children;
                     for (const auto& value : node["children"].toArray()) {
                         auto nested = value.toObject();
                         const auto source = nested["sourceDatasetId"].toString();
-                        // 历史归档同样拒绝跨源串入；其快照按本源连续编号。
-                        if ((cropResult || partHistory) && !source.isEmpty() && source != sourceId) {
+                        // 裁切子结果拒绝跨源串入；其标题按本源连续编号。
+                        if (cropResult && !source.isEmpty() && source != sourceId) {
                             ++m_unattributedCount;
                             continue;
                         }
                         if (source.isEmpty()) nested["sourceDatasetId"] = sourceId;
-                        if (cropResult || partHistory) {
+                        if (cropResult) {
                             nested["parentKey"] = key;
                             if (!nested["baseTitle"].toString().isEmpty() && !nested["order"].toString().isEmpty())
                                 nested["title"] = nextResultTitle(sourceId, nested["baseTitle"].toString());
@@ -1746,7 +1756,6 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                         }
                 }
                 else if (kind != "category" && kind != "root" && kind != QStringLiteral("roi-draft")) {
-                    // part-history 是真实历史产出：即使目录内只剩归档快照也不回收目录。
                     hasOutput = true;
                 }
                 if (hasOutput) break;

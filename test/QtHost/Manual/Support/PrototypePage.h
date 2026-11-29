@@ -383,6 +383,8 @@ private:
     QHash<QString, QJsonValue> m_values;
     // ROI 页只读投影：场景树选中、输入源列表与编辑目标行。
     QLabel* m_selectionSummary = nullptr;
+    // ROI 运算组内的只读状态：当前运算输入与显式主 ROI（树端绑定）。
+    QLabel* m_roiOpInputSummary = nullptr;
     QWidget* m_roiInputSection = nullptr;
     QLabel* m_roiInputBadge = nullptr;
     QWidget* m_roiChipsHost = nullptr;
@@ -404,6 +406,7 @@ private:
     int m_selectedCropCount = 0;
     bool m_cropSelectionFromContext = false;
     void RefreshRoiChips();
+    void RefreshRoiOpInputSummary();
     void SyncRoiTargetRow();
     // batch-11 创建模式表：一张流式按钮表映射到 shape/tool/grow-mode/family 四个内部字段。
     QHash<QString, QAbstractButton*> m_roiModeButtons;

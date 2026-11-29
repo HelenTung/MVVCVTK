@@ -3941,8 +3941,9 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
             return row && row->checkState(0)==Qt::Checked && surfaceVisible(true);
         },8000),"showing a formal surface restores the tree checkbox immediately without leaving the page");
 
-        // ③ 零件整批显隐：目录状态修订会以 edit-catalog 结果集写入数据图，但它复用现有
-        // 标签图、不是新的分割结果；左树历史归档只能显示真实分割结果，计数稳定不变。
+        // ③ 零件整批与逐件显隐：目录状态修订会以 edit-catalog 结果集写入数据图，
+        // 但对象树只保留当前零件目录，历史分割结果不再投影；每个具体零件行都必须
+        // 带复选框，且不依赖该行是当前选中行即可独立驱动显隐。
         window.GetWorkflow().onNavigate("Part","Catalog",{});QCoreApplication::processEvents();
         auto* partPanel=window.GetModule("Part");
         partPanel->Observe(false);partPanel->RefreshWorkflow();
@@ -3954,11 +3955,48 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
         Check(batchRow!=nullptr,"part batch row exposes batch visibility");
         const auto batchNode=batchRow->data(0,Qt::UserRole).toJsonObject();
         const auto batchId=batchNode["id"].toString();
-        const auto historyTitle=[&] {
-            auto* history=findNodeIf([](const QJsonObject& node) { return node["kind"]==QStringLiteral("part-history"); });
-            return history?history->text(0):QString();
+        const auto hasPartHistory=[&] {
+            return findNodeIf([](const QJsonObject& node) {
+                return node["kind"]==QStringLiteral("part-history")
+                    || node["title"].toString().startsWith(QStringLiteral("历史分割结果"));
+            })!=nullptr;
         };
-        Check(historyTitle().endsWith(QStringLiteral("· 1")),"part history starts with one segmentation result");
+        Check(!hasPartHistory(),"object tree projects no historical segmentation results");
+        const auto partRows=[&] {
+            QList<QTreeWidgetItem*> rows;
+            auto* batch=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+            if(batch)for(int index=0;index<batch->childCount();++index){
+                auto* leaf=batch->child(index);
+                if(leaf->data(0,Qt::UserRole).toJsonObject()["kind"].toString()==QStringLiteral("part"))
+                    rows.append(leaf);
+            }
+            return rows;
+        };
+        const auto partVisible=[&](const QJsonObject& binding) {
+            partPanel->Observe(false);
+            for(const auto& value:partPanel->GetObservedState()["parts"].toArray()) {
+                const auto part=value.toObject();
+                if(part["binding"].toObject()==binding)return part["visible"].toBool(true);
+            }
+            return false;
+        };
+        const auto partRowsBound=[&] {
+            auto* batch=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+            if(!batch||batch->childCount()==0)return false;
+            int parts=0;
+            for(int index=0;index<batch->childCount();++index){
+                auto* leaf=batch->child(index);
+                const auto node=leaf->data(0,Qt::UserRole).toJsonObject();
+                if(node["kind"].toString()!=QStringLiteral("part"))continue;
+                ++parts;
+                if(!(leaf->flags()&Qt::ItemIsUserCheckable))return false;
+                if(!node["binding"].isObject()
+                    || !node["actions"].toArray().contains(QStringLiteral("SetPartVisible")))return false;
+                if(leaf->checkState(0)!=(node["partVisible"].toBool(true)?Qt::Checked:Qt::Unchecked))return false;
+            }
+            return parts>0;
+        };
+        Check(partRowsBound(),"every projected part row carries a checkbox bound to its catalog visibility");
         batchRow->setCheckState(0,Qt::Unchecked);
         const auto batchRecord=Wait([&] {
             const auto record=lastRecord(QStringLiteral("Part"),QStringLiteral("SetBatchVisible"));
@@ -3970,13 +4008,15 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
         const auto batchMembersHidden=[&] {
             auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
             if(!row || row->checkState(0)!=Qt::Unchecked)return false;
-            for(const auto& value:row->data(0,Qt::UserRole).toJsonObject()["children"].toArray()) {
-                const auto member=value.toObject();
-                if(member["partVisible"].isBool() && member["partVisible"].toBool())return false;
+            for(int index=0;index<row->childCount();++index){
+                const auto member=row->child(index)->data(0,Qt::UserRole).toJsonObject();
+                if(member["kind"].toString()!=QStringLiteral("part"))continue;
+                if(member["partVisible"].toBool(true))return false;
+                if(row->child(index)->checkState(0)!=Qt::Unchecked)return false;
             }
             return true;
         };
-        Check(Wait(batchMembersHidden,8000),"batch eye leaves its row unchecked and hides only member presentation");
+        Check(Wait(batchMembersHidden,8000),"batch eye leaves its row and every member checkbox unchecked");
         const auto editCatalogPresent=[&] {
             for(const auto& value:window.GetWorkflow().getPublishedGraph()["nodes"].toArray()) {
                 const auto node=value.toObject();
@@ -3989,13 +4029,105 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
         Check(Wait([&] { return editCatalogPresent(); },8000),
             "catalog revision is committed to the data graph by the visibility toggle");
         GetComplete(window,Send(window,"Part","Catalog"),"Observed");
-        Check(Wait([&] { return historyTitle().endsWith(QStringLiteral("· 1")); },8000),
+        Check(Wait([&] { return !hasPartHistory(); },8000),
             "pure visibility toggle adds no segmentation history entry");
+        // 整批恢复全显示后，清空选中并直接切换具体零件行：动作必须携带该行绑定。
+        auto* batchShown=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+        Check(batchShown!=nullptr,"batch row stays current after its visibility refresh");
+        batchShown->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            const auto record=lastRecord(QStringLiteral("Part"),QStringLiteral("SetBatchVisible"));
+            return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded")
+                && record["parameters"].toObject()["isVisible"].toBool();
+        },8000),"batch eye restores every member to visible");
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+            if(!row||row->checkState(0)!=Qt::Checked)return false;
+            for(int index=0;index<row->childCount();++index){
+                const auto member=row->child(index)->data(0,Qt::UserRole).toJsonObject();
+                if(member["kind"].toString()==QStringLiteral("part")
+                    && row->child(index)->checkState(0)!=Qt::Checked)return false;
+            }
+            return true;
+        },8000),"batch restore rechecks every member row");
+        objectsTree->clearSelection();
+        QCoreApplication::processEvents();
+        auto rows=partRows();
+        Check(!rows.isEmpty(),"part batch projects individual part rows for the visibility regression");
+        auto* firstPartRow=rows.first();
+        const auto firstNode=firstPartRow->data(0,Qt::UserRole).toJsonObject();
+        const auto firstBinding=firstNode["binding"].toObject();
+        const auto firstRowId=firstNode["id"].toString();
+        Check(!firstPartRow->isSelected(),"individual part visibility does not rely on row selection");
+        Check(firstPartRow->checkState(0)==Qt::Checked,"the individual regression starts from a checked part");
+        firstPartRow->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            const auto record=lastRecord(QStringLiteral("Part"),QStringLiteral("SetPartVisible"));
+            const auto parameters=record["parameters"].toObject();
+            return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded")
+                && parameters["target"].toObject()==firstBinding
+                && parameters["isVisible"]==QJsonValue(false);
+        },8000),"an unselected part row dispatches SetPartVisible with its exact binding");
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==firstRowId; });
+            return row && row->checkState(0)==Qt::Unchecked && !partVisible(firstBinding);
+        },8000),"the part checkbox and backend presentation stay in sync");
+        rows=partRows();
+        if(rows.size()>1){
+            auto* secondPartRow=rows.at(1);
+            const auto secondNode=secondPartRow->data(0,Qt::UserRole).toJsonObject();
+            const auto secondBinding=secondNode["binding"].toObject();
+            const auto secondRowId=secondNode["id"].toString();
+            Check(!secondPartRow->isSelected(),"the second part row is independent of the selection");
+            Check(secondPartRow->checkState(0)==Qt::Checked,"the second part row starts checked");
+            secondPartRow->setCheckState(0,Qt::Unchecked);
+            Check(Wait([&] {
+                const auto record=lastRecord(QStringLiteral("Part"),QStringLiteral("SetPartVisible"));
+                return record["isTerminal"].toBool() && record["status"]==QStringLiteral("Succeeded")
+                    && record["parameters"].toObject()["target"].toObject()==secondBinding;
+            },8000),"a second unselected part row toggles its own binding");
+            Check(Wait([&] {
+                auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==secondRowId; });
+                return row && row->checkState(0)==Qt::Unchecked && !partVisible(secondBinding);
+            },8000),"the second part row follows its own independent visibility");
+        }
+        Check(Wait([&] {
+            auto* row=findNodeIf([&](const QJsonObject& node) { return node["id"]==batchId; });
+            if(!row)return false;
+            partPanel->Observe(false);
+            int total=0,visible=0;
+            for(const auto& value:partPanel->GetObservedState()["parts"].toArray()){
+                ++total;
+                if(value.toObject()["visible"].toBool(true))++visible;
+            }
+            const auto expected=visible==0?Qt::Unchecked:visible==total?Qt::Checked:Qt::PartiallyChecked;
+            return total>0 && row->checkState(0)==expected;
+        },8000),"batch tri-state aggregates the individually toggled parts exactly");
+        // 重新分割：只保留当前目录，新的零件集恢复全显示，下游标签仍指向当前结果。
         GetComplete(window,Send(window,"Part","Start",{{"threshold",500.},{"minPartVoxels","2"}}),"Succeeded");
         partPanel->Observe(false);partPanel->RefreshWorkflow();
         GetComplete(window,Send(window,"Part","Catalog"),"Observed");
-        Check(Wait([&] { return historyTitle().endsWith(QStringLiteral("· 2")); },8000),
-            "a real re-segmentation still adds its new history entry");
+        Check(Wait([&] {
+            if(hasPartHistory())return false;
+            auto* directory=findNodeIf([](const QJsonObject& node) { return node["id"]==QStringLiteral("parts-all"); });
+            if(!directory)return false;
+            QTreeWidgetItem* batch=nullptr;
+            int batchCount=0;
+            for(int index=0;index<directory->childCount();++index)
+                if(directory->child(index)->data(0,Qt::UserRole).toJsonObject()["kind"].toString()
+                        ==QStringLiteral("part-batch")){batch=directory->child(index);++batchCount;}
+            if(batchCount!=1||!batch||batch->childCount()==0||batch->checkState(0)!=Qt::Checked)
+                return false;
+            for(int index=0;index<batch->childCount();++index)
+                if(batch->child(index)->data(0,Qt::UserRole).toJsonObject()["kind"].toString()
+                        ==QStringLiteral("part") && batch->child(index)->checkState(0)!=Qt::Checked)
+                    return false;
+            return true;
+        },8000),"re-segmentation keeps only the current catalog with every part checked");
+        const auto currentPartState=partPanel->GetObservedState();
+        Check(currentPartState["hasCurrentParts"].toBool()
+            && GetRefText(window.GetWorkflow().getPartLabels())==currentPartState["labelMap"].toString(),
+            "downstream part-label consumers still bind the current segmentation result");
 
         // ① 壁厚结果右键清除：必须真正提交 Wall.Clear，并立即把壁厚节点撤出对象树。
         window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();
@@ -5399,13 +5531,185 @@ void CheckSceneCheckboxProjection()
         && visibilityWrites==1 && find("published:formal"),
         "refreshed, hidden ROI and the formal scene row match publication state");
 }
+// Stage-14 零件对象树契约：具体零件行逐个可勾选显隐（按行绑定提交，不依赖选中），
+// 批次三态精确汇总，历史零件分割结果集不再投影。
+void CheckPartTreeVisibilityProjection()
+{
+    const auto binding=[](const QString& objectLow) {
+        return QJsonObject{{"objectHigh","1"},{"objectLow",objectLow},{"setHigh","1"},{"setLow","1"},
+            {"resultRevision","7"}};
+    };
+    const auto stableKey=[](const QJsonObject& value) {
+        auto key=value; key.remove("resultRevision");
+        return QString::fromUtf8(QJsonDocument(key).toJson(QJsonDocument::Compact));
+    };
+    const auto partId=[](const QJsonObject& value) {
+        return QStringLiteral("part:")
+            +QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact));
+    };
+    const auto part=[](const QJsonObject& value,const QString& label,bool visible) {
+        return QJsonObject{{"binding",value},{"labelId",label},{"name",""},
+            {"voxelCount","8"},{"volumeMM3",1.5},{"visible",visible},{"selected",false}};
+    };
+    const auto b1=binding("1"), b2=binding("2"), b3=binding("3");
+    const auto makeState=[&](bool v1,bool v2,bool v3) {
+        return QJsonObject{{"hasCurrentParts",true},{"source","1:1"},
+            {"setHigh","1"},{"setLow","1"},{"partListLimit","100"},{"relations",QJsonArray{}},
+            {"parts",QJsonArray{part(b1,"1",v1),part(b2,"2",v2),part(b3,"3",v3)}},
+            {"batches",QJsonArray{QJsonObject{{"id","seg|1:1|1|1|1"},{"name","零件分割批次1"},
+                {"kind","segmentation"},{"sequence",1},{"source","1:1"},
+                {"setHigh","1"},{"setLow","1"},
+                {"members",QJsonArray{stableKey(b1),stableKey(b2),stableKey(b3)}}}}}};
+    };
+    const QJsonObject input{{"datasetId","fixture-source"}};
+    const auto tag=[&](QJsonObject node) {
+        std::function<void(QJsonObject&)> walk=[&](QJsonObject& current) {
+            current["module"]="Part";
+            if(current["sourceDatasetId"].toString().isEmpty())
+                current["sourceDatasetId"]="fixture-source";
+            QJsonArray children;
+            for(const auto& child:current["children"].toArray()){
+                auto nested=child.toObject(); walk(nested); children.append(nested);
+            }
+            current["children"]=children;
+        };
+        walk(node);
+        return node;
+    };
+    const auto project=[&](const QJsonObject& state) {
+        const auto root=GetCatalogNodes("Part",state,input,{"Catalog"},QJsonObject{},
+            QJsonObject{}, {}, {}).first().toObject();
+        for(const auto& child:root["children"].toArray())
+            if(child.toObject()["id"].toString()=="parts-all")
+                return tag(child.toObject());
+        return QJsonObject{};
+    };
+    // 数据图刻意带两个零件分割结果集（真实提交与目录修订快照）：对象树都不得投影。
+    const QJsonObject graph{{"sources",QJsonArray{QJsonObject{{"datasetId","fixture-source"},
+        {"displayName","fixture-source"},{"isCurrent",true},
+        {"volume",QJsonObject{{"ref","1:1"},{"status","当前输入"}}}}}},
+        {"nodes",QJsonArray{
+            QJsonObject{{"ref","9:1"},{"type","org.mvvcvtk.part-segmentation.result-set"},
+                {"producer","part-segmentation"},{"operation","commit"},{"order","2"},
+                {"isVolume",false},{"sourceDatasetId","fixture-source"}},
+            QJsonObject{{"ref","8:1"},{"type","org.mvvcvtk.part-segmentation.result-set"},
+                {"producer","part-segmentation"},{"operation","edit-catalog"},{"order","3"},
+                {"isVolume",false},{"sourceDatasetId","fixture-source"}}}}};
+    ObjectBrowser browser;
+    browser.resize(480,700);
+    int partWrites=0,batchWrites=0;
+    QString lastAction,lastPartId,lastBatchId;
+    bool lastVisible=true;
+    QJsonObject lastTarget;
+    browser.onAction=[&](const QString& module,const QString& action,const QJsonObject& patch){
+        if(module!="Part")return;
+        if(action=="SetPartVisible"){
+            ++partWrites;lastAction=action;lastVisible=patch["isVisible"].toBool();
+            lastTarget=patch["target"].toObject();lastPartId=patch["$objectId"].toString();
+        }else if(action=="SetBatchVisible"){
+            ++batchWrites;lastAction=action;lastVisible=patch["isVisible"].toBool();
+            lastBatchId=patch["batchId"].toString();
+        }
+    };
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"part projection builds the shared object tree");
+    const auto find=[&](const QString& id) -> QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(tree);*it;++it)
+            if((*it)->data(0,Qt::UserRole).toJsonObject()["id"].toString()==id)return *it;
+        return nullptr;
+    };
+    browser.SetObjects(graph,{},QJsonArray{project(makeState(true,true,true))},"1:1",{});
+    auto* all=find("parts-all");
+    Check(all&&all->childCount()==1,"part directory keeps exactly one current batch");
+    auto* batch=all->child(0);
+    const auto batchItemId=batch->data(0,Qt::UserRole).toJsonObject()["id"].toString();
+    Check(batch->data(0,Qt::UserRole).toJsonObject()["kind"].toString()==QStringLiteral("part-batch")
+        && batch->checkState(0)==Qt::Checked,"current batch starts fully visible");
+    Check(batch->childCount()==3,"current batch projects every part");
+    for(int index=0;index<batch->childCount();++index){
+        Check(batch->child(index)->flags()&Qt::ItemIsUserCheckable,
+            "every projected part leaf is user-checkable");
+        Check(batch->child(index)->checkState(0)==Qt::Checked,
+            "every projected part leaf starts checked");
+    }
+    bool historyTitle=false;
+    for(QTreeWidgetItemIterator it(tree);*it;++it)
+        if((*it)->text(0).startsWith(QStringLiteral("历史分割结果")))historyTitle=true;
+    Check(!historyTitle&&find("part-history-results")==nullptr,
+        "no 历史分割结果 container is projected");
+    Check(find("published:9:1")==nullptr&&find("published:8:1")==nullptr,
+        "historical part result sets are not projected as catalog rows");
+    // 不选中该行，直接勾选第二个零件：动作必须携带该行绑定，而不是 selected。
+    auto* targetRow=batch->child(1);
+    Check(!targetRow->isSelected(),"the toggled part row is not selected");
+    targetRow->setCheckState(0,Qt::Unchecked);
+    Check(partWrites==1&&lastAction==QStringLiteral("SetPartVisible"),
+        "an individual part checkbox writes SetPartVisible");
+    Check(lastTarget==b2&&lastPartId==partId(b2),
+        "the part action carries the exact row binding and object id");
+    Check(!lastVisible,"the part action reflects the unchecked state");
+    Check(batch->checkState(0)==Qt::PartiallyChecked,
+        "the batch row aggregates a single hidden part immediately");
+    // 批次整勾选下发 SetBatchVisible；再以目录刷新验证三态与逐件复选框。
+    batch->setCheckState(0,Qt::Unchecked);
+    Check(batchWrites==1&&lastAction==QStringLiteral("SetBatchVisible")
+        && lastBatchId==QStringLiteral("seg|1:1|1|1|1")&&!lastVisible,
+        "the batch checkbox writes SetBatchVisible for the whole batch");
+    browser.SetObjects(graph,{},QJsonArray{project(makeState(true,false,true))},"1:1",{});
+    batch=find(batchItemId);
+    Check(batch&&batch->checkState(0)==Qt::PartiallyChecked,
+        "batch tri-state follows the refreshed catalog");
+    Check(find(partId(b1))&&find(partId(b1))->checkState(0)==Qt::Checked
+        && find(partId(b2))&&find(partId(b2))->checkState(0)==Qt::Unchecked
+        && find(partId(b3))&&find(partId(b3))->checkState(0)==Qt::Checked,
+        "each part checkbox follows its own refreshed visibility");
+    browser.SetObjects(graph,{},QJsonArray{project(makeState(false,false,false))},"1:1",{});
+    batch=find(batchItemId);
+    Check(batch&&batch->checkState(0)==Qt::Unchecked
+        && find(partId(b1))&&find(partId(b1))->checkState(0)==Qt::Unchecked,
+        "an all-hidden catalog leaves the batch and every part unchecked");
 }
+// ROI 显隐动作失败（后端目录完全不变）时，刷新仍必须把复选框拉回后端 isVisible。
+void CheckObjectTreeVisibilityReadback()
+{
+    ObjectBrowser browser;
+    browser.resize(480,320);
+    browser.show();
+    int writes=0;
+    browser.onAction=[&](const QString& module,const QString& action,const QJsonObject&){
+        if(module=="Roi" && action=="Visibility") ++writes; // 模拟失败：不回写目录
+    };
+    const QJsonObject hidden{{"roi","readback:1"},{"name","readback"},{"isVisible",false}};
+    auto* tree=browser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(tree,"visibility readback tree exists");
+    const auto find=[&](const QString& id)->QTreeWidgetItem* {
+        for(QTreeWidgetItemIterator it(tree);*it;++it)
+            if((*it)->data(0,Qt::UserRole).toJsonObject()["id"]==id)return *it;
+        return nullptr;
+    };
+    browser.SetObjects({}, {hidden}, {}, "volume:1", {"Visibility"});
+    tree->expandAll();QCoreApplication::processEvents();
+    auto* leaf=find("roi:readback:1");
+    Check(leaf && leaf->checkState(0)==Qt::Unchecked,"hidden ROI starts unchecked");
+    leaf->setCheckState(0,Qt::Checked);
+    QCoreApplication::processEvents();
+    Check(writes==1 && leaf->checkState(0)==Qt::Checked,"user check writes the ROI visibility action");
+    // 目录未变化（动作失败）：pending 行仍按后端 isVisible 回读。
+    browser.SetObjects({}, {hidden}, {}, "volume:1", {"Visibility"});
+    QCoreApplication::processEvents();
+    leaf=find("roi:readback:1");
+    Check(leaf && leaf->checkState(0)==Qt::Unchecked,"failed ROI visibility reverts the tree checkbox");
+}
+}
+
 int CheckUiDatasetSessions(TestWindow& window)
 {
     constexpr int timeoutMs = 20000;
     int result = 0;
     try {
         CheckSceneCheckboxProjection();
+        CheckPartTreeVisibilityProjection();
+        CheckObjectTreeVisibilityReadback();
         CheckSceneContextSelection();
         CheckSurfaceSingleParent();
         Check(Wait([&] { return window.GetIsReady() || !window.GetFailure().isEmpty(); }, timeoutMs)
@@ -5582,6 +5886,58 @@ int CheckUiDatasetSessions(TestWindow& window)
                 && Wait([&] { return matchesVisibility(visible); },timeoutMs),
                 "the workbench checkbox reads back the exact Host VisibleRois revision");
         }
+        // Stage-14 路 D：左树连续勾选 ≥2 个 ROI 时两者必须同时保持勾选与显示，
+        // 单独取消其一只影响自己。这里走真实的 ObjectBrowser 复选框路径
+        // （itemChanged → SendObjectAction → Roi.Visibility → Host SetVisible）。
+        RoiPrimitive second;second.shape=RoiShape::Sphere;second.origin={3.,3.,3.};second.radius=1.;
+        RoiRequest region2;region2.metadata.name="visible-rois-readback-2";
+        region2.definition={region.definition.source,{{RoiNodeKind::Primitive,second}}};
+        const auto created2=window.GetSession()->SetRoi(region2);
+        Check(created2.roi.has_value(),"A publishes a second formal ROI for the multi-show regression");
+        const auto revision2=created2.roi->revision;
+        const auto roiNodeId2="roi:"+GetRefText(revision2);
+        // 走真实动作完成后的目录刷新，让对象树投影出第二个 ROI。
+        window.GetModule("Roi")->SendAction("Visibility",{{"isVisible",false},{"roi",GetRefText(revision2)}});
+        Check(Wait([&] { return FindNode(tree,roiNodeId2)!=nullptr; },timeoutMs),
+            "the object tree projects the second formal ROI");
+        const auto rowChecked=[&](const QString& id,bool checked) {
+            const auto* row=FindNode(tree,id);
+            return row && row->checkState(0)==(checked?Qt::Checked:Qt::Unchecked);
+        };
+        // 两条 ROI 节点按实体身份投影；行身份不依赖显示名称。
+        Check(FindNode(tree,roiNodeId)!=nullptr && FindNode(tree,roiNodeId2)!=nullptr
+            && FindNode(tree,roiNodeId)!=FindNode(tree,roiNodeId2),
+            "both formal ROIs keep distinct object-tree rows keyed by entity identity");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
+        if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.empty() && rowChecked(roiNodeId,false) && rowChecked(roiNodeId2,false);
+        },timeoutMs),"unchecking both ROI checkboxes clears Host visibleRois");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Checked);
+        if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.size()==2 && rowChecked(roiNodeId,true) && rowChecked(roiNodeId2,true);
+        },timeoutMs),"two ROIs checked in a row stay checked and visible together");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.size()==1 && std::find(host.begin(),host.end(),revision2)!=host.end()
+                && rowChecked(roiNodeId,false) && rowChecked(roiNodeId2,true);
+        },timeoutMs),"hiding one checked ROI keeps the other ROI checked and visible");
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Checked);
+        Check(Wait([&] {
+            const auto host=editor->GetState().visibleRois;
+            return host.size()==2 && rowChecked(roiNodeId,true) && rowChecked(roiNodeId2,true);
+        },timeoutMs),"re-checking the hidden ROI restores both ROIs together");
+        // 恢复本用例后续数据集切换步骤依赖的“ROI 未勾选”基线。
+        if(auto* row=FindNode(tree,roiNodeId))row->setCheckState(0,Qt::Unchecked);
+        if(auto* row=FindNode(tree,roiNodeId2))row->setCheckState(0,Qt::Unchecked);
+        Check(Wait([&] {
+            return editor->GetState().visibleRois.empty()
+                && rowChecked(roiNodeId,false) && rowChecked(roiNodeId2,false);
+        },timeoutMs),"multi-ROI checks restore the hidden baseline");
 
         window.ShowPage("roi");
         auto* roiPage = window.GetPageWidgetForTest("roi");
