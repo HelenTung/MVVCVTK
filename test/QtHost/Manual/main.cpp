@@ -1531,7 +1531,14 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         }
                         else if (!clickChain.isEmpty()) window.RunClickChain(clickChain);
                         else if (!clickChain2.isEmpty()) window.RunClickChain2(clickChain2);
-                        else if (!chainCombo.isEmpty()) window.RunChainCombo(chainCombo, chainId);
+                        else if (!chainCombo.isEmpty()) {
+                            window.RunChainCombo(chainCombo, chainId);
+                            // 链结束不能直接落到 QCoreApplication::exit：Host 停止与渲染收尾
+                            // 仍可能忙，必须交给关闭控制器在 100 ms 重试中排空 Stop 与
+                            // DrainPendingStops；否则 TestWindow 栈析构会把仍忙的 Impl 挂进
+                            // 静态 s_pendingStops，CRT atexit 销毁注册表时堆损坏（0xC0000374）。
+                            if (!window.IsShutdownRequested()) window.close();
+                        }
                         else if (!surfaceDeleteProbeNegative.isEmpty()) window.RunSurfaceDeleteProbeNegative(surfaceDeleteProbe, surfaceDeleteProbeNegative);
                         else if (!surfaceDeleteProbe.isEmpty()) window.RunSurfaceDeleteProbe(surfaceDeleteProbe);
                         else if (!surfaceHistoryProbe.isEmpty()) {

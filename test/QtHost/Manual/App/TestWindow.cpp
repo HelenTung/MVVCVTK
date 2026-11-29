@@ -3661,9 +3661,11 @@ void TestWindow::SendSurfacePreview()
         QTimer::singleShot(1000, this, retry);
         return;
     }
-    // 轻量轮廓预览：只算当前一个切片平面的 2D 等值线，不再触发完整表面提取。
-    // 阈值优先取当前手动 ISO，其次已观测的表面估计，最后回退到显示视图的当前/自动 ISO；
-    // 这样首次进入模式无需先跑完整 Preview 也能立即出轮廓。
+    // 轻量轮廓预览：只算当前切片平面的 2D 等值线，不触发完整表面提取。
+    // 阈值必须来自可信来源：手动 ISO、已验证的表面估计，或体积自动背景/材料
+    // 均值中点（与表面自动估计一致）。体积自动 ISO / 当前应用 ISO 偏向致密
+    // 材料，bottle 实测 22272.5 抽线 0 条，且宿主按契约不再静默换阈值；
+    // 未成熟时留空并按 300 ms 重试，等中点成熟后由本函数或 SyncSurfacePreviewIso 补发。
     const auto observed = surface->GetObservedState();
     double iso = 0.0;
     if (m_surfacePreviewIsoOverride > 0.0 && std::isfinite(m_surfacePreviewIsoOverride)) {
@@ -3683,11 +3685,7 @@ void TestWindow::SendSurfacePreview()
             const auto view = session->GetRenderViewState({"primary-3d"});
             if (view && view->autoBackgroundValue && view->autoMaterialValue
                 && *view->autoMaterialValue > *view->autoBackgroundValue) {
-                // 体积渲染自动阈值偏向致密材料，用作表面截线常为空（bottle 实测
-                // 22272.5 抽线 0 条）；表面阈值取背景/材料均值中点，与表面自动估计一致。
                 iso = (*view->autoBackgroundValue + *view->autoMaterialValue) * 0.5;
-            } else if (view) {
-                iso = view->autoIsoThreshold.value_or(view->isoThreshold);
             }
         }
     }
@@ -10962,10 +10960,31 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         stepLines.clear();
     };
     const auto shot = [&](const QString& name) {
+        // 异步回执刚更新的长文本会先投递 LayoutRequest；只 pump 一次事件常抢在
+        // 布局落地前 grab，截到按旧单行高度垂直居中裁切的结果。先把挂起的布局
+        // 请求处理完再抓帧，确保窗口按多行文本撑开后再截图。
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
         QCoreApplication::processEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
         const auto pixmap = grab();
         const auto path = dir.filePath(name + "--1830x980.png");
-        note(QString("SHOT path=%1 saved=%2").arg(path).arg(pixmap.save(path) ? 1 : 0));
+        const bool saved = pixmap.save(path);
+        note(QString("SHOT path=%1 saved=%2").arg(path).arg(saved ? 1 : 0));
+        // 证据：与主截图路径同格式输出窗口/视口几何，便于按视口统计渲染像素。
+        std::cout << "SCREENSHOT path=" << path.toStdString() << " saved=" << (saved ? 1 : 0)
+                  << " client=" << width() << "x" << height()
+                  << " image=" << pixmap.width() << "x" << pixmap.height()
+                  << " dpr=" << devicePixelRatioF() << '\n';
+        for (const char* widgetName : {"viewGrid", "viewFrame_primary-3d",
+                 "viewFrame_slice-top-down", "viewFrame_slice-front-back",
+                 "viewFrame_slice-left-right"}) {
+            auto* widget = findChild<QWidget*>(QString::fromLatin1(widgetName));
+            if (!widget) continue;
+            const auto origin = widget->mapTo(this, QPoint(0, 0));
+            std::cout << "GEOMETRY " << widgetName << "=" << origin.x() << "," << origin.y()
+                      << "," << widget->width() << "x" << widget->height()
+                      << " visible=" << (widget->isVisible() ? 1 : 0) << '\n';
+        }
     };
     const auto sendMouse = [](QWidget* receiver, QEvent::Type type, const QPoint& global,
         Qt::MouseButtons buttons, Qt::MouseButton button) {
@@ -12562,6 +12581,36 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             clickWidget(primary);
         else clickWidget(findChild<QPushButton*>("surface-run"));
         waitBusinessTerminal("SURFACE-ROI", surfaceBefore, 1800000);
+        // 终态只代表业务完成：完整表面与橙色选区仍按批异步进入渲染管线。
+        // 截图前必须等显示就绪（且至少装载一批），否则帧里只有体渲染。
+        // 与 contour 交互一致，显式推进 Host tick，不依赖唤醒时序。
+        const auto displayState = [&] {
+            auto* surfacePanel = GetModule("Surface");
+            if (!surfacePanel) return QJsonObject{};
+            surfacePanel->Observe();
+            return surfacePanel->GetObservedState();
+        };
+        const auto displayBatchCount = [](const QJsonValue& value) {
+            if (value.isDouble()) return static_cast<qulonglong>(value.toDouble());
+            return value.toString().toULongLong();
+        };
+        const bool displaySettled = waitUntil([&] {
+            if (const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
+                    GetTestFeature("surface-determination")))
+                (void)feature->OnHostTick();
+            const auto state = displayState();
+            if (state.value(QStringLiteral("hasDisplayFailure")).toBool()) return true;
+            return state.value(QStringLiteral("isDisplayComplete")).toBool()
+                && displayBatchCount(state.value(QStringLiteral("displayLoadedBatches"))) > 0;
+        }, 120000);
+        const auto displayStateFinal = displayState();
+        note(QString("SURFACE_DISPLAY_WAIT ready=%1 loaded=%2 requested=%3 failure=%4")
+            .arg(displaySettled ? 1 : 0)
+            .arg(displayStateFinal.value(QStringLiteral("displayLoadedBatches")).toString())
+            .arg(displayStateFinal.value(QStringLiteral("displayRequestedBatches")).toString())
+            .arg(displayStateFinal.value(QStringLiteral("hasDisplayFailure")).toBool() ? 1 : 0));
+        // 至少泵出一帧：显示数据挂接后由下一帧绘制进入截图。
+        pump(1200);
         if (auto* surfacePanel = GetModule("Surface")) {
             surfacePanel->Observe();
             const auto state = surfacePanel->GetObservedState();

@@ -9828,7 +9828,23 @@ void PrototypePage::ReloadFromPanel(bool preserveDraft)
 void PrototypePage::SetLabelText(const QString& fieldId, const QString& text)
 {
     for (auto& widgets : m_fields)
-        if (widgets.fieldId == fieldId && widgets.label) { widgets.label->setText(text); return; }
+        if (widgets.fieldId == fieldId && widgets.label) {
+            widgets.label->setText(text);
+            // 长两行回执由异步完成回调写入，此时没有用户交互驱动重排。setText
+            // 只更新 sizeHint 并投递 LayoutRequest；必须立即失效并重排行内与页面
+            // 主体布局，保证真实窗口也自动撑开高度，不会按旧单行高度垂直居中裁切。
+            widgets.label->updateGeometry();
+            if (widgets.row) {
+                if (auto* rowLayout = widgets.row->layout()) {
+                    rowLayout->invalidate();
+                    rowLayout->activate();
+                }
+                widgets.row->updateGeometry();
+            }
+            if (m_bodyLayout) m_bodyLayout->invalidate();
+            if (m_body && m_body->layout()) m_body->layout()->activate();
+            return;
+        }
 }
 void PrototypePage::SetPanelFeedback(const QString& text, bool error)
 {
