@@ -3658,16 +3658,6 @@ void TestWindow::SendSurfacePreview()
         return;
     }
     m_surfacePreviewRequestedIso = iso;
-    if (const auto view = session->GetRenderViewState({"primary-3d"})) {
-        std::cout << "SURFACE_PREVIEW_ISO auto="
-                  << (view->autoIsoThreshold ? *view->autoIsoThreshold : -1.0)
-                  << " bg=" << (view->autoBackgroundValue ? *view->autoBackgroundValue : -1.0)
-                  << " mat=" << (view->autoMaterialValue ? *view->autoMaterialValue : -1.0)
-                  << " applied=" << view->isoThreshold
-                  << " estimate=" << observed.value(QStringLiteral("isoEstimate")).toObject()
-                      .value(QStringLiteral("iso")).toDouble()
-                  << " chosen=" << iso << '\n';
-    }
     QJsonArray cursor{0.0, 0.0, 0.0};
     QString targetView = QStringLiteral("slice-top-down");
     int planeRole = 2; // HostRenderViewRole::TopDownSlice
@@ -3724,29 +3714,25 @@ void TestWindow::SyncSurfacePreviewIso()
     if (m_isClosing || !GetRuntime().surfaceModeActive
         || GetRuntime().surfacePreviewBusy || GetRuntime().surfaceContourFramePending) return;
     if (!CanAutoPreviewSurface()) return;
-    // 用户切到手动设置时，阈值以用户输入为准，不被自动估计改写。
+    // 用户切到手动设置时，阈值以用户输入为准，不能被自动刷新覆盖。
     if (auto* manual = findChild<QAbstractButton*>(QStringLiteral("surface-source-manual"));
         manual && manual->isChecked()) return;
-    auto* surface = GetModule(QStringLiteral("Surface"));
-    if (!surface) return;
-    double wanted = surface->GetObservedState().value(QStringLiteral("isoEstimate"))
-        .toObject().value(QStringLiteral("iso")).toDouble();
-    if (!(wanted > 0.0) || !std::isfinite(wanted)) {
-        // 表面估计尚未生成时，用体积自动背景/材料中点作为轮廓默认阈值。
-        const auto session = GetSession();
-        const auto view = session ? session->GetRenderViewState({"primary-3d"})
-            : std::optional<HostRenderViewState>{};
-        if (view && view->autoBackgroundValue && view->autoMaterialValue
-            && *view->autoMaterialValue > *view->autoBackgroundValue)
-            wanted = (*view->autoBackgroundValue + *view->autoMaterialValue) * 0.5;
-    }
+    // 只等体积自动背景/材料值异步成熟后的中点；完整的 Preview/正式结果
+    // 由 CanAutoPreviewSurface 阻断，避免宿主拒绝请求后 800 ms 重试死循环。
+    const auto session = GetSession();
+    const auto view = session ? session->GetRenderViewState({"primary-3d"})
+        : std::optional<HostRenderViewState>{};
+    if (!view || !view->autoBackgroundValue || !view->autoMaterialValue
+        || !(*view->autoMaterialValue > *view->autoBackgroundValue)) return;
+    const double wanted = (*view->autoBackgroundValue + *view->autoMaterialValue) * 0.5;
     if (!(wanted > 0.0) || !std::isfinite(wanted)) return;
-    // 尚未首发时由进入页面负责；已用同一阈值时无需重复请求。
-    if (m_surfacePreviewRequestedIso <= 0.0) return;
+    // 进入页面时可能因完整 Preview 在途被暂缓：待其结束后补发首次轻量轮廓。
+    if (m_surfacePreviewRequestedIso <= 0.0) {
+        if (!GetRuntime().surfaceContourRequested) RequestSurfacePreview();
+        return;
+    }
     const double tolerance = 1e-6 * (std::max)(1.0, std::abs(wanted));
     if (std::abs(wanted - m_surfacePreviewRequestedIso) <= tolerance) return;
-    std::cout << "SURFACE_CONTOUR_ISO_REFRESH from=" << m_surfacePreviewRequestedIso
-              << " to=" << wanted << '\n';
     m_surfacePreviewIsoOverride = wanted;
     RequestSurfacePreview();
 }
@@ -3821,12 +3807,18 @@ bool TestWindow::CanAutoPreviewSurface() const
     auto* surface = GetModule(QStringLiteral("Surface"));
     if (!surface) return false;
     // Clear 可能删除 active 绑定，但仍留有正式历史代。
-    if (!surface->GetObservedState().value(QStringLiteral("surfaceResults")).toArray().isEmpty())
+    const auto observed = surface->GetObservedState();
+    if (!observed.value(QStringLiteral("surfaceResults")).toArray().isEmpty())
         return false;
+    // 完整 Preview/正式计算在途或已有 Preview 快照时，宿主 SetContourPreview
+    // 必然拒绝；提前阻断，避免 Rejected 后 800 ms 无限重试。
+    if (surface->GetHasPending()) return false;
+    if (observed.value(QStringLiteral("hasPreview")).toBool()) return false;
 #if defined(MANUAL_SURFACE)
     const auto feature = std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
         GetTestFeature("surface-determination"));
-    if (feature && feature->GetSurfaceSnapshot()) return false;
+    if (feature && (feature->GetSurfaceSnapshot() || feature->GetPreviewSnapshot()))
+        return false;
 #endif
     return true;
 }

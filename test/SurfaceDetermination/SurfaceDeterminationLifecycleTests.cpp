@@ -32,7 +32,6 @@
 #include <functional>
 #include <fstream>
 #include <future>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -2218,13 +2217,6 @@ void TestContourHalfVoxelAlignmentAndWake(Checks& checks)
             static_cast<int>(std::lround(continuous[0])),
             static_cast<int>(std::lround(continuous[1])),
             static_cast<int>(std::lround(continuous[2])) };
-        std::cout << std::setprecision(17)
-                  << "CONTOUR_BOTTLE_GEOMETRY dims=384x380x741 spacing=0.2"
-                  << " continuous=" << continuous[0] << ',' << continuous[1] << ',' << continuous[2]
-                  << " slice=" << slice[0] << ',' << slice[1] << ',' << slice[2]
-                  << " lround_delta_mm=" << (continuous[0] - slice[0]) * 0.2
-                  << ',' << (continuous[1] - slice[1]) * 0.2
-                  << ',' << (continuous[2] - slice[2]) * 0.2 << '\n';
         checks.Get(slice[0] == 191 && slice[1] == 189 && slice[2] == 370
                 && continuous[0] < 191.5 && continuous[1] < 189.5
                 && std::abs(continuous[2] - 370.0) < 1e-9,
@@ -2256,9 +2248,6 @@ void TestContourHalfVoxelAlignmentAndWake(Checks& checks)
         const auto offset = contour ? contour->GetPlaneOffset()
             : std::array<double, 3>{ 0.0, 0.0, 0.0 };
         const auto bounds = feature.GetContourPreviewBounds();
-        std::cout << std::setprecision(17) << "CONTOUR_ALIGN axis=" << axis
-                  << " bounds_axis=" << bounds[axis * 2] << ',' << bounds[axis * 2 + 1]
-                  << " offset=" << offset[0] << ',' << offset[1] << ',' << offset[2] << '\n';
         // 轮廓点由 vtkContourFilter 以 float32 保存，0.2 平面实测 0.20000000298。
         checks.Get(attached && contour
                 && std::abs(bounds[axis * 2] - 0.2) < 1e-6
@@ -2276,9 +2265,6 @@ void TestContourHalfVoxelAlignmentAndWake(Checks& checks)
         if (contour) {
             const int hidden = RenderContourYellowPixels(*contour, axis, 0.29, { 0.0, 0.0, 0.0 });
             const int visible = RenderContourYellowPixels(*contour, axis, 0.29, offset);
-            std::cout << "CONTOUR_DEPTH axis=" << axis
-                      << " without_offset_px=" << hidden
-                      << " with_offset_px=" << visible << '\n';
             checks.Get(hidden == 0 && visible > 0,
                 "half-voxel contour is occluded without compensation and visible with it");
         }
