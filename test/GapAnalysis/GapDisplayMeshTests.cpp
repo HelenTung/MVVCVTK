@@ -110,6 +110,13 @@ bool Geometry() {
         const auto shell=GapSurfaceBuilder::Build(giant,{big},stopping);
         if(!shell||shell->GetNumberOfCells()==0)return fail("coarse shell empty");
         if(shell->GetNumberOfCells()>60000)return fail("coarse shell not reduced");
+        // 粗壳包围盒中心应与 [5,109]^3 真实中心 57 一致；容差小于一个粗格（step*spacing=2），
+        // 确保能捕获整格 +1 偏移。
+        const auto* shellBounds=shell->GetBounds();
+        for(int axis=0;axis<3;++axis) {
+            const auto center=0.5*(shellBounds[axis*2]+shellBounds[axis*2+1]);
+            if(std::abs(center-57.0)>1.5)return fail("coarse shell center offset");
+        }
         const auto again=GapSurfaceBuilder::Build(giant,{big},stopping);
         if(!again||again->GetNumberOfPoints()!=shell->GetNumberOfPoints()
             ||again->GetNumberOfCells()!=shell->GetNumberOfCells())return fail("coarse shell nondeterministic");

@@ -301,7 +301,8 @@ public:
             auto* target=output.points.data()+pointOffset*3;
             for(vtkIdType index=0;index<polyPoints->GetNumberOfPoints();++index) {
                 double local[3];polyPoints->GetPoint(index,local);
-                pointAt({local[0],local[1],local[2]},coarseOrigin.data(),coarseSpacing.data(),target+index*3);
+                // 掩膜索引 i 对应粗格 i-1（i=0 为低侧边界格）；坐标以 cx=0 粗格中心为原点。
+                pointAt({local[0]-1.0,local[1]-1.0,local[2]-1.0},coarseOrigin.data(),coarseSpacing.data(),target+index*3);
             }
             polys->InitTraversal();vtkIdType cellCount=0;const vtkIdType* cellIds=nullptr;
             while(polys->GetNextCell(cellCount,cellIds)) {
