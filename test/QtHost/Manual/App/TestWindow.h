@@ -141,6 +141,8 @@ public:
     // Stage-14 路 D：真实大体积数据上建立两个大尺寸裁切 ROI，走对象树复选框
     // 同时显示 → 截图 → 单独隐藏其一 → 截图，并记录 3D 完成耗时。
     void RunMultiRoiShowProbe(const QString& outputDir);
+    // Stage-15 线 1：分析页 ROI 选择器直接选取活动裁切文档（选中时才零烘焙生成解析 ROI）。
+    void RunCropRoiDirectProbe(const QString& outputDir);
     bool RunAlignmentUiProbe(const QString& outputDir, const QString& referencePath);
     // 真实数据表面结果删除：测定→删除→等待 Released，输出目录/内存/修订状态与截图。
     void RunSurfaceDeleteProbe(const QString& outputDir);
@@ -177,6 +179,8 @@ public:
     void RunRoiEditOp(const QString& outputDir);
     // Stage-14：真实体数据孔隙全卷/ROI 端到端探针（分阶段耗时日志由 feature 输出）。
     bool RunGapBottleProbe(const QString& outputDir, bool useRoi);
+    // Stage-15 线 2：孔隙结果 3D 相机拖拽逐帧耗时、网格规模、显隐对照与拖拽/静止截图。
+    bool RunGapDragBench(const QString& outputDir, bool useRoi);
     // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言；cancelOnly 只跑可见 Cancel 专项。
     bool RunRoiBottleDragPerf();
     void RunRoiControl3D(const QString& outputDir, bool cancelOnly = false);
@@ -651,6 +655,10 @@ private:
     QPointer<AlgorithmBusyDialog> m_algorithmBusyDialog;
     QPointer<ModulePanel> m_algorithmBusyPanel;
     bool m_isClosing = false;
+    // 切离“表面默认隐藏体内容”的源后，内容显隐恢复走 deferred singleShot 下发
+    // View.SetContentVisible；受脚本驱动的显示命令必须等它落地，否则会与随后的
+    // View.Set 撞同一 App 视图事务修订，被 Host 完成门禁误判为失败。
+    bool m_deferredContentViewSyncPending = false;
     QString m_failure;
     int m_automationExitCode=0;
     // OpenRaw 在窗口未就绪/Data 模块未建时等待重试；避免静默 return 导致启动加载丢失。

@@ -8,6 +8,8 @@
 #include "Host/RoiEditingHostFeature.h"
 #ifdef MANUAL_GAP
 #include "Host/GapHostTypes.h"
+#include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #endif
 #if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
 #include "../../../../MVVCVTK/features/RoiEditing/src/RoiSparseProjectionView.h"
@@ -37,6 +39,7 @@
 #include "Support/UiText.h"
 #include "Support/ResultReport.h"
 #include "Support/RoiSelection.h"
+#include "Support/CropRoiBridge.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
 #if defined(MANUAL_PART)
@@ -144,6 +147,9 @@
 #include <vtkBoxRepresentation.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
+#include <vtkCompositePolyDataMapper.h>
+#include <vtkMultiBlockDataSet.h>
+#include <vtkCellData.h>
 #include <vtkPropCollection.h>
 #include <vtkActor.h>
 #include <vtkCamera.h>
@@ -15129,6 +15135,391 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
     return ok;
 }
 
+bool TestWindow::RunGapDragBench(const QString& outputDir, const bool useRoi)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    bool ok = true;
+    const auto note = [&](const QString& text) {
+        lines << text;
+        std::cout << "GAPDRAG " << text.toStdString() << '\n' << std::flush;
+    };
+    const auto check = [&](const bool value, const QString& name, const QString& detail = {}) {
+        if (!value) ok = false;
+        note(QString("%1 %2%3").arg(value ? QStringLiteral("PASS") : QStringLiteral("FAIL"), name,
+            detail.isEmpty() ? QString() : QStringLiteral(" | ") + detail));
+        return value;
+    };
+    const auto flush = [&]() {
+        QFile file(dir.filePath(QStringLiteral("gap-drag.log")));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+    };
+    const auto pump = [](const int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitFor = [&](const std::function<bool()>& predicate, const int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) { if (predicate()) return true; pump(100); }
+        return predicate();
+    };
+    const auto capture = [&](const QString& name, const bool pumpFirst) {
+        if (pumpFirst) pump(400);
+        const auto path = dir.filePath(name + QStringLiteral(".png"));
+        if (!grab().save(path)) { ok = false; note(QString("MISSING shot %1").arg(path)); }
+        else note(QString("SAVED shot %1").arg(path));
+        const auto session = GetSession();
+        if (!session) return;
+        for (const auto& endpoint : session->GetRenderViewEndpoints()) {
+            if (!endpoint.renderWindow) continue;
+            try { endpoint.renderWindow->Render(); } catch (...) { continue; }
+            vtkNew<vtkWindowToImageFilter> captureFilter;
+            captureFilter->SetInput(endpoint.renderWindow);
+            captureFilter->ReadFrontBufferOff();
+            captureFilter->SetScale(1);
+            captureFilter->Update();
+            vtkNew<vtkPNGWriter> writer;
+            const auto viewPath = dir.filePath(name + QStringLiteral("-")
+                + QString::fromStdString(endpoint.id) + QStringLiteral(".png"));
+            writer->SetFileName(viewPath.toUtf8().constData());
+            writer->SetInputConnection(captureFilter->GetOutputPort());
+            writer->Write();
+            if (QFileInfo::exists(viewPath)) note(QString("SAVED view %1").arg(viewPath));
+        }
+    };
+
+    ShowPage("gap");
+    pump(800);
+    auto* gap = GetModule("Gap");
+    auto* page = GetPageWidgetForTest("gap");
+    if (!check(gap && page, "gap-page")) { flush(); return false; }
+    auto* start = page->findChild<QPushButton*>("gap-start");
+    if (!check(start != nullptr, "gap-start")) { flush(); return false; }
+    check(waitFor([&] { return start->isEnabled(); }, 180000), "gap-start-enabled");
+
+    if (useRoi) {
+        auto* roiModule = GetModule("Roi");
+        const auto session = GetSession();
+        const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (!check(roiModule && descriptor, "roi-input")) { flush(); return false; }
+        std::array<double, 3> center{};
+        for (int row = 0; row < 3; ++row) {
+            center[row] = descriptor->origin[row];
+            for (int axis = 0; axis < 3; ++axis)
+                center[row] += descriptor->direction[row * 3 + axis] * descriptor->spacing[axis]
+                    * (descriptor->extent[2 * axis] + descriptor->extent[2 * axis + 1]) * 0.5;
+        }
+        std::array<double, 3> size{};
+        for (int axis = 0; axis < 3; ++axis)
+            size[axis] = (descriptor->extent[2 * axis + 1] - descriptor->extent[2 * axis] + 1)
+                * descriptor->spacing[axis];
+        size[2] *= 0.4;
+        roiModule->SendAction("Begin", {{"shape", "Box"}, {"name", "crop-roi"}, {"group", "stage15"},
+            {"description", "bottle mid band"}, {"isArchived", false},
+            {"centerMM", GetValues(center)}, {"sizeMM", GetValues(size)}});
+        const auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        const bool draft = waitFor([&] { return editor && editor->GetState().hasDraft; }, 30000);
+        check(draft, "roi-draft");
+        if (draft) roiModule->SendAction("Commit", QJsonObject{});
+        QString roiRef;
+        const bool committed = waitFor([&] {
+            if (!session) return true;
+            for (const auto& roi : session->GetRoiDescriptors())
+                if (QString::fromStdString(roi.metadata.name) == QStringLiteral("crop-roi"))
+                    roiRef = GetRefText(roi.revision);
+            return !roiRef.isEmpty() && (!editor || !editor->GetState().hasDraft);
+        }, 60000);
+        check(committed && !roiRef.isEmpty(), "roi-committed", roiRef);
+        if (!ok) { flush(); return false; }
+        page->SetFieldChecked("gap-use-detection-region", true);
+        pump(200);
+        page->SetFieldText("gap-detection-roi", roiRef);
+        pump(300);
+        const auto collected = page->CollectForTest("Start");
+        check(collected.value("detectionRoi").toString() == roiRef, "roi-bound");
+        check(collected.value("roiPolicy").toString() == QStringLiteral("InsideOnly"), "roi-policy-insideonly");
+    }
+
+    const auto begin = QDateTime::currentMSecsSinceEpoch();
+    start->click();
+    bool started = false;
+    const bool completed = waitFor([&] {
+        gap->Observe();
+        const auto observed = gap->GetObservedState();
+        if (gap->GetHasPending()) { started = true; return false; }
+        if (!started) return false;
+        return !observed.value("isBusy").toBool()
+            && (observed.value("hasResult").toBool() || observed.value("analysisState").toInt() == 3);
+    }, 1800000);
+    note(QString("TIMING analysis_wait_ms=%1").arg(QDateTime::currentMSecsSinceEpoch() - begin));
+    check(completed, "analysis-completed");
+    const bool displayReady = waitFor([&] {
+        gap->Observe();
+        const auto observed = gap->GetObservedState();
+        return observed.value("isDisplayComplete").toBool() || observed.value("hasDisplayFailure").toBool();
+    }, 600000);
+    check(displayReady, "display-complete");
+    gap->Observe();
+    const auto observed = gap->GetObservedState();
+    note(QString("STATS evaluationVoxels=%1 voidCount=%2 boundaryUncertain=%3 voidVolumeMM3=%4 porosityAvailable=%5")
+        .arg(QString::number(observed.value("evaluationVoxels").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("voidCount").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("boundaryUncertainCount").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("voidVolumeMM3").toDouble(), 'g', 10))
+        .arg(observed.value("porosityAvailable").toBool() ? 1 : 0));
+    pump(800);
+
+    QVTKOpenGLNativeWidget* view = nullptr;
+    for (const auto& item : GetRuntime().views)
+        if (item.id == QStringLiteral("primary-3d"))
+            view = qobject_cast<QVTKOpenGLNativeWidget*>(item.widget);
+    auto* renderWindow = view ? view->renderWindow() : nullptr;
+    auto* renderer = renderWindow && renderWindow->GetRenderers()
+        ? renderWindow->GetRenderers()->GetFirstRenderer() : nullptr;
+    auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+    if (!check(renderWindow && renderer && camera, "renderer")) { flush(); return false; }
+    note(QString("OIT depth_peeling=%1 max_peels=%2 occlusion_ratio=%3")
+        .arg(renderer->GetUseDepthPeeling()).arg(renderer->GetMaximumNumberOfPeels())
+        .arg(renderer->GetOcclusionRatio(), 0, 'g', 6));
+    if (const auto session = GetSession()) {
+        if (const auto state = session->GetRenderViewState({"primary-3d"})) {
+            note(QString("VIEW mode=%1 quality=%2 isoQuality=%3 interacting=%4")
+                .arg(static_cast<int>(state->viewMode)).arg(static_cast<int>(state->volumeQuality))
+                .arg(static_cast<int>(state->isoQuality)).arg(state->isInteracting ? 1 : 0));
+        }
+    }
+
+    // 3D 孔隙网格规模：按每个 polydata 块上的显示编号数组识别孔隙 actor，排除体/等值面。
+    const auto collectGapMesh = [&] {
+        qint64 points = 0, cells = 0;
+        int blocks = 0, actors = 0;
+        if (!renderer) return std::array<qint64, 4>{0, 0, 0, 0};
+        auto* props = renderer->GetActors();
+        props->InitTraversal();
+        while (auto* actor = props->GetNextActor()) {
+            if (!actor->GetVisibility()) continue;
+            auto* mapper = actor->GetMapper();
+            if (auto* composite = vtkCompositePolyDataMapper::SafeDownCast(mapper)) {
+                auto* multi = vtkMultiBlockDataSet::SafeDownCast(composite->GetInputDataObject(0, 0));
+                if (!multi) continue;
+                qint64 actorPoints = 0, actorCells = 0;
+                int actorBlocks = 0;
+                for (unsigned index = 0; index < multi->GetNumberOfBlocks(); ++index) {
+                    auto* data = vtkPolyData::SafeDownCast(multi->GetBlock(index));
+                    if (!data || !data->GetCellData()->GetArray("gap.display.id")) continue;
+                    actorPoints += data->GetNumberOfPoints();
+                    actorCells += data->GetNumberOfPolys();
+                    ++actorBlocks;
+                }
+                if (actorBlocks) { points += actorPoints; cells += actorCells; blocks += actorBlocks; ++actors; }
+            }
+            else if (auto* poly = vtkPolyDataMapper::SafeDownCast(mapper)) {
+                auto* data = poly->GetInput();
+                if (!data || !data->GetCellData()->GetArray("gap.display.id")) continue;
+                points += data->GetNumberOfPoints();
+                cells += data->GetNumberOfPolys();
+                ++blocks; ++actors;
+            }
+        }
+        return std::array<qint64, 4>{points, cells, blocks, actors};
+    };
+    const auto mesh = collectGapMesh();
+    note(QString("MESH points=%1 triangles=%2 blocks=%3 actors=%4")
+        .arg(mesh[0]).arg(mesh[1]).arg(mesh[2]).arg(mesh[3]));
+    if (const auto feature = std::dynamic_pointer_cast<GapHostFeature>(GetTestFeature("GapAnalysis"))) {
+        const auto diagnostics = GapInternal::GetHostDiagnostics(*feature);
+        note(QString("CACHE batches_read=%1 faces_read=%2 cache_hits=%3 entries=%4")
+            .arg(diagnostics.displayCacheBatchesRead).arg(diagnostics.displayCacheFacesRead)
+            .arg(diagnostics.displayCacheHits).arg(diagnostics.displayCacheEntries));
+    }
+
+    const auto measureFrames = [&](const QString& tag, const int frames) {
+        for (int warmup = 0; warmup < 5; ++warmup) {
+            camera->Azimuth(0.5);
+            renderer->ResetCameraClippingRange();
+            renderWindow->Render();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        std::vector<double> micros;
+        micros.reserve(static_cast<std::size_t>(frames));
+        for (int index = 0; index < frames; ++index) {
+            camera->Azimuth(1.5);
+            camera->Elevation((index % 2) ? 0.3 : -0.3);
+            renderer->ResetCameraClippingRange();
+            QElapsedTimer timer; timer.start();
+            renderWindow->Render();
+            micros.push_back(timer.nsecsElapsed() / 1000.0);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        std::sort(micros.begin(), micros.end());
+        const auto percentile = [&](const double fraction) {
+            if (micros.empty()) return 0.0;
+            return micros[std::min(micros.size() - 1, static_cast<std::size_t>(fraction * micros.size()))];
+        };
+        double sum = 0;
+        for (const auto value : micros) sum += value;
+        const double mean = micros.empty() ? 0.0 : sum / micros.size();
+        note(QString("FRAME tag=%1 frames=%2 avg_us=%3 p50_us=%4 p95_us=%5 max_us=%6 fps=%7")
+            .arg(tag).arg(micros.size()).arg(mean, 0, 'f', 1)
+            .arg(percentile(0.5), 0, 'f', 1).arg(percentile(0.95), 0, 'f', 1)
+            .arg(micros.empty() ? 0.0 : micros.back(), 0, 'f', 1)
+            .arg(mean > 0 ? 1e6 / mean : 0.0, 0, 'f', 2));
+    };
+    measureFrames(QStringLiteral("gap-overlay"), 120);
+    capture(QStringLiteral("drag-camera-gap"), false);
+
+    // 对照：隐藏孔隙 actor 只测体/等值面；隐藏主模型只测孔隙网格。
+    const auto setGapVisible = [&](const bool visible) {
+        // 只切 3D 主体的静态 actor；stream/selection 复合 actor 的显隐由服务管理。
+        auto* props = renderer->GetActors();
+        props->InitTraversal();
+        while (auto* actor = props->GetNextActor()) {
+            auto* poly = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* data = poly ? poly->GetInput() : nullptr;
+            if (data && data->GetCellData()->GetArray("gap.display.id")) actor->SetVisibility(visible);
+        }
+    };
+    setGapVisible(false);pump(500);
+    measureFrames(QStringLiteral("volume-only"), 120);
+    setGapVisible(true);pump(500);
+    std::vector<vtkActor*> mainActors;
+    std::vector<vtkVolume*> mainVolumes;
+    {
+        auto* props = renderer->GetActors();
+        props->InitTraversal();
+        while (auto* actor = props->GetNextActor()) {
+            auto* mapper = actor->GetMapper();
+            bool isGap = false;
+            if (auto* composite = vtkCompositePolyDataMapper::SafeDownCast(mapper)) {
+                auto* multi = vtkMultiBlockDataSet::SafeDownCast(composite->GetInputDataObject(0, 0));
+                if (multi) for (unsigned index = 0; index < multi->GetNumberOfBlocks(); ++index) {
+                    auto* data = vtkPolyData::SafeDownCast(multi->GetBlock(index));
+                    if (data && data->GetCellData()->GetArray("gap.display.id")) { isGap = true; break; }
+                }
+            }
+            else if (auto* poly = vtkPolyDataMapper::SafeDownCast(mapper)) {
+                auto* data = poly->GetInput();
+                isGap = data && data->GetCellData()->GetArray("gap.display.id");
+            }
+            if (!isGap && actor->GetVisibility()) { actor->VisibilityOff(); mainActors.push_back(actor); }
+        }
+        if (auto* volumes = renderer->GetVolumes()) {
+            volumes->InitTraversal();
+            while (auto* volume = volumes->GetNextVolume())
+                if (volume->GetVisibility()) { volume->VisibilityOff(); mainVolumes.push_back(volume); }
+        }
+    }
+    note(QString("GAP_ONLY hidden_actors=%1 hidden_volumes=%2")
+        .arg(static_cast<int>(mainActors.size())).arg(static_cast<int>(mainVolumes.size())));
+    measureFrames(QStringLiteral("gap-only"), 60);
+    for (auto* actor : mainActors) actor->VisibilityOn();
+    for (auto* volume : mainVolumes) volume->VisibilityOn();
+    pump(400);
+
+    // 真实鼠标拖拽：帧间隔来自渲染 EndEvent；中态与松手后 150/600 ms 各留实拍。
+    const auto sendMouse = [&](const QEvent::Type type, const QPoint& position,
+        const Qt::MouseButtons buttons, const Qt::MouseButton button) {
+        QMouseEvent event(type, position, view->mapToGlobal(position), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(view, &event);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    };
+    const auto runMouseDrag = [&](const QString& tag) {
+        std::vector<qint64> frameEnds;
+        auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+        callback->SetClientData(&frameEnds);
+        callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+            if (eventId == vtkCommand::EndEvent)
+                static_cast<std::vector<qint64>*>(data)->push_back(
+                    static_cast<qint64>(QDateTime::currentMSecsSinceEpoch()));
+        });
+        const auto endTag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+        const QPoint center = view->rect().center();
+        QElapsedTimer dragClock;
+        dragClock.start();
+        sendMouse(QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+        pump(8);
+        QPoint last = center;
+        for (int index = 1; index <= 60; ++index) {
+            const double angle = 2.0 * 3.14159265358979323846 * index / 20.0;
+            const QPoint next(center.x() + static_cast<int>(std::lround(40.0 * std::cos(angle))),
+                center.y() + static_cast<int>(std::lround(40.0 * std::sin(angle))));
+            sendMouse(QEvent::MouseMove, next, Qt::LeftButton, Qt::NoButton);
+            last = next;
+            if (index == 30) {
+                // 先记录拖拽中的 LOD 状态，再做会停顿的截图（截图停顿本身会触发 150 ms 恢复）。
+                note(QStringLiteral("DRAG_LOD tag=%1 depth_peeling=%2 max_peels=%3")
+                    .arg(tag).arg(renderer->GetUseDepthPeeling()).arg(renderer->GetMaximumNumberOfPeels()));
+                capture(QStringLiteral("drag-") + tag + QStringLiteral("-mid"), false);
+            }
+            pump(8);
+        }
+        sendMouse(QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton);
+        const auto dragElapsed = dragClock.elapsed();
+        pump(20);
+        renderWindow->RemoveObserver(endTag);
+        callback->SetClientData(nullptr);
+        std::vector<qint64> intervals;
+        for (std::size_t index = 1; index < frameEnds.size(); ++index)
+            intervals.push_back(frameEnds[index] - frameEnds[index - 1]);
+        std::sort(intervals.begin(), intervals.end());
+        const auto intervalPercentile = [&](const double fraction) {
+            if (intervals.empty()) return qint64{-1};
+            return intervals[std::min(intervals.size() - 1, static_cast<std::size_t>(fraction * intervals.size()))];
+        };
+        note(QString("MOUSE_DRAG tag=%1 moves=60 elapsed_ms=%2 renders=%3 p50_ms=%4 p95_ms=%5 max_ms=%6 fps=%7")
+            .arg(tag).arg(dragElapsed).arg(static_cast<qint64>(frameEnds.size()))
+            .arg(intervalPercentile(0.5)).arg(intervalPercentile(0.95))
+            .arg(intervals.empty() ? -1 : intervals.back())
+            .arg(dragElapsed > 0 ? frameEnds.size() * 1000.0 / dragElapsed : 0.0, 0, 'f', 2));
+        // 松手后 160 ms 触发 LOD 恢复，再各渲染一帧比较拖拽中态/静止态画质。
+        pump(160);
+        renderWindow->Render();
+        capture(QStringLiteral("drag-") + tag + QStringLiteral("-after-150ms"), false);
+        note(QStringLiteral("AFTER_LOD tag=%1 depth_peeling=%2 max_peels=%3")
+            .arg(tag).arg(renderer->GetUseDepthPeeling()).arg(renderer->GetMaximumNumberOfPeels()));
+        pump(450);
+        renderWindow->Render();
+        capture(QStringLiteral("drag-") + tag + QStringLiteral("-after-600ms"), false);
+    };
+
+    runMouseDrag(QStringLiteral("iso"));
+    // 体渲染模式与 OIT 剥离层数对照：分离体积/孔隙网格/深度剥离各自的帧开销。
+    if (auto* viewPanel = GetModule("View")) {
+        viewPanel->SendAction("Set", QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}});
+        check(waitFor([&] { viewPanel->Observe(); return !viewPanel->GetHasPending(); }, 300000), "volume-mode-set");
+        pump(1500);
+        const auto volumeMesh = collectGapMesh();
+        note(QString("MESH tag=volume-mode points=%1 triangles=%2 blocks=%3 actors=%4")
+            .arg(volumeMesh[0]).arg(volumeMesh[1]).arg(volumeMesh[2]).arg(volumeMesh[3]));
+        measureFrames(QStringLiteral("volume-mode-gap"), 60);
+        const auto peels = renderer->GetMaximumNumberOfPeels();
+        renderer->SetMaximumNumberOfPeels(2);
+        measureFrames(QStringLiteral("volume-mode-gap-peels2"), 60);
+        renderer->SetMaximumNumberOfPeels(peels);
+        if (renderer->GetUseDepthPeeling()) {
+            renderer->SetUseDepthPeeling(0);
+            measureFrames(QStringLiteral("volume-mode-gap-nooit"), 60);
+            renderer->SetUseDepthPeeling(1);
+            renderer->SetMaximumNumberOfPeels(peels);
+        }
+    }
+    runMouseDrag(QStringLiteral("volume"));
+    gap->Observe();
+    const auto after = gap->GetObservedState();
+    note(QString("AFTER displayComplete=%1 displayMessage=%2")
+        .arg(after.value("isDisplayComplete").toBool() ? 1 : 0)
+        .arg(after.value("displayMessage").toString()));
+    flush();
+    return ok;
+}
+
 void TestWindow::RunRoiShapes(const QString& outputDir)
 {
     QDir dir(outputDir);
@@ -19717,9 +20108,22 @@ void TestWindow::RunMultiRoiShowProbe(const QString& outputDir)
             append["center"] = QJsonArray{center[0], center[1], center[2]};
             append["radius"] = 0.40 * std::max({span[0], span[1], span[2]});
         } else {
+            // 盒形裁切绕输入模型 Z 轴旋转 30°：复现用户“旋转后的盒形模式 1”场景，
+            // 旋转盒 OBB 与正交 AABB 在此可被截图直接区分。
+            const double rotation = 30.0 * 3.14159265358979323846 / 180.0;
+            const double cosine = std::cos(rotation), sine = std::sin(rotation);
+            const double diagonal[3] = {0.45 * span[0], 0.45 * span[1], 0.45 * span[2]};
+            std::array<double, 9> local{};
+            local[0] = cosine * diagonal[0]; local[1] = -sine * diagonal[1]; local[2] = 0;
+            local[3] = sine * diagonal[0]; local[4] = cosine * diagonal[1]; local[5] = 0;
+            local[6] = 0; local[7] = 0; local[8] = diagonal[2];
             std::array<double, 16> matrix{};
             for (int r = 0; r < 3; ++r) {
-                for (int a = 0; a < 3; ++a) matrix[r * 4 + a] = input->direction[r * 3 + a] * 0.45 * span[a];
+                for (int a = 0; a < 3; ++a) {
+                    double value = 0;
+                    for (int b = 0; b < 3; ++b) value += input->direction[r * 3 + b] * local[b * 3 + a];
+                    matrix[r * 4 + a] = value;
+                }
                 matrix[r * 4 + 3] = center[r];
             }
             matrix[15] = 1;
@@ -19815,6 +20219,337 @@ void TestWindow::RunMultiRoiShowProbe(const QString& outputDir)
     check(grab().save(hidePath), "hide-one-screenshot");
     note(QString("MULTIROI SHOT path=%1").arg(hidePath));
     note(QString("MULTIROI EXIT failures=%1 sphere=%2 box=%3").arg(failures).arg(sphereRef, boxRef));
+    m_automationExitCode = failures ? 1 : 0;
+}
+
+void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    int failures = 0;
+    const auto note = [](const QString& text) { std::cout << text.toStdString() << '\n'; std::cout.flush(); };
+    const auto check = [&](bool ok, const QString& label) {
+        if (!ok) ++failures;
+        note(QString("CROPROIDIRECT CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitUntil = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(100);
+        }
+        return predicate();
+    };
+    auto* crop = GetModule("Crop");
+    auto session = GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!crop || !session || !input) {
+        note("CROPROIDIRECT missing crop module/session/data");
+        m_automationExitCode = 2;
+        return;
+    }
+    const auto source = input->dataRevision;
+    const auto runAction = [&](ModulePanel* module, const QString& action, const QJsonObject& params,
+        QJsonObject* receipt = nullptr) {
+        auto terminal = std::make_shared<QString>();
+        module->SendAction(action, params, [terminal, receipt](const QString& status, const QJsonObject& result) {
+            *terminal = status;
+            if (receipt) *receipt = result;
+        });
+        waitUntil([&] { return !terminal->isEmpty(); }, 120000);
+        return *terminal;
+    };
+    // 打开裁切文档并追加 30° 旋转盒；全程不调用 SaveRoi：选择器选中时才允许生成正式 ROI。
+    const auto started = runAction(crop, "Start", {{"shape", "Box"}, {"removalMode", "KeepInside"}});
+    check(started == "Succeeded" || started == "ParametersCopied", "crop-start");
+    check(waitUntil([&] {
+        crop->Observe(false);
+        return crop->GetObservedState()["documentId"].toString() != "0";
+    }, 30000), "crop-document-active");
+    std::array<double, 3> center{};
+    std::array<double, 3> span{};
+    for (int axis = 0; axis < 3; ++axis) {
+        const double mid = (double(input->extent[axis * 2]) + double(input->extent[axis * 2 + 1])) * 0.5;
+        for (int row = 0; row < 3; ++row) center[row] += input->direction[row * 3 + axis] * input->spacing[axis] * mid;
+        center[axis] += input->origin[axis];
+        span[axis] = input->spacing[axis] * double(input->extent[axis * 2 + 1] - input->extent[axis * 2] + 1);
+    }
+    const double rotation = 30.0 * 3.14159265358979323846 / 180.0;
+    const double cosine = std::cos(rotation), sine = std::sin(rotation);
+    const double diagonal[3] = {0.45 * span[0], 0.45 * span[1], 0.45 * span[2]};
+    std::array<double, 9> local{};
+    local[0] = cosine * diagonal[0]; local[1] = -sine * diagonal[1];
+    local[3] = sine * diagonal[0]; local[4] = cosine * diagonal[1]; local[8] = diagonal[2];
+    std::array<double, 16> matrix{};
+    for (int row = 0; row < 3; ++row) {
+        for (int axis = 0; axis < 3; ++axis) {
+            double value = 0;
+            for (int inner = 0; inner < 3; ++inner) value += input->direction[row * 3 + inner] * local[inner * 3 + axis];
+            matrix[row * 4 + axis] = value;
+        }
+        matrix[row * 4 + 3] = center[row];
+    }
+    matrix[15] = 1;
+    QJsonArray matrixValues;
+    for (double value : matrix) matrixValues.append(value);
+    QJsonObject append = crop->GetActionParameters("AppendExact");
+    append["parentNodeId"] = "Input";
+    append["shape"] = "Box";
+    append["removalMode"] = "KeepInside";
+    append["matrix"] = matrixValues;
+    QJsonObject appendReceipt;
+    check(runAction(crop, "AppendExact", append, &appendReceipt) == "Succeeded", "crop-append-rotated-box");
+    check(waitUntil([&] {
+        crop->Observe(false);
+        const auto state = crop->GetObservedState();
+        return !state["appliedOperation"].toObject().isEmpty()
+            && state["appliedHead"].toString() == state["renderedHead"].toString()
+            && !state["isBusy"].toBool();
+    }, 180000), "crop-append-settled");
+    // 选择器候选必须直接包含活动裁切文档，且生成候选本身不产生任何正式 ROI。
+    const auto catalogBefore = session->GetRoiDescriptors(true).size();
+    const auto choices = GetRoiChoices(*session, source);
+    QString token;
+    for (const auto& choice : choices)
+        if (CropRoiBridge::GetIsCropToken(choice.first)) token = choice.first;
+    check(!token.isEmpty(), "crop-choice-present");
+    check(session->GetRoiDescriptors(true).size() == catalogBefore, "crop-choice-does-not-bake");
+    // 选中即物化：同步解析定义、零体素；同一令牌再次选择复用同一修订。
+    const auto selectStart = std::chrono::steady_clock::now();
+    std::optional<DataRevisionRef> selected;
+    try { selected = GetSelectedRoi(*session, QJsonValue(token), source); }
+    catch (const std::exception& error) {
+        note(QString("CROPROIDIRECT select error=%1").arg(QString::fromUtf8(error.what())));
+    }
+    const auto selectMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - selectStart).count();
+    check(bool(selected), "crop-token-materialized");
+    check(session->GetRoiDescriptors(true).size() == catalogBefore + 1, "materialize-adds-one-roi");
+    check(selectMs < 10.0, "materialize-under-10ms");
+    note(QString("CROPROIDIRECT TIMING first_ms=%1").arg(selectMs));
+    if (selected) {
+        const auto descriptor = session->GetRoiDescriptor(*selected);
+        const bool analytic = descriptor && descriptor->definition.nodes.size() == 3
+            && descriptor->definition.nodes[0].kind == RoiNodeKind::SourceDomain
+            && descriptor->definition.nodes[1].kind == RoiNodeKind::Primitive
+            && descriptor->definition.nodes[1].primitive.shape == RoiShape::Box
+            && descriptor->definition.nodes[1].primitive.boundaryPolicy == RoiBoundaryPolicy::CropV1
+            && !descriptor->definition.nodes[1].primitive.voxels
+            && !descriptor->definition.nodes[1].primitive.mask;
+        check(analytic, "materialized-crop-roi-is-analytic");
+        if (descriptor) {
+            double delta = 0;
+            for (std::size_t index = 0; index < 16; ++index)
+                delta = std::max(delta, std::abs(descriptor->definition.nodes[1].primitive.localToSource[index] - matrix[index]));
+            check(delta < 1e-12, "materialized-obb-matrix-exact");
+        }
+        std::optional<DataRevisionRef> again;
+        const auto repeatStart = std::chrono::steady_clock::now();
+        try { again = GetSelectedRoi(*session, QJsonValue(token), source); } catch (...) {}
+        const auto repeatMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - repeatStart).count();
+        check(again && *again == *selected && session->GetRoiDescriptors(true).size() == catalogBefore + 1,
+            "repeat-selection-reuses-roi");
+        note(QString("CROPROIDIRECT TIMING repeat_ms=%1").arg(repeatMs));
+    }
+    // 直接以同一裁切令牌作为表面测定的分析 ROI（本地表面）：选择器无需任何预烘焙
+    // 即可支撑业务链；截图记录表面结果与 ROI 选区。
+    if (auto* surface = GetModule("Surface")) {
+        if (selected) {
+            ShowPage("surface");
+            pump(800);
+            // 选择器 UI 覆盖：模块参数下拉与“从场景选取”菜单都必须直接列出并
+            // 选中活动裁切文档的 crop:<doc>:<rev> 令牌，且同一 (doc,rev) 只出现一次。
+            auto* surfacePage = dynamic_cast<PrototypePage*>(GetPageWidget("surface"));
+            if (surfacePage) {
+                if (auto* form = surface->GetParameterEditor("GlobalAutomatic")) {
+                    auto* field = form->GetField("analysisRoi");
+                    surface->RefreshWorkflow();
+                    auto* combo = field ? field->findChild<QComboBox*>("value") : nullptr;
+                    int occurrences = 0, index = -1;
+                    if (combo) {
+                        for (int item = 0; item < combo->count(); ++item)
+                            if (combo->itemData(item).toString() == token) {
+                                if (index < 0) index = item;
+                                ++occurrences;
+                            }
+                    }
+                    check(index >= 0 && occurrences == 1, "crop-token-in-parameter-dropdown");
+                    if (index >= 0) {
+                        combo->setCurrentIndex(index);
+                        pump(300);
+                        check(surface->GetActionParameters("GlobalAutomatic")["analysisRoi"].toString() == token,
+                            "crop-token-dropdown-selection");
+                    }
+                } else {
+                    check(false, "surface-parameter-form-present");
+                }
+                auto* edit = surfacePage->findChild<QLineEdit*>("surface-region");
+                // 引用字段的“从场景选取”按钮在值行之外的按钮行里，按 trailingConstant
+                // （字段 id）定位，不能从文本框父控件直接 findChild。
+                QPushButton* pick = nullptr;
+                for (auto* button : surfacePage->findChildren<QPushButton*>("prototypeTrailingButton"))
+                    if (button->property("trailingConstant").toString() == "surface-region") { pick = button; break; }
+                check(edit != nullptr && pick != nullptr, "surface-region-pick-button-present");
+                if (edit && pick) {
+                    // 菜单是模态 exec：50ms 轮询定时器在嵌套事件循环里等待弹层出现，
+                    // 命中同一裁切令牌后必须显式 close()（trigger 不保证退出 exec）；
+                    // 超时也强制关闭可见弹层并停表，杜绝探针再次卡死。
+                    auto picked = std::make_shared<std::array<int, 3>>(std::array<int, 3>{0, 0, 0});
+                    auto* poll = new QTimer(surfacePage);
+                    poll->setInterval(50);
+                    QObject::connect(poll, &QTimer::timeout, surfacePage, [picked, token, poll] {
+                        ++(*picked)[2];
+                        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                        if (!menu) {
+                            for (auto* widget : QApplication::topLevelWidgets())
+                                if (auto* candidate = qobject_cast<QMenu*>(widget);
+                                    candidate && candidate->isVisible()) { menu = candidate; break; }
+                        }
+                        if (menu) {
+                            (*picked)[0] = 1;
+                            for (auto* action : menu->actions()) {
+                                if (action->data().toString() != token) continue;
+                                ++(*picked)[1];
+                                // 模拟真实鼠标点选：只有菜单内部选中的 action 才会由
+                                // QMenu::exec 返回；QAction::trigger() 不保证该语义。
+                                const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+                                QWidget* hit = menu->childAt(menu->mapFromGlobal(global));
+                                QWidget* receiver = hit ? hit : menu;
+                                QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global),
+                                    global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                                QApplication::sendEvent(receiver, &press);
+                                QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global),
+                                    global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                                QApplication::sendEvent(receiver, &release);
+                                if (menu->isVisible()) menu->close();
+                                poll->stop();
+                                return;
+                            }
+                            // 弹层已出现但列表里没有裁切令牌：关闭并停表。
+                            menu->close();
+                            poll->stop();
+                            return;
+                        }
+                        // 30 秒仍无弹层（正常情况下 exec 未进入）：停表，下方兜底关闭。
+                        if ((*picked)[2] >= 600) poll->stop();
+                    });
+                    poll->start();
+                    pick->click();
+                    poll->stop();
+                    for (auto* widget : QApplication::topLevelWidgets())
+                        if (auto* menu = qobject_cast<QMenu*>(widget); menu && menu->isVisible()) menu->close();
+                    delete poll;
+                    check((*picked)[0] == 1 && (*picked)[1] == 1, "crop-token-in-pick-reference-menu");
+                    check(edit->property("refId").toString() == token, "crop-token-picked-from-menu");
+                    note(QString("CROPROIDIRECT PICK menu_seen=%1 token_entries=%2 ticks=%3 ref=%4")
+                        .arg((*picked)[0]).arg((*picked)[1]).arg((*picked)[2])
+                        .arg(edit->property("refId").toString()));
+                }
+            } else {
+                check(false, "surface-page-present");
+            }
+            QJsonObject params = surface->GetActionParameters("GlobalAutomatic");
+            params["method"] = "GlobalAutomatic";
+            params["roiUsage"] = "LocalSurface";
+            params["componentSelection"] = "All";
+            params["analysisRoi"] = token;
+            params["initialIsoValue"] = QJsonValue::Null;
+            params["materialRange"] = QJsonValue::Null;
+            params["minimumObjectVoxels"] = "0";
+            auto terminal = std::make_shared<QString>();
+            QJsonObject receipt;
+            surface->SendAction("GlobalAutomatic", params,
+                [terminal, &receipt](const QString& status, const QJsonObject& result) {
+                    *terminal = status;
+                    receipt = result;
+                });
+            waitUntil([&] { return !terminal->isEmpty(); }, 600000);
+            check(*terminal == "Succeeded", "surface-consumes-crop-token");
+            // 显示就绪后再实拍：正式表面批次全部上屏且无显示失败，避免截到
+            // 未刷新的体渲染白瓶（与 S3 修复同口径）。
+            bool displayComplete = false, displayFailure = false;
+            const bool displaySettled = waitUntil([&] {
+                surface->Observe();
+                const auto state = surface->GetObservedState();
+                displayComplete = state["isDisplayComplete"].toBool();
+                displayFailure = state["hasDisplayFailure"].toBool();
+                return displayComplete || displayFailure;
+            }, 120000);
+            check(displaySettled && displayComplete && !displayFailure, "surface-display-ready");
+            pump(800);
+            note(QString("CROPROIDIRECT DISPLAY settled=%1 complete=%2 failure=%3")
+                .arg(displaySettled ? 1 : 0).arg(displayComplete ? 1 : 0).arg(displayFailure ? 1 : 0));
+            const auto path = root.filePath(QStringLiteral("surface-crop-roi-direct.png"));
+            note(QString("CROPROIDIRECT SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
+            note(QString("CROPROIDIRECT SURFACE status=%1 receipt=%2").arg(*terminal,
+                QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact))));
+            // 防双线重影：离开裁切页时预览必须已退场；物化 ROI 设为可见后关闭裁切
+            // 文档，ROI 壳体/棱线 actor 不得重建、消失或出现第二套重合线框。
+            const auto countCropPreviewProps = [&] {
+                const auto* endpoint = session->GetRenderViewEndpoint("primary-3d");
+                if (!endpoint || !endpoint->renderer) return -1;
+                auto* props = endpoint->renderer->GetViewProps();
+                int count = 0; props->InitTraversal();
+                while (auto* prop = props->GetNextProp())
+                    if (prop->IsA("CropXrayActor") || prop->IsA("vtkBoxRepresentation")
+                        || prop->IsA("vtkImplicitPlaneRepresentation")) ++count;
+                return count;
+            };
+            check(countCropPreviewProps() == 0, "crop-preview-exited-on-page-leave");
+            auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+            auto* objects = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+            QTreeWidgetItem* row = nullptr;
+            const auto rowId = "roi:" + GetRefText(*selected);
+            if (objects) {
+                RefreshObjects();
+                for (QTreeWidgetItemIterator it(objects); *it; ++it)
+                    if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString() == rowId) { row = *it; break; }
+            }
+            check(row != nullptr, "crop-roi-in-object-tree");
+            if (row && editor) {
+                row->setCheckState(0, Qt::Checked);
+                check(waitUntil([&] {
+                    const auto state = editor->GetState();
+                    return state.visibleRois.size() == 1 && state.displayStatus != RoiDisplayStatus::Updating;
+                }, 900000), "crop-roi-visible-after-token");
+                const auto findRoiActor = [&](const char* className, bool wantPolygons) -> vtkActor* {
+                    const auto* endpoint = session->GetRenderViewEndpoint("primary-3d");
+                    if (!endpoint || !endpoint->renderer) return nullptr;
+                    vtkActor* found = nullptr;
+                    auto* props = endpoint->renderer->GetViewProps(); props->InitTraversal();
+                    while (auto* prop = props->GetNextProp()) {
+                        auto* actor = vtkActor::SafeDownCast(prop);
+                        if (!actor || !actor->GetVisibility() || !actor->GetMapper()) continue;
+                        if (std::string(actor->GetClassName()) != className) continue;
+                        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+                        if (mesh && (wantPolygons ? mesh->GetNumberOfPolys() > 0 : mesh->GetNumberOfLines() > 0))
+                            found = actor;
+                    }
+                    return found;
+                };
+                auto* shellBefore = findRoiActor("RoiShellActor", true);
+                auto* edgeBefore = findRoiActor("RoiBoundaryActor", false);
+                check(shellBefore != nullptr && edgeBefore != nullptr, "crop-roi-shell-and-edges");
+                check(runAction(crop, "CloseDocument", {}) == "Succeeded", "crop-close-after-roi");
+                pump(1500);
+                check(findRoiActor("RoiShellActor", true) == shellBefore
+                    && findRoiActor("RoiBoundaryActor", false) == edgeBefore,
+                    "crop-preview-exit-kept-roi-shell");
+                check(countCropPreviewProps() == 0, "crop-preview-no-residual-wireframe");
+                check(editor->GetState().displayStatus == RoiDisplayStatus::Displayed,
+                    "crop-roi-still-displayed-after-preview-exit");
+            }
+        }
+    } else {
+        check(false, "surface-module-present");
+    }
+    note(QString("CROPROIDIRECT EXIT failures=%1 token=%2").arg(failures).arg(token));
     m_automationExitCode = failures ? 1 : 0;
 }
 
@@ -22857,9 +23592,23 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             GetModule("Data")->SendAction("UseData", {{"graphRevision", GetRefText(revision)}});
             const auto status = terminal(first, "Data", "UseData")["status"].toString();
             if (status != "Succeeded" && status != "SucceededWithDisplayFailure") return false;
+            // UseData 回执只代表数据侧受理；主视图可能仍在呈现上一份输入。View.Set 的
+            // Host 完成校验以派发时的视图 revision 为基线，若异步呈现收尾随后改写 revision，
+            // 同一命令会被误判为 "The accepted host operation failed."。与卸载路径一致，
+            // 必须等 primary-3d 的渲染输入 revision 同步到目标修订后再发显示命令。
             return F1F8Wait([&] {
+                // 切离表面默认隐藏源时，TestWindow 会在 UI 刷新里恢复体内容显示并下发
+                // 一次 deferred View.SetContentVisible。等这次恢复确实执行完，再让脚本的
+                // View.Set 进入同一视图事务序列。
+                const auto hiddenSource = GetRuntime().surfaceDefaultHiddenSource;
+                if (!hiddenSource.isEmpty() && hiddenSource != GetRefText(revision)) return false;
+                if (m_deferredContentViewSyncPending) return false;
+                auto* viewModule = GetModule("View");
+                if (viewModule && viewModule->GetHasPending()) return false;
                 const auto current = GetSession()->GetImageDescriptor();
-                return current && current->dataRevision == revision;
+                if (!current || current->dataRevision != revision) return false;
+                const auto view = GetSession()->GetRenderViewState({"primary-3d"});
+                return view && view->dataRevision == revision;
             }, 5000);
         };
         if (!select(masked)) return fail("R2B-P1-01-adopt");
@@ -23333,8 +24082,23 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
             // 表面默认显示曾把旧源的 3D 体内容压到 0：切离该源时恢复体内容。
             if (!GetRuntime().surfaceDefaultHiddenSource.isEmpty()
                 && inputRef != GetRuntime().surfaceDefaultHiddenSource) {
-                if (auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("display"), nullptr)))
-                    display->SetFieldChecked(QStringLiteral("layer-content"), true);
+                if (auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("display"), nullptr))) {
+                    // 静默回显开关，并显式下发一次内容显隐（deferred，避免在 Host
+                    // onUpdated 内重入视图事务）。这条命令与后续脚本的 View.Set 属于同一
+                    // App 视图状态序列，必须让调用方等到它完成再发下一条。
+                    display->SetCheckSilently(QStringLiteral("layer-content"), true);
+                    SessionRuntime* const restoreRuntime = m_activeRuntime;
+                    m_deferredContentViewSyncPending = true;
+                    QTimer::singleShot(0, this, [this, restoreRuntime] {
+                        if (m_isClosing || m_activeRuntime != restoreRuntime) {
+                            m_deferredContentViewSyncPending = false;
+                            return;
+                        }
+                        if (auto* view = GetModule("View"))
+                            view->SendAction(QStringLiteral("SetContentVisible"), {{"isVisible", true}});
+                        m_deferredContentViewSyncPending = false;
+                    });
+                }
                 GetRuntime().surfaceDefaultHiddenSource.clear();
                 // 回到旧源时允许表面默认显示重新接管（重新隐藏体内容并打开表面图层）。
                 GetRuntime().lastSurfaceDefaultMesh.clear();
@@ -23801,9 +24565,10 @@ void TestWindow::BuildRuntimePages()
                 // 守卫：执行时窗口已关闭或 active runtime 已切换则丢弃，避免发错目标。
                 SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
                 QTimer::singleShot(0,this,[this,visible,runtimeAtTrigger]{
-                    if(m_isClosing || m_activeRuntime != runtimeAtTrigger) return;
+                    if(m_isClosing || m_activeRuntime != runtimeAtTrigger) { m_deferredContentViewSyncPending = false; return; }
                     if(auto* view=GetModule("View"))
                         view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                    m_deferredContentViewSyncPending = false;
                     // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
                     if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
                         display->SetCheckSilently("layer-content",visible);

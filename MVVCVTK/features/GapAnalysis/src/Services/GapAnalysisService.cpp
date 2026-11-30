@@ -11,6 +11,7 @@
 #include <numeric>
 #include "GapInputBuffer.h"
 #include "GapKernelBridge.h"
+#include "GapPerfLog.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Strategies/GapOverlayStrategies.h"
 
@@ -42,6 +43,8 @@
 #include <cmath>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -49,7 +52,9 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -221,6 +226,7 @@ public:
     bool GetDisplayTickNeeded() const;
     void PumpReads();
     GapDisplayLoadState GetDisplayLoadState() const;
+    GapDisplayCacheStats GetDisplayCacheStats() const;
     bool SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
         std::optional<std::int32_t> regionId,bool isolated,const std::function<bool()>& accept);
     std::optional<std::int32_t> GetPickedRegion(const std::string& viewId,int x,int y,vtkRenderer* renderer);
@@ -821,6 +827,7 @@ std::shared_ptr<FeatureInternal::ReadTaskQueue> GapAnalysisService::GetReadQueue
     return m_impl->GetReadQueue();
 }
 GapDisplayLoadState GapAnalysisService::GetDisplayLoadState() const {return m_impl->GetDisplayLoadState();}
+GapDisplayCacheStats GapAnalysisService::GetDisplayCacheStats() const {return m_impl->GetDisplayCacheStats();}
 bool GapAnalysisService::SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
     std::optional<std::int32_t> regionId,bool isolated,std::function<bool()> accept)
 {
@@ -1101,6 +1108,7 @@ bool GapAnalysisService::Impl::StartView(
 
     InputSnapshot inputSnapshot;
     const bool hasGraphInput = request.graphInput != nullptr;
+    GapPerf::Timer perfInput;
     if ((hasGraphInput
             && (request.inputImage || request.validityMask))
         || !(hasGraphInput
@@ -1113,6 +1121,7 @@ bool GapAnalysisService::Impl::StartView(
                 inputSnapshot))) {
         return false;
     }
+    GapPerf::Log("input.snapshot",perfInput.GetMs());
 
     GapParamSnapshot params = GetParamSnapshot();
     params.surfParams = {};
@@ -1333,6 +1342,12 @@ GapDisplayLoadState GapAnalysisService::Impl::GetDisplayLoadState() const
     }
     return result;
 }
+GapDisplayCacheStats GapAnalysisService::Impl::GetDisplayCacheStats() const
+{
+    if(!GetViewThread()||!m_displayCache)return {};
+    const auto counters=m_displayCache->GetCounters();
+    return {counters.batchesRead,counters.facesRead,counters.cacheHits,counters.entries};
+}
 
 bool GapAnalysisService::Impl::SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
     std::optional<std::int32_t> regionId,bool isolated,const std::function<bool()>& accept)
@@ -1342,7 +1357,7 @@ bool GapAnalysisService::Impl::SetObjectSelection(std::optional<std::pair<std::u
     if(range&&(range->first>range->second||(m_displayCache&&range->second>m_displayCache->GetSource().GetFaceCount())))return false;
     const auto apply=[&](const auto& selected,const auto& id,bool isIsolated){
         for(auto& binding:m_displayOverlayBindings) {
-            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))mesh->GetDisplay().SetObjectRange(selected,isIsolated);
+            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))mesh->SetObjectRange(selected,isIsolated);
             else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay))slice->SetObjectSelection(selected,id,isIsolated);
         }
     };
@@ -1356,7 +1371,7 @@ std::optional<std::int32_t> GapAnalysisService::Impl::GetPickedRegion(const std:
     if(!GetViewThread()||!m_displayCache||!renderer)return {};
     std::optional<std::uint64_t> face;
     for(const auto& binding:m_displayOverlayBindings)if(binding.viewId==viewId) {
-        if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))face=mesh->GetDisplay().GetPickedFace(x,y,renderer);
+        if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))face=mesh->GetPickedFace(x,y,renderer);
         else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay)) {
             if(const auto id=slice->GetPickedRegion(x,y,renderer))return id;
             face=slice->GetDisplay().GetPickedFace(x,y,renderer);
@@ -1420,7 +1435,11 @@ bool GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> input
         && !m_isExitPending) {
         bool changed=false;
         for(auto& binding:m_displayOverlayBindings) {
-            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))changed=mesh->GetDisplay().Refresh()||changed;
+            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay)) {
+                // 交互 LOD 静止恢复由 tick 推进；stream 仍服务单孔精确高亮缓存。
+                changed=mesh->RefreshLod()||changed;
+                changed=mesh->GetDisplay().Refresh()||changed;
+            }
             else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay))changed=slice->GetDisplay().Refresh()||changed;
         }
         PumpReads();
@@ -1642,6 +1661,33 @@ void GapAnalysisService::Impl::StartWorker(
                     summariesStorage.GetStorage())
                 && !m_isStopping.load();
             logStage("result-payload");
+            if (hasPayload && GapPerf::GetEnabled()) {
+                // 1-2 体素微孔占比决定网格减重策略；只在显式性能日志下统计。
+                std::array<unsigned long long,6> buckets{};
+                for(const auto& region:result.voids) {
+                    const auto count=region.voxelCount;
+                    if(count<=1)++buckets[0];else if(count==2)++buckets[1];else if(count<=5)++buckets[2];
+                    else if(count<=20)++buckets[3];else if(count<=100)++buckets[4];else ++buckets[5];
+                }
+                GapPerf::LogCount("regions.voxels.1",buckets[0]);
+                GapPerf::LogCount("regions.voxels.2",buckets[1]);
+                GapPerf::LogCount("regions.voxels.3to5",buckets[2]);
+                GapPerf::LogCount("regions.voxels.6to20",buckets[3]);
+                GapPerf::LogCount("regions.voxels.21to100",buckets[4]);
+                GapPerf::LogCount("regions.voxels.over100",buckets[5]);
+                // 最大区域决定网格规模：记录体积、包围盒和编号，便于判断是否为大空腔/薄壳。
+                const VoidRegion* largest=nullptr;
+                for(const auto& region:result.voids)
+                    if(!largest||region.voxelCount>largest->voxelCount)largest=&region;
+                if(largest) {
+                    GapPerf::LogCount("region.largest.id",static_cast<unsigned long long>(largest->id));
+                    GapPerf::LogCount("region.largest.voxels",static_cast<unsigned long long>(largest->voxelCount));
+                    GapPerf::Log("region.largest.volume",static_cast<double>(largest->volumeMM3));
+                    std::fprintf(stderr,"[GapPerf] region.largest.bbox=%d,%d,%d,%d,%d,%d\n",
+                        largest->bbox[0],largest->bbox[1],largest->bbox[2],largest->bbox[3],largest->bbox[4],largest->bbox[5]);
+                    std::fflush(stderr);
+                }
+            }
             if (hasPayload) {result.sourceRevision=inputSnapshot->graphOwner ? inputSnapshot->graphOwner->data->self:DataRevisionRef{};result.detectionParameters=params.surfParams;}
         }
         if (hasPayload) {
@@ -1667,6 +1713,20 @@ void GapAnalysisService::Impl::StartWorker(
                     grid?grid->GetGeometry().coordinateFrame:"RAS",&geometryRanges,true,summariesStorage.GetStorage());
                 std::sort(geometryRanges.begin(),geometryRanges.end(),[&](const auto& a,const auto& b){
                     if(m_isStopping.load())throw std::runtime_error("Gap result preparation cancelled.");return a.id<b.id;});
+                if(GapPerf::GetEnabled()&&!geometryRanges.empty()) {
+                    std::vector<const GapSurfaceRange*> top;
+                    top.reserve(geometryRanges.size());
+                    for(const auto& range:geometryRanges)top.push_back(&range);
+                    const auto count=std::min<std::size_t>(3,top.size());
+                    std::partial_sort(top.begin(),top.begin()+count,top.end(),
+                        [](const auto* a,const auto* b){return a->triangleCount>b->triangleCount;});
+                    for(std::size_t index=0;index<count;++index)
+                        std::fprintf(stderr,"[GapPerf] surface.top%zu id=%d triangles=%llu points=%llu\n",
+                            index+1,top[index]->id,
+                            static_cast<unsigned long long>(top[index]->triangleCount),
+                            static_cast<unsigned long long>(top[index]->pointCount));
+                    std::fflush(stderr);
+                }
                 result.voidMesh=surfacePayload?MeshVtkStorage::Build(*surfacePayload,[&]{return m_isStopping.load();}):nullptr;
             }
             catch (const std::exception& error) {
@@ -1678,6 +1738,10 @@ void GapAnalysisService::Impl::StartWorker(
                 result.voidMesh = nullptr;
             }
             logStage("void-mesh");
+            if (result.voidMesh) {
+                GapPerf::LogCount("mesh.points",static_cast<unsigned long long>(result.voidMesh->GetNumberOfPoints()));
+                GapPerf::LogCount("mesh.triangles",static_cast<unsigned long long>(result.voidMesh->GetNumberOfPolys()));
+            }
             bool isPrepared = !m_isStopping.load() && result.voidMesh;
             if (isPrepared && inputSnapshot->graphOwner) {
                 const auto* source = dynamic_cast<const ImageGrid3DPayload*>(
@@ -1924,8 +1988,9 @@ bool GapAnalysisService::Impl::SetStoredView(std::shared_ptr<const GapDisplayDat
             if (!hasMesh) continue;
             if (!service) { rollback(); return false; }
             auto overlay = std::make_shared<GapMeshOverlayStrategy>(display);
-            if(cache){overlay->SetDisplayCache(cache,128,onWorkAvailable);overlay->GetDisplay().SetObjectRange(m_selectionRange,m_isSelectionIsolated);}
-            else overlay->SetInputData(m_displayVoidMesh);
+            // 3D 主体单一合并静态 VBO；缓存只服务单孔精确高亮。
+            if(cache){overlay->SetDisplayCache(cache,128,onWorkAvailable);overlay->SetObjectRange(m_selectionRange,m_isSelectionIsolated);}
+            overlay->SetStaticInput(m_displayVoidMesh);
             const auto viewId=m_viewIds.count(service.get()) ? m_viewIds.at(service.get()):std::string{};
             auto p=display->params;p.legendPosition=AnalysisColorStyle::GetLegendPosition(p,viewId);p.hasLegend=p.hasLegend && std::find(p.hiddenLegendViews.begin(),p.hiddenLegendViews.end(),viewId)==p.hiddenLegendViews.end();overlay->SetPresentation(p);
             candidate.push_back({service,overlay,viewId});
@@ -2060,11 +2125,13 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
                 || sourceScalars->GetNumberOfTuples() < pointCount) {
                 return false;
             }
+            GapPerf::Timer perfConvert;
             for (vtkIdType index = 0; index < pointCount; ++index) {
                 targetScalars[index] = static_cast<float>(
                     sourceScalars->GetTuple1(index));
             }
             imageCopy->Modified();
+            GapPerf::Log("input.convert",perfConvert.GetMs());
         }
 
         vtkSmartPointer<vtkImageData> maskCopy;
@@ -2623,6 +2690,7 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     }
 
     std::unordered_map<std::int32_t, std::uint64_t> labelCounts;
+    GapPerf::Timer perfLabels;
     // 整卷扫描按连续行程缓存标签判定：大连通腔只做一次集合/计数查询，不逐体素哈希。
     std::int32_t cachedLabel = INT_MIN;
     bool cachedIsKnown = false;
@@ -2653,6 +2721,7 @@ bool GapAnalysisService::Impl::BuildResultPayload(
             ++*cachedCount;
         }
     }
+    GapPerf::Log("result.labelscan",perfLabels.ResetMs());
     for (const auto& region : batch.regions) {
         const auto iterator = labelCounts.find(region.id);
         const std::uint64_t labelCount = iterator == labelCounts.end()
@@ -2677,6 +2746,7 @@ bool GapAnalysisService::Impl::BuildResultPayload(
 
     const auto sourceObjectVoxelCount = totalVoxelCount - voidVoxelCount;
     candidate.labelImage = batch.labelImage;
+    GapPerf::Timer perfFilter;
     if (voidParams.isFilterEnabled) {
         const auto removed = std::remove_if(candidate.voids.begin(), candidate.voids.end(),
             [&](const auto& region) { return region.volumeMM3 < voidParams.minVolumeMM3; });
@@ -2712,6 +2782,7 @@ bool GapAnalysisService::Impl::BuildResultPayload(
             candidate.labelImage = std::move(selectedLabels);
         }
     }
+    GapPerf::Log("result.filter",perfFilter.GetMs());
     candidate.statistics.objectVoxelCount = static_cast<std::size_t>(sourceObjectVoxelCount);
     std::size_t formalVoxels=0;
     for(const auto& region:candidate.voids) {
@@ -2792,12 +2863,12 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
         if(!roi)return true;double point[3];pointAt(x,y,z,point);return roi->GetContains({point[0],point[1],point[2]});
     };
     Intersection* cachedIntersection=nullptr;std::int32_t cachedIntersectionLabel=INT_MIN;
-    const auto accumulateIntersection=[&](std::size_t index,int label) {
+    // 坐标由扫描循环增量维护，避免逐体素除模（43.9M 体素时是主要耗时）。
+    const auto accumulateIntersection=[&](std::size_t x,std::size_t y,std::size_t z,int label) {
         if(label!=cachedIntersectionLabel){cachedIntersectionLabel=label;cachedIntersection=&intersections[label];}
         auto& intersection=*cachedIntersection;++intersection.count;
-        const std::array<int,3> voxel{extent[0]+static_cast<int>(index%dimensionX),
-            extent[2]+static_cast<int>((index/dimensionX)%dimensionY),
-            extent[4]+static_cast<int>(index/plane)};
+        const std::array<int,3> voxel{extent[0]+static_cast<int>(x),
+            extent[2]+static_cast<int>(y),extent[4]+static_cast<int>(z)};
         for (int axis=0;axis<3;++axis) {intersection.bounds[axis*2]=std::min(intersection.bounds[axis*2],voxel[axis]);
             intersection.bounds[axis*2+1]=std::max(intersection.bounds[axis*2+1],voxel[axis]);}
     };
@@ -2913,21 +2984,29 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
             if(!probeMatches(evaluationMask,evaluation.query,isEvaluationChecked)
                 ||!probeMatches(detectionMask,detection.query,isDetectionChecked)){isMaskUsable=false;break;}
             const auto offset=maskRequest.voxelOffset;
+            std::size_t x=regionLowX+offset%regionSizeX;
+            std::size_t y=regionLowY+(offset/regionSizeX)%regionSizeY;
+            std::size_t z=regionLowZ+offset/regionPlane;
+            auto index=(z*dimensionY+y)*dimensionX+x;
+            const auto xEnd=regionLowX+regionSizeX,yEnd=regionLowY+regionSizeY;
             for(std::size_t k=0;k<chunkBytes;++k) {
-                std::size_t x=0,y=0,z=0;localOf(offset+k,x,y,z);
-                const auto index=(z*dimensionY+y)*dimensionX+x;
                 if(!(index&4095U)&&m_isStopping.load())return false;
-                if(validity&&!validity[index])continue;
-                const bool isSelected=!params.evaluationRoi||evaluationMask.values[k]!=0;
-                const bool isDetectionInside=!params.detectionRoi||detectionMask.values[k]!=0;
-                if(isSelected)++evaluated;
-                const auto label=labels[index];
-                if(label<=0)continue;
-                if(isDetectionInside&&label!=lastDetectedLabel) {
-                    detected.insert(label);lastDetectedLabel=label;
+                if(!validity||validity[index]) {
+                    const bool isSelected=!params.evaluationRoi||evaluationMask.values[k]!=0;
+                    const bool isDetectionInside=!params.detectionRoi||detectionMask.values[k]!=0;
+                    if(isSelected)++evaluated;
+                    const auto label=labels[index];
+                    if(label>0) {
+                        if(isDetectionInside&&label!=lastDetectedLabel) {
+                            detected.insert(label);lastDetectedLabel=label;
+                        }
+                        if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
+                            accumulateIntersection(x,y,z,label);
+                    }
                 }
-                if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
-                    accumulateIntersection(index,label);
+                ++x;++index;
+                if(x==xEnd){x=regionLowX;++y;index+=dimensionX-regionSizeX;
+                    if(y==yEnd){y=regionLowY;++z;index+=(dimensionY-regionSizeY)*dimensionX;}}
             }
             if(primary.isComplete)break;
             if(primary.nextOffset<=maskRequest.voxelOffset){isMaskUsable=false;break;}
@@ -2956,7 +3035,7 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
                         const bool isDetectionInside=containsAt(detection.query,sx,sy,sz);
                         if(isDetectionInside&&label!=lastDetectedLabel){detected.insert(label);lastDetectedLabel=label;}
                         if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
-                            accumulateIntersection(index,label);
+                            accumulateIntersection(sx,sy,sz,label);
                     }
         }
     }
@@ -3009,11 +3088,6 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
             maskRequest.region.offset={regionLowX,regionLowY,regionLowZ};
             maskRequest.region.size={regionSizeX,regionSizeY,regionSizeZ};
             maskRequest.getCancelled=[this]{return m_isStopping.load();};
-            const auto localOf=[&](std::size_t local,std::size_t& x,std::size_t& y,std::size_t& z) {
-                x=regionLowX+local%regionSizeX;
-                y=regionLowY+(local/regionSizeX)%regionSizeY;
-                z=regionLowZ+local/regionPlane;
-            };
             for(;;) {
                 RoiMaskResult evaluationMask,detectionMask;
                 if(needsEvaluationMask){evaluationMask=params.evaluationRoi->GetMaskChunk(maskRequest);
@@ -3023,15 +3097,22 @@ bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,v
                 const auto& primary=needsEvaluationMask?evaluationMask:detectionMask;
                 if(!primary.values.size())break;
                 const auto offset=maskRequest.voxelOffset;
+                std::size_t x=regionLowX+offset%regionSizeX;
+                std::size_t y=regionLowY+(offset/regionSizeX)%regionSizeY;
+                std::size_t z=regionLowZ+offset/regionPlane;
+                auto index=(z*dimensionY+y)*dimensionX+x;
+                const auto xEnd=regionLowX+regionSizeX,yEnd=regionLowY+regionSizeY;
                 for(std::size_t k=0;k<primary.values.size();++k) {
                     const bool isInside=(!needsEvaluationMask||evaluationMask.values[k]!=0)
                         &&(!needsDetectionMask||detectionMask.values[k]!=0);
-                    if(!isInside)continue;
-                    std::size_t x=0,y=0,z=0;localOf(offset+k,x,y,z);
-                    const auto index=(z*dimensionY+y)*dimensionX+x;
-                    if(!(index&4095U)&&m_isStopping.load())return false;
-                    const auto label=labels[index];
-                    selected[index]=keepLabel(label)?label:0;
+                    if(isInside) {
+                        if(!(index&4095U)&&m_isStopping.load())return false;
+                        const auto label=labels[index];
+                        selected[index]=keepLabel(label)?label:0;
+                    }
+                    ++x;++index;
+                    if(x==xEnd){x=regionLowX;++y;index+=dimensionX-regionSizeX;
+                        if(y==yEnd){y=regionLowY;++z;index+=(dimensionY-regionSizeY)*dimensionX;}}
                 }
                 if(primary.isComplete){isComplete=true;break;}
                 if(primary.nextOffset<=maskRequest.voxelOffset)break;
@@ -3240,6 +3321,7 @@ bool GapAnalysisService::Impl::BuildInputBuffer(
     float minValue = (std::numeric_limits<float>::max)();
     float maxValue = (std::numeric_limits<float>::lowest)();
     bool hasValidVoxel = false;
+    GapPerf::Timer perfScan;
     for (std::size_t index = 0; index < expectedCount; ++index) {
         if (mask && mask[index] == 0) {
             continue;
@@ -3254,6 +3336,7 @@ bool GapAnalysisService::Impl::BuildInputBuffer(
     if (!hasValidVoxel) {
         return false;
     }
+    GapPerf::Log("input.minmax",perfScan.GetMs());
     out.minVal = minValue;
     out.maxVal = maxValue;
     try {

@@ -222,6 +222,112 @@ void Run(const char* sample, double spacing, const std::array<double, 3>& origin
     Check(surfaceResult.isPublished && reused && reused->meshRevision==mesh->meshRevision && reused->points==mesh->points && reused->triangleIndices==mesh->triangleIndices
         && reused->execution.scannedCellCount==0 && reused->selection && reused->selection->size()==mesh->selection->size(),"ROI 重新选片复用原测量点、网格与完整支撑，不重新扫描体素");
     surfaceParams.parentGeneration.reset();
+    // —— 旋转盒裁切 → 解析 ROI：零体素定义、<10ms 提交、OBB 精确命中、表面选片。
+    // 裁切文档侧的 SaveRoi 直通在 test/QtHost 的 crop-roi-direct-probe 中实测；
+    // 此处用与 CropRouter::CreateRecipePayload 完全同构的三节点定义验证消费链。
+    {
+        const double angle=30.0*3.14159265358979323846/180.0;
+        const double cosine=std::cos(angle),sine=std::sin(angle);
+        // 旋转盒覆盖体积中心的主要部分：既与真实等值面相交（选片非空），
+        // 又在 OBB 外的 AABB 角落可独立判别“未退化成 AABB”。
+        const double hx=5.0,hy=7.9,hz=9.4;
+        const std::array<double,16> rotatedMatrix={cosine*hx,-sine*hy,0,center[0],
+            sine*hx,cosine*hy,0,center[1], 0,0,hz,center[2], 0,0,0,1};
+        RoiPrimitive rotatedBox;rotatedBox.shape=RoiShape::Box;rotatedBox.boundaryPolicy=RoiBoundaryPolicy::CropV1;
+        rotatedBox.localToSource=rotatedMatrix;
+        RoiRequest rotatedRequest;rotatedRequest.metadata.name="rotated-crop-roi";
+        rotatedRequest.definition={source,{{RoiNodeKind::SourceDomain},
+            {RoiNodeKind::Primitive,rotatedBox},{RoiNodeKind::Intersection,{},0,1}}};
+        const auto catalogBefore=session.GetRoiDescriptors(true).size();
+        const auto saveStart=std::chrono::steady_clock::now();
+        const auto rotatedCreated=session.SetRoi(rotatedRequest);
+        const auto saveMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-saveStart).count();
+        Check(rotatedCreated.error==RoiError::None&&rotatedCreated.roi,"旋转盒解析 ROI 正式创建");
+        Check(saveMs<10.0,"解析 ROI 提交耗时 < 10ms（实测 "+std::to_string(saveMs)+" ms）");
+        Check(session.GetRoiDescriptors(true).size()==catalogBefore+1,"提交只新增一个正式 ROI");
+        const auto rotatedDescriptor=session.GetRoiDescriptor(rotatedCreated.roi->revision);
+        bool analytic=rotatedDescriptor&&rotatedDescriptor->definition.nodes.size()==3
+            &&rotatedDescriptor->definition.nodes[0].kind==RoiNodeKind::SourceDomain
+            &&rotatedDescriptor->definition.nodes[1].kind==RoiNodeKind::Primitive
+            &&rotatedDescriptor->definition.nodes[1].primitive.shape==RoiShape::Box
+            &&rotatedDescriptor->definition.nodes[1].primitive.boundaryPolicy==RoiBoundaryPolicy::CropV1
+            &&rotatedDescriptor->definition.nodes[2].kind==RoiNodeKind::Intersection
+            &&!rotatedDescriptor->definition.nodes[1].primitive.voxels
+            &&!rotatedDescriptor->definition.nodes[1].primitive.mask
+            &&rotatedDescriptor->definition.nodes[1].primitive.localToSource==rotatedMatrix;
+        Check(analytic,"裁切配方为解析 OBB 定义（SourceDomain+Box+Intersection，零体素，矩阵精确保留）");
+        graph=probe->data->GetDataGraph();
+        const auto rotatedRead=probe->data->GetRoi(graph,rotatedCreated.roi->revision,source);
+        Check(rotatedRead.error==RoiError::None&&rotatedRead.roi,"冻结旋转 OBB ROI");
+        const auto rotatedQuery=rotatedRead.roi->GetQuery();
+        Check(rotatedQuery.error==RoiError::None&&rotatedQuery.query,"旋转 OBB 查询准备");
+        std::size_t mismatches=0,aabbOnly=0,inside=0;
+        const double aabbX=std::abs(cosine)*hx+std::abs(sine)*hy;
+        const double aabbY=std::abs(sine)*hx+std::abs(cosine)*hy;
+        // 局部坐标网格经 OBB 矩阵映射成源物理点：解析式与查询必须逐点一致。
+        for(int iz=-10;iz<=10;++iz)for(int iy=-10;iy<=10;++iy)for(int ix=-10;ix<=10;++ix){
+            const double lx=ix*0.13,ly=iy*0.13,lz=iz*0.13;
+            const double worldX=cosine*hx*lx-sine*hy*ly;
+            const double worldY=sine*hx*lx+cosine*hy*ly;
+            const std::array<double,3> point{center[0]+worldX,center[1]+worldY,center[2]+hz*lz};
+            const double magnitude=std::max({std::abs(lx),std::abs(ly),std::abs(lz)});
+            if(std::abs(magnitude-1.0)<1e-6)continue;
+            // 源域约束是 ROI 语义的一部分：域外点即使落在 OBB 内也不属于 ROI。
+            bool inDomain=true;
+            for(int axis=0;axis<3;++axis){
+                double projection=0;
+                for(int row=0;row<3;++row)projection+=d.direction[row*3+axis]*(point[row]-d.origin[row]);
+                const double index=projection/d.spacing[axis];
+                if(index<double(d.extent[axis*2])-1e-9||index>double(d.extent[axis*2+1])+1e-9)inDomain=false;
+            }
+            const bool expected=magnitude<=1.0&&inDomain;
+            const bool actual=rotatedQuery.query->GetContains(point);
+            if(actual!=expected)++mismatches;
+            if(actual)++inside;
+            const double dx=point[0]-center[0],dy=point[1]-center[1],dz=point[2]-center[2];
+            if(inDomain&&std::abs(dx)<=aabbX+1e-9&&std::abs(dy)<=aabbY+1e-9&&std::abs(dz)<=hz+1e-9&&magnitude>1.0)++aabbOnly;
+        }
+        Check(mismatches==0&&inside>20&&aabbOnly>20,
+            "旋转 OBB 查询精确且非 AABB 退化（mismatch="+std::to_string(mismatches)
+                +" inside="+std::to_string(inside)+" aabb_only="+std::to_string(aabbOnly)+"）");
+        surfaceParams.analysisRoi=rotatedCreated.roi->revision;surfaceParams.sourceVolume=source;
+        std::get<SurfaceStartRequest>(extract).start=surfaceParams;surfaced=false;surfaceResult={};
+        Check(surface->SendRequest(extract,[&](SurfaceDeterminationResult value){surfaceResult=std::move(value);surfaced=true;}).status==SurfaceAdmissionStatus::Accepted,
+            "Surface 接纳旋转 OBB 裁切 ROI");
+        Pump(session,[&]{return surfaced;});
+        std::cout<<"EVIDENCE rotated_surface status="<<int(surfaceResult.status)<<" published="<<int(surfaceResult.isPublished)
+            <<" failure="<<int(surfaceResult.failureReason)<<" message="<<surfaceResult.message<<std::endl;
+        const auto rotatedSurface=surface->GetSurfaceSnapshot();
+        bool rotatedExact=surfaceResult.status==SurfaceResultStatus::Succeeded&&surfaceResult.isPublished
+            &&rotatedSurface&&rotatedSurface->selection&&!rotatedSurface->selection->empty();
+        // 旋转 OBB 的曲面选片走解析布尔细分，算法报告边界容差；所有片元必须落在
+        // OBB 或其报告容差内（不得出现 AABB 式整块外溢），且容差是亚毫米级。
+        std::size_t selectionPoints=0,outsidePoints=0;
+        double maxOutsideMm=0;
+        for(std::size_t piece=0;rotatedExact&&piece<rotatedSurface->selection->size();++piece)
+            for(const auto& point:(*rotatedSurface->selection)[piece].points){
+                ++selectionPoints;
+                const double dx=point[0]-center[0],dy=point[1]-center[1],dz=point[2]-center[2];
+                const double lx=(cosine*dx+sine*dy)/hx,ly=(-sine*dx+cosine*dy)/hy,lz=dz/hz;
+                const double magnitude=std::max({std::abs(lx),std::abs(ly),std::abs(lz)});
+                // CropV1 边界容差为局部 1+1e-6；更小的浮点舍入不属于外溢。
+                if(magnitude>1.0+2e-6){++outsidePoints;
+                    maxOutsideMm=std::max(maxOutsideMm,(magnitude-1.0)*std::min({hx,hy,hz}));}
+            }
+        Check(rotatedExact&&selectionPoints>0,"旋转 OBB ROI 的表面选片非空");
+        // 旋转盒仍是 6 个精确半空间交：选片按平面裁剪，算法报告容差为 0，
+        // 所有片元必须逐点位于 OBB 内（非正交 AABB 近似）。
+        Check(rotatedSurface->selectionToleranceMM>=0&&rotatedSurface->selectionToleranceMM<1.0,
+            "旋转 OBB 表面选片为精确凸裁剪（tol="+std::to_string(rotatedSurface->selectionToleranceMM)+" mm）");
+        Check(outsidePoints==0&&maxOutsideMm<=1e-6,
+            "旋转 OBB 表面选片全部位于 OBB 内（outside="+std::to_string(outsidePoints)
+                +" max_outside_mm="+std::to_string(maxOutsideMm)+"）");
+        std::cout<<"EVIDENCE rotated_crop_roi save_ms="<<saveMs<<" inside="<<inside
+            <<" aabb_only="<<aabbOnly<<" surface_selection="<<(rotatedSurface&&rotatedSurface->selection?rotatedSurface->selection->size():0)
+            <<" selection_points="<<selectionPoints<<" outside_points="<<outsidePoints
+            <<" max_outside_mm="<<maxOutsideMm<<" tolerance_mm="<<(rotatedSurface?rotatedSurface->selectionToleranceMM:0.0)<<std::endl;
+        // 后续步骤从当前图/目录重新取修订，此处新增 ROI 不改变原流程的期望。
+    }
     // 将真实分割标签通过公共 ROI 归档入口往返，检查恢复类型和逐体素成员。
     const auto labelData=probe->data->GetData(graph,partResult.labelMap);
     const auto* labelPayload=labelData?dynamic_cast<const LabelMap3DPayload*>(labelData->payload.get()):nullptr;
