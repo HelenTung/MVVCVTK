@@ -1,4 +1,5 @@
 #include "RoiSparseProjectionGeometry.h"
+#include "RoiAnalyticDisplay.h"
 #include "RoiSparseContour.h"
 #include "RoiSparseMaskStroke.h"
 #include <vtkCellArray.h>
@@ -631,6 +632,26 @@ vtkSmartPointer<vtkPolyData> BuildVoxelDisplaySurface(const VoxelSolid& solid,co
     return NormalizeDisplaySurface(surface,checkpoint);
 }
 } // namespace
+
+GeometrySnapshot BuildAnalyticDisplayGeometry(const RoiDefinition& definition,
+    const RoiSparse::Domain& domain,const RoiReadSnapshot& read,const DataSnapshot& source,
+    std::shared_ptr<const void> readers,const std::function<void()>& checkpoint)
+{
+    auto mesh=RoiAnalyticDisplay::Build(definition,domain,checkpoint);
+    auto result=std::make_shared<Geometry>();
+    result->read=read;result->source=source;result->readers=std::move(readers);
+    result->surface=mesh.surface;result->displaySurface=mesh.surface;result->displayEdges=mesh.edges;
+    const auto surfaceBytes=mesh.surface?Product(std::size_t(mesh.surface->GetActualMemorySize()),1024):0;
+    const auto edgeBytes=mesh.edges?Product(std::size_t(mesh.edges->GetActualMemorySize()),1024):0;
+    // 显示只读数组的临时峰值：两个数组在构建与发布期间共存。
+    result->cpuBytes=Sum(surfaceBytes,edgeBytes);
+    result->displayBytes=result->cpuBytes;
+    result->buffers=std::make_shared<BufferReservation>();
+    result->buffers->Resize(result->cpuBytes,0);
+    result->isEmpty=!mesh.surface || mesh.surface->GetNumberOfPolys()==0;
+    result->version=NextVersion();
+    return result;
+}
 
 GeometrySnapshot BuildDisplayGeometry(const Geometry& geometry,const std::function<void()>& checkpoint)
 {

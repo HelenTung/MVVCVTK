@@ -13,6 +13,7 @@
 #include "Render/Support/FeatureOverlayBase.h"
 #include "Render/Support/RenderFrameLifetime.h"
 #include "Render/Support/SliceContourPlane.h"
+#include "RoiAnalyticDisplay.h"
 #include "RoiSparseGeometry.h"
 #include "RoiSparseClipping.h"
 #include "RoiSparseContour.h"
@@ -2094,6 +2095,17 @@ public:
                 publishProjection(RoiSparseProjection::BuildDisplayGeometry(*geometry,checkpoint));
             }
             return edges.empty();
+        }
+        // 解析定义（裁切保存的区域：SourceDomain+旋转盒/球/圆柱/平面及其布尔组合）
+        // 使用同源解析边界直接生成显示浅壳与结构棱线；不再按显示块采样成密块体素面片。
+        // 仅图像源且无有效性掩膜：有掩膜的来源必须保持逐体素精确显示语义。
+        if (image && !image->GetValidityMask() && RoiAnalyticDisplay::GetIsAnalytic(definition)) {
+            const auto checkpoint=[&]{if(cancel->load())throw RoiError::Cancelled;onBlockComplete();};
+            auto geometry=RoiSparseProjection::BuildAnalyticDisplayGeometry(
+                definition,GetSparseDomain(source),read,source,std::move(readers),checkpoint);
+            const bool empty=geometry->isEmpty;
+            if(publishProjection)publishProjection(std::move(geometry));
+            return empty;
         }
         if (!image)throw RoiError::UnsupportedRoi;
         const auto& grid=image->GetGeometry();

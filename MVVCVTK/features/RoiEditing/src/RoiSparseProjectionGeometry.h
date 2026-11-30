@@ -127,4 +127,9 @@ GeometrySnapshot BuildContourGeometry(const RoiPrimitive&,const RoiSparse::Domai
 // 显示专用派生：体素实体在后台按自适应安全步长构建二值场并提取 0.5 等值面，
 // 含内腔独立闭合面；无体素实体时退回精确闭合面。输入 Geometry 不被修改。
 GeometrySnapshot BuildDisplayGeometry(const Geometry&,const std::function<void()>& checkpoint={});
+// 解析 ROI 的显示专用浅壳（带法向）与结构棱线；跳过体素扫描与块采样。
+// surface/displaySurface 指向同一低面数壳，displayEdges 为结构线 + 裁剪环 + 特征环。
+GeometrySnapshot BuildAnalyticDisplayGeometry(const RoiDefinition&,const RoiSparse::Domain&,
+    const RoiReadSnapshot&,const DataSnapshot&,std::shared_ptr<const void>,
+    const std::function<void()>& checkpoint={});
 } // namespace RoiSparseProjection

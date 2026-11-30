@@ -70,7 +70,8 @@ constexpr ThemePalette GetThemePalette()
 }
 
 // 半透明壳体的中心不透明度与 Fresnel 边缘增益；片元着色器使用同一组数值。
-inline constexpr double shellOpacity = 0.22;
+// 工业 CT 风格：中心约 12%，掠射边缘约 18%，绝不遮挡内部体渲染细节。
+inline constexpr double shellOpacity = 0.18;
 inline constexpr double shellCenterOpacity = 0.65;
 
 ThemeColours GetThemeColours();

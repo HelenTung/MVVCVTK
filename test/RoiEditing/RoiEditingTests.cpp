@@ -868,6 +868,113 @@ void TestTrueRoiShellInnerCavity()
     std::cout<<"true-3d-shell: regions="<<regionBounds.size()<<" inner_cavity=1 camera_changed="<<changed<<" presentation_colour/visibility/colourByObject passed\n";
 }
 
+// 解析裁切 ROI（SourceDomain + 旋转盒 OBB + Intersection）的 3D 显示：
+// 轻透玻璃壳 + 结构棱线，不再按显示块采样成密块体素面片；2D 切片保持锐利轮廓。
+void TestAnalyticCropRoiDisplay()
+{
+    auto data=std::make_shared<TestDataPort>();
+    vtkNew<vtkImageData> image;image->SetDimensions(41,33,37);image->SetSpacing(.5,.5,.5);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    std::fill_n(static_cast<unsigned char*>(image->GetScalarPointer()),41*33*37,1);
+    const auto source=data->SetPrimaryImage(image)->data->self;
+    auto views=std::make_shared<Views>();
+    auto main=std::make_shared<View>("main",HostRenderViewRole::Primary3D);
+    auto slice=std::make_shared<View>("slice",HostRenderViewRole::TopDownSlice);
+    // 游标使用源/模型坐标（fixture 的 modelToWorld 为单位阵）：(10,8,9)mm 是体积中心。
+    main->source=source;slice->source=source;slice->cursor={10,8,9};
+    auto* camera=main->renderer->GetActiveCamera();
+    camera->SetPosition(60,-40,45);camera->SetFocalPoint(10,8,9);camera->SetViewUp(0,0,1);
+    camera->SetClippingRange(.1,400);
+    views->views={{"main",main},{"slice",slice}};
+    RoiEditingHostFeature editor({{"main"},{{"main","slice"},{}}});
+    HostFeatureContext context;context.data=data;context.views=views;
+    Require(editor.AttachHost(context),"analytic crop display attach failed");
+    // 30° 旋转盒：源物理坐标中心 (10,8,9)，半尺寸 4/3/3.5mm，完全位于数据域内。
+    const double angle=30.0*3.14159265358979323846/180.0;
+    const double cosine=std::cos(angle),sine=std::sin(angle);
+    const double hx=4.0,hy=3.0,hz=3.5;
+    const double center[3]={10,8,9};
+    RoiPrimitive box;box.shape=RoiShape::Box;box.boundaryPolicy=RoiBoundaryPolicy::CropV1;
+    box.localToSource={cosine*hx,-sine*hy,0,center[0],
+        sine*hx,cosine*hy,0,center[1], 0,0,hz,center[2], 0,0,0,1};
+    RoiRequest request;request.metadata.name="analytic-crop-roi";
+    request.definition={source,{{RoiNodeKind::SourceDomain},{RoiNodeKind::Primitive,box},
+        {RoiNodeKind::Intersection,{},0,1}}};
+    const auto created=data->SetRoi(request);
+    Require(created.error==RoiError::None&&created.roi,"analytic crop ROI creation failed");
+    const auto started=std::chrono::steady_clock::now();
+    RoiEditingRequest show;show.action=RoiEditingAction::ShowRoi;show.roi=created.roi->revision;
+    Require(editor.SendRequest(show).error==RoiError::None,"analytic crop Show failed");
+    PumpEditor(editor,[&]{auto* edges=VisibleRoiDisplayEdgeActor(main);
+        return editor.GetState().displayStatus!=RoiDisplayStatus::Updating&&edges!=nullptr;});
+    const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed,"analytic crop display did not converge");
+    auto* shell=VisibleRoiShellActor(main);
+    Require(shell!=nullptr,"analytic crop ROI has no visible glass shell");
+    const double opacity=shell->GetProperty()->GetOpacity();
+    Require(opacity>=0.12&&opacity<=0.18,"analytic crop shell opacity left the 12%-18% specification");
+    auto* surface=VisibleRoiShellSurface(main);
+    Require(surface&&surface->GetNumberOfPolys()>0,"analytic crop shell surface absent");
+    Require(surface->GetNumberOfPolys()<=128,"analytic crop shell is a dense block surface, not the analytic shell");
+    auto* edges=VisibleRoiDisplayEdgeActor(main);
+    Require(edges!=nullptr,"analytic crop structural edges absent");
+    auto* edgeMesh=vtkPolyData::SafeDownCast(edges->GetMapper()->GetInputDataObject(0,0));
+    Require(edgeMesh&&edgeMesh->GetNumberOfLines()>=12,"analytic crop lost the rotated OBB structure lines");
+    Require(edgeMesh->GetNumberOfPolys()==0,"structural edge actor contains a polygon mesh");
+    // 壳点都落在旋转 OBB 边界上；AABB 角点不属于壳，等价于查询的精确 OBB 语义。
+    bool cornerOnShell=false;
+    for(vtkIdType index=0;index<surface->GetNumberOfPoints();++index){
+        double point[3];surface->GetPoint(index,point);
+        const double dx=point[0]-center[0],dy=point[1]-center[1],dz=point[2]-center[2];
+        const double lx=(cosine*dx+sine*dy)/hx,ly=(-sine*dx+cosine*dy)/hy,lz=dz/hz;
+        const double magnitude=std::max({std::abs(lx),std::abs(ly),std::abs(lz)});
+        Require(std::abs(magnitude-1.0)<1e-6,"analytic shell point is not on the rotated OBB boundary");
+        if(std::abs(lx)>0.999&&std::abs(ly)>0.999)cornerOnShell=true;
+    }
+    Require(cornerOnShell,"analytic shell lost a rotated OBB corner");
+    double bounds[6];surface->GetBounds(bounds);
+    const double aabbX=std::abs(cosine)*hx+std::abs(sine)*hy;
+    const double aabbY=std::abs(sine)*hx+std::abs(cosine)*hy;
+    Require(std::abs(bounds[0]-(center[0]-aabbX))<1e-6&&std::abs(bounds[1]-(center[0]+aabbX))<1e-6
+        &&std::abs(bounds[2]-(center[1]-aabbY))<1e-6&&std::abs(bounds[3]-(center[1]+aabbY))<1e-6
+        &&std::abs(bounds[4]-(center[2]-hz))<1e-6&&std::abs(bounds[5]-(center[2]+hz))<1e-6,
+        "rotated OBB shell bounds mismatch");
+    // 不再发布任何体素块缓存（多块复合 mapper 的 1 体素边线）。
+    for(const auto& view:{main,slice}){
+        auto* props=view->renderer->GetViewProps();props->InitTraversal();
+        while(auto* prop=props->GetNextProp()){
+            auto* actor=vtkActor::SafeDownCast(prop);
+            if(!actor||!actor->GetVisibility()||!actor->GetMapper())continue;
+            Require(vtkMultiBlockDataSet::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0))==nullptr,
+                "analytic crop display still published a voxel block cache");
+        }
+    }
+    // 2D 切片仍是真实解析轮廓线段，不是空或体素方框。
+    bool sliceLines=false;
+    {auto* props=slice->renderer->GetViewProps();props->InitTraversal();
+     while(auto* prop=props->GetNextProp()){
+         auto* actor=vtkActor::SafeDownCast(prop);
+         if(!actor||!actor->GetVisibility()||!actor->GetMapper()||IsRoiXrayActor(actor))continue;
+         auto* mesh=vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0));
+         if(mesh&&mesh->GetNumberOfLines()>0&&mesh->GetNumberOfPolys()==0)sliceLines=true;
+     }}
+    if(!sliceLines){
+        // 诊断：切片产品是否已到达（不改变判定）。
+        auto* props=slice->renderer->GetViewProps();props->InitTraversal();
+        while(auto* prop=props->GetNextProp()){auto* actor=vtkActor::SafeDownCast(prop);
+            if(!actor)continue;
+            auto* mesh=actor->GetMapper()?vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0,0)):nullptr;
+            std::cerr<<"analytic slice state actor="<<actor->GetClassName()<<" vis="<<actor->GetVisibility()
+                <<" lines="<<(mesh?mesh->GetNumberOfLines():-1)<<" polys="<<(mesh?mesh->GetNumberOfPolys():-1)<<'\n';}
+    }
+    Require(sliceLines,"analytic crop 2D slice lost its sharp outline");
+    std::cout<<"analytic-crop-display: triangles="<<surface->GetNumberOfPolys()
+        <<" structure_lines="<<edgeMesh->GetNumberOfLines()<<" opacity="<<opacity
+        <<" display_ms="<<elapsed<<" slice_lines=1 blocks=0 passed\n";
+    show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"analytic crop hide failed");
+    Require(DetachEditor(editor),"analytic crop detach failed");
+}
+
 class SectionStateProbe final:public vtkProp {
 public:
     static SectionStateProbe* New();vtkTypeMacro(SectionStateProbe,vtkProp);
@@ -1634,9 +1741,9 @@ void TestMultiRoiSimultaneousDisplay()
     std::cout<<"multi-roi-display: remote=2/2 shells=2->1->2 slices=2/2/2 passed\n";
 }
 
-// 覆盖 displaySampleBudget 的块面降采样快路（step>1）：160^3 体数据上的
-// SourceDomain∩Sphere 表达式 ROI（≈2.9M 显示样本）必须真实走到块面 LOD，
-// 3D 外壳非空且不退化，切片轮廓同步生效，精确成员判定保持不变。
+// Stage-15 起解析表达式 ROI（SourceDomain∩Sphere）不再按显示块采样成密块面：
+// 大型球必须显示为精确解析球壳（顶点全部落在半径上、包围盒为真实球包围盒），
+// 切片轮廓同步生效，精确成员判定保持不变。
 void TestLargeRoiDisplayLod()
 {
     auto data=std::make_shared<TestDataPort>();
@@ -1676,20 +1783,24 @@ void TestLargeRoiDisplayLod()
     Require(surface!=nullptr,"large ROI LOD produced no visible 3D shell surface");
     Require(lodState.displayError==RoiError::None && lodState.displayFailures.empty(),
         "large ROI LOD reported a display error");
-    vtkIdType cellCount=0;double maxEdge=0;auto* polys=surface->GetPolys();
+    vtkIdType cellCount=0;double maxRadiusError=0;auto* polys=surface->GetPolys();
     vtkIdType count=0;const vtkIdType* ids=nullptr;polys->InitTraversal();
     while(polys->GetNextCell(count,ids)){
         ++cellCount;
-        for(vtkIdType i=0;i<count;++i){double a[3],b[3];surface->GetPoint(ids[i],a);surface->GetPoint(ids[(i+1)%count],b);
-            const double dx=a[0]-b[0],dy=a[1]-b[1],dz=a[2]-b[2];maxEdge=std::max(maxEdge,std::sqrt(dx*dx+dy*dy+dz*dz));}
+        for(vtkIdType i=0;i<count;++i){double a[3];surface->GetPoint(ids[i],a);
+            const double radius=std::sqrt((a[0]-80)*(a[0]-80)+(a[1]-80)*(a[1]-80)+(a[2]-80)*(a[2]-80));
+            maxRadiusError=std::max(maxRadiusError,std::abs(radius-70.0));}
     }
-    Require(cellCount>0,"large ROI LOD surface has no polygons");
-    // 步长 > 1 的直接证据：块面沿步长轴的边长大于单个体素（1.0）。
-    Require(maxEdge>1.5 && maxEdge<4.0,"large ROI display was not sampled at block stride");
+    Require(cellCount>0,"large analytic sphere shell has no polygons");
+    // 解析球壳：全部顶点精确落在半径 70 的球面上，不是块采样台阶面。
+    Require(maxRadiusError<1e-6,"large ROI display is not the exact analytic sphere");
+    Require(cellCount<6000,"large analytic sphere shell is an unexpectedly dense mesh");
     double bounds[6];surface->GetBounds(bounds);
-    // 球心 80、半径 70 的索引包围盒为 [10,150]（含端点），体素面在 9.5..150.5。
-    const std::array<double,6> expected{9.5,150.5,9.5,150.5,9.5,150.5};
-    for(int a=0;a<6;++a)Require(std::abs(bounds[a]-expected[std::size_t(a)])<=2.5,"large ROI LOD bounds left its definition bounds");
+    // 球心 80、半径 70 的解析包围盒精确为 [10,150]。
+    const std::array<double,6> expected{10,150,10,150,10,150};
+    // 48×32 三角化球面的弦高使赤道向包围盒略小于解析半径（相切极点仍精确）：
+    // 允许 0.15mm 三角化误差，同时由上面的逐点半径证明它不是块采样。
+    for(int a=0;a<6;++a)Require(std::abs(bounds[a]-expected[std::size_t(a)])<=0.15,"large analytic sphere bounds left its definition bounds");
     int sliceLines=0;auto* actors=top->renderer->GetActors();actors->InitTraversal();
     while(auto* actor=actors->GetNextActor()){
         if(!actor->GetVisibility() || !actor->GetMapper() || !IsRoiBoundaryActor(actor))continue;
@@ -1701,7 +1812,7 @@ void TestLargeRoiDisplayLod()
     Require(read.error==RoiError::None && read.roi,"large-roi exact read failed");
     Require(read.roi->GetContains({80,80,80}) && !read.roi->GetContains({80,80,5}),
         "large ROI display LOD changed the exact membership query");
-    std::cout<<"large-roi-display-lod: polys="<<cellCount<<" maxEdge="<<maxEdge<<" bounds=["<<bounds[0]<<","<<bounds[1]<<"] elapsedMs="<<elapsedMs<<" passed\n";
+    std::cout<<"large-analytic-sphere: polys="<<cellCount<<" radius_error="<<maxRadiusError<<" bounds=["<<bounds[0]<<","<<bounds[1]<<"] elapsedMs="<<elapsedMs<<" passed\n";
     Require(DetachEditor(editor),"large-roi detach failed");
 }
 
@@ -2234,8 +2345,11 @@ void TestOutputIdentityAndDisplay(){
     tiny.definition={source,{{RoiNodeKind::Primitive,small},{RoiNodeKind::Primitive,small},{RoiNodeKind::Union,{},0,1}}};
     Require(editor.SendRequest({RoiEditingAction::Begin,tiny}).error==RoiError::None,"subvoxel analytic draft failed");const auto tinyDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<tinyDeadline){TickEditor(editor);std::this_thread::yield();}
-    Require(editor.GetState().displayStatus==RoiDisplayStatus::Failed && editor.GetState().preview->GetContains(small.origin),"unsampled analytic geometry was reported as a true empty region");
-    Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::None,"unsampled analytic display prevented valid saving");
+    // Stage-15 起亚体素解析区域用解析浅壳显示，不再因无法体素采样而报失败；
+    // 但非空成员不得被显示状态改报为 Empty。
+    Require(editor.GetState().displayStatus==RoiDisplayStatus::Displayed && editor.GetState().preview->GetContains(small.origin)
+        && VisibleRoiShellActor(main)!=nullptr,"subvoxel analytic geometry was not displayed as an analytic shell");
+    Require(editor.SendRequest({RoiEditingAction::Commit}).error==RoiError::None,"subvoxel analytic display prevented valid saving");
     RoiRequest empty;empty.metadata.name="empty";empty.definition={source,{{RoiNodeKind::Empty}}};Require(editor.SendRequest({RoiEditingAction::Begin,empty}).error==RoiError::None,"empty draft failed");
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(editor.GetState().displayStatus==RoiDisplayStatus::Updating && std::chrono::steady_clock::now()<deadline){TickEditor(editor);std::this_thread::yield();}
     Require(editor.GetState().displayStatus==RoiDisplayStatus::Empty && editor.GetState().displayError==RoiError::None,"real empty region was confused with a display failure");Require(editor.SendRequest({RoiEditingAction::Cancel}).error==RoiError::None,"empty draft cancel failed");
@@ -4803,7 +4917,7 @@ static int Run(int argc,char** argv)
     }
 #endif
     try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();TestVolumeEffectAllowsIsoDataStage();TestVolumeEffectPolyDataTarget();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
-        if(argc==2&&std::string(argv[1])=="roi-shell"){TestTrueRoiShellInnerCavity();return 0;}
+        if(argc==2&&std::string(argv[1])=="roi-shell"){TestTrueRoiShellInnerCavity();TestAnalyticCropRoiDisplay();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-shell-contour"){TestShellContourOccludedBrush();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render-demand"){TestSparseProjectionRenderDemand();return 0;}
@@ -4836,7 +4950,7 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="roi-prepared-candidate"){TestPreparedRoiCandidateContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
-        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestTrueRoiShellInnerCavity();TestShellContourOccludedBrush();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestMultiRoiSimultaneousDisplay();TestLargeRoiDisplayLod();TestEmptyComplexRoiDisplayStatus();TestSliceOnlyProductRequires3DUpgrade();TestFormalDisplaySurvivesDraftPreemption();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
+        TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestTrueRoiShellInnerCavity();TestAnalyticCropRoiDisplay();TestShellContourOccludedBrush();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestMultiRoiSimultaneousDisplay();TestLargeRoiDisplayLod();TestEmptyComplexRoiDisplayStatus();TestSliceOnlyProductRequires3DUpgrade();TestFormalDisplaySurvivesDraftPreemption();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
