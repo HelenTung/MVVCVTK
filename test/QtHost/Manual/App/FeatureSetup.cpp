@@ -5,6 +5,9 @@
 #include "Support/ResultRetention.h"
 #include "Support/JsonInput.h"
 #include "Support/BusinessReport.h"
+#include "Support/CropRoiBridge.h"
+#include <map>
+#include <string>
 #if defined(MANUAL_ROI)
 #include "Host/RoiEditingHostFeature.h"
 #endif
@@ -168,6 +171,73 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
     };
 #if defined(MANUAL_CROP)
     auto crop = std::make_shared<CropHostFeature>(); attach(crop); modules.push_back(CreateCropTest(context, crop, parent));
+    // 裁切直通区域：分析页 ROI 选择器直接列出活动裁切文档；选中时才按同一解析配方
+    // 同步 SaveRoi（零体素重算）生成正式 ROI，不要求用户先手点“保存为区域”。
+    if (const auto host = session.lock()) {
+        const std::weak_ptr<CropHostFeature> weakCrop = crop;
+        const std::weak_ptr<VtkAppHostSession> weakSession = session;
+        struct CropRoiCache final { std::map<QString, DataRevisionRef> saved; };
+        const auto cache = std::make_shared<CropRoiCache>();
+        CropRoiBridge::Install(*host,
+            [weakCrop](const DataRevisionRef& source) {
+                std::vector<CropRoiChoice> choices;
+                const auto feature = weakCrop.lock();
+                if (!feature || !GetDataRevisionRefValid(source)) return choices;
+                for (const auto documentId : feature->GetDocuments()) {
+                    const auto state = feature->GetState(documentId);
+                    // 源修订与节点数只存在于裁切历史快照；状态里的 sourceRevision
+                    // 仅在发布裁切结果后才写入，不能作为选择器过滤条件。
+                    const auto history = feature->GetHistory(documentId);
+                    // appliedHead==rootNodeId 表示尚无裁切操作，不进入选择器。
+                    if (state.documentStatus != CropDocumentStatus::Ready
+                        || !history.rootNodeId || history.appliedHead == history.rootNodeId
+                        || history.sourceRevision != source) continue;
+                    choices.push_back({QStringLiteral("crop:%1:%2")
+                        .arg(QString::number(documentId), QString::number(history.stateRevision)),
+                        QStringLiteral("裁切区域 %1（%2 步）")
+                            .arg(QString::number(documentId), QString::number(history.totalNodeCount > 0 ? history.totalNodeCount - 1 : 0))});
+                }
+                return choices;
+            },
+            [weakCrop, weakSession, cache](const QString& id, const DataRevisionRef& source)
+                -> std::optional<DataRevisionRef> {
+                const auto feature = weakCrop.lock();
+                const auto host = weakSession.lock();
+                if (!feature || !host) return {};
+                const auto parts = id.split(QLatin1Char(':'));
+                if (parts.size() != 3 || parts[0] != QStringLiteral("crop")) return {};
+                bool ok = false;
+                const auto documentId = parts[1].toULongLong(&ok);
+                if (!ok) return {};
+                const auto revision = parts[2].toULongLong(&ok);
+                if (!ok) return {};
+                // 文档必须仍是同一状态：关闭、回退或源变更后旧令牌不得继续映射几何。
+                const auto state = feature->GetState(documentId);
+                const auto history = feature->GetHistory(documentId);
+                if (state.documentStatus != CropDocumentStatus::Ready
+                    || !history.rootNodeId || history.appliedHead == history.rootNodeId
+                    || history.stateRevision != revision || history.sourceRevision != source)
+                    return {};
+                const auto found = cache->saved.find(id);
+                if (found != cache->saved.end() && host->GetRoiDescriptor(found->second)) return found->second;
+                CropDocumentRequest request;
+                request.action = CropDocumentAction::SaveRoi;
+                request.documentId = documentId;
+                request.requestId = CropHostFeature::CreateRequestId();
+                request.target = CropHostTarget{std::string(primaryVolumeBinding), {"primary-3d"}, GetAllViews()};
+                request.roiMetadata = RoiMetadata{QStringLiteral("裁切区域 %1").arg(QString::number(documentId)).toStdString()};
+                const auto catalog = host->GetRoiDescriptors(true);
+                request.expectedCatalogRevision = catalog.empty() ? 0 : catalog.front().catalogRevision;
+                std::optional<DataRevisionRef> saved;
+                const auto admission = feature->SendRequest(request, [&saved](CropDocumentOutcome outcome) {
+                    if (outcome.status == CropEditStatus::Succeeded && GetDataRevisionRefValid(outcome.roiRevision))
+                        saved = outcome.roiRevision;
+                });
+                if (!admission.isAccepted || !saved) return {};
+                cache->saved[id] = *saved;
+                return saved;
+            });
+    }
 #else
     unavailable("Crop");
 #endif

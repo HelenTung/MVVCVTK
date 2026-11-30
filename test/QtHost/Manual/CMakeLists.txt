@@ -14,6 +14,7 @@ add_library(qt_feature_test_support STATIC
     Support/QtOwnerTaskQueue.h
     Support/ColorLegendEditor.cpp Support/ColorLegendEditor.h
     Support/BusinessStatistics.cpp Support/StatisticsRead.cpp Support/RoiSelection.cpp
+    Support/CropRoiBridge.cpp Support/CropRoiBridge.h
     Support/ReportDocument.cpp Support/ReportDocument.h Support/ReportComparison.cpp Support/ReportComparison.h
     Support/ReportStorage.cpp Support/ReportStorage.h
     Support/BusinessReport.cpp Support/BusinessReport.h

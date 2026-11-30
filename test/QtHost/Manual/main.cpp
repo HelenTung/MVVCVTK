@@ -1,4 +1,4 @@
-// 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
+﻿// 测试用途：启动交互式功能手动测试窗口；自动回归由独立自动化项目执行。
 #include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
 #include "App/UiStallSampler.h"
@@ -1004,6 +1004,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"roi-source-matrix", "真实数据 ROI 来源查询（手动/裁切后）与树文本取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"crop-check-matrix", "裁切勾选进入/取消/切换/重复/切页与圆柱两方向证据（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-multi-show-probe", "Stage-14 路 D：真实数据两个大裁切 ROI 同时勾选/单隐截图与 3D 耗时（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"crop-roi-direct-probe", "Stage-15 线 1：分析页 ROI 选择器直接选取活动裁切文档（零烘焙物化）验证（测试钩子，参数为证据目录）", "dir"});
     // C2 门禁：两个独立渲染窗口交替绑定，测切回首帧与体纹理重传；仅测试。
     parser.addOption({"window-rebind-probe", "两个独立渲染窗口交替绑定的首帧/体纹理重传探针（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"window-rebind-probe-rounds", "窗口交替绑定轮数", "count", "5"});
@@ -1173,6 +1174,7 @@ static int RunWorkbench(int argc, char* argv[])
         const auto roiSourceMatrix = parser.value("roi-source-matrix");
         const auto cropCheckMatrix = parser.value("crop-check-matrix");
         const auto roiMultiShow = parser.value("roi-multi-show-probe");
+        const auto cropRoiDirect = parser.value("crop-roi-direct-probe");
         const auto roiColorStates = parser.value("roi-color-states");
         const auto roiInputSummaryShot = parser.value("roi-input-summary-shot");
         const auto roiEditOp = parser.value("roi-editop");
@@ -1329,7 +1331,7 @@ static int RunWorkbench(int argc, char* argv[])
             if (!benchBusyNegative.isEmpty()) *busyRecordBoundary = GetRecordBoundary(window);
             window.OpenRaw(openRaw, rawDims, rawSpacing, rawOrigin, rawDirection, rawType);
         }
-QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, surfaceParentProbe, algorithmBusyProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiInputSummaryShot, roiMultiShow, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, gapBottleProbe, gapRoiMode, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
+QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumDelay, clock, poll, page, openRaw, state, navigated, opened, loadRecordBase, stateApplied, interacted, realInteracted, chainDone, clickChain, clickChain2, chainCombo, chainId, surfaceDeleteProbe, surfaceDeleteProbeNegative, surfaceHistoryProbe, surfaceParentProbe, algorithmBusyProbe, roiShapes, roiSourceMatrix, cropCheckMatrix, roiInputSummaryShot, roiMultiShow, cropRoiDirect, roiControl3D, roiControl3DCancelOnly, roiColorStates, roiEditOp, gapBottleProbe, gapRoiMode, stateAt, focusName, interact, realInteract, forceRender, rawDims, rawSpacing, rawOrigin, rawDirection, rawType, chainExitCode, busyRecordBoundary, datasetSessionMatrix, treeSources, datasetBRaw, datasetBDims, datasetBSpacing, datasetBType, renderBench, renderBenchMoves, previewRepeats, surfaceBench, benchBusyNegative, surfaceExport, surfaceExportHash, surfaceOrderHash, surfaceBenchModes, surfaceBenchRepeats, surfaceInteractBench, surfaceLifecycleBench, cameraBench, cameraBenchMoves, longBench, longBenchSeconds, longWheelSeconds, sliceWheelBench, layoutProbe, roiLayout, roiTiersShots, roiParamsShots, roiShapeResolution, syncProbe, loadDialogShots, coldPreview, coldPreviewShape, partBatches, volumeShot, viewShot, transferProbe, transferProbeAlt, transferProbeAltDims, transferProbeAltSpacing, occlusionEvidence, upgradeTeardownTiming, upgradeTeardownMode, businessChain, businessReadyFile, businessRunNonce, businessTimeoutMs, businessConsistencyDir, processStartFileTimeUtc, businessState] {
                 const auto elapsed = clock->elapsed();
                 if (!businessChain.isEmpty()) {
                     const auto uiTid = qint64(GetCurrentThreadId());
@@ -1498,7 +1500,7 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 }
                 // 点击链模式独占事件循环：只负责载入数据并跑链，不走常规截图/状态流程，
                 // 避免链内嵌套 processEvents 时常规截图路径抢走窗口或提前退出。
-                if (algorithmBusyProbe || !clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !surfaceHistoryProbe.isEmpty() || !surfaceParentProbe.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiInputSummaryShot.isEmpty() || !roiMultiShow.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !gapBottleProbe.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty() || !benchBusyNegative.isEmpty() || !upgradeTeardownTiming.isEmpty()) {
+                if (algorithmBusyProbe || !clickChain.isEmpty() || !clickChain2.isEmpty() || !chainCombo.isEmpty() || !surfaceDeleteProbe.isEmpty() || !surfaceDeleteProbeNegative.isEmpty() || !surfaceHistoryProbe.isEmpty() || !surfaceParentProbe.isEmpty() || !roiShapes.isEmpty() || !roiSourceMatrix.isEmpty() || !cropCheckMatrix.isEmpty() || !roiInputSummaryShot.isEmpty() || !roiMultiShow.isEmpty() || !cropRoiDirect.isEmpty() || !roiControl3D.isEmpty() || !roiColorStates.isEmpty() || !roiEditOp.isEmpty() || !gapBottleProbe.isEmpty() || !roiLayout.isEmpty() || !roiTiersShots.isEmpty() || !roiParamsShots.isEmpty() || !roiShapeResolution.isEmpty() || !syncProbe.isEmpty() || !occlusionEvidence.isEmpty() || !partBatches.isEmpty() || !renderBench.isEmpty() || !surfaceBench.isEmpty() || !surfaceExport.isEmpty() || !surfaceExportHash.isEmpty() || !surfaceOrderHash.isEmpty() || !surfaceInteractBench.isEmpty() || !surfaceLifecycleBench.isEmpty() || !cameraBench.isEmpty() || !longBench.isEmpty() || !sliceWheelBench.isEmpty() || !layoutProbe.isEmpty() || !loadDialogShots.isEmpty() || !coldPreview.isEmpty() || !volumeShot.isEmpty() || !viewShot.isEmpty() || !transferProbe.isEmpty() || !datasetSessionMatrix.isEmpty() || !treeSources.isEmpty() || !benchBusyNegative.isEmpty() || !upgradeTeardownTiming.isEmpty()) {
                     // 本次加载/激活必须真实到终态且 descriptor 匹配、工作流空闲，
                     // 再进入任何数据依赖取证链；不能用 HasActiveData 提前开链。
                     QString evidenceReason;
@@ -1566,6 +1568,12 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                         }
                         else if (!roiMultiShow.isEmpty()) {
                             window.RunMultiRoiShowProbe(roiMultiShow);
+                            *chainExitCode = window.GetAutomationExitCode();
+                            window.close();
+                            return;
+                        }
+                        else if (!cropRoiDirect.isEmpty()) {
+                            window.RunCropRoiDirectProbe(cropRoiDirect);
                             *chainExitCode = window.GetAutomationExitCode();
                             window.close();
                             return;

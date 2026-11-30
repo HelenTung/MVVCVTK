@@ -37,6 +37,7 @@
 #include "Support/UiText.h"
 #include "Support/ResultReport.h"
 #include "Support/RoiSelection.h"
+#include "Support/CropRoiBridge.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/ObjectBrowser.h"
 #if defined(MANUAL_PART)
@@ -19717,9 +19718,22 @@ void TestWindow::RunMultiRoiShowProbe(const QString& outputDir)
             append["center"] = QJsonArray{center[0], center[1], center[2]};
             append["radius"] = 0.40 * std::max({span[0], span[1], span[2]});
         } else {
+            // 盒形裁切绕输入模型 Z 轴旋转 30°：复现用户“旋转后的盒形模式 1”场景，
+            // 旋转盒 OBB 与正交 AABB 在此可被截图直接区分。
+            const double rotation = 30.0 * 3.14159265358979323846 / 180.0;
+            const double cosine = std::cos(rotation), sine = std::sin(rotation);
+            const double diagonal[3] = {0.45 * span[0], 0.45 * span[1], 0.45 * span[2]};
+            std::array<double, 9> local{};
+            local[0] = cosine * diagonal[0]; local[1] = -sine * diagonal[1]; local[2] = 0;
+            local[3] = sine * diagonal[0]; local[4] = cosine * diagonal[1]; local[5] = 0;
+            local[6] = 0; local[7] = 0; local[8] = diagonal[2];
             std::array<double, 16> matrix{};
             for (int r = 0; r < 3; ++r) {
-                for (int a = 0; a < 3; ++a) matrix[r * 4 + a] = input->direction[r * 3 + a] * 0.45 * span[a];
+                for (int a = 0; a < 3; ++a) {
+                    double value = 0;
+                    for (int b = 0; b < 3; ++b) value += input->direction[r * 3 + b] * local[b * 3 + a];
+                    matrix[r * 4 + a] = value;
+                }
                 matrix[r * 4 + 3] = center[r];
             }
             matrix[15] = 1;
@@ -19815,6 +19829,177 @@ void TestWindow::RunMultiRoiShowProbe(const QString& outputDir)
     check(grab().save(hidePath), "hide-one-screenshot");
     note(QString("MULTIROI SHOT path=%1").arg(hidePath));
     note(QString("MULTIROI EXIT failures=%1 sphere=%2 box=%3").arg(failures).arg(sphereRef, boxRef));
+    m_automationExitCode = failures ? 1 : 0;
+}
+
+void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    int failures = 0;
+    const auto note = [](const QString& text) { std::cout << text.toStdString() << '\n'; std::cout.flush(); };
+    const auto check = [&](bool ok, const QString& label) {
+        if (!ok) ++failures;
+        note(QString("CROPROIDIRECT CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
+    };
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitUntil = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(100);
+        }
+        return predicate();
+    };
+    auto* crop = GetModule("Crop");
+    auto session = GetSession();
+    const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+    if (!crop || !session || !input) {
+        note("CROPROIDIRECT missing crop module/session/data");
+        m_automationExitCode = 2;
+        return;
+    }
+    const auto source = input->dataRevision;
+    const auto runAction = [&](ModulePanel* module, const QString& action, const QJsonObject& params,
+        QJsonObject* receipt = nullptr) {
+        auto terminal = std::make_shared<QString>();
+        module->SendAction(action, params, [terminal, receipt](const QString& status, const QJsonObject& result) {
+            *terminal = status;
+            if (receipt) *receipt = result;
+        });
+        waitUntil([&] { return !terminal->isEmpty(); }, 120000);
+        return *terminal;
+    };
+    // 打开裁切文档并追加 30° 旋转盒；全程不调用 SaveRoi：选择器选中时才允许生成正式 ROI。
+    const auto started = runAction(crop, "Start", {{"shape", "Box"}, {"removalMode", "KeepInside"}});
+    check(started == "Succeeded" || started == "ParametersCopied", "crop-start");
+    check(waitUntil([&] {
+        crop->Observe(false);
+        return crop->GetObservedState()["documentId"].toString() != "0";
+    }, 30000), "crop-document-active");
+    std::array<double, 3> center{};
+    std::array<double, 3> span{};
+    for (int axis = 0; axis < 3; ++axis) {
+        const double mid = (double(input->extent[axis * 2]) + double(input->extent[axis * 2 + 1])) * 0.5;
+        for (int row = 0; row < 3; ++row) center[row] += input->direction[row * 3 + axis] * input->spacing[axis] * mid;
+        center[axis] += input->origin[axis];
+        span[axis] = input->spacing[axis] * double(input->extent[axis * 2 + 1] - input->extent[axis * 2] + 1);
+    }
+    const double rotation = 30.0 * 3.14159265358979323846 / 180.0;
+    const double cosine = std::cos(rotation), sine = std::sin(rotation);
+    const double diagonal[3] = {0.45 * span[0], 0.45 * span[1], 0.45 * span[2]};
+    std::array<double, 9> local{};
+    local[0] = cosine * diagonal[0]; local[1] = -sine * diagonal[1];
+    local[3] = sine * diagonal[0]; local[4] = cosine * diagonal[1]; local[8] = diagonal[2];
+    std::array<double, 16> matrix{};
+    for (int row = 0; row < 3; ++row) {
+        for (int axis = 0; axis < 3; ++axis) {
+            double value = 0;
+            for (int inner = 0; inner < 3; ++inner) value += input->direction[row * 3 + inner] * local[inner * 3 + axis];
+            matrix[row * 4 + axis] = value;
+        }
+        matrix[row * 4 + 3] = center[row];
+    }
+    matrix[15] = 1;
+    QJsonArray matrixValues;
+    for (double value : matrix) matrixValues.append(value);
+    QJsonObject append = crop->GetActionParameters("AppendExact");
+    append["parentNodeId"] = "Input";
+    append["shape"] = "Box";
+    append["removalMode"] = "KeepInside";
+    append["matrix"] = matrixValues;
+    QJsonObject appendReceipt;
+    check(runAction(crop, "AppendExact", append, &appendReceipt) == "Succeeded", "crop-append-rotated-box");
+    check(waitUntil([&] {
+        crop->Observe(false);
+        const auto state = crop->GetObservedState();
+        return !state["appliedOperation"].toObject().isEmpty()
+            && state["appliedHead"].toString() == state["renderedHead"].toString()
+            && !state["isBusy"].toBool();
+    }, 180000), "crop-append-settled");
+    // 选择器候选必须直接包含活动裁切文档，且生成候选本身不产生任何正式 ROI。
+    const auto catalogBefore = session->GetRoiDescriptors(true).size();
+    const auto choices = GetRoiChoices(*session, source);
+    QString token;
+    for (const auto& choice : choices)
+        if (CropRoiBridge::GetIsCropToken(choice.first)) token = choice.first;
+    check(!token.isEmpty(), "crop-choice-present");
+    check(session->GetRoiDescriptors(true).size() == catalogBefore, "crop-choice-does-not-bake");
+    // 选中即物化：同步解析定义、零体素；同一令牌再次选择复用同一修订。
+    const auto selectStart = std::chrono::steady_clock::now();
+    std::optional<DataRevisionRef> selected;
+    try { selected = GetSelectedRoi(*session, QJsonValue(token), source); }
+    catch (const std::exception& error) {
+        note(QString("CROPROIDIRECT select error=%1").arg(QString::fromUtf8(error.what())));
+    }
+    const auto selectMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - selectStart).count();
+    check(bool(selected), "crop-token-materialized");
+    check(session->GetRoiDescriptors(true).size() == catalogBefore + 1, "materialize-adds-one-roi");
+    check(selectMs < 10.0, "materialize-under-10ms");
+    note(QString("CROPROIDIRECT TIMING first_ms=%1").arg(selectMs));
+    if (selected) {
+        const auto descriptor = session->GetRoiDescriptor(*selected);
+        const bool analytic = descriptor && descriptor->definition.nodes.size() == 3
+            && descriptor->definition.nodes[0].kind == RoiNodeKind::SourceDomain
+            && descriptor->definition.nodes[1].kind == RoiNodeKind::Primitive
+            && descriptor->definition.nodes[1].primitive.shape == RoiShape::Box
+            && descriptor->definition.nodes[1].primitive.boundaryPolicy == RoiBoundaryPolicy::CropV1
+            && !descriptor->definition.nodes[1].primitive.voxels
+            && !descriptor->definition.nodes[1].primitive.mask;
+        check(analytic, "materialized-crop-roi-is-analytic");
+        if (descriptor) {
+            double delta = 0;
+            for (std::size_t index = 0; index < 16; ++index)
+                delta = std::max(delta, std::abs(descriptor->definition.nodes[1].primitive.localToSource[index] - matrix[index]));
+            check(delta < 1e-12, "materialized-obb-matrix-exact");
+        }
+        std::optional<DataRevisionRef> again;
+        const auto repeatStart = std::chrono::steady_clock::now();
+        try { again = GetSelectedRoi(*session, QJsonValue(token), source); } catch (...) {}
+        const auto repeatMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - repeatStart).count();
+        check(again && *again == *selected && session->GetRoiDescriptors(true).size() == catalogBefore + 1,
+            "repeat-selection-reuses-roi");
+        note(QString("CROPROIDIRECT TIMING repeat_ms=%1").arg(repeatMs));
+    }
+    // 直接以同一裁切令牌作为表面测定的分析 ROI（本地表面）：选择器无需任何预烘焙
+    // 即可支撑业务链；截图记录表面结果与 ROI 选区。
+    if (auto* surface = GetModule("Surface")) {
+        if (selected) {
+            ShowPage("surface");
+            pump(800);
+            QJsonObject params = surface->GetActionParameters("GlobalAutomatic");
+            params["method"] = "GlobalAutomatic";
+            params["roiUsage"] = "LocalSurface";
+            params["componentSelection"] = "All";
+            params["analysisRoi"] = token;
+            params["initialIsoValue"] = QJsonValue::Null;
+            params["materialRange"] = QJsonValue::Null;
+            params["minimumObjectVoxels"] = "0";
+            auto terminal = std::make_shared<QString>();
+            QJsonObject receipt;
+            surface->SendAction("GlobalAutomatic", params,
+                [terminal, &receipt](const QString& status, const QJsonObject& result) {
+                    *terminal = status;
+                    receipt = result;
+                });
+            waitUntil([&] { return !terminal->isEmpty(); }, 600000);
+            check(*terminal == "Succeeded", "surface-consumes-crop-token");
+            pump(2500);
+            const auto path = root.filePath(QStringLiteral("surface-crop-roi-direct.png"));
+            note(QString("CROPROIDIRECT SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
+            note(QString("CROPROIDIRECT SURFACE status=%1 receipt=%2").arg(*terminal,
+                QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact))));
+        }
+    } else {
+        check(false, "surface-module-present");
+    }
+    note(QString("CROPROIDIRECT EXIT failures=%1 token=%2").arg(failures).arg(token));
     m_automationExitCode = failures ? 1 : 0;
 }
 

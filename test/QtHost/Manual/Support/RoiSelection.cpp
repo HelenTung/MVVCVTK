@@ -1,4 +1,5 @@
 #include "RoiSelection.h"
+#include "CropRoiBridge.h"
 #include "JsonInput.h"
 namespace Manual {
 ParameterChoices GetRoiChoices(VtkAppHostSession& session, DataRevisionRef source, bool includeArchived)
@@ -13,6 +14,10 @@ ParameterChoices GetRoiChoices(VtkAppHostSession& session, DataRevisionRef sourc
         choices.append({ref, (group.isEmpty() ? QString() : group + " / ")
             + (name.isEmpty() ? "未命名区域" : name) + (roi.metadata.isArchived ? "（已归档）" : "")});
     }
+    // 裁切直通：活动裁切文档直接作为可选区域出现；选中时才按解析配方同步生成正式 ROI，
+    // 不需要用户先手点“保存为区域”。正式 ROI 选项仍在前，语义不变。
+    for (const auto& crop : CropRoiBridge::List(session, source))
+        choices.append({crop.id, crop.label});
     return choices;
 }
 std::optional<DataRevisionRef> GetSelectedRoi(VtkAppHostSession& session,
@@ -20,6 +25,12 @@ std::optional<DataRevisionRef> GetSelectedRoi(VtkAppHostSession& session,
 {
     if (value.isUndefined() || value.isNull() || (value.isString() && value.toString().isEmpty()))
         return {};
+    // 裁切令牌不是数据修订：先按零烘焙入口物化成正式 ROI，再进入既有校验链。
+    if (value.isString() && CropRoiBridge::GetIsCropToken(value.toString())) {
+        const auto made = CropRoiBridge::Materialize(session, value.toString(), source);
+        if (!made) throw std::invalid_argument("所选裁切区域当前不可用，或与本次业务的源数据修订不一致");
+        return made;
+    }
     const auto ref = GetRef(value);
     const auto roi = session.GetRoiDescriptor(ref);
     if (!roi) throw std::invalid_argument("所选区域修订不可用，请重新选择区域");

@@ -141,6 +141,8 @@ public:
     // Stage-14 路 D：真实大体积数据上建立两个大尺寸裁切 ROI，走对象树复选框
     // 同时显示 → 截图 → 单独隐藏其一 → 截图，并记录 3D 完成耗时。
     void RunMultiRoiShowProbe(const QString& outputDir);
+    // Stage-15 线 1：分析页 ROI 选择器直接选取活动裁切文档（选中时才零烘焙生成解析 ROI）。
+    void RunCropRoiDirectProbe(const QString& outputDir);
     bool RunAlignmentUiProbe(const QString& outputDir, const QString& referencePath);
     // 真实数据表面结果删除：测定→删除→等待 Released，输出目录/内存/修订状态与截图。
     void RunSurfaceDeleteProbe(const QString& outputDir);

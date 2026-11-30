@@ -54,6 +54,55 @@ void QueryAndChunks(){
     Require(read.roi->GetTriangleChunks(triangle,1,[](const auto&){return false;}).error==RoiError::Cancelled,"consumer cancellation became successful truncated selection");
     auto context=read.roi->GetQuery();Require(context.query && context.query->GetContains({3,4,5}),"owned query lost its read view");
 }
+// 旋转 OBB：在源物理坐标中按 localToSource 逆矩阵精确判定，
+// 不得退化成正交 AABB 或空集。30°/45° 两档均与独立解析式逐点一致。
+void RotatedObbExact(){
+    Fixture fixture;
+    for(const double degrees:{30.0,45.0}){
+        const double angle=degrees*3.14159265358979323846/180.0;
+        const double cosine=std::cos(angle),sine=std::sin(angle);
+        const double hx=3.0,hy=2.0,hz=2.5;
+        RoiPrimitive box;box.shape=RoiShape::Box;
+        box.localToSource={cosine*hx,-sine*hy,0,4, sine*hx,cosine*hy,0,4, 0,0,hz,4, 0,0,0,1};
+        const auto read=RoiEvaluator::GetPreview(fixture.store.GetDataGraph(),
+            {fixture.source,{{RoiNodeKind::Primitive,box}}});
+        Require(read.error==RoiError::None && read.roi,"rotated OBB preparation failed");
+        auto query=read.roi->GetQuery();
+        Require(query.error==RoiError::None && query.query,"rotated OBB query failed");
+        std::size_t mismatches=0,inside=0,aabbOnly=0;
+        for(double z=0;z<=8;z+=0.25)for(double y=0;y<=8;y+=0.25)for(double x=0;x<=8;x+=0.25){
+            const double dx=x-4,dy=y-4,dz=z-4;
+            const double lx=(cosine*dx+sine*dy)/hx;
+            const double ly=(-sine*dx+cosine*dy)/hy;
+            const double lz=dz/hz;
+            const double magnitude=std::max({std::abs(lx),std::abs(ly),std::abs(lz)});
+            // 边界带由 Closed 容差决定，不属于解析 OBB 式可判区间。
+            if(std::abs(magnitude-1.0)<1e-6)continue;
+            const bool expected=magnitude<=1.0;
+            const bool actual=query.query->GetContains({x,y,z});
+            if(actual!=expected)++mismatches;
+            if(actual)++inside;
+            const double aabbX=std::abs(cosine)*hx+std::abs(sine)*hy;
+            const double aabbY=std::abs(sine)*hx+std::abs(cosine)*hy;
+            if(std::abs(dx)<=aabbX+1e-9 && std::abs(dy)<=aabbY+1e-9 && std::abs(dz)<=hz+1e-9 && !expected)++aabbOnly;
+        }
+        Require(mismatches==0 && inside>50 && aabbOnly>50,
+            "rotated OBB membership degenerated to AABB/empty set or disagreed with the analytic test");
+        RoiMaskRequest request;request.region={{0,0,0},{9,9,9}};
+        const auto mask=read.roi->GetMaskChunk(request);
+        Require(mask.error==RoiError::None && mask.isComplete && mask.values.size()==729,
+            "rotated OBB mask chunk failed");
+        std::size_t maskCount=0;
+        for(std::size_t index=0;index<mask.values.size();++index){
+            const int x=int(index%9),y=int(index/9%9),z=int(index/81);
+            const auto queryOne=query.query->GetContains({double(x),double(y),double(z)});
+            Require((mask.values[index]!=0)==queryOne,"rotated OBB mask disagrees with the query");
+            maskCount+=mask.values[index]!=0;
+        }
+        Require(maskCount>0,"rotated OBB mask is empty");
+        std::cout<<"[OBB] degrees="<<degrees<<" inside="<<inside<<" aabb_only="<<aabbOnly<<" mask="<<maskCount<<'\n';
+    }
+}
 void LargeChunk(){
     DataGraphStore store;const DataRevisionRef source{store.CreateDataEntityId(),1};const auto count=roiChunkBytes+1;
     GridGeometry3D grid;grid.extent={0,static_cast<int>(count-1),0,0,0,0};grid.dimensions={static_cast<int>(count),1,1};
@@ -135,4 +184,4 @@ void SharedArchive(){
             && !read.roi->GetContains(i?std::array<double,3>{1,1,1}:std::array<double,3>{7,7,7}),"split membership changed during streamed restore");}
 }
 }
-bool TestRoiReadExecution(){try{QueryAndChunks();LargeChunk();SharedArchive();return true;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return false;}}
+bool TestRoiReadExecution(){try{QueryAndChunks();RotatedObbExact();LargeChunk();SharedArchive();return true;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return false;}}
