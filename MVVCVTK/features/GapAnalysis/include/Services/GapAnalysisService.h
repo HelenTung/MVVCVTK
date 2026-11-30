@@ -24,6 +24,10 @@ struct GapDisplayLoadState final {
     std::uint64_t requested=0,loaded=0;
     std::string message;
 };
+// 显示缓存计数器：只用于性能诊断与测试钩子，不参与显示判定。
+struct GapDisplayCacheStats final {
+    std::uint64_t batchesRead=0,facesRead=0,cacheHits=0,entries=0;
+};
 
 struct GapViewRequest final {
     // GapHost 从 DataGraph 取得的不可变 typed view；存在时只共享 scalar，不复制整卷。
@@ -104,6 +108,7 @@ public:
     bool GetDisplayTickNeeded() const;
     std::shared_ptr<FeatureInternal::ReadTaskQueue> GetReadQueue() const;
     GapDisplayLoadState GetDisplayLoadState() const;
+    GapDisplayCacheStats GetDisplayCacheStats() const;
     bool SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
         std::optional<std::int32_t> regionId,bool isIsolated,std::function<bool()> accept={});
     std::optional<std::int32_t> GetPickedRegion(const std::string& viewId,int x,int y,vtkRenderer* renderer);

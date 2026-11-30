@@ -906,8 +906,10 @@ GapInternal::HostDiagnostics GapHostFeature::Impl::GetDiagnostics() const
 {
     if (!m_isAttached || !m_service || !GetOwnerThread()) return {};
     const auto display = m_service->GetDisplayLoadState();
+    const auto cache = m_service->GetDisplayCacheStats();
     return {m_isExitPending, display.requested, display.loaded, m_service->GetReadQueue(), m_isClosing, m_host,
-        m_operation.status == HostInternal::FeatureRunStatus::Cancelled};
+        m_operation.status == HostInternal::FeatureRunStatus::Cancelled,
+        cache.batchesRead, cache.facesRead, cache.cacheHits, cache.entries};
 }
 
 std::vector<HostInternal::FeatureOperationState> GapHostFeature::Impl::GetPublicOperationStates() const

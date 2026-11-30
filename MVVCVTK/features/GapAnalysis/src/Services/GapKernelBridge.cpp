@@ -543,6 +543,11 @@ extern "C" std::int32_t MVVCVTK_GAP_KERNEL_CALL BuildGapResult(
             const auto& sourceRegions=analysis.GetDefectRegions();regions.reserve(sourceRegions.size());
             for(const auto& sourceRegion:sourceRegions)regions.push_back(BuildRegion(sourceRegion));
             header=BuildHeader(analysis.GetOutputHeader());
+            std::cerr << "[GapAnalysis][DefX] header regions=" << header.regionCount
+                << " materialMM3=" << header.materialVolumeMM3
+                << " defectMM3=" << header.defectVolumeMM3
+                << " totalVoxels=" << header.totalVoxelCount
+                << " threshold=" << header.computedThreshold << '\n' << std::flush;
         }
         if(request->validityMask) {
             if(emptyMasked)header.computedThreshold=request->isoThreshold;

@@ -7,10 +7,12 @@
 #include <iostream>
 #include <Psapi.h>
 #include <chrono>
+#include <cstring>
 #include <string_view>
 
 namespace {
 bool Geometry() {
+    const auto fail=[&](const char* what){std::cerr<<"Geometry fail: "<<what<<'\n';return false;};
     std::atomic<bool> stopping{false};vtkNew<vtkImageData> image;
     image->SetExtent(-64,67,-1,4,10,15);image->SetSpacing(.7,1.2,2.3);image->SetOrigin(1e8,-3,9);
     const double direction[]{0,-1,0,1,0,0,0,0,1};image->SetDirectionMatrix(direction);
@@ -18,7 +20,11 @@ bool Geometry() {
     VoidRegion region;region.id=2;region.voxelCount=130;region.volumeMM3=130;region.bbox={-63,66,1,1,12,12};
     for(int x=-63;x<=66;++x)*static_cast<int*>(image->GetScalarPointer(x,1,12))=region.id;
     const auto mesh=GapSurfaceBuilder::Build(image,{region},stopping);
-    if(!mesh||mesh->GetNumberOfPoints()!=4*region.voxelCount+2||mesh->GetNumberOfCells()!=8*region.voxelCount)return false;
+    if(!mesh||mesh->GetNumberOfPoints()!=4*region.voxelCount+2||mesh->GetNumberOfCells()!=8*region.voxelCount) {
+        std::cerr<<"rod counts points="<<(mesh?mesh->GetNumberOfPoints():-1)<<" cells="<<(mesh?mesh->GetNumberOfCells():-1)
+                 <<" expectedPoints="<<4*region.voxelCount+2<<" expectedCells="<<8*region.voxelCount<<'\n';
+        return fail("rod counts");
+    }
     const auto empty=GapSurfaceBuilder::Build(image,{},stopping);
     vtkNew<vtkTriangleFilter> triangulated;triangulated->SetInputData(empty);triangulated->Update();
     auto* emptyIds=triangulated->GetOutput()->GetCellData()->GetArray("gap.region.id");
@@ -93,6 +99,22 @@ bool Geometry() {
     for(int i=1;i<=406;++i){*static_cast<unsigned char*>(binary->GetScalarPointer(i,1,1))=1;*static_cast<unsigned char*>(binary->GetScalarPointer(406,i,1))=1;*static_cast<unsigned char*>(binary->GetScalarPointer(406,406,i))=1;}
     vtkNew<vtkFlyingEdges3D> reference;reference->SetInputData(binary);reference->SetValue(0,.5);reference->Update();
     if(surface->GetNumberOfCells()!=reference->GetOutput()->GetNumberOfCells()||surface->GetNumberOfPoints()!=reference->GetOutput()->GetNumberOfPoints())return false;
+    {
+        // 巨型区域展示壳：>1M 体素按粗栅格提取，确定、非空且显著小于原始面数。
+        vtkNew<vtkImageData> giant;giant->SetDimensions(120,120,120);giant->AllocateScalars(VTK_INT,1);
+        auto* giantValues=static_cast<int*>(giant->GetScalarPointer());
+        std::fill_n(giantValues,120*120*120,0);
+        for(int z=5;z<110;++z)for(int y=5;y<110;++y)for(int x=5;x<110;++x)
+            *static_cast<int*>(giant->GetScalarPointer(x,y,z))=7;
+        VoidRegion big;big.id=7;big.voxelCount=105LL*105*105;big.volumeMM3=1.0f;big.bbox={5,109,5,109,5,109};
+        const auto shell=GapSurfaceBuilder::Build(giant,{big},stopping);
+        if(!shell||shell->GetNumberOfCells()==0)return fail("coarse shell empty");
+        if(shell->GetNumberOfCells()>60000)return fail("coarse shell not reduced");
+        const auto again=GapSurfaceBuilder::Build(giant,{big},stopping);
+        if(!again||again->GetNumberOfPoints()!=shell->GetNumberOfPoints()
+            ||again->GetNumberOfCells()!=shell->GetNumberOfCells())return fail("coarse shell nondeterministic");
+        std::cout<<"Gap coarse shell: triangles="<<shell->GetNumberOfCells()<<'\n';
+    }
     std::cout<<"Gap geometry: rodPoints="<<mesh->GetNumberOfPoints()<<" sparseBBoxBytes="<<408ULL*408*408<<" sparseTriangles="<<surface->GetNumberOfCells()<<'\n';
     return true;
 }
@@ -140,7 +162,8 @@ int main(int argc,char** argv)
             }catch(...){return 2;}
         }else return 2;
     }
-    if(!stressOnly && (!Geometry()||!OccupiedBlocksMatch())){std::cerr<<"Gap binary geometry, block seam or ROI point reuse regression.\n";return 1;}
+    if(!stressOnly && !Geometry()){std::cerr<<"Gap binary geometry, block seam or ROI point reuse regression (Geometry).\n";return 1;}
+    if(!stressOnly && !OccupiedBlocksMatch()){std::cerr<<"Gap binary geometry, block seam or ROI point reuse regression (OccupiedBlocksMatch).\n";return 1;}
     vtkNew<GapLabelLookupTable> fast;
     const auto directory=std::make_shared<const GapRegionVolumes>(GapRegionVolumes{{60001,1},{33554433,2}});
     AnalysisColorStyle::RampParams ramp;ramp.blend=AnalysisColorStyle::BlendMode::Inclined;
@@ -228,6 +251,29 @@ int main(int argc,char** argv)
             unsigned char actual[4]; colors->GetTypedTuple(8LL * index + cell, actual);
             valid &= std::equal(actual, actual + 4, expected);
             valid &= sliceColor && std::equal(actual, actual + 4, sliceColor);
+        }
+    }
+    // 并行区域构建确定性：同一输入二次构建的点/面/标签逐位一致。
+    if (valid) {
+        const auto repeated = GapDisplayData::Build(image, regions, stopping, {}, nullptr, &reason);
+        valid &= repeated && repeated->mesh
+            && repeated->mesh->GetNumberOfPoints() == mesh->GetNumberOfPoints()
+            && repeated->mesh->GetNumberOfCells() == mesh->GetNumberOfCells();
+        if (valid) {
+            auto* firstPoints = mesh->GetPoints()->GetData();
+            auto* secondPoints = repeated->mesh->GetPoints()->GetData();
+            auto* firstCells = mesh->GetPolys()->GetConnectivityArray();
+            auto* secondCells = repeated->mesh->GetPolys()->GetConnectivityArray();
+            auto* firstIds = mesh->GetCellData()->GetArray("gap.display.id");
+            auto* secondIds = repeated->mesh->GetCellData()->GetArray("gap.display.id");
+            valid &= firstCells->GetNumberOfValues() == secondCells->GetNumberOfValues()
+                && firstIds && secondIds && firstIds->GetNumberOfTuples() == secondIds->GetNumberOfTuples()
+                && std::memcmp(firstPoints->GetVoidPointer(0), secondPoints->GetVoidPointer(0),
+                    static_cast<std::size_t>(firstPoints->GetNumberOfTuples()) * 3 * sizeof(double)) == 0
+                && std::memcmp(firstCells->GetVoidPointer(0), secondCells->GetVoidPointer(0),
+                    static_cast<std::size_t>(firstCells->GetNumberOfValues()) * sizeof(vtkTypeInt64)) == 0
+                && std::memcmp(firstIds->GetVoidPointer(0), secondIds->GetVoidPointer(0),
+                    static_cast<std::size_t>(firstIds->GetNumberOfTuples()) * sizeof(int)) == 0;
         }
     }
     std::cout << "regions=" << count << " points=" << mesh->GetNumberOfPoints()

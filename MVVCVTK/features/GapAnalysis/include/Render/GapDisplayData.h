@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GapAnalysisTypes.h"
+#include "GapPerfLog.h"
 #include "Algorithms/GapSurfaceBuilder.h"
 #include "Host/RoiReadTypes.h"
 #include "Render/Support/AnalysisColorStyle.h"
@@ -197,6 +198,7 @@ struct GapDisplayData final {
         std::shared_ptr<const SurfaceMeshPayload> preparedPayload={})
     {
         if (failureReason) failureReason->clear();
+        GapPerf::Timer perfTotal,perfStage;
         const auto fail = [&](const std::string& reason) -> std::shared_ptr<const GapDisplayData> {
             if (failureReason) *failureReason = reason;
             return {};
@@ -241,16 +243,23 @@ struct GapDisplayData final {
         labels->SetBoundaryRegions(result->boundaryRegions);
         result->labels=labels;
         SetSliceTable(*result,*labels);
+        GapPerf::Log("display.directory",perfStage.ResetMs());
         auto geometry=preparedMesh?vtkSmartPointer<vtkPolyData>(preparedMesh):GapSurfaceBuilder::Build(image,regions,isStopping,evaluationRoi,parentRegions,nullptr,true,directoryStorage.GetStorage());
         if(!geometry)return fail("Gap surface construction failed or was cancelled.");
+        GapPerf::Log("display.surface",perfStage.ResetMs());
         result->mesh=vtkSmartPointer<vtkPolyData>::New();result->mesh->ShallowCopy(geometry);
         auto* regionIds=vtkDataArray::SafeDownCast(geometry->GetCellData()->GetArray("gap.region.id"));
         if(!regionIds)return fail("Gap surface region identifiers are missing.");
         // 显示只创建数组外壳，共享正式几何与编号缓冲，不修改正式候选的属性名。
         auto displayIds=MeshVtkStorage::GetIntegerIds(regionIds,[&]{return isStopping.load();});
         if(!displayIds)return fail("Gap surface region identifiers are invalid or cancelled.");displayIds->SetName("gap.display.id");
+        GapPerf::Log("display.ids",perfStage.ResetMs());
         result->mesh->GetCellData()->RemoveArray("gap.region.id");result->mesh->GetCellData()->SetScalars(displayIds);
         if(preparedPayload)result->spatial=FeatureInternal::SpatialMeshSource::Build(std::move(preparedPayload),[&]{return isStopping.load();});
+        GapPerf::Log("display.spatial",perfStage.ResetMs());
+        GapPerf::LogCount("display.faces",geometry->GetNumberOfPolys());
+        GapPerf::LogCount("display.points",geometry->GetNumberOfPoints());
+        GapPerf::Log("display.total",perfTotal.GetMs());
         return isStopping.load() ? nullptr : result;
     }
 };
