@@ -19973,6 +19973,97 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
         if (selected) {
             ShowPage("surface");
             pump(800);
+            // 选择器 UI 覆盖：模块参数下拉与“从场景选取”菜单都必须直接列出并
+            // 选中活动裁切文档的 crop:<doc>:<rev> 令牌，且同一 (doc,rev) 只出现一次。
+            auto* surfacePage = dynamic_cast<PrototypePage*>(GetPageWidget("surface"));
+            if (surfacePage) {
+                if (auto* form = surface->GetParameterEditor("GlobalAutomatic")) {
+                    auto* field = form->GetField("analysisRoi");
+                    surface->RefreshWorkflow();
+                    auto* combo = field ? field->findChild<QComboBox*>("value") : nullptr;
+                    int occurrences = 0, index = -1;
+                    if (combo) {
+                        for (int item = 0; item < combo->count(); ++item)
+                            if (combo->itemData(item).toString() == token) {
+                                if (index < 0) index = item;
+                                ++occurrences;
+                            }
+                    }
+                    check(index >= 0 && occurrences == 1, "crop-token-in-parameter-dropdown");
+                    if (index >= 0) {
+                        combo->setCurrentIndex(index);
+                        pump(300);
+                        check(surface->GetActionParameters("GlobalAutomatic")["analysisRoi"].toString() == token,
+                            "crop-token-dropdown-selection");
+                    }
+                } else {
+                    check(false, "surface-parameter-form-present");
+                }
+                auto* edit = surfacePage->findChild<QLineEdit*>("surface-region");
+                // 引用字段的“从场景选取”按钮在值行之外的按钮行里，按 trailingConstant
+                // （字段 id）定位，不能从文本框父控件直接 findChild。
+                QPushButton* pick = nullptr;
+                for (auto* button : surfacePage->findChildren<QPushButton*>("prototypeTrailingButton"))
+                    if (button->property("trailingConstant").toString() == "surface-region") { pick = button; break; }
+                check(edit != nullptr && pick != nullptr, "surface-region-pick-button-present");
+                if (edit && pick) {
+                    // 菜单是模态 exec：50ms 轮询定时器在嵌套事件循环里等待弹层出现，
+                    // 命中同一裁切令牌后必须显式 close()（trigger 不保证退出 exec）；
+                    // 超时也强制关闭可见弹层并停表，杜绝探针再次卡死。
+                    auto picked = std::make_shared<std::array<int, 3>>(std::array<int, 3>{0, 0, 0});
+                    auto* poll = new QTimer(surfacePage);
+                    poll->setInterval(50);
+                    QObject::connect(poll, &QTimer::timeout, surfacePage, [picked, token, poll] {
+                        ++(*picked)[2];
+                        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                        if (!menu) {
+                            for (auto* widget : QApplication::topLevelWidgets())
+                                if (auto* candidate = qobject_cast<QMenu*>(widget);
+                                    candidate && candidate->isVisible()) { menu = candidate; break; }
+                        }
+                        if (menu) {
+                            (*picked)[0] = 1;
+                            for (auto* action : menu->actions()) {
+                                if (action->data().toString() != token) continue;
+                                ++(*picked)[1];
+                                // 模拟真实鼠标点选：只有菜单内部选中的 action 才会由
+                                // QMenu::exec 返回；QAction::trigger() 不保证该语义。
+                                const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+                                QWidget* hit = menu->childAt(menu->mapFromGlobal(global));
+                                QWidget* receiver = hit ? hit : menu;
+                                QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global),
+                                    global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                                QApplication::sendEvent(receiver, &press);
+                                QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global),
+                                    global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                                QApplication::sendEvent(receiver, &release);
+                                if (menu->isVisible()) menu->close();
+                                poll->stop();
+                                return;
+                            }
+                            // 弹层已出现但列表里没有裁切令牌：关闭并停表。
+                            menu->close();
+                            poll->stop();
+                            return;
+                        }
+                        // 30 秒仍无弹层（正常情况下 exec 未进入）：停表，下方兜底关闭。
+                        if ((*picked)[2] >= 600) poll->stop();
+                    });
+                    poll->start();
+                    pick->click();
+                    poll->stop();
+                    for (auto* widget : QApplication::topLevelWidgets())
+                        if (auto* menu = qobject_cast<QMenu*>(widget); menu && menu->isVisible()) menu->close();
+                    delete poll;
+                    check((*picked)[0] == 1 && (*picked)[1] == 1, "crop-token-in-pick-reference-menu");
+                    check(edit->property("refId").toString() == token, "crop-token-picked-from-menu");
+                    note(QString("CROPROIDIRECT PICK menu_seen=%1 token_entries=%2 ticks=%3 ref=%4")
+                        .arg((*picked)[0]).arg((*picked)[1]).arg((*picked)[2])
+                        .arg(edit->property("refId").toString()));
+                }
+            } else {
+                check(false, "surface-page-present");
+            }
             QJsonObject params = surface->GetActionParameters("GlobalAutomatic");
             params["method"] = "GlobalAutomatic";
             params["roiUsage"] = "LocalSurface";
@@ -19990,11 +20081,80 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                 });
             waitUntil([&] { return !terminal->isEmpty(); }, 600000);
             check(*terminal == "Succeeded", "surface-consumes-crop-token");
-            pump(2500);
+            // 显示就绪后再实拍：正式表面批次全部上屏且无显示失败，避免截到
+            // 未刷新的体渲染白瓶（与 S3 修复同口径）。
+            bool displayComplete = false, displayFailure = false;
+            const bool displaySettled = waitUntil([&] {
+                surface->Observe();
+                const auto state = surface->GetObservedState();
+                displayComplete = state["isDisplayComplete"].toBool();
+                displayFailure = state["hasDisplayFailure"].toBool();
+                return displayComplete || displayFailure;
+            }, 120000);
+            check(displaySettled && displayComplete && !displayFailure, "surface-display-ready");
+            pump(800);
+            note(QString("CROPROIDIRECT DISPLAY settled=%1 complete=%2 failure=%3")
+                .arg(displaySettled ? 1 : 0).arg(displayComplete ? 1 : 0).arg(displayFailure ? 1 : 0));
             const auto path = root.filePath(QStringLiteral("surface-crop-roi-direct.png"));
             note(QString("CROPROIDIRECT SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
             note(QString("CROPROIDIRECT SURFACE status=%1 receipt=%2").arg(*terminal,
                 QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact))));
+            // 防双线重影：离开裁切页时预览必须已退场；物化 ROI 设为可见后关闭裁切
+            // 文档，ROI 壳体/棱线 actor 不得重建、消失或出现第二套重合线框。
+            const auto countCropPreviewProps = [&] {
+                const auto* endpoint = session->GetRenderViewEndpoint("primary-3d");
+                if (!endpoint || !endpoint->renderer) return -1;
+                auto* props = endpoint->renderer->GetViewProps();
+                int count = 0; props->InitTraversal();
+                while (auto* prop = props->GetNextProp())
+                    if (prop->IsA("CropXrayActor") || prop->IsA("vtkBoxRepresentation")
+                        || prop->IsA("vtkImplicitPlaneRepresentation")) ++count;
+                return count;
+            };
+            check(countCropPreviewProps() == 0, "crop-preview-exited-on-page-leave");
+            auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+            auto* objects = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+            QTreeWidgetItem* row = nullptr;
+            const auto rowId = "roi:" + GetRefText(*selected);
+            if (objects) {
+                RefreshObjects();
+                for (QTreeWidgetItemIterator it(objects); *it; ++it)
+                    if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString() == rowId) { row = *it; break; }
+            }
+            check(row != nullptr, "crop-roi-in-object-tree");
+            if (row && editor) {
+                row->setCheckState(0, Qt::Checked);
+                check(waitUntil([&] {
+                    const auto state = editor->GetState();
+                    return state.visibleRois.size() == 1 && state.displayStatus != RoiDisplayStatus::Updating;
+                }, 900000), "crop-roi-visible-after-token");
+                const auto findRoiActor = [&](const char* className, bool wantPolygons) -> vtkActor* {
+                    const auto* endpoint = session->GetRenderViewEndpoint("primary-3d");
+                    if (!endpoint || !endpoint->renderer) return nullptr;
+                    vtkActor* found = nullptr;
+                    auto* props = endpoint->renderer->GetViewProps(); props->InitTraversal();
+                    while (auto* prop = props->GetNextProp()) {
+                        auto* actor = vtkActor::SafeDownCast(prop);
+                        if (!actor || !actor->GetVisibility() || !actor->GetMapper()) continue;
+                        if (std::string(actor->GetClassName()) != className) continue;
+                        auto* mesh = vtkPolyData::SafeDownCast(actor->GetMapper()->GetInputDataObject(0, 0));
+                        if (mesh && (wantPolygons ? mesh->GetNumberOfPolys() > 0 : mesh->GetNumberOfLines() > 0))
+                            found = actor;
+                    }
+                    return found;
+                };
+                auto* shellBefore = findRoiActor("RoiShellActor", true);
+                auto* edgeBefore = findRoiActor("RoiBoundaryActor", false);
+                check(shellBefore != nullptr && edgeBefore != nullptr, "crop-roi-shell-and-edges");
+                check(runAction(crop, "CloseDocument", {}) == "Succeeded", "crop-close-after-roi");
+                pump(1500);
+                check(findRoiActor("RoiShellActor", true) == shellBefore
+                    && findRoiActor("RoiBoundaryActor", false) == edgeBefore,
+                    "crop-preview-exit-kept-roi-shell");
+                check(countCropPreviewProps() == 0, "crop-preview-no-residual-wireframe");
+                check(editor->GetState().displayStatus == RoiDisplayStatus::Displayed,
+                    "crop-roi-still-displayed-after-preview-exit");
+            }
         }
     } else {
         check(false, "surface-module-present");

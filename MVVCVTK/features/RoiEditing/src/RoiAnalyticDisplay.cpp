@@ -4,7 +4,6 @@
 #include <vtkAppendPolyData.h>
 #include <vtkCellArray.h>
 #include <vtkClipPolyData.h>
-#include <vtkCubeSource.h>
 #include <vtkFeatureEdges.h>
 #include <vtkImplicitFunction.h>
 #include <vtkMatrix4x4.h>
@@ -13,8 +12,6 @@
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataNormals.h>
-#include <vtkTransform.h>
-#include <vtkTransformPolyDataFilter.h>
 
 #include <algorithm>
 #include <cmath>
@@ -27,9 +24,14 @@ using Point = RoiSparse::Point;
 using Matrix = RoiSparse::Matrix;
 
 // 叶覆盖值：远大于任何几何尺度，min/max 组合后仍保持布尔语义。
-constexpr double kLeafInside = 1e30;
-constexpr double kLeafOutside = -1e30;
+// 不取 1e30：vtkClipPolyData 的边交点 t = da/(da-db) 在巨大哨兵下会灾难性
+// 精度坍缩（两个 1e30 量级相减），有限大值仍能支配所有实际几何值。
+constexpr double kLeafInside = 1e6;
+constexpr double kLeafOutside = -1e6;
 constexpr int kRingSegments = 96;
+// 多布尔叶定义时盒面网格细分：只加密送入 vtkClipPolyData 的输入，保证与
+// 其他叶子/数据域的交线不会因整面大三角（角点同号）被漏裁。
+constexpr int kBoxFaceSubdivisions = 16;
 
 bool GetShapeAnalytic(const RoiShape shape)
 {
@@ -187,11 +189,16 @@ struct Evaluator final {
         return values.empty() ? kLeafOutside : values.back();
     }
 
-    // 叶 i 的贡献域：叶取真/取假两种其余表达式结果的并集。
+    // 叶 i 的可见边界：叶取真/取假翻转最终符号的位置才是该叶贡献的 CSG 边界。
+    // 两值同号（如 Union 重叠区两侧都在内部、Difference 内部）时结果必须为负，
+    // 否则会把内部隔墙当作外表保留；两值异号时取两侧距离的较小幅值，
+    // 对 Union/Intersection/Difference 及任意嵌套组合都是对称的边界 SDF。
     double Context(const Point& point) const
     {
         if (leafOverride == SIZE_MAX) return Evaluate(point, 0, single);
-        return std::max(Evaluate(point, kLeafInside, first), Evaluate(point, kLeafOutside, second));
+        const double ePos = Evaluate(point, kLeafInside, first);
+        const double eNeg = Evaluate(point, kLeafOutside, second);
+        return std::min(std::max(ePos, eNeg), -std::min(ePos, eNeg));
     }
 
     // 全部正式叶子取原值时整个定义的符号（用于判断登记域整体内外）。
@@ -239,8 +246,129 @@ vtkSmartPointer<vtkPolyData> ClipSurface(vtkPolyData* input, const Evaluator& ev
     return clean;
 }
 
+// 单位盒六个面（局部 [-1,1]^3）按 (u,v) 网格细分。每个小四边形先在索引坐标中
+// 按数据域六个轴向半空间精确裁剪（Sutherland–Hodgman，交点线性插值在仿射映射
+// 下精确），再扇形三角化。只加密送入 vtkClipPolyData 的输入：跨域/布尔交线
+// 不会因整面大三角的角点同号而被整面误剔；内部共面细分边由
+// vtkFeatureEdges(60°) 过滤，线框仍只保留真实锐利棱与域切口。
+vtkSmartPointer<vtkPolyData> BuildBoxSurface(const Matrix& localToSource,
+    const RoiSparse::Domain& domain, int subdivisions, bool clipToDomain,
+    const std::function<void()>& checkpoint)
+{
+    const auto& matrix = localToSource;
+    const double determinant = matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9])
+        - matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8])
+        + matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
+    // 镜像仿射会翻转环绕方向；与 side 的局部朝外方向一起决定是否反序。
+    const bool mirrored = std::isfinite(determinant) && determinant < 0;
+    const int steps = std::max(1, subdivisions);
+    vtkNew<vtkPoints> points;
+    points->SetDataTypeToDouble();
+    vtkNew<vtkCellArray> faces;
+    const auto appendPolygon = [&](const std::vector<Point>& polygon) {
+        if (polygon.size() < 3) return;
+        std::vector<Point> clean;
+        clean.reserve(polygon.size());
+        for (const auto& point : polygon) {
+            if (!clean.empty()) {
+                const auto delta = RoiSparse::Sub(clean.back(), point);
+                if (RoiSparse::Dot(delta, delta) <= 1e-24) continue;
+            }
+            clean.push_back(point);
+        }
+        while (clean.size() > 1) {
+            const auto delta = RoiSparse::Sub(clean.front(), clean.back());
+            if (RoiSparse::Dot(delta, delta) > 1e-24) break;
+            clean.pop_back();
+        }
+        if (clean.size() < 3) return;
+        std::vector<vtkIdType> ids;
+        ids.reserve(clean.size());
+        for (const auto& point : clean) ids.push_back(points->InsertNextPoint(point.data()));
+        for (std::size_t index = 1; index + 1 < ids.size(); ++index) {
+            const auto first = RoiSparse::Sub(clean[index], clean[0]);
+            const auto second = RoiSparse::Sub(clean[index + 1], clean[0]);
+            const auto normal = RoiSparse::Cross(first, second);
+            if (RoiSparse::Dot(normal, normal) <= 1e-24) continue;
+            vtkIdType cell[]{ids[0], ids[index], ids[index + 1]};
+            faces->InsertNextCell(3, cell);
+        }
+    };
+    std::size_t work = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        for (int side = 0; side < 2; ++side) {
+            const bool reverse = (side == 0) != mirrored;
+            const double fixed = side == 0 ? -1.0 : 1.0;
+            for (int i = 0; i < steps; ++i) {
+                if (checkpoint && (++work & 255) == 0) checkpoint();
+                const double u0 = -1.0 + 2.0 * i / steps;
+                const double u1 = -1.0 + 2.0 * (i + 1) / steps;
+                for (int j = 0; j < steps; ++j) {
+                    const double v0 = -1.0 + 2.0 * j / steps;
+                    const double v1 = -1.0 + 2.0 * (j + 1) / steps;
+                    const std::array<std::array<double, 2>, 4> corners{
+                        {{{u0, v0}}, {{u1, v0}}, {{u1, v1}}, {{u0, v1}}}};
+                    std::vector<Point> polygon;
+                    polygon.reserve(4);
+                    for (const auto& corner : corners) {
+                        Point local{};
+                        local[axis] = fixed;
+                        local[u] = corner[0];
+                        local[v] = corner[1];
+                        polygon.push_back(RoiSparse::Map(matrix, local));
+                    }
+                    if (reverse) std::reverse(polygon.begin(), polygon.end());
+                    if (clipToDomain) {
+                        std::vector<Point> indexed;
+                        indexed.reserve(polygon.size());
+                        for (const auto& point : polygon)
+                            indexed.push_back(RoiSparse::Map(domain.sourceToIndex, point));
+                        bool clippedOut = false;
+                        for (int clipAxis = 0; clipAxis < 3 && !clippedOut; ++clipAxis) {
+                            for (int clipSide = 0; clipSide < 2 && !clippedOut; ++clipSide) {
+                                std::vector<Point> next;
+                                next.reserve(indexed.size() + 2);
+                                const auto value = [&](const Point& point) {
+                                    return clipSide == 0
+                                        ? point[clipAxis] - domain.extent[clipAxis * 2]
+                                        : domain.extent[clipAxis * 2 + 1] - point[clipAxis];
+                                };
+                                for (std::size_t index = 0; index < indexed.size(); ++index) {
+                                    const auto& a = indexed[index];
+                                    const auto& b = indexed[(index + 1) % indexed.size()];
+                                    const double da = value(a), db = value(b);
+                                    if (da >= 0) next.push_back(a);
+                                    if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+                                        const double t = da / (da - db);
+                                        next.push_back({a[0] + (b[0] - a[0]) * t,
+                                            a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t});
+                                    }
+                                }
+                                indexed.swap(next);
+                                if (indexed.empty()) clippedOut = true;
+                            }
+                        }
+                        if (clippedOut) continue;
+                        polygon.clear();
+                        polygon.reserve(indexed.size());
+                        for (const auto& point : indexed)
+                            polygon.push_back(RoiSparse::Map(domain.indexToSource, point));
+                    }
+                    appendPolygon(polygon);
+                }
+            }
+        }
+    }
+    auto result = vtkSmartPointer<vtkPolyData>::New();
+    result->SetPoints(points);
+    result->SetPolys(faces);
+    return result;
+}
+
 // 域盒的闭壳：局部 [-1,1]^3 立方体经 索引→源 仿射变换。供“图元完全包住数据域”时
-// 使用，使 ROI 边界仍是可见的数据域边界而不是空壳。
+// 使用，使 ROI 边界仍是可见的数据域边界而不是空壳。盒面按网格细分：8 顶点大四边形
+// 在 vtkClipPolyData 中只能得到角点符号，其他叶子穿过面中部时会被整面漏裁。
 vtkSmartPointer<vtkPolyData> GetDomainSurface(const RoiSparse::Domain& domain)
 {
     Matrix matrix{};
@@ -255,20 +383,7 @@ vtkSmartPointer<vtkPolyData> GetDomainSurface(const RoiSparse::Domain& domain)
         matrix[row * 4 + 3] = center + domain.indexToSource[row * 4 + 3];
     }
     matrix[15] = 1;
-    vtkNew<vtkCubeSource> cube;
-    cube->SetBounds(-1, 1, -1, 1, -1, 1);
-    cube->SetOutputPointsPrecision(vtkAlgorithm::DOUBLE_PRECISION);
-    vtkNew<vtkMatrix4x4> transformMatrix;
-    transformMatrix->DeepCopy(matrix.data());
-    vtkNew<vtkTransform> transform;
-    transform->SetMatrix(transformMatrix);
-    vtkNew<vtkTransformPolyDataFilter> transformed;
-    transformed->SetInputConnection(cube->GetOutputPort());
-    transformed->SetTransform(transform);
-    transformed->Update();
-    auto result = vtkSmartPointer<vtkPolyData>::New();
-    result->ShallowCopy(transformed->GetOutput());
-    return result;
+    return BuildBoxSurface(matrix, domain, kBoxFaceSubdivisions, false, {});
 }
 
 bool GetEnclosesDomain(const RoiPrimitive& primitive, const Matrix& inverse,
@@ -549,6 +664,12 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
     }
     vtkNew<vtkAppendPolyData> shell;
     std::size_t shellPieces = 0;
+    // 多布尔叶时盒面需要细分：其他叶子的曲面可能在整面大三角内部穿过而
+    // 四角同号，粗网格会被 vtkClipPolyData 整面误剔。
+    std::size_t primitiveCount = 0;
+    for (const auto& node : definition.nodes)
+        if (node.kind == RoiNodeKind::Primitive) ++primitiveCount;
+    const bool densifyBoxFaces = primitiveCount > 1;
     vtkSmartPointer<vtkPolyData> domainSurface;
     const auto appendDomain = [&](vtkPolyData* clipped) {
         if (clipped && clipped->GetNumberOfPolys() > 0) {
@@ -592,6 +713,12 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
                 surface->SetPoints(points);
                 surface->SetPolys(faces);
             }
+        } else if (primitive.shape == RoiShape::Box) {
+            // 盒面按数据域六个轴向平面精确裁剪后再送入通用布尔裁剪：
+            // 旋转 OBB 与域盒互不含角点时（P0 场景）整面 8 顶点同号，
+            // vtkClipPolyData 会把整面剔空；精确多边形裁剪后壳/2D 切片不再丢。
+            surface = BuildBoxSurface(primitive.localToSource, domain,
+                densifyBoxFaces ? kBoxFaceSubdivisions : 1, true, checkpoint);
         } else {
             surface = RoiSparse::Surface(primitive, checkpoint, false, 128);
         }
@@ -599,7 +726,9 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
         vtkSmartPointer<vtkPolyData> clipped;
         if (surface && surface->GetNumberOfPolys() > 0) {
             evaluator.leafOverride = index;
-            clipped = ClipSurface(surface, evaluator, checkpoint);
+            // 盒面切口恰好落在数据域 SDF 零面上，微小正量避免浮点舍入整面丢弃。
+            clipped = ClipSurface(surface, evaluator, checkpoint,
+                primitive.shape == RoiShape::Box ? 1e-6 : 0);
             evaluator.leafOverride = SIZE_MAX;
         }
         if (clipped && clipped->GetNumberOfPolys() > 0) {
