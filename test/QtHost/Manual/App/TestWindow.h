@@ -179,6 +179,8 @@ public:
     void RunRoiEditOp(const QString& outputDir);
     // Stage-14：真实体数据孔隙全卷/ROI 端到端探针（分阶段耗时日志由 feature 输出）。
     bool RunGapBottleProbe(const QString& outputDir, bool useRoi);
+    // Stage-15 线 2：孔隙结果 3D 相机拖拽逐帧耗时、网格规模、显隐对照与拖拽/静止截图。
+    bool RunGapDragBench(const QString& outputDir, bool useRoi);
     // 测试钩子：ROI 三维控制点逐形状真实拖动、截图与断言；cancelOnly 只跑可见 Cancel 专项。
     bool RunRoiBottleDragPerf();
     void RunRoiControl3D(const QString& outputDir, bool cancelOnly = false);

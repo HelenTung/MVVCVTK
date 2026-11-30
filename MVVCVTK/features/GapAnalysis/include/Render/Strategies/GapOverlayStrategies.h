@@ -9,6 +9,8 @@
 #include "Render/Support/SpatialMeshView.h"
 #include <vtkCutter.h>
 #include <vtkActor.h>
+#include <vtkCellPicker.h>
+#include <vtkDataArray.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkImageSlice.h>
@@ -16,73 +18,224 @@
 #include <vtkLookupTable.h>
 #include <vtkPlane.h>
 #include <vtkImageProperty.h>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 // =====================================================================
 // GapMeshOverlayStrategy — 3D孔隙网格叠加策略 (适用于 Volume/IsoSurface 模式)
 // =====================================================================
 class GapMeshOverlayStrategy : public FeatureOverlayBase {
 private:
+    // 3D 孔隙主体使用单一合并静态 VBO（StaticOn）；stream 仅保留单孔精确高亮。
     FeatureInternal::SpatialMeshView m_stream;
-    // 构造期创建的 3D overlay prop；策略基类与 VTK renderer 共同保留引用。
-    vtkSmartPointer<vtkActor> m_actor;
+    vtkSmartPointer<vtkActor> m_streamActor;
+    vtkSmartPointer<vtkPolyDataMapper> m_streamMapper;
+    vtkSmartPointer<vtkActor> m_staticActor;
+    vtkSmartPointer<vtkPolyDataMapper> m_staticMapper;
     vtkSmartPointer<AnalysisLegend> m_legend;
-    // actor 使用的 mapper；SetInputData 通过 VTK 引用计数保留最新 void mesh。
-    vtkSmartPointer<vtkPolyDataMapper> m_mapper;
-
+    vtkSmartPointer<vtkCallbackCommand> m_lodObserver;
+    vtkWeakPointer<vtkRenderer> m_lodRenderer;
+    unsigned long m_lodTag=0;
+    bool m_hasStatic=false,m_isIsolated=false,m_isInteracting=false;
+    vtkMTimeType m_lastCameraTime=0;
+    std::chrono::steady_clock::time_point m_lastCameraChange{};
+    int m_savedPeels=4;
+    int m_savedUsePeeling=1;
+    bool m_hasPeelSnapshot=false;
+    // 150ms 静止唤醒：有界 owner 线程只调用宿主 work signal，不触碰 VTK。
+    std::thread m_wakeThread;
+    std::mutex m_wakeMutex;
+    std::condition_variable m_wakeCv;
+    bool m_wakeStop=false,m_wakePending=false;
+    std::function<void()> m_requestFrame;
 public:
     explicit GapMeshOverlayStrategy(std::shared_ptr<const GapDisplayData> display = {}) {
-        m_actor = m_stream.GetActor();
-        m_mapper = m_stream.GetMapper();
-        m_actor->SetMapper(m_mapper);
+        m_streamActor=m_stream.GetActor();
+        m_streamMapper=m_stream.GetMapper();
+        m_streamActor->SetMapper(m_streamMapper);
+        SetActorStyle(m_streamActor);
+        m_streamActor->VisibilityOff();
+        AttachProp(m_streamActor);
 
-        m_actor->GetProperty()->SetColor(1.0, 0.0, 0.0); // 红色标出孔隙，和主模型材质色区分开
-        m_actor->GetProperty()->SetOpacity(1.0);         // 保持不透明，避免小孔隙在等值面后被背景吞掉
-        m_actor->GetProperty()->SetLighting(false);      // 关闭光照，避免红色标签被场景光照改色
-        m_actor->SetPickable(false);
-        AttachProp(m_actor);
-        if (display) {
-            m_mapper->ScalarVisibilityOn();
-            m_mapper->SetScalarModeToUseCellData();
-            m_mapper->SetLookupTable(display->labels);
-            m_mapper->UseLookupTableScalarRangeOn();
-            m_actor->GetProperty()->SetOpacity(display->params.opacity);
-            m_legend=vtkSmartPointer<AnalysisLegend>::New();auto& legend=m_legend;
-            legend->SetLookupTable(display->volumes);
-            AnalysisColorStyle::SetLegend(*legend, u8"孔隙体积 [mm³]");
-            legend->SetMapping(display->mappingRange,GapDisplayData::GetColorRamp(display->params),display->hasRegions);
-            legend->SetPosition(display->params.legendPosition[0],display->params.legendPosition[1]);
-            legend->SetVisibility(display->params.hasLegend);
-            AttachProp(legend);
-        }
+        m_staticActor=vtkSmartPointer<vtkActor>::New();
+        m_staticMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
+        m_staticActor->SetMapper(m_staticMapper);
+        SetActorStyle(m_staticActor);
+        m_staticActor->VisibilityOff();
+        AttachProp(m_staticActor);
+        // 多边形偏移设置，防止在极少数重合表面发生 Z-Fighting
+        m_staticMapper->SetResolveCoincidentTopologyToPolygonOffset();
 
-		// 多边形偏移设置，防止在极少数重合表面发生 Z-Fighting
-        m_mapper->SetResolveCoincidentTopologyToPolygonOffset();
+        m_lodObserver=vtkSmartPointer<vtkCallbackCommand>::New();
+        m_lodObserver->SetClientData(this);
+        m_lodObserver->SetCallback([](vtkObject*,unsigned long,void* client,void*){
+            auto* self=static_cast<GapMeshOverlayStrategy*>(client);
+            try{self->UpdateInteractionLod();}catch(...){}
+        });
 
+        if (display) ApplyDisplay(*display);
+        StartWakeThread();
     }
+    ~GapMeshOverlayStrategy() override {StopWakeThread();}
 
-    // 只接受 vtkPolyData；类型不匹配时保留 mapper 当前输入，调用方清场应走 overlay detach/clear 生命周期。
     void SetPresentation(const GapDisplayParams& params) {
-        m_actor->GetProperty()->SetOpacity(params.opacity);if(m_legend){m_legend->SetVisibility(params.hasLegend);m_legend->SetPosition(params.legendPosition[0],params.legendPosition[1]);}
+        m_staticActor->GetProperty()->SetOpacity(params.opacity);
+        if(m_legend){m_legend->SetVisibility(params.hasLegend);m_legend->SetPosition(params.legendPosition[0],params.legendPosition[1]);}
     }
+    // 3D 主体：完整展示壳（巨型区域已自适应降采样）一次性提交并 StaticOn。
+    void SetStaticInput(vtkSmartPointer<vtkPolyData> mesh) {
+        if(!mesh)return;
+        m_staticMapper->SetInputData(mesh);
+        m_staticMapper->StaticOn();
+        m_hasStatic=true;
+        UpdateStaticVisibility();
+    }
+    // 只接受 vtkPolyData；类型不匹配时保留静态输入。
     void SetInputData(vtkSmartPointer<vtkDataObject> data) override {
-        auto poly = vtkPolyData::SafeDownCast(data);
-        if (poly) {
-            m_mapper->SetInputData(poly);
-        }
+        if(auto poly=vtkPolyData::SafeDownCast(data))SetStaticInput(poly);
     }
-
-    void SetOverlayState(
-        const FeatureOverlayState& state) override {
+    void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,std::size_t capacity,std::function<void()> notify) {
+        {const std::lock_guard<std::mutex> lock(m_wakeMutex);m_requestFrame=notify;}
+        m_stream.SetCache(std::move(cache),capacity,std::move(notify));
+        m_streamActor->VisibilityOff();
+    }
+    void SetObjectRange(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,bool isolated) {
+        m_stream.SetObjectRange(range,isolated);
+        m_isIsolated=isolated&&range.has_value();
+        UpdateStaticVisibility();
+    }
+    // 3D 拾取直接命中静态合并网格；返回的 cell 编号即正式面序号。
+    std::optional<std::uint64_t> GetPickedFace(int x,int y,vtkRenderer* renderer) {
+        if(!renderer||!m_hasStatic||renderer!=m_lodRenderer.GetPointer()||!m_staticActor->GetVisibility())return {};
+        auto* data=vtkPolyData::SafeDownCast(m_staticMapper->GetInput());
+        auto* ids=data&&data->GetCellData()?vtkDataArray::SafeDownCast(data->GetCellData()->GetArray("gap.display.id")):nullptr;
+        if(!ids)return {};
+        vtkNew<vtkActor> candidate;candidate->ShallowCopy(m_staticActor);candidate->PickableOn();
+        vtkNew<vtkCellPicker> picker;picker->PickFromListOn();picker->AddPickList(candidate);
+        if(!picker->Pick(x,y,0,renderer))return {};
+        const auto cell=picker->GetCellId();
+        if(cell<0||cell>=ids->GetNumberOfTuples())return {};
+        const auto value=ids->GetComponent(cell,0);
+        return std::isfinite(value)&&value>0?std::optional<std::uint64_t>{static_cast<std::uint64_t>(value)}:std::nullopt;
+    }
+    FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
+    // 视图 tick 调用：相机静止超过 150ms 时恢复静止画质并请求一次宿主重绘。
+    bool RefreshLod() {
+        if(!m_isInteracting)return false;
+        if(std::chrono::steady_clock::now()-m_lastCameraChange<=std::chrono::milliseconds(150))return false;
+        m_isInteracting=false;ApplyInteractionLod(false);return true;
+    }
+    void SetOverlayState(const FeatureOverlayState& state) override {
         // 自动跟随主视图的模型变换（鼠标拖拽旋转平移）。
         Set3DPropsTransform(state.modelToWorld);
         m_stream.SetState(state);
     }
-    void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,std::size_t capacity,std::function<void()> notify) {
-        m_stream.SetCache(std::move(cache),capacity,std::move(notify));
+    void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
+        FeatureOverlayBase::AttachRenderer(renderer);
+        m_stream.AttachRenderer(renderer);
+        m_lodRenderer=renderer;
+        // 新 renderer 的相机时间基线在首个静止帧建立。
+        m_lastCameraTime=0;
+        if(renderer&&!m_lodTag)m_lodTag=renderer->AddObserver(vtkCommand::StartEvent,m_lodObserver,1.0F);
     }
-    FeatureInternal::SpatialMeshView& GetDisplay() noexcept {return m_stream;}
-    void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {FeatureOverlayBase::AttachRenderer(renderer);m_stream.AttachRenderer(renderer);}
-    void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {m_stream.DetachRenderer();FeatureOverlayBase::DetachRenderer(renderer);}
+    void DetachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
+        ApplyInteractionLod(false);
+        // 卸载后不再允许唤醒线程触发宿主帧回调。
+        {const std::lock_guard<std::mutex> lock(m_wakeMutex);m_requestFrame=nullptr;m_wakePending=false;}
+        m_isInteracting=false;m_lastCameraTime=0;
+        if(m_lodRenderer&&m_lodTag)m_lodRenderer->RemoveObserver(m_lodTag);
+        m_lodTag=0;m_lodRenderer=nullptr;
+        m_stream.DetachRenderer();
+        FeatureOverlayBase::DetachRenderer(renderer);
+    }
+private:
+    static void SetActorStyle(const vtkSmartPointer<vtkActor>& actor) {
+        actor->GetProperty()->SetColor(1.0,0.0,0.0); // 红色标出孔隙，和主模型材质色区分开
+        actor->GetProperty()->SetOpacity(1.0);         // 保持不透明，避免小孔隙在等值面后被背景吞掉
+        actor->GetProperty()->SetLighting(false);      // 关闭光照，避免红色标签被场景光照改色
+        actor->SetPickable(false);
+    }
+    void ApplyDisplay(const GapDisplayData& display) {
+        m_staticMapper->ScalarVisibilityOn();
+        m_staticMapper->SetScalarModeToUseCellData();
+        m_staticMapper->SetLookupTable(display.labels);
+        m_staticMapper->UseLookupTableScalarRangeOn();
+        m_staticActor->GetProperty()->SetOpacity(display.params.opacity);
+        m_legend=vtkSmartPointer<AnalysisLegend>::New();auto& legend=m_legend;
+        legend->SetLookupTable(display.volumes);
+        AnalysisColorStyle::SetLegend(*legend, u8"孔隙体积 [mm³]");
+        legend->SetMapping(display.mappingRange,GapDisplayData::GetColorRamp(display.params),display.hasRegions);
+        legend->SetPosition(display.params.legendPosition[0],display.params.legendPosition[1]);
+        legend->SetVisibility(display.params.hasLegend);
+        AttachProp(legend);
+    }
+    void UpdateStaticVisibility() {
+        m_staticActor->SetVisibility(m_hasStatic&&!m_isIsolated);
+    }
+    void UpdateInteractionLod() {
+        auto* renderer=m_lodRenderer.GetPointer();if(!renderer)return;
+        auto* camera=renderer->GetActiveCamera();if(!camera)return;
+        const auto now=std::chrono::steady_clock::now();
+        const auto cameraTime=camera->GetMTime();
+        // 挂载后的静止首帧只建立基线，不得误入拖拽态或关闭 OIT。
+        if(m_lastCameraTime==0) {
+            m_lastCameraTime=cameraTime;m_lastCameraChange=now;return;
+        }
+        if(cameraTime!=m_lastCameraTime) {
+            m_lastCameraTime=cameraTime;m_lastCameraChange=now;
+            if(!m_isInteracting){m_isInteracting=true;ApplyInteractionLod(true);}
+            // 每次相机变更都刷新 160 ms 防抖；持续拖拽时只在最后一次变更后恢复。
+            NotifyWake();
+        } else if(m_isInteracting&&now-m_lastCameraChange>std::chrono::milliseconds(150)) {
+            m_isInteracting=false;ApplyInteractionLod(false);
+        }
+    }
+    void ApplyInteractionLod(const bool interacting) {
+        auto* renderer=m_lodRenderer.GetPointer();if(!renderer)return;
+        if(interacting) {
+            // 拖拽期临时关闭深度剥离并压到 1 层；静止后按快照恢复，宿主已恢复时不覆盖。
+            if(!m_hasPeelSnapshot) {
+                m_savedPeels=renderer->GetMaximumNumberOfPeels();
+                m_savedUsePeeling=renderer->GetUseDepthPeeling();
+                m_hasPeelSnapshot=true;
+                renderer->SetUseDepthPeeling(0);
+                renderer->SetMaximumNumberOfPeels(1);
+            }
+        } else if(m_hasPeelSnapshot) {
+            if(renderer->GetUseDepthPeeling()==0)renderer->SetUseDepthPeeling(m_savedUsePeeling);
+            if(renderer->GetMaximumNumberOfPeels()<=1)renderer->SetMaximumNumberOfPeels(m_savedPeels);
+            m_hasPeelSnapshot=false;
+        }
+    }
+    void NotifyWake() {
+        {const std::lock_guard<std::mutex> lock(m_wakeMutex);m_wakePending=true;}
+        m_wakeCv.notify_one();
+    }
+    void StartWakeThread() {
+        if(m_wakeThread.joinable())return;
+        m_wakeThread=std::thread([this]{
+            std::unique_lock<std::mutex> lock(m_wakeMutex);
+            for(;;) {
+                m_wakeCv.wait(lock,[&]{return m_wakeStop||m_wakePending;});
+                if(m_wakeStop)break;
+                m_wakePending=false;
+                if(m_wakeCv.wait_for(lock,std::chrono::milliseconds(160),[&]{return m_wakeStop||m_wakePending;}))continue;
+                if(m_wakeStop)break;
+                const auto request=m_requestFrame;
+                lock.unlock();
+                if(request){try{request();}catch(...){}}
+                lock.lock();
+            }
+        });
+    }
+    void StopWakeThread() {
+        {const std::lock_guard<std::mutex> lock(m_wakeMutex);m_wakeStop=true;}
+        m_wakeCv.notify_all();
+        if(m_wakeThread.joinable())m_wakeThread.join();
+    }
 };
 
 // =====================================================================

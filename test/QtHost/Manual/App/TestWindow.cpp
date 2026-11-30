@@ -8,6 +8,8 @@
 #include "Host/RoiEditingHostFeature.h"
 #ifdef MANUAL_GAP
 #include "Host/GapHostTypes.h"
+#include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #endif
 #if defined(MANUAL_ROI) && defined(MANUAL_SURFACE)
 #include "../../../../MVVCVTK/features/RoiEditing/src/RoiSparseProjectionView.h"
@@ -145,6 +147,9 @@
 #include <vtkBoxRepresentation.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
+#include <vtkCompositePolyDataMapper.h>
+#include <vtkMultiBlockDataSet.h>
+#include <vtkCellData.h>
 #include <vtkPropCollection.h>
 #include <vtkActor.h>
 #include <vtkCamera.h>
@@ -15126,6 +15131,391 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
     captureClearedUi();
     check(clearedReset, "cleared-page-reset", clearedUiDetail.trimmed());
     shot(useRoi ? "07-cleared-roi" : "07-cleared-full");
+    flush();
+    return ok;
+}
+
+bool TestWindow::RunGapDragBench(const QString& outputDir, const bool useRoi)
+{
+    QDir dir(outputDir);
+    QDir().mkpath(outputDir);
+    QStringList lines;
+    bool ok = true;
+    const auto note = [&](const QString& text) {
+        lines << text;
+        std::cout << "GAPDRAG " << text.toStdString() << '\n' << std::flush;
+    };
+    const auto check = [&](const bool value, const QString& name, const QString& detail = {}) {
+        if (!value) ok = false;
+        note(QString("%1 %2%3").arg(value ? QStringLiteral("PASS") : QStringLiteral("FAIL"), name,
+            detail.isEmpty() ? QString() : QStringLiteral(" | ") + detail));
+        return value;
+    };
+    const auto flush = [&]() {
+        QFile file(dir.filePath(QStringLiteral("gap-drag.log")));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QTextStream stream(&file); stream.setCodec("UTF-8");
+            stream << lines.join('\n') << '\n';
+        }
+    };
+    const auto pump = [](const int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto waitFor = [&](const std::function<bool()>& predicate, const int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) { if (predicate()) return true; pump(100); }
+        return predicate();
+    };
+    const auto capture = [&](const QString& name, const bool pumpFirst) {
+        if (pumpFirst) pump(400);
+        const auto path = dir.filePath(name + QStringLiteral(".png"));
+        if (!grab().save(path)) { ok = false; note(QString("MISSING shot %1").arg(path)); }
+        else note(QString("SAVED shot %1").arg(path));
+        const auto session = GetSession();
+        if (!session) return;
+        for (const auto& endpoint : session->GetRenderViewEndpoints()) {
+            if (!endpoint.renderWindow) continue;
+            try { endpoint.renderWindow->Render(); } catch (...) { continue; }
+            vtkNew<vtkWindowToImageFilter> captureFilter;
+            captureFilter->SetInput(endpoint.renderWindow);
+            captureFilter->ReadFrontBufferOff();
+            captureFilter->SetScale(1);
+            captureFilter->Update();
+            vtkNew<vtkPNGWriter> writer;
+            const auto viewPath = dir.filePath(name + QStringLiteral("-")
+                + QString::fromStdString(endpoint.id) + QStringLiteral(".png"));
+            writer->SetFileName(viewPath.toUtf8().constData());
+            writer->SetInputConnection(captureFilter->GetOutputPort());
+            writer->Write();
+            if (QFileInfo::exists(viewPath)) note(QString("SAVED view %1").arg(viewPath));
+        }
+    };
+
+    ShowPage("gap");
+    pump(800);
+    auto* gap = GetModule("Gap");
+    auto* page = GetPageWidgetForTest("gap");
+    if (!check(gap && page, "gap-page")) { flush(); return false; }
+    auto* start = page->findChild<QPushButton*>("gap-start");
+    if (!check(start != nullptr, "gap-start")) { flush(); return false; }
+    check(waitFor([&] { return start->isEnabled(); }, 180000), "gap-start-enabled");
+
+    if (useRoi) {
+        auto* roiModule = GetModule("Roi");
+        const auto session = GetSession();
+        const auto descriptor = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        if (!check(roiModule && descriptor, "roi-input")) { flush(); return false; }
+        std::array<double, 3> center{};
+        for (int row = 0; row < 3; ++row) {
+            center[row] = descriptor->origin[row];
+            for (int axis = 0; axis < 3; ++axis)
+                center[row] += descriptor->direction[row * 3 + axis] * descriptor->spacing[axis]
+                    * (descriptor->extent[2 * axis] + descriptor->extent[2 * axis + 1]) * 0.5;
+        }
+        std::array<double, 3> size{};
+        for (int axis = 0; axis < 3; ++axis)
+            size[axis] = (descriptor->extent[2 * axis + 1] - descriptor->extent[2 * axis] + 1)
+                * descriptor->spacing[axis];
+        size[2] *= 0.4;
+        roiModule->SendAction("Begin", {{"shape", "Box"}, {"name", "crop-roi"}, {"group", "stage15"},
+            {"description", "bottle mid band"}, {"isArchived", false},
+            {"centerMM", GetValues(center)}, {"sizeMM", GetValues(size)}});
+        const auto editor = std::dynamic_pointer_cast<RoiEditingHostFeature>(GetTestFeature("roi-editing"));
+        const bool draft = waitFor([&] { return editor && editor->GetState().hasDraft; }, 30000);
+        check(draft, "roi-draft");
+        if (draft) roiModule->SendAction("Commit", QJsonObject{});
+        QString roiRef;
+        const bool committed = waitFor([&] {
+            if (!session) return true;
+            for (const auto& roi : session->GetRoiDescriptors())
+                if (QString::fromStdString(roi.metadata.name) == QStringLiteral("crop-roi"))
+                    roiRef = GetRefText(roi.revision);
+            return !roiRef.isEmpty() && (!editor || !editor->GetState().hasDraft);
+        }, 60000);
+        check(committed && !roiRef.isEmpty(), "roi-committed", roiRef);
+        if (!ok) { flush(); return false; }
+        page->SetFieldChecked("gap-use-detection-region", true);
+        pump(200);
+        page->SetFieldText("gap-detection-roi", roiRef);
+        pump(300);
+        const auto collected = page->CollectForTest("Start");
+        check(collected.value("detectionRoi").toString() == roiRef, "roi-bound");
+        check(collected.value("roiPolicy").toString() == QStringLiteral("InsideOnly"), "roi-policy-insideonly");
+    }
+
+    const auto begin = QDateTime::currentMSecsSinceEpoch();
+    start->click();
+    bool started = false;
+    const bool completed = waitFor([&] {
+        gap->Observe();
+        const auto observed = gap->GetObservedState();
+        if (gap->GetHasPending()) { started = true; return false; }
+        if (!started) return false;
+        return !observed.value("isBusy").toBool()
+            && (observed.value("hasResult").toBool() || observed.value("analysisState").toInt() == 3);
+    }, 1800000);
+    note(QString("TIMING analysis_wait_ms=%1").arg(QDateTime::currentMSecsSinceEpoch() - begin));
+    check(completed, "analysis-completed");
+    const bool displayReady = waitFor([&] {
+        gap->Observe();
+        const auto observed = gap->GetObservedState();
+        return observed.value("isDisplayComplete").toBool() || observed.value("hasDisplayFailure").toBool();
+    }, 600000);
+    check(displayReady, "display-complete");
+    gap->Observe();
+    const auto observed = gap->GetObservedState();
+    note(QString("STATS evaluationVoxels=%1 voidCount=%2 boundaryUncertain=%3 voidVolumeMM3=%4 porosityAvailable=%5")
+        .arg(QString::number(observed.value("evaluationVoxels").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("voidCount").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("boundaryUncertainCount").toVariant().toULongLong()))
+        .arg(QString::number(observed.value("voidVolumeMM3").toDouble(), 'g', 10))
+        .arg(observed.value("porosityAvailable").toBool() ? 1 : 0));
+    pump(800);
+
+    QVTKOpenGLNativeWidget* view = nullptr;
+    for (const auto& item : GetRuntime().views)
+        if (item.id == QStringLiteral("primary-3d"))
+            view = qobject_cast<QVTKOpenGLNativeWidget*>(item.widget);
+    auto* renderWindow = view ? view->renderWindow() : nullptr;
+    auto* renderer = renderWindow && renderWindow->GetRenderers()
+        ? renderWindow->GetRenderers()->GetFirstRenderer() : nullptr;
+    auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
+    if (!check(renderWindow && renderer && camera, "renderer")) { flush(); return false; }
+    note(QString("OIT depth_peeling=%1 max_peels=%2 occlusion_ratio=%3")
+        .arg(renderer->GetUseDepthPeeling()).arg(renderer->GetMaximumNumberOfPeels())
+        .arg(renderer->GetOcclusionRatio(), 0, 'g', 6));
+    if (const auto session = GetSession()) {
+        if (const auto state = session->GetRenderViewState({"primary-3d"})) {
+            note(QString("VIEW mode=%1 quality=%2 isoQuality=%3 interacting=%4")
+                .arg(static_cast<int>(state->viewMode)).arg(static_cast<int>(state->volumeQuality))
+                .arg(static_cast<int>(state->isoQuality)).arg(state->isInteracting ? 1 : 0));
+        }
+    }
+
+    // 3D 孔隙网格规模：按每个 polydata 块上的显示编号数组识别孔隙 actor，排除体/等值面。
+    const auto collectGapMesh = [&] {
+        qint64 points = 0, cells = 0;
+        int blocks = 0, actors = 0;
+        if (!renderer) return std::array<qint64, 4>{0, 0, 0, 0};
+        auto* props = renderer->GetActors();
+        props->InitTraversal();
+        while (auto* actor = props->GetNextActor()) {
+            if (!actor->GetVisibility()) continue;
+            auto* mapper = actor->GetMapper();
+            if (auto* composite = vtkCompositePolyDataMapper::SafeDownCast(mapper)) {
+                auto* multi = vtkMultiBlockDataSet::SafeDownCast(composite->GetInputDataObject(0, 0));
+                if (!multi) continue;
+                qint64 actorPoints = 0, actorCells = 0;
+                int actorBlocks = 0;
+                for (unsigned index = 0; index < multi->GetNumberOfBlocks(); ++index) {
+                    auto* data = vtkPolyData::SafeDownCast(multi->GetBlock(index));
+                    if (!data || !data->GetCellData()->GetArray("gap.display.id")) continue;
+                    actorPoints += data->GetNumberOfPoints();
+                    actorCells += data->GetNumberOfPolys();
+                    ++actorBlocks;
+                }
+                if (actorBlocks) { points += actorPoints; cells += actorCells; blocks += actorBlocks; ++actors; }
+            }
+            else if (auto* poly = vtkPolyDataMapper::SafeDownCast(mapper)) {
+                auto* data = poly->GetInput();
+                if (!data || !data->GetCellData()->GetArray("gap.display.id")) continue;
+                points += data->GetNumberOfPoints();
+                cells += data->GetNumberOfPolys();
+                ++blocks; ++actors;
+            }
+        }
+        return std::array<qint64, 4>{points, cells, blocks, actors};
+    };
+    const auto mesh = collectGapMesh();
+    note(QString("MESH points=%1 triangles=%2 blocks=%3 actors=%4")
+        .arg(mesh[0]).arg(mesh[1]).arg(mesh[2]).arg(mesh[3]));
+    if (const auto feature = std::dynamic_pointer_cast<GapHostFeature>(GetTestFeature("GapAnalysis"))) {
+        const auto diagnostics = GapInternal::GetHostDiagnostics(*feature);
+        note(QString("CACHE batches_read=%1 faces_read=%2 cache_hits=%3 entries=%4")
+            .arg(diagnostics.displayCacheBatchesRead).arg(diagnostics.displayCacheFacesRead)
+            .arg(diagnostics.displayCacheHits).arg(diagnostics.displayCacheEntries));
+    }
+
+    const auto measureFrames = [&](const QString& tag, const int frames) {
+        for (int warmup = 0; warmup < 5; ++warmup) {
+            camera->Azimuth(0.5);
+            renderer->ResetCameraClippingRange();
+            renderWindow->Render();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        std::vector<double> micros;
+        micros.reserve(static_cast<std::size_t>(frames));
+        for (int index = 0; index < frames; ++index) {
+            camera->Azimuth(1.5);
+            camera->Elevation((index % 2) ? 0.3 : -0.3);
+            renderer->ResetCameraClippingRange();
+            QElapsedTimer timer; timer.start();
+            renderWindow->Render();
+            micros.push_back(timer.nsecsElapsed() / 1000.0);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        std::sort(micros.begin(), micros.end());
+        const auto percentile = [&](const double fraction) {
+            if (micros.empty()) return 0.0;
+            return micros[std::min(micros.size() - 1, static_cast<std::size_t>(fraction * micros.size()))];
+        };
+        double sum = 0;
+        for (const auto value : micros) sum += value;
+        const double mean = micros.empty() ? 0.0 : sum / micros.size();
+        note(QString("FRAME tag=%1 frames=%2 avg_us=%3 p50_us=%4 p95_us=%5 max_us=%6 fps=%7")
+            .arg(tag).arg(micros.size()).arg(mean, 0, 'f', 1)
+            .arg(percentile(0.5), 0, 'f', 1).arg(percentile(0.95), 0, 'f', 1)
+            .arg(micros.empty() ? 0.0 : micros.back(), 0, 'f', 1)
+            .arg(mean > 0 ? 1e6 / mean : 0.0, 0, 'f', 2));
+    };
+    measureFrames(QStringLiteral("gap-overlay"), 120);
+    capture(QStringLiteral("drag-camera-gap"), false);
+
+    // 对照：隐藏孔隙 actor 只测体/等值面；隐藏主模型只测孔隙网格。
+    const auto setGapVisible = [&](const bool visible) {
+        // 只切 3D 主体的静态 actor；stream/selection 复合 actor 的显隐由服务管理。
+        auto* props = renderer->GetActors();
+        props->InitTraversal();
+        while (auto* actor = props->GetNextActor()) {
+            auto* poly = vtkPolyDataMapper::SafeDownCast(actor->GetMapper());
+            auto* data = poly ? poly->GetInput() : nullptr;
+            if (data && data->GetCellData()->GetArray("gap.display.id")) actor->SetVisibility(visible);
+        }
+    };
+    setGapVisible(false);pump(500);
+    measureFrames(QStringLiteral("volume-only"), 120);
+    setGapVisible(true);pump(500);
+    std::vector<vtkActor*> mainActors;
+    std::vector<vtkVolume*> mainVolumes;
+    {
+        auto* props = renderer->GetActors();
+        props->InitTraversal();
+        while (auto* actor = props->GetNextActor()) {
+            auto* mapper = actor->GetMapper();
+            bool isGap = false;
+            if (auto* composite = vtkCompositePolyDataMapper::SafeDownCast(mapper)) {
+                auto* multi = vtkMultiBlockDataSet::SafeDownCast(composite->GetInputDataObject(0, 0));
+                if (multi) for (unsigned index = 0; index < multi->GetNumberOfBlocks(); ++index) {
+                    auto* data = vtkPolyData::SafeDownCast(multi->GetBlock(index));
+                    if (data && data->GetCellData()->GetArray("gap.display.id")) { isGap = true; break; }
+                }
+            }
+            else if (auto* poly = vtkPolyDataMapper::SafeDownCast(mapper)) {
+                auto* data = poly->GetInput();
+                isGap = data && data->GetCellData()->GetArray("gap.display.id");
+            }
+            if (!isGap && actor->GetVisibility()) { actor->VisibilityOff(); mainActors.push_back(actor); }
+        }
+        if (auto* volumes = renderer->GetVolumes()) {
+            volumes->InitTraversal();
+            while (auto* volume = volumes->GetNextVolume())
+                if (volume->GetVisibility()) { volume->VisibilityOff(); mainVolumes.push_back(volume); }
+        }
+    }
+    note(QString("GAP_ONLY hidden_actors=%1 hidden_volumes=%2")
+        .arg(static_cast<int>(mainActors.size())).arg(static_cast<int>(mainVolumes.size())));
+    measureFrames(QStringLiteral("gap-only"), 60);
+    for (auto* actor : mainActors) actor->VisibilityOn();
+    for (auto* volume : mainVolumes) volume->VisibilityOn();
+    pump(400);
+
+    // 真实鼠标拖拽：帧间隔来自渲染 EndEvent；中态与松手后 150/600 ms 各留实拍。
+    const auto sendMouse = [&](const QEvent::Type type, const QPoint& position,
+        const Qt::MouseButtons buttons, const Qt::MouseButton button) {
+        QMouseEvent event(type, position, view->mapToGlobal(position), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(view, &event);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    };
+    const auto runMouseDrag = [&](const QString& tag) {
+        std::vector<qint64> frameEnds;
+        auto callback = vtkSmartPointer<vtkCallbackCommand>::New();
+        callback->SetClientData(&frameEnds);
+        callback->SetCallback([](vtkObject*, unsigned long eventId, void* data, void*) {
+            if (eventId == vtkCommand::EndEvent)
+                static_cast<std::vector<qint64>*>(data)->push_back(
+                    static_cast<qint64>(QDateTime::currentMSecsSinceEpoch()));
+        });
+        const auto endTag = renderWindow->AddObserver(vtkCommand::EndEvent, callback);
+        const QPoint center = view->rect().center();
+        QElapsedTimer dragClock;
+        dragClock.start();
+        sendMouse(QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+        pump(8);
+        QPoint last = center;
+        for (int index = 1; index <= 60; ++index) {
+            const double angle = 2.0 * 3.14159265358979323846 * index / 20.0;
+            const QPoint next(center.x() + static_cast<int>(std::lround(40.0 * std::cos(angle))),
+                center.y() + static_cast<int>(std::lround(40.0 * std::sin(angle))));
+            sendMouse(QEvent::MouseMove, next, Qt::LeftButton, Qt::NoButton);
+            last = next;
+            if (index == 30) {
+                // 先记录拖拽中的 LOD 状态，再做会停顿的截图（截图停顿本身会触发 150 ms 恢复）。
+                note(QStringLiteral("DRAG_LOD tag=%1 depth_peeling=%2 max_peels=%3")
+                    .arg(tag).arg(renderer->GetUseDepthPeeling()).arg(renderer->GetMaximumNumberOfPeels()));
+                capture(QStringLiteral("drag-") + tag + QStringLiteral("-mid"), false);
+            }
+            pump(8);
+        }
+        sendMouse(QEvent::MouseButtonRelease, last, Qt::NoButton, Qt::LeftButton);
+        const auto dragElapsed = dragClock.elapsed();
+        pump(20);
+        renderWindow->RemoveObserver(endTag);
+        callback->SetClientData(nullptr);
+        std::vector<qint64> intervals;
+        for (std::size_t index = 1; index < frameEnds.size(); ++index)
+            intervals.push_back(frameEnds[index] - frameEnds[index - 1]);
+        std::sort(intervals.begin(), intervals.end());
+        const auto intervalPercentile = [&](const double fraction) {
+            if (intervals.empty()) return qint64{-1};
+            return intervals[std::min(intervals.size() - 1, static_cast<std::size_t>(fraction * intervals.size()))];
+        };
+        note(QString("MOUSE_DRAG tag=%1 moves=60 elapsed_ms=%2 renders=%3 p50_ms=%4 p95_ms=%5 max_ms=%6 fps=%7")
+            .arg(tag).arg(dragElapsed).arg(static_cast<qint64>(frameEnds.size()))
+            .arg(intervalPercentile(0.5)).arg(intervalPercentile(0.95))
+            .arg(intervals.empty() ? -1 : intervals.back())
+            .arg(dragElapsed > 0 ? frameEnds.size() * 1000.0 / dragElapsed : 0.0, 0, 'f', 2));
+        // 松手后 160 ms 触发 LOD 恢复，再各渲染一帧比较拖拽中态/静止态画质。
+        pump(160);
+        renderWindow->Render();
+        capture(QStringLiteral("drag-") + tag + QStringLiteral("-after-150ms"), false);
+        note(QStringLiteral("AFTER_LOD tag=%1 depth_peeling=%2 max_peels=%3")
+            .arg(tag).arg(renderer->GetUseDepthPeeling()).arg(renderer->GetMaximumNumberOfPeels()));
+        pump(450);
+        renderWindow->Render();
+        capture(QStringLiteral("drag-") + tag + QStringLiteral("-after-600ms"), false);
+    };
+
+    runMouseDrag(QStringLiteral("iso"));
+    // 体渲染模式与 OIT 剥离层数对照：分离体积/孔隙网格/深度剥离各自的帧开销。
+    if (auto* viewPanel = GetModule("View")) {
+        viewPanel->SendAction("Set", QJsonObject{{"viewId", "primary-3d"}, {"mode", "Volume"}});
+        check(waitFor([&] { viewPanel->Observe(); return !viewPanel->GetHasPending(); }, 300000), "volume-mode-set");
+        pump(1500);
+        const auto volumeMesh = collectGapMesh();
+        note(QString("MESH tag=volume-mode points=%1 triangles=%2 blocks=%3 actors=%4")
+            .arg(volumeMesh[0]).arg(volumeMesh[1]).arg(volumeMesh[2]).arg(volumeMesh[3]));
+        measureFrames(QStringLiteral("volume-mode-gap"), 60);
+        const auto peels = renderer->GetMaximumNumberOfPeels();
+        renderer->SetMaximumNumberOfPeels(2);
+        measureFrames(QStringLiteral("volume-mode-gap-peels2"), 60);
+        renderer->SetMaximumNumberOfPeels(peels);
+        if (renderer->GetUseDepthPeeling()) {
+            renderer->SetUseDepthPeeling(0);
+            measureFrames(QStringLiteral("volume-mode-gap-nooit"), 60);
+            renderer->SetUseDepthPeeling(1);
+            renderer->SetMaximumNumberOfPeels(peels);
+        }
+    }
+    runMouseDrag(QStringLiteral("volume"));
+    gap->Observe();
+    const auto after = gap->GetObservedState();
+    note(QString("AFTER displayComplete=%1 displayMessage=%2")
+        .arg(after.value("isDisplayComplete").toBool() ? 1 : 0)
+        .arg(after.value("displayMessage").toString()));
     flush();
     return ok;
 }
