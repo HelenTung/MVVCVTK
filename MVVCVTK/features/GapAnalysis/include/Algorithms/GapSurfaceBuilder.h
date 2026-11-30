@@ -235,7 +235,7 @@ public:
             return true;
         };
 
-        // 5. 巨型连通孔腔：按自适应步长（2..8）在粗栅格上重采样标签并提取展示壳。
+        // 5. 巨型连通孔腔：按自适应步长（2..4）在粗栅格上重采样标签并提取展示壳。
         // 统计、目录、2D 标签均不经过这里；只有 3D 展示几何被降采样。
         const auto getCoarseStep=[](const VoidRegion& region)->int {
             constexpr double giantVoxels=1'000'000.0;
@@ -287,22 +287,21 @@ public:
             auto* poly=filter->GetOutput();
             auto* polyPoints=poly->GetPoints();auto* polys=poly->GetPolys();
             if(!polyPoints||!polys)return true;
-            // 粗栅格索引 0 对应原图像 bbox 起点的 step 块中心；spacing 按 step 放大。
-            std::array<double,3> coarseOrigin{};
-            for(int row=0;row<3;++row) {
-                coarseOrigin[row]=origin[row];
-                for(int col=0;col<3;++col)
-                    coarseOrigin[row]+=axisDir[row][col]*spacing[col]*(static_cast<double>(box[col*2])+(step-1)*0.5);
-            }
-            const std::array<double,3> coarseSpacing{spacing[0]*step,spacing[1]*step,spacing[2]*step};
+            // 粗格顶点先换算到全分辨率体素连续索引，并钳位到区域包围盒 ±0.5；
+            // 尾块不足一个 step 时高侧不再外扩（最多 step-1 体素），再按图像 origin/spacing 计算物理坐标。
+            const auto coarseFineIndex=[&](const double local,const int axis)->double {
+                const double fine=static_cast<double>(box[axis*2])+(local-1.0)*step+(step-1)*0.5;
+                return std::clamp(fine,static_cast<double>(box[axis*2])-0.5,
+                    static_cast<double>(box[axis*2+1])+0.5);
+            };
             const auto pointOffset=output.points.size()/3;
             const auto pointCount=static_cast<std::size_t>(polyPoints->GetNumberOfPoints());
             output.points.ResizeUninitialized(output.points.size()+pointCount*3);
             auto* target=output.points.data()+pointOffset*3;
             for(vtkIdType index=0;index<polyPoints->GetNumberOfPoints();++index) {
                 double local[3];polyPoints->GetPoint(index,local);
-                // 掩膜索引 i 对应粗格 i-1（i=0 为低侧边界格）；坐标以 cx=0 粗格中心为原点。
-                pointAt({local[0]-1.0,local[1]-1.0,local[2]-1.0},coarseOrigin.data(),coarseSpacing.data(),target+index*3);
+                const std::array<double,3> fine{coarseFineIndex(local[0],0),coarseFineIndex(local[1],1),coarseFineIndex(local[2],2)};
+                pointAt(fine,origin,spacing,target+index*3);
             }
             polys->InitTraversal();vtkIdType cellCount=0;const vtkIdType* cellIds=nullptr;
             while(polys->GetNextCell(cellCount,cellIds)) {
@@ -390,7 +389,19 @@ public:
                 target.ResizeUninitialized(old+source.size());
                 std::memcpy(target.data()+old,source.data(),source.size()*sizeof(typename std::remove_reference_t<decltype(target)>::value_type));
             };
-            append(points,output.points);append(cells,output.cells);append(labels,output.labels);
+            // 区域输出使用区域局部顶点号；拼接时必须叠加全局 firstPoint，否则除首区域外全部错指。
+            const auto appendCells=[&](const PagedArray<std::uint64_t>& source,const std::uint64_t pointOffset) {
+                if(!source.size())return;
+                const auto old=cells.size();
+                cells.ResizeUninitialized(old+source.size());
+                auto* destination=cells.data()+old;
+                const auto* input=source.data();
+                if(!pointOffset){std::memcpy(destination,input,source.size()*sizeof(std::uint64_t));return;}
+                for(std::size_t index=0;index<source.size();++index)destination[index]=input[index]+pointOffset;
+            };
+            append(points,output.points);
+            appendCells(output.cells,static_cast<std::uint64_t>(firstPoint));
+            append(labels,output.labels);
             perfBlocks+=output.blocks;
             if(ranges)ranges->push_back({region.id,firstPoint,points.size()/3-firstPoint,
                 firstTriangle,cells.size()/3-firstTriangle});

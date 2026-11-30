@@ -2,6 +2,7 @@
 #include "Render/GapDisplayData.h"
 #include "Data/DataGraphStore.h"
 #include "Geometry/RoiEvaluator.h"
+#include <vtkIdList.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkTriangleFilter.h>
 #include <iostream>
@@ -100,6 +101,34 @@ bool Geometry() {
     vtkNew<vtkFlyingEdges3D> reference;reference->SetInputData(binary);reference->SetValue(0,.5);reference->Update();
     if(surface->GetNumberOfCells()!=reference->GetOutput()->GetNumberOfCells()||surface->GetNumberOfPoints()!=reference->GetOutput()->GetNumberOfPoints())return false;
     {
+        // 两个空间分离区域：编号必须落在各自范围，三角形顶点必须落在各自 bbox ±0.5。
+        vtkNew<vtkImageData> two;two->SetDimensions(40,40,40);two->AllocateScalars(VTK_INT,1);
+        auto* twoValues=static_cast<int*>(two->GetScalarPointer());std::fill_n(twoValues,40*40*40,0);
+        *static_cast<int*>(two->GetScalarPointer(5,5,5))=10;
+        *static_cast<int*>(two->GetScalarPointer(30,30,30))=20;
+        *static_cast<int*>(two->GetScalarPointer(30,30,31))=20;
+        VoidRegion twoLow;twoLow.id=10;twoLow.voxelCount=1;twoLow.bbox={5,5,5,5,5,5};
+        VoidRegion twoHigh;twoHigh.id=20;twoHigh.voxelCount=2;twoHigh.bbox={30,30,30,30,30,31};
+        DataArray<GapSurfaceRange> twoRanges;
+        const auto twoMesh=GapSurfaceBuilder::Build(two,{twoLow,twoHigh},stopping,{},nullptr,&twoRanges);
+        if(!twoMesh||twoRanges.size()!=2)return fail("two-region mesh");
+        const std::map<std::int32_t,std::array<int,6>> twoBoxes{{10,twoLow.bbox},{20,twoHigh.bbox}};
+        for(const auto& range:twoRanges) {
+            const auto& box=twoBoxes.at(range.id);
+            for(std::uint64_t triangle=range.firstTriangle;triangle<range.firstTriangle+range.triangleCount;++triangle) {
+                vtkNew<vtkIdList> cell;twoMesh->GetPolys()->GetCellAtId(static_cast<vtkIdType>(triangle),cell.GetPointer());
+                for(vtkIdType corner=0;corner<cell->GetNumberOfIds();++corner) {
+                    const auto id=static_cast<std::uint64_t>(cell->GetId(corner));
+                    if(id<range.firstPoint||id>=range.firstPoint+range.pointCount)return fail("two-region index range");
+                    double point[3];twoMesh->GetPoint(static_cast<vtkIdType>(id),point);
+                    for(int axis=0;axis<3;++axis)
+                        if(point[axis]<box[axis*2]-0.5-1e-9||point[axis]>box[axis*2+1]+0.5+1e-9)
+                            return fail("two-region vertex outside bbox");
+                }
+            }
+        }
+    }
+    {
         // 巨型区域展示壳：>1M 体素按粗栅格提取，确定、非空且显著小于原始面数。
         vtkNew<vtkImageData> giant;giant->SetDimensions(120,120,120);giant->AllocateScalars(VTK_INT,1);
         auto* giantValues=static_cast<int*>(giant->GetScalarPointer());
@@ -116,6 +145,12 @@ bool Geometry() {
         for(int axis=0;axis<3;++axis) {
             const auto center=0.5*(shellBounds[axis*2]+shellBounds[axis*2+1]);
             if(std::abs(center-57.0)>1.5)return fail("coarse shell center offset");
+        }
+        // 粗壳顶点必须钳位在区域包围盒 ±0.5 内，尾块高侧不得外扩。
+        for(vtkIdType point=0;point<shell->GetNumberOfPoints();++point) {
+            double position[3];shell->GetPoint(point,position);
+            for(int axis=0;axis<3;++axis)
+                if(position[axis]<4.5-1e-9||position[axis]>109.5+1e-9)return fail("coarse shell vertex outside bbox");
         }
         const auto again=GapSurfaceBuilder::Build(giant,{big},stopping);
         if(!again||again->GetNumberOfPoints()!=shell->GetNumberOfPoints()
@@ -258,6 +293,33 @@ int main(int argc,char** argv)
             unsigned char actual[4]; colors->GetTypedTuple(8LL * index + cell, actual);
             valid &= std::equal(actual, actual + 4, expected);
             valid &= sliceColor && std::equal(actual, actual + 4, sliceColor);
+        }
+    }
+    // 多区域顶点编号必须落在各自 [firstPoint, firstPoint+pointCount) 内。
+    if (valid) {
+        DataArray<GapSurfaceRange> ranges;
+        const auto ranged = GapSurfaceBuilder::Build(image, regions, stopping, {}, nullptr, &ranges);
+        valid &= ranged && ranges.size() == regions.size();
+        if (valid) {
+            std::map<std::int32_t, const GapSurfaceRange*> byId;
+            for (const auto& range : ranges) byId[range.id] = &range;
+            for (const auto& region : regions) {
+                const auto found = byId.find(region.id);
+                if (found == byId.end()) { valid = false; break; }
+                const auto* range = found->second;
+                for (std::uint64_t triangle = range->firstTriangle;
+                    valid && triangle < range->firstTriangle + range->triangleCount; ++triangle) {
+                    vtkNew<vtkIdList> cell;
+                    ranged->GetPolys()->GetCellAtId(static_cast<vtkIdType>(triangle), cell.GetPointer());
+                    for (vtkIdType corner = 0; corner < cell->GetNumberOfIds(); ++corner) {
+                        const auto id = static_cast<std::uint64_t>(cell->GetId(corner));
+                        if (id < range->firstPoint || id >= range->firstPoint + range->pointCount) {
+                            valid = false; break;
+                        }
+                    }
+                }
+                if (!valid) break;
+            }
         }
     }
     // 并行区域构建确定性：同一输入二次构建的点/面/标签逐位一致。
