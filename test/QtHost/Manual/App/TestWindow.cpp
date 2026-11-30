@@ -23592,9 +23592,23 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             GetModule("Data")->SendAction("UseData", {{"graphRevision", GetRefText(revision)}});
             const auto status = terminal(first, "Data", "UseData")["status"].toString();
             if (status != "Succeeded" && status != "SucceededWithDisplayFailure") return false;
+            // UseData 回执只代表数据侧受理；主视图可能仍在呈现上一份输入。View.Set 的
+            // Host 完成校验以派发时的视图 revision 为基线，若异步呈现收尾随后改写 revision，
+            // 同一命令会被误判为 "The accepted host operation failed."。与卸载路径一致，
+            // 必须等 primary-3d 的渲染输入 revision 同步到目标修订后再发显示命令。
             return F1F8Wait([&] {
+                // 切离表面默认隐藏源时，TestWindow 会在 UI 刷新里恢复体内容显示并下发
+                // 一次 deferred View.SetContentVisible。等这次恢复确实执行完，再让脚本的
+                // View.Set 进入同一视图事务序列。
+                const auto hiddenSource = GetRuntime().surfaceDefaultHiddenSource;
+                if (!hiddenSource.isEmpty() && hiddenSource != GetRefText(revision)) return false;
+                if (m_deferredContentViewSyncPending) return false;
+                auto* viewModule = GetModule("View");
+                if (viewModule && viewModule->GetHasPending()) return false;
                 const auto current = GetSession()->GetImageDescriptor();
-                return current && current->dataRevision == revision;
+                if (!current || current->dataRevision != revision) return false;
+                const auto view = GetSession()->GetRenderViewState({"primary-3d"});
+                return view && view->dataRevision == revision;
             }, 5000);
         };
         if (!select(masked)) return fail("R2B-P1-01-adopt");
@@ -24068,8 +24082,23 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
             // 表面默认显示曾把旧源的 3D 体内容压到 0：切离该源时恢复体内容。
             if (!GetRuntime().surfaceDefaultHiddenSource.isEmpty()
                 && inputRef != GetRuntime().surfaceDefaultHiddenSource) {
-                if (auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("display"), nullptr)))
-                    display->SetFieldChecked(QStringLiteral("layer-content"), true);
+                if (auto* display = dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("display"), nullptr))) {
+                    // 静默回显开关，并显式下发一次内容显隐（deferred，避免在 Host
+                    // onUpdated 内重入视图事务）。这条命令与后续脚本的 View.Set 属于同一
+                    // App 视图状态序列，必须让调用方等到它完成再发下一条。
+                    display->SetCheckSilently(QStringLiteral("layer-content"), true);
+                    SessionRuntime* const restoreRuntime = m_activeRuntime;
+                    m_deferredContentViewSyncPending = true;
+                    QTimer::singleShot(0, this, [this, restoreRuntime] {
+                        if (m_isClosing || m_activeRuntime != restoreRuntime) {
+                            m_deferredContentViewSyncPending = false;
+                            return;
+                        }
+                        if (auto* view = GetModule("View"))
+                            view->SendAction(QStringLiteral("SetContentVisible"), {{"isVisible", true}});
+                        m_deferredContentViewSyncPending = false;
+                    });
+                }
                 GetRuntime().surfaceDefaultHiddenSource.clear();
                 // 回到旧源时允许表面默认显示重新接管（重新隐藏体内容并打开表面图层）。
                 GetRuntime().lastSurfaceDefaultMesh.clear();
@@ -24536,9 +24565,10 @@ void TestWindow::BuildRuntimePages()
                 // 守卫：执行时窗口已关闭或 active runtime 已切换则丢弃，避免发错目标。
                 SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
                 QTimer::singleShot(0,this,[this,visible,runtimeAtTrigger]{
-                    if(m_isClosing || m_activeRuntime != runtimeAtTrigger) return;
+                    if(m_isClosing || m_activeRuntime != runtimeAtTrigger) { m_deferredContentViewSyncPending = false; return; }
                     if(auto* view=GetModule("View"))
                         view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                    m_deferredContentViewSyncPending = false;
                     // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
                     if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
                         display->SetCheckSilently("layer-content",visible);

@@ -655,6 +655,10 @@ private:
     QPointer<AlgorithmBusyDialog> m_algorithmBusyDialog;
     QPointer<ModulePanel> m_algorithmBusyPanel;
     bool m_isClosing = false;
+    // 切离“表面默认隐藏体内容”的源后，内容显隐恢复走 deferred singleShot 下发
+    // View.SetContentVisible；受脚本驱动的显示命令必须等它落地，否则会与随后的
+    // View.Set 撞同一 App 视图事务修订，被 Host 完成门禁误判为失败。
+    bool m_deferredContentViewSyncPending = false;
     QString m_failure;
     int m_automationExitCode=0;
     // OpenRaw 在窗口未就绪/Data 模块未建时等待重试；避免静默 return 导致启动加载丢失。

@@ -30,11 +30,12 @@
 class GapMeshOverlayStrategy : public FeatureOverlayBase {
 private:
     // 3D 孔隙主体使用单一合并静态 VBO（StaticOn）；stream 仅保留单孔精确高亮。
+    // 只有一个可见 vtkActor：完整静态态与单孔隔离态通过切换 mapper 复用同一 actor。
     FeatureInternal::SpatialMeshView m_stream;
     vtkSmartPointer<vtkActor> m_streamActor;
-    vtkSmartPointer<vtkPolyDataMapper> m_streamMapper;
-    vtkSmartPointer<vtkActor> m_staticActor;
+    vtkSmartPointer<vtkCompositePolyDataMapper> m_streamMapper;
     vtkSmartPointer<vtkPolyDataMapper> m_staticMapper;
+    vtkMTimeType m_syncedStreamMapperTime=0;
     vtkSmartPointer<AnalysisLegend> m_legend;
     vtkSmartPointer<vtkCallbackCommand> m_lodObserver;
     vtkWeakPointer<vtkRenderer> m_lodRenderer;
@@ -60,12 +61,9 @@ public:
         m_streamActor->VisibilityOff();
         AttachProp(m_streamActor);
 
-        m_staticActor=vtkSmartPointer<vtkActor>::New();
+        // 静态合并网格的唯一 mapper；完整展示时把它接到同一个 actor 上，
+        // 单孔隔离时切回 stream mapper。二者不同时挂 actor，契约里只有一个 3D 孔隙 prop。
         m_staticMapper=vtkSmartPointer<vtkPolyDataMapper>::New();
-        m_staticActor->SetMapper(m_staticMapper);
-        SetActorStyle(m_staticActor);
-        m_staticActor->VisibilityOff();
-        AttachProp(m_staticActor);
         // 多边形偏移设置，防止在极少数重合表面发生 Z-Fighting
         m_staticMapper->SetResolveCoincidentTopologyToPolygonOffset();
 
@@ -79,10 +77,14 @@ public:
         if (display) ApplyDisplay(*display);
         StartWakeThread();
     }
-    ~GapMeshOverlayStrategy() override {StopWakeThread();}
+    ~GapMeshOverlayStrategy() override {
+        StopWakeThread();
+        // 静态 mapper 可能持有正式几何及其 DataResourceLease；析构前显式断开。
+        if(m_staticMapper)m_staticMapper->SetInputData(static_cast<vtkPolyData*>(nullptr));
+    }
 
     void SetPresentation(const GapDisplayParams& params) {
-        m_staticActor->GetProperty()->SetOpacity(params.opacity);
+        m_streamActor->GetProperty()->SetOpacity(params.opacity);
         if(m_legend){m_legend->SetVisibility(params.hasLegend);m_legend->SetPosition(params.legendPosition[0],params.legendPosition[1]);}
     }
     // 3D 主体：完整展示壳（巨型区域已自适应降采样）一次性提交并 StaticOn。
@@ -91,6 +93,7 @@ public:
         m_staticMapper->SetInputData(mesh);
         m_staticMapper->StaticOn();
         m_hasStatic=true;
+        SyncStaticMapper();
         UpdateStaticVisibility();
     }
     // 只接受 vtkPolyData；类型不匹配时保留静态输入。
@@ -100,7 +103,9 @@ public:
     void SetDisplayCache(std::shared_ptr<FeatureInternal::SpatialMeshCache> cache,std::size_t capacity,std::function<void()> notify) {
         {const std::lock_guard<std::mutex> lock(m_wakeMutex);m_requestFrame=notify;}
         m_stream.SetCache(std::move(cache),capacity,std::move(notify));
-        m_streamActor->VisibilityOff();
+        // stream 缓存只服务单孔精确高亮；完整静态态的可视性由静态输入决定，
+        // 不能在这里永久隐藏唯一 actor，否则合成/呈现接口全部作用在不可见对象上。
+        UpdateStaticVisibility();
     }
     void SetObjectRange(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,bool isolated) {
         m_stream.SetObjectRange(range,isolated);
@@ -109,11 +114,11 @@ public:
     }
     // 3D 拾取直接命中静态合并网格；返回的 cell 编号即正式面序号。
     std::optional<std::uint64_t> GetPickedFace(int x,int y,vtkRenderer* renderer) {
-        if(!renderer||!m_hasStatic||renderer!=m_lodRenderer.GetPointer()||!m_staticActor->GetVisibility())return {};
+        if(!renderer||!m_hasStatic||renderer!=m_lodRenderer.GetPointer()||!m_streamActor->GetVisibility())return {};
         auto* data=vtkPolyData::SafeDownCast(m_staticMapper->GetInput());
         auto* ids=data&&data->GetCellData()?vtkDataArray::SafeDownCast(data->GetCellData()->GetArray("gap.display.id")):nullptr;
         if(!ids)return {};
-        vtkNew<vtkActor> candidate;candidate->ShallowCopy(m_staticActor);candidate->PickableOn();
+        vtkNew<vtkActor> candidate;candidate->ShallowCopy(m_streamActor);candidate->PickableOn();
         vtkNew<vtkCellPicker> picker;picker->PickFromListOn();picker->AddPickList(candidate);
         if(!picker->Pick(x,y,0,renderer))return {};
         const auto cell=picker->GetCellId();
@@ -145,10 +150,16 @@ public:
         ApplyInteractionLod(false);
         // 卸载后不再允许唤醒线程触发宿主帧回调。
         {const std::lock_guard<std::mutex> lock(m_wakeMutex);m_requestFrame=nullptr;m_wakePending=false;}
+        StopWakeThread();
         m_isInteracting=false;m_lastCameraTime=0;
         if(m_lodRenderer&&m_lodTag)m_lodRenderer->RemoveObserver(m_lodTag);
         m_lodTag=0;m_lodRenderer=nullptr;
         m_stream.DetachRenderer();
+        // 不残留对正式网格及其 DataResourceLease 的引用；重新挂接前必须重新 SetStaticInput。
+        if(m_staticMapper)m_staticMapper->SetInputData(static_cast<vtkPolyData*>(nullptr));
+        m_hasStatic=false;
+        m_streamActor->SetMapper(m_streamMapper);
+        m_streamActor->VisibilityOff();
         FeatureOverlayBase::DetachRenderer(renderer);
     }
 private:
@@ -159,11 +170,10 @@ private:
         actor->SetPickable(false);
     }
     void ApplyDisplay(const GapDisplayData& display) {
-        m_staticMapper->ScalarVisibilityOn();
-        m_staticMapper->SetScalarModeToUseCellData();
-        m_staticMapper->SetLookupTable(display.labels);
-        m_staticMapper->UseLookupTableScalarRangeOn();
-        m_staticActor->GetProperty()->SetOpacity(display.params.opacity);
+        ApplyScalarMapping(m_streamMapper, display.labels);
+        m_syncedStreamMapperTime=m_streamMapper->GetMTime();
+        ApplyScalarMapping(m_staticMapper, display.labels);
+        m_streamActor->GetProperty()->SetOpacity(display.params.opacity);
         m_legend=vtkSmartPointer<AnalysisLegend>::New();auto& legend=m_legend;
         legend->SetLookupTable(display.volumes);
         AnalysisColorStyle::SetLegend(*legend, u8"孔隙体积 [mm³]");
@@ -172,11 +182,40 @@ private:
         legend->SetVisibility(display.params.hasLegend);
         AttachProp(legend);
     }
+    // stream mapper 是呈现/合成接口（GetDisplay().GetMapper()）的入口；静态 mapper 的
+    // 标量配置必须随它更新，否则完整静态网格不按正式编号着色（合成测试直接改 stream）。
+    void SyncStaticMapper() {
+        if(!m_staticMapper||!m_streamMapper)return;
+        const auto stamp=m_streamMapper->GetMTime();
+        if(stamp==m_syncedStreamMapperTime)return;
+        m_syncedStreamMapperTime=stamp;
+        m_staticMapper->SetScalarVisibility(m_streamMapper->GetScalarVisibility());
+        m_staticMapper->SetScalarMode(m_streamMapper->GetScalarMode());
+        m_staticMapper->SetLookupTable(m_streamMapper->GetLookupTable());
+        m_staticMapper->SetUseLookupTableScalarRange(m_streamMapper->GetUseLookupTableScalarRange());
+        const double* range=m_streamMapper->GetScalarRange();
+        m_staticMapper->SetScalarRange(range[0],range[1]);
+    }
+    static void ApplyScalarMapping(vtkMapper* mapper,const vtkSmartPointer<vtkLookupTable>& labels) {
+        if(!mapper)return;
+        mapper->ScalarVisibilityOn();
+        mapper->SetScalarModeToUseCellData();
+        mapper->SetLookupTable(labels);
+        mapper->UseLookupTableScalarRangeOn();
+    }
     void UpdateStaticVisibility() {
-        m_staticActor->SetVisibility(m_hasStatic&&!m_isIsolated);
+        // 完整静态态：同一 actor 接静态合并 mapper；单孔隔离态：切回 stream mapper
+        // 并隐藏主 actor，由 SpatialMeshView 的 selection actor 承担精确高亮。
+        const bool showStatic=m_hasStatic&&!m_isIsolated;
+        m_streamActor->SetMapper(showStatic
+            ? static_cast<vtkMapper*>(m_staticMapper.Get())
+            : static_cast<vtkMapper*>(m_streamMapper.Get()));
+        m_streamActor->SetVisibility(showStatic?1:0);
+        if(showStatic)SyncStaticMapper();
     }
     void UpdateInteractionLod() {
         auto* renderer=m_lodRenderer.GetPointer();if(!renderer)return;
+        SyncStaticMapper();
         auto* camera=renderer->GetActiveCamera();if(!camera)return;
         const auto now=std::chrono::steady_clock::now();
         const auto cameraTime=camera->GetMTime();

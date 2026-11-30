@@ -913,6 +913,13 @@ bool SurfaceDeterminationHostFeature::Impl::OnHostTick()
             || std::any_of(m_formalDisplays.begin(), m_formalDisplays.end(),
                 [&](const auto& entry) { return needsView(entry.second.bindings); });
     }
+    if (!needsDisplay) {
+        // SpatialMeshView 在 renderer StartEvent 中也会接纳快照。若最终批次是在宿主
+        // tick 之外接纳的，NeedsRefresh 随即转假，上一份“未完成”状态不会再刷新；
+        // 状态仍标未完成时继续进入显示推进，把完成进度写回。
+        const auto state = GetState();
+        needsDisplay = !state.isDisplayComplete && !state.hasDisplayFailure;
+    }
     if (!needsDisplay) return true;
     bool changed=false,displayComplete=!m_isDisplayPending,displayFailed=m_isDisplayPending&&!m_displayPrepareError.empty();
     std::uint64_t requested=0,loaded=0;std::string displayMessage=m_displayPrepareError;

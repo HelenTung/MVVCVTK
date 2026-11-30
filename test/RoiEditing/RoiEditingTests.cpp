@@ -2308,7 +2308,11 @@ void TestOwnerDisplayWait(bool detach)
     auto host=std::make_shared<Controller>();
     HostFeatureContext context;context.data=data;context.views=views;context.host=host;
     Require(editor->AttachHost(context),"display wait attach failed");
-    RoiRequest draft;draft.definition={source,{{RoiNodeKind::SourceDomain}}};
+    RoiPrimitive voxel;voxel.shape=RoiShape::VoxelSet;voxel.voxels=MakeRoiVoxelFixture(std::vector<RoiVoxel>{{{2,2,2},1}});
+    // SourceDomain 单独定义会走线1解析显示，不再进入逐体素的 read->GetQuery()/GetContains；
+    // SourceDomain ∩ VoxelSet 既非解析定义、又绕开单节点 VoxelSet 快路与轮廓专用分支，
+    // 保留原有“worker 卡在显示查询门闩上”的语义。
+    RoiRequest draft;draft.definition={source,{{RoiNodeKind::SourceDomain},{RoiNodeKind::Primitive,voxel},{RoiNodeKind::Intersection,{},0,1}}};
     Require(editor->SendRequest({RoiEditingAction::Begin,draft}).error==RoiError::None,"display wait draft failed");
     Require(gate->WaitEntered(),"display worker did not enter the query gate");
     const auto owner=std::this_thread::get_id();RoiError error=RoiError::Unavailable;bool detached=false;
