@@ -106,6 +106,11 @@ std::vector<CropNodeId> CropHistory::GetPathIds(CropNodeId id) const
     return result;
 }
 
+std::vector<CropNodeId> CropHistory::GetPathNodeIds(CropNodeId id) const
+{
+    return GetPathIds(id);
+}
+
 std::vector<CropOpItem> CropHistory::GetPath(CropNodeId id) const
 {
     std::vector<CropOpItem> result;

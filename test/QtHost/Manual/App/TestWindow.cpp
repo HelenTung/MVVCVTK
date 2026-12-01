@@ -75,6 +75,7 @@
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCursor>
 #include <QContextMenuEvent>
 #include <QFile>
 #include <QCryptographicHash>
@@ -2083,6 +2084,12 @@ void TestWindow::BuildSceneDock()
         }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="ShowMoreParts"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            // 裁切结果取消勾选=显式回到该文档原始体；记录目标输入，避免临时保护
+            // 把同一源上的裁剪文档关闭。
+            if (module == "Crop" && action == "Visibility"
+                && !values.value("isVisible").toBool()
+                && !values.value("fallbackRevision").toString().isEmpty())
+                m_cropKeepDocumentInput = values.value("fallbackRevision").toString();
             const auto unloadSourceBefore=(module=="Data"&&action=="UnloadResult")
                 ?SourceIdForRuntime(targetRuntime):QString();
             page->SendAction(action,params,[this,module,action,objectId,targetRuntime,unloadSourceBefore](const QString& status,const QJsonObject& result){
@@ -2103,9 +2110,9 @@ void TestWindow::BuildSceneDock()
                         if (page == ActivePage()) page->Refresh();
                     RefreshObjects();
                 }
-                // ROI 显隐失败同样刷新一次：对象树按后端真实 visibleRois 拉回复选框，
+                // ROI/裁切显隐失败同样刷新一次：对象树按后端真实状态拉回复选框，
                 // 不留下“树上是勾选、视图里没有”的虚假状态。
-                else if (module == "Roi" && action == "Visibility" && !m_isClosing) {
+                else if ((module == "Roi" || module == "Crop") && action == "Visibility" && !m_isClosing) {
                     RefreshObjects();
                 }
                 if (module == "Data" && action == "UseData" && !m_isClosing
@@ -2256,6 +2263,19 @@ void TestWindow::BuildSceneDock()
                 owner->Observe(false);
                 RefreshObjects();
                 if (auto* active = ActivePage(); active && active->GetPanel() == owner) active->Refresh();
+            });
+        }else if(module=="Crop" && action=="Node"){
+            // 目录预览节点“从此节点继续裁切”：选择节点即设定后续追加基底；
+            // 完成后回读观察状态并刷新对象树/活动页。
+            auto params=page->GetActionParameters(action);
+            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            QPointer<TestWindow> self(this);
+            page->SendAction(action,params,[self,owner=QPointer<ModulePanel>(page)](const QString& status,const QJsonObject&){
+                if(!self||self->m_isClosing||!owner)return;
+                if(status!="Succeeded"){self->RefreshObjects();return;}
+                owner->Observe(false);
+                self->RefreshObjects();
+                if(auto* active=self->ActivePage();active&&active->GetPanel()==owner)active->Refresh();
             });
         }else if((module=="Roi" && action=="Copy") || (module=="Crop" && action=="SaveRoi")){
             // 目录的“复制区域/保存为区域”都会生成新 ROI 节点；通用兜底只填参数不发送。
@@ -21457,7 +21477,12 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         const auto* grandchild = findCropResult(grandchildRef);
         const auto* currentChild = findCropResult(childRef);
         const auto* currentParent = findCropResult(confirmedOutput);
+        // 2026-12 预览树在结果之上新增“原始体数据”骨架行；分类计数按最近的
+        // category 祖先读取，不再假设结果直接挂在分类下。
         const auto* category = currentParent ? currentParent->parent() : nullptr;
+        while (category && category->data(0, Qt::UserRole).toJsonObject()["kind"].toString()
+            != QStringLiteral("category"))
+            category = category->parent();
         check(published && grandchild && currentChild && currentParent && category
             && currentChild->parent() == currentParent && grandchild->parent() == currentChild
             && category->text(1).toInt() == state()["catalogResults"].toArray().size()
@@ -23996,6 +24021,549 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
 #endif
 }
 
+void TestWindow::RunCropTreeUxProbe(const QString& outputDir)
+{
+    QDir root(outputDir);
+    QDir().mkpath(root.path());
+    const auto pump = [](int ms) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+    };
+    const auto note = [](const QString& text) {
+        std::cout << text.toStdString() << '\n';
+        std::cout.flush();
+    };
+    const auto waitUntil = [&](const std::function<bool()>& predicate, int timeoutMs) {
+        QElapsedTimer timer; timer.start();
+        while (timer.elapsed() < timeoutMs) {
+            if (predicate()) return true;
+            pump(100);
+        }
+        return predicate();
+    };
+    int failures = 0;
+    int checks = 0;
+    const auto check = [&](bool ok, const QString& label) {
+        ++checks;
+        if (!ok) ++failures;
+        note(QString("CROPTREE CHECK name=%1 ok=%2").arg(label).arg(ok ? 1 : 0));
+    };
+    auto* panel = GetModule("Crop");
+    auto* cropPage = GetPageWidget("crop");
+    auto* objects = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+    if (!panel || !cropPage || !objects) {
+        note("CROPTREE SETUP missing panel/page/tree");
+        m_automationExitCode = 2;
+        return;
+    }
+    ApplyPrototypeGeometry();
+    pump(500);
+    const auto navigate = [&](const QString& modeObject, const QString& navObject) {
+        auto* trigger = findChild<QToolButton*>(modeObject);
+        if (!trigger) return false;
+        auto* menu = trigger->menu();
+        if (!menu) { trigger->click(); pump(800); return true; }
+        QAction* action = nullptr;
+        for (auto* candidate : menu->actions())
+            if (candidate->objectName() == navObject) { action = candidate; break; }
+        if (!action) return false;
+        const QPoint center = trigger->mapToGlobal(trigger->rect().center());
+        QCoreApplication::postEvent(trigger, new QMouseEvent(QEvent::MouseButtonPress,
+            trigger->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+        QTimer::singleShot(300, this, [menu, action] {
+            if (!menu->isVisible()) { action->trigger(); return; }
+            const QPoint global = menu->mapToGlobal(menu->actionGeometry(action).center());
+            QWidget* hit = menu->childAt(menu->mapFromGlobal(global));
+            QWidget* receiver = hit ? hit : menu;
+            QMouseEvent press(QEvent::MouseButtonPress, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, receiver->mapFromGlobal(global), global,
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(receiver, &release);
+        });
+        pump(1200);
+        if (menu->isVisible()) menu->hide();
+        pump(800);
+        return true;
+    };
+    const auto state = [&] { panel->Observe(); return panel->GetObservedState(); };
+    const auto previewSettled = [&](const QString& shape, int removal) {
+        const auto value = state();
+        const auto operation = value["appliedOperation"].toObject();
+        return !operation.isEmpty()
+            && (shape.isEmpty() || operation["shape"].toString() == shape)
+            && (removal < 0 || operation["removalMode"].toInt() == removal)
+            && value["hasCurrentPreview"].toBool()
+            && value["appliedHead"].toString() == value["renderedHead"].toString()
+            && !value["isBusy"].toBool();
+    };
+    const auto waitPreview = [&](const QString& label, const QString& shape) {
+        if (waitUntil([&] { return previewSettled(shape, 1); }, 600000)) return true;
+        ++failures;
+        note(QString("CROPTREE WAIT name=%1 result=timeout").arg(label));
+        return false;
+    };
+    const auto button = [&](const QString& name) { return findChild<QAbstractButton*>(name); };
+    const auto click = [&](const QString& name) {
+        auto* target = button(name);
+        if (!target) { note(QString("CROPTREE CLICK name=%1 found=0").arg(name)); return false; }
+        target->click();
+        pump(250);
+        return true;
+    };
+    const auto captureCropSlice = [&] {
+        for (const auto& view : GetRuntime().views) {
+            if (view.id == "slice-top-down" && view.widget && view.widget->isVisible())
+                return view.widget->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        }
+        return QImage{};
+    };
+    const auto getChangedFraction = [](const QImage& baseline, const QImage& frame) {
+        if (baseline.isNull() || frame.isNull() || baseline.size() != frame.size()) return -1.0;
+        std::size_t changed = 0;
+        for (int y = 0; y < baseline.height(); ++y) {
+            const auto* before = reinterpret_cast<const QRgb*>(baseline.constScanLine(y));
+            const auto* after = reinterpret_cast<const QRgb*>(frame.constScanLine(y));
+            for (int x = 0; x < baseline.width(); ++x) {
+                const auto distance = std::abs(qRed(before[x]) - qRed(after[x]))
+                    + std::abs(qGreen(before[x]) - qGreen(after[x]))
+                    + std::abs(qBlue(before[x]) - qBlue(after[x]));
+                if (distance > 12) ++changed;
+            }
+        }
+        return double(changed) / (double(baseline.width()) * baseline.height());
+    };
+    const auto expandCropTree = [&] {
+        // 截图/取证时展开“裁切”分类与预览树；交互仍保持目录原有折叠语义。
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            auto* item = *it;
+            const auto node = item->data(0, Qt::UserRole).toJsonObject();
+            const auto kind = node["kind"].toString();
+            if (kind == QStringLiteral("category") && item->text(0) == QStringLiteral("裁切")) {
+                for (auto* ancestor = item; ancestor; ancestor = ancestor->parent())
+                    ancestor->setExpanded(true);
+            }
+            if (kind == QStringLiteral("crop-original") || kind == QStringLiteral("crop-preview")
+                || kind == QStringLiteral("crop-result"))
+                item->setExpanded(true);
+        }
+    };
+    const auto shot = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        expandCropTree();
+        QCoreApplication::processEvents();
+        const auto path = root.filePath(name + ".png");
+        note(QString("CROPTREE SHOT path=%1 saved=%2").arg(path).arg(grab().save(path) ? 1 : 0));
+    };
+    const auto findItem = [&](const QString& kind, const QString& ref = QString()) -> QTreeWidgetItem* {
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+            if (!kind.isEmpty() && node["kind"].toString() != kind) continue;
+            if (!ref.isEmpty() && node["ref"].toString() != ref) continue;
+            return *it;
+        }
+        return nullptr;
+    };
+    const auto findPreviewByNode = [&](const QString& nodeId) -> QTreeWidgetItem* {
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+            if (node["kind"].toString() == QStringLiteral("crop-preview")
+                && node["nodeId"].toString() == nodeId) return *it;
+        }
+        return nullptr;
+    };
+    const auto cropCategory = [&]() -> QTreeWidgetItem* {
+        for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+            const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+            if (node["kind"].toString() == QStringLiteral("category")
+                && (*it)->text(0) == QStringLiteral("裁切")) return *it;
+        }
+        return nullptr;
+    };
+    const auto dumpTree = [&](const QString& tag) {
+        expandCropTree();
+        note(QString("CROPTREE DUMP tag=%1").arg(tag));
+        std::function<void(QTreeWidgetItem*, const QString&)> walk = [&](QTreeWidgetItem* item, const QString& prefix) {
+            if (!item) return;
+            const auto node = item->data(0, Qt::UserRole).toJsonObject();
+            const auto kind = node["kind"].toString();
+            if (kind.startsWith(QStringLiteral("crop-")) || kind == QStringLiteral("category")) {
+                note(QString("CROPTREE NODE %1%2 kind=%3 check=%4 ref=%5")
+                    .arg(prefix, item->text(0), kind)
+                    .arg(static_cast<int>(item->checkState(0)))
+                    .arg(node["ref"].toString()));
+            }
+            for (int index = 0; index < item->childCount(); ++index)
+                walk(item->child(index), prefix + "  ");
+        };
+        for (int index = 0; index < objects->topLevelItemCount(); ++index)
+            walk(objects->topLevelItem(index), "");
+    };
+    const auto sessionInput = [&] {
+        const auto session = GetSession();
+        const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        return input ? GetRefText(input->dataRevision) : QString();
+    };
+    const auto editNumber = [&](const QString& objectName, double value) {
+        auto* edit = findChild<QLineEdit*>(objectName);
+        if (!edit) return false;
+        const auto text = QString::number(value, 'g', 8);
+        edit->setText(text);
+        // 与真实键入一致：先标记用户编辑（textEdited），再触发统一提交链；
+        // 只发 editingFinished 会被“文本未变”保护当成空提交而不调度预览。
+        return QMetaObject::invokeMethod(edit, "textEdited", Qt::DirectConnection, Q_ARG(QString, text))
+            && QMetaObject::invokeMethod(edit, "editingFinished", Qt::DirectConnection);
+    };
+    const auto useTreeMenu = [&](QTreeWidgetItem* item, const QString& label) {
+        if (!item) return false;
+        for (auto* ancestor = item->parent(); ancestor; ancestor = ancestor->parent())
+            ancestor->setExpanded(true);
+        objects->scrollToItem(item);
+        const auto position = objects->visualItemRect(item).center();
+        auto triggered = std::make_shared<bool>(false);
+        QTimer::singleShot(0, this, [triggered, label] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto* action : menu->actions()) {
+                if (action->text() != label || !action->isEnabled()) continue;
+                *triggered = true;
+                action->trigger();
+                break;
+            }
+            menu->close();
+        });
+        QMetaObject::invokeMethod(objects, "customContextMenuRequested", Q_ARG(QPoint, position));
+        return *triggered;
+    };
+    const auto selectOption = [&](const QString& label) {
+        auto* selector = cropPage->findChild<QComboBox*>(QStringLiteral("cropInputSelector"));
+        if (!selector) return false;
+        int index = -1;
+        for (int item = 0; item < selector->count(); ++item)
+            if (selector->itemText(item) == label) { index = item; break; }
+        if (index < 0) {
+            QStringList texts;
+            for (int item = 0; item < selector->count(); ++item) texts << selector->itemText(item);
+            note(QString("CROPTREE SELECTOR missing=%1 items=%2").arg(label, texts.join('|')));
+            return false;
+        }
+        selector->setCurrentIndex(index);
+        const bool invoked = QMetaObject::invokeMethod(selector, "activated", Qt::DirectConnection,
+            Q_ARG(int, index));
+        if (invoked) pump(200);
+        return invoked;
+    };
+    const auto publishResult = [&](const QString& label, const QString& previousOutput,
+        QString& output, QString& node, QString& title) {
+        if (!waitUntil([&] { return IsPageActionEnabled("crop", "crop-build"); }, 600000)
+            || !InvokePageAction("crop", "crop-build")) {
+            note(QString("CROPTREE PUBLISH name=%1 invoke=0").arg(label));
+            return false;
+        }
+        if (!waitUntil([&] {
+            const auto value = state();
+            if (value["isBusy"].toBool() || GetRuntime().workflow.GetBusyOperation()) return false;
+            const auto ref = value["output"].toString();
+            if (ref.isEmpty() || ref == previousOutput) return false;
+            for (const auto& item : value["catalogResults"].toArray()) {
+                const auto entry = item.toObject();
+                if (entry["output"].toString() != ref) continue;
+                output = ref;
+                node = entry["node"].toString();
+                title = entry["title"].toString();
+                return !node.isEmpty();
+            }
+            return false;
+        }, 600000)) {
+            note(QString("CROPTREE PUBLISH name=%1 wait=timeout").arg(label));
+            return false;
+        }
+        pump(600);
+        RefreshObjects();
+        pump(300);
+        return true;
+    };
+    const auto waitPreviewUnder = [&](const QString& parent, double expectedRadius, QString& head) {
+        return waitUntil([&] {
+            const auto value = state();
+            if (value["isBusy"].toBool()) return false;
+            const auto applied = value["appliedHead"].toString();
+            if (applied.isEmpty() || applied != value["renderedHead"].toString()) return false;
+            if (expectedRadius > 0.0) {
+                const auto operation = value["appliedOperation"].toObject();
+                if (operation["shape"].toString() != QStringLiteral("Sphere")) return false;
+                if (std::abs(operation["radius"].toDouble() - expectedRadius) > 1e-4) return false;
+            }
+            for (const auto& item : value["nodes"].toArray()) {
+                const auto node = item.toObject();
+                if (node["nodeId"].toString() != applied) continue;
+                if (node["parentNodeId"].toString() != parent) return false;
+                head = applied;
+                return true;
+            }
+            return false;
+        }, 600000);
+    };
+
+    // 顶栏真实导航到裁切页；目录跟随当前模块。
+    navigate(QStringLiteral("mode-Roi"), QStringLiteral("nav-Crop"));
+    pump(1600);
+    if (auto* keepInside = button(QStringLiteral("crop-keep-KeepInside")); keepInside && !keepInside->isChecked())
+        click(QStringLiteral("crop-keep-KeepInside"));
+    auto* page = dynamic_cast<PrototypePage*>(cropPage);
+    double radiusSafe = 6.0, heightSafe = 30.0;
+    if (const auto input = GetSession() ? GetSession()->GetImageDescriptor() : std::optional<ImageDescriptor>{}) {
+        const double sx = (input->dims[0] - 1) * input->spacing[0];
+        const double sy = (input->dims[1] - 1) * input->spacing[1];
+        const double sz = (input->dims[2] - 1) * input->spacing[2];
+        radiusSafe = std::min({sx, sy, sz}) * 0.15;
+        heightSafe = sz * 0.4;
+        if (page) {
+            page->SetFieldText(QStringLiteral("crop-radius"), QString::number(radiusSafe, 'g', 8));
+            page->SetFieldText(QStringLiteral("crop-height"), QString::number(heightSafe, 'g', 8));
+        }
+    }
+    click(QStringLiteral("crop-shape-Sphere"));
+    check(waitPreview(QStringLiteral("first-preview"), QStringLiteral("Sphere")), "first-preview-settled");
+    const auto firstPreview = state();
+    const auto firstPreviewHead = firstPreview["appliedHead"].toString();
+    const auto rootNode = firstPreview["rootNodeId"].toString();
+    check(!firstPreviewHead.isEmpty() && !rootNode.isEmpty(), "first-preview-node-and-root");
+    dumpTree(QStringLiteral("first-preview"));
+    shot(QStringLiteral("01-first-preview"));
+    QString result1, node1, title1;
+    const bool published1 = publishResult(QStringLiteral("result-1"), QString(), result1, node1, title1);
+    check(published1, "result-1-published");
+    if (page) { page->Refresh(); pump(300); }
+
+    // ① 裁切预览树：原始状态 → 已生成结果；命名不暴露内部节点/修订号。
+    auto* category = cropCategory();
+    auto* originalItem = findItem(QStringLiteral("crop-original"));
+    auto* resultItem1 = findItem(QStringLiteral("crop-result"), result1);
+    QTreeWidgetItem* resultItem2 = nullptr;
+    check(category != nullptr, "tree-crop-category");
+    check(originalItem && originalItem->text(0) == QStringLiteral("原始体数据"), "tree-original-node");
+    check(resultItem1 && resultItem1->parent() == originalItem && resultItem1->text(0) == title1,
+        "tree-result-under-original");
+    dumpTree(QStringLiteral("after-result1"));
+    shot(QStringLiteral("02-result1-tree"));
+
+    // ④ 选择器列出原始体数据/预览节点/已裁切结果，并可切换到已发布结果。
+    auto* selector = cropPage->findChild<QComboBox*>(QStringLiteral("cropInputSelector"));
+    check(selector && selector->count() >= 2, "selector-lists-original-and-result");
+    const bool picked1 = selectOption(title1);
+    check(picked1 && waitUntil([&] { return state()["inputSourceOutput"].toString() == result1; }, 60000),
+        "selector-switches-to-result");
+
+    // ③ 结果作为基底继续叠加：新预览的父节点就是产生结果1的节点。
+    const double radius2 = radiusSafe * 0.62;
+    QString childPreview;
+    const bool childPreviewReady = editNumber(QStringLiteral("crop-radius"), radius2)
+        && waitPreviewUnder(node1, radius2, childPreview);
+    check(childPreviewReady, "preview-appends-after-result-source");
+    QString result2, node2, title2;
+    const bool published2 = childPreviewReady
+        && publishResult(QStringLiteral("result-2"), result1, result2, node2, title2);
+    check(published2, "result-2-published");
+    if (page) { page->Refresh(); pump(300); }
+    RefreshObjects();
+    pump(300);
+    resultItem1 = findItem(QStringLiteral("crop-result"), result1);
+    resultItem2 = findItem(QStringLiteral("crop-result"), result2);
+    check(resultItem2 && resultItem1 && resultItem2->parent() == resultItem1,
+        "tree-result-chain-from-result");
+    dumpTree(QStringLiteral("after-result2"));
+    shot(QStringLiteral("03-result2-tree"));
+
+    // ④ 切换到结果2作为输入源，继续生成一个未发布的裁切预览节点。
+    const bool picked2 = selectOption(title2);
+    check(picked2 && waitUntil([&] { return state()["inputSourceOutput"].toString() == result2; }, 60000),
+        "selector-switches-to-result2");
+    const double radius3 = radiusSafe * 0.45;
+    QString previewNode;
+    const bool previewUnderResult2 = editNumber(QStringLiteral("crop-radius"), radius3)
+        && waitPreviewUnder(node2, radius3, previewNode);
+    check(previewUnderResult2, "preview-under-result2");
+    RefreshObjects();
+    pump(300);
+    resultItem2 = findItem(QStringLiteral("crop-result"), result2);
+    auto* previewItem = findPreviewByNode(previewNode);
+    check(previewItem && resultItem2 && previewItem->parent() == resultItem2
+        && previewItem->text(0) == QStringLiteral("裁切预览 1"),
+        "tree-preview-under-result");
+    dumpTree(QStringLiteral("preview-under-result2"));
+    shot(QStringLiteral("04-preview-under-result2"));
+
+    // ③ 选中任意预览节点继续叠加：新预览直接挂在该节点下，形成干净分支。
+    if (previewItem) {
+        for (auto* ancestor = previewItem->parent(); ancestor; ancestor = ancestor->parent())
+            ancestor->setExpanded(true);
+        objects->scrollToItem(previewItem);
+        const auto rect = objects->visualItemRect(previewItem);
+        if (rect.isValid()) {
+            // itemClicked 用真实光标位置区分“勾选框点击”，先把光标移到文本区域。
+            QCursor::setPos(objects->viewport()->mapToGlobal(rect.center()));
+            QTest::mouseClick(objects->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+        }
+        pump(400);
+    }
+    check(waitUntil([&] {
+        const auto value = state();
+        return value["appliedHead"].toString() == previewNode
+            && value["renderedHead"].toString() == previewNode
+            && value["cropBaseNode"].toString() == previewNode;
+    }, 120000), "preview-node-selected-as-base");
+    const double radius4 = radiusSafe * 0.36;
+    QString branchPreview;
+    const bool branchReady = editNumber(QStringLiteral("crop-radius"), radius4)
+        && waitPreviewUnder(previewNode, radius4, branchPreview);
+    check(branchReady, "append-after-selected-preview-node");
+    RefreshObjects();
+    pump(300);
+    auto* previewItemChild = findPreviewByNode(branchPreview);
+    check(previewItemChild && previewItemChild->parent() == findPreviewByNode(previewNode)
+        && previewItemChild->text(0) == QStringLiteral("裁切预览 2"),
+        "tree-branch-under-preview");
+    dumpTree(QStringLiteral("branch-under-preview"));
+    shot(QStringLiteral("05-branch-from-preview"));
+    // 右键历史/中间预览节点同样回到该节点继续裁切。
+    const bool menuSelected = useTreeMenu(findPreviewByNode(previewNode), QStringLiteral("从此节点继续裁切"));
+    check(menuSelected && waitUntil([&] {
+        const auto value = state();
+        return value["appliedHead"].toString() == previewNode
+            && value["renderedHead"].toString() == previewNode;
+    }, 120000), "preview-menu-continue");
+    if (page) { page->Refresh(); pump(300); }
+    // ④ 选择器在预览节点之间切换：先切到分支预览，再切回中间预览。
+    const bool pickedBranch = selectOption(QStringLiteral("裁切预览 2"));
+    check(pickedBranch && waitUntil([&] {
+        const auto value = state();
+        return value["appliedHead"].toString() == branchPreview
+            && value["renderedHead"].toString() == branchPreview
+            && value["cropBaseNode"].toString() == branchPreview;
+    }, 120000), "selector-switches-preview-node");
+    const bool pickedPreviewAgain = selectOption(QStringLiteral("裁切预览 1"));
+    check(pickedPreviewAgain && waitUntil([&] {
+        const auto value = state();
+        return value["appliedHead"].toString() == previewNode
+            && value["renderedHead"].toString() == previewNode
+            && value["cropBaseNode"].toString() == previewNode;
+    }, 120000), "selector-restores-preview-node");
+
+    // ② 预览节点勾选：取消=退回父节点（不再叠加该步），重新勾选=恢复该预览。
+    const QImage sliceBranchOn = captureCropSlice();
+    auto* previewCheckboxItem = findPreviewByNode(previewNode);
+    if (previewCheckboxItem) previewCheckboxItem->setCheckState(0, Qt::Unchecked);
+    const bool hidden = waitUntil([&] {
+        const auto value = state();
+        return value["appliedHead"].toString() == node2
+            && value["renderedHead"].toString() == node2;
+    }, 120000);
+    pump(300);
+    const QImage sliceHidden = captureCropSlice();
+    check(hidden && getChangedFraction(sliceBranchOn, sliceHidden) > 0.001,
+        "preview-checkbox-hides-overlay");
+    RefreshObjects();
+    pump(300);
+    auto* previewAfterHide = findPreviewByNode(previewNode);
+    check(previewAfterHide && previewAfterHide->checkState(0) == Qt::Unchecked
+        && previewAfterHide->text(0) == QStringLiteral("裁切预览 1"),
+        "preview-checkbox-readback-hidden");
+    shot(QStringLiteral("06-preview-unchecked"));
+    if (previewAfterHide) previewAfterHide->setCheckState(0, Qt::Checked);
+    const bool shownAgain = waitUntil([&] {
+        const auto value = state();
+        return value["appliedHead"].toString() == previewNode
+            && value["renderedHead"].toString() == previewNode;
+    }, 120000);
+    pump(300);
+    const QImage sliceShownAgain = captureCropSlice();
+    check(shownAgain && getChangedFraction(sliceBranchOn, sliceShownAgain) >= 0
+        && getChangedFraction(sliceBranchOn, sliceShownAgain) < 0.01,
+        "preview-checkbox-restores-overlay");
+    RefreshObjects();
+    pump(300);
+    auto* previewAfterShow = findPreviewByNode(previewNode);
+    check(previewAfterShow && previewAfterShow->checkState(0) == Qt::Checked,
+        "preview-checkbox-readback-shown");
+    shot(QStringLiteral("07-preview-checked"));
+
+    // ② 裁切结果勾选：勾选=该结果作为当前工作输入显示（父结果三态），取消=回到原始体数据。
+    const auto sourceRef = state()["source"].toString();
+    auto* resultCheckboxItem1 = findItem(QStringLiteral("crop-result"), result1);
+    auto* resultCheckboxItem2 = findItem(QStringLiteral("crop-result"), result2);
+    const QImage sliceSource = captureCropSlice();
+    if (resultCheckboxItem2) resultCheckboxItem2->setCheckState(0, Qt::Checked);
+    const bool displayed = waitUntil([&] { return sessionInput() == result2; }, 120000);
+    pump(400);
+    const QImage sliceResultShown = captureCropSlice();
+    check(displayed && getChangedFraction(sliceSource, sliceResultShown) > 0.001,
+        "result-checkbox-shows-result-volume");
+    RefreshObjects();
+    pump(300);
+    resultCheckboxItem1 = findItem(QStringLiteral("crop-result"), result1);
+    resultCheckboxItem2 = findItem(QStringLiteral("crop-result"), result2);
+    check(resultCheckboxItem2 && resultCheckboxItem2->checkState(0) == Qt::Checked
+        && resultCheckboxItem1 && resultCheckboxItem1->checkState(0) == Qt::PartiallyChecked,
+        "result-checkbox-tristate-readback");
+    shot(QStringLiteral("08-result-checked"));
+    if (resultCheckboxItem2) resultCheckboxItem2->setCheckState(0, Qt::Unchecked);
+    const bool restored = waitUntil([&] { return sessionInput() == sourceRef; }, 120000);
+    check(restored, "result-checkbox-restores-source");
+    RefreshObjects();
+    pump(300);
+    resultCheckboxItem1 = findItem(QStringLiteral("crop-result"), result1);
+    resultCheckboxItem2 = findItem(QStringLiteral("crop-result"), result2);
+    check(resultCheckboxItem1 && resultCheckboxItem1->checkState(0) == Qt::Unchecked
+        && resultCheckboxItem2 && resultCheckboxItem2->checkState(0) == Qt::Unchecked,
+        "result-checkbox-readback-source");
+    shot(QStringLiteral("09-result-unchecked"));
+
+    // ③ 结果右键同样可直接设回裁切基底（与选择器共用同一输入源契约）。
+    const bool menuPin = useTreeMenu(findItem(QStringLiteral("crop-result"), result1),
+        QStringLiteral("设置作为裁切输入源"));
+    check(menuPin && waitUntil([&] { return state()["inputSourceOutput"].toString() == result1; }, 60000),
+        "result-menu-continue-crop");
+    // ④ 选择器切回原始体数据：输入源绑定与节点基底同时复位。
+    const bool pickedOriginal = selectOption(QStringLiteral("原始体数据"));
+    check(pickedOriginal && waitUntil([&] {
+        const auto value = state();
+        return value["inputSourceOutput"].toString().isEmpty()
+            && value["cropBaseNode"].toString() == QLatin1String("0");
+    }, 60000), "selector-restores-original");
+
+    // ① 命名回归：裁切树所有可见名不得拼接内部节点号/修订号。
+    bool namesExposed = false;
+    QStringList exposed;
+    for (QTreeWidgetItemIterator it(objects); *it; ++it) {
+        const auto node = (*it)->data(0, Qt::UserRole).toJsonObject();
+        const auto kind = node["kind"].toString();
+        if (!kind.startsWith(QStringLiteral("crop-"))) continue;
+        const auto title = (*it)->text(0);
+        if (title.contains(QLatin1Char(':'))) { namesExposed = true; exposed << title; continue; }
+        for (const auto& item : state()["nodes"].toArray()) {
+            const auto id = item.toObject()["nodeId"].toString();
+            if (!id.isEmpty() && id.size() >= 3 && title.contains(id)) { namesExposed = true; exposed << title; break; }
+        }
+    }
+    check(!namesExposed, QStringLiteral("tree-names-avoid-internal-ids"));
+    if (namesExposed) note(QString("CROPTREE EXPOSED %1").arg(exposed.join('|')));
+    dumpTree(QStringLiteral("final"));
+    shot(QStringLiteral("10-final-tree"));
+
+    QJsonObject summary{{"checks", checks}, {"failures", failures},
+        {"result1", result1}, {"result2", result2},
+        {"previewNode", previewNode}, {"branchPreview", branchPreview}};
+    QFile summaryFile(root.filePath(QStringLiteral("probe-summary.json")));
+    if (summaryFile.open(QIODevice::WriteOnly))
+        summaryFile.write(QJsonDocument(summary).toJson(QJsonDocument::Indented));
+    note(QString("CROPTREE RESULT checks=%1 failures=%2").arg(checks).arg(failures));
+    m_automationExitCode = failures == 0 ? 0 : 1;
+}
 void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
 {
     runtime.workflow.getIsCropPageActive = [this, &runtime] {
@@ -24178,7 +24746,13 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
                 };
                 isCropResult = isOutput(cropState["catalogResults"].toArray())
                     || isOutput(cropState["results"].toArray());
-                if (!document.isEmpty() && document != QLatin1String("0") && !isCropResult) {
+                // 用户从对象树取消勾选裁切结果回到本文档原始体时保留文档：
+                // 文档源与新输入一致，不存在旧源互相等待；其余输入切换仍按临时保护关闭。
+                const bool keepForVisibility = !m_cropKeepDocumentInput.isEmpty()
+                    && inputRef == m_cropKeepDocumentInput;
+                m_cropKeepDocumentInput.clear();
+                if (!document.isEmpty() && document != QLatin1String("0")
+                    && !isCropResult && !keepForVisibility) {
                     try { crop->SendAction(QStringLiteral("CloseDocument"), QJsonObject{}); }
                     catch (const std::exception&) {}
                 }

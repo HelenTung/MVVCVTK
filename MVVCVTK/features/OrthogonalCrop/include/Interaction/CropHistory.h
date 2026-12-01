@@ -31,6 +31,9 @@ public:
     std::vector<CropNodeId> GetChildren(CropNodeId nodeId) const;
     std::optional<DataRevisionRef> GetParentOutput(CropNodeId nodeId) const;
     std::vector<CropOpItem> GetPath(CropNodeId nodeId) const;
+    // Root→node 的节点身份路径；只供预览树投影判断哪些步骤当前参与呈现，
+    // 不进入公开 SDK 面。
+    std::vector<CropNodeId> GetPathNodeIds(CropNodeId nodeId) const;
     CropDocumentId GetDocumentId() const noexcept { return m_documentId; }
     CropNodeId GetRootId() const noexcept { return m_root; }
     CropNodeId GetAppliedHead() const noexcept { return m_appliedHead; }

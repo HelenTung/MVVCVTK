@@ -122,6 +122,10 @@ struct CropFlow {
     std::optional<DraftDiscard> discard;
     CropNodeId historyAfter=0;
     std::optional<CropNodeId> expectedNode;
+    // 工作台“继续裁切”基底：选中预览节点后，页面下一次几何追加以该节点为父，
+    // 与已发布结果的输入源绑定相互独立（结果绑定优先在页面侧判定）。
+    CropNodeId baseNode=0;
+    CropDocumentId baseDocument=0;
     CropRemovalMode preferredMode=CropRemovalMode::KeepInside;
     QHash<QString,int> publishedModeCounts;
     QHash<QString,QString> publishedTitles;
@@ -416,10 +420,17 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                     {{"failureReason",int(impact.failureReason)},
                      {"message",GetCropFailureText(impact.failureReason)}});return;}
             }
+            const auto document=history.documentId;const auto targetNode=request.nodeId;
             flow->historyRequest=id;flow->isConfirmed=false;flow->viewedOutput={};
-            const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),feature,flow,deadline,id](CropEditOutcome value) {
+            const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),feature,flow,deadline,id,action,document,targetNode](CropEditOutcome value) {
                 if (!owner || flow->historyRequest != id) return;
                 if (value.status == CropEditStatus::Succeeded) {
+                    // 目录/选择器明确选择预览节点即“从此处继续”：下一次页面几何追加以它为父。
+                    if(action.first=="Node"){
+                        CropHostTestAccess::DetachPageDraft(*feature);
+                        flow->baseNode=targetNode;flow->baseDocument=document;
+                    }
+                    else if(action.first=="ResetPreview"){flow->baseNode=0;flow->baseDocument=0;}
                     flow->expectedNode = feature->GetState().history.appliedHead;
                     deadline->start(15000);
                 } else {
@@ -587,7 +598,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             std::optional<DataRevisionRef> output;
             if (!reset) output = GetRef(p["revision"]);
             const auto accepted = CropHostTestAccess::SetInputSource(*feature, GetId(p["documentId"]), output);
-            if (accepted) flow->isConfirmed = false;
+            if (accepted) { flow->isConfirmed = false; flow->baseNode = 0; flow->baseDocument = 0; }
             panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted
                 ? (output ? "已设置为裁切输入源。" : "已恢复原始裁切输入源。")
                 : "请等待裁切操作完成，并选择当前文档的已发布裁切结果。"}});
@@ -595,6 +606,67 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     }
     panel->AttachAction("ViewOutput",{{"revision",""}},[panel,flow](auto id,const auto& p){const auto ref=GetRef(p["revision"]);if(!panel->GetSession()->GetImageDescriptor(ref))throw std::invalid_argument("所选裁剪结果已不可读");flow->viewedOutput=ref;panel->SetComplete(id,"Observed",{{"output",GetRefText(ref)}});},TestPolicy::Read);
     panel->AttachAction("SelectOutput",{{"revision",""}},[panel,feature,flow](auto id,const auto& p){const auto explicitRef=GetText(p,"revision");panel->SetInput(id,!explicitRef.isEmpty()?GetRef(p["revision"]):GetDataRevisionRefValid(flow->viewedOutput)?flow->viewedOutput:feature->GetState().outputRevision);},TestPolicy::Input,true);
+    // 对象树勾选：预览节点切换“该步骤是否叠加在当前预览”，结果节点切换“该结果体数据
+    // 是否作为当前工作输入显示”。两者都以 Host 观察状态回读，树端不保留本地显隐真源。
+    panel->AttachAction("Visibility",{{"isVisible",true},{"nodeId","0"},{"parentNodeId","0"},
+        {"revision",""},{"fallbackRevision",""},{"documentId","0"},{"node","0"}},
+        [panel,feature,flow,deadline](auto id,const auto& p) {
+        const bool visible=GetBool(p,"isVisible");
+        const auto revision=GetText(p,"revision");
+        const auto fallback=GetText(p,"fallbackRevision");
+        if(!revision.isEmpty()||!fallback.isEmpty()) {
+            // 裁切结果：勾选=设为当前工作输入；取消=回到该文档的原始体数据。
+            const auto target=visible?revision:fallback;
+            if(target.isEmpty()||!panel->GetSession()->GetImageDescriptor(GetRef(target))) {
+                panel->SetComplete(id,"Rejected",{{"message",QStringLiteral("所选裁切结果已不可读，无法切换显示。")}});
+                return;
+            }
+            panel->SetInput(id,GetRef(target));
+            return;
+        }
+        const auto history=feature->GetHistory();
+        auto target=GetId(p["nodeId"]);
+        if(!visible) {
+            target=GetId(p["parentNodeId"]);
+            if(!target)target=history.rootNodeId;
+        }
+        if(!history.documentId||!target) {
+            panel->SetComplete(id,"Rejected",{{"message",QStringLiteral("请先创建裁剪文档。")}});
+            return;
+        }
+        const auto document=history.documentId;const auto root=history.rootNodeId;
+        // 勾选=该节点成为后续追加基底；取消=退到父节点，若父为原始状态则回到默认原始体。
+        // 显式勾选同样结束页内草稿跟踪：旧页草稿保留为历史分支，新追加以所选节点为父。
+        const auto settleBase=[feature,flow,document,root,target,visible] {
+            CropHostTestAccess::DetachPageDraft(*feature);
+            if(!visible||target==0||target==root){flow->baseNode=0;flow->baseDocument=0;return;}
+            flow->baseNode=target;flow->baseDocument=document;
+        };
+        if(target==history.appliedHead) {
+            settleBase();
+            panel->SetComplete(id,"Succeeded");
+            return;
+        }
+        CropEditRequest request;request.kind=CropEditKind::Select;request.documentId=document;
+        request.nodeId=target;request.requestId=CropHostFeature::CreateRequestId();request.expectedRevision=history.stateRevision;
+        flow->historyRequest=id;flow->isConfirmed=false;flow->viewedOutput={};
+        const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),feature,flow,deadline,id,settleBase](CropEditOutcome value) {
+            if(!owner||flow->historyRequest!=id)return;
+            if(value.status==CropEditStatus::Succeeded) {
+                settleBase();
+                flow->expectedNode=feature->GetState().history.appliedHead;
+                deadline->start(15000);
+            } else {
+                (void)flow->TakeHistoryRequest();
+                owner->SetComplete(id,value.status==CropEditStatus::Cancelled?"Cancelled":"Failed",
+                    {{"failureReason",int(value.failureReason)},
+                     {"message",value.status==CropEditStatus::Cancelled?QString():
+                         GetCropFailureText(value.failureReason)}});
+            }
+        });
+        if(!admission&&flow->historyRequest==id)(void)flow->TakeHistoryRequest();
+        panel->SetAdmission(id,admission.isAccepted);
+    },TestPolicy::Compute);
     panel->AttachAction("SetMeshInput", {{"plyPath", ""}}, [panel, feature, flow](auto id, const auto& p) {
         vtkNew<vtkPLYReader> reader; const auto path = GetText(p, "plyPath").toUtf8(); reader->SetFileName(path.constData()); reader->Update();
         if (!reader->GetOutput() || !reader->GetOutput()->GetNumberOfPoints()) throw std::invalid_argument("PLY 网格为空");
@@ -632,6 +704,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         const auto input=panel->GetSession()->GetImageDescriptor();const auto current=input?input->dataRevision:DataRevisionRef{};
         if(current!=flow->input){flow->input=current;flow->isConfirmed=false;}
         const auto state=feature->GetState();const auto history=feature->GetHistory(0,flow->historyAfter);const bool framesReady=GetFramesReady(panel);
+        // 基底节点只属于产生它的文档；换文档/关闭文档后旧节点身份不再可追加。
+        if(flow->baseDocument&&flow->baseDocument!=history.documentId){flow->baseNode=0;flow->baseDocument=0;}
         // 只等真实渲染完成事件：帧未就绪时保持禁用，不用固定超时放行。
         if(flow->isConfirmed && (history.documentId!=flow->confirmedDocument || history.appliedHead!=flow->confirmedNode
             || history.stateRevision!=flow->confirmedRevision || panel->GetActionParameters("BuildResult")["inputRoi"].toString()!=flow->confirmedInputRoi)) flow->isConfirmed=false;
@@ -669,7 +743,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         QJsonArray results, catalogResults, documents;
         const auto selectedSource = history.sourceRevision == current
             ? CropHostTestAccess::GetInputSource(*feature) : std::nullopt;
-        const auto inputOutput = selectedSource ? GetRefText(selectedSource->outputRevision) : GetRefText(current);
+        // 显式预览节点基底优先：此时“裁切输入源”是节点而非已发布结果。
+        const bool baseActive = flow->baseNode != 0 && flow->baseDocument == history.documentId;
+        const auto inputOutput = baseActive ? QString()
+            : selectedSource ? GetRefText(selectedSource->outputRevision) : GetRefText(current);
         std::map<CropResultId, QJsonObject> published;
         const auto appendResults = [&](const CropHistorySnapshot& document) {
             const bool currentDocument = document.documentId == history.documentId;
@@ -722,6 +799,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             catalogResults.append(entry);
         }
         QJsonArray nodes;for(const auto& node:history.nodes)nodes.append(QJsonObject{{"nodeId",QString::number(node.nodeId)},{"parentNodeId",QString::number(node.parentNodeId)}});
+        QJsonArray appliedPath;
+        for(const auto node:CropHostTestAccess::GetAppliedPath(*feature))appliedPath.append(QString::number(node));
+        QString rootNode;
+        for(const auto& node:history.nodes)if(!node.parentNodeId){rootNode=QString::number(node.nodeId);break;}
         QJsonObject appliedOperation;
         for (const auto& node : history.nodes) if (node.nodeId == history.appliedHead && node.operation) {
             const auto& op = *node.operation;
@@ -747,6 +828,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             {"inputSourceNode",QString::number(selectedSource?selectedSource->nodeId:history.rootNodeId)},
             {"inputSourceOutput",selectedSource?GetRefText(selectedSource->outputRevision):QString()},
             {"inputSourceTitle",inputSourceTitle},
+            {"appliedPath",appliedPath},{"rootNodeId",rootNode.isEmpty()?QString::number(history.rootNodeId):rootNode},
+            {"cropBaseNode",QString::number(flow->baseNode)},{"cropBaseDocument",QString::number(flow->baseDocument)},
             {"appliedPageDraftAnchor",QString::number(CropHostTestAccess::GetAppliedPageDraftAnchor(*feature))},
             {"appliedOperation",appliedOperation}});
     };

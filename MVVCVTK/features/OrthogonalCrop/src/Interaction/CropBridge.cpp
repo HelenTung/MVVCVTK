@@ -242,6 +242,8 @@ public:
     CropHistorySnapshot GetHistory(CropNodeId after,std::size_t limit) const {
         auto history=m_tree.GetSnapshot(after,limit);history.renderedHead=GetRenderedHead();return history;
     }
+    std::vector<CropNodeId> GetAppliedPathIds() const;
+    void DetachPageDraft() noexcept { m_pageDraftNodes.clear(); }
     CropPruneImpact GetPruneImpact(const CropPruneRequest& request) const { return m_tree.GetPruneImpact(request); }
     std::optional<CropNodeSnapshot> GetNode(CropNodeId node) const { return m_commands.GetNode(m_tree,node); }
     std::optional<CropEditOutcome> GetOutcome(CropRequestId id) const { return m_commands.GetOutcome(id); }
@@ -2333,8 +2335,18 @@ std::optional<std::vector<CropOpItem>> CropBridge::Impl::GetCropOperations() con
     if (!GetLeaseReady() || m_buildTask || m_pendingShader || m_hasDrag) return {};
     return m_tree.GetPath(m_tree.GetAppliedHead());
 }
+std::vector<CropNodeId> CropBridge::Impl::GetAppliedPathIds() const {
+    if (!GetOwnerReady()) return {};
+    return m_tree.GetPathNodeIds(m_tree.GetAppliedHead());
+}
 std::optional<std::vector<CropOpItem>> CropBridge::GetCropOperations() const {
     return m_impl ? m_impl->GetCropOperations():std::nullopt;
+}
+std::vector<CropNodeId> CropBridge::GetAppliedPathIds() const {
+    return m_impl ? m_impl->GetAppliedPathIds():std::vector<CropNodeId>{};
+}
+void CropBridge::DetachPageDraft() {
+    if (m_impl) m_impl->DetachPageDraft();
 }
 
 CropGeometryOverlay* CropBridge::Impl::FindSliceOverlay(std::string_view viewId) const

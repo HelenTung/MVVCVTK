@@ -225,25 +225,55 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         }
         children.append(Node("crop-documents","裁剪文档",QString::number(documents.size()),{"CreateDocument","CloseDocument"},{},documents));
         QJsonArray history;const auto prefix="crop-history:"+s["documentId"].toString()+":";
-        // 结果记录归属于产生它的裁切节点：有已发布结果的节点是确认节点，
-        // 当前节点尚无结果时是预览节点。两者用文本/状态区分，不新增节点类型。
+        // 结果记录归属于产生它的裁切节点：有已发布结果的节点是已裁切节点，
+        // 其余是预览节点。节点显示名只用业务序号，不暴露内部节点/修订号。
         QSet<QString> publishedNodes;
         for(const auto value:s["results"].toArray())publishedNodes.insert(value.toObject()["node"].toString());
+        for(const auto value:s["catalogResults"].toArray())publishedNodes.insert(value.toObject()["node"].toString());
+        QSet<QString> appliedPath;
+        for(const auto value:s["appliedPath"].toArray())appliedPath.insert(value.toString());
+        const auto appliedHead=s["appliedHead"].toString();
+        QString rootId;
+        QHash<QString,QString> parentById;
+        QHash<QString,int> previewOrdinals;
+        int previewOrdinal=0;
+        for(const auto value:s["nodes"].toArray()) {
+            const auto item=value.toObject();const auto id=item["nodeId"].toString();
+            const auto parent=item["parentNodeId"].toString();
+            parentById.insert(id,parent);
+            if(parent=="0"){rootId=id;continue;}
+            if(!publishedNodes.contains(id))previewOrdinals.insert(id,++previewOrdinal);
+        }
+        // 后端未提供 appliedPath 时在目录页内回溯当前节点的祖先链作近似。
+        QSet<QString> pathFallback;
+        for(QString walk=appliedHead;!walk.isEmpty()&&walk!="0";){
+            if(pathFallback.contains(walk))break;
+            pathFallback.insert(walk);
+            walk=parentById.value(walk);
+        }
         for(const auto value:s["nodes"].toArray()) {
             const auto item=value.toObject();const auto id=item["nodeId"].toString();const auto parent=item["parentNodeId"].toString();
-            const bool root=parent=="0",current=id==s["appliedHead"].toString();
-            const bool confirmed=!root&&publishedNodes.contains(id);
-            QStringList nodeActions{"Node","BuildResult","PruneDescendants","PruneOutsidePaths"};
+            const bool root=parent=="0",current=id==appliedHead;
+            const bool onPath=appliedPath.isEmpty()?pathFallback.contains(id):appliedPath.contains(id);
+            const bool visible=root?!appliedHead.isEmpty()&&appliedHead!="0"&&appliedHead!=rootId:onPath;
+            QStringList nodeActions{"Node","BuildResult","PruneDescendants","PruneOutsidePaths","Visibility"};
             if(!root)nodeActions.append("PruneSubtree");
-            QJsonObject patches;for(const auto& action:nodeActions)patches[action]=QJsonObject{{"nodeId",id}};
-            const auto title=root?QString("原始状态")
-                :confirmed?QString("确认节点 ")+id:current?QString("预览节点 ")+id:QString("裁剪节点 ")+id;
-            const auto status=root?(current?QString("当前节点"):QString("原始状态"))
-                :confirmed?QString("确认节点 · 已发布"):current?QString("预览节点 · 未确认"):QString("历史分支");
-            auto node=Node(prefix+id,title,status,nodeActions,patches);
+            QJsonObject patches;
+            for(const auto& action:nodeActions)patches[action]=QJsonObject{{"nodeId",id}};
+            patches["Visibility"]=QJsonObject{{"nodeId",id},{"parentNodeId",parent},{"documentId",s["documentId"]}};
+            const auto displayName=root?QStringLiteral("原始体数据")
+                :previewOrdinals.contains(id)?QStringLiteral("裁切预览 %1").arg(previewOrdinals.value(id))
+                :QStringLiteral("已裁切节点");
+            const auto status=root?(visible?QStringLiteral("已叠加裁切预览"):QStringLiteral("尚未裁切"))
+                :current?QStringLiteral("当前预览")
+                :visible?QStringLiteral("已叠加在当前预览中")
+                :QStringLiteral("未叠加的分支预览");
+            auto node=Node(prefix+id,displayName,status,nodeActions,patches);
             node["parents"]=root?QJsonArray{}:QJsonArray{prefix+parent};node["current"]=current;
             node["pending"]=current&&id!=s["renderedHead"].toString();
-            node["description"]="节点和父关系保持不变；从历史节点继续编辑会形成独立分支。";
+            node["nodeId"]=id;node["parentNodeId"]=parent;node["displayName"]=displayName;
+            node["isVisible"]=visible;node["checkState"]=visible?2:0;
+            node["description"]="节点和父关系保持不变；从该节点继续裁切会形成独立分支。";
             history.append(node);
         }
         if(!history.isEmpty())children.append(Node("crop-history","裁剪历史",s["nextPageAfter"].toString()!="0"?"部分历史，后续可翻页":"当前页",
@@ -252,8 +282,10 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             const auto result = value.toObject();
             const auto ref = result["output"].toString();
             const bool selected = result["isInputSource"].toBool();
-            QStringList actions{"ViewOutput","SelectOutput"};
-            QJsonObject patches{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}}};
+            QStringList actions{"ViewOutput","SelectOutput","Visibility"};
+            QJsonObject patches{{"ViewOutput",QJsonObject{{"revision",ref}}},{"SelectOutput",QJsonObject{{"revision",ref}}},
+                {"Visibility",QJsonObject{{"revision",ref},{"fallbackRevision",result["source"]},
+                    {"node",result["node"]},{"documentId",result["documentId"]}}}};
             if (result["canSetInputSource"].toBool()) {
                 const bool pinned = result["isPinnedInput"].toBool();
                 const auto action = pinned ? QStringLiteral("ResetInputSource") : QStringLiteral("SetInputSource");
@@ -267,6 +299,8 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             if (selected) title += QStringLiteral(" · 裁切输入源");
             auto node = Node("crop-output:"+ref,title,selected?"裁切输入源":s["viewedOutput"]==ref?"正在读取此记录与统计":"历史已发布",actions,patches);
             node["parentOutput"] = result["parentOutput"];
+            node["node"] = result["node"];
+            node["sourceRevision"] = result["source"];
             children.append(node);
         }
     }

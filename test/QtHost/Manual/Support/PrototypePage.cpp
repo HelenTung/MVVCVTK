@@ -1273,8 +1273,19 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         m_cropInputChip->setObjectName("cropInputChip");
         m_cropInputChip->setProperty("roiChip", true);
         m_cropInputChip->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        // 可交互选择器：原始体数据 / 各裁切预览节点 / 各已裁切结果。
+        // 只读 chip 仍是当前输入源的样式与探针回读，不因新增下拉而移除。
+        m_cropInputSelector = new QComboBox(section);
+        m_cropInputSelector->setObjectName("cropInputSelector");
+        m_cropInputSelector->setProperty("uiCompact", true);
+        m_cropInputSelector->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        m_cropInputSelector->setMinimumContentsLength(12);
+        m_cropInputSelector->setToolTip(QStringLiteral("选择原始体数据、裁切预览节点或已裁切结果作为当前裁切输入源。"));
+        connect(m_cropInputSelector, QOverload<int>::of(&QComboBox::activated), this,
+            [this](int index) { OnCropInputSourceActivated(index); });
         box->addWidget(head);
         box->addWidget(m_cropInputChip, 0, Qt::AlignLeft);
+        box->addWidget(m_cropInputSelector, 0);
         column->addWidget(section);
         out.control = section;
     } else if (field.type == "crop-batch-card") {
@@ -5448,7 +5459,12 @@ bool PrototypePage::SendCropPreview()
     matrix.append(1.0);
     QJsonArray axis{rotation[2], rotation[5], rotation[8]};
     // 页面参数和 3D 控件共用文档选定的输入，每次在该输入上重算。
-    QJsonObject exact{{"parentNodeId", "Input"}, {"pageDraft", true}, {"shape", shape}, {"removalMode", removal},
+    // 目录/选择器选中过预览节点时，显式以它为父追加，形成干净分支；
+    // 否则沿用既有输入源契约（已发布结果绑定或 Root）。
+    const auto baseNode = observed.value("cropBaseNode").toString();
+    const auto rootNode = observed.value("rootNodeId").toString();
+    const bool explicitBase = !baseNode.isEmpty() && baseNode != QLatin1String("0") && baseNode != rootNode;
+    QJsonObject exact{{"parentNodeId", explicitBase ? baseNode : QStringLiteral("Input")}, {"pageDraft", true}, {"shape", shape}, {"removalMode", removal},
         {"matrix", matrix}, {"center", center}, {"axis", axis},
         {"radius", shape == "Sphere" || shape == "Cylinder" ? radius : 1.0},
         {"height", shape == "Cylinder" ? height : 1.0}};
@@ -10295,6 +10311,8 @@ void PrototypePage::RefreshCropProjection()
     const auto datasetId = input ? QString::fromStdString(input->metadata.identity.datasetId) : QString();
     std::vector<QString> signature{appliedHead, output, viewedOutput, inputRef,
         observed.value("documentId").toString(), observed.value("inputSourceOutput").toString(),
+        observed.value("cropBaseNode").toString(), observed.value("cropBaseDocument").toString(),
+        observed.value("rootNodeId").toString(),
         inputTitle, input ? GetRefText(input->dataRevision) : QString(), datasetId};
     for (const auto& value : nodes)
         signature.push_back("n" + value.toObject().value("nodeId").toString());
@@ -10326,7 +10344,59 @@ void PrototypePage::RefreshCropProjection()
             text = QStringLiteral("当前选中：%1").arg(outputLabelFor(output));
         m_selectionSummary->setText(text);
     }
-    if (m_cropInputChip) {
+    if (m_cropInputSelector) {
+        // 选项顺序：原始体数据 → 各裁切预览节点 → 各已裁切结果；名称与对象树一致，
+        // 不拼接内部节点号/修订哈希。节点序号只统计尚未发布的预览节点。
+        QStringList values, labels;
+        values << QString(); labels << QStringLiteral("原始体数据");
+        QSet<QString> publishedNodes;
+        for (const auto& value : results)
+            publishedNodes.insert(value.toObject().value("node").toString());
+        int previewOrdinal = 0;
+        for (const auto& value : nodes) {
+            const auto node = value.toObject();
+            const auto nodeId = node.value("nodeId").toString();
+            if (nodeId.isEmpty() || node.value("parentNodeId").toString() == QLatin1String("0")) continue;
+            if (publishedNodes.contains(nodeId)) continue;
+            values << QStringLiteral("node:") + nodeId;
+            labels << QStringLiteral("裁切预览 %1").arg(++previewOrdinal);
+        }
+        for (const auto& value : observed.value("catalogResults").toArray()) {
+            const auto result = value.toObject();
+            const auto output = result.value("output").toString();
+            if (output.isEmpty()) continue;
+            values << QStringLiteral("result:") + output;
+            labels << result.value("title").toString(output);
+        }
+        const auto inputSourceOutput = observed.value("inputSourceOutput").toString();
+        const auto baseNode = observed.value("cropBaseNode").toString();
+        const auto rootNode = observed.value("rootNodeId").toString();
+        QString current;
+        // 显式预览节点基底优先于已发布结果绑定：页面追加与选择器显示同一基准。
+        const bool hasBaseNode = !baseNode.isEmpty() && baseNode != QLatin1String("0")
+            && baseNode != rootNode;
+        if (hasBaseNode) current = QStringLiteral("node:") + baseNode;
+        else if (!inputSourceOutput.isEmpty()) current = QStringLiteral("result:") + inputSourceOutput;
+        const auto found = values.indexOf(current);
+        const int index = found >= 0 ? found : 0;
+        m_cropInputValues = values;
+        const QSignalBlocker blocker(m_cropInputSelector);
+        if (m_cropInputSelector->count() != labels.size()) {
+            m_cropInputSelector->clear();
+            m_cropInputSelector->addItems(labels);
+        } else {
+            for (int item = 0; item < labels.size(); ++item)
+                m_cropInputSelector->setItemText(item, labels.at(item));
+        }
+        m_cropInputSelector->setCurrentIndex(index);
+        if (m_cropInputChip) {
+            const bool nodeBase = current.startsWith(QLatin1String("node:"));
+            m_cropInputChip->setText(!input ? QStringLiteral("无输入")
+                : nodeBase ? labels.value(index)
+                : !inputTitle.isEmpty() ? inputTitle
+                : datasetId.isEmpty() ? QStringLiteral("当前输入") : datasetId);
+        }
+    } else if (m_cropInputChip) {
         m_cropInputChip->setText(!input ? QStringLiteral("无输入")
             : !inputTitle.isEmpty() ? inputTitle
             : datasetId.isEmpty() ? QStringLiteral("当前输入") : datasetId);
@@ -10423,6 +10493,55 @@ void PrototypePage::RefreshCropProjection()
     if (!descriptorFound) {
         if (m_cropResultSizeValue) m_cropResultSizeValue->setText(QStringLiteral("—"));
         if (m_cropVoxelCountValue) m_cropVoxelCountValue->setText(QStringLiteral("—"));
+    }
+}
+void PrototypePage::OnCropInputSourceActivated(int index)
+{
+    // 上一动作的完成回调通过队列投递；若它已终态，不阻塞新的选择，
+    // 否则连续切换会被静默丢弃（队列回调稍后只会再置一次 false）。
+    if (m_cropInputSyncing) {
+        if (m_panel && m_panel->GetHasPending()) return;
+        m_cropInputSyncing = false;
+    }
+    if (m_spec.id != "crop" || !m_panel) return;
+    if (index < 0 || index >= m_cropInputValues.size()) return;
+    const auto value = m_cropInputValues.at(index);
+    m_panel->Observe();
+    const auto observed = m_panel->GetObservedState();
+    const auto document = observed.value("documentId").toString();
+    QString action;
+    QJsonObject params;
+    if (value.isEmpty()) {
+        // 原始体数据：回到文档原始输入，后续几何追加从 Root 继续。
+        action = QStringLiteral("ResetInputSource");
+        params["documentId"] = document;
+    } else if (value.startsWith(QLatin1String("node:"))) {
+        // 预览节点：切换当前预览节点并把它设为后续追加基底。
+        action = QStringLiteral("Node");
+        params["nodeId"] = value.mid(5);
+    } else if (value.startsWith(QLatin1String("result:"))) {
+        // 已裁切结果：绑定其输出修订作为裁切输入源。
+        action = QStringLiteral("SetInputSource");
+        params["documentId"] = document;
+        params["revision"] = value.mid(7);
+    } else {
+        return;
+    }
+    m_cropInputSyncing = true;
+    const QPointer<PrototypePage> page(this);
+    try {
+        m_panel->SendAction(action, params, [page](const QString& status, const QJsonObject& result) {
+            if (!page) return;
+            page->m_cropInputSyncing = false;
+            if (page->m_panel) { page->m_panel->Observe(false); page->Refresh(); }
+            if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                const auto message = result.value("message").toString();
+                page->SetStatus(message.isEmpty() ? QStringLiteral("切换裁切输入源失败") : message, true);
+            }
+        });
+    } catch (const std::exception& error) {
+        m_cropInputSyncing = false;
+        SetStatus(QString::fromUtf8(error.what()), true);
     }
 }
 void PrototypePage::UpdateGapPager()
@@ -10964,6 +11083,23 @@ void PrototypePage::Refresh()
             m_cropConfirmed = false;
             if (m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
             UpdateFooterState();
+        }
+        // 用户从对象树/输入源选择器显式选中预览节点即为“从此处继续”：结束页内
+        // 草稿跟踪但不删除该节点，下一次几何追加直接挂在该节点之下。
+        const auto externalBase = observed["cropBaseNode"].toString();
+        const auto externalRoot = observed["rootNodeId"].toString();
+        const bool hasExternalBase = !externalBase.isEmpty() && externalBase != QLatin1String("0")
+            && externalBase != externalRoot;
+        if (externalBase != m_cropBaseSeen) {
+            m_cropBaseSeen = externalBase;
+            if (hasExternalBase && m_cropDraft
+                && m_cropDraft->document == observed["documentId"].toString()) {
+                m_cropDraft.reset();
+                m_cropPreviewReady = false;
+                m_cropConfirmed = false;
+                if (m_cropAutoTimer) m_cropAutoTimer->stop();
+                UpdateFooterState();
+            }
         }
         SyncCropPreviewState(observed);
         RefreshCropGrid();

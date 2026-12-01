@@ -55,6 +55,11 @@ public:
         std::function<bool(CropDocumentId,std::uint64_t)> handler);
     static std::vector<CropViewPreviewInternal> GetViewPreviews(
         const CropHostFeature& feature);
+    // 当前文档已应用预览路径的节点身份（Root→appliedHead）；空表示没有可见文档。
+    static std::vector<CropNodeId> GetAppliedPath(const CropHostFeature& feature);
+    // 用户从历史节点继续裁切：结束页内草稿跟踪并保留节点，避免旧页草稿让下一次
+    // 页面追加被 Busy 拒绝。
+    static bool DetachPageDraft(CropHostFeature& feature);
     // Source-only test seam: reactivate two non-current documents on the same
     // view and drop the current document's match so the defensive ambiguity
     // branch can be exercised through the real controller/Host path. It only

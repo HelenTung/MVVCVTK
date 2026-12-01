@@ -140,6 +140,12 @@ public:
     bool GetCropBound() const;
     CropHistoryState GetCropHistory() const;
     std::optional<std::vector<CropOpItem>> GetCropOperations() const;
+    // 当前已应用预览路径（Root→appliedHead）的节点身份；工作台预览树用它区分
+    // 已叠加与未叠加的裁切步骤，不暴露到公开 SDK。
+    std::vector<CropNodeId> GetAppliedPathIds() const;
+    // 结束页内草稿跟踪但保留节点：用户显式从历史节点继续裁切时，旧页草稿转为
+    // 普通历史分支，新的页面追加不受旧草稿 Busy 限制。
+    void DetachPageDraft();
 
     bool RefreshWidgetTransform();
     bool GetShaderTickNeeded() const;

@@ -138,6 +138,8 @@ public:
     void RunChainCombo(const QString& outputDir, const QString& chainId);
     // 测试钩子：裁切勾选进入/取消/切换/重复/切页与圆柱 KeepInside/RemoveInside 取证。
     void RunCropCheckMatrix(const QString& outputDir, bool checkSourceSwitchPublication = false);
+    // Stage-15.2 模块A：裁切预览树、勾选显隐、任意节点续裁切与输入源选择器实拍取证。
+    void RunCropTreeUxProbe(const QString& outputDir);
     // Stage-14 路 D：真实大体积数据上建立两个大尺寸裁切 ROI，走对象树复选框
     // 同时显示 → 截图 → 单独隐藏其一 → 截图，并记录 3D 完成耗时。
     void RunMultiRoiShowProbe(const QString& outputDir);
@@ -461,6 +463,9 @@ private:
     QString m_boundRoiInputPrimary;
     QString m_boundRoiInputSource;
     QString m_boundRoiInputRevision;
+    // 对象树取消勾选裁切结果会回到该文档自己的原始体；这一次工作输入切换
+    // 不应触发“旧裁剪文档关闭”的临时保护（文档源与新输入一致）。
+    QString m_cropKeepDocumentInput;
     QToolButton* m_showStatistics = nullptr;
     QComboBox* m_renderMode = nullptr;
     QToolButton* m_openVolume = nullptr;

@@ -195,6 +195,8 @@ public:
     bool ClearMeshInput();
     bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSource() const;
+    std::vector<CropNodeId> GetAppliedPath() const;
+    bool DetachPageDraft();
     std::optional<DataRevisionRef> GetParentOutput(CropDocumentId document, CropNodeId nodeId) const;
     std::optional<CropShape> GetNodeShape(CropDocumentId document, CropNodeId nodeId) const;
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
@@ -2380,6 +2382,18 @@ std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHos
     return GetCropImpl(feature)->GetInputSource();
 }
 
+std::vector<CropNodeId> CropHostTestAccess::GetAppliedPath(const CropHostFeature& feature)
+{
+    const auto* impl = GetCropImpl(feature);
+    return impl ? impl->GetAppliedPath() : std::vector<CropNodeId>{};
+}
+
+bool CropHostTestAccess::DetachPageDraft(CropHostFeature& feature)
+{
+    auto* impl = GetCropImpl(feature);
+    return impl && impl->DetachPageDraft();
+}
+
 std::optional<CropShape> CropHostTestAccess::GetNodeShape(const CropHostFeature& feature,
     CropDocumentId document, CropNodeId nodeId)
 {
@@ -2483,6 +2497,20 @@ std::optional<CropResultRecord> CropInternal::HostFeatureImpl::GetInputSource() 
 {
     const auto document = GetDocument(0);
     return document ? document->m_bridge->GetInputSourceResult() : std::nullopt;
+}
+
+std::vector<CropNodeId> CropInternal::HostFeatureImpl::GetAppliedPath() const
+{
+    const auto document = GetDocument(0);
+    return document && document->m_bridge ? document->m_bridge->GetAppliedPathIds() : std::vector<CropNodeId>{};
+}
+
+bool CropInternal::HostFeatureImpl::DetachPageDraft()
+{
+    const auto document = GetDocument(0);
+    if (!document || !document->m_bridge) return false;
+    document->m_bridge->DetachPageDraft();
+    return true;
 }
 
 std::optional<DataRevisionRef> CropInternal::HostFeatureImpl::GetParentOutput(CropDocumentId id, CropNodeId nodeId) const

@@ -658,10 +658,19 @@ private:
     bool m_cropAppendPending = false;
     bool m_cropDiscarding = false;
     QString m_cropInputSourceOutput;
+    // 对象树/选择器显式选中的裁切基底节点；变化时结束页内草稿跟踪，
+    // 让下一次几何追加以该节点为父形成干净分支。
+    QString m_cropBaseSeen;
     QJsonObject m_cropGeometryReadback;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。
+    // 裁切输入源升级为可交互选择器：只读 chip 保留给既有探针/样式，
+    // 下拉在原始体数据、各预览节点与各已裁切结果之间切换节点基准。
     QLabel* m_cropInputChip = nullptr;
+    QComboBox* m_cropInputSelector = nullptr;
+    QStringList m_cropInputValues;
+    bool m_cropInputSyncing = false;
+    void OnCropInputSourceActivated(int index);
     QLabel* m_cropPreviewCount = nullptr;
     QVBoxLayout* m_cropPreviewRows = nullptr;
     QLabel* m_cropResultCount = nullptr;

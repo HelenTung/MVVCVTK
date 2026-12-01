@@ -24,6 +24,7 @@ int GetHistogramExportFailCount();
 int GetCropFailCount();
 int GetCropLifecycleFailCount();
 int GetCropArchiveFailCount();
+int GetCropTreeUxFailCount();
 int GetCropRealFailCount();
 int GetGapFailCount();
 int GetPartSceneFailCount();
