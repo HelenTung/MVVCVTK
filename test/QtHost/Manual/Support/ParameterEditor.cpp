@@ -97,7 +97,7 @@ QString ShortTitle(const QString& key, const QString& title)
         {"sampleSpacing","采样间距"}, {"materialThreshold","材料阈值"}, {"materialRange","背景/材料"},
         {"coneAngleDegrees","搜索半角"}, {"minRegionArea","最小区域面积"}, {"filePath","输入文件"},
         {"outputPath","输出文件"}, {"archivePath","归档文件"}, {"maskPath","掩码输出"},
-        {"parentNodeId","父裁剪节点"}, {"matrix","坐标矩阵"}, {"center","中心"},
+        {"parentNodeId","父裁切节点"}, {"matrix","坐标矩阵"}, {"center","中心"},
         {"centerMM","中心"}, {"sizeMM","完整尺寸"}, {"direction3D","区域方向"},
         {"dimensions","体素数量"}, {"spacingLPS","体素间距"}, {"originLPS","原点坐标"},
         {"directionLPS","方向矩阵"}, {"expectedBindingRevision","输入绑定版本"},

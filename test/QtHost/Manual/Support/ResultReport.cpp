@@ -473,7 +473,11 @@ public:
     QVariant headerData(int section,Qt::Orientation orientation,int role) const override {
         if(role!=Qt::DisplayRole)return {};
         if(section<0 || (orientation==Qt::Horizontal?section>=document.columns.size():section>=rows.size()))return {};
-        return orientation==Qt::Horizontal?QVariant(document.columns[section].name):QVariant::fromValue<qulonglong>(rows[section]+1);
+        // 表头优先显示业务含义；没有时才回退到内部列名。
+        return orientation==Qt::Horizontal
+            ? QVariant(document.columns[section].quantity.isEmpty()
+                ? document.columns[section].name : document.columns[section].quantity)
+            : QVariant::fromValue<qulonglong>(rows[section]+1);
     }
 };
 }
@@ -551,7 +555,7 @@ void ResultReport::ShowReports(const QString& source,const QString& result,const
     }
     if(!result.isEmpty() && select.isEmpty()) {
         ClearSelection();
-        m_summary->setText("尚无该精确结果的业务报告，或结果明细已不可读取。");
+        m_summary->setText("还没有这份结果的报告；完成相应计算后再查看。");
     }
     if(isVisible() && !m_pendingReports.isEmpty())m_buildTimer->start(0);
 }
@@ -591,7 +595,8 @@ void ResultReport::SelectExportPath(bool selected,bool filtered)
     const auto path=m_chooseExportPath?m_chooseExportPath(title):QFileDialog::getSaveFileName(this,title,"报告.csv","CSV (*.csv)");
     if(path.isEmpty())return;
     try{if(selected)ExportSelectedRows(path);else ExportReportFile(path,filtered);}
-    catch(const std::exception& error){const auto message=QString::fromUtf8(error.what());setProperty("reportTaskError",message);m_taskStatus->setText("导出失败："+message);}
+    catch(const std::exception& error){const auto message=QString::fromUtf8(error.what());setProperty("reportTaskError",message);
+        m_taskStatus->setText("导出失败："+GetUserFacingMessage(message, QStringLiteral("请重试")));}
 }
 void ResultReport::StartExport(const QString& path,ReportRows rows,bool restricted)
 {
@@ -812,7 +817,8 @@ void ResultReport::StartReportsTask(ReportPreparation work,QVector<ReportDocumen
             for(auto& document:documents)if(document.table)document.table->SetOwnerThread(owner);return documents;
         });
     }catch(const std::exception& error){
-        setProperty("reportTaskBusy",false);setProperty("reportTaskError",QString::fromUtf8(error.what()));m_taskStatus->setText(QString::fromUtf8(error.what()));
+        setProperty("reportTaskBusy",false);setProperty("reportTaskError",QString::fromUtf8(error.what()));
+        m_taskStatus->setText(GetUserFacingMessage(QString::fromUtf8(error.what()), QStringLiteral("报告读取失败，请重试")));
         if(exportState){setProperty("reportExportStatus","failed");setProperty("reportExportPath",QString());m_openExportFolder->hide();m_exportProgress->hide();}
         if(isVisible()&&!m_pendingReports.isEmpty())m_buildTimer->start(0);
         throw;
@@ -881,7 +887,9 @@ void ResultReport::ContinueTask()
     }catch(const std::exception& error){m_task.reset();
         const auto message=QString::fromUtf8(error.what());
         // 取消仅吞掉自身的协作式取消异常；同时发生的真实读写/计算失败仍保留原因。
-        if(!cancelled || message!="报告任务已取消"){setProperty("reportTaskError",message);m_taskStatus->setText(exportState?"导出失败："+message:message);
+        if(!cancelled || message!="报告任务已取消"){
+            const auto display=GetUserFacingMessage(message, QStringLiteral("报告读取失败，请重试"));
+            setProperty("reportTaskError",message);m_taskStatus->setText(exportState?"导出失败："+display:display);
             if(exportState){setProperty("reportExportStatus","failed");if(exportState->readFailed.load() && m_selected.id==exportState->document.id && m_selected.table==exportState->document.table)SetReadFailure(message);}
             if(!cancelled&&!operation.isEmpty()){m_failedReports[operation]=message;setProperty("reportGenerationError",message);RefreshFailures();}}
         else {m_taskStatus->setText(exportState?"导出已取消，未保存文件；已有文件保持原样。":"报告任务已取消");if(exportState)setProperty("reportExportStatus","cancelled");}

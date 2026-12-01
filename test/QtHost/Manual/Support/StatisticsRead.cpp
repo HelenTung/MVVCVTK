@@ -181,7 +181,7 @@ StatisticsSamples ReferenceDataSource::ReadGraySamples(DataRevisionRef source,Da
 {
     if(!m_data)throw std::runtime_error("统计读取器已停止");const auto graph=m_data->GetDataGraph();const auto data=m_data->GetData(graph,source);
     const auto image=data ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(data->payload) : nullptr;
-    if(!image || !image->GetValid() || image->GetComponentCount()!=1)throw std::runtime_error("源修订不可读或不是单分量图像");
+    if(!image || !image->GetValid() || image->GetComponentCount()!=1)throw std::runtime_error("源数据版本不可读或不是单分量图像");
     const auto& grid=image->GetGeometry();const auto total=GetGridVoxelCount(grid).value();
     // 仅为界面分布作规则抽样；明确标记上限和步长，不把抽样频数解释为体积。
     constexpr std::size_t blockLimit=4096;
@@ -189,7 +189,7 @@ StatisticsSamples ReferenceDataSource::ReadGraySamples(DataRevisionRef source,Da
     StatisticsSamples result;result.total=(total+stride-1)/stride;offset=std::min(offset,result.total);result.next=offset+std::min(result.total-offset,filter ? std::size_t(256) : blockLimit);
     result.description="来源 "+GetRefText(source)+QString(" · %1 · x-fast 步长 %2 · %3").arg(stride==1 ? "全量" : "规则抽样").arg(stride).arg(GetDataRevisionRefValid(roi) ? "ROI ∩ 源有效域" : "源有效域");
     RoiReadSnapshot scope;
-    if(GetDataRevisionRefValid(roi)){const auto read=m_data->GetRoi(graph,roi,source);if(!read.roi)throw std::runtime_error("ROI 与源修订不匹配");scope=read.roi;result.description+=" · ROI "+GetRefText(roi);}
+    if(GetDataRevisionRefValid(roi)){const auto read=m_data->GetRoi(graph,roi,source);if(!read.roi)throw std::runtime_error("ROI 与源数据版本不匹配");scope=read.roi;result.description+=" · ROI "+GetRefText(roi);}
     const auto bytes=GetImageValueBytes(image->GetValueType());const auto& values=*image->GetValues();const auto mask=image->GetValidityMask();
     std::vector<std::array<double,3>> points;
     for(std::size_t index=offset;index<result.next;++index) {
@@ -210,10 +210,10 @@ StatisticsSamples ReferenceDataSource::ReadRecordSamples(DataRevisionRef ref,con
 {
     if(!m_data)throw std::runtime_error("统计读取器已停止");const auto data=m_data->GetData(m_data->GetDataGraph(),ref);
     const auto table=data ? std::dynamic_pointer_cast<const RecordTablePayload>(data->payload) : nullptr;
-    if(!table || !table->GetValid())throw std::runtime_error("结果表修订不可读");const auto* column=Column(*table,name);
+    if(!table || !table->GetValid())throw std::runtime_error("结果表版本不可读");const auto* column=Column(*table,name);
     const auto* values=column ? std::get_if<DataArray<double>>(&column->values) : nullptr;if(!values)throw std::runtime_error("结果表缺少所需数值列");
     StatisticsSamples result;result.total=values->size();result.next=std::min(result.total,offset+4096);
-    result.description="来源 "+GetRefText(ref)+" · 已发布结果表 · 全量缺陷 · "+QString::fromStdString(name);
+    result.description="来源 "+GetRefText(ref)+" · 结果表 · 全部缺陷 · "+QString::fromStdString(name);
     for(std::size_t i=offset;i<result.next;++i)if(std::isfinite((*values)[i]) && (*values)[i]>=0)result.values.push_back((*values)[i]);else ++result.excluded;
     return result;
 }
@@ -221,7 +221,7 @@ QJsonObject ReferenceDataSource::ReadRecordPage(DataRevisionRef ref,std::size_t 
 {
     if(!m_data || count>256)throw std::runtime_error("结果表读取不可用或分页过大");const auto data=m_data->GetData(m_data->GetDataGraph(),ref);
     const auto table=data ? std::dynamic_pointer_cast<const RecordTablePayload>(data->payload) : nullptr;
-    if(!table || !table->GetValid())throw std::runtime_error("结果表修订不可读");
+    if(!table || !table->GetValid())throw std::runtime_error("结果表版本不可读");
     QJsonArray rows;auto next=std::min(offset,table->GetRowCount());const auto end=next+std::min<std::size_t>(8192,table->GetRowCount()-next);
     const auto* volumeColumn=Column(*table,"volume-mm3");const auto* volumes=volumeColumn ? std::get_if<DataArray<double>>(&volumeColumn->values) : nullptr;
     for(std::size_t i=next;i<end && rows.size()<static_cast<int>(count);++i) {

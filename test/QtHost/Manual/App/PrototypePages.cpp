@@ -369,9 +369,9 @@ ProtoPageSpec BuildPoseSpec()
     // 姿态通过 4×4 绝对 modelToWorld 提交（ModelRotationAction::SetMatrix）；两份矩阵只读显示，
     // 目标矩阵即在身份/当前姿态上合成后的提交值。
     Disable(groups, "pose-target-matrix",
-        "目标姿态矩阵为确认时提交的 4×4 姿态预览（只读）。");
+        "确认时提交的目标姿态（只读）。");
     Disable(groups, "pose-delta-matrix",
-        "本次变换矩阵按位移与旋转合成，确认时并入目标姿态（只读）。");
+        "本次位移与旋转的合成结果（只读）。");
     auto& begin = AddFooter(spec.footer, "pose-begin", "编辑", true, "pose-row");
     begin.action = "SetEnabled";
     begin.business = false;
@@ -401,7 +401,7 @@ ProtoPageSpec BuildArtifactSpec()
     auto& input = AddGroup(spec.groups, "输入");
     AddField(input, "artifact-source-label", "灰度数据", "label");
     auto& sourceField = AddField(input, "artifact-source", "", "reference");
-    sourceField.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    sourceField.placeholder = QStringLiteral("未选择");
     sourceField.kinds = "data";
     auto& operation = AddGroup(spec.groups, "校正操作");
     auto& methods = AddField(operation, "artifact-methods", "", "modes", "ring");
@@ -414,7 +414,7 @@ ProtoPageSpec BuildArtifactSpec()
              {"artifact-quality", QStringLiteral("质量采样 ROI")}}) {
         auto& roiField = AddField(operation, entry.first, entry.second, "reference");
         roiField.kinds = "roi";
-        roiField.placeholder = QStringLiteral("未选择（点击从场景选取）");
+        roiField.placeholder = QStringLiteral("未选择");
         roiField.trailingButton = QStringLiteral("从场景选取");
         roiField.trailingAction = QStringLiteral("pickReference");
         roiField.trailingConstant = entry.first;
@@ -459,9 +459,9 @@ ProtoPageSpec BuildArtifactSpec()
     run.extra = QJsonObject{{"__fromField", "artifact-methods"},
         {"__map", QJsonObject{{"ring", "Ring"}, {"diffusion", "Diffusion"}, {"smooth", "Combined"}}}};
     // 环中心留空时后端按数据截面中心自动估计，不作为必填门禁。
-    run.tooltip = "参数须为有限数值；环中心留空时按数据截面中心自动估计。";
+    run.tooltip = "环中心留空时自动取截面中心。";
     run.when = WhenAny("artifact-methods", {"ring", "diffusion", "smooth"});
-    auto& publish = AddFooter(spec.footer, "artifact-publish", "发布校正结果", false);
+    auto& publish = AddFooter(spec.footer, "artifact-publish", "保存校正结果", false);
     publish.action = "Commit";
     publish.business = false;
     auto& discard = AddFooter(spec.footer, "artifact-discard", "丢弃校正候选", false);
@@ -606,7 +606,7 @@ ProtoPageSpec BuildRoiSpec()
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     sourceToView.matrixCount = 16;
     sourceToView.when = WhenIs("roi-shape", "ProjectedContour");
-    auto& viewToClip = AddField(world, "roi-view-to-clip", "视图到裁剪矩阵", "matrix",
+    auto& viewToClip = AddField(world, "roi-view-to-clip", "视图到裁切变换", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     viewToClip.matrixCount = 16;
     viewToClip.when = WhenIs("roi-shape", "ProjectedContour");
@@ -766,7 +766,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& growLocalRadius = AddField(operation, "roi-grow-local-radius", "自适应局部半径 / 体素", "text", "1");
     growLocalRadius.when = growWhen;
     auto& growStay = AddField(operation, "roi-grow-stay-roi", "限制在已有区域", "reference");
-    growStay.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    growStay.placeholder = QStringLiteral("未选择");
     growStay.kinds = "roi";
     growStay.trailingButton = "从场景选取";
     growStay.trailingAction = "pickReference";
@@ -832,7 +832,7 @@ ProtoPageSpec BuildRoiSpec()
         "索引框 [minX,maxX,minY,maxY,minZ,maxZ]", "vector", "", {"0", "1", "0", "1", "0", "1"});
     crackBounds.when = crackWhen;
     auto& crackSeedRoi = AddField(operation, "roi-crack-seed-roi", "裂纹种子区域", "reference");
-    crackSeedRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    crackSeedRoi.placeholder = QStringLiteral("未选择");
     crackSeedRoi.kinds = "roi";
     crackSeedRoi.trailingButton = "从场景选取";
     crackSeedRoi.trailingAction = "pickReference";
@@ -842,8 +842,8 @@ ProtoPageSpec BuildRoiSpec()
     crackSeedRoi.when = crackWhen;
     // 表面选区：正式测定表面（含历史正式）派生体素 ROI；首版固定同源单位变换。
     const auto surfaceWhen = WhenIs("roi-family", "surface");
-    auto& surfaceMesh = AddField(operation, "roi-surface-mesh", "正式表面", "reference", "surface");
-    surfaceMesh.placeholder = "选择正式测定表面";
+    auto& surfaceMesh = AddField(operation, "roi-surface-mesh", "测量表面", "reference", "surface");
+    surfaceMesh.placeholder = "选择测量表面";
     surfaceMesh.kinds = "mesh";
     surfaceMesh.trailingButton = "从场景选取";
     surfaceMesh.trailingAction = "pickReference";
@@ -873,7 +873,7 @@ ProtoPageSpec BuildRoiSpec()
     invertInput.trailingConstant = "roi-invert-input";
     invertInput.when = invertWhen;
     auto& invertDomain = AddField(operation, "roi-invert-domain", "允许域 ROI", "reference");
-    invertDomain.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    invertDomain.placeholder = QStringLiteral("未选择");
     invertDomain.kinds = "roi";
     invertDomain.trailingButton = "从场景选取";
     invertDomain.trailingAction = "pickReference";
@@ -893,7 +893,7 @@ ProtoPageSpec BuildRoiSpec()
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     transformMatrix.matrixCount = 16;
     transformMatrix.when = transformWhen;
-    auto& transformTarget = AddField(operation, "roi-transform-target", "目标源修订", "reference");
+    auto& transformTarget = AddField(operation, "roi-transform-target", "目标数据", "reference");
     transformTarget.placeholder = "可选：留空表示当前源";
     transformTarget.kinds = "data";
     transformTarget.trailingButton = "从场景选取";
@@ -1163,7 +1163,7 @@ ProtoPageSpec BuildRoiSpec()
     targetEdit.row = "roi-target-row";
     ProtoField targetDerive;
     targetDerive.id = "roi-target-derive";
-    targetDerive.label = QStringLiteral("派生");
+    targetDerive.label = QStringLiteral("生成 ROI");
     targetDerive.type = "button";
     targetDerive.bindKind = "roiTargetDerive";
     targetDerive.row = "roi-target-row";
@@ -1227,7 +1227,7 @@ ProtoPageSpec BuildRoiSpec()
     auto& confirm = AddFooter(spec.footer, "roi-confirm", "确认", true, "roi-draft-row");
     confirm.tooltip = "按当前参数生成 ROI；选中运算时执行运算。";
     auto& cancel = AddFooter(spec.footer, "roi-cancel", "取消", false, "roi-draft-row");
-    cancel.tooltip = "取消本次草稿并恢复原值。";
+    cancel.tooltip = "取消本次修改并恢复原值。";
     // 区域显示：按当前颜色/透明度/边界方式立即下发 SetPresentation；只在显示任务下出现。
     auto& present = AddFooter(spec.footer, "roi-present", "应用显示", false);
     present.when = WhenIs("roi-task", "display");
@@ -1300,7 +1300,7 @@ ProtoPageSpec BuildCropSpec()
     // 73b 以只读引用呈现；树端“用作裁切范围”仍是同一入口。
     auto& regionGroup = AddGroup(spec.groups, {});
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
-    region.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    region.placeholder = QStringLiteral("未选择");
     region.kinds = "roi";
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
@@ -1324,8 +1324,8 @@ ProtoPageSpec BuildCropSpec()
     auto& cancel = AddFooter(spec.footer, "crop-cancel", "取消", false, "crop-draft-row");
     cancel.tooltip = "取消当前未确认的裁切预览。";
     // 结果发布后把当前裁切结果保存为 ROI；入口此前只在后端存在，页面上不可见。
-    auto& saveRoi = AddFooter(spec.footer, "crop-save-roi", "保存为区域", false, "crop-draft-row");
-    saveRoi.tooltip = "把已确认的裁切结果保存为区域（ROI）。";
+    auto& saveRoi = AddFooter(spec.footer, "crop-save-roi", "保存为 ROI", false, "crop-draft-row");
+    saveRoi.tooltip = "把确认后的裁切结果保存为 ROI。";
     return spec;
 }
 ProtoPageSpec BuildSurfaceSpec()
@@ -1338,7 +1338,7 @@ ProtoPageSpec BuildSurfaceSpec()
     auto& resultGroup = AddGroup(spec.groups, "表面结果");
     // 顶部两行状态小字不占版面；标签仍保留在控件树中供状态同步与无障碍描述。
     resultGroup.hidden = true;
-    auto& resultState = AddField(resultGroup, "surface-result-state", "", "label", "尚未生成正式表面");
+    auto& resultState = AddField(resultGroup, "surface-result-state", "", "label", "尚未生成表面");
     resultState.hidden = true;
     // 显示完成态单独一行：分批渐进载入/完整显示就绪/显示失败与业务结果状态分开呈现。
     auto& displayState = AddField(resultGroup, "surface-display-state", "", "label", "显示：—");
@@ -1352,13 +1352,13 @@ ProtoPageSpec BuildSurfaceSpec()
     // 样本阈值：背景/材料各取一个场景 ROI 的灰度均值定 ISO50；两项都必须由场景选取。
     auto& samples = AddGroup(spec.groups, "样本阈值", WhenIs("surface-source", "roiSamples"));
     auto& backgroundRoi = AddField(samples, "surface-bg-roi", "背景样本 ROI", "reference");
-    backgroundRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    backgroundRoi.placeholder = QStringLiteral("未选择");
     backgroundRoi.kinds = "roi";
     backgroundRoi.trailingButton = QStringLiteral("从场景选取");
     backgroundRoi.trailingAction = QStringLiteral("pickReference");
     backgroundRoi.trailingConstant = QStringLiteral("surface-bg-roi");
     auto& materialRoi = AddField(samples, "surface-mat-roi", "材料样本 ROI", "reference");
-    materialRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    materialRoi.placeholder = QStringLiteral("未选择");
     materialRoi.kinds = "roi";
     materialRoi.trailingButton = QStringLiteral("从场景选取");
     materialRoi.trailingAction = QStringLiteral("pickReference");
@@ -1379,7 +1379,7 @@ ProtoPageSpec BuildSurfaceSpec()
     // 不呈现为已选中；种子/拾取字段继续禁用（见下方 Disable），原因只放 tooltip。
     components.disabledOptions = QStringList{"Seeded"};
     components.disabledOptionReason =
-        QStringLiteral("后端支持点选部分（Seeded + seedModelPoint），但当前 UI 没有 3D 模型点拾取；该模式暂不可用。");
+        QStringLiteral("当前版本不支持在三维视图中点选，只能选择“全部”或“最大部分”。");
     AddField(componentsGroup, "surface-minimum", "最小封闭部分 / 体素", "text", "0");
     auto& seed = AddField(componentsGroup, "surface-seed-point", "拾取位置 / 模型长度单位", "vector",
         "", {"", "", ""});
@@ -1389,7 +1389,7 @@ ProtoPageSpec BuildSurfaceSpec()
     pick.when = WhenIs("surface-components", "Seeded");
     auto& regionGroup = AddGroup(spec.groups, "表面选区");
     auto& region = AddField(regionGroup, "surface-region", "表面选区 ROI", "reference");
-    region.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    region.placeholder = QStringLiteral("未选择");
     region.kinds = "roi";
     region.trailingButton = "从场景选取";
     region.trailingAction = "pickReference";
@@ -1426,9 +1426,9 @@ ProtoPageSpec BuildSurfaceSpec()
     Bind(groups, "surface-components", "GlobalAutomatic", "componentSelection", "string");
     Bind(groups, "surface-seed-point", "GlobalAutomatic", "seedModelPoint", "numbers3");
     Disable(groups, "surface-seed-point",
-        "Host 只提供 SurfaceObjectPickModeRequest（表面对象选择），没有 3D 模型点拾取请求；拾取位置只能手工输入。");
+        "当前版本不支持三维点选，请手工填写坐标。");
     Disable(groups, "surface-pick-point",
-        "Host 没有 3D 点拾取请求；该按钮保持禁用，须在拾取位置字段手工输入 X/Y/Z。");
+        "当前版本不支持三维点选，请手工填写坐标。");
     Bind(groups, "surface-minimum", "GlobalAutomatic", "minimumObjectVoxels", "u64string");
     Bind(groups, "surface-region", "GlobalAutomatic", "analysisRoi", "string");
     // Track 3 跨轨锁定键：样本 ROI、ROI 作用方式与局部搜索距离（大写 MM）。
@@ -1503,12 +1503,12 @@ ProtoPageSpec BuildPartSpec()
     AddField(mergeGroup, "part-merge-parts", "待合并零件", "multiparts");
     auto& scope = AddGroup(spec.groups, "修改范围", WhenIs("part-tabs", "edit"));
     auto& editRoi = AddField(scope, "part-edit-roi", "编辑范围 ROI", "reference");
-    editRoi.kinds = "roi";editRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    editRoi.kinds = "roi";editRoi.placeholder = QStringLiteral("未选择");
     editRoi.trailingButton = QStringLiteral("从场景选取");
     editRoi.trailingAction = QStringLiteral("pickReference");
     editRoi.trailingConstant = QStringLiteral("part-edit-roi");
     auto& protectRoi = AddField(scope, "part-protection-roi", "保护范围 ROI", "reference");
-    protectRoi.kinds = "roi";protectRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    protectRoi.kinds = "roi";protectRoi.placeholder = QStringLiteral("未选择");
     protectRoi.trailingButton = QStringLiteral("从场景选取");
     protectRoi.trailingAction = QStringLiteral("pickReference");
     protectRoi.trailingConstant = QStringLiteral("part-protection-roi");
@@ -1604,7 +1604,7 @@ ProtoPageSpec BuildWallSpec()
     spacing.row = "wall-distance-row";
     auto& evaluate = AddGroup(spec.groups, "壁厚结果", WhenIs("wall-tabs", "evaluate"));
     auto& result = AddField(evaluate, "wall-current-result", "壁厚结果", "reference", "current");
-    result.placeholder = "当前业务结果";
+    result.placeholder = "当前壁厚结果";
     result.kinds = "analysis";
     // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变结果生成流程。
     AddField(evaluate, "wall-has-legend", "显示图例", "check", "true");
@@ -1664,9 +1664,9 @@ ProtoPageSpec BuildGapSpec()
     auto& source = AddField(input, "gap-source", "", "reference", "current");
     source.placeholder = "当前输入";
     source.kinds = "data";
-    AddField(input, "gap-use-detection-region", "按 ROI 筛选孔隙（默认仅保留 ROI 内）", "check", "false");
+    AddField(input, "gap-use-detection-region", "仅统计 ROI 内的孔隙", "check", "false");
     auto& detectionRoi = AddField(input, "gap-detection-roi", "孔隙筛选 ROI", "reference");
-    detectionRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    detectionRoi.placeholder = QStringLiteral("未选择");
     detectionRoi.when = WhenIs("gap-use-detection-region", "true");
     // 与 surface-region 同源：kinds=roi 才会在 RefreshReferences 填充会话 ROI；
     // 缺 trailing* 时页面上没有“从场景选取”，只能手输引用（DEF-3H-01）。
@@ -1677,7 +1677,7 @@ ProtoPageSpec BuildGapSpec()
     // 检测 ROI 默认走“仅保留 ROI 内”：相交 1 体素即保留整孔会让穿过 ROI 的
     // 巨型连通腔把 ROI 外几何（瓶盖/瓶底）一并带出。整孔保留作为显式选项。
     auto& detectionPolicy = AddField(input, "gap-detection-policy", "ROI 筛选方式", "combo", "InsideOnly");
-    Options(detectionPolicy, {{"InsideOnly", "仅保留 ROI 内孔隙（推荐）"}, {"WholeIfIntersects", "保留与 ROI 相交的整孔"}});
+    Options(detectionPolicy, {{"InsideOnly", "只保留 ROI 内"}, {"WholeIfIntersects", "保留与 ROI 相交的整孔"}});
     detectionPolicy.when = WhenIs("gap-use-detection-region", "true");
     auto& thresholdGroup = AddGroup(spec.groups, "检测阈值", WhenIs("gap-tabs", "detect"));
     auto& threshold = AddField(thresholdGroup, "gap-threshold-slider", "阈值", "slider");
@@ -1704,7 +1704,7 @@ ProtoPageSpec BuildGapSpec()
     // 结果目录从当前会话的正式孔隙结果目录（result-set 数据）中选择；运行时填充。
     auto& resultDir = AddField(results, "gap-result-dir", "孔隙结果", "combo");
     resultDir.placeholder = "当前结果";
-    AddField(results, "gap-result-count", "0 个目录对象", "label");
+    AddField(results, "gap-result-count", "0 个对象", "label");
     // 统计口径来源与实际生效范围：结果是否按 ROI 筛选、评价体素和正式孔隙数一眼可见。
     AddField(results, "gap-statistics-summary", "尚无统计范围", "label");
     // 显隐开关反映叠加层实际状态；取消勾选只隐藏，不结束分析会话，切页也不会私自重开。
@@ -1739,7 +1739,7 @@ ProtoPageSpec BuildGapSpec()
     Options(scopeMode, {{"all", "全部检测范围"}, {"roi", "指定 ROI"}});
     scopeMode.columns = 2;
     auto& evaluationRoi = AddField(scope, "gap-evaluation-roi", "统计范围 ROI", "reference");
-    evaluationRoi.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    evaluationRoi.placeholder = QStringLiteral("未选择");
     evaluationRoi.when = WhenIs("gap-scope", "roi");
     evaluationRoi.kinds = "roi";
     evaluationRoi.trailingButton = "从场景选取";
@@ -1811,7 +1811,7 @@ ProtoPageSpec BuildAlignmentSpec()
     inputTitle.trailingAction = "openFile";
     inputTitle.trailingConstant = "align-target";
     auto& source = AddField(input, "align-source", "被测表面", "reference");
-    source.placeholder = QStringLiteral("未选择（点击从场景选取）");
+    source.placeholder = QStringLiteral("未选择");
     source.kinds = "mesh";
     source.trailingButton = QStringLiteral("从场景选取");
     source.trailingAction = QStringLiteral("pickReference");
@@ -1830,7 +1830,7 @@ ProtoPageSpec BuildAlignmentSpec()
              {"align-datum-b", QStringLiteral("第二基准平面")},
              {"align-datum-c", QStringLiteral("第三基准平面")}}) {
         auto& datumField = AddField(datum, entry.first, entry.second, "reference");
-        datumField.placeholder = QStringLiteral("未选择（点击从场景选取）");
+        datumField.placeholder = QStringLiteral("未选择");
         datumField.kinds = "roi";
         datumField.trailingButton = QStringLiteral("从场景选取");
         datumField.trailingAction = QStringLiteral("pickReference");
@@ -1879,14 +1879,14 @@ ProtoPageSpec BuildAlignmentSpec()
     Bind(groups, "align-source", "ImportReference", "mesh", "string");
     Disable(groups, "align-target",
         "参考表面与配方由“打开参考文件…”选择的参考文档提供；开始对齐时先导入该文档。");
-    Disable(groups, "align-datum-a", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
-    Disable(groups, "align-datum-b", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
-    Disable(groups, "align-datum-c", "基准平面需填入所对齐方法的 recipe 结构，尚未接入。");
+    Disable(groups, "align-datum-a", "此方法暂不支持单独指定基准平面，请使用参考文件中的基准。");
+    Disable(groups, "align-datum-b", "此方法暂不支持单独指定基准平面，请使用参考文件中的基准。");
+    Disable(groups, "align-datum-c", "此方法暂不支持单独指定基准平面，请使用参考文件中的基准。");
     Bind(groups, "m-initial", "Start", "initialPoses.0", "matrix");
-    Disable(groups, "inspect-result", "对齐结果选择沿用当前正式结果，尚未接入结果目录引用。");
+    Disable(groups, "inspect-result", "当前只使用最近一次对齐结果。");
     Bind(groups, "inspect-kind", "InspectGeometry", "kind", "string");
     Bind(groups, "inspect-roi", "InspectGeometry", "inputRoi", "string");
-    Disable(groups, "deviation-result", "偏差结果选择沿用当前对齐结果，尚未接入结果目录引用。");
+    Disable(groups, "deviation-result", "当前只使用最近一次偏差结果。");
     Bind(groups, "deviation-metric", "EvaluateSurface", "metric", "string");
     Bind(groups, "deviation-distance", "EvaluateSurface", "maxDistance", "positive");
     Bind(groups, "deviation-reverse", "EvaluateSurface", "reverseCoverage", "bool");

@@ -46,10 +46,10 @@ QString GetDisplayProblem(ModulePanel* panel)
     const auto primary = panel->GetSession()->GetRenderViewState({"primary-3d"});
     if (primary && (primary->viewMode == HostRenderMode::IsoSurface || primary->viewMode == HostRenderMode::CompositeIsoSurface)
         && !(primary->isoThreshold > primary->scalarRange[0] && primary->isoThreshold < primary->scalarRange[1]))
-        return QString("主三维显示等值阈值 %1 未落在当前灰度范围 (%2, %3) 内，无法提交裁剪预览。请在“显示与导航”设置有效的显示等值阈值，或切换为体渲染。")
+        return QString("等值阈值 %1 超出灰度范围 (%2, %3)，请先在“显示”页调整阈值或切换体渲染。")
             .arg(primary->isoThreshold).arg(primary->scalarRange[0]).arg(primary->scalarRange[1]);
     if(primary && (primary->viewMode==HostRenderMode::IsoSurface || primary->viewMode==HostRenderMode::CompositeIsoSurface) && primary->material.opacity<=0)
-        return "主三维灰度等值面当前隐藏，裁切预览无法完成。请在“显示与导航”恢复三维体数据显示，或明确切换为体渲染；正式分析结果会保留。";
+        return "三维表面当前已隐藏，请先在“显示”页开启体数据显示或切换体渲染。";
     return {};
 }
 // 建立裁切文档（Crop.Start/PrepareRoi）前协调唯一的 3D RenderEffect 槽。
@@ -66,7 +66,7 @@ void ReleaseRoiVolumeBeforeCrop(ModulePanel* panel, std::function<void()> next)
     const int paused = workflow.pauseRoiVolumeForCrop ? workflow.pauseRoiVolumeForCrop() : 0;
     if (paused <= 0) { next(); return; }
     if (owner->onMessage)
-        owner->onMessage(QStringLiteral("已暂停区域独立体渲染以进入裁切预览。"));
+        owner->onMessage(QStringLiteral("已暂停 ROI 独立体渲染，正在准备裁切预览。"));
     // SetPresentation 已同步解除效果绑定；这里等三维帧真正收口（异步渲染完成）
     // 再发起 Crop.Start，避免把渲染释放中的短暂状态当成业务失败。
     auto* timer = new QTimer(owner);
@@ -95,7 +95,7 @@ void ResetInitialCamera(ModulePanel* panel, bool first)
     if (!first) return;
     HostViewResetRequest request; request.targetView.viewId = "primary-3d";
     (panel->GetSession()->SendRequest(std::move(request), [owner = QPointer<ModulePanel>(panel)](HostResult result) {
-        if (owner && !result.isSucceeded && owner->onMessage) owner->onMessage("裁剪工具已启用，但主三维定位失败，请重置视图后拖动。");
+        if (owner && !result.isSucceeded && owner->onMessage) owner->onMessage("裁切工具已启用，但主三维定位失败，请重置视图后拖动。");
     }).status == HostAdmissionStatus::Accepted);
 }
 struct CropFlow {
@@ -240,7 +240,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         if(accepted)accepted=CropHostTestAccess::StartWidget(*feature,GetCropTarget(),std::nullopt,mode);
         flow->pending=0;flow->preferredMode=mode;flow->isConfirmed=false;flow->viewedOutput={};flow->roiOnly=false;
         panel->SetParameterPatch("BuildResult",{{"inputRoi",""}});
-        panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted?"裁剪工具已启用":"未启用"}});
+        panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted?"裁切工具已启用":"未启用"}});
     };
     const auto openDocument = [panel,feature,flow](std::uint64_t id, DataRevisionRef source, bool initial,
         CropDocumentCallback onComplete) {
@@ -319,7 +319,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             && (history.appliedHead==history.rootNodeId || history.results.empty())) {
             const auto ready=[owner=QPointer<ModulePanel>(panel),flow,id,roi=*roi] {
                 if(!owner)return;flow->pending=0;
-                owner->SetComplete(id,"ParametersCopied",{{"roi",GetRefText(roi)},{"message","按文档源数据的正式区域生成；保留交互历史，不叠加历史裁剪范围。"}});
+                owner->SetComplete(id,"ParametersCopied",{{"roi",GetRefText(roi)},{"message","按文档源数据的 ROI 生成；保留交互历史，不叠加之前的裁切范围。"}});
             };
             if(history.appliedHead==history.rootNodeId){ready();return;}
             // 只切回源预览节点，保留全部历史分支；确认与正式 ROI 构建使用同一 Root。
@@ -384,7 +384,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             : feature->SendRequest(request, std::move(complete));
         const auto failure = admission.failureReason;
         QJsonObject details{{"failureReason", int(failure)}};
-        if (failure == CropFailure::Busy) details["message"] = QStringLiteral("裁剪草稿或请求仍在进行，请结束后重试。");
+        if (failure == CropFailure::Busy) details["message"] = QStringLiteral("裁切操作或请求仍在进行，请结束后重试。");
         panel->SetAdmission(id,admission.isAccepted,details);
         if(admission.isAccepted){flow->isConfirmed=false;flow->viewedOutput={};}
     },TestPolicy::Compute);
@@ -451,7 +451,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         const auto discard = *flow->discard;
         if (state.history.documentId != discard.document || owner->GetContext().workflow.GetIsClosing()) {
             flow->discard.reset();
-            owner->SetComplete(discard.action, "Cancelled", {{"message","裁剪草稿已不属于当前文档。"}});
+            owner->SetComplete(discard.action, "Cancelled", {{"message","当前裁切操作已不属于该文档。"}});
             return;
         }
         // A released widget may still own a queued shader commit. Resolve
@@ -524,7 +524,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 }
                 const auto message=value.status==CropEditStatus::Succeeded?QString()
                     :value.failureReason==CropFailure::ResultInUse
-                    ? "裁剪输出仍被引用，已保留，暂不能释放："+references.join("、")+"。对应源数据和下游结果仍可查询；结束会话会统一清理资源。"
+                    ? "裁切输出仍被引用，已保留，暂不能释放："+references.join("、")+"。对应源数据和下游结果仍可查询；结束会话会统一清理资源。"
                     : GetCropFailureText(value.failureReason);
                 owner->SetComplete(id,value.status==CropEditStatus::Succeeded?"Succeeded":"Failed",{{"documentId",QString::number(value.documentId)},{"failureReason",int(value.failureReason)},{"blockerCount",int(value.blockers.size())},{"blockers",blockers},{"message",message}});
             });
@@ -601,10 +601,10 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             if (accepted) { flow->isConfirmed = false; flow->baseNode = 0; flow->baseDocument = 0; }
             panel->SetComplete(id,accepted?"Succeeded":"Rejected",{{"message",accepted
                 ? (output ? "已设置为裁切输入源。" : "已恢复原始裁切输入源。")
-                : "请等待裁切操作完成，并选择当前文档的已发布裁切结果。"}});
+                : "请等待裁切操作完成，并选择当前文档可用的裁切结果。"}});
         },TestPolicy::Change);
     }
-    panel->AttachAction("ViewOutput",{{"revision",""}},[panel,flow](auto id,const auto& p){const auto ref=GetRef(p["revision"]);if(!panel->GetSession()->GetImageDescriptor(ref))throw std::invalid_argument("所选裁剪结果已不可读");flow->viewedOutput=ref;panel->SetComplete(id,"Observed",{{"output",GetRefText(ref)}});},TestPolicy::Read);
+    panel->AttachAction("ViewOutput",{{"revision",""}},[panel,flow](auto id,const auto& p){const auto ref=GetRef(p["revision"]);if(!panel->GetSession()->GetImageDescriptor(ref))throw std::invalid_argument("所选裁切结果已不可读");flow->viewedOutput=ref;panel->SetComplete(id,"Observed",{{"output",GetRefText(ref)}});},TestPolicy::Read);
     panel->AttachAction("SelectOutput",{{"revision",""}},[panel,feature,flow](auto id,const auto& p){const auto explicitRef=GetText(p,"revision");panel->SetInput(id,!explicitRef.isEmpty()?GetRef(p["revision"]):GetDataRevisionRefValid(flow->viewedOutput)?flow->viewedOutput:feature->GetState().outputRevision);},TestPolicy::Input,true);
     // 对象树勾选：预览节点切换“该步骤是否叠加在当前预览”，结果节点切换“该结果体数据
     // 是否作为当前工作输入显示”。两者都以 Host 观察状态回读，树端不保留本地显隐真源。
@@ -631,7 +631,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             if(!target)target=history.rootNodeId;
         }
         if(!history.documentId||!target) {
-            panel->SetComplete(id,"Rejected",{{"message",QStringLiteral("请先创建裁剪文档。")}});
+            panel->SetComplete(id,"Rejected",{{"message",QStringLiteral("请先创建裁切文档。")}});
             return;
         }
         const auto document=history.documentId;const auto root=history.rootNodeId;
@@ -672,7 +672,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         if (!reader->GetOutput() || !reader->GetOutput()->GetNumberOfPoints()) throw std::invalid_argument("PLY 网格为空");
         const auto accepted = CropHostTestAccess::SetMeshInput(*feature, reader->GetOutput());
         if (accepted) { flow->isConfirmed=false; }
-        panel->SetComplete(id, accepted ? "Succeeded" : "Rejected", {{"message", "网格接口输入已设置；体数据引导流程请重新开始裁剪"}});
+        panel->SetComplete(id, accepted ? "Succeeded" : "Rejected", {{"message", "网格接口输入已设置；体数据引导流程请重新开始裁切"}});
     });
     panel->AttachAction("ClearMeshInput", {}, [panel, feature, flow](auto id, const auto&) {
         const auto accepted = CropHostTestAccess::ClearMeshInput(*feature);
@@ -686,15 +686,15 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     panel->validateAction=[panel,flow,feature](const QString& action,const QJsonObject& p)->QString{
         if (action == "Exit") return {};
         if (flow->documentStop || (flow->opening && flow->opening->closeRequest))
-            return "请等待当前裁剪文档操作完成。";
+            return "请等待当前裁切文档操作完成。";
         if ((flow->pending || flow->historyRequest) && action!="DiscardPreview" && action!="RestoreSource" && action!="CloseDocument")
-            return "请等待当前裁剪请求完成。";
+            return "请等待当前裁切请求完成。";
         if(action=="Start"||action=="Box"||action=="Plane"||action=="Sphere"||action=="Cylinder"||action=="KeepInside"||action=="RemoveInside")return GetDisplayProblem(panel);
         if(action=="BuildResult") {
             const auto history=feature->GetHistory(); const auto node=GetId(p["nodeId"]);
             if(!flow->isConfirmed || history.documentId!=flow->confirmedDocument || history.appliedHead!=flow->confirmedNode
                 || history.stateRevision!=flow->confirmedRevision || (node && node!=flow->confirmedNode) || p["inputRoi"].toString()!=flow->confirmedInputRoi)
-                return "请重新确认本次文档、源数据和预览节点，再生成裁剪结果。";
+                return "请重新确认本次文档、源数据和预览节点，再生成裁切结果。";
         }
         return {};
     };
@@ -731,14 +731,14 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         else if(!framesReady)disabled["FinishEditing"]="请等待当前操作与视图完成。";
         // 新历史可先提交、后呈现；此时旧视图的就绪位不能让确认按钮提前可点。
         if(state.history.appliedHead!=state.history.renderedHead)
-            disabled["FinishEditing"]="请等待当前裁剪预览在所有视图中更新完成。";
-        if(!history.documentId)for(const auto* action:{"Box","Plane","Sphere","Cylinder","Previous","Next","Node","BuildResult","SaveRoi","CloseDocument","RestoreSource"})disabled[action]="请先创建裁剪文档。";
-        if(!GetDataRevisionRefValid(state.outputRevision) && !GetDataRevisionRefValid(flow->viewedOutput))disabled["SelectOutput"]="当前文档没有已发布结果。";
-        if(!flow->isConfirmed)disabled["BuildResult"]="请先确认当前裁剪预览；切换节点或来源后须重新确认。";
+            disabled["FinishEditing"]="请等待当前裁切预览在所有视图中更新完成。";
+        if(!history.documentId)for(const auto* action:{"Box","Plane","Sphere","Cylinder","Previous","Next","Node","BuildResult","SaveRoi","CloseDocument","RestoreSource"})disabled[action]="请先创建裁切文档。";
+        if(!GetDataRevisionRefValid(state.outputRevision) && !GetDataRevisionRefValid(flow->viewedOutput))disabled["SelectOutput"]="当前文档没有可用的结果。";
+        if(!flow->isConfirmed)disabled["BuildResult"]="请先确认当前裁切预览；切换节点或来源后须重新确认。";
         const auto roiText=panel->GetActionParameters("BuildResult")["inputRoi"].toString();
         const auto roi=roiText.isEmpty()?std::optional<RoiDescriptor>{}:panel->GetSession()->GetRoiDescriptor(GetRef(roiText));
         const bool roiRoot=roi && !roi->metadata.isArchived && roi->definition.source==history.sourceRevision;
-        if(!state.history.nodeCount && !roiRoot)disabled["FinishEditing"]="当前路径没有裁剪操作；请调整控件，或选择同源正式 ROI。";
+        if(!state.history.nodeCount && !roiRoot)disabled["FinishEditing"]="当前路径没有裁切操作；请调整控件，或选择同源 ROI。";
         bool outputMatches=false;
         QJsonArray results, catalogResults, documents;
         const auto selectedSource = history.sourceRevision == current
@@ -837,16 +837,16 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
     panel->onSessionClosing=[panel] {
         if (panel->onCropDocumentStopping) panel->onCropDocumentStopping();
     };
-    panel->stopDescription="返回源体、结束预览并尝试释放本次裁剪输出；下游仍引用时保留结果。已有生成任务需要先结束，此动作不是独立取消生成。";
+    panel->stopDescription="返回源体、结束预览并尝试释放本次裁切输出；下游仍引用时保留结果。已有生成任务需要先结束，此动作不是单独的取消生成操作。";
     panel->getGrayScope=[panel,feature,flow] {
         GrayStatisticsScope scope;const auto state=feature->GetState();const auto history=feature->GetHistory();
-        if(GetDataRevisionRefValid(flow->viewedOutput)){scope.source=flow->viewedOutput;scope.title="正在查看的已发布裁剪结果";scope.key=GetRefText(flow->viewedOutput);return scope;}
+        if(GetDataRevisionRefValid(flow->viewedOutput)){scope.source=flow->viewedOutput;scope.title="正在查看的裁切结果";scope.key=GetRefText(flow->viewedOutput);return scope;}
         if(!history.documentId)return scope;
         const auto roi=panel->GetActionParameters("BuildResult")["inputRoi"].toString();
         if(!roi.isEmpty()) {scope.source=history.sourceRevision;scope.roi=GetRef(roi);
-            scope.title="用于生成裁剪结果的已有区域灰度分布";scope.description="区域 ∩ 文档源有效域；交互裁剪历史不叠加";return scope;}
+            scope.title="用于生成裁切结果的已有区域灰度分布";scope.description="区域 ∩ 文档源有效范围；交互裁切历史不叠加";return scope;}
         if(!state.history.nodeCount)return scope;
-        scope.source=history.sourceRevision;scope.title="当前裁剪预览保留区的灰度分布";
+        scope.source=history.sourceRevision;scope.title="当前裁切预览保留区的灰度分布";
         scope.key=QString("preview:%1:%2:%3").arg(history.documentId).arg(history.renderedHead).arg(history.stateRevision);
         scope.description=QString("预览文档 %1 · 节点 %2 · 确定保留区 ∩ 源有效域；边界带与无法保证精度的样本单列排除").arg(history.documentId).arg(history.renderedHead);
         if(!roi.isEmpty())scope.roi=GetRef(roi);

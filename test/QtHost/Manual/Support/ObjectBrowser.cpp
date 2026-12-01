@@ -37,8 +37,8 @@ namespace Manual {
 bool CanInvokeObjectActionOnInactiveSource(const QString& action)
 {
     static const QSet<QString> actions{
-        "Visibility","SetVolumeVisible","SetMetadata","Remove","GraphInfo",
-        "KeepResult","ReleaseResult","SetPartVisible","SetBatchVisible","ShowMoreParts","Highlight","ClearHighlight"};
+        "Visibility","SetVolumeVisible","SetMetadata","Remove",
+        "SetPartVisible","SetBatchVisible","ShowMoreParts","Highlight","ClearHighlight"};
     return actions.contains(action);
 }
 namespace {
@@ -604,7 +604,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 m_treeStatus->show();
                 QTimer::singleShot(6000,m_treeStatus,[this]{if(m_treeStatus)m_treeStatus->hide();});
             };
-            auto* header=menu.addAction(QStringLiteral("已选 %1 个 ROI · 右键动作").arg(leaves.size()));
+            auto* header=menu.addAction(QStringLiteral("已选 %1 个 ROI").arg(leaves.size()));
             header->setEnabled(false);
             menu.addSeparator();
             menu.addAction(QStringLiteral("定位所选"),this,[this,item]{
@@ -624,7 +624,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const bool sameSource=leafSources.size()<=1;
             const bool sameParent=leafParents.size()<=1;
             if(!leaves.isEmpty()){
-                auto* input=menu.addAction(QStringLiteral("设置为 ROI 输入"),this,[this,leaves,leafSources]{
+                auto* input=menu.addAction(QStringLiteral("设为 ROI 输入"),this,[this,leaves,leafSources]{
                     QJsonArray refs,names;
                     for(const auto& value:leaves){
                         const auto leaf=value.toObject();
@@ -691,7 +691,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             if(isGroup){
                 auto* edit=menu.addAction(QStringLiteral("编辑"));
                 edit->setEnabled(false);
-                edit->setToolTip(QStringLiteral("组实体编辑需要后端支持；未启用。"));
+                edit->setToolTip(QStringLiteral("当前版本不支持编辑分组。"));
             } else if(singleRoi && node["actions"].toArray().contains("Edit"))
                 limitToActive(menu.addAction(QStringLiteral("编辑"),this,[this,id,sourceId]{SendObjectAction(sourceId,id,"Edit");}));
             else if(singleRoi){
@@ -701,7 +701,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             }
             if (singleRoi && node["actions"].toArray().contains(QStringLiteral("Copy"))) {
                 // 复制需要可读名称；节点补丁里已有元信息，副本名由当前名派生。
-                auto* copy = menu.addAction(QStringLiteral("复制区域"), this, [this, id, sourceId, node] {
+                auto* copy = menu.addAction(QStringLiteral("复制 ROI"), this, [this, id, sourceId, node] {
                     const auto metadata = node["patches"].toObject()[QStringLiteral("SetMetadata")].toObject();
                     auto name = metadata[QStringLiteral("name")].toString();
                     if (name.isEmpty()) name = QStringLiteral("区域");
@@ -740,7 +740,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 // 组节点换父/跨源移动没有已授数据迁移模型：保留入口但禁提交。
                 auto* move=menu.addAction(QStringLiteral("移动分组"));
                 move->setEnabled(false);
-                move->setToolTip(QStringLiteral("组节点换父/跨源移动无已授数据迁移模型；请移动成员 ROI。"));
+                move->setToolTip(QStringLiteral("分组不能整体移动，请移动组内 ROI。"));
             } else {
                 auto* move=menu.addAction(QStringLiteral("移动分组"),this,[this,leaves,showTreeStatus]{
                     bool ok=false;
@@ -796,7 +796,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 for(const auto& text:{QStringLiteral("批量高亮"),QStringLiteral("取消高亮")}){
                     auto* highlight=menu.addAction(text);
                     highlight->setEnabled(false);
-                    highlight->setToolTip(QStringLiteral("后端未提供批量高亮；未启用。"));
+                    highlight->setToolTip(QStringLiteral("当前版本不支持批量高亮。"));
                 }
             }else if(singleRoi){
                 for(const bool visible:{true,false})
@@ -851,11 +851,13 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             menu.addSeparator();
             menu.addAction("删除分组",this,[this,item]{DeleteGroup(item);});
         }
-        if(!ref.isEmpty())menu.addAction("查看报告",this,[this,id,sourceId] {
-            QJsonObject target;
-            if(FindNode(m_objects,sourceId,id,target) && onReport)
-                onReport(sourceId,target["ref"].toString(),target["isVolume"].toBool());
-        });
+        // 裁切输出自带“查看报告”（ViewOutput）：只保留一个入口，不再追加通用项。
+        if(!ref.isEmpty() && !node["actions"].toArray().contains(QStringLiteral("ViewOutput")))
+            menu.addAction("查看报告",this,[this,id,sourceId] {
+                QJsonObject target;
+                if(FindNode(m_objects,sourceId,id,target) && onReport)
+                    onReport(sourceId,target["ref"].toString(),target["isVolume"].toBool());
+            });
         if(node["isVolume"].toBool() && node["actions"].toArray().contains("SetVolumeVisible"))for(const bool visible:{true,false})
             menu.addAction(visible?"显示当前三维体数据":"隐藏当前三维体数据",this,[this,id,sourceId,visible]{SendObjectAction(sourceId,id,"SetVolumeVisible",{{"isVisible",visible}});});
         for(const auto value:node["actions"].toArray()) {
@@ -881,10 +883,13 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const auto text = action=="CreateRoiFromSurface" ? QStringLiteral("生成 ROI…")
                 : action=="Node" && kind=="crop-preview" ? QStringLiteral("从此节点继续裁切")
                 : action=="Node" && kind=="crop-original" ? QStringLiteral("回到原始状态预览")
-                : action=="UnloadResult" && (id.startsWith("source:") || id == "volume:" + sourceId)
+                : action=="UnloadResult" && (id=="volume:"+sourceId || id=="source:"+sourceId)
                     && node["status"].toString()==QStringLiteral("其他体数据") ? QStringLiteral("关闭数据集")
-                : action=="UnloadResult" && kind=="root" ? QStringLiteral("关闭当前数据")
-                : action=="UnloadResult" && (kind=="labels" || kind=="result") ? QStringLiteral("删除结果")
+                : action=="UnloadResult" && (kind=="root"
+                    || ((id=="volume:"+sourceId || id=="source:"+sourceId)
+                        && node["status"].toString()==QStringLiteral("当前输入")))
+                    ? QStringLiteral("关闭当前数据")
+                : action=="UnloadResult" && (kind=="labels" || kind=="result" || kind=="crop-result") ? QStringLiteral("删除结果")
                 : action=="ActivateResult" && (kind=="labels" || kind=="result") ? QStringLiteral("显示此结果")
                 : GetActionText(module,action);
             auto* entry=menu.addAction(text,this,[this,id,sourceId,action] {
@@ -933,10 +938,12 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 const auto ref=data["ref"].toString();
                 if(!ref.isEmpty() && ref!=current){otherVolume=ref;break;}
             }
-            QJsonArray actions{"UseData","GraphInfo","UnloadResult"};
+            QJsonArray actions{"UseData","UnloadResult"};
             if(currentOpacity)actions.append("SetVolumeVisible");
             root["actions"]=actions;
-            root["patches"]=QJsonObject{{"GraphInfo",QJsonObject{{"graphRevision",current}}},{"UseData",QJsonObject{{"graphRevision",current}}},
+            // 关闭当前数据不是删除：补丁不得携带 isResult/releaseRetained，
+            // 依赖保护照常拦截并显示占用者。
+            root["patches"]=QJsonObject{{"UseData",QJsonObject{{"graphRevision",current}}},
                 {"UnloadResult",QJsonObject{{"graphRevision",current},{"switchTo",otherVolume}}},
                 {"SetVolumeVisible",QJsonObject{{"graphRevision",current}}}};
             if(currentOpacity)root["isVisible"]=*currentOpacity>0;
@@ -970,7 +977,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             }
             const QString shape=roi["shape"].toString();
             const auto revision=roi["publishedRevision"].toObject();
-            QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("正式范围");
+            QString status=roi["isArchived"].toBool()?QStringLiteral("已归档"):QStringLiteral("已保存");
             status+=QStringLiteral(" · ")+GetRoiOriginText(roi,revision);
             QJsonObject leaf{{"id","roi:"+ref},{"title",ShapeGlyph(shape)+" "+(roi["name"].toString().isEmpty()?QString("未命名 ROI"):roi["name"].toString())},
                 {"kind","roi"},{"status",status},
@@ -982,7 +989,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     {"SetMetadata",QJsonObject{{"roi",ref},{"name",roi["name"]},{"group",roi["group"]},{"description",roi["description"]},{"isArchived",roi["isArchived"]}}},
                     {"Remove",QJsonObject{{"roi",ref}}},
                     {"OpenCrop",QJsonObject{{"roi",ref}}},{"OpenGap",QJsonObject{{"roi",ref}}}}}};
-            if(revision["isRetained"].toBool())leaf["tooltip"]=status+QStringLiteral("\n长期保留");
+            leaf["tooltip"]=status;
             if(actions.contains("Visibility"))leaf["isVisible"]=roi["isVisible"];
             const auto group=roi["group"].toString().trimmed();
             if (group.isEmpty()) roiRows.append(leaf);
@@ -1085,12 +1092,16 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     if (data.contains("parentOutput")) node["parentOutput"] = data["parentOutput"];
                     auto actions = node["actions"].toArray();
                     auto patches = node["patches"].toObject();
-                    QJsonArray dataActions{"GraphInfo", data["isRetained"].toBool() ? "ReleaseResult" : "KeepResult", "UnloadResult"};
+                    // 裁切输出是显式结果：删除走“删除结果”确认并在同一事务释放保留绑定。
+                    QJsonArray dataActions{"UnloadResult"};
                     if (data["isVolume"].toBool()) dataActions.prepend("UseData");
                     for (const auto& value : dataActions) {
                         const auto action = value.toString();
                         actions.append(action);
-                        patches[action] = QJsonObject{{"graphRevision", ref}};
+                        patches[action] = action == QStringLiteral("UnloadResult")
+                            ? QJsonObject{{"graphRevision", ref}, {"isResult", true},
+                                {"isRetained", data["isRetained"].toBool()}, {"releaseRetained", true}}
+                            : QJsonObject{{"graphRevision", ref}};
                     }
                     node["actions"] = actions;
                     node["patches"] = patches;
@@ -1140,7 +1151,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             }else if(reference)categoryChildren["表面与参考"].append(node);
             else if(part)categoryChildren["零件目录"].append(node);
             else {
-                // 孔隙结果的整组管理能力（图信息/长期保留/释放/卸载）挂到结果集节点；
+                // 孔隙结果的整组删除（含保留绑定）挂到结果集节点；
                 // 内部辅助标签/孔洞表面已由 isInternalAuxiliary 过滤，不再平铺。
                 // 历史零件结果集已不再投影；孔隙节点也不得挂 Part 专属动作。
                 if (id.startsWith(QStringLiteral("gap-result:"))) {
@@ -1152,9 +1163,9 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                         // 卸载补丁与标签/零件结果集同构：宿主据 isResult 进入“删除结果”
                         // 确认并原子释放保留绑定；缺字段会被当成普通卸载跳过该路径。
                         const QJsonObject unloadPatch{{"graphRevision", ref},
-                            {"isRetained", data["isRetained"].toBool()}, {"isResult", true}};
-                        const QJsonArray dataActions{"GraphInfo",
-                            data["isRetained"].toBool() ? "ReleaseResult" : "KeepResult", "UnloadResult"};
+                            {"isRetained", data["isRetained"].toBool()}, {"isResult", true},
+                            {"releaseRetained", true}};
+                        const QJsonArray dataActions{"UnloadResult"};
                         for (const auto& value : dataActions) {
                             const auto action = value.toString();
                             actions.append(action);
@@ -1165,7 +1176,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                         node["dataActions"] = dataActions;
                         node["isRetained"] = data["isRetained"];
                         // 树端文案按 kind 分流；为空时补 result，使右键显示“删除结果”
-                        // 而不是通用“卸载数据或结果”。其它分支不依赖空 kind。
+                        // 而不是通用“删除”。其它分支不依赖空 kind。
                         if (node["kind"].toString().isEmpty()) node["kind"] = QStringLiteral("result");
                     }
                 }
@@ -1195,23 +1206,22 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             if(volume && ref==current) continue;
             const auto producer=data["producer"].toString();
             QString title=volume?(producer.contains("crop",Qt::CaseInsensitive)?"裁切体":producer.contains("artifact",Qt::CaseInsensitive)?"校正体":"原始体"):
-                surfaceMesh?"正式表面":"标签";
+                surfaceMesh?"测量表面":"标签";
             const QString category=volume?"数据":surfaceMesh?"表面测定":"标签结果";
-            const QJsonObject target{{"graphRevision",ref}}; QJsonArray actions{"GraphInfo"};
+            const QJsonObject target{{"graphRevision",ref}}; QJsonArray actions;
             if(volume)actions.prepend("UseData");
-            if(volume || labelResult){
-                // 体数据沿用 Data 的长期保留/释放与卸载；标签同样可释放整组资源。
-                actions.append(data["isRetained"].toBool()?"ReleaseResult":"KeepResult");
-                actions.append("UnloadResult");
-            }
+            if(volume || labelResult) actions.append("UnloadResult");
             QJsonObject unloadPatch{{"graphRevision",ref}};
-            if(labelResult){
-                // 显式删除在同一退役事务中处理保留绑定与依赖阻断。
+            // 标签结果、功能生成的体数据（裁切体/校正体等）都是显式结果：
+            // 删除时同一事务释放保留绑定；数据集原始体数据仍按“删除”处理。
+            const bool resultVolume = volume && !producer.isEmpty()
+                && producer != QStringLiteral("org.mvvcvtk.host");
+            if(labelResult || resultVolume){
                 unloadPatch["isRetained"]=data["isRetained"].toBool();
                 unloadPatch["isResult"]=true;
+                unloadPatch["releaseRetained"]=true;
             }
-            QJsonObject patches{{"GraphInfo",target},{"UseData",target},{"KeepResult",target},
-                {"ReleaseResult",target},{"UnloadResult",unloadPatch}};
+            QJsonObject patches{{"UseData",target},{"UnloadResult",unloadPatch}};
             if(surfaceMesh){
                 // 真实图边是 generation -> mesh（generation.inputs 含 mesh）；不能从 mesh.parents 找 generation。
                 // 只有唯一 generation 才能把 mesh 与 generation 成对交给“生成 ROI”；多代/无代不加入口。
@@ -1243,7 +1253,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             QJsonObject node{{"id","published:"+ref},{"title",title+" "+QString::number(++groupOrdinals[category])},
                 {"baseTitle",title},{"order",data["order"].toString()},
                 {"kind",volume?"volume":type=="org.mvvcvtk.surface-mesh"?"surface":"labels"},
-                {"status",volume?"已发布":type=="org.mvvcvtk.surface-mesh"?"正式表面":"标签目录"},{"ref",ref},{"module","Data"},
+                {"status",volume?"已生成":type=="org.mvvcvtk.surface-mesh"?"测量表面":"零件标签"},{"ref",ref},{"module","Data"},
                 {"isVolume",volume},{"isRetained",data["isRetained"].toBool()},{"source",data["parents"]},
                 {"sourceDatasetId",data["sourceDatasetId"]},{"producer",data["producer"].toString()},
                 {"surfaceOrdinal",data["surfaceOrdinal"]},
@@ -1701,6 +1711,14 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
                 if (volumeSource.contains(name) && !volumeSource[name].isNull())
                     volume[name] = volumeSource[name];
             }
+            // 体数据行是“关闭数据集/关闭当前数据”，不是删除结果：不得继承
+            // 结果节点的 isResult/releaseRetained，避免关闭时静默解除保留绑定。
+            auto volumePatches = volume["patches"].toObject();
+            auto closePatch = volumePatches["UnloadResult"].toObject();
+            for (const auto* key : {"isResult", "isRetained", "releaseRetained", "resultKind", "generation"})
+                closePatch.remove(QString::fromLatin1(key));
+            if (!closePatch.isEmpty()) volumePatches["UnloadResult"] = closePatch;
+            volume["patches"] = volumePatches;
             volume["status"] = id == currentSource ? QStringLiteral("当前输入") : QStringLiteral("其他体数据");
         } else {
             volume["status"] = QStringLiteral("未提供体数据");
@@ -1712,7 +1730,14 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             if (!volume["actions"].toArray().contains(action)) continue;
             if (action == "UseData" && id == currentSource) continue;
             datasetActions.append(action);
-            datasetPatches[action] = volume["patches"].toObject().value(action);
+            auto patch = volume["patches"].toObject().value(action).toObject();
+            if (action == QStringLiteral("UnloadResult")) {
+                // 源根的“关闭数据集”是关闭而不是删除：不得继承结果节点的
+                // isResult/releaseRetained，否则会静默解除保留绑定并绕过依赖保护。
+                for (const auto* key : {"isResult", "isRetained", "releaseRetained", "resultKind", "generation"})
+                    patch.remove(QString::fromLatin1(key));
+            }
+            datasetPatches[action] = patch;
         }
         if (!datasetActions.isEmpty()) {
             root["module"] = "Data";

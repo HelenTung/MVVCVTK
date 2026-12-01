@@ -35,4 +35,7 @@ enum class RoiSourceKind : std::uint8_t {
 RoiSourceKind GetRoiSourceKind(const RoiSourceInfo& source);
 QString GetRoiSourceKindText(int kind);
 QString GetFlowText(const QJsonObject& record,bool detailed=true);
+// 后端原文只进日志/诊断；界面只显示含中文的简明消息，英文/工程串回退到调用方文案。
+bool IsUserFacingMessage(const QString& text);
+QString GetUserFacingMessage(const QString& text, const QString& fallback = QString());
 }

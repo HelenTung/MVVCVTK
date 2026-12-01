@@ -187,7 +187,7 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
     m_scene->setUniformRowHeights(true); m_scene->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_scene->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     m_browser->addTab(m_scene, "对象"); m_browser->addTab(catalogPage, "历史与目录");
-    m_sources = new QTreeWidget(m_browser); m_sources->setObjectName("businessSources"); m_sources->setHeaderLabels({"实际来源关系", "精确修订"});
+    m_sources = new QTreeWidget(m_browser); m_sources->setObjectName("businessSources"); m_sources->setHeaderLabels({"来源关系", "版本"});
     m_sources->header()->setSectionResizeMode(0,QHeaderView::Stretch); m_browser->addTab(m_sources,"来源");
     connect(m_browser,&QTabWidget::currentChanged,this,[this](int index) {
         if(index==2) RefreshSources(m_context.workflow.getPublishedGraph ? m_context.workflow.getPublishedGraph() : QJsonObject(),GetDescriptor(GetSession()->GetImageDescriptor()));
@@ -236,7 +236,6 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
     connect(m_nodes, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& point) {
         auto* item = m_nodes->itemAt(point); if (!item) return;
         if (!item->isSelected()) { m_nodes->clearSelection(); item->setSelected(true); }
-        const auto copyText = item->text(0) + " ｜ " + item->text(1);
         m_nodes->setCurrentItem(item, 0, QItemSelectionModel::NoUpdate); SetNode(item);
         const auto context = m_node;
         QMenu menu(this); menu.setObjectName("sceneNodeMenu");
@@ -247,7 +246,6 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
             entry->setEnabled(m_buttons.at(action)->isEnabled());
             entry->setToolTip(m_buttons.at(action)->toolTip());
         }
-        menu.addSeparator(); menu.addAction("复制节点信息", this, [copyText] { QApplication::clipboard()->setText(copyText); });
         menu.exec(m_nodes->viewport()->mapToGlobal(point));
     });
     m_parameterScroll = new QScrollArea(this); m_parameterScroll->setObjectName("operationScroll");
@@ -588,7 +586,7 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
             const auto ref = GetText(params, "graphRevision");
             if (m_context.workflow.getPublishedGraph) for (const auto value : m_context.workflow.getPublishedGraph()["nodes"].toArray())
                 if (value.toObject()["ref"] == ref) return value.toObject();
-            throw std::invalid_argument("所选发布修订已不可用，请重新选择场景节点");
+            throw std::invalid_argument("所选数据版本已不可用，请重新选择场景节点");
         };
         AttachAction("GraphInfo", {{"graphRevision", ""}}, [this, data](auto id, const auto& params) { SetComplete(id, "Observed", data(params)); }, TestPolicy::Read);
         AttachAction("UseData", {{"graphRevision", ""}}, [this, data](auto id, const auto& params) {
@@ -619,7 +617,7 @@ QString ModulePanel::GetUiActionDisabledReason(const QString& action, bool check
     if (m_context.workflow.GetIsClosing()) return QStringLiteral("测试会话正在关闭。");
     const auto entry = m_entries.find(action);
     if (entry == m_entries.end())
-        return m_entries.empty() && !m_notice.isEmpty() ? m_notice : QStringLiteral("当前构建未启用此操作。");
+        return m_entries.empty() && !m_notice.isEmpty() ? m_notice : QStringLiteral("此操作当前不可用。");
     const auto session = GetSession();
     if (!session) return QStringLiteral("测试会话尚未就绪。");
     if (m_context.workflow.GetBusyOperation() && entry->second.policy != TestPolicy::Read
@@ -778,9 +776,13 @@ void ModulePanel::SetNode(QTreeWidgetItem* item)
         }
     }
     // 先检查整组字段，避免后面的无参/未知字段错误留下部分已切换的目标。
+    // isResult/isRetained/resultKind/generation 是删除语义的内部元数据，由
+    // TestWindow/对象树消费，不属于参数页可编辑字段。
     for (auto it = patches.begin(); it != patches.end(); ++it) if (m_entries.count(it.key())) {
         const auto& defaults = m_entries.at(it.key()).defaults;
         for (const auto& key : it.value().toObject().keys()) {
+            if (it.key() == QStringLiteral("UnloadResult")
+                && QStringList{"isResult", "isRetained", "resultKind", "generation"}.contains(key)) continue;
             if (defaults.isEmpty()) throw std::invalid_argument("此操作不需要参数");
             if (!defaults.contains(key)) throw std::invalid_argument(("未知参数：" + key).toStdString());
         }
@@ -873,7 +875,7 @@ void ModulePanel::RefreshWorkflow()
                     if (m_name != "Roi") field->SetRegionCreator([this, action = form.first, key = roiField.first, source] {
                         const auto current=GetSession()->GetImageDescriptor();
                         if(!current || current->dataRevision!=source) {
-                            SetNotice("编辑新区域前，请先将本次业务所选的源修订设为当前输入。");return;
+                            SetNotice("编辑 ROI 前，请先把本次使用的数据设为当前输入。");return;
                         }
                         m_context.workflow.roiConsumer = {{"module", m_name}, {"action", action}, {"key", key}};
                         if (m_context.workflow.onNavigate) m_context.workflow.onNavigate("Roi", "Begin", {});
@@ -1164,11 +1166,11 @@ QString ModulePanel::GetActionGroup(const QString& action) const
     }
     if (m_name == "Crop") {
         if (QStringList{"Start", "FinishEditing", "BuildResult", "SelectOutput", "Exit", "ResetPreview"}.contains(action)) return "预览与发布";
-        if (QStringList{"Mode", "AppendExact", "Box", "Plane", "Sphere", "Cylinder", "KeepInside", "RemoveInside", "PositionOnly", "SetMeshInput", "ClearMeshInput"}.contains(action)) return "裁剪工具";
+        if (QStringList{"Mode", "AppendExact", "Box", "Plane", "Sphere", "Cylinder", "KeepInside", "RemoveInside", "PositionOnly", "SetMeshInput", "ClearMeshInput"}.contains(action)) return "裁切工具";
         if (action == "SaveRoi") return "数据与导出";
-        if (action != "GraphInfo" && action != "UseData" && action != "KeepResult" && action != "ReleaseResult" && action != "UnloadResult") return "文档与历史";
+        if (action != "UseData" && action != "UnloadResult") return "文档与历史";
     }
-    if (QStringList{"GraphInfo", "UseData", "KeepResult", "ReleaseResult", "UnloadResult", "Select", "SelectOutput", "Descriptor", "ResultEvidence", "LabelDescriptors", "ReadTransform", "ReadRoi"}.contains(action) || action.startsWith("Export")) return "数据与导出";
+    if (QStringList{"UseData", "UnloadResult", "Select", "SelectOutput", "Descriptor", "ResultEvidence", "LabelDescriptors", "ReadTransform", "ReadRoi"}.contains(action) || action.startsWith("Export")) return "数据与导出";
     if (QStringList{"Commit", "Discard", "Cancel", "Stop", "Exit"}.contains(action)) return "确认与退出";
     if (QStringList{"SetDisplay", "Visibility", "State", "Overlay", "Result", "SetActive", "CopyIsoToDisplay", "CopyIsoToGap", "CopyIsoToPart", "OpenAlignment"}.contains(action)) return "显示与结果";
     if (QStringList{"Paint", "Erase", "Fill", "Island", "Grow", "Undo", "Redo", "Split", "Merge", "EditSelected", "Catalog"}.contains(action)) return "对象与编辑";
@@ -1257,6 +1259,9 @@ void ModulePanel::SetParameterPatch(const QString& action, const QJsonObject& pa
     if (auto* form = GetParameterEditor(action)) {
         if (form->GetHasInputs()) m_parameterAction = action;
         auto values = patch; QJsonObject target;
+        // 删除语义的内部元数据只给业务处理器，不进入参数表单。
+        if (action == QStringLiteral("UnloadResult"))
+            for (const auto* key : {"isResult", "isRetained", "resultKind", "generation"}) values.remove(QString::fromLatin1(key));
         for (const auto* key : {"viewId", "viewScope", "target"}) if (values.contains(key)) { target[key] = values.take(key); }
         if (!target.isEmpty()) form->SetPatch(target);
         // 即使没有显式 target，外部输入/工具栏也可能已改变观察上下文。

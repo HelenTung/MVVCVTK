@@ -273,7 +273,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         const auto requestedResult=GetText(p,"result");
         const auto ref=!requestedResult.isEmpty()?GetRef(requestedResult):(offset?GetRef(widget->property("defectResult").toString()):state.resultSet);
         const auto reader=*listedReader&&(*listedReader)->GetMetadata().result==ref?*listedReader:feature->GetResultReader(ref);
-        if(!reader)throw std::invalid_argument("所选正式孔隙结果不可读，请显式刷新目录首页");
+        if(!reader)throw std::invalid_argument("所选孔隙结果不可读，请显式刷新目录首页");
         *listedReader=reader;const auto source=reader->GetMetadata().source;
         const auto table=offset?GetRef(widget->property("defectTable").toString()):state.voidTable;
         QJsonArray rows,ids,indices,records;auto next=offset;const auto total=reader->GetMetadata().objectCount;
@@ -304,12 +304,12 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
             panel->SendAction("SelectObject",{{"regionId",ids[row]},{"result",widget->property("defectResult").toString()}});};
         panel->SetComplete(id,"Observed",{{"resultSet",GetRefText(ref)},{"table",GetRefText(table)},
             {"page",QJsonObject{{"rows",records},{"next",QString::number(next)},{"total",QString::number(total)},{"offset",QString::number(offset)}}}});
-        if(panel->onMessage)panel->onMessage(*listRange?QString("正式孔隙列表体积筛选 [%1, %2] mm³；边界不确定对象不计入。").arg((**listRange)[0]).arg((**listRange)[1]):"正式孔隙目录已更新，边界不确定对象请查看报告；选行按原始编号定位，后续页保持当前结果修订。");
+        if(panel->onMessage)panel->onMessage(*listRange?QString("孔隙列表体积筛选 [%1, %2] mm³；边界不确定对象不计入。").arg((**listRange)[0]).arg((**listRange)[1]):"孔隙目录已更新，边界不确定对象请查看报告；选行按原始编号定位，后续页保持当前结果。");
     },TestPolicy::Read);
     const auto getReader=[panel,feature,listedReader](const QJsonObject& p){
         const auto text=p["result"].toString();const auto ref=text=="current"?feature->GetState().resultSet:GetRef(text=="listed"?panel->GetStatisticsWidget()->property("defectResult").toString():text);
         const auto reader=*listedReader&&(*listedReader)->GetMetadata().result==ref?*listedReader:feature->GetResultReader(ref);
-        if(!reader)throw std::invalid_argument("所选正式孔隙结果不可读");return reader;
+        if(!reader)throw std::invalid_argument("所选孔隙结果不可读");return reader;
     };
     const auto getRegionId=[](const QJsonObject& p){const auto id=GetId(p["regionId"]);if(!id||id>INT32_MAX)throw std::invalid_argument("请输入有效的孔隙原始编号");return static_cast<std::int32_t>(id);};
     for(const bool isolated:{false,true})panel->AttachAction(isolated?"IsolateObject":"SelectObject",{{"result","listed"},{"regionId","1"}},
@@ -362,12 +362,12 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
         if(panel->GetObservedState()["parametersChanged"].toBool())return false;
         const auto state=feature->GetState();if(!GetDataRevisionRefValid(state.voidTable))return false;
         const auto ref=state.voidTable;const auto fullReader=feature->GetResultReader(state.resultSet);
-        if(!fullReader)throw std::runtime_error("孔隙正式对象目录不可读");
+        if(!fullReader)throw std::runtime_error("孔隙对象目录不可读");
         const auto reader=fullReader->CreateObjectReader();const auto statistics=state.statistics;
-        panel->GetStatisticsWidget()->StartHistogram(GetRefText(ref),"正式孔隙体积分布","正式孔隙体积 / mm³","正式孔数",
+        panel->GetStatisticsWidget()->StartHistogram(GetRefText(ref),"孔隙体积分布","孔隙体积 / mm³","孔隙数",
             [owner=QPointer<ModulePanel>(panel),reader,statistics](auto offset){
                 if(!owner || owner->GetContext().workflow.GetIsClosing())throw std::runtime_error("统计已停止");
-                StatisticsSamples samples;samples.description=QString("边界不确定对象 %1 个不计入正式分布，可在报告中查看可见体积。").arg(statistics.boundaryUncertainCount);
+                StatisticsSamples samples;samples.description=QString("边界不确定对象 %1 个不计入分布，可在报告中查看可见体积。").arg(statistics.boundaryUncertainCount);
                 // 核心正式孔数为零时返回空分布，不把可见对象数解释为抽样未命中，也不填零样本。
                 if(!statistics.voidCount)return samples;
                 const auto page=reader->GetObjects(offset,4096);

@@ -185,7 +185,7 @@ std::array<int, 3> GetInputDimensions(const QString& path, const QJsonValue& val
 {
     if (valueBytes != 2 && valueBytes != 4) throw std::invalid_argument("RAW 数据类型只支持 2 或 4 字节标量");
     const auto size = QFileInfo(path).size();
-    if (size <= 0 || size % valueBytes != 0) throw std::invalid_argument("文件长度不符合所选 RAW 数据类型契约");
+    if (size <= 0 || size % valueBytes != 0) throw std::invalid_argument("文件长度与所选 RAW 数据类型不匹配");
     std::array<int,3> dimensions{};
     if (value.isNull() || value.isUndefined()) {
         const auto count = static_cast<std::uint64_t>(size) / static_cast<std::uint64_t>(valueBytes);
@@ -242,12 +242,12 @@ DataRevisionRef GetRef(const QJsonValue& value)
 {
     const auto text = value.toString();
     if (!QRegularExpression("^[0-9a-fA-F]{32}:[0-9]+$").match(text).hasMatch())
-        throw std::invalid_argument("修订格式必须为 32 位十六进制实体:十进制 generation");
+        throw std::invalid_argument("版本格式无效");
     const auto bytes = QByteArray::fromHex(text.left(32).toLatin1());
     DataRevisionRef result;
     for (int index = 0; index < 16; ++index) result.entityId.bytes[index] = static_cast<std::uint8_t>(bytes[index]);
     result.generation = GetId(text.mid(33));
-    if (!GetDataRevisionRefValid(result)) throw std::invalid_argument("数据修订不能为空");
+    if (!GetDataRevisionRefValid(result)) throw std::invalid_argument("数据版本不能为空");
     return result;
 }
 

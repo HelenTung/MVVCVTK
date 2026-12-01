@@ -173,7 +173,7 @@ ReportRowId ReportTable::GetCount() const { return m_impl->readRow || m_impl->re
 void ReportTable::SetRows(std::size_t count, std::function<QStringList(ReportRowId)> read)
 {
     if (m_impl->rowCount || m_impl->readSource || m_impl->readRow || m_impl->isFrozen || (count && !read) || count > std::size_t(std::numeric_limits<ReportRowId>::max()))
-        throw std::invalid_argument("报告源行数或构建状态无效");
+        throw std::invalid_argument("报告数据无效");
     m_impl->sourceCount = static_cast<ReportRowId>(count);
     if (count) m_impl->readSource = std::move(read);
 }

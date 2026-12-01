@@ -342,7 +342,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     },TestPolicy::Interaction);
     panel->applyRoiDraftParameters=[panel,feature,remember](const QJsonObject& p) {
         const auto state=feature->GetState();const auto source=panel->GetSession()->GetImageDescriptor();
-        if(!source || !state.draft || state.draft->source!=source->dataRevision)throw std::invalid_argument("请先建立当前输入的区域草稿");
+        if(!source || !state.draft || state.draft->source!=source->dataRevision)throw std::invalid_argument("请先建立当前输入的 ROI");
         RoiEditingRequest request;request.action=RoiEditingAction::SetDraft;request.primitive=GetRoiPrimitive(p,*source,state.tool?*state.tool:state.draft->nodes.front().primitive);
         request.editsActivePrimitive=p.value("__editActivePrimitive").toBool();
         request.selection=GetEnum<RoiSelectionMode>(p,"selectionMode",{{"Replace",RoiSelectionMode::Replace},{"Add",RoiSelectionMode::Add},{"Subtract",RoiSelectionMode::Subtract},{"Intersect",RoiSelectionMode::Intersect}});
@@ -462,7 +462,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             if(ref){const auto selected=panel->GetSession()->GetRoiDescriptor(*ref);draft.action=RoiAction::SetGeometry;draft.expectedRoi=*ref;draft.definition=selected->definition;draft.metadata=selected->metadata;}
             else if(QStringList{"Threshold","Grow","Crack","SurfaceMesh","Intersection"}.contains(action))draft.definition.nodes={{RoiNodeKind::SourceDomain}};
             else if(action=="Union" || action=="Merge")draft.definition.nodes={{RoiNodeKind::Empty}};
-            else throw std::invalid_argument("请先选择正式区域或开始编辑草稿");
+            else throw std::invalid_argument("请先选择 ROI 或开始编辑");
             RoiEditingRequest begin;begin.action=RoiEditingAction::Begin;begin.draft=draft;const auto ready=feature->SendRequest(begin);
             if(ready.error!=RoiError::None){panel->SetComplete(id,"Failed",{{"error",int(ready.error)}});return;}
             *editTarget=ref;
@@ -554,7 +554,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                 const auto ready=feature->SendRequest(begin);
                 if(ready.error!=RoiError::None){
                     panel->SetComplete(id,"Failed",{{"error",int(ready.error)},
-                        {"message",ready.message.empty()?QString("无法创建拾取草稿"):QString::fromStdString(ready.message)}});
+                        {"message",ready.message.empty()?QString("无法创建 ROI"):QString::fromStdString(ready.message)}});
                     return;
                 }
             }
@@ -656,7 +656,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             }catch(const std::exception&){}return {};
         };
         const auto rectangle=initialFor("AdaptiveRectangle");
-        if(!rectangle || rectangle->shape!=RoiShape::Box)disabled["AdaptiveRectangle"]="自适应矩形需要单一、与源网格平行的Box草稿或正式目标";
+        if(!rectangle || rectangle->shape!=RoiShape::Box)disabled["AdaptiveRectangle"]="自适应矩形需要单一、与源网格平行的 Box ROI";
         else if(input){
             std::array<double,16> source=roiIdentityMatrix,inverse{};
             for(int r=0;r<3;++r){for(int a=0;a<3;++a)source[r*4+a]=input->direction[r*3+a]*input->spacing[a];source[r*4+3]=input->origin[r];}
@@ -667,8 +667,8 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             if(!aligned)disabled["AdaptiveRectangle"]="旋转Box不适用：各轴必须平行于源体素网格";
         }
         const auto polygon=initialFor("AdaptivePolygon"),line=initialFor("AdaptiveLine");
-        if(!polygon || polygon->shape!=RoiShape::Contour)disabled["AdaptivePolygon"]="自适应多边形需要单一平面Contour草稿或正式目标";
-        if(!line || (line->shape!=RoiShape::Contour && line->shape!=RoiShape::Brush))disabled["AdaptiveLine"]="自适应线需要单一平面Contour或切片Brush草稿/正式目标";
+        if(!polygon || polygon->shape!=RoiShape::Contour)disabled["AdaptivePolygon"]="自适应多边形需要单一平面 Contour ROI";
+        if(!line || (line->shape!=RoiShape::Contour && line->shape!=RoiShape::Brush))disabled["AdaptiveLine"]="自适应线需要单一平面 Contour 或切片 Brush ROI";
         const auto roi=state.committedRoi?panel->GetSession()->GetRoiDescriptor(*state.committedRoi):std::optional<RoiDescriptor>{};
         bool dirty=false;
         if(state.draft && input && state.draft->source==input->dataRevision) {

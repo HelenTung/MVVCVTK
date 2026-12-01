@@ -94,7 +94,7 @@ QSettings& RoiTierSettings()
 }
 QString DisabledText(const ProtoField& field)
 {
-    return field.disabledReason.isEmpty() ? QString("当前构建未接入此字段。") : field.disabledReason;
+    return field.disabledReason.isEmpty() ? QString("此字段暂不可用。") : field.disabledReason;
 }
 bool ToNumber(const QString& raw, double& value)
 {
@@ -357,7 +357,7 @@ QString RoiErrorText(int code)
 {
     switch (static_cast<RoiError>(code)) {
     case RoiError::Unavailable: return QStringLiteral("区域编辑会话不可用");
-    case RoiError::WrongThread: return QStringLiteral("区域请求不在界面线程");
+    case RoiError::WrongThread: return QStringLiteral("区域操作未能在当前窗口执行，请重试。");
     case RoiError::InvalidRequest: return QStringLiteral("运算参数不被接受");
     case RoiError::InvalidGeometry: return QStringLiteral("运算结果几何无效");
     case RoiError::UnsupportedRoi: return QStringLiteral("当前运算不支持该 ROI");
@@ -1339,7 +1339,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 const auto observed = m_panel->GetObservedState();
                 auto output = observed.value("viewedOutput").toString();
                 if (output.isEmpty()) output = observed.value("output").toString();
-                if (output.isEmpty()) { SetStatus(QStringLiteral("当前没有已发布的裁切结果。"), true); return; }
+                if (output.isEmpty()) { SetStatus(QStringLiteral("当前没有可用的裁切结果。"), true); return; }
                 try { m_panel->SendAction("SelectOutput", QJsonObject{{"revision", output}}); }
                 catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
             });
@@ -1351,7 +1351,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                 const auto observed = m_panel->GetObservedState();
                 auto output = observed.value("viewedOutput").toString();
                 if (output.isEmpty()) output = observed.value("output").toString();
-                if (output.isEmpty()) { SetStatus(QStringLiteral("当前没有已发布的裁切结果。"), true); return; }
+                if (output.isEmpty()) { SetStatus(QStringLiteral("当前没有可用的裁切结果。"), true); return; }
                 try { m_panel->SendAction("ViewOutput", QJsonObject{{"revision", output}}); }
                 catch (const std::exception& error) { SetStatus(QString::fromUtf8(error.what()), true); }
             });
@@ -2955,6 +2955,11 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
     // textEdited 只由用户输入产生，未失焦的手动输入也应跨数据切换保留。
     const auto edited = [this, id = field.id] {
         if (m_building) return;
+        // 用户改写有效参数后，上一条校验/条件报错已不代表当前输入，立即收起，避免占屏。
+        if (m_status && m_status->isVisible()
+            && m_status->property("feedbackTone").toString() == QStringLiteral("error"))
+            SetStatus(QString(), false);
+        m_cropDisplayProblem.clear();
         if (m_spec.id=="crop" && (id=="crop-center" || id=="crop-size" || id=="crop-radius"
             || id=="crop-height" || id=="crop-angles" || id=="crop-normal" || id=="crop-axis"))
             InvalidateCropStage();
@@ -3207,14 +3212,14 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 return;
             }
             if (field.bindKind == "roiTargetDerive") {
-                if (m_selectedRoiRef.isEmpty()) { SetStatus("先在场景树选择要派生的 ROI。", true); return; }
+                if (m_selectedRoiRef.isEmpty()) { SetStatus("请先在对象树选择一个 ROI。", true); return; }
                 LeaveRoiEditForModeSwitch();
                 ClearRoiSurfaceEntry();
                 m_values.insert("roi-task", QStringLiteral("operation"));
                 SyncRoiModeFieldButton("roi-task", QStringLiteral("operation"));
                 UpdateConditions();
                 UpdateFooterState();
-                ShowFeedback(QStringLiteral("已进入派生运算，请选择 ROI 运算。"));
+                ShowFeedback(QStringLiteral("已进入 ROI 运算，请选择运算方式。"));
                 return;
             }
             if (field.bindKind == "gapPagePrev") {
@@ -3325,7 +3330,7 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
                 return;
             }
             if (field.bindAction.isEmpty()) {
-                SetStatus(field.disabledReason.isEmpty() ? "该操作当前未接入，界面不伪造能力。" : field.disabledReason, true);
+                SetStatus(field.disabledReason.isEmpty() ? "此操作暂不可用。" : field.disabledReason, true);
                 return;
             }
             SendAction(field.bindAction, field.bindKind == "business");
@@ -4285,7 +4290,7 @@ void PrototypePage::RefreshReferences()
         if (ref.isEmpty()) continue;
         nodes.insert(ref, node);
         const auto type = node["type"].toString();
-        // 内部辅助表面（含孔隙 void-surface）与表面选区网格不是用户可选正式表面，
+        // 内部辅助表面（含孔隙 void-surface）与表面选区网格不是用户可选表面，
         // 不能进入引用下拉或结果候选。
         if (type == "org.mvvcvtk.surface-mesh"
             && (node["isSurfaceSelectionMesh"].toBool() || node["isInternalAuxiliary"].toBool()))
@@ -4297,8 +4302,8 @@ void PrototypePage::RefreshReferences()
             ? (producer.contains("crop", Qt::CaseInsensitive) ? QStringLiteral("裁切体")
                 : producer.contains("artifact", Qt::CaseInsensitive) ? QStringLiteral("校正体") : QStringLiteral("原始体"))
             : type == "org.mvvcvtk.surface-mesh"
-                ? (surfaceOrdinal > 0 ? QStringLiteral("正式表面%1").arg(surfaceOrdinal)
-                                      : QStringLiteral("正式表面"))
+                ? (surfaceOrdinal > 0 ? QStringLiteral("表面%1").arg(surfaceOrdinal)
+                                      : QStringLiteral("表面"))
             : type.contains("label", Qt::CaseInsensitive) ? QStringLiteral("标签") : QStringLiteral("结果");
         // 掩膜引用的真实输入是标签图或二值掩膜；区域几何只是范围，不是掩膜。
         if (type == "org.mvvcvtk.label-map-3d" || type == "org.mvvcvtk.binary-mask-3d")
@@ -4308,7 +4313,7 @@ void PrototypePage::RefreshReferences()
         else if (type == "org.mvvcvtk.surface-mesh") meshes.append({ref, label});
         else results.append({ref, label});
     }
-    // 正式表面的来源体数据：真实图边是 generation -> mesh / generation -> volume
+    // 表面的来源体数据：真实图边是 generation -> mesh / generation -> volume
     // （generation 的 inputs 同时含网格与源体），不能从 mesh.parents 反推。
     QHash<QString, QString> meshSources;
     for (auto it = nodes.cbegin(); it != nodes.cend(); ++it) {
@@ -4350,8 +4355,8 @@ void PrototypePage::RefreshReferences()
             else if (kind == "mask") options = masks;
             else if (kind == "analysis" || kind == "result") { options = results; options.prepend({"current", "当前业务结果"}); }
             else continue;
-            // 测厚表面只列当前 wall-source 对应体数据的同源正式表面：D1 产出的
-            // 正式表面3 不得泄露进 D0 的下拉；alignment-source/target 与 ROI 表面
+            // 测厚表面只列当前 wall-source 对应体数据的同源表面：D1 产出的
+            // 表面3 不得泄露进 D0 的下拉；alignment-source/target 与 ROI 表面
             // 仍保持全量网格（跨体对齐/选区能力不变）。
             if (m_spec.id == "wall" && spec.id == "wall-mesh" && !meshSources.isEmpty()) {
                 DataRevisionRef sourceRef = descriptor ? descriptor->dataRevision : DataRevisionRef{};
@@ -4482,7 +4487,7 @@ void PrototypePage::ApplyField(const ProtoField& field, bool dispatch)
 }
 void PrototypePage::SendViewSet(const QJsonObject& params)
 {
-    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    if (!m_panel) { SetStatus("当前页面暂不可用。", true); return; }
     try {
         // Set 的字段按视图模式互斥（ISO 与窗宽窗位），一次只提交改动项。
         m_panel->SendAction("Set", params);
@@ -5115,7 +5120,7 @@ void PrototypePage::FinishGapPeakEstimate(quint64 serial, bool succeeded, const 
     } else if (succeeded) {
         // 单峰/无可靠双峰：默认阈值干净回退到有效范围中点（0.5），直方图线同步。
         ApplyGapFallbackThresholdDefault();
-        SetStatus(QStringLiteral("峰估未辨别双峰，已沿用范围默认值；请酌情手动调整背景/材料灰度均值。"), true);
+        SetStatus(QStringLiteral("未能可靠区分背景/材料灰度，已沿用默认值；请手动调整。"), true);
     }
     if (m_gapStartPendingEstimate) ResumeGapStartAfterPeakEstimate();
 }
@@ -5325,6 +5330,7 @@ bool PrototypePage::SendCropPreview()
     const auto observed = m_panel->GetObservedState();
     const auto displayProblem = observed["previewDisplayProblem"].toString();
     if (!displayProblem.isEmpty()) {
+        m_cropDisplayProblem = displayProblem;
         if (!m_cropWaitingForDisplay) SetStatus(displayProblem, true);
         m_cropWaitingForDisplay = true;
         return false;
@@ -5717,7 +5723,7 @@ void PrototypePage::SendCropSaveRoi()
                 }
                 // 成功必须给可见回执；对象目录由本次在途请求清空后的统一观察
                 // （onPendingDrained→QueueObserve→RefreshObjects）及时刷新。
-                ShowFeedback(QStringLiteral("已保存为区域"));
+                ShowFeedback(QStringLiteral("已保存为 ROI"));
                 Refresh();
             });
     } catch (const std::exception& error) {
@@ -6027,10 +6033,10 @@ void PrototypePage::SendFooter(const ProtoFooter& button)
     if (button.id == "alignment-export-deviation") {
         if (!HasExportableDeviation()) { SetStatus(QStringLiteral("请先计算表面偏差。"), true); return; }
         if (onExportDeviationReport) onExportDeviationReport();
-        else SetStatus(QStringLiteral("偏差报告导出入口未连接。"), true);
+        else SetStatus(QStringLiteral("暂时无法导出偏差报告。"), true);
         return;
     }
-    if (button.action.isEmpty()) { SetStatus("该操作当前未接入。", true); return; }
+    if (button.action.isEmpty()) { SetStatus("此操作暂不可用。", true); return; }
     // 对齐：一个“开始对齐”串接既有公共动作——导入参考文档 → 保存配方 → 按初始姿态求解。
     if (button.id == "alignment-run" && m_panel) {
         if (m_referenceDocumentPath.isEmpty()) {
@@ -6853,10 +6859,10 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                 if (value.toObject().value("ref").toString() == mask) { maskNode = value.toObject(); break; }
             const auto maskType = maskNode.value("type").toString();
             if (mask.isEmpty()) {
-                SetStatus("请从场景选取已发布的标签或掩膜；空引用不能提交。", true);
+                SetStatus("请从场景选取可用的标签或掩膜；空引用不能提交。", true);
                 m_collectInvalid = true;
             } else if (!referencePattern.match(mask).hasMatch()) {
-                SetStatus("掩膜引用需要 32 位十六进制实体:generation 修订串。", true);
+                SetStatus("掩膜引用格式无效，请从场景重新选择。", true);
                 m_collectInvalid = true;
             } else if (maskNode.isEmpty()) {
                 SetStatus("掩膜引用不存在或尚未发布；请先生成标签或掩膜，再从场景重新选取。", true);
@@ -6950,7 +6956,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
         if (action == "Start") {
             if (isChecked("gap-use-detection-region")) {
                 if (params.value("detectionRoi").toString().trimmed().isEmpty()) {
-                    SetStatus("已勾选“按 ROI 筛选孔隙”，请选择孔隙筛选 ROI；不会退化为全卷检测。", true);
+                    SetStatus("已启用 ROI 筛选，请选择孔隙筛选 ROI。", true);
                     m_collectInvalid = true;
                 }
             } else {
@@ -6973,7 +6979,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
 }
 void PrototypePage::SendAction(const QString& action, bool business, const QJsonObject& extra)
 {
-    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    if (!m_panel) { SetStatus("当前页面暂不可用。", true); return; }
     // 新一次提交开始：上一次错误/校验提示到这里结束，不等超时也不跨提交残留。
     SetStatus(QString(), false);
     auto params = Collect(action, true);
@@ -7049,7 +7055,7 @@ void PrototypePage::ShowImportFailure(const QString& category, const QString& de
 }
 void PrototypePage::SendImportAction()
 {
-    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    if (!m_panel) { SetStatus("当前页面暂不可用。", true); return; }
     auto params = Collect("Load", true);
     if (m_collectInvalid) return;
     const auto path = params.value("filePath").toString().trimmed();
@@ -7611,7 +7617,7 @@ void PrototypePage::SetRoiTool(const QString& tool)
                                   << " error=" << result.value("error").toInt()
                                   << " message=" << result.value("message").toString().toStdString() << '\n';
                         const auto message = result.value("message").toString();
-                        self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
+                        self->SetStatus(message.isEmpty() ? QStringLiteral("ROI 创建失败") : message, true);
                         self->m_roiToolPending = false;
                         self->m_roiTool.clear();
                         self->m_roiToolDraft = false;
@@ -8050,7 +8056,7 @@ void PrototypePage::RefreshRoiOpInputSummary()
     if (!m_roiOpInputSummary) return;
     QString text;
     if (m_roiInputRefs.isEmpty()) {
-        text = QStringLiteral("当前运算输入：未设置（请在左侧树选 1~2 个 ROI 后右键“设置为 ROI 输入”）");
+        text = QStringLiteral("当前运算输入：未设置（在对象树选择后右键“设为 ROI 输入”）");
     } else {
         QStringList parts;
         for (int index = 0; index < m_roiInputRefs.size(); ++index) {
@@ -8170,12 +8176,12 @@ bool PrototypePage::CanSetRoiSurfaceEntry(QString* reason) const
     if(!m_panel) return reject(QStringLiteral("ROI 页不可用。"));
     if(m_roiOperationPending) return reject(QStringLiteral("当前 ROI 运算未完成，请先保存或取消后再生成。"));
     if(m_roiEditActive) return reject(QStringLiteral("当前 ROI 编辑未完成，请先保存或取消后再生成。"));
-    if(m_roiToolDraft) return reject(QStringLiteral("当前 ROI 草稿未完成，请先保存或取消后再生成。"));
+    if(m_roiToolDraft) return reject(QStringLiteral("当前 ROI 尚未完成，请先保存或取消后再生成。"));
     const auto state=m_panel->GetObservedState();
     if(state.value("isComputing").toBool() || state.value("isSaving").toBool())
         return reject(QStringLiteral("ROI 正在计算或保存，请稍后再生成。"));
     if(HasRoiDraft())
-        return reject(QStringLiteral("当前 ROI 草稿未完成，请先保存或取消后再生成。"));
+        return reject(QStringLiteral("当前 ROI 尚未完成，请先保存或取消后再生成。"));
     if(reason)reason->clear();
     return true;
 }
@@ -8804,7 +8810,7 @@ void PrototypePage::SaveRoiDraft()
             if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
                 if (!self->SettleRoiCreationName(attempt, formSerial, false)) return;
                 const auto message = result.value("message").toString();
-                self->SetStatus(message.isEmpty() ? QStringLiteral("区域草稿创建失败") : message, true);
+                self->SetStatus(message.isEmpty() ? QStringLiteral("ROI 创建失败") : message, true);
                 return;
             }
             // 失效的 Begin 不得向当前（可能已被替换的）草稿发 Commit。
@@ -8948,7 +8954,7 @@ bool PrototypePage::IsPageActionEnabled(const QString& id) const
 }
 bool PrototypePage::RunRoiOperation(bool previewOnly)
 {
-    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return false; }
+    if (!m_panel) { SetStatus("当前页面暂不可用。", true); return false; }
     if (m_roiOperationPending) { SetStatus("运算进行中，请等待结果。", true); return false; }
     const auto session = m_panel->GetSession();
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
@@ -8966,7 +8972,7 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
         if (!roi) { SetStatus(QString("%1 已不可用，请重新选择。").arg(label), true); return {}; }
         if (roi->metadata.isArchived) { SetStatus(QString("%1 已归档，请先恢复。").arg(label), true); return {}; }
         if (roi->definition.source != input->dataRevision) {
-            SetStatus(QString("%1 与当前数据不是同一修订（同源冲突），请切换回对应输入或重新选择。").arg(label), true);
+            SetStatus(QString("%1 与当前数据不是同一份（来源不一致），请切换回对应输入或重新选择。").arg(label), true);
             return {};
         }
         return ref;
@@ -9159,18 +9165,18 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
     } else if (family == "surface") {
         auto meshRef = RoiFieldRef("roi-surface-mesh");
         if (meshRef.isEmpty()) {
-            SetStatus("请选择正式测定表面。", true);
+            SetStatus("请选择测量表面。", true);
             return false;
         }
         if (meshRef == "surface") {
             const auto measurement = m_panel->GetContext().workflow.GetMeasurementSurface();
             if (!measurement) {
-                SetStatus("当前没有可用的正式测量表面，请先生成正式表面。", true);
+                SetStatus("当前没有可用的测量表面，请先生成表面。", true);
                 return false;
             }
             meshRef = GetRefText(measurement->mesh);
         }
-        // 只允许当前数据集的正式表面（含同一数据集的旧修订）；不把跨数据集网格静默套到当前体素网格。
+        // 只允许当前数据集的表面（含同一数据集的旧修订）；不把跨数据集网格静默套到当前体素网格。
         QString surfaceSourceRevision;
         const auto meshSourceMatches = [&]() -> bool {
             if (!input) return false;
@@ -9215,7 +9221,7 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
             } catch (const std::exception&) { return false; }
         };
         if (!meshSourceMatches()) {
-            SetStatus("该表面来自其他数据集或来源不可读，请切换输入或重新选择正式表面。", true);
+            SetStatus("该表面来自其他数据集或来源不可读，请切换输入或重新选择表面。", true);
             return false;
         }
         SetLabelText("roi-surface-hint",
@@ -9371,7 +9377,7 @@ bool PrototypePage::RunRoiOperation(bool previewOnly)
 }
 void PrototypePage::SendRoiPresentation()
 {
-    if (!m_panel) { SetStatus("当前页面没有可用后端。", true); return; }
+    if (!m_panel) { SetStatus("当前页面暂不可用。", true); return; }
     const auto ref = RoiFieldRef("roi-display-roi");
     QJsonArray colour{0.192, 0.373, 0.616};
     double opacity = 1.0;
@@ -9469,7 +9475,7 @@ void PrototypePage::StartRoiOperation(const QString& action, const QJsonObject& 
             if (!self->EndRoiOperation(operationSerial)) return;
             if (formSerial != self->m_roiFormSerial) return;
             const auto message = result.value("message").toString();
-            self->SetStatus(message.isEmpty() ? QString("ROI 运算无法开始（%1）。").arg(status) : message, true);
+            self->SetStatus(message.isEmpty() ? QStringLiteral("ROI 运算无法开始，请稍后重试。") : message, true);
             std::cout << "ROI_OP_BEGIN_FAILED status=" << status.toStdString()
                       << " error=" << result.value("error").toInt()
                       << " message=" << result.value("message").toString().toStdString() << '\n';
@@ -9708,31 +9714,47 @@ void PrototypePage::SetStatus(const QString& text, bool error) const
     if (!error || text.isEmpty()) {
         m_status->clear();
         m_status->hide();
+        m_status->setMinimumHeight(0);
+        m_status->updateGeometry();
+        if (m_footer && m_footer->layout()) m_footer->layout()->activate();
         if (m_footer && m_spec.footer.isEmpty()) m_footer->hide();
         const_cast<PrototypePage*>(this)->m_statusGeneration++;
         return;
     }
+    m_status->setWordWrap(true);
     m_status->setText(text);
     m_status->setProperty("feedbackTone", "error");
     m_status->style()->unpolish(m_status);
     m_status->style()->polish(m_status);
     // 长中文引导自动换行时按内容撑开页脚；按钮在状态行之后，不能被裁剪或重叠。
-    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
+    m_status->setMinimumHeight(0);
+    m_status->setMaximumHeight(QWIDGETSIZE_MAX);
     m_status->setVisible(true);
     // 无页脚按钮的页（报告）默认隐藏 footer；错误仍需可见。
     if (m_footer) m_footer->setVisible(true);
+    // 文本更新后显式请求重排：只靠 setText 的隐式 updateGeometry 在
+    // 堆叠页/窄栏里可能沿用单行高度，导致多行错误上下切边。
+    m_status->updateGeometry();
+    if (m_footer && m_footer->layout()) m_footer->layout()->activate();
+    const_cast<PrototypePage*>(this)->updateGeometry();
     // 只让早先的成功提示定时器失效，不为错误态安排自动清除。
     const_cast<PrototypePage*>(this)->m_statusGeneration++;
 }
 void PrototypePage::ShowFeedback(const QString& text) const
 {
     if (!m_status || text.isEmpty()) return;
+    m_status->setWordWrap(true);
     m_status->setText(text);
     m_status->setProperty("feedbackTone", "success");
     m_status->style()->unpolish(m_status);
     m_status->style()->polish(m_status);
+    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
     m_status->setVisible(true);
     if (m_footer) m_footer->setVisible(true);
+    m_status->updateGeometry();
+    if (m_footer && m_footer->layout()) m_footer->layout()->activate();
+    const_cast<PrototypePage*>(this)->updateGeometry();
     const int generation = ++const_cast<PrototypePage*>(this)->m_statusGeneration;
     QTimer::singleShot(6000, const_cast<PrototypePage*>(this), [this, generation] {
         if (m_status && generation == m_statusGeneration) { m_status->clear(); m_status->hide(); }
@@ -10188,10 +10210,15 @@ void PrototypePage::RefreshGapCatalog()
 }
 void PrototypePage::SyncCropPreviewState(const QJsonObject& state)
 {
-    if (m_cropWaitingForDisplay && m_cropEntered && isVisible()
-        && state["previewDisplayProblem"].toString().isEmpty()) {
+    const auto displayProblem = state["previewDisplayProblem"].toString();
+    if (m_cropWaitingForDisplay && m_cropEntered && isVisible() && displayProblem.isEmpty()) {
         m_cropWaitingForDisplay = false;
         ScheduleCropPreview();
+    }
+    // 显示条件已恢复：撤掉由它导致的旧报错，避免页脚长期占两行。
+    if (displayProblem.isEmpty() && !m_cropDisplayProblem.isEmpty()) {
+        if (m_status && m_status->text() == m_cropDisplayProblem) SetStatus(QString(), false);
+        m_cropDisplayProblem.clear();
     }
     if (!m_cropDraft || m_cropDraft->generation != m_cropPreviewGeneration
         || m_cropPreviewing || m_cropDiscarding || m_cropConfirming
@@ -10320,15 +10347,14 @@ void PrototypePage::RefreshCropProjection()
         signature.push_back("r" + value.toObject().value("output").toString());
     if (signature == m_cropProjectionSignature) return;
     m_cropProjectionSignature = std::move(signature);
-    // 裁切结果不显示修订哈希：按结果账本的节点号给出可读定位。
+    // 裁切结果不显示修订哈希或内部节点号：直接用结果账本的可读标题定位。
     const auto outputLabelFor = [&results](const QString& ref) -> QString {
         if (ref.isEmpty()) return QStringLiteral("—");
         for (const auto& value : results) {
             const auto result = value.toObject();
             if (result.value("output").toString() != ref) continue;
-            const auto node = result.value("node").toString();
-            return node.isEmpty() ? QStringLiteral("裁切结果")
-                                  : QStringLiteral("裁切结果 · 节点 %1").arg(node);
+            const auto title = result.value("title").toString();
+            return title.isEmpty() ? QStringLiteral("裁切结果") : title;
         }
         return QStringLiteral("裁切结果");
     };
@@ -10339,7 +10365,7 @@ void PrototypePage::RefreshCropProjection()
         if (!viewedOutput.isEmpty())
             text = QStringLiteral("当前选中：%1").arg(outputLabelFor(viewedOutput));
         else if (!appliedHead.isEmpty() && appliedHead != QLatin1String("0"))
-            text = QStringLiteral("当前选中：裁切节点 %1").arg(appliedHead);
+            text = QStringLiteral("当前选中：当前裁切预览");
         else if (!output.isEmpty())
             text = QStringLiteral("当前选中：%1").arg(outputLabelFor(output));
         m_selectionSummary->setText(text);
@@ -10391,11 +10417,16 @@ void PrototypePage::RefreshCropProjection()
         m_cropInputSelector->setCurrentIndex(index);
         if (m_cropInputChip) {
             const bool nodeBase = current.startsWith(QLatin1String("node:"));
+            // chip 文本继续按当前输入回读（既有探针依赖），但界面只显示一个控件：
+            // 有输入时用下拉选择器，无输入时只显示“无输入”徽标。
             m_cropInputChip->setText(!input ? QStringLiteral("无输入")
                 : nodeBase ? labels.value(index)
                 : !inputTitle.isEmpty() ? inputTitle
                 : datasetId.isEmpty() ? QStringLiteral("当前输入") : datasetId);
+            m_cropInputChip->setVisible(!input.has_value());
         }
+        m_cropInputSelector->setVisible(input.has_value());
+        m_cropInputSelector->setEnabled(input.has_value());
     } else if (m_cropInputChip) {
         m_cropInputChip->setText(!input ? QStringLiteral("无输入")
             : !inputTitle.isEmpty() ? inputTitle
@@ -10455,7 +10486,7 @@ void PrototypePage::RefreshCropProjection()
                 .arg(result.value("node").toString()), row);
             const auto resultOutput = result.value("output").toString();
             auto* state = new QLabel(resultOutput == viewedOutput ? QStringLiteral("查看中")
-                : QStringLiteral("已发布"), row);
+                : QStringLiteral("已生成"), row);
             state->setProperty("readonlyState", true);
             line->addWidget(name, 1);
             line->addWidget(state, 0);
@@ -10553,7 +10584,7 @@ void PrototypePage::UpdateGapPager()
         if (widgets.fieldId == "gap-page-label" && widgets.label)
             widgets.label->setText(QString("第 %1 / %2 页").arg(current).arg(pages));
         else if (widgets.fieldId == "gap-result-count" && widgets.label)
-            widgets.label->setText(QString("%1 个目录对象").arg(m_gapPageTotal));
+            widgets.label->setText(QString("%1 个对象").arg(m_gapPageTotal));
         else if (widgets.fieldId == "gap-prev-page" && widgets.button)
             widgets.button->setEnabled(m_gapPageOffset > 0);
         else if (widgets.fieldId == "gap-next-page" && widgets.button)
@@ -10633,7 +10664,7 @@ void PrototypePage::ApplyWallDefaultThreshold()
     }
     if (!image) return;
     std::optional<double> value;
-    // 与 WallTest 的 Start 默认一致：只有所选测厚表面是同源正式测量表面时，
+    // 与 WallTest 的 Start 默认一致：只有所选测厚表面是同源测量表面时，
     // 才采用表面阈值；显式选了其它网格或跨源时回退输入灰度中值。
     QString meshRef = m_values.value(QStringLiteral("wall-mesh")).toString();
     if (auto* meshWidgets = FindFieldWidgets(QStringLiteral("wall-mesh"));
@@ -10641,7 +10672,7 @@ void PrototypePage::ApplyWallDefaultThreshold()
         const auto widgetRef = meshWidgets->text->property("refId").toString();
         if (!widgetRef.isEmpty()) meshRef = widgetRef;
     }
-    // 显式网格（含历史正式表面）按 (mesh, 当前体数据) 查表；"surface"/空走当前有效表面。
+    // 显式网格（含历史表面）按 (mesh, 当前体数据) 查表；"surface"/空走当前有效表面。
     const bool explicitMesh = !meshRef.isEmpty() && meshRef != QStringLiteral("surface");
     std::optional<DataRevisionRef> meshRevision;
     if (explicitMesh) {
@@ -10876,7 +10907,7 @@ void PrototypePage::RefreshDataDefaults()
             totalVoxels / 250000ULL, 1ULL, 1000ULL);
         setDefault("part-minimum", QString::number(defaultMinVoxels));
     }
-    // 壁厚材料阈值：换源/进页后按同源正式测量表面或当前输入灰度中值补默认。
+    // 壁厚材料阈值：换源/进页后按同源测量表面或当前输入灰度中值补默认。
     if (m_spec.id == "wall") ApplyWallDefaultThreshold();
     setDefault("part-fill-seed", QJsonArray{(input->dims[0] - 1) / 2,
         (input->dims[1] - 1) / 2, (input->dims[2] - 1) / 2});
@@ -10922,6 +10953,17 @@ void PrototypePage::RefreshCropRegion()
 void PrototypePage::Refresh()
 {
     if (!m_panel || m_building) return;
+    // 输入源切换后旧报错不再适用：与上次刷新看到的数据版本不同即清空状态行。
+    {
+        const auto session = m_panel->GetSession();
+        const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
+        const auto source = input ? GetRefText(input->dataRevision) : QString();
+        if (source != m_statusInputSource) {
+            m_statusInputSource = source;
+            if (m_status && m_status->isVisible()) SetStatus(QString(), false);
+            m_cropDisplayProblem.clear();
+        }
+    }
     if (m_spec.id == "roi" && m_roiSessionDeparted && m_panel->setRoiPageActive)
         m_panel->setRoiPageActive(false);
     if(m_spec.id=="roi" && m_roiDraftOpen && !m_roiEditActive
@@ -11013,7 +11055,7 @@ void PrototypePage::Refresh()
             const QString scope = hasEvaluationRoi ? QStringLiteral("指定 ROI")
                 : hasDetectionRoi ? QStringLiteral("检测 ROI 范围（默认统计全部已检测孔隙）")
                 : QStringLiteral("全检测范围");
-            summary = QStringLiteral("统计范围：%1 · 评价体素 %2 · 正式孔隙 %3（边界不确定 %4）")
+            summary = QStringLiteral("统计范围：%1 · 评价体素 %2 · 孔隙 %3（边界不确定 %4）")
                 .arg(scope)
                 .arg(QString::number(observed["evaluationVoxels"].toVariant().toULongLong()))
                 .arg(QString::number(observed["voidCount"].toVariant().toULongLong()))
@@ -11318,6 +11360,9 @@ void PrototypePage::LeaveRoiSession()
 }
 void PrototypePage::hideEvent(QHideEvent* event)
 {
+    // 离开页面即清除旧报错：参数/输入条件已不再由本页控制，旧提示不能长期占屏。
+    SetStatus(QString(), false);
+    m_cropDisplayProblem.clear();
     // 离开孔隙页：取消“等峰估后自动开始”的排队，避免用户在别的页面时后台自动发起检测。
     // 峰估本身是只读任务，继续完成可复用其缓存；换源/销毁由 Refresh 与面板析构取消。
     if (m_spec.id == "gap" && m_gapStartPendingEstimate) {
@@ -11377,6 +11422,7 @@ void PrototypePage::WarmCropPreview(int attempt)
     m_panel->Observe();
     const auto problem = m_panel->GetObservedState()["previewDisplayProblem"].toString();
     if (!problem.isEmpty()) {
+        m_cropDisplayProblem = problem;
         if (!m_cropPreviewWarmPending) SetStatus(problem, true);
         FinishCropWarmup();
         return;

@@ -29,8 +29,8 @@ QString GetActionRequirement(const QString& module, const QString& action, const
         if(!reason.isEmpty())return reason;
     }
     if((module=="Surface"||module=="Gap")&&QStringList{"SelectObject","IsolateObject","ClearObjectSelection","ObjectPicking"}.contains(action)
-        &&!(module=="Surface"?s["isFormalCurrent"].toBool():s["isCurrent"].toBool()))return "请先生成当前输入的正式结果。";
-    if(module=="Roi" && action=="Commit" && s["isDragging"].toBool())return "请先结束区域拖动，再保存正式 ROI。";
+        &&!(module=="Surface"?s["isFormalCurrent"].toBool():s["isCurrent"].toBool()))return "请先生成当前输入的结果。";
+    if(module=="Roi" && action=="Commit" && s["isDragging"].toBool())return "请先结束区域拖动，再保存 ROI。";
     if (module == "Gap" && (action == "Overlay" || action == "SetDisplay") && !s["isCurrent"].toBool()) return "先完成当前输入的孔隙分析，才能切换结果显示。";
     if (module == "Gap" && action == "NextDefectPage" && !s["hasNextDefectPage"].toBool())return "当前已经是缺陷列表末页。";
     if (module == "Gap" && action == "ResetDefectFilter" && !s["isListFiltered"].toBool())return "当前列表没有区间筛选。";
@@ -50,7 +50,7 @@ QString GetActionRequirement(const QString& module, const QString& action, const
                 const auto candidate = item.toObject();
                 if (candidate["generation"].toString() == generation) { target = candidate; break; }
             }
-            if (target.isEmpty()) return "所选正式表面已不可用。";
+            if (target.isEmpty()) return "所选表面已不可用。";
             if (target["isStale"].toBool()) return "所选表面与当前输入不匹配。";
         }
         if (copiesIso && !target["hasIso"].toBool()) return "所选表面没有有效阈值估计。";
@@ -64,10 +64,10 @@ QString GetActionRequirement(const QString& module, const QString& action, const
     }
     if (module == "Artifact") {
         if(action=="Recompute" && !s["hasCandidate"].toBool())return "当前没有待丢弃并重新计算的候选。";
-        if (action == "Commit" && !s["isCandidateCurrent"].toBool()) return "候选的冻结来源/绑定已失效，请丢弃后重新计算；切回同名输入不会恢复绑定版本。";
-        if ((action == "Ring" || action == "Diffusion" || action == "Combined") && s["hasCandidate"].toBool()) return "先发布或丢弃已有校正候选。";
-        if ((action == "Commit" || action == "Discard") && !s["hasCandidate"].toBool()) return "当前没有可发布或丢弃的校正候选。";
-        if (action == "SelectOutput" && !s["canSelectOutput"].toBool()) return "当前没有匹配输入的已发布校正结果。";
+        if (action == "Commit" && !s["isCandidateCurrent"].toBool()) return "校正结果的来源已变化，请丢弃后重新计算。";
+        if ((action == "Ring" || action == "Diffusion" || action == "Combined") && s["hasCandidate"].toBool()) return "先保存或丢弃已有校正结果。";
+        if ((action == "Commit" || action == "Discard") && !s["hasCandidate"].toBool()) return "当前没有可保存或丢弃的校正结果。";
+        if (action == "SelectOutput" && !s["canSelectOutput"].toBool()) return "当前没有匹配输入的校正结果。";
         if (action == "RestoreSource" && !s["isOutputCurrent"].toBool()) return "仅在使用本次校正结果时可以恢复其源数据。";
     }
     if (module == "Wall" && action != "Start" && action != "Cancel" && action != "Clear"

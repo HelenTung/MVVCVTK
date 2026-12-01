@@ -799,10 +799,12 @@ void TestWindow::BuildTopBar()
     auto* toolMenu=m_settingsMenu->addMenu("工具");m_toolsMenu=toolMenu;ApplyMenuStyle(toolMenu);
     auto* openLog=toolMenu->addAction("打开本次日志");openLog->setObjectName("openSessionLog");
     connect(openLog,&QAction::triggered,this,[this]{QDesktopServices::openUrl(QUrl::fromLocalFile(GetLogPath()));});
-    auto* performance=toolMenu->addAction("开始性能采样");performance->setCheckable(true);performance->setObjectName("performanceCapture");
-    auto* exportRecords=toolMenu->addAction("导出测试记录（JSON）");exportRecords->setObjectName("exportTestRecords");
-    auto* exportRecordsCsv=toolMenu->addAction("导出测试记录（CSV）");exportRecordsCsv->setObjectName("exportTestRecordsCsv");
-    auto* showDiagnostics=toolMenu->addAction("会话诊断");showDiagnostics->setObjectName("showDiagnostics");
+    // 开发/排障入口收拢进“诊断”子菜单；对象与连接保持不变，自动化仍按 objectName 查找。
+    auto* diagnosticsMenu=toolMenu->addMenu("诊断");diagnosticsMenu->setObjectName("diagnosticsMenu");ApplyMenuStyle(diagnosticsMenu);
+    auto* performance=diagnosticsMenu->addAction("开始性能采样");performance->setCheckable(true);performance->setObjectName("performanceCapture");
+    auto* exportRecords=diagnosticsMenu->addAction("导出测试记录（JSON）");exportRecords->setObjectName("exportTestRecords");
+    auto* exportRecordsCsv=diagnosticsMenu->addAction("导出测试记录（CSV）");exportRecordsCsv->setObjectName("exportTestRecordsCsv");
+    auto* showDiagnostics=diagnosticsMenu->addAction("会话诊断");showDiagnostics->setObjectName("showDiagnostics");
     connect(showDiagnostics,&QAction::triggered,this,&TestWindow::ShowStatisticsWindow);
     auto* inputDetails=toolMenu->addMenu("当前输入详情");inputDetails->setObjectName("inputDetailsMenu");
     m_sourceAction=new QAction("查看来源关系",this);m_sourceAction->setObjectName("showInputSources");m_sourceAction->setEnabled(false);
@@ -829,8 +831,7 @@ void TestWindow::BuildTopBar()
     connect(transferEditorAction,&QAction::triggered,this,&TestWindow::OpenTransferEditor);
     auto* appearanceMenu=m_settingsMenu->addMenu("外观");m_appearanceMenu=appearanceMenu;ApplyMenuStyle(appearanceMenu);
     auto* dark=appearanceMenu->addAction("工业深色");dark->setObjectName("themeDark");dark->setCheckable(true);dark->setChecked(true);
-    auto* light=appearanceMenu->addAction("浅色预设");light->setObjectName("themeLight");light->setEnabled(false);
-    light->setToolTip("后续阶段接入。");
+    // 未实现的浅色预设不再占位到用户菜单；保留 objectName 由内部测试钩子按需创建。
     // 隐藏的状态/停止控件保留给自动化与测试钩子；不出现在用户界面。
     m_showStatistics=new QToolButton(this);m_showStatistics->setObjectName("showBusinessStatistics");m_showStatistics->setText("分析结果");
     m_showStatistics->setCheckable(true);m_showStatistics->hide();
@@ -1425,7 +1426,7 @@ QString GetDeleteBlockerText(const QString& owner)
 {
     if(owner=="analysis.surface-determination.active")return QStringLiteral("表面结果仍在使用（请先停止当前计算）");
     if(owner=="DerivedRevision")return QStringLiteral("下游结果仍在引用");
-    if(owner.startsWith("manual.retained."))return QStringLiteral("结果仍被长期保留");
+    if(owner.startsWith("manual.retained."))return QStringLiteral("结果仍被其他业务保留");
     if(owner.startsWith("LegacyOwner:"))return QStringLiteral("仍有任务持有结果内存");
     return owner;
 }
@@ -1610,12 +1611,12 @@ void TestWindow::BuildSceneDock()
         auto objectId=values.take("$objectId").toString();
         // 缺省字段才代表活动源；显式空 source 与未知 source 一样拒绝，不回落当前源。
         if(hasExplicitSource && requestedSource.isEmpty()){
-            ShowMessage(QStringLiteral("数据源为空，动作未发送。"));
+            ShowMessage(QStringLiteral("请先选择数据。"));
             return;
         }
         SessionRuntime* targetRuntime=RuntimeForSource(requestedSource);
         if(!targetRuntime){
-            ShowMessage(QStringLiteral("未知数据源 %1，动作未发送。").arg(requestedSource));
+            ShowMessage(QStringLiteral("找不到数据源 %1，操作未执行。").arg(requestedSource));
             return;
         }
         const bool targetIsActive=targetRuntime==m_activeRuntime;
@@ -1683,7 +1684,7 @@ void TestWindow::BuildSceneDock()
                     return;
                 }
                 if (original.isEmpty()) {
-                    ShowMessage(QStringLiteral("原始体数据修订不可用，无法关闭数据集。"));
+                    ShowMessage(QStringLiteral("原始数据版本不可用，无法关闭数据集。"));
                     return;
                 }
                 values["graphRevision"]=original;
@@ -1703,7 +1704,7 @@ void TestWindow::BuildSceneDock()
         // ActivateResult，必须在模块动作早退检查之前分流。
         if(action=="ActivateResult"){
             auto* part=GetModuleForRuntime(targetRuntime,"Part");
-            if(!part){ShowMessage(QStringLiteral("当前构建未启用零件模块。"));return;}
+            if(!part){ShowMessage(QStringLiteral("此功能当前不可用。"));return;}
             auto params=part->GetActionParameters("ActivateResult");
             params["resultSet"]=values.value("resultSet");
             part->SendAction("ActivateResult",params,[this,module,objectId](const QString& status,const QJsonObject& result){
@@ -1722,7 +1723,7 @@ void TestWindow::BuildSceneDock()
                 page && page->SetFieldText("crop-region", values.value("roi").toString()))
                 navigateIfActive("Crop");
             else
-                ShowMessage(QStringLiteral("请选择与当前裁切输入同源的正式 ROI。"));
+                ShowMessage(QStringLiteral("请选择与当前裁切输入同源的 ROI。"));
             return;
         }
         if(module=="Surface" && action=="SetSurfaceRegion"){
@@ -1731,7 +1732,7 @@ void TestWindow::BuildSceneDock()
             navigateIfActive("Surface");
             return;
         }
-        // 正式表面节点“生成 ROI…”：只校验正式代与来源并预填 ROI 页，不读取网格内容。
+        // 表面节点“生成 ROI…”：只校验正式代与来源并预填 ROI 页，不读取网格内容。
         if(action=="CreateRoiFromSurface"){
             if(!targetIsActive){
                 ShowMessage(QStringLiteral("该操作只支持当前数据源；请先切换到该数据集。"));
@@ -1739,7 +1740,7 @@ void TestWindow::BuildSceneDock()
             }
             auto* roiPage=GetPageForRuntime(targetRuntime,"roi");
             if(!roiPage){
-                ShowMessage(QStringLiteral("当前构建未启用区域模块。"));
+                ShowMessage(QStringLiteral("此功能当前不可用。"));
                 return;
             }
             const auto meshRef=values.value("mesh").toString();
@@ -1747,7 +1748,7 @@ void TestWindow::BuildSceneDock()
             auto feature=std::dynamic_pointer_cast<SurfaceDeterminationHostFeature>(
                 GetTestFeature("surface-determination"));
             if(!feature || meshRef.isEmpty()){
-                ShowMessage(QStringLiteral("正式表面结果不可用。"));
+                ShowMessage(QStringLiteral("表面结果不可用。"));
                 return;
             }
             std::shared_ptr<const SurfaceGenerationSnapshot> snapshot;
@@ -1756,7 +1757,7 @@ void TestWindow::BuildSceneDock()
             } catch(const std::exception&) { snapshot.reset(); }
             if(!snapshot) snapshot=feature->GetSurfaceSnapshot();
             if(!snapshot || GetRefText(snapshot->meshRevision)!=meshRef){
-                ShowMessage(QStringLiteral("正式表面结果不可用或已卸载，请刷新对象树后重试。"));
+                ShowMessage(QStringLiteral("表面结果不可用或已卸载，请刷新对象树后重试。"));
                 return;
             }
             std::cout<<"ROI_SURFACE_PAIR mesh="<<meshRef.toStdString()
@@ -1774,14 +1775,14 @@ void TestWindow::BuildSceneDock()
                 const auto currentDataset=input->metadata.identity.datasetId;
                 const auto sourceDataset=source?source->metadata.identity.datasetId:std::string{};
                 if(sourceDataset.empty() || currentDataset.empty() || sourceDataset!=currentDataset){
-                    ShowMessage(QStringLiteral("该表面来自其他数据集或旧修订来源不可读，未写入 ROI。"));
+                    ShowMessage(QStringLiteral("该表面属于其他数据集或来源已变化，未写入 ROI。"));
                     return;
                 }
                 hint=QStringLiteral("来自旧数据表面");
             }
             QString entryReason;
             if(!roiPage->CanSetRoiSurfaceEntry(&entryReason)){
-                ShowMessage(entryReason.isEmpty()?QStringLiteral("当前 ROI 草稿/运算未完成，请先保存或取消后再生成。"):entryReason);
+                ShowMessage(entryReason.isEmpty()?QStringLiteral("当前 ROI 尚未完成，请先保存或取消后再生成。"):entryReason);
                 return;
             }
             if(!roiPage->SetRoiSurfaceMesh(meshRef) || !roiPage->SetRoiSurfaceEntry("surface")){
@@ -1789,8 +1790,8 @@ void TestWindow::BuildSceneDock()
                 return;
             }
             roiPage->SetLabelText(QStringLiteral("roi-surface-hint"), hint);
-            ShowMessage(hint.isEmpty()?QStringLiteral("已预填正式表面，请确认后生成 ROI。")
-                                      :QStringLiteral("已预填正式表面（来自旧修订），请确认后生成 ROI。"));
+            ShowMessage(hint.isEmpty()?QStringLiteral("已预填表面，请确认后生成 ROI。")
+                                      :QStringLiteral("已预填表面（来自旧版本），请确认后生成 ROI。"));
             NavigateTo(QStringLiteral("Roi"));
             return;
         }
@@ -1814,7 +1815,7 @@ void TestWindow::BuildSceneDock()
                 }
                 auto* cropPage=GetPageForRuntime(targetRuntime,"crop");
                 if (!cropPage || !cropPage->SetFieldText(QStringLiteral("crop-region"), refs.at(0))) {
-                    ShowMessage(QStringLiteral("请选择与当前裁切输入同源的正式 ROI。"));
+                    ShowMessage(QStringLiteral("请选择与当前裁切输入同源的 ROI。"));
                     return;
                 }
                 std::cout<<"CROP_INPUT ref="<<refs.at(0).toStdString()
@@ -1885,7 +1886,7 @@ void TestWindow::BuildSceneDock()
             }
             auto* surfacePage=GetModuleForRuntime(targetRuntime,"Surface");
             if(!surfacePage){
-                ShowMessage(QStringLiteral("当前构建未启用表面页。"));
+                ShowMessage(QStringLiteral("此功能当前不可用。"));
                 return;
             }
             DeleteSurfaceGeneration(surfacePage,values,objectId);
@@ -1896,7 +1897,7 @@ void TestWindow::BuildSceneDock()
             DeleteSurfaceResult(page,values,objectId,false);
             return;
         }
-        if(!page||!page->GetActions().contains(action)){ShowMessage("当前构建未启用所选操作。");return;}
+        if(!page||!page->GetActions().contains(action)){ShowMessage("此功能当前不可用。");return;}
         if(module=="Roi" && action=="Edit"){
             navigateIfActive("Roi");
             if(auto* roiPage=GetPageForRuntime(targetRuntime,"roi")){
@@ -1912,7 +1913,7 @@ void TestWindow::BuildSceneDock()
             page->Observe(false);const auto state=page->GetObservedState();const auto ref=objectId.section(':',1);
             const auto generation = values.value("generation").toString();
             if (module == "Surface" && !generation.isEmpty()) {
-                // 正式表面按节点和 generation 成对校验。历史代与 active 共用此入口。
+                // 表面按节点和 generation 成对校验。历史代与 active 共用此入口。
                 const auto results = state.value("surfaceResults").toArray();
                 const bool matches = std::any_of(results.begin(), results.end(), [&](const QJsonValue& value) {
                     const auto result = value.toObject();
@@ -2015,7 +2016,9 @@ void TestWindow::BuildSceneDock()
             return;
         }
         // Explicit deletion retires the result and its retention binding atomically.
-        if(action=="UnloadResult" && objectId.startsWith("published:") && values.value("isResult").toBool()){
+        // 结果节点（标签/孔隙/表面/裁切输出/非当前体数据结果/目录记录）统一走这里；
+        // 源根“关闭当前数据/关闭数据集”的补丁不带 isResult，绝不静默解绑保留。
+        if(action=="UnloadResult" && values.value("isResult").toBool()){
             values.remove("isRetained");
             values.remove("isResult");
             if(QMessageBox::question(this,QStringLiteral("删除结果"),
@@ -2079,7 +2082,7 @@ void TestWindow::BuildSceneDock()
         // ROI 删除与零件删除使用同一确认样式；树端批量删除也走这里。
         if(action=="Remove" && module=="Roi" && objectId.startsWith("roi:")){
             if(QMessageBox::question(this,QStringLiteral("删除区域"),
-                QStringLiteral("删除该 ROI？被下游结果引用时后端会保留并给出占用者。"),
+                QStringLiteral("删除该 ROI？仍被其他结果使用时会被保留，并提示占用它的结果。"),
                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         }
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="ShowMoreParts"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
@@ -2118,6 +2121,10 @@ void TestWindow::BuildSceneDock()
                 if (module == "Data" && action == "UseData" && !m_isClosing
                     && (status == "Succeeded" || status == "SucceededWithDisplayFailure")) {
                     if (auto* crop = GetModuleForRuntime(targetRuntime, "Crop")) crop->Observe(false);
+                    // 工作输入已切换：与各模块“采用结果”同一收口，观察后按新修订回填页面控件，
+                    // 旧输入绑定的 ROI/区域引用不得留在页面上。
+                    QueueObserve();
+                    if (auto* active = ActivePage()) active->Refresh();
                 }
                 // ROI 真实删除事件：绑定输入里失效的 ref 立即失效（含 primary），
                 // 过滤后回写页面；不是普通换选/刷新造成的暗改。
@@ -2169,7 +2176,7 @@ void TestWindow::BuildSceneDock()
             }
         }else if(module=="Wall"&&action=="Clear"){
             // 壁厚结果节点的“清除结果”必须真正提交 Wall.Clear；通用兜底只把参数写进草稿，
-            // 后端结果、场景渲染、对象树与报告下拉都不会变化。与正式表面清除共用确认样式。
+            // 后端结果、场景渲染、对象树与报告下拉都不会变化。与表面清除共用确认样式。
             if(QMessageBox::question(this,QStringLiteral("清除壁厚结果"),
                 QStringLiteral("清除后将移除当前壁厚结果与其显示，是否继续？"),
                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
@@ -2222,8 +2229,8 @@ void TestWindow::BuildSceneDock()
             // 对象树通用兜底只填参数不执行；这些表面节点动作必须显式发送。
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             if(action=="Clear"||action=="ClearPreview"){
-                const auto title=action=="Clear"?QStringLiteral("清除正式表面"):QStringLiteral("清除表面预览");
-                const auto text=action=="Clear"?QStringLiteral("清除后将移除当前正式表面结果，是否继续？"):QStringLiteral("清除后将移除当前等值面预览，是否继续？");
+                const auto title=action=="Clear"?QStringLiteral("清除表面"):QStringLiteral("清除表面预览");
+                const auto text=action=="Clear"?QStringLiteral("清除后将移除当前表面结果，是否继续？"):QStringLiteral("清除后将移除当前等值面预览，是否继续？");
                 if(QMessageBox::question(this,title,text,QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
             }
             page->SendAction(action,params,[module,action,objectId](const QString& status,const QJsonObject& result){
@@ -2414,14 +2421,14 @@ bool TestWindow::DeleteSurfaceGeneration(ModulePanel* page, const QJsonObject& v
     const QString& objectId, bool isConfirmed)
 {
     const auto fail = [this](const QString& message) { ShowMessage(message); return false; };
-    if (!page || !m_activeRuntime) return fail(QStringLiteral("当前构建未启用表面页。"));
+    if (!page || !m_activeRuntime) return fail(QStringLiteral("此功能当前不可用。"));
     const auto owner = QPointer<ModulePanel>(page);
     auto* const runtime = m_activeRuntime;
     const auto meshText = values["graphRevision"].toString();
     const auto generationText = values["generation"].toString();
     DataRevisionRef mesh, generation;
     try { mesh = GetRef(meshText); generation = GetRef(generationText); }
-    catch (...) { return fail(QStringLiteral("表面结果修订无效，请刷新目录后重试。")); }
+    catch (...) { return fail(QStringLiteral("表面结果版本无效，请刷新目录后重试。")); }
     if (!GetDataRevisionRefValid(mesh) || !GetDataRevisionRefValid(generation))
         return fail(QStringLiteral("无法唯一确定表面代，请刷新目录后重试。"));
     if (!isConfirmed && QMessageBox::question(this, QStringLiteral("删除表面结果"),
@@ -2702,13 +2709,13 @@ QString TestWindow::ReportReferenceText(const QString& key, const QString& text)
                 if (text == state.value("mesh").toString()
                     || text == state.value("activeGeneration").toString()) {
                     const auto ordinal = state.value("surfaceOrdinals").toObject().value(text).toInt();
-                    return ordinal > 0 ? QStringLiteral("正式表面%1").arg(ordinal)
-                                       : QStringLiteral("正式表面");
+                    return ordinal > 0 ? QStringLiteral("表面%1").arg(ordinal)
+                                       : QStringLiteral("表面");
                 }
             }
         } catch (...) {}
-        if (key == QLatin1String("parentGeneration")) return QStringLiteral("正式表面结果");
-        return QStringLiteral("已发布结果");
+        if (key == QLatin1String("parentGeneration")) return QStringLiteral("表面结果");
+        return QStringLiteral("已生成结果");
     }
     return text;
 }
@@ -3031,7 +3038,7 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
     if(included("report-include-view")){
         html+="<h2>数据来源</h2><table><tr><th>项目</th><th>值</th></tr>";
         const auto source=record["source"].toObject();
-        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据修订"}})
+        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据版本"}})
             if(source[field.first].isString())html+="<tr><td>"+field.second+"</td><td>"+source[field.first].toString().toHtmlEscaped()+"</td></tr>";
         html+="<tr><td>模块</td><td>"+GetModuleText(record["module"].toString()).toHtmlEscaped()+"</td></tr></table>";
     }
@@ -3061,7 +3068,7 @@ QString TestWindow::BuildReportCsv(const QJsonObject& record) const
     if(included("report-include-view")){
         csv+=Csv::Line({"项目","值"});
         const auto source=record["source"].toObject();
-        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据修订"}})
+        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据版本"}})
             if(source[field.first].isString())csv+=Csv::Line({field.second,source[field.first].toString()});
         csv+=Csv::Line({"模块",GetModuleText(record["module"].toString())});
     }
@@ -3380,7 +3387,7 @@ void TestWindow::RefreshTopBarAvailability()
             auto* module = GetModule(id);
             const bool available = module && !module->GetActions().isEmpty();
             const auto reason = module ? module->GetUiActionDisabledReason(pageActions.value(id), false)
-                                       : QStringLiteral("当前构建未启用此功能。");
+                                       : QStringLiteral("此功能当前不可用。");
             // Keep available pages inspectable while the operation itself is gated.
             action->setEnabled(available);
             action->setToolTip(reason);
@@ -4032,7 +4039,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
     };
     fit3d();
     QString determineStatus;
-    // 正式表面用产品默认的“自动估计”参数生成；手动阈值已由 rapid 用例覆盖。
+    // 表面用产品默认的“自动估计”参数生成；手动阈值已由 rapid 用例覆盖。
     if (auto* autoButton = page->findChild<QAbstractButton*>(QStringLiteral("surface-source-auto"))) {
         autoButton->click();
         for (int index = 0; index < 10; ++index) {
@@ -4190,7 +4197,7 @@ void TestWindow::VerifySurfaceMode(const QString& directory)
                   .toJson(QJsonDocument::Compact).toStdString()
               << " ok=" << (determineOk ? 1 : 0) << '\n';
     capture(QStringLiteral("06-formal-surface.png"));
-    // 高亮态取证（仅测试）：正式表面生成后按产品动作高亮第 0 个对象，单独截一张
+    // 高亮态取证（仅测试）：表面生成后按产品动作高亮第 0 个对象，单独截一张
     // 与 1px 正式截线区分；不改变任何产品默认值。
     {
         auto highlightParams = surface->GetActionParameters(QStringLiteral("HighlightObject"));
@@ -4775,24 +4782,25 @@ void TestWindow::UpdateInputIdentity()
     QString kind="原始体数据", domain="源图像有效域";
     const auto graph=GetRuntime().workflow.getPublishedGraph ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
     m_originalRevision=FindOriginalVolume(graph,ref);m_originalInputAction->setEnabled(!m_isClosing && !m_originalRevision.isEmpty() && m_originalRevision!=ref);
-    m_originalInputAction->setToolTip("只切换工作输入，保留正式结果与分支历史。");
+    m_originalInputAction->setToolTip("只切换工作输入，保留结果与分支历史。");
     for(const auto value:graph["nodes"].toArray()) {
         const auto node=value.toObject(); if(node["ref"]!=ref) continue;
         const auto producer=node["producer"].toString();
-        if(producer.contains("crop",Qt::CaseInsensitive)){kind="裁剪结果";domain="裁剪保留区 ∩ 源有效域；网格可保持原尺寸";}
+        if(producer.contains("crop",Qt::CaseInsensitive)){kind="裁切结果";domain="裁切保留范围（网格尺寸不变）";}
         else if(producer.contains("artifact",Qt::CaseInsensitive)){kind="校正结果";domain="校正体的有效域";}
     }
-    const auto title=QString("当前输入 · %1 · %2 · r%3 · %4")
-        .arg(kind,QString::fromStdString(input->metadata.identity.datasetId),QString::number(input->dataRevision.generation),ref.section(':',0,0).right(16));
-    m_inputIdentity->SetIdentity(QString("%1 · %2 · r%3").arg(kind,QString::fromStdString(input->metadata.identity.datasetId),QString::number(input->dataRevision.generation)),
+    // 用户可见身份只用可读名称；内部修订号与哈希不进入详情对话框。
+    const auto title=QString("当前输入 · %1 · %2")
+        .arg(kind,QString::fromStdString(input->metadata.identity.datasetId));
+    m_inputIdentity->SetIdentity(QString("%1 · %2").arg(kind,QString::fromStdString(input->metadata.identity.datasetId)),
         QString::fromStdString(input->metadata.source.uri));
     const auto bytes=input->metadata.source.byteSize;
     const auto geometry=QString("网格 %1 × %2 × %3 · 间距 %4 × %5 × %6 mm · RAS · %8 · 灰度单位 %9 · 有效域：%7")
         .arg(input->dims[0]).arg(input->dims[1]).arg(input->dims[2]).arg(input->spacing[0]).arg(input->spacing[1]).arg(input->spacing[2]).arg(domain)
         .arg(input->valueType==ImageValueType::Float32?QString("Float32"):QString("%1 字节标量").arg(input->componentBytes)).arg(QString::fromStdString(input->metadata.scalar.unit));
-    m_inputGeometry->setText(geometry+QString(" · 数据 %1 字节 · 输入绑定版本 %2").arg(bytes).arg(input->bindingRevision));
+    m_inputGeometry->setText(geometry+QString(" · 数据 %1 字节").arg(bytes));
     const auto identity=ref+":"+QString::number(input->bindingRevision);
-    if(identity!=m_inputSummary){AppendLog("输入切换 · "+title+" · "+m_inputGeometry->text()+" · 完整修订 "+ref);m_inputSummary=identity;}
+    if(identity!=m_inputSummary){AppendLog("输入切换 · "+title+" · "+m_inputGeometry->text());m_inputSummary=identity;}
 }
 void TestWindow::SyncRoiDraftForm()
 {
@@ -4938,9 +4946,8 @@ void TestWindow::RefreshObjects()
         const auto sourceOpacity=input && presentation && presentation->dataRevision==input->dataRevision
             ?std::optional<double>(presentation->material.opacity):std::optional<double>{};
         // 源根体数据行：动作/补丁仍由该运行时的 Data/View 模块真实执行。
-        QJsonArray volumeActions{"UseData","GraphInfo","UnloadResult"};
-        QJsonObject volumePatches{{"GraphInfo",QJsonObject{{"graphRevision",revision}}},
-            {"UseData",QJsonObject{{"graphRevision",revision}}},
+        QJsonArray volumeActions{"UseData","UnloadResult"};
+        QJsonObject volumePatches{{"UseData",QJsonObject{{"graphRevision",revision}}},
             {"UnloadResult",QJsonObject{{"graphRevision",revision}}}};
         if(sourceOpacity){
             volumeActions.append("SetVolumeVisible");
@@ -5906,7 +5913,7 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
     if(snapshot->load.status!=DataInternal::LoadStatus::Active)
         return fail(QStringLiteral("加载/激活未到 Active（status=%1）").arg(static_cast<int>(snapshot->load.status)));
     if(!GetDataRevisionRefValid(snapshot->load.activeRevision))
-        return fail(QStringLiteral("没有有效激活修订"));
+        return fail(QStringLiteral("没有可用的结果版本"));
     const auto input=session->GetImageDescriptor();
     if(!input)return fail(QStringLiteral("没有当前 descriptor"));
     const auto acceptedRevision=m_dataEvidence.acceptedRevision;
@@ -6453,7 +6460,7 @@ bool TestWindow::ApplyState(const QString& state)
         tree->setCurrentItem(first,0,QItemSelectionModel::NoUpdate);
         for(auto* ancestor=first;ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
         F1F8Pump(400);
-        const bool menuBound=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
+        const bool menuBound=F1F8TriggerMenu(this,tree,first,QStringLiteral("设为 ROI 输入"),QString());
         const auto boundRefs=page->GetRoiInputRefs();
         const auto differenceButton=[page]()->QAbstractButton*{
             return page?page->findChild<QAbstractButton*>(QStringLiteral("roi-set-operation-difference")):nullptr;
@@ -6591,7 +6598,7 @@ bool TestWindow::ApplyState(const QString& state)
         const auto ref1=first->data(0,Qt::UserRole).toJsonObject()["ref"].toString();
         tree->clearSelection();first->setSelected(true);tree->setCurrentItem(first,0,QItemSelectionModel::NoUpdate);
         F1F8Pump(400);
-        const bool singleMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
+        const bool singleMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设为 ROI 输入"),QString());
         const auto singleRef=region->property("refId").toString();
         const auto singleText=region->text();
         const auto* badge = cropPage->findChild<QLabel*>("crop-region-state");
@@ -6603,7 +6610,7 @@ bool TestWindow::ApplyState(const QString& state)
         tree->clearSelection();first->setSelected(true);second->setSelected(true);
         tree->setCurrentItem(first,0,QItemSelectionModel::NoUpdate);
         F1F8Pump(400);
-        const bool multiMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设置为 ROI 输入"),QString());
+        const bool multiMenu=F1F8TriggerMenu(this,tree,first,QStringLiteral("设为 ROI 输入"),QString());
         const auto afterMultiRef=region->property("refId").toString();
         const auto multiFeedback=GetFeedback();
         const bool rejectObserved=multiFeedback.contains(QStringLiteral("只接受单个 ROI"));
@@ -6686,7 +6693,7 @@ bool TestWindow::ApplyState(const QString& state)
         tree->setCurrentItem(items[0],0,QItemSelectionModel::NoUpdate);
         for(auto* ancestor=items[0];ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
         F1F8Pump(400);
-        const bool menuBound=F1F8TriggerMenu(this,tree,items[0],QStringLiteral("设置为 ROI 输入"),QString());
+        const bool menuBound=F1F8TriggerMenu(this,tree,items[0],QStringLiteral("设为 ROI 输入"),QString());
         const auto boundRefs=page->GetRoiInputRefs();
         std::cout<<"UNION_INPUT BIND menuClicked="<<(menuBound?1:0)
                  <<" count="<<boundRefs.size()
@@ -6928,7 +6935,7 @@ bool TestWindow::ApplyState(const QString& state)
         }
         tree->clearSelection();item->setSelected(true);tree->setCurrentItem(item,0,QItemSelectionModel::NoUpdate);
         F1F8Pump(400);
-        const bool bound=F1F8TriggerMenu(this,tree,item,QStringLiteral("设置为 ROI 输入"),QString());
+        const bool bound=F1F8TriggerMenu(this,tree,item,QStringLiteral("设为 ROI 输入"),QString());
         const int boundCount=page->GetRoiInputRefs().size();
         std::cout<<"UNLOAD_INPUT before count="<<boundCount
                  <<" source="<<source.toStdString()<<" menuClicked="<<(bound?1:0)<<'\n';
@@ -11211,7 +11218,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
             auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
             if (!menu) return;
             for (auto* action : menu->actions()) {
-                if (!action->text().contains("设为工作输入")) continue;
+                if (!action->text().contains("设为当前输入")) continue;
                 const auto target = menu->mapToGlobal(menu->actionGeometry(action).center());
                 QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(target), target,
                     Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -12020,7 +12027,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         logTree("C13");
         shot("C13-final");
     } else if (chainId == "M1") {
-        // 零件分割 → 表面测定 → 测厚：壁厚页显式选择本轮同源标签与正式表面，
+        // 零件分割 → 表面测定 → 测厚：壁厚页显式选择本轮同源标签与表面，
         // 再点“开始测厚”；评价后回归孔隙并导出报告。
         partOnce(0);
         surfaceOnce(0);
@@ -12756,7 +12763,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
                         auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
                         if (!menu) return;
                         for (auto* action : menu->actions()) {
-                            if (!action->text().contains(QStringLiteral("卸载"))) continue;
+                            if (!action->text().contains(QStringLiteral("删除"))) continue;
                             const QPoint local = menu->actionGeometry(action).center();
                             const QPoint global = menu->mapToGlobal(local);
                             QMouseEvent press(QEvent::MouseButtonPress, local, global,
@@ -13492,7 +13499,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
             .arg(page->GetObservedState().value("selectedGeneration").toString())
             .arg(page->GetObservedState().value("selectedIsActive").toBool()?1:0),activeSelected);
     const auto restoredState=page->GetObservedState();
-    expect("active-label",QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
+    expect("active-label",QStringLiteral("当前表面"),labelText(),labelText()==QStringLiteral("当前表面"));
     const auto restoredVisibility = widgetState(QStringLiteral("surface-visible")).value(0);
     expect("surface-visible-restored", QStringLiteral("enabled"), restoredVisibility,
         restoredVisibility == QStringLiteral("enabled"));
@@ -13631,7 +13638,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
         expect(QStringLiteral("round%1-source").arg(round),savedSource,source,source==savedSource);
         const auto components=pageWidget->GetModesCheckedValue(QStringLiteral("surface-components"));
         expect(QStringLiteral("round%1-components").arg(round),savedComponents,components,components==savedComponents);
-        expect(QStringLiteral("round%1-label").arg(round),QStringLiteral("当前正式表面"),labelText(),labelText()==QStringLiteral("当前正式表面"));
+        expect(QStringLiteral("round%1-label").arg(round),QStringLiteral("当前表面"),labelText(),labelText()==QStringLiteral("当前表面"));
         expect(QStringLiteral("round%1-active-mesh").arg(round),activeMesh,page->GetObservedState().value("mesh").toString(),
             page->GetObservedState().value("mesh").toString()==activeMesh);
     }
@@ -13765,7 +13772,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     note("STATE no-input covered=0 GAP residual=no-input reason=探针在已载入数据后运行，未构造无输入会话");
     note("STATE no-formal covered=0 GAP residual=no-formal reason=需无正式结果的独立会话或删除后状态");
     note("STATE busy covered=0 GAP residual=busy reason=构造 busy 需阻塞工作流，超出最小探针");
-    note("STATE stale covered=0 GAP residual=stale reason=需在历史选择期间推进输入修订，会重建会话/结果");
+    note("STATE stale covered=0 GAP residual=stale reason=需在历史选择期间推进输入版本，会重建会话/结果");
     note("STATE history covered=1");
     note("STATE current covered=1");
     gap(QStringLiteral("Seeded"),QStringLiteral("未构造也未选择 Seeded 历史结果，不冒充覆盖"));
@@ -13853,7 +13860,7 @@ bool TestWindow::RunSurfaceParentProbe(const QString& outputDir, const QString& 
     const auto nodeOf=[](QTreeWidgetItem* item){
         return item?item->data(0,Qt::UserRole).toJsonObject():QJsonObject{};
     };
-    // 统计全树 parentKey==surface 的分类及其直属正式表面叶；多源时按来源分组。
+    // 统计全树 parentKey==surface 的分类及其直属表面叶；多源时按来源分组。
     const auto surfaceStats=[&](int* categories,int* leaves,QHash<QString,int>* perSource){
         int categoryCount=0,leafCount=0;
         QHash<QString,int> bySource;
@@ -14013,7 +14020,7 @@ bool TestWindow::RunSurfaceParentProbe(const QString& outputDir, const QString& 
     auto* crop=GetModule(QStringLiteral("Crop"));
     check(QStringLiteral("s2-crop-module"),crop!=nullptr,QString());
     ShowPage(QStringLiteral("crop"));pump(1000);
-    // 正式表面显示后主三维可能停在隐藏的等值面；裁切预览要求可见灰度体，显式切体渲染。
+    // 表面显示后主三维可能停在隐藏的等值面；裁切预览要求可见灰度体，显式切体渲染。
     if(auto* view=GetModule(QStringLiteral("View"))){
         view->SendAction(QStringLiteral("Set"),QJsonObject{{"viewId","primary-3d"},{"mode","Volume"}});
         waitUntil([&]{
@@ -14309,7 +14316,7 @@ bool TestWindow::RunBusinessStallChain(const QString& outputDir, const QString& 
     const auto selectHistoryA=[&]()->bool{
         auto* tree=findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
         if(!tree) return false;
-        // 产品树把正式表面节点发布为 published:<mesh>；generation 仅为测定代身份，
+        // 产品树把表面节点发布为 published:<mesh>；generation 仅为测定代身份，
         // 两者不一定相同。沿用既有历史 helper 的多 id 口径，避免只按 generation 漏配。
         const auto historyIds=QStringList{QStringLiteral("published:")+meshA,
             QStringLiteral("published:")+generationA,QStringLiteral("surface:")+meshA};
@@ -15149,7 +15156,7 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
         auto* defect = page->findChild<QLineEdit*>("gap-defect");
         return vis && !vis->isChecked() && !vis->isEnabled()
             && pager && pager->text() == QStringLiteral("第 0 / 0 页")
-            && count && count->text() == QStringLiteral("0 个目录对象")
+            && count && count->text() == QStringLiteral("0 个对象")
             && summary && summary->text() == QStringLiteral("尚无统计范围")
             && defect && defect->text().trimmed().isEmpty();
     }, 30000);
@@ -20519,7 +20526,7 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                 });
             waitUntil([&] { return !terminal->isEmpty(); }, 600000);
             check(*terminal == "Succeeded", "surface-consumes-crop-token");
-            // 显示就绪后再实拍：正式表面批次全部上屏且无显示失败，避免截到
+            // 显示就绪后再实拍：表面批次全部上屏且无显示失败，避免截到
             // 未刷新的体渲染白瓶（与 S3 修复同口径）。
             bool displayComplete = false, displayFailure = false;
             const bool displaySettled = waitUntil([&] {
@@ -20906,7 +20913,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             const auto bindInputs = [&](const QString& target) {
                 return waitUntil([&] { RefreshObjects(); return treeItem(sphereRef) && treeItem(target); }, 8000)
                     && pick(sphereRef) && pick(target, Qt::ControlModifier)
-                    && F1F8TriggerMenu(this, objects, treeItem(target), QStringLiteral("设置为 ROI 输入"), {});
+                    && F1F8TriggerMenu(this, objects, treeItem(target), QStringLiteral("设为 ROI 输入"), {});
             };
             if (!bindInputs(boxRef)) return false;
             const auto inputs = roiPage->GetRoiInputRefs();
@@ -21419,7 +21426,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
     const auto* parent = findCropResult(confirmedOutput);
     check(child && parent && child->parent() == parent && parent->isExpanded()
         && parent->text(0).startsWith(QStringLiteral("圆柱模式 "))
-        && parent->text(0).contains(QStringLiteral("裁切输入源")) && child->text(0) == QStringLiteral("球形模式 1"),
+        && parent->text(0).contains(QStringLiteral("当前输入")) && child->text(0) == QStringLiteral("球形模式 1"),
         "workbench-crop-result-hierarchy");
     if (child) {
         const auto position = reveal(objects, child);
@@ -22097,7 +22104,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             break;
         }
         const auto* region = page->findChild<QLineEdit*>("crop-region");
-        if (!region || !useCropMenu(objects, roiItem, QStringLiteral("设置为 ROI 输入"))
+        if (!region || !useCropMenu(objects, roiItem, QStringLiteral("设为 ROI 输入"))
             || region->property("refId").toString() != formalRoi) return false;
         const auto boxMatrix = [&] { return state()["appliedOperation"].toObject()["matrix"].toArray(); };
         const auto boxWidth = [](const QJsonArray& matrix) {
@@ -22174,7 +22181,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             || m_boundRoiInputPrimary!=formalRoi) return false;
         ShowPage("crop");
         RefreshObjects();
-        if (!useCropMenu(objects, findCropResult(output), QStringLiteral("使用裁剪结果"))) return false;
+        if (!useCropMenu(objects, findCropResult(output), QStringLiteral("设为当前输入"))) return false;
         if (!waitUntil([&] {
             const auto input = GetSession()->GetImageDescriptor();
             const auto observed = state();
@@ -22182,6 +22189,12 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
                 && observed["framesReady"].toBool() && observed["previewDisplayProblem"].toString().isEmpty()
                 && region->property("refId").toString().isEmpty();
         }, 15000)) {
+            const auto input = GetSession()->GetImageDescriptor();
+            const auto observed = state();
+            note(QString("F15 switch-timeout input=%1 want=%2 frames=%3 problem=%4 regionRef=%5")
+                .arg(input ? GetRefText(input->dataRevision) : QString(), output)
+                .arg(observed["framesReady"].toBool() ? 1 : 0)
+                .arg(observed["previewDisplayProblem"].toString(), region->property("refId").toString()));
             dumpState();
             return false;
         }
@@ -22250,18 +22263,18 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         const auto* roiParent = findCropResult(output);
         const auto* planeChild = findCropResult(planeOutput);
         const bool hierarchyReady = rowsReady && roiParent && planeChild && planeChild->parent() == roiParent
-            && roiParent->isExpanded() && roiParent->text(0) == QStringLiteral("ROI模式 1 · 裁切输入源")
+            && roiParent->isExpanded() && roiParent->text(0) == QStringLiteral("ROI模式 1 · 当前输入")
             && planeChild->text(0) == QStringLiteral("平面模式 1");
         note(QString("P2-C hierarchy=%1 parent=%2 child=%3")
             .arg(hierarchyReady).arg(roiParent ? roiParent->text(0) : QString(), planeChild ? planeChild->text(0) : QString()));
         if (!hierarchyReady || !session->GetImageDescriptor(GetRef(output)) || !session->GetImageDescriptor(GetRef(planeOutput))) return false;
         const auto actions = planeChild->data(0, Qt::UserRole).toJsonObject()["actions"].toArray();
-        if (!actions.contains("ViewOutput") || !actions.contains("SelectOutput") || !actions.contains("UseData")
-            || !actions.contains("KeepResult") || !actions.contains("UnloadResult")
+        if (!actions.contains("ViewOutput") || !actions.contains("UseData")
+            || !actions.contains("UnloadResult")
             || resultRowCount(output) != 1 || resultRowCount(planeOutput) != 1) return false;
-        if (!useCropMenu(objects, findCropResult(planeOutput), QStringLiteral("查看输出记录与统计"))
+        if (!useCropMenu(objects, findCropResult(planeOutput), QStringLiteral("查看报告"))
             || !waitUntil([&] { return state()["viewedOutput"] == planeOutput; }, 15000)) return false;
-        if (!useCropMenu(objects, findCropResult(planeOutput), QStringLiteral("设为工作输入"))) return false;
+        if (!useCropMenu(objects, findCropResult(planeOutput), QStringLiteral("设为当前输入"))) return false;
         const bool adoptedPlane = waitUntil([&] {
             const auto input = session->GetImageDescriptor();
             const auto observed = state();
@@ -22297,7 +22310,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             }, 15000);
         check(pinned, "f21-chip-pinned-source");
         const auto useInput = [&](const QString& ref, const QString& title) {
-            return useCropMenu(objects, findCropResult(ref), QStringLiteral("设为工作输入"))
+            return useCropMenu(objects, findCropResult(ref), QStringLiteral("设为当前输入"))
                 && waitUntil([&] {
                     // Wait for the normal completion/observe path to update the widget.
                     const auto input = session->GetImageDescriptor();
@@ -22533,7 +22546,7 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
         RefreshObjects();
         auto* result = findCropResult(output);
         if (!result || m_objects->GetUnattributedCount() != 0
-            || !useCropMenu(objects, result, QStringLiteral("使用裁剪结果"))) return false;
+            || !useCropMenu(objects, result, QStringLiteral("设为当前输入"))) return false;
         const bool used = waitUntil([&] {
             const auto input = session->GetImageDescriptor();
             const auto value = state();
@@ -23075,7 +23088,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
 
         const auto& workflow = GetRuntime().workflow;
         ModulePanel unavailable(view->GetContext(), "Wall", this);
-        unavailable.SetNotice(QStringLiteral("当前构建未启用此功能。"));
+        unavailable.SetNotice(QStringLiteral("此功能当前不可用。"));
         if (unavailable.GetUiActionDisabledReason("Start") != unavailable.GetNotice())
             return fail("B6b-09-missing-capability");
         auto* gapStart = gapPage->findChild<QPushButton*>("gap-start");
@@ -24554,6 +24567,14 @@ void TestWindow::RunCropTreeUxProbe(const QString& outputDir)
     if (namesExposed) note(QString("CROPTREE EXPOSED %1").arg(exposed.join('|')));
     dumpTree(QStringLiteral("final"));
     shot(QStringLiteral("10-final-tree"));
+    // 模块 B：页脚状态行实拍。错误文案多行换行时不得上下切字，正常态页脚无长文案。
+    if (auto* statusPage = dynamic_cast<PrototypePage*>(cropPage)) {
+        statusPage->ShowStatusForProbe(QStringLiteral("等值阈值 0 超出灰度范围 (0, 255)，请先在“显示”页调整阈值或切换体渲染。"), true);
+        pump(400);
+        shot(QStringLiteral("11-footer-status"));
+        statusPage->ShowStatusForProbe(QString(), false);
+        pump(200);
+    }
 
     QJsonObject summary{{"checks", checks}, {"failures", failures},
         {"result1", result1}, {"result2", result2},
@@ -24783,7 +24804,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
                 // 回到旧源时允许表面默认显示重新接管（重新隐藏体内容并打开表面图层）。
                 GetRuntime().lastSurfaceDefaultMesh.clear();
             }
-            // 主工作输入切离旧表面源后，撤下旧正式表面的 3D/2D 主动叠层，避免残留在新视口。
+            // 主工作输入切离旧表面源后，撤下旧表面的 3D/2D 主动叠层，避免残留在新视口。
             if (auto* surface = GetModule(QStringLiteral("Surface"))) {
                 // 输入切换后先刷新观察：旧源缓存会让 formalSource 仍是切走前的值，漏隐藏旧叠层。
                 surface->Observe();
@@ -25037,7 +25058,7 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
         page->setProperty("surfaceHistoricalGeneration",QString());
     }
     const QString displayReason = busy ? QStringLiteral("表面计算进行中")
-        : !hasFormal ? QStringLiteral("当前没有正式表面") : QStringLiteral("源输入已变化，旧表面只读");
+        : !hasFormal ? QStringLiteral("当前没有表面") : QStringLiteral("源输入已变化，旧表面只读");
     if (hasFormal) {
         page->ApplyReadOnlyModelValue(QStringLiteral("surface-visible"), state.value("selectedVisible"));
         if (display) {
@@ -25054,12 +25075,12 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
         QStringLiteral("surface-minimum"),QStringLiteral("surface-region"),
         QStringLiteral("surface-roi-mode"),QStringLiteral("surface-bg-roi"),
         QStringLiteral("surface-mat-roi"),QStringLiteral("surface-search-distance")},paramsReady,paramsReason);
-    const QString readReason=busy?QStringLiteral("表面计算进行中"):QStringLiteral("当前没有正式表面");
+    const QString readReason=busy?QStringLiteral("表面计算进行中"):QStringLiteral("当前没有表面");
     SetSurfaceWidgetsEnabled(page,{QStringLiteral("surface-objects"),QStringLiteral("surface-export-path"),
         QStringLiteral("surface-export-matrix"),QStringLiteral("surface-selection-only"),
         QStringLiteral("surface-export")},readReady,readReason);
     if(auto* run=page->findChild<QAbstractButton*>(QStringLiteral("surface-run"))){
-        // L3：清除正式表面后没有 active 代，历史选择只读但可按历史参数重新生成；
+        // L3：清除表面后没有 active 代，历史选择只读但可按历史参数重新生成；
         // 回切 D0 后旧源 D1 的 active 代仍在图里，hasActive 仍为真但 isFormalCurrent 为假，
         // 只有当前输入自身的 active 才触发只读锁，否则“生成表面”被旧代永久禁用。
         const bool runReady=hasInput&&!busy&&(!stale||!hasCurrentActive)
@@ -25073,11 +25094,11 @@ void SyncSurfaceResultControls(PrototypePage* page, PrototypePage* display, cons
     }
     QString status;
     if(!hasInput)status=QStringLiteral("未载入体数据");
-    else if(busy)status=QStringLiteral("正式计算进行中，控件已锁定");
-    else if(!hasFormal)status=QStringLiteral("尚无正式表面");
+    else if(busy)status=QStringLiteral("计算进行中，控件已锁定");
+    else if(!hasFormal)status=QStringLiteral("尚无表面");
     else if(stale)status=QStringLiteral("源输入已变化，所选表面只读");
     else if(!selectedActive)status=QStringLiteral("历史表面（只读）");
-    else status=QStringLiteral("当前正式表面");
+    else status=QStringLiteral("当前表面");
     page->SetLabelText(QStringLiteral("surface-result-state"),status);
     // 显示完成态独立于业务状态：SurfaceBench 也以同一组字段等待显示就绪，
     // 工作台在此显式呈现“分批载入中/完整显示就绪/载入失败”，不改业务状态文字。
@@ -25095,7 +25116,7 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
     if(!surface)return false;
     const auto state=surface->GetObservedState();
     const auto active=state.value("activeGeneration").toString();
-    // L3：清除正式表面后没有 active 代，仍允许切到历史表面显示；只有模块当前表面节点需要 active。
+    // L3：清除表面后没有 active 代，仍允许切到历史表面显示；只有模块当前表面节点需要 active。
     auto* pageWidget=dynamic_cast<PrototypePage*>(GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
     const auto blocked=[&](const QString& reason){
         m_lastSurfaceTreeSelection.clear();
@@ -25371,12 +25392,12 @@ void TestWindow::WireRuntimeWorkflowUi()
         }
         GetRuntime().workflow.onCopyParameters = [this](const QString& module, const QString& action, const QJsonObject& patch) {
             auto* page = GetModule(module);
-            if (!page || !page->GetActions().contains(action)) throw std::invalid_argument("当前构建未启用目标模块");
+            if (!page || !page->GetActions().contains(action)) throw std::invalid_argument("目标功能当前不可用");
             page->SetParameterPatch(action, patch);
         };
         GetRuntime().workflow.onNavigate = [this](const QString& module, const QString& action, const QJsonObject& patch) {
             auto* page = GetModule(module);
-            if (!page || !page->GetActions().contains(action)) { AppendLog("当前构建未启用目标步骤：" + GetModuleText(module)); return; }
+            if (!page || !page->GetActions().contains(action)) { AppendLog("目标功能当前不可用：" + GetModuleText(module)); return; }
             try {
                 page->SetParameterPatch(action, patch); NavigateTo(module);if(auto* active=ActivePage())if(active->GetPanel()==page)active->ReloadFromPanel();
                 if (page->GetName() == "Part" && patch["target"].isObject()) {
@@ -25713,7 +25734,7 @@ SessionRuntime* TestWindow::CreateRuntime(const QString& key, QString* error)
     markStage(QStringLiteral("config"));
     if (!runtime->runtime.BuildSession(std::move(config))) {
         DestroyRuntimePages(*runtime);
-        return fail("宿主会话创建失败");
+        return fail("工作台启动失败");
     }
     markStage(QStringLiteral("buildSession"));
     runtime->pump.SetSession(runtime->runtime.GetSession());
@@ -27257,7 +27278,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             return !surfacePanel->GetObservedState().value("isBusy").toBool();
         }, 60000);
         check(idle, "surface-record-idle-before-run");
-        // TIFF 夹具只有 1/2/10/20 四级灰度，跳过自动峰估，按手动初值生成正式表面。
+        // TIFF 夹具只有 1/2/10/20 四级灰度，跳过自动峰估，按手动初值生成表面。
         if (auto* manual = surfaceRunPage->findChild<QAbstractButton*>(QStringLiteral("surface-source-manual")))
             if (!manual->isChecked()) manual->click();
         QApplication::processEvents(QEventLoop::AllEvents, 30);

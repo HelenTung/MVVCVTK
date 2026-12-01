@@ -761,7 +761,7 @@ void BusinessStatistics::StartHistogram(const QString& key,const QString& title,
     StopRead();ResetPresentation();m_key=key;m_jobTitle=title;m_xUnit=xUnit;m_yUnit=yUnit;m_state=State::Loading;m_read=std::move(read);
     m_fixedRange=fixedRange;
     m_offset=0;m_used=0;m_excluded=0;m_maximumOwnerBlockNs=0;m_isCounting=false;m_hasValue=false;m_counts.assign(180,0);m_comparisonCounts.clear();m_jobDescription.clear();
-    Present({{"cacheKey",key},{"status","Loading"},{"title",title},{"description","正在读取该精确修订的样本；分块统计不会触发业务算法。"}});m_timer.start(120);
+    Present({{"cacheKey",key},{"status","Loading"},{"title",title},{"description","正在读取这份结果的样本；统计不会重新计算。"}});m_timer.start(120);
 }
 void BusinessStatistics::ReadBlock()
 {
@@ -788,7 +788,7 @@ void BusinessStatistics::ReadBlock()
         if(!m_isCounting)m_excluded+=block.excluded;
         m_maximumOwnerBlockNs=std::max(m_maximumOwnerBlockNs,blockClock.nsecsElapsed());
         if(block.next>m_offset && block.next<block.total){m_offset=block.next;m_timer.start(1);return;}
-        if(!m_hasValue){m_state=State::Empty;Present({{"cacheKey",m_key},{"status","Empty"},{"title",m_jobTitle},{"description",m_jobDescription+(block.total==0 ? " · 有效结果：0 个对象，分布为空" : " · 抽样未命中有效样本，不能据此判定范围没有体素")}});StopRead();return;}
+        if(!m_hasValue){m_state=State::Empty;Present({{"cacheKey",m_key},{"status","Empty"},{"title",m_jobTitle},{"description",m_jobDescription+(block.total==0 ? " · 有效结果：0 个对象，分布为空" : " · 当前范围内没有取到有效样本，不能据此判断没有材料")}});StopRead();return;}
         if(!m_isCounting){if(!m_fixedRange && m_minimum==m_maximum){const auto half=std::max(0.5,std::abs(m_minimum)*1e-6);m_minimum-=half;m_maximum+=half;}m_isCounting=true;m_offset=0;m_timer.start(1);return;}
         auto data=HistogramData(m_counts,m_minimum,m_maximum,m_jobTitle,m_jobDescription+QString(" · 有效样本 %1 · 排除 %2").arg(m_used).arg(m_excluded),m_xUnit,m_yUnit);data["cacheKey"]=m_key;
         if(!m_comparisonCounts.empty()){QJsonArray other;for(auto value:m_comparisonCounts)other.append(value);data["comparisonCounts"]=other;}

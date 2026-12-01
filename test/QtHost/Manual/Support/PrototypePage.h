@@ -314,6 +314,8 @@ public:
     // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
     void SetFooterButtonVisible(const QString& id, bool visible);
     void InsertHeaderWidget(QWidget* widget);
+    // 测试钩子：走与真实报错相同的页脚状态布局，供 --background 探针实拍“无上下切字”。
+    void ShowStatusForProbe(const QString& text, bool error) const { SetStatus(text, error); }
 protected:
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
@@ -693,6 +695,10 @@ private:
     // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。
     bool m_cropPreviewWarmPending = false;
     bool m_cropWaitingForDisplay = false;
+    // 最近一次由显示条件产生的页脚报错；条件恢复或离开页面时据此精确撤除。
+    QString m_cropDisplayProblem;
+    // 上次刷新看到的数据版本；换源时清空旧页脚报错。
+    QString m_statusInputSource;
     // 预热建立裁切文档前预览按钮保持禁用，避免用户（或基准）在应用尚未就绪时
     // 触发一次必然要等文档创建的预览。预热放弃时置位，退回原有重试路径。
     bool m_cropWarmDone = false;

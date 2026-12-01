@@ -76,9 +76,9 @@ void ExportSurfaceComparison(const QString& path,const SurfaceGenerationSnapshot
 std::uint64_t ExportSurfaceFixture(const QString& path,const SurfaceGenerationSnapshot& snapshot,
     const std::array<double,16>& transform,bool selectionOnly,const ReportCheckpoint& checkpoint,const SurfaceFileCommit& commit)
 {
-    if(!snapshot.points||!snapshot.triangleIndices)throw std::invalid_argument("正式测量表面不可用");
+    if(!snapshot.points||!snapshot.triangleIndices)throw std::invalid_argument("测量表面不可用");
     const auto& triangles=*snapshot.triangleIndices;
-    if(triangles.size()%3)throw std::runtime_error("正式表面三角形索引不完整");
+    if(triangles.size()%3)throw std::runtime_error("表面三角形索引不完整");
     Check(checkpoint);
     if(!QDir().mkpath(QFileInfo(path).absolutePath()))throw std::runtime_error("无法创建参考网格目录");
     QSaveFile file(path);if(!file.open(QIODevice::WriteOnly|QIODevice::Text))throw std::runtime_error("无法保存参考网格");
@@ -96,7 +96,7 @@ std::uint64_t ExportSurfaceFixture(const QString& path,const SurfaceGenerationSn
     else for(std::size_t face=0;face<triangles.size();face+=3){
         std::array<std::array<double,3>,3> points;
         for(std::size_t corner=0;corner<3;++corner){const auto index=triangles[face+corner];
-            if(index>=snapshot.points->size())throw std::runtime_error("正式表面三角形索引越界");points[corner]=(*snapshot.points)[index].positionModel;}
+            if(index>=snapshot.points->size())throw std::runtime_error("表面三角形索引越界");points[corner]=(*snapshot.points)[index].positionModel;}
         facet(points);
     }
     if(!triangleCount)throw std::runtime_error("参考表面选区为空");
@@ -147,9 +147,9 @@ QByteArray DigestSurfaceComparisonBody(const SurfaceGenerationSnapshot& snapshot
 QByteArray DigestSurfaceFixture(const SurfaceGenerationSnapshot& snapshot,
     const std::array<double,16>& transform,bool selectionOnly,const ReportCheckpoint& checkpoint)
 {
-    if(!snapshot.points||!snapshot.triangleIndices)throw std::invalid_argument("正式测量表面不可用");
+    if(!snapshot.points||!snapshot.triangleIndices)throw std::invalid_argument("测量表面不可用");
     const auto& triangles=*snapshot.triangleIndices;
-    if(triangles.size()%3)throw std::runtime_error("正式表面三角形索引不完整");
+    if(triangles.size()%3)throw std::runtime_error("表面三角形索引不完整");
     Check(checkpoint);
     ShaSink sink;
     QTextStream text(&sink);text.setLocale(QLocale::c());text.setRealNumberPrecision(17);
@@ -165,7 +165,7 @@ QByteArray DigestSurfaceFixture(const SurfaceGenerationSnapshot& snapshot,
     else for(std::size_t face=0;face<triangles.size();face+=3){
         std::array<std::array<double,3>,3> points;
         for(std::size_t corner=0;corner<3;++corner){const auto index=triangles[face+corner];
-            if(index>=snapshot.points->size())throw std::runtime_error("正式表面三角形索引越界");points[corner]=(*snapshot.points)[index].positionModel;}
+            if(index>=snapshot.points->size())throw std::runtime_error("表面三角形索引越界");points[corner]=(*snapshot.points)[index].positionModel;}
         facet(points);
     }
     if(!triangleCount)throw std::runtime_error("参考表面选区为空");

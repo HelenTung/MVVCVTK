@@ -131,7 +131,7 @@ ModulePanel* CreateArtifactTest(TestContext context, std::shared_ptr<ArtifactRed
     for (const bool restore : {false, true}) panel->AttachAction(restore ? "RestoreSource" : "SelectOutput", {},
         [panel, pending, restore](auto id, const auto&) {
             const auto ref = restore ? pending->source : pending->output;
-            if (!GetDataRevisionRefValid(ref)) throw std::invalid_argument("当前没有可选择的修订");
+            if (!GetDataRevisionRefValid(ref)) throw std::invalid_argument("当前没有可选择的版本");
             panel->SetInput(id, ref);
         }, TestPolicy::Input, true);
     panel->onObserve = [panel, feature, pending] {
@@ -174,7 +174,7 @@ ModulePanel* CreateArtifactTest(TestContext context, std::shared_ptr<ArtifactRed
         panel->GetStatisticsWidget()->StartHistogram("candidate:"+QString::number(state.requestId),"校正候选与源数据的灰度对照","原始灰度","抽样频数（蓝：源，橙：候选）",
             [feature,request=state.requestId,source=pending->source,stride,total](std::size_t offset) {
                 const auto count=std::min<std::size_t>(4096,total-offset);const auto pairs=feature->GetCandidateSamples(request,offset*stride,stride,count);
-                if(!pairs)throw std::runtime_error("候选已发布、丢弃或来源不可读，旧候选统计已停止");
+                if(!pairs)throw std::runtime_error("候选已保存、丢弃或来源不可读，旧候选统计已停止");
                 StatisticsSamples result;result.total=total;result.next=offset+count;result.excluded=count-pairs->size();
                 result.description="固定源 "+GetRefText(source)+QString(" · 候选请求 %1 · 规则抽样步长 %2 · 源有效域；质量统计不能单独证明保真").arg(request).arg(stride);
                 for(const auto& pair:*pairs){result.values.push_back(pair[0]);result.groups.push_back(0);result.values.push_back(pair[1]);result.groups.push_back(1);}return result;

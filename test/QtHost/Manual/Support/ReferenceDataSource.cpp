@@ -48,10 +48,10 @@ std::vector<std::uint64_t> ReferenceDataSource::GetRoiVertices(DataRevisionRef r
     const auto graph=m_data->GetDataGraph();
     const auto roi=m_data->GetRoi(graph,ref,source);
     if(roi.error!=RoiError::None || !roi.roi)
-        throw std::invalid_argument("区域不可读或源修订不匹配："+roi.message);
+        throw std::invalid_argument("区域不可读或源数据版本不匹配："+roi.message);
     const auto data=m_data->GetData(graph,meshRef);
     const auto mesh=data?std::dynamic_pointer_cast<const SurfaceMeshPayload>(data->payload):nullptr;
-    if(!mesh)throw std::invalid_argument("区域选点的精确网格修订不可读");
+    if(!mesh)throw std::invalid_argument("区域选点的网格版本不可读");
     const auto& points=mesh->GetPointValues();std::vector<std::uint64_t> selected;
     for(std::size_t i=0;i<points.size()/3;++i)
         if(roi.roi->GetContains({points[3*i],points[3*i+1],points[3*i+2]}))selected.push_back(i);
@@ -310,7 +310,7 @@ QString ReferenceDataSource::GetMeshCoordinateFrame(DataRevisionRef ref) const
 {
     const auto node = m_data ? m_data->GetData(m_data->GetDataGraph(), ref) : nullptr;
     const auto* mesh = node ? dynamic_cast<const SurfaceMeshPayload*>(node->payload.get()) : nullptr;
-    if (!mesh || !mesh->GetValid()) throw std::invalid_argument("需要已发布的表面网格");
+    if (!mesh || !mesh->GetValid()) throw std::invalid_argument("需要可用的表面网格");
     return QString::fromStdString(mesh->GetCoordinateFrame());
 }
 
@@ -490,7 +490,7 @@ ReferenceInput ReferenceDataSource::LoadReference(const QString& path, DataRevis
     const auto sourceData = m_data->GetData(graph, source);
     const auto meshData = m_data->GetData(graph, mesh);
     const auto payload = meshData ? std::dynamic_pointer_cast<const SurfaceMeshPayload>(meshData->payload) : nullptr;
-    if (!sourceData || !payload) throw std::invalid_argument("参考输入需要已发布的源数据与网格");
+    if (!sourceData || !payload) throw std::invalid_argument("参考输入需要可用的源数据与网格");
     const auto coordinateFrame = GetText(document, "coordinateFrame");
     if (coordinateFrame.toStdString() != payload->GetCoordinateFrame()) throw std::invalid_argument("参考声明的源坐标系与网格不一致");
     const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
@@ -520,7 +520,7 @@ DataRevisionRef ReferenceDataSource::CreateMask(DataRevisionRef source, const QJ
     if (!m_data) throw std::runtime_error("可信输入适配器尚未挂载");
     const auto data = m_data->GetData(m_data->GetDataGraph(), source);
     const auto image = data ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(data->payload) : nullptr;
-    if (!image) throw std::invalid_argument("掩码源必须是已发布的图像网格");
+    if (!image) throw std::invalid_argument("掩码源必须是可用的图像网格");
     const auto& geometry = image->GetGeometry();
     const auto count = GetGridVoxelCount(geometry);
     if (!count || *count > 64U * 1024U * 1024U) throw std::invalid_argument("测试掩码只支持最多64 Mi体素；请使用真实ROI");
