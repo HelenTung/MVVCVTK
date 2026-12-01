@@ -63,10 +63,10 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<ArtifactReduction
         QVector<ReportDocument> reports;const auto r=record["result"].toObject();const auto ref=r["qualityReport"].toString();
         if(!HasRevision(ref) || known.contains("artifact:"+ref))return reports;
         const auto first=read(GetRef(ref),0,256,std::nullopt);
-        if(!HasRevision(first["source"].toString()))throw std::runtime_error("去伪影质量报告缺少原生源修订");
+        if(!HasRevision(first["source"].toString()))throw std::runtime_error("去伪影质量报告缺少原始输入");
         auto doc=Document(record,"artifact",ref,first["source"].toString(),"去伪影质量明细");
         doc.conditions["计算参数"]=QJsonDocument::fromJson(first["canonicalParameters"].toString().toUtf8()).object();
-        doc.conditions["源修订"]=doc.source;doc.conditions["校正结果修订"]=r["correctedVolume"];doc.conditions["质量表修订"]=ref;
+        doc.conditions["数据源"]=doc.source;doc.conditions["校正结果"]=r["correctedVolume"];doc.conditions["质量表版本"]=ref;
         doc.relatedResults.append(r["correctedVolume"].toString());
         doc.description="每行使用原生质量表的指标与单位；灰度变化不能单独证明校正保真，不同指标不混合统计。";
         doc.columns={{"metric",{},{},false},{"value",{},{},true},{"unit",{},{},false}};
@@ -86,16 +86,16 @@ QVector<ReportDocument> BuildGapReportDocuments(std::shared_ptr<GapHostFeature> 
     if(!HasRevision(table))return reports;
     auto doc=Document(record,"gap",table,r["source"].toString(),"孔隙明细");if(known.contains(doc.id))return reports;
     const auto native=read(GetRef(table),0,1,std::nullopt);
-    doc.conditions["计算参数"]=native["canonicalParameters"];doc.conditions["输入修订"]=native["inputs"];
+    doc.conditions["计算参数"]=native["canonicalParameters"];doc.conditions["输入版本"]=native["inputs"];
     doc.conditions["汇总"]=QJsonObject{{"对象体积 mm3",r["objectVolumeMM3"]},{"孔隙体积 mm3",r["voidVolumeMM3"]},{"孔隙率",r["porosityRatio"]},
-        {"正式孔数",r["voidCount"]},{"边界不确定对象数",r["boundaryUncertainCount"]},{"边界不确定可见体积 mm3",r["boundaryUncertainVolumeMM3"]}};
-    doc.result=r["resultSet"].toString();doc.description="每行保留一个可见对象。BoundaryUncertain 表示边界不确定，保留可见体积；完整父缺陷体积、正式统计体积和正式等效直径留空，不计入正式孔数、体积或分布。ROI 内相交体积按原结果保留。";
+        {"孔隙数",r["voidCount"]},{"边界不确定对象数",r["boundaryUncertainCount"]},{"边界不确定可见体积 mm3",r["boundaryUncertainVolumeMM3"]}};
+    doc.result=r["resultSet"].toString();doc.description="每行一个可见孔隙。边界不确定的对象只统计可见部分，不计入孔隙数与分布；所属完整孔隙体积、本次统计体积和等效直径留空。ROI 内相交体积按原结果保留。";
     const auto fullReader=feature->GetResultReader(GetRef(r["resultSet"]));
-    if(!fullReader)throw std::runtime_error("孔隙正式对象目录不可读");
+    if(!fullReader)throw std::runtime_error("孔隙对象列表不可读");
     const auto reader=fullReader->CreateObjectReader();
     doc.identityResult=GetRefText(reader->GetMetadata().result);doc.source=GetRefText(reader->GetMetadata().source);
     doc.relatedResults.append(table);
-    doc.columns={{"void_id",{},{},false},{"parent_volume_mm3","完整父缺陷体积","mm3",true},
+    doc.columns={{"void_id",{},{},false},{"parent_volume_mm3","所属完整孔隙体积","mm3",true},
         {"intersection_volume_mm3","ROI 内相交体积","mm3",true},{"gap_statistics_volume_mm3","本次统计体积","mm3",true},
         {"equivalent_diameter_mm","本次统计等效直径","mm",true},{"roi_partial",{},{},false},{"whole_object_geometry",{},{},false},
         {"visible_volume_mm3","可见对象体积","mm3",true},{"boundary_status",{},{},false}};
@@ -130,9 +130,9 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<WallThicknessHost
         doc.conditions["计算参数"]=GetWallMeasurementJson(snapshot->archive.input,snapshot->archive.params);
         doc.conditions["评价参数"]=GetWallEvaluationJson(snapshot->archive.evaluation);
         doc.conditions["算法版本"]=QString::fromStdString(snapshot->archive.algorithmVersion);
-        doc.description="聚合节点场查询值；sample_id 只在本报告内编号，不是跨结果稳定测点。无效厚度留空。";doc.coordinateFrame="源模型坐标";
+        doc.description="每行一个采样点；编号只在本报告内有效，不是跨结果的固定测点。无效厚度留空。";doc.coordinateFrame="源模型坐标";
         doc.columns={{"sample_id",{},{},false},{"x_"+unit,"坐标 X",unit,true},{"y_"+unit,"坐标 Y",unit,true},{"z_"+unit,"坐标 Z",unit,true},
-            {"thickness_"+unit,"聚合节点厚度场值",unit,true},{"area_"+unit+"2","样本面积",unit+"2",true},{"validity",{},{},false},{"reason",{},{},false}};
+            {"thickness_"+unit,"聚合节点厚度场值",unit,true},{"area_"+unit+"2","样本面积",unit+"2",true},{"validity","有效性代码",{},false},{"reason","有效性原因",{},false}};
         doc.identityColumn=0;doc.valueColumn=4;doc.xColumn=1;doc.yColumn=2;doc.zColumn=3;doc.validityColumn=6;doc.table=std::make_shared<ReportTable>();
         const QStringList reasons{"有效","表面质量不足","对面歧义","尖锐特征","支持截断","达到搜索上限","材料路径无效","评价范围外","无有效源"};
         const auto samples=snapshot->samples;
@@ -163,8 +163,8 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<SurfaceDeterminat
         doc.relatedResults.append(generation);
         doc.description="一行一个实际表面对象；面积和体积资格分别保存，缺失量值留空。";const auto unit=QString::fromStdString(snapshot->modelUnit);
         doc.columns={{"object_id",{},{},false},{"area_"+unit+"2","表面对象面积",unit+"2",true},{"surface_object_volume_"+unit+"3","表面对象体积",unit+"3",true},
-            {"area_validity",{},{},false},{"volume_validity",{},{},false},{"closed",{},{},false},{"manifold",{},{},false}};
-        if(!snapshot->objects)throw std::runtime_error("表面正式对象目录不可读");
+            {"area_validity","面积有效",{},false},{"volume_validity","体积有效",{},false},{"closed","闭合",{},false},{"manifold","流形",{},false}};
+        if(!snapshot->objects)throw std::runtime_error("表面对象列表不可读");
         const auto objects=snapshot->objects;doc.identityColumn=0;
         doc.table=std::make_shared<ReportTable>(objects->size(),[objects](ReportRowId row){
             const auto& object=objects->at(static_cast<std::size_t>(row));
@@ -175,20 +175,20 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<SurfaceDeterminat
                 QString::number(static_cast<int>(object.areaValidity)),QString::number(static_cast<int>(object.volumeValidity)),object.isClosed?"true":"false",object.isManifold?"true":"false"};
         });
         const auto parameters=QString::fromStdString(snapshot->canonicalParameters);
-        doc.conditions["计算参数"]=parameters;doc.conditions["正式计算条件"]=parameters;
+        doc.conditions["计算参数"]=parameters;
         QJsonArray inputs;
         for(const auto& input:snapshot->inputs)inputs.append(QJsonObject{{"role",QString::fromStdString(input.role)},{"revision",GetRefText(input.source)}});
-        doc.conditions["输入修订"]=inputs;
+        doc.conditions["输入版本"]=inputs;
         doc.conditions["对象总数"]=QString::number(doc.table->GetCount());
         reports.append(std::move(doc));
         if(snapshot->isoEstimate) {
-            auto params=Document(record,"surface-parameters",generation,GetRefText(snapshot->sourceRevision),"表面 BG / M / ISO");params.result=GetRefText(snapshot->meshRevision);
-            params.relatedResults.append(generation);params.conditions["计算参数"]=parameters;params.conditions["输入修订"]=inputs;
+            auto params=Document(record,"surface-parameters",generation,GetRefText(snapshot->sourceRevision),"表面背景/材料/ISO");params.result=GetRefText(snapshot->meshRevision);
+            params.relatedResults.append(generation);params.conditions["计算参数"]=parameters;params.conditions["输入版本"]=inputs;
             params.columns={{"parameter",{},{},false},{"value","表面灰度参数","1",true}};params.identityColumn=0;params.identityStable=true;params.table=std::make_shared<ReportTable>();
             const auto& estimate=*snapshot->isoEstimate;
             params.table->Append({"ISO",Number(estimate.isoValue)});
             if(estimate.sampleCount){params.table->Append({"BG",Number(estimate.backgroundValue)});params.table->Append({"M",Number(estimate.materialValue)});}
-            params.description="自动估计有样本支持时才报告 BG/M；提供范围不冒充实测均值。";reports.append(std::move(params));
+            params.description="只有取得样本时才报告背景/材料灰度；填写的范围不算实测均值。";reports.append(std::move(params));
         }
         return reports;
     };
@@ -254,7 +254,7 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<MetrologyAlignmen
                 doc.relatedResults.append(GetRefText(snapshot->alignmentResult));doc.conditions["计算参数"]=parameters;
                 if(!deviationSource.isEmpty())doc.source=deviationSource;
                 const auto unit=length(snapshot->unit);
-                doc.columns={{"sample_id",{},{},false},{"value_"+unit,quantity,unit,true},{"distance_"+unit,"最近距离",unit,true},{"validity",{},{},false},{"reason",{},{},false}};
+                doc.columns={{"sample_id",{},{},false},{"value_"+unit,quantity,unit,true},{"distance_"+unit,"最近距离",unit,true},{"validity","有效性代码",{},false},{"reason","有效性原因",{},false}};
                 doc.identityColumn=0;doc.validityColumn=3;doc.table=std::make_shared<ReportTable>();
                 const QStringList reasons{"未选择","有效","源无效","目标无效","超过距离","法向不匹配","缺少法向"};
                 doc.table->SetRows(field.samples.size(),[samples,reasons](ReportRowId index){const auto& sample=samples->samples[index];const bool valid=sample.state==AlignmentDeviationState::Valid;

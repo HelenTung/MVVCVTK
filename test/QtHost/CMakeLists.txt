@@ -162,6 +162,8 @@ if(MVVCVTK_BUILD_ORTHOGONAL_CROP)
     SetTestRuntime(OrthogonalCrop.Lifecycle mvvcvtk_host_method_tests)
     add_test(NAME OrthogonalCrop.Archive COMMAND mvvcvtk_host_method_tests --case crop-archive)
     SetTestRuntime(OrthogonalCrop.Archive mvvcvtk_host_method_tests)
+    add_test(NAME OrthogonalCrop.TreeUx COMMAND mvvcvtk_host_method_tests --case crop-tree-ux)
+    SetTestRuntime(OrthogonalCrop.TreeUx mvvcvtk_host_method_tests)
 endif()
 
 add_executable(

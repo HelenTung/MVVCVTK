@@ -947,7 +947,7 @@ void CheckUiAndRecords(TestWindow& window)
     Check(events.size() == eventCount + 1 && events.last().contains("20%"), "unchanged progress does not flood the business log");
     records.SetComplete(pending, "Ready", {}, {});
     records.SetProgress(pending, 100);
-    Check(events.last().contains("发布校正结果"), "terminal log explains next business action and rejects late progress");
+    Check(events.last().contains("校正结果已生成"), "terminal log explains next business action and rejects late progress");
     const auto loaded = records.StartRecord("Data", "Load", {}, {});
     records.SetRendered("primary-3d", "old:1", 10);
     records.SetRendered("primary-3d", "loaded:1", 20);
@@ -4634,7 +4634,7 @@ void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
         Check(FindNode(tree, "parts-all") == nullptr,
             "no 全部零件 intermediate directory remains");
         auto* more = FindNode(tree, "parts-show-more");
-        Check(more && more->text(0) == QString("显示更多（+100） · 其余 %1 个").arg(remaining),
+        Check(more && more->text(0) == QString("显示更多（+100，共 %1 个）").arg(remaining),
             "ShowMoreParts counts remaining catalog parts");
         int rows = 0;
         for (QTreeWidgetItemIterator it(tree); *it; ++it) ++rows;
@@ -5032,10 +5032,10 @@ void CheckSceneContextSelection()
     Check(first && second && aRoi && bRoi && bCrop,"two-source scene fixture has all rows");
     const auto tooltip=aRoi->toolTip(0);
     Check(tooltip.contains(QStringLiteral("来源：裁切")) &&
-        tooltip.contains(QStringLiteral("派生")) &&
+        tooltip.contains(QStringLiteral("由其他结果生成")) &&
         !tooltip.contains(QStringLiteral("crop:1")) &&
         !tooltip.contains(QStringLiteral("operand:1")) &&
-        tooltip.contains(QStringLiteral("已归档")) && tooltip.contains(QStringLiteral("长期保留")),
+        tooltip.contains(QStringLiteral("已归档")),
         "B6a-10 derived ROI tooltip keeps readable origin without raw revisions");
 
     const auto useMenu=[&](QTreeWidgetItem* row,const std::function<void(QMenu&)>& read){
@@ -5056,11 +5056,11 @@ void CheckSceneContextSelection()
         return false;
     };
     useMenu(bRoi,[&](QMenu& menu){
-        Check(!enabled(menu,QStringLiteral("编辑")) && !enabled(menu,QStringLiteral("设置为 ROI 输入")),
+        Check(!enabled(menu,QStringLiteral("编辑")) && !enabled(menu,QStringLiteral("设为 ROI 输入")),
             "B6a-06 inactive ROI exposed a revision-dependent action");
     });
     useMenu(bCrop,[&](QMenu& menu){
-        Check(!enabled(menu,QStringLiteral("设为工作输入")),
+        Check(!enabled(menu,QStringLiteral("设为当前输入")),
             "B6a-06 an inactive crop result cannot replace that runtime's working revision");
     });
     const auto checkBatch=[&](QTreeWidgetItem* clicked,QTreeWidgetItem* other){
@@ -5074,7 +5074,7 @@ void CheckSceneContextSelection()
             });
             Check(enabled(menu,QStringLiteral("批量显示")) && !enabled(menu,QStringLiteral("查看报告"))
                 && !enabled(menu,QStringLiteral("生成 ROI…")) && !hasEdit
-                && !enabled(menu,QStringLiteral("设置为 ROI 输入")), "B6a-11 multiselect exposed a single-object action");
+                && !enabled(menu,QStringLiteral("设为 ROI 输入")), "B6a-11 multiselect exposed a single-object action");
         });
     };
     checkBatch(first,second);
@@ -5522,7 +5522,147 @@ void CheckAtomicResultRetention(TestWindow& window,QTreeWidget& tree)
     deleteRow();
     Check(Wait([&]{return !workflow.getResultRetained(result) && !data->GetData(data->GetDataGraph(),result);},5000),
         "B6a-08 a successful delete did not retire the result and retention together");
+    // —— 模块 B：非当前体数据结果 / 裁切输出 / 目录记录三类保留产物删除都直接成功。
+    const auto publishAs=[&](const char* producer){
+        const DataRevisionRef ref{data->CreateDataEntityId(),1};
+        DataRevisionDraft draft{ref.entityId,0,DataTypes::labelMap3D,{{"source",session->GetImageDescriptor()->dataRevision}},payload,
+            DataProvenance{producer,"result","1","{}"}};
+        draft.lifetimeScope=data->CreateDataEntityId();
+        draft.lifetimePolicy=DataLifetimePolicy::ExplicitRetirement;
+        DataTransaction tx; tx.outputs.push_back(std::move(draft));
+        Check(data->SetDataCommit(std::move(tx)).status==DataCommitStatus::Succeeded,"module-B fixture published");
+        Check(workflow.setResultRetained(ref,true).status==DataCommitStatus::Succeeded,"module-B fixture kept");
+        return ref;
+    };
+    const auto currentRef=GetRefText(session->GetImageDescriptor()->dataRevision);
+    const auto volumeResult=publishAs("OrthogonalCrop");
+    const auto cropResult=publishAs("OrthogonalCrop");
+    const auto catalogResult=publishAs("OrthogonalCrop");
+    const auto graphNode=[&](const DataRevisionRef& ref,bool volume){
+        return QJsonObject{{"ref",GetRefText(ref)},{"sourceDatasetId","A"},{"producer","OrthogonalCrop"},
+            {"operation","result"},{"type","org.mvvcvtk.label-map-3d"},
+            {"parents",QJsonArray{currentRef}},{"order","9900000000"},
+            {"isVolume",volume},{"isRetained",true}};
+    };
+    const QJsonArray fixtureSources{QJsonObject{{"datasetId","A"},{"isCurrent",true},{"volumeRef",currentRef}}};
+    ObjectBrowser volumeBrowser; volumeBrowser.resize(480,320); volumeBrowser.show();
+    volumeBrowser.SetObjects(QJsonObject{{"nodes",QJsonArray{graphNode(volumeResult,true)}},{"sources",fixtureSources}},
+        {}, {}, currentRef, {});
+    auto* volumeTree=volumeBrowser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(volumeTree,"module-B volume tree exists");
+    QJsonObject volumePatch, rootClosePatch;
+    for(QTreeWidgetItemIterator it(volumeTree);*it;++it){
+        const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+        if(node["id"].toString()=="published:"+GetRefText(volumeResult))
+            volumePatch=node["patches"].toObject()["UnloadResult"].toObject();
+        if(node["kind"].toString()=="root" && node["status"].toString()==QStringLiteral("当前输入"))
+            rootClosePatch=node["patches"].toObject()["UnloadResult"].toObject();
+    }
+    Check(volumePatch.value("isResult").toBool() && volumePatch.value("releaseRetained").toBool(),
+        "B15 a non-current volume result patch retires retention");
+    Check(!rootClosePatch.contains("isResult") && !rootClosePatch.contains("releaseRetained"),
+        "B15 closing the current dataset never auto-releases retention");
+    ObjectBrowser cropBrowser; cropBrowser.resize(480,320); cropBrowser.show();
+    cropBrowser.SetObjects(QJsonObject{{"nodes",QJsonArray{graphNode(cropResult,true)}},{"sources",fixtureSources}},
+        {}, QJsonArray{QJsonObject{{"id","crop-output:"+GetRefText(cropResult)},{"module","Crop"},{"sourceDatasetId","A"},
+            {"title","裁切结果 1"},{"actions",QJsonArray{"ViewOutput"}},
+            {"patches",QJsonObject{{"ViewOutput",QJsonObject{{"revision",GetRefText(cropResult)}}}}}}}, currentRef, {});
+    auto* cropTree=cropBrowser.findChild<QTreeWidget*>("workbenchObjects");
+    Check(cropTree,"module-B crop tree exists");
+    QJsonObject cropPatch;
+    QTreeWidgetItem* cropRow=nullptr;
+    for(QTreeWidgetItemIterator it(cropTree);*it;++it){
+        const auto node=(*it)->data(0,Qt::UserRole).toJsonObject();
+        if(node["kind"].toString()=="crop-result" && node["ref"].toString()==GetRefText(cropResult)){
+            cropPatch=node["patches"].toObject()["UnloadResult"].toObject();
+            cropRow=*it;
+        }
+    }
+    Check(cropPatch.value("isResult").toBool() && cropPatch.value("releaseRetained").toBool(),
+        "B15 a crop result patch retires retention");
+    // 右键菜单不再暴露工程/保留入口；裁切输出只有一个“查看报告”。
+    Check(cropRow,"module-B crop row exists");
+    if(cropRow){
+        for(auto* parent=cropRow->parent();parent;parent=parent->parent())parent->setExpanded(true);
+        cropTree->scrollToItem(cropRow);
+        cropTree->setCurrentItem(cropRow);
+        QCoreApplication::processEvents();
+        int reportEntries=0;
+        bool engineering=false;
+        DrivePopupInteraction([&]{QMetaObject::invokeMethod(cropTree,"customContextMenuRequested",
+                Q_ARG(QPoint,cropTree->visualItemRect(cropRow).center()));},
+            [&]{
+                auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if(!menu)return false;
+                for(const auto* action:menu->actions()){
+                    const auto text=action->text();
+                    if(text==QStringLiteral("查看报告"))++reportEntries;
+                    if(text==QStringLiteral("查看发布记录")||text==QStringLiteral("长期保留")
+                        ||text==QStringLiteral("取消长期保留")||text==QStringLiteral("复制信息")
+                        ||text==QStringLiteral("复制节点信息"))engineering=true;
+                }
+                menu->close();
+                return true;
+            },"module-B crop menu did not open",5000);
+        Check(!engineering,"B15 engineering entries are absent from the user menu");
+        Check(reportEntries==1,"B15 crop output keeps exactly one report entry");
+    }
+    const auto catalog=GetCatalogNodes("Data", QJsonObject{{"isBusy",false}},
+        QJsonObject{{"available",true},{"dataRevision",currentRef},{"datasetId","A"}},
+        QStringList{"UnloadResult"}, QJsonObject{},
+        QJsonObject{{"nodes",QJsonArray{graphNode(catalogResult,false)}}}, QString(), {});
+    QJsonObject publishedPatch;
+    std::function<void(const QJsonArray&)> findPublished=[&](const QJsonArray& values){
+        for(const auto& value:values){
+            const auto node=value.toObject();
+            if(node["id"].toString()=="published:"+GetRefText(catalogResult))
+                publishedPatch=node["patches"].toObject()["UnloadResult"].toObject();
+            findPublished(node["children"].toArray());
+        }
+    };
+    findPublished(catalog);
+    Check(publishedPatch.value("isResult").toBool() && publishedPatch.value("releaseRetained").toBool(),
+        "B15 a published catalog row retires retention");
+    const auto deleteDirect=[&](const DataRevisionRef& ref,const QJsonObject& patch,const char* label){
+        Check(patch.value("graphRevision").toString()==GetRefText(ref),"B15 patch targets the fixture result");
+        auto* panel=window.GetModule("Data");
+        Check(panel!=nullptr,"module-B data panel exists");
+        if(!panel)return;
+        Check(Wait([&]{return !workflow.GetBusyOperation();},5000),"module-B deletion waits for idle");
+        const auto id=panel->SendAction("UnloadResult",patch);
+        GetComplete(window,id,"Succeeded",15000);
+        Check(Wait([&]{return !workflow.getResultRetained(ref) && !data->GetData(data->GetDataGraph(),ref);},5000),label);
+    };
+    deleteDirect(volumeResult,volumePatch,"B15 non-current volume result deletion released retention");
+    deleteDirect(cropResult,cropPatch,"B15 crop result deletion released retention");
+    deleteDirect(catalogResult,publishedPatch,"B15 catalog row deletion released retention");
     Check(session->DetachFeature(*fixture),"retention menu fixture detached");
+}
+
+void CheckPartUnbatchedRow()
+{
+    // P3-1：未分批零件左列只放组名，件数只在右侧状态列出现一次。
+    const QJsonObject binding{{"objectHigh","1"},{"objectLow","2"},{"setHigh","3"},{"setLow","4"}};
+    const QJsonObject state{{"hasCurrentParts",true},{"source","A:1"},{"setHigh","3"},{"setLow","4"},
+        {"parts",QJsonArray{QJsonObject{{"binding",binding},{"name","零件A"},{"labelId","1"},
+            {"volumeMM3",1.5},{"voxelCount","10"},{"visible",true},{"selected",false}}}},
+        {"batches",QJsonArray{}},{"previewChanges",QJsonObject{}},{"partListLimit",100}};
+    const QJsonArray nodes=GetCatalogNodes("Part",state,
+        QJsonObject{{"available",true},{"dataRevision","A:1"},{"datasetId","A"}},
+        QStringList{},QJsonObject{},QJsonObject{},QString(),{});
+    QJsonObject unbatched;
+    std::function<void(const QJsonArray&)> findUnbatched=[&](const QJsonArray& values){
+        for(const auto& value:values){
+            const auto node=value.toObject();
+            if(node["id"].toString()=="parts-unbatched")unbatched=node;
+            findUnbatched(node["children"].toArray());
+        }
+    };
+    findUnbatched(nodes);
+    Check(!unbatched.isEmpty(),"P3-1 unbatched part row exists");
+    Check(unbatched["title"].toString()==QStringLiteral("其他零件")
+        && unbatched["status"].toString()==QStringLiteral("1 件"),
+        "P3-1 unbatched row shows the count once, on the right");
 }
 
 void CheckSceneCheckboxProjection()
@@ -5975,6 +6115,7 @@ int CheckUiDatasetSessions(TestWindow& window)
             processLayout();
         }
         CheckAtomicResultRetention(window,*tree);
+        CheckPartUnbatchedRow();
 #if defined(MANUAL_ROI)
         const auto editor=std::dynamic_pointer_cast<RoiEditingHostFeature>(window.GetTestFeature("roi-editing"));
         Check(static_cast<bool>(editor),"A owns the real ROI editing feature");
@@ -6430,7 +6571,7 @@ int CheckUiDatasetSessions(TestWindow& window)
         cameraB->Azimuth(-29);
         std::array<double, 3> poseB;
         cameraB->GetPosition(poseB.data());
-        menuAction(aName, QStringLiteral("设为工作输入"), false);
+        menuAction(aName, QStringLiteral("设为当前输入"), false);
         window.ShowPage("display");
         Check(Wait([&] { return displayModeSelected(false); }, timeoutMs),
             "A's display page highlights its own isosurface after returning from B's volume");
@@ -6443,7 +6584,7 @@ int CheckUiDatasetSessions(TestWindow& window)
         Check(Wait([&] { return matchesVisibility(false); },timeoutMs),
             "A restores its hidden ROI checkbox after switching back from B");
 #endif
-        menuAction(bName, QStringLiteral("设为工作输入"), false);
+        menuAction(bName, QStringLiteral("设为当前输入"), false);
         Check(Wait([&] { return displayModeSelected(true); }, timeoutMs),
             "B retains its own volume highlight after returning from A's isosurface");
         Check(viewState(bName) == cameraB, "switching back to B reuses all four view windows");

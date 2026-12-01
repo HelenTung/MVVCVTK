@@ -231,7 +231,7 @@ QTreeWidget#workbenchObjects {
 QTreeWidget#workbenchObjects::item { padding: 3px 2px; font-size: @bodyPtpt; }
 QTreeWidget#workbenchObjects::item:selected { background: @selected; color: @text; font-size: @bodyPtpt; }
 QWidget#prototypePageFooter { border-top: 1px solid @divider; background: @surface; }
-QLabel#prototypeStatus { color: @muted; }
+QLabel#prototypeStatus { color: @muted; padding: 4px 6px; }
 /* batch-11：参数栏顶部选中条、只读输入 chips、编辑目标与树底计数。 */
 QLabel[roiSelectionSummary="true"] {
     background: @selected; color: @text; border: 1px solid @divider;
@@ -309,7 +309,7 @@ QLabel[cropCardTitle="true"] { font-weight: @bodyWeight; }
 QWidget#prototypePageFooter QPushButton { padding: 2px 14px; min-height: 0; }
 QToolButton[uiCompact="true"] { padding: 2px 6px; min-height: 20px; }
 QLabel[mutedText="true"] { color: @muted; }
-QLabel[feedbackTone="error"] { color: @error; }
+QLabel[feedbackTone="error"] { color: @error; padding: 4px 6px; }
 QLabel[feedbackTone="neutral"] { color: @muted; }
 QWidget#prototypeGroup[prototypeGroupDivider="true"] { background: transparent; border-top: 1px solid @divider; }
 QToolButton[prototypeGroupHeader="true"] {

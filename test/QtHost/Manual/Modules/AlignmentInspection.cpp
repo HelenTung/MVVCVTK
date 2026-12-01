@@ -116,7 +116,7 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
     auto selected = std::make_shared<Selection>();
     const auto alignment = [feature, currentAlignment](const QJsonObject& p) {
         const auto ref = p["result"] == "current" ? currentAlignment() : GetRef(p["result"]);
-        if (!feature->GetResult(ref)) throw std::invalid_argument("请选择已发布的对齐结果");
+        if (!feature->GetResult(ref)) throw std::invalid_argument("请选择可用的对齐结果");
         return ref;
     };
     const auto send = [owner = QPointer<ModulePanel>(panel), feature, selected](std::uint64_t id, AlignmentRequest request) {
@@ -331,7 +331,7 @@ void AttachInspectionActions(ModulePanel* panel, std::shared_ptr<MetrologyAlignm
             if (!p["inspection"].isNull()) {
                 const auto ref = p["inspection"] == "current" ? selected->inspection : GetRef(p["inspection"]);
                 if (GetDataRevisionRefValid(ref)) part.inspection = ref;
-                else throw std::invalid_argument("需要有效检测修订；不显示检测时取消指定");
+                else throw std::invalid_argument("需要有效检测结果；不显示检测时取消指定");
             }
             if (!p["selectedItem"].isNull()) part.selectedItem = GetText(p, "selectedItem").toStdString();
             display.parts.push_back(std::move(part));

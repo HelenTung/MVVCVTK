@@ -1003,6 +1003,7 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"roi-shapes", "逐形状 ROI 保存验证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-source-matrix", "真实数据 ROI 来源查询（手动/裁切后）与树文本取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"crop-check-matrix", "裁切勾选进入/取消/切换/重复/切页与圆柱两方向证据（测试钩子，参数为证据目录）", "dir"});
+    parser.addOption({"crop-tree-ux-probe", "Stage-15.2 模块A：裁切预览树、勾选显隐、任意节点续裁切与输入源选择器实拍取证（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"roi-multi-show-probe", "Stage-14 路 D：真实数据两个大裁切 ROI 同时勾选/单隐截图与 3D 耗时（测试钩子，参数为证据目录）", "dir"});
     parser.addOption({"crop-roi-direct-probe", "Stage-15 线 1：分析页 ROI 选择器直接选取活动裁切文档（零烘焙物化）验证（测试钩子，参数为证据目录）", "dir"});
     // C2 门禁：两个独立渲染窗口交替绑定，测切回首帧与体纹理重传；仅测试。
@@ -1253,8 +1254,10 @@ static int RunWorkbench(int argc, char* argv[])
         const auto transferProbeAltDims = numberList(parser.value("transfer-probe-alt-dims"));
         const auto transferProbeAltSpacing = numberList(parser.value("transfer-probe-alt-spacing"));
         const bool alignmentUiProbe = parser.isSet("alignment-ui-probe");
-        if (alignmentUiProbe || parser.isSet("crop-roi-source-regression")) {
-            const auto outputDir = parser.value(alignmentUiProbe ? "alignment-ui-probe" : "crop-roi-source-regression");
+        const bool cropTreeUxProbe = parser.isSet("crop-tree-ux-probe");
+        if (alignmentUiProbe || cropTreeUxProbe || parser.isSet("crop-roi-source-regression")) {
+            const auto outputDir = parser.value(alignmentUiProbe ? "alignment-ui-probe"
+                : cropTreeUxProbe ? "crop-tree-ux-probe" : "crop-roi-source-regression");
             const auto reference = parser.value("alignment-reference");
             if (!QDir().mkpath(outputDir) || (alignmentUiProbe && openRaw.isEmpty() != reference.isEmpty())) return 2;
             const bool generated = openRaw.isEmpty();
@@ -1278,6 +1281,10 @@ static int RunWorkbench(int argc, char* argv[])
                     && elapsed.elapsed() < 180000) return;
                 probe.stop();
                 if (ready && alignmentUiProbe) passed = window.RunAlignmentUiProbe(outputDir, reference);
+                else if (ready && cropTreeUxProbe) {
+                    window.RunCropTreeUxProbe(outputDir);
+                    passed = window.GetAutomationExitCode() == 0;
+                }
                 else if (ready) {
                     window.RunCropCheckMatrix(outputDir, true);
                     passed = window.GetAutomationExitCode() == 0;

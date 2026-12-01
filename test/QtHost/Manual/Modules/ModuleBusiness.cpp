@@ -81,7 +81,7 @@ void ModulePanel::SendBusinessAction(const QString& action, bool usesOutput, Com
         // 发布与采用仍是两个真实事务。迟到发布不得把用户后来选择的输入覆盖回去。
         if(!sourceAtCompletion || (!ownRestore && completedBinding!=binding) || !current
             || current->dataRevision!=source || current->bindingRevision!=completedBinding) {
-            owner->m_executionMessage->setText("结果已发布；当前输入已变化，自动采用未执行。可查看结果并显式选择使用。");
+            owner->m_executionMessage->setText("结果已生成；当前输入已变化，未自动使用。可查看后手动选择使用。");
             owner->m_executionMessage->show();
             // 与 SetComplete 相同：提示可见后重算底栏高度，避免被 maximumHeight 裁剪。
             owner->SetCommandHeight();
@@ -123,7 +123,7 @@ void ModulePanel::RefreshGrayStatistics()
     const auto interactionContext=QString("input=%1;source=%2;roi=%3;scope=%4;view=%5;mode=%6;action=%7").arg(GetRefText(input->dataRevision),GetRefText(source),GetRefText(roi),scope.key,displayView,displayMode,parameterAction)+";target="+targetStamp;
     m_grayStatistics->SetInteractionContext(interactionContext);
     const auto read=m_context.workflow.readGraySamples;
-    if(!read){m_grayStatistics->SetMessage("灰度分布","当前构建没有统计读取器。");return;}
+    if(!read){m_grayStatistics->SetMessage("灰度分布","当前无法读取灰度统计。");return;}
     const auto owner=QPointer<ModulePanel>(this);
     // 只有零件/壁厚页把背景/材料标线当作可编辑的业务输入；显示页不再自己
     // 估一遍峰值（会与后端默认值矛盾），只显示后端已应用状态给出的标线。
@@ -138,7 +138,7 @@ void ModulePanel::RefreshGrayStatistics()
         ? std::array<double, 2>{(*gapRange)[0], (*gapRange)[1]} : input->scalarRange;
     const bool axisFromInput = source == input->dataRevision
         && std::isfinite(axisRange[0]) && axisRange[1] > axisRange[0];
-    m_grayStatistics->StartHistogram(GetRefText(source)+":"+GetRefText(roi)+":"+scope.key,scope.title.isEmpty() ? GetDataRevisionRefValid(roi) ? "正式 ROI 的有效灰度分布" : m_name=="Crop" && m_observed["viewingOutput"].toBool() ? "所看裁剪结果的有效灰度分布" : "当前输入有效域的灰度分布" : scope.title,
+    m_grayStatistics->StartHistogram(GetRefText(source)+":"+GetRefText(roi)+":"+scope.key,scope.title.isEmpty() ? GetDataRevisionRefValid(roi) ? "ROI 的有效灰度分布" : m_name=="Crop" && m_observed["viewingOutput"].toBool() ? "所看裁切结果的有效灰度分布" : "当前输入有效域的灰度分布" : scope.title,
         "原始灰度（未自动标定为 HU）","体素数量",[owner,read,source,roi,scope](auto offset){
             if(!owner || owner->m_context.workflow.GetIsClosing())throw std::runtime_error("会话已停止");auto result=read(source,roi,offset,scope.filter);result.description+=" · "+scope.description;return result;
         },
@@ -196,7 +196,7 @@ void ModulePanel::RefreshGrayStatistics()
             if(!owner || owner->m_context.workflow.GetIsClosing())return;
             owner->SetParameterPatch("GlobalAutomatic",{{"initialIsoValue",value}});
             owner->NotifyDraftChanged();
-            if(owner && owner->onMessage)owner->onMessage("已修改手动初值；BG/M 未改，尚未生成正式表面。");
+            if(owner && owner->onMessage)owner->onMessage("已修改手动初值；背景/材料灰度未改，尚未生成表面。");
             }catch(const std::exception& error){if(owner)owner->SetFeedback(QString::fromUtf8(error.what()),"error");}
         };
     }else if(m_name=="Roi" && QStringList{"Threshold","Grow"}.contains(m_parameterAction)) {
@@ -331,7 +331,7 @@ void ModulePanel::RefreshBusinessStep(const QJsonObject& state,const QJsonObject
     if(!step.action.isEmpty() && !m_entries.count(step.action)) {
         for(const auto& alternative:step.secondary)if(m_entries.count(alternative)){step.action=alternative;step.title=GetActionText(m_name,alternative);step.usesOutput=false;break;}
     }
-    if(m_entries.empty()) step={"当前构建未启用此功能","请选择启用对应 Feature 的完整项目配置。","","不可用",{}};
+    if(m_entries.empty()) step={"此功能当前不可用","请使用包含该功能的版本。","","不可用",{}};
     m_businessStage->setText(step.stage); m_businessNext->setText("下一步 · "+step.next);
     auto source=state["source"].toString();if(source.startsWith("00000000000000000000000000000000:"))source.clear();
     m_businessSource->setText(!source.isEmpty() && source!=input["dataRevision"].toString()
@@ -340,8 +340,8 @@ void ModulePanel::RefreshBusinessStep(const QJsonObject& state,const QJsonObject
     m_businessSource->setToolTip(QString());
     m_businessSource->hide();
     QString display;
-    if(state["hasResult"].toBool() && state.contains("isDisplayReady"))display=state["isDisplayReady"].toBool() ? "显示 · 已就绪" : "显示 · 尚未就绪；已发布结果与统计保留";
-    else if(state["hasResult"].toBool() && state.contains("isOverlayVisible"))display=state["isOverlayVisible"].toBool() ? "显示 · 结果叠加可见" : "显示 · 结果叠加未显示；已发布结果与统计保留";
+    if(state["hasResult"].toBool() && state.contains("isDisplayReady"))display=state["isDisplayReady"].toBool() ? "显示已就绪" : "显示尚未就绪；结果与统计保留";
+    else if(state["hasResult"].toBool() && state.contains("isOverlayVisible"))display=state["isOverlayVisible"].toBool() ? "显示 · 结果叠加可见" : "显示 · 结果叠加未显示；结果与统计保留";
     m_businessDisplay->setText(display);m_businessDisplay->setVisible(!display.isEmpty());
     auto reason=GetActionRequirement(m_name,step.action,state,input["available"].toBool());
     if(m_context.workflow.GetBusyOperation()) reason="当前任务未完成，请等待或取消。";
@@ -372,8 +372,8 @@ void ModulePanel::RefreshBusinessStep(const QJsonObject& state,const QJsonObject
             const auto actionTitle=action.startsWith("Open") && !m_entries.count(action) ? "进入"+GetModuleText(action.mid(4)) : GetActionText(m_name,action);
             auto text=actionTitle;
             if(m_name=="Roi") {
-                if(action=="SetDraft")text="更新草稿";
-                else if(action=="Cancel")text="取消草稿";
+                if(action=="SetDraft")text="更新未保存的 ROI";
+                else if(action=="Cancel")text="取消未保存的 ROI";
                 else if(action=="Visibility")text="显示设置";
                 else if(action=="SetMetadata")text="区域信息";
             }
@@ -421,11 +421,11 @@ void ModulePanel::RefreshSources(const QJsonObject& graph,const QJsonObject& inp
         const auto node=nodes.value(current);
         if(node.isEmpty())return;
         auto* item=parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(m_sources);
-        item->setText(0,node["operation"].toString("来源修订")); item->setText(1,current);
+        item->setText(0,node["operation"].toString("来源版本")); item->setText(1,current);
         item->setToolTip(0,node["producer"].toString()+" · "+node["type"].toString()); item->setToolTip(1,current);
         item->setExpanded(true);
-        if(path.contains(current)){item->setText(0,"循环关系，停止展开");return;}
-        if(expanded.contains(current)){item->setText(0,item->text(0)+"（共用祖先）");return;}expanded.insert(current);
+        if(path.contains(current)){item->setText(0,"来源循环，已停止展开");return;}
+        if(expanded.contains(current)){item->setText(0,item->text(0)+"（共用上级）");return;}expanded.insert(current);
         path.insert(current);
         for(const auto value:node["parents"].toArray()) append(item,value.toString());
         path.remove(current);

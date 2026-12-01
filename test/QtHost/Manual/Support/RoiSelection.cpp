@@ -28,15 +28,15 @@ std::optional<DataRevisionRef> GetSelectedRoi(VtkAppHostSession& session,
     // 裁切令牌不是数据修订：先按零烘焙入口物化成正式 ROI，再进入既有校验链。
     if (value.isString() && CropRoiBridge::GetIsCropToken(value.toString())) {
         const auto made = CropRoiBridge::Materialize(session, value.toString(), source);
-        if (!made) throw std::invalid_argument("所选裁切区域当前不可用，或与本次业务的源数据修订不一致");
+        if (!made) throw std::invalid_argument("所选裁切范围当前不可用，或与当前输入源不一致");
         return made;
     }
     const auto ref = GetRef(value);
     const auto roi = session.GetRoiDescriptor(ref);
-    if (!roi) throw std::invalid_argument("所选区域修订不可用，请重新选择区域");
+    if (!roi) throw std::invalid_argument("所选区域当前不可用，请重新选择区域");
     if (roi->metadata.isArchived) throw std::invalid_argument("所选区域已归档，请恢复后再选用");
     if (roi->definition.source != source)
-        throw std::invalid_argument("所选区域与本次业务的源数据修订不一致");
+        throw std::invalid_argument("所选区域与当前输入源不一致");
     return ref;
 }
 }

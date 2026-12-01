@@ -314,6 +314,8 @@ public:
     // 宿主控制页脚按钮可见性；UpdateFooterState 不得覆盖。
     void SetFooterButtonVisible(const QString& id, bool visible);
     void InsertHeaderWidget(QWidget* widget);
+    // 测试钩子：走与真实报错相同的页脚状态布局，供 --background 探针实拍“无上下切字”。
+    void ShowStatusForProbe(const QString& text, bool error) const { SetStatus(text, error); }
 protected:
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
@@ -658,10 +660,21 @@ private:
     bool m_cropAppendPending = false;
     bool m_cropDiscarding = false;
     QString m_cropInputSourceOutput;
+    // 对象树/选择器显式选中的裁切基底节点；变化时结束页内草稿跟踪，
+    // 让下一次几何追加以该节点为父形成干净分支。
+    QString m_cropBaseSeen;
+    // 后端 DetachPageDraft 计数回读；变化时才结束页内草稿跟踪（输入源切换不变化）。
+    QString m_cropDetachedDraftSeen;
     QJsonObject m_cropGeometryReadback;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。
+    // 裁切输入源升级为可交互选择器：只读 chip 保留给既有探针/样式，
+    // 下拉在原始体数据、各预览节点与各已裁切结果之间切换节点基准。
     QLabel* m_cropInputChip = nullptr;
+    QComboBox* m_cropInputSelector = nullptr;
+    QStringList m_cropInputValues;
+    bool m_cropInputSyncing = false;
+    void OnCropInputSourceActivated(int index);
     QLabel* m_cropPreviewCount = nullptr;
     QVBoxLayout* m_cropPreviewRows = nullptr;
     QLabel* m_cropResultCount = nullptr;
@@ -684,6 +697,10 @@ private:
     // 预热完成前到来的预览点击只排队一次，预热成功或放弃后立即放行。
     bool m_cropPreviewWarmPending = false;
     bool m_cropWaitingForDisplay = false;
+    // 最近一次由显示条件产生的页脚报错；条件恢复或离开页面时据此精确撤除。
+    QString m_cropDisplayProblem;
+    // 上次刷新看到的数据版本；换源时清空旧页脚报错。
+    QString m_statusInputSource;
     // 预热建立裁切文档前预览按钮保持禁用，避免用户（或基准）在应用尚未就绪时
     // 触发一次必然要等文档创建的预览。预热放弃时置位，退回原有重试路径。
     bool m_cropWarmDone = false;

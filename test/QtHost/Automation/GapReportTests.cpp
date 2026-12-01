@@ -269,7 +269,7 @@ void CheckDocument(const QJsonObject& record, const ReportDocument& document,
     Require(document.table->GetCount() == expected.visible, "Gap report does not retain every visible object");
     const auto summary = document.conditions["汇总"].toObject();
     Require(summary["孔隙体积 mm3"].toDouble(-1.0) == expected.formalVolume
-        && summary["正式孔数"].toString() == QString::number(expected.formal),
+        && summary["孔隙数"].toString() == QString::number(expected.formal),
         "Gap report summary uses core formal volume and count");
     Require(summary["边界不确定对象数"].toString() == QString::number(expected.boundary)
         && summary["边界不确定可见体积 mm3"].toDouble(-1.0) == expected.boundaryVolume,

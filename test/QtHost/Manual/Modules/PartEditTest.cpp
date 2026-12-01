@@ -57,7 +57,7 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
             }
             commitBefore->clear(); commitOperation->clear();
         }
-        if (unchanged) summary["message"] = "没有标签发生变化：区域可能已属于目标零件，或没有符合操作条件的体素。正式结果保持不变。";
+        if (unchanged) summary["message"] = "没有标签发生变化：所选范围可能已属于目标零件，或没有符合操作条件的体素。已保存结果保持不变。";
         owner->SetComplete(id, unchanged ? "Unchanged" : result.status == PartResultStatus::PreviewReady ? "PreviewReady"
             : result.status == PartResultStatus::Succeeded ? "Succeeded"
             : result.status == PartResultStatus::SucceededWithDisplayFailure ? "SucceededWithDisplayFailure"

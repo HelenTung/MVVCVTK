@@ -195,6 +195,10 @@ public:
     bool ClearMeshInput();
     bool SetInputSource(CropDocumentId id, std::optional<DataRevisionRef> output);
     std::optional<CropResultRecord> GetInputSource() const;
+    std::vector<CropNodeId> GetAppliedPath() const;
+    bool DetachPageDraft();
+    bool RetirePublishedResult(DataRevisionRef output, const std::vector<CropRetireBinding>& clearBindings,
+        std::vector<std::string>* blockers);
     std::optional<DataRevisionRef> GetParentOutput(CropDocumentId document, CropNodeId nodeId) const;
     std::optional<CropShape> GetNodeShape(CropDocumentId document, CropNodeId nodeId) const;
     CropBuildAdmission SendRequest(CropBuildRequest request,CropBuildCallback callback);
@@ -2380,6 +2384,18 @@ std::optional<CropResultRecord> CropHostTestAccess::GetInputSource(const CropHos
     return GetCropImpl(feature)->GetInputSource();
 }
 
+std::vector<CropNodeId> CropHostTestAccess::GetAppliedPath(const CropHostFeature& feature)
+{
+    const auto* impl = GetCropImpl(feature);
+    return impl ? impl->GetAppliedPath() : std::vector<CropNodeId>{};
+}
+
+bool CropHostTestAccess::DetachPageDraft(CropHostFeature& feature)
+{
+    auto* impl = GetCropImpl(feature);
+    return impl && impl->DetachPageDraft();
+}
+
 std::optional<CropShape> CropHostTestAccess::GetNodeShape(const CropHostFeature& feature,
     CropDocumentId document, CropNodeId nodeId)
 {
@@ -2483,6 +2499,86 @@ std::optional<CropResultRecord> CropInternal::HostFeatureImpl::GetInputSource() 
 {
     const auto document = GetDocument(0);
     return document ? document->m_bridge->GetInputSourceResult() : std::nullopt;
+}
+
+std::vector<CropNodeId> CropInternal::HostFeatureImpl::GetAppliedPath() const
+{
+    const auto document = GetDocument(0);
+    return document && document->m_bridge ? document->m_bridge->GetAppliedPathIds() : std::vector<CropNodeId>{};
+}
+
+bool CropInternal::HostFeatureImpl::DetachPageDraft()
+{
+    const auto document = GetDocument(0);
+    if (!document || !document->m_bridge) return false;
+    document->m_bridge->DetachPageDraft();
+    return true;
+}
+
+bool CropInternal::HostFeatureImpl::RetirePublishedResult(DataRevisionRef output,
+    const std::vector<CropRetireBinding>& clearBindings, std::vector<std::string>* blockers)
+{
+    // 仓内工作台单结果删除：结果由裁切文档的作用域持有，只有本特性能在同一事务
+    // 里退役该作用域、清掉输出绑定与用户保留绑定；历史节点保留为预览分支。
+    if (!GetOwnerReady() || !m_isAttached || m_isPublishing || m_isStopping || m_isDetaching || m_open)
+        return false;
+    std::shared_ptr<Document> owner;
+    CropResultRecord record;
+    for (const auto& document : m_documents) {
+        if (!document || !document->m_isVisible || !document->m_bridge) continue;
+        for (const auto& candidate : document->m_bridge->GetHistory(0, 1).results) {
+            if (candidate.status != CropResultStatus::Published
+                || !(candidate.outputRevision == output)) continue;
+            owner = document; record = candidate; break;
+        }
+        if (owner) break;
+    }
+    if (!owner || !m_context.data || !GetDataEntityIdValid(record.scopeId)) return false;
+    if (owner->m_isPublishing || owner->m_pendingDocumentRequest
+        || owner->m_sourceTransition || owner->m_buildRecord) return false;
+    DataTransaction transaction;
+    transaction.retireScopes.push_back({record.scopeId, DataLifetimeStatus::Published,
+        {record.recipeRevision, record.outputRevision}, true});
+    const auto graph = m_context.data->GetDataGraph();
+    const auto resultBinding = m_context.data->GetDataBinding(graph, cropResultBinding);
+    if (resultBinding && resultBinding->target == std::optional<DataRevisionRef>{output})
+        transaction.bindings.push_back({std::string(cropResultBinding), resultBinding->revision,
+            true, resultBinding->target, std::nullopt});
+    for (const auto& retained : clearBindings) {
+        if (!(retained.target == output)) continue;
+        transaction.bindings.push_back({retained.name, retained.revision, true,
+            retained.target, std::nullopt});
+    }
+    const auto adopted = owner->m_bridge->GetInputSourceResult();
+    const bool clearsInput = adopted && adopted->outputRevision == output;
+    auto batch = m_context.data->StartDataChanges();
+    if (!batch) return false;
+    const auto commit = m_context.data->SetDataCommit(std::move(transaction));
+    if (commit.status != DataCommitStatus::Succeeded) {
+        if (blockers)
+            for (const auto& blocker : commit.blockers) blockers->push_back(blocker.owner);
+        return false;
+    }
+    auto records = owner->m_bridge->GetHistory(0, 1).results;
+    records.erase(std::remove_if(records.begin(), records.end(),
+        [&](const CropResultRecord& value) { return value.resultId == record.resultId; }), records.end());
+    owner->m_bridge->SetResults(std::move(records));
+    if (clearsInput) owner->m_bridge->SetInputSource(std::nullopt);
+    if (owner->m_dataState.outputRevision == output) {
+        owner->m_dataState.outputRevision = {};
+        owner->m_dataState.recipeRevision = {};
+        owner->m_resultPrepared.reset();
+        owner->m_dataState.documentStatus = CropDocumentStatus::Ready;
+    }
+    return true;
+}
+
+bool CropHostTestAccess::RetirePublishedResult(CropHostFeature& feature, DataRevisionRef output,
+    const std::vector<CropRetireBinding>& clearBindings, std::vector<std::string>* blockers)
+{
+    const auto keepAlive = feature.weak_from_this().lock();
+    auto* impl = GetCropImpl(feature);
+    return impl && impl->RetirePublishedResult(output, clearBindings, blockers);
 }
 
 std::optional<DataRevisionRef> CropInternal::HostFeatureImpl::GetParentOutput(CropDocumentId id, CropNodeId nodeId) const

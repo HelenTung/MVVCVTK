@@ -92,7 +92,7 @@ ModulePanel* CreateAlignmentTest(TestContext context, std::shared_ptr<MetrologyA
             const auto surface = panel->GetContext().workflow.GetMeasurementSurface();
             const auto mesh = GetText(p, "mesh") == "surface" ? (surface ? surface->mesh : DataRevisionRef{}) : GetRef(p["mesh"]);
             if (GetText(p, "mesh") == "surface" && (!surface || surface->source != source))
-                throw std::invalid_argument("已生成表面不属于选定源修订");
+                throw std::invalid_argument("已生成表面不属于选定输入");
             const auto path = GetText(p, "filePath");
             if (path.isEmpty()) throw std::invalid_argument("请先选择参考文件");
             const auto suffix = QFileInfo(path).suffix().toLower();

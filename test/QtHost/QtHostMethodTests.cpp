@@ -118,7 +118,7 @@ struct MethodCase {
 constexpr std::size_t methodCaseCount =
     7
 #if defined(MVVCVTK_HAS_ORTHOGONAL_CROP)
-    + 3
+    + 4
 #endif
 #if defined(MVVCVTK_HAS_GAP_ANALYSIS)
     + 1
@@ -138,6 +138,7 @@ constexpr std::array<MethodCase, methodCaseCount> methodCases{{
     { "crop", &GetCropFailCount },
     { "crop-lifecycle", &GetCropLifecycleFailCount },
     { "crop-archive", &GetCropArchiveFailCount },
+    { "crop-tree-ux", &GetCropTreeUxFailCount },
 #endif
 #if defined(MVVCVTK_HAS_GAP_ANALYSIS)
     { "gap", &GetGapFailCount },
@@ -152,7 +153,7 @@ constexpr std::array<MethodCase, methodCaseCount> methodCases{{
 constexpr std::string_view methodCaseNames =
     "load|consumer-contract|render|label-map|view|histogram-export"
 #if defined(MVVCVTK_HAS_ORTHOGONAL_CROP)
-    "|crop|crop-lifecycle|crop-archive|crop-real"
+    "|crop|crop-lifecycle|crop-archive|crop-tree-ux|crop-real"
 #endif
 #if defined(MVVCVTK_HAS_GAP_ANALYSIS)
     "|gap"

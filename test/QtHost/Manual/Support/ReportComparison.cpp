@@ -130,7 +130,7 @@ ReportDocument CompareReports(const ReportDocument& a, const ReportDocument& b, 
         return result;
     }
     if(o.match==ReportMatch::Identity&&(!a.identityResult.isEmpty()||!b.identityResult.isEmpty())&&a.identityResult!=b.identityResult)
-        throw std::runtime_error("对象/点编号的正式结果身份不同或缺失，不能按相同编号直接配对；请使用明确的跨结果匹配。");
+        throw std::runtime_error("对象/点编号的结果归属不同或缺失，不能按相同编号直接配对；请使用明确的跨结果匹配。");
     PagedArray<Candidate> candidates(static_cast<std::size_t>(ac));
     PagedArray<std::uint8_t> incoming(static_cast<std::size_t>(bc),0);
     if(o.match==ReportMatch::Identity) {

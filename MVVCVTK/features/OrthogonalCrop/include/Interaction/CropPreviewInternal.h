@@ -30,6 +30,14 @@ struct CropViewPreviewInternal final {
 
 enum class CropOpeningPhase { None, Pending, Active, Closing };
 
+// 保留/占用绑定的原子释放描述：与结果退役同一 Data 事务清空，避免先解除保留
+// 再退役失败导致保留丢失。
+struct CropRetireBinding final {
+    std::string name;
+    DataRevisionRef target;
+    std::uint64_t revision = 0;
+};
+
 class CropHostTestAccess final {
 public:
     // In-tree workbench controls. Selection leaves navigation and the
@@ -55,6 +63,17 @@ public:
         std::function<bool(CropDocumentId,std::uint64_t)> handler);
     static std::vector<CropViewPreviewInternal> GetViewPreviews(
         const CropHostFeature& feature);
+    // 当前文档已应用预览路径的节点身份（Root→appliedHead）；空表示没有可见文档。
+    static std::vector<CropNodeId> GetAppliedPath(const CropHostFeature& feature);
+    // 用户从历史节点继续裁切：结束页内草稿跟踪并保留节点，避免旧页草稿让下一次
+    // 页面追加被 Busy 拒绝。
+    static bool DetachPageDraft(CropHostFeature& feature);
+    // 仓内工作台删除单个已发布裁切结果：只退役该结果的 Data 作用域（配方+输出），
+    // 历史节点保留为可继续的预览分支；仍被下游、绑定或读取器占用时整体拒绝。
+    // 不是 SDK 请求面：公开 SDK 消费者仍通过文档级清除/关闭管理裁切输出。
+    static bool RetirePublishedResult(CropHostFeature& feature, DataRevisionRef output,
+        const std::vector<CropRetireBinding>& clearBindings,
+        std::vector<std::string>* blockers = nullptr);
     // Source-only test seam: reactivate two non-current documents on the same
     // view and drop the current document's match so the defensive ambiguity
     // branch can be exercised through the real controller/Host path. It only

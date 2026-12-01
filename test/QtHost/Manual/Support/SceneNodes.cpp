@@ -13,7 +13,7 @@ QJsonArray GetSceneNodes(const QString& module, const QJsonObject& s, const QJso
     QJsonArray objects;
     if (input["available"].toBool()) objects.append(Object("input:" + input["dataRevision"].toString(),
         input["datasetId"].toString(), "体数据"));
-    if (module == "Crop" && s["isActive"].toBool()) objects.append(Object("crop-tools", "裁剪工具", "编辑中"));
+    if (module == "Crop" && s["isActive"].toBool()) objects.append(Object("crop-tools", "裁切工具", "编辑中"));
     if (module == "Part" && s["hasCurrentParts"].toBool()) {
         const auto root = catalog.isEmpty() ? QJsonObject{} : catalog.first().toObject();
         // 批次直接挂在“零件分割”下；场景树只投影批次成员。

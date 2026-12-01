@@ -33,15 +33,15 @@ inline QString GetCropFailureText(CropFailure failure)
     case CropFailure::ClipFailed:
         return QStringLiteral("裁切轮廓生成失败，请重试。");
     case CropFailure::BadInput:
-        return QStringLiteral("裁切输入快照或参数不满足稳定契约，请重新准备输入后重试。");
+        return QStringLiteral("裁切参数不完整或不匹配，请重新准备输入后重试。");
     case CropFailure::EmptyResult:
         return QStringLiteral("裁切结果为空：没有保留任何点，请调整裁切范围。");
     case CropFailure::Busy:
-        return QStringLiteral("裁切草稿或请求仍在进行，请结束后重试。");
+        return QStringLiteral("裁切操作或请求仍在进行，请结束后重试。");
     case CropFailure::VersionMismatch:
-        return QStringLiteral("裁切请求与当前输入修订不一致，请刷新后重试。");
+        return QStringLiteral("裁切请求与当前输入版本不一致，请刷新后重试。");
     case CropFailure::WorkerStartFailed:
-        return QStringLiteral("无法启动裁切后台任务，请稍后重试。");
+        return QStringLiteral("无法启动裁切任务，请稍后重试。");
     case CropFailure::WorkerFailed:
         return QStringLiteral("裁切后台任务异常终止，请重试。");
     case CropFailure::NodeNotFound:
@@ -59,10 +59,10 @@ inline QString GetCropFailureText(CropFailure failure)
     case CropFailure::PreviewNotReady:
         // 该状态包含“三维视图未就绪”和“唯一 RenderEffect 槽被其他业务占用”两类原因；
         // 明确给出可操作路径，不让用户只看到空原因。
-        return QStringLiteral("裁切预览未就绪：三维视图或渲染效果槽当前被占用/不可用。"
+        return QStringLiteral("裁切预览未就绪：三维视图当前被其他显示效果占用。"
                               "请先关闭区域独立体渲染或其他三维效果后重试。");
     case CropFailure::SourceMismatch:
-        return QStringLiteral("裁切请求的来源修订与当前输入不一致，请重新选择输入。");
+        return QStringLiteral("裁切请求的来源与当前输入不一致，请重新选择输入。");
     case CropFailure::ResourceLimit:
         return QStringLiteral("裁切资源或文档数量达到上限，请关闭不用的裁切文档后重试。");
     case CropFailure::ResultRetired:

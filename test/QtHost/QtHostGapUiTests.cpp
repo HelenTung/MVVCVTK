@@ -426,7 +426,7 @@ void CheckRoiContracts(Fixture& fixture)
     start->click();
     fixture.Pump(80);
     Require(rig.log->startCount.load() == startsBefore, "empty detection ROI blocks Start submission");
-    Require(status->text().contains(QStringLiteral("按 ROI")), "blocked Start explains the detection ROI");
+    Require(status->text().contains(QStringLiteral("孔隙筛选 ROI")), "blocked Start explains the detection ROI");
 
     // 选择有效 ROI 后放行。
     Require(page->SetFieldText("gap-detection-roi", "roi-current"), "detection ROI accepts a reference");
@@ -708,7 +708,7 @@ void CheckAsyncPeakDefaults(Fixture& fixture)
             && material->text() == QLatin1String("1000"),
             "single-peak fallback keeps the existing scalar-range defaults");
         auto* status = rig.page->findChild<QLabel*>("prototypeStatus");
-        Require(status && status->text().contains(QStringLiteral("双峰")),
+        Require(status && status->text().contains(QStringLiteral("手动调整")),
             "single-peak fallback explains why manual adjustment may be needed");
         const int startsBefore = CountRecords(fixture.Context().records, "Start");
         rig.page->findChild<QPushButton*>("gap-start")->click();
@@ -1659,10 +1659,11 @@ void CheckSceneTreeAuxiliaryProjection()
     Require(gapItem->text(0) == QStringLiteral("孔隙分析结果1"), "gap batch title is preserved");
     const auto gapNodeJson = gapItem->data(0, Qt::UserRole).toJsonObject();
     const auto gapActions = gapNodeJson["actions"].toArray();
-    Require(gapActions.contains(QStringLiteral("GraphInfo"))
-        && gapActions.contains(QStringLiteral("KeepResult"))
-        && gapActions.contains(QStringLiteral("UnloadResult")),
-        "gap result carries GraphInfo/KeepResult/UnloadResult");
+    Require(gapActions.contains(QStringLiteral("UnloadResult"))
+        && !gapActions.contains(QStringLiteral("GraphInfo"))
+        && !gapActions.contains(QStringLiteral("KeepResult"))
+        && !gapActions.contains(QStringLiteral("ReleaseResult")),
+        "gap result exposes only the safe delete entry");
     Require(!gapActions.contains(QStringLiteral("ActivateResult")),
         "gap result never gets Part-only ActivateResult");
     const auto gapUnload = gapNodeJson["patches"].toObject()
@@ -1671,16 +1672,15 @@ void CheckSceneTreeAuxiliaryProjection()
         "gap result unload targets the whole result-set revision");
     // 与 TestWindow 的“删除结果”分支同构：缺 isResult 会绕过确认与原子释放。
     Require(gapUnload["isResult"].toBool() && gapUnload.contains("isRetained")
-        && !gapUnload["isRetained"].toBool(),
+        && !gapUnload["isRetained"].toBool() && gapUnload["releaseRetained"].toBool(),
         "gap result unload patch is a deletable result with the retention state");
     Require(gapNodeJson["kind"].toString() == QStringLiteral("result"),
         "gap result node kind selects the 删除结果 menu text");
     Require(gapNodeJson["dataActions"].toArray().contains(QStringLiteral("UnloadResult")),
         "gap result unload is delivered through the Data module");
-    const auto gapKeepPatch = gapNodeJson["patches"].toObject()
-        .value("KeepResult").toObject();
-    Require(gapKeepPatch.contains(QStringLiteral("graphRevision")) && gapKeepPatch.size() == 1,
-        "gap KeepResult patch stays graphRevision-only");
+    Require(!gapNodeJson["patches"].toObject().contains(QStringLiteral("KeepResult"))
+        && !gapNodeJson["patches"].toObject().contains(QStringLiteral("ReleaseResult")),
+        "gap result no longer carries retention menu patches");
 
     // 用户裁决（2026-11-29）：对象树只保留当前零件目录，历史零件分割结果集
     // （真实提交与目录修订快照）都不再投影，也不再出现“历史分割结果”容器。
@@ -1770,11 +1770,12 @@ void CheckGapSceneTreeRealCatalog(Fixture& fixture)
     const auto gapNodeJson = gapItem->data(0, Qt::UserRole).toJsonObject();
     Require(gapNodeJson["ref"].toString() == resultSet, "tree node targets the result-set revision");
     const auto gapActions = gapNodeJson["actions"].toArray();
-    Require(gapActions.contains(QStringLiteral("GraphInfo"))
-        && gapActions.contains(QStringLiteral("KeepResult"))
-        && gapActions.contains(QStringLiteral("UnloadResult"))
+    Require(gapActions.contains(QStringLiteral("UnloadResult"))
+        && !gapActions.contains(QStringLiteral("GraphInfo"))
+        && !gapActions.contains(QStringLiteral("KeepResult"))
+        && !gapActions.contains(QStringLiteral("ReleaseResult"))
         && !gapActions.contains(QStringLiteral("ActivateResult")),
-        "real gap result carries the whole-group actions and no ActivateResult");
+        "real gap result exposes only safe actions and no ActivateResult");
     Require(gapActions.contains(QStringLiteral("Visibility")) && gapActions.contains(QStringLiteral("Clear"))
         && gapNodeJson["isVisible"].isBool(),
         "real gap result exposes its actual visibility and a clear entry");
@@ -1784,7 +1785,7 @@ void CheckGapSceneTreeRealCatalog(Fixture& fixture)
         .value("UnloadResult").toObject();
     Require(realUnload["graphRevision"].toString() == resultSet
         && realUnload["isResult"].toBool() && realUnload.contains("isRetained")
-        && !realUnload["isRetained"].toBool()
+        && !realUnload["isRetained"].toBool() && realUnload["releaseRetained"].toBool()
         && gapNodeJson["kind"].toString() == QStringLiteral("result"),
         "real gap result unload patch is a deletable, non-retained result");
 

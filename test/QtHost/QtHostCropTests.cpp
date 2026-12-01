@@ -1899,6 +1899,66 @@ int GetCropArchiveFailCount() {
         +(GetCaseResult(GetArchiveRestoreCase(true),"Mesh archive restore preserves topology and independent resource ownership")?0:1);
 }
 
+// Stage-15.2 模块A：预览树投影/勾选/继续裁切依赖的 Host 只读事实。
+// 覆盖 applied path 回读、任意预览节点选择后的路径收敛，以及选中节点后追加
+// 形成干净分支（两个子节点共享同一父，不产生串链）。
+int GetCropTreeUxFailCount()
+{
+    auto feature=std::make_shared<CropHostFeature>();
+    auto gate=std::make_shared<CropTickGate>(feature);
+    CropTriggerHarness harness(feature,gate);
+    const auto target=GetCropTarget();
+    // 与既有裁切夹具一致：StartWidget 成功即可提交编辑，不额外等待首帧 active。
+    const bool started=harness.ready&&CropHostTestAccess::StartWidget(*feature,target);
+    const auto initial=started?feature->GetHistory():CropHistorySnapshot{};
+    const auto append=[&](CropNodeId parent,CropShape shape)->std::optional<CropEditOutcome> {
+        if(!initial.documentId)return std::nullopt;
+        CropEditRequest request;request.kind=CropEditKind::Append;request.documentId=initial.documentId;
+        request.nodeId=parent;request.requestId=CropHostFeature::CreateRequestId();
+        request.expectedRevision=feature->GetHistory().stateRevision;
+        request.operation.geometryType=shape;request.operation.planeNormalInInputModel={1,0,0};
+        request.operation.planeCenterInInputModel={0,0,0};
+        const auto admission=feature->SendRequest(request);
+        std::optional<CropEditOutcome> outcome;
+        if(!admission||!harness.Wait([&]{outcome=feature->GetOutcome(initial.documentId,request.requestId);
+            return outcome&&outcome->status!=CropEditStatus::Queued;}))return std::nullopt;
+        return outcome->status==CropEditStatus::Succeeded?outcome:std::nullopt;
+    };
+    const auto first=append(initial.rootNodeId,CropShape::Plane);
+    const auto second=first?append(first->nodeId,CropShape::Plane):std::nullopt;
+    const auto pathAfterAppend=second&&second->nodeId==feature->GetState().history.appliedHead
+        ? CropHostTestAccess::GetAppliedPath(*feature):std::vector<CropNodeId>{};
+    const bool pathIsRootToHead=pathAfterAppend.size()==3
+        &&pathAfterAppend.front()==initial.rootNodeId&&pathAfterAppend[1]==first->nodeId
+        &&pathAfterAppend.back()==second->nodeId;
+    std::optional<CropEditOutcome> selected;
+    if(second) {
+        CropEditRequest request;request.kind=CropEditKind::Select;request.documentId=initial.documentId;
+        request.nodeId=first->nodeId;request.requestId=CropHostFeature::CreateRequestId();
+        request.expectedRevision=feature->GetHistory().stateRevision;
+        const auto admission=feature->SendRequest(request);
+        if(admission)harness.Wait([&]{selected=feature->GetOutcome(initial.documentId,request.requestId);
+            return selected&&selected->status!=CropEditStatus::Queued;});
+    }
+    const auto pathAfterSelect=selected?CropHostTestAccess::GetAppliedPath(*feature):std::vector<CropNodeId>{};
+    const bool selectConverged=selected&&selected->status==CropEditStatus::Succeeded
+        &&feature->GetState().history.appliedHead==first->nodeId&&pathAfterSelect.size()==2
+        &&pathAfterSelect.front()==initial.rootNodeId&&pathAfterSelect.back()==first->nodeId;
+    // 选中中间预览节点后追加：新节点挂在它下面，与既有子节点并列成干净分支。
+    const auto branch=first?append(first->nodeId,CropShape::Plane):std::nullopt;
+    int childrenOfFirst=0;bool branchParentOk=false;
+    if(branch) {
+        for(const auto& node:feature->GetHistory().nodes)
+            if(node.parentNodeId==first->nodeId){++childrenOfFirst;if(node.nodeId==branch->nodeId)branchParentOk=true;}
+    }
+    const auto pathAfterBranch=branch?CropHostTestAccess::GetAppliedPath(*feature):std::vector<CropNodeId>{};
+    return (GetCaseResult(started&&pathIsRootToHead,"Crop applied path reports Root..appliedHead for preview tree projection")?0:1)
+        +(GetCaseResult(selectConverged,"Crop selecting any preview node converges applied path for checkbox readback")?0:1)
+        +(GetCaseResult(branch&&branchParentOk&&childrenOfFirst==2&&pathAfterBranch.size()==3
+            &&pathAfterBranch[1]==first->nodeId&&pathAfterBranch.back()==branch->nodeId,
+            "Crop appending after a selected preview node forms a clean sibling branch")?0:1);
+}
+
 // Data.UseData 采纳裁切输出 D1 后，页面切走时 DiscardPreview 只收口草稿指令；
 // 不能把 primary binding 切回文档 Root，更不能让 D1 随后被文档级释放。
 bool GetDetachedPreviewKeepsPrimaryValid()

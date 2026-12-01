@@ -1,4 +1,5 @@
 #include "SurfaceProperties.h"
+#include "UiText.h"
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -72,7 +73,7 @@ SurfacePropertiesDialog::SurfacePropertiesDialog(QWidget* parent)
     title->setObjectName("surfacePropertiesTitle");
     title->setProperty("prototypeGroupTitle", true);
     layout->addWidget(title);
-    auto* description = new QLabel(QStringLiteral("正式表面网格的测量点、对象状态、面积体积与来源修订；对象明细按页读取，不改变业务结果。"), this);
+    auto* description = new QLabel(QStringLiteral("表面网格的测量点、对象状态、面积体积与来源版本；对象明细按页读取，不改变业务结果。"), this);
     description->setObjectName("operationDescription");
     description->setWordWrap(true);
     layout->addWidget(description);
@@ -168,7 +169,7 @@ void SurfacePropertiesDialog::FillSummary(const QJsonObject& summary)
         m_summary->addTopLevelItem(item);
     };
     const auto purpose = summary["purpose"].toInt();
-    add(QStringLiteral("结果身份"), purpose == 2 ? QStringLiteral("正式测定") : purpose == 1 ? QStringLiteral("预览") : QStringLiteral("—"));
+    add(QStringLiteral("结果归属"), purpose == 2 ? QStringLiteral("测量") : purpose == 1 ? QStringLiteral("预览") : QStringLiteral("—"));
     add(QStringLiteral("输入状态"), summary.contains("isCurrentInput")
         ? (summary["isCurrentInput"].toBool() ? QStringLiteral("当前输入") : QStringLiteral("旧来源")) : QStringLiteral("—"));
     add(QStringLiteral("测定方法"), summary["method"].toInt() == 7 ? QStringLiteral("全局自动") : QStringLiteral("—"));
@@ -186,15 +187,15 @@ void SurfacePropertiesDialog::FillSummary(const QJsonObject& summary)
     add(QStringLiteral("总表面积 mm²"), FormatValue(summary["totalSurfaceAreaMM2"]));
     add(QStringLiteral("有效体积 mm³"), FormatValue(summary["validSurfaceVolumeMM3"]));
     add(QStringLiteral("总体积 mm³"), FormatValue(summary["totalSurfaceVolumeMM3"]));
-    add(QStringLiteral("来源修订"), FormatValue(summary["source"]));
-    add(QStringLiteral("数据修订"), FormatValue(summary["generation"]));
-    add(QStringLiteral("网格修订"), FormatValue(summary["mesh"]));
-    add(QStringLiteral("结果修订"), FormatValue(summary["resultRevision"]));
+    add(QStringLiteral("来源版本"), FormatValue(summary["source"]));
+    add(QStringLiteral("结果数据"), FormatValue(summary["generation"]));
+    add(QStringLiteral("网格版本"), FormatValue(summary["mesh"]));
+    add(QStringLiteral("结果版本"), FormatValue(summary["resultRevision"]));
     add(QStringLiteral("请求编号"), FormatValue(summary["requestId"]));
     add(QStringLiteral("模型单位"), FormatValue(summary["modelUnit"]));
     add(QStringLiteral("坐标框架"), FormatValue(summary["coordinateFrame"]));
     add(QStringLiteral("结果范围"), FormatValue(summary["resultScope"]));
-    add(QStringLiteral("算法修订"), FormatValue(summary["algorithmRevision"]));
+    add(QStringLiteral("算法版本"), FormatValue(summary["algorithmRevision"]));
     add(QStringLiteral("参数指纹"), FormatValue(summary["parameterFingerprint"]));
     const auto parameters = summary["canonicalParameters"].toString();
     add(QStringLiteral("规范参数"), parameters.isEmpty() ? QStringLiteral("—") : parameters, parameters);
@@ -205,11 +206,12 @@ void SurfacePropertiesDialog::FillSummary(const QJsonObject& summary)
         inputs.append(QStringLiteral("%1=%2").arg(input["role"].toString(), input["revision"].toString()));
     }
     add(QStringLiteral("输入"), inputs.isEmpty() ? QStringLiteral("—") : inputs.join(QStringLiteral("; ")), inputs.join(QStringLiteral("; ")));
-    // 显示完成态与业务成功分开：失败/分批载入/完整就绪直接给出可核对文字，
-    // 原始字段仍保留在同一摘要里，便于与 SurfaceBench 的探针口径对照。
+    // 显示完成态与业务成功分开：失败/分批载入/完整就绪直接给出可核对文字。
+    // Host 原文可能为英文工程报错，只在含中文且无内部字段时作为悬浮提示。
     const auto displayMessage = FormatValue(summary["displayMessage"]);
     add(QStringLiteral("显示状态"), SurfaceDisplayStatusText(summary),
-        displayMessage == QStringLiteral("—") ? QString() : displayMessage);
+        displayMessage == QStringLiteral("—") ? QString()
+            : GetUserFacingMessage(displayMessage));
     add(QStringLiteral("显示完整性"), FormatValue(summary["isDisplayComplete"]));
     add(QStringLiteral("显示失败"), FormatValue(summary["hasDisplayFailure"]));
     add(QStringLiteral("显示批次"), QStringLiteral("%1 / %2")
