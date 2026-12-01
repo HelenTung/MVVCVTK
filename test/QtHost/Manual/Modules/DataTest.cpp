@@ -5,6 +5,9 @@
 #include "Host/Internal/HostLoadActivationRequest.h"
 #include "Support/ReferenceDataSource.h"
 #include "Support/ParameterEditor.h"
+#include "Support/ThemeTokens.h"
+#include "Support/VgmaxDialog.h"
+#include "Support/VgmaxProgressBar.h"
 #include "Support/WorkbenchStyle.h"
 #include <QAbstractButton>
 #include <QCoreApplication>
@@ -28,6 +31,27 @@
 #include "../../../Host/FeatureInput.h"
 namespace Manual {
 namespace {
+// Stage-15.3：加载浮窗的 VGMAX 暗黑卡片样式；主色/分割线经 audit 灰度链路派生。
+QString LoadStageStyle()
+{
+    const auto& tokens = IndustrialDarkTokens();
+    const auto hex = [](const QColor& color) {
+        return VgmaxDialog::AuditColor(color).name(QColor::HexRgb);
+    };
+    QString qss = GetWorkbenchDialogStyle();
+    qss += QStringLiteral(R"(
+QDialog#loadStageDialog QLabel#loadStageHeading { color: %1; font-weight: 600; }
+QDialog#loadStageDialog QLabel#loadStageStatusDot {
+    background: %2; border: none; border-radius: 4px;
+}
+QFrame#loadStageDivider { background: %3; border: none; max-height: 1px; }
+QDialog#loadStageDialog QProgressBar#loadStageBar {
+    border: none; padding: 0px; background: transparent;
+    min-height: 8px; max-height: 8px;
+}
+)").arg(hex(tokens.text), hex(tokens.primary), hex(tokens.divider));
+    return qss;
+}
 // 文件加载阶段弹窗：只显示真实阶段名，进度条为不确定态；是否有百分比由后端进度信号决定。
 struct LoadStageDialog final {
     QPointer<QDialog> dialog;
@@ -45,23 +69,42 @@ struct LoadStageDialog final {
         dialog->setWindowTitle("文件加载");
         dialog->setWindowModality(Qt::WindowModal);
         dialog->setAttribute(Qt::WA_StyledBackground, true);
-        // Wave R4/v15：无边框紧凑工业浮窗；颜色经 WorkbenchStyle 的主题/audit 灰度链路派生。
-        dialog->setStyleSheet(GetWorkbenchDialogStyle());
-        dialog->setMinimumWidth(300);
-        dialog->setMaximumWidth(360);
+        // Wave R4/v15：无边框紧凑工业浮窗；Stage-15.3：VGMAX 暗黑卡片与平滑往复进度条。
+        dialog->setStyleSheet(LoadStageStyle());
+        dialog->setMinimumWidth(380);
+        dialog->setMaximumWidth(410);
         auto* layout = new QVBoxLayout(dialog);
-        layout->setContentsMargins(14, 12, 14, 12);
-        layout->setSpacing(8);
+        layout->setContentsMargins(18, 16, 18, 16);
+        layout->setSpacing(10);
+        // Header：主色状态点 + 标题；1px 分割线与正文分层。
+        auto* header = new QHBoxLayout;
+        header->setContentsMargins(0, 0, 0, 0);
+        header->setSpacing(8);
+        auto* statusDot = new QLabel(dialog);
+        statusDot->setObjectName("loadStageStatusDot");
+        statusDot->setFixedSize(8, 8);
+        statusDot->setAttribute(Qt::WA_TransparentForMouseEvents);
+        header->addWidget(statusDot, 0);
+        auto* heading = new QLabel(QStringLiteral("正在读取体数据"), dialog);
+        heading->setObjectName("loadStageHeading");
+        header->addWidget(heading, 1);
+        layout->addLayout(header);
+        auto* divider = new QFrame(dialog);
+        divider->setObjectName("loadStageDivider");
+        divider->setFrameShape(QFrame::NoFrame);
+        divider->setFixedHeight(1);
+        divider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        layout->addWidget(divider);
         label = new QLabel(dialog);
         label->setObjectName("loadStageLabel");
         label->setWordWrap(true);
         label->setMinimumWidth(0);
         layout->addWidget(label);
-        bar = new QProgressBar(dialog);
+        bar = new VgmaxProgressBar(dialog);
         bar->setObjectName("loadStageBar");
         bar->setRange(0, 0);
         bar->setTextVisible(false);
-        bar->setFixedHeight(6);
+        bar->setFixedHeight(8);
         bar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         layout->addWidget(bar);
         dialog->adjustSize();

@@ -13,6 +13,7 @@
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/VgmaxDialog.h"
 #include <QAbstractButton>
 #include <QAction>
 #include <optional>
@@ -909,6 +910,49 @@ static bool WriteUiRegressionVolume(const QString& path)
     return file.open(QIODevice::WriteOnly) && file.write(reinterpret_cast<const char*>(voxels.data()), bytes) == bytes;
 }
 
+#ifdef Q_OS_WIN
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+// 仅显式 --screenshot-native-frame 使用：抓取含原生标题栏的整窗；失败返回 false 由调用方回退 grab。
+static bool GrabNativeWindowFrame(QWidget* widget, QPixmap* pixmap, QPoint* screenOrigin)
+{
+    if (!widget || !widget->isWindow() || !widget->internalWinId()) return false;
+    const HWND hwnd = reinterpret_cast<HWND>(widget->internalWinId());
+    RECT frame{};
+    if (!::GetWindowRect(hwnd, &frame)) return false;
+    const int width = frame.right - frame.left;
+    const int height = frame.bottom - frame.top;
+    if (width <= 0 || height <= 0) return false;
+    HDC screen = ::GetDC(nullptr);
+    HDC memory = ::CreateCompatibleDC(screen);
+    HBITMAP bitmap = ::CreateCompatibleBitmap(screen, width, height);
+    const HGDIOBJ previous = ::SelectObject(memory, bitmap);
+    const BOOL ok = ::PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
+    bool captured = false;
+    if (ok) {
+        QImage image(width, height, QImage::Format_RGB32);
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        if (::GetDIBits(memory, bitmap, 0, height, image.bits(), &info, DIB_RGB_COLORS))
+            captured = !image.isNull();
+        if (captured) *pixmap = QPixmap::fromImage(image);
+        if (screenOrigin) *screenOrigin = QPoint(frame.left, frame.top);
+    }
+    ::SelectObject(memory, previous);
+    ::DeleteObject(bitmap);
+    ::DeleteDC(memory);
+    ::ReleaseDC(nullptr, screen);
+    return captured;
+}
+#else
+static bool GrabNativeWindowFrame(QWidget*, QPixmap*, QPoint*) { return false; }
+#endif
 static int RunWorkbench(int argc, char* argv[]);
 
 int main(int argc, char* argv[])
@@ -1068,8 +1112,20 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"interact", "截图前模拟一次交互（测试钩子：slice-layer/slice-invalid/iso-outside/pose-edit）", "name"});
     parser.addOption({"real-interact", "截图前用 Win32 SendInput 执行真实交互（测试钩子）", "name"});
     parser.addOption({"screenshot-render", "用窗口自身绘制截图，避免被其他实例遮挡（测试钩子）"});
+    // Stage-15.3：交互默认自动弹窗；--background 未显式开启时关闭，保持既有自动化断言。
+    parser.addOption({"vgmax-dialogs", "启用 VGMAX 自动弹窗（导入弹窗等；Stage-15.3 测试钩子）"});
+    parser.addOption({"vgmax-import-path", "VGMAX 导入弹窗验收使用的 RAW 文件或 TIFF 文件夹（测试钩子）", "path"});
+    parser.addOption({"screenshot-native-frame", "叠层弹窗改用 PrintWindow 抓取含原生边框的整窗（测试钩子，失败自动回退 grab）"});
     parser.addOption({"ui-stall-ms", "UI 卡顿栈采样阈值毫秒（测试钩子；0=关闭）", "ms", "0"});
     parser.process(app);
+    // Stage-15.3：交互默认 true；--background 默认 false，除非显式 --vgmax-dialogs。
+    const bool vgmaxDialogs = parser.isSet("vgmax-dialogs");
+    app.setProperty("vgmax.autoDialogs", vgmaxDialogs || !parser.isSet("background"));
+    app.setProperty("screenshot.nativeFrame", parser.isSet("screenshot-native-frame"));
+    if (parser.isSet("vgmax-import-path"))
+        app.setProperty("vgmax.importPath", parser.value("vgmax-import-path"));
+    else if (parser.isSet("open-raw"))
+        app.setProperty("vgmax.importPath", parser.value("open-raw"));
     if (parser.isSet("foreground-startup-probe") && (parser.isSet("background") || parser.isSet("open-raw"))) {
         std::cerr << "The foreground startup probe requires an empty session on the input desktop.\n";
         return 2;
@@ -1905,12 +1961,36 @@ QObject::connect(poll, &QTimer::timeout, &window, [&window, screenshot, minimumD
                 if (forceRender || state.contains("-menu") || !onScreen || blank(pixels) || uniform(pixels)) pixels = window.grab();
                 // 浮出 dock 与弹层菜单是独立顶层窗口，抓窗口不会包含它们；按屏幕位置合成到同一张图。
                 // 浮出 dock 的原生窗框（标题栏）由系统绘制，不属于窗口部件绘制结果，合成图为客户区。
+                const bool nativeFrame = qApp->property("screenshot.nativeFrame").toBool();
                 for (auto* overlayWidget : overlays) {
-                    const auto origin = overlayWidget->mapToGlobal(QPoint(0, 0)) - window.mapToGlobal(QPoint(0, 0));
                     QPainter painter(&pixels);
+                    if (nativeFrame && dynamic_cast<Manual::VgmaxDialog*>(overlayWidget)) {
+                        QPixmap nativePixmap;
+                        QPoint nativeOrigin;
+                        if (GrabNativeWindowFrame(overlayWidget, &nativePixmap, &nativeOrigin)) {
+                            painter.drawPixmap(QPointF(nativeOrigin - window.mapToGlobal(QPoint(0, 0))),
+                                nativePixmap);
+                            continue;
+                        }
+                    }
+                    const auto origin = overlayWidget->mapToGlobal(QPoint(0, 0)) - window.mapToGlobal(QPoint(0, 0));
                     painter.drawPixmap(QPointF(origin), overlayWidget->grab());
                 }
                 const auto saved = pixels.save(screenshot);
+                // Stage-15.3：弹窗标题栏与几何可读证据（原生边框不在 grab 内，单独输出）。
+                for (auto* overlayWidget : overlays) {
+                    if (auto* dialog = dynamic_cast<Manual::VgmaxDialog*>(overlayWidget)) {
+                        const auto origin = dialog->mapToGlobal(QPoint(0, 0)) - window.mapToGlobal(QPoint(0, 0));
+                        std::cout << "VGMAX_OVERLAY name=" << dialog->objectName().toStdString()
+                                  << " title=\"" << dialog->windowTitle().toStdString() << "\""
+                                  << " origin=" << origin.x() << "," << origin.y()
+                                  << " size=" << dialog->width() << "x" << dialog->height()
+                                  << " visible=" << (dialog->isVisible() ? 1 : 0)
+                                  << " darkTitleBar=" << (Manual::VgmaxDialog::IsDarkTitleBarEnabled(dialog) ? 1 : 0)
+                                  << " frameless=" << (dialog->GetFrameStyle() == Manual::VgmaxDialog::FrameStyle::FramelessTool ? 1 : 0)
+                                  << '\n';
+                    }
+                }
                 std::cout << "SCREENSHOT path=" << screenshot.toStdString()
                           << " saved=" << (saved ? 1 : 0)
                           << " client=" << window.width() << "x" << window.height()

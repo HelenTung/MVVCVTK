@@ -11,6 +11,7 @@
 #include <QMainWindow>
 #include <QLabel>
 #include <QHash>
+#include <QPointer>
 #include <QStackedWidget>
 #include <QFile>
 #include <QElapsedTimer>
@@ -43,9 +44,9 @@ class QScrollArea;
 class QOpenGLWidget;
 class QTabWidget;
 class QTableWidget;
-class QTimer;
 class QToolBar;
 class QToolButton;
+class vtkRenderer;
 namespace Manual {
 class AlgorithmBusyDialog;
 class ResultReport;
@@ -204,6 +205,29 @@ public:
     bool IsStateReady() const { return m_stateReady; }
     // 浮出/悬浮的 dock 与菜单是独立顶层窗口，截图时按屏幕位置合成。
     QList<QWidget*> GetOverlayWidgets() const;
+    // Stage-15.3：弹窗注册到截图合成清单；VgmaxDialog 显示/隐藏时自动调用。
+    void RegisterOverlayWidget(QWidget* widget);
+    void UnregisterOverlayWidget(QWidget* widget);
+    // Stage-15.3 受控访问接口：Lane B/C/D 不再修改 TestWindow。
+    std::shared_ptr<VtkAppHostSession> GetHostSession() const { return GetSession(); }
+    ModulePanel* PanelForPage(const QString& pageId) const;
+    vtkRenderWindow* GetRenderWindow(const QString& viewId = QStringLiteral("primary-3d")) const;
+    vtkRenderer* GetRenderer(const QString& viewId = QStringLiteral("primary-3d")) const;
+    QJsonObject GetObjects() const { return m_objectGraph; }
+    ObjectBrowser* GetObjectBrowser() const { return m_objects; }
+    QDialog* GetReportWindow() const { return m_reportWindow; }
+    QDialog* GetStatisticsWindow() const { return m_statisticsWindow; }
+    std::uint64_t InvokeHostAction(const QString& pageId, const QString& actionName,
+        const QJsonObject& params = {}, ModulePanel::Completion onComplete = {});
+    void SetStatusMessage(const QString& text, const char* tone = "neutral");
+    // 右栏辅助属性页（相机/灯光等）：不进入 m_pages，不触发 SyncNavigation 的页面退出。
+    void RegisterAuxiliaryPage(const QString& id, QWidget* page, const QString& title = {});
+    void ShowAuxiliaryPage(const QString& id);
+    void HideAuxiliaryPage();
+    bool IsAuxiliaryPageVisible() const;
+    // 页面/对象刷新入口（原私有实现公开，供扩展使用）。
+    void RefreshObjects();
+    QWidget* GetPageWidget(const QString& pageId) const;
     bool StopSession();
     // 关闭控制器只读状态（测试宿主，不进入 SDK）：链按关闭归属决定最终退出。
     bool IsShutdownRequested() const noexcept { return m_closeRequested; }
@@ -353,7 +377,6 @@ private:
     // 测试钩子：进入/离开/切页/快速改阈值的表面模式时序与 2D 截线颜色取证。
     // 声明在 public 区，供 main.cpp 的交互入口调用。
     PrototypePage* ActivePage() const;
-    QWidget* GetPageWidget(const QString& pageId) const;
     void BuildTopBar();
     void BuildViewGrid();
     void BuildReportWorkspace();
@@ -373,7 +396,6 @@ private:
     void BindTransferHistogram();
     void UpdateStopCommand();
     void UpdateInputIdentity();
-    void RefreshObjects();
     // 统一报告导出入口：报告页控件一律从 m_resultsPage 取，文件名强制转绝对路径。
     QPushButton* PrepareReportExport(const QString& path);
     // 表面结果删除：预检依赖后依次取消长期保留、停止使用并兜底图级卸载；失败保留结果。
@@ -447,6 +469,11 @@ private:
     std::vector<Mode> m_modes;
     // 外层只承载每运行时容器；m_pages 等指针始终指向活动运行时。
     QStackedWidget* m_pageOuter = nullptr;
+    // Stage-15.3：右栏辅助属性页堆栈（相机/灯光等），与模块页互斥显示。
+    QStackedWidget* m_auxPages = nullptr;
+    QHash<QString, QWidget*> m_auxPageById;
+    QHash<QString, QString> m_auxPageTitles;
+    QVector<QPointer<QWidget>> m_overlayWidgets;
     QStackedWidget* m_browserOuter = nullptr;
     QStackedWidget* m_statisticsOuter = nullptr;
     QStackedWidget* m_grayOuter = nullptr;

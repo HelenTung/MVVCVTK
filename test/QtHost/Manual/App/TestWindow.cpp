@@ -51,6 +51,11 @@
 #include "Support/PrototypePage.h"
 #include "Support/SurfaceProperties.h"
 #include "Support/TransferEditor.h"
+#include "Support/VgmaxDialog.h"
+#include "Support/VgmaxUiCompat.h"
+#include "VgmaxWorkbenchExtensions.h"
+#include "ImportDialog.h"
+#include <vtkRenderer.h>
 #include <vtkImageData.h>
 #include <vtkSmartPointer.h>
 #include <vtkTIFFWriter.h>
@@ -684,6 +689,9 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     });
     m_layoutReady=true;
     RestoreLayout();
+    // Stage-15.3：一次性接线四个 Lane 的扩展（导入弹窗/场景设备/颜色/ROI 工具），
+    // 必须在 BuildSession（排队）前完成，字段工厂/构建钩子才能命中页面构建。
+    WireWorkbenchExtensions(*this);
     StartResponseProbe();QMetaObject::invokeMethod(this, [this] { BuildSession(); }, Qt::QueuedConnection);
     UpdateMeasurements();
 }
@@ -702,6 +710,9 @@ void TestWindow::BuildTopBar()
         if(!m_isReady||m_isClosing)return;
         NavigateTo("Data");
         if(auto* page=GetModule("Data"))if(page->GetActions().contains("Load"))page->SelectAction("Load");
+        // Stage-15.3：交互默认打开非模态导入弹窗；--background 无 --vgmax-dialogs 时属性为假，
+        // 既有 TestCaseRunner 断言（点 openVolume 后 import 页可见、无模态窗）逐字节不变。
+        if(qApp->property("vgmax.autoDialogs").toBool()) ShowImportDialog(*this);
     });
     // 5 个模式入口；内部模块标识保持不变，显示层按原型标题映射。
     auto* group=new QActionGroup(this);group->setExclusive(true);
@@ -820,7 +831,10 @@ void TestWindow::BuildTopBar()
         identity->setObjectName("inputDetailsBody");
         fields->addWidget(identity,1);auto* detailsActions=new QHBoxLayout;detailsActions->addStretch(1);
         auto* close=new QPushButton("关闭",&details);close->setObjectName("inputDetailsClose");close->setMinimumWidth(84);detailsActions->addWidget(close);fields->addLayout(detailsActions);
-        connect(close,&QPushButton::clicked,&details,&QDialog::accept);details.resize(600,280);details.exec();});
+        connect(close,&QPushButton::clicked,&details,&QDialog::accept);
+        details.setStyleSheet(GetWorkbenchDialogStyle());
+        QTimer::singleShot(0,&details,[&details]{ApplyDarkTitleBar(&details);});
+        details.resize(600,280);details.exec();});
     showInputDetailsAction->setObjectName("showInputDetails");
     connect(m_originalInputAction, &QAction::triggered, this, [this] {
         if (m_isClosing || !m_closingAdoptedDatasetKey.isEmpty() || m_originalRevision.isEmpty()) return;
@@ -1528,6 +1542,11 @@ void TestWindow::BuildSceneDock()
         }
     };
     // 通用选择上下文与模块结果目录双向镜像；只改选中，不触发任何业务动作。
+    // Stage-15.3：场景设备叶选择保留相机/灯光辅助页；其它选择退回模块页。
+    m_objects->onSelectionRestore=[this](const ObjectSelectionContext& context){
+        if(context.type==QStringLiteral("camera")||context.type==QStringLiteral("light"))return;
+        HideAuxiliaryPage();
+    };
     m_objects->onSelectionContextChanged=[this](const ObjectSelectionContext& context){
         if(m_syncingTreeSelection || !m_activeRuntime)return;
         const auto activeSource=SourceIdForRuntime(m_activeRuntime);
@@ -2522,6 +2541,12 @@ void TestWindow::BuildParameterDock()
     GetRuntime().pages->setMinimumWidth(260);GetRuntime().pages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     m_pageOuter->addWidget(GetRuntime().pages);
     m_pages=GetRuntime().pages;
+    // Stage-15.3：辅助属性页与模块页共用外层堆栈；辅助页不进入每运行时 m_pages。
+    m_auxPages=new QStackedWidget(m_pageOuter);
+    m_auxPages->setObjectName("parameterAuxPages");
+    m_auxPages->setMinimumWidth(260);
+    m_auxPages->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    m_pageOuter->addWidget(m_auxPages);
     m_parameterDock=CreateDock("parameterDock","显示",m_pageOuter,Qt::RightDockWidgetArea);
 }
 void TestWindow::BuildHistogramDock()
@@ -2564,6 +2589,9 @@ void TestWindow::BuildReportWindows()
     diagnosticLayout->addStretch();
     m_statisticsTabs->addTab(diagnosticDetails,"诊断");
     statisticsLayout->addWidget(m_statisticsTabs);
+    // Stage-15.3：报告/统计独立窗口叠加暗色弹窗视觉（objectName/边距不变）。
+    m_reportWindow->setStyleSheet(GetWorkbenchDialogStyle());
+    m_statisticsWindow->setStyleSheet(GetWorkbenchDialogStyle());
     // 从“诊断”切回“分析结果”时补刷当前页：停留在诊断页期间统计控件不可见，
     // SyncNavigation 的刷新会早退，不补刷会把上一页的陈旧内容带回第 0 页。
     connect(m_statisticsTabs,&QTabWidget::currentChanged,this,[this](int index){
@@ -3323,6 +3351,7 @@ void TestWindow::ShowReportWindow()
 {
     if(m_isClosing)return;
     m_reportOpened=true;
+    ApplyDarkTitleBar(m_reportWindow);
     m_reportWindow->show();m_reportWindow->raise();m_reportWindow->activateWindow();
 }
 void TestWindow::ShowStatisticsWindow()
@@ -3336,6 +3365,7 @@ void TestWindow::ShowStatisticsWindow()
     }
     if(auto* page=ActivePanel())m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());
     if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(true);}
+    ApplyDarkTitleBar(m_statisticsWindow);
     m_statisticsWindow->show();m_statisticsWindow->raise();m_statisticsWindow->activateWindow();
     // RefreshStatistics 以统计控件可见为前提（隐藏时直接早退）；必须先显窗并切回
     // 第 0 页再刷新，否则首次打开必然停留在“暂无可用分布数据”的空态。
@@ -3358,9 +3388,82 @@ PrototypePage* TestWindow::GetPageWidgetForTest(const QString& pageId) const
 {
     return dynamic_cast<PrototypePage*>(GetPageWidget(pageId));
 }
+ModulePanel* TestWindow::PanelForPage(const QString& pageId) const
+{
+    if (!m_activeRuntime) return nullptr;
+    for (auto* module : GetRuntime().modules)
+        if (module && PrototypePageId(module->GetName()) == pageId) return module;
+    return nullptr;
+}
+vtkRenderWindow* TestWindow::GetRenderWindow(const QString& viewId) const
+{
+    if (!m_activeRuntime) return nullptr;
+    for (const auto& view : GetRuntime().views)
+        if (view.id == viewId && view.window) return view.window.GetPointer();
+    return nullptr;
+}
+vtkRenderer* TestWindow::GetRenderer(const QString& viewId) const
+{
+    auto* window = GetRenderWindow(viewId);
+    if (!window || !window->GetRenderers()) return nullptr;
+    return window->GetRenderers()->GetFirstRenderer();
+}
+std::uint64_t TestWindow::InvokeHostAction(const QString& pageId, const QString& actionName,
+    const QJsonObject& params, ModulePanel::Completion onComplete)
+{
+    auto* panel = PanelForPage(pageId);
+    if (!panel || !panel->GetActions().contains(actionName)) return 0;
+    try {
+        return panel->SendAction(actionName, params, std::move(onComplete));
+    } catch (const std::exception& error) {
+        SetStatusMessage(QString::fromUtf8(error.what()), "error");
+        return 0;
+    }
+}
+void TestWindow::SetStatusMessage(const QString& text, const char* tone)
+{
+    ShowMessage(text, tone);
+}
+void TestWindow::RegisterAuxiliaryPage(const QString& id, QWidget* page, const QString& title)
+{
+    if (id.isEmpty() || !page || !m_auxPages) return;
+    if (m_auxPageById.contains(id) && m_auxPageById.value(id) == page) return;
+    page->setParent(m_auxPages);
+    m_auxPages->addWidget(page);
+    m_auxPageById.insert(id, page);
+    m_auxPageTitles.insert(id, title);
+}
+void TestWindow::ShowAuxiliaryPage(const QString& id)
+{
+    if (m_isClosing || !m_auxPages || !m_pageOuter) return;
+    auto* page = m_auxPageById.value(id, nullptr);
+    if (!page) return;
+    m_auxPages->setCurrentWidget(page);
+    m_pageOuter->setCurrentWidget(m_auxPages);
+    const auto title = m_auxPageTitles.value(id);
+    if (m_parameterDock && !title.isEmpty())
+        m_parameterDock->setWindowTitle(QStringLiteral("⠿ ") + title);
+}
+void TestWindow::HideAuxiliaryPage()
+{
+    if (!m_pageOuter || !m_auxPages || !m_pages) return;
+    if (m_pageOuter->currentWidget() != m_auxPages) return;
+    m_pageOuter->setCurrentWidget(m_pages);
+    if (m_parameterDock) {
+        auto* page = ActivePage();
+        m_parameterDock->setWindowTitle(
+            QStringLiteral("⠿ ") + (page ? page->GetTitle() : QStringLiteral("显示")));
+    }
+}
+bool TestWindow::IsAuxiliaryPageVisible() const
+{
+    return m_pageOuter && m_auxPages && m_pageOuter->currentWidget() == m_auxPages;
+}
 void TestWindow::NavigateTo(const QString& pageId)
 {
     if(m_isClosing)return;
+    // 切往模块页时先退出相机/灯光辅助页，避免顶栏切页后仍滞留在 m_auxPages。
+    HideAuxiliaryPage();
     if(auto* page=GetPageWidget(pageId))m_pages->setCurrentWidget(page);
 }
 void TestWindow::ShowPage(const QString& pageId)
@@ -3414,6 +3517,9 @@ void TestWindow::RefreshImportFooterState()
 void TestWindow::SyncNavigation()
 {
     if(m_isClosing||!m_pages)return;
+    // 切回任意模块页时自动退出辅助属性页（相机/灯光）。
+    if(m_pageOuter&&m_auxPages&&m_pageOuter->currentWidget()==m_auxPages)
+        m_pageOuter->setCurrentWidget(m_pages);
     auto* prototype=ActivePage();
     auto* page=prototype?prototype->GetPanel():nullptr;
     const auto pageId=prototype?prototype->GetPageId():QString();
@@ -5981,7 +6087,24 @@ QList<QWidget*> TestWindow::GetOverlayWidgets() const
     if(m_statePopup && m_statePopup->isVisible())overlays.append(m_statePopup);
     if(m_stateSubmenu && m_stateSubmenu->isVisible())overlays.append(m_stateSubmenu);
     if(m_transferEditor && m_transferEditor->isVisible())overlays.append(m_transferEditor);
+    // Stage-15.3：VGMAX 非模态弹窗（导入/色标/外观/ROI 工具）在显示时自动注册。
+    for(const auto& widget:m_overlayWidgets)
+        if(widget && widget->isVisible() && !overlays.contains(widget.data()))
+            overlays.append(widget.data());
     return overlays;
+}
+void TestWindow::RegisterOverlayWidget(QWidget* widget)
+{
+    if(!widget)return;
+    for(const auto& entry:m_overlayWidgets)
+        if(entry==widget)return;
+    m_overlayWidgets.append(QPointer<QWidget>(widget));
+}
+void TestWindow::UnregisterOverlayWidget(QWidget* widget)
+{
+    for(int index=m_overlayWidgets.size()-1;index>=0;--index)
+        if(m_overlayWidgets[index].isNull()||m_overlayWidgets[index].data()==widget)
+            m_overlayWidgets.removeAt(index);
 }
 void TestWindow::SeedRoiDemo(std::function<void()> done)
 {
@@ -9242,6 +9365,8 @@ bool TestWindow::ApplyState(const QString& state)
         });
         return true;
     }
+    // Stage-15.3：扩展状态（vgmax-import-* 等）在既有状态链之后统一分派。
+    if (HandleExtensionState(*this, state)) return true;
     return false;
 }
 std::vector<SessionRuntime*> TestWindow::GetOwnedRuntimes() const
@@ -9252,6 +9377,11 @@ std::vector<SessionRuntime*> TestWindow::GetOwnedRuntimes() const
 }
 TestWindow::~TestWindow()
 {
+    // Stage-15.3：先取出弹窗清单再隐藏，避免 hideEvent 注销叠层时改动正在遍历的容器。
+    const auto overlays = m_overlayWidgets;
+    m_overlayWidgets.clear();
+    for (const auto& overlay : overlays)
+        if (overlay) overlay->hide();
     StopLogWriter(true);
     SaveLayout();
     m_isClosing = true;
@@ -9934,34 +10064,7 @@ void TestWindow::RunClickChain(const QString& outputDir)
         return true;
     };
     const auto clickWidget = [&](QWidget* target) {
-        if (!target) { note("CLICK target=null"); return false; }
-        note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4")
-            .arg(target->objectName()).arg(target->metaObject()->className())
-            .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
-        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
-        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
-            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
-            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
-        }
-        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
-        auto local = target->rect().center();
-        if (viewport) {
-            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
-            if (visibleRect.isEmpty()) {
-                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
-                return false;
-            }
-            local = visibleRect.center();
-        }
-        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
-            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
-                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
-                    .arg(target->objectName(), hit->objectName()));
-                return false;
-            }
-        }
-        return clickGlobal(target, target->mapToGlobal(local));
+        return Manual::ClickControlCompat(target, [&note](const QString& text) { note(text); });
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -10572,34 +10675,7 @@ void TestWindow::RunClickChain2(const QString& outputDir)
         return true;
     };
     const auto clickWidget = [&](QWidget* target) {
-        if (!target) { note("CLICK target=null"); return false; }
-        note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4")
-            .arg(target->objectName()).arg(target->metaObject()->className())
-            .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
-        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
-        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
-            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
-            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
-        }
-        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
-        auto local = target->rect().center();
-        if (viewport) {
-            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
-            if (visibleRect.isEmpty()) {
-                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
-                return false;
-            }
-            local = visibleRect.center();
-        }
-        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
-            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
-                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
-                    .arg(target->objectName(), hit->objectName()));
-                return false;
-            }
-        }
-        return clickGlobal(target, target->mapToGlobal(local));
+        return Manual::ClickControlCompat(target, [&note](const QString& text) { note(text); });
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -10997,73 +11073,7 @@ void TestWindow::RunChainCombo(const QString& outputDir, const QString& chainId)
         return true;
     };
     const auto clickWidget = [&](QWidget* target) {
-        if (!target) { note("CLICK target=null"); return false; }
-        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3")
-            .arg(target->objectName()).arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        // 目标可能在滚动区内：先把目标滚进视口，再取“目标与视口交集”的中心。
-        // 直接取控件几何中心会把半隐藏控件的点击落到相邻面板（直方图/页脚按钮）。
-        QAbstractScrollArea* area = nullptr; QScrollArea* scroll = nullptr;
-        for (auto* ancestor = target->parentWidget(); ancestor && (!area || !scroll); ancestor = ancestor->parentWidget()) {
-            if (!area) area = qobject_cast<QAbstractScrollArea*>(ancestor);
-            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
-        }
-        QWidget* viewport = area ? area->viewport() : nullptr;
-        if (scroll && viewport) {
-            scroll->ensureWidgetVisible(target, 12, 12);
-            QCoreApplication::processEvents();
-        }
-        auto local = target->rect().center();
-        if (viewport) {
-            const auto visibleRect = target->rect().intersected(
-                QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
-            if (visibleRect.isEmpty()) {
-                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
-                return false;
-            }
-            local = visibleRect.center();
-        }
-        // 命中保护按真实鼠标分发判定（尊重父级裁剪），而不是遍历子控件几何。
-        if (auto* top = target->window()) {
-            const auto center = target->mapToGlobal(local);
-            auto* hit = QApplication::widgetAt(center);
-            if (hit && hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
-                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
-                    .arg(target->objectName(), hit->objectName()));
-                const auto describe = [&](const QString& label, QWidget* widget) {
-                    if (!widget) { note(label + "=<null>"); return; }
-                    QString chain;
-                    for (auto* parent = widget->parentWidget(); parent; parent = parent->parentWidget()) {
-                        chain += parent->objectName().isEmpty()
-                            ? QString::fromLatin1(parent->metaObject()->className()) : parent->objectName();
-                        chain += parent->isWindow() ? QStringLiteral("(window)") : QString();
-                        chain += QStringLiteral(" < ");
-                    }
-                    note(QString("%1 name=%2 geom=%3,%4 %5x%6 global=%7,%8 visible=%9 window=%10 chain=%11")
-                        .arg(label, widget->objectName()).arg(widget->x()).arg(widget->y())
-                        .arg(widget->width()).arg(widget->height())
-                        .arg(widget->mapToGlobal(QPoint(0, 0)).x()).arg(widget->mapToGlobal(QPoint(0, 0)).y())
-                        .arg(widget->isVisible() ? 1 : 0).arg(widget->window() == top ? 1 : 0).arg(chain));
-                };
-                describe("OCCL_TARGET", target);
-                describe("OCCL_HIT", hit);
-                if (m_grayDock) {
-                    note(QString("OCCL_DOCK gray floating=%1 visible=%2 geom=%3,%4 %5x%6 global=%7,%8")
-                        .arg(m_grayDock->isFloating() ? 1 : 0).arg(m_grayDock->isVisible() ? 1 : 0)
-                        .arg(m_grayDock->x()).arg(m_grayDock->y()).arg(m_grayDock->width()).arg(m_grayDock->height())
-                        .arg(m_grayDock->mapToGlobal(QPoint(0, 0)).x()).arg(m_grayDock->mapToGlobal(QPoint(0, 0)).y()));
-                    describe("OCCL_GRAYPAGES", m_grayPages);
-                }
-                if (m_parameterDock) {
-                    note(QString("OCCL_DOCK param floating=%1 visible=%2 geom=%3,%4 %5x%6 global=%7,%8")
-                        .arg(m_parameterDock->isFloating() ? 1 : 0).arg(m_parameterDock->isVisible() ? 1 : 0)
-                        .arg(m_parameterDock->x()).arg(m_parameterDock->y()).arg(m_parameterDock->width()).arg(m_parameterDock->height())
-                        .arg(m_parameterDock->mapToGlobal(QPoint(0, 0)).x()).arg(m_parameterDock->mapToGlobal(QPoint(0, 0)).y()));
-                }
-                shot(QString("occlusion-%1").arg(target->objectName()));
-                return false;
-            }
-        }
-        return clickGlobal(target, target->mapToGlobal(local));
+        return Manual::ClickControlCompat(target, [&note](const QString& text) { note(text); });
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -15600,32 +15610,7 @@ void TestWindow::RunRoiShapes(const QString& outputDir)
         sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
     };
     const auto clickWidget = [&](QWidget* target) {
-        if (!target) { note("CLICK target=null"); return; }
-        note(QString("CLICK_HIT target=%1 enabled=%2").arg(target->objectName()).arg(target->isEnabled() ? 1 : 0));
-        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
-        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
-        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
-            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
-            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
-        }
-        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
-        auto local = target->rect().center();
-        if (viewport) {
-            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
-            if (visibleRect.isEmpty()) {
-                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
-                return;
-            }
-            local = visibleRect.center();
-        }
-        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
-            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
-                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
-                    .arg(target->objectName(), hit->objectName()));
-                return;
-            }
-        }
-        clickGlobal(target, target->mapToGlobal(local));
+        return Manual::ClickControlCompat(target, [&note](const QString& text) { note(text); });
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -16974,33 +16959,7 @@ void TestWindow::RunRoiEditOp(const QString& outputDir)
         sendMouse(receiver, QEvent::MouseButtonRelease, global, Qt::NoButton, Qt::LeftButton);
     };
     const auto clickWidget = [&](QWidget* target) {
-        if (!target) { note("CLICK target=null"); return; }
-        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
-            .arg(target->isEnabled() ? 1 : 0).arg(target->isVisible() ? 1 : 0));
-        // 目标可能在滚动区内：先滚进视口，再取目标与视口交集的可见中心。
-        QWidget* viewport = nullptr; QScrollArea* scroll = nullptr;
-        for (auto* ancestor = target->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
-            if (!scroll) scroll = qobject_cast<QScrollArea*>(ancestor);
-            if (!viewport) if (auto* area = qobject_cast<QAbstractScrollArea*>(ancestor)) viewport = area->viewport();
-        }
-        if (scroll && viewport) { scroll->ensureWidgetVisible(target, 12, 12); QCoreApplication::processEvents(); }
-        auto local = target->rect().center();
-        if (viewport) {
-            const auto visibleRect = target->rect().intersected(QRect(target->mapFrom(viewport, QPoint(0, 0)), viewport->size()));
-            if (visibleRect.isEmpty()) {
-                note(QString("RESULT item=%1 status=fail reason=click-invisible").arg(target->objectName()));
-                return;
-            }
-            local = visibleRect.center();
-        }
-        if (auto* hit = QApplication::widgetAt(target->mapToGlobal(local))) {
-            if (hit != target && !target->isAncestorOf(hit) && !hit->isAncestorOf(target)) {
-                note(QString("RESULT item=%1 status=fail reason=click-occluded hit=%2")
-                    .arg(target->objectName(), hit->objectName()));
-                return;
-            }
-        }
-        clickGlobal(target, target->mapToGlobal(local));
+        return Manual::ClickControlCompat(target, [&note](const QString& text) { note(text); });
     };
     const auto typeInto = [&](const QString& id, const QString& text) {
         auto* edit = findChild<QLineEdit*>(id);
@@ -18373,41 +18332,7 @@ void TestWindow::RunRoiControl3D(const QString& outputDir, bool cancelOnly)
         sendMouse(receiver,QEvent::MouseButtonRelease,global,Qt::NoButton,Qt::LeftButton);
     };
     const auto clickWidget=[&](QWidget* target)->bool{
-        if(!target){note("CLICK target=null");return false;}
-        note(QString("CLICK_HIT target=%1 enabled=%2 visible=%3").arg(target->objectName())
-            .arg(target->isEnabled()?1:0).arg(target->isVisible()?1:0));
-        if(!target->isVisible() || !target->isEnabled())return false;
-        QPointer<QWidget> guard=target;
-        for(auto* ancestor=target->parentWidget();ancestor;ancestor=ancestor->parentWidget()){
-            if(auto* scroll=qobject_cast<QScrollArea*>(ancestor))
-                scroll->ensureWidgetVisible(target,12,12);
-        }
-        QCoreApplication::processEvents();
-        if(!guard || !target->isVisible() || !target->isEnabled())return false;
-        QRect visible=target->rect();
-        for(auto* ancestor=target->parentWidget();ancestor;ancestor=ancestor->parentWidget()){
-            visible=visible.intersected(QRect(target->mapFromGlobal(ancestor->mapToGlobal(QPoint())),ancestor->size()));
-            if(ancestor==target->window())break;
-        }
-        if(visible.isEmpty())return false;
-        const auto hitTarget=[&](const QPoint& point){
-            auto* window=target->window();
-            auto* hit=window->childAt(window->mapFromGlobal(target->mapToGlobal(point)));
-            return hit==target || (hit && target->isAncestorOf(hit));
-        };
-        auto local=visible.center();
-        if(!hitTarget(local)){
-            bool found=false;
-            for(int y=visible.top();y<=visible.bottom() && !found;y+=3)
-                for(int x=visible.left();x<=visible.right() && !found;x+=3)
-                    if(hitTarget({x,y})){local={x,y};found=true;}
-            if(!found){
-                note("RESULT item="+target->objectName()+" status=fail reason=click-occluded");
-                return false;
-            }
-        }
-        clickGlobal(target,target->mapToGlobal(local));
-        return true;
+        return Manual::ClickControlCompat(target,[&note](const QString& text){note(text);});
     };
     const auto typeInto=[&](const QString& id,const QString& text){
         auto* page=ActivePage();
@@ -27074,7 +26999,6 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
 
         // AlgorithmBusyDialog：无边框紧凑暗色浮窗；旧标题行/分割线已移除。
         QDialog* busy = CreateAlgorithmBusyDialogForTest(this);
-        auto* busyHeading = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyHeading")) : nullptr;
         auto* busyLabel = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyLabel")) : nullptr;
         auto* busyProgress = busy ? busy->findChild<QProgressBar*>(QStringLiteral("algoBusyProgress")) : nullptr;
         auto* busyPercent = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyPercent")) : nullptr;
@@ -27083,9 +27007,9 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         QApplication::processEvents();
         check(busy && busy->windowTitle() == QStringLiteral("算法进度")
                 && busy->objectName() == QStringLiteral("algoBusyDialog")
-                && busyHeading == nullptr && busyLabel && busyProgress && busyPercent && busyCancel
+                && busyLabel && busyProgress && busyPercent && busyCancel
                 && busy->windowFlags().testFlag(Qt::FramelessWindowHint)
-                && busy->minimumWidth() >= 300 && busy->width() >= 300 && busy->width() <= 360
+                && busy->minimumWidth() >= 300 && busy->width() >= 300 && busy->width() <= 440
                 && busy->height() > 30
                 && busy->internalWinId() != 0
                 && busyLabel->wordWrap() && busyProgress->height() <= 8
@@ -27101,16 +27025,15 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
 
         // LoadStageDialog：无边框紧凑浮窗；旧标题行/分割线已移除。
         QDialog* load = CreateLoadStageDialogForTest(this);
-        auto* loadHeading = load ? load->findChild<QLabel*>(QStringLiteral("loadStageHeading")) : nullptr;
         auto* loadLabel = load ? load->findChild<QLabel*>(QStringLiteral("loadStageLabel")) : nullptr;
         auto* loadBar = load ? load->findChild<QProgressBar*>(QStringLiteral("loadStageBar")) : nullptr;
         if (load) load->show();
         QApplication::processEvents();
         check(load && load->windowTitle() == QStringLiteral("文件加载")
                 && load->objectName() == QStringLiteral("loadStageDialog")
-                && loadHeading == nullptr && loadLabel && loadBar
+                && loadLabel && loadBar
                 && load->windowFlags().testFlag(Qt::FramelessWindowHint)
-                && load->minimumWidth() >= 300 && load->width() >= 300 && load->width() <= 360
+                && load->minimumWidth() >= 300 && load->width() >= 300 && load->width() <= 440
                 && load->height() > 30 && load->internalWinId() != 0
                 && loadLabel->wordWrap() && loadBar->maximum() == 0 && loadBar->height() <= 8,
             "wave-r4-load-dialog-shell",

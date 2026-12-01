@@ -65,6 +65,8 @@ struct ProtoField {
     bool disabled = false;
     // 内部状态字段（任务/编辑目标/元信息）不参与页面排版，只保留控件与提交链。
     bool hidden = false;
+    // Stage-15.3：迁入弹窗的规范控件保持隐藏，但仍必须参与 Collect 提交。
+    bool alwaysSubmit = false;
     QString disabledReason;
     QString placeholder;
     QString kinds;
@@ -259,6 +261,25 @@ public:
     // 测试与树端共用页面动作入口：页脚按钮已移除，动作仍走原提交链。
     bool InvokePageAction(const QString& id);
     bool IsPageActionEnabled(const QString& id) const;
+    // Stage-15.3 冻结扩展点：Lane B/C/D 只通过这些入口接线，不再修改本类。
+    using PageBuiltHook = std::function<void(PrototypePage&)>;
+    using CustomFieldFactory = std::function<QWidget*(const ProtoField& field, QWidget* parent)>;
+    static void RegisterCustomFieldFactory(const QString& type, CustomFieldFactory factory);
+    static void RegisterPageBuiltHook(const QString& pageId, PageBuiltHook hook);
+    // 外部动作：InvokePageAction 先询问；返回 true 表示已处理。
+    std::function<bool(const QString& actionId)> onExternalAction;
+    // 隐藏规范控件揭示：Lane D 打开工具弹窗/切到对应页签并注册可见镜像。
+    std::function<QWidget*(const QString& fieldId, const QString& value)> onRevealField;
+    bool RevealField(const QString& fieldId, const QString& value = {});
+    void RegisterVisibleMirror(const QString& fieldId, QWidget* mirror,
+        const QString& value = {});
+    QWidget* FindVisibleMirror(const QString& fieldId, const QString& value = {}) const;
+    // 由控件反查规范字段 id 与选项值（供点击兼容垫片使用）。
+    QString ResolveFieldIdForWidget(const QWidget* widget, QString* value = nullptr) const;
+    // 受控测试：整行向量写入（逐轴 text + editingFinished），返回是否命中字段。
+    bool SetFieldVectorForTest(const QString& fieldId, const QJsonArray& values);
+    // 受控测试/弹窗初值：读取当前模型值（不触发提交）。
+    QJsonValue GetFieldValueForTest(const QString& fieldId) const;
     bool HasLiveCropRetryCallbacksForTest() const;
     // 姿态页：仅编辑态允许改参数，确认/取消后回到禁用态。
     void SetBodyEnabled(bool enabled);
@@ -381,6 +402,12 @@ private:
     };
     QVector<FieldWidgets> m_fields;
     QVector<FieldWidgets> m_groups;
+    struct VisibleMirror {
+        QString fieldId;
+        QString value;
+        QPointer<QWidget> widget;
+    };
+    QVector<VisibleMirror> m_visibleMirrors;
     QHash<QString, QWidget*> m_groupByTitle;
     QHash<QString, QJsonValue> m_values;
     // ROI 页只读投影：场景树选中、输入源列表与编辑目标行。

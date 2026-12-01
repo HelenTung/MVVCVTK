@@ -1,6 +1,12 @@
 // 测试用途：报告序列化和表格显示只消费运行记录，不调用业务或渲染核心。
 #include "ResultReport.h"
+#include "SurfaceProperties.h"
+#include "ThemeTokens.h"
 #include "UiText.h"
+#include "VgmaxDialog.h"
+#include "WorkbenchStyle.h"
+#include "App/TestWindow.h"
+#include "App/VgmaxWorkbenchExtensions.h"
 #include "ReportComparison.h"
 #include "ReportStorage.h"
 #include <QAbstractTableModel>
@@ -9,6 +15,10 @@
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QTreeWidget>
+#include <QCoreApplication>
+#include <QEvent>
+#include <QFrame>
+#include <QPointer>
 #include <QLineEdit>
 #include <QCheckBox>
 #include <QPlainTextEdit>
@@ -65,8 +75,10 @@
 #include <queue>
 #include <cmath>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <algorithm>
+#include <utility>
 namespace Manual {
 namespace {
 
@@ -292,9 +304,198 @@ ResultReport::~ResultReport()
     if(m_rowScan && m_rowScan->future.valid())m_rowScan->future.wait();
     m_task.reset();m_rowScan.reset();m_pendingRowScan.reset();
 }
+namespace {
+QString ResultReportHex(const QColor& color)
+{
+    return VgmaxDialog::AuditColor(color).name(QColor::HexRgb);
+}
+// Stage-15.3：报告页暗色卡片；objectName/CSV/选择/异步语义不变，只统一控件质感。
+QString ResultReportStyle()
+{
+    const auto& tokens = IndustrialDarkTokens();
+    QString qss = QStringLiteral(R"(
+QFrame#resultReportDivider { background: @divider; border: none; max-height: 1px; }
+QWidget#resultReport QLabel#reportSummary {
+    background: @inputSurface; color: @text; border: 1px solid @divider;
+    border-radius: 2px; padding: 8px 10px;
+}
+QPushButton#exportReportCsv {
+    background: @primary; color: #ffffff; border: 1px solid @primary;
+}
+QPushButton#exportReportCsv:hover { background: @primary; color: #ffffff; }
+QPushButton#exportReportCsv:disabled {
+    background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
+}
+QTreeWidget#reportList { background: @canvas; border: 1px solid @divider; border-radius: 2px; }
+QTreeWidget#reportList::item { padding: 3px 4px; }
+QTableView#reportTable {
+    background: @canvas; alternate-background-color: @inputSurface;
+    border: 1px solid @divider; border-radius: 2px;
+}
+QPlainTextEdit#reportConditions {
+    background: @canvas; color: @text; border: 1px solid @divider; border-radius: 2px;
+}
+QTabWidget::pane { border: 1px solid @divider; background: @surface; }
+QTabBar::tab {
+    background: @surface; color: @muted; padding: 5px 12px;
+    border: 1px solid @divider; border-bottom: none;
+}
+QTabBar::tab:selected { background: @canvas; color: @text; }
+QProgressBar#reportExportProgress {
+    background: @inputSurface; border: 1px solid @divider; border-radius: 2px;
+    min-height: 6px; max-height: 6px;
+}
+QProgressBar#reportExportProgress::chunk { background: @primary; border-radius: 1px; }
+)");
+    const std::pair<const char*, QString> values[]{
+        {"@divider", ResultReportHex(tokens.divider)},
+        {"@inputSurface", ResultReportHex(tokens.inputSurface)},
+        {"@text", ResultReportHex(tokens.text)},
+        {"@primary", ResultReportHex(tokens.primary)},
+        {"@disabledSurface", ResultReportHex(tokens.disabledSurface)},
+        {"@disabledText", ResultReportHex(tokens.disabledText)},
+        {"@disabledLine", ResultReportHex(tokens.disabledLine)},
+        {"@canvas", ResultReportHex(tokens.canvas)},
+        {"@muted", ResultReportHex(tokens.muted)},
+        {"@surface", ResultReportHex(tokens.surface)}};
+    for (const auto& value : values) qss.replace(value.first, value.second);
+    return qss;
+}
+// Stage-15.3 Lane E 截图验收状态：用真实弹窗类展示暗黑卡片，不阻塞自动化事件循环。
+QJsonObject LaneESurfaceSample()
+{
+    QJsonObject summary;
+    summary["purpose"] = 2;
+    summary["isCurrentInput"] = true;
+    summary["method"] = 7;
+    summary["acceptedPoints"] = 18432;
+    summary["rejectedPoints"] = 96;
+    summary["lowContrastPoints"] = 24;
+    summary["truncatedPoints"] = 0;
+    summary["points"] = 18552;
+    summary["objectCount"] = 3;
+    summary["validSurfaceAreaObjectCount"] = 3;
+    summary["validSurfaceVolumeObjectCount"] = 2;
+    summary["truncatedSurfaceObjectCount"] = 0;
+    summary["closedSurfaceVolumeObjectCount"] = 2;
+    summary["validSurfaceAreaMM2"] = 412.75;
+    summary["totalSurfaceAreaMM2"] = 412.75;
+    summary["validSurfaceVolumeMM3"] = 96.5;
+    summary["totalSurfaceVolumeMM3"] = 96.5;
+    summary["isDisplayComplete"] = true;
+    summary["hasDisplayFailure"] = false;
+    summary["displayLoadedBatches"] = "5";
+    summary["displayRequestedBatches"] = "5";
+    QJsonArray objects;
+    for (int index = 1; index <= 3; ++index) {
+        objects.append(QJsonObject{
+            {"objectIndex", index}, {"closed", index < 3}, {"manifold", true},
+            {"truncated", false}, {"orientationValid", true},
+            {"pointCount", 1024 * index}, {"triangleCount", 2048 * index},
+            {"area", 137.5 * index}, {"areaValidity", 0},
+            {"volume", index < 3 ? 32.25 * index : 0.0},
+            {"volumeValidity", index < 3 ? 0 : 1},
+            {"volumeMethod", index < 3 ? 1 : 0}});
+    }
+    summary["objects"] = objects;
+    summary["nextObjectOffset"] = 3;
+    summary["objectsComplete"] = true;
+    return summary;
+}
+bool HandleLaneEExtensionState(TestWindow& window, const QString& state)
+{
+    const bool busyState = state == QLatin1String("vgmax-busy-indeterminate")
+        || state == QLatin1String("vgmax-busy-cancel");
+    if (busyState) {
+        static QPointer<QDialog> preview;
+        if (!preview) preview = TestWindow::CreateAlgorithmBusyDialogForTest(&window);
+        if (!preview) return false;
+        const bool cancelable = state.endsWith(QLatin1String("-cancel"));
+        const std::optional<double> progress = cancelable ? std::optional<double>(0.0) : std::nullopt;
+        TestWindow::ConfigureAlgorithmBusyDialogForTest(preview,
+            cancelable ? QStringLiteral("区域膨胀正在计算中…") : QStringLiteral("表面测定正在测定中…"),
+            progress, cancelable);
+        preview->setProperty("vgmaxExtensionState", state);
+        window.RegisterOverlayWidget(preview);
+        preview->show();
+        preview->raise();
+        // 只派发布局请求，不跑通用事件循环：避免在截图状态里重入调用方定时器。
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+        return true;
+    }
+    if (state == QLatin1String("vgmax-load-stage")) {
+        static QPointer<QDialog> preview;
+        if (!preview) preview = TestWindow::CreateLoadStageDialogForTest(&window);
+        if (!preview) return false;
+        if (auto* label = preview->findChild<QLabel*>(QStringLiteral("loadStageLabel")))
+            label->setText(QStringLiteral("正在读取体数据…"));
+        if (auto* bar = preview->findChild<QProgressBar*>(QStringLiteral("loadStageBar")))
+            bar->setRange(0, 0);
+        preview->setProperty("vgmaxExtensionState", state);
+        window.RegisterOverlayWidget(preview);
+        preview->show();
+        preview->raise();
+        // 只派发布局请求，不跑通用事件循环：避免在截图状态里重入调用方定时器。
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+        return true;
+    }
+    if (state == QLatin1String("vgmax-surface-props")) {
+        static QPointer<SurfacePropertiesDialog> preview;
+        if (!preview) {
+            preview = new SurfacePropertiesDialog(&window);
+            preview->setProperty("vgmaxExtensionState", state);
+            const auto sample = LaneESurfaceSample();
+            preview->ShowProperties([sample](std::uint64_t, std::size_t) { return sample; });
+        }
+        if (!preview->isVisible()) preview->show();
+        preview->raise();
+        window.RegisterOverlayWidget(preview);
+        // 只派发布局请求，不跑通用事件循环：避免在截图状态里重入调用方定时器。
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+        return true;
+    }
+    if (state == QLatin1String("vgmax-messagebox-dark")) {
+        static QPointer<QMessageBox> preview;
+        if (!preview) {
+            preview = new QMessageBox(&window);
+            preview->setObjectName(QStringLiteral("vgmaxMessageBoxDark"));
+            preview->setWindowTitle(QStringLiteral("表面测定"));
+            preview->setText(QStringLiteral("表面测定已完成"));
+            preview->setInformativeText(QStringLiteral("结果已加入场景树，可在属性页核对面积与体积。"));
+            preview->setIcon(QMessageBox::Information);
+            preview->setStandardButtons(QMessageBox::Ok);
+            preview->setModal(false);
+            preview->setWindowModality(Qt::NonModal);
+            preview->setAttribute(Qt::WA_DeleteOnClose, true);
+            preview->setStyleSheet(VgmaxDialog::DialogStyleSheet());
+            preview->setProperty("vgmaxExtensionState", state);
+            window.RegisterOverlayWidget(preview);
+        }
+        preview->show();
+        preview->raise();
+        if (preview->internalWinId()) ApplyDarkTitleBar(preview);
+        // 只派发布局请求，不跑通用事件循环：避免在截图状态里重入调用方定时器。
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+        return true;
+    }
+    return false;
+}
+void EnsureLaneEExtensionHandler()
+{
+    // ResultReport 首次构造时幂等注册；报告窗口在 TestWindow 启动期创建。
+    static const bool installed = [] {
+        RegisterExtensionStateHandler(HandleLaneEExtensionState);
+        return true;
+    }();
+    Q_UNUSED(installed);
+}
+}
 ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
 {
     setObjectName("resultReport");
+    // Stage-15.3：报告页暗色卡片；同时承接 Lane E 截图验收状态注册（幂等）。
+    EnsureLaneEExtensionHandler();
+    setStyleSheet(ResultReportStyle());
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(14,12,14,12);
     layout->setSpacing(10);
@@ -333,6 +534,13 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
         RefreshFailures();ShowReports();
     });
     RefreshFailures();
+    // 1px 分割线：摘要/筛选工具区与报告明细分层，保持原有布局高度预算。
+    auto* divider = new QFrame(this);
+    divider->setObjectName("resultReportDivider");
+    divider->setFrameShape(QFrame::NoFrame);
+    divider->setFixedHeight(1);
+    divider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    layout->addWidget(divider);
     m_buildTimer=new QTimer(this);m_buildTimer->setSingleShot(true);m_buildTimer->setTimerType(Qt::CoarseTimer);
     connect(m_buildTimer,&QTimer::timeout,this,[this]{ContinueGeneration();});
     // Qt 5.14.2 Win32 的短定时器依赖投递事件唤醒；完成/取消收口使用原生 WM_TIMER。

@@ -2,7 +2,9 @@ add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
     UiChainSimTests.cpp UiChainSimTests.h
     RecordWriterStress.cpp RecordWriterStress.h
     ReportWorkflowTests.cpp ReportWorkflowTests.h ReportRepairTests.cpp ReportLargeTests.cpp ReportLargeTests.h
-    RoiContinuousRegression.py ReportLargeRegression.py)
+    RoiContinuousRegression.py ReportLargeRegression.py
+    Stage15_3VgmaxTests.h Stage15_3LaneATests.cpp Stage15_3LaneBTests.cpp
+    Stage15_3LaneCTests.cpp Stage15_3LaneDTests.cpp Stage15_3LaneETests.cpp)
 if(TARGET MVVCVTK::GapAnalysis)
     target_sources(qt_feature_tests PRIVATE GapReportTests.cpp GapReportTests.h)
 endif()
@@ -42,6 +44,11 @@ if(TARGET MVVCVTK::PartSegmentation)
     SetTestRuntime(QtFeature.PartOpacityIntent qt_feature_tests)
     set_tests_properties(QtFeature.PartOpacityIntent PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 endif()
+# Stage-15.3 VGMAX UI：导入弹窗非模态/尺寸识别/字节校验/会话记忆与扩展点基座。
+add_test(NAME QtFeature.Stage15_3VgmaxUi COMMAND qt_feature_tests --background --vgmax-stage15-3-tests
+    --vgmax-stage15-3-output "${CMAKE_CURRENT_BINARY_DIR}/stage15-3-vgmax-ui-$<CONFIG>")
+SetTestRuntime(QtFeature.Stage15_3VgmaxUi qt_feature_tests)
+set_tests_properties(QtFeature.Stage15_3VgmaxUi PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 add_test(NAME QtFeature.Reports COMMAND qt_feature_tests --background --reports-only)
 SetTestRuntime(QtFeature.Reports qt_feature_tests)
 set_tests_properties(QtFeature.Reports PROPERTIES TIMEOUT 0 LABELS "Reports;preview")
