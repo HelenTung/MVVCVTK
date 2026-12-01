@@ -717,7 +717,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     panel->AttachAction("OpenGap",{{"roi",""}},[panel,feature](auto id,const auto& p) {
         const auto input=panel->GetSession()->GetImageDescriptor();if(!input)throw std::invalid_argument("请先选择源数据");
         QJsonValue selected=p["roi"];if(selected.toString().isEmpty() && feature->GetState().committedRoi)selected=GetRefText(*feature->GetState().committedRoi);
-        const auto roi=GetSelectedRoi(*panel->GetSession(),selected,input->dataRevision);if(!roi)throw std::invalid_argument("请选择已保存的正式区域");
+        const auto roi=GetSelectedRoi(*panel->GetSession(),selected,input->dataRevision);if(!roi)throw std::invalid_argument("请选择已保存的 ROI");
         if(panel->GetContext().workflow.onNavigate)panel->GetContext().workflow.onNavigate("Gap","Start",{{"evaluationRoi",GetRefText(*roi)}});panel->SetComplete(id,"ParametersCopied");
     },TestPolicy::Read);
 #endif

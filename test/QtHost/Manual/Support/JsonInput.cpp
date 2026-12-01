@@ -247,7 +247,7 @@ DataRevisionRef GetRef(const QJsonValue& value)
     DataRevisionRef result;
     for (int index = 0; index < 16; ++index) result.entityId.bytes[index] = static_cast<std::uint8_t>(bytes[index]);
     result.generation = GetId(text.mid(33));
-    if (!GetDataRevisionRefValid(result)) throw std::invalid_argument("数据版本不能为空");
+    if (!GetDataRevisionRefValid(result)) throw std::invalid_argument("输入源不能为空");
     return result;
 }
 

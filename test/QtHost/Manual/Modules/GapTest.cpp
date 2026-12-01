@@ -331,7 +331,7 @@ ModulePanel* CreateGapTest(TestContext context, std::shared_ptr<GapHostFeature> 
     },TestPolicy::View);
     panel->AttachAction("LocateDefectById",{{"result","listed"},{"regionId","1"}},[panel,getReader,getRegionId](auto id,const auto& p){
         const auto reader=getReader(p);const auto geometry=reader->GetGeometry(getRegionId(p),0,0,1);
-        if(geometry.error!=GapReadError::None||geometry.points.empty())throw std::invalid_argument("该孔隙没有可定位的正式几何");
+        if(geometry.error!=GapReadError::None||geometry.points.empty())throw std::invalid_argument("该孔隙没有可定位的几何");
         const auto world=panel->GetContext().workflow.getModelWorldPosition(reader->GetMetadata().source,geometry.points[0]);
         HostSessionSetRequest request;request.cursor=HostCursorParams{world,-1};panel->SendHost(id,std::move(request));
     },TestPolicy::View);

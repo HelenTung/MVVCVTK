@@ -4634,7 +4634,7 @@ void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
         Check(FindNode(tree, "parts-all") == nullptr,
             "no 全部零件 intermediate directory remains");
         auto* more = FindNode(tree, "parts-show-more");
-        Check(more && more->text(0) == QString("显示更多（+100） · 其余 %1 个").arg(remaining),
+        Check(more && more->text(0) == QString("显示更多（+100，共 %1 个）").arg(remaining),
             "ShowMoreParts counts remaining catalog parts");
         int rows = 0;
         for (QTreeWidgetItemIterator it(tree); *it; ++it) ++rows;

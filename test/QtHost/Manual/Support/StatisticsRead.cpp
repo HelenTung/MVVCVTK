@@ -181,7 +181,7 @@ StatisticsSamples ReferenceDataSource::ReadGraySamples(DataRevisionRef source,Da
 {
     if(!m_data)throw std::runtime_error("统计读取器已停止");const auto graph=m_data->GetDataGraph();const auto data=m_data->GetData(graph,source);
     const auto image=data ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(data->payload) : nullptr;
-    if(!image || !image->GetValid() || image->GetComponentCount()!=1)throw std::runtime_error("源数据版本不可读或不是单分量图像");
+    if(!image || !image->GetValid() || image->GetComponentCount()!=1)throw std::runtime_error("输入数据不可读或不是单分量图像");
     const auto& grid=image->GetGeometry();const auto total=GetGridVoxelCount(grid).value();
     // 仅为界面分布作规则抽样；明确标记上限和步长，不把抽样频数解释为体积。
     constexpr std::size_t blockLimit=4096;
@@ -189,7 +189,7 @@ StatisticsSamples ReferenceDataSource::ReadGraySamples(DataRevisionRef source,Da
     StatisticsSamples result;result.total=(total+stride-1)/stride;offset=std::min(offset,result.total);result.next=offset+std::min(result.total-offset,filter ? std::size_t(256) : blockLimit);
     result.description="来源 "+GetRefText(source)+QString(" · %1 · x-fast 步长 %2 · %3").arg(stride==1 ? "全量" : "规则抽样").arg(stride).arg(GetDataRevisionRefValid(roi) ? "ROI ∩ 源有效域" : "源有效域");
     RoiReadSnapshot scope;
-    if(GetDataRevisionRefValid(roi)){const auto read=m_data->GetRoi(graph,roi,source);if(!read.roi)throw std::runtime_error("ROI 与源数据版本不匹配");scope=read.roi;result.description+=" · ROI "+GetRefText(roi);}
+    if(GetDataRevisionRefValid(roi)){const auto read=m_data->GetRoi(graph,roi,source);if(!read.roi)throw std::runtime_error("ROI 与当前输入不匹配");scope=read.roi;result.description+=" · ROI "+GetRefText(roi);}
     const auto bytes=GetImageValueBytes(image->GetValueType());const auto& values=*image->GetValues();const auto mask=image->GetValidityMask();
     std::vector<std::array<double,3>> points;
     for(std::size_t index=offset;index<result.next;++index) {

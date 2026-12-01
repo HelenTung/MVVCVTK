@@ -586,7 +586,7 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
             const auto ref = GetText(params, "graphRevision");
             if (m_context.workflow.getPublishedGraph) for (const auto value : m_context.workflow.getPublishedGraph()["nodes"].toArray())
                 if (value.toObject()["ref"] == ref) return value.toObject();
-            throw std::invalid_argument("所选数据版本已不可用，请重新选择场景节点");
+            throw std::invalid_argument("所选数据已不可用，请重新选择场景节点");
         };
         AttachAction("GraphInfo", {{"graphRevision", ""}}, [this, data](auto id, const auto& params) { SetComplete(id, "Observed", data(params)); }, TestPolicy::Read);
         AttachAction("UseData", {{"graphRevision", ""}}, [this, data](auto id, const auto& params) {
@@ -604,12 +604,15 @@ void ModulePanel::AttachAction(const QString& name, const QJsonObject& defaults,
                 const auto ref=GetRef(data(params)["ref"]);
                 complete(id,m_context.workflow.setResultRetained(ref,action=="KeepResult"));
             },TestPolicy::Change);
-        AttachAction("UnloadResult",{{"graphRevision",""},{"releaseRetained",false}},[this,data,complete](auto id,const auto& params) {
-            const auto node=data(params); const auto ref=GetRef(node["ref"]);
-            if (node["producer"]=="org.mvvcvtk.host") {
-                HostDataUnloadRequest request; request.dataRevision=ref; SendHost(id,std::move(request));
-            } else complete(id,m_context.workflow.unloadResult(ref,params["releaseRetained"].toBool()));
-        },TestPolicy::Input,true);
+        // 裁切结果由裁切文档的作用域持有，删除由 Crop 页的退役入口接管；
+        // 通用保留入口只服务宿主数据与其他模块结果。
+        if (m_name != QLatin1String("Crop"))
+            AttachAction("UnloadResult",{{"graphRevision",""},{"releaseRetained",false}},[this,data,complete](auto id,const auto& params) {
+                const auto node=data(params); const auto ref=GetRef(node["ref"]);
+                if (node["producer"]=="org.mvvcvtk.host") {
+                    HostDataUnloadRequest request; request.dataRevision=ref; SendHost(id,std::move(request));
+                } else complete(id,m_context.workflow.unloadResult(ref,params["releaseRetained"].toBool()));
+            },TestPolicy::Input,true);
     }
 }
 QString ModulePanel::GetUiActionDisabledReason(const QString& action, bool checkRequirements) const
@@ -826,6 +829,15 @@ QJsonArray ModulePanel::ProjectParts(const QString& search, const QSet<QString>&
         GetActions(), m_lastResult, graph, search, retained);
 }
 
+// Data 页的 GraphInfo/KeepResult/ReleaseResult 只保留给对象树补丁与自动化内部派发，
+// 不投影成用户可见的“执行操作”卡片或菜单项；直接 SendAction 仍走原处理。
+static bool IsInternalDataAction(const QString& module, const QString& action)
+{
+    return module == QLatin1String("Data")
+        && (action == QLatin1String("GraphInfo") || action == QLatin1String("KeepResult")
+            || action == QLatin1String("ReleaseResult"));
+}
+
 void ModulePanel::RefreshWorkflow()
 {
     if (m_isObserving) return;
@@ -997,8 +1009,12 @@ void ModulePanel::RefreshWorkflow()
     QStringList pages;
     if(m_name=="Roi"||m_name=="Alignment")for(const auto& name:m_actionOrder){if(m_commandRows.count(name))pages.append(name);}
     else for(const auto& name:primaryPages.value(m_name))if(m_commandRows.count(name))pages.append(name);
-    if (m_commandRows.count(m_parameterAction) && !pages.contains(m_parameterAction)) pages.append(m_parameterAction);
-    if (pages.isEmpty()) for (const auto& name : m_actionOrder) if (m_commandRows.count(name)) { pages.append(name); break; }
+    if (m_commandRows.count(m_parameterAction) && !IsInternalDataAction(m_name, m_parameterAction)
+        && !pages.contains(m_parameterAction)) pages.append(m_parameterAction);
+    if (pages.isEmpty()) for (const auto& name : m_actionOrder) if (m_commandRows.count(name) && !IsInternalDataAction(m_name, name)) { pages.append(name); break; }
+    // 内部动作不占参数页签；默认选中改落到第一个可见参数页（Data 页为导入）。
+    if (IsInternalDataAction(m_name, m_parameterAction) && !pages.isEmpty())
+        m_parameterAction = pages.first();
 
     {
         const QSignalBlocker blocker(m_parameterTabs);
@@ -1037,7 +1053,8 @@ void ModulePanel::RefreshWorkflow()
     const TestTiming actionTiming(m_context.records, "Actions." + m_name);
     for (const auto& name : m_actionOrder) {
         auto* button = m_buttons.at(name);
-        const bool shown = m_cards.at(name) == button ? visible.contains(name) : name == m_parameterAction;
+        const bool shown = (m_cards.at(name) == button ? visible.contains(name) : name == m_parameterAction)
+            && !IsInternalDataAction(m_name, name);
         if(shown&&m_forms.count(name)&&!m_forms.at(name)->GetFieldsBuilt()){
             const TestTiming fieldTiming(m_context.records,"UI.BuildFields."+m_name+"."+name);
             m_forms.at(name)->BuildFields();
@@ -1125,7 +1142,7 @@ void ModulePanel::RefreshWorkflow()
     if(!m_nextActionIds.isEmpty())m_operationMenu->addSeparator();
     QMap<QString, QMenu*> menus;
     for (const auto& name : m_actionOrder) {
-
+        if (IsInternalDataAction(m_name, name)) continue;
         const auto group = GetActionGroup(name);
 
         if (!menus.contains(group)) { menus[group] = m_operationMenu->addMenu(group); menus[group]->setToolTipsVisible(true); }

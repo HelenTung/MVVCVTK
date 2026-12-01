@@ -54,7 +54,7 @@ BusinessStep GetBusinessStep(const QString& module, const QJsonObject& s,
         if (hasOutput && !s["isConfirmed"].toBool() && (s["viewingOutput"].toBool() || s["outputMatchesPreview"].toBool()))
             return {"裁切结果已生成，尚未使用", "使用现有结果；采用失败保留结果并允许重试。", "SelectOutput", "使用已生成的裁切结果", {"Start", "RestoreSource"}};
         if (s["isConfirmed"].toBool())
-            return {"裁切预览已确认，待生成", "确认绑定当前文档、节点和数据版本。生成成功后使用该结果。", "BuildResult", "生成并使用裁切结果", {"Start", "SaveRoi"}, true};
+            return {"裁切预览已确认，待生成", "确认绑定当前文档、节点和输入源。生成成功后使用该结果。", "BuildResult", "生成并使用裁切结果", {"Start", "SaveRoi"}, true};
         if (s["hasCurrentPreview"].toBool() || s["nodeCount"].toString().toULongLong())
             return {"裁切预览待确认", "拖动控件并等待各视图完成，再确认当前节点；选择历史后需要重新确认。", "FinishEditing", "确认当前裁切预览", {"Previous", "Next", "Start", "Exit"}};
         if(s["isActive"].toBool())return {"裁切工具已启动，待调整","在视图中拖动控件并松开，生成预览记录后即可确认；仅定位模式不生成裁切记录。","","请在视图中调整裁切控件",{"Box","Plane","Sphere","Cylinder","Exit"}};
@@ -75,7 +75,7 @@ BusinessStep GetBusinessStep(const QString& module, const QJsonObject& s,
         if (s["hasPreview"].toBool()) return {"正在查看表面预览，已有结果独立保留", "预览不借用旧网格的测量资格；生成当前参数的表面再进入下游。", "Determine", "生成当前预览的测量表面", {"ClearPreview", "Preview"}};
         if (s["hasMeasurement"].toBool()) return {"测量表面已生成", "有效测量网格可进入壁厚或计量；壁厚还需同源标签，计量还需名义参考。", "OpenAlignment", "进入计量对齐", {"OpenWall", "MeasurementSelection", "Determine", "Preview"}};
         if (s["hasPreview"].toBool()) return {"表面预览可查看", "预览不自动具有测量资格；核对参数后生成测量表面。", "Determine", "生成测量表面", {"Preview", "ClearPreview"}};
-        return {s["hasMesh"].toBool() ? "表面可显示，测量资格不足" : "待测定表面", "检查灰度估计与质量条件，生成可检查的预览或正式表面。", "Determine", "测定测量表面", {"Preview", "CopyIsoToPart", "CopyIsoToGap"}};
+        return {s["hasMesh"].toBool() ? "表面可显示，测量资格不足" : "待测定表面", "检查灰度估计与质量条件，生成可检查的表面预览或测量表面。", "Determine", "测定测量表面", {"Preview", "CopyIsoToPart", "CopyIsoToGap"}};
     }
     if (module == "Alignment") {
         if(s["recipeParametersChanged"].toBool())return {"对齐方案有未保存修改","原结果保留其原方案；先保存本次目标网格的方案，再求解。","SaveRecipe","保存修改后的对齐方案",{"Result"}};
@@ -86,7 +86,7 @@ BusinessStep GetBusinessStep(const QString& module, const QJsonObject& s,
         const QStringList inspections{"InspectGeometry", "InspectSection", "InspectPair", "EvaluateSurface", "EvaluateVoxelVolume", "ExportReport","InspectionResult","DeviationResult","VoxelVolumeResult"};
         if (inspections.contains(parameterAction)) return {parameterAction == "EvaluateVoxelVolume" ? "独立体素体积统计" : "检测参数待提交",
             "核对本次输入、选区和量值定义；计算完成、显示状态与公差结论分别报告。", parameterAction, parameterAction == "ExportReport" ? "导出所选检测报告" : parameterAction=="InspectionResult"?"查看所选尺寸结果":parameterAction=="DeviationResult"?"查看所选偏差结果":parameterAction=="VoxelVolumeResult"?"查看所选体积结果":"执行当前检测", {"Result", "Deactivate","ExportReport"}};
-        if (!s["isReferenceCurrent"].toBool()) return {"待准备名义参考", "导入与当前正式测量表面匹配的名义参考；体素体积可独立执行。", "ImportReference", "导入名义参考", {"EvaluateVoxelVolume", "OpenSurface"}};
+        if (!s["isReferenceCurrent"].toBool()) return {"待准备名义参考", "导入与当前测量表面匹配的名义参考；体素体积可独立执行。", "ImportReference", "导入名义参考", {"EvaluateVoxelVolume", "OpenSurface"}};
         if (!s["hasRecipe"].toBool()) return {"参考已就绪，待保存方案", "选择真实约束、基准或最佳拟合配置，并保存本次方案。", "SaveRecipe", "保存对齐方案", {"ImportReference", "EvaluateVoxelVolume"}};
         if (!s["hasResult"].toBool() || !s["isResultCurrent"].toBool()) return {"对齐方案已准备", "求解产生独立结果；应用模型姿态是后续显式动作。", "Start", "求解对齐", {"SaveRecipe", "EvaluateVoxelVolume"}};
         return {s["isApplied"].toBool() ? "对齐结果已应用" : "对齐结果已求解", "查看约束残差，再选择几何、截面或表面偏差检测。配准 RMS 不等于测量精度。", "Result", "查看对齐结果", {"Activate", "InspectGeometry", "InspectSection", "EvaluateSurface", "EvaluateVoxelVolume", "ExportReport"}};

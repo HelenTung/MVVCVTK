@@ -831,7 +831,7 @@ void TestWindow::BuildTopBar()
     connect(transferEditorAction,&QAction::triggered,this,&TestWindow::OpenTransferEditor);
     auto* appearanceMenu=m_settingsMenu->addMenu("外观");m_appearanceMenu=appearanceMenu;ApplyMenuStyle(appearanceMenu);
     auto* dark=appearanceMenu->addAction("工业深色");dark->setObjectName("themeDark");dark->setCheckable(true);dark->setChecked(true);
-    // 未实现的浅色预设不再占位到用户菜单；保留 objectName 由内部测试钩子按需创建。
+    // 浅色预设尚未实现，不占位到用户菜单；当前也没有 themeLight 测试钩子。
     // 隐藏的状态/停止控件保留给自动化与测试钩子；不出现在用户界面。
     m_showStatistics=new QToolButton(this);m_showStatistics->setObjectName("showBusinessStatistics");m_showStatistics->setText("分析结果");
     m_showStatistics->setCheckable(true);m_showStatistics->hide();
@@ -1684,7 +1684,7 @@ void TestWindow::BuildSceneDock()
                     return;
                 }
                 if (original.isEmpty()) {
-                    ShowMessage(QStringLiteral("原始数据版本不可用，无法关闭数据集。"));
+                    ShowMessage(QStringLiteral("原始输入不可用，无法关闭数据集。"));
                     return;
                 }
                 values["graphRevision"]=original;
@@ -2088,11 +2088,19 @@ void TestWindow::BuildSceneDock()
         if(action=="UseData"||action=="GraphInfo"||action=="SetVolumeVisible"||action=="SetPartVisible"||action=="SetBatchVisible"||action=="ShowMoreParts"||action=="RenameBatch"||action=="Remove"||action=="KeepResult"||action=="ReleaseResult"||action=="UnloadResult"||(action=="Visibility"&&values.contains("isVisible"))){
             auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
             // 裁切结果取消勾选=显式回到该文档原始体；记录目标输入，避免临时保护
-            // 把同一源上的裁剪文档关闭。
+            // 把同一源上的裁剪文档关闭。只有“当前裁切文档自身的结果”才记录：
+            // 取消勾选另一份裁切文档的结果时，保留当前文档会让其源与新输入错位。
             if (module == "Crop" && action == "Visibility"
                 && !values.value("isVisible").toBool()
-                && !values.value("fallbackRevision").toString().isEmpty())
-                m_cropKeepDocumentInput = values.value("fallbackRevision").toString();
+                && !values.value("fallbackRevision").toString().isEmpty()) {
+                page->Observe(false);
+                const auto cropState = page->GetObservedState();
+                const auto patchDocument = values.value("documentId").toString();
+                if (!patchDocument.isEmpty() && patchDocument == cropState.value("documentId").toString())
+                    m_cropKeepDocumentInput = values.value("fallbackRevision").toString();
+                else
+                    m_cropKeepDocumentInput.clear();
+            }
             const auto unloadSourceBefore=(module=="Data"&&action=="UnloadResult")
                 ?SourceIdForRuntime(targetRuntime):QString();
             page->SendAction(action,params,[this,module,action,objectId,targetRuntime,unloadSourceBefore](const QString& status,const QJsonObject& result){
@@ -3038,7 +3046,7 @@ QString TestWindow::BuildReportHtml(const QJsonObject& record) const
     if(included("report-include-view")){
         html+="<h2>数据来源</h2><table><tr><th>项目</th><th>值</th></tr>";
         const auto source=record["source"].toObject();
-        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据版本"}})
+        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据源"}})
             if(source[field.first].isString())html+="<tr><td>"+field.second+"</td><td>"+source[field.first].toString().toHtmlEscaped()+"</td></tr>";
         html+="<tr><td>模块</td><td>"+GetModuleText(record["module"].toString()).toHtmlEscaped()+"</td></tr></table>";
     }
@@ -3068,7 +3076,7 @@ QString TestWindow::BuildReportCsv(const QJsonObject& record) const
     if(included("report-include-view")){
         csv+=Csv::Line({"项目","值"});
         const auto source=record["source"].toObject();
-        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据版本"}})
+        for(const auto& field:QVector<QPair<QString,QString>>{{"datasetId","数据集"},{"dataRevision","数据源"}})
             if(source[field.first].isString())csv+=Csv::Line({field.second,source[field.first].toString()});
         csv+=Csv::Line({"模块",GetModuleText(record["module"].toString())});
     }
@@ -4782,7 +4790,7 @@ void TestWindow::UpdateInputIdentity()
     QString kind="原始体数据", domain="源图像有效域";
     const auto graph=GetRuntime().workflow.getPublishedGraph ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
     m_originalRevision=FindOriginalVolume(graph,ref);m_originalInputAction->setEnabled(!m_isClosing && !m_originalRevision.isEmpty() && m_originalRevision!=ref);
-    m_originalInputAction->setToolTip("只切换工作输入，保留结果与分支历史。");
+    m_originalInputAction->setToolTip("只切换当前输入，保留结果与分支历史。");
     for(const auto value:graph["nodes"].toArray()) {
         const auto node=value.toObject(); if(node["ref"]!=ref) continue;
         const auto producer=node["producer"].toString();
@@ -5931,7 +5939,7 @@ bool TestWindow::GetIsDataEvidenceReady(QString* reason) const
     if(QString::fromStdString(input->metadata.identity.datasetId)!=m_dataEvidence.datasetId)
         return fail(QStringLiteral("数据源与本次 OpenRaw 不一致"));
     if(SourceIdForRuntime(m_activeRuntime)!=m_dataEvidence.sourceId)
-        return fail(QStringLiteral("runtime 源身份与本次 OpenRaw 不一致"));
+        return fail(QStringLiteral("runtime 源标识与本次 OpenRaw 不一致"));
     if(GetRuntime().workflow.GetBusyOperation()!=0)
         return fail(QStringLiteral("工作流仍忙"));
     if(reason)reason->clear();
@@ -13770,7 +13778,7 @@ bool TestWindow::RunSurfaceHistoryProbe(const QString& outputDir)
     }
     // 五态完整列明：历史/当前已实际覆盖；其余逐项 GAP，不用笼统三条代替。
     note("STATE no-input covered=0 GAP residual=no-input reason=探针在已载入数据后运行，未构造无输入会话");
-    note("STATE no-formal covered=0 GAP residual=no-formal reason=需无正式结果的独立会话或删除后状态");
+    note("STATE no-formal covered=0 GAP residual=no-formal reason=需无测量结果的独立会话或删除后状态");
     note("STATE busy covered=0 GAP residual=busy reason=构造 busy 需阻塞工作流，超出最小探针");
     note("STATE stale covered=0 GAP residual=stale reason=需在历史选择期间推进输入版本，会重建会话/结果");
     note("STATE history covered=1");
@@ -24549,6 +24557,316 @@ void TestWindow::RunCropTreeUxProbe(const QString& outputDir)
             && value["cropBaseNode"].toString() == QLatin1String("0");
     }, 60000), "selector-restores-original");
 
+    // —— P2-1/P2-2/P3-4/P3-5：多文档链、输入源下拉契约与删除结果端到端回归。 ——
+    const auto cropCloseCount = [&] {
+        int count = 0;
+        for (const auto& value : GetRecords().GetRecords()["records"].toArray()) {
+            const auto record = value.toObject();
+            if (record["module"].toString() == QStringLiteral("Crop")
+                && record["action"].toString() == QStringLiteral("CloseDocument")
+                && (record["status"].toString() == QStringLiteral("Succeeded")
+                    || record["status"].toString() == QStringLiteral("SucceededWithDisplayFailure")))
+                ++count;
+        }
+        return count;
+    };
+    const auto waitCropIdle = [&](int timeoutMs) {
+        QElapsedTimer stable; stable.start();
+        return waitUntil([&] {
+            const auto value = state();
+            const bool idle = !value["isBusy"].toBool()
+                && !GetRuntime().workflow.GetBusyOperation()
+                && value["appliedHead"].toString() == value["renderedHead"].toString();
+            if (!idle) { stable.restart(); return false; }
+            return stable.elapsed() >= 1500;
+        }, timeoutMs);
+    };
+
+    // P2-1/P2-2 前置：把已发布结果1设为工作台输入，裁切页在结果源上重建第二份
+    // 裁切文档 D2（源=结果1），旧文档 D1（源=原始体）保留。
+    const auto documentBeforeD2 = state()["documentId"].toString();
+    const bool usedResultAsInput = useTreeMenu(findItem(QStringLiteral("crop-result"), result1),
+        QStringLiteral("设为当前输入"));
+    check(usedResultAsInput && waitUntil([&] { return sessionInput() == result1; }, 120000),
+        "tree-result-set-as-workbench-input");
+    // 结果体的灰度范围与原卷不同：等值面模式可能把旧阈值判为越界并阻塞预览。
+    // 先等 3D 视图真正切到结果1，再切到体渲染并回读模式，避免在旧显示状态上
+    // 误判“显示条件已恢复”。
+    const auto viewShowsResult = [&] {
+        const auto session = GetSession();
+        if (!session) return false;
+        const auto view = session->GetRenderViewState({"primary-3d"});
+        return view && GetRefText(view->dataRevision) == result1;
+    };
+    waitUntil(viewShowsResult, 120000);
+    const auto viewIsVolume = [&] {
+        const auto session = GetSession();
+        if (!session) return false;
+        const auto view = session->GetRenderViewState({"primary-3d"});
+        return view && (view->viewMode == HostRenderMode::Volume
+            || view->viewMode == HostRenderMode::CompositeVolume);
+    };
+    if (auto* view = GetModule(QStringLiteral("View"))) {
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            view->SendAction(QStringLiteral("Set"), QJsonObject{{"viewId", QStringLiteral("primary-3d")},
+                {"mode", QStringLiteral("CompositeVolume")}});
+            if (waitUntil([&] {
+                    return viewIsVolume() && state()["previewDisplayProblem"].toString().isEmpty();
+                }, 15000))
+                break;
+        }
+        pump(300);
+    }
+    // 工作输入切换会按既有策略退出裁切工具（StartOperation 的 Compute/Input 退出链）；
+    // 提交一次几何参数重新进入裁切页，Start 才会在新输入（结果1）上重建文档 D2。
+    const bool enteredForD2 = editNumber(QStringLiteral("crop-radius"), radiusSafe * 0.55);
+    check(enteredForD2, "second-document-preview-triggered");
+    const bool secondDocument = waitUntil([&] {
+        const auto value = state();
+        if (value["isBusy"].toBool() || GetRuntime().workflow.GetBusyOperation()) return false;
+        return value["documentId"].toString() != documentBeforeD2
+            && value["documentId"].toString() != QLatin1String("0")
+            && value["source"].toString() == result1
+            && value["appliedHead"].toString() == value["renderedHead"].toString();
+    }, 600000);
+    check(secondDocument, "second-crop-document-bound-to-result");
+    const auto documentD2 = state()["documentId"].toString();
+    if (page) { page->Refresh(); pump(300); }
+    RefreshObjects();
+    pump(300);
+    dumpTree(QStringLiteral("second-document"));
+    shot(QStringLiteral("12-second-document"));
+
+    // P2-1：下拉只列 SetInputSource 接受的结果；D1 的已发布结果不在 D2 的选项里，
+    // 现有选项逐项切换都必须被接受（无 Rejected）。
+    auto* selectorNow = cropPage->findChild<QComboBox*>(QStringLiteral("cropInputSelector"));
+    QStringList selectorTexts;
+    if (selectorNow)
+        for (int item = 0; item < selectorNow->count(); ++item)
+            selectorTexts << selectorNow->itemText(item);
+    check(selectorNow && !selectorTexts.contains(title1) && !selectorTexts.contains(title2),
+        "selector-hides-results-outside-current-document");
+    check(selectorNow && selectorNow->count() >= 2, "selector-keeps-valid-inputs");
+    bool allSwitchOk = selectorNow != nullptr;
+    QString switchFailure;
+    const int optionCount = selectorNow ? selectorNow->count() : 0;
+    for (int item = 0; item < optionCount && allSwitchOk; ++item) {
+        if (!selectorNow || item >= selectorNow->count()) continue;
+        if (!waitCropIdle(120000)) { allSwitchOk = false; switchFailure = QStringLiteral("idle-timeout"); break; }
+        const auto label = selectorNow->itemText(item);
+        const auto recordsBefore = GetRecords().GetRecords()["records"].toArray().size();
+        selectorNow->setCurrentIndex(item);
+        if (!QMetaObject::invokeMethod(selectorNow, "activated", Qt::DirectConnection, Q_ARG(int, item))) {
+            allSwitchOk = false; switchFailure = label; break;
+        }
+        const bool terminal = waitUntil([&] {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            for (int index = records.size() - 1; index >= recordsBefore; --index) {
+                const auto record = records[index].toObject();
+                if (record["module"].toString() != QStringLiteral("Crop")) continue;
+                const auto action = record["action"].toString();
+                if (action != QStringLiteral("Node") && action != QStringLiteral("SetInputSource")
+                    && action != QStringLiteral("ResetInputSource")) continue;
+                return !record["status"].toString().isEmpty() && record["isTerminal"].toBool();
+            }
+            return false;
+        }, 120000);
+        QString status;
+        if (terminal) {
+            const auto records = GetRecords().GetRecords()["records"].toArray();
+            for (int index = records.size() - 1; index >= recordsBefore; --index) {
+                const auto record = records[index].toObject();
+                if (record["module"].toString() != QStringLiteral("Crop")) continue;
+                const auto action = record["action"].toString();
+                if (action != QStringLiteral("Node") && action != QStringLiteral("SetInputSource")
+                    && action != QStringLiteral("ResetInputSource")) continue;
+                status = record["status"].toString();
+                break;
+            }
+        }
+        allSwitchOk = terminal && (status == QStringLiteral("Succeeded")
+            || status == QStringLiteral("SucceededWithDisplayFailure"));
+        if (!allSwitchOk) switchFailure = label + QStringLiteral(":") + status;
+    }
+    check(allSwitchOk, QStringLiteral("selector-options-switch-without-rejection"));
+    if (!allSwitchOk) note(QString("CROPTREE SWITCH_FAILURE %1").arg(switchFailure));
+    if (page) { page->Refresh(); pump(300); }
+
+    // P2-2：D2（源=结果1）仍在时取消勾选 D1 的结果1；输入回到原始体 S，
+    // 临时保护必须关闭 D2，不能把源为结果1的文档留在 S 上造成源错位。
+    RefreshObjects();
+    pump(300);
+    resultItem1 = findItem(QStringLiteral("crop-result"), result1);
+    check(resultItem1 && resultItem1->checkState(0) == Qt::Checked,
+        "d1-result-row-checked-before-cross-doc-uncheck");
+    const auto closeBefore = cropCloseCount();
+    if (resultItem1) resultItem1->setCheckState(0, Qt::Unchecked);
+    const bool inputBack = waitUntil([&] { return sessionInput() == sourceRef; }, 120000);
+    check(inputBack, "cross-doc-uncheck-restores-source-input");
+    const bool closedD2 = waitUntil([&] { return cropCloseCount() > closeBefore; }, 120000);
+    check(closedD2, "cross-doc-uncheck-closes-second-document");
+    const bool noMismatchedDocument = waitUntil([&] {
+        const auto value = state();
+        if (value["isBusy"].toBool() || GetRuntime().workflow.GetBusyOperation()) return false;
+        const auto document = value["documentId"].toString();
+        if (document.isEmpty() || document == QLatin1String("0")) return true;
+        // 文档重开后必须绑定原始体 S；不得仍以结果1为源。
+        return value["source"].toString() == sourceRef;
+    }, 600000);
+    check(noMismatchedDocument, "cross-doc-uncheck-leaves-no-source-mismatched-document");
+    dumpTree(QStringLiteral("after-cross-doc-uncheck"));
+    shot(QStringLiteral("13-after-cross-doc-uncheck"));
+
+    // P3-4：取消勾选父节点为根的第一个预览后改动参数，未勾选预览必须保留为历史分支。
+    // 换回原始体时裁切工具按策略退出；先提交一次几何参数重新建立预览，
+    // 才能得到“父节点为根、且是页内草稿”的预览节点。
+    const bool resumedForRootParent = editNumber(QStringLiteral("crop-radius"), radiusSafe * 0.44)
+        && waitCropIdle(600000);
+    check(resumedForRootParent, "root-parent-preview-resumed");
+    const bool rootPreviewReady = waitCropIdle(600000) && waitUntil([&] {
+        const auto value = state();
+        if (value["isBusy"].toBool() || GetRuntime().workflow.GetBusyOperation()) return false;
+        const auto document = value["documentId"].toString();
+        const auto rootId = value["rootNodeId"].toString();
+        const auto head = value["appliedHead"].toString();
+        if (document.isEmpty() || document == QLatin1String("0") || rootId.isEmpty() || head.isEmpty()) return false;
+        if (head != value["renderedHead"].toString()) return false;
+        // 只有页内草稿锚点就是该节点时，取消勾选后的下一次编辑才会走 DiscardPreview
+        // 剪枝；这个条件保证回归命中真实缺陷路径。
+        if (value["appliedPageDraftAnchor"].toString() != head) return false;
+        for (const auto& item : value["nodes"].toArray()) {
+            const auto node = item.toObject();
+            if (node["nodeId"].toString() == head && node["parentNodeId"].toString() == rootId) return true;
+        }
+        return false;
+    }, 600000);
+    check(rootPreviewReady, "root-parent-preview-ready");
+    if (rootPreviewReady) {
+        const auto readyState = state();
+        const auto rootId = readyState["rootNodeId"].toString();
+        const auto rootPreview = readyState["appliedHead"].toString();
+        RefreshObjects();
+        pump(300);
+        auto* rootPreviewItem = findPreviewByNode(rootPreview);
+        check(rootPreviewItem != nullptr, "root-parent-preview-in-tree");
+        if (rootPreviewItem) {
+            rootPreviewItem->setCheckState(0, Qt::Unchecked);
+            const bool unchecked = waitUntil([&] {
+                const auto value = state();
+                return value["appliedHead"].toString() == rootId
+                    && value["renderedHead"].toString() == rootId;
+            }, 120000);
+            check(unchecked, "root-parent-preview-unchecked");
+            pump(400);
+            if (page) { page->Refresh(); pump(200); }
+            const auto radiusAfterUncheck = radiusSafe * 0.30;
+            const bool edited = editNumber(QStringLiteral("crop-radius"), radiusAfterUncheck);
+            const bool newPreview = edited && waitUntil([&] {
+                const auto value = state();
+                if (value["isBusy"].toBool() || GetRuntime().workflow.GetBusyOperation()) return false;
+                const auto head = value["appliedHead"].toString();
+                return !head.isEmpty() && head != rootId && head != rootPreview
+                    && head == value["renderedHead"].toString();
+            }, 600000);
+            check(newPreview, "edit-after-uncheck-appends-new-preview");
+            RefreshObjects();
+            pump(300);
+            auto* keptPreview = findPreviewByNode(rootPreview);
+            check(keptPreview != nullptr && keptPreview->checkState(0) == Qt::Unchecked,
+                "unchecked-preview-branch-survives-next-edit");
+            dumpTree(QStringLiteral("after-detached-preview"));
+            shot(QStringLiteral("14-unchecked-preview-kept"));
+        }
+    }
+
+    // P3-5：对象树裁切结果行右键“删除结果”+ Yes 确认，端到端删除并释放保留绑定。
+    RefreshObjects();
+    pump(300);
+    {
+        const auto value = state();
+        note(QString("CROPTREE STATE document=%1 source=%2 catalogResults=%3")
+            .arg(value["documentId"].toString(), value["source"].toString())
+            .arg(QString::number(value["catalogResults"].toArray().size())));
+    }
+    // 先长期保留该结果：删除必须在同一事务里释放保留绑定，而不是先解保留再失败。
+    const bool retainedBeforeDelete = [&] {
+        auto* data = GetModule(QStringLiteral("Data"));
+        if (!data || !GetRuntime().workflow.getResultRetained) return false;
+        data->SendAction(QStringLiteral("KeepResult"), QJsonObject{{"graphRevision", result2}});
+        return waitUntil([&] { return GetRuntime().workflow.getResultRetained(GetRef(result2)); }, 30000);
+    }();
+    check(retainedBeforeDelete, "crop-result-retained-before-delete");
+    auto* deleteResultItem = findItem(QStringLiteral("crop-result"), result2);
+    check(deleteResultItem != nullptr, "crop-result-row-ready-for-delete");
+    if (deleteResultItem) {
+        for (auto* ancestor = deleteResultItem->parent(); ancestor; ancestor = ancestor->parent())
+            ancestor->setExpanded(true);
+        objects->scrollToItem(deleteResultItem);
+        bool menuOpened = false;
+        bool confirmed = false;
+        QTimer menuPoll;
+        QTimer confirmPoll;
+        connect(&menuPoll, &QTimer::timeout, this, [&] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto* action : menu->actions()) {
+                if (action->text() != QStringLiteral("删除结果") || !action->isEnabled()) continue;
+                menuOpened = true;
+                menu->close();
+                action->trigger();
+                return;
+            }
+            menu->close();
+        });
+        connect(&confirmPoll, &QTimer::timeout, this, [&] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!box || box->windowTitle() != QStringLiteral("删除结果")) return;
+            auto* yes = box->button(QMessageBox::Yes);
+            if (!yes) return;
+            confirmed = true;
+            yes->click();
+        });
+        menuPoll.start(20);
+        confirmPoll.start(20);
+        QMetaObject::invokeMethod(objects, "customContextMenuRequested",
+            Q_ARG(QPoint, objects->visualItemRect(deleteResultItem).center()));
+        const bool dialogDriven = waitUntil([&] { return confirmed; }, 30000);
+        menuPoll.stop();
+        confirmPoll.stop();
+        check(menuOpened && dialogDriven, "crop-result-delete-confirmed");
+        const bool deleted = waitUntil([&] {
+            const auto session = GetSession();
+            const bool readable = session && session->GetImageDescriptor(GetRef(result2)).has_value();
+            const bool retained = GetRuntime().workflow.getResultRetained
+                && GetRuntime().workflow.getResultRetained(GetRef(result2));
+            if (readable || retained) return false;
+            // 数据图里不再有该修订（裁切历史记录可能保留为只读账本，界面以数据为准）。
+            const auto graph = GetRuntime().workflow.getPublishedGraph
+                ? GetRuntime().workflow.getPublishedGraph() : QJsonObject{};
+            for (const auto& item : graph["nodes"].toArray())
+                if (item.toObject()["ref"].toString() == result2) return false;
+            return true;
+        }, 120000);
+        check(deleted, "crop-result-deleted-and-retention-released");
+        const bool deleteRecorded = [&] {
+            for (const auto& item : GetRecords().GetRecords()["records"].toArray()) {
+                const auto record = item.toObject();
+                // 裁切结果的删除由 Crop 页退役入口接管（输出/保留绑定原子释放）。
+                if (record["module"].toString() != QStringLiteral("Crop")
+                    || record["action"].toString() != QStringLiteral("UnloadResult")
+                    || record["parameters"].toObject()["graphRevision"].toString() != result2) continue;
+                return record["status"].toString() == QStringLiteral("Succeeded")
+                    || record["status"].toString() == QStringLiteral("SucceededWithDisplayFailure");
+            }
+            return false;
+        }();
+        check(deleteRecorded, "crop-result-delete-record-succeeded");
+        RefreshObjects();
+        pump(300);
+        dumpTree(QStringLiteral("after-result-delete"));
+        shot(QStringLiteral("15-result-deleted"));
+    }
+
     // ① 命名回归：裁切树所有可见名不得拼接内部节点号/修订号。
     bool namesExposed = false;
     QStringList exposed;
@@ -24578,7 +24896,8 @@ void TestWindow::RunCropTreeUxProbe(const QString& outputDir)
 
     QJsonObject summary{{"checks", checks}, {"failures", failures},
         {"result1", result1}, {"result2", result2},
-        {"previewNode", previewNode}, {"branchPreview", branchPreview}};
+        {"previewNode", previewNode}, {"branchPreview", branchPreview},
+        {"documentD2", documentD2}};
     QFile summaryFile(root.filePath(QStringLiteral("probe-summary.json")));
     if (summaryFile.open(QIODevice::WriteOnly))
         summaryFile.write(QJsonDocument(summary).toJson(QJsonDocument::Indented));
@@ -24769,8 +25088,11 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
                     || isOutput(cropState["results"].toArray());
                 // 用户从对象树取消勾选裁切结果回到本文档原始体时保留文档：
                 // 文档源与新输入一致，不存在旧源互相等待；其余输入切换仍按临时保护关闭。
+                // 回切保护只在当前文档源与新输入一致时成立：文档绑定的源必须
+                // 就是取消勾选后回到的输入，否则保留会留下源错位的旧文档。
                 const bool keepForVisibility = !m_cropKeepDocumentInput.isEmpty()
-                    && inputRef == m_cropKeepDocumentInput;
+                    && inputRef == m_cropKeepDocumentInput
+                    && cropState["source"].toString() == inputRef;
                 m_cropKeepDocumentInput.clear();
                 if (!document.isEmpty() && document != QLatin1String("0")
                     && !isCropResult && !keepForVisibility) {
@@ -25601,7 +25923,7 @@ void TestWindow::CloseAdoptedDataset(const QString& key, const QString& original
             auto* owner = m_sessionManager.Find(key.toStdString());
             if (!owner || owner != m_activeRuntime
                 || (status != "Succeeded" && status != "SucceededWithDisplayFailure")) {
-                fail(QStringLiteral("无法恢复原始工作输入，数据集仍打开。"));
+                fail(QStringLiteral("无法恢复原始输入，数据集仍打开。"));
                 return;
             }
             owner->closingCropOriginalRevision = original;

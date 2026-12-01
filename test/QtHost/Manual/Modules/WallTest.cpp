@@ -510,7 +510,7 @@ ModulePanel* CreateWallTest(TestContext context, std::shared_ptr<WallThicknessHo
                     matched=value.toObject()["parents"].toArray().contains(GetRefText(image->dataRevision));
                 if(!matched)preparation="标签来源与所选体数据不一致，请采用正确源数据并生成同源标签。";
             }
-            if(meshChoice=="surface" && (!surface || surface->source!=image->dataRevision))preparation+=(preparation.isEmpty()?"":"\n")+QString("缺少同源正式测量表面：请进入表面测定。");
+            if(meshChoice=="surface" && (!surface || surface->source!=image->dataRevision))preparation+=(preparation.isEmpty()?"":"\n")+QString("缺少同源测量表面：请进入表面测定。");
             summary["preparationProblem"]=preparation;
         }
         if (state.displayRange) summary["displayRange"] = GetValues(*state.displayRange);

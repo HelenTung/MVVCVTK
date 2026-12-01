@@ -25,7 +25,7 @@ std::shared_ptr<const SurfaceMeasurementSelection> ReadSurfaceMeasurement(
     const SurfaceGenerationSnapshot& snapshot,SurfaceMeasurementCriteria criteria,const ReportCheckpoint& checkpoint)
 {
     if(!snapshot.points||!snapshot.triangleIndices||!snapshot.triangleValidity)
-        throw std::invalid_argument("当前修订没有完整测量几何");
+        throw std::invalid_argument("当前结果没有完整测量几何");
     if(!std::isfinite(criteria.support)||!std::isfinite(criteria.sigma)||!std::isfinite(criteria.residual)
         ||criteria.support<0||criteria.support>1||criteria.sigma<0||criteria.residual<0)
         throw std::invalid_argument("测量质量范围无效");

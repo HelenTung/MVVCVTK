@@ -323,7 +323,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             const auto currentForLog=feature->GetSurfaceSnapshot();
             std::cout<<"SURFACE_SELECT_HANDLER snapshot="<<(snapshot?1:0)
                      <<" active="<<(currentForLog?GetRefText(currentForLog->dataRevision):QString()).toStdString()<<'\n';
-            if(!snapshot)throw std::invalid_argument("所选表面修订不可读");
+            if(!snapshot)throw std::invalid_argument("所选表面结果不可读");
             *selectedSurface=revision;
             std::cout<<"SURFACE_SELECT_HANDLER selected="<<GetRefText(*selectedSurface).toStdString()<<'\n';
             const auto current=feature->GetSurfaceSnapshot();
@@ -348,7 +348,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
             else if(GetDataRevisionRefValid(*selectedSurface))revision=*selectedSurface;
             else { const auto snapshot=feature->GetSurfaceSnapshot();if(snapshot)revision=snapshot->dataRevision; }
             const auto snapshot=*listedSurface&&(*listedSurface)->dataRevision==revision?*listedSurface:feature->GetSurfaceSnapshot(revision);
-            if(!GetDataRevisionRefValid(revision)||!snapshot)throw std::invalid_argument("表面修订不可读；请从第一页显式刷新");
+            if(!GetDataRevisionRefValid(revision)||!snapshot)throw std::invalid_argument("表面结果不可读；请从第一页显式刷新");
             *listedSurface=snapshot;
             panel->setProperty("surfaceObjectsGeneration",GetRefText(revision));
             // 前端列表层：全量按体积倒序（无体积时依次用总面积、点数），默认只显示前 100 个。
@@ -407,7 +407,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         const auto text=p["generation"].toString();
         const auto revision=text=="current"?DataRevisionRef{}:GetRef(text=="listed"?panel->property("surfaceObjectsGeneration").toString():text);
         const auto snapshot=text=="current"?feature->GetSurfaceSnapshot():*listedSurface&&(*listedSurface)->dataRevision==revision?*listedSurface:feature->GetSurfaceSnapshot(revision);
-        if(!snapshot)throw std::invalid_argument("所选表面修订不可读");return snapshot;
+        if(!snapshot)throw std::invalid_argument("所选表面结果不可读");return snapshot;
     };
     const auto getObjectIndex=[](const QJsonObject& p){const auto index=GetId(p["objectIndex"]);if(index>UINT32_MAX)throw std::invalid_argument("表面对象编号越界");return static_cast<std::uint32_t>(index);};
     for(const bool isolated:{false,true})panel->AttachAction(isolated?"IsolateObject":"SelectObject",{{"generation","listed"},{"objectIndex","0"}},
@@ -429,7 +429,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     },TestPolicy::View);
     panel->AttachAction("LocateObject",{{"generation","listed"},{"objectIndex","0"}},[panel,getObjectSnapshot,getObjectIndex](auto id,const auto& p){
         const auto snapshot=getObjectSnapshot(p);const auto page=snapshot->GetObjectPoints(getObjectIndex(p),0,1);
-        if(!page||page->points.empty())throw std::invalid_argument("该对象没有可定位的正式网格点");
+        if(!page||page->points.empty())throw std::invalid_argument("该对象没有可定位的网格点");
         const auto world=panel->GetContext().workflow.getModelWorldPosition(snapshot->sourceRevision,page->points[0].positionModel);
         HostSessionSetRequest request;request.cursor=HostCursorParams{world,-1};panel->SendHost(id,std::move(request));
     },TestPolicy::View);
@@ -454,7 +454,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
     };
     panel->AttachAction("HighlightObject",{{"generation",""},{"objectIndex","0"}},[panel,feature,formalStatistics](auto id,const auto& p) {
         const auto snapshot=p["generation"].toString().isEmpty()?feature->GetSurfaceSnapshot():feature->GetSurfaceSnapshot(GetRef(p["generation"]));
-        if(!snapshot)throw std::invalid_argument("指定修订没有表面对象");
+        if(!snapshot)throw std::invalid_argument("当前结果没有表面对象");
         const auto index=GetId(p["objectIndex"]);if(index>std::numeric_limits<std::uint32_t>::max())throw std::invalid_argument("对象编号超出声明类型");
         const QPointer<ModulePanel> owner(panel);const auto revision=snapshot->dataRevision;
         const auto admission=feature->SendRequest(SurfaceObjectSelectionRequest{revision,static_cast<std::uint32_t>(index),false,GetAllViews()},
@@ -923,7 +923,7 @@ ModulePanel* CreateSurfaceTest(TestContext context, std::shared_ptr<SurfaceDeter
         const auto surface = ref.isEmpty() ? feature->GetSurfaceSnapshot() : feature->GetSurfaceSnapshot(GetRef(ref));
         if (!surface) throw std::invalid_argument("测量表面不可用");
         if (panel->GetContext().workflow.onNavigate) panel->GetContext().workflow.onNavigate("Alignment", "ImportReference", {{"source",GetRefText(surface->sourceRevision)},{"mesh",GetRefText(surface->meshRevision)}});
-        panel->SetComplete(id, "ParametersCopied", {{"source",GetRefText(surface->sourceRevision)},{"mesh",GetRefText(surface->meshRevision)},{"message", "已带入正式网格；请准备该目标的名义参考"}});
+        panel->SetComplete(id, "ParametersCopied", {{"source",GetRefText(surface->sourceRevision)},{"mesh",GetRefText(surface->meshRevision)},{"message", "已带入测量表面；请准备该目标的名义参考"}});
     }, TestPolicy::Read);
 #endif
 #if defined(MANUAL_WALL)

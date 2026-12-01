@@ -4149,7 +4149,7 @@ void PrototypePage::UpdateFooterState()
             enable("alignment-run", "ImportReference", m_referenceDocumentPath.isEmpty()
                 ? QStringLiteral("请先通过“打开参考文件…”选择参考文档。") : QString());
             const auto resultRequired = state["hasMeasurementAlignment"].toBool() ? QString()
-                : QStringLiteral("请选择可用的正式对齐结果。");
+                : QStringLiteral("请选择可用的对齐结果。");
             auto inspectRequired = resultRequired;
             if (inspectRequired.isEmpty() && FieldEmpty("inspect-roi"))
                 inspectRequired = QStringLiteral("请选择测量选区。");
@@ -10391,6 +10391,9 @@ void PrototypePage::RefreshCropProjection()
             const auto result = value.toObject();
             const auto output = result.value("output").toString();
             if (output.isEmpty()) continue;
+            // 只有当前文档的几何裁切结果能被 SetInputSource 接受；ROI 模式结果与
+            // 其他文档的结果走对象树“设为当前输入”，放进下拉只会保证被拒绝。
+            if (!result.value("canSetInputSource").toBool()) continue;
             values << QStringLiteral("result:") + output;
             labels << result.value("title").toString(output);
         }
@@ -11117,14 +11120,40 @@ void PrototypePage::Refresh()
     if (m_spec.id == "wall") ApplyWallDefaultThreshold();
     if (m_spec.id == "crop") {
         const auto observed = m_panel->GetObservedState();
-        if (m_cropDraft && m_cropDraft->document != observed["documentId"].toString()) m_cropDraft.reset();
+        const auto documentNow = observed["documentId"].toString();
+        // 结束页内草稿跟踪但不删除节点：被外部勾选退出的预览按历史分支保留。
+        const auto detachDraft = [this] {
+            m_cropDraft.reset();
+            m_cropPreviewReady = false;
+            m_cropConfirmed = false;
+            if (m_cropAutoTimer) m_cropAutoTimer->stop();
+            UpdateFooterState();
+        };
+        if (m_cropDraft && m_cropDraft->document != documentNow) m_cropDraft.reset();
         const auto inputSource = observed["inputSourceOutput"].toString();
         if (inputSource != m_cropInputSourceOutput) {
             m_cropInputSourceOutput = inputSource;
+            // 输入源切换（SetInputSource/ResetInputSource、结果行勾选）不改后端
+            // 页草稿的持有关系：保留 m_cropDraft，让下一次 SendCropPreview 先走
+            // DiscardCropPreview(true) 序列化清理旧草稿，避免 AppendExact 撞 Busy。
             m_cropPreviewReady = false;
             m_cropConfirmed = false;
             if (m_cropEntered && isVisible() && CropInputsReady()) ScheduleCropPreview();
             UpdateFooterState();
+        }
+        // 后端真正执行 DetachPageDraft（预览行勾选/取消勾选、目录/选择器 Node）
+        // 后，页内草稿已与新基底脱钩：结束跟踪并保留旧节点为历史分支。该计数
+        // 只在后端确实 detach 时递增；输入源切换不递增。
+        const auto detachedGeneration = observed.value("detachedDraftGeneration").toString();
+        if (!detachedGeneration.isEmpty()) {
+            if (m_cropDetachedDraftSeen.isEmpty()) {
+                m_cropDetachedDraftSeen = detachedGeneration;
+            } else if (detachedGeneration != m_cropDetachedDraftSeen) {
+                m_cropDetachedDraftSeen = detachedGeneration;
+                if (m_cropDraft && m_cropDraft->document == documentNow
+                    && !m_cropDiscarding && !m_cropPreviewing && !m_cropAppendPending)
+                    detachDraft();
+            }
         }
         // 用户从对象树/输入源选择器显式选中预览节点即为“从此处继续”：结束页内
         // 草稿跟踪但不删除该节点，下一次几何追加直接挂在该节点之下。
@@ -11135,12 +11164,8 @@ void PrototypePage::Refresh()
         if (externalBase != m_cropBaseSeen) {
             m_cropBaseSeen = externalBase;
             if (hasExternalBase && m_cropDraft
-                && m_cropDraft->document == observed["documentId"].toString()) {
-                m_cropDraft.reset();
-                m_cropPreviewReady = false;
-                m_cropConfirmed = false;
-                if (m_cropAutoTimer) m_cropAutoTimer->stop();
-                UpdateFooterState();
+                && m_cropDraft->document == documentNow) {
+                detachDraft();
             }
         }
         SyncCropPreviewState(observed);

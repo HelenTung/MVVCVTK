@@ -63,10 +63,10 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<ArtifactReduction
         QVector<ReportDocument> reports;const auto r=record["result"].toObject();const auto ref=r["qualityReport"].toString();
         if(!HasRevision(ref) || known.contains("artifact:"+ref))return reports;
         const auto first=read(GetRef(ref),0,256,std::nullopt);
-        if(!HasRevision(first["source"].toString()))throw std::runtime_error("去伪影质量报告缺少原生源修订");
+        if(!HasRevision(first["source"].toString()))throw std::runtime_error("去伪影质量报告缺少原始输入");
         auto doc=Document(record,"artifact",ref,first["source"].toString(),"去伪影质量明细");
         doc.conditions["计算参数"]=QJsonDocument::fromJson(first["canonicalParameters"].toString().toUtf8()).object();
-        doc.conditions["源数据版本"]=doc.source;doc.conditions["校正结果版本"]=r["correctedVolume"];doc.conditions["质量表版本"]=ref;
+        doc.conditions["数据源"]=doc.source;doc.conditions["校正结果"]=r["correctedVolume"];doc.conditions["质量表版本"]=ref;
         doc.relatedResults.append(r["correctedVolume"].toString());
         doc.description="每行使用原生质量表的指标与单位；灰度变化不能单独证明校正保真，不同指标不混合统计。";
         doc.columns={{"metric",{},{},false},{"value",{},{},true},{"unit",{},{},false}};
@@ -91,7 +91,7 @@ QVector<ReportDocument> BuildGapReportDocuments(std::shared_ptr<GapHostFeature> 
         {"孔隙数",r["voidCount"]},{"边界不确定对象数",r["boundaryUncertainCount"]},{"边界不确定可见体积 mm3",r["boundaryUncertainVolumeMM3"]}};
     doc.result=r["resultSet"].toString();doc.description="每行一个可见孔隙。边界不确定的对象只统计可见部分，不计入孔隙数与分布；所属完整孔隙体积、本次统计体积和等效直径留空。ROI 内相交体积按原结果保留。";
     const auto fullReader=feature->GetResultReader(GetRef(r["resultSet"]));
-    if(!fullReader)throw std::runtime_error("孔隙正式对象目录不可读");
+    if(!fullReader)throw std::runtime_error("孔隙对象列表不可读");
     const auto reader=fullReader->CreateObjectReader();
     doc.identityResult=GetRefText(reader->GetMetadata().result);doc.source=GetRefText(reader->GetMetadata().source);
     doc.relatedResults.append(table);
@@ -164,7 +164,7 @@ void AttachReportSource(TestWorkflow& workflow,std::shared_ptr<SurfaceDeterminat
         doc.description="一行一个实际表面对象；面积和体积资格分别保存，缺失量值留空。";const auto unit=QString::fromStdString(snapshot->modelUnit);
         doc.columns={{"object_id",{},{},false},{"area_"+unit+"2","表面对象面积",unit+"2",true},{"surface_object_volume_"+unit+"3","表面对象体积",unit+"3",true},
             {"area_validity","面积有效",{},false},{"volume_validity","体积有效",{},false},{"closed","闭合",{},false},{"manifold","流形",{},false}};
-        if(!snapshot->objects)throw std::runtime_error("表面正式对象目录不可读");
+        if(!snapshot->objects)throw std::runtime_error("表面对象列表不可读");
         const auto objects=snapshot->objects;doc.identityColumn=0;
         doc.table=std::make_shared<ReportTable>(objects->size(),[objects](ReportRowId row){
             const auto& object=objects->at(static_cast<std::size_t>(row));

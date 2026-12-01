@@ -346,7 +346,7 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
         if(m_selected.category!="导入报告" || !getSources)return;
         const auto sources=getSources();QStringList labels{"独立报告（解除关联）"};QStringList refs{QString()};
         for(auto it=sources.cbegin();it!=sources.cend();++it){labels.append(it.value()+" · "+it.key());refs.append(it.key());}
-        bool accepted=false;const auto label=QInputDialog::getItem(this,"仅设置报告归属，不改变工作输入","数据修订",labels,0,false,&accepted);
+        bool accepted=false;const auto label=QInputDialog::getItem(this,"仅设置报告归属，不改变当前输入","数据源",labels,0,false,&accepted);
         if(accepted)SetReportSource(m_selected.id,refs.value(labels.indexOf(label)));
     });
     connect(saveConditions,&QAction::triggered,this,[this]{

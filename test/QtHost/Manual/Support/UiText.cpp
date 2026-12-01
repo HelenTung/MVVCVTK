@@ -256,7 +256,7 @@ QString GetParameterText(const QString& key)
         {"edgeLengthRatio", "边长比下限"}, {"candidateSeparation", "粗候选分群距离"}, {"neighborLimit", "邻域数量上限"},
         {"matchCount", "候选匹配数"}, {"candidateLimit", "候选数量上限"}, {"randomSeed", "随机种子"}};
     if (inspectionLabels.contains(key)) return inspectionLabels.value(key);
-    if (key == "graphRevision") return "数据版本";
+    if (key == "graphRevision") return "数据源";
     if (key == "viewScope") return "辅助显示作用范围";
     static const QHash<QString, QString> labels{
         {"labels", "材料标签图版本"}, {"materialLabels", "材料标签集合"}, {"maxDistance", "搜索距离上限"},
@@ -273,7 +273,7 @@ QString GetParameterText(const QString& key)
         {"centerMM","区域中心（源模型坐标）"},{"sizeMM","区域完整尺寸（模型长度单位）"},{"direction3D","区域方向（正交轴）"},
         {"datasetId", "数据集标识"}, {"dimensions", "各轴体素数量"}, {"spacingLPS", "体素间距（LPS）"},
         {"originLPS", "原点坐标（LPS）"}, {"directionLPS", "方向矩阵（LPS）"}, {"sourceDigest", "源文件摘要"},
-        {"evidenceKind", "数据证据类型"}, {"revision", "数据版本引用"}, {"expectedBindingRevision", "预期输入版本"},
+        {"evidenceKind", "数据证据类型"}, {"revision", "数据引用"}, {"expectedBindingRevision", "预期输入版本"},
         {"viewId", "目标视图"}, {"format", "导出格式"}, {"angleDeg", "旋转角度（度）"}, {"id", "标签标识"},
         {"offset", "区域起始偏移（体素）"}, {"size", "区域尺寸（体素）"}, {"defaultValue", "掩码默认值"},
         {"boxValue", "盒内掩码值"}, {"indexBoxes", "体素索引盒列表"}, {"purpose", "用途"},
@@ -306,7 +306,7 @@ QString GetParameterText(const QString& key)
         {"localFraction", "局部等值比例"}, {"grayPair", "界面两侧灰度范围"}, {"sideA", "背景侧范围"}, {"sideB", "材料侧范围"},
         {"minimumCnr", "最小对比噪声比"}, {"maximumPlateauNoiseRatio", "平台噪声比例上限"}, {"maximumNormalizedResidual", "归一化拟合残差上限"},
         {"minimumEdgeWidthModel", "最小边缘宽度（模型单位）"}, {"maximumEdgeWidthModel", "最大边缘宽度（模型单位）"}, {"minimumEdgeSeparationModel", "最小边缘间距（模型单位）"},
-        {"source", "源数据版本"},
+        {"source", "输入源"},
         {"timeoutMs", "计算超时（毫秒）"}, {"ring", "环形校正参数"}, {"diffusion", "扩散滤波参数"}, {"requestId", "计算请求编号"},
         {"isEnabled", "启用旋转"}, {"worldAxis", "世界坐标旋转轴"}, {"worldCenter", "世界坐标旋转中心"},
         {"reference", "名义参考与约束模板"}, {"mesh", "测量网格版本"}, {"recipe", "对齐方案"},
@@ -317,7 +317,7 @@ QString GetParameterText(const QString& key)
         {"centerIndex", "截面中心索引"}, {"threshMin", "灰度下限"}, {"threshMax", "灰度上限"}, {"angularMin", "最小角度"}, {"ringWidth", "环宽"},
         {"strength", "校正强度"}, {"maxCorrection", "最大校正量"}, {"iterations", "迭代次数"}, {"factor", "扩散系数"}, {"slabDepth", "分块层数"},
         {"operationIndex", "裁切节点标识"}, {"targetFrameId", "目标坐标系"}, {"sourceFrameId", "源坐标系"}, {"coordinateFrame", "坐标约定"}, {"scope", "测量范围标识"},
-        {"unit", "长度单位"}, {"method", "对齐方法"}, {"exactMesh", "指定网格版本"}, {"nominalData", "名义数据版本"}, {"provenance", "参考来源说明"},
+        {"unit", "长度单位"}, {"method", "对齐方法"}, {"exactMesh", "指定网格版本"}, {"nominalData", "名义数据"}, {"provenance", "参考来源说明"},
         {"geometries", "测量几何"}, {"constraints", "几何约束"}, {"fitPairs", "拟合对应点"}, {"region", "拟合选区"}, {"pinnedMesh", "选区网格版本"},
         {"vertexIds", "顶点编号"}, {"vertexId", "顶点编号"}, {"targetBounds", "目标范围"}, {"targetDirection", "目标方向"}, {"targetNormal", "目标法向"},
         {"radiusRange", "半径范围"}, {"maxFitRms", "拟合 RMS 上限"}, {"minCoverage", "最低覆盖率"}, {"minDirectionCosine", "方向余弦下限"},
@@ -352,7 +352,7 @@ QString GetParameterHelp(const QString& key)
         {"sampleSpacing", "未提供时使用当前最小体素间距的两倍；可显式覆盖采样间距。"},
         {"maxBoundaryError", "未提供时使用当前最小体素间距的一半；显式值须满足业务误差约束。"},
         {"maxDistance", "未提供时使用当前体数据物理对角线作为搜索上限；可显式缩小搜索范围。"},
-        {"datasetId", "留空时使用输入文件名；不影响数据版本的身份。"},
+        {"datasetId", "留空时使用输入文件名；不影响数据来源。"},
         {"dimensions", "未提供时按 float32 RAW 长度推测立方尺寸并显示；非立方体或手工覆盖时需填写准确 X、Y、Z。"},
         {"spacingLPS", "依次填写 X、Y、Z 轴间距；单位必须与数据来源及后续测量一致。"},
         {"originLPS", "分别填写 LPS 原点的 X、Y、Z 坐标，不需要手工翻转为 RAS。"},

@@ -1092,11 +1092,14 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     if (data.contains("parentOutput")) node["parentOutput"] = data["parentOutput"];
                     auto actions = node["actions"].toArray();
                     auto patches = node["patches"].toObject();
-                    // 裁切输出是显式结果：删除走“删除结果”确认并在同一事务释放保留绑定。
-                    QJsonArray dataActions{"UnloadResult"};
-                    if (data["isVolume"].toBool()) dataActions.prepend("UseData");
-                    for (const auto& value : dataActions) {
-                        const auto action = value.toString();
+                    // 裁切输出是显式结果：删除走“删除结果”确认；结果由裁切文档的
+                    // 作用域持有，退役由裁切特性在同一事务释放输出与保留绑定，不再
+                    // 交给 Data 的通用保留入口。UseData 仍由 Data 模块切换工作台输入。
+                    QJsonArray dataActions;
+                    if (data["isVolume"].toBool()) dataActions.append(QStringLiteral("UseData"));
+                    QStringList cropActions{QStringLiteral("UnloadResult")};
+                    if (data["isVolume"].toBool()) cropActions.append(QStringLiteral("UseData"));
+                    for (const auto& action : cropActions) {
                         actions.append(action);
                         patches[action] = action == QStringLiteral("UnloadResult")
                             ? QJsonObject{{"graphRevision", ref}, {"isResult", true},

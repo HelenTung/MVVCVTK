@@ -663,6 +663,8 @@ private:
     // 对象树/选择器显式选中的裁切基底节点；变化时结束页内草稿跟踪，
     // 让下一次几何追加以该节点为父形成干净分支。
     QString m_cropBaseSeen;
+    // 后端 DetachPageDraft 计数回读；变化时才结束页内草稿跟踪（输入源切换不变化）。
+    QString m_cropDetachedDraftSeen;
     QJsonObject m_cropGeometryReadback;
     // 取消发生在追加请求在途时：回调即使因代次失效也必须清理刚生成的预览节点。
     // batch-09 73：输入体数据 chip、预览/结果批次卡与属性区只读投影。

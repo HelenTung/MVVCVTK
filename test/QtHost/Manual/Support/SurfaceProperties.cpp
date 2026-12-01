@@ -169,7 +169,7 @@ void SurfacePropertiesDialog::FillSummary(const QJsonObject& summary)
         m_summary->addTopLevelItem(item);
     };
     const auto purpose = summary["purpose"].toInt();
-    add(QStringLiteral("结果身份"), purpose == 2 ? QStringLiteral("测量") : purpose == 1 ? QStringLiteral("预览") : QStringLiteral("—"));
+    add(QStringLiteral("结果归属"), purpose == 2 ? QStringLiteral("测量") : purpose == 1 ? QStringLiteral("预览") : QStringLiteral("—"));
     add(QStringLiteral("输入状态"), summary.contains("isCurrentInput")
         ? (summary["isCurrentInput"].toBool() ? QStringLiteral("当前输入") : QStringLiteral("旧来源")) : QStringLiteral("—"));
     add(QStringLiteral("测定方法"), summary["method"].toInt() == 7 ? QStringLiteral("全局自动") : QStringLiteral("—"));
@@ -188,7 +188,7 @@ void SurfacePropertiesDialog::FillSummary(const QJsonObject& summary)
     add(QStringLiteral("有效体积 mm³"), FormatValue(summary["validSurfaceVolumeMM3"]));
     add(QStringLiteral("总体积 mm³"), FormatValue(summary["totalSurfaceVolumeMM3"]));
     add(QStringLiteral("来源版本"), FormatValue(summary["source"]));
-    add(QStringLiteral("数据版本"), FormatValue(summary["generation"]));
+    add(QStringLiteral("结果数据"), FormatValue(summary["generation"]));
     add(QStringLiteral("网格版本"), FormatValue(summary["mesh"]));
     add(QStringLiteral("结果版本"), FormatValue(summary["resultRevision"]));
     add(QStringLiteral("请求编号"), FormatValue(summary["requestId"]));

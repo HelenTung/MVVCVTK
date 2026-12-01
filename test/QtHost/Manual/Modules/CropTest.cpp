@@ -118,6 +118,10 @@ struct CropFlow {
     std::optional<Opening> opening;
     std::uint64_t historyRequest=0;
     std::uint64_t documentStop=0;
+    // 后端真正执行 DetachPageDraft 的次数：页面据此区分“显式切换基底”与
+    // SetInputSource/ResetInputSource 的输入源切换（后者必须保留页草稿供
+    // DiscardPreview 序列化清理）。
+    std::uint64_t detachedDraftGeneration=0;
     struct DraftDiscard final { std::uint64_t action; CropDocumentId document; CropNodeId anchor; };
     std::optional<DraftDiscard> discard;
     CropNodeId historyAfter=0;
@@ -428,6 +432,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                     // 目录/选择器明确选择预览节点即“从此处继续”：下一次页面几何追加以它为父。
                     if(action.first=="Node"){
                         CropHostTestAccess::DetachPageDraft(*feature);
+                        ++flow->detachedDraftGeneration;
                         flow->baseNode=targetNode;flow->baseDocument=document;
                     }
                     else if(action.first=="ResetPreview"){flow->baseNode=0;flow->baseDocument=0;}
@@ -604,6 +609,39 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
                 : "请等待裁切操作完成，并选择当前文档可用的裁切结果。"}});
         },TestPolicy::Change);
     }
+    // 对象树“删除结果”：裁切结果由本文档作用域持有，由特性原子退役单个输出；
+    // 用户保留绑定与输出绑定同一事务清空；仍被下游/读取器占用时整体拒绝并保留。
+    panel->AttachAction("UnloadResult",{{"graphRevision",""}},[panel,feature,flow](auto id,const auto& p){
+        DataRevisionRef output;
+        try { output=GetRef(GetText(p,"graphRevision")); }
+        catch(const std::exception&) { panel->SetComplete(id,"InvalidInput",{{"message",QStringLiteral("所选裁切结果不可读。")}}); return; }
+        std::vector<CropRetireBinding> retained;
+        if(panel->GetContext().workflow.getResultLifetime){
+            const auto lifetime=panel->GetContext().workflow.getResultLifetime(output);
+            for(const auto& value:lifetime["bindings"].toArray()){
+                const auto entry=value.toObject();const auto name=entry["name"].toString();
+                if(!name.startsWith(QStringLiteral("manual.retained.")))continue;
+                const auto target=GetRef(entry["target"]);
+                if(name!=QStringLiteral("manual.retained.")+GetRefText(target))continue;
+                bool valid=false;const auto revision=entry["revision"].toString().toULongLong(&valid);
+                if(valid)retained.push_back({name.toStdString(),target,revision});
+            }
+        }
+        std::vector<std::string> blockers;
+        const bool retired=CropHostTestAccess::RetirePublishedResult(*feature,output,retained,&blockers);
+        QStringList blockerText;
+        for(const auto& blocker:blockers)
+            blockerText.append(blocker=="DerivedRevision"?QStringLiteral("下游结果"):QString::fromStdString(blocker));
+        panel->SetComplete(id,retired?"Succeeded":"Failed",{{"blockers",QJsonArray::fromStringList(blockerText)},
+            {"message",retired?QStringLiteral("已删除裁切结果。"):blockerText.isEmpty()
+                ?QStringLiteral("所选裁切结果当前无法删除。")
+                :QStringLiteral("删除被以下依赖阻止：")+blockerText.join(QStringLiteral("、"))}});
+        if(retired){
+            flow->isConfirmed=false;
+            if(GetDataRevisionRefValid(flow->viewedOutput)&&flow->viewedOutput==output)flow->viewedOutput={};
+            panel->Observe();
+        }
+    },TestPolicy::Change);
     panel->AttachAction("ViewOutput",{{"revision",""}},[panel,flow](auto id,const auto& p){const auto ref=GetRef(p["revision"]);if(!panel->GetSession()->GetImageDescriptor(ref))throw std::invalid_argument("所选裁切结果已不可读");flow->viewedOutput=ref;panel->SetComplete(id,"Observed",{{"output",GetRefText(ref)}});},TestPolicy::Read);
     panel->AttachAction("SelectOutput",{{"revision",""}},[panel,feature,flow](auto id,const auto& p){const auto explicitRef=GetText(p,"revision");panel->SetInput(id,!explicitRef.isEmpty()?GetRef(p["revision"]):GetDataRevisionRefValid(flow->viewedOutput)?flow->viewedOutput:feature->GetState().outputRevision);},TestPolicy::Input,true);
     // 对象树勾选：预览节点切换“该步骤是否叠加在当前预览”，结果节点切换“该结果体数据
@@ -639,6 +677,7 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         // 显式勾选同样结束页内草稿跟踪：旧页草稿保留为历史分支，新追加以所选节点为父。
         const auto settleBase=[feature,flow,document,root,target,visible] {
             CropHostTestAccess::DetachPageDraft(*feature);
+            ++flow->detachedDraftGeneration;
             if(!visible||target==0||target==root){flow->baseNode=0;flow->baseDocument=0;return;}
             flow->baseNode=target;flow->baseDocument=document;
         };
@@ -831,7 +870,8 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
             {"appliedPath",appliedPath},{"rootNodeId",rootNode.isEmpty()?QString::number(history.rootNodeId):rootNode},
             {"cropBaseNode",QString::number(flow->baseNode)},{"cropBaseDocument",QString::number(flow->baseDocument)},
             {"appliedPageDraftAnchor",QString::number(CropHostTestAccess::GetAppliedPageDraftAnchor(*feature))},
-            {"appliedOperation",appliedOperation}});
+            {"appliedOperation",appliedOperation},
+            {"detachedDraftGeneration",QString::number(flow->detachedDraftGeneration)}});
     };
     panel->onStop=[panel]{panel->SendAction("RestoreSource",{});};
     panel->onSessionClosing=[panel] {

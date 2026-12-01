@@ -48,7 +48,7 @@ std::vector<std::uint64_t> ReferenceDataSource::GetRoiVertices(DataRevisionRef r
     const auto graph=m_data->GetDataGraph();
     const auto roi=m_data->GetRoi(graph,ref,source);
     if(roi.error!=RoiError::None || !roi.roi)
-        throw std::invalid_argument("区域不可读或源数据版本不匹配："+roi.message);
+        throw std::invalid_argument("区域不可读或与输入源不匹配："+roi.message);
     const auto data=m_data->GetData(graph,meshRef);
     const auto mesh=data?std::dynamic_pointer_cast<const SurfaceMeshPayload>(data->payload):nullptr;
     if(!mesh)throw std::invalid_argument("区域选点的网格版本不可读");

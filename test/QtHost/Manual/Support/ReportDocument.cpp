@@ -355,7 +355,7 @@ ReportDocument ReadReportCsv(QIODevice& input, const QString& title, const Repor
     }
     if(pointColumn>=0)doc.identityColumn=pointColumn;
     if(scopedColumn>=0&&scopedColumn!=doc.identityColumn)
-        throw std::runtime_error("CSV 结果身份注记必须属于实际编号列");
+        throw std::runtime_error("CSV 结果归属注记必须属于实际编号列");
     doc.description = "独立只读表格；导入不会恢复 SDK 结果或修改当前输入。";
     if(doc.columns.size()==4 && doc.columns[0].name=="分组" && doc.columns[1].name=="字段" && doc.columns[2].name=="类型" && doc.columns[3].name=="值")
         doc.description="旧版运行记录；保留原文件字段，不表示已恢复完整测点或孔隙业务结果。";

@@ -69,7 +69,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
     panel->AttachAction("SetVolumeVisible",{{"graphRevision",""},{"isVisible",true}},[panel,hiddenOpacity](auto id,const auto& params) {
         const auto input=panel->GetSession()->GetImageDescriptor();const auto view=panel->GetSession()->GetRenderViewState({"primary-3d"});
         const auto ref=GetText(params,"graphRevision");
-        if(!input || !view || GetRefText(input->dataRevision)!=ref || GetRefText(view->dataRevision)!=ref)throw std::invalid_argument("此体数据未在当前三维视窗显示；显隐不会替换工作输入。");
+        if(!input || !view || GetRefText(input->dataRevision)!=ref || GetRefText(view->dataRevision)!=ref)throw std::invalid_argument("此体数据未在当前三维视窗显示；显隐不会替换当前输入。");
         const bool visible=GetBool(params,"isVisible");
         if(!visible && view->material.opacity>0)*hiddenOpacity={ref,view->material.opacity};
         HostViewSetRequest request;request.targetView.viewId="primary-3d";
