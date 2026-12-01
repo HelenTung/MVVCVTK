@@ -1,5 +1,6 @@
 #include "GapKernelBridge.h"
 #include "GapKernelLabelView.h"
+#include "../../include/GapPerfLog.h"
 
 #include "DefXAnalysisService.h"
 
@@ -543,11 +544,15 @@ extern "C" std::int32_t MVVCVTK_GAP_KERNEL_CALL BuildGapResult(
             const auto& sourceRegions=analysis.GetDefectRegions();regions.reserve(sourceRegions.size());
             for(const auto& sourceRegion:sourceRegions)regions.push_back(BuildRegion(sourceRegion));
             header=BuildHeader(analysis.GetOutputHeader());
-            std::cerr << "[GapAnalysis][DefX] header regions=" << header.regionCount
-                << " materialMM3=" << header.materialVolumeMM3
-                << " defectMM3=" << header.defectVolumeMM3
-                << " totalVoxels=" << header.totalVoxelCount
-                << " threshold=" << header.computedThreshold << '\n' << std::flush;
+            // 表头摘要是诊断信息，没有测试或脚本依赖；按模块惯例只在显式
+            // MVVCVTK_GAP_PERF_LOG=1 时输出，避免每次分析刷屏。
+            if (GapPerf::GetEnabled()) {
+                std::cerr << "[GapAnalysis][DefX] header regions=" << header.regionCount
+                    << " materialMM3=" << header.materialVolumeMM3
+                    << " defectMM3=" << header.defectVolumeMM3
+                    << " totalVoxels=" << header.totalVoxelCount
+                    << " threshold=" << header.computedThreshold << '\n' << std::flush;
+            }
         }
         if(request->validityMask) {
             if(emptyMasked)header.computedThreshold=request->isoThreshold;

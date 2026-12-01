@@ -16,20 +16,17 @@ QJsonArray GetSceneNodes(const QString& module, const QJsonObject& s, const QJso
     if (module == "Crop" && s["isActive"].toBool()) objects.append(Object("crop-tools", "裁剪工具", "编辑中"));
     if (module == "Part" && s["hasCurrentParts"].toBool()) {
         const auto root = catalog.isEmpty() ? QJsonObject{} : catalog.first().toObject();
+        // 批次直接挂在“零件分割”下；场景树只投影批次成员。
         for (const auto value : root["children"].toArray()) {
-            const auto all = value.toObject();
-            if (all["id"] != "parts-all") continue;
-            for (const auto groupValue : all["children"].toArray()) {
-                const auto group = groupValue.toObject();
-                if (group["kind"] != "part-batch") continue;
-                for (const auto child : group["children"].toArray()) {
-                    const auto part = child.toObject();
-                    auto node = Object(part["id"].toString(), part["title"].toString(),
-                        !s["isOverlayVisible"].toBool() || !part["partVisible"].toBool(true) ? "隐藏"
-                        : part["current"].toBool() ? "高亮" : "显示");
-                    node["binding"] = part["binding"];
-                    objects.append(node);
-                }
+            const auto group = value.toObject();
+            if (group["kind"] != "part-batch") continue;
+            for (const auto child : group["children"].toArray()) {
+                const auto part = child.toObject();
+                auto node = Object(part["id"].toString(), part["title"].toString(),
+                    !s["isOverlayVisible"].toBool() || !part["partVisible"].toBool(true) ? "隐藏"
+                    : part["current"].toBool() ? "高亮" : "显示");
+                node["binding"] = part["binding"];
+                objects.append(node);
             }
         }
     }

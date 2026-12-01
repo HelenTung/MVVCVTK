@@ -1616,9 +1616,9 @@ void CheckSceneTreeAuxiliaryProjection()
             {"status","当前输入"},{"module","Alignment"},
             {"actions",QJsonArray{"ImportReference","SaveRecipe","Restore"}},
             {"patches",QJsonObject{}},{"children",QJsonArray{}}},
-        QJsonObject{{"id","parts-all"},{"title","全部零件 · 2"},{"status","当前目录与来源"},
-            {"module","Part"},{"actions",QJsonArray{"Start"}},{"patches",QJsonObject{}},
-            {"childCount",2},{"children",QJsonArray{
+        QJsonObject{{"id","part-batch:seg|1:1|1|1|1"},{"title","零件分割结果1"},{"status","2 件"},
+            {"module","Part"},{"kind","part-batch"},{"actions",QJsonArray{"SetBatchVisible"}},
+            {"patches",QJsonObject{}},{"childCount",2},{"children",QJsonArray{
                 QJsonObject{{"id","part:p1"},{"title","零件 1"},{"status","1 mm³"},
                     {"actions",QJsonArray{"Highlight"}},{"children",QJsonArray{}}},
                 QJsonObject{{"id","part:p2"},{"title","零件 2"},{"status","1 mm³"},
@@ -1700,10 +1700,13 @@ void CheckSceneTreeAuxiliaryProjection()
         "historical part result-sets are no longer projected in the object tree");
     Require(FindTreeItemByTitle(tree, QStringLiteral("分析结果")) == nullptr,
         "an empty 分析结果 category is recycled after history removal");
-    auto* partsAll = FindTreeItemByTitle(tree, QStringLiteral("全部零件 · 2"));
-    Require(partsAll && partsAll->data(0, Qt::UserRole).toJsonObject()["kind"].toString()
-            == QStringLiteral("part-directory") && partsAll->childCount() == 2,
-        "全部零件 directory and members stay intact");
+    auto* partBatch = FindTreeItemByTitle(tree, QStringLiteral("零件分割结果1"));
+    Require(partBatch && partBatch->data(0, Qt::UserRole).toJsonObject()["kind"].toString()
+            == QStringLiteral("part-batch") && partBatch->childCount() == 2
+            && !partBatch->text(0).contains(QStringLiteral("·")),
+        "零件分割结果1 batch and its members project directly under the part category");
+    Require(FindTreeItemByTitle(tree, QStringLiteral("全部零件 · 2")) == nullptr,
+        "no 全部零件 intermediate directory is projected");
     Require(FindTreeItemByTitle(tree, QStringLiteral("名义参考")) != nullptr,
         "alignment nominal reference stays visible");
     auto* cropItem = FindTreeItemByRef(tree, synthetic.cropVolume);

@@ -42,7 +42,7 @@ void AttachPartEditActions(ModulePanel* panel, std::shared_ptr<PartSegmentationH
             editContext["targets"] = targets;
             editContext.remove("candidateTargets");
         }
-        // 提交后差异出新零件：拆分且至少两件才构成一个“零件拆分批次”。
+        // 提交后差异出新零件：拆分且至少两件才构成一个“零件拆分结果”。
         if ((result.status == PartResultStatus::Succeeded || result.status == PartResultStatus::SucceededWithDisplayFailure)
             && owner->GetContext().records.GetRecord(id)["action"] == "Commit") {
             if (const auto catalog = feature->GetPartSetSnapshot()) {

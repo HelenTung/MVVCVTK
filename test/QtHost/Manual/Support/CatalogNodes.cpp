@@ -274,13 +274,11 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         const bool current = s["hasCurrentParts"].toBool();
         QMap<QString, QJsonArray> parents;
         QMap<QString, QStringList> kinds;
-        QMap<QString, int> lineageCounts;
         auto bindingId = [](const QJsonValue& value) { return "part:" + QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact)); };
         for (const auto value : s["relations"].toArray()) {
             const auto relation = value.toObject(); const auto from = bindingId(relation["previous"]), to = bindingId(relation["current"]);
             if (!parents[to].contains(from)) parents[to].append(from);
             if (!kinds[to].contains(relation["kind"].toString())) kinds[to].append(relation["kind"].toString());
-            ++lineageCounts[relation["kind"].toString()];
         }
         struct CatalogPart {
             QJsonObject value;
@@ -298,8 +296,10 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             partValues.push_back({part, GetPartStableKey(part["binding"].toObject()),
                 part["volumeMM3"].toDouble(), part["voxelCount"].toString().toULongLong()});
         }
+        // 目录严格按体素数从大到小；体素相等时再用体积兜底，保证 >100 件时
+        // 截取的是体素数最大的前 100 个，而不是体积最大的。
         std::stable_sort(partValues.begin(), partValues.end(), [](const CatalogPart& a, const CatalogPart& b) {
-            return a.volume != b.volume ? a.volume > b.volume : a.voxels > b.voxels;
+            return a.voxels != b.voxels ? a.voxels > b.voxels : a.volume > b.volume;
         });
         const auto listLimit = s["partListLimit"];
         bool stringLimitOk = false;
@@ -412,8 +412,9 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             }
             if (!stats.count) continue;
             const auto countText = QString("%1 件").arg(stats.count);
+            // 左列只用可读批次名，件数只出现在右侧 status 列，避免同一行展示两次。
             auto node = Node("part-batch:" + batch["id"].toString(),
-                batch["name"].toString() + " · " + countText, countText, {"RenameBatch", "SetBatchVisible"},
+                batch["name"].toString(), countText, {"RenameBatch", "SetBatchVisible"},
                 {{"RenameBatch", QJsonObject{{"batchId", batch["id"]}}},
                     {"SetBatchVisible", QJsonObject{{"batchId", batch["id"]}}}}, members);
             stats.Apply(node, batch["name"].toString(), sourceLabel);
@@ -441,7 +442,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
         }
         if (omitted > 0) {
             auto more = Node("parts-show-more", QString("显示更多（+100） · 其余 %1 个").arg(omitted),
-                "按体积从大到小", {"ShowMoreParts"});
+                "按体素数从大到小", {"ShowMoreParts"});
             more["module"]="Part";
             batchGroups.append(more);
         }
@@ -466,20 +467,9 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
                 QString("编辑候选 · 影响 %1 件 / 结果共 %2 件").arg(candidates.size()).arg(s["candidatePartCount"].toString()),
                 "待确认", {"Commit", "Discard"}, patches, candidates));
         }
-        if (!batchGroups.isEmpty()) {
-            auto all = Node("parts-all", QString("全部零件 · %1").arg(parts.size()),
-                current ? "当前目录与来源" : "已过期", actions, {}, batchGroups);
-            all["defaultExpanded"] = false; all["childCount"] = parts.size();
-            // 目录节点只保留可读血缘摘要；逐件来源见批次 tooltip 与“来源”页签。
-            if (!lineageCounts.isEmpty()) {
-                QStringList relationText;
-                for (auto it = lineageCounts.cbegin(); it != lineageCounts.cend(); ++it)
-                    relationText.append(QString("%1 %2").arg(it.key()).arg(it.value()));
-                all["tooltip"] = QString("上版来源关系：%1\n逐件血缘保留在批次提示与“来源”页签。")
-                    .arg(relationText.join("、"));
-            }
-            children.append(all);
-        }
+        // 批次、其他零件和“显示更多”直接挂在“零件分割”一级节点下，
+        // 不再经过“全部零件 · N”中间层。逐件来源/血缘保留在各批次 tooltip。
+        for (const auto& group : batchGroups) children.append(group);
     }
     if (module == "Artifact") {
         if (s["hasCandidate"].toBool()) children.append(Node("artifact-candidate:" + s["requestId"].toString(), "校正候选", s["isCandidateCurrent"].toBool() ? "待发布" : "源输入已变化", {"Commit", "Discard"}, {{"Commit", QJsonObject{{"requestId", s["requestId"]}}}}, Quality(s["quality"].toObject())));

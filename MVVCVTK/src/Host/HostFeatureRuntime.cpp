@@ -81,9 +81,10 @@ public:
 
     struct FeatureEntry final {
         std::string id;
-        // 公开身份对象属于调用方；alias 共享其所有权，保证 SDK Feature 的
-        // 私有适配器在挂接期间仍然存活。
-        std::shared_ptr<HostFeatureEntry> owner;
+        // 公开身份对象属于调用方，这里只保存非拥有身份用于 Detach 匹配。
+        // SDK Feature 的 feature 是指向其 owner 控制块的 alias，因此 owner
+        // 在本条目存活期间始终有效，不需要再持有一份共享所有权。
+        const HostFeatureEntry* owner = nullptr;
         // attached Feature 属于 Session aggregate；只有 Detach/Stop 成功后才释放，
         // 从而保证 Feature 内的 VTK 绑定始终在 owner thread 上确定性清理。
         std::shared_ptr<HostFeature> feature;
@@ -1115,7 +1116,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
     for (const auto& entry : features) {
         const auto& current = entry.feature;
         if (entry.id == id
-            || (entry.owner && entry.owner.get() == owner.get())
+            || (entry.owner && entry.owner == owner.get())
             || (current && current.get() == feature.get())) {
             return false;
         }
@@ -1209,7 +1210,7 @@ bool HostFeatureRuntime::Impl::AttachFeature(
             [](const FeatureEntry& entry, const std::string& value) {
                 return entry.id < value;
             });
-        features.insert(insertAt, FeatureEntry{ id, owner, feature, false, lifetime });
+        features.insert(insertAt, FeatureEntry{ id, owner.get(), feature, false, lifetime });
     }
     catch (...) {
         clearRejectedAttach();
@@ -1231,7 +1232,7 @@ HostFeatureRuntime::DetachResult HostFeatureRuntime::Impl::DetachFeature(
         features.begin(),
         features.end(),
         [&feature](const FeatureEntry& current) {
-            return current.owner && current.owner.get() == &feature;
+            return current.owner && current.owner == &feature;
         });
     if (entry == features.end()) {
         return DetachResult::Rejected;

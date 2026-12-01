@@ -438,9 +438,8 @@ private:
     bool DetachTimer();
     bool DetachFeatures();
 
-    static std::mutex s_stopMutex;
-    static std::list<std::unique_ptr<PendingStopEntry>>
-        s_pendingStops;
+    struct PendingStopStorage;
+    static PendingStopStorage& GetPendingStopStorage() noexcept;
     static std::atomic<StopToken> s_nextStopToken;
 };
 
@@ -450,9 +449,21 @@ struct VtkAppHostSession::Impl::PendingStopEntry final {
     std::unique_ptr<Impl> impl;
 };
 
-std::mutex VtkAppHostSession::Impl::s_stopMutex;
-std::list<std::unique_ptr<VtkAppHostSession::Impl::PendingStopEntry>>
-VtkAppHostSession::Impl::s_pendingStops;
+// 函数内 static：首次滞留 Stop 时才构造，进程退出时先于本会话构建期建立的
+// 访问注册表等函数静态单例析构；否则滞留会话会在那些单例已销毁后才被静态
+// 析构触碰，造成释放后使用和堆损坏。
+struct VtkAppHostSession::Impl::PendingStopStorage final {
+    std::mutex mutex;
+    std::list<std::unique_ptr<PendingStopEntry>> entries;
+};
+
+VtkAppHostSession::Impl::PendingStopStorage&
+VtkAppHostSession::Impl::GetPendingStopStorage() noexcept
+{
+    static PendingStopStorage storage;
+    return storage;
+}
+
 std::atomic<VtkAppHostSession::Impl::StopToken>
 VtkAppHostSession::Impl::s_nextStopToken{ 1 };
 
@@ -1628,18 +1639,19 @@ bool VtkAppHostSession::Impl::SetPendingStop(
         entry->ownerThread = impl->ownerThread;
         entry->impl = std::move(impl);
 
-        const std::lock_guard<std::mutex> lock(s_stopMutex);
+        auto& storage = GetPendingStopStorage();
+        const std::lock_guard<std::mutex> lock(storage.mutex);
         const auto duplicate = std::find_if(
-            s_pendingStops.begin(),
-            s_pendingStops.end(),
+            storage.entries.begin(),
+            storage.entries.end(),
             [token](const auto& current) {
                 return current && current->token == token;
             });
-        if (duplicate != s_pendingStops.end()) {
+        if (duplicate != storage.entries.end()) {
             impl = std::move(entry->impl);
             return false;
         }
-        s_pendingStops.push_back(std::move(entry));
+        storage.entries.push_back(std::move(entry));
         return true;
     }
     catch (...) {
@@ -1657,14 +1669,15 @@ bool VtkAppHostSession::Impl::SendPendingStop(
 
     std::unique_ptr<Impl> pending;
     {
-        const std::lock_guard<std::mutex> lock(s_stopMutex);
+        auto& storage = GetPendingStopStorage();
+        const std::lock_guard<std::mutex> lock(storage.mutex);
         const auto entry = std::find_if(
-            s_pendingStops.begin(),
-            s_pendingStops.end(),
+            storage.entries.begin(),
+            storage.entries.end(),
             [token](const auto& current) {
                 return current && current->token == token;
             });
-        if (entry == s_pendingStops.end()) {
+        if (entry == storage.entries.end()) {
             // 延迟或重复 dispatcher callback 天然幂等。
             return true;
         }
@@ -1685,19 +1698,20 @@ bool VtkAppHostSession::Impl::SendPendingStop(
         ? "[Host] StopPending session released on the owner thread."
         : "[Host] StopPending retry failed; the owner reaper retained the session.");
 
-    const std::lock_guard<std::mutex> lock(s_stopMutex);
+    auto& storage = GetPendingStopStorage();
+    const std::lock_guard<std::mutex> lock(storage.mutex);
     const auto entry = std::find_if(
-        s_pendingStops.begin(),
-        s_pendingStops.end(),
+        storage.entries.begin(),
+        storage.entries.end(),
         [token](const auto& current) {
             return current && current->token == token;
         });
-    if (entry == s_pendingStops.end()) {
+    if (entry == storage.entries.end()) {
         // 只有本函数能移除正在处理的空 entry；若不变量被破坏，立即失败而不触碰其他 token。
         return false;
     }
     if (isStopped) {
-        s_pendingStops.erase(entry);
+        storage.entries.erase(entry);
         return true;
     }
     (*entry)->impl = std::move(pending);
@@ -1709,9 +1723,10 @@ bool VtkAppHostSession::Impl::DrainPendingStops() noexcept
     std::vector<StopToken> pendingTokens;
     try {
         const auto currentThread = std::this_thread::get_id();
-        const std::lock_guard<std::mutex> lock(s_stopMutex);
-        pendingTokens.reserve(s_pendingStops.size());
-        for (const auto& entry : s_pendingStops) {
+        auto& storage = GetPendingStopStorage();
+        const std::lock_guard<std::mutex> lock(storage.mutex);
+        pendingTokens.reserve(storage.entries.size());
+        for (const auto& entry : storage.entries) {
             if (entry && entry->impl
                 && (entry->ownerThread == std::thread::id{}
                     || entry->ownerThread == currentThread)) {
@@ -1732,8 +1747,9 @@ bool VtkAppHostSession::Impl::DrainPendingStops() noexcept
 
 std::size_t VtkAppHostSession::Impl::GetPendingSessionStopCount() noexcept
 {
-    const std::lock_guard<std::mutex> lock(s_stopMutex);
-    return s_pendingStops.size();
+    auto& storage = GetPendingStopStorage();
+    const std::lock_guard<std::mutex> lock(storage.mutex);
+    return storage.entries.size();
 }
 
 bool VtkAppHostSession::Impl::SendOwnerStop(
