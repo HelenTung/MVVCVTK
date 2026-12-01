@@ -381,6 +381,11 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 SendObjectAction(node["sourceDatasetId"].toString(),node["id"].toString(),QStringLiteral("Node"));
             return;
         }
+        // Stage-15.3：场景设备叶（相机/灯光）只驱动右栏辅助页，不切换模块 Tab。
+        if(kind==QStringLiteral("camera")||kind==QStringLiteral("light")){
+            if(onSceneDeviceActivate)onSceneDeviceActivate(kind,node["id"].toString());
+            return;
+        }
         const auto ref=node["ref"].toString();
         if(ref.isEmpty())return;
         if(onUserObjectActivate)onUserObjectActivate(node["id"].toString(),ref);
@@ -574,6 +579,14 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
         const auto id=node["id"].toString();
         // 本地动作必须带行实际来源；多源下不得按 raw id 回退到首个同名节点/active。
         const auto sourceId=node["sourceDatasetId"].toString();
+        // Stage-15.3：右键扩展菜单（零件/表面/ROI 外观入口由各 Lane 按 kind 追加）。
+        const auto extendMenu=[&] {
+            if(!onContextMenuExtend)return;
+            QStringList selectedIds;
+            for(auto* entry:m_tree->selectedItems())
+                selectedIds.append(entry->data(0,Qt::UserRole).toJsonObject()["id"].toString());
+            onContextMenuExtend(menu,node,selectedIds,sourceId);
+        };
         const auto activeSource=CurrentSourceId();
         const bool inactiveSource=!m_lastSources.isEmpty() && sourceId!=activeSource;
         const auto limitToActive=[&](QAction* action){
@@ -804,6 +817,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                         SendObjectAction(sourceId,id,"Visibility",{{"isVisible",visible}});
                     });
             }
+            extendMenu();
             menu.exec(m_tree->viewport()->mapToGlobal(point));
             return;
         }
@@ -839,6 +853,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                             "SetMetadata",{{"group",group.trimmed()}});}
                 });
             }
+            extendMenu();
             menu.exec(m_tree->viewport()->mapToGlobal(point));
             return;
         }
@@ -899,6 +914,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
                 && (id=="source:"+sourceId || id=="volume:"+sourceId);
             if(!datasetAction && !CanInvokeObjectActionOnInactiveSource(action))limitToActive(entry);
         }
+        extendMenu();
         if(!menu.isEmpty()) menu.exec(m_tree->viewport()->mapToGlobal(point));
     });
 }
@@ -1472,6 +1488,9 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
     const int previousUnattributed = m_unattributedCount;
     if (!sources.isEmpty()) groups = BuildSourceRoots(root, sources, graph, current);
     else { m_unattributedCount = 0; groups.append(root); }
+    // Stage-15.3：场景设备叶只挂到活动数据集根下，不改根标题、不新增顶层根。
+    if (onAppendSceneDeviceNodes && !groups.isEmpty())
+        onAppendSceneDeviceNodes(groups, activeSourceId);
     const auto projectionStatus = [](int count) {
         return QStringLiteral("%1 个节点缺少数据源/分类归属，未投影。").arg(count);
     };
@@ -2193,6 +2212,8 @@ void ObjectBrowser::UpdateSelectionSummary()
     m_selectionContext = context;
     if (m_selectionFooter)
         m_selectionFooter->setText(QStringLiteral("已选 %1 项").arg(context.count));
+    // Stage-15.3：宿主据此从辅助属性页退回模块页（相机/灯光叶选择由宿主放行）。
+    if (onSelectionRestore) onSelectionRestore(context);
     // 冻结契约：onSelection 仍只发 ROI 叶；通用选择只走 onSelectionContextChanged。
     // 裁切投影走独立回调，避免把 ROI 引用写进裁切页，反之亦然。
     if (onSelection) onSelection(roiSelected);

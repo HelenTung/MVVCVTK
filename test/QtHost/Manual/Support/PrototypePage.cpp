@@ -493,6 +493,16 @@ QVector<QPointer<PrototypePage>>& SyncPageRegistry()
     static QVector<QPointer<PrototypePage>> registry;
     return registry;
 }
+QHash<QString, PrototypePage::CustomFieldFactory>& CustomFieldFactories()
+{
+    static QHash<QString, PrototypePage::CustomFieldFactory> factories;
+    return factories;
+}
+QHash<QString, QVector<PrototypePage::PageBuiltHook>>& PageBuiltHooks()
+{
+    static QHash<QString, QVector<PrototypePage::PageBuiltHook>> hooks;
+    return hooks;
+}
 }
 PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* parent)
     : QWidget(parent), m_panel(panel), m_spec(std::move(spec))
@@ -649,6 +659,8 @@ PrototypePage::PrototypePage(ModulePanel* panel, ProtoPageSpec spec, QWidget* pa
     // 初始条件必须在控件建好后立即算一次：否则带 when 的分组会先以可见态出现。
     UpdateConditions();
     UpdateFooterState();
+    // Stage-15.3：页面构建完成钩子供各 Lane 追加独占控件（不修改本类）。
+    for (const auto& hook : PageBuiltHooks().value(m_spec.id)) hook(*this);
     // 只有带 Host 映射的页面进入刷新登记表；QPointer 自动淘汰已销毁页面。
     for (const auto& group : m_spec.groups) {
         bool hasBinding = false;
@@ -1072,6 +1084,19 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
     column->setContentsMargins(field.indent ? 20 : 0, 0, 0, 0);
     column->setSpacing(3);
     out.row = row;
+    // Stage-15.3：自定义字段工厂优先；返回空则继续标准构建。
+    if (const auto factory = CustomFieldFactories().value(field.type)) {
+        if (auto* widget = factory(field, row)) {
+            widget->setObjectName(field.id);
+            column->addWidget(widget);
+            out.control = widget;
+            m_values.insert(field.id, FieldValue(field, out));
+            ConnectField(field, out);
+            layout->addWidget(row);
+            if (field.hidden) row->hide();
+            return;
+        }
+    }
     if (field.type == "heading") {
         // 图册的分节标题：粗体标题行，可带右侧紧凑按钮（如“输入 / 打开参考文件…”）。
         auto* header = new QWidget(row);
@@ -1264,11 +1289,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         headLine->setSpacing(6);
         auto* caption = new QLabel(QStringLiteral("裁切输入源"), head);
         caption->setProperty("prototypeFieldLabel", true);
-        auto* badge = new QLabel(QStringLiteral("当前"), head);
-        badge->setProperty("readonlyBadge", true);
-        badge->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        // Stage-15.2 截图微调：移除右上角冗余“当前”灰徽标；输入源状态由下方 chip/下拉表达。
         headLine->addWidget(caption, 1);
-        headLine->addWidget(badge, 0);
         m_cropInputChip = new QLabel(QStringLiteral("—"), section);
         m_cropInputChip->setObjectName("cropInputChip");
         m_cropInputChip->setProperty("roiChip", true);
@@ -1535,6 +1557,9 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     state->setText(!refText.isEmpty() || !edit->text().trimmed().isEmpty()
                         ? QStringLiteral("已选") : QStringLiteral("未选择"));
                     valueLine->addWidget(state, 0);
+                    // Stage-15.2 截图微调：裁切范围 ROI 的输入框 placeholder 已显示“未选择”，
+                    // 右侧状态灰字视觉重复；标签保留（findChild 探针读取文本），仅不占版面。
+                    if (field.id == QLatin1String("crop-region")) state->hide();
                     out.referenceState = state;
                 }
                 box->addWidget(valueRow);
@@ -3206,6 +3231,12 @@ void PrototypePage::ConnectField(const ProtoField& field, FieldWidgets& widgets)
         connect(widgets.button, &QPushButton::clicked, this, [this, field, button = widgets.button] {
             // 报告导出由宿主 TestWindow 接线；原型页不伪造默认动作。
             if (field.bindKind == "hostReport") return;
+            // Stage-15.3：外部动作按钮（颜色与外观…、ROI 运算…）统一转发到页面动作入口。
+            if (field.bindKind == "externalAction") {
+                InvokePageAction(field.bindConstant.toString().isEmpty()
+                    ? field.id : field.bindConstant.toString());
+                return;
+            }
             // 编辑目标行：编辑打开树上当前选中对象；派生切到共用运算入口。
             if (field.bindKind == "roiTargetEdit") {
                 OpenRoiTargetForEdit(m_selectedRoiRef);
@@ -6389,7 +6420,7 @@ QJsonObject PrototypePage::Collect(const QString& action, bool visibleOnly, cons
                 && (spec.id == "roi-shape" || spec.id == "roi-tool"
                     || spec.id == "roi-family" || spec.id == "roi-grow-mode"
                     || spec.id == "roi-rounded-size" || spec.id == "roi-corner-radius");
-            if (visibleOnly && !forceInclude
+            if (visibleOnly && !forceInclude && !spec.alwaysSubmit
                 && (!widgets->row || !widgets->row->isVisible())) continue;
             auto value = FieldValue(spec, *widgets);
             if (!onlyField.isEmpty() && spec.type=="vector") {
@@ -8917,6 +8948,8 @@ void PrototypePage::ClearRoiPageDraftState()
 }
 bool PrototypePage::InvokePageAction(const QString& id)
 {
+    // Stage-15.3：外部动作（工具弹窗等）先于页面内建动作处理。
+    if (onExternalAction && onExternalAction(id)) return true;
     if (m_spec.id != "roi" && m_spec.id != "crop") return false;
     ProtoFooter button;
     button.id = id;
@@ -11477,5 +11510,113 @@ void PrototypePage::WarmCropPreview(int attempt)
     } catch (const std::exception&) {
         FinishCropWarmup();
     }
+}
+
+void PrototypePage::RegisterCustomFieldFactory(const QString& type, CustomFieldFactory factory)
+{
+    if (type.isEmpty() || !factory) return;
+    CustomFieldFactories().insert(type, std::move(factory));
+}
+
+void PrototypePage::RegisterPageBuiltHook(const QString& pageId, PageBuiltHook hook)
+{
+    if (pageId.isEmpty() || !hook) return;
+    PageBuiltHooks()[pageId].append(std::move(hook));
+}
+
+bool PrototypePage::RevealField(const QString& fieldId, const QString& value)
+{
+    QWidget* mirror = nullptr;
+    if (onRevealField) mirror = onRevealField(fieldId, value);
+    if (mirror) RegisterVisibleMirror(fieldId, mirror, value);
+    if (!mirror) mirror = FindVisibleMirror(fieldId, value);
+    return mirror && mirror->isVisible();
+}
+
+void PrototypePage::RegisterVisibleMirror(const QString& fieldId, QWidget* mirror,
+    const QString& value)
+{
+    if (fieldId.isEmpty() || !mirror) return;
+    for (auto& entry : m_visibleMirrors) {
+        if (entry.fieldId != fieldId || entry.value != value) continue;
+        entry.widget = mirror;
+        return;
+    }
+    m_visibleMirrors.append(VisibleMirror{fieldId, value, QPointer<QWidget>(mirror)});
+}
+
+QWidget* PrototypePage::FindVisibleMirror(const QString& fieldId, const QString& value) const
+{
+    QWidget* fallback = nullptr;
+    for (const auto& entry : m_visibleMirrors) {
+        if (entry.fieldId != fieldId || entry.widget.isNull()) continue;
+        if (!value.isEmpty() && !entry.value.isEmpty() && entry.value != value) continue;
+        if (entry.widget->isVisible()) return entry.widget.data();
+        if (!fallback) fallback = entry.widget.data();
+    }
+    return fallback && fallback->isVisible() ? fallback : nullptr;
+}
+
+QString PrototypePage::ResolveFieldIdForWidget(const QWidget* widget, QString* value) const
+{
+    if (value) value->clear();
+    if (!widget) return {};
+    const auto name = widget->objectName();
+    for (const auto& group : m_spec.groups)
+        for (const auto& field : group.fields)
+            if (field.id == name) {
+                if (value && widget->property("fieldValue").isValid())
+                    *value = widget->property("fieldValue").toString();
+                return field.id;
+            }
+    QString best;
+    QString suffix;
+    for (const auto& group : m_spec.groups)
+        for (const auto& field : group.fields) {
+            const auto prefix = field.id + QLatin1Char('-');
+            if (!name.startsWith(prefix) || field.id.size() <= best.size()) continue;
+            best = field.id;
+            suffix = name.mid(prefix.size());
+        }
+    if (best.isEmpty()) return {};
+    if (value) {
+        if (widget->property("fieldValue").isValid())
+            *value = widget->property("fieldValue").toString();
+        else if (!suffix.isEmpty() && !suffix.at(0).isDigit())
+            *value = suffix;
+    }
+    return best;
+}
+
+bool PrototypePage::SetFieldVectorForTest(const QString& fieldId, const QJsonArray& values)
+{
+    for (auto& widgets : m_fields) {
+        if (widgets.fieldId != fieldId || widgets.vector.isEmpty()) continue;
+        for (int index = 0; index < widgets.vector.size() && index < values.size(); ++index) {
+            const auto& entry = values.at(index);
+            const auto text = entry.isString() ? entry.toString()
+                : QString::number(entry.toDouble(), 'g', 15);
+            auto* edit = widgets.vector[index];
+            if (!edit) continue;
+            edit->setText(text);
+            m_userEdited.insert(fieldId);
+            // editingFinished → CommitField 只在字段 dirty 时采信文本，逐轴提交。
+            m_dirtyFields.insert(fieldId);
+            QMetaObject::invokeMethod(edit, "editingFinished");
+        }
+        UpdateConditions();
+        UpdateFooterState();
+        return true;
+    }
+    return false;
+}
+
+QJsonValue PrototypePage::GetFieldValueForTest(const QString& fieldId) const
+{
+    if (m_values.contains(fieldId)) return m_values.value(fieldId);
+    for (const auto& group : m_spec.groups)
+        for (const auto& field : group.fields)
+            if (field.id == fieldId) return QJsonValue(field.text);
+    return {};
 }
 }

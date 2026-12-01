@@ -12,6 +12,7 @@ class QTreeWidgetItem;
 class QLineEdit;
 class QPushButton;
 class QLabel;
+class QMenu;
 namespace Manual {
 bool CanInvokeObjectActionOnInactiveSource(const QString& action);
 // 本地选择上下文：只投影当前选中对象，不写业务状态、不扩 Host/SDK。
@@ -61,6 +62,17 @@ public:
     // 左键点击/键盘回车打开树对象时的用户意图；目录刷新、外部镜像与右键菜单
     // 不经过本回调。只投影意图，由工作台决定是否切换。
     std::function<void(const QString& id, const QString& ref)> onUserObjectActivate;
+    // Stage-15.3 冻结扩展点：
+    // 场景设备叶挂载：在活动数据集根 children 追加（不改根标题/顶层根数量、不挂勾选框）。
+    std::function<void(QJsonArray& rootChildren, const QString& activeSourceId)>
+        onAppendSceneDeviceNodes;
+    // 场景设备叶激活（camera/light）：不切换左侧模块 Tab，避免触发裁切等草稿退出。
+    std::function<void(const QString& kind, const QString& id)> onSceneDeviceActivate;
+    // 通用右键扩展：在对象菜单 exec 前追加菜单项（按节点 kind 由各 Lane 判断）。
+    std::function<void(QMenu& menu, const QJsonObject& node, const QStringList& selectedIds,
+        const QString& sourceId)> onContextMenuExtend;
+    // 选择切换协调：宿主据此从辅助页退回模块页（相机叶选择时不触发）。
+    std::function<void(const ObjectSelectionContext&)> onSelectionRestore;
     ObjectSelectionContext GetSelectionContext() const;
     int GetUnattributedCount() const noexcept { return m_unattributedCount; }
     // 65 的组合根可把模块场景树选择镜像进来；只改树选中并更新上下文，不触发动作。

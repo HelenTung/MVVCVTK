@@ -14,6 +14,7 @@
 #endif
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
+#include "Stage15_3VgmaxTests.h"
 #include <QApplication>
 #include <QAbstractButton>
 #include <QLabel>
@@ -239,6 +240,8 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"ui-chain-sim-console", "UI 链模拟进程 stdout 重定向文件（读取 Feature 直接日志）", "file"});
     parser.addOption({"ui-chain-sim-phases", "仅执行指定阶段（逗号分隔；开发用，最终验收不传）", "list"});
     parser.addOption({"ui-chain-sim-fresh", "截断旧 CSV/JSON 后开始（正式双卷终跑第一条腿使用）"});
+    parser.addOption({"vgmax-stage15-3-tests", "Stage-15.3 VGMAX UI 回归（导入弹窗/扩展点/裁切微调）"});
+    parser.addOption({"vgmax-stage15-3-output", "Stage-15.3 VGMAX UI 回归输出目录", "path"});
     parser.process(app);
     bool valid = false; const auto budget = parser.value("memory-budget-mib").toULongLong(&valid);
     if (!valid) parser.showHelp(2);
@@ -329,6 +332,15 @@ static int RunWorkbench(int argc, char* argv[])
         if(parser.isSet("capture-consistency-only")) {
             const auto result = Manual::StartCaptureConsistencyTest(window,parser.value("capture-output"),parser.value("record"));
             if (!window.GetSession()) app.exit(result);
+            return;
+        }
+        if (parser.isSet("vgmax-stage15-3-tests")) {
+            app.setQuitOnLastWindowClosed(false);
+            const auto output = parser.isSet("vgmax-stage15-3-output")
+                ? parser.value("vgmax-stage15-3-output")
+                : QDir(QDir::temp()).filePath(QStringLiteral("stage15-3-vgmax"));
+            QDir().mkpath(output);
+            Manual::RunStage15_3VgmaxTests(window, output);
             return;
         }
         if(parser.value("case").isEmpty()) {
