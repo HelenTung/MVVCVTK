@@ -214,6 +214,9 @@ public:
     vtkRenderWindow* GetRenderWindow(const QString& viewId = QStringLiteral("primary-3d")) const;
     vtkRenderer* GetRenderer(const QString& viewId = QStringLiteral("primary-3d")) const;
     QJsonObject GetObjects() const { return m_objectGraph; }
+    ObjectBrowser* GetObjectBrowser() const { return m_objects; }
+    QDialog* GetReportWindow() const { return m_reportWindow; }
+    QDialog* GetStatisticsWindow() const { return m_statisticsWindow; }
     std::uint64_t InvokeHostAction(const QString& pageId, const QString& actionName,
         const QJsonObject& params = {}, ModulePanel::Completion onComplete = {});
     void SetStatusMessage(const QString& text, const char* tone = "neutral");

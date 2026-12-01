@@ -4,7 +4,7 @@ add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
     ReportWorkflowTests.cpp ReportWorkflowTests.h ReportRepairTests.cpp ReportLargeTests.cpp ReportLargeTests.h
     RoiContinuousRegression.py ReportLargeRegression.py
     Stage15_3VgmaxTests.h Stage15_3LaneATests.cpp Stage15_3LaneBTests.cpp
-    Stage15_3LaneCTests.cpp Stage15_3LaneDTests.cpp)
+    Stage15_3LaneCTests.cpp Stage15_3LaneDTests.cpp Stage15_3LaneETests.cpp)
 if(TARGET MVVCVTK::GapAnalysis)
     target_sources(qt_feature_tests PRIVATE GapReportTests.cpp GapReportTests.h)
 endif()

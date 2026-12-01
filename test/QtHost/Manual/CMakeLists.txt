@@ -6,11 +6,12 @@ add_library(qt_feature_test_support STATIC
     App/RenderBench.cpp App/RenderBench.h App/SurfaceBench.cpp App/SurfaceBench.h App/UiStallSampler.cpp App/UiStallSampler.h
     App/PrototypePages.cpp Support/PrototypePage.cpp Support/HostFieldSync.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
     App/Pages/PageSpecBuilder.cpp App/Pages/ImportPageSpec.cpp App/Pages/RoiPageSpec.cpp
-    App/Pages/AnalysisPageSpecs.cpp App/Pages/ObjectPageSpecs.cpp
+    App/Pages/AnalysisPageSpecs.cpp App/Pages/ObjectPageSpecs.cpp App/Pages/WorkbenchPageSpecs.cpp
     App/ImportDialog.cpp App/ImportDialog.h App/VgmaxWorkbenchExtensions.cpp App/VgmaxWorkbenchExtensions.h
     App/SceneDevicePages.cpp App/SceneDevicePages.h App/RoiToolsDialog.cpp App/RoiToolsDialog.h
     Support/VgmaxDialog.cpp Support/VgmaxDialog.h Support/VgmaxColorPicker.cpp Support/VgmaxColorPicker.h
     Support/VgmaxBandPreview.cpp Support/VgmaxBandPreview.h Support/VgmaxUiCompat.cpp Support/VgmaxUiCompat.h
+    Support/VgmaxProgressBar.cpp Support/VgmaxProgressBar.h
     Support/CameraLightController.cpp Support/CameraLightController.h
     Support/VgmaxColorSystem.cpp Support/VgmaxColorSystem.h
     Support/VgmaxColorScaleDialog.cpp Support/VgmaxColorScaleDialog.h

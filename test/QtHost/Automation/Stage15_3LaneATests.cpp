@@ -240,10 +240,12 @@ void RunStage15_3VgmaxTests(TestWindow& window, const QString& workDir)
             const int laneBFailed = RunStage15_3LaneBTests(*windowPtr, workDir, state->result);
             const int laneCFailed = RunStage15_3LaneCTests(*windowPtr, workDir, state->result);
             const int laneDFailed = RunStage15_3LaneDTests(*windowPtr, workDir, state->result);
+            const int laneEFailed = RunStage15_3LaneETests(*windowPtr, workDir, state->result);
             std::cout << "STAGE15_3 RESULT checked=" << state->result.checked
                       << " failed=" << state->result.failed
                       << " laneA=" << laneAFailed << " laneB=" << laneBFailed
                       << " laneC=" << laneCFailed << " laneD=" << laneDFailed
+                      << " laneE=" << laneEFailed
                       << " ready=" << (windowPtr->GetIsReady() ? 1 : 0)
                       << " failure=\"" << windowPtr->GetFailure().toStdString() << "\"" << std::endl;
             std::cout.flush();

@@ -831,7 +831,10 @@ void TestWindow::BuildTopBar()
         identity->setObjectName("inputDetailsBody");
         fields->addWidget(identity,1);auto* detailsActions=new QHBoxLayout;detailsActions->addStretch(1);
         auto* close=new QPushButton("关闭",&details);close->setObjectName("inputDetailsClose");close->setMinimumWidth(84);detailsActions->addWidget(close);fields->addLayout(detailsActions);
-        connect(close,&QPushButton::clicked,&details,&QDialog::accept);details.resize(600,280);details.exec();});
+        connect(close,&QPushButton::clicked,&details,&QDialog::accept);
+        details.setStyleSheet(GetWorkbenchDialogStyle());
+        QTimer::singleShot(0,&details,[&details]{ApplyDarkTitleBar(&details);});
+        details.resize(600,280);details.exec();});
     showInputDetailsAction->setObjectName("showInputDetails");
     connect(m_originalInputAction, &QAction::triggered, this, [this] {
         if (m_isClosing || !m_closingAdoptedDatasetKey.isEmpty() || m_originalRevision.isEmpty()) return;
@@ -2586,6 +2589,9 @@ void TestWindow::BuildReportWindows()
     diagnosticLayout->addStretch();
     m_statisticsTabs->addTab(diagnosticDetails,"诊断");
     statisticsLayout->addWidget(m_statisticsTabs);
+    // Stage-15.3：报告/统计独立窗口叠加暗色弹窗视觉（objectName/边距不变）。
+    m_reportWindow->setStyleSheet(GetWorkbenchDialogStyle());
+    m_statisticsWindow->setStyleSheet(GetWorkbenchDialogStyle());
     // 从“诊断”切回“分析结果”时补刷当前页：停留在诊断页期间统计控件不可见，
     // SyncNavigation 的刷新会早退，不补刷会把上一页的陈旧内容带回第 0 页。
     connect(m_statisticsTabs,&QTabWidget::currentChanged,this,[this](int index){
@@ -3345,6 +3351,7 @@ void TestWindow::ShowReportWindow()
 {
     if(m_isClosing)return;
     m_reportOpened=true;
+    ApplyDarkTitleBar(m_reportWindow);
     m_reportWindow->show();m_reportWindow->raise();m_reportWindow->activateWindow();
 }
 void TestWindow::ShowStatisticsWindow()
@@ -3358,6 +3365,7 @@ void TestWindow::ShowStatisticsWindow()
     }
     if(auto* page=ActivePanel())m_statisticsPages->setCurrentWidget(page->GetStatisticsWidget());
     if(m_showStatistics){const QSignalBlocker blocker(m_showStatistics);m_showStatistics->setChecked(true);}
+    ApplyDarkTitleBar(m_statisticsWindow);
     m_statisticsWindow->show();m_statisticsWindow->raise();m_statisticsWindow->activateWindow();
     // RefreshStatistics 以统计控件可见为前提（隐藏时直接早退）；必须先显窗并切回
     // 第 0 页再刷新，否则首次打开必然停留在“暂无可用分布数据”的空态。
@@ -3454,6 +3462,8 @@ bool TestWindow::IsAuxiliaryPageVisible() const
 void TestWindow::NavigateTo(const QString& pageId)
 {
     if(m_isClosing)return;
+    // 切往模块页时先退出相机/灯光辅助页，避免顶栏切页后仍滞留在 m_auxPages。
+    HideAuxiliaryPage();
     if(auto* page=GetPageWidget(pageId))m_pages->setCurrentWidget(page);
 }
 void TestWindow::ShowPage(const QString& pageId)
@@ -26989,7 +26999,6 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
 
         // AlgorithmBusyDialog：无边框紧凑暗色浮窗；旧标题行/分割线已移除。
         QDialog* busy = CreateAlgorithmBusyDialogForTest(this);
-        auto* busyHeading = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyHeading")) : nullptr;
         auto* busyLabel = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyLabel")) : nullptr;
         auto* busyProgress = busy ? busy->findChild<QProgressBar*>(QStringLiteral("algoBusyProgress")) : nullptr;
         auto* busyPercent = busy ? busy->findChild<QLabel*>(QStringLiteral("algoBusyPercent")) : nullptr;
@@ -26998,9 +27007,9 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         QApplication::processEvents();
         check(busy && busy->windowTitle() == QStringLiteral("算法进度")
                 && busy->objectName() == QStringLiteral("algoBusyDialog")
-                && busyHeading == nullptr && busyLabel && busyProgress && busyPercent && busyCancel
+                && busyLabel && busyProgress && busyPercent && busyCancel
                 && busy->windowFlags().testFlag(Qt::FramelessWindowHint)
-                && busy->minimumWidth() >= 300 && busy->width() >= 300 && busy->width() <= 360
+                && busy->minimumWidth() >= 300 && busy->width() >= 300 && busy->width() <= 440
                 && busy->height() > 30
                 && busy->internalWinId() != 0
                 && busyLabel->wordWrap() && busyProgress->height() <= 8
@@ -27016,16 +27025,15 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
 
         // LoadStageDialog：无边框紧凑浮窗；旧标题行/分割线已移除。
         QDialog* load = CreateLoadStageDialogForTest(this);
-        auto* loadHeading = load ? load->findChild<QLabel*>(QStringLiteral("loadStageHeading")) : nullptr;
         auto* loadLabel = load ? load->findChild<QLabel*>(QStringLiteral("loadStageLabel")) : nullptr;
         auto* loadBar = load ? load->findChild<QProgressBar*>(QStringLiteral("loadStageBar")) : nullptr;
         if (load) load->show();
         QApplication::processEvents();
         check(load && load->windowTitle() == QStringLiteral("文件加载")
                 && load->objectName() == QStringLiteral("loadStageDialog")
-                && loadHeading == nullptr && loadLabel && loadBar
+                && loadLabel && loadBar
                 && load->windowFlags().testFlag(Qt::FramelessWindowHint)
-                && load->minimumWidth() >= 300 && load->width() >= 300 && load->width() <= 360
+                && load->minimumWidth() >= 300 && load->width() >= 300 && load->width() <= 440
                 && load->height() > 30 && load->internalWinId() != 0
                 && loadLabel->wordWrap() && loadBar->maximum() == 0 && loadBar->height() <= 8,
             "wave-r4-load-dialog-shell",

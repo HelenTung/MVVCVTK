@@ -215,7 +215,6 @@ QLineEdit[uiInvalid="true"], QPlainTextEdit[uiInvalid="true"], QComboBox[uiInval
 QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
 }
-QComboBox::drop-down { border: none; width: 18px; }
 QComboBox QAbstractItemView {
     background: @inputSurface; color: @text; border: 1px solid @divider;
     selection-background-color: @selected; selection-color: @text;

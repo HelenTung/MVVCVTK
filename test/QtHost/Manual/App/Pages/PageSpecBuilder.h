@@ -39,4 +39,9 @@ ProtoPageSpec BuildGapPageSpec();
 ProtoPageSpec BuildAlignmentPageSpec();
 ProtoPageSpec BuildPartPageSpec();
 ProtoPageSpec BuildSurfacePageSpec();
+ProtoPageSpec BuildDisplayPageSpec();
+ProtoPageSpec BuildPosePageSpec();
+ProtoPageSpec BuildArtifactPageSpec();
+ProtoPageSpec BuildCropPageSpec();
+ProtoPageSpec BuildResultsPageSpec();
 }

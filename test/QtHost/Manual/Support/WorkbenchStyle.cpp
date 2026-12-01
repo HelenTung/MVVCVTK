@@ -155,8 +155,23 @@ QWidget {
 }
 QMainWindow, QWidget#workbench, QDialog { background: @surface; }
 /* Wave R4：消息框、按钮盒与进度条统一暗色质感，标准按钮角色与类本身不动。 */
-QMessageBox { background: @surface; }
-QMessageBox QLabel { color: @text; }
+QMessageBox { background: @surface; border: 1px solid @divider; }
+QMessageBox QLabel { color: @text; background: transparent; }
+QMessageBox QLabel#qt_msgbox_label { color: @text; }
+QMessageBox QLabel#qt_msgbox_informativelabel { color: @muted; }
+QMessageBox QTextEdit, QMessageBox QTextBrowser {
+    background: @inputSurface; color: @text; border: 1px solid @divider;
+}
+QMessageBox QDialogButtonBox { background: transparent; }
+QMessageBox QDialogButtonBox QPushButton {
+    min-width: 72px; min-height: 24px; padding: 3px 14px;
+}
+QMessageBox QDialogButtonBox QPushButton:hover { background: @hoverSurface; }
+QMessageBox QDialogButtonBox QPushButton:pressed { background: @selected; }
+QMessageBox QDialogButtonBox QPushButton:focus { border: 2px solid @focus; }
+QMessageBox QDialogButtonBox QPushButton:disabled {
+    background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
+}
 QDialogButtonBox QPushButton { min-width: 64px; padding: 4px 14px; }
 QProgressBar {
     background: @inputSurface; color: @text; border: 1px solid @divider;
@@ -248,8 +263,16 @@ QLabel[readonlyBadge="true"], QLabel#sceneSelectionCount { color: @muted; }
 QLabel[feedbackTone="success"], QLabel#sceneStatus[feedbackTone="success"] {
     color: @text; background: @selected; border-left: 2px solid @primary; padding: 4px 6px;
 }
-/* 原型 .param-label：高 26、常规字重，不是加粗大标题。 */
-QLabel#prototypeGroupTitle { font-weight: @bodyWeight; min-height: 26px; padding: 0; }
+/* 原型 .param-label：高 26；Stage-15.3 统一右栏分区标题层级（12pt/600）。 */
+QLabel#prototypeGroupTitle { color: @text; font-weight: 600; min-height: 26px; padding: 0; }
+QWidget#prototypePageBody { background: @surface; }
+/* 右栏紧凑控件内边距：不改变 objectName/布局结构，只收紧输入与分段按钮。 */
+QWidget#prototypePageBody QLineEdit, QWidget#prototypePageBody QComboBox,
+QWidget#prototypePageBody QSpinBox, QWidget#prototypePageBody QDoubleSpinBox {
+    padding: 2px 6px; min-height: 22px;
+}
+QWidget#prototypePageBody QToolButton[uiMode="true"] { min-height: 23px; }
+QToolButton[uiMode="true"]:checked { border-color: @primary; }
 /* 报告工作区标题按 design-spec 页面标题规格渲染。 */
 QLabel#reportWorkspaceTitle { font-size: @pageTitlePtpt; font-weight: @pageTitleWeight; }
 /* Wave R4：报告工作区分层卡片；表格让出硬高限制后成为主体。 */
@@ -294,7 +317,7 @@ QLabel#reportSummary {
     background: @inputSurface; color: @text; border: 1px solid @divider;
     border-radius: @dialogRadiuspx; padding: 8px 10px;
 }
-QLabel[prototypeGroupTitle="true"] { font-weight: @bodyWeight; min-height: 26px; padding: 0; }
+QLabel[prototypeGroupTitle="true"] { color: @text; font-weight: 600; min-height: 26px; padding: 0; }
 /* batch-11/09：只读引用、折叠矩阵、裁切批次卡与 3×3 输入表。 */
 QLineEdit[readonlyRefValue="true"] { background: @inputSurface; border: 1px solid @divider; }
 QLabel[readonlyState="true"] { color: @muted; }
@@ -493,12 +516,23 @@ void InstallWorkbenchWindowTheme()
 QString GetWorkbenchDialogStyle()
 {
     QString qss=QStringLiteral(R"(
-QDialog#algoBusyDialog, QDialog#loadStageDialog {
+QDialog#algoBusyDialog, QDialog#loadStageDialog,
+QDialog#reportWindow, QDialog#statisticsWindow, QDialog#inputDetailsDialog {
     background: @surface;
     border: 1px solid @divider;
     border-radius: 2px;
 }
-QDialog#algoBusyDialog QLabel, QDialog#loadStageDialog QLabel { background: transparent; }
+QDialog#algoBusyDialog QLabel, QDialog#loadStageDialog QLabel,
+QDialog#reportWindow QLabel, QDialog#statisticsWindow QLabel,
+QDialog#inputDetailsDialog QLabel { background: transparent; }
+QDialog#inputDetailsDialog QLabel#inputDetailsTitle { color: @text; font-weight: 600; }
+QDialog#inputDetailsDialog QLabel#inputDetailsBody {
+    background: @inputSurface; color: @text; border: 1px solid @divider;
+    border-radius: 2px; padding: 10px 12px;
+}
+QDialog#reportWindow QTabWidget::pane, QDialog#statisticsWindow QTabWidget::pane {
+    border: 1px solid @divider; background: @surface;
+}
 QLabel#algoBusyLabel, QLabel#loadStageLabel { color: @text; }
 QLabel#algoBusyPercent { color: @text; font-weight: 600; }
 QDialog#algoBusyDialog QProgressBar, QDialog#loadStageDialog QProgressBar {

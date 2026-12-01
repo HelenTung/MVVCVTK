@@ -14,4 +14,5 @@ int RunStage15_3LaneATests(TestWindow& window, const QString& workDir, Stage15_3
 int RunStage15_3LaneBTests(TestWindow& window, const QString& workDir, Stage15_3Result& result);
 int RunStage15_3LaneCTests(TestWindow& window, const QString& workDir, Stage15_3Result& result);
 int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3Result& result);
+int RunStage15_3LaneETests(TestWindow& window, const QString& workDir, Stage15_3Result& result);
 }

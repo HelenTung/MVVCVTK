@@ -133,6 +133,7 @@ void ImportDialog::BuildUi()
     typeLabel->setStyleSheet(MutedStyle());
     m_typeCombo = new QComboBox(typeRow);
     m_typeCombo->setObjectName(QStringLiteral("vgmax-import-type"));
+    m_typeCombo->setMinimumWidth(116);
     m_typeCombo->addItem(QStringLiteral("Float32"));
     m_typeCombo->addItem(QStringLiteral("UInt16"));
     m_typeCombo->addItem(QStringLiteral("Float16"));
