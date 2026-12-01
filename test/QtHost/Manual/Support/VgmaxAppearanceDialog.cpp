@@ -44,6 +44,8 @@ VgmaxAppearanceDialog::VgmaxAppearanceDialog(QWidget* parent)
     setObjectName(QStringLiteral("vgmaxAppearanceDialog"));
     setAttribute(Qt::WA_DeleteOnClose, false);
     auto* summaryCard = AddCard(QStringLiteral("vgmax-appearance-summary-card"));
+    // 示例卡片按内容高度收紧，避免与内容卡平分纵向空间产生标题空洞。
+    summaryCard->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
     auto* summaryLayout = qobject_cast<QVBoxLayout*>(summaryCard->layout());
     m_heading = new QLabel(summaryCard);
     m_heading->setObjectName(QStringLiteral("vgmax-appearance-heading"));
@@ -57,6 +59,7 @@ VgmaxAppearanceDialog::VgmaxAppearanceDialog(QWidget* parent)
     summaryLayout->addWidget(m_summary);
     m_content = AddCard(QStringLiteral("vgmax-appearance-content-card"));
     m_contentLayout = qobject_cast<QVBoxLayout*>(m_content->layout());
+    Body()->addStretch(1);
     m_apply = AddFooterButton(QStringLiteral("应用外观"), true,
         QStringLiteral("vgmax-appearance-apply"));
     auto* close = AddFooterButton(QStringLiteral("关闭"), false,
@@ -64,7 +67,7 @@ VgmaxAppearanceDialog::VgmaxAppearanceDialog(QWidget* parent)
     connect(close, &QPushButton::clicked, this, &QDialog::hide);
     connect(m_apply, &QPushButton::clicked, this, [this] { Apply(); });
     m_apply->setEnabled(false);
-    resize(480, 520);
+    resize(480, 460);
 }
 
 VgmaxAppearanceDialog::~VgmaxAppearanceDialog() = default;

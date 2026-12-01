@@ -5,7 +5,6 @@
 #include <functional>
 
 class QLineEdit;
-class QSpinBox;
 class QSlider;
 class QLabel;
 class QWidget;
@@ -34,10 +33,10 @@ private:
     bool m_syncing = false;
     VgmaxColorWheel* m_wheel = nullptr;
     QLineEdit* m_hex = nullptr;
-    QSpinBox* m_red = nullptr;
-    QSpinBox* m_green = nullptr;
-    QSpinBox* m_blue = nullptr;
-    QSpinBox* m_alpha = nullptr;
+    QLineEdit* m_red = nullptr;
+    QLineEdit* m_green = nullptr;
+    QLineEdit* m_blue = nullptr;
+    QLineEdit* m_alpha = nullptr;
     QSlider* m_alphaSlider = nullptr;
     QWidget* m_swatch = nullptr;
     QLabel* m_swatchLabel = nullptr;

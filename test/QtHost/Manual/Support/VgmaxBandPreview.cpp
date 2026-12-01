@@ -223,10 +223,11 @@ void VgmaxBandPreview::paintEvent(QPaintEvent*)
     if (height() >= 40) {
         painter.setPen(Visual(tokens.muted));
         const auto fmt = [](double value) { return QString::number(value, 'g', 5); };
-        painter.drawText(bounds.adjusted(4, 0, -4, -2), Qt::AlignLeft | Qt::AlignBottom,
-            fmt(m_minimum));
-        painter.drawText(bounds.adjusted(4, 0, -4, -2), Qt::AlignRight | Qt::AlignBottom,
-            fmt(m_maximum));
+        // 两端数值与 1px 边框/范围外色条留出清晰内边距，避免“0/1”紧贴描边。
+        const QRectF labelRect = (m_showOutOfRange && edge > 0)
+            ? band.adjusted(6, 2, -6, -3) : bounds.adjusted(6, 2, -6, -3);
+        painter.drawText(labelRect, Qt::AlignLeft | Qt::AlignBottom, fmt(m_minimum));
+        painter.drawText(labelRect, Qt::AlignRight | Qt::AlignBottom, fmt(m_maximum));
     }
     if (m_opacity < 1.0) {
         painter.fillRect(rect(), QColor(0, 0, 0,

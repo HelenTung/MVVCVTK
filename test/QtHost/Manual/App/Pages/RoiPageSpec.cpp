@@ -277,7 +277,8 @@ ProtoPageSpec BuildRoiPageSpec()
     // 未启用参考灰度生长时按闭区间灰度生长，使用这一对灰度上下限。
     auto& growRange = AddField(operation, "roi-grow-range", "灰度范围（含上下限）", "vector", "", {"0", "1"});
     growRange.axisLabels = QStringList{"下限", "上限"};
-    growRange.when = growWhen;
+    // 参考灰度生长与闭区间灰度范围互斥：启用参考灰度时不显示灰度上下限。
+    growRange.when = QJsonObject{{"roi-family", "grow"}, {"roi-grow-use-vg", "false"}};
     auto& growUseVg = AddField(operation, "roi-grow-use-vg", "启用参考灰度生长", "check", "false");
     growUseVg.when = growWhen;
     // 连通生长的三个子模式在 batch-11 中属于创建模式表（进阶 Static/Dynamic，高级 Adaptive），
@@ -287,7 +288,8 @@ ProtoPageSpec BuildRoiPageSpec()
         {"Adaptive", "渐进局部生长"}});
     growMode.columns = 3;
     auto& growTolerance = AddField(operation, "roi-grow-tolerance", "灰度容差 / %", "text", "25");
-    growTolerance.when = growWhen;
+    // 灰度容差只属于参考灰度生长；未启用时显示闭区间灰度范围即可。
+    growTolerance.when = QJsonObject{{"roi-family", "grow"}, {"roi-grow-use-vg", "true"}};
     auto& growLimitRadius = AddField(operation, "roi-grow-limit-radius", "限制生长半径", "check", "false");
     growLimitRadius.when = growWhen;
     auto& growMaxRadius = AddField(operation, "roi-grow-max-radius", "最大生长半径 / mm", "text", "10");
@@ -300,7 +302,8 @@ ProtoPageSpec BuildRoiPageSpec()
     // 未勾选“仅限指定索引切片”时不显示层号输入。
     growSlice.when = QJsonObject{{"roi-family", "grow"}, {"roi-grow-2d", "true"}};
     auto& growLocalRadius = AddField(operation, "roi-grow-local-radius", "局部邻域半径 / 体素", "text", "1");
-    growLocalRadius.when = growWhen;
+    // 局部邻域半径只对渐进局部（Adaptive）生长生效，其余模式不显示。
+    growLocalRadius.when = QJsonObject{{"roi-family", "grow"}, {"roi-grow-mode", "Adaptive"}};
     auto& growStay = AddField(operation, "roi-grow-stay-roi", "限制在已有 ROI 内", "reference");
     growStay.placeholder = QStringLiteral("未选择");
     growStay.kinds = "roi";
@@ -740,9 +743,11 @@ ProtoPageSpec BuildRoiPageSpec()
         leftovers << hiddenGroup;
     }
     spec.groups.clear();
-    spec.groups << tierGroupCopy << displayGroupCopy << modeGrid << combineGroupVisible << creationGroup
-                << advancedConstraintsGroup << operationGrid << outputGroup << targetGroup << worldGroup;
+    // S22 首屏：先展示干净的“中心 / 全尺寸 / 工具参数”，再紧跟创建参数与 ROI 运算，
+    // 避免运算长条把基础盒形的“全尺寸 / mm”挤出首屏。
+    spec.groups << tierGroupCopy << displayGroupCopy << modeGrid << combineGroupVisible << worldGroup;
     if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
+    spec.groups << creationGroup << advancedConstraintsGroup << operationGrid << outputGroup << targetGroup;
     spec.groups << leftovers;
 
     auto& groups = spec.groups;

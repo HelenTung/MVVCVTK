@@ -19,6 +19,9 @@
 #include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPixmap>
+#include <QPoint>
 #include <QPushButton>
 #include <QSet>
 #include <QThread>
@@ -85,6 +88,24 @@ bool WriteRawFixture(const QString& path, qint64 bytes)
 QString RoiNameOf(const RoiDescriptor& roi)
 {
     return QString::fromStdString(roi.metadata.name);
+}
+
+// Lane D 真用闭环实拍：窗口自身绘制为底，再按屏幕位置叠绘已注册的非模态弹窗。
+// 只做 grab/Painter 合成，不进入任何阻塞事件循环。
+bool SaveRoiClosureShot(TestWindow& window, const QString& workDir, const QString& fileName)
+{
+    if (!window.isVisible()) return false;
+    QPixmap canvas = window.grab();
+    if (canvas.isNull()) return false;
+    QPainter painter(&canvas);
+    const auto windowOrigin = window.mapToGlobal(QPoint(0, 0));
+    for (auto* overlay : window.GetOverlayWidgets()) {
+        if (!overlay || !overlay->isVisible()) continue;
+        const auto origin = overlay->mapToGlobal(QPoint(0, 0)) - windowOrigin;
+        painter.drawPixmap(origin, overlay->grab());
+    }
+    painter.end();
+    return canvas.save(QDir(workDir).filePath(fileName));
 }
 }
 
@@ -232,6 +253,24 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
     Check(result, sliceHidden && sliceShown && sliceHiddenAgain,
         QStringLiteral("roi-grow-slice-conditional"));
 
+    // 参考灰度生长与闭区间灰度范围互斥：未勾选时显示灰度范围，勾选后只显示灰度容差。
+    auto* growUseVg = page->findChild<QCheckBox*>(QStringLiteral("roi-grow-use-vg"));
+    auto* growRangeRow = page->findChild<QWidget*>(QStringLiteral("prototypeField_roi-grow-range"));
+    auto* growToleranceRow = page->findChild<QWidget*>(
+        QStringLiteral("prototypeField_roi-grow-tolerance"));
+    const bool rangeByDefault = growRangeRow && growRangeRow->isVisible();
+    const bool toleranceHiddenByDefault = growToleranceRow && !growToleranceRow->isVisible();
+    if (growUseVg) growUseVg->click();
+    Pump(200);
+    const bool rangeHiddenWithVg = growRangeRow && !growRangeRow->isVisible();
+    const bool toleranceShownWithVg = growToleranceRow && growToleranceRow->isVisible();
+    if (growUseVg) growUseVg->click();
+    Pump(200);
+    const bool rangeRestored = growRangeRow && growRangeRow->isVisible();
+    Check(result, rangeByDefault && toleranceHiddenByDefault && rangeHiddenWithVg
+            && toleranceShownWithVg && rangeRestored,
+        QStringLiteral("roi-grow-range-tolerance-exclusive"));
+
     clickButton(QStringLiteral("roi-tier-expert"));
     clickButton(QStringLiteral("roi-mode-family-crack"));
     Pump(400);
@@ -317,19 +356,22 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
         page->DiscardRoiDraft(false);
         WaitUntil([page] { return !page->HasRoiDraft(); }, 20000);
     };
-    const auto createBoxRoi = [&](const QString& name, const QJsonArray& size,
-            QString* refOut) -> bool {
+    // 真用闭环夹具：A=球体、B=圆柱（同一数据中心，球体减圆柱差集非空）。
+    const auto createRoi = [&](const QString& shape, const QString& name,
+            const QString& radius, const QString& height, QString* refOut) -> bool {
         discardDraft();
         if (!clickButton(QStringLiteral("roi-tier-basic"))) return false;
         if (!clickButton(QStringLiteral("roi-task-create"))) return false;
-        auto* shape = page->findChild<QAbstractButton*>(QStringLiteral("roi-mode-shape-Box"));
-        if (!shape) return false;
-        shape->click();
+        auto* shapeButton = page->findChild<QAbstractButton*>(
+            QStringLiteral("roi-mode-shape-") + shape);
+        if (!shapeButton) return false;
+        shapeButton->click();
         Pump(150);
         if (!WaitUntil([page] {
                 return page->IsPageActionEnabled(QStringLiteral("roi-save"));
             }, 30000)) return false;
-        page->SetFieldVectorForTest(QStringLiteral("roi-size"), size);
+        if (!radius.isEmpty()) page->SetFieldText(QStringLiteral("roi-radius"), radius);
+        if (!height.isEmpty()) page->SetFieldText(QStringLiteral("roi-height"), height);
         if (!page->SetFieldText(QStringLiteral("roi-name"), name)) return false;
         Pump(150);
         page->SaveRoiDraft();
@@ -343,12 +385,26 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
     };
     QString refA;
     QString refB;
-    const bool roiA = createBoxRoi(QStringLiteral("LaneD-A"),
-        QJsonArray{80, 80, 80}, &refA);
+    const bool roiA = createRoi(QStringLiteral("Sphere"), QStringLiteral("LaneD-A"),
+        QStringLiteral("30"), QString(), &refA);
     Check(result, roiA, QStringLiteral("lane-d-roi-a-created"));
-    const bool roiB = roiA && createBoxRoi(QStringLiteral("LaneD-B"),
-        QJsonArray{40, 40, 40}, &refB);
+    if (roiA) {
+        window.RefreshObjects();
+        Pump(300);
+        Check(result, SaveRoiClosureShot(window, workDir,
+                QStringLiteral("stage15-3-roi-step1-create-a.png")),
+            QStringLiteral("roi-closure-step1-shot"));
+    }
+    const bool roiB = roiA && createRoi(QStringLiteral("Cylinder"), QStringLiteral("LaneD-B"),
+        QStringLiteral("15"), QStringLiteral("60"), &refB);
     Check(result, roiB, QStringLiteral("lane-d-roi-b-created"));
+    if (roiB) {
+        window.RefreshObjects();
+        Pump(300);
+        Check(result, SaveRoiClosureShot(window, workDir,
+                QStringLiteral("stage15-3-roi-step2-create-b.png")),
+            QStringLiteral("roi-closure-step2-shot"));
+    }
     if (!roiA || !roiB) return result.failed - before;
 
     // ---- U7：顶部模式胶囊（新建态） ----
@@ -408,42 +464,6 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
         if (outputCreate) outputCreate->click();
         Pump(150);
 
-        QSet<QString> beforeRefs;
-        if (const auto session = window.GetHostSession())
-            for (const auto& roi : session->GetRoiDescriptors(true))
-                beforeRefs.insert(GetRefText(roi.revision));
-        QString applyError;
-        const bool applied = dialog->ApplyOperation(&applyError);
-        Check(result, applied, QStringLiteral("roi-tools-apply"), applyError);
-        std::optional<RoiDescriptor> setResult;
-        const bool setCreated = applied && WaitUntil([&] {
-            const auto session = window.GetHostSession();
-            if (!session) return false;
-            for (const auto& roi : session->GetRoiDescriptors(true)) {
-                const auto ref = GetRefText(roi.revision);
-                if (beforeRefs.contains(ref)) continue;
-                if (!RoiNameOf(roi).startsWith(QStringLiteral("ROI差集"))) continue;
-                setResult = roi;
-                return true;
-            }
-            return false;
-        }, 120000);
-        Check(result, setCreated, QStringLiteral("roi-tools-set-result"));
-        Check(result, page->GetFieldValueForTest(QStringLiteral("roi-op-family"))
-                .toString() == QLatin1String("set"),
-            QStringLiteral("roi-tools-family-page-sync"));
-        auto* operandA = page->findChild<QLineEdit*>(QStringLiteral("roi-operand-a"));
-        auto* operandB = page->findChild<QLineEdit*>(QStringLiteral("roi-operand-b"));
-        Check(result, operandA && operandA->property("refId").toString() == refA
-                && operandB && operandB->property("refId").toString() == refB,
-            QStringLiteral("roi-tools-operands-page-sync"));
-        Check(result, page->GetFieldValueForTest(QStringLiteral("roi-set-operation"))
-                .toString() == QLatin1String("difference"),
-            QStringLiteral("roi-tools-set-operation-page-sync"));
-        Check(result, page->GetFieldValueForTest(QStringLiteral("roi-output-mode"))
-                .toString() == QLatin1String("CreateNew"),
-            QStringLiteral("roi-tools-output-page-sync"));
-
         // 颜色预览：非模态取色器 → 回写 roi-colour 与弹窗色块。
         auto* colorButton = dialog->findChild<QAbstractButton*>(
             QStringLiteral("roi-tools-color"));
@@ -491,6 +511,57 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
                 QStringLiteral("roi-tools-input-transform")),
             QStringLiteral("roi-tools-tab-transform"));
         dialog->SetTabForTest(QStringLiteral("set"));
+        Pump(150);
+        window.RefreshObjects();
+        Pump(200);
+        Check(result, SaveRoiClosureShot(window, workDir,
+                QStringLiteral("stage15-3-roi-step3-tools-diff.png")),
+            QStringLiteral("roi-closure-step3-shot"));
+
+        QSet<QString> beforeRefs;
+        if (const auto session = window.GetHostSession())
+            for (const auto& roi : session->GetRoiDescriptors(true))
+                beforeRefs.insert(GetRefText(roi.revision));
+        QString applyError;
+        const bool applied = dialog->ApplyOperation(&applyError);
+        Check(result, applied, QStringLiteral("roi-tools-apply"), applyError);
+        std::optional<RoiDescriptor> setResult;
+        const bool setCreated = applied && WaitUntil([&] {
+            const auto session = window.GetHostSession();
+            if (!session) return false;
+            for (const auto& roi : session->GetRoiDescriptors(true)) {
+                const auto ref = GetRefText(roi.revision);
+                if (beforeRefs.contains(ref)) continue;
+                if (!RoiNameOf(roi).startsWith(QStringLiteral("ROI差集"))) continue;
+                setResult = roi;
+                return true;
+            }
+            return false;
+        }, 120000);
+        Check(result, setCreated, QStringLiteral("roi-tools-set-result"));
+        Check(result, page->GetFieldValueForTest(QStringLiteral("roi-op-family"))
+                .toString() == QLatin1String("set"),
+            QStringLiteral("roi-tools-family-page-sync"));
+        auto* operandA = page->findChild<QLineEdit*>(QStringLiteral("roi-operand-a"));
+        auto* operandB = page->findChild<QLineEdit*>(QStringLiteral("roi-operand-b"));
+        Check(result, operandA && operandA->property("refId").toString() == refA
+                && operandB && operandB->property("refId").toString() == refB,
+            QStringLiteral("roi-tools-operands-page-sync"));
+        Check(result, page->GetFieldValueForTest(QStringLiteral("roi-set-operation"))
+                .toString() == QLatin1String("difference"),
+            QStringLiteral("roi-tools-set-operation-page-sync"));
+        Check(result, page->GetFieldValueForTest(QStringLiteral("roi-output-mode"))
+                .toString() == QLatin1String("CreateNew"),
+            QStringLiteral("roi-tools-output-page-sync"));
+
+        // 实拍 step4：差集结果入树后；先关闭工具窗，避免遮挡左侧场景树。
+        dialog->close();
+        Pump(200);
+        window.RefreshObjects();
+        Pump(300);
+        Check(result, SaveRoiClosureShot(window, workDir,
+                QStringLiteral("stage15-3-roi-step4-result-tree.png")),
+            QStringLiteral("roi-closure-step4-shot"));
     }
 
     // ---- U7：编辑态胶囊与一键切回新建 ----
@@ -505,10 +576,19 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
     auto* backToCreate = page->findChild<QPushButton*>(
         QStringLiteral("roi-mode-capsule-create"));
     const bool backVisible = backToCreate && backToCreate->isVisible();
+    window.RefreshObjects();
+    Pump(200);
+    Check(result, SaveRoiClosureShot(window, workDir,
+            QStringLiteral("stage15-3-roi-step5-edit-capsule.png")),
+        QStringLiteral("roi-closure-step5-shot"));
     if (backToCreate) backToCreate->click();
     const bool capsuleBack = WaitUntil([&] {
         return capsule && capsule->text().contains(QStringLiteral("新建"));
     }, 15000);
+    Pump(200);
+    Check(result, SaveRoiClosureShot(window, workDir,
+            QStringLiteral("stage15-3-roi-step6-back-to-create.png")),
+        QStringLiteral("roi-closure-step6-shot"));
     Check(result, capsuleEdit && backVisible && capsuleBack,
         QStringLiteral("roi-mode-capsule-edit-and-back"),
         capsule ? capsule->text() : QString());

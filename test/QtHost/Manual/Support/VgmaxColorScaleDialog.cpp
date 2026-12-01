@@ -52,7 +52,7 @@ VgmaxColorScaleDialog::VgmaxColorScaleDialog(QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose, false);
     BuildUi();
     ApplyPreset(QStringLiteral("rainbow"));
-    resize(480, 560);
+    resize(480, 620);
 }
 
 VgmaxColorScaleDialog::~VgmaxColorScaleDialog() = default;
@@ -124,8 +124,8 @@ void VgmaxColorScaleDialog::BuildUi()
     stopsLayout->addWidget(new QLabel(QStringLiteral("颜色停点"), stopsCard));
     m_stops = new QListWidget(stopsCard);
     m_stops->setObjectName(QStringLiteral("vgmax-color-scale-stops"));
-    m_stops->setMinimumHeight(110);
-    m_stops->setMaximumHeight(170);
+    m_stops->setMinimumHeight(138);
+    m_stops->setMaximumHeight(190);
     StyleDarkList(m_stops);
     stopsLayout->addWidget(m_stops);
     auto* editRow = new QHBoxLayout;

@@ -22,6 +22,7 @@
 #include <QScrollArea>
 #include <QShowEvent>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QSlider>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -80,18 +81,25 @@ QPushButton* AddModeButton(QWidget* parent, const QString& text, const QString& 
     return button;
 }
 
-void ApplyColorButton(QPushButton* button, const QColor& color)
+struct ColorRowRefs {
+    QPointer<QLabel> swatch;
+    QPointer<QLabel> hex;
+    QPointer<QPushButton> button;
+};
+
+void ApplyColorButton(const ColorRowRefs& row, const QColor& color)
 {
-    if (!button) return;
+    const auto& tokens = IndustrialDarkTokens();
     const auto audit = VgmaxDialog::AuditColor(color);
-    const auto text = qGray(audit.rgb()) > 150 ? QColor(Qt::black) : QColor(Qt::white);
-    button->setText(audit.name(QColor::HexRgb).toUpper());
-    button->setStyleSheet(QStringLiteral(
-        "QPushButton{background:%1;color:%2;border:1px solid %3;"
-        "border-radius:2px;padding:2px 8px;min-height:20px;}"
-        "QPushButton:hover{border:2px solid %4;}")
-        .arg(audit.name(QColor::HexRgb), text.name(QColor::HexRgb),
-            Hex(IndustrialDarkTokens().divider), Hex(IndustrialDarkTokens().primary)));
+    const auto hexText = audit.name(QColor::HexRgb).toUpper();
+    // 与 S20 一致：独立小色块 + 暗底等宽读数，按钮只负责“选择…”，不再整行涂色。
+    if (row.swatch) {
+        row.swatch->setStyleSheet(QStringLiteral(
+            "QLabel{background:%1;border:1px solid %2;border-radius:2px;}")
+            .arg(hexText, Hex(tokens.divider)));
+        row.swatch->setToolTip(hexText);
+    }
+    if (row.hex) row.hex->setText(hexText);
 }
 
 class SceneAuxPage final : public QWidget {
@@ -120,8 +128,8 @@ struct LightPageRefs {
     QSlider* elevation = nullptr;
     QLabel* azimuthValue = nullptr;
     QLabel* elevationValue = nullptr;
-    QPushButton* ambientColor = nullptr;
-    QPushButton* colors[4] = {nullptr, nullptr, nullptr, nullptr};
+    ColorRowRefs ambientColor;
+    ColorRowRefs colors[4];
     QLabel* status = nullptr;
 };
 
@@ -263,6 +271,8 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto* bodyWidget = new QWidget;
     bodyWidget->setObjectName(QStringLiteral("vgmax-camera-body"));
+    bodyWidget->setMinimumWidth(0);
+    bodyWidget->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     auto* body = new QVBoxLayout(bodyWidget);
     body->setContentsMargins(0, 0, 4, 0);
     body->setSpacing(10);
@@ -279,6 +289,10 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
         QStringLiteral("vgmax-camera-projection-perspective"));
     auto* ortho = AddModeButton(projectionRow, QStringLiteral("平行正交"),
         QStringLiteral("vgmax-camera-projection-ortho"));
+    for (auto* button : {perspective, ortho}) {
+        button->setMinimumWidth(0);
+        button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    }
     auto* projectionGroup = new QButtonGroup(page);
     projectionGroup->setExclusive(true);
     projectionGroup->addButton(perspective);
@@ -300,9 +314,14 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
     AddSectionTitle(body, bodyWidget, QStringLiteral("标准视角"));
     auto* viewCard = AddCard(body, bodyWidget, QStringLiteral("vgmax-camera-card-views"));
     auto* viewHolder = new QWidget(viewCard);
+    viewHolder->setMinimumWidth(0);
+    viewHolder->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    // 340px 视口内 4 列长按钮的紧凑留白；min-width:0 允许按钮随列宽收缩不被右裁。
+    viewHolder->setStyleSheet(QStringLiteral("QPushButton{padding:4px 2px;min-width:0px;}"));
     auto* viewGrid = new QGridLayout(viewHolder);
     viewGrid->setContentsMargins(0, 0, 0, 0);
     viewGrid->setSpacing(6);
+    for (int column = 0; column < 4; ++column) viewGrid->setColumnStretch(column, 1);
     struct StandardViewEntry {
         const char* label;
         const char* objectName;
@@ -322,6 +341,8 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
         button->setObjectName(QString::fromLatin1(views[index].objectName));
         button->setProperty("uiCompact", true);
         button->setCursor(Qt::PointingHandCursor);
+        button->setMinimumWidth(0);
+        button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         viewGrid->addWidget(button, index / 4, index % 4);
         QObject::connect(button, &QPushButton::clicked, page,
             [state, &window, view = views[index].view] {
@@ -344,7 +365,8 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
         auto* edit = new QLineEdit(focusRow);
         edit->setObjectName(QStringLiteral("vgmax-camera-focus-")
             + QString(axes.at(axis)).toLower());
-        edit->setMinimumWidth(64);
+        edit->setMinimumWidth(0);
+        edit->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         focusLine->addWidget(label, 0);
         focusLine->addWidget(edit, 1);
         state->camera.focus[axis] = edit;
@@ -407,6 +429,8 @@ QWidget* BuildLightPage(TestWindow& window, const std::shared_ptr<SceneDeviceSta
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto* bodyWidget = new QWidget;
     bodyWidget->setObjectName(QStringLiteral("vgmax-light-body"));
+    bodyWidget->setMinimumWidth(0);
+    bodyWidget->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     auto* body = new QVBoxLayout(bodyWidget);
     body->setContentsMargins(0, 0, 4, 0);
     body->setSpacing(10);
@@ -475,21 +499,50 @@ QWidget* BuildLightPage(TestWindow& window, const std::shared_ptr<SceneDeviceSta
 
     AddSectionTitle(body, bodyWidget, QStringLiteral("颜色"));
     auto* colorCard = AddCard(body, bodyWidget, QStringLiteral("vgmax-light-card-colors"));
+    // 与 S20 一致的四列紧凑排布：标签 + 28x18 色块 + 暗底等宽 Hex 读数 + 紧凑“选择…”按钮。
     const auto addColorRow = [&](const QString& labelText, const QString& buttonName) {
+        ColorRowRefs refs;
         auto* row = new QWidget(colorCard);
         auto* line = new QHBoxLayout(row);
         line->setContentsMargins(0, 0, 0, 0);
         line->setSpacing(6);
         auto* label = new QLabel(labelText, row);
         label->setStyleSheet(QStringLiteral("color:%1;").arg(Hex(IndustrialDarkTokens().muted)));
-        auto* button = new QPushButton(row);
+        line->addWidget(label, 0);
+        auto* swatch = new QLabel(row);
+        swatch->setObjectName(buttonName + QStringLiteral("-swatch"));
+        swatch->setFixedSize(28, 18);
+        swatch->setAttribute(Qt::WA_StyledBackground, true);
+        swatch->setStyleSheet(QStringLiteral(
+            "QLabel{border:1px solid %1;border-radius:2px;}")
+            .arg(Hex(IndustrialDarkTokens().divider)));
+        line->addWidget(swatch, 0);
+        auto* hex = new QLabel(row);
+        hex->setObjectName(buttonName + QStringLiteral("-hex"));
+        hex->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        hex->setStyleSheet(QStringLiteral(
+            "QLabel{background:%1;color:%2;border:1px solid %3;border-radius:2px;"
+            "padding:1px 6px;font-family:%4;}")
+            .arg(Hex(IndustrialDarkTokens().inputSurface), Hex(IndustrialDarkTokens().text),
+                Hex(IndustrialDarkTokens().divider), IndustrialDarkTokens().monoFamily));
+        line->addWidget(hex, 1);
+        auto* button = new QPushButton(QStringLiteral("选择…"), row);
         button->setObjectName(buttonName);
         button->setCursor(Qt::PointingHandCursor);
-        button->setMinimumWidth(96);
-        line->addWidget(label, 0);
-        line->addWidget(button, 1);
+        button->setFixedWidth(58);
+        button->setStyleSheet(QStringLiteral(
+            "QPushButton{background:%1;color:%2;border:1px solid %3;border-radius:2px;"
+            "padding:2px 6px;min-width:0px;min-height:22px;}"
+            "QPushButton:hover{background:%4;border-color:%5;}")
+            .arg(Hex(IndustrialDarkTokens().inputSurface), Hex(IndustrialDarkTokens().text),
+                Hex(IndustrialDarkTokens().controlLine), Hex(IndustrialDarkTokens().hoverSurface),
+                Hex(IndustrialDarkTokens().primary)));
+        line->addWidget(button, 0);
         colorCard->layout()->addWidget(row);
-        return button;
+        refs.swatch = swatch;
+        refs.hex = hex;
+        refs.button = button;
+        return refs;
     };
     state->light.ambientColor = addColorRow(QStringLiteral("环境光"),
         QStringLiteral("vgmax-light-ambient-color"));
@@ -502,22 +555,22 @@ QWidget* BuildLightPage(TestWindow& window, const std::shared_ptr<SceneDeviceSta
     state->light.colors[CameraLightController::HeadLight] = addColorRow(QStringLiteral("头灯"),
         QStringLiteral("vgmax-light-head-color"));
 
-    QObject::connect(state->light.ambientColor, &QPushButton::clicked, page,
-        [state, &window, button = QPointer<QPushButton>(state->light.ambientColor)] {
+    QObject::connect(state->light.ambientColor.button.data(), &QPushButton::clicked, page,
+        [state, &window, row = state->light.ambientColor] {
             VgmaxColorPicker::ShowFor(&window, state->controller.AmbientColor(), false,
-                [state, button](const QColor& color) {
+                [state, row](const QColor& color) {
                     state->controller.SetAmbientColor(color);
-                    ApplyColorButton(button, state->controller.AmbientColor());
+                    ApplyColorButton(row, state->controller.AmbientColor());
                 });
         });
     for (int role = 0; role < CameraLightController::LightRoleCount; ++role) {
-        QPointer<QPushButton> button(state->light.colors[role]);
-        QObject::connect(state->light.colors[role], &QPushButton::clicked, page,
-            [state, &window, button, role] {
+        const auto row = state->light.colors[role];
+        QObject::connect(row.button.data(), &QPushButton::clicked, page,
+            [state, &window, row, role] {
                 VgmaxColorPicker::ShowFor(&window, state->controller.LightColor(role), false,
-                    [state, button, role](const QColor& color) {
+                    [state, row, role](const QColor& color) {
                         state->controller.SetLightColor(role, color);
-                        ApplyColorButton(button, state->controller.LightColor(role));
+                        ApplyColorButton(row, state->controller.LightColor(role));
                     });
             });
     }
@@ -541,6 +594,27 @@ bool HandleSceneDeviceExtensionState(TestWindow& window, const QString& state)
     }
     if (state == QLatin1String("vgmax-scene-light")) {
         window.ShowAuxiliaryPage(QStringLiteral("vgmaxLightAuxPage"));
+        return true;
+    }
+    if (state == QLatin1String("vgmax-scene-camera-ortho")) {
+        window.ShowAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"));
+        if (auto* button = window.findChild<QPushButton*>(
+                QStringLiteral("vgmax-camera-projection-ortho")))
+            button->click();
+        return true;
+    }
+    if (state == QLatin1String("vgmax-scene-camera-views")) {
+        window.ShowAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"));
+        if (auto* button = window.findChild<QPushButton*>(
+                QStringLiteral("vgmax-camera-view-iso")))
+            button->click();
+        return true;
+    }
+    if (state == QLatin1String("vgmax-scene-light-picker")) {
+        window.ShowAuxiliaryPage(QStringLiteral("vgmaxLightAuxPage"));
+        if (auto* button = window.findChild<QPushButton*>(
+                QStringLiteral("vgmax-light-key-color")))
+            button->click();
         return true;
     }
     static const QHash<QString, QString> pageByState{

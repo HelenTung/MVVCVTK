@@ -129,8 +129,8 @@ TransferEditor::TransferEditor(QWidget* parent)
         Publish(true);
     });
     BuildUi();
-    resize(520, 520);
-    setMinimumSize(460, 360);
+    resize(660, 620);
+    setMinimumSize(520, 460);
 }
 void TransferEditor::BuildUi()
 {
@@ -141,11 +141,6 @@ void TransferEditor::BuildUi()
     m_header->setObjectName("tf-title");
     m_header->setProperty("prototypeGroupTitle", true);
     headerRow->addWidget(m_header, 1);
-    auto* closeTop = new QPushButton("×", this);
-    closeTop->setObjectName("tf-close-top");
-    closeTop->setProperty("uiCompact", true);
-    closeTop->setMaximumWidth(28);
-    headerRow->addWidget(closeTop);
     outer->addLayout(headerRow);
     m_preview = new VgmaxBandPreview(this);
     m_preview->setObjectName("tf-transfer-preview");
@@ -322,7 +317,6 @@ void TransferEditor::BuildUi()
         m_list->setVisible(show);
         disclosure->setArrowType(show ? Qt::DownArrow : Qt::RightArrow);
     });
-    connect(closeTop, &QPushButton::clicked, this, &QDialog::hide);
     connect(close, &QPushButton::clicked, this, &QDialog::hide);
     connect(add, &QPushButton::clicked, this, [this] { AddNode(); });
     connect(gradientAdd, &QPushButton::clicked, this, [this] { AddGradientNode(); });
@@ -600,13 +594,19 @@ void TransferEditor::UpdatePreview()
     const double span = std::max(1e-12, m_domainHigh - m_domainLow);
     QList<VgmaxBandStop> stops;
     QVector<QPointF> alpha;
+    // 预览条按节点 alpha 与输入面底色混合后再作不透明填充：初始节点均为纯白高 alpha 之外
+    // 的透明区间应呈深灰炭底，而不是丢弃 alpha 后整条刺眼纯白；折线仍按原始 alpha 绘制。
+    const QColor background = VgmaxDialog::AuditColor(IndustrialDarkTokens().inputSurface);
     for (const auto& node : m_nodes) {
         const double ratio = qBound(0.0, (node.scalar - m_domainLow) / span, 1.0);
+        const double a = Clamped(node.alpha);
         VgmaxBandStop stop;
         stop.position = node.scalar;
-        stop.color = QColor::fromRgbF(Clamped(node.r), Clamped(node.g), Clamped(node.b));
+        stop.color = QColor::fromRgbF(background.redF() * (1.0 - a) + Clamped(node.r) * a,
+            background.greenF() * (1.0 - a) + Clamped(node.g) * a,
+            background.blueF() * (1.0 - a) + Clamped(node.b) * a);
         stops.append(stop);
-        alpha.append(QPointF(ratio, Clamped(node.alpha)));
+        alpha.append(QPointF(ratio, a));
     }
     m_preview->SetContinuous(stops);
     m_preview->SetAlphaPolyline(alpha);

@@ -15,12 +15,14 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QEvent>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QSet>
+#include <QStyle>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QTabWidget>
@@ -36,6 +38,28 @@ namespace {
 QString AuditHex(const QColor& color)
 {
     return VgmaxDialog::AuditColor(color).name(QColor::HexRgb);
+}
+
+// 弹窗内 QToolButton[uiMode] 的统一外观。拆成两段 <=6 个占位符，
+// 避免 Qt 5.14 的单次 .arg 上限与 %10 编号解析问题。
+QString RoiToolsModeButtonStyleSheet()
+{
+    const auto& tokens = IndustrialDarkTokens();
+    QString style = QStringLiteral(
+        "QToolButton[uiMode=\"true\"] {"
+        " background:%1; color:%2; border:1px solid %3; border-radius:2px;"
+        " min-height:24px; padding:3px 8px; }"
+        "QToolButton[uiMode=\"true\"]:hover { background:%4; color:%5; }")
+        .arg(AuditHex(tokens.inputSurface), AuditHex(tokens.text), AuditHex(tokens.controlLine),
+            AuditHex(tokens.hoverSurface), AuditHex(tokens.text));
+    style += QStringLiteral(
+        "QToolButton[uiMode=\"true\"]:checked {"
+        " background:%1; color:#ffffff; border:1px solid %1; font-weight:600; }"
+        "QToolButton[uiMode=\"true\"]:disabled {"
+        " background:%2; color:%3; border-color:%4; }")
+        .arg(AuditHex(tokens.primary), AuditHex(tokens.disabledSurface),
+            AuditHex(tokens.disabledText), AuditHex(tokens.disabledLine));
+    return style;
 }
 
 // Qt 5.14.2 的 QList<QString> 相等比较会实例化 VS2026 STL 已移除的
@@ -122,11 +146,12 @@ void StyleTierSegments(PrototypePage& page)
     holder->setStyleSheet(QStringLiteral(
         "QCheckBox[uiCheck=\"true\"] {"
         " background:%1; color:%2; border:1px solid %3; border-radius:2px;"
-        " padding:6px 10px; }"
+        " padding:6px 10px; spacing:0px; text-align:center; }"
         "QCheckBox[uiCheck=\"true\"]:hover { background:%4; color:%5; }"
         "QCheckBox[uiCheck=\"true\"]:checked {"
         " background:%6; color:#ffffff; border:1px solid %6; font-weight:600; }"
-        "QCheckBox::indicator { width:0px; height:0px; }")
+        "QCheckBox::indicator { width:0px; height:0px; border:none;"
+        " background:transparent; image:none; margin:0px; padding:0px; }")
         .arg(AuditHex(tokens.inputSurface), AuditHex(tokens.muted), AuditHex(tokens.controlLine),
             AuditHex(tokens.hoverSurface), AuditHex(tokens.text), AuditHex(tokens.primary)));
     for (auto* button : {basic, intermediate, expert}) {
@@ -282,7 +307,7 @@ void AddRoiToolsEntry(TestWindow& window, PrototypePage& page)
     status->setObjectName(QStringLiteral("roi-op-tools-status"));
     status->setProperty("mutedText", true);
     status->setWordWrap(true);
-    auto* open = new QPushButton(QStringLiteral("打开高级运算/布尔工具窗…"), bar);
+    auto* open = new QPushButton(QStringLiteral("打开运算工具…"), bar);
     open->setObjectName(QStringLiteral("roi-op-tools-open"));
     open->setProperty("uiCompact", true);
     open->setCursor(Qt::PointingHandCursor);
@@ -376,16 +401,31 @@ bool HandleRoiExtensionState(TestWindow& window, const QString& state)
         || state == QLatin1String("vgmax-roi-tools-dialog")) {
         return ShowRoiToolsDialog(window) != nullptr;
     }
+    const auto showToolsTab = [&window](const QString& family) {
+        auto* dialog = ShowRoiToolsDialog(window);
+        if (!dialog) return false;
+        dialog->SetTabForTest(family);
+        return true;
+    };
+    if (state == QLatin1String("vgmax-roi-tools-morph"))
+        return showToolsTab(QStringLiteral("morphology"));
+    if (state == QLatin1String("vgmax-roi-tools-components"))
+        return showToolsTab(QStringLiteral("components"));
+    if (state == QLatin1String("vgmax-roi-tools-transform"))
+        return showToolsTab(QStringLiteral("transform"));
     return false;
 }
 } // namespace
 
 RoiToolsDialog::RoiToolsDialog(TestWindow& window, QWidget* parent)
     : VgmaxDialog(QStringLiteral("ROI 运算工具"), parent,
-        VgmaxDialog::Options{FrameStyle::NativeDark, true, true, 560, 460}),
+        VgmaxDialog::Options{FrameStyle::NativeDark, true, true, 600, 560}),
       m_window(&window)
 {
     BuildUi();
+    // 2 行 3 列运算网格 + 输出方式 + 颜色入口 + 状态行一屏展示，右侧与底缘留足余量。
+    setMinimumSize(580, 540);
+    resize(600, 560);
 }
 
 RoiToolsDialog::~RoiToolsDialog() = default;
@@ -394,10 +434,15 @@ void RoiToolsDialog::BuildUi()
 {
     setObjectName(QStringLiteral("vgmaxRoiToolsDialog"));
     setWindowTitle(QStringLiteral("ROI 运算工具"));
+    // DialogStyleSheet 只覆盖 QPushButton[uiMode]，工具窗的 QToolButton 运算/输出按钮
+    // 需要同一套底色、边框与选中蓝底；样式在按钮创建完成后统一设立（见 BuildUi 末尾）。
+    const auto& tokens = IndustrialDarkTokens();
+    const auto modeButtons = RoiToolsModeButtonStyleSheet();
     AddSectionTitle(QStringLiteral("运算类型"));
 
     m_tabs = new QTabWidget(this);
     m_tabs->setObjectName(QStringLiteral("roi-tools-tabs"));
+    m_tabs->setMinimumWidth(0);
     m_tabs->addTab(BuildSetTab(), QStringLiteral("集合布尔"));
     m_tabs->addTab(BuildInputTab(QStringLiteral("morphology"),
         QStringLiteral("对所选 ROI 做形态学处理，结果默认新建区域。"),
@@ -415,7 +460,7 @@ void RoiToolsDialog::BuildUi()
     m_tabs->addTab(BuildInputTab(QStringLiteral("transform"),
         QStringLiteral("按 4 × 4 变换把所选 ROI 映射到目标空间。"), {}),
         QStringLiteral("坐标空间变换"));
-    const auto& tokens = IndustrialDarkTokens();
+    // 复用 BuildUi 顶部已声明的 tokens，避免同作用域重复定义。
     m_tabs->setStyleSheet(QStringLiteral(
         "QTabWidget::pane { border:1px solid %1; background:%2; top:-1px; }"
         "QTabBar::tab { background:%3; color:%4; border:1px solid %1; padding:4px 10px; }"
@@ -426,6 +471,7 @@ void RoiToolsDialog::BuildUi()
     Body()->addWidget(m_tabs);
 
     auto* card = AddCard(QStringLiteral("roi-tools-output-card"));
+    card->setMinimumWidth(0);
     auto* cardLayout = qobject_cast<QVBoxLayout*>(card->layout());
     if (!cardLayout) cardLayout = new QVBoxLayout(card);
     auto* outputTitle = new QLabel(QStringLiteral("输出方式"), card);
@@ -457,6 +503,7 @@ void RoiToolsDialog::BuildUi()
         outputGroup->addButton(button);
         outputLine->addWidget(button, 1);
     }
+    outputRow->setStyleSheet(modeButtons);
     cardLayout->addWidget(outputRow);
     // 输出方式只在弹窗内选择；执行运算时再统一回写，避免在新建/编辑态提前触发页面草稿切换。
 
@@ -496,6 +543,13 @@ void RoiToolsDialog::BuildUi()
         UpdateExpression();
     });
     m_refreshTimer->start();
+    // 所有 QToolButton 已创建并设置 uiMode；此时统一套用完整样式并强制重抛光，
+    // 避免样式在按钮创建前设置导致 QSS 未命中。
+    setStyleSheet(VgmaxDialog::DialogStyleSheet() + QLatin1Char('\n') + modeButtons);
+    for (auto* button : findChildren<QToolButton*>()) {
+        button->style()->unpolish(button);
+        button->style()->polish(button);
+    }
 }
 
 QWidget* RoiToolsDialog::BuildSetTab()
@@ -518,7 +572,7 @@ QWidget* RoiToolsDialog::BuildSetTab()
         auto* combo = new QComboBox(row);
         combo->setObjectName(QStringLiteral("roi-tools-operand-") + which);
         combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-        combo->setMinimumContentsLength(12);
+        combo->setMinimumContentsLength(8);
         combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         auto* fill = new QPushButton(QStringLiteral("从场景树当前选中填入"), row);
         fill->setObjectName(fillObject);
@@ -583,6 +637,7 @@ QWidget* RoiToolsDialog::BuildSetTab()
         });
         if (operation.first == QLatin1String("union")) button->setChecked(true);
     }
+    opRow->setStyleSheet(RoiToolsModeButtonStyleSheet());
     layout->addWidget(opRow);
     m_opButtons.insert(QStringLiteral("set"), setButtons);
     m_opValues.insert(QStringLiteral("set"), QStringLiteral("union"));
@@ -619,7 +674,7 @@ QWidget* RoiToolsDialog::BuildInputTab(const QString& family, const QString& hin
     auto* combo = new QComboBox(inputRow);
     combo->setObjectName(QStringLiteral("roi-tools-input-") + family);
     combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    combo->setMinimumContentsLength(12);
+    combo->setMinimumContentsLength(8);
     combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* fill = new QPushButton(QStringLiteral("从场景树当前选中填入"), inputRow);
     fill->setObjectName(QStringLiteral("roi-tools-fill-input-") + family);
@@ -656,9 +711,20 @@ QWidget* RoiToolsDialog::BuildInputTab(const QString& family, const QString& hin
         opTitle->setProperty("prototypeFieldLabel", true);
         layout->addWidget(opTitle);
         auto* opRow = new QWidget(page);
-        auto* opLine = new QHBoxLayout(opRow);
-        opLine->setContentsMargins(0, 0, 0, 0);
-        opLine->setSpacing(5);
+        QGridLayout* opGrid = nullptr;
+        QHBoxLayout* opLine = nullptr;
+        if (operations.size() > 3) {
+            // 形态学 6 枚 = 3×2、连通分量 5 枚 = 3×2；3 列均分避免横向撑宽页签。
+            opGrid = new QGridLayout(opRow);
+            opGrid->setContentsMargins(0, 0, 0, 0);
+            opGrid->setHorizontalSpacing(5);
+            opGrid->setVerticalSpacing(5);
+            for (int column = 0; column < 3; ++column) opGrid->setColumnStretch(column, 1);
+        } else {
+            opLine = new QHBoxLayout(opRow);
+            opLine->setContentsMargins(0, 0, 0, 0);
+            opLine->setSpacing(5);
+        }
         auto* group = new QButtonGroup(page);
         group->setExclusive(true);
         const auto prefix = family == QLatin1String("morphology")
@@ -675,7 +741,12 @@ QWidget* RoiToolsDialog::BuildInputTab(const QString& family, const QString& hin
             button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
             button->setCursor(Qt::PointingHandCursor);
             group->addButton(button);
-            opLine->addWidget(button, 1);
+            if (opGrid) {
+                const int index = buttons.size();
+                opGrid->addWidget(button, index / 3, index % 3);
+            } else {
+                opLine->addWidget(button, 1);
+            }
             buttons.append(button);
             connect(button, &QAbstractButton::clicked, this,
                 [this, family, value = operation.first] {
@@ -684,6 +755,7 @@ QWidget* RoiToolsDialog::BuildInputTab(const QString& family, const QString& hin
                 });
             if (buttons.size() == 1) button->setChecked(true);
         }
+        opRow->setStyleSheet(RoiToolsModeButtonStyleSheet());
         layout->addWidget(opRow);
         m_opButtons.insert(family, buttons);
         m_opValues.insert(family, operations.first().first);

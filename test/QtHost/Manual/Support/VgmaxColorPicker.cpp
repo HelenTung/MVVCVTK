@@ -3,6 +3,7 @@
 #include "ThemeTokens.h"
 #include <QConicalGradient>
 #include <QGridLayout>
+#include <QIntValidator>
 #include <QLinearGradient>
 #include <QPointer>
 #include <QHBoxLayout>
@@ -14,7 +15,6 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSlider>
-#include <QSpinBox>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <cmath>
@@ -135,11 +135,11 @@ private:
 
 VgmaxColorPicker::VgmaxColorPicker(QWidget* parent, const QColor& initial, bool withAlpha)
     : VgmaxDialog(QStringLiteral("颜色"), parent,
-        Options{FrameStyle::FramelessTool, false, false, 360, 250}),
+        Options{FrameStyle::FramelessTool, false, false, 448, 276}),
     m_color(initial.isValid() ? initial : QColor(Qt::white)), m_withAlpha(withAlpha)
 {
     setObjectName(QStringLiteral("vgmaxColorPicker"));
-    setMinimumSize(380, 268);
+    setMinimumSize(448, 276);
     auto* row = new QWidget(this);
     auto* rowLayout = new QHBoxLayout(row);
     rowLayout->setContentsMargins(0, 0, 0, 0);
@@ -168,20 +168,23 @@ VgmaxColorPicker::VgmaxColorPicker(QWidget* parent, const QColor& initial, bool 
     columnLayout->addLayout(hexRow);
     auto* rgbRow = new QHBoxLayout;
     rgbRow->setSpacing(4);
-    const auto makeSpin = [&](const QString& name, const QString& prefix) {
+    const auto makeChannelEdit = [&](const QString& name, const QString& prefix) {
         auto* label = new QLabel(prefix, column);
         label->setStyleSheet(QStringLiteral("color:%1;").arg(Hex(IndustrialDarkTokens().muted)));
-        auto* spin = new QSpinBox(column);
-        spin->setObjectName(name);
-        spin->setRange(0, 255);
-        spin->setFixedWidth(54);
+        auto* edit = new QLineEdit(column);
+        edit->setObjectName(name);
+        edit->setValidator(new QIntValidator(0, 255, edit));
+        edit->setMaxLength(3);
+        edit->setAlignment(Qt::AlignCenter);
+        edit->setFixedWidth(52);
+        edit->setStyleSheet(QStringLiteral("QLineEdit{padding:1px 4px;}"));
         rgbRow->addWidget(label, 0);
-        rgbRow->addWidget(spin, 0);
-        return spin;
+        rgbRow->addWidget(edit, 0);
+        return edit;
     };
-    m_red = makeSpin(QStringLiteral("vgmax-color-red"), QStringLiteral("R"));
-    m_green = makeSpin(QStringLiteral("vgmax-color-green"), QStringLiteral("G"));
-    m_blue = makeSpin(QStringLiteral("vgmax-color-blue"), QStringLiteral("B"));
+    m_red = makeChannelEdit(QStringLiteral("vgmax-color-red"), QStringLiteral("R"));
+    m_green = makeChannelEdit(QStringLiteral("vgmax-color-green"), QStringLiteral("G"));
+    m_blue = makeChannelEdit(QStringLiteral("vgmax-color-blue"), QStringLiteral("B"));
     rgbRow->addStretch(1);
     columnLayout->addLayout(rgbRow);
     if (m_withAlpha) {
@@ -192,10 +195,13 @@ VgmaxColorPicker::VgmaxColorPicker(QWidget* parent, const QColor& initial, bool 
         m_alphaSlider = new QSlider(Qt::Horizontal, column);
         m_alphaSlider->setObjectName(QStringLiteral("vgmax-color-alpha-slider"));
         m_alphaSlider->setRange(0, 255);
-        m_alpha = new QSpinBox(column);
+        m_alpha = new QLineEdit(column);
         m_alpha->setObjectName(QStringLiteral("vgmax-color-alpha"));
-        m_alpha->setRange(0, 255);
-        m_alpha->setFixedWidth(54);
+        m_alpha->setValidator(new QIntValidator(0, 255, m_alpha));
+        m_alpha->setMaxLength(3);
+        m_alpha->setAlignment(Qt::AlignCenter);
+        m_alpha->setFixedWidth(52);
+        m_alpha->setStyleSheet(QStringLiteral("QLineEdit{padding:1px 4px;}"));
         alphaRow->addWidget(label, 0);
         alphaRow->addWidget(m_alphaSlider, 1);
         alphaRow->addWidget(m_alpha, 0);
@@ -258,20 +264,44 @@ VgmaxColorPicker::VgmaxColorPicker(QWidget* parent, const QColor& initial, bool 
         if (color.isValid()) ApplyColor(color, false);
         else UpdateHex();
     });
-    const auto rgbChanged = [this] {
-        if (m_syncing) return;
-        ApplyColor(QColor(m_red->value(), m_green->value(), m_blue->value(),
-            m_alpha ? m_alpha->value() : 255), false);
+    // QLineEdit 通道：当前文本都能解析为 0..255 整数时实时应用；失焦时规范回写。
+    const auto channelValues = [this](int& red, int& green, int& blue, int& alpha) {
+        bool redOk = false, greenOk = false, blueOk = false, alphaOk = true;
+        red = m_red->text().toInt(&redOk);
+        green = m_green->text().toInt(&greenOk);
+        blue = m_blue->text().toInt(&blueOk);
+        alpha = 255;
+        if (m_alpha) alpha = m_alpha->text().toInt(&alphaOk);
+        return redOk && greenOk && blueOk && alphaOk
+            && red >= 0 && red <= 255 && green >= 0 && green <= 255
+            && blue >= 0 && blue <= 255 && alpha >= 0 && alpha <= 255;
     };
-    connect(m_red, QOverload<int>::of(&QSpinBox::valueChanged), this, rgbChanged);
-    connect(m_green, QOverload<int>::of(&QSpinBox::valueChanged), this, rgbChanged);
-    connect(m_blue, QOverload<int>::of(&QSpinBox::valueChanged), this, rgbChanged);
+    const auto applyChannels = [this, channelValues] {
+        if (m_syncing) return;
+        int red = 0, green = 0, blue = 0, alpha = 255;
+        if (!channelValues(red, green, blue, alpha)) return;
+        ApplyColor(QColor(red, green, blue, alpha), false);
+    };
+    const auto commitChannel = [this, applyChannels] {
+        if (m_syncing) return;
+        applyChannels();
+        SyncControls();
+    };
+    for (auto* edit : {m_red, m_green, m_blue}) {
+        connect(edit, &QLineEdit::textEdited, this,
+            [applyChannels](const QString&) { applyChannels(); });
+        connect(edit, &QLineEdit::editingFinished, this, commitChannel);
+    }
     if (m_alpha) {
-        connect(m_alpha, QOverload<int>::of(&QSpinBox::valueChanged), this, rgbChanged);
-        connect(m_alphaSlider, &QSlider::valueChanged, this, [this](int value) {
-            if (m_syncing) return;
-            m_alpha->setValue(value);
-        });
+        connect(m_alpha, &QLineEdit::textEdited, this,
+            [applyChannels](const QString&) { applyChannels(); });
+        connect(m_alpha, &QLineEdit::editingFinished, this, commitChannel);
+        connect(m_alphaSlider, &QSlider::valueChanged, this,
+            [this, applyChannels](int value) {
+                if (m_syncing) return;
+                m_alpha->setText(QString::number(value));
+                applyChannels();
+            });
     }
     SyncControls();
 }
@@ -317,10 +347,10 @@ void VgmaxColorPicker::SyncControls()
 {
     m_syncing = true;
     UpdateHex();
-    if (m_red) m_red->setValue(m_color.red());
-    if (m_green) m_green->setValue(m_color.green());
-    if (m_blue) m_blue->setValue(m_color.blue());
-    if (m_alpha) m_alpha->setValue(m_color.alpha());
+    if (m_red) m_red->setText(QString::number(m_color.red()));
+    if (m_green) m_green->setText(QString::number(m_color.green()));
+    if (m_blue) m_blue->setText(QString::number(m_color.blue()));
+    if (m_alpha) m_alpha->setText(QString::number(m_color.alpha()));
     if (m_alphaSlider) m_alphaSlider->setValue(m_color.alpha());
     if (m_swatch) {
         const auto audit = AuditColor(m_color);

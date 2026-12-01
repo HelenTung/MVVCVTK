@@ -5,6 +5,7 @@
 #include "Support/JsonInput.h"
 #include "Support/PrototypePage.h"
 #include "Support/ThemeTokens.h"
+#include "Support/WorkbenchStyle.h"
 #include <QAbstractButton>
 #include <QApplication>
 #include <QButtonGroup>
@@ -21,6 +22,7 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QShowEvent>
+#include <QTimer>
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -308,6 +310,9 @@ void ImportDialog::BuildUi()
             dialog.setNameFilter(QStringLiteral("原始数据 (*.raw *.bin);;所有文件 (*)"));
             dialog.setWindowTitle(QStringLiteral("选择 RAW 数据文件"));
         }
+        // 非原生文件对话框保持 VGMAX 暗色视觉与深色原生标题栏（阻塞 exec 语义不变）。
+        dialog.setStyleSheet(VgmaxDialog::DialogStyleSheet());
+        QTimer::singleShot(0, &dialog, [&dialog] { ApplyDarkTitleBar(&dialog); });
         if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return;
         SetPathForTest(dialog.selectedFiles().first());
     });

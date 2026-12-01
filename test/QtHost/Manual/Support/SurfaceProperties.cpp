@@ -65,7 +65,7 @@ QTreeWidget#surfacePropertySummary::item:selected, QTreeWidget#surfacePropertyOb
 }
 QHeaderView::section {
     background: @surface; color: @muted; border: none;
-    border-bottom: 1px solid @divider; padding: 4px 6px; font-weight: 600;
+    border-bottom: 1px solid @divider; padding: 4px 5px; font-weight: 600;
 }
 QPushButton#surfacePropertiesClose {
     background: @primary; color: #ffffff; border: 1px solid @primary;
@@ -139,7 +139,8 @@ SurfacePropertiesDialog::SurfacePropertiesDialog(QWidget* parent)
     setAttribute(Qt::WA_StyledBackground, true);
     // Stage-15.3：VGMAX 暗黑卡片；objectName 与全部公共方法保持不变。
     setStyleSheet(SurfacePropertiesStyle());
-    resize(820, 640);
+    // Wave 3：加宽窗口，确保 9 列对象表完整可见且摘要多行更从容。
+    resize(920, 680);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(16, 14, 16, 14);
     layout->setSpacing(10);
@@ -184,6 +185,9 @@ SurfacePropertiesDialog::SurfacePropertiesDialog(QWidget* parent)
     m_summary->setRootIsDecorated(false);
     m_summary->setAlternatingRowColors(true);
     m_summary->setUniformRowHeights(true);
+    // Wave 3：清零树缩进消除左侧空带；摘要至少保留 7 行高度，第 3 行不再被裁半。
+    m_summary->setIndentation(0);
+    m_summary->setMinimumHeight(136);
     m_summary->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     m_summary->header()->setSectionResizeMode(1, QHeaderView::Stretch);
     summaryLayout->addWidget(m_summary, 1);
@@ -206,6 +210,7 @@ SurfacePropertiesDialog::SurfacePropertiesDialog(QWidget* parent)
     m_objects->setRootIsDecorated(false);
     m_objects->setAlternatingRowColors(true);
     m_objects->setUniformRowHeights(true);
+    m_objects->setIndentation(0);
     m_objects->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
     m_objects->header()->setStretchLastSection(true);
     objectsLayout->addWidget(m_objects, 1);

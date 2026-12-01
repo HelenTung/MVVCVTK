@@ -61,7 +61,8 @@ VgmaxDialog::VgmaxDialog(const QString& title, QWidget* parent, Options options)
         setWindowFlags(Qt::Tool | Qt::FramelessWindowHint);
         setAttribute(Qt::WA_TranslucentBackground, false);
     } else {
-        setWindowFlags(Qt::Dialog);
+        // 去除 Qt 默认旧式“?”上下文帮助按钮；保留原生对话框边框/深色标题栏。
+        setWindowFlags((windowFlags() | Qt::Dialog) & ~Qt::WindowContextHelpButtonHint);
     }
     if (!m_options.resizable) {
         setSizeGripEnabled(false);
@@ -202,19 +203,35 @@ QLabel[uiError="true"] { color: @error; }
 QWidget[vgmaxCard="true"] {
     background: @canvas; border: 1px solid @divider; border-radius: 2px;
 }
-QLineEdit, QPlainTextEdit, QComboBox {
+QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     background: @inputSurface; color: @text; border: 1px solid @divider;
     border-radius: 2px; min-height: 22px; padding: 1px 6px;
     selection-background-color: @primary; selection-color: #ffffff;
 }
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {
+/* QSpinBox/QDoubleSpinBox 的内嵌编辑框也是 QLineEdit；不得叠加外层边框/内边距。 */
+QSpinBox > QLineEdit, QDoubleSpinBox > QLineEdit {
+    background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px;
+}
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
     border: 2px solid @focus; padding: 0px 5px;
 }
-QLineEdit[uiInvalid="true"], QPlainTextEdit[uiInvalid="true"], QComboBox[uiInvalid="true"] {
+QLineEdit[uiInvalid="true"], QPlainTextEdit[uiInvalid="true"], QComboBox[uiInvalid="true"],
+QSpinBox[uiInvalid="true"], QDoubleSpinBox[uiInvalid="true"] {
     border: 2px solid @error; padding: 0px 5px;
 }
-QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled {
+QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled,
+QSpinBox:disabled, QDoubleSpinBox:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
+}
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+    background: @inputSurface; border-left: 1px solid @divider;
+}
+/* NoButtons 模式必须彻底移除箭头区：属性选择器优先级高于上面的通用按钮规则。 */
+QSpinBox[uiNoButtons="true"], QDoubleSpinBox[uiNoButtons="true"] { padding: 1px 4px; }
+QSpinBox[uiNoButtons="true"]::up-button, QSpinBox[uiNoButtons="true"]::down-button,
+QDoubleSpinBox[uiNoButtons="true"]::up-button, QDoubleSpinBox[uiNoButtons="true"]::down-button {
+    width: 0px; height: 0px; border: none; padding: 0px; margin: 0px;
 }
 QComboBox QAbstractItemView {
     background: @inputSurface; color: @text; border: 1px solid @divider;
@@ -253,6 +270,18 @@ QSlider::handle:horizontal {
 }
 QScrollArea { border: none; background: transparent; }
 QScrollArea > QWidget > QWidget { background: transparent; }
+QTreeView, QListView, QTreeWidget, QListWidget {
+    background: @canvas; alternate-background-color: @inputSurface;
+    color: @text; border: 1px solid @divider;
+    selection-background-color: @selected; selection-color: @text;
+}
+QTreeView::item, QListView::item { padding: 2px 4px; }
+QTreeView::item:selected, QListView::item:selected { background: @selected; color: @text; }
+QHeaderView { background: @surface; }
+QHeaderView::section {
+    background: @surface; color: @text; border: 0; border-bottom: 1px solid @divider;
+    padding: 4px 6px;
+}
 QScrollBar:vertical { background: @surface; width: 10px; margin: 0; }
 QScrollBar::handle:vertical {
     background: @controlLine; min-height: 28px; border-radius: 2px; margin: 1px;
@@ -264,6 +293,17 @@ QToolButton {
     border-radius: 2px; padding: 2px 6px;
 }
 QToolButton:hover { background: @hoverSurface; border-color: @divider; }
+QToolButton[uiMode="true"] {
+    background: @inputSurface; color: @text; border: 1px solid @controlLine;
+    border-radius: 2px; min-height: 24px; padding: 3px 8px;
+}
+QToolButton[uiMode="true"]:hover { background: @hoverSurface; }
+QToolButton[uiMode="true"]:checked {
+    background: @primary; color: #ffffff; border: 1px solid @primary; font-weight: 600;
+}
+QToolButton[uiMode="true"]:disabled {
+    background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
+}
 QFrame[frameShape="4"], QFrame[frameShape="5"] { color: @divider; }
 )");
     const std::pair<const char*, QString> values[]{

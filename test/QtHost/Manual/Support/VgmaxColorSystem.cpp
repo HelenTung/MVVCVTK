@@ -1,5 +1,6 @@
 // 测试用途：Stage-15.3 Lane C 颜色体系实现；预设/停点模型与扩展状态、对象树右键接线。
 #include "VgmaxColorSystem.h"
+#include "ColorLegendEditor.h"
 #include "VgmaxAppearanceDialog.h"
 #include "VgmaxBandPreview.h"
 #include "VgmaxColorScaleDialog.h"
@@ -7,10 +8,15 @@
 #include "App/TestWindow.h"
 #include "App/VgmaxWorkbenchExtensions.h"
 #include "Support/ObjectBrowser.h"
+#include <QAbstractButton>
 #include <QAction>
+#include <QCheckBox>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLineEdit>
 #include <QMenu>
+#include <QMetaObject>
+#include <QPointer>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
@@ -73,6 +79,38 @@ bool HandleColorExtensionState(TestWindow& window, const QString& state)
             QStringLiteral("diverging"));
         return true;
     }
+    if (state == QLatin1String("vgmax-color-scale-tolerance")) {
+        if (auto* dialog = VgmaxColorScaleDialog::ShowFor(&window))
+            dialog->ApplyPreset(QStringLiteral("coolwarm"));
+        return true;
+    }
+    if (state == QLatin1String("vgmax-color-scale-segments")) {
+        if (auto* dialog = VgmaxColorScaleDialog::ShowFor(&window)) {
+            dialog->ApplyPreset(QStringLiteral("rainbow"));
+            // 勾选离散开关即走既有 toggled → RefreshPreview 链路切换为分段预览。
+            if (auto* discrete = dialog->findChild<QCheckBox*>(
+                    QStringLiteral("vgmax-color-scale-discrete")))
+                discrete->setChecked(true);
+        }
+        return true;
+    }
+    if (state == QLatin1String("vgmax-color-scale-alignment")) {
+        if (auto* dialog = VgmaxColorScaleDialog::ShowFor(&window)) {
+            // 偏差色带以 0 为中心：先写入范围并模拟失焦提交，再选蓝白红预设。
+            if (auto* minimum = dialog->findChild<QLineEdit*>(
+                    QStringLiteral("vgmax-color-scale-min"))) {
+                minimum->setText(QStringLiteral("-0.5"));
+                QMetaObject::invokeMethod(minimum, "editingFinished");
+            }
+            if (auto* maximum = dialog->findChild<QLineEdit*>(
+                    QStringLiteral("vgmax-color-scale-max"))) {
+                maximum->setText(QStringLiteral("0.5"));
+                QMetaObject::invokeMethod(maximum, "editingFinished");
+            }
+            dialog->ApplyPreset(QStringLiteral("diverging"));
+        }
+        return true;
+    }
     if (state == QLatin1String("vgmax-transfer")) {
         // 传输函数窗口入口是顶栏动作；触发既有动作，不复制 TestWindow 私有逻辑。
         if (auto* action = window.findChild<QAction*>(QStringLiteral("openTransferEditor")))
@@ -80,12 +118,37 @@ bool HandleColorExtensionState(TestWindow& window, const QString& state)
         return true;
     }
     if (state == QLatin1String("vgmax-appearance-part")
-        || state == QLatin1String("vgmax-appearance-surface")) {
-        const auto kind = state.endsWith(QStringLiteral("part")) ? QStringLiteral("part")
-            : QStringLiteral("surface");
+        || state == QLatin1String("vgmax-appearance-surface")
+        || state == QLatin1String("vgmax-appearance-roi")) {
+        const auto kind = state.endsWith(QLatin1String("surface")) ? QStringLiteral("surface")
+            : state.endsWith(QLatin1String("roi")) ? QStringLiteral("roi") : QStringLiteral("part");
         auto node = FindNodeByKind(window.GetObjects(), kind);
         if (node.isEmpty()) node = PreviewNode(kind);
         VgmaxAppearanceDialog::ShowForNode(window, node, node["sourceDatasetId"].toString());
+        return true;
+    }
+    if (state == QLatin1String("vgmax-color-legend-wall")) {
+        // 复用与非模态契约相同的构造方式，供深色标题栏拼图验收；静态指针避免重复创建。
+        static QPointer<ColorLegendEditor> legend;
+        if (!legend) {
+            legend = new ColorLegendEditor(QStringLiteral("Wall"), QStringLiteral("SetDisplay"),
+                QJsonObject{{QStringLiteral("palette"), QStringLiteral("Rainbow")},
+                    {QStringLiteral("range"), QJsonArray{0.0, 2.0}},
+                    {QStringLiteral("segments"), QJsonArray{}},
+                    {QStringLiteral("isReversed"), false}},
+                [](QJsonObject) {}, &window);
+        }
+        legend->show();
+        legend->raise();
+        return true;
+    }
+    if (state == QLatin1String("vgmax-wall-evaluate")) {
+        window.ShowPage(QStringLiteral("wall"));
+        if (auto* wallPage = window.GetPageWidget(QStringLiteral("wall"))) {
+            if (auto* button = wallPage->findChild<QAbstractButton*>(
+                    QStringLiteral("wall-tabs-evaluate")))
+                button->click();
+        }
         return true;
     }
     for (const auto& page : {QStringLiteral("surface"), QStringLiteral("part"),
