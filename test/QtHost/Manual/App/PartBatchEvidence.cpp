@@ -290,7 +290,7 @@ void TestWindow::RunPartBatches(const QString& outputDir)
         }
         WaitFor([&] { return !part->GetHasPending(); }, 10000);
         PumpFor(300);
-        const auto renamed = QString("零件拆分批次（改名）");
+        const auto renamed = QString("零件拆分结果（改名）");
         if (auto* renameTarget = findLastBatch()) renameTarget->setText(0, renamed);
         WaitFor([&] { return !part->GetHasPending(); }, 10000);
         PumpFor(300);

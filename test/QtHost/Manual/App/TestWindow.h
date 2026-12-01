@@ -283,6 +283,8 @@ private:
     bool StopSessionPhased();
     std::vector<SessionRuntime*> GetOwnedRuntimes() const;
     void ResetPhasedStop();
+    // 关闭或切换 runtime 时作废已排队的 deferred 内容显隐回调并清零计数。
+    void ResetDeferredContentViewSync();
     void AppendLog(const QString& message, const QString& module = "工作台");
     void WriteLogBatch(std::vector<QByteArray> batch);
     void WriteLayoutNow(const QString& path,const QByteArray& state,const QByteArray& geometry,const QString& module,int locked,bool first,const QByteArray& centralLayout);
@@ -658,7 +660,10 @@ private:
     // 切离“表面默认隐藏体内容”的源后，内容显隐恢复走 deferred singleShot 下发
     // View.SetContentVisible；受脚本驱动的显示命令必须等它落地，否则会与随后的
     // View.Set 撞同一 App 视图事务修订，被 Host 完成门禁误判为失败。
-    bool m_deferredContentViewSyncPending = false;
+    // 计数覆盖每个已排队的 deferred 回调，代次在关闭/切 runtime 时作废旧回调；
+    // 等待方只看计数，回调仅在代次一致时递减，杜绝下溢和旧回调误清新计数。
+    int m_deferredContentViewSyncPending = 0;
+    quint64 m_deferredContentViewSyncGeneration = 0;
     QString m_failure;
     int m_automationExitCode=0;
     // OpenRaw 在窗口未就绪/Data 模块未建时等待重试；避免静默 return 导致启动加载丢失。

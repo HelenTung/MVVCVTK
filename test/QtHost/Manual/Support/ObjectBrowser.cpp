@@ -184,9 +184,8 @@ int CountGroupLeaves(const QJsonArray& children)
         // 批次仍以批次为计数单位；裁切父结果和各子结果都属于正式产出。
         // 「显示更多」是分页动作行，不是业务叶子，不能计入零件/分组总数。
         if (node["id"].toString() == "parts-show-more") continue;
-        if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft"
-            && kind != "part-directory") ++count;
-        if (kind == "group" || kind == "crop-result" || kind == "part-directory") count += CountGroupLeaves(node["children"].toArray());
+        if (kind != "group" && kind != "category" && kind != "root" && kind != "roi-draft") ++count;
+        if (kind == "group" || kind == "crop-result") count += CountGroupLeaves(node["children"].toArray());
     }
     return count;
 }
@@ -1017,11 +1016,8 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool result=id.startsWith("wall-result:") || id.startsWith("gap-result:") || id.startsWith("alignment-result:");
             const bool part=id.startsWith("part:");
             const bool partGroup=id.startsWith("part-batch:") || id=="parts-unbatched";
-            const bool partDirectory = id == "parts-all" && module == "Part";
-            if (partDirectory) {
-                node["kind"] = "part-directory";
-                node["actions"] = QJsonArray{};
-                node["selectable"] = false;
+            if (id == "parts-show-more" && module == "Part") {
+                // 分页动作行直接挂在零件目录下，不再随“全部零件”中间层投影。
                 categoryChildren["零件目录"].append(node);
                 continue;
             }
@@ -1138,7 +1134,7 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool partResult=type==QStringLiteral("org.mvvcvtk.part-segmentation.result-set");
             // 用户裁决（2026-11-29）：对象树只保留当前零件目录，历史零件分割结果集
             // （含显隐/选择等目录修订快照）一律不投影；当前结果由
-            // “零件分割 → 全部零件 → 批次”承载，避免出现“历史分割结果”。
+            // “零件分割 → 零件分割结果N → 零件”承载，避免出现“历史分割结果”。
             if (partResult) continue;
             if (data["isSurfaceSelectionMesh"].toBool()
                 || data["isInternalAuxiliary"].toBool()) continue;
@@ -1602,7 +1598,7 @@ QJsonArray ObjectBrowser::BuildSourceRoots(const QJsonObject& legacyRoot, const 
             child["sourceDatasetId"] = sourceId;
             child["parentKey"] = key;
             const bool cropResult = child["kind"].toString() == "crop-result";
-            if (cropResult || child["kind"] == "part-batch" || child["kind"] == "part-directory") {
+            if (cropResult || child["kind"] == "part-batch") {
                 // 子结果沿所属源/分类路由，同一修订文本可在多个运行时出现。
                 const std::function<void(QJsonObject&)> inheritSource = [&](QJsonObject& node) {
                     QJsonArray children;

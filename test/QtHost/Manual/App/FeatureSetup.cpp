@@ -17,6 +17,8 @@
 #include <optional>
 #if defined(MANUAL_CROP)
 #include "Host/CropHostFeature.h"
+#include "Routing/CropRouter.h"
+#include "Data/DataPayloads.h"
 #endif
 #if defined(MANUAL_GAP)
 #include "Host/GapHostFeature.h"
@@ -178,11 +180,50 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
         const std::weak_ptr<VtkAppHostSession> weakSession = session;
         struct CropRoiCache final { std::map<QString, DataRevisionRef> saved; };
         const auto cache = std::make_shared<CropRoiCache>();
+        // 当前生效裁切链（root→appliedHead）的操作，用于匹配同一定义的正式 ROI。
+        const auto getAppliedOperations = [](const CropHistorySnapshot& history) {
+            std::map<CropNodeId, const CropNodeSnapshot*> nodes;
+            for (const auto& node : history.nodes) nodes.emplace(node.nodeId, &node);
+            std::vector<CropOpItem> operations;
+            auto node = nodes.find(history.appliedHead);
+            while (node != nodes.end() && node->second && node->second->operation) {
+                operations.push_back(*node->second->operation);
+                if (node->second->parentNodeId == node->second->nodeId) break;
+                node = nodes.find(node->second->parentNodeId);
+            }
+            std::reverse(operations.begin(), operations.end());
+            return operations;
+        };
+        const auto getModeText = [](const std::vector<CropOpItem>& operations) {
+            if (operations.empty()) return QStringLiteral("当前裁切");
+            switch (operations.back().geometryType) {
+            case CropShape::Box: return QStringLiteral("盒形模式");
+            case CropShape::Plane: return QStringLiteral("平面模式");
+            case CropShape::Sphere: return QStringLiteral("球形模式");
+            case CropShape::Cylinder: return QStringLiteral("圆柱模式");
+            }
+            return QStringLiteral("当前裁切");
+        };
+        // 该裁切定义是否已有同源、同几何的正式 ROI（直通物化或手工保存）。
+        const auto getSavedRoi = [weakSession](const DataRevisionRef& source,
+            const std::vector<CropOpItem>& operations) -> std::optional<DataRevisionRef> {
+            const auto owner = weakSession.lock();
+            if (!owner || operations.empty()) return std::nullopt;
+            for (const auto& roi : owner->GetRoiDescriptors(false)) {
+                if (roi.metadata.isArchived || roi.definition.source != source) continue;
+                if (CropRouter::GetRecipeSame(RoiGeometryPayload(roi.definition), operations))
+                    return roi.revision;
+            }
+            return std::nullopt;
+        };
         CropRoiBridge::Install(*host,
-            [weakCrop](const DataRevisionRef& source) {
+            [weakCrop, getAppliedOperations, getModeText, getSavedRoi](const DataRevisionRef& source) {
                 std::vector<CropRoiChoice> choices;
                 const auto feature = weakCrop.lock();
                 if (!feature || !GetDataRevisionRefValid(source)) return choices;
+                // 同模式在多文档下按出现顺序编号；编号只用于友好区分，不暴露
+                // 文档 id 与历史步数等内部信息。
+                std::map<QString, int> modeCounts;
                 for (const auto documentId : feature->GetDocuments()) {
                     const auto state = feature->GetState(documentId);
                     // 源修订与节点数只存在于裁切历史快照；状态里的 sourceRevision
@@ -192,14 +233,19 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
                     if (state.documentStatus != CropDocumentStatus::Ready
                         || !history.rootNodeId || history.appliedHead == history.rootNodeId
                         || history.sourceRevision != source) continue;
+                    const auto operations = getAppliedOperations(history);
+                    const auto mode = getModeText(operations);
+                    const auto ordinal = ++modeCounts[mode];
+                    // 当前生效裁切已保存为同源同几何的正式 ROI 时不再重复列出
+                    // 直通项；裁切继续推进/撤回后定义变化且未重新保存时重新出现。
+                    if (getSavedRoi(source, operations)) continue;
                     choices.push_back({QStringLiteral("crop:%1:%2")
                         .arg(QString::number(documentId), QString::number(history.stateRevision)),
-                        QStringLiteral("裁切区域 %1（%2 步）")
-                            .arg(QString::number(documentId), QString::number(history.totalNodeCount > 0 ? history.totalNodeCount - 1 : 0))});
+                        QStringLiteral("当前裁切（%1 %2）").arg(mode).arg(ordinal)});
                 }
                 return choices;
             },
-            [weakCrop, weakSession, cache](const QString& id, const DataRevisionRef& source)
+            [weakCrop, weakSession, cache, getAppliedOperations, getModeText](const QString& id, const DataRevisionRef& source)
                 -> std::optional<DataRevisionRef> {
                 const auto feature = weakCrop.lock();
                 const auto host = weakSession.lock();
@@ -220,12 +266,14 @@ std::vector<ModulePanel*> BuildModules(TestContext context, QWidget* parent)
                     return {};
                 const auto found = cache->saved.find(id);
                 if (found != cache->saved.end() && host->GetRoiDescriptor(found->second)) return found->second;
+                // 名称与选择器一致，只保留模式级可读描述，不含文档 id / 步数。
+                const auto mode = getModeText(getAppliedOperations(history));
                 CropDocumentRequest request;
                 request.action = CropDocumentAction::SaveRoi;
                 request.documentId = documentId;
                 request.requestId = CropHostFeature::CreateRequestId();
                 request.target = CropHostTarget{std::string(primaryVolumeBinding), {"primary-3d"}, GetAllViews()};
-                request.roiMetadata = RoiMetadata{QStringLiteral("裁切区域 %1").arg(QString::number(documentId)).toStdString()};
+                request.roiMetadata = RoiMetadata{QStringLiteral("当前裁切（%1）").arg(mode).toStdString()};
                 const auto catalog = host->GetRoiDescriptors(true);
                 request.expectedCatalogRevision = catalog.empty() ? 0 : catalog.front().catalogRevision;
                 std::optional<DataRevisionRef> saved;

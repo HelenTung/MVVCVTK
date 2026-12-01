@@ -160,6 +160,7 @@
 #include <vtkMath.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkActor2DCollection.h>
+#include <vtkScalarBarActor.h>
 #include <vtkWeakPointer.h>
 #include <vtkPolyDataMapper2D.h>
 #include <vtkActor2D.h>
@@ -3446,40 +3447,6 @@ void TestWindow::SyncNavigation()
             LeaveModeSession(previousPageId, true);
         if (isSurface && !wasSurface) EnterSurfaceMode();
         else if (wasSurface && !isSurface) LeaveSurfaceMode();
-        // 离开壁厚/孔隙页会收起该页色标；回到该页且页内“显示图例”仍勾选时补发一次，
-        // 只恢复 hasLegend，不覆盖页内其它显示参数。基于页切换判定，每回页只发一次。
-        if (prototype && (currentPageId == QStringLiteral("wall") || currentPageId == QStringLiteral("gap"))) {
-            const bool wall = currentPageId == QStringLiteral("wall");
-            auto* module = GetModule(wall ? QStringLiteral("Wall") : QStringLiteral("Gap"));
-            auto* check = prototype->findChild<QCheckBox*>(wall ? QStringLiteral("wall-has-legend")
-                                                                 : QStringLiteral("gap-has-legend"));
-            if (module && check && check->isChecked()
-                && module->GetActions().contains(QStringLiteral("SetDisplay"))) {
-                module->Observe();
-                const auto state = module->GetObservedState();
-                const bool hasResult = wall ? state.value(QStringLiteral("hasResult")).toBool()
-                    : !state.value(QStringLiteral("resultSet")).toString().isEmpty();
-                if (hasResult) {
-                    // 回页恢复图例只改 hasLegend：优先实时色带参数，表单默认值不能覆盖已生效显示。
-                    QJsonObject params;
-                    try { params = module->getColorParameters ? module->getColorParameters() : QJsonObject{}; }
-                    catch (const std::exception&) { params = QJsonObject{}; }
-                    if (params.isEmpty()) {
-                        try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
-                        catch (const std::exception&) { params = QJsonObject{}; }
-                    }
-                    if (!params.isEmpty()) {
-                        params[QStringLiteral("hasLegend")] = true;
-                        module->SendAction(QStringLiteral("SetDisplay"), params,
-                            [pageId = currentPageId](const QString& status, const QJsonObject& result) {
-                                std::cout << "PAGEENTER " << pageId.toStdString() << " SetDisplay status="
-                                          << status.toStdString() << " message="
-                                          << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
-                            });
-                    }
-                }
-            }
-        }
     }
 }
 void TestWindow::MaybeRequestContourForSliceChange()
@@ -3563,36 +3530,8 @@ void TestWindow::LeaveModeSession(const QString& pageId, bool changingPage)
             });
         return;
     }
-    if (pageId == QStringLiteral("wall") || pageId == QStringLiteral("gap")) {
-        // 离开壁厚/孔隙页时收起该页的色标，避免其它页面的结果被残留色标遮挡。
-        auto* module = GetModule(pageId == QStringLiteral("wall") ? QStringLiteral("Wall") : QStringLiteral("Gap"));
-        if (!module || !module->GetActions().contains(QStringLiteral("SetDisplay"))) return;
-        // 先用实时观察刷新快照：沉默/过期状态会把“有结果”误判成无结果，色标留在页面上。
-        module->Observe();
-        const auto state = module->GetObservedState();
-        const bool hasResult = pageId == QStringLiteral("wall")
-            ? state.value(QStringLiteral("hasResult")).toBool()
-            : !state.value(QStringLiteral("resultSet")).toString().isEmpty();
-        if (!hasResult) return;
-        // 实时色带参数优先：表单默认值可能落后于当前显示（范围/调色板/停靠位置），
-        // 直接回填只改 hasLegend，避免用旧参数覆盖生效中的色带。
-        QJsonObject params;
-        try { params = module->getColorParameters ? module->getColorParameters() : QJsonObject{}; }
-        catch (const std::exception&) { params = QJsonObject{}; }
-        if (params.isEmpty()) {
-            try { params = module->GetActionParameters(QStringLiteral("SetDisplay")); }
-            catch (const std::exception&) { return; }
-        }
-        if (params.isEmpty()) return;
-        params[QStringLiteral("hasLegend")] = false;
-        module->SendAction(QStringLiteral("SetDisplay"), params,
-            [pageId](const QString& status, const QJsonObject& result) {
-                std::cout << "PAGELEAVE " << pageId.toStdString() << " SetDisplay status="
-                          << status.toStdString() << " message="
-                          << result.value(QStringLiteral("message")).toString().toStdString() << '\n';
-            });
-        return;
-    }
+    // 壁厚/孔隙色标不随页面离开而隐藏：它跟随结果可见状态、清除和图例开关；
+    // 两个模块使用独立停靠槽位，跨页同时存在也不会重叠。
     if (pageId == QStringLiteral("part")) {
         auto* part = GetModule(QStringLiteral("Part"));
         if (!part) return;
@@ -5056,8 +4995,11 @@ void TestWindow::RefreshObjects()
     const std::function<void(const QJsonArray&)> append = [&](const QJsonArray& values) {
         for (const auto value : values) {
             auto node = value.toObject();
-            // 对象树直接消费目录；批次和成员只在这棵子树中出现。
-            if (node["id"] == "parts-all" && node["module"] == "Part") {
+            // 对象树直接消费目录；批次连同成员保持同一子树，其余节点摊平后
+            // 由 ObjectBrowser 按来源/分类重新归组。
+            const auto id = node["id"].toString();
+            if (node["module"] == "Part"
+                && (id.startsWith(QStringLiteral("part-batch:")) || id == QStringLiteral("parts-unbatched"))) {
                 nodes.append(node);
                 continue;
             }
@@ -9278,6 +9220,7 @@ TestWindow::~TestWindow()
     StopLogWriter(true);
     SaveLayout();
     m_isClosing = true;
+    ResetDeferredContentViewSync();
     m_closingAdoptedDatasetKey.clear();
     HideAlgorithmBusyDialog();
     // 页面即将销毁：先清空测试窗口持有的页面出口，晚到的终态回调不得再触达已删除页面。
@@ -9469,6 +9412,7 @@ bool TestWindow::StopSession()
     }
     m_layoutTimer.stop();
     m_isClosing = true;
+    ResetDeferredContentViewSync();
     m_closingAdoptedDatasetKey.clear();
     m_openVolume->setEnabled(false); m_stop->setEnabled(false);
     HideAlgorithmBusyDialog();
@@ -9507,6 +9451,12 @@ bool TestWindow::StopSession()
     hide();
     return true;
 }
+void TestWindow::ResetDeferredContentViewSync()
+{
+    // 代次递增使已排队的旧回调全部失效；计数归零让等待方立即解除阻塞。
+    ++m_deferredContentViewSyncGeneration;
+    m_deferredContentViewSyncPending = 0;
+}
 void TestWindow::ResetPhasedStop()
 {
     m_stopPhase = 0;
@@ -9543,6 +9493,7 @@ bool TestWindow::StopSessionPhased()
         }
         m_layoutTimer.stop();
         m_isClosing = true;
+        ResetDeferredContentViewSync();
         m_closingAdoptedDatasetKey.clear();
         HideAlgorithmBusyDialog();
         m_openVolume->setEnabled(false);
@@ -15056,6 +15007,50 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
     }
     shot(useRoi ? "03-result-roi" : "03-result-full");
 
+    // 色带跨页保持与显隐联动：结果可见且“显示图例”勾选时，切到其它页面
+    // 色带仍在；对象树取消勾选隐藏结果、关闭图例、清除结果时同步收起。
+    const auto countVisibleLegends = [&] {
+        int count = 0;
+        const auto session = GetSession();
+        if (!session) return count;
+        for (const auto& endpoint : session->GetRenderViewEndpoints()) {
+            if (!endpoint.renderer) continue;
+            auto* props = endpoint.renderer->GetViewProps(); props->InitTraversal();
+            while (auto* prop = props->GetNextProp())
+                if (auto* bar = vtkScalarBarActor::SafeDownCast(prop); bar && bar->GetVisibility()) ++count;
+        }
+        return count;
+    };
+    check(waitFor([&] { return countVisibleLegends() > 0; }, 10000), "legend-visible-with-result");
+    ShowPage("display"); pump(800);
+    check(countVisibleLegends() > 0, "legend-persists-on-display-page");
+    ShowPage("gap"); pump(800);
+    auto* objects = findChild<QTreeWidget*>(QStringLiteral("workbenchObjects"));
+    // 全局对象树把结果节点投影为 published:<修订>；勾选状态来自 Gap 叠加层可见性。
+    const auto gapRowId = QStringLiteral("published:") + observed.value("resultSet").toString();
+    const auto findGapRow = [&]() -> QTreeWidgetItem* {
+        RefreshObjects();
+        if (!objects) return nullptr;
+        for (QTreeWidgetItemIterator it(objects); *it; ++it)
+            if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString() == gapRowId) return *it;
+        return nullptr;
+    };
+    auto* gapRow = findGapRow();
+    check(gapRow != nullptr, "gap-result-in-object-tree");
+    if (gapRow) {
+        gapRow->setCheckState(0, Qt::Unchecked);
+        check(waitFor([&] { gap->Observe(); return !gap->GetObservedState().value("isOverlayVisible").toBool(); }, 15000),
+            "object-tree-uncheck-hides-result");
+        check(countVisibleLegends() == 0, "object-tree-uncheck-hides-legend");
+        gapRow = findGapRow();
+        if (gapRow) gapRow->setCheckState(0, Qt::Checked);
+        check(gapRow != nullptr
+            && waitFor([&] { gap->Observe(); return gap->GetObservedState().value("isOverlayVisible").toBool(); }, 15000),
+            "object-tree-recheck-restores-result");
+        check(waitFor([&] { return countVisibleLegends() > 0; }, 10000),
+            "object-tree-recheck-restores-legend");
+    }
+
     // 显隐：勾选框隐藏 → 跨页保持隐藏 → 重新显示。
     auto* visible = page->findChild<QCheckBox*>("gap-result-visible");
     check(visible != nullptr, "visibility-control");
@@ -15083,6 +15078,15 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
                 "visibility-reshown");
             shot(useRoi ? "06-reshown-roi" : "06-reshown-full");
         }
+        // “显示图例”开关必须同步收放色带，且不改变结果可见性。
+        if (auto* legendToggle = page->findChild<QCheckBox*>("gap-has-legend")) {
+            check(legendToggle->isChecked(), "legend-toggle-initially-checked");
+            legendToggle->click();
+            check(waitFor([&] { return countVisibleLegends() == 0; }, 15000), "legend-toggle-off-band-hidden");
+            legendToggle->click();
+            check(waitFor([&] { return countVisibleLegends() > 0; }, 15000), "legend-toggle-on-band-restored");
+            check(gap->GetObservedState().value("isOverlayVisible").toBool(), "legend-toggle-keeps-result-visible");
+        }
     }
 
     // 清除：确认弹窗由树/页面入口负责；自动化以 confirm=false 走同一 Clear 动作。
@@ -15095,6 +15099,7 @@ bool TestWindow::RunGapBottleProbe(const QString& outputDir, const bool useRoi)
         "clear-succeeded", clearRecord.value("result").toObject().value("message").toString());
     check(waitFor([&] { gap->Observe(); return !gap->GetObservedState().value("hasResult").toBool(); }, 30000),
         "cleared-state");
+    check(countVisibleLegends() == 0, "legend-hidden-after-clear");
     bool nodeLeft = false;
     for (const auto& value : gap->GetObjectNodes())
         if (value.toObject().value("id").toString().startsWith(QStringLiteral("gap-result:"))) nodeLeft = true;
@@ -20317,9 +20322,13 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
     const auto catalogBefore = session->GetRoiDescriptors(true).size();
     const auto choices = GetRoiChoices(*session, source);
     QString token;
+    QString tokenLabel;
     for (const auto& choice : choices)
-        if (CropRoiBridge::GetIsCropToken(choice.first)) token = choice.first;
+        if (CropRoiBridge::GetIsCropToken(choice.first)) { token = choice.first; tokenLabel = choice.second; }
     check(!token.isEmpty(), "crop-choice-present");
+    check(tokenLabel.startsWith(QStringLiteral("当前裁切（"))
+        && !tokenLabel.contains(QStringLiteral("裁切区域"))
+        && !tokenLabel.contains(QStringLiteral("步）")), "crop-choice-friendly-label");
     check(session->GetRoiDescriptors(true).size() == catalogBefore, "crop-choice-does-not-bake");
     // 选中即物化：同步解析定义、零体素；同一令牌再次选择复用同一修订。
     const auto selectStart = std::chrono::steady_clock::now();
@@ -20333,8 +20342,22 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
     check(session->GetRoiDescriptors(true).size() == catalogBefore + 1, "materialize-adds-one-roi");
     check(selectMs < 10.0, "materialize-under-10ms");
     note(QString("CROPROIDIRECT TIMING first_ms=%1").arg(selectMs));
+    const auto selectedRef = selected ? GetRefText(*selected) : QString();
     if (selected) {
         const auto descriptor = session->GetRoiDescriptor(*selected);
+        check(descriptor
+            && QString::fromStdString(descriptor->metadata.name).startsWith(QStringLiteral("当前裁切（"))
+            && !QString::fromStdString(descriptor->metadata.name).contains(QStringLiteral("裁切区域")),
+            "materialized-roi-friendly-name");
+        // 直通项物化后同一定义已存在正式 ROI：选择器不得再同时列出两个条目。
+        const auto afterMaterialize = GetRoiChoices(*session, source);
+        int tokenOccurrences = 0, savedOccurrences = 0;
+        for (const auto& choice : afterMaterialize) {
+            if (CropRoiBridge::GetIsCropToken(choice.first)) ++tokenOccurrences;
+            if (choice.first == selectedRef) ++savedOccurrences;
+        }
+        check(tokenOccurrences == 0, "crop-choice-hidden-after-materialize");
+        check(savedOccurrences == 1, "saved-roi-listed-once");
         const bool analytic = descriptor && descriptor->definition.nodes.size() == 3
             && descriptor->definition.nodes[0].kind == RoiNodeKind::SourceDomain
             && descriptor->definition.nodes[1].kind == RoiNodeKind::Primitive
@@ -20371,20 +20394,25 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                     auto* field = form->GetField("analysisRoi");
                     surface->RefreshWorkflow();
                     auto* combo = field ? field->findChild<QComboBox*>("value") : nullptr;
-                    int occurrences = 0, index = -1;
+                    int tokenOccurrences = 0, roiOccurrences = 0, index = -1;
                     if (combo) {
-                        for (int item = 0; item < combo->count(); ++item)
-                            if (combo->itemData(item).toString() == token) {
+                        for (int item = 0; item < combo->count(); ++item) {
+                            const auto data = combo->itemData(item).toString();
+                            if (data == token) ++tokenOccurrences;
+                            if (data == selectedRef) {
                                 if (index < 0) index = item;
-                                ++occurrences;
+                                ++roiOccurrences;
                             }
+                        }
                     }
-                    check(index >= 0 && occurrences == 1, "crop-token-in-parameter-dropdown");
+                    // 直通项已物化为正式 ROI：下拉只保留该 ROI，不再并列显示裁切令牌。
+                    check(index >= 0 && roiOccurrences == 1 && tokenOccurrences == 0,
+                        "saved-roi-in-parameter-dropdown");
                     if (index >= 0) {
                         combo->setCurrentIndex(index);
                         pump(300);
-                        check(surface->GetActionParameters("GlobalAutomatic")["analysisRoi"].toString() == token,
-                            "crop-token-dropdown-selection");
+                        check(surface->GetActionParameters("GlobalAutomatic")["analysisRoi"].toString() == selectedRef,
+                            "saved-roi-dropdown-selection");
                     }
                 } else {
                     check(false, "surface-parameter-form-present");
@@ -20403,7 +20431,7 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                     auto picked = std::make_shared<std::array<int, 3>>(std::array<int, 3>{0, 0, 0});
                     auto* poll = new QTimer(surfacePage);
                     poll->setInterval(50);
-                    QObject::connect(poll, &QTimer::timeout, surfacePage, [picked, token, poll] {
+                    QObject::connect(poll, &QTimer::timeout, surfacePage, [picked, selectedRef, poll] {
                         ++(*picked)[2];
                         auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
                         if (!menu) {
@@ -20414,7 +20442,7 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                         if (menu) {
                             (*picked)[0] = 1;
                             for (auto* action : menu->actions()) {
-                                if (action->data().toString() != token) continue;
+                                if (action->data().toString() != selectedRef) continue;
                                 ++(*picked)[1];
                                 // 模拟真实鼠标点选：只有菜单内部选中的 action 才会由
                                 // QMenu::exec 返回；QAction::trigger() 不保证该语义。
@@ -20431,7 +20459,7 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                                 poll->stop();
                                 return;
                             }
-                            // 弹层已出现但列表里没有裁切令牌：关闭并停表。
+                            // 弹层已出现但列表里没有目标 ROI：关闭并停表。
                             menu->close();
                             poll->stop();
                             return;
@@ -20445,8 +20473,8 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
                     for (auto* widget : QApplication::topLevelWidgets())
                         if (auto* menu = qobject_cast<QMenu*>(widget); menu && menu->isVisible()) menu->close();
                     delete poll;
-                    check((*picked)[0] == 1 && (*picked)[1] == 1, "crop-token-in-pick-reference-menu");
-                    check(edit->property("refId").toString() == token, "crop-token-picked-from-menu");
+                    check((*picked)[0] == 1 && (*picked)[1] == 1, "saved-roi-in-pick-reference-menu");
+                    check(edit->property("refId").toString() == selectedRef, "saved-roi-picked-from-menu");
                     note(QString("CROPROIDIRECT PICK menu_seen=%1 token_entries=%2 ticks=%3 ref=%4")
                         .arg((*picked)[0]).arg((*picked)[1]).arg((*picked)[2])
                         .arg(edit->property("refId").toString()));
@@ -20458,7 +20486,7 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
             params["method"] = "GlobalAutomatic";
             params["roiUsage"] = "LocalSurface";
             params["componentSelection"] = "All";
-            params["analysisRoi"] = token;
+            params["analysisRoi"] = selectedRef;
             params["initialIsoValue"] = QJsonValue::Null;
             params["materialRange"] = QJsonValue::Null;
             params["minimumObjectVoxels"] = "0";
@@ -20548,6 +20576,69 @@ void TestWindow::RunCropRoiDirectProbe(const QString& outputDir)
         }
     } else {
         check(false, "surface-module-present");
+    }
+    // 新裁切状态的直通项与手工保存去重：使用与已有 ROI 不同的几何，确保
+    // 未保存时直通项重新出现；点击“保存为区域”后同一定义不再重复列出。
+    {
+        // 前面的表面分析已切到 surface 页；裁切工具只在裁切页生效，先切回并等关档收尾。
+        ShowPage("crop"); pump(600);
+        waitUntil([&] {
+            crop->Observe(false);
+            return !crop->GetHasPending();
+        }, 15000);
+        // 表面分析可能把主三维体内容透明压到 0；裁切预览要求灰度内容可见，先恢复。
+        if (auto* viewModule = GetModule("View")) {
+            QJsonObject visibleReceipt;
+            const auto visibleStatus = runAction(viewModule, "SetContentVisible", {{"isVisible", true}},
+                &visibleReceipt);
+            note(QString("CROPROIDIRECT RESTORE_CONTENT status=%1 receipt=%2").arg(visibleStatus,
+                QString::fromUtf8(QJsonDocument(visibleReceipt).toJson(QJsonDocument::Compact))));
+        }
+        waitUntil([&] {
+            const auto scene = GetSession() ? GetSession()->GetRenderViewState({"primary-3d"})
+                : std::optional<HostRenderViewState>{};
+            return scene && scene->material.opacity > 0;
+        }, 15000);
+        QJsonObject startAgainReceipt;
+        const auto startAgain = runAction(crop, "Start", {{"shape", "Box"}, {"removalMode", "KeepInside"}},
+            &startAgainReceipt);
+        note(QString("CROPROIDIRECT SECOND_START status=%1 receipt=%2").arg(startAgain,
+            QString::fromUtf8(QJsonDocument(startAgainReceipt).toJson(QJsonDocument::Compact))));
+        check(startAgain == "Succeeded" || startAgain == "ParametersCopied", "crop-second-start");
+        check(waitUntil([&] {
+            crop->Observe(false);
+            const auto state = crop->GetObservedState();
+            return state["documentId"].toString() != "0" && !state["isBusy"].toBool();
+        }, 60000), "crop-second-document-active");
+        std::array<double, 16> secondMatrix = matrix;
+        for (int row = 0; row < 3; ++row)
+            for (int column = 0; column < 3; ++column)
+                secondMatrix[row * 4 + column] *= 0.5;
+        QJsonArray secondValues;
+        for (double value : secondMatrix) secondValues.append(value);
+        QJsonObject appendAgain = crop->GetActionParameters("AppendExact");
+        appendAgain["parentNodeId"] = "Input";
+        appendAgain["shape"] = "Box";
+        appendAgain["removalMode"] = "KeepInside";
+        appendAgain["matrix"] = secondValues;
+        check(runAction(crop, "AppendExact", appendAgain) == "Succeeded", "crop-second-append");
+        check(waitUntil([&] {
+            crop->Observe(false);
+            const auto state = crop->GetObservedState();
+            return !state["appliedOperation"].toObject().isEmpty()
+                && state["appliedHead"].toString() == state["renderedHead"].toString()
+                && !state["isBusy"].toBool();
+        }, 180000), "crop-second-append-settled");
+        QString listingToken;
+        for (const auto& choice : GetRoiChoices(*session, source))
+            if (CropRoiBridge::GetIsCropToken(choice.first)) listingToken = choice.first;
+        check(!listingToken.isEmpty(), "crop-second-choice-present");
+        check(runAction(crop, "SaveRoi", {{"name", "crop-roi"}}) == "Succeeded", "crop-second-manual-save");
+        int listedAfterSave = 0;
+        for (const auto& choice : GetRoiChoices(*session, source))
+            if (choice.first == listingToken) ++listedAfterSave;
+        check(!listingToken.isEmpty() && listedAfterSave == 0,
+            "crop-choice-dedup-after-manual-save");
     }
     note(QString("CROPROIDIRECT EXIT failures=%1 token=%2").arg(failures).arg(token));
     m_automationExitCode = failures ? 1 : 0;
@@ -23602,7 +23693,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 // View.Set 进入同一视图事务序列。
                 const auto hiddenSource = GetRuntime().surfaceDefaultHiddenSource;
                 if (!hiddenSource.isEmpty() && hiddenSource != GetRefText(revision)) return false;
-                if (m_deferredContentViewSyncPending) return false;
+                if (m_deferredContentViewSyncPending > 0) return false;
                 auto* viewModule = GetModule("View");
                 if (viewModule && viewModule->GetHasPending()) return false;
                 const auto current = GetSession()->GetImageDescriptor();
@@ -23748,6 +23839,19 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
         if (perform(GetModule("Surface"), "GlobalAutomatic", {{"componentSelection", "All"},
                 {"minimumObjectVoxels", "0"}})["status"] != "Succeeded")
             return fail("R2C-P1-01-surface-after-adoption");
+        // 表面显示仍可能在渲染管线中收尾；等它到达完成态再下发视图命令，
+        // 否则视图事务的呈现校验会与表面批次提交竞争并误报失败。
+        {
+            auto* surfaceModule = GetModule("Surface");
+            bool displayComplete = false;
+            const bool displaySettled = surfaceModule && F1F8Wait([&] {
+                surfaceModule->Observe();
+                const auto state = surfaceModule->GetObservedState();
+                displayComplete = state.value("isDisplayComplete").toBool();
+                return displayComplete || state.value("hasDisplayFailure").toBool();
+            }, 120000);
+            if (!displaySettled || !displayComplete) return fail("R2C-P1-01-surface-display-ready");
+        }
         if (perform(GetModule("View"), "SetContentVisible", {{"isVisible", false}})["status"] != "Succeeded")
             return fail("R2C-P1-01-hide-base-iso");
         ShowPage("gap");
@@ -24088,15 +24192,17 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
                     // App 视图状态序列，必须让调用方等到它完成再发下一条。
                     display->SetCheckSilently(QStringLiteral("layer-content"), true);
                     SessionRuntime* const restoreRuntime = m_activeRuntime;
-                    m_deferredContentViewSyncPending = true;
-                    QTimer::singleShot(0, this, [this, restoreRuntime] {
-                        if (m_isClosing || m_activeRuntime != restoreRuntime) {
-                            m_deferredContentViewSyncPending = false;
-                            return;
+                    ++m_deferredContentViewSyncPending;
+                    const quint64 syncGeneration = m_deferredContentViewSyncGeneration;
+                    QTimer::singleShot(0, this, [this, restoreRuntime, syncGeneration] {
+                        // 代次不一致说明窗口已关闭或 runtime 已切走，计数已清零；
+                        // 旧回调不得再下发，也不得递减新一轮计数。
+                        if (syncGeneration != m_deferredContentViewSyncGeneration) return;
+                        if (!m_isClosing && m_activeRuntime == restoreRuntime) {
+                            if (auto* view = GetModule("View"))
+                                view->SendAction(QStringLiteral("SetContentVisible"), {{"isVisible", true}});
                         }
-                        if (auto* view = GetModule("View"))
-                            view->SendAction(QStringLiteral("SetContentVisible"), {{"isVisible", true}});
-                        m_deferredContentViewSyncPending = false;
+                        if (m_deferredContentViewSyncPending > 0) --m_deferredContentViewSyncPending;
                     });
                 }
                 GetRuntime().surfaceDefaultHiddenSource.clear();
@@ -24564,14 +24670,19 @@ void TestWindow::BuildRuntimePages()
                 // 纯延后到下一轮事件循环，避免在 Host onUpdated 内同步重入 View 事务。
                 // 守卫：执行时窗口已关闭或 active runtime 已切换则丢弃，避免发错目标。
                 SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
-                QTimer::singleShot(0,this,[this,visible,runtimeAtTrigger]{
-                    if(m_isClosing || m_activeRuntime != runtimeAtTrigger) { m_deferredContentViewSyncPending = false; return; }
-                    if(auto* view=GetModule("View"))
-                        view->SendAction("SetContentVisible",{{"isVisible",visible}});
-                    m_deferredContentViewSyncPending = false;
-                    // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
-                    if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
-                        display->SetCheckSilently("layer-content",visible);
+                ++m_deferredContentViewSyncPending;
+                const quint64 syncGeneration = m_deferredContentViewSyncGeneration;
+                QTimer::singleShot(0,this,[this,visible,runtimeAtTrigger,syncGeneration]{
+                    // 代次不一致说明关闭/切 runtime 已作废本回调并清零计数。
+                    if(syncGeneration != m_deferredContentViewSyncGeneration) return;
+                    if(!m_isClosing && m_activeRuntime == runtimeAtTrigger) {
+                        if(auto* view=GetModule("View"))
+                            view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                        // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
+                        if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
+                            display->SetCheckSilently("layer-content",visible);
+                    }
+                    if(m_deferredContentViewSyncPending > 0) --m_deferredContentViewSyncPending;
                 });
             };
             prototype->onSurface3DVisible=[this](bool visible){
@@ -25148,6 +25259,8 @@ bool TestWindow::ActivateRuntime(const QString& key, QString* error)
     }
     markActivateStage(QStringLiteral("invalidate"));
     QElapsedTimer switchClock;switchClock.start();
+    // 切走旧 runtime 时作废其仍未执行的 deferred 内容显隐回调。
+    ResetDeferredContentViewSync();
     m_sessionManager.SetActive(key.toStdString());
     markActivateStage(QStringLiteral("setActive"));
     HideAlgorithmBusyDialog();

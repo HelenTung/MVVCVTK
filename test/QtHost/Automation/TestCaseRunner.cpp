@@ -639,7 +639,11 @@ bool GetEnabled(TestWindow& window, const QString& module)
 QPoint GetNodePoint(QTreeWidget* tree,QTreeWidgetItem* item)
 {
     const auto row=tree->visualItemRect(item);
-    return QRect(tree->columnViewportPosition(0),row.top(),tree->columnWidth(0),row.height()).intersected(tree->viewport()->rect()).center();
+    const auto visible=QRect(tree->columnViewportPosition(0),row.top(),tree->columnWidth(0),row.height())
+        .intersected(tree->viewport()->rect());
+    // 点击行右侧而非几何中心：层级变浅时中心可能落在复选指示器上，
+    // 那样只会切换显隐而不会选中该行。
+    return QPoint(visible.right()-4, visible.center().y());
 }
 void ClickNode(QTreeWidget* tree, QTreeWidgetItem* item, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
 {
@@ -1015,6 +1019,14 @@ QTreeWidgetItem* FindNode(QTreeWidget* tree, const QString& id)
     for (QTreeWidgetItemIterator it(tree); *it; ++it) if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"] == id) return *it;
     return nullptr;
 }
+QTreeWidgetItem* FindFirstPartBatch(QTreeWidget* tree)
+{
+    if (!tree) return nullptr;
+    for (QTreeWidgetItemIterator it(tree); *it; ++it)
+        if ((*it)->data(0, Qt::UserRole).toJsonObject()["id"].toString()
+                .startsWith(QStringLiteral("part-batch:"))) return *it;
+    return nullptr;
+}
 void SaveScene(TestWindow& window, QTreeWidget* tree, const QString& path)
 {
     Q_UNUSED(window);
@@ -1136,7 +1148,7 @@ QJsonObject CheckPartDirectories(TestWindow& window)
     const auto a = parts[0].toObject()["binding"].toObject(), b = parts[1].toObject()["binding"].toObject();
     auto* tree = panel->GetCatalogTree();
     const auto nodeId = [](const QString& prefix, const QJsonObject& binding) { return prefix+QString::fromUtf8(QJsonDocument(binding).toJson(QJsonDocument::Compact)); };
-    auto* all = FindNode(tree, "parts-all"); auto* first = FindNode(tree, nodeId("part:",a));
+    auto* batchNode = FindFirstPartBatch(tree); auto* first = FindNode(tree, nodeId("part:",a));
     int resets = 0; QObject receiver;
     QObject::connect(tree->model(), &QAbstractItemModel::modelReset, &receiver, [&] { ++resets; });
     ClickPartNode(window, 0);
@@ -1154,7 +1166,7 @@ QJsonObject CheckPartDirectories(TestWindow& window)
         && highlightedNode && highlightedNode->data(0, Qt::UserRole).toJsonObject()["isHighlighted"].toBool()
         && editingNode && editingNode->data(0, Qt::UserRole).toJsonObject()["isEditingTarget"].toBool(),
         "highlight and actual editing targets are marked on their unique truthful catalog nodes");
-    Check(FindNode(tree,"parts-all") == all && FindNode(tree,nodeId("part:",a)) == first && resets == 0,
+    Check(FindFirstPartBatch(tree) == batchNode && FindNode(tree,nodeId("part:",a)) == first && resets == 0,
         "part state markers preserve the complete catalog items without model reset");
     auto* browser = panel->GetBrowser();
     auto* search = browser->findChild<QLineEdit*>("nodeSearch");
@@ -1177,8 +1189,8 @@ QJsonObject CheckPartDirectories(TestWindow& window)
     Check(singlePartNode && !FindNode(editTree, nodeId("editing-part:", a))
         && !FindNode(editTree, "part-edit-targets"),
         "editing target is carried by the only real part node");
-    auto* allForEdit = FindNode(editTree, "parts-all");
-    if (allForEdit && allForEdit->childCount() > 0) ClickNode(editTree, allForEdit->child(0));
+    auto* firstBatchForEdit = FindFirstPartBatch(editTree);
+    if (firstBatchForEdit && firstBatchForEdit->childCount() > 0) ClickNode(editTree, firstBatchForEdit->child(0));
     Check(edit->GetParameterEditor("Merge")->GetField("parts")->GetValue().toArray().isEmpty(),
         "selecting a batch node clears stale merge sources");
     if (singlePartNode) ClickNode(editTree, singlePartNode);
@@ -4109,13 +4121,12 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
         GetComplete(window,Send(window,"Part","Catalog"),"Observed");
         Check(Wait([&] {
             if(hasPartHistory())return false;
-            auto* directory=findNodeIf([](const QJsonObject& node) { return node["id"]==QStringLiteral("parts-all"); });
-            if(!directory)return false;
+            // 批次直接挂在零件目录下：目录层不再有“全部零件”节点。
             QTreeWidgetItem* batch=nullptr;
             int batchCount=0;
-            for(int index=0;index<directory->childCount();++index)
-                if(directory->child(index)->data(0,Qt::UserRole).toJsonObject()["kind"].toString()
-                        ==QStringLiteral("part-batch")){batch=directory->child(index);++batchCount;}
+            for(QTreeWidgetItemIterator it(objectsTree);*it;++it)
+                if((*it)->data(0,Qt::UserRole).toJsonObject()["kind"].toString()
+                        ==QStringLiteral("part-batch")){batch=*it;++batchCount;}
             if(batchCount!=1||!batch||batch->childCount()==0||batch->checkState(0)!=Qt::Checked)
                 return false;
             for(int index=0;index<batch->childCount();++index)
@@ -4129,6 +4140,40 @@ int RunWallWorkflow(TestWindow& window, const QString& directory)
             && GetRefText(window.GetWorkflow().getPartLabels())==currentPartState["labelMap"].toString(),
             "downstream part-label consumers still bind the current segmentation result");
 
+        // 图例跨页保持与显隐联动：结果可见时切换页面色带不消失；关闭图例或
+        // 隐藏结果时色带同步收起，恢复后重新出现。放在历史激活/评估之后，
+        // 避免额外的显示请求穿插历史结果激活的显示代次。
+        const auto countVisibleScalarBars = [&window] {
+            int count = 0;
+            const auto session = window.GetSession();
+            if (!session) return count;
+            for (const auto& endpoint : session->GetRenderViewEndpoints()) {
+                if (!endpoint.renderer) continue;
+                auto* props = endpoint.renderer->GetViewProps(); props->InitTraversal();
+                while (auto* prop = props->GetNextProp())
+                    if (auto* bar = vtkScalarBarActor::SafeDownCast(prop); bar && bar->GetVisibility()) ++count;
+            }
+            return count;
+        };
+        Check(Wait([&]{ return countVisibleScalarBars() > 0; }, 10000), "wall result exposes a visible legend");
+        window.ShowPage(QStringLiteral("display")); QCoreApplication::processEvents();
+        Check(Wait([&]{ return countVisibleScalarBars() > 0; }, 10000), "wall legend persists on the display page");
+        window.ShowPage(QStringLiteral("wall")); QCoreApplication::processEvents();
+        auto* wallPanel = window.GetModule(QStringLiteral("Wall"));
+        auto legendParams = wallPanel->getColorParameters ? wallPanel->getColorParameters() : QJsonObject{};
+        if (legendParams.isEmpty()) legendParams = wallPanel->GetActionParameters(QStringLiteral("SetDisplay"));
+        legendParams["hasLegend"] = false;
+        GetComplete(window, Send(window, "Wall", "SetDisplay", legendParams), "Succeeded");
+        Check(Wait([&]{ return countVisibleScalarBars() == 0; }, 10000), "wall legend switch hides the scalar bar");
+        legendParams["hasLegend"] = true;
+        GetComplete(window, Send(window, "Wall", "SetDisplay", legendParams), "Succeeded");
+        Check(Wait([&]{ return countVisibleScalarBars() > 0; }, 10000), "wall legend switch restores the scalar bar");
+        legendParams["isVisible"] = false;
+        GetComplete(window, Send(window, "Wall", "SetDisplay", legendParams), "Succeeded");
+        Check(Wait([&]{ return countVisibleScalarBars() == 0; }, 10000), "hiding the wall result hides the scalar bar");
+        legendParams["isVisible"] = true;
+        GetComplete(window, Send(window, "Wall", "SetDisplay", legendParams), "Succeeded");
+        Check(Wait([&]{ return countVisibleScalarBars() > 0; }, 10000), "showing the wall result restores the scalar bar");
         // ① 壁厚结果右键清除：必须真正提交 Wall.Clear，并立即把壁厚节点撤出对象树。
         window.GetWorkflow().onNavigate("Wall","SetDisplay",{});QCoreApplication::processEvents();
         wall->Observe(false);wall->RefreshWorkflow();
@@ -4579,15 +4624,15 @@ void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
         return count;
     };
     const auto assertTree = [&](int emitted, int remaining) {
-        auto* all = FindNode(tree, "parts-all");
-        const auto title = QString("全部零件 · %1").arg(expected);
-        Check(all && all->text(0) == title, "left tree keeps the full catalog total");
-        auto* batch = all->child(0);
+        auto* batch = FindFirstPartBatch(tree);
         const auto node = batch ? batch->data(0, Qt::UserRole).toJsonObject() : QJsonObject{};
-        Check(batch && node["childCount"].toInt() == expected && batch->childCount() == emitted
+        Check(batch && batch->text(0) == QStringLiteral("零件分割结果1")
+            && node["childCount"].toInt() == expected && batch->childCount() == emitted
             && node["status"].toString() == QString("%1 件").arg(expected)
-            && batch->text(0).endsWith(QString("· %1 件").arg(expected))
-            && batch->text(1) == QString("%1 件").arg(expected), "batch totals are independent of its bounded rows");
+            && batch->text(1) == QString("%1 件").arg(expected),
+            "batch title keeps only the readable name; the count stays in the status column");
+        Check(FindNode(tree, "parts-all") == nullptr,
+            "no 全部零件 intermediate directory remains");
         auto* more = FindNode(tree, "parts-show-more");
         Check(more && more->text(0) == QString("显示更多（+100） · 其余 %1 个").arg(remaining),
             "ShowMoreParts counts remaining catalog parts");
@@ -4658,8 +4703,8 @@ void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
     timer.restart();
     ClickNode(tree, FindNode(tree, "parts-show-more"));
     Check(Wait([&] {
-        auto* all = FindNode(tree, "parts-all");
-        return all && all->child(0) && all->child(0)->childCount() == 200;
+        auto* batch = FindFirstPartBatch(tree);
+        return batch && batch->childCount() == 200;
     }, refreshLimitMs), "clicking ShowMoreParts projects 100 more rows");
     const auto moreMs = timer.elapsed();
     assertTree(200, expected - 200);
@@ -4686,8 +4731,8 @@ void CheckLargePartCatalog(TestWindow& window, const QString& pedalRaw)
         panel->Observe();
         page->Refresh();
         browser->onSearchChanged();
-        auto* batch = FindNode(tree, "parts-all")->child(0);
-        Check(batch->checkState(0) == Qt::PartiallyChecked && batch->childCount() == 201 && !FindNode(tree, hiddenId)
+        auto* batch = FindFirstPartBatch(tree);
+        Check(batch && batch->checkState(0) == Qt::PartiallyChecked && batch->childCount() == 201 && !FindNode(tree, hiddenId)
             && batch->toolTip(0).contains(QString("总体积：%1.00 mm³").arg(expected + 1))
             && batch->toolTip(0).contains(QString("可见：%1 / %2").arg(expected - 1).arg(expected)),
             "batch tri-state and volume include omitted parts while a highlighted part remains projected");
@@ -5556,7 +5601,7 @@ void CheckPartTreeVisibilityProjection()
         return QJsonObject{{"hasCurrentParts",true},{"source","1:1"},
             {"setHigh","1"},{"setLow","1"},{"partListLimit","100"},{"relations",QJsonArray{}},
             {"parts",QJsonArray{part(b1,"1",v1),part(b2,"2",v2),part(b3,"3",v3)}},
-            {"batches",QJsonArray{QJsonObject{{"id","seg|1:1|1|1|1"},{"name","零件分割批次1"},
+            {"batches",QJsonArray{QJsonObject{{"id","seg|1:1|1|1|1"},{"name","零件分割结果1"},
                 {"kind","segmentation"},{"sequence",1},{"source","1:1"},
                 {"setHigh","1"},{"setLow","1"},
                 {"members",QJsonArray{stableKey(b1),stableKey(b2),stableKey(b3)}}}}}};
@@ -5579,10 +5624,14 @@ void CheckPartTreeVisibilityProjection()
     const auto project=[&](const QJsonObject& state) {
         const auto root=GetCatalogNodes("Part",state,input,{"Catalog"},QJsonObject{},
             QJsonObject{}, {}, {}).first().toObject();
-        for(const auto& child:root["children"].toArray())
-            if(child.toObject()["id"].toString()=="parts-all")
-                return tag(child.toObject());
-        return QJsonObject{};
+        QJsonArray groups;
+        for(const auto& child:root["children"].toArray()) {
+            const auto node=child.toObject(); const auto id=node["id"].toString();
+            // 批次/其他零件/显示更多直接挂在零件分割下；对象树只消费这些分组节点。
+            if(id.startsWith(QStringLiteral("part-batch:"))||id==QStringLiteral("parts-unbatched")
+                ||id==QStringLiteral("parts-show-more")) groups.append(tag(node));
+        }
+        return groups;
     };
     // 数据图刻意带两个零件分割结果集（真实提交与目录修订快照）：对象树都不得投影。
     const QJsonObject graph{{"sources",QJsonArray{QJsonObject{{"datasetId","fixture-source"},
@@ -5618,11 +5667,17 @@ void CheckPartTreeVisibilityProjection()
             if((*it)->data(0,Qt::UserRole).toJsonObject()["id"].toString()==id)return *it;
         return nullptr;
     };
-    browser.SetObjects(graph,{},QJsonArray{project(makeState(true,true,true))},"1:1",{});
-    auto* all=find("parts-all");
-    Check(all&&all->childCount()==1,"part directory keeps exactly one current batch");
-    auto* batch=all->child(0);
-    const auto batchItemId=batch->data(0,Qt::UserRole).toJsonObject()["id"].toString();
+    browser.SetObjects(graph,{},project(makeState(true,true,true)),"1:1",{});
+    int batchCount=0; QTreeWidgetItem* batch=nullptr;
+    for(QTreeWidgetItemIterator it(tree);*it;++it)
+        if((*it)->data(0,Qt::UserRole).toJsonObject()["id"].toString()
+                .startsWith(QStringLiteral("part-batch:"))){batch=*it;++batchCount;}
+    Check(batchCount==1&&batch,"the part catalog shows exactly one current batch node");
+    Check(batch&&batch->text(0)==QStringLiteral("零件分割结果1")&&batch->text(1)==QStringLiteral("3 件")
+        &&!batch->text(0).contains(QStringLiteral("·")),
+        "batch row shows its readable name once and the count in the status column");
+    Check(find("parts-all")==nullptr,"no 全部零件 intermediate directory remains");
+    const auto batchItemId=batch?batch->data(0,Qt::UserRole).toJsonObject()["id"].toString():QString();
     Check(batch->data(0,Qt::UserRole).toJsonObject()["kind"].toString()==QStringLiteral("part-batch")
         && batch->checkState(0)==Qt::Checked,"current batch starts fully visible");
     Check(batch->childCount()==3,"current batch projects every part");
@@ -5655,7 +5710,7 @@ void CheckPartTreeVisibilityProjection()
     Check(batchWrites==1&&lastAction==QStringLiteral("SetBatchVisible")
         && lastBatchId==QStringLiteral("seg|1:1|1|1|1")&&!lastVisible,
         "the batch checkbox writes SetBatchVisible for the whole batch");
-    browser.SetObjects(graph,{},QJsonArray{project(makeState(true,false,true))},"1:1",{});
+    browser.SetObjects(graph,{},project(makeState(true,false,true)),"1:1",{});
     batch=find(batchItemId);
     Check(batch&&batch->checkState(0)==Qt::PartiallyChecked,
         "batch tri-state follows the refreshed catalog");
@@ -5663,11 +5718,74 @@ void CheckPartTreeVisibilityProjection()
         && find(partId(b2))&&find(partId(b2))->checkState(0)==Qt::Unchecked
         && find(partId(b3))&&find(partId(b3))->checkState(0)==Qt::Checked,
         "each part checkbox follows its own refreshed visibility");
-    browser.SetObjects(graph,{},QJsonArray{project(makeState(false,false,false))},"1:1",{});
+    browser.SetObjects(graph,{},project(makeState(false,false,false)),"1:1",{});
     batch=find(batchItemId);
     Check(batch&&batch->checkState(0)==Qt::Unchecked
         && find(partId(b1))&&find(partId(b1))->checkState(0)==Qt::Unchecked,
         "an all-hidden catalog leaves the batch and every part unchecked");
+    // 严格按体素数取前 100：体素多但体积小的件优先于体素少但体积大的件。
+    {
+        QJsonArray manyParts, manyMembers;
+        QJsonObject editingBinding;
+        QString retainedKey;
+        for (int index = 0; index < 130; ++index) {
+            const auto binding = QJsonObject{{"objectHigh","1"},{"objectLow",QString::number(index+1)},
+                {"setHigh","1"},{"setLow","1"},{"resultRevision","7"}};
+            // 0 号：1 体素 / 体积 100；1 号：131 体素 / 体积 1；其余 130-index 体素 / 体积 1000。
+            const auto voxels = index == 0 ? 1 : index == 1 ? 131 : 130 - index;
+            const auto volume = index == 0 ? 100.0 : index == 1 ? 1.0 : 1000.0;
+            manyParts.append(QJsonObject{{"binding",binding},{"labelId",QString::number(index+1)},{"name",""},
+                {"voxelCount",QString::number(voxels)},{"volumeMM3",volume},{"visible",true},
+                {"selected",index==120}});
+            manyMembers.append(stableKey(binding));
+            if (index == 125) editingBinding = binding;
+            if (index == 121) retainedKey = stableKey(binding);
+        }
+        const QJsonObject manyState{{"hasCurrentParts",true},{"source","1:1"},{"setHigh","1"},{"setLow","1"},
+            {"partListLimit","100"},{"relations",QJsonArray{}},
+            {"parts",manyParts},
+            {"editingParts",QJsonArray{QJsonObject{{"binding",editingBinding}}}},
+            {"batches",QJsonArray{QJsonObject{{"id","seg|1:1|1|1|9"},{"name","零件分割结果9"},
+                {"kind","segmentation"},{"sequence",9},{"source","1:1"},{"setHigh","1"},{"setLow","1"},
+                {"members",manyMembers}}}}};
+        QSet<QString> retained{retainedKey};
+        const auto root=GetCatalogNodes("Part",manyState,input,{"Catalog"},QJsonObject{},
+            QJsonObject{}, {}, retained).first().toObject();
+        QJsonObject manyBatch;
+        for(const auto& child:root["children"].toArray())
+            if(child.toObject()["id"].toString().startsWith(QStringLiteral("part-batch:")))
+                manyBatch=child.toObject();
+        const auto emitted=manyBatch["children"].toArray();
+        Check(manyBatch["title"].toString()==QStringLiteral("零件分割结果9")
+            &&manyBatch["status"].toString()==QStringLiteral("130 件"),
+            "large batch keeps the readable name and a single count column");
+        Check(emitted.size()==103,"the first 100 plus selected/editing/retained parts stay projected");
+        const auto lowOf=[](const QJsonValue& value) {
+            return value.toObject()["binding"].toObject()["objectLow"].toString().toInt();
+        };
+        Check(!emitted.isEmpty()&&lowOf(emitted.first())==2,
+            "the largest voxel count ranks first even when its volume is smallest");
+        QSet<int> projected;
+        for(const auto& value:emitted) projected.insert(lowOf(value));
+        Check(!projected.contains(1),
+            "a large-volume but low-voxel part is excluded by strict voxel ranking");
+        Check(projected.contains(121)&&projected.contains(122)&&projected.contains(126),
+            "selected, retained and editing parts outside the top 100 remain projected");
+        // 除保留项外，前 100 的体素数必须单调不增。
+        qulonglong previous=std::numeric_limits<qulonglong>::max();
+        bool descending=true;
+        int ranked=0;
+        for(const auto& value:emitted){
+            const auto low=lowOf(value);
+            if(low==121||low==122||low==126)continue;
+            const auto index=low-1;
+            const auto voxels=index==0?1ULL:index==1?131ULL:static_cast<qulonglong>(130-index);
+            if(voxels>previous)descending=false;
+            previous=voxels;
+            ++ranked;
+        }
+        Check(ranked==100&&descending,"the top 100 are emitted in voxelCount descending order");
+    }
 }
 // ROI 显隐动作失败（后端目录完全不变）时，刷新仍必须把复选框拉回后端 isVisible。
 void CheckObjectTreeVisibilityReadback()
