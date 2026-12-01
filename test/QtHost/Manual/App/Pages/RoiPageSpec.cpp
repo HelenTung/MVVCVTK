@@ -25,7 +25,7 @@ ProtoPageSpec BuildRoiPageSpec()
     // 三档互斥分段：始终有且只有一个档位，默认基础；切档即切换下方创建模式列表。
     auto& modeGroup = AddGroup(spec.groups, {});
     auto& shape = AddField(modeGroup, "roi-shape", "", "modes", "Box");
-    Options(shape, {{"Box", "Box"}, {"RoundedRectangle", "圆角矩形"}, {"Cone", "圆锥"},
+    Options(shape, {{"Box", "立方体"}, {"RoundedRectangle", "圆角矩形"}, {"Cone", "圆锥"},
         {"Sphere", "球"}, {"Cylinder", "圆柱"}, {"Ellipsoid", "椭球"},
         {"HalfSpace", "半空间"}, {"EllipticCylinder", "椭圆柱"}, {"Contour", "轮廓"},
         {"ProjectedContour", "投影轮廓"}, {"Brush", "笔刷"}, {"MaskReference", "掩膜引用"}});
@@ -126,7 +126,7 @@ ProtoPageSpec BuildRoiPageSpec()
     roundedGrid.linkedFields = QStringList{"roi-rounded-size", "roi-corner-radius"};
     // 平面类图元需要一个平面到源的仿射矩阵；缺省单位矩阵由后端按源范围自适应。
     // 参数区按 batch-10 90：折叠摘要 + 16 格可编辑，校验沿用 JsonInput 的 4×4 仿射合同。
-    auto& planeToSource = AddField(world, "roi-plane-to-source", "平面到源", "matrix",
+    auto& planeToSource = AddField(world, "roi-plane-to-source", "平面到数据坐标", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     planeToSource.matrixCount = 16;
     planeToSource.matrixFold = true;
@@ -136,7 +136,7 @@ ProtoPageSpec BuildRoiPageSpec()
     depth.axisLabels = QStringList{"", ""};
     depth.when = WhenAny("roi-shape", {"RoundedRectangle", "EllipticCylinder", "Contour",
         "ProjectedContour", "Brush"});
-    auto& sourceToView = AddField(world, "roi-source-to-view", "源到视图 4 × 4", "matrix",
+    auto& sourceToView = AddField(world, "roi-source-to-view", "数据到视图（4 × 4）", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     sourceToView.matrixCount = 16;
     sourceToView.when = WhenIs("roi-shape", "ProjectedContour");
@@ -145,7 +145,7 @@ ProtoPageSpec BuildRoiPageSpec()
     viewToClip.matrixCount = 16;
     viewToClip.when = WhenIs("roi-shape", "ProjectedContour");
     // 画笔路径按源坐标毫米逐点给出，与零件生长的种子行同一编辑形态。
-    auto& brushPath = AddField(world, "roi-brush-path", "画笔路径 / 源坐标 mm", "seedrows", "brush");
+    auto& brushPath = AddField(world, "roi-brush-path", "画笔路径 / 数据坐标 mm", "seedrows", "brush");
     brushPath.when = WhenIs("roi-shape", "Brush");
     auto& sliceBrush = AddField(world, "roi-slice-brush", "限制到切片厚度", "check", "false");
     sliceBrush.when = WhenIs("roi-shape", "Brush");
@@ -221,7 +221,7 @@ ProtoPageSpec BuildRoiPageSpec()
     morphUnit.columns = 2;
     morphUnit.when = morphKernelWhen;
     auto& morphKernel = AddField(operation, "roi-morph-kernel", "结构元", "modes", "Sphere");
-    Options(morphKernel, {{"Sphere", "球 / 物理椭球核"}, {"Box", "立方体核"}});
+    Options(morphKernel, {{"Sphere", "球体核（物理椭球）"}, {"Box", "立方体核"}});
     morphKernel.columns = 2;
     morphKernel.when = morphKernelWhen;
     const auto refinementWhen = QJsonObject{{"roi-family", "morphology"},
@@ -246,7 +246,7 @@ ProtoPageSpec BuildRoiPageSpec()
         {"keepSelected", "保留指定分量"}, {"split", "拆分区域"}, {"fillHoles", "填孔"}});
     componentOperation.columns = 5;
     componentOperation.when = componentWhen;
-    auto& componentConnectivity = AddField(operation, "roi-component-connectivity", "邻接方式", "modes", "Faces");
+    auto& componentConnectivity = AddField(operation, "roi-component-connectivity", "连通方式", "modes", "Faces");
     Options(componentConnectivity, {{"Faces", "6 邻接"}, {"Full", "26 邻接"}});
     componentConnectivity.columns = 2;
     componentConnectivity.when = componentWhen;
@@ -260,22 +260,22 @@ ProtoPageSpec BuildRoiPageSpec()
     componentKeepInput.when = QJsonObject{{"roi-family", "components"}, {"roi-component-operation", "split"}};
     // 灰度选区：闭区间灰度范围，按源数据的存储灰度取值。
     const auto thresholdWhen = WhenIs("roi-family", "threshold");
-    auto& thresholdRange = AddField(operation, "roi-threshold-range", "闭区间灰度范围", "vector", "", {"0", "1"});
+    auto& thresholdRange = AddField(operation, "roi-threshold-range", "灰度范围（含上下限）", "vector", "", {"0", "1"});
     thresholdRange.axisLabels = QStringList{"下限", "上限"};
     thresholdRange.when = thresholdWhen;
     // 连通生长：既支持旧的闭区间灰度生长，也支持参考灰度（Static/Dynamic/Adaptive）模式。
     const auto growWhen = WhenIs("roi-family", "grow");
-    auto& growSeeds = AddField(operation, "roi-grow-seeds", "种子 / 源坐标 mm", "seedrows", "grow",
+    auto& growSeeds = AddField(operation, "roi-grow-seeds", "种子点 / 数据坐标 mm", "seedrows", "grow",
         {"0", "0", "0"});
     // 101 原型是单个 XYZ 种子，不是“添加/移除行”列表；规范文本仍保存在同名隐藏控件。
     growSeeds.singleRow = true;
     growSeeds.when = growWhen;
-    auto& growConnectivity = AddField(operation, "roi-grow-connectivity", "邻接方式", "modes", "Faces");
+    auto& growConnectivity = AddField(operation, "roi-grow-connectivity", "连通方式", "modes", "Faces");
     Options(growConnectivity, {{"Faces", "6 邻接"}, {"Full", "26 邻接"}});
     growConnectivity.columns = 2;
     growConnectivity.when = growWhen;
     // 未启用参考灰度生长时按闭区间灰度生长，使用这一对灰度上下限。
-    auto& growRange = AddField(operation, "roi-grow-range", "闭区间灰度范围", "vector", "", {"0", "1"});
+    auto& growRange = AddField(operation, "roi-grow-range", "灰度范围（含上下限）", "vector", "", {"0", "1"});
     growRange.axisLabels = QStringList{"下限", "上限"};
     growRange.when = growWhen;
     auto& growUseVg = AddField(operation, "roi-grow-use-vg", "启用参考灰度生长", "check", "false");
@@ -283,23 +283,25 @@ ProtoPageSpec BuildRoiPageSpec()
     // 连通生长的三个子模式在 batch-11 中属于创建模式表（进阶 Static/Dynamic，高级 Adaptive），
     // 不再是参数区的一行下拉；值仍写 roi-grow-mode，family 由模式表联动为 grow。
     auto& growMode = AddField(operation, "roi-grow-mode", "", "modes", "");
-    Options(growMode, {{"Static", "连通生长 Static"}, {"Dynamic", "连通生长 Dynamic"},
-        {"Adaptive", "Adaptive"}});
+    Options(growMode, {{"Static", "固定灰度生长"}, {"Dynamic", "动态统计生长"},
+        {"Adaptive", "渐进局部生长"}});
     growMode.columns = 3;
-    auto& growTolerance = AddField(operation, "roi-grow-tolerance", "数据集灰度范围容差 / %", "text", "25");
+    auto& growTolerance = AddField(operation, "roi-grow-tolerance", "灰度容差 / %", "text", "25");
     growTolerance.when = growWhen;
-    auto& growLimitRadius = AddField(operation, "roi-grow-limit-radius", "限制种子球半径", "check", "false");
+    auto& growLimitRadius = AddField(operation, "roi-grow-limit-radius", "限制生长半径", "check", "false");
     growLimitRadius.when = growWhen;
-    auto& growMaxRadius = AddField(operation, "roi-grow-max-radius", "最大球半径 / mm", "text", "10");
-    growMaxRadius.when = growWhen;
-    auto& grow2d = AddField(operation, "roi-grow-2d", "仅指定索引切片", "check", "false");
+    auto& growMaxRadius = AddField(operation, "roi-grow-max-radius", "最大生长半径 / mm", "text", "10");
+    // 未勾选“限制生长半径”时不显示半径输入，避免常驻无效参数。
+    growMaxRadius.when = QJsonObject{{"roi-family", "grow"}, {"roi-grow-limit-radius", "true"}};
+    auto& grow2d = AddField(operation, "roi-grow-2d", "仅限指定索引切片", "check", "false");
     grow2d.when = growWhen;
-    auto& growSlice = AddField(operation, "roi-grow-slice", "源索引切片 [轴, 索引]", "vector", "", {"2", "0"});
-    growSlice.axisLabels = QStringList{"轴", "索引"};
-    growSlice.when = growWhen;
-    auto& growLocalRadius = AddField(operation, "roi-grow-local-radius", "自适应局部半径 / 体素", "text", "1");
+    auto& growSlice = AddField(operation, "roi-grow-slice", "指定单一索引切片 [轴, 层号]", "vector", "", {"2", "0"});
+    growSlice.axisLabels = QStringList{"轴", "层号"};
+    // 未勾选“仅限指定索引切片”时不显示层号输入。
+    growSlice.when = QJsonObject{{"roi-family", "grow"}, {"roi-grow-2d", "true"}};
+    auto& growLocalRadius = AddField(operation, "roi-grow-local-radius", "局部邻域半径 / 体素", "text", "1");
     growLocalRadius.when = growWhen;
-    auto& growStay = AddField(operation, "roi-grow-stay-roi", "限制在已有区域", "reference");
+    auto& growStay = AddField(operation, "roi-grow-stay-roi", "限制在已有 ROI 内", "reference");
     growStay.placeholder = QStringLiteral("未选择");
     growStay.kinds = "roi";
     growStay.trailingButton = "从场景选取";
@@ -315,16 +317,19 @@ ProtoPageSpec BuildRoiPageSpec()
     // 自适应选区：矩形按等值面剥离，多边形/线按物理梯度吸附。
     const auto adaptiveWhen = WhenIs("roi-family", "adaptive");
     auto& adaptiveInput = AddField(operation, "roi-adaptive-input", "输入 ROI", "reference");
-    adaptiveInput.placeholder = "自适应矩形需要平行源网格的盒形 ROI";
+    adaptiveInput.placeholder = "自适应矩形需要与数据网格平行的盒形 ROI";
     adaptiveInput.kinds = "roi";
     adaptiveInput.trailingButton = "从场景选取";
     adaptiveInput.trailingAction = "pickReference";
     adaptiveInput.trailingConstant = "roi-adaptive-input";
     adaptiveInput.when = adaptiveWhen;
     auto& adaptiveMode = AddField(operation, "roi-adaptive-mode", "自适应类型", "modes", "AdaptiveRectangle");
-    Options(adaptiveMode, {{"AdaptiveRectangle", "自适应矩形"}, {"AdaptivePolygon", "自适应多边形"},
-        {"AdaptiveLine", "自适应线"}});
+    // 字段标签已说明“自适应类型”，三项用短标签保证任意面板宽度下完整显示。
+    Options(adaptiveMode, {{"AdaptiveRectangle", "矩形"}, {"AdaptivePolygon", "多边形"},
+        {"AdaptiveLine", "线"}});
     adaptiveMode.columns = 3;
+    // 自适应类型必须走固定 3 列网格：FlowLayout 下 Ignored 策略会把按钮压成 0 宽。
+    adaptiveMode.fixedColumns = true;
     adaptiveMode.checkMark = true;
     adaptiveMode.when = adaptiveWhen;
     const auto adaptiveRectWhen = QJsonObject{{"roi-family", "adaptive"},
@@ -333,13 +338,13 @@ ProtoPageSpec BuildRoiPageSpec()
     adaptiveIso.when = adaptiveRectWhen;
     auto& adaptiveIterations = AddField(operation, "roi-adaptive-iterations", "边界搜索迭代次数", "text", "16");
     adaptiveIterations.when = adaptiveRectWhen;
-    auto& adaptiveVoid = AddField(operation, "roi-adaptive-void", "跨越空隙尺度 / 体素", "text", "0");
+    auto& adaptiveVoid = AddField(operation, "roi-adaptive-void", "跨越空隙大小 / 体素", "text", "0");
     adaptiveVoid.when = adaptiveRectWhen;
     const auto adaptiveCurveWhen = QJsonObject{{"roi-family", "adaptive"},
         {"roi-adaptive-mode", QJsonArray{"AdaptivePolygon", "AdaptiveLine"}}};
     auto& adaptiveSearch = AddField(operation, "roi-adaptive-search", "边缘搜索距离 / mm", "text", "1.0");
     adaptiveSearch.when = adaptiveCurveWhen;
-    auto& adaptiveEdge = AddField(operation, "roi-adaptive-edge", "物理灰度梯度阈值", "text", "0");
+    auto& adaptiveEdge = AddField(operation, "roi-adaptive-edge", "灰度梯度阈值", "text", "0");
     adaptiveEdge.when = adaptiveCurveWhen;
     auto& adaptiveSmoothing = AddField(operation, "roi-adaptive-smoothing", "控制折线刚度（0 至 1）", "text", "0");
     adaptiveSmoothing.when = adaptiveCurveWhen;
@@ -347,9 +352,9 @@ ProtoPageSpec BuildRoiPageSpec()
     adaptiveLineRadius.when = QJsonObject{{"roi-family", "adaptive"}, {"roi-adaptive-mode", "AdaptiveLine"}};
     // 暗裂纹：3D 种子驱动，按梯度结构张量判据分割暗裂纹。
     const auto crackWhen = WhenIs("roi-family", "crack");
-    auto& crackSeeds = AddField(operation, "roi-crack-seeds", "种子 / 源坐标 mm", "seedrows", "crack");
+    auto& crackSeeds = AddField(operation, "roi-crack-seeds", "种子点 / 数据坐标 mm", "seedrows", "crack");
     crackSeeds.when = crackWhen;
-    auto& crackConnectivity = AddField(operation, "roi-crack-connectivity", "邻接方式", "modes", "Faces");
+    auto& crackConnectivity = AddField(operation, "roi-crack-connectivity", "连通方式", "modes", "Faces");
     Options(crackConnectivity, {{"Faces", "6 邻接"}, {"Full", "26 邻接"}});
     crackConnectivity.columns = 2;
     crackConnectivity.when = crackWhen;
@@ -358,13 +363,14 @@ ProtoPageSpec BuildRoiPageSpec()
     crackType.columns = 3;
     crackType.checkMark = true;
     crackType.when = crackWhen;
-    auto& crackQuality = AddField(operation, "roi-crack-quality", "质量代价上限（项目归一化）", "text", "0.5");
+    auto& crackQuality = AddField(operation, "roi-crack-quality", "裂纹识别敏感度（0 至 1）", "text", "0.5");
     crackQuality.when = crackWhen;
-    auto& crackLimitBox = AddField(operation, "roi-crack-limit-box", "限制裂纹索引框", "check", "false");
+    auto& crackLimitBox = AddField(operation, "roi-crack-limit-box", "限制裂纹索引范围", "check", "false");
     crackLimitBox.when = crackWhen;
     auto& crackBounds = AddField(operation, "roi-crack-bounds",
-        "索引框 [minX,maxX,minY,maxY,minZ,maxZ]", "vector", "", {"0", "1", "0", "1", "0", "1"});
-    crackBounds.when = crackWhen;
+        "索引范围（X 起止、Y 起止、Z 起止）", "vector", "", {"0", "1", "0", "1", "0", "1"});
+    // 未勾选“限制裂纹索引范围”时不显示范围输入。
+    crackBounds.when = QJsonObject{{"roi-family", "crack"}, {"roi-crack-limit-box", "true"}};
     auto& crackSeedRoi = AddField(operation, "roi-crack-seed-roi", "裂纹种子区域", "reference");
     crackSeedRoi.placeholder = QStringLiteral("未选择");
     crackSeedRoi.kinds = "roi";
@@ -406,7 +412,7 @@ ProtoPageSpec BuildRoiPageSpec()
     invertInput.trailingAction = "pickReference";
     invertInput.trailingConstant = "roi-invert-input";
     invertInput.when = invertWhen;
-    auto& invertDomain = AddField(operation, "roi-invert-domain", "允许域 ROI", "reference");
+    auto& invertDomain = AddField(operation, "roi-invert-domain", "允许范围 ROI", "reference");
     invertDomain.placeholder = QStringLiteral("未选择");
     invertDomain.kinds = "roi";
     invertDomain.trailingButton = "从场景选取";
@@ -423,7 +429,7 @@ ProtoPageSpec BuildRoiPageSpec()
     transformInput.trailingAction = "pickReference";
     transformInput.trailingConstant = "roi-transform-input";
     transformInput.when = transformWhen;
-    auto& transformMatrix = AddField(operation, "roi-transform-matrix", "源到目标 4 × 4", "matrix",
+    auto& transformMatrix = AddField(operation, "roi-transform-matrix", "数据到目标变换（4 × 4）", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     transformMatrix.matrixCount = 16;
     transformMatrix.when = transformWhen;
@@ -438,16 +444,16 @@ ProtoPageSpec BuildRoiPageSpec()
     transformTarget.when = transformWhen;
     auto& transformRasterize = AddField(operation, "roi-transform-rasterize", "显式按目标网格重采样", "check", "false");
     transformRasterize.when = transformWhen;
-    auto& transformLabelPolicy = AddField(operation, "roi-transform-label-policy", "标签策略", "modes", "BinaryOne");
+    auto& transformLabelPolicy = AddField(operation, "roi-transform-label-policy", "标签处理方式", "modes", "BinaryOne");
     Options(transformLabelPolicy, {{"BinaryOne", "二值"}, {"PreserveSourceLabels", "保留源标签"}});
     transformLabelPolicy.columns = 2;
     transformLabelPolicy.when = transformWhen;
-    auto& transformGeometryPolicy = AddField(operation, "roi-transform-geometry-policy", "几何策略", "modes", "Legacy");
-    Options(transformGeometryPolicy, {{"Legacy", "Legacy"}, {"ReencodeRepresentableV1", "Reencode"}});
+    auto& transformGeometryPolicy = AddField(operation, "roi-transform-geometry-policy", "几何处理方式", "modes", "Legacy");
+    Options(transformGeometryPolicy, {{"Legacy", "兼容旧格式"}, {"ReencodeRepresentableV1", "按可表示格式重编码"}});
     transformGeometryPolicy.columns = 2;
     transformGeometryPolicy.when = transformWhen;
-    auto& transformDomainPolicy = AddField(operation, "roi-transform-domain-policy", "域策略", "modes", "Legacy");
-    Options(transformDomainPolicy, {{"Legacy", "Legacy"}, {"InverseMappedSourceV1", "InverseMapped"}});
+    auto& transformDomainPolicy = AddField(operation, "roi-transform-domain-policy", "范围处理方式", "modes", "Legacy");
+    Options(transformDomainPolicy, {{"Legacy", "兼容旧范围"}, {"InverseMappedSourceV1", "反向映射源范围"}});
     transformDomainPolicy.columns = 2;
     transformDomainPolicy.when = transformWhen;
     // 区域显示：独立体渲染开关/颜色/采样不透明度与边界显示方式。
@@ -474,14 +480,14 @@ ProtoPageSpec BuildRoiPageSpec()
     roiOpacity.maximum = 1;
     roiOpacity.step = 0.001;
         auto& boundaryDisplay = AddField(displayGroup, "roi-boundary", "边界显示", "modes", "Default");
-    Options(boundaryDisplay, {{"Default", "原型默认"}, {"AllOnTop", "边界始终置顶"}, {"Off", "关闭边界"}});
+    Options(boundaryDisplay, {{"Default", "默认"}, {"AllOnTop", "边界始终置顶"}, {"Off", "关闭边界"}});
     boundaryDisplay.columns = 3;
     // 节点局部源域（高级）：范围 + 源到索引矩阵；应用按钮提交到选区根节点。
     auto& domainGroup = AddGroup(spec.groups, {}, WhenIs("roi-task", "edit"));
     auto& domainExtent = AddField(domainGroup, "roi-domain-extent", "范围 [minX,maxX,minY,maxY,minZ,maxZ]", "text", "0,0,0,0,0,0");
     domainExtent.when = WhenAny("roi-task", {"edit"});
     domainExtent.hidden = true;
-    auto& domainMatrix = AddField(domainGroup, "roi-domain-source-to-index", "源到索引 4 × 4", "matrix",
+    auto& domainMatrix = AddField(domainGroup, "roi-domain-source-to-index", "数据到索引（4 × 4）", "matrix",
         "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     domainMatrix.matrixCount = 16;
     domainMatrix.when = WhenAny("roi-task", {"edit"});
@@ -594,6 +600,19 @@ ProtoPageSpec BuildRoiPageSpec()
         spec.groups.removeAt(index);
         --index;
     }
+    // U5：高阶低频边界约束收进默认折叠的“高级约束”组；字段 id/绑定不变，
+    // 展开后仍可编辑，自动化 findChild 不受影响。
+    const QStringList advancedConstraintIds{"roi-grow-stay-roi", "roi-grow-excluded",
+        "roi-grow-avoid-visible", "roi-grow-local-radius", "roi-crack-seed-roi"};
+    QVector<ProtoField> advancedConstraintFields;
+    for (int index = creationParams.size() - 1; index >= 0; --index)
+        if (advancedConstraintIds.contains(creationParams[index].id))
+            advancedConstraintFields.prepend(creationParams.takeAt(index));
+    ProtoGroup advancedConstraintsGroup;
+    advancedConstraintsGroup.title = QStringLiteral("高级约束");
+    advancedConstraintsGroup.collapsed = true;
+    advancedConstraintsGroup.when = WhenAny("roi-family", {"grow", "crack"});
+    advancedConstraintsGroup.fields = advancedConstraintFields;
     auto editTargetField = takeField("roi-edit-target");
     editTargetField.hidden = false;
     editTargetField.readOnly = true;
@@ -722,7 +741,7 @@ ProtoPageSpec BuildRoiPageSpec()
     }
     spec.groups.clear();
     spec.groups << tierGroupCopy << displayGroupCopy << modeGrid << combineGroupVisible << creationGroup
-                << operationGrid << outputGroup << targetGroup << worldGroup;
+                << advancedConstraintsGroup << operationGrid << outputGroup << targetGroup << worldGroup;
     if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
     spec.groups << leftovers;
 

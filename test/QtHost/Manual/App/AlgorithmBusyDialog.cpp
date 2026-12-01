@@ -1,5 +1,8 @@
 // 工作台前端：展示活动会话中已接纳的算法任务。
 #include "TestWindow.h"
+#include "Support/ThemeTokens.h"
+#include "Support/VgmaxDialog.h"
+#include "Support/VgmaxProgressBar.h"
 #include "Support/WorkbenchStyle.h"
 #include <QDialog>
 #include <QFrame>
@@ -13,6 +16,29 @@
 #include <utility>
 
 namespace Manual {
+namespace {
+// Stage-15.3：VGMAX 暗黑卡片样式；主色/分割线经 audit 灰度链路派生。
+QString BusyDialogStyle()
+{
+    const auto& tokens = IndustrialDarkTokens();
+    const auto hex = [](const QColor& color) {
+        return VgmaxDialog::AuditColor(color).name(QColor::HexRgb);
+    };
+    QString qss = GetWorkbenchDialogStyle();
+    qss += QStringLiteral(R"(
+QDialog#algoBusyDialog QLabel#algoBusyHeading { color: %1; font-weight: 600; }
+QDialog#algoBusyDialog QLabel#algoBusyStatusDot {
+    background: %2; border: none; border-radius: 4px;
+}
+QFrame#algoBusyDivider { background: %3; border: none; max-height: 1px; }
+QDialog#algoBusyDialog QProgressBar#algoBusyProgress {
+    border: none; padding: 0px; background: transparent;
+    min-height: 8px; max-height: 8px;
+}
+)").arg(hex(tokens.text), hex(tokens.primary), hex(tokens.divider));
+    return qss;
+}
+}
 class AlgorithmBusyDialog final : public QDialog {
 public:
     explicit AlgorithmBusyDialog(TestWindow* owner)
@@ -23,12 +49,31 @@ public:
         setModal(false);
         setAttribute(Qt::WA_ShowWithoutActivating);
         setAttribute(Qt::WA_StyledBackground);
-        // Wave R4/v15：无边框紧凑工业浮窗；颜色全部经 WorkbenchStyle 的主题/audit 灰度链路派生。
-        setStyleSheet(GetWorkbenchDialogStyle());
+        // Wave R4/v15：无边框紧凑工业浮窗；Stage-15.3：VGMAX 暗黑卡片与平滑往复进度条。
+        setStyleSheet(BusyDialogStyle());
 
         auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(14, 12, 14, 12);
-        layout->setSpacing(8);
+        layout->setContentsMargins(18, 16, 18, 16);
+        layout->setSpacing(10);
+        // Header：主色状态点 + 标题；1px 分割线与正文分层。
+        auto* header = new QHBoxLayout;
+        header->setContentsMargins(0, 0, 0, 0);
+        header->setSpacing(8);
+        auto* statusDot = new QLabel(this);
+        statusDot->setObjectName("algoBusyStatusDot");
+        statusDot->setFixedSize(8, 8);
+        statusDot->setAttribute(Qt::WA_TransparentForMouseEvents);
+        header->addWidget(statusDot, 0);
+        auto* heading = new QLabel(QStringLiteral("后台任务运行中"), this);
+        heading->setObjectName("algoBusyHeading");
+        header->addWidget(heading, 1);
+        layout->addLayout(header);
+        auto* divider = new QFrame(this);
+        divider->setObjectName("algoBusyDivider");
+        divider->setFrameShape(QFrame::NoFrame);
+        divider->setFixedHeight(1);
+        divider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        layout->addWidget(divider);
         m_label = new QLabel(this);
         m_label->setObjectName("algoBusyLabel");
         m_label->setWordWrap(true);
@@ -37,10 +82,11 @@ public:
         auto* progressRow = new QHBoxLayout;
         progressRow->setContentsMargins(0, 0, 0, 0);
         progressRow->setSpacing(8);
-        m_progress = new QProgressBar(this);
+        // 8px 圆角暗色槽：不确定态为平滑往复滑块，确定态显示 0..100 渐变条。
+        m_progress = new VgmaxProgressBar(this);
         m_progress->setObjectName("algoBusyProgress");
         m_progress->setAccessibleName(QStringLiteral("算法进度"));
-        m_progress->setFixedHeight(6);
+        m_progress->setFixedHeight(8);
         m_progress->setTextVisible(false);
         // 未接纳活动前没有真实进度：默认即往复滑块，而不是停在 0%。
         m_progress->setRange(0, 0);
@@ -70,8 +116,8 @@ public:
         m_actions->hide();
         cancel->hide();
         cancel->setEnabled(false);
-        setMinimumWidth(300);
-        setMaximumWidth(360);
+        setMinimumWidth(380);
+        setMaximumWidth(420);
         adjustSize();
     }
 

@@ -13,7 +13,7 @@ ProtoPageSpec BuildDisplayPageSpec()
     spec.id = "display";
     spec.title = "显示";
     spec.hasFooter = false;
-    auto& view = AddGroup(spec.groups, {});
+    auto& view = AddGroup(spec.groups, "视图模式");
     AddField(view, "show-3d", "三维显示", "check", "true");
     auto& mode = AddField(view, "display-mode", "", "modes", "IsoSurface");
     Options(mode, {{"IsoSurface", "等值面"}, {"Volume", "体渲染"}});
@@ -27,7 +27,7 @@ ProtoPageSpec BuildDisplayPageSpec()
     Options(volumeQuality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
     volumeQuality.columns = 5;
     // 3D 与 2D 是显示页的同级分组，不再套“切片”外壳；切片显隐放进 2D 组。
-    auto& group3d = AddGroup(spec.groups, "3D");
+    auto& group3d = AddGroup(spec.groups, "三维显示");
     auto& opacityLabel = AddField(group3d, "display-opacity-label", "不透明度", "label");
     auto& opacity = AddField(group3d, "display-opacity", "", "range", "1");
     opacity.minimum = 0;
@@ -37,7 +37,7 @@ ProtoPageSpec BuildDisplayPageSpec()
     auto& fit = AddField(group3d, "display-fit", "适配三维视图", "button");
     fit.alignLeft = true;
 
-    auto& group2d = AddGroup(spec.groups, "2D");
+    auto& group2d = AddGroup(spec.groups, "二维切片");
     AddField(group2d, "display-slices", "显示切片", "check", "true");
     auto& sliceAxes = AddField(group2d, "display-slice-axes", "显示切片坐标轴", "check", "false");
     // 窗宽/窗位与 3D 不透明度同版式：滑杆在左、数值框在右，一项一行。
@@ -50,7 +50,7 @@ ProtoPageSpec BuildDisplayPageSpec()
     autoWindow.alignLeft = true;
     // 梯度不透明度不在这里单独成组：它是梯度幅值曲线，不是灰度 opacityNodes；
     // 入口收敛到“体渲染节点”编辑窗口的“梯度不透明度”分组，沿既有 Set.gradient*。
-    auto& gray = AddGroup(spec.groups, "灰度");
+    auto& gray = AddGroup(spec.groups, "灰度与等值面");
     auto& isoLabel = AddField(gray, "display-iso-label", "三维等值面 ISO", "label");
     auto& iso = AddField(gray, "display-iso", "", "range", "");
     // ISO 的控件域与初值在运行时取自当前输入数据的灰度范围；无数据时留空并禁用。
@@ -65,6 +65,8 @@ ProtoPageSpec BuildDisplayPageSpec()
     AddField(layers, "layer-surface-slice", "切片表面截线", "check", "true");
     AddField(layers, "layer-content", "三维体 / 等值面", "check", "true");
     AddField(layers, "layer-surface-3d", "三维表面网格", "check", "true");
+    // 切片位置仍是显示页的直显数值区：既有 display-position/display-slices 截图状态
+    // 依赖 ScrollToField 命中可见行，不能默认折叠。
     auto& position = AddGroup(spec.groups, "切片位置");
     const QStringList axes{"x", "y", "z"};
     for (int index = 0; index < axes.size(); ++index) {
@@ -154,7 +156,7 @@ ProtoPageSpec BuildPosePageSpec()
     spec.id = "pose";
     spec.title = "模型姿态";
     spec.bodyEnabled = false;
-    auto& group = AddGroup(spec.groups, {});
+    auto& group = AddGroup(spec.groups, "姿态操作");
     auto& mode = AddField(group, "pose-mode", "", "modes", "translate");
     Options(mode, {{"translate", "平移"}, {"rotate", "旋转"}});
     mode.columns = 2;
@@ -231,7 +233,7 @@ ProtoPageSpec BuildArtifactPageSpec()
     ProtoPageSpec spec;
     spec.id = "artifact";
     spec.title = "校正";
-    auto& candidate = AddGroup(spec.groups, {});
+    auto& candidate = AddGroup(spec.groups, "校正候选");
     // 图册的“无候选”是普通文本行，不是加粗小标题。
     AddField(candidate, "artifact-candidates", "无候选", "label");
     auto& input = AddGroup(spec.groups, "输入");
@@ -255,20 +257,22 @@ ProtoPageSpec BuildArtifactPageSpec()
         roiField.trailingAction = QStringLiteral("pickReference");
         roiField.trailingConstant = entry.first;
     }
-    auto& ring = AddGroup(spec.groups, {});
+    auto& ring = AddGroup(spec.groups, "环校正参数");
     ring.when = WhenAny("artifact-methods", {"ring", "smooth"});
     AddField(ring, "artifact-axis-title", "网格轴", "label");
     auto& axis = AddField(ring, "artifact-axis", "", "modes", "2");
     Options(axis, {{"0", "X"}, {"1", "Y"}, {"2", "Z"}});
     axis.columns = 3;
-    auto& indexU = AddField(ring, "artifact-index", "环中心 U / 体素索引", "text");
+    auto& indexU = AddField(ring, "artifact-index", "环中心 U（体素）", "text");
     indexU.row = "artifact-center-row";
-    indexU.placeholder = "未指定";
-    auto& indexV = AddField(ring, "artifact-index-v", "环中心 V / 体素索引", "text");
+    indexU.placeholder = "留空自动取截面中心";
+    auto& indexV = AddField(ring, "artifact-index-v", "环中心 V（体素）", "text");
     indexV.row = "artifact-center-row";
-    indexV.placeholder = "未指定";
+    indexV.placeholder = "留空自动取截面中心";
     // 扩散参数：参考 schema 的完整四项；仅在扩散/组合模式下可见。
-    auto& diffusionGroup = AddGroup(spec.groups, "扩散参数", WhenAny("artifact-methods", {"diffusion", "smooth"}));
+    // artifact-diffusion/artifact-combined 截图状态切换模式后直接取参，保持默认展开。
+    auto& diffusionGroup = AddGroup(spec.groups, "扩散参数",
+        WhenAny("artifact-methods", {"diffusion", "smooth"}));
     AddField(diffusionGroup, "artifact-iterations", "迭代次数", "text", "4");
     AddField(diffusionGroup, "artifact-diffusion-threshold", "扩散阈值", "text", "1");
     AddField(diffusionGroup, "artifact-factor", "扩散系数", "text", "0.25");
@@ -300,9 +304,11 @@ ProtoPageSpec BuildArtifactPageSpec()
     auto& publish = AddFooter(spec.footer, "artifact-publish", "保存校正结果", false);
     publish.action = "Commit";
     publish.business = false;
+    publish.tooltip = "把当前校正候选保存为正式结果。";
     auto& discard = AddFooter(spec.footer, "artifact-discard", "丢弃校正候选", false);
     discard.action = "Discard";
     discard.business = false;
+    discard.tooltip = "丢弃当前校正候选，不生成结果。";
     // 整数类控件：体素索引、迭代次数、分块深度不带小数。
     IntegerValue(groups, "artifact-index");
     IntegerValue(groups, "artifact-index-v");
@@ -347,7 +353,8 @@ ProtoPageSpec BuildCropPageSpec()
     // 精确参数：盒形由 3×3 表提供位置；其余形状按原型只显示有意义的字段。
     // 平面 = 位置 + 法向；球形 = 中心 + 半径；圆柱 = 中心 + 半径/高度 + 轴向。
     // “旋转角”仅在盒形出现，不为平面/圆柱伪造绕自身轴旋转的自由度。
-    auto& exact = AddGroup(spec.groups, {});
+    // 与既有裁切取证脚本的 SetGroupExpanded("精确参数") 保持同名。
+    auto& exact = AddGroup(spec.groups, "精确参数");
     auto& center = AddField(exact, "crop-center", "位置 / mm", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
     center.when = WhenAny("crop-shape", {"Plane", "Sphere", "Cylinder"});
@@ -371,7 +378,7 @@ ProtoPageSpec BuildCropPageSpec()
     // 显式 ROI 约束：BuildResult 携带 inputRoi 时从文档 Root 按该 ROI 构建，
     // 不消费上面的精确裁切历史（CropBuildRequest::inputRoi 显式采用公共 ROI）。
     // 73b 以只读引用呈现；树端“用作裁切范围”仍是同一入口。
-    auto& regionGroup = AddGroup(spec.groups, {});
+    auto& regionGroup = AddGroup(spec.groups, "ROI 约束");
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
     region.placeholder = QStringLiteral("未选择");
     region.kinds = "roi";
@@ -410,6 +417,7 @@ ProtoPageSpec BuildResultsPageSpec()
     auto& content = AddGroup(spec.groups, "报告内容");
     auto& results = AddField(content, "right-show-results", "查看结果", "combo", "");
     Options(results, {{"", "（未选择结果）"}});
+    // 报告包含内容参与既有报告截图/勾选链，保持默认展开。
     auto& includes = AddGroup(spec.groups, "包含内容");
     AddField(includes, "report-include-results", "结果明细表", "check", "true");
     AddField(includes, "report-include-parameters", "计算与显示设置", "check", "true");

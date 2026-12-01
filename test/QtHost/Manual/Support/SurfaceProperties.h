@@ -6,6 +6,7 @@
 #include <functional>
 class QLabel;
 class QPushButton;
+class QShowEvent;
 class QTreeWidget;
 namespace Manual {
 // 显示完成态的统一文案：测试工作台状态行与属性页共用，避免两处口径漂移。
@@ -33,16 +34,22 @@ public:
     using PageReader = std::function<QJsonObject(std::uint64_t offset, std::size_t count)>;
     explicit SurfacePropertiesDialog(QWidget* parent = nullptr);
     void ShowProperties(PageReader reader, std::size_t pageSize = 100);
+protected:
+    // Stage-15.3：显示后只读 internalWinId() 套用 Windows 深色标题栏。
+    void showEvent(QShowEvent* event) override;
 private:
     void LoadPage(std::uint64_t offset);
     void FillSummary(const QJsonObject& summary);
     void FillObjects(const QJsonObject& summary);
+    // 顶部显示状态胶囊：ready/loading/error/idle 四态，文字与状态行同源。
+    void SetDisplayStatus(const QString& text, const QString& state);
     PageReader m_reader;
     std::size_t m_pageSize = 100;
     std::uint64_t m_offset = 0, m_total = 0, m_next = 0;
     bool m_complete = true;
     QTreeWidget* m_summary = nullptr;
     QTreeWidget* m_objects = nullptr;
+    QLabel* m_displayStatus = nullptr;
     QLabel* m_page = nullptr;
     QPushButton* m_previous = nullptr;
     QPushButton* m_nextPage = nullptr;

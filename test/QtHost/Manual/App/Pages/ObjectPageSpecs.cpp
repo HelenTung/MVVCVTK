@@ -182,7 +182,8 @@ ProtoPageSpec BuildPartPageSpec()
     AddField(splitGroup, "part-split-seeds", "拆分种子 / 体素索引与子序号", "seedrows", "split");
     auto& mergeGroup = AddGroup(spec.groups, {}, editTool(QJsonArray{"merge"}));
     AddField(mergeGroup, "part-merge-parts", "待合并零件", "multiparts");
-    auto& scope = AddGroup(spec.groups, "修改范围", WhenIs("part-tabs", "edit"));
+    // 修改范围（编辑/保护 ROI）是次要参数组：默认折叠，保留工具与预览主操作空间。
+    auto& scope = AddGroup(spec.groups, "修改范围", WhenIs("part-tabs", "edit"), true);
     auto& editRoi = AddField(scope, "part-edit-roi", "编辑范围 ROI", "reference");
     editRoi.kinds = "roi";editRoi.placeholder = QStringLiteral("未选择");
     editRoi.trailingButton = QStringLiteral("从场景选取");

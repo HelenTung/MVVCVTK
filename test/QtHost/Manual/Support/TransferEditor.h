@@ -1,5 +1,5 @@
 #pragma once
-#include <QDialog>
+#include "VgmaxDialog.h"
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QPointer>
@@ -20,10 +20,11 @@ class QTimer;
 class VtkAppHostSession;
 namespace Manual {
 class ModulePanel;
+class VgmaxBandPreview;
 // 体渲染传输函数编辑窗口：节点统一保存为“标量 + 颜色 + 不透明度”，
 // 发布时拆回 colorNodes/opacityNodes 两组既有契约；直方图上的折线是主要编辑面，
 // 本窗口保留精确数值输入、整体不透明度和节点列表。
-class TransferEditor final : public QDialog {
+class TransferEditor final : public VgmaxDialog {
 public:
     explicit TransferEditor(QWidget* parent = nullptr);
     struct Node {
@@ -105,6 +106,9 @@ private:
     QLabel* m_nodeTitle = nullptr;
     QLabel* m_error = nullptr;
     QLabel* m_header = nullptr;
+    // 二维颜色 + 不透明度传输预览条（与直方图同一标量横轴）。
+    VgmaxBandPreview* m_preview = nullptr;
+    void UpdatePreview();
     QListWidget* m_list = nullptr;
     QPushButton* m_remove = nullptr;
     QTimer* m_publishTimer = nullptr;

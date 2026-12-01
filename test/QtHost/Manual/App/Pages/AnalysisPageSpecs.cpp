@@ -45,7 +45,7 @@ ProtoPageSpec BuildWallPageSpec()
     mesh.trailingButton = "从场景选取";
     mesh.trailingAction = "pickReference";
     mesh.kinds = "mesh";
-    auto& threshold = AddGroup(spec.groups, "材料灰度阈值（存储值）", WhenIs("wall-tabs", "compute"));
+    auto& threshold = AddGroup(spec.groups, "材料灰度阈值", WhenIs("wall-tabs", "compute"));
     AddField(threshold, "wall-threshold", "", "text", "");
     auto& parameters = AddGroup(spec.groups, "测厚参数", WhenIs("wall-tabs", "compute"));
     auto& distance = AddField(parameters, "wall-distance", "最大测量距离 / mm", "text", "1");
@@ -60,7 +60,8 @@ ProtoPageSpec BuildWallPageSpec()
     AddField(evaluate, "wall-has-legend", "显示图例", "check", "true");
     AddField(evaluate, "wall-edit-colors", "编辑色标…", "button").bindKind = "colorEditor";
     AddField(evaluate, "wall-locate", "定位最薄处", "button");
-    auto& tolerance = AddGroup(spec.groups, "公差评价", WhenIs("wall-tabs", "evaluate"));
+    // 公差评价是次要参数组：默认折叠，避免与结果/定位主操作争抢版面。
+    auto& tolerance = AddGroup(spec.groups, "公差评价", WhenIs("wall-tabs", "evaluate"), true);
     AddField(tolerance, "wall-lower", "合格厚度下限 / mm", "text", "0");
     AddField(tolerance, "wall-upper", "合格厚度上限 / mm", "text", "1");
     auto& statistics = AddGroup(spec.groups, "统计条件", WhenIs("wall-tabs", "evaluate"), true);
@@ -276,7 +277,8 @@ ProtoPageSpec BuildAlignmentPageSpec()
     Options(methods, {{"SequentialPlanes", "顺序平面基准"}, {"PlaneTwoHoles", "平面与双孔"},
         {"Rps", "RPS 约束"}, {"ConstrainedBestFit", "带基准的最佳拟合"}});
     methods.columns = 2;
-    auto& datum = AddGroup(spec.groups, "基准平面", WhenIs("alignment-tabs", "align"));
+    // 基准平面由参考文件提供，三个选择框当前只读说明；默认折叠保持对齐主流程紧凑。
+    auto& datum = AddGroup(spec.groups, "基准平面", WhenIs("alignment-tabs", "align"), true);
     for (const auto& entry : std::vector<std::pair<QString, QString>>{
              {"align-datum-a", QStringLiteral("第一基准平面")},
              {"align-datum-b", QStringLiteral("第二基准平面")},

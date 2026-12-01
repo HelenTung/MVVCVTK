@@ -1,8 +1,10 @@
 #include "TransferEditor.h"
 #include "Modules/ModulePanel.h"
+#include "ThemeTokens.h"
+#include "VgmaxBandPreview.h"
+#include "VgmaxColorPicker.h"
 #include <QCheckBox>
 #include <QCloseEvent>
-#include <QColorDialog>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -64,6 +66,24 @@ double Clamped(double value)
 {
     return std::isfinite(value) ? std::min(1.0, std::max(0.0, value)) : 0.0;
 }
+// 全局样式未覆盖 QListWidget；暗色传输窗内的节点/梯度列表不得出现原生白底。
+void StyleDarkList(QListWidget* list)
+{
+    if (!list) return;
+    const auto& tokens = IndustrialDarkTokens();
+    const auto css = [](const QColor& color) {
+        return VgmaxDialog::AuditColor(color).name(QColor::HexRgb);
+    };
+    list->setStyleSheet(QStringLiteral(
+        "QListWidget{background:%1;color:%2;border:1px solid %3;border-radius:2px;}"
+        "QListWidget::item{min-height:18px;}"
+        "QListWidget::item:selected{background:%4;color:%5;}")
+        .arg(css(tokens.inputSurface))
+        .arg(css(tokens.text))
+        .arg(css(tokens.divider))
+        .arg(css(tokens.selected))
+        .arg(css(tokens.text)));
+}
 // 在统一节点列表上按标量线性插值颜色；两端外推取端点。
 TransferEditor::Node InterpolatedNode(const std::vector<TransferEditor::Node>& nodes, double scalar)
 {
@@ -93,7 +113,8 @@ TransferEditor::Node InterpolatedNode(const std::vector<TransferEditor::Node>& n
 }
 }
 TransferEditor::TransferEditor(QWidget* parent)
-    : QDialog(parent, Qt::Tool)
+    : VgmaxDialog(QStringLiteral("体渲染节点"), parent,
+          VgmaxDialog::Options{VgmaxDialog::FrameStyle::NativeDark, false, true, 460, 360})
 {
     setObjectName("transfer-dialog");
     setWindowTitle("体渲染节点");
@@ -113,9 +134,8 @@ TransferEditor::TransferEditor(QWidget* parent)
 }
 void TransferEditor::BuildUi()
 {
-    auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(14, 12, 14, 12);
-    outer->setSpacing(10);
+    // VgmaxDialog 已提供暗色正文容器；本窗口不再自建根布局。
+    auto* outer = Body();
     auto* headerRow = new QHBoxLayout;
     m_header = new QLabel(this);
     m_header->setObjectName("tf-title");
@@ -127,6 +147,10 @@ void TransferEditor::BuildUi()
     closeTop->setMaximumWidth(28);
     headerRow->addWidget(closeTop);
     outer->addLayout(headerRow);
+    m_preview = new VgmaxBandPreview(this);
+    m_preview->setObjectName("tf-transfer-preview");
+    m_preview->setMinimumHeight(46);
+    outer->addWidget(m_preview);
     auto* scroll = new QScrollArea(this);
     scroll->setObjectName("tf-body-scroll");
     scroll->setWidgetResizable(true);
@@ -156,6 +180,7 @@ void TransferEditor::BuildUi()
     m_list = new QListWidget(left);
     m_list->setObjectName("tf-node-list");
     m_list->setMaximumHeight(180);
+    StyleDarkList(m_list);
     m_list->hide();
     leftLayout->addWidget(m_list);
     leftLayout->addStretch(1);
@@ -256,6 +281,7 @@ void TransferEditor::BuildUi()
     m_gradientList = new QListWidget(gradient);
     m_gradientList->setObjectName("tf-gradient-list");
     m_gradientList->setMaximumHeight(96);
+    StyleDarkList(m_gradientList);
     auto* gradientFields = new QWidget(gradient);
     auto* gradientFieldsLayout = new QHBoxLayout(gradientFields);
     gradientFieldsLayout->setContentsMargins(0, 0, 0, 0);
@@ -286,15 +312,12 @@ void TransferEditor::BuildUi()
     m_error->setWordWrap(true);
     m_error->hide();
     outer->addWidget(m_error);
-    auto* footer = new QHBoxLayout;
     auto* add = new QPushButton("添加节点", this);
     add->setObjectName("tf-add-node");
     auto* close = new QPushButton("关闭", this);
     close->setObjectName("tf-close");
-    footer->addWidget(add);
-    footer->addStretch();
-    footer->addWidget(close);
-    outer->addLayout(footer);
+    Footer()->addWidget(add);
+    Footer()->addWidget(close);
     connect(disclosure, &QToolButton::toggled, this, [disclosure, this](bool show) {
         m_list->setVisible(show);
         disclosure->setArrowType(show ? Qt::DownArrow : Qt::RightArrow);
@@ -343,6 +366,7 @@ void TransferEditor::BuildUi()
         if (row >= 0 && !m_invalid) SelectNode(row);
     });
     connect(picker, &QPushButton::clicked, this, [this] { PickColor(m_selected); });
+    UpdatePreview();
 }
 bool TransferEditor::HasCurrentContext(ModulePanel* panel) const
 {
@@ -472,6 +496,7 @@ void TransferEditor::SetContext(ModulePanel* panel, const QString& dataset, cons
         SyncFields();
         NotifyModelChanged();
     }
+    UpdatePreview();
     SetOverallOpacity(overallOpacity);
 }
 void TransferEditor::UpdateTitle()
@@ -527,7 +552,7 @@ void TransferEditor::SyncFields()
 {
     if (!m_initialized) return;
     const auto& nodes = Nodes();
-    if (nodes.empty()) return;
+    if (nodes.empty()) { UpdatePreview(); return; }
     m_selected = qBound(0, m_selected, int(nodes.size()) - 1);
     const auto& node = nodes[size_t(m_selected)];
     {
@@ -559,6 +584,33 @@ void TransferEditor::SyncFields()
     SetInvalidInput(m_scalar, false);
     SetInvalidInput(m_alpha, false);
     m_remove->setEnabled(nodes.size() > 2);
+    UpdatePreview();
+}
+void TransferEditor::UpdatePreview()
+{
+    if (!m_preview) return;
+    m_preview->SetRange(m_domainLow, m_domainHigh);
+    m_preview->SetShowOutOfRange(false);
+    if (m_nodes.empty()) {
+        m_preview->SetContinuous({{m_domainLow, QColor(QStringLiteral("#3a3a3a"))},
+            {m_domainHigh, QColor(QStringLiteral("#d0d0d0"))}});
+        m_preview->ClearAlphaPolyline();
+        return;
+    }
+    const double span = std::max(1e-12, m_domainHigh - m_domainLow);
+    QList<VgmaxBandStop> stops;
+    QVector<QPointF> alpha;
+    for (const auto& node : m_nodes) {
+        const double ratio = qBound(0.0, (node.scalar - m_domainLow) / span, 1.0);
+        VgmaxBandStop stop;
+        stop.position = node.scalar;
+        stop.color = QColor::fromRgbF(Clamped(node.r), Clamped(node.g), Clamped(node.b));
+        stops.append(stop);
+        alpha.append(QPointF(ratio, Clamped(node.alpha)));
+    }
+    m_preview->SetContinuous(stops);
+    m_preview->SetAlphaPolyline(alpha);
+    m_preview->update();
 }
 void TransferEditor::SetInvalidInput(QWidget* widget, bool bad)
 {
@@ -652,6 +704,7 @@ void TransferEditor::EditCurrent()
         m_alphaSlider->setValue(qRound(node.alpha * 10000));
     }
     m_remove->setEnabled(Nodes().size() > 2);
+    UpdatePreview();
     if (onSelectionChanged) onSelectionChanged();
     NotifyModelChanged();
     SchedulePublish(true);
@@ -782,14 +835,16 @@ void TransferEditor::PickColor(int index)
 {
     if (m_invalid || index < 0 || index >= int(m_nodes.size())) return;
     const auto node = m_nodes[size_t(index)];
-    auto* dialog = new QColorDialog(QColor::fromRgbF(Clamped(node.r), Clamped(node.g), Clamped(node.b)), this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setModal(false);
-    connect(dialog, &QColorDialog::colorSelected, this, [this, index, generation = m_contextGeneration](const QColor& color) {
-        if (!CanPublish(generation)) return;
-        SetNodeColor(index, color.redF(), color.greenF(), color.blueF());
-    });
-    dialog->open();
+    // 非模态 HSV 取色器；颜色写入节点后仍走既有发布与灰度审计链路。
+    const QPointer<TransferEditor> self(this);
+    const auto generation = m_contextGeneration;
+    QWidget* owner = parentWidget() ? parentWidget()->window() : nullptr;
+    VgmaxColorPicker::ShowFor(owner,
+        QColor::fromRgbF(Clamped(node.r), Clamped(node.g), Clamped(node.b)), false,
+        [self, index, generation](const QColor& color) {
+            if (!self || !self->CanPublish(generation)) return;
+            self->SetNodeColor(index, color.redF(), color.greenF(), color.blueF());
+        });
 }
 int TransferEditor::MoveNodeAt(int index, double scalar, double alpha, bool final)
 {
@@ -822,7 +877,8 @@ void TransferEditor::FinishNodeDrag()
 void TransferEditor::hideEvent(QHideEvent* event)
 {
     FinishNodeDrag();
-    QDialog::hideEvent(event);
+    // 经基座注销截图叠层；直接调 QDialog 会漏掉注册表。
+    VgmaxDialog::hideEvent(event);
 }
 bool TransferEditor::MoveNodeByKey(const QString& key, double scalar)
 {

@@ -4,6 +4,7 @@
 #include "WorkbenchStyle.h"
 #include "App/TestWindow.h"
 #include <QApplication>
+#include <QCoreApplication>
 #include <QGuiApplication>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -368,6 +369,16 @@ void VgmaxDialog::hideEvent(QHideEvent* event)
 {
     RegisterOverlay(false);
     QDialog::hideEvent(event);
+    // 后台桌面无交互式前台激活：原生 Qt::Dialog 关闭后 Win32 不会把活动窗口还给父窗，
+    // 后续父窗控件 setFocus() 后 hasFocus() 会为 false。显式把活动窗口恢复给父窗。
+    if (!QCoreApplication::closingDown()) {
+        auto* owner = parentWidget() ? parentWidget()->window() : nullptr;
+        if (owner && owner != this && owner->isVisible() && owner->isEnabled()
+            && (!QApplication::activeWindow() || QApplication::activeWindow() == this)) {
+            owner->activateWindow();
+            QApplication::setActiveWindow(owner);
+        }
+    }
 }
 
 void VgmaxDialog::keyPressEvent(QKeyEvent* event)

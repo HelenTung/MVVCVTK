@@ -1,9 +1,11 @@
 // 后台桌面回归：经工作台正常动作入口运行算法，断言真实浮窗与控件。
 #include "TestWindow.h"
+#include "Support/VgmaxProgressBar.h"
 #include <QCoreApplication>
 #include <QDialog>
 #include <QEvent>
 #include <QJsonDocument>
+#include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTest>
@@ -83,8 +85,18 @@ bool TestWindow::RunAlgorithmBusyProbe()
         const auto cancelButton = [&] {
             return synthetic ? synthetic->findChild<QPushButton*>("algoBusyCancel") : nullptr;
         };
+        const auto heading = [&] {
+            return synthetic ? synthetic->findChild<QLabel*>("algoBusyHeading") : nullptr;
+        };
+        const auto statusDot = [&] {
+            return synthetic ? synthetic->findChild<QLabel*>("algoBusyStatusDot") : nullptr;
+        };
         if (synthetic) synthetic->show();
         QCoreApplication::processEvents();
+        // Stage-15.3：进度条必须是平滑往复的 VgmaxProgressBar，标题行与状态点同帧可见。
+        const bool vgmaxBar = dynamic_cast<VgmaxProgressBar*>(progressBar()) != nullptr;
+        const bool header = heading() && heading()->text() == QStringLiteral("后台任务运行中")
+            && statusDot() && statusDot()->isVisible() && statusDot()->size() == QSize(8, 8);
         const bool zero = synthetic && progressBar() && percentLabel() && cancelButton()
             && ConfigureAlgorithmBusyDialogForTest(synthetic, QStringLiteral("探针同步状态"), 0.0, true)
             && progressBar()->maximum() == 0 && !percentLabel()->isVisible()
@@ -99,7 +111,8 @@ bool TestWindow::RunAlgorithmBusyProbe()
                 std::nullopt, false)
             && progressBar()->maximum() == 0 && !percentLabel()->isVisible();
         if (synthetic) { synthetic->hide(); delete synthetic; }
-        if (!check("progress-zero-runs-indeterminate", zero)
+        if (!check("vgmax-progress-bar", vgmaxBar) || !check("header-contract", header)
+            || !check("progress-zero-runs-indeterminate", zero)
             || !check("progress-positive-runs-determinate", middle)
             || !check("progress-missing-runs-indeterminate", missing)) return false;
     }

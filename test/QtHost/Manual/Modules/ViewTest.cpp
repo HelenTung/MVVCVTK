@@ -29,6 +29,8 @@ bool IsDisplayFieldApplicable(HostRenderMode mode, const QString& key, bool prim
     if (key == "iso") return iso;
     if (key == "transfer") return volume;
     if (key == "quality" || key == "qualityIso" || key == "qualityVolume" || key == "opacity") return volume || iso;
+    // 材质着色只作用于三维体/等值面；切片视图保持灰度映射。
+    if (key == "material") return volume || iso;
     if (key == "windowLevel") return !volume && !iso;
     return true;
 }
@@ -119,7 +121,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
         }
         panel->SetAdmission(id,accepted);
     },TestPolicy::View);
-    panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"isoAuto":null,"opacity":null,"quality":null,"qualityIso":null,"qualityVolume":null,"axes":null,"windowLevel":null,"windowLevelAuto":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
+    panel->AttachAction("Set", GetJson(R"({"viewId":"primary-3d","mode":null,"iso":null,"isoAuto":null,"opacity":null,"material":null,"quality":null,"qualityIso":null,"qualityVolume":null,"axes":null,"windowLevel":null,"windowLevelAuto":null,"transfer":null,"gradientEnabled":null,"gradientLower":null,"gradientUpper":null})"),
         [panel](auto id, const auto& params) {
             HostViewSetRequest request;
             request.targetView.viewId = GetText(params, "viewId").toStdString();
@@ -127,7 +129,7 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
             if (!current) throw std::invalid_argument("当前没有可用视图");
             if (params.contains("mode") && !params["mode"].isNull()) request.mode = GetMode(params);
             const auto effectiveMode = request.mode.value_or(current->viewMode);
-            for (const auto* key : {"mode", "iso", "opacity", "quality", "qualityIso", "qualityVolume", "windowLevel", "transfer"}) {
+            for (const auto* key : {"mode", "iso", "opacity", "material", "quality", "qualityIso", "qualityVolume", "windowLevel", "transfer"}) {
                 if (params.contains(key) && !params[key].isNull()
                     && !IsDisplayFieldApplicable(effectiveMode, key, request.targetView.viewId == "primary-3d"))
                     throw std::invalid_argument((GetParameterText(key) + "不适用于当前视图模式").toStdString());
@@ -146,6 +148,30 @@ ModulePanel* CreateViewTest(TestContext context, QWidget* parent)
                 request.windowLevelAuto = GetBool(params, "windowLevelAuto");
             }
             if (params.contains("opacity") && !params["opacity"].isNull()) request.opacity = GetNumber(params, "opacity");
+            // 材质着色可选入口：未给出的分量沿用当前视图材质，避免把缺省值当成重置。
+            if (params.contains("material") && !params["material"].isNull()) {
+                if (!params["material"].isObject())
+                    throw std::invalid_argument("材质参数必须是对象");
+                const auto value = params["material"].toObject();
+                HostMaterialParams material = current->material;
+                const auto readNumber = [&](const char* key, double fallback) {
+                    if (!value.contains(key)) return fallback;
+                    if (!value[key].isDouble() || !std::isfinite(value[key].toDouble()))
+                        throw std::invalid_argument("材质参数必须是有限数值");
+                    return value[key].toDouble();
+                };
+                material.ambient = readNumber("ambient", material.ambient);
+                material.diffuse = readNumber("diffuse", material.diffuse);
+                material.specular = readNumber("specular", material.specular);
+                material.specularPower = readNumber("specularPower", material.specularPower);
+                if (material.ambient < 0.0 || material.ambient > 1.0
+                    || material.diffuse < 0.0 || material.diffuse > 1.0
+                    || material.specular < 0.0 || material.specular > 1.0
+                    || material.specularPower <= 0.0)
+                    throw std::invalid_argument("材质系数必须在 0 到 1 之间，且高光指数必须大于 0");
+                if (value.contains("isShadeOn")) material.isShadeOn = value["isShadeOn"].toBool();
+                request.material = material;
+            }
             if (params.contains("axes") && !params["axes"].isNull()) request.isAxesVisible = GetBool(params, "axes");
             // quality 是旧的单值入口（体渲染），qualityIso/qualityVolume 为分离后的两个入口。
             if (params.contains("quality") && !params["quality"].isNull())
