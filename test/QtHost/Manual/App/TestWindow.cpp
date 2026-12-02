@@ -879,7 +879,8 @@ void TestWindow::BuildTopBar()
         m_modes.push_back(mode);
         if(&definition!=&definitions.back()) addTopBarSeparator(m_topBar);
     }
-    // 隐藏兼容模式：不加入工具栏，只保留旧探针/自动化可定位的 mode-Data/nav-* 动作。
+    // 隐藏兼容模式：不加入工具栏；只新建唯一 nav-Data，其余入口复用可见动作，
+    // 避免同名 QAction 进入 exclusive 组后把可见菜单的选中态顶掉。
     {
         auto* legacyButton=new QToolButton(this);
         legacyButton->setObjectName(QStringLiteral("mode-Data"));
@@ -888,16 +889,19 @@ void TestWindow::BuildTopBar()
         legacyButton->setMenu(legacyMenu);
         Mode legacy;legacy.title=QStringLiteral("数据准备");
         legacy.pages.append(QStringLiteral("Data"));
-        legacy.button=legacyButton;legacy.menu=legacyMenu;legacy.group=group;
+        legacy.button=legacyButton;legacy.menu=legacyMenu;
         const QStringList legacyIds{"Data","View","Rotation","Artifact"};
         for(const auto& id:legacyIds){
-            auto* action=new QAction(PageTitle(id),this);action->setCheckable(true);
-            action->setObjectName("nav-"+id);action->setData(id);group->addAction(action);
-            legacyMenu->addAction(action);legacy.navActions.append(action);
-            if(id==QStringLiteral("Data"))
+            QAction* action=nullptr;
+            if(id==QStringLiteral("Data")){
+                action=new QAction(PageTitle(id),this);action->setCheckable(true);
+                action->setObjectName("nav-"+id);action->setData(id);
+                legacy.navActions.append(action);
                 connect(action,&QAction::triggered,this,[this]{OpenImportDialog();});
-            else
-                connect(action,&QAction::triggered,this,[this,id]{NavigateTo(id);});
+            }else{
+                action=findChild<QAction*>("nav-"+id);
+            }
+            if(action) legacyMenu->addAction(action);
         }
         m_modes.push_back(legacy);
     }
@@ -29637,10 +29641,10 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         }
     }
 
-    // 15f) 参数区三组模式按钮的选中态必须带“✓”前缀（L3 b9d40793：s1l/s1m 自适应类型、
-    //      s1n 裂纹梯度准则、s3b 表面选区方式）。模式表 roi-modes 自带 ✓ 刷新，这里回归
-    //      参数区通用 modes 字段的 checkMark：初始默认项与互切后的选中项都必须带前缀，
-    //      未选中项不得带前缀。
+    // 15f) 参数区三组模式按钮的选中态由 :checked 底色/描边表达（D8；L3 b9d40793：
+    //      s1l/s1m 自适应类型、s1n 裂纹梯度准则、s3b 表面选区方式）。模式表 roi-modes
+    //      按 :checked 状态刷新；初始默认项与互切后的选中项都必须保持选中态且文本无
+    //      对勾字符，未选中项同样不得带对勾字符。
     if (auto* markPage = GetPageWidgetForTest(QStringLiteral("roi"))) {
         const auto markEditor = std::dynamic_pointer_cast<RoiEditingHostFeature>(
             GetTestFeature("roi-editing"));
@@ -29664,7 +29668,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             F1F8Pump(300);
             return button->isChecked();
         };
-        // D8：选中态由 :checked 底色/描边表达，文本不再带 ✓ 前缀。
+        // D8：选中态由 :checked 底色/描边表达，文本不再带对勾字符。
         const auto hasCheck = [](QAbstractButton* button) {
             return button && button->isChecked() && !button->text().contains(QStringLiteral("✓"));
         };
@@ -29679,7 +29683,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                     button ? button->text() : QStringLiteral("<null>"));
             return parts.join(',');
         };
-        // 自适应类型：默认自适应矩形，三候选互切后选中项必须带 ✓，其余不带。
+        // 自适应类型：默认自适应矩形，三候选互切后选中项保持选中态且无对勾字符，其余不带。
         const bool adaptiveEntry = markClick(QStringLiteral("roi-mode-family-adaptive"));
         auto* adaptiveRectangleMark = markOf(QStringLiteral("roi-adaptive-mode-AdaptiveRectangle"));
         auto* adaptivePolygonMark = markOf(QStringLiteral("roi-adaptive-mode-AdaptivePolygon"));
@@ -29702,7 +29706,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
                 && adaptiveBackChecked,
             "roi-adaptive-mode-checkmark",
             markTexts({adaptiveRectangleMark, adaptivePolygonMark, adaptiveLineMark}));
-        // 裂纹梯度准则：进入暗裂纹族后默认“无方向限制”，三项互切同样带 ✓。
+        // 裂纹梯度准则：进入暗裂纹族后默认“无方向限制”，三项互切同样保持选中态且无对勾字符。
         const bool crackEntry = markClick(QStringLiteral("roi-mode-family-crack"));
         auto* crackFreeMark = markOf(QStringLiteral("roi-crack-type-Free"));
         auto* crackPlanarMark = markOf(QStringLiteral("roi-crack-type-Planar"));

@@ -29,7 +29,8 @@ public:
     void SetRoiSectionExpanded(bool expanded);
     // 供 RevealField 返回弹窗内可见镜像控件。
     QWidget* MirrorForField(const QString& fieldId, const QString& value = {});
-    // 测试/验收：把非法或合法文本填入可见数值控件（不绕过弹窗本地校验）。
+    // 测试/验收：仅把文本填入可见数值控件并同步 m_pendingText，不触发 valueChanged；
+    // 合法非默认值只在用户后续确认时经页面提交，不会由本入口写回页面。
     bool SetDiffusionTextForTest(const QString& fieldId, const QString& text);
 
 protected:

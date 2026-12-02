@@ -17,6 +17,7 @@
 #include "Support/SceneDeviceModel.h"
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -1310,6 +1311,54 @@ void RunAlignmentChecks(VgmaxResult& result, TestWindow& window)
     Pump(400);
 }
 
+void RunTopBarMenuChecks(VgmaxResult& result, TestWindow& window)
+{
+    window.ShowPage(QStringLiteral("display"));
+    Pump(400);
+    auto* navView = window.findChild<QAction*>(QStringLiteral("nav-View"));
+    auto* navArtifact = window.findChild<QAction*>(QStringLiteral("nav-Artifact"));
+    auto* navRotation = window.findChild<QAction*>(QStringLiteral("nav-Rotation"));
+    Check(result, navView && navArtifact && navRotation,
+        QStringLiteral("topbar-nav-actions"));
+    Check(result, window.findChildren<QAction*>(QStringLiteral("nav-View")).size() == 1
+            && window.findChildren<QAction*>(QStringLiteral("nav-Artifact")).size() == 1
+            && window.findChildren<QAction*>(QStringLiteral("nav-Rotation")).size() == 1,
+        QStringLiteral("topbar-nav-unique"));
+    Check(result, navView && navView->isChecked(),
+        QStringLiteral("topbar-display-view-checked"));
+    auto* advanced = window.findChild<QToolButton*>(QStringLiteral("mode-Artifact"));
+    auto* advancedMenu = advanced ? advanced->menu() : nullptr;
+    QStringList advancedNames;
+    if (advancedMenu)
+        for (auto* action : advancedMenu->actions())
+            if (action && !action->isSeparator()) advancedNames << action->objectName();
+    const bool advancedMenuOk = advancedNames.size() == 2
+        && advancedNames.at(0) == QStringLiteral("artifact-dialog-open")
+        && advancedNames.at(1) == QStringLiteral("pose-dialog-open");
+    Check(result, advancedMenuOk,
+        QStringLiteral("topbar-advanced-menu-dialogs-only"), advancedNames.join(','));
+    auto* legacy = window.findChild<QToolButton*>(QStringLiteral("mode-Data"));
+    auto* legacyMenu = legacy ? legacy->menu() : nullptr;
+    QStringList legacyNames;
+    if (legacyMenu)
+        for (auto* action : legacyMenu->actions())
+            if (action && !action->isSeparator()) legacyNames << action->objectName();
+    Check(result, legacyMenu && legacyNames.contains(QStringLiteral("nav-Data"))
+            && legacyNames.contains(QStringLiteral("nav-View"))
+            && legacyNames.contains(QStringLiteral("nav-Artifact"))
+            && legacyNames.contains(QStringLiteral("nav-Rotation")),
+        QStringLiteral("topbar-legacy-nav-reused"), legacyNames.join(','));
+    if (navView) navView->trigger();
+    Pump(400);
+    auto* display = window.GetPageWidgetForTest(QStringLiteral("display"));
+    Check(result, display && display->isVisible(),
+        QStringLiteral("topbar-legacy-nav-view-works"));
+    window.ShowPage(QStringLiteral("display"));
+    Pump(300);
+    Check(result, navView && navView->isChecked(),
+        QStringLiteral("topbar-display-view-checked-after-nav"));
+}
+
 void RunTopBarWidthChecks(VgmaxResult& result, TestWindow& window)
 {
     window.resize(1024, 640);
@@ -1408,6 +1457,7 @@ int CheckStage15_4VgmaxSuite(TestWindow& window, const QString& workDir)
         RunArtifactChecks(result, window);
         RunPoseChecks(result, window);
         RunAlignmentChecks(result, window);
+        RunTopBarMenuChecks(result, window);
         RunTopBarWidthChecks(result, window);
         RunGlobalScan(result, window);
         RunRuntimeRemovalChecks(result, window);

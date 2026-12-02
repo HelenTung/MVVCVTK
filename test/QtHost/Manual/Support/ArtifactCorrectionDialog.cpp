@@ -912,6 +912,7 @@ void ArtifactCorrectionDialog::SyncFromPage()
         SetStatus(statusText, statusError);
 }
 
+// 仅测试填入文本与 m_pendingText，不触发 valueChanged；合法非默认值不会写回页面。
 bool ArtifactCorrectionDialog::SetDiffusionTextForTest(const QString& fieldId,
     const QString& text)
 {

@@ -7785,6 +7785,9 @@ void PrototypePage::RequestRoiTierSwitch(const QString& targetTier)
     // Cancel 是短命令；若回调丢失，恢复可操作态而不是永久锁死页面。
     QTimer::singleShot(5000, this, [self, serial] {
         if (!self || !self->IsRoiDraftIntentCurrent(serial) || !self->m_roiTierSwitchPending) return;
+        // 超时即推进表单代际：迟到的 Cancel 回调不得再把档位切换落下去。
+        ++self->m_roiFormSerial;
+        self->m_pendingRoiTier.clear();
         self->m_roiTierSwitchPending = false;
         if (self->m_body) self->m_body->setEnabled(self->m_spec.bodyEnabled);
         self->SyncRoiModeFieldButton(QStringLiteral("roi-tier"),
@@ -11520,6 +11523,13 @@ void PrototypePage::LeaveRoiSession()
 {
     if(m_spec.id!="roi" || !m_panel || m_panel->GetContext().workflow.GetIsClosing())return;
     m_roiSessionDeparted=true;
+    // 离页时取消未决档位切换：推进表单代际，迟到 Cancel 回调不得改档或锁死正文。
+    if (m_roiTierSwitchPending) {
+        ++m_roiFormSerial;
+        m_roiTierSwitchPending=false;
+        m_pendingRoiTier.clear();
+        if (m_body) m_body->setEnabled(m_spec.bodyEnabled);
+    }
     ++m_roiOperationSerial;
     m_roiOperationPending=false;
     m_roiTool.clear();
@@ -11550,6 +11560,13 @@ void PrototypePage::hideEvent(QHideEvent* event)
         m_cropResumeOnShow = resume;
     }
     if (m_spec.id == "roi" && m_panel && !m_panel->GetContext().workflow.GetIsClosing()) {
+        // 任何离页路径都不得留下未决切档：推进代际并恢复正文，迟到回调只失效不落档。
+        if (m_roiTierSwitchPending) {
+            ++m_roiFormSerial;
+            m_roiTierSwitchPending = false;
+            m_pendingRoiTier.clear();
+            if (m_body) m_body->setEnabled(m_spec.bodyEnabled);
+        }
         m_roiSessionDeparted = true;
         if (m_roiToolPending) EndRoiTool();
         if (m_panel->setRoiPageActive) m_panel->setRoiPageActive(false);
