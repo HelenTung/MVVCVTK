@@ -26,6 +26,13 @@ struct ThemeTokens {
     QColor window;
     QColor panelSoft;
     QColor warning;
+    // Stage-15.4：轴色标、卡片底/边与选中强调；灰度审计时同样派生。
+    QColor axisX;
+    QColor axisY;
+    QColor axisZ;
+    QColor cardSurface;
+    QColor cardBorder;
+    QColor selectionAccent;
     double bodyPt = 12.0;
     double pageTitlePt = 13.5;
     double dockTitlePt = 12.0;

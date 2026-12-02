@@ -82,8 +82,6 @@ struct ProtoField {
     QString emptyValue;
     // 勾选框外观：modes 字段用 QCheckBox 呈现，仍复用同一互斥/可取消/提交逻辑。
     bool checkStyle = false;
-    // 原型模式/运算按钮选中时显示“✓”前缀；勾选框自身已有指示器。
-    bool checkMark = false;
     // 二级子操作按钮（并集/膨胀/…）使用更紧凑的 sub-button 外观。
     bool subMode = false;
     // 对象引用只读：只显示名称/状态，不提供手输，也不弹“从场景选取”。
@@ -293,7 +291,9 @@ public:
     // 截图钩子：把参数区滚动到指定字段，或展开折叠分组。
     void ScrollToField(const QString& fieldId);
     // 受控测试：按当前控件状态收集参数，并回报本地校验是否拦截。
+    // visibleOnly=false 供隐藏表单模型（导入弹窗）读取全部规范字段。
     QJsonObject CollectForTest(const QString& action, bool* isValid = nullptr) const;
+    QJsonObject CollectForTest(const QString& action, bool* isValid, bool visibleOnly) const;
     // 受控测试：读取参考字段声明（kinds/trailingButton/trailingAction/trailingConstant），
     // 用于断言 DEF-3H-01 的 ROI 拾取配置，不改变页面状态。
     QJsonObject GetFieldConfigForTest(const QString& fieldId) const;
@@ -445,6 +445,13 @@ private:
     QWidget* m_roiModeGridHolder = nullptr;
     int m_roiModeGridColumns = 3;
     bool m_roiGridTierSyncing = false;
+    // 自动归一化选中（档位过滤）不是用户选择：不启动新草稿，但仍允许安全取消旧草稿。
+    bool m_roiModeAutoSelecting = false;
+    bool m_roiTierSwitchPending = false;
+    QString m_pendingRoiTier;
+    bool NeedsRoiDraftCancel() const;
+    void RequestRoiTierSwitch(const QString& targetTier);
+    void ApplyRoiTierSelection(const QString& targetTier);
     void RelayoutRoiModeGrid();
     void SelectRoiModeGrid(const QString& encoded);
     void RefreshRoiModeGrid();

@@ -4,7 +4,8 @@ add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
     ReportWorkflowTests.cpp ReportWorkflowTests.h ReportRepairTests.cpp ReportLargeTests.cpp ReportLargeTests.h
     RoiContinuousRegression.py ReportLargeRegression.py
     Stage15_3VgmaxTests.h Stage15_3LaneATests.cpp Stage15_3LaneBTests.cpp
-    Stage15_3LaneCTests.cpp Stage15_3LaneDTests.cpp Stage15_3LaneETests.cpp)
+    Stage15_3LaneCTests.cpp Stage15_3LaneDTests.cpp Stage15_3LaneETests.cpp
+    Stage15_4Wave1Tests.cpp)
 if(TARGET MVVCVTK::GapAnalysis)
     target_sources(qt_feature_tests PRIVATE GapReportTests.cpp GapReportTests.h)
 endif()
@@ -31,6 +32,9 @@ set_tests_properties(QtFeature.CaptureConsistency PROPERTIES RUN_SERIAL TRUE TIM
 add_test(NAME QtFeature.UiDatasetSessions COMMAND qt_feature_tests --background --ui-dataset-sessions)
 SetTestRuntime(QtFeature.UiDatasetSessions qt_feature_tests)
 set_tests_properties(QtFeature.UiDatasetSessions PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+add_test(NAME QtFeature.Stage15_4Wave1 COMMAND qt_feature_tests --background --stage15-4-wave1)
+SetTestRuntime(QtFeature.Stage15_4Wave1 qt_feature_tests)
+set_tests_properties(QtFeature.Stage15_4Wave1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 # Stage 2C UI/报告/导入回归：合成 8³ 小数据只证明 UI/协议闭环，不冒充真实数据验收。
 add_test(NAME QtFeature.Remediation3hUi COMMAND qt_feature_tests --background --remediation3h-ui
     --remediation3h-output "${CMAKE_CURRENT_BINARY_DIR}/remediation3h-ui-$<CONFIG>")

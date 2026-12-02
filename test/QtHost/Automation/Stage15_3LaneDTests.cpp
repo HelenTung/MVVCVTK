@@ -214,9 +214,9 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
         && !tierBasic->parentWidget()->styleSheet().isEmpty();
     Check(result, tierStyled, QStringLiteral("roi-tier-segmented-style"));
 
-    // ---- U4：模式表分组图例与画笔中文名称/Tooltip ----
-    Check(result, page->findChild<QLabel*>(QStringLiteral("roi-mode-grid-legend")) != nullptr,
-        QStringLiteral("roi-mode-grid-legend"));
+    // ---- U4：冗余模式图例已删除；画笔中文名称/Tooltip 保持 ----
+    Check(result, page->findChild<QLabel*>(QStringLiteral("roi-mode-grid-legend")) == nullptr,
+        QStringLiteral("roi-mode-grid-legend-removed"));
     auto* brushButton = page->findChild<QAbstractButton*>(
         QStringLiteral("roi-mode-tool-DrawBrush2D"));
     const auto brushLabel = brushButton

@@ -14,6 +14,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
+#include <QPointer>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -713,6 +714,14 @@ void ImportDialog::Evaluate()
         m_submit->setEnabled(false);
         return;
     }
+    if (m_page) {
+        const auto blocked = m_page->GetImportBlockedReason();
+        if (!blocked.isEmpty()) {
+            SetStatusLine(QStringLiteral("导入暂不可用：") + blocked, false);
+            m_submit->setEnabled(false);
+            return;
+        }
+    }
     const QFileInfo info(m_path);
     if (m_mode == QLatin1String("TiffFolder")) {
         try {
@@ -721,6 +730,10 @@ void ImportDialog::Evaluate()
                 .arg(scan.files).arg(scan.width).arg(scan.height)
                 .arg(scan.sourceTypeText));
             m_sequenceLabel->show();
+            // TIFF 尺寸由首张与文件数决定；写回弹窗字段，提交参数与页面模型一致。
+            m_dim[0]->setText(QString::number(scan.width));
+            m_dim[1]->setText(QString::number(scan.height));
+            m_dim[2]->setText(QString::number(scan.files));
             m_actualBytes = static_cast<qint64>(scan.sourceBytes);
             unsigned long long dataBytes = static_cast<unsigned long long>(VoxelBytes());
             dataBytes *= static_cast<unsigned long long>(scan.width);
@@ -828,6 +841,7 @@ QJsonObject ImportDialog::GetStateForTest() const
         {"expectedBytes", QString::number(m_expectedBytes)},
         {"actualBytes", QString::number(m_actualBytes)},
         {"tiffScanned", m_tiffScanned},
+        {"hostBlockedReason", m_page ? m_page->GetImportBlockedReason() : QString()},
         {"statusObjectName", m_status ? m_status->objectName() : QString()}};
     return state;
 }
@@ -835,21 +849,51 @@ QJsonObject ImportDialog::GetStateForTest() const
 void ImportDialog::SubmitForTest()
 {
     if (!m_submit || !m_submit->isEnabled() || !m_valid) return;
-    // 提交语义与页面一致：先切到导入页并刷新，再写全部规范字段，最后点 import-action。
-    m_owner.ShowPage(QStringLiteral("import"));
-    QCoreApplication::processEvents();
+    if (!m_page || !m_page->onImport) {
+        SetStatusLine(QStringLiteral("导入表单尚未就绪。"), true);
+        return;
+    }
+    if (!m_page->GetImportBlockedReason().isEmpty()) {
+        SetStatusLine(QStringLiteral("导入暂不可用：") + m_page->GetImportBlockedReason(), true);
+        return;
+    }
+    // 先写隐藏表单模型，保证测试钩子与弹窗读取同一规范字段；提交本身直接走
+    // PrototypePage::onImport，不把隐藏页切回右栏，也不点 import-action。
     PushModeToPage();
     PushPathToPage();
     PushTypeToPage();
     PushGeometryToPage();
     QCoreApplication::processEvents();
-    if (m_page) {
-        if (auto* button = m_page->findChild<QPushButton*>(QStringLiteral("import-action")))
-            button->click();
+    bool valid = false;
+    const auto params = m_page->CollectForTest(QStringLiteral("Load"), &valid, false);
+    if (!valid) {
+        SetStatusLine(QStringLiteral("导入参数校验未通过，请检查文件和几何。"), true);
+        return;
     }
     g_lastSpacing = SpacingValues();
     g_hasSpacing = true;
-    SetStatusLine(QStringLiteral("已提交导入请求。"), false);
+    m_submit->setEnabled(false);
+    SetStatusLine(QStringLiteral("正在导入…"), false);
+    QPointer<ImportDialog> self(this);
+    const QPointer<PrototypePage> page(m_page);
+    m_page->onImport(params, [self, page](const QString& status, const QJsonObject& result) {
+        if (!self) return;
+        const bool ok = status == QLatin1String("Succeeded")
+            || status == QLatin1String("SucceededWithDisplayFailure");
+        if (ok) {
+            self->SetStatusLine(QStringLiteral("数据已载入。"), false);
+            if (self->m_owner.GetIsReady())
+                self->m_owner.ShowPage(QStringLiteral("display"));
+            if (page) page->UpdateFooterState();
+            return;
+        }
+        const auto message = result.value(QStringLiteral("message")).toString();
+        self->SetStatusLine(message.isEmpty()
+            ? QStringLiteral("导入失败：%1").arg(status) : message, true);
+        // 保留校验态供用户修正；重新读取 Host 占用原因，避免按钮停在可用假象。
+        self->Evaluate();
+        if (self->m_submit) self->m_submit->setEnabled(self->m_valid);
+    });
 }
 
 void ImportDialog::ResetSessionMemoryForTest()
@@ -884,8 +928,6 @@ namespace {
 bool HandleImportExtensionState(TestWindow& window, const QString& state)
 {
     if (!state.startsWith(QStringLiteral("vgmax-import"))) return false;
-    window.ShowPage(QStringLiteral("import"));
-    QCoreApplication::processEvents();
     auto* dialog = ShowImportDialog(window);
     if (!dialog) return false;
     const auto pathProperty = qApp->property("vgmax.importPath").toString();

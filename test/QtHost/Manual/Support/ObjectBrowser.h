@@ -68,6 +68,8 @@ public:
         onAppendSceneDeviceNodes;
     // 场景设备叶激活（camera/light）：不切换左侧模块 Tab，避免触发裁切等草稿退出。
     std::function<void(const QString& kind, const QString& id)> onSceneDeviceActivate;
+    // 场景设备叶勾选（light）：直接写前端灯模型，不走模块 Visibility 动作。
+    std::function<void(const QString& kind, const QString& id, bool visible)> onSceneDeviceVisibility;
     // 通用右键扩展：在对象菜单 exec 前追加菜单项（按节点 kind 由各 Lane 判断）。
     std::function<void(QMenu& menu, const QJsonObject& node, const QStringList& selectedIds,
         const QString& sourceId)> onContextMenuExtend;

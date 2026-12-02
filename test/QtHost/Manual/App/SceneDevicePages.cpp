@@ -1,6 +1,8 @@
-// 测试用途：Stage-15.3 Lane B：场景树设备叶与相机/灯光右侧辅助属性页。
+// 测试用途：Stage-15.4：场景树设备叶与相机/灯光非模态弹窗（内容页仍由本文件构建）。
 #include "SceneDevicePages.h"
 #include "TestWindow.h"
+#include "SceneCameraDialog.h"
+#include "SceneLightingDialog.h"
 #include "VgmaxWorkbenchExtensions.h"
 #include "Support/CameraLightController.h"
 #include "Support/ObjectBrowser.h"
@@ -589,29 +591,29 @@ QWidget* BuildLightPage(TestWindow& window, const std::shared_ptr<SceneDeviceSta
 bool HandleSceneDeviceExtensionState(TestWindow& window, const QString& state)
 {
     if (state == QLatin1String("vgmax-scene-camera")) {
-        window.ShowAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"));
+        ShowSceneCameraDialog(window);
         return true;
     }
     if (state == QLatin1String("vgmax-scene-light")) {
-        window.ShowAuxiliaryPage(QStringLiteral("vgmaxLightAuxPage"));
+        ShowSceneLightingDialog(window);
         return true;
     }
     if (state == QLatin1String("vgmax-scene-camera-ortho")) {
-        window.ShowAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"));
+        ShowSceneCameraDialog(window);
         if (auto* button = window.findChild<QPushButton*>(
                 QStringLiteral("vgmax-camera-projection-ortho")))
             button->click();
         return true;
     }
     if (state == QLatin1String("vgmax-scene-camera-views")) {
-        window.ShowAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"));
+        ShowSceneCameraDialog(window);
         if (auto* button = window.findChild<QPushButton*>(
                 QStringLiteral("vgmax-camera-view-iso")))
             button->click();
         return true;
     }
     if (state == QLatin1String("vgmax-scene-light-picker")) {
-        window.ShowAuxiliaryPage(QStringLiteral("vgmaxLightAuxPage"));
+        ShowSceneLightingDialog(window);
         if (auto* button = window.findChild<QPushButton*>(
                 QStringLiteral("vgmax-light-key-color")))
             button->click();
@@ -695,10 +697,11 @@ void WireSceneDevices(TestWindow& window)
 {
     auto state = std::make_shared<SceneDeviceState>();
     SceneDeviceStates().insert(&window, state);
-    window.RegisterAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"),
-        BuildCameraPage(window, state), QStringLiteral("相机"));
-    window.RegisterAuxiliaryPage(QStringLiteral("vgmaxLightAuxPage"),
-        BuildLightPage(window, state), QStringLiteral("灯光"));
+    // D3/D4：相机/灯光不再劫持右栏辅助页，改为两枚非模态弹窗；内容页保留原控件名。
+    auto* cameraDialog = new SceneCameraDialog(BuildCameraPage(window, state), &window);
+    cameraDialog->hide();
+    auto* lightDialog = new SceneLightingDialog(BuildLightPage(window, state), &window);
+    lightDialog->hide();
     if (auto* browser = window.GetObjectBrowser()) {
         browser->onAppendSceneDeviceNodes = [](QJsonArray& rootChildren, const QString& activeSourceId) {
             AppendSceneDeviceNodes(rootChildren, activeSourceId);
@@ -708,10 +711,10 @@ void WireSceneDevices(TestWindow& window)
             Q_UNUSED(id);
             if (!windowPtr) return;
             if (kind == QLatin1String("camera")) {
-                windowPtr->ShowAuxiliaryPage(QStringLiteral("vgmaxCameraAuxPage"));
+                ShowSceneCameraDialog(*windowPtr);
                 SyncCameraPage(*windowPtr, *state);
             } else if (kind == QLatin1String("light")) {
-                windowPtr->ShowAuxiliaryPage(QStringLiteral("vgmaxLightAuxPage"));
+                ShowSceneLightingDialog(*windowPtr);
                 SyncLightPage(*windowPtr, *state);
             }
         };

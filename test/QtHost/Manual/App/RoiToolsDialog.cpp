@@ -191,20 +191,6 @@ void StyleAdaptiveModes(PrototypePage& page)
     }
 }
 
-void AddModeGridLegend(PrototypePage& page)
-{
-    auto* gridRow = page.findChild<QWidget*>(QStringLiteral("prototypeField_roi-mode-grid"));
-    if (!gridRow || !gridRow->parentWidget()) return;
-    auto* body = gridRow->parentWidget();
-    auto* layout = qobject_cast<QVBoxLayout*>(body->layout());
-    if (!layout || layout->indexOf(gridRow) < 0) return;
-    auto* legend = new QLabel(QStringLiteral("创建模式：形状 · 绘制工具 · 灰度与生长算法"), body);
-    legend->setObjectName(QStringLiteral("roi-mode-grid-legend"));
-    legend->setProperty("mutedText", true);
-    legend->setWordWrap(true);
-    layout->insertWidget(layout->indexOf(gridRow), legend);
-}
-
 void AddModeTooltips(PrototypePage& page)
 {
     auto* filter = new ModeTooltipFilter(&page);
@@ -233,42 +219,28 @@ void AddRoiModeCapsule(PrototypePage& page)
     page.InsertHeaderWidget(capsule);
 
     const auto& tokens = IndustrialDarkTokens();
-    const auto createStyle = QStringLiteral(
-        "QLabel#roi-mode-capsule { background:%1; color:%2; border:1px solid %3;"
-        " border-radius:9px; padding:4px 10px; font-weight:600; }")
-        .arg(AuditHex(tokens.selected), AuditHex(tokens.text), AuditHex(tokens.primary));
     const auto editStyle = QStringLiteral(
         "QLabel#roi-mode-capsule { background:%1; color:#1b1b1b; border:1px solid %2;"
         " border-radius:9px; padding:4px 10px; font-weight:600; }")
         .arg(AuditHex(tokens.warning), AuditHex(tokens.warning));
 
     QPointer<PrototypePage> pageGuard(&page);
-    const auto refresh = [pageGuard, label, back, createStyle, editStyle] {
-        if (!pageGuard || !label || !back) return;
+    const auto refresh = [pageGuard, capsule, label, back, editStyle] {
+        if (!pageGuard || !capsule || !label || !back) return;
         const auto task = pageGuard->GetFieldValueForTest(QStringLiteral("roi-task"))
             .toString(QStringLiteral("create"));
+        // 新建态由顶部“新建 ROI | 更新已有”分段表达，不再重复一行“当前模式…”。
+        const bool editing = task == QLatin1String("edit");
+        capsule->setVisible(editing);
+        if (!editing) return;
         QString targetName;
         if (auto* target = pageGuard->findChild<QLineEdit*>(QStringLiteral("roi-edit-target")))
             targetName = target->text().trimmed();
-        if (task == QLatin1String("edit")) {
-            label->setText(targetName.isEmpty()
-                ? QStringLiteral("当前正在编辑：请选择目标 ROI")
-                : QStringLiteral("当前正在编辑：") + targetName);
-            label->setStyleSheet(editStyle);
-            back->show();
-        } else if (task == QLatin1String("operation")) {
-            label->setText(QStringLiteral("当前模式：ROI 运算"));
-            label->setStyleSheet(createStyle);
-            back->hide();
-        } else if (task == QLatin1String("display")) {
-            label->setText(QStringLiteral("当前模式：区域显示设置"));
-            label->setStyleSheet(createStyle);
-            back->hide();
-        } else {
-            label->setText(QStringLiteral("当前模式：新建独立 ROI"));
-            label->setStyleSheet(createStyle);
-            back->hide();
-        }
+        label->setText(targetName.isEmpty()
+            ? QStringLiteral("当前正在编辑：请选择目标 ROI")
+            : QStringLiteral("当前正在编辑：") + targetName);
+        label->setStyleSheet(editStyle);
+        back->show();
     };
     QObject::connect(back, &QPushButton::clicked, capsule, [pageGuard] {
         if (!pageGuard) return;
@@ -322,9 +294,11 @@ void AddRoiToolsEntry(TestWindow& window, PrototypePage& page)
         if (!pageGuard || !status) return;
         const auto family = pageGuard->GetFieldValueForTest(QStringLiteral("roi-op-family")).toString();
         if (family.isEmpty()) {
-            status->setText(QStringLiteral("当前运算：未选择"));
+            status->clear();
+            status->hide();
             return;
         }
+        status->show();
         QString operation;
         if (family == QLatin1String("set"))
             operation = pageGuard->GetFieldValueForTest(QStringLiteral("roi-set-operation")).toString();
@@ -332,7 +306,7 @@ void AddRoiToolsEntry(TestWindow& window, PrototypePage& page)
             operation = pageGuard->GetFieldValueForTest(QStringLiteral("roi-morph-operation")).toString();
         else if (family == QLatin1String("components"))
             operation = pageGuard->GetFieldValueForTest(QStringLiteral("roi-component-operation")).toString();
-        QString text = QStringLiteral("当前运算：") + FamilyTitle(family);
+        QString text = FamilyTitle(family);
         if (!operation.isEmpty())
             text += QStringLiteral(" · ") + OperationTitle(family, operation);
         const int inputs = pageGuard->GetRoiInputRefs().size();
@@ -352,7 +326,6 @@ void DecorateRoiPage(TestWindow& window, PrototypePage& page)
     page.setProperty("laneDRoiDecorated", true);
     StyleTierSegments(page);
     StyleAdaptiveModes(page);
-    AddModeGridLegend(page);
     AddModeTooltips(page);
     AddRoiModeCapsule(page);
     AddRoiToolsEntry(window, page);

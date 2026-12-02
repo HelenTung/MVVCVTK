@@ -67,6 +67,12 @@ void ApplyTokenValues(QString& qss)
         {"@error", C(t.error)},
         {"@warning", C(t.warning)},
         {"@panelSoft", C(t.panelSoft)},
+        {"@axisX", C(t.axisX)},
+        {"@axisY", C(t.axisY)},
+        {"@axisZ", C(t.axisZ)},
+        {"@cardSurface", C(t.cardSurface)},
+        {"@cardBorder", C(t.cardBorder)},
+        {"@selectionAccent", C(t.selectionAccent)},
         {"@bodyPt", QString::number(t.bodyPt,'f',1)},
         {"@pageTitlePt", QString::number(t.pageTitlePt,'f',1)},
         {"@dockTitlePt", QString::number(t.dockTitlePt,'f',1)},
@@ -168,7 +174,7 @@ QMessageBox QDialogButtonBox QPushButton {
 }
 QMessageBox QDialogButtonBox QPushButton:hover { background: @hoverSurface; }
 QMessageBox QDialogButtonBox QPushButton:pressed { background: @selected; }
-QMessageBox QDialogButtonBox QPushButton:focus { border: 2px solid @focus; }
+QMessageBox QDialogButtonBox QPushButton:focus { border: 1px solid @focus; }
 QMessageBox QDialogButtonBox QPushButton:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
 }
@@ -329,6 +335,14 @@ QLabel[gridHeader="true"] { color: @muted; }
 QLabel[staticValue="true"] { color: @muted; }
 QWidget[cropCard="true"] { background: @surface; border: 1px solid @divider; border-radius: 2px; }
 QLabel[cropCardTitle="true"] { font-weight: @bodyWeight; }
+/* Stage-15.4：VGMAX 卡片（无外框，底边分隔）与裁切/姿态轴色标。 */
+QWidget[vgmaxCard="true"] {
+    background: @cardSurface; border: 0; border-bottom: 1px solid @cardBorder;
+    border-radius: 2px;
+}
+QLabel[axisLabel="X"] { color: @axisX; font-weight: 600; }
+QLabel[axisLabel="Y"] { color: @axisY; font-weight: 600; }
+QLabel[axisLabel="Z"] { color: @axisZ; font-weight: 600; }
 QWidget#prototypePageFooter QPushButton { padding: 2px 14px; min-height: 0; }
 QToolButton[uiCompact="true"] { padding: 2px 6px; min-height: 20px; }
 QLabel[mutedText="true"] { color: @muted; }
@@ -355,7 +369,7 @@ QPushButton, QToolButton {
 QPushButton:hover, QToolButton:hover { background: @hoverSurface; }
 QPushButton:pressed, QToolButton:pressed { background: @selected; }
 QPushButton:checked, QToolButton:checked { background: @primary; color: #ffffff; border-color: @controlLine; }
-QPushButton:focus, QToolButton:focus { border: 2px solid @focus; }
+QPushButton:focus, QToolButton:focus { border: 1px solid @focus; }
 QPushButton:disabled, QToolButton:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
 }
@@ -363,7 +377,7 @@ QPushButton[primaryCommand="true"], QPushButton[uiPrimary="true"], QToolButton[u
     background: @primary; color: #ffffff; border-color: @primary;
 }
 QPushButton[primaryCommand="true"]:hover, QPushButton[uiPrimary="true"]:hover { background: @primary; }
-QPushButton[primaryCommand="true"]:focus, QPushButton[uiPrimary="true"]:focus { border: 2px solid @focus; }
+QPushButton[primaryCommand="true"]:focus, QPushButton[uiPrimary="true"]:focus { border: 1px solid @focus; }
 QPushButton[primaryCommand="true"]:disabled, QPushButton[uiPrimary="true"]:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
 }
@@ -373,7 +387,11 @@ QToolButton[uiMode="true"] {
     border-radius: @buttonRadiuspx; padding: 3px 7px; min-height: 24px;
 }
 QToolButton[uiMode="true"]:hover { background: @hoverSurface; }
-QToolButton[uiMode="true"]:checked { background: @primary; color: #ffffff; }
+/* 选中态：VGMAX 钢蓝底 + 1px 边 + 左 2px 强调条；不再依赖 ✓ 前缀。 */
+QToolButton[uiMode="true"]:checked {
+    background: @primary; color: #ffffff; font-weight: 600;
+    border: 1px solid @selectionAccent; border-left: 2px solid @selectionAccent;
+}
 QToolButton[uiMode="true"][uiSubMode="true"] { padding: 2px 6px; min-height: 20px; }
 /* batch-10 .mode：固定列按钮用 2px 4px 内边距/29px 总高，给 5 运算完整中文标签留宽度。 */
 QToolButton[uiMode="true"][fixedGrid="true"] { padding: 2px 4px; min-height: 23px; }
@@ -418,7 +436,7 @@ QTextEdit:disabled, QPlainTextEdit:disabled {
     background: @disabledSurface; color: @disabledText; border-color: @disabledLine;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
-QTextEdit:focus, QPlainTextEdit:focus { border: 2px solid @focus; }
+QTextEdit:focus, QPlainTextEdit:focus { border: 1px solid @focus; }
 QLineEdit[uiInvalid="true"], QComboBox[uiInvalid="true"] { border: 2px solid @error; }
 QComboBox QAbstractItemView, QMenu {
     background: @surface; color: @text; border: 1px solid @divider; border-radius: 2px;

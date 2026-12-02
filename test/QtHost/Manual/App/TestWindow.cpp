@@ -55,6 +55,12 @@
 #include "Support/VgmaxUiCompat.h"
 #include "VgmaxWorkbenchExtensions.h"
 #include "ImportDialog.h"
+#include "SceneDevicePages.h"
+#include "SceneCameraDialog.h"
+#include "SceneLightingDialog.h"
+#include "Support/SceneDeviceModel.h"
+#include "Support/ArtifactCorrectionDialog.h"
+#include "Support/ModelPoseDialog.h"
 #include <vtkRenderer.h>
 #include <vtkImageData.h>
 #include <vtkSmartPointer.h>
@@ -111,6 +117,7 @@
 #include <QKeySequence>
 #include <QKeyEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPointer>
 #include <QLabel>
@@ -539,10 +546,74 @@ protected:
         painter.drawLine(QPointF(cx, cy + 1.5), QPointF(cx + 3.5, cy - 2.0));
     }
 };
+// 顶栏 16×16 单色线图标：不引入外部资源，随按钮统一绘制。
+QPixmap TopBarIconPixmap(const QString& kind)
+{
+    QPixmap pixmap(16, 16);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QPen pen(QColor(237, 237, 237, 220), 1.4);
+    pen.setCapStyle(Qt::RoundCap);
+    pen.setJoinStyle(Qt::RoundJoin);
+    painter.setPen(pen);
+    painter.setBrush(Qt::NoBrush);
+    if (kind == QLatin1String("folder")) {
+        painter.drawLine(2, 5, 7, 5);
+        painter.drawLine(7, 5, 8, 6);
+        painter.drawLine(8, 6, 14, 6);
+        painter.drawRect(QRectF(2.0, 6.0, 12.0, 7.0));
+    } else if (kind == QLatin1String("eye")) {
+        QPainterPath path;
+        path.moveTo(1.5, 8.0);
+        path.cubicTo(4.0, 3.5, 12.0, 3.5, 14.5, 8.0);
+        path.cubicTo(12.0, 12.5, 4.0, 12.5, 1.5, 8.0);
+        painter.drawPath(path);
+        painter.drawEllipse(QPointF(8.0, 8.0), 2.2, 2.2);
+    } else if (kind == QLatin1String("cube")) {
+        painter.drawRect(QRectF(3.0, 5.0, 8.0, 8.0));
+        painter.drawLine(3, 5, 6, 2);
+        painter.drawLine(11, 5, 14, 2);
+        painter.drawLine(6, 2, 14, 2);
+        painter.drawLine(14, 2, 14, 10);
+        painter.drawLine(14, 10, 11, 13);
+    } else if (kind == QLatin1String("layers")) {
+        painter.drawLine(2, 5, 8, 2);
+        painter.drawLine(8, 2, 14, 5);
+        painter.drawLine(14, 5, 8, 8);
+        painter.drawLine(8, 8, 2, 5);
+        painter.drawLine(2, 9, 8, 12);
+        painter.drawLine(8, 12, 14, 9);
+    } else if (kind == QLatin1String("ruler")) {
+        painter.drawRect(QRectF(2.0, 6.0, 12.0, 5.0));
+        for (int x = 4; x <= 12; x += 2) painter.drawLine(x, 6, x, 9);
+    } else if (kind == QLatin1String("wrench")) {
+        painter.drawEllipse(QPointF(5.0, 5.0), 2.6, 2.6);
+        painter.drawLine(7, 7, 13, 13);
+        painter.drawLine(11, 11, 13, 9);
+    } else if (kind == QLatin1String("file-text")) {
+        painter.drawRect(QRectF(3.0, 2.0, 10.0, 12.0));
+        painter.drawLine(5, 5, 11, 5);
+        painter.drawLine(5, 8, 11, 8);
+        painter.drawLine(5, 11, 9, 11);
+    }
+    return pixmap;
+}
+
+void addTopBarSeparator(QToolBar* bar)
+{
+    auto* separator = new QFrame(bar);
+    separator->setObjectName(QStringLiteral("topBarButtonSeparator"));
+    separator->setFrameShape(QFrame::VLine);
+    separator->setFixedWidth(1);
+    separator->setFixedHeight(24);
+    bar->addWidget(separator);
+}
+
 // 顶栏一级按钮统一工厂：同一 QToolButton[uiMode] + 子 QLabel、同一字体与内边距；
 // 状态（primary/checked）只由 QSS 改底色，不影响字体、字号与字重。
 QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QString& objectName,
-    bool primary, bool checkable, bool menuArrow)
+    bool primary, bool checkable, bool menuArrow, const QString& iconKind = {})
 {
     auto* button=new QToolButton(parent);
     button->setObjectName(objectName);button->setAccessibleName(text);
@@ -554,6 +625,15 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
     button->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
     auto* line=new QHBoxLayout(button);
     line->setContentsMargins(0,0,0,0);line->setSpacing(0);
+    if(!iconKind.isEmpty()){
+        auto* icon=new QLabel(button);
+        icon->setObjectName(QStringLiteral("topBarButtonIcon"));
+        icon->setFixedSize(16,16);
+        icon->setPixmap(TopBarIconPixmap(iconKind));
+        icon->setAttribute(Qt::WA_TransparentForMouseEvents);
+        line->addWidget(icon,0);
+        line->addSpacing(5);
+    }
     auto* label=new QLabel(text,button);
     label->setObjectName("topBarButtonText");
     label->setAlignment(Qt::AlignCenter);
@@ -561,16 +641,20 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
     label->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
     line->addWidget(label,0);
     if(menuArrow){
-        // 一级栏不显示任何箭头/分隔线；点击按钮即弹菜单，键盘仍可打开。
+        // 下拉指示：自绘细竖线 + ⌄，不再依赖 QToolButton 默认菜单箭头。
+        auto* arrow=new TopBarArrow(button);
+        arrow->setObjectName(QStringLiteral("topBarButtonArrow"));
+        line->addWidget(arrow,0);
     }
     // QToolButton 的 sizeHint 不统计内部布局，按纹理宽度设置最小宽度以保持紧凑。
     const int textWidth=QFontMetrics(button->font()).horizontalAdvance(text);
-    button->setMinimumWidth(textWidth+24);
+    button->setMinimumWidth(textWidth+24+(iconKind.isEmpty()?0:22)+(menuArrow?18:0));
     return button;
 }
 }
 TestWindow::TestWindow(std::uint64_t budgetMiB)
 {
+    m_sceneDevices = std::make_unique<SceneDeviceModel>();
     // 启动期先创建一个运行时承载回调与视图；BuildSession 时按管理器开关移交或保留。
     m_bootstrapRuntime = std::make_unique<SessionRuntime>();
     m_activeRuntime = m_bootstrapRuntime.get();
@@ -702,41 +786,111 @@ void TestWindow::BuildTopBar()
     m_topBar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_topBar->setFixedHeight(43);
     // 顶栏从“打开”开始，不显示品牌小字；窗口标题栏仍保留 ZF-CT 0.1.0。
-    m_openVolume=MakeTopBarButton(m_topBar,"打开","openVolume",false,false,false);
+    // D6：中性暗色工业按钮 + 16×16 文件夹图标；只在 hover/pressed/focus 用蓝底。
+    m_openVolume=MakeTopBarButton(m_topBar,"打开","openVolume",false,false,false,
+        QStringLiteral("folder"));
     m_openVolume->setShortcut(QKeySequence::Open);m_openVolume->setEnabled(false);
     m_openVolume->setToolTip("选择体数据，核对尺寸和间距后导入（Ctrl+O）。");
     m_topBar->addWidget(m_openVolume);
+    addTopBarSeparator(m_topBar);
     connect(m_openVolume,&QToolButton::clicked,this,[this]{
         if(!m_isReady||m_isClosing)return;
-        NavigateTo("Data");
-        if(auto* page=GetModule("Data"))if(page->GetActions().contains("Load"))page->SelectAction("Load");
-        // Stage-15.3：交互默认打开非模态导入弹窗；--background 无 --vgmax-dialogs 时属性为假，
-        // 既有 TestCaseRunner 断言（点 openVolume 后 import 页可见、无模态窗）逐字节不变。
-        if(qApp->property("vgmax.autoDialogs").toBool()) ShowImportDialog(*this);
+        OpenImportDialog();
     });
-    // 5 个模式入口；内部模块标识保持不变，显示层按原型标题映射。
+    // VGMAX 7 组：文件打开 | 视图与场景 | 几何 | 表面测定 | 分析测量 | 高级工具 | 报告。
     auto* group=new QActionGroup(this);group->setExclusive(true);
-    const QList<QPair<QString,QStringList>> definitions{
-        {"数据准备",{"Data","View","Rotation","Artifact"}},
-        {"表面测定",{"Surface"}},
-        {"几何运算",{"Roi","Crop"}},
-        {"分析测量",{"Part","Alignment","Wall","Gap"}},
-        {"报告",{"results"}}};
+    struct Definition final {
+        QString title;
+        QStringList pages;
+        QStringList menuPages;
+        QStringList extraActions;
+        QString icon;
+        bool hasMenu;
+    };
+    const QList<Definition> definitions{
+        {QStringLiteral("视图与场景"), {"View"}, {"View"},
+            {"scene-camera-open", "scene-light-open"}, QStringLiteral("eye"), true},
+        {QStringLiteral("几何"), {"Roi", "Crop"}, {"Roi", "Crop"}, {}, QStringLiteral("cube"), true},
+        {QStringLiteral("表面测定"), {"Surface"}, {"Surface"}, {}, QStringLiteral("layers"), false},
+        {QStringLiteral("分析测量"), {"Part", "Alignment", "Wall", "Gap"},
+            {"Part", "Alignment", "Wall", "Gap"}, {}, QStringLiteral("ruler"), true},
+        {QStringLiteral("高级工具"), {"Artifact"}, {},
+            {"artifact-dialog-open", "pose-dialog-open"}, QStringLiteral("wrench"), true},
+        {QStringLiteral("报告"), {"results"}, {"results"}, {}, QStringLiteral("file-text"), false},
+    };
     for(const auto& definition:definitions){
-        Mode mode;mode.title=definition.first;mode.pages=definition.second;mode.group=group;
-        auto* button=MakeTopBarButton(m_topBar,mode.title,"mode-"+mode.pages.value(0),false,true,false);
+        Mode mode;mode.title=definition.title;mode.pages=definition.pages;mode.group=group;
+        auto* button=MakeTopBarButton(m_topBar,mode.title,"mode-"+mode.pages.value(0),false,true,
+            definition.hasMenu, definition.icon);
         m_topBar->addWidget(button);mode.button=button;
-        if(mode.pages.size()>1){
+        if(definition.hasMenu){
             button->setPopupMode(QToolButton::InstantPopup);
             mode.menu=new QMenu(button);button->setMenu(mode.menu);ApplyMenuStyle(mode.menu);
         }
-        for(const auto& id:mode.pages){
+        for(const auto& id:definition.pages){
             auto* action=new QAction(PageTitle(id),this);action->setCheckable(true);
             action->setObjectName("nav-"+id);action->setData(id);group->addAction(action);
-            if(mode.menu)mode.menu->addAction(action);else button->setDefaultAction(action);
+            mode.navActions.append(action);
+            if(definition.hasMenu && definition.menuPages.contains(id)) mode.menu->addAction(action);
+            else if(!definition.hasMenu) button->setDefaultAction(action);
             connect(action,&QAction::triggered,this,[this,id]{NavigateTo(id);});
         }
+        // 高级工具：可见菜单只放弹窗入口；页面导航动作仍存在但不可见（测试兼容）。
+        if(mode.title==QStringLiteral("高级工具")){
+            auto* rotation=new QAction(PageTitle(QStringLiteral("Rotation")),this);
+            rotation->setCheckable(true);rotation->setObjectName(QStringLiteral("nav-Rotation"));
+            rotation->setData(QStringLiteral("Rotation"));group->addAction(rotation);
+            mode.navActions.append(rotation);
+            connect(rotation,&QAction::triggered,this,[this]{NavigateTo(QStringLiteral("Rotation"));});
+        }
+        for(const auto& id:definition.extraActions){
+            QAction* action=nullptr;
+            if(id==QStringLiteral("scene-camera-open")){
+                action=new QAction(QStringLiteral("相机…"),this);
+                connect(action,&QAction::triggered,this,[this]{
+                    if(m_sceneDevices) ShowSceneCameraDialog(*this);
+                });
+            }else if(id==QStringLiteral("scene-light-open")){
+                action=new QAction(QStringLiteral("灯光…"),this);
+                connect(action,&QAction::triggered,this,[this]{
+                    if(m_sceneDevices) ShowSceneLightingDialog(*this);
+                });
+            }else if(id==QStringLiteral("artifact-dialog-open")){
+                action=new QAction(QStringLiteral("校正…"),this);
+                connect(action,&QAction::triggered,this,[this]{ShowArtifactCorrectionDialog(*this);});
+            }else if(id==QStringLiteral("pose-dialog-open")){
+                action=new QAction(QStringLiteral("模型姿态…"),this);
+                connect(action,&QAction::triggered,this,[this]{ShowModelPoseDialog(*this);});
+            }
+            if(!action) continue;
+            action->setObjectName(id);
+            if(mode.menu) mode.menu->addAction(action);
+            mode.navActions.append(action);
+        }
         m_modes.push_back(mode);
+        if(&definition!=&definitions.back()) addTopBarSeparator(m_topBar);
+    }
+    // 隐藏兼容模式：不加入工具栏，只保留旧探针/自动化可定位的 mode-Data/nav-* 动作。
+    {
+        auto* legacyButton=new QToolButton(this);
+        legacyButton->setObjectName(QStringLiteral("mode-Data"));
+        legacyButton->hide();
+        auto* legacyMenu=new QMenu(legacyButton);
+        legacyButton->setMenu(legacyMenu);
+        Mode legacy;legacy.title=QStringLiteral("数据准备");
+        legacy.pages.append(QStringLiteral("Data"));
+        legacy.button=legacyButton;legacy.menu=legacyMenu;legacy.group=group;
+        const QStringList legacyIds{"Data","View","Rotation","Artifact"};
+        for(const auto& id:legacyIds){
+            auto* action=new QAction(PageTitle(id),this);action->setCheckable(true);
+            action->setObjectName("nav-"+id);action->setData(id);group->addAction(action);
+            legacyMenu->addAction(action);legacy.navActions.append(action);
+            if(id==QStringLiteral("Data"))
+                connect(action,&QAction::triggered,this,[this]{OpenImportDialog();});
+            else
+                connect(action,&QAction::triggered,this,[this,id]{NavigateTo(id);});
+        }
+        m_modes.push_back(legacy);
     }
     auto* stretch=new QWidget(m_topBar);stretch->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);m_topBar->addWidget(stretch);
     // 右侧最终只有“窗口与布局”“设置”，与左侧一级按钮同一工厂/样式。
@@ -3464,8 +3618,18 @@ void TestWindow::NavigateTo(const QString& pageId)
     if(m_isClosing)return;
     // 切往模块页时先退出相机/灯光辅助页，避免顶栏切页后仍滞留在 m_auxPages。
     HideAuxiliaryPage();
-    if(auto* page=GetPageWidget(pageId))m_pages->setCurrentWidget(page);
+    if(auto* page=GetPageWidget(pageId)){
+        // 导入页仅作为隐藏表单模型存在；不在右栏页面栈内，不能切为当前页。
+        if(m_pages->indexOf(page)<0)return;
+        m_pages->setCurrentWidget(page);
+    }
 }
+void TestWindow::OpenImportDialog()
+{
+    if (m_isClosing || !m_isReady) return;
+    ShowImportDialog(*this);
+}
+
 void TestWindow::ShowPage(const QString& pageId)
 {
     if(m_isClosing||!m_isReady)return;
@@ -3490,7 +3654,12 @@ void TestWindow::RefreshTopBarAvailability()
         {"Wall", "Start"}, {"Gap", "Start"}};
     for (const auto& mode : m_modes) {
         if (mode.menu) mode.menu->setToolTipsVisible(true);
-        const auto actions = mode.menu ? mode.menu->actions() : QList<QAction*>{mode.button->defaultAction()};
+        QList<QAction*> actions = mode.navActions.toList();
+        if (actions.isEmpty()) {
+            if (mode.menu) actions = mode.menu->actions();
+            else if (mode.button && mode.button->defaultAction())
+                actions << mode.button->defaultAction();
+        }
         for (auto* action : actions) {
             if (!action) continue;
             const auto id = action->data().toString();
@@ -3551,8 +3720,14 @@ void TestWindow::SyncNavigation()
         const bool active=std::any_of(mode.pages.cbegin(),mode.pages.cend(),
             [&](const QString& id){return PrototypePageId(id)==pageId;});
         if(mode.button)mode.button->setChecked(active);
-        const auto actions=mode.menu?mode.menu->actions():QList<QAction*>{mode.button?mode.button->defaultAction():nullptr};
-        for(auto* action:actions)if(action)action->setChecked(PrototypePageId(action->data().toString())==pageId);
+        QList<QAction*> actions = mode.navActions.toList();
+        if (actions.isEmpty()) {
+            if (mode.menu) actions = mode.menu->actions();
+            else if (mode.button && mode.button->defaultAction())
+                actions << mode.button->defaultAction();
+        }
+        for(auto* action:actions)
+            if(action) action->setChecked(PrototypePageId(action->data().toString())==pageId);
     }
     if(prototype){
         m_parameterDock->setWindowTitle("⠿ "+prototype->GetTitle());
@@ -3659,6 +3834,12 @@ void TestWindow::EnterSurfaceMode()
 void TestWindow::LeaveModeSession(const QString& pageId, bool changingPage)
 {
     // 只结束页面控件/候选会话；正式结果仍由数据图持有。
+    if (pageId == QStringLiteral("roi")) {
+        // 离页即安全取消未保存草稿：递增 serial、Cancel、清页面标志；失败时页面保留可重试状态。
+        if (auto* roi = GetPageForRuntime(m_activeRuntime, QStringLiteral("roi")))
+            roi->LeaveRoiSession();
+        return;
+    }
     if (pageId == QStringLiteral("crop")) {
         auto* crop = GetModule(QStringLiteral("Crop"));
         if (!crop || !crop->GetActions().contains(QStringLiteral("Exit"))) return;
@@ -4998,6 +5179,8 @@ bool TestWindow::IsPageActionEnabled(const QString& pageId, const QString& actio
 void TestWindow::RefreshObjects()
 {
     if(!m_isReady || m_isClosing || !m_objects)return;
+    if (auto* display = GetPageForRuntime(m_activeRuntime, QStringLiteral("display")))
+        display->SetGroupVisible(QStringLiteral("打开数据"), !HasActiveData());
     if (!m_boundRoiInputRevision.isEmpty()) {
         const auto session=m_activeRuntime?m_activeRuntime->runtime.GetSession():nullptr;
         const auto input=session?session->GetImageDescriptor():std::optional<ImageDescriptor>{};
@@ -7163,7 +7346,7 @@ bool TestWindow::ApplyState(const QString& state)
     if(state=="geometry-menu"){
         // 几何运算是双页模式：点击一级按钮展开 ROI/裁切 菜单，不直接落到 ROI。
         QToolButton* button=nullptr;QMenu* menu=nullptr;
-        for(auto& mode:m_modes)if(mode.title=="几何运算" && mode.menu){button=mode.button;menu=mode.menu;break;}
+        for(auto& mode:m_modes)if(mode.title==QStringLiteral("几何") && mode.menu){button=mode.button;menu=mode.menu;break;}
         if(!button || !menu)return false;
         menu->popup(button->mapToGlobal(QPoint(0,button->height())));
         m_statePopup=menu;return true;
@@ -9401,6 +9584,7 @@ TestWindow::~TestWindow()
 
 void TestWindow::DestroyRuntimePages(SessionRuntime& runtime)
 {
+    if (m_sceneDevices) m_sceneDevices->RemoveRuntime(&runtime);
     // 各模块仍拥有被重挂到统计栈的控件。先删原型页，再删模块和容器。
     if (runtime.pages) {
         const QSignalBlocker blocker(runtime.pages);
@@ -9408,6 +9592,11 @@ void TestWindow::DestroyRuntimePages(SessionRuntime& runtime)
             auto* page = runtime.pages->widget(0);
             runtime.pages->removeWidget(page);
             delete page;
+        }
+        // 隐藏导入表单模型不是 QStackedWidget 页，需单独销毁。
+        if (auto* importPage = runtime.pageById.value(QStringLiteral("import"))) {
+            runtime.pageById.remove(QStringLiteral("import"));
+            delete importPage;
         }
     }
     runtime.pageById.clear();
@@ -10086,6 +10275,12 @@ void TestWindow::RunClickChain(const QString& outputDir)
             QAction* action = nullptr;
             for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
             if (!action) { note("NAV missing action " + navObject); return false; }
+            // 隐藏兼容 mode-Data 不加入工具栏：直接触发菜单动作，不投递不可见的鼠标事件。
+            if (!button->isVisible()) {
+                action->trigger();
+                pump(300);
+                return true;
+            }
             note(QString("CLICK_HIT target=%1 class=%2 enabled=%3 visible=%4 menu-popup")
                 .arg(button->objectName()).arg(button->metaObject()->className())
                 .arg(button->isEnabled() ? 1 : 0).arg(button->isVisible() ? 1 : 0));
@@ -10225,8 +10420,12 @@ void TestWindow::RunClickChain(const QString& outputDir)
 
     // 1. 数据准备-导入
     beginStep("01-import");
-    navigate("mode-Data", "nav-Data");
-    waitPage("import");
+    // D1：导入页不再进入右栏；统一从非模态 ImportDialog 进入，提交后仍停留显示页。
+    OpenImportDialog();
+    pump(300);
+    note(QString("IMPORT dialog-visible=%1").arg(
+        findChild<QWidget*>(QStringLiteral("vgmaxImportDialog"))
+        && findChild<QWidget*>(QStringLiteral("vgmaxImportDialog"))->isVisible() ? 1 : 0));
     if (const auto session = GetSession()) {
         if (const auto descriptor = session->GetImageDescriptor())
             note(QString("DATA dims=%1,%2,%3 spacing=%4,%5,%6 origin=%7,%8,%9")
@@ -10234,7 +10433,6 @@ void TestWindow::RunClickChain(const QString& outputDir)
                 .arg(descriptor->spacing[0]).arg(descriptor->spacing[1]).arg(descriptor->spacing[2])
                 .arg(descriptor->origin[0]).arg(descriptor->origin[1]).arg(descriptor->origin[2]));
     }
-    clickGroupToggle("import", "空间信息");
     finishStep("01-import");
 
     // 2. 数据准备-显示
@@ -10697,6 +10895,11 @@ void TestWindow::RunClickChain2(const QString& outputDir)
             QAction* action = nullptr;
             for (auto* candidate : menu->actions()) if (candidate->objectName() == navObject) { action = candidate; break; }
             if (!action) { note("NAV missing action " + navObject); return false; }
+            if (!button->isVisible()) {
+                action->trigger();
+                pump(300);
+                return true;
+            }
             const QPoint center = button->mapToGlobal(button->rect().center());
             QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
                 button->rect().center(), center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
@@ -10927,8 +11130,8 @@ void TestWindow::RunClickChain2(const QString& outputDir)
 
     // 5. 表面报告“网格点数”修复验证：导出 HTML/CSV 并检查
     beginStep("05-surface-report");
-    navigate("mode-Data", "nav-Data");
-    waitPage("import");
+    ShowPage(QStringLiteral("display"));
+    waitPage("display");
     clickWidget(findChild<QToolButton*>("mode-Surface"));
     waitPage("surface");
     clickWidget(findChild<QPushButton*>("surface-run"));
@@ -20786,8 +20989,11 @@ void TestWindow::RunCropCheckMatrix(const QString& outputDir, bool checkSourceSw
             };
             const auto clickRoi = [&](const QString& name) {
                 auto* target = roiButton(name);
-                if (!reveal(target)) return false;
-                QTest::mouseClick(target, Qt::LeftButton);
+                if (!target || !target->isEnabled()) return false;
+                // 运算族/参数已移入 RoiToolsDialog，规范控件保留但隐藏；可见时走真实鼠标，
+                // 隐藏时走同一 button 的 click()，保证既有点击链仍覆盖真实提交。
+                if (reveal(target)) QTest::mouseClick(target, Qt::LeftButton);
+                else target->click();
                 pump(100);
                 return true;
             };
@@ -25589,7 +25795,14 @@ void TestWindow::BuildRuntimePages()
                     cropPage->RefreshCropProjection();
                 };
             }
-            m_pages->addWidget(prototype);
+            // D1：导入页只保留不可见表单模型，不进入右栏 QStackedWidget；字段/提交链仍可用。
+            if (pageId == QStringLiteral("import")) prototype->hide();
+            else m_pages->addWidget(prototype);
+            if (pageId == QStringLiteral("display")) {
+                if (auto* open = prototype->findChild<QPushButton*>(QStringLiteral("open-data-guide"))) {
+                    QObject::connect(open, &QPushButton::clicked, this, [this] { OpenImportDialog(); });
+                }
+            }
             const QMap<QString,QString> firstTools{{"Data","Load"},{"View","Set"},{"Rotation","Rotate"},{"Artifact","Ring"},{"Roi","Begin"},{"Crop","Start"},{"Part","Start"},{"Surface","GlobalAutomatic"},{"Alignment","ImportReference"},{"Wall","Start"},{"Gap","Start"}};
             if(page->GetActions().contains(firstTools.value(page->GetName())))page->SetInitialAction(firstTools.value(page->GetName()));
             page->onMessage = [this,page](const QString& message) {
@@ -25696,7 +25909,7 @@ void TestWindow::ImportDataset(SessionRuntime* owner, const QJsonObject& params,
             reject(error);
             return;
         }
-        target->lastPageId = QStringLiteral("import");
+        target->lastPageId = QStringLiteral("display");
         if (!ActivateRuntime(newKey, &error)) {
             RetireDatasetRuntime(newKey);
             reject(error);
@@ -25770,7 +25983,7 @@ bool TestWindow::CreateEmptyDatasetRuntime(QString* error)
     } while (m_sessionManager.Find(key.toStdString()));
     auto* empty = CreateRuntime(key, error);
     if (!empty) return false;
-    empty->lastPageId = QStringLiteral("import");
+    empty->lastPageId = QStringLiteral("display");
     return true;
 }
 
@@ -29335,11 +29548,12 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
             F1F8Pump(300);
             return button->isChecked();
         };
+        // D8：选中态由 :checked 底色/描边表达，文本不再带 ✓ 前缀。
         const auto hasCheck = [](QAbstractButton* button) {
-            return button && button->text().startsWith(QStringLiteral("✓"));
+            return button && button->isChecked() && !button->text().contains(QStringLiteral("✓"));
         };
         const auto noCheck = [](QAbstractButton* button) {
-            return button && !button->text().startsWith(QStringLiteral("✓"));
+            return button && !button->isChecked() && !button->text().contains(QStringLiteral("✓"));
         };
         const auto markTexts = [](std::initializer_list<QAbstractButton*> buttons) {
             QStringList parts;

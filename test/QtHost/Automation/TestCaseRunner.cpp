@@ -6007,8 +6007,9 @@ int CheckUiDatasetSessions(TestWindow& window)
                 "the previous import has released the workbench");
             open->click();
             auto* page = window.GetPageWidgetForTest("import");
-            Check(page && page->isVisible() && page->SetFieldText("import-file", path),
-                "Open shows the actual import form");
+            // D1：导入页是隐藏表单模型；Open 打开 ImportDialog，字段仍写入同一规范模型。
+            Check(page && page->SetFieldText("import-file", path),
+                "Open exposes the actual import form model");
             for (int axis = 0; axis < 3; ++axis) {
                 auto* dimension = page->findChild<QLineEdit*>(QString("import-dimension-%1").arg(axis));
                 auto* spacing = page->findChild<QLineEdit*>(QString("import-spacing-%1").arg(axis));
@@ -6054,7 +6055,8 @@ int CheckUiDatasetSessions(TestWindow& window)
         {
             auto* dock = window.findChild<QDockWidget*>("grayHistogramDock");
             auto* report = window.findChild<QAction*>("nav-results");
-            auto* data = window.findChild<QAction*>("nav-Data");
+            // D1：nav-Data 现在是导入弹窗；报告页往返回到显示页用 nav-View。
+            auto* data = window.findChild<QAction*>("nav-View");
             auto* collapse = window.findChild<QAction*>("toggleGrayCollapsed");
             Check(dock && report && data && collapse, "histogram layout commands are present");
             const auto processLayout = [] { QCoreApplication::processEvents(); };
@@ -6226,7 +6228,7 @@ int CheckUiDatasetSessions(TestWindow& window)
         Check(Wait([&] { return editor->GetState().hasDraft && roiPage->IsPageActionEnabled("roi-confirm"); }, timeoutMs),
             "R1B-P1-01: rounded rectangle draft opens");
         cancelDraft();
-        Check(rounded->isChecked() && rounded->text() == QStringLiteral("✓圆角矩形"),
+        Check(rounded->isChecked() && rounded->text() == QStringLiteral("圆角矩形"),
             "R1B-P1-01: rounded rectangle stays selected with no draft");
         const auto startBrush = [&](QAbstractButton* button, const QString& checkedText) {
             button->click();
@@ -6240,9 +6242,9 @@ int CheckUiDatasetSessions(TestWindow& window)
             Check(button->isChecked() && button->text() == checkedText && !rounded->isChecked(),
                 "R1B-P1-01: brush selection survives subsequent observation");
         };
-        startBrush(brush2d, QStringLiteral("✓二维笔刷"));
+        startBrush(brush2d, QStringLiteral("二维笔刷"));
         cancelDraft();
-        startBrush(brush3d, QStringLiteral("✓三维笔刷"));
+        startBrush(brush3d, QStringLiteral("三维笔刷"));
         cancelDraft();
         Check(rounded->isChecked(), "R1B-P1-01: closing a brush draft restores the shape selection");
         const auto beforeContour = window.GetRecords().GetRecords()["records"].toArray().size();
@@ -6253,11 +6255,11 @@ int CheckUiDatasetSessions(TestWindow& window)
                 const auto record = records.at(index).toObject();
                 if (record["action"] == "DrawContour2D" && record["status"] == "PreviewReady")
                     return editor->GetState().hasDraft && contour->isChecked()
-                        && contour->text() == QStringLiteral("✓二维轮廓") && !rounded->isChecked();
+                        && contour->text() == QStringLiteral("二维轮廓") && !rounded->isChecked();
             }
             return false;
         }, timeoutMs), "R1B-P1-01: the observed page starts and retains DrawContour2D");
-        startBrush(brush2d, QStringLiteral("✓二维笔刷"));
+        startBrush(brush2d, QStringLiteral("二维笔刷"));
 
         const auto sliceEndpoint = window.GetSession()->GetRenderViewEndpoint("slice-top-down");
         QVTKOpenGLNativeWidget* slice = nullptr;
@@ -6315,7 +6317,7 @@ int CheckUiDatasetSessions(TestWindow& window)
             return false;
         }, timeoutMs), "R1B-P1-01: Confirm publishes both distinct slice strokes");
         roiPanel->Observe();
-        Check(brush2d->isChecked() && brush2d->text() == QStringLiteral("✓二维笔刷") && !rounded->isChecked(),
+        Check(brush2d->isChecked() && brush2d->text() == QStringLiteral("二维笔刷") && !rounded->isChecked(),
             "R1B-P1-01: the published brush remains selected");
         std::cout << "R1B-P1-01 PASS DrawBrush2D DrawBrush3D DrawContour2D contour-to-brush two-stroke-publication"
                   << " path_points=" << strokes.front().size() << ',' << strokes.back().size() << std::endl;
@@ -6362,30 +6364,23 @@ int CheckUiDatasetSessions(TestWindow& window)
                     return renderer->HasViewProp(prop) && prop->GetVisibility();
                 });
             };
-            const bool paused = Wait([&] {
+            // D5/L3：离开 ROI 页不再“挂起草稿”，而是安全取消并释放视口输入。
+            const bool cancelled = Wait([&] {
                 const auto hidden = editor->GetState();
-                return hidden.hasDraft && !hidden.isVisible && !ownsRoiInput() && visibleDraftProps() == 0;
+                return !hidden.hasDraft && !hidden.isVisible && !ownsRoiInput()
+                    && visibleDraftProps() == 0;
             }, timeoutMs);
-            if (!paused)
-                std::cout << "ROI_PAGE_PAUSE hasDraft=" << editor->GetState().hasDraft
+            if (!cancelled)
+                std::cout << "ROI_PAGE_LEAVE hasDraft=" << editor->GetState().hasDraft
                           << " visible=" << editor->GetState().isVisible << " owner=" << ownsRoiInput()
                           << " visibleProps=" << visibleDraftProps() << std::endl;
-            Check(paused, "B6b-03: leaving ROI hides draft props and releases viewport input");
+            Check(cancelled, "B6b-03: leaving ROI safely cancels the draft and releases viewport input");
             window.ShowPage("roi");
             Check(Wait([&] {
                 const auto restored = editor->GetState();
-                return restored.hasDraft && restored.isVisible && ownsRoiInput()
-                    && restored.draft->source == state.draft->source
-                    && restored.draft->nodes.front().primitive.localToSource == state.draft->nodes.front().primitive.localToSource
-                    && std::any_of(draftProps.begin(), draftProps.end(), [&](const auto& prop) {
-                        return renderer->HasViewProp(prop) && prop->GetVisibility();
-                    });
-            }, timeoutMs), "B6b-03: returning restores the same draft and overlays");
-            auto* cancel = page->findChild<QPushButton*>("roi-cancel");
-            Check(cancel && cancel->isEnabled(), "ROI explicit Cancel is available");
-            cancel->click();
-            Check(Wait([&] { return !editor->GetState().hasDraft && !ownsRoiInput(); }, timeoutMs),
-                "B6b-03: explicit cancellation retires the draft and input ownership");
+                return !restored.hasDraft && !ownsRoiInput()
+                    && visibleDraftProps() == 0;
+            }, timeoutMs), "B6b-03: returning stays clean after the safe cancel");
         }
 #endif
 #ifdef MANUAL_ROTATION
@@ -6469,10 +6464,11 @@ int CheckUiDatasetSessions(TestWindow& window)
             auto* hint = page ? page->findChild<QLabel*>("import-limit-hint") : nullptr;
             // P3-C：先等页脚从“导入占用中”收口到数据集上限原因，避免读到瞬时提示。
             Check(Wait([&] {
-                return submit && !submit->isEnabled() && hint && hint->isVisible()
+                return submit && !submit->isEnabled() && hint
+                    && !hint->text().isEmpty()
                     && hint->text().contains(QStringLiteral("最多同时打开"));
             }, timeoutMs), "dataset limit disables Import and Use footer");
-            Check(hint && hint->isVisible() && hint->text().contains(QStringLiteral("最多同时打开")),
+            Check(hint && !hint->text().isEmpty() && hint->text().contains(QStringLiteral("最多同时打开")),
                 "dataset limit shows the inline footer hint");
             // 导入阶段弹窗由 150ms 轮询收口；先等它释放工作台，再断言“无阻塞弹窗”，
             // 与下方菜单动作前的同一等待一致，避免把收口中的进度窗误判为阻塞对话框。

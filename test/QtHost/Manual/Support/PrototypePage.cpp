@@ -1279,7 +1279,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         // batch-09 73：输入体数据只读 chip（“当前”徽标），不提供手输入口。
         auto* section = new QWidget(row);
         section->setObjectName("cropInputSection");
-        section->setProperty("readonlyRef", true);
+        section->setProperty("vgmaxCard", true);
         auto* box = new QVBoxLayout(section);
         box->setContentsMargins(8, 6, 8, 6);
         box->setSpacing(4);
@@ -1295,6 +1295,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         m_cropInputChip->setObjectName("cropInputChip");
         m_cropInputChip->setProperty("roiChip", true);
         m_cropInputChip->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        // 输入源由下拉与页脚状态表达；chip 保留对象名供探针回读，不再常驻占位。
+        m_cropInputChip->hide();
         // 可交互选择器：原始体数据 / 各裁切预览节点 / 各已裁切结果。
         // 只读 chip 仍是当前输入源的样式与探针回读，不因新增下拉而移除。
         m_cropInputSelector = new QComboBox(section);
@@ -1439,6 +1441,8 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
         for (int axis = 0; axis < 3; ++axis) {
             auto* axisLabel = new QLabel(axisNames.at(axis), holder);
             axisLabel->setProperty("gridHeader", true);
+            axisLabel->setProperty("axisLabel", axisNames.at(axis));
+            axisLabel->setObjectName(QStringLiteral("crop-grid-axis-%1").arg(axis));
             grid->addWidget(axisLabel, axis + 1, 0);
             for (int column = 0; column < 3; ++column) {
                 const auto linkedId = QStringLiteral("crop-%1").arg(columnKeys.at(column));
@@ -1681,8 +1685,7 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     if (!label.contains('\n')) {
                         if (auto* tool = qobject_cast<QToolButton*>(button)) {
                             const int columnWidth = std::max(1, 354 / std::max(1, columns));
-                            const int reserve = field.checkMark ? 20 : 10;
-                            const int textBudget = std::max(24, columnWidth - reserve);
+                            const int textBudget = std::max(24, columnWidth - 10);
                             const auto fullWidth = tool->fontMetrics().horizontalAdvance(label);
                             const auto display = fullWidth <= textBudget ? label
                                 : tool->fontMetrics().elidedText(
@@ -1701,20 +1704,6 @@ void PrototypePage::BuildField(QVBoxLayout* layout, const ProtoField& field, con
                     if (!field.disabledOptionReason.isEmpty()) button->setToolTip(field.disabledOptionReason);
                 } else if (field.options[index].first == field.text) button->setChecked(true);
                 group->addButton(button, index);
-                // 原型模式/运算按钮用“✓”标出当前选中项；勾选框自身已有指示器。
-                if (field.checkMark && !field.checkStyle) {
-                    const auto plain = label;
-                    const auto display = button->property("displayLabel").toString();
-                    const auto shown = display.isEmpty() ? plain : display;
-                    const auto refreshMark = [button, plain, shown](bool checked) {
-                        auto* tool = qobject_cast<QToolButton*>(button);
-                        if (!tool || plain.contains('\n')) return;
-                        tool->setText(checked ? QStringLiteral("✓") + shown : shown);
-                        tool->setToolTip(plain);
-                    };
-                    connect(button, &QAbstractButton::toggled, this, refreshMark);
-                    refreshMark(button->isChecked());
-                }
                 if (grid) {
                     // 隐藏选项（如合并固定新建）不占网格槽位，避免固定列出现空洞。
                     if (!button->property("forceHidden").toBool()) {
@@ -2739,6 +2728,26 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
         if (ToNumber(value.toString(), parsed)) value = QJsonValue(parsed);
     }
     m_dirtyFields.remove(field.id);
+    // 档位切换是用户显式意图：有草稿时先安全撤销，Cancel 成功后才落新档；
+    // Cancel 失败保留旧档与草稿，绝不因为“档位按钮已点”而静默丢输入。
+    if (m_spec.id == QLatin1String("roi") && field.id == QLatin1String("roi-tier")) {
+        const auto previousTier = m_values.value(field.id).toString(QStringLiteral("basic"));
+        const auto targetTier = value.toString();
+        if (targetTier == previousTier) return;
+        if (m_roiTierSwitchPending) {
+            SyncRoiModeFieldButton(field.id, previousTier);
+            return;
+        }
+        if (NeedsRoiDraftCancel()) {
+            RequestRoiTierSwitch(targetTier);
+            return;
+        }
+        // 无草稿切档直接落档，不能走后续 m_userEdited.insert("roi-tier")——
+        // 那会把档位按钮记成“用户编辑”，让 HasRoiDraft() 误判幽灵草稿。
+        ApplyRoiTierSelection(targetTier);
+        SetStatus(QString(), false);
+        return;
+    }
     // 同一滑杆值的去抖/释放重复提交不重复发 Host。
     const auto current = m_values.value(field.id);
     if (!choiceField && !dirty && exact && current.isDouble() && value == current) return;
@@ -2869,15 +2878,9 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
                 QString target = RoiFieldRef("roi-edit-target");
                 if (target.isEmpty()) target = m_selectedRoiRef;
                 if (target.isEmpty()) {
-                    // 无目标：回退为新建，已打开草稿的输出方式保持 CreateNew，
-                    // 不能把“缺少运算输入”的拒绝态留给下一次合法提交。
-                    m_values.insert(field.id, QStringLiteral("CreateNew"));
-                    SyncRoiModeFieldButton(field.id, QStringLiteral("CreateNew"));
-                    m_roiOutputExplicit = false;
-                    if (m_roiDraftOpen && m_panel)
-                        m_panel->SetParameterPatch(QStringLiteral("SetDraft"),
-                            QJsonObject{{QStringLiteral("outputMode"), QStringLiteral("CreateNew")}});
-                    SetStatus(QStringLiteral("请先在场景树选择要更新的 ROI。"), true);
+                    // 保留用户的“更新已有”选择并按需展开目标行；确认由页脚禁用，
+                    // 不再静默回退 CreateNew，避免吞掉用户意图。
+                    SetStatus(QStringLiteral("请选择目标 ROI 后再确认更新。"), true);
                     UpdateFooterState();
                 } else if (!m_roiEditActive) {
                     // 旧 CreateNew 草稿 Begin 时没有目标，Host 不会为它建立 m_updateTarget；
@@ -3770,6 +3773,21 @@ void PrototypePage::UpdateConditions()
                 if (holder->objectName() == QLatin1String("prototypeFieldRow"))
                     cell->setVisible(visible);
     }
+    // 更新目标只在“更新已有”或树端编辑态按需展开；新建态不占位。
+    if (m_spec.id == QLatin1String("roi")) {
+        const bool showTarget = m_values.value(QStringLiteral("roi-output-mode")).toString()
+                == QLatin1String("UpdateTarget")
+            || m_values.value(QStringLiteral("roi-task")).toString() == QLatin1String("edit");
+        for (auto& widgets : m_fields) {
+            if (widgets.fieldId != QLatin1String("roi-edit-target") || !widgets.row) continue;
+            widgets.row->setVisible(showTarget);
+            if (auto* cell = widgets.row->parentWidget())
+                if (auto* holder = cell->parentWidget())
+                    if (holder->objectName() == QLatin1String("prototypeFieldRow"))
+                        cell->setVisible(showTarget);
+            break;
+        }
+    }
     ApplyRoiTier();
 }
 namespace {
@@ -4013,7 +4031,9 @@ void PrototypePage::ApplyRoiTier()
                 for (const auto& encoded : m_roiModeOrder)
                     if (m_roiModeButtons.value(encoded) == firstVisible) {
                         m_roiGridTierSyncing = true;
+                        m_roiModeAutoSelecting = true;
                         SelectRoiModeGrid(encoded);
+                        m_roiModeAutoSelecting = false;
                         m_roiGridTierSyncing = false;
                         break;
                     }
@@ -4084,7 +4104,9 @@ bool PrototypePage::FieldEmpty(const QString& fieldId) const
 {
     for (const auto& widgets : m_fields) {
         if (widgets.fieldId != fieldId) continue;
-        if (!widgets.row || !widgets.row->isVisible()) return true;
+        // 导入页是隐藏表单模型：行不可见不代表字段为空。
+        if (!widgets.row || (!widgets.row->isVisible()
+                && m_spec.id != QStringLiteral("import"))) return true;
         if (widgets.text) return widgets.text->text().trimmed().isEmpty();
         if (widgets.combo) return widgets.combo->currentData().toString().isEmpty();
         if (widgets.matrix) return widgets.matrix->toPlainText().trimmed().isEmpty();
@@ -5194,7 +5216,14 @@ void PrototypePage::ResumeGapStartAfterPeakEstimate()
 }
 QJsonObject PrototypePage::CollectForTest(const QString& action, bool* isValid) const
 {
-    auto params = Collect(action, true);
+    // 隐藏的导入表单模型没有可见行；按全部规范字段收集，保持弹窗/测试同一提交语义。
+    auto params = Collect(action, m_spec.id != QStringLiteral("import"));
+    if (isValid) *isValid = !m_collectInvalid;
+    return params;
+}
+QJsonObject PrototypePage::CollectForTest(const QString& action, bool* isValid, bool visibleOnly) const
+{
+    auto params = Collect(action, visibleOnly);
     if (isValid) *isValid = !m_collectInvalid;
     return params;
 }
@@ -7087,7 +7116,8 @@ void PrototypePage::ShowImportFailure(const QString& category, const QString& de
 void PrototypePage::SendImportAction()
 {
     if (!m_panel) { SetStatus("当前页面暂不可用。", true); return; }
-    auto params = Collect("Load", true);
+    // 导入页是隐藏表单模型：按全部规范字段收集，不能因页/行不可见漏掉输入。
+    auto params = Collect("Load", m_spec.id != QStringLiteral("import"));
     if (m_collectInvalid) return;
     const auto path = params.value("filePath").toString().trimmed();
     const bool tiffMode = params.value("importMode").toString() == "TiffFolder";
@@ -7167,6 +7197,8 @@ void PrototypePage::SendImportAction()
 }
 bool PrototypePage::IsFieldActive(const ProtoField& field) const
 {
+    // 导入页是隐藏表单模型：页/行不可见不代表字段未设置，页脚就绪判断按规范值处理。
+    if (m_spec.id == QStringLiteral("import")) return true;
     for (const auto& item : m_fields) if (item.fieldId == field.id) return item.row && item.row->isVisible();
     return false;
 }
@@ -7680,6 +7712,85 @@ void PrototypePage::EndRoiTool()
     if (!m_panel) return;
     try { m_panel->SendAction("EndDrawing", QJsonObject{}); } catch (const std::exception&) {}
 }
+bool PrototypePage::NeedsRoiDraftCancel() const
+{
+    if (m_spec.id != QLatin1String("roi")) return false;
+    if (m_roiDraftOpen || m_roiShapePending || m_roiToolPending || m_roiToolDraft
+        || m_roiOperationPending || m_roiEditActive || !m_roiTool.isEmpty())
+        return true;
+    return m_panel && m_panel->GetObservedState().value(QStringLiteral("hasDraft")).toBool();
+}
+
+void PrototypePage::ApplyRoiTierSelection(const QString& targetTier)
+{
+    if (m_spec.id != QLatin1String("roi") || targetTier.isEmpty()) return;
+    m_values.insert(QStringLiteral("roi-tier"), targetTier);
+    SyncRoiModeFieldButton(QStringLiteral("roi-tier"), targetTier);
+    RoiTierSettings().setValue(QStringLiteral("roi/tier"), targetTier);
+    UpdateConditions();
+    UpdateFooterState();
+}
+
+void PrototypePage::RequestRoiTierSwitch(const QString& targetTier)
+{
+    if (!m_panel || m_spec.id != QLatin1String("roi") || m_roiTierSwitchPending) return;
+    const auto previousTier = m_values.value(QStringLiteral("roi-tier")).toString(QStringLiteral("basic"));
+    if (targetTier == previousTier) return;
+    m_roiTierSwitchPending = true;
+    m_pendingRoiTier = targetTier;
+    // 先回显旧档，等 Cancel 成功后再生效新档，避免“看起来已切换”的假状态。
+    SyncRoiModeFieldButton(QStringLiteral("roi-tier"), previousTier);
+    if (m_body) m_body->setEnabled(false);
+    if (!m_roiTool.isEmpty()) EndRoiTool();
+    const quint64 serial = ++m_roiFormSerial;
+    const QPointer<PrototypePage> self(this);
+    const auto finish = [self, serial](bool success, const QString& message) {
+        if (!self || !self->IsRoiDraftIntentCurrent(serial)) return;
+        self->m_roiTierSwitchPending = false;
+        if (self->m_body) self->m_body->setEnabled(self->m_spec.bodyEnabled);
+        if (!success) {
+            self->SyncRoiModeFieldButton(QStringLiteral("roi-tier"),
+                self->m_values.value(QStringLiteral("roi-tier")).toString(QStringLiteral("basic")));
+            self->SetStatus(message.isEmpty() ? QStringLiteral("取消 ROI 草稿失败，未切换档位。")
+                                             : message, true);
+            self->UpdateFooterState();
+            return;
+        }
+        const auto target = self->m_pendingRoiTier;
+        self->m_pendingRoiTier.clear();
+        self->m_roiDraftOpen = false;
+        self->m_roiShapePending = false;
+        self->m_roiToolDraft = false;
+        self->m_roiToolPending = false;
+        ++self->m_roiOperationSerial;
+        self->m_roiOperationPending = false;
+        self->ClearRoiPageDraftState();
+        self->ApplyRoiTierSelection(target);
+        self->SetStatus(QString(), false);
+    };
+    try {
+        m_panel->SendAction(QStringLiteral("Cancel"), QJsonObject{},
+            [finish](const QString& status, const QJsonObject& result) {
+                const bool ok = status == QLatin1String("Succeeded")
+                    || status == QLatin1String("SucceededWithDisplayFailure");
+                const auto message = result.value(QStringLiteral("message")).toString();
+                finish(ok, message);
+            });
+    } catch (const std::exception& error) {
+        finish(false, QString::fromUtf8(error.what()));
+    }
+    // Cancel 是短命令；若回调丢失，恢复可操作态而不是永久锁死页面。
+    QTimer::singleShot(5000, this, [self, serial] {
+        if (!self || !self->IsRoiDraftIntentCurrent(serial) || !self->m_roiTierSwitchPending) return;
+        self->m_roiTierSwitchPending = false;
+        if (self->m_body) self->m_body->setEnabled(self->m_spec.bodyEnabled);
+        self->SyncRoiModeFieldButton(QStringLiteral("roi-tier"),
+            self->m_values.value(QStringLiteral("roi-tier")).toString(QStringLiteral("basic")));
+        self->SetStatus(QStringLiteral("取消 ROI 草稿超时，未切换档位。"), true);
+        self->UpdateFooterState();
+    });
+}
+
 void PrototypePage::CancelRoiDraftForModeSwitch()
 {
     if (!m_panel || m_spec.id != "roi") return;
@@ -7921,6 +8032,8 @@ void PrototypePage::SendRoiEdit(const QString& ref)
                 if (!shape.isEmpty() && shape != "MaskReference") {
                     try { m_panel->SendAction("EditControlPoint", QJsonObject{}); } catch (const std::exception&) {}
                 }
+                // 离页取消清掉了旧 suspension 的 restore 标记；新编辑草稿必须显式恢复可见/输入。
+                if (m_panel->setRoiPageActive) m_panel->setRoiPageActive(true);
                 std::cout << "ROI_EDIT_OPEN ref=" << ref.toStdString() << " status=" << status.toStdString()
                           << " shape=" << shape.toStdString() << '\n';
             } else {
@@ -8086,9 +8199,7 @@ void PrototypePage::RefreshRoiOpInputSummary()
 {
     if (!m_roiOpInputSummary) return;
     QString text;
-    if (m_roiInputRefs.isEmpty()) {
-        text = QStringLiteral("当前运算输入：未设置（在对象树选择后右键“设为 ROI 输入”）");
-    } else {
+    if (!m_roiInputRefs.isEmpty()) {
         QStringList parts;
         for (int index = 0; index < m_roiInputRefs.size(); ++index) {
             const auto name = m_roiInputNames.value(index, m_roiInputRefs.at(index));
@@ -8096,13 +8207,13 @@ void PrototypePage::RefreshRoiOpInputSummary()
                 && m_roiInputRefs.at(index) == m_roiInputPrimaryRef;
             parts << (isPrimary ? name + QStringLiteral("（主）") : name);
         }
-        text = QStringLiteral("当前运算输入：") + parts.join(QStringLiteral("、"));
-        // 单选且没有显式主 ROI 时明确写出来，避免用户误以为差集已可直接执行。
+        text = QStringLiteral("输入：") + parts.join(QStringLiteral("、"));
         if (m_roiInputPrimaryRef.isEmpty() && m_roiInputRefs.size() == 1)
             text += QStringLiteral("（未指定主 ROI）");
     }
     m_roiOpInputSummary->setText(text);
     m_roiOpInputSummary->setToolTip(text);
+    m_roiOpInputSummary->setVisible(!text.isEmpty());
 }
 void PrototypePage::RefreshRoiChips()
 {
@@ -8348,7 +8459,7 @@ void PrototypePage::RefreshRoiModeGrid()
         const auto shown = display.isEmpty() ? plain : display;
         const QSignalBlocker blocker(button);
         button->setChecked(active);
-        button->setText(active ? QStringLiteral("✓") + shown : shown);
+        button->setText(shown);
         button->setToolTip(plain);
     }
     if (exclusive) group->setExclusive(true);
@@ -8410,7 +8521,7 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     const bool sameMode=RoiGridOptionActive(encoded);
     const bool operating = !OperationFamily().isEmpty();
     const bool keepsDraft = kind == "tool" && !operating && m_roiDraftOpen;
-    const bool creation = !m_roiGridTierSyncing
+    const bool creation = !m_roiModeAutoSelecting
         && (kind == "shape" || kind == "grow" || kind == "family"
             || (kind == "tool" && value != "EditControlPoint"));
     const bool leftEdit = creation && !keepsDraft && LeaveRoiEditForModeSwitch();
@@ -8458,13 +8569,14 @@ void PrototypePage::SelectRoiModeGrid(const QString& encoded)
     SyncRoiModeFieldButton("roi-tool", m_values.value("roi-tool").toString());
     SyncRoiModeFieldButton("roi-family", m_values.value("roi-family").toString());
     SyncRoiModeFieldButton("roi-grow-mode", m_values.value("roi-grow-mode").toString());
-    if (!m_roiGridTierSyncing && !leftEdit && !keepsDraft && (!sameMode || (creation && operating)))
+    // 取消旧草稿与档位按钮同步解耦：自动归一化也允许安全取消，避免残留旧模式草稿。
+    if (!leftEdit && !keepsDraft && (!sameMode || (creation && operating)))
         CancelRoiDraftForModeSwitch();
-    // 只有明确选择模式才打开交互草稿。档位归一化只更新按钮。
-    if (!m_roiGridTierSyncing && kind == "tool") SetRoiTool(value);
+    // 只有明确选择模式才打开交互草稿。档位自动归一化只更新按钮。
+    if (!m_roiModeAutoSelecting && kind == "tool") SetRoiTool(value);
     RefreshRoiModeGrid();
     UpdateConditions();
-    if (!m_roiGridTierSyncing && kind == "shape") StartRoiShapeDraft();
+    if (!m_roiModeAutoSelecting && kind == "shape") StartRoiShapeDraft();
     UpdateFooterState();
 }
 void PrototypePage::ClearRoiOperationSelection()
@@ -10459,9 +10571,9 @@ void PrototypePage::RefreshCropProjection()
                 : nodeBase ? labels.value(index)
                 : !inputTitle.isEmpty() ? inputTitle
                 : datasetId.isEmpty() ? QStringLiteral("当前输入") : datasetId);
-            m_cropInputChip->setVisible(!input.has_value());
+            m_cropInputChip->setVisible(false);
         }
-        m_cropInputSelector->setVisible(input.has_value());
+        m_cropInputSelector->setVisible(true);
         m_cropInputSelector->setEnabled(input.has_value());
     } else if (m_cropInputChip) {
         m_cropInputChip->setText(!input ? QStringLiteral("无输入")
@@ -11449,6 +11561,18 @@ void PrototypePage::showEvent(QShowEvent* event)
         m_panel->setRoiPageActive(true);
     if (m_panel) m_panel->Observe();
     Refresh();
+    // 离页 Cancel 失败/回页时 Host 仍保留草稿：以 Host 为准恢复页面标志，
+    // 让“继续编辑/取消”可见，而不是页面显示空闲而 Host 有未完成草稿。
+    if (m_spec.id == QLatin1String("roi") && m_panel && !m_roiDraftOpen
+        && !m_roiTierSwitchPending
+        && m_panel->GetObservedState().value(QStringLiteral("hasDraft")).toBool()) {
+        m_roiDraftOpen = true;
+        if (m_panel->getRoiDraftGeometry)
+            ApplyRoiDraftGeometry(
+                m_panel->getRoiDraftGeometry().value(QStringLiteral("geometry")).toObject());
+        SetStatus(QStringLiteral("检测到未完成的 ROI 草稿；可继续编辑或取消。"), false);
+        UpdateFooterState();
+    }
     if (m_spec.id != "crop" || !m_panel) return;
     if (!m_cropWarmed) {
         m_cropWarmed = true;

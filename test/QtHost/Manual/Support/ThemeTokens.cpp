@@ -19,7 +19,7 @@ ThemeTokens MakeIndustrialDark()
     t.disabledSurface = QColor("#303030");
     t.disabledText = QColor("#9e9e9e");
     t.disabledLine = QColor("#565656");
-    t.focus = QColor("#b7d5ff");
+    t.focus = QColor("#7d9cc0");
     t.plot = QColor("#343434");
     t.bars = QColor("#969696");
     t.error = QColor("#ff9292");
@@ -27,6 +27,12 @@ ThemeTokens MakeIndustrialDark()
     t.window = QColor("#8ac6d4");
     t.panelSoft = QColor("#3b352b");
     t.warning = QColor("#e2bc7a");
+    t.axisX = QColor("#c47a7a");
+    t.axisY = QColor("#7fae7f");
+    t.axisZ = QColor("#7f9fc4");
+    t.cardSurface = QColor("#343434");
+    t.cardBorder = QColor("#3f3f3f");
+    t.selectionAccent = QColor("#4f7fb5");
     t.fontFamily = QStringLiteral("\"Segoe UI\",\"Microsoft YaHei UI\"");
     t.monoFamily = QStringLiteral("Consolas,\"Cascadia Mono\",monospace");
     return t;
@@ -56,6 +62,12 @@ ThemeTokens MakeLight()
     t.window = QColor("#226d7f");
     t.panelSoft = QColor("#fff6e8");
     t.warning = QColor("#996010");
+    t.axisX = QColor("#a34f4f");
+    t.axisY = QColor("#3f7a3f");
+    t.axisZ = QColor("#3f5f8a");
+    t.cardSurface = QColor("#ffffff");
+    t.cardBorder = QColor("#d4dde7");
+    t.selectionAccent = QColor("#245f9f");
     t.fontFamily = QStringLiteral("\"Segoe UI\",\"Microsoft YaHei UI\"");
     t.monoFamily = QStringLiteral("Consolas,\"Cascadia Mono\",monospace");
     return t;
