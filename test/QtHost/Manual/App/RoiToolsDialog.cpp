@@ -19,6 +19,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QSet>
@@ -274,15 +275,19 @@ void AddRoiToolsEntry(TestWindow& window, PrototypePage& page)
     bar->setObjectName(QStringLiteral("roi-op-tools-bar"));
     auto* line = new QHBoxLayout(bar);
     line->setContentsMargins(0, 0, 0, 0);
-    line->setSpacing(6);
+    line->setSpacing(8);
     auto* status = new QLabel(bar);
     status->setObjectName(QStringLiteral("roi-op-tools-status"));
     status->setProperty("mutedText", true);
-    status->setWordWrap(true);
-    auto* open = new QPushButton(QStringLiteral("打开运算工具…"), bar);
+    // 单行显示并在刷新时按可用宽度省略；完整摘要放 tooltip，避免多行把入口挤高。
+    status->setWordWrap(false);
+    status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    auto* open = new QPushButton(QStringLiteral("ROI 运算工具…"), bar);
     open->setObjectName(QStringLiteral("roi-op-tools-open"));
     open->setProperty("uiCompact", true);
     open->setCursor(Qt::PointingHandCursor);
+    open->setMaximumWidth(132);
+    open->setToolTip(QStringLiteral("打开非模态 ROI 运算工具，选择输入、运算与参数。"));
     line->addWidget(status, 1);
     line->addWidget(open, 0);
     layout->insertWidget(layout->indexOf(summaryRow) + 1, bar);
@@ -290,11 +295,15 @@ void AddRoiToolsEntry(TestWindow& window, PrototypePage& page)
         if (!windowGuard) return;
         ShowRoiToolsDialog(*windowGuard);
     });
-    const auto refresh = [pageGuard, status] {
-        if (!pageGuard || !status) return;
+    const auto refresh = [pageGuard, summary, status] {
+        if (!pageGuard || !summary || !status) return;
+        // 摘要为空时连行一起隐藏，静止状态不留下空占位；工具入口始终保留。
+        const bool hasSummary = !summary->isHidden() && !summary->text().trimmed().isEmpty();
+        if (auto* row = summary->parentWidget()) row->setVisible(hasSummary);
         const auto family = pageGuard->GetFieldValueForTest(QStringLiteral("roi-op-family")).toString();
         if (family.isEmpty()) {
             status->clear();
+            status->setToolTip(QString());
             status->hide();
             return;
         }
@@ -311,13 +320,74 @@ void AddRoiToolsEntry(TestWindow& window, PrototypePage& page)
             text += QStringLiteral(" · ") + OperationTitle(family, operation);
         const int inputs = pageGuard->GetRoiInputRefs().size();
         if (inputs > 0) text += QStringLiteral(" · 输入 %1 个 ROI").arg(inputs);
-        status->setText(text);
+        status->setText(status->fontMetrics().elidedText(text, Qt::ElideRight, 216));
+        status->setToolTip(text);
     };
     auto* timer = new QTimer(&page);
     timer->setInterval(300);
     QObject::connect(timer, &QTimer::timeout, status, refresh);
     timer->start();
     refresh();
+}
+
+// 裁切页 VGMAX 装饰（Stage-15.4 Lane B）：只经 Wave 1 的 PageBuiltHook 接线，
+// 不改 PrototypePage/TestWindow。3×3 轴标签补 token 色条；恢复入口移入输入卡右上角。
+void DecorateCropPage(PrototypePage& page)
+{
+    if (page.property("laneBCropDecorated").toBool()) return;
+    page.setProperty("laneBCropDecorated", true);
+
+    const auto& tokens = IndustrialDarkTokens();
+    const QStringList axisNames{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
+    const QVector<QPair<QString, QColor>> axes{
+        {QStringLiteral("crop-grid-axis-0"), tokens.axisX},
+        {QStringLiteral("crop-grid-axis-1"), tokens.axisY},
+        {QStringLiteral("crop-grid-axis-2"), tokens.axisZ}};
+    for (int index = 0; index < axes.size(); ++index) {
+        auto* label = page.findChild<QLabel*>(axes.at(index).first);
+        if (!label) continue;
+        // 颜色来自 ThemeTokens（不硬编码）；2px 左条 + 文字色给出 VGMAX 轴向语义。
+        label->setStyleSheet(QStringLiteral(
+            "QLabel { color:%1; font-weight:600; border-left:2px solid %1; padding-left:4px; }")
+            .arg(AuditHex(axes.at(index).second)));
+        label->setToolTip(QStringLiteral("%1 轴色标").arg(axisNames.value(index)));
+    }
+    // 非盒形的位置/法向/轴向向量沿用同一轴色语义；只加 axisLabel 属性，
+    // 实际颜色仍由 WorkbenchStyle 的 token QSS 派生。
+    for (auto* unit : page.findChildren<QLabel*>(QStringLiteral("prototypeUnit"))) {
+        const auto text = unit->text();
+        if (text != QLatin1String("X") && text != QLatin1String("Y")
+            && text != QLatin1String("Z"))
+            continue;
+        if (!unit->property("axisLabel").toString().isEmpty()) continue;
+        unit->setProperty("axisLabel", text);
+        unit->style()->unpolish(unit);
+        unit->style()->polish(unit);
+    }
+
+    auto* section = page.findChild<QWidget*>(QStringLiteral("cropInputSection"));
+    auto* fieldRow = page.findChild<QWidget*>(QStringLiteral("prototypeField_crop-restore-volume"));
+    auto* button = page.findChild<QPushButton*>(QStringLiteral("crop-restore-volume"));
+    if (!section || !fieldRow || !button) return;
+    auto* sectionLayout = qobject_cast<QVBoxLayout*>(section->layout());
+    auto* head = sectionLayout && sectionLayout->count() > 0
+        ? sectionLayout->itemAt(0)->widget() : nullptr;
+    auto* headLine = head ? qobject_cast<QHBoxLayout*>(head->layout()) : nullptr;
+    if (!headLine) return;
+    if (auto* oldParent = fieldRow->parentWidget())
+        if (auto* oldLayout = oldParent->layout()) oldLayout->removeWidget(fieldRow);
+    // 保留 QPushButton 类型、objectName 与 clicked 接线；只压缩为卡头工具按钮。
+    button->setText(QStringLiteral("恢复三维体"));
+    button->setToolTip(QStringLiteral("恢复三维体显示并重建当前裁切预览。"));
+    button->setProperty("uiCompact", true);
+    button->setMinimumWidth(0);
+    button->setMaximumWidth(108);
+    if (auto* rowLayout = fieldRow->layout()) {
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(0);
+    }
+    fieldRow->setMaximumWidth(108);
+    headLine->addWidget(fieldRow, 0, Qt::AlignRight | Qt::AlignVCenter);
 }
 
 void DecorateRoiPage(TestWindow& window, PrototypePage& page)
@@ -396,7 +466,7 @@ RoiToolsDialog::RoiToolsDialog(TestWindow& window, QWidget* parent)
       m_window(&window)
 {
     BuildUi();
-    // 2 行 3 列运算网格 + 输出方式 + 颜色入口 + 状态行一屏展示，右侧与底缘留足余量。
+    // 运算页签 + 参数镜像 + 输出/外观两卡 + 状态行一屏展示，右侧与底缘留足余量。
     setMinimumSize(580, 540);
     resize(600, 560);
 }
@@ -416,9 +486,10 @@ void RoiToolsDialog::BuildUi()
     m_tabs = new QTabWidget(this);
     m_tabs->setObjectName(QStringLiteral("roi-tools-tabs"));
     m_tabs->setMinimumWidth(0);
-    m_tabs->addTab(BuildSetTab(), QStringLiteral("集合布尔"));
+    // 页签文案与右栏运算族保持同一套短名，避免五枚长标签在 125% 下挤压折行。
+    m_tabs->addTab(BuildSetTab(), QStringLiteral("集合"));
     m_tabs->addTab(BuildInputTab(QStringLiteral("morphology"),
-        QStringLiteral("对所选 ROI 做形态学处理，结果默认新建区域。"),
+        QStringLiteral("对所选 ROI 做形态学处理。"),
         {{"dilate", "膨胀"}, {"erode", "腐蚀"}, {"open", "开运算"}, {"close", "闭运算"},
             {"refinement", "边界细化"}, {"smoothing", "区域平滑"}}),
         QStringLiteral("形态学"));
@@ -426,13 +497,13 @@ void RoiToolsDialog::BuildUi()
         QStringLiteral("按连通性与体积/标签筛选或拆分所选 ROI。"),
         {{"removeSmall", "删除小分量"}, {"keepLargest", "保留最大分量"},
             {"keepSelected", "保留指定分量"}, {"split", "拆分区域"}, {"fillHoles", "填孔"}}),
-        QStringLiteral("连通分量筛选"));
+        QStringLiteral("分量"));
     m_tabs->addTab(BuildInputTab(QStringLiteral("invert"),
-        QStringLiteral("对所选 ROI 取反；可另行指定允许范围。"), {}),
-        QStringLiteral("区域反选"));
+        QStringLiteral("对所选 ROI 取反。"), {}),
+        QStringLiteral("反选"));
     m_tabs->addTab(BuildInputTab(QStringLiteral("transform"),
         QStringLiteral("按 4 × 4 变换把所选 ROI 映射到目标空间。"), {}),
-        QStringLiteral("坐标空间变换"));
+        QStringLiteral("变换"));
     // 复用 BuildUi 顶部已声明的 tokens，避免同作用域重复定义。
     m_tabs->setStyleSheet(QStringLiteral(
         "QTabWidget::pane { border:1px solid %1; background:%2; top:-1px; }"
@@ -465,7 +536,7 @@ void RoiToolsDialog::BuildUi()
     m_outputNew->setProperty("roiOutputValue", QStringLiteral("CreateNew"));
     m_outputUpdate = new QToolButton(outputRow);
     m_outputUpdate->setObjectName(QStringLiteral("roi-tools-output-UpdateTarget"));
-    m_outputUpdate->setText(QStringLiteral("覆盖目标"));
+    m_outputUpdate->setText(QStringLiteral("更新已有"));
     m_outputUpdate->setCheckable(true);
     m_outputUpdate->setProperty("uiMode", true);
     m_outputUpdate->setProperty("roiOutputValue", QStringLiteral("UpdateTarget"));
@@ -480,7 +551,15 @@ void RoiToolsDialog::BuildUi()
     cardLayout->addWidget(outputRow);
     // 输出方式只在弹窗内选择；执行运算时再统一回写，避免在新建/编辑态提前触发页面草稿切换。
 
-    auto* colorRow = new QWidget(card);
+    // 外观与输出语义分离：颜色/色块单独成卡，工具窗层级与右栏 VGMAX 卡片一致。
+    auto* colorCard = AddCard(QStringLiteral("roi-tools-color-card"));
+    colorCard->setMinimumWidth(0);
+    auto* colorLayout = qobject_cast<QVBoxLayout*>(colorCard->layout());
+    if (!colorLayout) colorLayout = new QVBoxLayout(colorCard);
+    auto* colorTitle = new QLabel(QStringLiteral("结果外观"), colorCard);
+    colorTitle->setProperty("prototypeFieldLabel", true);
+    colorLayout->addWidget(colorTitle);
+    auto* colorRow = new QWidget(colorCard);
     auto* colorLine = new QHBoxLayout(colorRow);
     colorLine->setContentsMargins(0, 0, 0, 0);
     colorLine->setSpacing(6);
@@ -494,7 +573,7 @@ void RoiToolsDialog::BuildUi()
     colorLine->addWidget(m_colorButton, 0);
     colorLine->addWidget(m_colorPreview, 0);
     colorLine->addStretch(1);
-    cardLayout->addWidget(colorRow);
+    colorLayout->addWidget(colorRow);
     connect(m_colorButton, &QPushButton::clicked, this, [this] { OpenColorPicker(); });
     UpdateSwatch();
 
@@ -516,6 +595,9 @@ void RoiToolsDialog::BuildUi()
         UpdateExpression();
     });
     m_refreshTimer->start();
+    // 页签切换只切换参数镜像的显隐，不重置用户已填参数。
+    connect(m_tabs, &QTabWidget::currentChanged, this,
+        [this](int) { UpdateParameterVisibility(); });
     // 所有 QToolButton 已创建并设置 uiMode；此时统一套用完整样式并强制重抛光，
     // 避免样式在按钮创建前设置导致 QSS 未命中。
     setStyleSheet(VgmaxDialog::DialogStyleSheet() + QLatin1Char('\n') + modeButtons);
@@ -523,6 +605,7 @@ void RoiToolsDialog::BuildUi()
         button->style()->unpolish(button);
         button->style()->polish(button);
     }
+    UpdateParameterVisibility();
 }
 
 QWidget* RoiToolsDialog::BuildSetTab()
@@ -725,6 +808,7 @@ QWidget* RoiToolsDialog::BuildInputTab(const QString& family, const QString& hin
                 [this, family, value = operation.first] {
                     m_opValues.insert(family, value);
                     UpdateExpression();
+                    UpdateParameterVisibility();
                 });
             if (buttons.size() == 1) button->setChecked(true);
         }
@@ -735,8 +819,285 @@ QWidget* RoiToolsDialog::BuildInputTab(const QString& family, const QString& hin
     } else {
         m_opValues.insert(family, family);
     }
+    auto* params = BuildParameterBlock(page, family);
+    if (params) layout->addWidget(params);
     layout->addStretch(1);
     return page;
+}
+
+QWidget* RoiToolsDialog::BuildParameterBlock(QWidget* parent, const QString& family)
+{
+    auto* holder = new QWidget(parent);
+    holder->setObjectName(QStringLiteral("roi-tools-params-") + family);
+    auto* layout = new QVBoxLayout(holder);
+    layout->setContentsMargins(0, 4, 0, 0);
+    layout->setSpacing(4);
+
+    const auto addRow = [this, holder, layout](const QString& fieldId, const QString& label,
+            QWidget* control) {
+        auto* row = new QWidget(holder);
+        auto* line = new QHBoxLayout(row);
+        line->setContentsMargins(0, 0, 0, 0);
+        line->setSpacing(6);
+        if (!label.isEmpty()) {
+            auto* caption = new QLabel(label, row);
+            caption->setProperty("prototypeFieldLabel", true);
+            caption->setMinimumWidth(104);
+            line->addWidget(caption, 0);
+        }
+        control->setParent(row);
+        line->addWidget(control, 1);
+        layout->addWidget(row);
+        m_paramRows.insert(fieldId, row);
+    };
+    const auto addEdit = [this](QWidget* owner, const QString& fieldId, const QString& objectName) {
+        auto* edit = new QLineEdit(owner);
+        edit->setObjectName(objectName);
+        edit->setMinimumWidth(0);
+        m_paramEdits.insert(fieldId, edit);
+        return edit;
+    };
+    const auto addCombo = [this](QWidget* owner, const QString& fieldId, const QString& objectName,
+            const QList<QPair<QString, QString>>& options) {
+        auto* combo = new QComboBox(owner);
+        combo->setObjectName(objectName);
+        combo->setMinimumWidth(0);
+        for (const auto& option : options) combo->addItem(option.first, option.second);
+        m_paramCombos.insert(fieldId, combo);
+        return combo;
+    };
+    const auto addCheck = [this](QWidget* owner, const QString& fieldId, const QString& text,
+            const QString& objectName) {
+        auto* check = new QCheckBox(text, owner);
+        check->setObjectName(objectName);
+        m_paramChecks.insert(fieldId, check);
+        return check;
+    };
+
+    if (family == QLatin1String("morphology")) {
+        addRow(QStringLiteral("roi-morph-radius"), QStringLiteral("半径 / mm"),
+            addEdit(holder, QStringLiteral("roi-morph-radius"),
+                QStringLiteral("roi-tools-morph-radius")));
+        addRow(QStringLiteral("roi-morph-unit"), QStringLiteral("半径单位"),
+            addCombo(holder, QStringLiteral("roi-morph-unit"),
+                QStringLiteral("roi-tools-morph-unit"),
+                {{QStringLiteral("毫米"), QStringLiteral("Millimetres")},
+                    {QStringLiteral("体素"), QStringLiteral("Voxels")}}));
+        addRow(QStringLiteral("roi-morph-kernel"), QStringLiteral("结构元"),
+            addCombo(holder, QStringLiteral("roi-morph-kernel"),
+                QStringLiteral("roi-tools-morph-kernel"),
+                {{QStringLiteral("球体核"), QStringLiteral("Sphere")},
+                    {QStringLiteral("立方体核"), QStringLiteral("Box")}}));
+        addRow(QStringLiteral("roi-refine-search"), QStringLiteral("细化搜索距离 / mm"),
+            addEdit(holder, QStringLiteral("roi-refine-search"),
+                QStringLiteral("roi-tools-refine-search")));
+        addRow(QStringLiteral("roi-refine-edge"), QStringLiteral("梯度阈值"),
+            addEdit(holder, QStringLiteral("roi-refine-edge"),
+                QStringLiteral("roi-tools-refine-edge")));
+        addRow(QStringLiteral("roi-smooth-strength"), QStringLiteral("平滑强度"),
+            addEdit(holder, QStringLiteral("roi-smooth-strength"),
+                QStringLiteral("roi-tools-smooth-strength")));
+    } else if (family == QLatin1String("components")) {
+        addRow(QStringLiteral("roi-component-connectivity"), QStringLiteral("连通方式"),
+            addCombo(holder, QStringLiteral("roi-component-connectivity"),
+                QStringLiteral("roi-tools-component-connectivity"),
+                {{QStringLiteral("6 邻接"), QStringLiteral("Faces")},
+                    {QStringLiteral("26 邻接"), QStringLiteral("Full")}}));
+        addRow(QStringLiteral("roi-component-minimum"), QStringLiteral("最小分量体积 / mm³"),
+            addEdit(holder, QStringLiteral("roi-component-minimum"),
+                QStringLiteral("roi-tools-component-minimum")));
+        addRow(QStringLiteral("roi-component-hole"), QStringLiteral("最大填孔体积 / mm³"),
+            addEdit(holder, QStringLiteral("roi-component-hole"),
+                QStringLiteral("roi-tools-component-hole")));
+        addRow(QStringLiteral("roi-component-labels"), QStringLiteral("保留的分量标签"),
+            addEdit(holder, QStringLiteral("roi-component-labels"),
+                QStringLiteral("roi-tools-component-labels")));
+        addRow(QStringLiteral("roi-component-keep-input"), QString(),
+            addCheck(holder, QStringLiteral("roi-component-keep-input"),
+                QStringLiteral("保留原区域"),
+                QStringLiteral("roi-tools-component-keep-input")));
+    } else if (family == QLatin1String("invert")) {
+        auto* domain = addCombo(holder, QStringLiteral("roi-invert-domain"),
+            QStringLiteral("roi-tools-invert-domain"), {});
+        addRow(QStringLiteral("roi-invert-domain"), QStringLiteral("允许范围"), domain);
+    } else if (family == QLatin1String("transform")) {
+        auto* matrixRow = new QWidget(holder);
+        auto* matrixBox = new QVBoxLayout(matrixRow);
+        matrixBox->setContentsMargins(0, 0, 0, 0);
+        matrixBox->setSpacing(3);
+        auto* caption = new QLabel(QStringLiteral("数据到目标变换（4 × 4）"), matrixRow);
+        caption->setProperty("prototypeFieldLabel", true);
+        m_transformMatrix = new QPlainTextEdit(matrixRow);
+        m_transformMatrix->setObjectName(QStringLiteral("roi-tools-transform-matrix"));
+        m_transformMatrix->setFixedHeight(76);
+        m_transformMatrix->setLineWrapMode(QPlainTextEdit::NoWrap);
+        m_transformMatrix->setTabChangesFocus(true);
+        matrixBox->addWidget(caption);
+        matrixBox->addWidget(m_transformMatrix);
+        layout->addWidget(matrixRow);
+        m_paramRows.insert(QStringLiteral("roi-transform-matrix"), matrixRow);
+        addRow(QStringLiteral("roi-transform-rasterize"), QString(),
+            addCheck(holder, QStringLiteral("roi-transform-rasterize"),
+                QStringLiteral("显式按目标网格重采样"),
+                QStringLiteral("roi-tools-transform-rasterize")));
+    }
+    return holder;
+}
+
+void RoiToolsDialog::SyncParametersFromPage()
+{
+    auto* page = Page();
+    if (!page) return;
+    const auto textOf = [page](const QString& fieldId) {
+        auto* edit = page->findChild<QLineEdit*>(fieldId);
+        return edit ? edit->text() : QString();
+    };
+    for (auto it = m_paramEdits.cbegin(); it != m_paramEdits.cend(); ++it)
+        it.value()->setText(textOf(it.key()));
+    const auto selectMode = [this, page](const QString& fieldId) {
+        auto* combo = m_paramCombos.value(fieldId);
+        if (!combo) return;
+        const auto value = page->GetFieldValueForTest(fieldId).toString();
+        if (value.isEmpty()) return;
+        const int index = combo->findData(value);
+        if (index >= 0) combo->setCurrentIndex(index);
+    };
+    selectMode(QStringLiteral("roi-morph-unit"));
+    selectMode(QStringLiteral("roi-morph-kernel"));
+    selectMode(QStringLiteral("roi-component-connectivity"));
+    if (auto* domain = m_paramCombos.value(QStringLiteral("roi-invert-domain"))) {
+        auto* edit = page->findChild<QLineEdit*>(QStringLiteral("roi-invert-domain"));
+        const auto ref = edit ? edit->property("refId").toString() : QString();
+        const int index = ref.isEmpty() ? 0 : domain->findData(ref);
+        domain->setCurrentIndex(index >= 0 ? index : 0);
+    }
+    if (m_transformMatrix) {
+        auto* matrix = page->findChild<QPlainTextEdit*>(QStringLiteral("roi-transform-matrix"));
+        m_transformMatrix->setPlainText(matrix ? matrix->toPlainText() : QString());
+    }
+    for (auto it = m_paramChecks.cbegin(); it != m_paramChecks.cend(); ++it) {
+        auto* check = page->findChild<QCheckBox*>(it.key());
+        if (check) it.value()->setChecked(check->isChecked());
+    }
+    // 参数镜像登记为可见镜像：右栏/测试对已隐藏规范字段调用 RevealField 时，
+    // 弹窗打开期间能定位到这里的同名参数控件，回写仍走 SetFieldText 同一提交链。
+    for (auto it = m_paramEdits.cbegin(); it != m_paramEdits.cend(); ++it)
+        page->RegisterVisibleMirror(it.key(), it.value());
+    for (auto it = m_paramCombos.cbegin(); it != m_paramCombos.cend(); ++it)
+        page->RegisterVisibleMirror(it.key(), it.value());
+    for (auto it = m_paramChecks.cbegin(); it != m_paramChecks.cend(); ++it)
+        page->RegisterVisibleMirror(it.key(), it.value());
+    if (m_transformMatrix)
+        page->RegisterVisibleMirror(QStringLiteral("roi-transform-matrix"), m_transformMatrix);
+}
+
+void RoiToolsDialog::UpdateParameterVisibility()
+{
+    const auto family = CurrentFamily();
+    const auto operation = CurrentOperation();
+    const auto show = [this](const QString& fieldId, bool visible) {
+        if (auto* row = m_paramRows.value(fieldId)) row->setVisible(visible);
+    };
+    if (family == QLatin1String("morphology")) {
+        const bool kernel = operation == QLatin1String("dilate")
+            || operation == QLatin1String("erode") || operation == QLatin1String("open")
+            || operation == QLatin1String("close");
+        const bool refine = operation == QLatin1String("refinement");
+        const bool smooth = operation == QLatin1String("smoothing");
+        show(QStringLiteral("roi-morph-radius"), kernel);
+        show(QStringLiteral("roi-morph-unit"), kernel);
+        show(QStringLiteral("roi-morph-kernel"), kernel);
+        show(QStringLiteral("roi-refine-search"), refine);
+        show(QStringLiteral("roi-refine-edge"), refine);
+        show(QStringLiteral("roi-smooth-strength"), smooth);
+    } else if (family == QLatin1String("components")) {
+        show(QStringLiteral("roi-component-connectivity"), true);
+        show(QStringLiteral("roi-component-minimum"),
+            operation == QLatin1String("removeSmall"));
+        show(QStringLiteral("roi-component-hole"), operation == QLatin1String("fillHoles"));
+        show(QStringLiteral("roi-component-labels"), operation == QLatin1String("keepSelected"));
+        show(QStringLiteral("roi-component-keep-input"), operation == QLatin1String("split"));
+    } else if (family == QLatin1String("invert")) {
+        show(QStringLiteral("roi-invert-domain"), true);
+    } else if (family == QLatin1String("transform")) {
+        show(QStringLiteral("roi-transform-matrix"), true);
+        show(QStringLiteral("roi-transform-rasterize"), true);
+    }
+}
+
+bool RoiToolsDialog::WriteParametersToPage(QString* error)
+{
+    auto* page = Page();
+    if (!page) {
+        if (error) *error = QStringLiteral("ROI 页尚未就绪。");
+        return false;
+    }
+    const auto family = CurrentFamily();
+    const auto fail = [error](const QString& text) {
+        if (error) *error = text;
+        return false;
+    };
+    const auto writeText = [&](const QString& fieldId) -> bool {
+        auto* edit = m_paramEdits.value(fieldId);
+        if (!edit) return true;
+        if (!page->SetFieldText(fieldId, edit->text().trimmed()))
+            return fail(QStringLiteral("无法写入参数 %1。").arg(fieldId));
+        return true;
+    };
+    const auto writeMode = [&](const QString& fieldId) -> bool {
+        auto* combo = m_paramCombos.value(fieldId);
+        if (!combo) return true;
+        const auto value = combo->currentData().toString();
+        if (value.isEmpty()) return true;
+        return ClickPageMode(fieldId + QLatin1Char('-') + value, error);
+    };
+    const auto writeCheck = [&](const QString& fieldId) -> bool {
+        auto* check = m_paramChecks.value(fieldId);
+        if (!check) return true;
+        if (!page->SetFieldChecked(fieldId, check->isChecked()))
+            return fail(QStringLiteral("无法写入参数 %1。").arg(fieldId));
+        return true;
+    };
+    if (family == QLatin1String("morphology")) {
+        if (!writeText(QStringLiteral("roi-morph-radius"))) return false;
+        if (!writeMode(QStringLiteral("roi-morph-unit"))) return false;
+        if (!writeMode(QStringLiteral("roi-morph-kernel"))) return false;
+        if (!writeText(QStringLiteral("roi-refine-search"))) return false;
+        if (!writeText(QStringLiteral("roi-refine-edge"))) return false;
+        if (!writeText(QStringLiteral("roi-smooth-strength"))) return false;
+    } else if (family == QLatin1String("components")) {
+        if (!writeMode(QStringLiteral("roi-component-connectivity"))) return false;
+        if (!writeText(QStringLiteral("roi-component-minimum"))) return false;
+        if (!writeText(QStringLiteral("roi-component-hole"))) return false;
+        if (!writeText(QStringLiteral("roi-component-labels"))) return false;
+        if (!writeCheck(QStringLiteral("roi-component-keep-input"))) return false;
+    } else if (family == QLatin1String("invert")) {
+        auto* domain = m_paramCombos.value(QStringLiteral("roi-invert-domain"));
+        if (domain && !page->SetFieldText(QStringLiteral("roi-invert-domain"),
+                domain->currentData().toString()))
+            return fail(QStringLiteral("无法写入允许范围。"));
+    } else if (family == QLatin1String("transform")) {
+        if (m_transformMatrix
+            && !page->SetFieldText(QStringLiteral("roi-transform-matrix"),
+                m_transformMatrix->toPlainText().trimmed()))
+            return fail(QStringLiteral("无法写入变换矩阵。"));
+        if (!writeCheck(QStringLiteral("roi-transform-rasterize"))) return false;
+    }
+    return true;
+}
+
+void RoiToolsDialog::FillDomainCombo(const QVector<Choice>& choices)
+{
+    auto* combo = m_paramCombos.value(QStringLiteral("roi-invert-domain"));
+    if (!combo) return;
+    const auto keep = combo->currentData().toString();
+    const QSignalBlocker blocker(combo);
+    combo->clear();
+    combo->addItem(QStringLiteral("不限（整幅数据）"), QString());
+    for (const auto& choice : choices)
+        combo->addItem(choice.name.isEmpty() ? choice.ref : choice.name, choice.ref);
+    const int index = keep.isEmpty() ? 0 : combo->findData(keep);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
 }
 
 void RoiToolsDialog::showEvent(QShowEvent* event)
@@ -845,6 +1206,7 @@ void RoiToolsDialog::RefreshChoices()
     FillCombo(m_b, choices, OperandRef(m_b));
     for (auto it = m_inputs.begin(); it != m_inputs.end(); ++it)
         FillCombo(it.value(), choices, OperandRef(it.value()));
+    FillDomainCombo(choices);
     UpdateExpression();
 }
 
@@ -865,6 +1227,7 @@ void RoiToolsDialog::SetTabForTest(const QString& family)
 {
     SelectTab(family);
     UpdateExpression();
+    UpdateParameterVisibility();
 }
 
 void RoiToolsDialog::SyncFromPage()
@@ -919,6 +1282,8 @@ void RoiToolsDialog::SyncFromPage()
     }
     SetOutputModeForTest(page->GetFieldValueForTest(QStringLiteral("roi-output-mode"))
         .toString(QStringLiteral("CreateNew")));
+    SyncParametersFromPage();
+    UpdateParameterVisibility();
     UpdateExpression();
 }
 
@@ -1090,11 +1455,11 @@ bool RoiToolsDialog::WriteOutputModeToPage(QString* error)
         const auto target = CurrentFamily() == QLatin1String("set")
             ? OperandRef(m_a) : OperandRef(CurrentInputCombo());
         if (target.isEmpty()) {
-            if (error) *error = QStringLiteral("覆盖目标需要先选择目标 ROI。");
+            if (error) *error = QStringLiteral("更新已有需要先选择目标 ROI。");
             return false;
         }
         if (!page->SetFieldText(QStringLiteral("roi-edit-target"), target)) {
-            if (error) *error = QStringLiteral("无法写入覆盖目标。");
+            if (error) *error = QStringLiteral("无法写入更新目标。");
             return false;
         }
     }
@@ -1151,6 +1516,10 @@ bool RoiToolsDialog::ApplyOperation(QString* error)
             && !ClickPageMode(QStringLiteral("roi-component-operation-") + CurrentOperation(), &clickError))
             return fail(clickError);
     }
+    // 参数镜像与运算族/二级操作一同回写：先选族与操作，避免 when 过滤把参数行重置，
+    // 再写半径/结构元/分量阈值/变换矩阵等规范字段，最后统一执行确认。
+    QString paramError;
+    if (!WriteParametersToPage(&paramError)) return fail(paramError);
     QString outputError;
     if (!WriteOutputModeToPage(&outputError)) return fail(outputError);
     if (!page->IsPageActionEnabled(QStringLiteral("roi-confirm")))
@@ -1210,5 +1579,8 @@ void WireRoiTools(TestWindow& window)
             if (!guard) return;
             DecorateRoiPage(*guard, page);
         });
+    // Lane B 同时负责裁切页；仅用页面构建钩子做装饰，不改基座控件树定义。
+    PrototypePage::RegisterPageBuiltHook(QStringLiteral("crop"),
+        [](PrototypePage& page) { DecorateCropPage(page); });
 }
 } // namespace Manual

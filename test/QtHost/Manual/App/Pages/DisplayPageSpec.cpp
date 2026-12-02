@@ -13,23 +13,33 @@ ProtoPageSpec BuildDisplayPageSpec()
     spec.title = "显示";
     spec.hasFooter = false;
     // 空工程引导：只有“打开数据…”一个动作；有输入后由宿主隐藏整组。
+    // Stage-15.4 Lane D：引导语降为 muted 摘要，主按钮铺满卡片宽度，形成“说明→操作”层级。
     auto& guide = AddGroup(spec.groups, "打开数据");
-    AddField(guide, "display-empty-guide-text", "尚未载入体数据。", "label");
+    AddField(guide, "display-empty-guide-text", "", "static", "尚未载入体数据。");
     auto& guideOpen = AddField(guide, "open-data-guide", "打开数据…", "button");
     guideOpen.primary = true;
+    guideOpen.block = true;
     auto& view = AddGroup(spec.groups, "视图模式");
     AddField(view, "show-3d", "三维显示", "check", "true");
     auto& mode = AddField(view, "display-mode", "", "modes", "IsoSurface");
     Options(mode, {{"IsoSurface", "等值面"}, {"Volume", "体渲染"}});
     mode.columns = 2;
-    AddField(view, "display-quality-label", "等值面质量", "label");
-    auto& quality = AddField(view, "display-quality", "", "modes", "High");
+    // Stage-15.4 Lane D：质量挡位不再各占一条独立 label 行；标题内联到挡位行。
+    // 原 label 字段隐藏保留 objectName（prototypeField_display-quality-label 等），
+    // 仅供既有自动化查询与状态同步，不再占用页面版面。
+    auto& qualityLabel = AddField(view, "display-quality-label", "等值面质量", "label");
+    qualityLabel.hidden = true;
+    auto& quality = AddField(view, "display-quality", "等值面质量", "modes", "High");
     Options(quality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
     quality.columns = 5;
-    AddField(view, "display-volume-quality-label", "体渲染质量", "label");
-    auto& volumeQuality = AddField(view, "display-volume-quality", "", "modes", "High");
+    // 五挡固定网格：窄面板/125% 缩放下不折行，超长时省略文本并在 tooltip 给全称。
+    quality.fixedColumns = true;
+    auto& volumeQualityLabel = AddField(view, "display-volume-quality-label", "体渲染质量", "label");
+    volumeQualityLabel.hidden = true;
+    auto& volumeQuality = AddField(view, "display-volume-quality", "体渲染质量", "modes", "High");
     Options(volumeQuality, {{"Auto", "自动"}, {"Low", "低"}, {"High", "高"}, {"XHigh", "超高"}, {"Ultra", "Ultra"}});
     volumeQuality.columns = 5;
+    volumeQuality.fixedColumns = true;
     // 3D 与 2D 是显示页的同级分组，不再套“切片”外壳；切片显隐放进 2D 组。
     auto& group3d = AddGroup(spec.groups, "三维显示");
     auto& opacityLabel = AddField(group3d, "display-opacity-label", "不透明度", "label");

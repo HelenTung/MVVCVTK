@@ -14,11 +14,11 @@ ProtoPageSpec BuildResultsPageSpec()
     auto& content = AddGroup(spec.groups, "报告内容");
     auto& results = AddField(content, "right-show-results", "查看结果", "combo", "");
     Options(results, {{"", "（未选择结果）"}});
-    // 报告包含内容参与既有报告截图/勾选链，保持默认展开。
-    auto& includes = AddGroup(spec.groups, "包含内容");
-    AddField(includes, "report-include-results", "结果明细表", "check", "true");
-    AddField(includes, "report-include-parameters", "计算与显示设置", "check", "true");
-    AddField(includes, "report-include-view", "数据来源", "check", "true");
+    // 结果选择与“包含内容”勾选同属报告内容卡：合并后减少一条重复分组标题，
+    // 提高信息密度；报告包含内容参与既有截图/勾选链，保持默认展开。
+    AddField(content, "report-include-results", "结果明细表", "check", "true");
+    AddField(content, "report-include-parameters", "计算与显示设置", "check", "true");
+    AddField(content, "report-include-view", "数据来源", "check", "true");
     auto& exportGroup = AddGroup(spec.groups, "文件导出");
     auto& format = AddField(exportGroup, "report-format", "格式", "combo", "html");
     Options(format, {{"html", "HTML报告"}, {"csv", "CSV"}});

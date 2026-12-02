@@ -175,6 +175,8 @@ ProtoPageSpec BuildRoiPageSpec()
     auto& outputMode = AddField(operation, "roi-output-mode", "输出方式", "modes", "CreateNew");
     Options(outputMode, {{"CreateNew", "新建 ROI"}, {"UpdateTarget", "更新已有"}});
     outputMode.columns = 2;
+    // 顶部输出融合区是两段等宽开关；固定网格避免 125% 缩放下按文本宽度一宽一窄。
+    outputMode.fixedColumns = true;
     outputMode.hidden = true;
     auto& setOperation = AddField(operation, "roi-set-operation", "集合运算", "modes", "union");
     Options(setOperation, {{"union", "并集"}, {"intersection", "交集"}, {"difference", "差集"},
@@ -549,6 +551,9 @@ ProtoPageSpec BuildRoiPageSpec()
         modeGridField.options.append({QStringLiteral("family:") + option.first, option.second});
     }
     ProtoGroup modeGrid;
+    // Stage-15.4 Lane B：创建模式表加唯一分组标题，形成“档位 → 输出 → 创建模式 → 参数”的
+    // VGMAX 层级；标题不重复说明用途，模式按钮文案与固定 3 列不变。
+    modeGrid.title = QStringLiteral("创建模式");
     modeGrid.fields << modeGridField << shapeField << toolField << growModeField << familyField;
 
     // 输出方式在旧运算组内，必须在拆分前取出；否则会被当作创建参数留在模式表下。
@@ -623,6 +628,8 @@ ProtoPageSpec BuildRoiPageSpec()
     combineField.hidden = false;
     combineField.when = WhenAny("roi-task", {"create", "edit", "operation"});
     ProtoGroup combineGroupVisible;
+    // 组合方式从属于当前创建模式：缩进成创建模式表的子块，不再另起一级章节。
+    combineGroupVisible.indent = true;
     combineGroupVisible.fields << combineField;
 
     ProtoGroup tierGroupCopy, worldGroup, toolParamsGroup, displayGroupCopy;
@@ -639,19 +646,29 @@ ProtoPageSpec BuildRoiPageSpec()
         if (toolParams) toolParamsGroup = group;
         if (display) displayGroupCopy = group;
     }
+    // Stage-15.4 Lane B：形状参数、绘制工具参数与生成参数统一缩进为“创建模式”子块，
+    // 只用缩进表达从属关系，不新增重复说明小字；字段 id/条件显隐完全不变。
+    worldGroup.indent = true;
+    toolParamsGroup.indent = true;
 
     ProtoGroup operationGrid;
+    // Stage-15.4 Lane B：底部只保留“ROI 运算”分组标题 + 输入摘要 + 工具入口。
+    // 原组内标题改由分组标题承担，opCaption 字段与 objectName 保留但不再重复占一行。
+    operationGrid.title = QStringLiteral("ROI 运算");
     ProtoField opCaption;
     opCaption.id = "roi-op-caption";
     opCaption.label = QStringLiteral("ROI 运算");
     opCaption.type = "label";
+    opCaption.hidden = true;
     operationGrid.fields << opCaption;
     // 只读状态行：树端“设置为 ROI 输入”的当前运算输入及显式主 ROI；
     // 不恢复已废弃的 roi-operand-a/b 输入框，也不新增选择入口。
     ProtoField opInputSummary;
     opInputSummary.id = "roi-op-input-summary";
     opInputSummary.type = "label";
-    opInputSummary.text = QStringLiteral("当前运算输入：未设置");
+    // 空态不写占位说明：无输入时 RefreshRoiOpInputSummary 保持空文本并隐藏整行，
+    // 有输入时只显示“输入：区域 1（主）…”，compat 测试读取同一 objectName。
+    opInputSummary.text = QString();
     operationGrid.fields << opInputSummary;
     ProtoField opFamily;
     opFamily.id = "roi-op-family";
@@ -694,6 +711,7 @@ ProtoPageSpec BuildRoiPageSpec()
     }
 
     ProtoGroup creationGroup;
+    creationGroup.indent = true;
     creationGroup.fields = creationParams;
     // “输入 ROI”可见块已按用户要求移除；SetRoiInputs/m_roiInputRefs 仍保留，
     // 树上下文写入的 operands 继续供集合/形态学/分量/反选/变换运算使用。

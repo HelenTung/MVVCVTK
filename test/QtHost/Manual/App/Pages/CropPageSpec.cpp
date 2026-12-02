@@ -14,6 +14,8 @@ ProtoPageSpec BuildCropPageSpec()
     auto& scopeGroup = AddGroup(spec.groups, "裁切范围");
     AddField(scopeGroup, "crop-input", "", "crop-input-volume");
     // 裁切预览可能把三维体内容压到透明；提供显式恢复入口，避免用户只能切页找回。
+    // Stage-15.4 Lane B：页面装饰（RoiToolsDialog.cpp 的裁切 PageBuiltHook）把该按钮
+    // 移入输入卡右上角紧凑工具区；规范字段、objectName 与恢复动作保持不变。
     auto& restoreVolume = AddField(scopeGroup, "crop-restore-volume", "恢复三维体显示", "button");
     restoreVolume.bindKind = "cropRestoreVolume";
     restoreVolume.alignLeft = true;
@@ -29,6 +31,8 @@ ProtoPageSpec BuildCropPageSpec()
     // 盒形：位置/尺寸/角度 3×3 输入表。表格编辑三个规范字段，
     // crop-size / crop-angles 只作为隐藏存储，crop-center 在非盒形时作为普通向量显示。
     auto& boxGroup = AddGroup(spec.groups, {}, WhenIs("crop-shape", "Box"));
+    // X/Y/Z 轴标签语义色来自 ThemeTokens 的 axisX/axisY/axisZ（基座设 axisLabel 属性）；
+    // Lane B 只在此之外补 2px 轴色条，不硬编码颜色、不改变 linkedFields/提交链。
     auto& grid = AddField(boxGroup, "crop-grid", "", "crop-grid");
     grid.linkedFields = QStringList{"crop-center", "crop-size", "crop-angles"};
     auto& boxSize = AddField(boxGroup, "crop-size", "尺寸 / mm", "vector", "", {"80", "100", "60"});
@@ -66,6 +70,9 @@ ProtoPageSpec BuildCropPageSpec()
     // 不消费上面的精确裁切历史（CropBuildRequest::inputRoi 显式采用公共 ROI）。
     // 73b 以只读引用呈现；树端“用作裁切范围”仍是同一入口。
     auto& regionGroup = AddGroup(spec.groups, "ROI 约束", {}, true);
+    // Stage-15.4 Lane B：ROI 约束是低频次级入口，默认折叠并缩进，
+    // 与盒形参数的主层级拉开层次；crop-region 字段与折叠开关契约不变。
+    regionGroup.indent = true;
     auto& region = AddField(regionGroup, "crop-region", "裁切范围 ROI", "reference");
     region.placeholder = QStringLiteral("未选择");
     region.kinds = "roi";

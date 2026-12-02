@@ -1,4 +1,5 @@
 #include "PageSpecBuilder.h"
+#include "Support/ModelPoseDialog.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <utility>
@@ -8,11 +9,19 @@ namespace Manual {
 using namespace PageSpec;
 ProtoPageSpec BuildPosePageSpec()
 {
+    // 摘要卡工厂/页面钩子必须在 PrototypePage 构建前注册；幂等。
+    EnsurePoseDialogRegistered();
     ProtoPageSpec spec;
     spec.id = "pose";
     spec.title = "模型姿态";
-    spec.bodyEnabled = false;
+    // Stage-15.4：右栏只保留 VGMAX 摘要卡；平移/旋转/矩阵在非模态“模型姿态”窗口中操作。
+    // 正文保持可用（提交/取消后由页面摘要定时器恢复），摘要入口不能因编辑态结束而变灰。
+    spec.bodyEnabled = true;
+    auto& summary = AddGroup(spec.groups, "");
+    AddField(summary, "pose-summary", "", "vgmaxPoseSummary");
+    // 以下 canonical 分组整组隐藏：控件保留、可编程读写并参与 Collect（alwaysSubmit）。
     auto& group = AddGroup(spec.groups, "姿态操作");
+    group.hidden = true;
     auto& mode = AddField(group, "pose-mode", "", "modes", "translate");
     Options(mode, {{"translate", "平移"}, {"rotate", "旋转"}});
     mode.columns = 2;
@@ -39,9 +48,11 @@ ProtoPageSpec BuildPosePageSpec()
     scalar.text = "0";
     scalar.when = WhenIs("pose-mode", "rotate");
     auto& centerGroup = AddGroup(spec.groups, "旋转中心 · 世界坐标", WhenIs("pose-mode", "rotate"));
+    centerGroup.hidden = true;
     auto& center = AddField(centerGroup, "pose-center", "", "vector", "", {"0", "0", "0"});
     center.axisLabels = QStringList{"X", "Y", "Z"};
     auto& advanced = AddGroup(spec.groups, "变换矩阵", {}, true);
+    advanced.hidden = true;
     AddField(advanced, "pose-target-label", "目标姿态矩阵", "label");
     auto& poseTarget = AddField(advanced, "pose-target-matrix", "", "matrix", "1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1");
     poseTarget.matrixCount = 16;
@@ -65,6 +76,13 @@ ProtoPageSpec BuildPosePageSpec()
         "确认时提交的目标姿态（只读）。");
     Disable(groups, "pose-delta-matrix",
         "本次位移与旋转的合成结果（只读）。");
+    // 隐藏的 canonical 控件仍必须参与 Collect：旧探针/弹窗写入值不能因行不可见被丢弃。
+    for (const auto& id : {QStringLiteral("pose-mode"), QStringLiteral("pose-axis"),
+             QStringLiteral("pose-translation"), QStringLiteral("pose-scalar"),
+             QStringLiteral("pose-center"), QStringLiteral("pose-target-matrix"),
+             QStringLiteral("pose-delta-matrix")}) {
+        if (auto* field = FindField(groups, id)) field->alwaysSubmit = true;
+    }
     auto& begin = AddFooter(spec.footer, "pose-begin", "编辑", true, "pose-row");
     begin.action = "SetEnabled";
     begin.business = false;
