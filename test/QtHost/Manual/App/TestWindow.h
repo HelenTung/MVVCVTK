@@ -53,6 +53,7 @@ class ResultReport;
 class ObjectBrowser;
 class InputIdentityLabel;
 class PrototypePage;
+class SceneDeviceModel;
 class TransferEditor;
 class TestWindow final : public QMainWindow {
     using View = SessionView;
@@ -87,6 +88,8 @@ public:
     PrototypePage* GetPageForRuntime(SessionRuntime* runtime, const QString& pageId) const;
     // 截图/脚本钩子：按原型页 id 或内部模块 id 切换参数页。
     void ShowPage(const QString& pageId);
+    // 唯一用户导入入口：非模态弹窗；不切换到隐藏导入表单模型。
+    void OpenImportDialog();
     // 当前可见页对应的后端模块；报告页没有模块。
     ModulePanel* ActivePanel() const;
     // 测试专用窄入口：按现有稳定页映射返回请求的原型页；不改变 GetPageWidget/ActivePage 的可见性。
@@ -431,6 +434,8 @@ private:
         QToolButton* button = nullptr;
         QMenu* menu = nullptr;
         QActionGroup* group = nullptr;
+        // 本模式的页面/弹窗动作全集；菜单可只展示部分（高级工具只露出弹窗入口）。
+        QVector<QAction*> navActions;
     };
     // 本次 OpenRaw 的证据意图：只认本次 Load/Activate 记录，不靠全局最新记录。
     struct DataEvidenceIntent final {
@@ -467,6 +472,8 @@ private:
     QElapsedTimer m_rotationClock;
     std::vector<qint64> m_rotationTimes;
     std::vector<Mode> m_modes;
+    // 场景设备前端模型：按运行时隔离；运行时销毁时清理，避免悬空指针。
+    std::unique_ptr<SceneDeviceModel> m_sceneDevices;
     // 外层只承载每运行时容器；m_pages 等指针始终指向活动运行时。
     QStackedWidget* m_pageOuter = nullptr;
     // Stage-15.3：右栏辅助属性页堆栈（相机/灯光等），与模块页互斥显示。
@@ -598,6 +605,8 @@ private:
     bool m_syncingTreeSelection = false;
     QString m_objectInput;
     std::optional<double> m_objectOpacity;
+    // 场景设备前端状态不在后端目录缓存判据内；用模型修订号触发对象树重投影。
+    quint64 m_objectSceneDevicesRevision = 0;
     QLabel* m_measurements = nullptr;
     QLabel* m_operationState = nullptr;
     QFile m_log;

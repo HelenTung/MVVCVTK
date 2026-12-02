@@ -173,8 +173,10 @@ ProtoPageSpec BuildRoiPageSpec()
     family.emptyValue = "";
     family.hiddenOptions = QStringList{"set", "morphology", "components", "invert", "transform"};
     auto& outputMode = AddField(operation, "roi-output-mode", "输出方式", "modes", "CreateNew");
-    Options(outputMode, {{"CreateNew", "新建区域"}, {"UpdateTarget", "更新目标"}});
+    Options(outputMode, {{"CreateNew", "新建 ROI"}, {"UpdateTarget", "更新已有"}});
     outputMode.columns = 2;
+    // 顶部输出融合区是两段等宽开关；固定网格避免 125% 缩放下按文本宽度一宽一窄。
+    outputMode.fixedColumns = true;
     outputMode.hidden = true;
     auto& setOperation = AddField(operation, "roi-set-operation", "集合运算", "modes", "union");
     Options(setOperation, {{"union", "并集"}, {"intersection", "交集"}, {"difference", "差集"},
@@ -333,7 +335,6 @@ ProtoPageSpec BuildRoiPageSpec()
     adaptiveMode.columns = 3;
     // 自适应类型必须走固定 3 列网格：FlowLayout 下 Ignored 策略会把按钮压成 0 宽。
     adaptiveMode.fixedColumns = true;
-    adaptiveMode.checkMark = true;
     adaptiveMode.when = adaptiveWhen;
     const auto adaptiveRectWhen = QJsonObject{{"roi-family", "adaptive"},
         {"roi-adaptive-mode", "AdaptiveRectangle"}};
@@ -364,7 +365,6 @@ ProtoPageSpec BuildRoiPageSpec()
     auto& crackType = AddField(operation, "roi-crack-type", "裂纹梯度准则", "modes", "Free");
     Options(crackType, {{"Free", "无方向限制"}, {"Planar", "面状裂纹"}, {"Linear", "线状裂纹"}});
     crackType.columns = 3;
-    crackType.checkMark = true;
     crackType.when = crackWhen;
     auto& crackQuality = AddField(operation, "roi-crack-quality", "裂纹识别敏感度（0 至 1）", "text", "0.5");
     crackQuality.when = crackWhen;
@@ -395,7 +395,6 @@ ProtoPageSpec BuildRoiPageSpec()
     auto& surfaceMode = AddField(operation, "roi-surface-mode", "选区方式", "modes", "Layer");
     Options(surfaceMode, {{"Layer", "表层"}, {"Interior", "内部"}});
     surfaceMode.columns = 2;
-    surfaceMode.checkMark = true;
     surfaceMode.when = surfaceWhen;
     const auto surfaceLayerWhen = QJsonObject{{"roi-family", "surface"}, {"roi-surface-mode", "Layer"}};
     auto& surfaceInward = AddField(operation, "roi-surface-inward", "向内厚度 / mm", "text", "0");
@@ -517,11 +516,9 @@ ProtoPageSpec BuildRoiPageSpec()
     };
     auto shapeField = takeField("roi-shape");
     shapeField.label.clear();
-    shapeField.checkMark = true;
     shapeField.columns = 3;
     auto toolField = takeField("roi-tool");
     toolField.label.clear();
-    toolField.checkMark = true;
     toolField.columns = 3;
     if (!toolField.hiddenOptions.contains("None")) toolField.hiddenOptions.append("None");
     auto familyField = takeField("roi-family");
@@ -554,12 +551,14 @@ ProtoPageSpec BuildRoiPageSpec()
         modeGridField.options.append({QStringLiteral("family:") + option.first, option.second});
     }
     ProtoGroup modeGrid;
+    // Stage-15.4 Lane B：创建模式表加唯一分组标题，形成“档位 → 输出 → 创建模式 → 参数”的
+    // VGMAX 层级；标题不重复说明用途，模式按钮文案与固定 3 列不变。
+    modeGrid.title = QStringLiteral("创建模式");
     modeGrid.fields << modeGridField << shapeField << toolField << growModeField << familyField;
 
     // 输出方式在旧运算组内，必须在拆分前取出；否则会被当作创建参数留在模式表下。
     auto outputField = takeField("roi-output-mode");
     outputField.hidden = false;
-    outputField.checkMark = true;
     // 拆分运算组：创建类生成参数留在模式表下方，运算参数挂到 ROI 运算入口下。
     QVector<ProtoField> creationParams;
     QVector<ProtoField> operationParams;
@@ -579,12 +578,10 @@ ProtoPageSpec BuildRoiPageSpec()
                     // 合并固定新建，原型二级行只显示并集/交集/差集。
                     if (!field.hiddenOptions.contains("merge")) field.hiddenOptions.append("merge");
                     field.label.clear();
-                    field.checkMark = true;
                     field.subMode = true;
                 } else if (field.id == "roi-morph-operation"
                     || field.id == "roi-component-operation") {
                     field.label.clear();
-                    field.checkMark = true;
                     field.subMode = true;
                 }
                 // 输入 ROI 统一由上方只读 chips 提供；旧单行输入框保留控件但不出现在页面。
@@ -629,9 +626,10 @@ ProtoPageSpec BuildRoiPageSpec()
     // 创建/编辑/运算三态常显，默认替换。字段级 when 与原分组 when 等价。
     auto combineField = takeField("roi-selection-mode");
     combineField.hidden = false;
-    combineField.checkMark = true;
     combineField.when = WhenAny("roi-task", {"create", "edit", "operation"});
     ProtoGroup combineGroupVisible;
+    // 组合方式从属于当前创建模式：缩进成创建模式表的子块，不再另起一级章节。
+    combineGroupVisible.indent = true;
     combineGroupVisible.fields << combineField;
 
     ProtoGroup tierGroupCopy, worldGroup, toolParamsGroup, displayGroupCopy;
@@ -648,19 +646,29 @@ ProtoPageSpec BuildRoiPageSpec()
         if (toolParams) toolParamsGroup = group;
         if (display) displayGroupCopy = group;
     }
+    // Stage-15.4 Lane B：形状参数、绘制工具参数与生成参数统一缩进为“创建模式”子块，
+    // 只用缩进表达从属关系，不新增重复说明小字；字段 id/条件显隐完全不变。
+    worldGroup.indent = true;
+    toolParamsGroup.indent = true;
 
     ProtoGroup operationGrid;
+    // Stage-15.4 Lane B：底部只保留“ROI 运算”分组标题 + 输入摘要 + 工具入口。
+    // 原组内标题改由分组标题承担，opCaption 字段与 objectName 保留但不再重复占一行。
+    operationGrid.title = QStringLiteral("ROI 运算");
     ProtoField opCaption;
     opCaption.id = "roi-op-caption";
     opCaption.label = QStringLiteral("ROI 运算");
     opCaption.type = "label";
+    opCaption.hidden = true;
     operationGrid.fields << opCaption;
     // 只读状态行：树端“设置为 ROI 输入”的当前运算输入及显式主 ROI；
     // 不恢复已废弃的 roi-operand-a/b 输入框，也不新增选择入口。
     ProtoField opInputSummary;
     opInputSummary.id = "roi-op-input-summary";
     opInputSummary.type = "label";
-    opInputSummary.text = QStringLiteral("当前运算输入：未设置");
+    // 空态不写占位说明：无输入时 RefreshRoiOpInputSummary 保持空文本并隐藏整行，
+    // 有输入时只显示“输入：区域 1（主）…”，compat 测试读取同一 objectName。
+    opInputSummary.text = QString();
     operationGrid.fields << opInputSummary;
     ProtoField opFamily;
     opFamily.id = "roi-op-family";
@@ -671,7 +679,6 @@ ProtoPageSpec BuildRoiPageSpec()
     // 原型 ROI 运算五项同一行，不随面板宽度换行。
     opFamily.fixedColumns = true;
     opFamily.cancellable = true;
-    opFamily.checkMark = true;
     operationGrid.fields << opFamily;
     ProtoField invertOp;
     invertOp.id = "roi-invert-operation";
@@ -681,7 +688,6 @@ ProtoPageSpec BuildRoiPageSpec()
     invertOp.columns = 1;
     invertOp.fixedColumns = true;
     invertOp.when = WhenIs("roi-op-family", "invert");
-    invertOp.checkMark = true;
     invertOp.subMode = true;
     operationGrid.fields << invertOp;
     ProtoField transformOp;
@@ -692,12 +698,20 @@ ProtoPageSpec BuildRoiPageSpec()
     transformOp.columns = 1;
     transformOp.fixedColumns = true;
     transformOp.when = WhenIs("roi-op-family", "transform");
-    transformOp.checkMark = true;
     transformOp.subMode = true;
     operationGrid.fields << transformOp;
     operationGrid.fields << operationParams;
+    // 运算族/二级操作/参数整块移入 RoiToolsDialog；页面只保留标题与输入摘要。
+    // 隐藏字段仍构建控件，对象名与自动提交/镜像揭示链保持不变。
+    for (auto& field : operationGrid.fields) {
+        if (field.id == QStringLiteral("roi-op-caption")
+            || field.id == QStringLiteral("roi-op-input-summary"))
+            continue;
+        field.hidden = true;
+    }
 
     ProtoGroup creationGroup;
+    creationGroup.indent = true;
     creationGroup.fields = creationParams;
     // “输入 ROI”可见块已按用户要求移除；SetRoiInputs/m_roiInputRefs 仍保留，
     // 树上下文写入的 operands 继续供集合/形态学/分量/反选/变换运算使用。
@@ -743,11 +757,12 @@ ProtoPageSpec BuildRoiPageSpec()
         leftovers << hiddenGroup;
     }
     spec.groups.clear();
-    // S22 首屏：先展示干净的“中心 / 全尺寸 / 工具参数”，再紧跟创建参数与 ROI 运算，
-    // 避免运算长条把基础盒形的“全尺寸 / mm”挤出首屏。
-    spec.groups << tierGroupCopy << displayGroupCopy << modeGrid << combineGroupVisible << worldGroup;
+    // 顶部输出融合区：档位 → 新建/更新开关 → 目标（按需展开）→ 区域显示。
+    // 新建态不显示目标行；运算入口保持在创建参数之后。
+    spec.groups << tierGroupCopy << outputGroup << targetGroup << displayGroupCopy
+                << modeGrid << combineGroupVisible << worldGroup;
     if (!toolParamsGroup.fields.isEmpty()) spec.groups << toolParamsGroup;
-    spec.groups << creationGroup << advancedConstraintsGroup << operationGrid << outputGroup << targetGroup;
+    spec.groups << creationGroup << advancedConstraintsGroup << operationGrid;
     spec.groups << leftovers;
 
     auto& groups = spec.groups;

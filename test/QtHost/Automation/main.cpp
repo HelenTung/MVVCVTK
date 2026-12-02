@@ -128,18 +128,16 @@ static void CheckRoiInputSummary(QApplication& app)
     const auto require = [](const bool condition, const char* text) {
         if (!condition) throw std::runtime_error(text);
     };
-    require(summary().startsWith(QStringLiteral("当前运算输入：未设置")),
-        "empty ROI input summary is not the unset hint");
+    require(summary().isEmpty(), "empty ROI input summary must be blank");
     page->SetRoiInputs({ QStringLiteral("区域 1"), QStringLiteral("区域 2") },
         { QStringLiteral("roi:1"), QStringLiteral("roi:2") }, QStringLiteral("roi:1"));
-    require(summary() == QStringLiteral("当前运算输入：区域 1（主）、区域 2"),
+    require(summary() == QStringLiteral("输入：区域 1（主）、区域 2"),
         "primary ROI input summary mismatch");
     page->SetRoiInputs({ QStringLiteral("区域 1") }, { QStringLiteral("roi:1") }, QString());
-    require(summary() == QStringLiteral("当前运算输入：区域 1（未指定主 ROI）"),
+    require(summary() == QStringLiteral("输入：区域 1（未指定主 ROI）"),
         "single ROI input summary mismatch");
     page->SetRoiInputs({}, {}, {});
-    require(summary().startsWith(QStringLiteral("当前运算输入：未设置")),
-        "cleared ROI input summary did not reset");
+    require(summary().isEmpty(), "cleared ROI input summary did not reset");
     std::cout << "ROI_INPUT_SUMMARY passed (unset, primary, single, clear)\n";
 }
 
@@ -218,6 +216,13 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"report-csv", "复用已保存的完整 CSV 验证生产配对", "path"});
     parser.addOption({"volume-mode-pixels", "验证显示页切换体渲染后的实际三维像素"});
     parser.addOption({"ui-dataset-sessions", "验证正式 UI 导入、切换与关闭独立数据集"});
+    parser.addOption({"stage15-4-wave1", "验证 Stage-15.4 Wave 1 导入去页与 ROI 安全切档/离页"});
+    parser.addOption({"stage15-4-vgmax", "验证 Stage-15.4 Wave 3 全专项 UI/VTK 回归"});
+    parser.addOption({"stage15-4-vgmax-output", "Stage-15.4 Wave 3 回归输出目录", "path"});
+    parser.addOption({"stage15-4-screenshots", "采集 Stage-15.4 的 1920×1080 具名截图", "dir"});
+    parser.addOption({"stage15-4-screenshots-hidpi", "采集 Stage-15.4 的 1280×800@125% 具名截图", "dir"});
+    parser.addOption({"stage15-4-real-bottle", "在真实瓶体 RAW 上运行 Stage-15.4 闭环", "dir"});
+    parser.addOption({"stage15-4-real-bottle-input", "真实瓶体 RAW 路径", "path"});
     parser.addOption({"remediation3h-ui", "执行 Stage 2C 报告/导入/TIFF/裁切/表面显示 UI 回归"});
     parser.addOption({"remediation3h-output", "Stage 2C UI 回归输出目录", "path"});
     parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
@@ -318,6 +323,42 @@ static int RunWorkbench(int argc, char* argv[])
         if (parser.isSet("ui-dataset-sessions")) {
             app.setQuitOnLastWindowClosed(false);
             app.exit(Manual::CheckUiDatasetSessions(window));
+            return;
+        }
+        if (parser.isSet("stage15-4-wave1")) {
+            app.setQuitOnLastWindowClosed(false);
+            app.exit(Manual::CheckStage15_4Wave1(window));
+            return;
+        }
+        if (parser.isSet("stage15-4-vgmax")) {
+            app.setQuitOnLastWindowClosed(false);
+            const auto output = parser.isSet("stage15-4-vgmax-output")
+                ? parser.value("stage15-4-vgmax-output")
+                : QDir(QDir::temp()).filePath(QStringLiteral("stage15-4-vgmax"));
+            QDir().mkpath(output);
+            Manual::RunStage15_4VgmaxTests(window, output);
+            return;
+        }
+        if (parser.isSet("stage15-4-screenshots") || parser.isSet("stage15-4-screenshots-hidpi")) {
+            app.setQuitOnLastWindowClosed(false);
+            const bool highDpi = parser.isSet("stage15-4-screenshots-hidpi");
+            const auto output = highDpi ? parser.value("stage15-4-screenshots-hidpi")
+                                        : parser.value("stage15-4-screenshots");
+            QDir().mkpath(output);
+            Manual::RunStage15_4VgmaxScreenshots(window, output, highDpi);
+            return;
+        }
+        if (parser.isSet("stage15-4-real-bottle")) {
+            app.setQuitOnLastWindowClosed(false);
+            const auto output = parser.value("stage15-4-real-bottle");
+            const auto input = parser.value("stage15-4-real-bottle-input");
+            QDir().mkpath(output);
+            if (input.isEmpty()) {
+                std::cerr << "missing --stage15-4-real-bottle-input" << std::endl;
+                app.exit(2);
+                return;
+            }
+            Manual::RunStage15_4VgmaxRealBottle(window, output, input);
             return;
         }
         if (parser.isSet("remediation3h-ui")) {

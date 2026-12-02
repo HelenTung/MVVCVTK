@@ -6,9 +6,16 @@ add_library(qt_feature_test_support STATIC
     App/RenderBench.cpp App/RenderBench.h App/SurfaceBench.cpp App/SurfaceBench.h App/UiStallSampler.cpp App/UiStallSampler.h
     App/PrototypePages.cpp Support/PrototypePage.cpp Support/HostFieldSync.cpp Support/PrototypeLayout.cpp Support/ThemeTokens.cpp
     App/Pages/PageSpecBuilder.cpp App/Pages/ImportPageSpec.cpp App/Pages/RoiPageSpec.cpp
-    App/Pages/AnalysisPageSpecs.cpp App/Pages/ObjectPageSpecs.cpp App/Pages/WorkbenchPageSpecs.cpp
+    App/Pages/AnalysisPageSpecs.cpp App/Pages/ObjectPageSpecs.cpp
+    App/Pages/DisplayPageSpec.cpp App/Pages/ResultsPageSpec.cpp App/Pages/CropPageSpec.cpp
+    App/Pages/PosePageSpec.cpp App/Pages/ArtifactPageSpec.cpp
     App/ImportDialog.cpp App/ImportDialog.h App/VgmaxWorkbenchExtensions.cpp App/VgmaxWorkbenchExtensions.h
     App/SceneDevicePages.cpp App/SceneDevicePages.h App/RoiToolsDialog.cpp App/RoiToolsDialog.h
+    App/SceneCameraDialog.cpp App/SceneCameraDialog.h
+    App/SceneLightingDialog.cpp App/SceneLightingDialog.h
+    Support/SceneDeviceModel.cpp Support/SceneDeviceModel.h
+    Support/ArtifactCorrectionDialog.cpp Support/ArtifactCorrectionDialog.h
+    Support/ModelPoseDialog.cpp Support/ModelPoseDialog.h
     Support/VgmaxDialog.cpp Support/VgmaxDialog.h Support/VgmaxColorPicker.cpp Support/VgmaxColorPicker.h
     Support/VgmaxBandPreview.cpp Support/VgmaxBandPreview.h Support/VgmaxUiCompat.cpp Support/VgmaxUiCompat.h
     Support/VgmaxProgressBar.cpp Support/VgmaxProgressBar.h

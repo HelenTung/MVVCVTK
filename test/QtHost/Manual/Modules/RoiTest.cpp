@@ -287,7 +287,9 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         }
     };
     auto beginParameters=parameters;beginParameters["shape"]="Box";
-    panel->AttachAction("Begin",beginParameters,[panel,feature,remember,editTarget](auto id,const auto& p) {
+    struct PageSuspension { bool paused = false, restoreVisibility = false, userHidden = false; };
+    auto suspension = std::make_shared<PageSuspension>();
+    panel->AttachAction("Begin",beginParameters,[panel,feature,remember,editTarget,suspension](auto id,const auto& p) {
         const auto source=panel->GetSession()->GetImageDescriptor();if(!source)throw std::invalid_argument("没有当前体数据");
         RoiRequest draft;draft.definition.source=source->dataRevision;draft.metadata=GetRoiMetadata(p);
         // 输出方式在 Begin 阶段就决定基础请求：UpdateTarget 必须携带目标修订，
@@ -324,6 +326,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         const auto reference=panel->GetSession()->GetRenderViewState({"primary-3d"});
         RoiEditingRequest request;request.action=RoiEditingAction::Begin;request.draft=std::move(draft);const auto result=feature->SendRequest(request);
         if(result.error==RoiError::None){
+            suspension->userHidden = false;
             *editTarget=updateTarget;
             if(node.kind==RoiNodeKind::Primitive)remember(node.primitive,updateTarget?RoiMetadataParameters(values):RoiMetadataParameters(p));
             else panel->SetParameterPatch("SetDraft",{{"outputMode",outputMode==RoiOutputMode::UpdateTarget?"UpdateTarget":"CreateNew"}});
@@ -358,7 +361,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
     for (const auto& action:std::vector<std::pair<QString,RoiEditingAction>>{
         {"Commit",RoiEditingAction::Commit},{"Cancel",RoiEditingAction::Cancel},{"Visibility",RoiEditingAction::SetVisible}}) {
         panel->AttachAction(action.first,action.second==RoiEditingAction::SetVisible?QJsonObject{{"isVisible",true},{"roi",""}}:QJsonObject{},
-            [panel,feature,action,pendingSave,pendingOperation,observedPrimitive,appliedToolParameters,finishSave,operationDraft,editTarget](auto id,const auto& p) {
+            [panel,feature,action,pendingSave,pendingOperation,observedPrimitive,appliedToolParameters,finishSave,operationDraft,editTarget,suspension](auto id,const auto& p) {
                 RoiEditingRequest request;request.action=action.second;
                 if(request.action==RoiEditingAction::SetVisible){request.isVisible=GetBool(p,"isVisible");if(!p["roi"].toString().isEmpty())request.roi=GetRef(p["roi"]);}
                 auto state=feature->GetState();
@@ -389,13 +392,20 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                     finishSave(id,"Failed",admission.rejectionError,std::nullopt);return;
                 }
                 const auto result=feature->SendRequest(request);
+                if(request.action==RoiEditingAction::SetVisible && !request.roi.has_value()
+                    && result.error==RoiError::None) {
+                    suspension->userHidden = !request.isVisible;
+                    if (suspension->userHidden) suspension->restoreVisibility = false;
+                }
+                if(request.action==RoiEditingAction::Cancel && result.error==RoiError::None)
+                    suspension->userHidden = false;
                 if(request.action==RoiEditingAction::Cancel){if(*pendingSave){const auto old=**pendingSave;pendingSave->reset();panel->SetComplete(old,"Cancelled");}if(*pendingOperation){const auto old=**pendingOperation;pendingOperation->reset();panel->SetComplete(old,"Cancelled");}}
                 finishSave(id,result.error==RoiError::None?"Succeeded":"Failed",result.error,
                     result.roi?std::optional<DataRevisionRef>{result.roi->revision}:std::nullopt);
                 if(request.action==RoiEditingAction::Cancel)panel->GetContext().workflow.roiConsumer={};
             },action.second==RoiEditingAction::Cancel?TestPolicy::Stop:TestPolicy::View);
     }
-    panel->AttachAction("Edit",{{"roi",""}},[panel,feature,remember,editTarget](auto id,const auto& p) {
+    panel->AttachAction("Edit",{{"roi",""}},[panel,feature,remember,editTarget,suspension](auto id,const auto& p) {
         const auto input=panel->GetSession()->GetImageDescriptor();
         if(!input)throw std::invalid_argument("请先选择源数据");
         const auto ref=GetSelectedRoi(*panel->GetSession(),p["roi"],input->dataRevision);
@@ -407,6 +417,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         RoiEditingRequest request;request.action=RoiEditingAction::Begin;request.draft=std::move(draft);
         const auto result=feature->SendRequest(request);
         if(result.error==RoiError::None){
+            suspension->userHidden = false;
             *editTarget=ref;
             if(const auto tool=feature->GetState().tool)remember(*tool,
                 {{"name",QString::fromStdString(roi->metadata.name)},{"group",QString::fromStdString(roi->metadata.group)},
@@ -453,7 +464,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         {"labelPolicy","BinaryOne"},{"geometryPolicy","Legacy"},{"domainPolicy","Legacy"},
         {"mode","Layer"},{"inwardMM",0.0},{"outwardMM",1.0},{"hasOrientation",false}};
     const QStringList operationActions{"Union","Intersection","Difference","Merge","Dilate","Erode","Open","Close","Refinement","Smoothing","RemoveSmall","KeepLargest","KeepSelected","Split","FillHoles","Threshold","Grow","AdaptiveRectangle","AdaptivePolygon","AdaptiveLine","Crack","SurfaceMesh","Invert","Clear","Transform"};
-    for(const auto& action:operationActions)panel->AttachAction(action,operationParameters,[panel,feature,pendingOperation,operationDraft,appliedMetadata,appliedToolParameters,action,editTarget](auto id,const auto& p) {
+    for(const auto& action:operationActions)panel->AttachAction(action,operationParameters,[panel,feature,pendingOperation,operationDraft,appliedMetadata,appliedToolParameters,action,editTarget,suspension](auto id,const auto& p) {
         if(action=="AdaptiveRectangle")(void)GetAdaptiveIterations(p); // 参数错误先拒绝，不隐式Begin。
         if(!feature->GetState().hasDraft) {
             const auto input=panel->GetSession()->GetImageDescriptor();if(!input)throw std::invalid_argument("请先选择源数据");
@@ -465,6 +476,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             else throw std::invalid_argument("请先选择 ROI 或开始编辑");
             RoiEditingRequest begin;begin.action=RoiEditingAction::Begin;begin.draft=draft;const auto ready=feature->SendRequest(begin);
             if(ready.error!=RoiError::None){panel->SetComplete(id,"Failed",{{"error",int(ready.error)}});return;}
+            suspension->userHidden = false;
             *editTarget=ref;
             // 运算隐式开始编辑所选区域时，同步名称等信息，避免沿用上一个区域的表单。
             const QJsonObject metadata{{"name",QString::fromStdString(draft.metadata.name)},
@@ -532,7 +544,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             panel->SetComplete(id, result.error == RoiError::None ? "Succeeded" : "Failed", {{"error", int(result.error)}});
         }, entry.second == RoiEditingAction::CancelOperation ? TestPolicy::Stop : TestPolicy::Change);
     for(const auto& entry:std::vector<std::pair<QString,RoiDrawingMode>>{{"DrawRectangle2D",RoiDrawingMode::SliceRectangle},{"DrawCircle2D",RoiDrawingMode::SliceCircle},{"DrawEllipse2D",RoiDrawingMode::SliceEllipse},{"DrawContour2D",RoiDrawingMode::SliceContour},{"DrawBrush2D",RoiDrawingMode::SliceBrush},{"DrawContour3D",RoiDrawingMode::ProjectedContour},{"DrawBrush3D",RoiDrawingMode::VisibleBrush},{"PickSeed",RoiDrawingMode::Seed},{"EditControlPoint",RoiDrawingMode::EditControlPoint}})
-        panel->AttachAction(entry.first,{},[panel,feature,entry](auto id,const auto& p){
+        panel->AttachAction(entry.first,{},[panel,feature,entry,suspension](auto id,const auto& p){
             // PickSeed 无活跃草稿时安全起稿：以当前输入（或所选正式区域）建立草稿后再进入拾取，
             // 失败给出可行动提示，不再静默丢弃种子工具。
             if(entry.second==RoiDrawingMode::Seed && !feature->GetState().hasDraft){
@@ -557,6 +569,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
                         {"message",ready.message.empty()?QString("无法创建 ROI"):QString::fromStdString(ready.message)}});
                     return;
                 }
+                suspension->userHidden = false;
             }
             RoiEditingRequest request;request.action=RoiEditingAction::BeginDrawing;request.drawing=entry.second;
             if(p.contains("selectionMode"))
@@ -721,9 +734,9 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         if(panel->GetContext().workflow.onNavigate)panel->GetContext().workflow.onNavigate("Gap","Start",{{"evaluationRoi",GetRefText(*roi)}});panel->SetComplete(id,"ParametersCopied");
     },TestPolicy::Read);
 #endif
-    panel->onStop=[panel,feature,pendingSave,pendingOperation] {
+    panel->onStop=[panel,feature,pendingSave,pendingOperation,suspension] {
         RoiEditingRequest request;request.action=RoiEditingAction::Cancel;
-        if(feature->SendRequest(request).error==RoiError::None){panel->GetContext().workflow.roiConsumer={};if(*pendingSave){const auto id=**pendingSave;pendingSave->reset();panel->SetComplete(id,"Cancelled");}if(*pendingOperation){const auto id=**pendingOperation;pendingOperation->reset();panel->SetComplete(id,"Cancelled");}}
+        if(feature->SendRequest(request).error==RoiError::None){suspension->userHidden=false;panel->GetContext().workflow.roiConsumer={};if(*pendingSave){const auto id=**pendingSave;pendingSave->reset();panel->SetComplete(id,"Cancelled");}if(*pendingOperation){const auto id=**pendingOperation;pendingOperation->reset();panel->SetComplete(id,"Cancelled");}}
     };
     panel->getGrayScope=[feature] {
         GrayStatisticsScope scope;const auto state=feature->GetState();if(!state.draft)return scope;
@@ -735,16 +748,19 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
             std::vector<bool> kept;kept.reserve(result.values.size());for(auto value:result.values)kept.push_back(value!=0);return kept;
         };return scope;
     };
-    struct PageSuspension { bool paused = false, restoreVisibility = false; };
-    auto suspension = std::make_shared<PageSuspension>();
     panel->setRoiPageActive = [feature, suspension](bool active) {
         suspension->paused = !active;
         const auto state = feature->GetState();
         if (!state.hasDraft) {
             suspension->restoreVisibility = false;
+            suspension->userHidden = false;
             return;
         }
-        if ((active && !suspension->restoreVisibility) || (!active && !state.isVisible)) return;
+        // active 且草稿已可见/用户主动隐藏时无需重复下发；新增/编辑草稿可能以隐藏态
+        // 开始，仍须 SetVisible(true)，但绝不覆盖用户在同会话中主动隐藏的草稿。
+        if ((active && !suspension->restoreVisibility
+                && (state.isVisible || suspension->userHidden))
+            || (!active && !state.isVisible)) return;
         RoiEditingRequest request;
         request.action = RoiEditingAction::SetVisible;
         request.isVisible = active;
@@ -755,7 +771,7 @@ ModulePanel* CreateRoiTest(TestContext context,std::shared_ptr<RoiEditingHostFea
         if (suspension->paused && feature->GetState().hasDraft) return true;
         RoiEditingRequest request;request.action=RoiEditingAction::Cancel;
         const bool cancelled=feature->SendRequest(request).error==RoiError::None;
-        if(cancelled)workflow.roiConsumer={};
+        if(cancelled){suspension->userHidden=false;workflow.roiConsumer={};}
         return cancelled;
     });
     auto forms=operationActions;forms.push_back("SetDraft");

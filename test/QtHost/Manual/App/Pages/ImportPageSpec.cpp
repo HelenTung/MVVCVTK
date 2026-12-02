@@ -21,7 +21,6 @@ ProtoPageSpec BuildImportPageSpec()
     Options(mode, {{"RawFile", "RAW 文件"}, {"TiffFolder", "TIFF 序列文件夹"}});
     mode.columns = 2;
     mode.fixedColumns = true;
-    mode.checkMark = true;
     auto& tiffSummary = AddField(input, "import-tiff-summary", "", "label", "尚未选择 TIFF 序列文件夹。");
     tiffSummary.when = WhenIs("import-mode", "TiffFolder");
     AddField(input, "import-file", "输入文件", "file", "", {}).placeholder = "选择或输入 RAW 数据文件";

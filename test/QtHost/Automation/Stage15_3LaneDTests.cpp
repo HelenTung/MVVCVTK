@@ -214,9 +214,9 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
         && !tierBasic->parentWidget()->styleSheet().isEmpty();
     Check(result, tierStyled, QStringLiteral("roi-tier-segmented-style"));
 
-    // ---- U4：模式表分组图例与画笔中文名称/Tooltip ----
-    Check(result, page->findChild<QLabel*>(QStringLiteral("roi-mode-grid-legend")) != nullptr,
-        QStringLiteral("roi-mode-grid-legend"));
+    // ---- U4：冗余模式图例已删除；画笔中文名称/Tooltip 保持 ----
+    Check(result, page->findChild<QLabel*>(QStringLiteral("roi-mode-grid-legend")) == nullptr,
+        QStringLiteral("roi-mode-grid-legend-removed"));
     auto* brushButton = page->findChild<QAbstractButton*>(
         QStringLiteral("roi-mode-tool-DrawBrush2D"));
     const auto brushLabel = brushButton
@@ -407,14 +407,19 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
     }
     if (!roiA || !roiB) return result.failed - before;
 
-    // ---- U7：顶部模式胶囊（新建态） ----
+    // ---- U7：顶部模式胶囊（新建态隐藏冗余胶囊） ----
+    // Wave 1 审美约束 #3：新建态由顶部“新建 ROI | 更新已有”分段表达，
+    // 胶囊只在编辑态出现。截图 step1-step4 与 step6 都必须保持该隐藏状态。
     clickButton(QStringLiteral("roi-task-create"));
     Pump(500);
     auto* capsule = page->findChild<QLabel*>(QStringLiteral("roi-mode-capsule"));
-    const bool capsuleCreate = capsule && capsule->isVisible()
-        && capsule->text().contains(QStringLiteral("新建"));
+    auto* capsuleBar = page->findChild<QWidget*>(QStringLiteral("roi-mode-capsule-bar"));
+    const bool capsuleCreate = capsule && capsuleBar
+        && !capsule->isVisible() && !capsuleBar->isVisible();
     Check(result, capsuleCreate, QStringLiteral("roi-mode-capsule-create"),
-        capsule ? capsule->text() : QString());
+        capsuleBar && capsuleBar->isVisible()
+            ? QStringLiteral("新建态胶囊不应可见：") + capsule->text()
+            : QStringLiteral("新建态胶囊已隐藏"));
 
     // ---- U2：运算工具弹窗（非模态 + A/B + 互换 + 输出 + 颜色） ----
     auto* trigger = page->findChild<QPushButton*>(QStringLiteral("roi-op-tools-open"));
@@ -570,28 +575,40 @@ int RunStage15_3LaneDTests(TestWindow& window, const QString& workDir, Stage15_3
     Pump(400);
     page->OpenRoiTargetForEdit(refA);
     const bool capsuleEdit = WaitUntil([&] {
-        return capsule && capsule->text().contains(QStringLiteral("正在编辑"))
+        return capsule && capsuleBar && capsuleBar->isVisible() && capsule->isVisible()
+            && capsule->text().contains(QStringLiteral("正在编辑"))
             && capsule->text().contains(QStringLiteral("LaneD-A"));
     }, 15000);
     auto* backToCreate = page->findChild<QPushButton*>(
         QStringLiteral("roi-mode-capsule-create"));
-    const bool backVisible = backToCreate && backToCreate->isVisible();
+    const bool backVisible = backToCreate && backToCreate->isVisible()
+        && capsuleBar && capsuleBar->isVisible();
     window.RefreshObjects();
     Pump(200);
     Check(result, SaveRoiClosureShot(window, workDir,
             QStringLiteral("stage15-3-roi-step5-edit-capsule.png")),
         QStringLiteral("roi-closure-step5-shot"));
     if (backToCreate) backToCreate->click();
+    // 返回新建态：胶囊整条重新隐藏；编辑草稿的 Cancel 异步收口后必须清空。
     const bool capsuleBack = WaitUntil([&] {
-        return capsule && capsule->text().contains(QStringLiteral("新建"));
+        return capsuleBar && !capsuleBar->isVisible()
+            && capsule && !capsule->isVisible();
     }, 15000);
+    const bool draftCleared = WaitUntil([page] { return !page->HasRoiDraft(); }, 20000);
     Pump(200);
     Check(result, SaveRoiClosureShot(window, workDir,
             QStringLiteral("stage15-3-roi-step6-back-to-create.png")),
         QStringLiteral("roi-closure-step6-shot"));
-    Check(result, capsuleEdit && backVisible && capsuleBack,
+    std::cout << "STAGE15_3 SHOT stage15-3-roi-step6-back-to-create.png"
+                 " expects=capsule-hidden,draft-cleared\n";
+    Check(result, capsuleEdit && backVisible && capsuleBack && draftCleared,
         QStringLiteral("roi-mode-capsule-edit-and-back"),
-        capsule ? capsule->text() : QString());
+        QStringLiteral("edit=%1 back=%2 capsuleBack=%3 draftCleared=%4 bar=%5 label=%6 text=%7")
+            .arg(capsuleEdit ? 1 : 0).arg(backVisible ? 1 : 0)
+            .arg(capsuleBack ? 1 : 0).arg(draftCleared ? 1 : 0)
+            .arg(capsuleBar && capsuleBar->isVisible() ? 1 : 0)
+            .arg(capsule && capsule->isVisible() ? 1 : 0)
+            .arg(capsule ? capsule->text() : QString()));
     // 编辑会话的 Cancel 为异步收口；离开本 Lane 前等待草稿清空。
     WaitUntil([page] { return !page->HasRoiDraft(); }, 20000);
 

@@ -156,35 +156,41 @@ ProtoPageSpec BuildGapPageSpec()
     // 结果目录从当前会话的正式孔隙结果目录（result-set 数据）中选择；运行时填充。
     auto& resultDir = AddField(results, "gap-result-dir", "孔隙结果", "combo");
     resultDir.placeholder = "当前结果";
-    AddField(results, "gap-result-count", "0 个对象", "label");
+    // 动态业务状态保留，改为 muted 单行摘要（staticValue 样式），不再与正文同权重。
+    AddField(results, "gap-result-count", "", "static", "0 个对象");
     // 统计口径来源与实际生效范围：结果是否按 ROI 筛选、评价体素和正式孔隙数一眼可见。
+    // 该行文本可较长，保留可换行的 label，避免 384 面板被撑出横向滚动。
     AddField(results, "gap-statistics-summary", "尚无统计范围", "label");
     // 显隐开关反映叠加层实际状态；取消勾选只隐藏，不结束分析会话，切页也不会私自重开。
     AddField(results, "gap-result-visible", "显示孔隙叠加", "check", "true");
     // 图例开关是显示参数；勾选/取消即发送 SetDisplay.hasLegend，不改变检测流程。
     AddField(results, "gap-has-legend", "显示图例", "check", "true");
     AddField(results, "gap-edit-colors", "编辑色标…", "button").bindKind = "colorEditor";
-    auto& defectRow = AddField(results, "gap-defect-label", "本页孔隙编号", "label");
-    defectRow.row = "gap-defect-row";
-    auto& defect = AddField(results, "gap-defect", "孔隙编号", "text", "1");
-    defect.row = "gap-defect-row";
-    auto& locate = AddField(results, "gap-locate", "定位切片", "button");
-    locate.row = "gap-defect-buttons";
-    auto& select = AddField(results, "gap-select", "选择", "button");
-    select.row = "gap-defect-buttons";
-    auto& isolate = AddField(results, "gap-isolate", "隔离", "button");
-    isolate.row = "gap-defect-buttons";
-    auto& clear = AddField(results, "gap-clear-selection", "清除选择 / 隔离", "button");
-    clear.alignLeft = true;
-    AddField(results, "gap-pick", "拾取孔隙", "check", "false");
-    AddField(results, "gap-selection-state", "未选择孔隙", "label");
     auto& clearResult = AddField(results, "gap-clear-result", "清除孔隙结果…", "button");
     clearResult.alignLeft = true;
-    auto& prevPage = AddField(results, "gap-prev-page", "上一页", "button");
+    // 孔隙浏览与结果元信息拆成独立卡片：编号定位、选择与分页属于逐孔操作，
+    // 与结果目录/统计口径分开，减少单卡信息密度并形成清晰层级。
+    auto& browse = AddGroup(spec.groups, "孔隙浏览", WhenIs("gap-tabs", "results"));
+    auto& defectRow = AddField(browse, "gap-defect-label", "本页孔隙编号", "label");
+    defectRow.row = "gap-defect-row";
+    auto& defect = AddField(browse, "gap-defect", "孔隙编号", "text", "1");
+    defect.row = "gap-defect-row";
+    auto& locate = AddField(browse, "gap-locate", "定位切片", "button");
+    locate.row = "gap-defect-buttons";
+    auto& select = AddField(browse, "gap-select", "选择", "button");
+    select.row = "gap-defect-buttons";
+    auto& isolate = AddField(browse, "gap-isolate", "隔离", "button");
+    isolate.row = "gap-defect-buttons";
+    auto& clear = AddField(browse, "gap-clear-selection", "清除选择 / 隔离", "button");
+    clear.alignLeft = true;
+    AddField(browse, "gap-pick", "拾取孔隙", "check", "false");
+    // “未选择孔隙”与页码是逐孔操作的动态状态，muted 单行摘要；文本仍由宿主实时回填。
+    AddField(browse, "gap-selection-state", "", "static", "未选择孔隙");
+    auto& prevPage = AddField(browse, "gap-prev-page", "上一页", "button");
     prevPage.row = "gap-pager";
-    auto& pageLabel = AddField(results, "gap-page-label", "第 0 / 0 页", "label");
+    auto& pageLabel = AddField(browse, "gap-page-label", "", "static", "第 0 / 0 页");
     pageLabel.row = "gap-pager";
-    auto& nextPage = AddField(results, "gap-next-page", "下一页", "button");
+    auto& nextPage = AddField(browse, "gap-next-page", "下一页", "button");
     nextPage.row = "gap-pager";
     auto& scope = AddGroup(spec.groups, "统计范围", WhenIs("gap-tabs", "results"));
     auto& scopeMode = AddField(scope, "gap-scope", "", "modes", "all");
@@ -257,7 +263,10 @@ ProtoPageSpec BuildAlignmentPageSpec()
     auto& tabs = AddGroup(spec.groups, {});
     auto& tab = AddField(tabs, "alignment-tabs", "", "modes", "align");
     Options(tab, {{"align", "参考与对齐"}, {"inspect", "尺寸 / 几何"}, {"deviation", "表面偏差"}, {"volume", "体素体积"}});
+    // Stage-15.4 Lane D：固定 2 列，杜绝 1280×800@125% 下的 3+1 孤儿换行；
+    // 基座对固定网格统一用 ElideRight + 完整标签 tooltip。
     tab.columns = 2;
+    tab.fixedColumns = true;
     auto& input = AddGroup(spec.groups, {}, WhenIs("alignment-tabs", "align"));
     auto& inputTitle = AddField(input, "alignment-input-title", "输入", "heading");
     inputTitle.trailingButton = "打开参考文件…";
@@ -276,7 +285,9 @@ ProtoPageSpec BuildAlignmentPageSpec()
     auto& methods = AddField(method, "align-method", "", "modes", "SequentialPlanes");
     Options(methods, {{"SequentialPlanes", "顺序平面基准"}, {"PlaneTwoHoles", "平面与双孔"},
         {"Rps", "RPS 约束"}, {"ConstrainedBestFit", "带基准的最佳拟合"}});
+    // 与页签同一 2×2 网格：四项对齐方法固定两列，长标签省略时悬停仍给完整名称。
     methods.columns = 2;
+    methods.fixedColumns = true;
     // 基准平面由参考文件提供，三个选择框当前只读说明；默认折叠保持对齐主流程紧凑。
     auto& datum = AddGroup(spec.groups, "基准平面", WhenIs("alignment-tabs", "align"), true);
     for (const auto& entry : std::vector<std::pair<QString, QString>>{

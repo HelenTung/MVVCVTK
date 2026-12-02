@@ -17,10 +17,13 @@ ProtoPageSpec BuildSurfacePageSpec()
     // 选择身份用 dataRevision，历史选择只读，不改变 active 绑定。
     auto& resultGroup = AddGroup(spec.groups, "表面结果");
     // 顶部两行状态小字不占版面；标签仍保留在控件树中供状态同步与无障碍描述。
+    // Stage-15.4 Lane D：这两行必须保持“已构建但不可见”（自检 surface-display-state-label
+    // 断言二者 !isVisible()），状态由对象树/表面属性页呈现，不再与图层复选重复。
     resultGroup.hidden = true;
     auto& resultState = AddField(resultGroup, "surface-result-state", "", "label", "尚未生成表面");
     resultState.hidden = true;
-    // 显示完成态单独一行：分批渐进载入/完整显示就绪/显示失败与业务结果状态分开呈现。
+    // 显示完成态（分批载入中/完整显示就绪/显示载入失败）仍由宿主实时回填同一 objectName；
+    // 行不占版面，避免“显示：—”常驻与表面图层复选信息重复。
     auto& displayState = AddField(resultGroup, "surface-display-state", "", "label", "显示：—");
     displayState.hidden = true;
     auto& gray = AddGroup(spec.groups, "灰度模式");
@@ -57,6 +60,7 @@ ProtoPageSpec BuildSurfacePageSpec()
     components.columns = 3;
     // F2：后端有 Seeded + seedModelPoint，但当前 UI 无 3D 模型点拾取；入口保留但不可选，
     // 不呈现为已选中；种子/拾取字段继续禁用（见下方 Disable），原因只放 tooltip。
+    // Stage-15.4 Lane D：长串“当前版本不支持…”只作为禁用项/字段悬停说明，不常驻占位。
     components.disabledOptions = QStringList{"Seeded"};
     components.disabledOptionReason =
         QStringLiteral("当前版本不支持在三维视图中点选，只能选择“全部”或“最大部分”。");
@@ -86,6 +90,8 @@ ProtoPageSpec BuildSurfacePageSpec()
     searchDistance.when = WhenIs("surface-roi-mode", "LocalSurface");
     // 后端把 analysisRoi 作为“完整表面上的选片”，网格点数仍是完整表面；选区面积/选区网格
     // 来自 selectedAreaMM2/selectionMesh，单独显示，避免用户误以为点数应缩小。
+    // 空态文案压缩为单行“未选择选区”；成功后同一 objectName 会回填完整表面/橙色选区说明，
+    // 因此保持可换行 label（不改为单行 static），防止长句被裁切。
     AddField(regionGroup, "surface-selection-summary", "选区结果", "label", "未选择选区");
     auto& exportGroup = AddGroup(spec.groups, "采样与文件导出", {}, true);
     AddField(exportGroup, "surface-visible", "显示当前表面", "check", "true");
@@ -157,7 +163,10 @@ ProtoPageSpec BuildPartPageSpec()
     auto& tools = AddField(edit, "part-tools", "", "modes", "paint");
     Options(tools, {{"paint", "涂绘"}, {"erase", "擦除"}, {"fill", "填充"}, {"island", "孤岛"},
         {"grow", "生长"}, {"split", "拆分"}, {"merge", "合并"}, {"remove", "删除"}});
-    tools.columns = 3;
+    // 8 项工具固定 2 列（4×2），不再随面板宽度流式换出 3+3+2 的孤行；
+    // 固定网格下超长标签由基座省略并在 tooltip 给全称。
+    tools.columns = 2;
+    tools.fixedColumns = true;
     // 工具组可取消：再次点击已选工具退出到中性，切换工具由互斥勾选保证只留一个。
     tools.cancellable = true;
     const auto editTool = [](const QJsonArray& tools) { return QJsonObject{{"part-tabs", "edit"}, {"part-tools", tools}}; };

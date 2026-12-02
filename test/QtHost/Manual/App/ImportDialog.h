@@ -3,6 +3,7 @@
 #include "Support/VgmaxDialog.h"
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPointer>
 #include <QString>
 #include <array>
 
@@ -55,7 +56,7 @@ private:
     void UpdateMatrixSummary();
     void SetStatusLine(const QString& text, bool error);
     TestWindow& m_owner;
-    PrototypePage* m_page = nullptr;
+    QPointer<PrototypePage> m_page;
     QString m_mode = QStringLiteral("RawFile");
     QString m_path;
     QString m_type = QStringLiteral("Float32");

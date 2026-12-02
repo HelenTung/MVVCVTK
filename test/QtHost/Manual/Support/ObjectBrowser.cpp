@@ -429,6 +429,27 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     connect(m_tree,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
         if(column!=0)return;
         const auto node=item->data(0,Qt::UserRole).toJsonObject();
+        // 灯光叶：勾选直接驱动前端灯模型，并同步父“灯光”三态；不发送模块动作。
+        if(node["kind"]=="light" && node["isVisible"].isBool()){
+            const bool visible=item->checkState(0)==Qt::Checked;
+            if(onSceneDeviceVisibility)
+                onSceneDeviceVisibility(node["kind"].toString(),node["id"].toString(),visible);
+            for(auto* parent=item->parent();parent;parent=parent->parent()){
+                const auto parentNode=parent->data(0,Qt::UserRole).toJsonObject();
+                if(parentNode["id"].toString()!=QStringLiteral("scene:light"))continue;
+                int checked=0,partial=0;
+                for(int index=0;index<parent->childCount();++index){
+                    const auto state=parent->child(index)->checkState(0);
+                    if(state==Qt::Checked)++checked;
+                    else if(state==Qt::PartiallyChecked)++partial;
+                }
+                const auto aggregate=checked==parent->childCount()?Qt::Checked
+                    :(checked==0&&partial==0)?Qt::Unchecked:Qt::PartiallyChecked;
+                const QSignalBlocker blocker(m_tree);
+                parent->setCheckState(0,aggregate);
+            }
+            return;
+        }
         if(node["kind"]=="part-batch"){
             // 批次名只在当前会话保存；改名走 Part.RenameBatch，不触碰零件实体。
             // 显示标题带“ · N 件”，写回前剥掉计数后缀，存储永远只保存纯名称。
@@ -2127,7 +2148,8 @@ QJsonArray ObjectBrowser::SelectedObjectNodes() const
             return;
         }
         if (kind == "root" || kind == "category" || kind == "volume"
-            || kind == "empty" || kind == "roi-draft") return;
+            || kind == "empty" || kind == "roi-draft"
+            || kind == "folder" || kind == "camera" || kind == "light") return;
         const auto id = node["id"].toString();
         const auto key = NodeTreeKey(node);
         if (id.isEmpty() || seen.contains(key)) return;

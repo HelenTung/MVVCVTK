@@ -245,11 +245,14 @@ int RunStage15_3LaneBTests(TestWindow& window, const QString& workDir, Stage15_3
     }
     auto* panelBefore = window.ActivePanel();
     if (live) ActivateSceneDevice(*live, QStringLiteral("camera"), QStringLiteral("scene:camera"));
-    Check(result, window.IsAuxiliaryPageVisible(), QStringLiteral("scene-camera-activates-aux-page"));
+    auto* cameraDialog = window.findChild<QWidget*>(QStringLiteral("vgmaxSceneCameraDialog"));
+    Check(result, cameraDialog && cameraDialog->isVisible(),
+        QStringLiteral("scene-camera-opens-dialog"));
+    Check(result, !window.IsAuxiliaryPageVisible(), QStringLiteral("scene-camera-no-aux-page"));
     Check(result, window.ActivePanel() == panelBefore,
         QStringLiteral("scene-device-keeps-module-tab"));
     auto* cameraPage = window.findChild<QWidget*>(QStringLiteral("vgmaxCameraAuxPage"));
-    Check(result, cameraPage && cameraPage->isVisible(), QStringLiteral("camera-aux-page-visible"));
+    Check(result, cameraPage && cameraPage->isVisible(), QStringLiteral("camera-dialog-content-visible"));
 
     auto* renderer = window.GetRenderer(QStringLiteral("primary-3d"));
     auto* camera = renderer ? renderer->GetActiveCamera() : nullptr;
@@ -305,12 +308,15 @@ int RunStage15_3LaneBTests(TestWindow& window, const QString& workDir, Stage15_3
                 && std::isfinite(focus[2]), QStringLiteral("camera-reset-finite"));
     }
 
-    // ---- 3. 灯光辅助页：四灯灯组、开关、方位角与取色器 ----
-    window.HideAuxiliaryPage();
+    // ---- 3. 灯光弹窗：四灯灯组、开关、方位角与取色器 ----
+    if (cameraDialog) cameraDialog->hide();
     if (live) ActivateSceneDevice(*live, QStringLiteral("light"), QStringLiteral("scene:light"));
-    Check(result, window.IsAuxiliaryPageVisible(), QStringLiteral("scene-light-activates-aux-page"));
+    auto* lightDialog = window.findChild<QWidget*>(QStringLiteral("vgmaxSceneLightingDialog"));
+    Check(result, lightDialog && lightDialog->isVisible(),
+        QStringLiteral("scene-light-opens-dialog"));
+    Check(result, !window.IsAuxiliaryPageVisible(), QStringLiteral("scene-light-no-aux-page"));
     auto* lightPage = window.findChild<QWidget*>(QStringLiteral("vgmaxLightAuxPage"));
-    Check(result, lightPage && lightPage->isVisible(), QStringLiteral("light-aux-page-visible"));
+    Check(result, lightPage && lightPage->isVisible(), QStringLiteral("light-dialog-content-visible"));
     auto* keyToggle = lightPage
         ? lightPage->findChild<QCheckBox*>(QStringLiteral("vgmax-light-key-enabled")) : nullptr;
     Check(result, keyToggle != nullptr, QStringLiteral("light-key-toggle"));
@@ -377,7 +383,9 @@ int RunStage15_3LaneBTests(TestWindow& window, const QString& workDir, Stage15_3
     Check(result, lightBack != nullptr, QStringLiteral("light-back-button"));
     if (lightBack) {
         lightBack->click();
-        Check(result, !window.IsAuxiliaryPageVisible(), QStringLiteral("light-back-returns-module-page"));
+        Check(result, !lightDialog || !lightDialog->isVisible(),
+            QStringLiteral("light-back-closes-dialog"));
+        Check(result, !window.IsAuxiliaryPageVisible(), QStringLiteral("light-back-no-aux-page"));
         if (!modulePageBefore.isEmpty()) {
             auto* modulePage = window.GetPageWidgetForTest(modulePageBefore);
             Check(result, modulePage && modulePage->isVisible(),
@@ -385,13 +393,15 @@ int RunStage15_3LaneBTests(TestWindow& window, const QString& workDir, Stage15_3
         }
     }
 
-    // ---- 4. 截图扩展状态：相机/灯光辅助页与五个工作台页 ----
+    // ---- 4. 截图扩展状态：相机/灯光弹窗与五个工作台页 ----
     Check(result, window.ApplyState(QStringLiteral("vgmax-scene-camera")),
         QStringLiteral("state-scene-camera-handled"));
-    Check(result, window.IsAuxiliaryPageVisible(), QStringLiteral("state-scene-camera-shows-aux"));
+    Check(result, cameraDialog && cameraDialog->isVisible(),
+        QStringLiteral("state-scene-camera-shows-dialog"));
     Check(result, window.ApplyState(QStringLiteral("vgmax-scene-light")),
         QStringLiteral("state-scene-light-handled"));
-    Check(result, window.IsAuxiliaryPageVisible(), QStringLiteral("state-scene-light-shows-aux"));
+    Check(result, lightDialog && lightDialog->isVisible(),
+        QStringLiteral("state-scene-light-shows-dialog"));
     for (const auto& pageId : {QStringLiteral("display"), QStringLiteral("pose"),
              QStringLiteral("artifact"), QStringLiteral("crop"), QStringLiteral("results")}) {
         Check(result, window.ApplyState(QStringLiteral("vgmax-") + pageId),
