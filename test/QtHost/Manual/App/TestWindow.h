@@ -605,6 +605,8 @@ private:
     bool m_syncingTreeSelection = false;
     QString m_objectInput;
     std::optional<double> m_objectOpacity;
+    // 场景设备前端状态不在后端目录缓存判据内；用模型修订号触发对象树重投影。
+    quint64 m_objectSceneDevicesRevision = 0;
     QLabel* m_measurements = nullptr;
     QLabel* m_operationState = nullptr;
     QFile m_log;

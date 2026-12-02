@@ -2,6 +2,10 @@ add_executable(mvvcvtk_roi_editing_tests RoiEditingTests.cpp RoiControlPointWidg
 target_include_directories(mvvcvtk_roi_editing_tests PRIVATE "${PROJECT_SOURCE_DIR}/test"
     "${PROJECT_SOURCE_DIR}/MVVCVTK/features/RoiEditing/include")
 target_link_libraries(mvvcvtk_roi_editing_tests PRIVATE mvvcvtk_host_test_internal MVVCVTK::Host MVVCVTK::RoiEditing ${MVVCVTK_VTK_TARGETS})
+# Debug 下该测试单文件模板/调试信息节数超过 MSVC 默认对象文件限制。
+if(MSVC)
+    target_compile_options(mvvcvtk_roi_editing_tests PRIVATE /bigobj)
+endif()
 SetTargetDefaults(mvvcvtk_roi_editing_tests)
 set_target_properties(mvvcvtk_roi_editing_tests PROPERTIES
     PROJECT_LABEL RoiEditingTests FOLDER "MVVCVTK/test/Automation")

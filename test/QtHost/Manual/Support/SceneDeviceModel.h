@@ -94,6 +94,10 @@ public:
 
     // 当前进程内最后构造且仍存活的模型；WireSceneDevices 在窗口构建期绑定一次。
     static SceneDeviceModel* Active();
+    // 场景设备前端状态（相机列表/激活态/灯光启停等）的单调修订号。
+    // TestWindow::RefreshObjects 用它判断目录之外的场景设备投影是否变化。
+    quint64 Revision() const noexcept { return m_revision; }
+    void TouchRevision() noexcept { ++m_revision; }
 
     // 运行时销毁前由 TestWindow::DestroyRuntimePages 调用：摘灯、恢复借用灯/环境光、
     // 清空该会话的机位、灯光、选中态与渲染器引用。
@@ -119,6 +123,7 @@ public:
 private:
     QHash<SessionRuntime*, std::shared_ptr<SceneDeviceRuntimeState>> m_states;
     std::function<void(SessionRuntime*)> m_onRuntimeRemoved;
+    quint64 m_revision = 0;
 };
 
 // 从原 renderer 安全摘灯：自有灯 RemoveLight；借用灯恢复接管前参数；恢复自动补灯开关。

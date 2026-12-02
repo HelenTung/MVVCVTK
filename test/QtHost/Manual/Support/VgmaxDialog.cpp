@@ -53,6 +53,8 @@ VgmaxDialog::VgmaxDialog(const QString& title, QWidget* parent, Options options)
 {
     setWindowTitle(title);
     setObjectName(QStringLiteral("vgmaxDialogBase"));
+    // 只给 VGMAX 弹窗根加 1px 外框，不污染 QFileDialog 等原生对话框。
+    setProperty("vgmaxDialogFrame", true);
     // 硬约束：所有 VGMAX 弹窗必须非模态，禁止 exec()/WindowModal 阻塞自动化事件循环。
     setModal(false);
     setWindowModality(Qt::NonModal);
@@ -193,6 +195,7 @@ QDialog {
     font-family: @fontFamily;
     font-size: @bodyPtpt;
 }
+QDialog[vgmaxDialogFrame="true"] { border: 1px solid #555555; }
 QLabel { background: transparent; color: @text; font-size: @bodyPtpt; }
 QLabel[vgmaxSectionTitle="true"] {
     color: @text; font-weight: 600; font-size: @bodyPtpt; padding-top: 2px;

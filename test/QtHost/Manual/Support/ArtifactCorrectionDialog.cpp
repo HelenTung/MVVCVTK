@@ -6,6 +6,7 @@
 #include "App/VgmaxWorkbenchExtensions.h"
 #include "Support/PrototypePage.h"
 #include <QAbstractButton>
+#include <QAbstractSpinBox>
 #include <QButtonGroup>
 #include <QDoubleSpinBox>
 #include <QEvent>
@@ -16,6 +17,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QPointer>
 #include <QPushButton>
 #include <QShowEvent>
@@ -71,6 +73,30 @@ bool IsIntegerOrEmpty(const QString& text)
     if (trimmed.isEmpty()) return true;
     double value = 0.0;
     return ToDouble(trimmed, value) && std::trunc(value) == value;
+}
+
+bool ParseIntegerStrict(const QString& text, int& value)
+{
+    bool ok = false;
+    value = text.trimmed().toInt(&ok);
+    return ok;
+}
+
+bool ParseDoubleStrict(const QString& text, double& value)
+{
+    bool ok = false;
+    value = text.trimmed().toDouble(&ok);
+    return ok && std::isfinite(value);
+}
+
+// 系统区域设置的 zeroDigit 可能不是 ASCII 数字（如本机中文码页给出 U+3007），
+// Qt 数列控件会显示成非数字字形且不接收常规键入；统一退回 C 数字区域。
+QLocale NumericLocale()
+{
+    auto locale = QLocale();
+    if (!locale.zeroDigit().isDigit()) locale = QLocale::c();
+    locale.setNumberOptions(QLocale::OmitGroupSeparator);
+    return locale;
 }
 
 class VisibilityTimerGate final : public QObject {
@@ -245,10 +271,10 @@ void EnsureArtifactDialogRegistered()
 
 ArtifactCorrectionDialog::ArtifactCorrectionDialog(QWidget* parent)
     : VgmaxDialog(QStringLiteral("校正"), parent,
-        VgmaxDialog::Options{VgmaxDialog::FrameStyle::NativeDark, true, true, 560, 480})
+        VgmaxDialog::Options{VgmaxDialog::FrameStyle::NativeDark, true, true, 520, 300})
 {
     setObjectName(QStringLiteral("vgmaxArtifactDialog"));
-    resize(640, 620);
+    resize(580, 340);
     m_window = dynamic_cast<TestWindow*>(parent);
     BuildBody();
     m_syncTimer = new QTimer(this);
@@ -261,6 +287,8 @@ void ArtifactCorrectionDialog::BuildBody()
 {
     // 方法分段：与页面 artifact-methods 的 ring/diffusion/smooth 严格同值。
     m_methodRow = new QWidget(this);
+    m_methodRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    m_methodRow->setFixedHeight(28);
     auto* methodLine = new QHBoxLayout(m_methodRow);
     methodLine->setContentsMargins(0, 0, 0, 0);
     methodLine->setSpacing(6);
@@ -276,7 +304,8 @@ void ArtifactCorrectionDialog::BuildBody()
         target->setText(text);
         target->setProperty("uiMode", true);
         target->setCheckable(true);
-        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        target->setFixedHeight(28);
+        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         target->setCursor(Qt::PointingHandCursor);
         m_methodGroup->addButton(target);
         methodLine->addWidget(target, 1);
@@ -304,6 +333,8 @@ void ArtifactCorrectionDialog::BuildBody()
     axisLabel->setMinimumWidth(64);
     ringGrid->addWidget(axisLabel, 0, 0);
     auto* axisRow = new QWidget(ringHolder);
+    axisRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    axisRow->setFixedHeight(28);
     auto* axisLine = new QHBoxLayout(axisRow);
     axisLine->setContentsMargins(0, 0, 0, 0);
     axisLine->setSpacing(6);
@@ -316,7 +347,8 @@ void ArtifactCorrectionDialog::BuildBody()
         target->setText(text);
         target->setProperty("uiMode", true);
         target->setCheckable(true);
-        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        target->setFixedHeight(28);
+        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         target->setCursor(Qt::PointingHandCursor);
         m_axisGroup->addButton(target);
         axisLine->addWidget(target, 1);
@@ -361,31 +393,54 @@ void ArtifactCorrectionDialog::BuildBody()
     };
     m_iterations = new QSpinBox(diffusionHolder);
     m_iterations->setObjectName(QStringLiteral("vgmax-artifact-iterations"));
+    m_iterations->setLocale(NumericLocale());
     m_iterations->setRange(1, 16);
     m_iterations->setValue(4);
+    m_iterations->setKeyboardTracking(false);
     m_iterations->setToolTip(QStringLiteral("扩散迭代次数（1–16）。"));
     m_threshold = new QDoubleSpinBox(diffusionHolder);
     m_threshold->setObjectName(QStringLiteral("vgmax-artifact-diffusion-threshold"));
+    m_threshold->setLocale(NumericLocale());
     m_threshold->setDecimals(6);
     m_threshold->setRange(1.0e-9, 1.0e30);
     m_threshold->setValue(1.0);
+    m_threshold->setKeyboardTracking(false);
     m_threshold->setToolTip(QStringLiteral("扩散阈值，必须大于 0。"));
     m_factor = new QDoubleSpinBox(diffusionHolder);
     m_factor->setObjectName(QStringLiteral("vgmax-artifact-factor"));
+    m_factor->setLocale(NumericLocale());
     m_factor->setDecimals(6);
     m_factor->setSingleStep(0.05);
     m_factor->setRange(0.0, 1.0);
     m_factor->setValue(0.25);
+    m_factor->setKeyboardTracking(false);
     m_factor->setToolTip(QStringLiteral("扩散系数（0–1）。"));
     m_slab = new QSpinBox(diffusionHolder);
     m_slab->setObjectName(QStringLiteral("vgmax-artifact-slab"));
+    m_slab->setLocale(NumericLocale());
     m_slab->setRange(1, 1024);
     m_slab->setValue(8);
+    m_slab->setKeyboardTracking(false);
     m_slab->setToolTip(QStringLiteral("分块深度（1–1024）。"));
     addParam(0, 0, QStringLiteral("迭代次数"), m_iterations);
     addParam(0, 1, QStringLiteral("扩散阈值"), m_threshold);
     addParam(1, 0, QStringLiteral("扩散系数"), m_factor);
     addParam(1, 1, QStringLiteral("分块深度"), m_slab);
+    // QAbstractSpinBox 失焦时会把非法中间文本回退成旧值；同时记录用户最后输入的文本，
+    // 让页脚“生成”按钮仍能按用户实际输入做本地拦截，而非静默放行。
+    const auto watchSpinText = [this](QAbstractSpinBox* spin, const QString& fieldId) {
+        auto* edit = spin ? spin->findChild<QLineEdit*>() : nullptr;
+        if (!edit) return;
+        // textEdited 只响应用户键入；页面同步/失焦回退不覆盖用户最后一次真实输入。
+        connect(edit, &QLineEdit::textEdited, this, [this, fieldId](const QString& text) {
+            if (m_syncing) return;
+            m_pendingText.insert(fieldId, text);
+        });
+    };
+    watchSpinText(m_iterations, QStringLiteral("artifact-iterations"));
+    watchSpinText(m_threshold, QStringLiteral("artifact-diffusion-threshold"));
+    watchSpinText(m_factor, QStringLiteral("artifact-factor"));
+    watchSpinText(m_slab, QStringLiteral("artifact-slab"));
     m_diffusionCard->layout()->addWidget(diffusionHolder);
 
     // 选区与保护掩膜默认折叠；三个引用仍写回页面 canonical 字段。
@@ -461,6 +516,7 @@ void ArtifactCorrectionDialog::BuildBody()
     connect(m_methodRing, &QToolButton::clicked, this, [this] {
         if (m_syncing) return;
         m_localStatus.clear();
+        m_pendingText.clear();
         if (auto* button = m_page ? m_page->findChild<QAbstractButton*>(
                 QStringLiteral("artifact-methods-ring")) : nullptr)
             button->click();
@@ -468,6 +524,7 @@ void ArtifactCorrectionDialog::BuildBody()
     connect(m_methodDiffusion, &QToolButton::clicked, this, [this] {
         if (m_syncing) return;
         m_localStatus.clear();
+        m_pendingText.clear();
         if (auto* button = m_page ? m_page->findChild<QAbstractButton*>(
                 QStringLiteral("artifact-methods-diffusion")) : nullptr)
             button->click();
@@ -475,6 +532,7 @@ void ArtifactCorrectionDialog::BuildBody()
     connect(m_methodCombined, &QToolButton::clicked, this, [this] {
         if (m_syncing) return;
         m_localStatus.clear();
+        m_pendingText.clear();
         if (auto* button = m_page ? m_page->findChild<QAbstractButton*>(
                 QStringLiteral("artifact-methods-smooth")) : nullptr)
             button->click();
@@ -541,11 +599,15 @@ void ArtifactCorrectionDialog::BuildBody()
             if (m_syncing) return;
             PushText(QStringLiteral("artifact-factor"), QString::number(value, 'g', 17));
         });
+    // 紧凑卡片靠上排列，纵向余量留在滚动体底部，按钮不再被拉高。
+    Body()->addStretch(1);
 }
 
 void ArtifactCorrectionDialog::showEvent(QShowEvent* event)
 {
     VgmaxDialog::showEvent(event);
+    // 每次打开都是新的输入会话：上一轮未提交的非法编辑不得跨会话拦截。
+    m_pendingText.clear();
     SyncFromPage();
     if (m_syncTimer && !m_syncTimer->isActive()) m_syncTimer->start();
 }
@@ -602,19 +664,47 @@ bool ArtifactCorrectionDialog::ValidateInputs()
     const auto method = m_page
         ? m_page->GetModesCheckedValue(QStringLiteral("artifact-methods")) : QString();
     const bool ring = method.isEmpty() || method == kMethodRing || method == kMethodSmooth;
-    if (!ring) return true;
-    if (m_indexU && !IsIntegerOrEmpty(m_indexU->text())) {
-        m_localStatus = QStringLiteral("环中心 U 必须为整数或留空（自动取截面中心）。");
+    const bool diffusion = method == kMethodDiffusion || method == kMethodSmooth;
+    const auto reject = [this](const QString& text, QWidget* focus) {
+        m_localStatus = text;
         SetStatus(m_localStatus, true);
-        m_indexU->setFocus();
+        if (focus) focus->setFocus();
         return false;
+    };
+    const auto spinText = [this](const QString& fieldId, QAbstractSpinBox* spin) {
+        const auto pending = m_pendingText.constFind(fieldId);
+        if (pending != m_pendingText.constEnd()) return pending.value();
+        return spin ? spin->text() : QString();
+    };
+    if (ring) {
+        if (m_indexU && !IsIntegerOrEmpty(m_indexU->text()))
+            return reject(QStringLiteral("环中心 U 必须为整数或留空（自动取截面中心）。"),
+                m_indexU);
+        if (m_indexV && !IsIntegerOrEmpty(m_indexV->text()))
+            return reject(QStringLiteral("环中心 V 必须为整数或留空（自动取截面中心）。"),
+                m_indexV);
     }
-    if (m_indexV && !IsIntegerOrEmpty(m_indexV->text())) {
-        m_localStatus = QStringLiteral("环中心 V 必须为整数或留空（自动取截面中心）。");
-        SetStatus(m_localStatus, true);
-        m_indexV->setFocus();
-        return false;
+    if (diffusion) {
+        int iterations = 0;
+        if (!ParseIntegerStrict(spinText(QStringLiteral("artifact-iterations"), m_iterations),
+                iterations)
+            || iterations < 1 || iterations > 16)
+            return reject(QStringLiteral("迭代次数必须为 1–16 的整数。"), m_iterations);
+        double threshold = 0.0;
+        if (!ParseDoubleStrict(
+                spinText(QStringLiteral("artifact-diffusion-threshold"), m_threshold), threshold)
+            || !(threshold > 0.0))
+            return reject(QStringLiteral("扩散阈值必须为大于 0 的有限数。"), m_threshold);
+        double factor = 0.0;
+        if (!ParseDoubleStrict(spinText(QStringLiteral("artifact-factor"), m_factor), factor)
+            || factor < 0.0 || factor > 1.0)
+            return reject(QStringLiteral("扩散系数必须在 0–1 之间。"), m_factor);
+        int slab = 0;
+        if (!ParseIntegerStrict(spinText(QStringLiteral("artifact-slab"), m_slab), slab)
+            || slab < 1 || slab > 1024)
+            return reject(QStringLiteral("分块深度必须为 1–1024 的整数。"), m_slab);
     }
+    m_pendingText.clear();
     return true;
 }
 
@@ -709,6 +799,7 @@ void ArtifactCorrectionDialog::SyncFromPage()
     m_page = page;
     if (pageChanged) {
         m_dirty.clear();
+        m_pendingText.clear();
         m_localStatus.clear();
         m_lastSignature.clear();
     }
@@ -821,10 +912,28 @@ void ArtifactCorrectionDialog::SyncFromPage()
         SetStatus(statusText, statusError);
 }
 
+bool ArtifactCorrectionDialog::SetDiffusionTextForTest(const QString& fieldId,
+    const QString& text)
+{
+    QAbstractSpinBox* spin = nullptr;
+    const auto objectName = QStringLiteral("vgmax-") + fieldId;
+    for (auto* candidate : findChildren<QAbstractSpinBox*>())
+        if (candidate->objectName() == objectName) {
+            spin = candidate;
+            break;
+        }
+    if (!spin) return false;
+    auto* edit = spin->findChild<QLineEdit*>();
+    if (!edit) return false;
+    m_pendingText.insert(fieldId, text);
+    const QSignalBlocker blocker(edit);
+    edit->setText(text);
+    return true;
+}
+
 QWidget* ArtifactCorrectionDialog::MirrorForField(const QString& fieldId,
     const QString& value)
-{
-    if (fieldId == QLatin1String("artifact-methods")) {
+{    if (fieldId == QLatin1String("artifact-methods")) {
         if (value == kMethodDiffusion) return m_methodDiffusion;
         if (value == kMethodSmooth) return m_methodCombined;
         return m_methodRing;

@@ -102,6 +102,7 @@ void SceneDeviceModel::RemoveRuntime(SessionRuntime* runtime)
     state->ambientOriginal.clear();
     state->defaultsCreated = false;
     state->defaultCameraCaptured = false;
+    TouchRevision();
 }
 
 void SceneDeviceModel::EnsureDefaults(SessionRuntime* runtime)
@@ -130,6 +131,7 @@ void SceneDeviceModel::EnsureDefaults(SessionRuntime* runtime)
     }
     if (state->selectedLightId.isEmpty())
         state->selectedLightId = QStringLiteral("light:key");
+    TouchRevision();
 }
 
 SceneDeviceRuntimeState* SceneDeviceModel::GetState(SessionRuntime* runtime)

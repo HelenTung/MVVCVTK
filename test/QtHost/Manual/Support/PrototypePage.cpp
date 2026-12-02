@@ -2751,7 +2751,10 @@ void PrototypePage::CommitField(const ProtoField& field, const FieldWidgets& wid
     // 同一滑杆值的去抖/释放重复提交不重复发 Host。
     const auto current = m_values.value(field.id);
     if (!choiceField && !dirty && exact && current.isDouble() && value == current) return;
-    if (value != m_values.value(field.id)) m_userEdited.insert(field.id);
+    // roi-task 是任务导航键，不是用户编辑的参数；不能让它触发 HasRoiDraft() 幽灵草稿。
+    const bool roiNavField = m_spec.id == QLatin1String("roi")
+        && field.id == QLatin1String("roi-task");
+    if (!roiNavField && value != m_values.value(field.id)) m_userEdited.insert(field.id);
     const bool roiModeField = m_spec.id == "roi" && (field.id == "roi-shape" || field.id == "roi-tool");
     // 编辑既有 ROI 不允许把形状置空：取消勾选恢复目标形状并提示，保存修改仍可用。
     if (roiModeField && field.id == "roi-shape" && m_values.value("roi-task").toString("create") == "edit"

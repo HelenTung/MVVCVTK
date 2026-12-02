@@ -78,6 +78,7 @@
 #include <QApplication>
 #include <QAbstractButton>
 #include <QAbstractScrollArea>
+#include <QAbstractSpinBox>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTreeWidget>
@@ -524,7 +525,7 @@ public:
     explicit TopBarArrow(QWidget* parent) : QWidget(parent)
     {
         setAttribute(Qt::WA_TransparentForMouseEvents);
-        setFixedSize(18, 22);
+        setFixedSize(14, 20);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     }
 protected:
@@ -538,10 +539,10 @@ protected:
         const qreal cy = height() / 2.0;
         QPen separator(tone, 1.0); separator.setCapStyle(Qt::FlatCap);
         painter.setPen(separator);
-        painter.drawLine(QPointF(2.5, cy - 7), QPointF(2.5, cy + 7));
-        QPen pen(tone, 1.5); pen.setCapStyle(Qt::RoundCap); pen.setJoinStyle(Qt::RoundJoin);
+        painter.drawLine(QPointF(1.5, cy - 6), QPointF(1.5, cy + 6));
+        QPen pen(tone, 1.4); pen.setCapStyle(Qt::RoundCap); pen.setJoinStyle(Qt::RoundJoin);
         painter.setPen(pen);
-        const qreal cx = width() - 7.0;
+        const qreal cx = width() - 5.5;
         painter.drawLine(QPointF(cx - 3.5, cy - 2.0), QPointF(cx, cy + 1.5));
         painter.drawLine(QPointF(cx, cy + 1.5), QPointF(cx + 3.5, cy - 2.0));
     }
@@ -632,7 +633,7 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
         icon->setPixmap(TopBarIconPixmap(iconKind));
         icon->setAttribute(Qt::WA_TransparentForMouseEvents);
         line->addWidget(icon,0);
-        line->addSpacing(5);
+        line->addSpacing(4);
     }
     auto* label=new QLabel(text,button);
     label->setObjectName("topBarButtonText");
@@ -648,7 +649,7 @@ QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QStrin
     }
     // QToolButton 的 sizeHint 不统计内部布局，按纹理宽度设置最小宽度以保持紧凑。
     const int textWidth=QFontMetrics(button->font()).horizontalAdvance(text);
-    button->setMinimumWidth(textWidth+24+(iconKind.isEmpty()?0:22)+(menuArrow?18:0));
+    button->setMinimumWidth(textWidth+16+(iconKind.isEmpty()?0:20)+(menuArrow?14:0));
     return button;
 }
 }
@@ -785,6 +786,11 @@ void TestWindow::BuildTopBar()
     m_topBar->setObjectName("mainToolbar");m_topBar->setMovable(false);m_topBar->setFloatable(false);
     m_topBar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_topBar->setFixedHeight(43);
+    // 1024 逻辑宽度（1280×800@125%）下 9 个一级入口必须全部完整可见。
+    if (auto* layout = m_topBar->layout()) {
+        layout->setContentsMargins(4, 0, 4, 0);
+        layout->setSpacing(3);
+    }
     // 顶栏从“打开”开始，不显示品牌小字；窗口标题栏仍保留 ZF-CT 0.1.0。
     // D6：中性暗色工业按钮 + 16×16 文件夹图标；只在 hover/pressed/focus 用蓝底。
     m_openVolume=MakeTopBarButton(m_topBar,"打开","openVolume",false,false,false,
@@ -832,7 +838,10 @@ void TestWindow::BuildTopBar()
             action->setObjectName("nav-"+id);action->setData(id);group->addAction(action);
             mode.navActions.append(action);
             if(definition.hasMenu && definition.menuPages.contains(id)) mode.menu->addAction(action);
-            else if(!definition.hasMenu) button->setDefaultAction(action);
+            else if(!definition.hasMenu)
+                // 无菜单一级按钮由子 QLabel 绘制标题；不能再设 defaultAction，
+                // 否则 QToolButton 原生层会重复绘制文字形成重影。
+                connect(button,&QToolButton::clicked,action,&QAction::trigger);
             connect(action,&QAction::triggered,this,[this,id]{NavigateTo(id);});
         }
         // 高级工具：可见菜单只放弹窗入口；页面导航动作仍存在但不可见（测试兼容）。
@@ -3655,11 +3664,7 @@ void TestWindow::RefreshTopBarAvailability()
     for (const auto& mode : m_modes) {
         if (mode.menu) mode.menu->setToolTipsVisible(true);
         QList<QAction*> actions = mode.navActions.toList();
-        if (actions.isEmpty()) {
-            if (mode.menu) actions = mode.menu->actions();
-            else if (mode.button && mode.button->defaultAction())
-                actions << mode.button->defaultAction();
-        }
+        if (actions.isEmpty() && mode.menu) actions = mode.menu->actions();
         for (auto* action : actions) {
             if (!action) continue;
             const auto id = action->data().toString();
@@ -3672,6 +3677,13 @@ void TestWindow::RefreshTopBarAvailability()
             action->setEnabled(available);
             action->setToolTip(reason);
             if (!mode.menu) mode.button->setToolTip(reason);
+        }
+        // 无菜单一级按钮没有 defaultAction，需显式同步 action 的启用/Tooltip/选中态。
+        if (!mode.menu && mode.button && !actions.isEmpty()) {
+            auto* action = actions.first();
+            mode.button->setEnabled(action->isEnabled());
+            mode.button->setToolTip(action->toolTip());
+            mode.button->setChecked(action->isChecked());
         }
     }
     // 顶栏刷新同时同步导入页脚，保证数据集上限/占用状态在观察周期内及时投影。
@@ -3721,13 +3733,11 @@ void TestWindow::SyncNavigation()
             [&](const QString& id){return PrototypePageId(id)==pageId;});
         if(mode.button)mode.button->setChecked(active);
         QList<QAction*> actions = mode.navActions.toList();
-        if (actions.isEmpty()) {
-            if (mode.menu) actions = mode.menu->actions();
-            else if (mode.button && mode.button->defaultAction())
-                actions << mode.button->defaultAction();
-        }
+        if (actions.isEmpty() && mode.menu) actions = mode.menu->actions();
         for(auto* action:actions)
             if(action) action->setChecked(PrototypePageId(action->data().toString())==pageId);
+        if(!mode.menu && mode.button && !actions.isEmpty())
+            mode.button->setChecked(actions.first()->isChecked());
     }
     if(prototype){
         m_parameterDock->setWindowTitle("⠿ "+prototype->GetTitle());
@@ -5314,8 +5324,12 @@ void TestWindow::RefreshObjects()
         if(isCurrent){current=revision;opacity=sourceOpacity;currentName=datasetId;}
     }
     const QJsonObject graph{{"nodes",graphNodes},{"sources",sources}};
-    if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput && projections==m_objectModules && opacity==m_objectOpacity)return;
+    const quint64 sceneDevicesRevision = m_sceneDevices ? m_sceneDevices->Revision() : 0;
+    if(graph==m_objectGraph && regions==m_objectRegions && current==m_objectInput
+        && projections==m_objectModules && opacity==m_objectOpacity
+        && sceneDevicesRevision==m_objectSceneDevicesRevision)return;
     m_objectGraph=graph;m_objectRegions=regions;m_objectInput=current;m_objectModules=projections;m_objectOpacity=opacity;
+    m_objectSceneDevicesRevision = sceneDevicesRevision;
     const std::function<void(const QJsonArray&)> append = [&](const QJsonArray& values) {
         for (const auto value : values) {
             auto node = value.toObject();
@@ -23793,58 +23807,136 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
     const auto candidateSummary = artifactPage->findChild<QLabel*>("artifact-candidates");
     if (!candidateSummary || candidateSummary->text() != QStringLiteral("无候选"))
         return fail("R1B2-P2-01-artifact-empty-summary");
-    const auto prepareCandidate=[&](const char* mode, const char* action) {
-        auto* method = artifactPage->findChild<QAbstractButton*>(QString("artifact-methods-") + mode);
-        if (!method || (!method->isChecked() && !F1F8Wait([&] { return click(method); }, 5000))) return false;
-        const auto first=nextRecord();
-        if (!F1F8Wait([&] { return click(artifactPage->findChild<QPushButton*>("artifact-generate")); }, 5000))
+    // Stage-15.4：校正参数迁入非模态弹窗；B6b-10 必须驱动真实可见弹窗，
+    // 禁止对右栏隐藏 canonical 控件 click() 绕过用户路径。
+    artifactPage->ScrollToField(QStringLiteral("artifact-summary"));
+    F1F8Pump(150);
+    auto* artifactOpen = artifactPage->findChild<QPushButton*>("artifact-open-dialog");
+    if (!artifactOpen || !artifactOpen->isVisible() || !click(artifactOpen))
+        return fail("artifact-dialog-open");
+    auto* artifactDialog = dynamic_cast<ArtifactCorrectionDialog*>(
+        findChild<QWidget*>(QStringLiteral("vgmaxArtifactDialog")));
+    if (!artifactDialog
+        || !F1F8Wait([&] { return artifactDialog->isVisible(); }, 5000))
+        return fail("artifact-dialog-visible");
+    if (artifactDialog->isModal() || artifactDialog->windowModality() != Qt::NonModal
+        || QApplication::activeModalWidget() != nullptr)
+        return fail("artifact-dialog-nonmodal");
+    auto* ringCard = artifactDialog->findChild<QWidget*>(
+        QStringLiteral("vgmax-artifact-card-ring"));
+    auto* diffusionCard = artifactDialog->findChild<QWidget*>(
+        QStringLiteral("vgmax-artifact-card-diffusion"));
+    if (!ringCard || !diffusionCard) return fail("artifact-dialog-cards");
+    auto* dialogDiffusion = artifactDialog->findChild<QAbstractButton*>(
+        QStringLiteral("vgmax-artifact-methods-diffusion"));
+    if (!click(dialogDiffusion)) return fail("B6b-10-diffusion-mode");
+    if (!F1F8Wait([&] {
+            return diffusionCard->isVisible() && !ringCard->isVisible()
+                && artifactDialog->findChild<QAbstractButton*>(
+                       QStringLiteral("vgmax-artifact-methods-diffusion"))->isChecked();
+        }, 5000))
+        return fail("B6b-10-diffusion-cards");
+    auto* dialogGenerate = artifactDialog->findChild<QPushButton*>(
+        QStringLiteral("vgmax-artifact-generate"));
+    if (!dialogGenerate || !dialogGenerate->isVisible())
+        return fail("B6b-10-diffusion-generate-visible");
+    const auto invalidRecord = nextRecord();
+    struct InvalidDiffusion final {
+        const char* field;
+        const char* invalid;
+        const char* valid;
+        const char* token;
+    };
+    for (const auto& invalid : std::array<InvalidDiffusion, 4>{{
+            {"artifact-iterations", "17", "4", "迭代次数"},
+            {"artifact-factor", "1.1", "0.25", "扩散系数"},
+            {"artifact-slab", "1025", "8", "分块深度"},
+            {"artifact-diffusion-threshold", "0", "1", "扩散阈值"}}}) {
+        const auto fieldName = QString::fromLatin1(invalid.field);
+        // 把非法/合法文本填入可见数值控件；校验与提交仍由真实页脚点击驱动。
+        if (!artifactDialog->SetDiffusionTextForTest(fieldName,
+                QString::fromLatin1(invalid.invalid)))
+            return fail("B6b-10-diffusion-controls");
+        if (!click(dialogGenerate) || nextRecord() != invalidRecord)
+            return fail("B6b-10-diffusion-validation-admission");
+        if (!artifactDialog->GetStatusForTest().contains(
+                QString::fromUtf8(invalid.token)))
+            return fail("B6b-10-diffusion-validation-status");
+        if (!artifactDialog->SetDiffusionTextForTest(fieldName,
+                QString::fromLatin1(invalid.valid)))
+            return fail("B6b-10-diffusion-controls");
+    }
+    std::cout << "PASS B6b-10 diffusion validates before admission in visible dialog"
+              << std::endl;
+    const auto prepareCandidate = [&](const char* mode, const char* action) {
+        auto* method = artifactDialog->findChild<QAbstractButton*>(
+            QString("vgmax-artifact-methods-") + mode);
+        if (!method || (!method->isChecked() && !F1F8Wait([&] { return click(method); }, 5000)))
             return false;
-        const auto candidate=terminal(first,"Artifact",action);
-        const auto candidateId=candidate["result"].toObject()["requestId"].toString();
+        const auto first = nextRecord();
+        if (!F1F8Wait([&] { return click(dialogGenerate); }, 5000)) return false;
+        const auto candidate = terminal(first, "Artifact", action);
+        const auto candidateId = candidate["result"].toObject()["requestId"].toString();
         RefreshObjects();
-        return candidate["status"]=="Ready" && !candidateId.isEmpty()
-            && !findById("published:"+candidateId) && !findById("artifact-candidate:"+candidateId);
+        return candidate["status"] == "Ready" && !candidateId.isEmpty()
+            && !findById("published:" + candidateId) && !findById("artifact-candidate:" + candidateId);
     };
     for (const auto& mode : std::array<std::pair<const char*, const char*>, 3>{{
             {"ring", "Ring"}, {"diffusion", "Diffusion"}, {"smooth", "Combined"}}}) {
-        if (QString::fromLatin1(mode.first) == "diffusion") {
-            auto* method = artifactPage->findChild<QAbstractButton*>("artifact-methods-diffusion");
-            if (!click(method)) return fail("B6b-10-diffusion-mode");
-            const auto invalidRecord = nextRecord();
-            for (const auto& invalid : std::array<std::array<const char*, 3>, 4>{{
-                    {{"artifact-iterations", "1.5", "4"}}, {{"artifact-factor", "1.1", "0.25"}},
-                    {{"artifact-slab", "1025", "8"}}, {{"artifact-diffusion-threshold", "0", "1"}}}}) {
-                if (!artifactPage->SetFieldText(invalid[0], invalid[1])
-                    || !click(artifactPage->findChild<QPushButton*>("artifact-generate"))
-                    || nextRecord() != invalidRecord || !artifactPage->SetFieldText(invalid[0], invalid[2]))
-                    return fail("B6b-10-diffusion-validation");
-            }
-            std::cout << "PASS B6b-10 diffusion validates before admission" << std::endl;
-        }
         if (!prepareCandidate(mode.first, mode.second)) return fail("B6b-04-artifact-candidate");
         if (candidateSummary->text() != QStringLiteral("校正候选已就绪"))
             return fail("R1B2-P2-01-artifact-ready-summary");
+        // 右侧摘要卡与旧 artifact-candidates 状态同源：状态/方法必须同步刷新。
+        auto* summaryState = artifactPage->findChild<QLabel*>("artifact-summary-state");
+        auto* summaryMethod = artifactPage->findChild<QLabel*>("artifact-summary-method");
+        const auto expectedMethod = QString::fromLatin1(mode.first) == "diffusion"
+            ? QStringLiteral("方法：扩散降噪")
+            : QString::fromLatin1(mode.first) == "smooth" ? QStringLiteral("方法：组合校正")
+                                                        : QStringLiteral("方法：环状伪影校正");
+        if (!F1F8Wait([&] {
+                return summaryState
+                    && summaryState->text() == QStringLiteral("状态：校正候选已就绪")
+                    && summaryMethod && summaryMethod->text() == expectedMethod;
+            }, 5000))
+            return fail("R1B2-P2-01-artifact-summary-sync");
         if (artifactPage->findChild<QPushButton*>("artifact-generate")->isEnabled())
             return fail("B6b-04-artifact-existing-candidate-gate");
+        auto* dialogDiscard = artifactDialog->findChild<QPushButton*>(
+            QStringLiteral("vgmax-artifact-discard"));
+        if (!dialogDiscard
+            || !F1F8Wait([dialogDiscard] {
+                   return dialogDiscard->isVisible() && dialogDiscard->isEnabled();
+               }, 5000))
+            return fail("artifact-discard-dialog-visible");
         const auto artifactDiscard = nextRecord();
-        if (!F1F8Wait([&]{return click(findChild<QPushButton*>("artifact-discard"));},5000)
-            || terminal(artifactDiscard,"Artifact","Discard")["status"]!="Accepted")
+        if (!F1F8Wait([&] { return click(dialogDiscard); }, 5000)
+            || terminal(artifactDiscard, "Artifact", "Discard")["status"] != "Accepted")
             return fail("artifact-discard-page");
         if (!F1F8Wait([&] { return candidateSummary->text() == QStringLiteral("无候选"); }, 5000))
             return fail("R1B2-P2-01-artifact-discard-summary");
     }
     std::cout << "PASS B6b-04 Ring Diffusion Combined footer dispatch" << std::endl;
     if (!prepareCandidate("ring", "Ring")) return fail("artifact-regenerate");
-    const auto artifactCommit=nextRecord();
-    if (!F1F8Wait([&]{return click(findChild<QPushButton*>("artifact-publish"));},5000))
+    auto* dialogPublish = artifactDialog->findChild<QPushButton*>(
+        QStringLiteral("vgmax-artifact-publish"));
+    if (!dialogPublish
+        || !F1F8Wait([dialogPublish] {
+               return dialogPublish->isVisible() && dialogPublish->isEnabled();
+           }, 5000))
+        return fail("artifact-publish-dialog-visible");
+    const auto artifactCommit = nextRecord();
+    if (!F1F8Wait([&] { return click(dialogPublish); }, 5000))
         return fail("artifact-publish-page");
-    const auto corrected=terminal(artifactCommit,"Artifact","Commit");
-    const auto volume=corrected["result"].toObject()["correctedVolume"].toString();
-    if (corrected["status"]!="Published" || volume.isEmpty()
-        || !F1F8Wait([&]{RefreshObjects();return findById("published:"+volume)!=nullptr;},5000))
+    const auto corrected = terminal(artifactCommit, "Artifact", "Commit");
+    const auto volume = corrected["result"].toObject()["correctedVolume"].toString();
+    if (corrected["status"] != "Published" || volume.isEmpty()
+        || !F1F8Wait([&] { RefreshObjects(); return findById("published:" + volume) != nullptr; }, 5000))
         return fail("artifact-publish");
     if (!F1F8Wait([&] { return candidateSummary->text() == QStringLiteral("无候选"); }, 5000))
         return fail("R1B2-P2-01-artifact-publish-summary");
+    artifactDialog->close();
+    F1F8Pump(200);
+    if (artifactDialog->isVisible()) return fail("artifact-dialog-close");
     std::cout << "PASS R1B2-P2-01 candidate summary ready and cleared" << std::endl;
 #endif
     ExportJson(dir.absoluteFilePath("alignment-records.json"), GetRecords().GetRecords());
@@ -24029,8 +24121,28 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             }, 120000);
             if (!displaySettled || !displayComplete) return fail("R2C-P1-01-surface-display-ready");
         }
-        if (perform(GetModule("View"), "SetContentVisible", {{"isVisible", false}})["status"] != "Succeeded")
-            return fail("R2C-P1-01-hide-base-iso");
+        // 表面显示完成态可能早于视图事务队列排空；等 View/Surface 都空闲后再下发，
+        // 避免整仓 CTest 高负载时把呈现收尾误判成 SetContentVisible 失败。
+        F1F8Wait([&] {
+            auto* viewModule = GetModule("View");
+            auto* surfaceModule = GetModule("Surface");
+            return viewModule && surfaceModule && !viewModule->GetHasPending()
+                && !surfaceModule->GetHasPending()
+                && !GetRuntime().pump.GetIsViewPending("primary-3d");
+        }, 30000);
+        bool hiddenBase = false;
+        for (int attempt = 0; attempt < 3 && !hiddenBase; ++attempt) {
+            hiddenBase = perform(GetModule("View"), "SetContentVisible",
+                {{"isVisible", false}})["status"] == "Succeeded";
+            if (!hiddenBase) {
+                F1F8Wait([&] {
+                    auto* viewModule = GetModule("View");
+                    return viewModule && !viewModule->GetHasPending();
+                }, 10000);
+                F1F8Pump(200);
+            }
+        }
+        if (!hiddenBase) return fail("R2C-P1-01-hide-base-iso");
         ShowPage("gap");
         if (!click(page->findChild<QAbstractButton*>("gap-tabs-detect"))) return fail("R2C-P1-01-gap-detect");
         gap->SetParameterPatch("Start", {{"isoMode", "DataRangeRatio"}, {"dataRangeRatio", 0.15},
@@ -24138,11 +24250,15 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
                 return fail("R3B-P0-01-render-product");
         }
         F1F8Pump(200);
-        if (!m_parameterDock->windowTitle().contains(QStringLiteral("数据导入"))
-            || !ActivePage() || ActivePage()->GetPageId() != "import" || !ActivePage()->isVisible()
-            || IsGrayHistogramReady() || !GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"))
-            || !dockPaints.PaintedSince(gapPaints) || !changedDocks(gapDocks, dockFrames()))
-            return fail("R2B-P1-02-closed-docks");
+        auto* emptyPage = ActivePage();
+        auto* hiddenImport = GetPageWidgetForTest(QStringLiteral("import"));
+        const bool emptyOk = m_parameterDock->windowTitle().contains(QStringLiteral("显示"))
+            && emptyPage && emptyPage->GetPageId() == "display" && emptyPage->isVisible()
+            && (!hiddenImport || !hiddenImport->isVisible())
+            && !IsGrayHistogramReady()
+            && GetObjectTreeDump().contains(QStringLiteral("尚未载入体数据"))
+            && dockPaints.PaintedSince(gapPaints) && changedDocks(gapDocks, dockFrames());
+        if (!emptyOk) return fail("R2B-P1-02-closed-docks");
         for (const auto& id : {"primary-3d", "slice-top-down", "slice-front-back", "slice-left-right"}) {
             const auto state = GetSession()->GetRenderViewState({id});
             const auto& views = GetRuntime().views;
@@ -24155,7 +24271,7 @@ bool TestWindow::RunAlignmentUiProbe(const QString& outputDir, const QString& re
             if (frame.width() < 8 || frame.height() < 8 || !IsNearlyUniform(frame))
                 return fail("R2B-P1-02-closed-view-frame");
         }
-        std::cout << "PASS R3B-P0-01 parked adopted crop retired and the final dataset closed to empty-1 with import dock, empty histogram,"
+        std::cout << "PASS R3B-P0-01 parked adopted crop retired and the final dataset closed to empty-1 with display dock, empty histogram,"
                      " four cleared viewports and zero render-product blockers" << std::endl;
         std::cout << "PASS R2B-P1-02 restored layout, dock paints and widget frames, four cleared viewports" << std::endl;
 #endif
@@ -27428,7 +27544,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         check(m_sessionManager.GetCount() >= m_sessionManager.GetMaxSessions(),
             "probe-reaches-dataset-limit", QString::number(m_sessionManager.GetCount()));
         check(importAction && !importAction->isEnabled(), "import-action-disabled-at-dataset-limit");
-        check(limitHint && limitHint->isVisible()
+        check(limitHint && !limitHint->isHidden()
                 && limitHint->text().contains(QStringLiteral("最多同时打开 2 个数据集")),
             "import-limit-hint-dataset-limit", limitHint ? limitHint->text() : QString());
         // 8b) 真实退休 1 份非活动数据集：页脚自动恢复、提示隐藏。
@@ -27463,7 +27579,7 @@ bool TestWindow::RunRemediationUiProbe(const QString& outputDir)
         if (importPage) importPage->UpdateFooterState();
         check(open && open->isEnabled(), "top-open-enabled-while-import-blocked");
         check(importAction && !importAction->isEnabled(), "import-action-disabled-while-busy");
-        check(limitHint && limitHint->isVisible()
+        check(limitHint && !limitHint->isHidden()
                 && limitHint->text().contains(QStringLiteral("导入暂不可用"))
                 && limitHint->text().contains(QStringLiteral("当前任务未完成")),
             "import-limit-hint-visible", limitHint ? limitHint->text() : QString());

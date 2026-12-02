@@ -243,10 +243,49 @@ void AddRoiModeCapsule(PrototypePage& page)
         label->setStyleSheet(editStyle);
         back->show();
     };
-    QObject::connect(back, &QPushButton::clicked, capsule, [pageGuard] {
+    auto pendingBackTimer = std::make_shared<QPointer<QTimer>>();
+    QObject::connect(back, &QPushButton::clicked, capsule,
+        [pageGuard, capsule, pendingBackTimer] {
         if (!pageGuard) return;
-        if (auto* create = pageGuard->findChild<QAbstractButton*>(QStringLiteral("roi-task-create")))
-            create->click();
+        // 连点返回：先收口上一次等待，避免叠加多个 100 ms 定时器。
+        if (*pendingBackTimer) {
+            (*pendingBackTimer)->stop();
+            (*pendingBackTimer)->deleteLater();
+            pendingBackTimer->clear();
+        }
+        auto* create = pageGuard->findChild<QAbstractButton*>(QStringLiteral("roi-task-create"));
+        if (!create || !pageGuard->HasRoiDraft()) {
+            if (create) create->click();
+            return;
+        }
+        // 切回新建态前先安全撤销编辑草稿；Cancel 成功后页面草稿标志与用户编辑记录
+        // 会一并清空，再切换任务。Cancel 失败时保留编辑态（D5 安全优先）。
+        pageGuard->DiscardRoiDraft(false);
+        auto* timer = new QTimer(capsule);
+        timer->setInterval(100);
+        *pendingBackTimer = timer;
+        auto ticks = std::make_shared<int>(0);
+        QObject::connect(timer, &QTimer::timeout, capsule,
+            [pageGuard, create, timer, ticks, pendingBackTimer] {
+                const auto finish = [timer, pendingBackTimer] {
+                    timer->stop();
+                    timer->deleteLater();
+                    if (*pendingBackTimer == timer) pendingBackTimer->clear();
+                };
+                if (!pageGuard) {
+                    finish();
+                    return;
+                }
+                // Cancel 失败/后端无响应时最多等待 10 秒，不让定时器永久空转。
+                if (++*ticks > 100) {
+                    finish();
+                    return;
+                }
+                if (pageGuard->HasRoiDraft()) return;
+                finish();
+                create->click();
+            });
+        timer->start();
     });
     auto* timer = new QTimer(&page);
     timer->setInterval(200);
@@ -468,7 +507,7 @@ RoiToolsDialog::RoiToolsDialog(TestWindow& window, QWidget* parent)
     BuildUi();
     // 运算页签 + 参数镜像 + 输出/外观两卡 + 状态行一屏展示，右侧与底缘留足余量。
     setMinimumSize(580, 540);
-    resize(600, 560);
+    resize(600, 600);
 }
 
 RoiToolsDialog::~RoiToolsDialog() = default;
@@ -606,6 +645,8 @@ void RoiToolsDialog::BuildUi()
         button->style()->polish(button);
     }
     UpdateParameterVisibility();
+    // 输出方式卡片与页脚分割线之间保留呼吸空间，避免内容贴底。
+    Body()->addStretch(1);
 }
 
 QWidget* RoiToolsDialog::BuildSetTab()

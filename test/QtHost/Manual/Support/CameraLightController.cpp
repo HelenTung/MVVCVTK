@@ -70,6 +70,11 @@ double SafeValue(double value, double fallback)
 }
 }
 
+void CameraLightController::MarkChanged()
+{
+    if (m_model) m_model->TouchRevision();
+}
+
 QStringList CameraLightController::AllViewIds()
 {
     return {QStringLiteral("primary-3d"), QStringLiteral("slice-top-down"),
@@ -194,9 +199,11 @@ void CameraLightController::SetApplyToAllViews(bool all)
     EnsureRuntime();
     auto* state = State();
     if (!state) return;
+    if (state->applyToAllViews == all) return;
     state->applyToAllViews = all;
     AttachTargetViews();
     RenderAll();
+    MarkChanged();
 }
 
 void CameraLightController::AttachTargetViews()
@@ -545,6 +552,7 @@ void CameraLightController::ResetCamera()
     }
     m_replayState = ReplayState::Attached;
     RenderRegion(renderer);
+    MarkChanged();
 }
 
 void CameraLightController::SetCameraVectors(const double position[3],
@@ -640,6 +648,7 @@ void CameraLightController::ApplyBookmark(const QString& id)
         state->hasAppliedPose = true;
         state->lastAppliedPose = bookmark.pose;
         m_replayState = ReplayState::BookmarkActive;
+        MarkChanged();
         return;
     }
 }
@@ -659,6 +668,7 @@ bool CameraLightController::UpdateBookmark(const QString& id)
         state->hasAppliedPose = true;
         state->lastAppliedPose = bookmark.pose;
         m_replayState = ReplayState::BookmarkActive;
+        MarkChanged();
         return true;
     }
     return false;
@@ -680,6 +690,7 @@ QString CameraLightController::AddBookmark(const QString& name)
         ? QStringLiteral("相机 %1").arg(serial) : name.trimmed();
     bookmark.pose = CapturePose();
     state->cameras.append(bookmark);
+    MarkChanged();
     ApplyBookmark(id);
     return id;
 }
@@ -691,6 +702,7 @@ bool CameraLightController::RenameBookmark(const QString& id, const QString& nam
     for (auto& bookmark : state->cameras) {
         if (bookmark.id != id) continue;
         bookmark.name = name.trimmed();
+        MarkChanged();
         return true;
     }
     return false;
@@ -714,6 +726,7 @@ bool CameraLightController::DeleteBookmark(const QString& id)
             state->hasAppliedPose = false;
             m_replayState = ReplayState::Attached;
         }
+        MarkChanged();
         return true;
     }
     return false;
@@ -859,6 +872,7 @@ void CameraLightController::SetLightEnabled(const QString& id, bool enabled)
         entry.isEnabled = enabled;
         ApplyEntryAcrossViews(entry);
         RenderAll();
+        MarkChanged();
         return;
     }
 }
@@ -873,6 +887,7 @@ void CameraLightController::SetLightIntensity(const QString& id, double intensit
         entry.intensity = qBound(0.0, intensity, 2.0);
         ApplyEntryAcrossViews(entry);
         RenderAll();
+        MarkChanged();
         return;
     }
 }
@@ -887,6 +902,7 @@ void CameraLightController::SetLightColor(const QString& id, const QColor& color
         entry.color = color;
         ApplyEntryAcrossViews(entry);
         RenderAll();
+        MarkChanged();
         return;
     }
 }
@@ -901,6 +917,7 @@ void CameraLightController::SetLightKind(const QString& id, SceneLightKind kind)
         entry.kind = kind;
         ApplyEntryAcrossViews(entry);
         RenderAll();
+        MarkChanged();
         return;
     }
 }
@@ -951,6 +968,7 @@ void CameraLightController::SetLightName(const QString& id, const QString& name)
     for (auto& entry : state->lights) {
         if (entry.id != id) continue;
         entry.name = name.trimmed();
+        MarkChanged();
         return;
     }
 }
@@ -981,6 +999,7 @@ QString CameraLightController::AddLight(const QString& name)
         if (it != state->renderers.end()) BindEntry(added, viewId, it.value().GetPointer());
     }
     RenderAll();
+    MarkChanged();
     return added.id;
 }
 
@@ -1005,6 +1024,7 @@ bool CameraLightController::DeleteLight(const QString& id)
             state->selectedLightId = state->lights.isEmpty()
                 ? QString() : state->lights.first().id;
         RenderAll();
+        MarkChanged();
         return true;
     }
     return false;
@@ -1081,6 +1101,7 @@ void CameraLightController::ApplyPreset(const QString& preset)
         setEnabledById(QStringLiteral("light:rim"), false);
     }
     RenderAll();
+    MarkChanged();
 }
 
 QColor CameraLightController::AmbientColor() const

@@ -18,6 +18,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -43,6 +44,15 @@ bool ToDouble(const QString& text, double& value)
     bool ok = false;
     value = text.trimmed().toDouble(&ok);
     return ok && std::isfinite(value);
+}
+
+// 系统区域设置的 zeroDigit 可能不是 ASCII 数字；数列控件统一退回 C 数字区域。
+QLocale NumericLocale()
+{
+    auto locale = QLocale();
+    if (!locale.zeroDigit().isDigit()) locale = QLocale::c();
+    locale.setNumberOptions(QLocale::OmitGroupSeparator);
+    return locale;
 }
 
 QString CompactNumber(double number)
@@ -251,10 +261,10 @@ void EnsurePoseDialogRegistered()
 
 ModelPoseDialog::ModelPoseDialog(QWidget* parent)
     : VgmaxDialog(QStringLiteral("模型姿态"), parent,
-        VgmaxDialog::Options{VgmaxDialog::FrameStyle::NativeDark, true, true, 520, 440})
+        VgmaxDialog::Options{VgmaxDialog::FrameStyle::NativeDark, true, true, 480, 280})
 {
     setObjectName(QStringLiteral("vgmaxPoseDialog"));
-    resize(600, 560);
+    resize(560, 300);
     m_window = dynamic_cast<TestWindow*>(parent);
     BuildBody();
     m_syncTimer = new QTimer(this);
@@ -268,6 +278,8 @@ void ModelPoseDialog::BuildBody()
     const auto& tokens = IndustrialDarkTokens();
     // 模式分段：与页面 pose-mode 的 translate/rotate 严格同值。
     m_modeRow = new QWidget(this);
+    m_modeRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    m_modeRow->setFixedHeight(28);
     auto* modeLine = new QHBoxLayout(m_modeRow);
     modeLine->setContentsMargins(0, 0, 0, 0);
     modeLine->setSpacing(6);
@@ -283,7 +295,8 @@ void ModelPoseDialog::BuildBody()
         target->setText(text);
         target->setProperty("uiMode", true);
         target->setCheckable(true);
-        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        target->setFixedHeight(28);
+        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         target->setCursor(Qt::PointingHandCursor);
         m_modeGroup->addButton(target);
         modeLine->addWidget(target, 1);
@@ -308,6 +321,7 @@ void ModelPoseDialog::BuildBody()
                               double maximum) {
         auto* spin = new QDoubleSpinBox(parent);
         spin->setObjectName(name);
+        spin->setLocale(NumericLocale());
         spin->setDecimals(6);
         spin->setSingleStep(0.1);
         spin->setRange(minimum, maximum);
@@ -342,6 +356,8 @@ void ModelPoseDialog::BuildBody()
     axisLabel->setMinimumWidth(64);
     rotationGrid->addWidget(axisLabel, 0, 0);
     auto* axisRow = new QWidget(rotationHolder);
+    axisRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    axisRow->setFixedHeight(28);
     auto* axisLine = new QHBoxLayout(axisRow);
     axisLine->setContentsMargins(0, 0, 0, 0);
     axisLine->setSpacing(6);
@@ -354,7 +370,8 @@ void ModelPoseDialog::BuildBody()
         target->setText(text);
         target->setProperty("uiMode", true);
         target->setCheckable(true);
-        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        target->setFixedHeight(28);
+        target->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         target->setCursor(Qt::PointingHandCursor);
         m_axisGroup->addButton(target);
         axisLine->addWidget(target, 1);
@@ -521,6 +538,7 @@ void ModelPoseDialog::BuildBody()
             m_dirty.insert(QStringLiteral("pose-scalar"));
             PushText(QStringLiteral("pose-scalar"), QString::number(value, 'g', 17));
         });
+    Body()->addStretch(1);
 }
 
 void ModelPoseDialog::showEvent(QShowEvent* event)

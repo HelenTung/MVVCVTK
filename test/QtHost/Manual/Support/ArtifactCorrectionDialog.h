@@ -1,6 +1,7 @@
 // 测试用途：Stage-15.4 校正参数非模态弹窗；参数镜像右栏 canonical 字段，动作复用页面提交链。
 #pragma once
 #include "VgmaxDialog.h"
+#include <QHash>
 #include <QPointer>
 #include <QSet>
 
@@ -28,6 +29,8 @@ public:
     void SetRoiSectionExpanded(bool expanded);
     // 供 RevealField 返回弹窗内可见镜像控件。
     QWidget* MirrorForField(const QString& fieldId, const QString& value = {});
+    // 测试/验收：把非法或合法文本填入可见数值控件（不绕过弹窗本地校验）。
+    bool SetDiffusionTextForTest(const QString& fieldId, const QString& text);
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -81,6 +84,9 @@ private:
     QPushButton* m_close = nullptr;
 
     QSet<QString> m_dirty;
+    // 数值输入框的当前编辑文本：非法/中间态文本在 spin 失焦被回退后仍要能拦截提交，
+    // 否则弹窗本地校验会被 QAbstractSpinBox 的焦点回退绕过。
+    QHash<QString, QString> m_pendingText;
     QString m_lastSignature;
     QString m_localStatus;
     bool m_syncing = false;

@@ -124,6 +124,8 @@ private:
     void RenderRegion(vtkRenderer* renderer);
     void RenderAll();
     double SceneCenter(vtkRenderer* renderer, double center[3]) const;
+    // 场景设备树投影只消费模型字段；任何用户可见写操作后同步递增模型修订号。
+    void MarkChanged();
 
     SceneDeviceModel* m_model = nullptr;
     std::function<SessionRuntime*()> m_runtimeResolver;

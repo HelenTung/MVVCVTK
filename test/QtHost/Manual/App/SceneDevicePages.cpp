@@ -27,6 +27,8 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
@@ -34,6 +36,7 @@
 #include <QSizePolicy>
 #include <QSlider>
 #include <QStyle>
+#include <QStyleOptionButton>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -50,9 +53,48 @@ namespace Manual {
 namespace {
 const QString kPrimaryView = QStringLiteral("primary-3d");
 
+// VGMAX 弹窗 QSS 把选中指示器画成实心蓝块；在其上补一条白色对勾，
+// 保留 QCheckBox 的既有 toggled/objectName 契约（不依赖字体里的对勾字符）。
+class VgmaxLightCheckBox final : public QCheckBox {
+public:
+    using QCheckBox::QCheckBox;
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        QCheckBox::paintEvent(event);
+        if (!isChecked()) return;
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        const QRect indicator = style()->subElementRect(
+            QStyle::SE_CheckBoxIndicator, &option, this);
+        if (indicator.width() < 8 || indicator.height() < 8) return;
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        QPen pen(Qt::white, 1.6);
+        pen.setCapStyle(Qt::RoundCap);
+        pen.setJoinStyle(Qt::RoundJoin);
+        painter.setPen(pen);
+        const QRectF area = QRectF(indicator).adjusted(3.0, 3.0, -3.0, -3.0);
+        QPainterPath check;
+        check.moveTo(area.left(), area.center().y());
+        check.lineTo(area.center().x() - 0.5, area.bottom() - 1.0);
+        check.lineTo(area.right(), area.top() + 1.0);
+        painter.drawPath(check);
+    }
+};
+
 QString Hex(const QColor& color)
 {
     return VgmaxDialog::AuditColor(color).name(QColor::HexRgb);
+}
+
+// 系统区域设置的 zeroDigit 可能不是 ASCII 数字；相机 FOV/缩放控件退回 C 数字区域。
+QLocale SafeNumberLocale()
+{
+    auto locale = QLocale();
+    if (!locale.zeroDigit().isDigit()) locale = QLocale::c();
+    locale.setNumberOptions(QLocale::OmitGroupSeparator);
+    return locale;
 }
 
 QString SteelDeep()
@@ -643,7 +685,7 @@ LightRowRefs BuildLightRow(const std::shared_ptr<SceneDeviceState>& state,
     auto* line = new QHBoxLayout(row);
     line->setContentsMargins(3, 1, 3, 1);
     line->setSpacing(4);
-    auto* check = new QCheckBox(row);
+    auto* check = new VgmaxLightCheckBox(row);
     check->setObjectName(LightCheckName(entry));
     check->setToolTip(QStringLiteral("显示/隐藏此灯"));
     check->setCursor(Qt::PointingHandCursor);
@@ -779,6 +821,7 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
     projectionLine->addWidget(MutedLabel(projectionRow, QStringLiteral("FOV")), 0);
     auto* fov = new QDoubleSpinBox(projectionRow);
     fov->setObjectName(QStringLiteral("vgmax-camera-fov"));
+    fov->setLocale(SafeNumberLocale());
     fov->setRange(5.0, 120.0);
     fov->setDecimals(2);
     fov->setSingleStep(1.0);
@@ -791,6 +834,7 @@ QWidget* BuildCameraPage(TestWindow& window, const std::shared_ptr<SceneDeviceSt
     projectionLine->addWidget(MutedLabel(projectionRow, QStringLiteral("缩放")), 0);
     auto* zoom = new QDoubleSpinBox(projectionRow);
     zoom->setObjectName(QStringLiteral("vgmax-camera-zoom"));
+    zoom->setLocale(SafeNumberLocale());
     zoom->setRange(0.05, 20.0);
     zoom->setDecimals(2);
     zoom->setSingleStep(0.1);
@@ -1258,7 +1302,7 @@ QWidget* BuildLightPage(TestWindow& window, const std::shared_ptr<SceneDeviceSta
     auto* scopeLine = new QHBoxLayout(scopeRow);
     scopeLine->setContentsMargins(0, 0, 0, 0);
     scopeLine->setSpacing(6);
-    auto* applyAll = new QCheckBox(QStringLiteral("应用到全部视图（切片仅影响 3D 叠加）"),
+    auto* applyAll = new VgmaxLightCheckBox(QStringLiteral("应用到全部视图（切片仅影响 3D 叠加）"),
         scopeRow);
     applyAll->setObjectName(QStringLiteral("vgmax-light-apply-all-views"));
     applyAll->setCursor(Qt::PointingHandCursor);
@@ -1748,6 +1792,9 @@ void WireSceneDevices(TestWindow& window)
             state->controller.SetLightEnabled(id, visible);
             TouchPolling(state);
             SyncLightPage(*state->window, state);
+            // 树端取消/勾选也要刷新目录缓存（isVisible/checkState），否则下一次弹窗
+            // 复启用时 ObjectBrowser 认为投影未变，树复选框会停留在旧状态。
+            ScheduleTreeRefresh(state);
         };
         browser->onContextMenuExtend = [state](QMenu& menu, const QJsonObject& node,
                                                 const QStringList& selectedIds,
