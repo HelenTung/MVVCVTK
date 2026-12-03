@@ -13,11 +13,13 @@
 #include "Support/BusinessStatistics.h"
 #include "Support/Version.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/AlignedMenuStyle.h"
 #include "Support/VgmaxDialog.h"
 #include <QAbstractButton>
 #include <QAction>
 #include <optional>
 #include <QApplication>
+#include <QStyleFactory>
 #include <QCheckBox>
 #include <QCommandLineParser>
 #include <QDir>
@@ -1000,6 +1002,18 @@ static int RunWorkbench(int argc, char* argv[])
     std::cout << "APP name=" << Manual::kApplicationName << " version=" << Manual::kApplicationVersion << '\n';
     // 原型字体由 token 决定；先设置 QFont，QSS 只负责尺寸/颜色/粗细。
     app.setFont(Manual::GetWorkbenchFont());
+    // 菜单项统一由应用级代理样式绘制；必须在 setStyleSheet 之前安装，
+    // 使 QStyleSheetStyle 包裹代理作为基样式（全局 QSS 已无 QMenu 子控件规则）。
+    QStyle* menuBaseStyle = QStyleFactory::create(app.style()->objectName());
+    if (!menuBaseStyle) {
+        menuBaseStyle = QStyleFactory::create(QStringLiteral("Fusion"));
+    }
+    if (menuBaseStyle) {
+        app.setStyle(new Manual::AlignedMenuProxyStyle(menuBaseStyle));
+    } else {
+        app.setStyle(new Manual::AlignedMenuProxyStyle());
+        std::cout << "APP menu-proxy-base-style unavailable" << std::endl;
+    }
     app.setStyleSheet(Manual::GetWorkbenchStyle());
     Manual::InstallWorkbenchWindowTheme();
     QCommandLineParser parser;

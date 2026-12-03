@@ -5775,7 +5775,7 @@ void PrototypePage::SendCropSaveRoi()
 {
     if (!m_panel || !m_cropConfirmed) return;
     try {
-        m_panel->SendAction("SaveRoi", QJsonObject{{"name", "crop-roi"}},
+        m_panel->SendAction("SaveRoi", QJsonObject{},
             [this](const QString& status, const QJsonObject& result) {
                 std::cout<<"CROP save-roi status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()<<'\n';

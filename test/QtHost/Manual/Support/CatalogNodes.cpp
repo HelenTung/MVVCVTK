@@ -258,7 +258,7 @@ QJsonArray GetCatalogNodes(const QString& module, const QJsonObject& s, const QJ
             const bool root=parent=="0",current=id==appliedHead;
             const bool onPath=appliedPath.isEmpty()?pathFallback.contains(id):appliedPath.contains(id);
             const bool visible=root?!appliedHead.isEmpty()&&appliedHead!="0"&&appliedHead!=rootId:onPath;
-            QStringList nodeActions{"Node","BuildResult","PruneDescendants","PruneOutsidePaths","Visibility"};
+            QStringList nodeActions{"Node","BuildResult","SaveRoi","PruneDescendants","PruneOutsidePaths","Visibility"};
             if(!root)nodeActions.append("PruneSubtree");
             QJsonObject patches;
             for(const auto& action:nodeActions)patches[action]=QJsonObject{{"nodeId",id}};

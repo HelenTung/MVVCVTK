@@ -55,6 +55,8 @@ class InputIdentityLabel;
 class PrototypePage;
 class SceneDeviceModel;
 class TransferEditor;
+class TopBarLayout;
+class VolumeLayerSync;
 class TestWindow final : public QMainWindow {
     using View = SessionView;
     SessionRuntime& GetRuntime() const { return *m_activeRuntime; }
@@ -249,7 +251,7 @@ public:
     // 测试钩子：切换三个切片视图的重采样插值（linear/cubic/nearest），用于放大画质评估。
     void SetSliceInterpolation(const QString& mode);
     // 表面结果就绪后的默认显示：3D 只显示表面网格，2D 保留灰度与截线。
-    void ApplySurfaceDisplayDefault();
+    void ApplySurfaceDisplayDefault(bool replay = false);
     // 测试钩子：逐个切换显示图层并输出提交到完成的耗时。
     void MeasureDisplayModeToggles();
     // 测试钩子：按灰度/轮廓/体/表面的组合各截一张四视图。
@@ -705,6 +707,8 @@ private:
     // 等待方只看计数，回调仅在代次一致时递减，杜绝下溢和旧回调误清新计数。
     int m_deferredContentViewSyncPending = 0;
     quint64 m_deferredContentViewSyncGeneration = 0;
+    std::unique_ptr<TopBarLayout> m_topBarLayout;
+    std::unique_ptr<VolumeLayerSync> m_volumeLayerSync;
     QString m_failure;
     int m_automationExitCode=0;
     // OpenRaw 在窗口未就绪/Data 模块未建时等待重试；避免静默 return 导致启动加载丢失。

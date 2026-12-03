@@ -438,15 +438,17 @@ QTextEdit:disabled, QPlainTextEdit:disabled {
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
 QTextEdit:focus, QPlainTextEdit:focus { border: 1px solid @focus; }
 QLineEdit[uiInvalid="true"], QComboBox[uiInvalid="true"] { border: 2px solid @error; }
-QComboBox QAbstractItemView, QMenu {
+QComboBox QAbstractItemView {
     background: @surface; color: @text; border: 1px solid @divider; border-radius: 2px;
     selection-background-color: @primary; selection-color: #ffffff; padding: 4px;
 }
-QMenu::item { padding: 6px 24px 6px 12px; border-radius: 2px; }
-QMenu::item:selected { background: @primary; color: #ffffff; }
-QMenu::item:disabled { color: @disabledText; }
-QMenu::separator { height: 1px; background: @divider; margin: 4px 8px; }
-QMenu::right-arrow { width: 8px; height: 8px; margin-right: 6px; }
+/* 菜单项由应用级 AlignedMenuProxyStyle 统一绘制；此处只保留菜单框样式，
+   不再写 QMenu::item/separator/right-arrow 子控件规则，避免 Qt 5.14 的
+   QStyleSheetStyle 命中后绕过代理样式。 */
+QMenu {
+    background: @surface; color: @text; border: 1px solid @divider; border-radius: 2px;
+    padding: 4px;
+}
 QCheckBox, QRadioButton { spacing: 6px; border: 1px solid transparent; padding: 1px; }
 QCheckBox:focus, QRadioButton:focus { border: 1px dashed @focus; }
 QCheckBox::indicator:unchecked {
