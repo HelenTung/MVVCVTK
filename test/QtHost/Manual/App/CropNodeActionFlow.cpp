@@ -3,6 +3,7 @@
 #include "CropNodeActionFlow.h"
 #include "Modules/ModulePanel.h"
 #include "Support/JsonInput.h"
+#include <QHash>
 #include <QJsonArray>
 #include <QPointer>
 #include <QSet>
@@ -21,16 +22,47 @@ struct FlowState final {
     QString nodeOrdinal;
     QJsonObject params;
     CropNodeActionFlow::Completion complete;
+    const ModulePanel* activeKey = nullptr;
     bool selectionCompleted = false;
     bool finished = false;
+    ~FlowState();
     void Finish(bool ok, const QString& message, const QJsonObject& result = QJsonObject{});
 };
+// 多步异步动作的单飞注册表：同一 panel 同一时刻只允许一个未结束的流程，
+// 覆盖 FinishEditing/Node 等步骤之间 isBusy 短暂回落的间隙。
+QHash<const ModulePanel*, std::weak_ptr<FlowState>>& ActiveFlows()
+{
+    static QHash<const ModulePanel*, std::weak_ptr<FlowState>> flows;
+    return flows;
+}
+// 从注册表释放本流；activeKey 为空表示该流从未登记（例如被 ValidateStart
+// 拒绝的新流），绝不能误删同一 panel 上已登记的活跃流。
+void ReleaseFlow(FlowState& state)
+{
+    if (!state.activeKey) {
+        return;
+    }
+    auto& flows = ActiveFlows();
+    auto it = flows.find(state.activeKey);
+    if (it != flows.end()) {
+        const auto existing = it.value().lock();
+        if (existing == nullptr || existing.get() == &state) {
+            flows.erase(it);
+        }
+    }
+    state.activeKey = nullptr;
+}
+FlowState::~FlowState()
+{
+    ReleaseFlow(*this);
+}
 void FlowState::Finish(bool ok, const QString& message, const QJsonObject& result)
 {
     if (finished) {
         return;
     }
     finished = true;
+    ReleaseFlow(*this);
     if (complete) {
         complete(ok, message, result);
     }
@@ -55,9 +87,29 @@ bool ValidateStart(const std::shared_ptr<FlowState>& flow, QString* error)
         *error = QStringLiteral("裁切模块已关闭。");
         return false;
     }
+    // 多步动作单飞：先清理同一 panel 下已结束/过期的登记，再标记仍在进行的
+    // 流程。必须在 Observe(false) 之前完成，避免与面板忙态之间出现新的空隙。
+    bool hasActiveFlow = false;
+    {
+        auto& flows = ActiveFlows();
+        for (auto it = flows.begin(); it != flows.end();) {
+            if (it.key() != panel) {
+                ++it;
+                continue;
+            }
+            const auto existing = it.value().lock();
+            if (!existing || existing->finished) {
+                it = flows.erase(it);
+                continue;
+            }
+            hasActiveFlow = true;
+            break;
+        }
+    }
     panel->Observe(false);
     const auto state = panel->GetObservedState();
-    if (panel->GetHasPending() || state.value(QStringLiteral("isBusy")).toBool()) {
+    if (hasActiveFlow || panel->GetHasPending()
+        || state.value(QStringLiteral("isBusy")).toBool()) {
         *error = QStringLiteral("请等待当前裁切操作完成。");
         return false;
     }
@@ -163,6 +215,10 @@ std::shared_ptr<FlowState> CreateFlow(ModulePanel* panel, const QJsonObject& par
         flow->Finish(false, error);
         return {};
     }
+    // 登记必须早于 SelectNode 发出第 1 步：步骤回调之间 isBusy 会短暂回落，
+    // 后续 SaveRoi/BuildResult 只能依靠这里的跨步骤单飞锁拒绝。
+    flow->activeKey = panel;
+    ActiveFlows().insert(panel, flow);
     return flow;
 }
 }
