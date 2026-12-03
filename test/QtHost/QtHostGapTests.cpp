@@ -605,6 +605,16 @@ int GetGapFailCount()
             && feature.use_count() == beforeUseCount + 1,
         "Session owns the attached Gap Feature and publishes input") ? 0 : 1;
 
+    const auto exportPath = std::filesystem::temp_directory_path()
+        / ("gap-host-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
+    auto exportRequest = GetGapRequest(GapHostAction::Export);
+    exportRequest.outputPath = exportPath.string();
+    const auto getExportBytes = [&]() {
+        std::ifstream stream(exportPath, std::ios::binary);
+        return std::string{ std::istreambuf_iterator<char>(stream), {} };
+    };
+
     GapHostStartParams missingTarget =
         GetGapConfig().defaultStart;
     missingTarget.targetViews = {};
@@ -644,6 +654,11 @@ int GetGapFailCount()
             && feature->GetState().analysisState
                 == GapAnalysisState::Idle,
         "Gap request fields, callback actions and owner thread stay strict") ? 0 : 1;
+    // 首次 Hotkey Start 前状态确为 Idle：Export 必须拒导且不得创建文件。
+    failureCount += GetCaseResult(feature->SendRequest(exportRequest).status
+                != GapAdmissionStatus::Accepted
+            && !std::filesystem::exists(exportPath),
+        "Gap Export rejects an idle feature without creating a file") ? 0 : 1;
 
     const bool isHotkeyStartHandled =
         GetKeyHandled(*endpoint, 'j', "j");
@@ -812,15 +827,20 @@ int GetGapFailCount()
     failureCount += GetCaseResult(isHotkeyResultValid,
         "Gap Start reuses one result in mesh and slice views, then Exit removes both") ? 0 : 1;
 
-    const auto exportPath = std::filesystem::temp_directory_path()
-        / ("gap-host-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
-    auto exportRequest = GetGapRequest(GapHostAction::Export);
-    exportRequest.outputPath = exportPath.string();
-    failureCount += GetCaseResult(feature->SendRequest(exportRequest).status
-                != GapAdmissionStatus::Accepted
-            && !std::filesystem::exists(exportPath),
-        "Gap Export rejects an idle feature without creating a file") ? 0 : 1;
+    // Exit 只结束展示，不销毁正式结果；此时 Export 应成功并写出非空 CSV。
+    const bool isExitExportAccepted =
+        feature->SendRequest(exportRequest).status == GapAdmissionStatus::Accepted;
+    const bool hasExitExportFile = isExitExportAccepted
+        && std::filesystem::exists(exportPath);
+    const std::string exitExportBytes =
+        hasExitExportFile ? getExportBytes() : std::string{};
+    failureCount += GetCaseResult(
+        !hotkeyExitState.isViewActive
+            && hotkeyExitState.analysisState == GapAnalysisState::Succeeded
+            && isExitExportAccepted
+            && !exitExportBytes.empty(),
+        "Exited Gap view keeps the published result exportable") ? 0 : 1;
+    std::filesystem::remove(exportPath);
 
     int firstCompleteCount = 0;
     bool isFirstSucceeded = false;
@@ -910,10 +930,6 @@ int GetGapFailCount()
     exportThread.join();
     const bool isFirstExportAccepted =
         feature->SendRequest(exportRequest).status == GapAdmissionStatus::Accepted;
-    const auto getExportBytes = [&]() {
-        std::ifstream stream(exportPath, std::ios::binary);
-        return std::string{ std::istreambuf_iterator<char>(stream), {} };
-    };
     const bool hasFirstExport = isFirstExportAccepted
         && std::filesystem::exists(exportPath);
     const std::string firstExportBytes =

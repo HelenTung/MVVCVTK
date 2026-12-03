@@ -107,8 +107,9 @@ cmake --build --preset vs2026-cuda-release --target qt_feature_manual
 
 Gap 分析成功后，Qt/SDK 调用方在 owner thread 发送 `GapHostAction::Export`，并在
 `GapHostRequest::outputPath` 填写目标 CSV 路径；该动作同步返回保存结果，不接受 callback，
-父目录须已存在，同名文件会覆盖。保存失败保留原分析结果，可换路径重试；数据重载、外部绑定的
-结果失效或退出后旧结果不可导出。CSV 格式由私有 DefX `SaveResults` 提供，不包含标签体、网格或
+父目录须已存在，同名文件会覆盖。保存失败保留原分析结果，可换路径重试；仅在导出前结果已失效、
+数据重载、外部改绑、宿主卸载或退出进行中（`m_isExitPending`）时不可导出；已退出视图（`Exit`）
+但保留有效正式结果集时仍可导出。CSV 格式由私有 DefX `SaveResults` 提供，不包含标签体、网格或
 工程恢复数据。此次请求结构与私有 bridge ABI 更新后，调用方须重新编译并配套更新 GapAnalysis
 库与 kernel DLL（当前 `GapKernelAbiVersion = 7`）。
 
