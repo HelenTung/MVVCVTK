@@ -18,6 +18,13 @@ public:
 #include "Render/Strategies/IsoSurfaceStrategy.h"
 #include "Render/Strategies/SliceStrategy.h"
 #include "Render/Strategies/VolumeStrategy.h"
+#include "App/Services/AppPorts.h"
+#include "App/Services/AppServiceFactory.h"
+#include "App/AppState.h"
+#include "Data/DataManager.h"
+#include "Data/VtkDataBridge.h"
+#include "Host/LoadCommitCoordinator.h"
+#include "Render/Support/RenderFrameLifetime.h"
 
 #include <vtkAutoInit.h>
 #include <vtkAppendPolyData.h>
@@ -28,6 +35,7 @@ public:
 #include <vtkOpenGLVertexBufferObject.h>
 #include <vtkOpenGLVertexBufferObjectGroup.h>
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
+#include <vtkPropCollection.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #include <vtkShaderProperty.h>
@@ -58,11 +66,13 @@ public:
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <memory>
+#include <thread>
 #include <vector>
 
 VTK_MODULE_INIT(vtkRenderingOpenGL2);
@@ -1884,6 +1894,342 @@ bool StartPointGridTruthCase()
         "PolyData crop shader pixels should exactly match the CPU oracle for box/plane/mixed/513 cases.");
 }
 
+// Wave 1D：零透明度等值面在真实呈现帧（SwapBuffersOn）必须同步裁切绑定并完成
+// FrameCompletionPort 认证；Phase 1 的 SwapBuffersOff 探针只推进 Staged->Ready，
+// 绝不允许伪造 isPresented 或推进 renderedRevision。
+bool GetFrameHasNoVisiblePixels(vtkRenderWindow* renderWindow)
+{
+    if (!renderWindow) return false;
+    vtkNew<vtkWindowToImageFilter> capture;
+    capture->SetInput(renderWindow);
+    capture->SetInputBufferTypeToRGB();
+    capture->ReadFrontBufferOff();
+    capture->ShouldRerenderOff();
+    capture->Update();
+    auto* pixels = capture->GetOutput();
+    int dimensions[3] = {};
+    pixels->GetDimensions(dimensions);
+    if (dimensions[0] <= 0 || dimensions[1] <= 0) return false;
+    const auto* values = static_cast<const unsigned char*>(
+        pixels->GetScalarPointer());
+    if (!values) return false;
+    const auto count = static_cast<std::size_t>(dimensions[0])
+        * static_cast<std::size_t>(dimensions[1]);
+    for (std::size_t index = 0; index < count; ++index) {
+        for (int channel = 0; channel < 3; ++channel) {
+            if (values[index * 3 + static_cast<std::size_t>(channel)] != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool WaitForFrameCompletion(vtkRenderWindow* renderWindow)
+{
+    if (!renderWindow) return false;
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(3);
+    while (RenderFrameLifetime::GetHasPending(renderWindow)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        (void)RenderFrameLifetime::PollAll();
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+bool CommitCropRevision(
+    const std::shared_ptr<CropShaderEffect>& effect,
+    const std::uint64_t revision)
+{
+    // CropBridge 的原子协议：Start -> Ready -> Complete。effect 级
+    // SetCropCommit 是 Start+Complete 的一体入口，不能与 Start 重复调用。
+    return effect
+        && effect->StartCropCommit(revision)
+        && effect->GetCropCommitReady(revision)
+        && effect->SetCropComplete(revision);
+}
+
+bool StartZeroOpacityIsoPresentedCase(const VizMode mode)
+{
+    const bool isComposite = mode == VizMode::CompositeIsoSurface;
+    const char* modeName = isComposite
+        ? "CompositeIsoSurface" : "IsoSurface";
+    // 体素几何：中心 4^3 高值、外层低值，自动 ISO 在值域中点生成真实等值面。
+    auto data = std::make_shared<RawVolumeDataManager>();
+    auto image = vtkSmartPointer<vtkImageData>::New();
+    image->SetDimensions(8, 8, 8);
+    image->SetSpacing(1.0, 1.0, 1.0);
+    image->SetOrigin(0.0, 0.0, 0.0);
+    image->AllocateScalars(VTK_FLOAT, 1);
+    auto* scalars = static_cast<float*>(image->GetScalarPointer());
+    for (int z = 0; z < 8; ++z) {
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                const bool inside = x >= 2 && x <= 5
+                    && y >= 2 && y <= 5 && z >= 2 && z <= 5;
+                scalars[(z * 8 + y) * 8 + x] = inside ? 255.0f : 0.0f;
+            }
+        }
+    }
+    VtkDataBridge bridge;
+    const auto entity = data->CreateDataEntityId();
+    const DataRevisionRef sourceRevision{entity, 1};
+    DataTransaction transaction;
+    transaction.outputs.push_back({
+        entity, 0, DataTypes::imageGrid3D, {},
+        bridge.CreateImagePayload(image), {}});
+    transaction.bindings.push_back({
+        std::string(primaryVolumeBinding), 0, true, {}, sourceRevision});
+    if (!SetExpect(
+        data->SetDataCommit(std::move(transaction)).status
+            == DataCommitStatus::Succeeded,
+        "zero-opacity presented case publishes its source image")) {
+        return false;
+    }
+    const auto snapshot = data->GetPrimaryImage();
+    if (!SetExpect(snapshot != nullptr,
+        "zero-opacity presented case resolves its source revision")) {
+        return false;
+    }
+
+    auto events = std::make_shared<SharedStateBroadcaster>();
+    auto interaction = std::make_shared<SharedInteractionState>(events);
+    AppServiceArgs args;
+    args.dataManager = data;
+    args.interactionState = interaction;
+    args.eventSource = events;
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetSize(80, 80);
+    window->SwapBuffersOn();
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    renderer->SetBackground(0.0, 0.0, 0.0);
+    auto ports = CreateAppPorts(std::move(args));
+    window->AddRenderer(renderer);
+    if (!SetExpect(ports.renderBind->SetRenderTarget(window, renderer),
+        "zero-opacity presented case binds its offscreen target")) {
+        return false;
+    }
+    auto effect = std::make_shared<CropShaderEffect>();
+    if (!SetExpect(ports.featureView->AttachRenderEffect(effect),
+        "zero-opacity presented case attaches the real crop effect")) {
+        return false;
+    }
+    MaterialParams zeroOpacity;
+    zeroOpacity.opacity = 0.0;
+    AppViewUpdate update;
+    update.mode = mode;
+    update.material = zeroOpacity;
+    update.background = BackgroundColor{0.0, 0.0, 0.0};
+    if (!SetExpect(ports.app.view->SendViewUpdate(update),
+        "zero-opacity presented case selects ISO mode at zero opacity")) {
+        return false;
+    }
+
+    LoadCommitCoordinator coordinator(data);
+    LoadCommitRequest request;
+    request.ownerId = 7;
+    request.sourceRevision = sourceRevision;
+    request.renderInput = VtkRenderInputView::FromImage(snapshot);
+    request.stages = {ports.dataStage};
+    int publications = 0;
+    request.onPublish = [&] {
+        ++publications;
+        return true;
+    };
+    request.transactionRevision = 180;
+    const auto settle = [&] {
+        auto result = coordinator.SetLoadCommit(request);
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(3);
+        while (result.status == LoadCommitStatus::Preparing
+            && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            result = coordinator.SetLoadCommit(request);
+        }
+        return result.status;
+    };
+    if (!SetExpect(settle() == LoadCommitStatus::Succeeded
+        && publications == 1,
+        "zero-opacity presented case commits its ISO candidate")) {
+        return false;
+    }
+    // 先排空模式变化带来的刷新事务，让当前 strategy/binding 稳定后再暂存裁切。
+    if (!SetExpect(ports.interaction.update->SendUpdates(),
+        "zero-opacity presented case drains the pending refresh stage")) {
+        return false;
+    }
+
+    auto* camera = renderer->GetActiveCamera();
+    camera->SetPosition(3.5, 3.5, 20.0);
+    camera->SetFocalPoint(3.5, 3.5, 3.5);
+    camera->SetViewUp(0.0, 1.0, 0.0);
+    camera->SetClippingRange(0.1, 100.0);
+    renderer->ResetCameraClippingRange();
+    auto* isoActor = vtkActor::SafeDownCast(
+        ports.interaction.model->GetMainProp());
+    if (!SetExpect(isoActor != nullptr,
+        "zero-opacity presented case exposes the ISO actor")) {
+        return false;
+    }
+    const auto hideNonIsoProps = [&] {
+        auto* props = renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            if (prop != isoActor) prop->SetVisibility(0);
+        }
+    };
+    hideNonIsoProps();
+    const auto getOpacity = [&] {
+        return ports.app.view->GetViewState().material.opacity;
+    };
+    if (!SetExpect(isoActor->GetVisibility() == 0 && getOpacity() == 0.0,
+        "zero opacity hides the ISO actor before the crop commit")) {
+        return false;
+    }
+    window->Render();
+    if (!SetExpect(GetFrameHasNoVisiblePixels(window),
+        "zero-opacity ISO must not leak pixels before the crop commit")) {
+        return false;
+    }
+
+    CropOpItem keep;
+    keep.operationIndex = 1;
+    keep.geometryType = CropShape::Box;
+    keep.removalMode = CropRemovalMode::KeepInside;
+    keep.boxToInputModelMatrix = {
+        1.0, 0.0, 0.0, 3.5,
+        0.0, 1.0, 0.0, 3.5,
+        0.0, 0.0, 1.0, 3.5,
+        0.0, 0.0, 0.0, 1.0
+    };
+    auto payload = BuildPayload({ keep }, 1, 1);
+    payload.nodeId = 6;
+    payload.sourceStamp = { sourceRevision };
+    if (!SetExpect(effect->SetCropParams(payload),
+        "zero-opacity presented case stages crop revision 1")) {
+        return false;
+    }
+    if (!SetExpect(ports.interaction.update->SendUpdates(),
+        "zero-opacity presented case runs the phase-1 shader probe")) {
+        return false;
+    }
+    const auto readyState = effect->GetState();
+    if (!SetExpect(readyState.status == RenderInternal::EffectStatus::Ready
+        && readyState.stagedRevision == 1,
+        "phase-1 SwapBuffersOff probe advances the crop shader to Ready")) {
+        return false;
+    }
+    if (!SetExpect(readyState.renderedRevision == 0
+        && effect->GetRenderedNode() == 0,
+        "phase-1 probe must keep isPresented false and renderedRevision 0")) {
+        return false;
+    }
+    if (!SetExpect(isoActor->GetVisibility() == 0 && getOpacity() == 0.0,
+        "phase-1 probe restores zero opacity and the hidden ISO actor")) {
+        return false;
+    }
+
+    if (!SetExpect(CommitCropRevision(effect, 1),
+        "crop revision 1 must start, become ready and complete")) {
+        return false;
+    }
+    const auto committedState = effect->GetState();
+    if (!SetExpect(
+        committedState.status == RenderInternal::EffectStatus::Committed
+        && committedState.activeRevision == 1
+        && committedState.renderedRevision == 0,
+        "committed crop revision 1 must still await a presented frame")) {
+        return false;
+    }
+    hideNonIsoProps();
+    window->SwapBuffersOn();
+    window->Render();
+    if (!SetExpect(WaitForFrameCompletion(window),
+        "presented crop revision 1 frame fence must complete")) {
+        return false;
+    }
+    const auto presentedState = effect->GetState();
+    if (!SetExpect(presentedState.renderedRevision == 1
+        && presentedState.activeRevision == 1,
+        "presented frame must advance renderedRevision to activeRevision")) {
+        return false;
+    }
+    if (!SetExpect(effect->GetRenderedNode() == 6,
+        "presented frame must certify rendered crop node 6")) {
+        return false;
+    }
+    if (!SetExpect(effect->GetCoordinatePrecision().isAvailable,
+        "presented crop frame must expose coordinate precision")) {
+        return false;
+    }
+    if (!SetExpect(GetFrameHasNoVisiblePixels(window),
+        "presented zero-opacity ISO frame must not leak pixels")) {
+        return false;
+    }
+
+    auto clearPayload = payload;
+    clearPayload.revision = 2;
+    clearPayload.nodeId = 0;
+    clearPayload.nodeCount = 0;
+    if (!SetExpect(effect->SetCropParams(clearPayload),
+        "zero-opacity presented case stages revision 2 (node 0)")) {
+        return false;
+    }
+    if (!SetExpect(ports.interaction.update->SendUpdates(),
+        "zero-opacity presented case runs the phase-1 probe for revision 2")) {
+        return false;
+    }
+    const auto readyClear = effect->GetState();
+    if (!SetExpect(readyClear.status == RenderInternal::EffectStatus::Ready
+        && readyClear.stagedRevision == 2
+        && readyClear.renderedRevision == 1,
+        "phase-1 probe for revision 2 must keep the prior rendered revision")) {
+        return false;
+    }
+    if (!SetExpect(CommitCropRevision(effect, 2),
+        "crop revision 2 must start, become ready and complete")) {
+        return false;
+    }
+    const auto committedClear = effect->GetState();
+    if (!SetExpect(
+        committedClear.status == RenderInternal::EffectStatus::Committed
+        && committedClear.activeRevision == 2
+        && committedClear.renderedRevision == 1,
+        "committed revision 2 must still await a presented frame")) {
+        return false;
+    }
+    hideNonIsoProps();
+    window->SwapBuffersOn();
+    window->Render();
+    if (!SetExpect(WaitForFrameCompletion(window),
+        "presented crop revision 2 frame fence must complete")) {
+        return false;
+    }
+    const auto presentedClear = effect->GetState();
+    if (!SetExpect(presentedClear.renderedRevision == 2
+        && presentedClear.activeRevision == 2
+        && effect->GetRenderedNode() == 0,
+        "presented frame must certify the cleared crop (node 0)")) {
+        return false;
+    }
+    if (!SetExpect(isoActor->GetVisibility() == 0 && getOpacity() == 0.0,
+        "presented frames must keep zero opacity and the hidden ISO actor")) {
+        return false;
+    }
+    if (!SetExpect(GetFrameHasNoVisiblePixels(window),
+        "presented zero-opacity ISO frame must not leak pixels after clear")) {
+        return false;
+    }
+    ports.taskControl->StopTasks(
+        std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    window->Finalize();
+    std::cout << "[PASS] R3-W1D-ISO-PRESENT " << modeName
+        << " rendered=1,2 nodes=6,0 pixels=0\n";
+    return true;
+}
+
 }
 
 int CropShaderPreviewSuite::GetFailCount() const
@@ -1899,5 +2245,7 @@ int CropShaderPreviewSuite::GetFailCount() const
     failureCount += StartLargeTableCase() ? 0 : 1;
     failureCount += StartPointGridTruthCase() ? 0 : 1;
     failureCount += StartCurvedPointGridCase() ? 0 : 1;
+    failureCount += StartZeroOpacityIsoPresentedCase(VizMode::IsoSurface) ? 0 : 1;
+    failureCount += StartZeroOpacityIsoPresentedCase(VizMode::CompositeIsoSurface) ? 0 : 1;
     return failureCount;
 }
