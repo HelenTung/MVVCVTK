@@ -598,6 +598,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     // 窗口与布局▸视图布局：六种布局均用 QSplitter，复用同一批视图。
     {
         auto* layoutMenu=m_windowMenu->addMenu("视图布局");layoutMenu->setObjectName("viewLayoutMenu");
+        ApplyMenuStyle(layoutMenu);
         m_viewLayoutGroup=new QActionGroup(this);m_viewLayoutGroup->setExclusive(true);
         const QStringList names{"标准四视图","单 3D 视图","主视图在左","主视图在右","主视图在上","主视图在下"};
         for(int index=0;index<names.size();++index){
@@ -5469,6 +5470,7 @@ QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWi
     if(name!="grayHistogramDock")m_windowMenu->addAction(toggle);
     auto* floatingMenu=m_windowMenu->findChild<QMenu*>("floatingWindows");
     if(!floatingMenu){floatingMenu=m_windowMenu->addMenu("浮动窗口");floatingMenu->setObjectName("floatingWindows");}
+    ApplyMenuStyle(floatingMenu);
     auto* floating=floatingMenu->addAction(title);floating->setCheckable(true);floating->setObjectName("float_"+name);
     connect(floating,&QAction::toggled,dock,&QDockWidget::setFloating);
     connect(dock,&QDockWidget::topLevelChanged,this,[floating](bool value){const QSignalBlocker blocker(floating);floating->setChecked(value);});

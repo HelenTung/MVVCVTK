@@ -575,6 +575,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_tree,&QTreeWidget::customContextMenuRequested,this,[this](const QPoint& point) {
         QMenu menu(this);
+        AlignedMenuStyle::ApplyMenuStyle(&menu);
         const auto selectAll=[this] {
             QTreeWidgetItemIterator it(m_tree);
             while(*it){auto* entry=*it;++it;if(entry->flags()&Qt::ItemIsSelectable)entry->setSelected(true);}
@@ -588,7 +589,6 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             // 空白处右键只提供选择类操作，不伪造对象动作。
             menu.addAction("全选",this,selectAll);
             menu.addAction("反选",this,invert);
-            AlignedMenuStyle::ApplyMenuStyle(&menu);
             menu.exec(m_tree->viewport()->mapToGlobal(point));
             return;
         }
@@ -1121,8 +1121,11 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                 if (!parent.isEmpty() && parent != QStringLiteral("0")) {
                     actions.append(QStringLiteral("BuildResult"));
                     actions.append(QStringLiteral("SaveRoi"));
-                    keptPatches[QStringLiteral("BuildResult")] =
-                        patches.value(QStringLiteral("BuildResult"));
+                    auto buildPatch =
+                        patches.value(QStringLiteral("BuildResult")).toObject();
+                    buildPatch.insert(QStringLiteral("documentId"),
+                        visibilityPatch.value(QStringLiteral("documentId")));
+                    keptPatches[QStringLiteral("BuildResult")] = buildPatch;
                     keptPatches[QStringLiteral("SaveRoi")] = QJsonObject{
                         {QStringLiteral("nodeId"), nodeId},
                         {QStringLiteral("parentNodeId"), parent},
