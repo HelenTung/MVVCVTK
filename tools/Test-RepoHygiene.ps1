@@ -23,6 +23,10 @@
       - -Paths <path[]>：对指定文件做全文检查（不受跟踪状态限制，便于自测与定向核查）。
       - -FullScan：只读盘点全部 Git 跟踪文本文件，按规则汇总存量违规（每规则默认只列前 10 条示例）。
 
+    注意：默认增量模式只包含非忽略的未跟踪文件（git ls-files --others --exclude-standard）；
+    被 .gitignore 忽略的本地规范文件（如 md/development/*.md）不进入默认增量与全仓盘点，
+    需要时用 -Paths 显式检查。
+
     退出码：
       0 无违规，或存在违规但未指定 -FailOnViolation（仅报告）；
       1 存在违规且指定了 -FailOnViolation；
@@ -111,6 +115,9 @@ $script:RegexCharLit = [regex]::new(
 $script:RegexLineComment = [regex]::new(
     '//.*$',
     [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:RegexBlockComment = [regex]::new(
+    '/\*.*?\*/',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:RegexHashComment = [regex]::new(
     '#.*$',
     [System.Text.RegularExpressions.RegexOptions]::Compiled)
@@ -119,6 +126,12 @@ $script:RegexBraceNoSpace = [regex]::new(
     [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:RegexControlSqueeze = [regex]::new(
     '\b(if|for|while|switch|else|do|catch|try)\b[^{};]*\{[^}]*;[^}]*\}',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled)
+# 与 .clang-format（AllowShortLambdasOnASingleLine: Inline）对齐：
+# 带正常空格、{...} 内仅 1 个分号的单语句内联 lambda 不算挤压；
+# `{` 前必须有空白，避免放过 `){...;}` 等无空格挤压。
+$script:RegexInlineShortLambda = [regex]::new(
+    '\[[^\]]*\]\s*(?:\([^)]*\))?\s*(?:mutable\s*)?(?:noexcept\s*)?(?:->\s*[^{]+)?\s+\{\s*[^{};]+;\s*\}',
     [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:RegexHunk = [regex]::new(
     '^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@',
@@ -185,6 +198,7 @@ function Add-Violation([string]$rule, [string]$relPath, [int]$line, [string]$mes
 function Get-CodeSanitized([string]$text) {
     $body = $script:RegexStringLit.Replace($text, '""')
     $body = $script:RegexCharLit.Replace($body, "''")
+    $body = $script:RegexBlockComment.Replace($body, '')
     $body = $script:RegexLineComment.Replace($body, '')
     return $body
 }
@@ -231,8 +245,10 @@ function Test-Squeezed([string]$text) {
     }
     $body = Get-CodeSanitized $text
     $body = Remove-ForHeader $body
+    # 合法单语句内联短 lambda 以占位符参与分号统计，与 clang-format 的 Inline 口径一致。
+    $lambdaNormalized = $script:RegexInlineShortLambda.Replace($body, 'lambda()')
     $semicolons = 0
-    foreach ($ch in $body.ToCharArray()) {
+    foreach ($ch in $lambdaNormalized.ToCharArray()) {
         if ($ch -eq ';') {
             $semicolons++
         }
@@ -331,7 +347,7 @@ function Scan-File([string]$relPath, $AddedLines) {
                 Add-Violation 'COUPLE-STAGE' $relPath $lineNo 'test/QtHost/Manual/ 新增 --stage 阶段验证 CLI 开关；阶段验证应外置或按 TESTING.md 第 7.7 节删除。'
             }
             if ($script:RegexManualHookIdent.IsMatch($text)) {
-                Add-Violation 'COUPLE-MANUAL-HOOK' $relPath $lineNo 'test/QtHost/Manual/ 新增 *ForTest*/*ForTesting*/*Probe* 侵入埋点；测试钩子必须走公共入口或私有窄契约。'
+                Add-Violation 'COUPLE-MANUAL-HOOK' $relPath $lineNo 'test/QtHost/Manual/ 新增 *ForTest*/*ForTesting*/*TestState*/*TestAccess*/*Probe* 侵入埋点；测试钩子必须走公共入口或私有窄契约。'
             }
         }
     }
