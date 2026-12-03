@@ -1,5 +1,5 @@
 // 测试用途：按 nodeId 精确推进裁切节点动作；忙态/超时/失败守卫全部在本文件，
-// TestWindow 只保留最小分发胶水，不扩 CropHostTestAccess。
+// TestWindow 只保留最小分发胶水，不扩宿主私有测试桥。
 #include "CropNodeActionFlow.h"
 #include "Modules/ModulePanel.h"
 #include "Support/JsonInput.h"

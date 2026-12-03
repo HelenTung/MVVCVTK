@@ -544,7 +544,12 @@ void RunMenuCase(TestWindow& window, Stage15_5Recorder& recorder, const QString&
     }
     window.OpenImportDialog();
     auto* dialog = window.findChild<ImportDialog*>(QStringLiteral("vgmaxImportDialog"));
-    if (!dialog || !WaitUntil([dialog] { return dialog->isVisible(); }, 8000)) {
+    const bool dialogVisible = dialog && WaitUntil(
+        [dialog] {
+            return dialog->isVisible();
+        },
+        8000);
+    if (!dialogVisible) {
         test.Check(false, QStringLiteral("import-dialog-not-shown"));
     } else {
         auto* combo = dialog->findChild<QComboBox*>(QStringLiteral("vgmax-import-type"));

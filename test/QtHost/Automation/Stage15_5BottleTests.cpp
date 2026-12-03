@@ -1641,6 +1641,7 @@ void RunT10(TestWindow& window, Stage15_5Recorder& recorder, BottleContext& cont
     const QString suffix = highDpi ? QStringLiteral("125") : QStringLiteral("100");
     const double twoDChanged = ChangedFraction(sliceBefore, sliceAfter, 24);
     const double threeDChanged = ChangedFraction(view3dBefore, view3dAfter, 24);
+    // @100%(488x388 W/H≈1.258 -> 0.0456)与 @125%(319x310 W/H≈1.029 -> 0.0534)视口宽高比不同，按比例约 0.0557，高分屏阈值取 0.08。
     test.Check(twoDChanged < (highDpi ? 0.08 : 0.05), QStringLiteral("2d-changed=%1").arg(twoDChanged, 0, 'f', 4));
     test.Check(threeDChanged > 0.01, QStringLiteral("3d-changed=%1")
         .arg(threeDChanged, 0, 'f', 4));

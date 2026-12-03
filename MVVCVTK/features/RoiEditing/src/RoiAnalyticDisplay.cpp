@@ -1000,7 +1000,9 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
         std::function<double(const Point&)> domainContext;
         if (domainIndices.size() == 1) {
             evaluator.leafOverride = domainIndices.front();
-            domainContext = [&evaluator](const Point& point) { return evaluator.Context(point); };
+            domainContext = [&evaluator](const Point& point) {
+                return evaluator.Context(point);
+            };
         } else {
             domainContext = [&evaluator, &domainIndices](const Point& point) {
                 return evaluator.ContextForLeaves(point, domainIndices);
