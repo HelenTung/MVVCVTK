@@ -13,7 +13,15 @@
 #include "Data/VtkDataBridge.h"
 #include "Render/Internal/RenderEffectStateInternal.h"
 
+#include <vtkActor.h>
+#include <vtkCallbackCommand.h>
+#include <vtkCamera.h>
+#include <vtkCommand.h>
 #include <vtkImageData.h>
+#include <vtkMapper.h>
+#include <vtkPropCollection.h>
+#include <vtkShaderProperty.h>
+#include <vtkWeakPointer.h>
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -251,6 +259,108 @@ public:
     }
 };
 
+// Wave 1C：监听 IsoSurface mapper 的 UpdateShaderEvent，模拟 Crop 等 Feature
+// effect 的 Staged→Ready 推进。共享 state 让测试可在运行时改写状态与修订号，
+// 并统计真实收到的着色器事件。
+class ShaderProbeEffect final : public RenderEffect,
+    public RenderInternal::EffectInternal {
+public:
+    struct Control final {
+        RenderInternal::EffectState state;
+        int shaderEvents = 0;
+        bool advanceOnShaderEvent = true;
+        vtkWeakPointer<vtkObject> mapper;
+    };
+    class Binding final : public RenderEffectBinding,
+        public RenderInternal::EffectStateProvider {
+    public:
+        Binding(std::shared_ptr<Control> control, const RenderEffectTarget& target,
+            RenderBindingUse use)
+            : m_control(std::move(control)), m_stamp(target.inputStamp), m_use(use),
+              m_mapper(target.mapper), m_shader(target.shaderProperty)
+        {
+            m_control->mapper = target.mapper;
+            // 与真实 Crop/ROI effect 一致：着色器替换标脏程序，可见帧重建时
+            // 才会产生 UpdateShaderEvent；否则复用缓存程序的帧不会触发回调。
+            if (m_shader) {
+                m_shader->AddFragmentShaderReplacement("//VTK::PositionVC::Dec", true,
+                    "//VTK::PositionVC::Dec\n", false);
+            }
+            m_callback->SetClientData(this);
+            m_callback->SetCallback([](vtkObject*, unsigned long, void* client, void*) {
+                auto* self = static_cast<Binding*>(client);
+                ++self->m_control->shaderEvents;
+                auto& state = self->m_control->state;
+                if (self->m_control->advanceOnShaderEvent
+                    && state.status == RenderInternal::EffectStatus::Staged) {
+                    state.status = RenderInternal::EffectStatus::Ready;
+                }
+            });
+            if (m_mapper) {
+                m_observer = m_mapper->AddObserver(
+                    vtkCommand::UpdateShaderEvent, m_callback);
+            }
+        }
+        ~Binding() override
+        {
+            if (m_mapper && m_observer) m_mapper->RemoveObserver(m_observer);
+            if (m_shader) m_shader->ClearFragmentShaderReplacement("//VTK::PositionVC::Dec", true);
+        }
+        RenderInputStamp GetInputStamp() const override { return m_stamp; }
+        RenderBindingUse GetBindingUse() const override { return m_use; }
+        RenderInternal::EffectState GetEffectStateInternal() const override
+        {
+            return m_control->state;
+        }
+        bool SetBindingUse(RenderBindingUse use) override
+        {
+            m_use = use;
+            return true;
+        }
+        bool SetEffectCommit(std::uint64_t) override { return true; }
+        bool ClearEffectStage(std::uint64_t) override { return true; }
+        bool ResetEffect() override
+        {
+            m_control->state = {};
+            return true;
+        }
+        bool SetLocalToInput(const std::array<double, 16>&) override { return true; }
+        bool SetRenderInput(RenderInputStamp stamp) override
+        {
+            m_stamp = stamp;
+            return true;
+        }
+        bool OnRenderStart(vtkRenderer*) override { return true; }
+        bool OnRenderStop() override { return true; }
+
+    private:
+        std::shared_ptr<Control> m_control;
+        RenderInputStamp m_stamp;
+        RenderBindingUse m_use;
+        vtkWeakPointer<vtkObject> m_mapper;
+        vtkWeakPointer<vtkShaderProperty> m_shader;
+        vtkSmartPointer<vtkCallbackCommand> m_callback =
+            vtkSmartPointer<vtkCallbackCommand>::New();
+        unsigned long m_observer = 0;
+    };
+    explicit ShaderProbeEffect(std::shared_ptr<Control> control)
+        : m_control(std::move(control)) {}
+    std::shared_ptr<RenderEffectBinding> BuildEffectBinding(
+        const RenderEffectTarget& target, RenderBindingUse use) override
+    {
+        return std::make_shared<Binding>(m_control, target, use);
+    }
+    std::shared_ptr<RenderEffectBinding> BuildEffectBindingInternal(
+        const RenderEffectTarget& target, RenderBindingUse use,
+        std::shared_ptr<RenderInternal::FrameCompletionPort>) override
+    {
+        return BuildEffectBinding(target, use);
+    }
+
+private:
+    std::shared_ptr<Control> m_control;
+};
+
 bool GetEffectTransitions()
 {
     auto data=std::make_shared<RawVolumeDataManager>();auto image=BuildInput(data);if(!image)return false;
@@ -386,6 +496,147 @@ bool GetIsoEffectTransition(VizMode mode)
     return rejected && committed;
 }
 
+// Wave 1C：等值面零透明度下复用 AppRuntime 的后缓冲着色器探针。opacity==0 会
+// 隐藏 iso actor，VTK 跳过 mapper；普通运行阶段（策略更新后，非数据事务）必须
+// 补一次后缓冲 Render，让 Staged 着色器收到 UpdateShaderEvent 并恢复隐藏状态。
+bool GetIsoZeroOpacityProbeTransition(VizMode mode)
+{
+    auto data = std::make_shared<RawVolumeDataManager>();
+    const auto image = BuildInput(data, {4, 4, 4});
+    if (!image) return false;
+    auto events = std::make_shared<SharedStateBroadcaster>();
+    auto interaction = std::make_shared<SharedInteractionState>(events);
+    AppServiceArgs args;
+    args.dataManager = data;
+    args.interactionState = interaction;
+    args.eventSource = events;
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetSize(40, 40);
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    auto ports = CreateAppPorts(std::move(args));
+    // SetRenderTarget 只绑定 AppRuntime 的 renderer/window；裸测试窗口需要显式挂载，
+    // 否则 window->Render() 不会绘制任何 renderer，探针也拿不到着色器事件。
+    window->AddRenderer(renderer);
+    if (!Check(ports.renderBind->SetRenderTarget(window, renderer),
+        "bind the zero-opacity probe target")) return false;
+    // 保证可见探针帧确实把 iso 产品放进相机视锥。
+    auto* camera = renderer->GetActiveCamera();
+    camera->SetPosition(8, 8, 20);
+    camera->SetFocalPoint(1.5, 1.5, 1.5);
+    camera->SetViewUp(0, 0, 1);
+    camera->SetClippingRange(0.1, 200);
+    auto control = std::make_shared<ShaderProbeEffect::Control>();
+    auto effect = std::make_shared<ShaderProbeEffect>(control);
+    if (!Check(ports.featureView->AttachRenderEffect(effect),
+        "attach the staged shader effect")) return false;
+    MaterialParams zeroOpacity;
+    zeroOpacity.opacity = 0.0;
+    AppViewUpdate update;
+    update.mode = mode;
+    update.material = zeroOpacity;
+    if (!Check(ports.app.view->SendViewUpdate(update),
+        "select ISO mode at zero opacity")) return false;
+
+    LoadCommitCoordinator coordinator(data);
+    LoadCommitRequest request;
+    request.ownerId = 7;
+    request.sourceRevision = image->data->self;
+    request.renderInput = VtkRenderInputView::FromImage(image);
+    request.stages = {ports.dataStage};
+    int publications = 0;
+    request.onPublish = [&] {
+        ++publications;
+        return true;
+    };
+    request.transactionRevision = 160;
+    const auto settle = [&] {
+        auto result = coordinator.SetLoadCommit(request);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (result.status == LoadCommitStatus::Preparing
+            && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            result = coordinator.SetLoadCommit(request);
+        }
+        return result.status;
+    };
+    if (!Check(settle() == LoadCommitStatus::Succeeded && publications == 1,
+        "zero-opacity ISO candidate commit")) return false;
+
+    struct RenderProbeState final {
+        int starts = 0;
+    } renderProbe;
+    auto renderCounter = vtkSmartPointer<vtkCallbackCommand>::New();
+    renderCounter->SetClientData(&renderProbe);
+    renderCounter->SetCallback([](vtkObject*, unsigned long event, void* client, void*) {
+        if (event == vtkCommand::StartEvent) ++static_cast<RenderProbeState*>(client)->starts;
+    });
+    const auto startTag = window->AddObserver(vtkCommand::StartEvent, renderCounter);
+    const auto isActorHidden = [&] {
+        bool found = false;
+        bool isVisible = false;
+        auto* props = renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            auto* actor = vtkActor::SafeDownCast(prop);
+            if (!actor || !actor->GetMapper()) continue;
+            if (static_cast<vtkObject*>(actor->GetMapper())
+                != control->mapper.GetPointer()) continue;
+            found = true;
+            isVisible = actor->GetVisibility() != 0;
+        }
+        return found && !isVisible;
+    };
+    const auto getOpacity = [&] {
+        return ports.app.view->GetViewState().material.opacity;
+    };
+
+    // 1) 零透明度已隐藏 actor；第一趟探针把 Staged 推进到 Ready 并恢复隐藏。
+    if (!Check(isActorHidden() && getOpacity() == 0.0,
+        "zero opacity hides the ISO actor before the probe")) return false;
+    control->state.status = RenderInternal::EffectStatus::Staged;
+    control->state.stagedRevision = 41;
+    control->advanceOnShaderEvent = true;
+    const bool ready = ports.interaction.update->SendUpdates();
+    const bool readyTransition = ready
+        && control->state.status == RenderInternal::EffectStatus::Ready
+        && control->shaderEvents >= 1
+        && renderProbe.starts == 1
+        && getOpacity() == 0.0
+        && isActorHidden();
+    // 2) 故意拒绝推进：同一修订最多两趟真实渲染，之后停止；新修订可重新探测。
+    control->state.status = RenderInternal::EffectStatus::Staged;
+    control->state.stagedRevision = 51;
+    control->advanceOnShaderEvent = false;
+    renderProbe.starts = 0;
+    ports.interaction.update->SendUpdates();
+    ports.interaction.update->SendUpdates();
+    const int boundedStarts = renderProbe.starts;
+    ports.interaction.update->SendUpdates();
+    const bool bounded = boundedStarts == 2 && renderProbe.starts == 2;
+    control->state.stagedRevision = 52;
+    ports.interaction.update->SendUpdates();
+    const bool resumed = renderProbe.starts == 3;
+    const bool restored = getOpacity() == 0.0 && isActorHidden();
+    window->RemoveObserver(startTag);
+    ports.taskControl->StopTasks(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    window->Finalize();
+
+    const auto modeName = mode == VizMode::IsoSurface ? "IsoSurface" : "CompositeIsoSurface";
+    if (!readyTransition || !bounded || !resumed || !restored)
+        std::cerr << "R3-W1C-ISO-PROBE " << modeName << '\n';
+    Check(readyTransition, "zero-opacity probe advances the staged shader to Ready");
+    Check(bounded, "rejected shader probe is bounded to two real renders");
+    Check(resumed, "new staged revision restarts the bounded shader probe");
+    Check(restored, "shader probe restores zero opacity and the hidden ISO actor");
+    if (readyTransition && bounded && resumed && restored) {
+        std::cout << "[PASS] R3-W1C-ISO-PROBE " << modeName
+            << " shader_events=" << control->shaderEvents
+            << " renders=" << renderProbe.starts << " bounded=2 restored=1\n";
+    }
+    return readyTransition && bounded && resumed && restored;
+}
+
 bool GetMaskedPickCoordinates()
 {
     auto image=vtkSmartPointer<vtkImageData>::New();image->SetExtent(4,5,-2,-2,1,1);
@@ -495,6 +746,8 @@ bool GetDataTransitionTests()
     passed=GetEffectTransitions()&&passed;
     passed = GetIsoEffectTransition(VizMode::IsoSurface) && passed;
     passed = GetIsoEffectTransition(VizMode::CompositeIsoSurface) && passed;
+    passed = GetIsoZeroOpacityProbeTransition(VizMode::IsoSurface) && passed;
+    passed = GetIsoZeroOpacityProbeTransition(VizMode::CompositeIsoSurface) && passed;
     for(int failure=0;failure<=10;++failure)passed=GetTransitionCase(failure)&&passed;
     return passed;
 }

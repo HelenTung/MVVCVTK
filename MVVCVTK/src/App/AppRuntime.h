@@ -463,6 +463,8 @@ private:
     VolumeQuality GetTargetIsoQuality() const;
     bool SetProductState();
     bool SetStrategyState();
+    // 零透明度等值面在普通运行阶段补一次后缓冲着色器探针；无 Staged 效果时无操作。
+    void TryProbeStagedIsoShader();
     void ClearLoadFail(LoadEventKind loadEventKind);
     RenderParams GetRenderParams(UpdateFlags flags) const;
     std::shared_ptr<AbstractVisualStrategy> CreateStrategy(VizMode mode);
@@ -504,6 +506,11 @@ private:
     std::uint64_t m_renderNeededProductRevision = 0;
     // 只有 BuildPipeline 成功提交后才更新；renderer 重绑和相机恢复禁止读取 pending mode。
     std::optional<VizMode> m_currentMode;
+    // 零透明度等值面的后缓冲探针：按 stagedRevision 记录真实 Render 次数（至多两趟），
+    // isActive 阻止 EndEvent/宿主回调期间的重入探测。
+    bool m_isShaderProbeActive = false;
+    std::uint64_t m_shaderProbeRevision = 0;
+    unsigned m_shaderProbeRenders = 0;
     // Service 只弱观察可选效果根；Feature 是效果的唯一业务 owner，
     // Strategy 只强持有由该 root 构造的单目标 binding。
     std::weak_ptr<RenderEffect> m_renderEffect;
