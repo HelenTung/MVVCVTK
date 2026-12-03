@@ -19,8 +19,13 @@ constexpr int kIconWidth = 18;
 constexpr int kShortcutGap = 20;
 constexpr int kRightPadding = 12;
 constexpr int kArrowWidth = 14;
+constexpr int kArrowGap = 8;
 constexpr int kMinRowHeight = 28;
 constexpr int kSeparatorHeight = 9;
+// 菜单框外观：替代原全局 QSS QMenu 规则的 1px 边框 + 4px 内边距 + 2px 圆角。
+constexpr int kMenuBorder = 1;
+constexpr int kMenuPadding = 4;
+constexpr double kMenuRadius = 2.0;
 QColor AuditMenuColor(const QColor& color)
 {
     if (!qApp || !qApp->property("uiAuditGrayscale").toBool()) {
@@ -84,6 +89,39 @@ void DrawMenuArrow(QPainter* painter, const QRect& rect, const QColor& color)
 AlignedMenuProxyStyle::AlignedMenuProxyStyle(QStyle* baseStyle) : QProxyStyle(baseStyle)
 {
 }
+int AlignedMenuProxyStyle::pixelMetric(PixelMetric metric, const QStyleOption* option,
+    const QWidget* widget) const
+{
+    switch (metric) {
+    case PM_MenuPanelWidth:
+        return kMenuBorder;
+    case PM_MenuHMargin:
+    case PM_MenuVMargin:
+        return kMenuPadding;
+    case PM_MenuDesktopFrameWidth:
+        return 0;
+    default:
+        return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+}
+void AlignedMenuProxyStyle::drawPrimitive(PrimitiveElement element, const QStyleOption* option,
+    QPainter* painter, const QWidget* widget) const
+{
+    if (!painter || !option || (element != PE_PanelMenu && element != PE_FrameMenu)) {
+        QProxyStyle::drawPrimitive(element, option, painter, widget);
+        return;
+    }
+    const auto& tokens = IndustrialDarkTokens();
+    const QRect rect = option->rect;
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->fillRect(rect, AuditMenuColor(tokens.surface));
+    painter->setBrush(Qt::NoBrush);
+    painter->setPen(QPen(AuditMenuColor(tokens.divider), kMenuBorder));
+    painter->drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5),
+        kMenuRadius, kMenuRadius);
+    painter->restore();
+}
 QSize AlignedMenuProxyStyle::sizeFromContents(ContentsType type, const QStyleOption* option,
     const QSize& size, const QWidget* widget) const
 {
@@ -107,7 +145,7 @@ QSize AlignedMenuProxyStyle::sizeFromContents(ContentsType type, const QStyleOpt
         width += kShortcutGap + metrics.horizontalAdvance(shortcut);
     }
     if (item->menuItemType == QStyleOptionMenuItem::SubMenu) {
-        width += kArrowWidth;
+        width += kArrowGap + kArrowWidth;
     }
     width += kRightPadding;
     const int height = std::max(kMinRowHeight, metrics.height() + 10);
@@ -116,6 +154,12 @@ QSize AlignedMenuProxyStyle::sizeFromContents(ContentsType type, const QStyleOpt
 void AlignedMenuProxyStyle::drawControl(ControlElement element, const QStyleOption* option,
     QPainter* painter, const QWidget* widget) const
 {
+    if (element == CE_MenuEmptyArea) {
+        if (painter && option) {
+            painter->fillRect(option->rect, AuditMenuColor(IndustrialDarkTokens().surface));
+        }
+        return;
+    }
     if (element != CE_MenuItem || !painter) {
         QProxyStyle::drawControl(element, option, painter, widget);
         return;
@@ -168,7 +212,7 @@ void AlignedMenuProxyStyle::drawControl(ControlElement element, const QStyleOpti
     const bool hasArrow = item->menuItemType == QStyleOptionMenuItem::SubMenu;
     int rightReserve = kRightPadding;
     if (hasArrow) {
-        rightReserve += kArrowWidth;
+        rightReserve += kArrowGap + kArrowWidth;
     }
     if (!shortcut.isEmpty()) {
         rightReserve += kShortcutGap + metrics.horizontalAdvance(shortcut);

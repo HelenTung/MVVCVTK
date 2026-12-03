@@ -1,4 +1,5 @@
-// 测试用途：顶栏按钮工厂、分隔符与 4 档宽度自适应；QSS 仍负责最小内边距与配色。
+// 测试用途：顶栏按钮工厂、分隔符与 4 档宽度自适应；QSS 负责纵向内边距与配色，
+// 左右外边距由首尾对称占位控件承担，避免 QToolBarLayout 非对称 contentsMargins 的纵向错位。
 #include "TopBarLayout.h"
 #include "Support/WorkbenchStyle.h"
 #include <QFrame>
@@ -155,7 +156,8 @@ QToolButton* TopBarLayout::MakeButton(const QString& text, const QString& object
     button->setCheckable(checkable);
     button->setToolButtonStyle(Qt::ToolButtonTextOnly);
     button->setFont(GetWorkbenchFont());
-    button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    button->setFixedHeight(35);
     auto* line = new QHBoxLayout(button);
     line->setContentsMargins(0, 0, 0, 0);
     line->setSpacing(0);
@@ -234,11 +236,33 @@ int TopBarLayout::RequiredWidth(TopBarDensity density) const
     }
     return total;
 }
+void TopBarLayout::EnsureEdgeSpacers()
+{
+    if (!m_bar) {
+        return;
+    }
+    // 首尾各一个零交互占位控件：QToolBarLayout 会在占位与首/尾按钮之间再插入
+    // spec.spacing，因此占位宽度按 margin - spacing 计算，边缘总留白恰为 margin。
+    if (!m_leftSpacer) {
+        m_leftSpacer = new QWidget(m_bar);
+        m_leftSpacer->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_leftSpacer->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+        auto* firstAction = m_bar->actions().value(0, nullptr);
+        m_bar->insertWidget(firstAction, m_leftSpacer);
+    }
+    if (!m_rightSpacer) {
+        m_rightSpacer = new QWidget(m_bar);
+        m_rightSpacer->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_rightSpacer->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+        m_bar->insertWidget(nullptr, m_rightSpacer);
+    }
+}
 void TopBarLayout::Apply(int availableWidth)
 {
     if (!m_bar || availableWidth <= 0) {
         return;
     }
+    EnsureEdgeSpacers();
     TopBarDensity chosen = TopBarDensity::UltraCompact;
     bool fits = false;
     for (int index = static_cast<int>(TopBarDensity::Wide); index >= 0; --index) {
@@ -261,9 +285,17 @@ void TopBarLayout::Apply(int availableWidth)
     m_applied = true;
     m_density = chosen;
     const auto& spec = GetSpec(chosen);
+    // 不再改 QToolBarLayout 的 contentsMargins：Qt 5.14 对该边距按 QSize(top,left)
+    // 取横纵起点，横向非对称设置会把按钮整体下移 margin 像素并裁掉底边。
     if (auto* layout = m_bar->layout()) {
-        layout->setContentsMargins(spec.margin, 0, spec.margin, 0);
         layout->setSpacing(spec.spacing);
+    }
+    const int edgeWidth = std::max(0, spec.margin - spec.spacing);
+    if (m_leftSpacer) {
+        m_leftSpacer->setFixedWidth(edgeWidth);
+    }
+    if (m_rightSpacer) {
+        m_rightSpacer->setFixedWidth(edgeWidth);
     }
     for (auto& button : m_buttons) {
         if (button.iconGap) {

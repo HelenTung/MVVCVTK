@@ -28,7 +28,10 @@ private:
     };
     int RequiredWidth(TopBarDensity density) const;
     int ButtonWidth(const Button& button, TopBarDensity density) const;
+    void EnsureEdgeSpacers();
     QToolBar* m_bar = nullptr;
+    QWidget* m_leftSpacer = nullptr;
+    QWidget* m_rightSpacer = nullptr;
     QList<Button> m_buttons;
     QList<Separator> m_separators;
     TopBarDensity m_density = TopBarDensity::Compact;

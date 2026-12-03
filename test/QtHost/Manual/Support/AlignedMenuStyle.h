@@ -1,4 +1,4 @@
-// 测试用途：应用级菜单代理样式，统一勾选列/图标列/文本左缘，并共享菜单外观入口。
+// 测试用途：应用级菜单代理样式，统一菜单框、勾选列/图标列/文本左缘，并共享菜单外观入口。
 #pragma once
 #include <QProxyStyle>
 class QMenu;
@@ -10,8 +10,12 @@ namespace Manual {
 class AlignedMenuProxyStyle final : public QProxyStyle {
 public:
     explicit AlignedMenuProxyStyle(QStyle* baseStyle = nullptr);
+    void drawPrimitive(PrimitiveElement element, const QStyleOption* option,
+        QPainter* painter, const QWidget* widget = nullptr) const override;
     void drawControl(ControlElement element, const QStyleOption* option,
         QPainter* painter, const QWidget* widget = nullptr) const override;
+    int pixelMetric(PixelMetric metric, const QStyleOption* option = nullptr,
+        const QWidget* widget = nullptr) const override;
     QSize sizeFromContents(ContentsType type, const QStyleOption* option,
         const QSize& size, const QWidget* widget) const override;
 };
