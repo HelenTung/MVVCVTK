@@ -557,9 +557,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
         return GetModuleForRuntime(runtime, name);
     };
     volumeLayerContext.replaySurfaceDefault = [this](SessionRuntime* runtime) {
-        if (runtime == m_activeRuntime) {
-            ApplySurfaceDisplayDefault(true);
-        }
+        if (runtime == m_activeRuntime) ApplySurfaceDisplayDefault(true);
     };
     m_volumeLayerSync = std::make_unique<VolumeLayerSync>(std::move(volumeLayerContext));
     BuildTopBar();
@@ -669,8 +667,7 @@ void TestWindow::BuildTopBar()
     m_topBar->setObjectName("mainToolbar");m_topBar->setMovable(false);m_topBar->setFloatable(false);
     m_topBar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_topBar->setFixedHeight(43);
-    // 1024 逻辑宽度（1280×800@125%）下 9 个一级入口必须全部完整可见；
-    // 密度与内外边距由 TopBarLayout 按实测文本宽度选择。
+    // 1024 逻辑宽度（1280×800@125%）下 9 个一级入口必须全部完整可见。
     m_topBarLayout=std::make_unique<TopBarLayout>(m_topBar);
     m_topBar->installEventFilter(this);
     // 顶栏从“打开”开始，不显示品牌小字；窗口标题栏仍保留 ZF-CT 0.1.0。
@@ -759,7 +756,9 @@ void TestWindow::BuildTopBar()
             mode.navActions.append(action);
         }
         m_modes.push_back(mode);
-        if(&definition!=&definitions.back()) m_topBarLayout->AddSeparator();
+        if (&definition != &definitions.back()) {
+            m_topBarLayout->AddSeparator();
+        }
     }
     // 隐藏兼容模式：不加入工具栏；只新建唯一 nav-Data，其余入口复用可见动作，
     // 避免同名 QAction 进入 exclusive 组后把可见菜单的选中态顶掉。
@@ -1107,15 +1106,15 @@ void TestWindow::ApplySurfaceDisplayDefault(bool replay)
     const auto mesh = state.value("formalMesh").toString();
     const auto formalSource = state.value("formalSource").toString();
     // 旧表面源的观察可能晚到：只有表面源与当前工作输入一致时才应用默认显示，
-    // 否则回切 D0 后会被旧状态再次隐藏体内容。replay 是用户显式选回表面：
-    // 即使同一 mesh 或历史表面，也必须恢复 layer-content=false / layer-surface-3d=true。
+    // 否则回切 D0 后会被旧状态再次隐藏体内容。replay 时显式恢复本组图层勾选。
     const auto session = panel->GetSession();
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!input) return;
     if (!formalSource.isEmpty() && formalSource != GetRefText(input->dataRevision) && !replay)
         return;
     if (!replay && (mesh.isEmpty() || !state.value("isFormalCurrent").toBool()
-        || mesh == GetRuntime().lastSurfaceDefaultMesh)) return;
+        || mesh == GetRuntime().lastSurfaceDefaultMesh))
+        return;
     GetRuntime().lastSurfaceDefaultMesh = mesh;
     GetRuntime().surfaceDefaultApplying = true;
     // VGMAX 习惯：测定完成后三维只保留表面网格，二维保留灰度与截线；
@@ -2196,7 +2195,6 @@ void TestWindow::BuildSceneDock()
                     if (auto* page = GetPageForRuntime(targetRuntime, module))
                         if (page == ActivePage()) page->Refresh();
                     RefreshObjects();
-                    // 裁切预览/原始体被勾选显示时恢复体内容；表面节点显示时恢复表面默认。
                     if (m_volumeLayerSync && action == "Visibility") {
                         if (module == "Crop" && patchVisible
                             && objectId.startsWith("crop-history:"))
@@ -2363,74 +2361,104 @@ void TestWindow::BuildSceneDock()
                 RefreshObjects();
                 if (auto* active = ActivePage(); active && active->GetPanel() == owner) active->Refresh();
             });
-        }else if(module=="Crop" && action=="Node"){
+        } else if (module == "Crop" && action == "Node") {
             // 目录预览节点“从此节点继续裁切”：选择节点即设定后续追加基底；
             // 完成后回读观察状态并刷新对象树/活动页。
-            auto params=page->GetActionParameters(action);
-            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it)
+                params[it.key()] = it.value();
             QPointer<TestWindow> self(this);
-            page->SendAction(action,params,
-                [self,owner=QPointer<ModulePanel>(page),targetRuntime]
-                (const QString& status,const QJsonObject&){
-                if(!self||self->m_isClosing||!owner)return;
-                if(status!="Succeeded"){self->RefreshObjects();return;}
-                owner->Observe(false);
-                self->RefreshObjects();
-                if(auto* active=self->ActivePage();active&&active->GetPanel()==owner)active->Refresh();
-                // 裁切预览/原始体激活：恢复体内容，表面自动图层按状态关闭。
-                if(self->m_volumeLayerSync)
-                    self->m_volumeLayerSync->OnCropPreviewActivated(targetRuntime);
-            });
-        }else if((module=="Roi" && action=="Copy") || (module=="Crop" && action=="SaveRoi")){
+            page->SendAction(action, params,
+                [self, owner = QPointer<ModulePanel>(page), targetRuntime]
+                (const QString& status, const QJsonObject&) {
+                    if (!self || self->m_isClosing || !owner)
+                        return;
+                    if (status != "Succeeded") {
+                        self->RefreshObjects();
+                        return;
+                    }
+                    owner->Observe(false);
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        active && active->GetPanel() == owner)
+                        active->Refresh();
+                    if (self->m_volumeLayerSync)
+                        self->m_volumeLayerSync->OnCropPreviewActivated(targetRuntime);
+                });
+        } else if ((module == "Roi" && action == "Copy")
+            || (module == "Crop" && action == "SaveRoi")) {
             // 目录的“复制区域/保存为区域”都会生成新 ROI 节点；通用兜底只填参数不发送。
-            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it)
+                params[it.key()] = it.value();
             QPointer<TestWindow> self(this);
-            const auto done=[self,owner=QPointer<ModulePanel>(page),module,action,objectId]
-                (bool ok,const QString& message,const QJsonObject&){
-                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
-                         <<" status="<<(ok?"Succeeded":"Failed")<<" message="<<message.toStdString()<<'\n';
-                if(!self||self->m_isClosing)return;
-                if(!ok){self->ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);return;}
-                // 新 ROI 节点立即进目录；活跃 ROI 页同步观察新对象。
-                self->RefreshObjects();
-                if(auto* active=self->ActivePage();owner && active && active->GetPanel()==owner)active->Refresh();
-            };
-            if(module=="Crop" && action=="SaveRoi" && values.contains("nodeId")){
-                // 右键具体“裁切预览 N”：先经 Node 选中目标，再按 nodeId 保存。
-                CropNodeActionFlow::SaveRoiForNode(page,params,done);
+            const auto done = [self, owner = QPointer<ModulePanel>(page), module, action, objectId]
+                (bool ok, const QString& message, const QJsonObject&) {
+                    std::cout << "OBJECTACTION " << module.toStdString() << " "
+                              << action.toStdString() << " " << objectId.toStdString()
+                              << " status=" << (ok ? "Succeeded" : "Failed")
+                              << " message=" << message.toStdString() << '\n';
+                    if (!self || self->m_isClosing)
+                        return;
+                    if (!ok) {
+                        self->ShowMessage(message.isEmpty()
+                            ? QStringLiteral("操作失败") : message);
+                        return;
+                    }
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        owner && active && active->GetPanel() == owner)
+                        active->Refresh();
+                };
+            if (module == "Crop" && action == "SaveRoi" && values.contains("nodeId")) {
+                CropNodeActionFlow::SaveRoiForNode(page, params, done);
                 return;
             }
-            page->SendAction(action,params,[self,owner=QPointer<ModulePanel>(page),module,action,objectId](const QString& status,const QJsonObject& result){
-                const auto message=result["message"].toString();
-                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
-                         <<" status="<<status.toStdString()
-                         <<" roi="<<result["roi"].toString().toStdString()
-                         <<" recipe="<<result["recipe"].toString().toStdString()
-                         <<" message="<<message.toStdString()<<'\n';
-                if(!self || self->m_isClosing)return;
-                if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
-                    self->ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);
-                    return;
-                }
-                // 新 ROI 节点立即进目录；活跃 ROI 页同步观察新对象。
-                self->RefreshObjects();
-                if(auto* active=self->ActivePage();active && owner && active->GetPanel()==owner)active->Refresh();
-            });
-        }else if(module=="Crop" && action=="BuildResult"){
-            // 右键“生成新体数据对象”：Select → 确认 appliedHead → Finish → Build(nodeId)。
-            auto params=page->GetActionParameters(action);
-            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
-            QPointer<TestWindow> self(this);
-            CropNodeActionFlow::BuildResultForNode(page,params,
-                [self,owner=QPointer<ModulePanel>(page),module,action,objectId]
-                (bool ok,const QString& message,const QJsonObject&){
-                    std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()
-                             <<" "<<objectId.toStdString()<<" status="
-                             <<(ok?"Succeeded":"Failed")<<" message="<<message.toStdString()<<'\n';
-                    if(!self||self->m_isClosing)return;
-                    if(!ok){self->ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);return;}
+            page->SendAction(action, params,
+                [self, owner = QPointer<ModulePanel>(page), module, action, objectId]
+                (const QString& status, const QJsonObject& result) {
+                    const auto message = result["message"].toString();
+                    std::cout << "OBJECTACTION " << module.toStdString() << " "
+                              << action.toStdString() << " " << objectId.toStdString()
+                              << " status=" << status.toStdString()
+                              << " roi=" << result["roi"].toString().toStdString()
+                              << " recipe=" << result["recipe"].toString().toStdString()
+                              << " message=" << message.toStdString() << '\n';
+                    if (!self || self->m_isClosing)
+                        return;
+                    if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                        self->ShowMessage(message.isEmpty()
+                            ? QStringLiteral("操作失败") : message);
+                        return;
+                    }
                     self->RefreshObjects();
-                    if(auto* active=self->ActivePage();owner && active && active->GetPanel()==owner)active->Refresh();
+                    if (auto* active = self->ActivePage();
+                        owner && active && active->GetPanel() == owner)
+                        active->Refresh();
+                });
+        } else if (module == "Crop" && action == "BuildResult") {
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it)
+                params[it.key()] = it.value();
+            QPointer<TestWindow> self(this);
+            CropNodeActionFlow::BuildResultForNode(page, params,
+                [self, owner = QPointer<ModulePanel>(page), module, action, objectId]
+                (bool ok, const QString& message, const QJsonObject&) {
+                    std::cout << "OBJECTACTION " << module.toStdString() << " "
+                              << action.toStdString() << " " << objectId.toStdString()
+                              << " status=" << (ok ? "Succeeded" : "Failed")
+                              << " message=" << message.toStdString() << '\n';
+                    if (!self || self->m_isClosing)
+                        return;
+                    if (!ok) {
+                        self->ShowMessage(message.isEmpty()
+                            ? QStringLiteral("操作失败") : message);
+                        return;
+                    }
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        owner && active && active->GetPanel() == owner)
+                        active->Refresh();
                 });
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
@@ -10086,7 +10114,6 @@ void TestWindow::moveEvent(QMoveEvent* event)
 }
 bool TestWindow::eventFilter(QObject* watched, QEvent* event)
 {
-    // 工具栏自身宽度变化才是密度选择的准确输入；主窗 resize 只作兜底。
     if (watched == m_topBar && event->type() == QEvent::Resize && m_topBarLayout)
         m_topBarLayout->Apply(m_topBar->width());
     // 点击/聚焦视图切换活动视图蓝线；视图尺寸变化时同步边框绘制。
@@ -25333,7 +25360,6 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
                                     {QStringLiteral("layerVisible"), false}});
                 }
             }
-            // 输入源切换后状态机回到体检查；只同步状态，不重复下发既有恢复指令。
             if (m_volumeLayerSync) m_volumeLayerSync->OnInputSourceChanged(m_activeRuntime);
         }
         UpdateInputIdentity();
@@ -25683,9 +25709,9 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
                 auto* page=dynamic_cast<PrototypePage*>(owner->GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
                 if(status=="Observed"||status=="Succeeded"){
                     owner->m_lastSurfaceTreeSelection=node;
-                    // 反向：选回表面节点即恢复表面默认图层（同一 mesh 也显式重放）。
-                    if(owner->m_volumeLayerSync)
+                    if (owner->m_volumeLayerSync) {
                         owner->m_volumeLayerSync->OnSurfaceIntent(owner->m_activeRuntime);
+                    }
                 } else {
                     owner->m_lastSurfaceTreeSelection.clear();
                 }
@@ -25778,11 +25804,11 @@ void TestWindow::BuildRuntimePages()
                                      <<" ms="<<result.value("ms").toInt()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
-            };            prototype->onContentVisible=[this](bool visible){
+            };
+            prototype->onContentVisible = [this](bool visible) {
                 // 纯延后到下一轮事件循环，避免在 Host onUpdated 内同步重入 View 事务。
                 // 守卫：执行时窗口已关闭或 active runtime 已切换则丢弃，避免发错目标。
                 SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
-                // 用户手动改过体内容开关即进入 Manual；表面默认应用期间不覆盖用户选择。
                 if (!GetRuntime().surfaceDefaultApplying && m_volumeLayerSync)
                     m_volumeLayerSync->OnManualLayerToggle(runtimeAtTrigger);
                 ++m_deferredContentViewSyncPending;
@@ -25796,11 +25822,11 @@ void TestWindow::BuildRuntimePages()
                             view->SendAction("SetContentVisible",{{"isVisible",visible}},
                                 [self,runtimeAtTrigger]
                                 (const QString& status,const QJsonObject&){
-                                    if(status=="Succeeded"||status=="SucceededWithDisplayFailure")return;
-                                    if(!self||self->m_isClosing||!self->m_volumeLayerSync)return;
-                                    if(!self->m_runtimeKeys.contains(runtimeAtTrigger)
-                                        && !self->m_volumeLayerSync->HasRuntime(runtimeAtTrigger))return;
-                                    self->m_volumeLayerSync->RevertContentCheck(runtimeAtTrigger);
+                                    if (status != "Succeeded" && status != "SucceededWithDisplayFailure"
+                                        && self && !self->m_isClosing && self->m_volumeLayerSync
+                                        && self->m_runtimeKeys.contains(runtimeAtTrigger)) {
+                                        self->m_volumeLayerSync->RevertContentCheck(runtimeAtTrigger);
+                                    }
                                 });
                         // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
                         if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
@@ -25811,7 +25837,6 @@ void TestWindow::BuildRuntimePages()
             };
             prototype->onSurface3DVisible=[this](bool visible){
                 SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
-                // 用户手动改过表面 3D 开关即进入 Manual，后续裁切预览不再自动关表面层。
                 if (!GetRuntime().surfaceDefaultApplying && m_volumeLayerSync)
                     m_volumeLayerSync->OnManualLayerToggle(runtimeAtTrigger);
                 const QPointer<TestWindow> self(this);
@@ -25823,11 +25848,11 @@ void TestWindow::BuildRuntimePages()
                             std::cout<<"LAYERACTION surface3d visible="<<visible
                                      <<" status="<<status.toStdString()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
-                            if(status=="Succeeded"||status=="SucceededWithDisplayFailure")return;
-                            if(!self||self->m_isClosing||!self->m_volumeLayerSync)return;
-                            if(!self->m_runtimeKeys.contains(runtimeAtTrigger)
-                                && !self->m_volumeLayerSync->HasRuntime(runtimeAtTrigger))return;
-                            self->m_volumeLayerSync->RevertSurfaceCheck(runtimeAtTrigger);
+                            if (status != "Succeeded" && status != "SucceededWithDisplayFailure"
+                                && self && !self->m_isClosing && self->m_volumeLayerSync
+                                && self->m_runtimeKeys.contains(runtimeAtTrigger)) {
+                                self->m_volumeLayerSync->RevertSurfaceCheck(runtimeAtTrigger);
+                            }
                         });
             };
             prototype->onSurfaceSliceVisible=[this](bool visible){

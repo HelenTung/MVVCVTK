@@ -446,7 +446,10 @@ QComboBox QAbstractItemView {
    不再写 QMenu::item/separator/right-arrow 子控件规则，避免 Qt 5.14 的
    QStyleSheetStyle 命中后绕过代理样式。 */
 QMenu {
-    background: @surface; color: @text; border: 1px solid @divider; border-radius: 2px;
+    background: @surface;
+    color: @text;
+    border: 1px solid @divider;
+    border-radius: 2px;
     padding: 4px;
 }
 QCheckBox, QRadioButton { spacing: 6px; border: 1px solid transparent; padding: 1px; }

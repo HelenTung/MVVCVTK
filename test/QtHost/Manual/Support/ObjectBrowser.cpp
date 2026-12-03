@@ -921,7 +921,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const auto text = action=="CreateRoiFromSurface" ? QStringLiteral("生成 ROI…")
                 : action=="Node" && kind=="crop-preview" ? QStringLiteral("从此节点继续裁切")
                 : action=="Node" && kind=="crop-original" ? QStringLiteral("回到原始状态预览")
-                : action=="BuildResult" && kind=="crop-preview" ? QStringLiteral("生成新体数据对象")
+                : action == "BuildResult" && kind == "crop-preview" ? QStringLiteral("生成新体数据对象")
                 : action=="UnloadResult" && (id=="volume:"+sourceId || id=="source:"+sourceId)
                     && node["status"].toString()==QStringLiteral("其他体数据") ? QStringLiteral("关闭数据集")
                 : action=="UnloadResult" && (kind=="root"
@@ -1106,33 +1106,33 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool cropOutput=id.startsWith("crop-output:");
             const bool cropHistory=id.startsWith("crop-history:");
             if(!reference && !surface && !result && !part && !partGroup && !cropOutput && !cropHistory) continue;
-            if(cropHistory){
-                node["kind"]=QStringLiteral("crop-history-node");
-                node["parentKey"]=QStringLiteral("crop");
+            if (cropHistory) {
+                node["kind"] = QStringLiteral("crop-history-node");
+                node["parentKey"] = QStringLiteral("crop");
                 // 非根预览节点补齐“生成新体数据对象/保存为 ROI”；根节点只保留
                 // “从此节点继续裁切”和显隐勾选，原始状态不做无意义物化。
-                auto patches=node["patches"].toObject();
-                const auto nodeId=node["nodeId"].toString();
-                const auto parent=node["parentNodeId"].toString();
-                const auto visibilityPatch=patches.value(QStringLiteral("Visibility")).toObject();
+                auto patches = node["patches"].toObject();
+                const auto nodeId = node["nodeId"].toString();
+                const auto parent = node["parentNodeId"].toString();
+                const auto visibilityPatch = patches.value(QStringLiteral("Visibility")).toObject();
                 QStringList actions{QStringLiteral("Node")};
                 QJsonObject keptPatches{{QStringLiteral("Node"),
                     patches.value(QStringLiteral("Node"))}};
-                if(!parent.isEmpty() && parent!=QStringLiteral("0")){
+                if (!parent.isEmpty() && parent != QStringLiteral("0")) {
                     actions.append(QStringLiteral("BuildResult"));
                     actions.append(QStringLiteral("SaveRoi"));
-                    keptPatches[QStringLiteral("BuildResult")]=
+                    keptPatches[QStringLiteral("BuildResult")] =
                         patches.value(QStringLiteral("BuildResult"));
-                    keptPatches[QStringLiteral("SaveRoi")]=QJsonObject{
-                        {QStringLiteral("nodeId"),nodeId},
-                        {QStringLiteral("parentNodeId"),parent},
+                    keptPatches[QStringLiteral("SaveRoi")] = QJsonObject{
+                        {QStringLiteral("nodeId"), nodeId},
+                        {QStringLiteral("parentNodeId"), parent},
                         {QStringLiteral("documentId"),
                             visibilityPatch.value(QStringLiteral("documentId"))}};
                 }
                 actions.append(QStringLiteral("Visibility"));
-                keptPatches[QStringLiteral("Visibility")]=visibilityPatch;
-                node["actions"]=QJsonArray::fromStringList(actions);
-                node["patches"]=keptPatches;
+                keptPatches[QStringLiteral("Visibility")] = visibilityPatch;
+                node["actions"] = QJsonArray::fromStringList(actions);
+                node["patches"] = keptPatches;
                 cropHistoryNodes.append(node);
                 continue;
             }
