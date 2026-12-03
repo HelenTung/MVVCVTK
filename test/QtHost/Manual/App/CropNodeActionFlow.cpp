@@ -40,6 +40,14 @@ QString FailureMessage(const QJsonObject& result, const QString& fallback)
     const auto message = result.value(QStringLiteral("message")).toString();
     return message.isEmpty() ? fallback : message;
 }
+// 节点动作完成后立即重建裁切目录场景节点：即使用户停留在 display 等非 crop 页，
+// 后台 Crop 面板也必须在下一次 TestWindow::RefreshObjects 之前拿到新节点。
+void RebuildSceneNodes(const std::shared_ptr<FlowState>& flow)
+{
+    if (auto* owner = flow->panel.data()) {
+        owner->Observe(true);
+    }
+}
 bool ValidateStart(const std::shared_ptr<FlowState>& flow, QString* error)
 {
     auto* panel = flow->panel.data();
@@ -180,6 +188,7 @@ void CropNodeActionFlow::SaveRoiForNode(ModulePanel* panel, const QJsonObject& p
                     return;
                 }
                 if (status == QStringLiteral("Succeeded")) {
+                    RebuildSceneNodes(flow);
                     flow->Finish(true, result.value(QStringLiteral("message")).toString(), result);
                     return;
                 }
@@ -231,6 +240,7 @@ void CropNodeActionFlow::BuildResultForNode(ModulePanel* panel, const QJsonObjec
                             return;
                         }
                         if (buildStatus == QStringLiteral("Published")) {
+                            RebuildSceneNodes(flow);
                             flow->Finish(true,
                                 result.value(QStringLiteral("message")).toString(), result);
                             return;
