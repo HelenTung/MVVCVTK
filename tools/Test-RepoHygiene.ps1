@@ -9,9 +9,10 @@
     检查项：
       1) 编码与换行：UTF-8 BOM、同文件混用 CRLF/LF、行尾空白；
       2) 挤压单行：新增 C/C++/CUDA 代码中的单行多语句挤压（`){...;}`、`noexcept{...;}`、
-         函数体/控制块/λ 单行挤压等）；
+         函数体/控制块单行挤压等）；
       3) 生产仓防测试耦合红线：
-         - MVVCVTK/ 下新增 *ForTest* / *ForTesting* / *TestState* / *TestAccess* / *Probe* 标识；
+         - MVVCVTK/ 下新增 *ForTest* / *ForTesting* / *TestState* / *TestAccess* /
+           *TestHook* / *TestProbe* / *TestingProbe* / *DemandProbe* 标识；
          - MVVCVTK/ 的 CMakeLists.txt 新增 MVVCVTK_BUILD_TESTING 测试宏注入；
          - test/QtHost/Manual/ 下新增 --stage 阶段验证 CLI 开关或 *ForTest* / *ForTesting* /
            *Probe* 侵入埋点。
@@ -93,7 +94,12 @@ $script:RegexMvvcvtkCmake = [regex]::new(
 $script:RegexManual = [regex]::new(
     '(^|/)test/QtHost/Manual/',
     [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-$script:RegexForTestIdent = [regex]::new(
+# 生产目录不把裸 *Probe* 当作测试耦合（ProbePoint/ProbePosition 等是正常几何业务名）；
+# 手测端仍按 *Probe* 收紧，覆盖历史 --stage/Probe 埋点。
+$script:RegexProdTestIdent = [regex]::new(
+    '\b[A-Za-z0-9_]*(?:ForTest|ForTesting|TestState|TestAccess|TestHook|TestProbe|TestingProbe|DemandProbe)[A-Za-z0-9_]*\b',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:RegexManualHookIdent = [regex]::new(
     '\b[A-Za-z0-9_]*(?:ForTest|ForTesting|TestState|TestAccess|Probe)[A-Za-z0-9_]*\b',
     [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:RegexStringLit = [regex]::new(
@@ -304,16 +310,16 @@ function Scan-File([string]$relPath, $AddedLines) {
 
         if ($isCode) {
             if (Test-Squeezed $text) {
-                Add-Violation 'STMT-SQUEEZE' $relPath $lineNo '单行挤压：多条语句或函数/控制块/λ 体挤在一行，应正常换行。'
+                Add-Violation 'STMT-SQUEEZE' $relPath $lineNo '单行挤压：多条语句或函数/控制块单行挤压，应正常换行。'
             }
-            if ($inMvvcvtk -and $script:RegexForTestIdent.IsMatch((Get-CodeSanitized $text))) {
-                Add-Violation 'COUPLE-FORTEST' $relPath $lineNo 'MVVCVTK/ 生产代码新增 *ForTest*/*ForTesting*/*TestState*/*TestAccess*/*Probe* 标识；测试探针必须外置到 test/ 或私有窄契约。'
+            if ($inMvvcvtk -and $script:RegexProdTestIdent.IsMatch((Get-CodeSanitized $text))) {
+                Add-Violation 'COUPLE-FORTEST' $relPath $lineNo 'MVVCVTK/ 生产代码新增 *ForTest*/*ForTesting*/*TestState*/*TestAccess*/*TestHook*/*TestProbe*/*TestingProbe*/*DemandProbe* 标识；测试探针必须外置到 test/ 或私有窄契约。'
             }
         }
         elseif ($kind -eq 'cmake') {
             $sanitized = $script:RegexHashComment.Replace($text, '')
-            if ($inMvvcvtk -and $script:RegexForTestIdent.IsMatch($sanitized)) {
-                Add-Violation 'COUPLE-FORTEST' $relPath $lineNo 'MVVCVTK/ 生产 CMake 新增 *ForTest*/*ForTesting*/*TestState*/*TestAccess*/*Probe* 标识；测试目标必须外置到 test/。'
+            if ($inMvvcvtk -and $script:RegexProdTestIdent.IsMatch($sanitized)) {
+                Add-Violation 'COUPLE-FORTEST' $relPath $lineNo 'MVVCVTK/ 生产 CMake 新增 *ForTest*/*ForTesting*/*TestState*/*TestAccess*/*TestHook*/*TestProbe*/*TestingProbe*/*DemandProbe* 标识；测试目标必须外置到 test/。'
             }
             if ($isMvvcvtkCmake -and $text -match 'MVVCVTK_BUILD_TESTING') {
                 Add-Violation 'COUPLE-CMAKE-TESTING' $relPath $lineNo 'MVVCVTK/ 的 CMakeLists.txt 新增 MVVCVTK_BUILD_TESTING 注入；禁止把测试宏/编译定义写进生产 target。'
@@ -324,7 +330,7 @@ function Scan-File([string]$relPath, $AddedLines) {
             if ($text -match '--stage') {
                 Add-Violation 'COUPLE-STAGE' $relPath $lineNo 'test/QtHost/Manual/ 新增 --stage 阶段验证 CLI 开关；阶段验证应外置或按 TESTING.md 第 7.7 节删除。'
             }
-            if ($script:RegexForTestIdent.IsMatch($text)) {
+            if ($script:RegexManualHookIdent.IsMatch($text)) {
                 Add-Violation 'COUPLE-MANUAL-HOOK' $relPath $lineNo 'test/QtHost/Manual/ 新增 *ForTest*/*ForTesting*/*Probe* 侵入埋点；测试钩子必须走公共入口或私有窄契约。'
             }
         }
