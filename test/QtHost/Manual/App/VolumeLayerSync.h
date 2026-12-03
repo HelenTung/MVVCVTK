@@ -35,6 +35,8 @@ public:
     // 下发失败时按 Host 实际状态回退复选框，不保留假勾选。
     void RevertContentCheck(SessionRuntime* runtime);
     void RevertSurfaceCheck(SessionRuntime* runtime);
+    // 运行时仍由状态机登记（用于异步回调的存活校验）。
+    bool HasRuntime(SessionRuntime* runtime) const { return m_states.contains(runtime); }
     void Forget(SessionRuntime* runtime);
 private:
     struct LayerState final {

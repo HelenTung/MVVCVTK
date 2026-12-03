@@ -25791,12 +25791,16 @@ void TestWindow::BuildRuntimePages()
                     // 代次不一致说明关闭/切 runtime 已作废本回调并清零计数。
                     if(syncGeneration != m_deferredContentViewSyncGeneration) return;
                     if(!m_isClosing && m_activeRuntime == runtimeAtTrigger) {
+                        const QPointer<TestWindow> self(this);
                         if(auto* view=GetModule("View"))
                             view->SendAction("SetContentVisible",{{"isVisible",visible}},
-                                [this,runtimeAtTrigger](const QString& status,const QJsonObject&){
+                                [self,runtimeAtTrigger]
+                                (const QString& status,const QJsonObject&){
                                     if(status=="Succeeded"||status=="SucceededWithDisplayFailure")return;
-                                    if(m_volumeLayerSync)
-                                        m_volumeLayerSync->RevertContentCheck(runtimeAtTrigger);
+                                    if(!self||self->m_isClosing||!self->m_volumeLayerSync)return;
+                                    if(!self->m_runtimeKeys.contains(runtimeAtTrigger)
+                                        && !self->m_volumeLayerSync->HasRuntime(runtimeAtTrigger))return;
+                                    self->m_volumeLayerSync->RevertContentCheck(runtimeAtTrigger);
                                 });
                         // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
                         if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
@@ -25810,16 +25814,20 @@ void TestWindow::BuildRuntimePages()
                 // 用户手动改过表面 3D 开关即进入 Manual，后续裁切预览不再自动关表面层。
                 if (!GetRuntime().surfaceDefaultApplying && m_volumeLayerSync)
                     m_volumeLayerSync->OnManualLayerToggle(runtimeAtTrigger);
+                const QPointer<TestWindow> self(this);
                 if(auto* surface=GetModule("Surface"))
                     surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible},
                         {"generation",surface->GetObservedState().value("selectedGeneration")}},
-                        [this,runtimeAtTrigger,visible](const QString& status,const QJsonObject& result){
+                        [self,runtimeAtTrigger,visible]
+                        (const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface3d visible="<<visible
                                      <<" status="<<status.toStdString()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
-                            if(status!="Succeeded"&&status!="SucceededWithDisplayFailure")
-                                if(m_volumeLayerSync)
-                                    m_volumeLayerSync->RevertSurfaceCheck(runtimeAtTrigger);
+                            if(status=="Succeeded"||status=="SucceededWithDisplayFailure")return;
+                            if(!self||self->m_isClosing||!self->m_volumeLayerSync)return;
+                            if(!self->m_runtimeKeys.contains(runtimeAtTrigger)
+                                && !self->m_volumeLayerSync->HasRuntime(runtimeAtTrigger))return;
+                            self->m_volumeLayerSync->RevertSurfaceCheck(runtimeAtTrigger);
                         });
             };
             prototype->onSurfaceSliceVisible=[this](bool visible){

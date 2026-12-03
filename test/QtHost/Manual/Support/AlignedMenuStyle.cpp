@@ -2,11 +2,13 @@
 // 配合清理全局 QMenu 子控件 QSS 规则，确保 Qt 5.14 下代理样式不会被绕过。
 #include "AlignedMenuStyle.h"
 #include "ThemeTokens.h"
+#include <QAction>
 #include <QApplication>
 #include <QColor>
 #include <QFontMetrics>
 #include <QMenu>
 #include <QPainter>
+#include <QPainterPath>
 #include <QStyleOptionMenuItem>
 #include <algorithm>
 namespace Manual {
@@ -38,11 +40,45 @@ void SplitMenuText(const QString& source, QString* text, QString* shortcut)
     *text = source.left(tab);
     *shortcut = source.mid(tab + 1);
 }
-void SetTextPalette(QStyleOptionMenuItem* option, const QColor& color)
+// 仅当同一菜单存在图标项时预留 18px 图标槽；无图标菜单紧邻勾选列显示文本。
+int MenuIconSlotWidth(const QWidget* widget)
 {
-    option->palette.setColor(QPalette::Text, color);
-    option->palette.setColor(QPalette::ButtonText, color);
-    option->palette.setColor(QPalette::WindowText, color);
+    const auto* menu = qobject_cast<const QMenu*>(widget);
+    if (!menu) {
+        return kIconWidth;
+    }
+    for (const auto* action : menu->actions()) {
+        if (action && !action->icon().isNull()) {
+            return kIconWidth;
+        }
+    }
+    return 0;
+}
+// 勾选标记与子菜单箭头全部矢量化，避免 Win10/11 UxTheme 原生浅色位图
+// 在深色菜单底上对比度异常，同时让颜色走 AuditMenuColor 灰度链路。
+void DrawMenuCheckMark(QPainter* painter, const QRect& rect, const QColor& color)
+{
+    const QPointF center = rect.center();
+    const qreal size = std::min(10.0, rect.height() * 0.38);
+    QPainterPath path;
+    path.moveTo(center.x() - size * 0.55, center.y() + size * 0.02);
+    path.lineTo(center.x() - size * 0.12, center.y() + size * 0.42);
+    path.lineTo(center.x() + size * 0.60, center.y() - size * 0.38);
+    painter->setPen(QPen(color, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(path);
+}
+void DrawMenuArrow(QPainter* painter, const QRect& rect, const QColor& color)
+{
+    const QPointF center = rect.center();
+    const qreal size = std::min(4.5, rect.height() * 0.18);
+    QPainterPath path;
+    path.moveTo(center.x() - size * 0.70, center.y() - size);
+    path.lineTo(center.x() + size * 0.50, center.y());
+    path.lineTo(center.x() - size * 0.70, center.y() + size);
+    painter->setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(path);
 }
 }
 AlignedMenuProxyStyle::AlignedMenuProxyStyle(QStyle* baseStyle) : QProxyStyle(baseStyle)
@@ -65,7 +101,7 @@ QSize AlignedMenuProxyStyle::sizeFromContents(ContentsType type, const QStyleOpt
     QString shortcut;
     SplitMenuText(item->text, &text, &shortcut);
     const QFontMetrics metrics(item->font);
-    int width = kLeftPadding + kCheckWidth + kIconWidth;
+    int width = kLeftPadding + kCheckWidth + MenuIconSlotWidth(widget);
     width += metrics.horizontalAdvance(text);
     if (!shortcut.isEmpty()) {
         width += kShortcutGap + metrics.horizontalAdvance(shortcut);
@@ -113,15 +149,13 @@ void AlignedMenuProxyStyle::drawControl(ControlElement element, const QStyleOpti
     }
     const int left = rect.left() + kLeftPadding;
     if (checkable && item->checked) {
-        QStyleOptionMenuItem checkOption = *item;
-        checkOption.rect = QRect(left, rect.top(), kCheckWidth, rect.height());
-        SetTextPalette(&checkOption, textColor);
-        QProxyStyle::drawPrimitive(PE_IndicatorMenuCheckMark, &checkOption, painter, widget);
+        DrawMenuCheckMark(painter, QRect(left, rect.top(), kCheckWidth, rect.height()), textColor);
     }
+    const int iconSlot = MenuIconSlotWidth(widget);
     const int iconLeft = left + kCheckWidth;
-    if (!item->icon.isNull()) {
+    if (!item->icon.isNull() && iconSlot > 0) {
         const int iconSide = std::min(kIconWidth, std::max(0, rect.height() - 6));
-        QRect iconRect(iconLeft + (kIconWidth - iconSide) / 2,
+        QRect iconRect(iconLeft + (iconSlot - iconSide) / 2,
             rect.top() + (rect.height() - iconSide) / 2, iconSide, iconSide);
         const QIcon::Mode mode = enabled ? QIcon::Normal : QIcon::Disabled;
         const QIcon::State state = item->checked ? QIcon::On : QIcon::Off;
@@ -139,7 +173,7 @@ void AlignedMenuProxyStyle::drawControl(ControlElement element, const QStyleOpti
     if (!shortcut.isEmpty()) {
         rightReserve += kShortcutGap + metrics.horizontalAdvance(shortcut);
     }
-    const int textLeft = iconLeft + kIconWidth;
+    const int textLeft = iconLeft + iconSlot;
     const QRect textRect(textLeft, rect.top(), std::max(0, rect.right() - rightReserve - textLeft + 1),
         rect.height());
     painter->setFont(item->font);
@@ -155,11 +189,10 @@ void AlignedMenuProxyStyle::drawControl(ControlElement element, const QStyleOpti
             shortcut);
     }
     if (hasArrow) {
-        QStyleOptionMenuItem arrowOption = *item;
-        arrowOption.rect = QRect(rect.right() - kRightPadding - kArrowWidth + 1, rect.top(),
-            kArrowWidth, rect.height());
-        SetTextPalette(&arrowOption, textColor);
-        QProxyStyle::drawPrimitive(PE_IndicatorArrowRight, &arrowOption, painter, widget);
+        DrawMenuArrow(painter,
+            QRect(rect.right() - kRightPadding - kArrowWidth + 1, rect.top(),
+                kArrowWidth, rect.height()),
+            textColor);
     }
     painter->restore();
 }

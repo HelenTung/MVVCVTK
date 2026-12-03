@@ -201,6 +201,11 @@ void CropNodeActionFlow::BuildResultForNode(ModulePanel* panel, const QJsonObjec
             flow->Finish(false, QStringLiteral("裁切模块已关闭。"));
             return;
         }
+        // 右键物化必须严格按 clicked nodeId：先清掉页面残留的 ROI 约束，
+        // 否则 FinishEditing 记录非空 confirmedInputRoi，BuildResult 又会把
+        // request.nodeId 改回 rootNodeId，劫持本次目标节点。
+        owner->SetParameterPatch(QStringLiteral("BuildResult"),
+            QJsonObject{{QStringLiteral("inputRoi"), QStringLiteral("")}});
         owner->SendAction(QStringLiteral("FinishEditing"), QJsonObject{},
             [flow](const QString& status, const QJsonObject& result) {
                 if (flow->finished) {
@@ -219,9 +224,7 @@ void CropNodeActionFlow::BuildResultForNode(ModulePanel* panel, const QJsonObjec
                 }
                 QJsonObject request = flow->params;
                 request[QStringLiteral("nodeId")] = QString::number(flow->node);
-                if (!request.contains(QStringLiteral("inputRoi"))) {
-                    request[QStringLiteral("inputRoi")] = QString();
-                }
+                request[QStringLiteral("inputRoi")] = QStringLiteral("");
                 panel->SendAction(QStringLiteral("BuildResult"), request,
                     [flow](const QString& buildStatus, const QJsonObject& result) {
                         if (flow->finished) {
