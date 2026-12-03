@@ -41,6 +41,10 @@
 #include "Support/RoiSelection.h"
 #include "Support/CropRoiBridge.h"
 #include "Support/WorkbenchStyle.h"
+#include "Support/AlignedMenuStyle.h"
+#include "TopBarLayout.h"
+#include "CropNodeActionFlow.h"
+#include "VolumeLayerSync.h"
 #include "Support/ObjectBrowser.h"
 #if defined(MANUAL_PART)
 #include "Modules/PartInput.h"
@@ -481,9 +485,7 @@ QString PrototypePageId(const QString& id)
 // 一级栏菜单：统一无系统重阴影，边框/圆角由 QSS token 控制。
 void ApplyMenuStyle(QMenu* menu)
 {
-    if(!menu)return;
-    menu->setWindowFlags(menu->windowFlags()|Qt::NoDropShadowWindowHint);
-    menu->setAttribute(Qt::WA_TranslucentBackground,false);
+    AlignedMenuStyle::ApplyMenuStyle(menu);
 }
 // 一级栏高亮互斥：菜单展开时暂时取消模式按钮 checked，关闭后按当前页恢复。
 void Repolish(QWidget* widget)
@@ -519,139 +521,6 @@ QString PageTitle(const QString& id)
 {
     return GetPrototypePageTitle(PrototypePageId(id));
 }
-// 顶栏下拉箭头：自绘 1px 分隔线 + 细笔画“⌄”，按 dpr 抗锯齿，随按钮状态取色。
-class TopBarArrow final : public QWidget {
-public:
-    explicit TopBarArrow(QWidget* parent) : QWidget(parent)
-    {
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        setFixedSize(14, 20);
-        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    }
-protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        auto* button = qobject_cast<QToolButton*>(parentWidget());
-        const bool light = button && (button->isChecked() || button->property("uiPrimary").toBool());
-        const QColor tone = light ? QColor(255, 255, 255, 204) : QColor(237, 237, 237, 204);
-        const qreal cy = height() / 2.0;
-        QPen separator(tone, 1.0); separator.setCapStyle(Qt::FlatCap);
-        painter.setPen(separator);
-        painter.drawLine(QPointF(1.5, cy - 6), QPointF(1.5, cy + 6));
-        QPen pen(tone, 1.4); pen.setCapStyle(Qt::RoundCap); pen.setJoinStyle(Qt::RoundJoin);
-        painter.setPen(pen);
-        const qreal cx = width() - 5.5;
-        painter.drawLine(QPointF(cx - 3.5, cy - 2.0), QPointF(cx, cy + 1.5));
-        painter.drawLine(QPointF(cx, cy + 1.5), QPointF(cx + 3.5, cy - 2.0));
-    }
-};
-// 顶栏 16×16 单色线图标：不引入外部资源，随按钮统一绘制。
-QPixmap TopBarIconPixmap(const QString& kind)
-{
-    QPixmap pixmap(16, 16);
-    pixmap.fill(Qt::transparent);
-    QPainter painter(&pixmap);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    QPen pen(QColor(237, 237, 237, 220), 1.4);
-    pen.setCapStyle(Qt::RoundCap);
-    pen.setJoinStyle(Qt::RoundJoin);
-    painter.setPen(pen);
-    painter.setBrush(Qt::NoBrush);
-    if (kind == QLatin1String("folder")) {
-        painter.drawLine(2, 5, 7, 5);
-        painter.drawLine(7, 5, 8, 6);
-        painter.drawLine(8, 6, 14, 6);
-        painter.drawRect(QRectF(2.0, 6.0, 12.0, 7.0));
-    } else if (kind == QLatin1String("eye")) {
-        QPainterPath path;
-        path.moveTo(1.5, 8.0);
-        path.cubicTo(4.0, 3.5, 12.0, 3.5, 14.5, 8.0);
-        path.cubicTo(12.0, 12.5, 4.0, 12.5, 1.5, 8.0);
-        painter.drawPath(path);
-        painter.drawEllipse(QPointF(8.0, 8.0), 2.2, 2.2);
-    } else if (kind == QLatin1String("cube")) {
-        painter.drawRect(QRectF(3.0, 5.0, 8.0, 8.0));
-        painter.drawLine(3, 5, 6, 2);
-        painter.drawLine(11, 5, 14, 2);
-        painter.drawLine(6, 2, 14, 2);
-        painter.drawLine(14, 2, 14, 10);
-        painter.drawLine(14, 10, 11, 13);
-    } else if (kind == QLatin1String("layers")) {
-        painter.drawLine(2, 5, 8, 2);
-        painter.drawLine(8, 2, 14, 5);
-        painter.drawLine(14, 5, 8, 8);
-        painter.drawLine(8, 8, 2, 5);
-        painter.drawLine(2, 9, 8, 12);
-        painter.drawLine(8, 12, 14, 9);
-    } else if (kind == QLatin1String("ruler")) {
-        painter.drawRect(QRectF(2.0, 6.0, 12.0, 5.0));
-        for (int x = 4; x <= 12; x += 2) painter.drawLine(x, 6, x, 9);
-    } else if (kind == QLatin1String("wrench")) {
-        painter.drawEllipse(QPointF(5.0, 5.0), 2.6, 2.6);
-        painter.drawLine(7, 7, 13, 13);
-        painter.drawLine(11, 11, 13, 9);
-    } else if (kind == QLatin1String("file-text")) {
-        painter.drawRect(QRectF(3.0, 2.0, 10.0, 12.0));
-        painter.drawLine(5, 5, 11, 5);
-        painter.drawLine(5, 8, 11, 8);
-        painter.drawLine(5, 11, 9, 11);
-    }
-    return pixmap;
-}
-
-void addTopBarSeparator(QToolBar* bar)
-{
-    auto* separator = new QFrame(bar);
-    separator->setObjectName(QStringLiteral("topBarButtonSeparator"));
-    separator->setFrameShape(QFrame::VLine);
-    separator->setFixedWidth(1);
-    separator->setFixedHeight(24);
-    bar->addWidget(separator);
-}
-
-// 顶栏一级按钮统一工厂：同一 QToolButton[uiMode] + 子 QLabel、同一字体与内边距；
-// 状态（primary/checked）只由 QSS 改底色，不影响字体、字号与字重。
-QToolButton* MakeTopBarButton(QWidget* parent, const QString& text, const QString& objectName,
-    bool primary, bool checkable, bool menuArrow, const QString& iconKind = {})
-{
-    auto* button=new QToolButton(parent);
-    button->setObjectName(objectName);button->setAccessibleName(text);
-    button->setProperty("uiMode",true);
-    if(primary)button->setProperty("uiPrimary",true);
-    button->setCheckable(checkable);
-    button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    button->setFont(GetWorkbenchFont());
-    button->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
-    auto* line=new QHBoxLayout(button);
-    line->setContentsMargins(0,0,0,0);line->setSpacing(0);
-    if(!iconKind.isEmpty()){
-        auto* icon=new QLabel(button);
-        icon->setObjectName(QStringLiteral("topBarButtonIcon"));
-        icon->setFixedSize(16,16);
-        icon->setPixmap(TopBarIconPixmap(iconKind));
-        icon->setAttribute(Qt::WA_TransparentForMouseEvents);
-        line->addWidget(icon,0);
-        line->addSpacing(4);
-    }
-    auto* label=new QLabel(text,button);
-    label->setObjectName("topBarButtonText");
-    label->setAlignment(Qt::AlignCenter);
-    label->setAttribute(Qt::WA_TransparentForMouseEvents);
-    label->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
-    line->addWidget(label,0);
-    if(menuArrow){
-        // 下拉指示：自绘细竖线 + ⌄，不再依赖 QToolButton 默认菜单箭头。
-        auto* arrow=new TopBarArrow(button);
-        arrow->setObjectName(QStringLiteral("topBarButtonArrow"));
-        line->addWidget(arrow,0);
-    }
-    // QToolButton 的 sizeHint 不统计内部布局，按纹理宽度设置最小宽度以保持紧凑。
-    const int textWidth=QFontMetrics(button->font()).horizontalAdvance(text);
-    button->setMinimumWidth(textWidth+16+(iconKind.isEmpty()?0:20)+(menuArrow?14:0));
-    return button;
-}
 }
 TestWindow::TestWindow(std::uint64_t budgetMiB)
 {
@@ -679,6 +548,18 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     m_closeRetryTimer.setSingleShot(true);
     m_closeRetryTimer.setInterval(100);
     connect(&m_closeRetryTimer,&QTimer::timeout,this,&TestWindow::OnCloseRetryTick);
+    VolumeLayerSync::Context volumeLayerContext;
+    volumeLayerContext.owner = this;
+    volumeLayerContext.displayPage = [this](SessionRuntime* runtime) {
+        return GetPageForRuntime(runtime, QStringLiteral("display"));
+    };
+    volumeLayerContext.module = [this](SessionRuntime* runtime, const QString& name) {
+        return GetModuleForRuntime(runtime, name);
+    };
+    volumeLayerContext.replaySurfaceDefault = [this](SessionRuntime* runtime) {
+        if (runtime == m_activeRuntime) ApplySurfaceDisplayDefault(true);
+    };
+    m_volumeLayerSync = std::make_unique<VolumeLayerSync>(std::move(volumeLayerContext));
     BuildTopBar();
     BuildViewGrid();
     BuildSceneDock();
@@ -717,6 +598,7 @@ TestWindow::TestWindow(std::uint64_t budgetMiB)
     // 窗口与布局▸视图布局：六种布局均用 QSplitter，复用同一批视图。
     {
         auto* layoutMenu=m_windowMenu->addMenu("视图布局");layoutMenu->setObjectName("viewLayoutMenu");
+        ApplyMenuStyle(layoutMenu);
         m_viewLayoutGroup=new QActionGroup(this);m_viewLayoutGroup->setExclusive(true);
         const QStringList names{"标准四视图","单 3D 视图","主视图在左","主视图在右","主视图在上","主视图在下"};
         for(int index=0;index<names.size();++index){
@@ -787,18 +669,16 @@ void TestWindow::BuildTopBar()
     m_topBar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_topBar->setFixedHeight(43);
     // 1024 逻辑宽度（1280×800@125%）下 9 个一级入口必须全部完整可见。
-    if (auto* layout = m_topBar->layout()) {
-        layout->setContentsMargins(4, 0, 4, 0);
-        layout->setSpacing(3);
-    }
+    m_topBarLayout=std::make_unique<TopBarLayout>(m_topBar);
+    m_topBar->installEventFilter(this);
     // 顶栏从“打开”开始，不显示品牌小字；窗口标题栏仍保留 ZF-CT 0.1.0。
     // D6：中性暗色工业按钮 + 16×16 文件夹图标；只在 hover/pressed/focus 用蓝底。
-    m_openVolume=MakeTopBarButton(m_topBar,"打开","openVolume",false,false,false,
+    m_openVolume=m_topBarLayout->MakeButton("打开","openVolume",false,false,false,
         QStringLiteral("folder"));
     m_openVolume->setShortcut(QKeySequence::Open);m_openVolume->setEnabled(false);
     m_openVolume->setToolTip("选择体数据，核对尺寸和间距后导入（Ctrl+O）。");
     m_topBar->addWidget(m_openVolume);
-    addTopBarSeparator(m_topBar);
+    m_topBarLayout->AddSeparator();
     connect(m_openVolume,&QToolButton::clicked,this,[this]{
         if(!m_isReady||m_isClosing)return;
         OpenImportDialog();
@@ -826,7 +706,7 @@ void TestWindow::BuildTopBar()
     };
     for(const auto& definition:definitions){
         Mode mode;mode.title=definition.title;mode.pages=definition.pages;mode.group=group;
-        auto* button=MakeTopBarButton(m_topBar,mode.title,"mode-"+mode.pages.value(0),false,true,
+        auto* button=m_topBarLayout->MakeButton(mode.title,"mode-"+mode.pages.value(0),false,true,
             definition.hasMenu, definition.icon);
         m_topBar->addWidget(button);mode.button=button;
         if(definition.hasMenu){
@@ -877,7 +757,9 @@ void TestWindow::BuildTopBar()
             mode.navActions.append(action);
         }
         m_modes.push_back(mode);
-        if(&definition!=&definitions.back()) addTopBarSeparator(m_topBar);
+        if (&definition != &definitions.back()) {
+            m_topBarLayout->AddSeparator();
+        }
     }
     // 隐藏兼容模式：不加入工具栏；只新建唯一 nav-Data，其余入口复用可见动作，
     // 避免同名 QAction 进入 exclusive 组后把可见菜单的选中态顶掉。
@@ -907,10 +789,10 @@ void TestWindow::BuildTopBar()
     }
     auto* stretch=new QWidget(m_topBar);stretch->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);m_topBar->addWidget(stretch);
     // 右侧最终只有“窗口与布局”“设置”，与左侧一级按钮同一工厂/样式。
-    m_windowButton=MakeTopBarButton(m_topBar,"窗口与布局","windowLayoutMenu",false,false,true);
+    m_windowButton=m_topBarLayout->MakeButton("窗口与布局","windowLayoutMenu",false,false,true);
     m_windowButton->setPopupMode(QToolButton::InstantPopup);
     m_windowMenu=new QMenu(m_windowButton);m_windowButton->setMenu(m_windowMenu);m_topBar->addWidget(m_windowButton);ApplyMenuStyle(m_windowMenu);
-    m_settingsButton=MakeTopBarButton(m_topBar,"设置","settingsMenu",false,false,true);
+    m_settingsButton=m_topBarLayout->MakeButton("设置","settingsMenu",false,false,true);
     m_settingsButton->setPopupMode(QToolButton::InstantPopup);
     m_settingsMenu=new QMenu(m_settingsButton);m_settingsButton->setMenu(m_settingsMenu);m_topBar->addWidget(m_settingsButton);ApplyMenuStyle(m_settingsMenu);
     // 菜单展开期间只有该一级按钮蓝底；关闭后按当前页面恢复模式高亮。
@@ -984,7 +866,9 @@ void TestWindow::BuildTopBar()
     auto* exportRecordsCsv=diagnosticsMenu->addAction("导出测试记录（CSV）");exportRecordsCsv->setObjectName("exportTestRecordsCsv");
     auto* showDiagnostics=diagnosticsMenu->addAction("会话诊断");showDiagnostics->setObjectName("showDiagnostics");
     connect(showDiagnostics,&QAction::triggered,this,&TestWindow::ShowStatisticsWindow);
-    auto* inputDetails=toolMenu->addMenu("当前输入详情");inputDetails->setObjectName("inputDetailsMenu");
+    auto* inputDetails=toolMenu->addMenu("当前输入详情");
+    inputDetails->setObjectName("inputDetailsMenu");
+    ApplyMenuStyle(inputDetails);
     m_sourceAction=new QAction("查看来源关系",this);m_sourceAction->setObjectName("showInputSources");m_sourceAction->setEnabled(false);
     m_originalInputAction=new QAction("返回原始输入",this);m_originalInputAction->setObjectName("useOriginalInput");m_originalInputAction->setEnabled(false);
     inputDetails->addAction(m_sourceAction);inputDetails->addAction(m_originalInputAction);
@@ -1038,6 +922,7 @@ void TestWindow::BuildTopBar()
     QWidget* previous=m_settingsButton;
     for(const auto& mode:m_modes){QWidget::setTabOrder(previous,mode.button);previous=mode.button;}
     QWidget::setTabOrder(previous,m_windowButton);QWidget::setTabOrder(m_windowButton,m_settingsButton);QWidget::setTabOrder(m_settingsButton,report);
+    m_topBarLayout->Apply(m_topBar->width());
 }
 void TestWindow::BuildViewGrid()
 {
@@ -1212,7 +1097,7 @@ void TestWindow::SetSliceZoomPixelsPerVoxel(double pixelsPerVoxel)
                  <<" size="<<size[0]<<"x"<<size[1]<<'\n';
     }
 }
-void TestWindow::ApplySurfaceDisplayDefault()
+void TestWindow::ApplySurfaceDisplayDefault(bool replay)
 {
     if (GetRuntime().surfaceDefaultApplying) return;
     auto* panel = GetModule("Surface");
@@ -1222,13 +1107,15 @@ void TestWindow::ApplySurfaceDisplayDefault()
     const auto mesh = state.value("formalMesh").toString();
     const auto formalSource = state.value("formalSource").toString();
     // 旧表面源的观察可能晚到：只有表面源与当前工作输入一致时才应用默认显示，
-    // 否则回切 D0 后会被旧状态再次隐藏体内容。
+    // 否则回切 D0 后会被旧状态再次隐藏体内容。replay 时显式恢复本组图层勾选。
     const auto session = panel->GetSession();
     const auto input = session ? session->GetImageDescriptor() : std::optional<ImageDescriptor>{};
     if (!input) return;
-    if (!formalSource.isEmpty() && formalSource != GetRefText(input->dataRevision)) return;
-    if (mesh.isEmpty() || !state.value("isFormalCurrent").toBool()
-        || mesh == GetRuntime().lastSurfaceDefaultMesh) return;
+    if (!formalSource.isEmpty() && formalSource != GetRefText(input->dataRevision) && !replay)
+        return;
+    if (!replay && (mesh.isEmpty() || !state.value("isFormalCurrent").toBool()
+        || mesh == GetRuntime().lastSurfaceDefaultMesh))
+        return;
     GetRuntime().lastSurfaceDefaultMesh = mesh;
     GetRuntime().surfaceDefaultApplying = true;
     // VGMAX 习惯：测定完成后三维只保留表面网格，二维保留灰度与截线；
@@ -1238,9 +1125,9 @@ void TestWindow::ApplySurfaceDisplayDefault()
     display->SetFieldChecked("layer-surface-slice", true);
     display->SetFieldChecked("layer-surface-3d", true);
     // 记录被隐藏体内容所属的源修订；切离该源时恢复，避免 D0 回切后仍看不见体数据。
-    GetRuntime().surfaceDefaultHiddenSource = formalSource.isEmpty()
-        ? GetRefText(input->dataRevision) : formalSource;
+    GetRuntime().surfaceDefaultHiddenSource = GetRefText(input->dataRevision);
     GetRuntime().surfaceDefaultApplying = false;
+    if (m_volumeLayerSync) m_volumeLayerSync->OnSurfaceDefaultApplied(m_activeRuntime);
 }
 void TestWindow::MeasureDisplayModeToggles()
 {
@@ -2289,7 +2176,10 @@ void TestWindow::BuildSceneDock()
             }
             const auto unloadSourceBefore=(module=="Data"&&action=="UnloadResult")
                 ?SourceIdForRuntime(targetRuntime):QString();
-            page->SendAction(action,params,[this,module,action,objectId,targetRuntime,unloadSourceBefore](const QString& status,const QJsonObject& result){
+            const bool patchVisible=values.value("isVisible").toBool();
+            page->SendAction(action,params,
+                [this,module,action,objectId,targetRuntime,unloadSourceBefore,patchVisible]
+                (const QString& status,const QJsonObject& result){
                 // 目录勾选走既有 Visibility/SetVolumeVisible；回执流里留一行便于截图日志核对。
                 std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
                          <<" status="<<status.toStdString()<<" message="<<result["message"].toString().toStdString()<<'\n';
@@ -2306,6 +2196,13 @@ void TestWindow::BuildSceneDock()
                     if (auto* page = GetPageForRuntime(targetRuntime, module))
                         if (page == ActivePage()) page->Refresh();
                     RefreshObjects();
+                    if (m_volumeLayerSync && action == "Visibility") {
+                        if (module == "Crop" && patchVisible
+                            && objectId.startsWith("crop-history:"))
+                            m_volumeLayerSync->OnCropPreviewActivated(targetRuntime);
+                        else if (module == "Surface" && patchVisible)
+                            m_volumeLayerSync->OnSurfaceIntent(targetRuntime);
+                    }
                 }
                 // ROI/裁切显隐失败同样刷新一次：对象树按后端真实状态拉回复选框，
                 // 不留下“树上是勾选、视图里没有”的虚假状态。
@@ -2465,39 +2362,105 @@ void TestWindow::BuildSceneDock()
                 RefreshObjects();
                 if (auto* active = ActivePage(); active && active->GetPanel() == owner) active->Refresh();
             });
-        }else if(module=="Crop" && action=="Node"){
+        } else if (module == "Crop" && action == "Node") {
             // 目录预览节点“从此节点继续裁切”：选择节点即设定后续追加基底；
             // 完成后回读观察状态并刷新对象树/活动页。
-            auto params=page->GetActionParameters(action);
-            for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it)
+                params[it.key()] = it.value();
             QPointer<TestWindow> self(this);
-            page->SendAction(action,params,[self,owner=QPointer<ModulePanel>(page)](const QString& status,const QJsonObject&){
-                if(!self||self->m_isClosing||!owner)return;
-                if(status!="Succeeded"){self->RefreshObjects();return;}
-                owner->Observe(false);
-                self->RefreshObjects();
-                if(auto* active=self->ActivePage();active&&active->GetPanel()==owner)active->Refresh();
-            });
-        }else if((module=="Roi" && action=="Copy") || (module=="Crop" && action=="SaveRoi")){
+            page->SendAction(action, params,
+                [self, owner = QPointer<ModulePanel>(page), targetRuntime]
+                (const QString& status, const QJsonObject&) {
+                    if (!self || self->m_isClosing || !owner)
+                        return;
+                    if (status != "Succeeded") {
+                        self->RefreshObjects();
+                        return;
+                    }
+                    owner->Observe(false);
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        active && active->GetPanel() == owner)
+                        active->Refresh();
+                    if (self->m_volumeLayerSync)
+                        self->m_volumeLayerSync->OnCropPreviewActivated(targetRuntime);
+                });
+        } else if ((module == "Roi" && action == "Copy")
+            || (module == "Crop" && action == "SaveRoi")) {
             // 目录的“复制区域/保存为区域”都会生成新 ROI 节点；通用兜底只填参数不发送。
-            auto params=page->GetActionParameters(action);for(auto it=values.begin();it!=values.end();++it)params[it.key()]=it.value();
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it)
+                params[it.key()] = it.value();
             QPointer<TestWindow> self(this);
-            page->SendAction(action,params,[self,owner=QPointer<ModulePanel>(page),module,action,objectId](const QString& status,const QJsonObject& result){
-                const auto message=result["message"].toString();
-                std::cout<<"OBJECTACTION "<<module.toStdString()<<" "<<action.toStdString()<<" "<<objectId.toStdString()
-                         <<" status="<<status.toStdString()
-                         <<" roi="<<result["roi"].toString().toStdString()
-                         <<" recipe="<<result["recipe"].toString().toStdString()
-                         <<" message="<<message.toStdString()<<'\n';
-                if(!self || self->m_isClosing)return;
-                if(status!="Succeeded" && status!="SucceededWithDisplayFailure"){
-                    self->ShowMessage(message.isEmpty()?QStringLiteral("操作失败"):message);
-                    return;
-                }
-                // 新 ROI 节点立即进目录；活跃 ROI 页同步观察新对象。
-                self->RefreshObjects();
-                if(auto* active=self->ActivePage();active && owner && active->GetPanel()==owner)active->Refresh();
-            });
+            const auto done = [self, owner = QPointer<ModulePanel>(page), module, action, objectId]
+                (bool ok, const QString& message, const QJsonObject&) {
+                    std::cout << "OBJECTACTION " << module.toStdString() << " "
+                              << action.toStdString() << " " << objectId.toStdString()
+                              << " status=" << (ok ? "Succeeded" : "Failed")
+                              << " message=" << message.toStdString() << '\n';
+                    if (!self || self->m_isClosing)
+                        return;
+                    if (!ok) {
+                        self->ShowMessage(message.isEmpty()
+                            ? QStringLiteral("操作失败") : message);
+                        return;
+                    }
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        owner && active && active->GetPanel() == owner)
+                        active->Refresh();
+                };
+            if (module == "Crop" && action == "SaveRoi" && values.contains("nodeId")) {
+                CropNodeActionFlow::SaveRoiForNode(page, params, done);
+                return;
+            }
+            page->SendAction(action, params,
+                [self, owner = QPointer<ModulePanel>(page), module, action, objectId]
+                (const QString& status, const QJsonObject& result) {
+                    const auto message = result["message"].toString();
+                    std::cout << "OBJECTACTION " << module.toStdString() << " "
+                              << action.toStdString() << " " << objectId.toStdString()
+                              << " status=" << status.toStdString()
+                              << " roi=" << result["roi"].toString().toStdString()
+                              << " recipe=" << result["recipe"].toString().toStdString()
+                              << " message=" << message.toStdString() << '\n';
+                    if (!self || self->m_isClosing)
+                        return;
+                    if (status != "Succeeded" && status != "SucceededWithDisplayFailure") {
+                        self->ShowMessage(message.isEmpty()
+                            ? QStringLiteral("操作失败") : message);
+                        return;
+                    }
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        owner && active && active->GetPanel() == owner)
+                        active->Refresh();
+                });
+        } else if (module == "Crop" && action == "BuildResult") {
+            auto params = page->GetActionParameters(action);
+            for (auto it = values.begin(); it != values.end(); ++it)
+                params[it.key()] = it.value();
+            QPointer<TestWindow> self(this);
+            CropNodeActionFlow::BuildResultForNode(page, params,
+                [self, owner = QPointer<ModulePanel>(page), module, action, objectId]
+                (bool ok, const QString& message, const QJsonObject&) {
+                    std::cout << "OBJECTACTION " << module.toStdString() << " "
+                              << action.toStdString() << " " << objectId.toStdString()
+                              << " status=" << (ok ? "Succeeded" : "Failed")
+                              << " message=" << message.toStdString() << '\n';
+                    if (!self || self->m_isClosing)
+                        return;
+                    if (!ok) {
+                        self->ShowMessage(message.isEmpty()
+                            ? QStringLiteral("操作失败") : message);
+                        return;
+                    }
+                    self->RefreshObjects();
+                    if (auto* active = self->ActivePage();
+                        owner && active && active->GetPanel() == owner)
+                        active->Refresh();
+                });
         }else if(action=="SetMetadata"){
             // 目录的“删除分组/改名”语义必须真正提交 ROI SetMetadata；
             // 只填参数不发送会让分组在下次刷新时原样回来。
@@ -5507,6 +5470,7 @@ QDockWidget* TestWindow::CreateDock(const QString& name,const QString& title,QWi
     if(name!="grayHistogramDock")m_windowMenu->addAction(toggle);
     auto* floatingMenu=m_windowMenu->findChild<QMenu*>("floatingWindows");
     if(!floatingMenu){floatingMenu=m_windowMenu->addMenu("浮动窗口");floatingMenu->setObjectName("floatingWindows");}
+    ApplyMenuStyle(floatingMenu);
     auto* floating=floatingMenu->addAction(title);floating->setCheckable(true);floating->setObjectName("float_"+name);
     connect(floating,&QAction::toggled,dock,&QDockWidget::setFloating);
     connect(dock,&QDockWidget::topLevelChanged,this,[floating](bool value){const QSignalBlocker blocker(floating);floating->setChecked(value);});
@@ -9828,6 +9792,7 @@ void TestWindow::ResetDeferredContentViewSync()
     // 代次递增使已排队的旧回调全部失效；计数归零让等待方立即解除阻塞。
     ++m_deferredContentViewSyncGeneration;
     m_deferredContentViewSyncPending = 0;
+    if (m_volumeLayerSync) m_volumeLayerSync->ResetDeferred();
 }
 void TestWindow::ResetPhasedStop()
 {
@@ -10140,6 +10105,7 @@ void TestWindow::showEvent(QShowEvent* event) { QMainWindow::showEvent(event);Ge
 void TestWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
+    if (m_topBarLayout && m_topBar) m_topBarLayout->Apply(m_topBar->width());
     CenterAlgorithmBusyDialog();
     UpdateActiveLines();
 }
@@ -10150,6 +10116,8 @@ void TestWindow::moveEvent(QMoveEvent* event)
 }
 bool TestWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    if (watched == m_topBar && event->type() == QEvent::Resize && m_topBarLayout)
+        m_topBarLayout->Apply(m_topBar->width());
     // 点击/聚焦视图切换活动视图蓝线；视图尺寸变化时同步边框绘制。
     for(int index=0;index<GetRuntime().views.size();++index){
         if((watched==GetRuntime().views[index].widget || watched==GetRuntime().views[index].frame)
@@ -25394,6 +25362,7 @@ void TestWindow::WireRuntimeCallbacks(SessionRuntime& runtime)
                                     {QStringLiteral("layerVisible"), false}});
                 }
             }
+            if (m_volumeLayerSync) m_volumeLayerSync->OnInputSourceChanged(m_activeRuntime);
         }
         UpdateInputIdentity();
         m_measurementsPending=true;
@@ -25742,6 +25711,9 @@ bool TestWindow::ActivateSurfaceTreeSelection(const QString& nodeId,const QStrin
                 auto* page=dynamic_cast<PrototypePage*>(owner->GetRuntime().pageById.value(QStringLiteral("surface"),nullptr));
                 if(status=="Observed"||status=="Succeeded"){
                     owner->m_lastSurfaceTreeSelection=node;
+                    if (owner->m_volumeLayerSync) {
+                        owner->m_volumeLayerSync->OnSurfaceIntent(owner->m_activeRuntime);
+                    }
                 } else {
                     owner->m_lastSurfaceTreeSelection.clear();
                 }
@@ -25834,18 +25806,30 @@ void TestWindow::BuildRuntimePages()
                                      <<" ms="<<result.value("ms").toInt()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
                         });
-            };            prototype->onContentVisible=[this](bool visible){
+            };
+            prototype->onContentVisible = [this](bool visible) {
                 // 纯延后到下一轮事件循环，避免在 Host onUpdated 内同步重入 View 事务。
                 // 守卫：执行时窗口已关闭或 active runtime 已切换则丢弃，避免发错目标。
                 SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
+                if (!GetRuntime().surfaceDefaultApplying && m_volumeLayerSync)
+                    m_volumeLayerSync->OnManualLayerToggle(runtimeAtTrigger);
                 ++m_deferredContentViewSyncPending;
                 const quint64 syncGeneration = m_deferredContentViewSyncGeneration;
                 QTimer::singleShot(0,this,[this,visible,runtimeAtTrigger,syncGeneration]{
                     // 代次不一致说明关闭/切 runtime 已作废本回调并清零计数。
                     if(syncGeneration != m_deferredContentViewSyncGeneration) return;
                     if(!m_isClosing && m_activeRuntime == runtimeAtTrigger) {
+                        const QPointer<TestWindow> self(this);
                         if(auto* view=GetModule("View"))
-                            view->SendAction("SetContentVisible",{{"isVisible",visible}});
+                            view->SendAction("SetContentVisible",{{"isVisible",visible}},
+                                [self,runtimeAtTrigger]
+                                (const QString& status,const QJsonObject&){
+                                    if (status != "Succeeded" && status != "SucceededWithDisplayFailure"
+                                        && self && !self->m_isClosing && self->m_volumeLayerSync
+                                        && self->m_runtimeKeys.contains(runtimeAtTrigger)) {
+                                        self->m_volumeLayerSync->RevertContentCheck(runtimeAtTrigger);
+                                    }
+                                });
                         // 三维体内容显隐（含裁切页“恢复三维体显示”）同步回“显示”页开关。
                         if(auto* display=GetPageForRuntime(runtimeAtTrigger,"display"))
                             display->SetCheckSilently("layer-content",visible);
@@ -25854,13 +25838,23 @@ void TestWindow::BuildRuntimePages()
                 });
             };
             prototype->onSurface3DVisible=[this](bool visible){
+                SessionRuntime* const runtimeAtTrigger = m_activeRuntime;
+                if (!GetRuntime().surfaceDefaultApplying && m_volumeLayerSync)
+                    m_volumeLayerSync->OnManualLayerToggle(runtimeAtTrigger);
+                const QPointer<TestWindow> self(this);
                 if(auto* surface=GetModule("Surface"))
                     surface->SendAction("Set3DVisible",{{"isVisible",true},{"layerVisible",visible},
                         {"generation",surface->GetObservedState().value("selectedGeneration")}},
-                        [visible](const QString& status,const QJsonObject& result){
+                        [self,runtimeAtTrigger,visible]
+                        (const QString& status,const QJsonObject& result){
                             std::cout<<"LAYERACTION surface3d visible="<<visible
                                      <<" status="<<status.toStdString()
                                      <<" msg="<<result.value("message").toString().toStdString()<<'\n';
+                            if (status != "Succeeded" && status != "SucceededWithDisplayFailure"
+                                && self && !self->m_isClosing && self->m_volumeLayerSync
+                                && self->m_runtimeKeys.contains(runtimeAtTrigger)) {
+                                self->m_volumeLayerSync->RevertSurfaceCheck(runtimeAtTrigger);
+                            }
                         });
             };
             prototype->onSurfaceSliceVisible=[this](bool visible){
@@ -26256,6 +26250,7 @@ void TestWindow::FinishRetiringDatasetRuntime()
     retiring->records.StopPending(descriptor);
     DestroyRuntimePages(*retiring);
     m_runtimeKeys.remove(retiring);
+    if (m_volumeLayerSync) m_volumeLayerSync->Forget(retiring);
     m_sessionManager.Remove(m_retiringDatasetKey.toStdString());
     std::clog << "[DatasetRetirement] destroyPagesUs=" << attempt.nsecsElapsed() / 1000
               << " totalBeforeReleaseMs=" << total << '\n';

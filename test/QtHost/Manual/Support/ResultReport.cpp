@@ -1,5 +1,6 @@
 // 测试用途：报告序列化和表格显示只消费运行记录，不调用业务或渲染核心。
 #include "ResultReport.h"
+#include "AlignedMenuStyle.h"
 #include "SurfaceProperties.h"
 #include "ThemeTokens.h"
 #include "UiText.h"
@@ -508,6 +509,7 @@ ResultReport::ResultReport(QWidget* parent) : QWidget(parent)
     auto* tools=new QToolButton(this);tools->setObjectName("reportActions");tools->setText("报告操作");tools->setFocusPolicy(Qt::StrongFocus);
     tools->setToolTip("比较报告、导出筛选结果、关联数据与保存汇总");tools->setPopupMode(QToolButton::InstantPopup);
     auto* actions=new QMenu(tools);tools->setMenu(actions);toolbar->addWidget(tools);
+    AlignedMenuStyle::ApplyMenuStyle(actions);
     auto* baseline=actions->addAction("设为基准 A");baseline->setObjectName("setReportBaseline");
     auto* compare=actions->addAction("与基准比较…");compare->setObjectName("compareReports");actions->addSeparator();
     m_exportFiltered=actions->addAction("导出筛选结果…");m_exportFiltered->setObjectName("exportFilteredReport");

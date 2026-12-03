@@ -19,6 +19,7 @@
 #include "RoiSliceCoverageReference.h"
 #include "../../MVVCVTK/features/Support/include/Render/Support/RenderFrameLifetime.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiSparseClipping.h"
+#include "../../MVVCVTK/features/RoiEditing/src/RoiAnalyticDisplay.h"
 #include "../../MVVCVTK/features/RoiEditing/src/RoiVolumeEffect.h"
 #include "../../MVVCVTK/features/RoiEditing/src/Interaction/RoiHandleStyle.h"
 #include <vtkOpenGLGPUVolumeRayCastMapper.h>
@@ -66,6 +67,8 @@ public:
 #include <vtkCompositePolyDataMapper.h>
 #include <vtkMultiBlockDataSet.h>
 #include <vtkCellArray.h>
+#include <vtkCleanPolyData.h>
+#include <vtkFeatureEdges.h>
 #include <vtkFieldData.h>
 #include <vtkCellData.h>
 #include <vtkImageData.h>
@@ -1182,6 +1185,309 @@ void TestAnalyticOverDomainBoxAndUnion()
         show.isVisible=false;Require(editor.SendRequest(show).error==RoiError::None,"domain surface hole hide failed");
         Require(DetachEditor(editor),"domain surface hole detach failed");
         std::cout<<"domain-surface-hole: domain_area="<<domainArea<<" full=1936 hole_removed=1 passed\n";
+    }
+}
+
+// 解析壳体纯极性定向回归：开放旋转盒穿出全部 6 个数据域面、Difference 差集空腔
+// 外表面/内壁、多盒旋转串联 KeepInside；三处都不允许出现翻转的单元或点法向。
+RoiSparse::Domain MakeOutwardTestDomain()
+{
+    RoiSparse::Domain domain;
+    domain.indexToSource = {0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1};
+    domain.sourceToIndex = RoiSparse::Inverse(domain.indexToSource);
+    domain.extent = {0, 40, 0, 32, 0, 36};
+    domain.valid = true;
+    return domain;
+}
+
+// 本地轴按 half 缩放后经 Rz*Ry*Rx 欧拉旋转并平移到 center。
+RoiPrimitive MakeOutwardTestBox(const std::array<double,3>& center,
+    const std::array<double,3>& half, const double degreesX, const double degreesY,
+    const double degreesZ)
+{
+    const double radian = 3.14159265358979323846 / 180.0;
+    const double cx = std::cos(degreesX * radian), sx = std::sin(degreesX * radian);
+    const double cy = std::cos(degreesY * radian), sy = std::sin(degreesY * radian);
+    const double cz = std::cos(degreesZ * radian), sz = std::sin(degreesZ * radian);
+    const std::array<std::array<double,3>,3> rotation{{
+        {{cz * cy, -sz * cx + cz * sy * sx, sz * sx + cz * sy * cx}},
+        {{sz * cy, cz * cx + sz * sy * sx, -cz * sx + sz * sy * cx}},
+        {{-sy, cy * sx, cy * cx}}}};
+    RoiPrimitive box;
+    box.shape = RoiShape::Box;
+    box.boundaryPolicy = RoiBoundaryPolicy::CropV1;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            box.localToSource[row * 4 + column] = rotation[row][column] * half[column];
+        }
+        box.localToSource[row * 4 + 3] = center[row];
+    }
+    box.localToSource[15] = 1;
+    return box;
+}
+
+using OutwardResolver = std::function<bool(const RoiSparse::Point&, std::array<double,3>&)>;
+
+struct OutwardNormalCounts final {
+    std::size_t cells = 0;
+    std::size_t unclassified = 0;
+    std::size_t badCell = 0;
+    std::size_t badPoint = 0;
+};
+
+// 逐三角核对单元绕向 (p1-p0)x(p2-p0) 与 PointData 点法向都指向解析外向。
+OutwardNormalCounts CheckOutwardNormals(vtkPolyData* surface, const OutwardResolver& resolve)
+{
+    OutwardNormalCounts counts;
+    Require(surface && surface->GetNumberOfPolys() > 0, "analytic outward shell absent");
+    auto* normals = surface->GetPointData()->GetNormals();
+    Require(normals != nullptr, "analytic outward shell point normals absent");
+    auto* polys = surface->GetPolys();
+    polys->InitTraversal();
+    vtkIdType count = 0;
+    const vtkIdType* ids = nullptr;
+    while (polys->GetNextCell(count, ids)) {
+        if (count < 3) continue;
+        RoiSparse::Point centroid{};
+        for (vtkIdType corner = 0; corner < count; ++corner) {
+            RoiSparse::Point point{};
+            surface->GetPoint(ids[corner], point.data());
+            for (int axis = 0; axis < 3; ++axis) centroid[axis] += point[axis];
+        }
+        for (double& value : centroid) value /= static_cast<double>(count);
+        std::array<double,3> outward{};
+        if (!resolve(centroid, outward)) {
+            ++counts.unclassified;
+            continue;
+        }
+        ++counts.cells;
+        RoiSparse::Point first{}, second{}, third{};
+        surface->GetPoint(ids[0], first.data());
+        surface->GetPoint(ids[1], second.data());
+        surface->GetPoint(ids[2], third.data());
+        const auto cross = RoiSparse::Cross(RoiSparse::Sub(second, first),
+            RoiSparse::Sub(third, first));
+        const auto cellNormal = RoiSparse::Unit(cross);
+        if (RoiSparse::Dot(cellNormal, outward) <= 1e-9) ++counts.badCell;
+        for (vtkIdType corner = 0; corner < count; ++corner) {
+            double normal[3]{};
+            normals->GetTuple(ids[corner], normal);
+            const RoiSparse::Point pointNormal{normal[0], normal[1], normal[2]};
+            if (RoiSparse::Dot(RoiSparse::Unit(pointNormal), outward) <= 1e-9) ++counts.badPoint;
+        }
+    }
+    return counts;
+}
+
+// 显示壳体焊接容差 1e-4mm：覆盖盒面裁剪的 1e-6 微小正量偏移，统计真实开放边。
+std::size_t CountOpenEdges(vtkPolyData* surface)
+{
+    vtkNew<vtkCleanPolyData> clean;
+    clean->SetInputData(surface);
+    clean->SetToleranceIsAbsolute(true);
+    clean->SetAbsoluteTolerance(1e-4);
+    clean->PointMergingOn();
+    clean->Update();
+    vtkNew<vtkFeatureEdges> feature;
+    feature->SetInputData(clean->GetOutput());
+    feature->BoundaryEdgesOn();
+    feature->NonManifoldEdgesOff();
+    feature->ManifoldEdgesOff();
+    feature->FeatureEdgesOff();
+    feature->ColoringOff();
+    feature->Update();
+    return static_cast<std::size_t>(feature->GetOutput()->GetNumberOfLines());
+}
+
+void TestAnalyticOpenShellAndDifferenceOutwardNormals()
+{
+    const auto domain = MakeOutwardTestDomain();
+    const std::array<double,3> center{10, 8, 9};
+    // 用例 1：35°/25°/20° 多轴旋转盒（半尺寸 12.5/10.5/8.8）同时穿出 6 个域面，
+    // 域内保留被域面裁开的开放斜盒壳片，6 个域面盖面都应外指且整体无开放边。
+    {
+        RoiDefinition definition;
+        definition.nodes = {
+            {RoiNodeKind::SourceDomain},
+            {RoiNodeKind::Primitive,
+                MakeOutwardTestBox(center, {12.5, 10.5, 8.8}, 35, 25, 20)},
+            {RoiNodeKind::Intersection, {}, 0, 1}};
+        const auto mesh = RoiAnalyticDisplay::Build(definition, domain, {});
+        Require(mesh.surface && mesh.surface->GetNumberOfPolys() > 0,
+            "open rotated box analytic shell is empty");
+        const auto inverse = RoiSparse::Inverse(definition.nodes[1].primitive.localToSource);
+        std::array<std::size_t,6> capCells{};
+        const auto resolve = [&](const RoiSparse::Point& centroid,
+            std::array<double,3>& outward) {
+            const auto local = RoiSparse::Map(inverse, centroid);
+            int axis = 0;
+            for (int k = 1; k < 3; ++k) {
+                if (std::abs(local[k]) > std::abs(local[axis])) axis = k;
+            }
+            if (std::abs(std::abs(local[axis]) - 1.0) < 1e-7) {
+                RoiSparse::Point normal{};
+                normal[axis] = local[axis] >= 0 ? 1.0 : -1.0;
+                outward = RoiSparse::Normal(inverse, normal);
+                return true;
+            }
+            const auto index = RoiSparse::Map(domain.sourceToIndex, centroid);
+            for (int k = 0; k < 3; ++k) {
+                for (int side = 0; side < 2; ++side) {
+                    if (std::abs(index[k] - domain.extent[k * 2 + side]) < 1e-6) {
+                        ++capCells[k * 2 + side];
+                        RoiSparse::Point normal{};
+                        normal[k] = side == 0 ? -1.0 : 1.0;
+                        outward = RoiSparse::Normal(domain.sourceToIndex, normal);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const auto counts = CheckOutwardNormals(mesh.surface, resolve);
+        const auto openEdges = CountOpenEdges(mesh.surface);
+        std::cout << "analytic-open-shell: polys=" << mesh.surface->GetNumberOfPolys()
+            << " cells=" << counts.cells << " unclassified=" << counts.unclassified
+            << " bad_cell=" << counts.badCell << " bad_point=" << counts.badPoint
+            << " open_edges=" << openEdges << " cap_faces=";
+        for (const auto count : capCells) std::cout << count << ',';
+        std::cout << " passed\n";
+        Require(counts.unclassified == 0 && counts.badCell == 0 && counts.badPoint == 0,
+            "open rotated box shell has flipped cell or point normals");
+        for (const auto count : capCells) {
+            Require(count > 0, "open rotated box did not cross all six domain faces");
+        }
+        Require(openEdges == 0, "open rotated box shell is not watertight with domain caps");
+    }
+    // 用例 2：SourceDomain ∩ 外包盒 \ 内腔（盒腔与球腔），外表面外指，空腔内壁
+    // 的单元与点法向严格指向被挖空腔内部（离开实体 ROI 外指）。
+    for (const int cavityShape : {0, 1}) {
+        RoiPrimitive enclosing = MakeOutwardTestBox(center, {12.0, 10.0, 11.0}, 0, 0, 0);
+        RoiPrimitive cavity;
+        if (cavityShape == 0) {
+            cavity = MakeOutwardTestBox(center, {3.0, 2.5, 2.8}, 0, 0, 0);
+        } else {
+            cavity.shape = RoiShape::Sphere;
+            cavity.origin = center;
+            cavity.radius = 3.2;
+        }
+        RoiDefinition definition;
+        definition.nodes = {
+            {RoiNodeKind::SourceDomain},
+            {RoiNodeKind::Primitive, enclosing},
+            {RoiNodeKind::Primitive, cavity},
+            {RoiNodeKind::Intersection, {}, 0, 1},
+            {RoiNodeKind::Difference, {}, 3, 2}};
+        const auto mesh = RoiAnalyticDisplay::Build(definition, domain, {});
+        Require(mesh.surface && mesh.surface->GetNumberOfPolys() > 0,
+            "difference cavity analytic shell is empty");
+        const auto inverseCavity = RoiSparse::Inverse(cavity.localToSource);
+        std::size_t capCells = 0;
+        std::size_t cavityCells = 0;
+        const auto resolve = [&](const RoiSparse::Point& centroid,
+            std::array<double,3>& outward) {
+            const auto index = RoiSparse::Map(domain.sourceToIndex, centroid);
+            for (int k = 0; k < 3; ++k) {
+                for (int side = 0; side < 2; ++side) {
+                    if (std::abs(index[k] - domain.extent[k * 2 + side]) < 1e-6) {
+                        ++capCells;
+                        RoiSparse::Point normal{};
+                        normal[k] = side == 0 ? -1.0 : 1.0;
+                        outward = RoiSparse::Normal(domain.sourceToIndex, normal);
+                        return true;
+                    }
+                }
+            }
+            ++cavityCells;
+            if (cavityShape == 0) {
+                const auto local = RoiSparse::Map(inverseCavity, centroid);
+                int axis = 0;
+                for (int k = 1; k < 3; ++k) {
+                    if (std::abs(local[k]) > std::abs(local[axis])) axis = k;
+                }
+                RoiSparse::Point normal{};
+                normal[axis] = local[axis] >= 0 ? -1.0 : 1.0;
+                outward = RoiSparse::Normal(inverseCavity, normal);
+                return true;
+            }
+            const auto radial = RoiSparse::Sub(centroid, cavity.origin);
+            const double length = std::sqrt(RoiSparse::Dot(radial, radial));
+            if (length <= 0) return false;
+            outward = RoiSparse::Scale(radial, -1.0 / length);
+            return true;
+        };
+        const auto counts = CheckOutwardNormals(mesh.surface, resolve);
+        std::cout << "analytic-difference-cavity: shape=" << (cavityShape == 0 ? "box" : "sphere")
+            << " polys=" << mesh.surface->GetNumberOfPolys() << " cells=" << counts.cells
+            << " cap_cells=" << capCells << " cavity_cells=" << cavityCells
+            << " bad_cell=" << counts.badCell << " bad_point=" << counts.badPoint
+            << " passed\n";
+        Require(counts.unclassified == 0 && counts.badCell == 0 && counts.badPoint == 0,
+            "difference cavity shell has flipped cell or point normals");
+        Require(capCells > 0 && cavityCells > 0,
+            "difference cavity shell lost its outer surface or inner wall");
+    }
+    // 用例 3：三个不同旋转角的斜切盒串联 Intersection（KeepInside），模拟真瓶多盒
+    // 斜切跨域面；旋转盒面与域盖面交界处不得出现翻转三角。
+    {
+        const auto first = MakeOutwardTestBox(center, {10.0, 6.0, 7.0}, 35, 25, 20);
+        const auto second = MakeOutwardTestBox(center, {11.0, 8.0, 7.0}, -30, 15, -40);
+        const auto third = MakeOutwardTestBox(center, {9.0, 7.0, 8.0}, 15, -35, 60);
+        const std::array<RoiPrimitive,3> boxes{first, second, third};
+        RoiDefinition definition;
+        definition.nodes = {
+            {RoiNodeKind::SourceDomain},
+            {RoiNodeKind::Primitive, first},
+            {RoiNodeKind::Primitive, second},
+            {RoiNodeKind::Primitive, third},
+            {RoiNodeKind::Intersection, {}, 0, 1},
+            {RoiNodeKind::Intersection, {}, 4, 2},
+            {RoiNodeKind::Intersection, {}, 5, 3}};
+        const auto mesh = RoiAnalyticDisplay::Build(definition, domain, {});
+        Require(mesh.surface && mesh.surface->GetNumberOfPolys() > 0,
+            "multi-box intersection analytic shell is empty");
+        std::array<RoiSparse::Matrix,3> inverses{};
+        for (std::size_t index = 0; index < boxes.size(); ++index) {
+            inverses[index] = RoiSparse::Inverse(boxes[index].localToSource);
+        }
+        std::size_t capCells = 0;
+        const auto resolve = [&](const RoiSparse::Point& centroid,
+            std::array<double,3>& outward) {
+            for (std::size_t index = 0; index < boxes.size(); ++index) {
+                const auto local = RoiSparse::Map(inverses[index], centroid);
+                int axis = 0;
+                for (int k = 1; k < 3; ++k) {
+                    if (std::abs(local[k]) > std::abs(local[axis])) axis = k;
+                }
+                if (std::abs(std::abs(local[axis]) - 1.0) < 1e-7) {
+                    RoiSparse::Point normal{};
+                    normal[axis] = local[axis] >= 0 ? 1.0 : -1.0;
+                    outward = RoiSparse::Normal(inverses[index], normal);
+                    return true;
+                }
+            }
+            const auto index = RoiSparse::Map(domain.sourceToIndex, centroid);
+            for (int k = 0; k < 3; ++k) {
+                for (int side = 0; side < 2; ++side) {
+                    if (std::abs(index[k] - domain.extent[k * 2 + side]) < 1e-6) {
+                        ++capCells;
+                        RoiSparse::Point normal{};
+                        normal[k] = side == 0 ? -1.0 : 1.0;
+                        outward = RoiSparse::Normal(domain.sourceToIndex, normal);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const auto counts = CheckOutwardNormals(mesh.surface, resolve);
+        std::cout << "analytic-multi-box: polys=" << mesh.surface->GetNumberOfPolys()
+            << " cells=" << counts.cells << " cap_cells=" << capCells
+            << " unclassified=" << counts.unclassified << " bad_cell=" << counts.badCell
+            << " bad_point=" << counts.badPoint << " passed\n";
+        Require(counts.unclassified == 0 && counts.badCell == 0 && counts.badPoint == 0,
+            "multi-box intersection shell has flipped cell or point normals near domain caps");
+        Require(capCells > 0, "multi-box intersection shell lost its domain caps");
     }
 }
 
@@ -5131,7 +5437,13 @@ static int Run(int argc,char** argv)
     }
 #endif
     try {if(argc==2 && std::string(argv[1])=="vg-volume"){TestVolumePresentation();TestVolumeEffectAllowsIsoDataStage();TestVolumeEffectPolyDataTarget();return 0;}if(argc==2 && std::string(argv[1])=="vg-boundary-display"){TestBoundaryPresentation();return 0;}
-        if(argc==2&&std::string(argv[1])=="roi-shell"){TestTrueRoiShellInnerCavity();TestAnalyticCropRoiDisplay();TestAnalyticOverDomainBoxAndUnion();return 0;}
+        if (argc == 2 && std::string(argv[1]) == "roi-shell") {
+            TestTrueRoiShellInnerCavity();
+            TestAnalyticCropRoiDisplay();
+            TestAnalyticOverDomainBoxAndUnion();
+            TestAnalyticOpenShellAndDifferenceOutwardNormals();
+            return 0;
+        }
         if(argc==2&&std::string(argv[1])=="roi-shell-contour"){TestShellContourOccludedBrush();return 0;}
         if(argc==2&&std::string(argv[1])=="vg-shapes"){TestCurves();return 0;}
         if(argc==2&&std::string(argv[1])=="projection-render-demand"){TestSparseProjectionRenderDemand();return 0;}
@@ -5165,6 +5477,7 @@ static int Run(int argc,char** argv)
         if(argc==2&&std::string(argv[1])=="roi-async"){TestAsyncCompletionContract();return 0;}
         if(argc==2&&std::string(argv[1])=="roi-internal-lease"){TestInternalLeaseAuthority();return 0;}
         TestSimpleSliceSourceIntersection();TestContourDraftReplacement();TestSparseProjectionCapFrames();TestPublicProjectionCapWorker();TestCapFeedbackFrameRetirement();TestSparseProjectionCapRetirement();TestSparseProjectionMask();TestProjectionFrameResources();TestSparseProjectionViews();TestSparseProjectionViewport();TestSelectedSurfaceLayerSections();TestTrueRoiShellInnerCavity();TestAnalyticCropRoiDisplay();TestAnalyticOverDomainBoxAndUnion();TestShellContourOccludedBrush();TestFormalProjectionRetirement();TestFormalHideShowWhilePreparing();TestMultiRoiSimultaneousDisplay();TestLargeRoiDisplayLod();TestEmptyComplexRoiDisplayStatus();TestSliceOnlyProductRequires3DUpgrade();TestFormalDisplaySurvivesDraftPreemption();TestSparseGeometryFunctions();TestSparseContourStageCancellation();TestSparseClippingAndObservers();TestSparseValidityAndIndependentViews();TestSparseMeshSourceAndHalfSpace();TestSparseDegenerateMeshAndCrossingContours();TestEditor();TestCurves();TestDrawingAndLatestOperation();TestOperationNotificationLifetime();TestOutputIdentityAndDisplay();TestAppliedSplit();TestPreparedRoiCandidateContract();TestAsyncCompletionContract();TestInternalLeaseAuthority();TestCommittedComplexDisplayStatus();TestControlPointEditing();TestSliceHandlesAndDrawingGestures();TestSliceBoxHandleLayout();TestSliceHandlesAndDrawingGestures(true);
+        TestAnalyticOpenShellAndDifferenceOutwardNormals();
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

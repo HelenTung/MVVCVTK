@@ -186,7 +186,10 @@ QProgressBar {
 QProgressBar::chunk { background: @primary; border-radius: 1px; }
 QProgressBar:disabled { background: @disabledSurface; border-color: @disabledLine; }
 QToolBar, QWidget#workbenchTopbar {
-    background: @surface; border: 0; spacing: 4px; padding: 4px 7px;
+    background: @surface;
+    border: 0;
+    spacing: 4px;
+    padding: 4px 0px;
 }
 QToolBar::separator { width: 1px; background: @divider; margin: 4px 6px; }
 QDockWidget {
@@ -438,15 +441,12 @@ QTextEdit:disabled, QPlainTextEdit:disabled {
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
 QTextEdit:focus, QPlainTextEdit:focus { border: 1px solid @focus; }
 QLineEdit[uiInvalid="true"], QComboBox[uiInvalid="true"] { border: 2px solid @error; }
-QComboBox QAbstractItemView, QMenu {
+QComboBox QAbstractItemView {
     background: @surface; color: @text; border: 1px solid @divider; border-radius: 2px;
     selection-background-color: @primary; selection-color: #ffffff; padding: 4px;
 }
-QMenu::item { padding: 6px 24px 6px 12px; border-radius: 2px; }
-QMenu::item:selected { background: @primary; color: #ffffff; }
-QMenu::item:disabled { color: @disabledText; }
-QMenu::separator { height: 1px; background: @divider; margin: 4px 8px; }
-QMenu::right-arrow { width: 8px; height: 8px; margin-right: 6px; }
+/* 菜单框与菜单项完全由应用级 AlignedMenuProxyStyle 绘制：Qt 5.14 下任何命中
+   QMenu 的 QSS 规则都会让 QStyleSheetStyle 接管菜单项并绕过代理样式。 */
 QCheckBox, QRadioButton { spacing: 6px; border: 1px solid transparent; padding: 1px; }
 QCheckBox:focus, QRadioButton:focus { border: 1px dashed @focus; }
 QCheckBox::indicator:unchecked {

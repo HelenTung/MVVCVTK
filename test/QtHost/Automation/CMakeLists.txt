@@ -5,7 +5,9 @@ add_executable(qt_feature_tests main.cpp TestCaseRunner.cpp
     RoiContinuousRegression.py ReportLargeRegression.py
     Stage15_3VgmaxTests.h Stage15_3LaneATests.cpp Stage15_3LaneBTests.cpp
     Stage15_3LaneCTests.cpp Stage15_3LaneDTests.cpp Stage15_3LaneETests.cpp
-    Stage15_4Wave1Tests.cpp Stage15_4VgmaxTests.cpp Stage15_4VgmaxTests.h)
+    Stage15_4Wave1Tests.cpp Stage15_4VgmaxTests.cpp Stage15_4VgmaxTests.h
+    Stage15_5UserFixTests.h Stage15_5TestSupport.h Stage15_5TestSupport.cpp
+    Stage15_5UiTests.cpp Stage15_5BottleTests.cpp)
 if(TARGET MVVCVTK::GapAnalysis)
     target_sources(qt_feature_tests PRIVATE GapReportTests.cpp GapReportTests.h)
 endif()
@@ -40,6 +42,18 @@ add_test(NAME QtFeature.Stage15_4Vgmax COMMAND qt_feature_tests --background --s
     --stage15-4-vgmax-output "${CMAKE_CURRENT_BINARY_DIR}/stage15-4-vgmax-$<CONFIG>")
 SetTestRuntime(QtFeature.Stage15_4Vgmax qt_feature_tests)
 set_tests_properties(QtFeature.Stage15_4Vgmax PROPERTIES RUN_SERIAL TRUE TIMEOUT 900)
+# Stage-15.5 用户修复：T7/T8 顶栏/菜单与 T1–T6/T9–T11 真瓶闭环；
+# 真瓶路径由 cache 变量显式传入，缺省时真瓶用例记 BLOCKED 而不是伪造。
+set(MVVCVTK_STAGE15_5_RAW "" CACHE FILEPATH
+    "Stage-15.5 真瓶 RAW 路径；为空时真瓶用例记 BLOCKED")
+set(stage15_5_args --background --stage15-5-user-fixes
+    --stage15-5-output "${CMAKE_CURRENT_BINARY_DIR}/stage15-5-$<CONFIG>")
+if(MVVCVTK_STAGE15_5_RAW)
+    list(APPEND stage15_5_args --stage15-5-raw "${MVVCVTK_STAGE15_5_RAW}")
+endif()
+add_test(NAME QtFeature.Stage15_5UserFixes COMMAND qt_feature_tests ${stage15_5_args})
+SetTestRuntime(QtFeature.Stage15_5UserFixes qt_feature_tests)
+set_tests_properties(QtFeature.Stage15_5UserFixes PROPERTIES RUN_SERIAL TRUE TIMEOUT 0)
 # Stage 2C UI/报告/导入回归：合成 8³ 小数据只证明 UI/协议闭环，不冒充真实数据验收。
 add_test(NAME QtFeature.Remediation3hUi COMMAND qt_feature_tests --background --remediation3h-ui
     --remediation3h-output "${CMAKE_CURRENT_BINARY_DIR}/remediation3h-ui-$<CONFIG>")

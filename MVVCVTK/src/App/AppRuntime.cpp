@@ -28,6 +28,112 @@ RenderInternal::EffectState GetStrategyEffectState(
                     : RenderInternal::EffectState{};
 }
 
+// 同一 stagedRevision 至多实际绘制两趟；与 CropShaderController 的
+// m_stageRenderCount >= 2 编译失败判定对齐，避免真实编译失败后无限探测。
+constexpr unsigned kShaderProbeRenderLimit = 2;
+
+// 后缓冲探针结果：isAvailable=false 表示窗口尚未就绪，未执行 Render，
+// 调用方不得消耗探测次数。
+struct ShaderProbeResult final {
+    bool isAvailable = false;
+    bool isRendered = false;
+    bool isSucceeded = false;
+};
+
+// 在 SwapBuffers 关闭的后缓冲渲染一帧，使 Staged 效果收到 mapper 的
+// UpdateShaderEvent。零透明度等值面的 actor 被隐藏，VTK 会跳过 mapper，
+// 因此需要临时把材质不透明度提到 1.0；RAII 保证正常返回与异常路径都恢复
+// SwapBuffers 与原始材质，opacity==0 不会泄漏到屏幕。
+ShaderProbeResult RunShaderProbe(vtkRenderWindow* window,
+    AbstractVisualStrategy* strategy, const RenderParams& savedParams,
+    const bool needsVisibleProbe)
+{
+    ShaderProbeResult result;
+    if (!window || !strategy) return result;
+    auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(window);
+    if (window->CheckInRenderStatus()
+        || (!window->GetDoubleBuffer() && !window->GetOffScreenRendering())
+        || (generic && (!generic->GetReadyForRendering()
+            || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0))) {
+        return result;
+    }
+    result.isAvailable = true;
+    struct ProbeGuard final {
+        vtkRenderWindow* window = nullptr;
+        AbstractVisualStrategy* strategy = nullptr;
+        RenderParams savedParams;
+        vtkSmartPointer<vtkCallbackCommand> callback;
+        unsigned long endTag = 0;
+        unsigned long errorTag = 0;
+        int swapBuffers = 0;
+        bool ended = false;
+        bool failed = false;
+        bool restoresVisualState = false;
+        ~ProbeGuard()
+        {
+            if (window) window->SetSwapBuffers(swapBuffers);
+            if (window && endTag) window->RemoveObserver(endTag);
+            if (window && errorTag) window->RemoveObserver(errorTag);
+            if (callback) callback->SetClientData(nullptr);
+            if (restoresVisualState && strategy) {
+                try {
+                    (void)strategy->SetVisualState(savedParams, UpdateFlags::Material);
+                }
+                catch (...) {
+                }
+            }
+        }
+    } guard;
+    guard.window = window;
+    guard.strategy = strategy;
+    guard.savedParams = savedParams;
+    guard.swapBuffers = window->GetSwapBuffers();
+    guard.callback = vtkSmartPointer<vtkCallbackCommand>::New();
+    guard.callback->SetClientData(&guard);
+    guard.callback->SetCallback([](vtkObject*, unsigned long event, void* data, void* message) {
+        auto& value = *static_cast<ProbeGuard*>(data);
+        if (event == vtkCommand::EndEvent) value.ended = true;
+        if (event == vtkCommand::ErrorEvent) {
+            value.failed = true;
+            RenderInternal::ForwardVtkErrorEvent(message);
+        }
+    });
+    guard.endTag = window->AddObserver(vtkCommand::EndEvent, guard.callback);
+    guard.errorTag = window->AddObserver(vtkCommand::ErrorEvent, guard.callback);
+    try {
+        if (needsVisibleProbe) {
+            // 先置位恢复意图：即使 SetVisualState 只写入一部分也必须还原。
+            guard.restoresVisualState = true;
+            auto probeParams = savedParams;
+            probeParams.material.opacity = 1.0;
+            if (!strategy->SetVisualState(probeParams, UpdateFlags::Material)) {
+                return result;
+            }
+        }
+        window->SwapBuffersOff();
+        result.isRendered = true;
+        window->Render();
+        result.isSucceeded = guard.ended && !guard.failed;
+    }
+    catch (...) {
+        result.isSucceeded = false;
+    }
+    if (guard.restoresVisualState) {
+        try {
+            if (strategy->SetVisualState(savedParams, UpdateFlags::Material)) {
+                guard.restoresVisualState = false;
+            }
+            else {
+                result.isSucceeded = false;
+            }
+        }
+        catch (...) {
+            result.isSucceeded = false;
+        }
+    }
+    return result;
+}
+
 // 来源文件身份：同一 uri/数据集身份、同一内容（摘要或字节数）与同维度的重载
 // 才视为同一来源；值域/spacing/origin 的变化不改变来源身份（同源重载按新值域
 // 校验显式节点）。空 uri 与摘要/维度变化一律按换源处理。
@@ -2308,9 +2414,61 @@ bool AppRuntime::SendPendingUpdates()
         if (status == DataStageStatus::Preparing) m_hasDataRefreshNeed = true;
     }
     const bool isStrategySet = SetStrategyState();
+    // 普通运行阶段复用后缓冲探针：零透明度等值面隐藏 actor 后，新 Staged 的
+    // 着色器只能在一次可见后缓冲绘制中完成 Ready。
+    TryProbeStagedIsoShader();
 
     // completion 只排入 owner 槽；具体 frame pump 在所需 Render 返回后派发。
     return isStrategySet && !GetHasTransitionFailure();
+}
+
+// 仅当零透明度等值面仍有一个待渲染的 Staged 着色器时补一次后缓冲探针；
+// 按 stagedRevision 记录真实渲染次数并限制为两趟，防重入、防无限探测。
+void AppRuntime::TryProbeStagedIsoShader()
+{
+    if (!GetIsOwnerThread() || m_dataStage || !m_currentStrategy
+        || !m_currentMode
+        || (*m_currentMode != VizMode::IsoSurface
+            && *m_currentMode != VizMode::CompositeIsoSurface)
+        || !m_viewState || !m_sharedState
+        || m_viewState->GetMaterial().opacity != 0.0) {
+        return;
+    }
+    if (m_isShaderProbeActive) return;
+    const auto effectState = GetStrategyEffectState(m_currentStrategy.get());
+    if (effectState.status != RenderInternal::EffectStatus::Staged
+        || effectState.stagedRevision == 0) {
+        return;
+    }
+    if (m_shaderProbeRevision != effectState.stagedRevision) {
+        m_shaderProbeRevision = effectState.stagedRevision;
+        m_shaderProbeRenders = 0;
+    }
+    if (m_shaderProbeRenders >= kShaderProbeRenderLimit) return;
+    struct ProbeActiveGuard final {
+        bool& active;
+        explicit ProbeActiveGuard(bool& value) : active(value) { active = true; }
+        ~ProbeActiveGuard() { active = false; }
+    } probeActive(m_isShaderProbeActive);
+    const auto params = GetRenderParams(UpdateFlags::Material);
+    const auto probe = RunShaderProbe(m_renderWindow, m_currentStrategy.get(),
+        params, true);
+    if (!probe.isAvailable) {
+        // 窗口尚未就绪：不消耗次数，保持可调度，等下一次准备就绪时再探。
+        SetDirty();
+        return;
+    }
+    if (!probe.isRendered) {
+        // 探针材质被拒绝等未实际绘制的情况不计次数，也不在失败态空转。
+        return;
+    }
+    ++m_shaderProbeRenders;
+    const auto next = GetStrategyEffectState(m_currentStrategy.get());
+    if (next.status == RenderInternal::EffectStatus::Staged
+        && m_shaderProbeRenders < kShaderProbeRenderLimit) {
+        // 本趟未推进着色器（常见于首帧只建程序）：保持可调度以跑第二趟。
+        SetDirty();
+    }
 }
 
 bool AppRuntime::SendReloadUpdate()
@@ -3647,53 +3805,16 @@ DataStageStatus AppRuntime::SetDataStageReady(
         if (effect) {
             auto effectState = GetStrategyEffectState(stage.nextStrategy.get());
             if (effectState.status==RenderInternal::EffectStatus::Staged) {
-                auto window=m_renderWindow;
-                auto* generic=vtkGenericOpenGLRenderWindow::SafeDownCast(window);
-                if (!window || window->CheckInRenderStatus() || (!window->GetDoubleBuffer() && !window->GetOffScreenRendering())
-                    || (generic && (!generic->GetReadyForRendering()
-                        || window->GetSize()[0] <= 0 || window->GetSize()[1] <= 0)))
-                    throw std::runtime_error("Candidate render context is unavailable.");
-                struct RenderWatch final {
-                    vtkSmartPointer<vtkRenderWindow> window;
-                    vtkSmartPointer<vtkCallbackCommand> callback;
-                    unsigned long endTag=0,errorTag=0;
-                    bool ended=false,failed=false;
-                    int swapBuffers=0;
-                    ~RenderWatch() {
-                        window->SetSwapBuffers(swapBuffers);
-                        if(endTag)window->RemoveObserver(endTag);
-                        if(errorTag)window->RemoveObserver(errorTag);
-                        if(callback)callback->SetClientData(nullptr);
-                    }
-                } watch;
-                watch.window=window;watch.swapBuffers=window->GetSwapBuffers();
-                watch.callback=vtkSmartPointer<vtkCallbackCommand>::New();
-                watch.callback->SetClientData(&watch);
-                watch.callback->SetCallback([](vtkObject*,unsigned long event,void* data,void* message) {
-                    auto& value=*static_cast<RenderWatch*>(data);
-                    if(event==vtkCommand::EndEvent)value.ended=true;
-                    if (event == vtkCommand::ErrorEvent) {
-                        value.failed = true;
-                        RenderInternal::ForwardVtkErrorEvent(message);
-                    }
-                });
-                watch.endTag=window->AddObserver(vtkCommand::EndEvent,watch.callback);
-                watch.errorTag=window->AddObserver(vtkCommand::ErrorEvent,watch.callback);
                 // Hidden iso actors skip the mapper and its shader callbacks. Draw the
                 // candidate in the back buffer to validate the replay, then restore visibility.
                 const bool needsVisibleProbe = stage.nextParams.material.opacity == 0.0
                     && (stage.mode == VizMode::IsoSurface || stage.mode == VizMode::CompositeIsoSurface);
-                if (needsVisibleProbe) {
-                    auto probeParams = stage.nextParams;
-                    probeParams.material.opacity = 1.0;
-                    if (!stage.nextStrategy->SetVisualState(probeParams, UpdateFlags::Material))
-                        throw std::runtime_error("Candidate shader probe material was rejected.");
-                }
-                window->SwapBuffersOff();
-                window->Render();
-                if (needsVisibleProbe && !stage.nextStrategy->SetVisualState(stage.nextParams, UpdateFlags::Material))
-                    throw std::runtime_error("Candidate visual state could not be restored after shader validation.");
-                if (!watch.ended || watch.failed) throw std::runtime_error("Candidate shader render failed.");
+                const auto probe = RunShaderProbe(m_renderWindow,
+                    stage.nextStrategy.get(), stage.nextParams, needsVisibleProbe);
+                if (!probe.isAvailable)
+                    throw std::runtime_error("Candidate render context is unavailable.");
+                if (!probe.isSucceeded)
+                    throw std::runtime_error("Candidate shader render failed.");
                 effectState=GetStrategyEffectState(stage.nextStrategy.get());
             }
             const bool hasNoReplay =

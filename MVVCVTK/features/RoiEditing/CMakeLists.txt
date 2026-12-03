@@ -8,6 +8,7 @@ add_library(roi_editing STATIC ${roiEditingHeaders} src/RoiEditingHostFeature.cp
     src/Interaction/RoiControlPointWidget.cpp
     src/RoiSliceControls.h
     src/RoiAnalyticDisplay.h src/RoiAnalyticDisplay.cpp
+    src/RoiAnalyticDomainBoundary.cpp
     src/RoiSparseProjectionGeometry.cpp src/RoiSparseProjectionView.cpp src/RoiVolumeEffect.h src/RoiVolumeEffect.cpp)
 add_library(MVVCVTK::RoiEditing ALIAS roi_editing)
 target_include_directories(roi_editing PUBLIC "$<BUILD_INTERFACE:${roiEditingStage}>"

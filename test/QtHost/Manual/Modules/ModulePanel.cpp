@@ -8,6 +8,7 @@
 #include "Support/ReferenceDataSource.h"
 #include "Support/UiText.h"
 #include "Support/ActionPolicy.h"
+#include "Support/AlignedMenuStyle.h"
 #include "Support/SceneNodes.h"
 #include "Support/CatalogNodes.h"
 #include "Support/SceneGraph.h"
@@ -142,6 +143,7 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
     m_parameterTabs->setMinimumContentsLength(8);m_parameterTabs->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_moreOperations = new QToolButton(this); m_moreOperations->setObjectName("moreOperations"); m_moreOperations->setText("工具");m_moreOperations->setAccessibleName("操作工具");
     m_moreOperations->setPopupMode(QToolButton::InstantPopup); m_operationMenu = new QMenu(m_moreOperations); m_operationMenu->setToolTipsVisible(true); m_moreOperations->setMenu(m_operationMenu);primaryRow->addWidget(m_moreOperations);
+    AlignedMenuStyle::ApplyMenuStyle(m_operationMenu);
     m_taskTabs=new QComboBox(this);m_taskTabs->setObjectName("businessTaskTabs");m_taskTabs->setAccessibleName("操作分组");
     const QStringList taskGroups=m_name=="Roi"?QStringList{"创建","编辑","运算","管理"}:m_name=="Alignment"?QStringList{"对齐","体素体积","几何拟合","截面与尺寸","偏差","报告"}:QStringList{};
     for(const auto& group:taskGroups){m_taskTabs->addItem(group);if(m_taskGroup.isEmpty())m_taskGroup=group;}
@@ -239,6 +241,7 @@ ModulePanel::ModulePanel(TestContext context, QString name, QWidget* parent)
         m_nodes->setCurrentItem(item, 0, QItemSelectionModel::NoUpdate); SetNode(item);
         const auto context = m_node;
         QMenu menu(this); menu.setObjectName("sceneNodeMenu");
+        AlignedMenuStyle::ApplyMenuStyle(&menu);
         for (const auto v : m_node["actions"].toArray()) {
             const auto action = v.toString(); if (!m_entries.count(action)) continue;
             auto* entry = menu.addAction(GetActionText(m_name, action), this, [this, action, context] { SendButton(action, context); });

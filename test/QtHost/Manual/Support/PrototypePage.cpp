@@ -4,6 +4,7 @@
 #include <array>
 #include <utility>
 #include "PrototypePage.h"
+#include "AlignedMenuStyle.h"
 #include "PrototypeLayout.h"
 #include "BusinessStatistics.h"
 #include "Modules/ModulePanel.h"
@@ -830,6 +831,7 @@ void PrototypePage::BuildTrailingButton(QWidget* parent, QHBoxLayout* layout, co
             const auto choices = m_referenceChoices.value(constant);
             if (choices.isEmpty()) { SetStatus("当前会话没有可选对象。", true); return; }
             QMenu menu(this);
+            AlignedMenuStyle::ApplyMenuStyle(&menu);
             for (const auto& choice : choices) {
                 auto* entry = menu.addAction(choice.second);
                 entry->setData(choice.first);
@@ -5775,7 +5777,7 @@ void PrototypePage::SendCropSaveRoi()
 {
     if (!m_panel || !m_cropConfirmed) return;
     try {
-        m_panel->SendAction("SaveRoi", QJsonObject{{"name", "crop-roi"}},
+        m_panel->SendAction("SaveRoi", QJsonObject{},
             [this](const QString& status, const QJsonObject& result) {
                 std::cout<<"CROP save-roi status="<<status.toStdString()
                          <<" message="<<result.value("message").toString().toStdString()<<'\n';

@@ -1,17 +1,20 @@
 // 测试用途：验证裁剪控件调整、预览确认、历史导航、发布结果及恢复源数据的业务闭环。
 #include "ModuleFactories.h"
+#include "App/CropNodeActionFlow.h"
 #include "Host/CropHostFeature.h"
 #include "Interaction/CropPreviewInternal.h"
 #include "Support/CropFailureText.h"
 #include <iostream>
 #include <map>
 #include <QHash>
+#include <QSet>
 #include <utility>
 #include "Support/RoiSelection.h"
 #include <QElapsedTimer>
 #include <QPointer>
 #include <QTimer>
 #include <algorithm>
+#include <vector>
 #include <vtkNew.h>
 #include <vtkPLYReader.h>
 #include <vtkPolyData.h>
@@ -51,6 +54,35 @@ QString GetDisplayProblem(ModulePanel* panel)
     if(primary && (primary->viewMode==HostRenderMode::IsoSurface || primary->viewMode==HostRenderMode::CompositeIsoSurface) && primary->material.opacity<=0)
         return "三维表面当前已隐藏，请先在“显示”页开启体数据显示或切换体渲染。";
     return {};
+}
+// 默认 ROI 名改为“裁切预览 N ROI”：N 与对象树预览序号一致；同源重名追加 (2)、(3)。
+QString GetUniqueCropRoiName(const std::vector<RoiDescriptor>& descriptors,
+    const DataRevisionRef& source, const QString& base)
+{
+    QSet<QString> names;
+    for (const auto& descriptor : descriptors) {
+        if (descriptor.definition.source == source) {
+            names.insert(QString::fromStdString(descriptor.metadata.name));
+        }
+    }
+    if (!names.contains(base)) {
+        return base;
+    }
+    for (int index = 2; ; ++index) {
+        const auto candidate = QStringLiteral("%1 (%2)").arg(base).arg(index);
+        if (!names.contains(candidate)) {
+            return candidate;
+        }
+    }
+}
+QString GetCropRoiName(ModulePanel* panel, const CropHistorySnapshot& history, CropNodeId node)
+{
+    const auto ordinal = CropNodeActionFlow::PreviewNodeOrdinal(panel->GetObservedState(),
+        QString::number(node));
+    const auto base = ordinal.isEmpty() ? QStringLiteral("裁切预览 ROI")
+        : QStringLiteral("裁切预览 %1 ROI").arg(ordinal);
+    return GetUniqueCropRoiName(panel->GetSession()->GetRoiDescriptors(true),
+        history.sourceRevision, base);
 }
 // 建立裁切文档（Crop.Start/PrepareRoi）前协调唯一的 3D RenderEffect 槽。
 // ROI 独立体渲染会占用该槽；若直接发起文档转场，AppRuntime 会拒绝效果替换并把
@@ -583,11 +615,29 @@ ModulePanel* CreateCropTest(TestContext context,std::shared_ptr<CropHostFeature>
         });
         if(!admission)flow->pending=0;panel->SetAdmission(id,admission.isAccepted);
     },TestPolicy::Compute);
-    panel->AttachAction("SaveRoi",{{"name","crop-roi"}},[panel,feature](auto id,const auto& p){
-        const auto history=feature->GetHistory();
-        CropDocumentRequest request;request.action=CropDocumentAction::SaveRoi;request.documentId=history.documentId;
-        request.requestId=CropHostFeature::CreateRequestId();request.target=GetCropTarget();
-        request.roiMetadata=RoiMetadata{GetText(p,"name").toStdString()};
+    panel->AttachAction("SaveRoi", {{"name", ""}}, [panel, feature](auto id, const auto& p) {
+        const auto history = feature->GetHistory();
+        // 显式 nodeId 必须是当前 appliedHead；不静默回退到别的节点导出。
+        CropNodeId targetNode = 0;
+        if (p.contains("nodeId")) {
+            targetNode = GetId(p.value("nodeId"));
+        }
+        if (targetNode && history.appliedHead != targetNode) {
+            panel->SetComplete(id, "Rejected",
+                {{"message", QStringLiteral("所选裁切预览节点不是当前预览节点，请先切换到该节点再保存。")}});
+            return;
+        }
+        auto name = p.value("name").toString().trimmed();
+        if (name.isEmpty()) {
+            name = GetCropRoiName(panel, history,
+                targetNode ? targetNode : history.appliedHead);
+        }
+        CropDocumentRequest request;
+        request.action = CropDocumentAction::SaveRoi;
+        request.documentId = history.documentId;
+        request.requestId = CropHostFeature::CreateRequestId();
+        request.target = GetCropTarget();
+        request.roiMetadata = RoiMetadata{name.toStdString()};
         const auto catalog=panel->GetSession()->GetRoiDescriptors(true);request.expectedCatalogRevision=catalog.empty()?0:catalog.front().catalogRevision;
         const auto admission=feature->SendRequest(request,[owner=QPointer<ModulePanel>(panel),id](CropDocumentOutcome result){
             if(owner)owner->SetComplete(id,result.status==CropEditStatus::Succeeded?"Succeeded":"Failed",

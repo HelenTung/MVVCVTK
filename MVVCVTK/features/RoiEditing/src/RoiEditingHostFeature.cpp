@@ -1399,6 +1399,11 @@ public:
             // 控制点透视遍由 RoiSliceHandleActor 内部按层级完成，不再单挂 xray 手柄 actor。
             m_handleActor->xrayEnabled=true;
         }
+        // 2D 切片轮廓与控制点是图像注释：构造后即固定在覆盖遍无深度绘制，
+        // 且不进入 GL_GREATER 透视遍；3D 角色仍由 SetBoundaryMode 决定绘制阶段。
+        m_actor->allOnTop = GetIsSlice();
+        m_handleActor->allOnTop = GetIsSlice();
+        m_xrayActor->enabled = !GetIsSlice();
     }
     ~RoiOverlay() override {RemoveCameraObserver();if(m_renderer)FeatureOverlayBase::DetachRenderer(m_renderer.GetPointer());}
     void AttachRenderer(vtkSmartPointer<vtkRenderer> renderer) override {
@@ -1426,18 +1431,36 @@ public:
         m_regionDisplay=false;m_regions.reset();m_regionData->Initialize();m_regionBlocks.reset();m_blockCount=0;ClearDisplayActors();
     }
     void SetErrorNotifier(std::function<void()> notify){m_errorNotifier=std::move(notify);}
-    void SetBoundaryMode(RoiBoundaryDisplay mode){
-        m_boundaryMode=mode;const bool top=mode==RoiBoundaryDisplay::AllOnTop;
-        m_actor->allOnTop=top;m_frontActor->allOnTop=top;m_backActor->allOnTop=top;m_regionActor->allOnTop=top;m_handleActor->allOnTop=top;
-        m_edgeActor->allOnTop=top;
-        m_shell->allOnTop=top;m_shellContour->allOnTop=top;
-        const bool xray=m_boundaryMode==RoiBoundaryDisplay::Default;
-        m_xrayActor->enabled=xray;
-        m_handleActor->xrayEnabled=xray && !GetIsSlice();
+    void SetBoundaryMode(RoiBoundaryDisplay mode)
+    {
+        m_boundaryMode = mode;
+        const bool top = mode == RoiBoundaryDisplay::AllOnTop;
+        // 2D 切片轮廓与控制点是图像注释：固定在覆盖遍无深度绘制，且不进入
+        // GL_GREATER 透视遍；其余 3D 角色仍只由 top 决定绘制阶段。
+        m_actor->allOnTop = top || GetIsSlice();
+        m_handleActor->allOnTop = top || GetIsSlice();
+        m_frontActor->allOnTop = top;
+        m_backActor->allOnTop = top;
+        m_regionActor->allOnTop = top;
+        m_edgeActor->allOnTop = top;
+        m_shell->allOnTop = top;
+        m_shellContour->allOnTop = top;
+        const bool xray = m_boundaryMode == RoiBoundaryDisplay::Default;
+        m_xrayActor->enabled = xray && !GetIsSlice();
+        m_handleActor->xrayEnabled = xray && !GetIsSlice();
         ApplyShellContourColour(m_contourColour);
         SetRegionVisible(m_requestedVisible);
-        if(mode==RoiBoundaryDisplay::Off)for(auto& actor:m_sectionActors)if(actor)actor->SetVisibility(false);
-        if(m_renderer)m_renderer->Modified();
+        if (mode == RoiBoundaryDisplay::Off) {
+            for (auto& actor : m_sectionActors) {
+                if (!actor) {
+                    continue;
+                }
+                actor->SetVisibility(false);
+            }
+        }
+        if (m_renderer) {
+            m_renderer->Modified();
+        }
     }
     void SetInputData(vtkSmartPointer<vtkDataObject>) override {}
     void SetOverlayState(const FeatureOverlayState& state) override

@@ -1,4 +1,5 @@
 #include "ObjectBrowser.h"
+#include "AlignedMenuStyle.h"
 #include "CatalogNodes.h"
 #include "UiText.h"
 #include <QTreeWidget>
@@ -574,6 +575,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_tree,&QTreeWidget::customContextMenuRequested,this,[this](const QPoint& point) {
         QMenu menu(this);
+        AlignedMenuStyle::ApplyMenuStyle(&menu);
         const auto selectAll=[this] {
             QTreeWidgetItemIterator it(m_tree);
             while(*it){auto* entry=*it;++it;if(entry->flags()&Qt::ItemIsSelectable)entry->setSelected(true);}
@@ -919,6 +921,7 @@ ObjectBrowser::ObjectBrowser(QWidget* parent) : QWidget(parent)
             const auto text = action=="CreateRoiFromSurface" ? QStringLiteral("生成 ROI…")
                 : action=="Node" && kind=="crop-preview" ? QStringLiteral("从此节点继续裁切")
                 : action=="Node" && kind=="crop-original" ? QStringLiteral("回到原始状态预览")
+                : action == "BuildResult" && kind == "crop-preview" ? QStringLiteral("生成新体数据对象")
                 : action=="UnloadResult" && (id=="volume:"+sourceId || id=="source:"+sourceId)
                     && node["status"].toString()==QStringLiteral("其他体数据") ? QStringLiteral("关闭数据集")
                 : action=="UnloadResult" && (kind=="root"
@@ -1103,15 +1106,36 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
             const bool cropOutput=id.startsWith("crop-output:");
             const bool cropHistory=id.startsWith("crop-history:");
             if(!reference && !surface && !result && !part && !partGroup && !cropOutput && !cropHistory) continue;
-            if(cropHistory){
-                node["kind"]=QStringLiteral("crop-history-node");
-                node["parentKey"]=QStringLiteral("crop");
-                // 对象树只暴露“从此节点继续裁切”和显隐勾选；发布/剪枝仍由裁切页
-                // 与模块自身目录承担，避免树端出现无法闭环的菜单项。
-                auto patches=node["patches"].toObject();
-                node["actions"]=QJsonArray{QStringLiteral("Node"),QStringLiteral("Visibility")};
-                node["patches"]=QJsonObject{{QStringLiteral("Node"),patches.value(QStringLiteral("Node"))},
-                    {QStringLiteral("Visibility"),patches.value(QStringLiteral("Visibility"))}};
+            if (cropHistory) {
+                node["kind"] = QStringLiteral("crop-history-node");
+                node["parentKey"] = QStringLiteral("crop");
+                // 非根预览节点补齐“生成新体数据对象/保存为 ROI”；根节点只保留
+                // “从此节点继续裁切”和显隐勾选，原始状态不做无意义物化。
+                auto patches = node["patches"].toObject();
+                const auto nodeId = node["nodeId"].toString();
+                const auto parent = node["parentNodeId"].toString();
+                const auto visibilityPatch = patches.value(QStringLiteral("Visibility")).toObject();
+                QStringList actions{QStringLiteral("Node")};
+                QJsonObject keptPatches{{QStringLiteral("Node"),
+                    patches.value(QStringLiteral("Node"))}};
+                if (!parent.isEmpty() && parent != QStringLiteral("0")) {
+                    actions.append(QStringLiteral("BuildResult"));
+                    actions.append(QStringLiteral("SaveRoi"));
+                    auto buildPatch =
+                        patches.value(QStringLiteral("BuildResult")).toObject();
+                    buildPatch.insert(QStringLiteral("documentId"),
+                        visibilityPatch.value(QStringLiteral("documentId")));
+                    keptPatches[QStringLiteral("BuildResult")] = buildPatch;
+                    keptPatches[QStringLiteral("SaveRoi")] = QJsonObject{
+                        {QStringLiteral("nodeId"), nodeId},
+                        {QStringLiteral("parentNodeId"), parent},
+                        {QStringLiteral("documentId"),
+                            visibilityPatch.value(QStringLiteral("documentId"))}};
+                }
+                actions.append(QStringLiteral("Visibility"));
+                keptPatches[QStringLiteral("Visibility")] = visibilityPatch;
+                node["actions"] = QJsonArray::fromStringList(actions);
+                node["patches"] = keptPatches;
                 cropHistoryNodes.append(node);
                 continue;
             }
@@ -1147,13 +1171,13 @@ void ObjectBrowser::SetObjects(const QJsonObject& graph,const QJsonArray& region
                     node["patches"] = patches;
                     node["dataActions"] = dataActions;
                 }
-                // 裁切输出节点补齐“保存为区域”入口；模块默认参数已含 name=crop-roi。
+                // 裁切输出节点补齐“保存为 ROI”；名称由模块按当前预览头自动生成。
                 {
                     auto actions = node["actions"].toArray();
                     auto patches = node["patches"].toObject();
                     if (!actions.contains(QJsonValue(QStringLiteral("SaveRoi")))) {
                         actions.append(QStringLiteral("SaveRoi"));
-                        patches[QStringLiteral("SaveRoi")] = QJsonObject{{QStringLiteral("name"), QStringLiteral("crop-roi")}};
+                        patches[QStringLiteral("SaveRoi")] = QJsonObject{};
                         node["actions"] = actions;
                         node["patches"] = patches;
                     }

@@ -516,6 +516,14 @@ public:
     }
 
     void SetEffectBinding(RenderEffectBinding* binding) { m_binding = binding; }
+    RenderEffectBinding* GetEffectBinding() const { return m_binding; }
+    void ResetPieceRendered() { m_pieceRendered = false; }
+    bool ConsumePieceRendered()
+    {
+        const bool rendered = m_pieceRendered;
+        m_pieceRendered = false;
+        return rendered;
+    }
     void SetSharedUploadContext(std::shared_ptr<HostInternal::SharedUploadContext> context)
     {
         m_uploadContext = std::move(context);
@@ -577,6 +585,7 @@ public:
     }
     void RenderPiece(vtkRenderer* renderer, vtkActor* actor) override
     {
+        m_pieceRendered = true;
         CheckSharedUploadContext(renderer);
         // 上下文重建或窗口变化后，旧共享索引立即归还；只改指针，不做 GL 调用。
         if (m_sharedIndex) {
@@ -1434,6 +1443,9 @@ private:
     }
 
     RenderEffectBinding* m_binding = nullptr;
+    // 本帧是否真实进入 Mapper::RenderPiece：零透明度隐藏 actor 时 VTK 跳过
+    // mapper，需要在呈现帧末补一次绑定渲染已完成事务。
+    bool m_pieceRendered = false;
     std::shared_ptr<const IsoSurfaceProduct> m_preparedProduct;
     std::weak_ptr<const IsoSurfaceProduct> m_uploadedProduct;
     std::size_t m_uploadedIndexCount = 0;
@@ -1478,7 +1490,29 @@ struct IsoSurfaceStrategy::AsyncState final {
 
     std::mutex mutex;
     std::optional<Completion> completion;
+    // 零透明度呈现帧的绑定同步观察者：只在 owner 线程安装/移除，按 renderer 绑定。
+    vtkWeakPointer<vtkRenderer> observedRenderer;
+    vtkSmartPointer<vtkCallbackCommand> renderObserver;
+    unsigned long startTag = 0;
+    unsigned long endTag = 0;
 };
+
+// 移除 renderer 上的帧观察者；模板避免在类外命名私有嵌套 AsyncState。
+namespace {
+template <typename State>
+void RemoveRendererFrameObserver(State& state)
+{
+    if (auto* renderer = state.observedRenderer.GetPointer()) {
+        if (state.startTag) renderer->RemoveObserver(state.startTag);
+        if (state.endTag) renderer->RemoveObserver(state.endTag);
+    }
+    if (state.renderObserver) state.renderObserver->SetClientData(nullptr);
+    state.startTag = 0;
+    state.endTag = 0;
+    state.renderObserver = nullptr;
+    state.observedRenderer = nullptr;
+}
+} // namespace
 
 IsoSurfaceStrategy::IsoSurfaceStrategy()
     : IsoSurfaceStrategy(nullptr)
@@ -1534,6 +1568,7 @@ void RenderInternal::RetireIsoMapperInput(AbstractVisualStrategy& strategy)
 
 IsoSurfaceStrategy::~IsoSurfaceStrategy()
 {
+    if (m_asyncState) RemoveRendererFrameObserver(*m_asyncState);
     if (m_taskChannel) {
         (void)m_taskChannel->Stop();
     }
@@ -2097,6 +2132,78 @@ void IsoSurfaceStrategy::AttachRenderer(
     }
     m_renderer = renderer;
     BaseVisualStrategy::AttachRenderer(renderer);
+    if (!m_asyncState
+        || m_asyncState->observedRenderer.GetPointer() == next) {
+        return;
+    }
+    RemoveRendererFrameObserver(*m_asyncState);
+    if (!next) return;
+    // 零透明度等值面在真实呈现帧里被 SetVisibility(0) 隐藏，VTK 不调用
+    // Mapper::RenderPiece，渲染效果的 OnRenderStart/OnRenderStop 与完成端口
+    // 永不入队。这里在 renderer EndEvent 上补齐一次绑定渲染；优先级 1.0f
+    // 确保早于 RenderFrameLifetime 默认 0.0f 的 Capture/End，此时帧仍 open
+    // 且 GL 上下文已 MakeCurrent。所有门禁只接受真实呈现帧，绝不改探针语义。
+    RemoveRendererFrameObserver(*m_asyncState);
+    auto& state = *m_asyncState;
+    state.observedRenderer = next;
+    state.renderObserver = vtkSmartPointer<vtkCallbackCommand>::New();
+    state.renderObserver->SetClientData(this);
+    state.renderObserver->SetCallback(
+        [](vtkObject*, unsigned long event, void* client, void*) {
+            auto* self = static_cast<IsoSurfaceStrategy*>(client);
+            if (!self || !self->m_asyncState) return;
+            if (event == vtkCommand::StartEvent) {
+                if (self->m_mapper) self->m_mapper->ResetPieceRendered();
+                return;
+            }
+            if (event != vtkCommand::EndEvent) return;
+            auto* mapper = self->m_mapper.GetPointer();
+            auto* actor = self->m_actor.GetPointer();
+            auto* renderer = self->m_renderer.GetPointer();
+            if (!mapper || !actor || !renderer) return;
+            // 1) 本帧已真实绘制：正常路径已由 Mapper::RenderPiece 调用绑定。
+            if (mapper->ConsumePieceRendered()) return;
+            // 2) 只补救明确因零透明度隐藏的 actor，而非可见/裁切剔除。
+            if (actor->GetVisibility() != 0) return;
+            // 3) 只处理当前绑定 renderer 且 actor 仍在挂载中的策略。
+            if (renderer != self->m_asyncState->observedRenderer.GetPointer()
+                || !renderer->HasViewProp(actor)) {
+                return;
+            }
+            // 4) 只接受真实呈现帧；SwapBuffersOff 的验证探针 isPresented 必须保持 false。
+            auto* window = vtkOpenGLRenderWindow::SafeDownCast(
+                renderer->GetRenderWindow());
+            if (!window || window->GetSwapBuffers() == 0) return;
+            // 5) 只同步当前绑定的效果，候选/旧绑定不参与呈现认证。
+            auto* binding = mapper->GetEffectBinding();
+            if (!binding
+                || self->GetRenderEffectUse() != RenderBindingUse::Current) {
+                return;
+            }
+            // 6) 已在 Phase 1 完成 Ready->Commit，且呈现修订确实需要推进。
+            const auto effectState = self->GetEffectStateInternal();
+            if (effectState.status != RenderInternal::EffectStatus::Committed
+                || effectState.activeRevision == 0
+                || effectState.renderedRevision == effectState.activeRevision) {
+                return;
+            }
+            // 7) Phase 1 已真实上传 vertexMC VBO，确保 StartRender 的 program
+            // 路径与坐标精度在补绘帧仍然有效。
+            auto* input = vtkPolyData::SafeDownCast(
+                mapper->GetInputDataObject(0, 0));
+            auto* vbos = mapper->GetVBOs();
+            if (!input || input->GetNumberOfPoints() == 0
+                || !vbos || !vbos->GetVBO("vertexMC")) {
+                return;
+            }
+            if (binding->OnRenderStart(renderer)) {
+                (void)binding->OnRenderStop();
+            }
+        });
+    state.startTag = next->AddObserver(
+        vtkCommand::StartEvent, state.renderObserver);
+    state.endTag = next->AddObserver(
+        vtkCommand::EndEvent, state.renderObserver, 1.0f);
 }
 
 void IsoSurfaceStrategy::SetInteractionPeeling(const bool isInteracting)
@@ -2134,6 +2241,9 @@ void IsoSurfaceStrategy::DetachRenderer(
 {
     // 切走时恢复进入交互前的设置，避免把交互档留在别的显示路径上。
     SetInteractionPeeling(false);
+    // 必须在 BaseVisualStrategy::DetachRenderer 释放 frame lifetime/binding 之前
+    // 先摘掉本策略的 renderer 观察者。
+    if (m_asyncState) RemoveRendererFrameObserver(*m_asyncState);
     m_renderer = nullptr;
     BaseVisualStrategy::DetachRenderer(std::move(renderer));
 }

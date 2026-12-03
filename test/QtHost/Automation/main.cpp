@@ -2,6 +2,7 @@
 #include "../../VtkTestDiagnostics.h"
 #include "App/TestWindow.h"
 #include "App/PrototypePages.h"
+#include "Support/AlignedMenuStyle.h"
 #include "Support/WorkbenchStyle.h"
 #include "Support/UiText.h"
 #include "Support/PrototypePage.h"
@@ -15,6 +16,7 @@
 #include "ReportWorkflowTests.h"
 #include "ReportLargeTests.h"
 #include "Stage15_3VgmaxTests.h"
+#include "Stage15_5UserFixTests.h"
 #include <QApplication>
 #include <QAbstractButton>
 #include <QLabel>
@@ -23,6 +25,7 @@
 #include <QDir>
 #include <QCommandLineParser>
 #include <QSurfaceFormat>
+#include <QStyleFactory>
 #include <QMetaObject>
 #include <QVTKOpenGLNativeWidget.h>
 #include <iostream>
@@ -201,6 +204,18 @@ static int RunWorkbench(int argc, char* argv[])
     auto format = QVTKOpenGLNativeWidget::defaultFormat(); format.setSamples(0); format.setAlphaBufferSize(8);
     QSurfaceFormat::setDefaultFormat(format);
     QApplication app(argc, argv);
+    // 与 QtFeatureManual 同一字体与菜单代理链：菜单项矢量绘制/对齐必须先在
+    // setStyleSheet 之前装为基样式，否则 QStyleSheetStyle 会绕过代理。
+    app.setFont(Manual::GetWorkbenchFont());
+    QStyle* menuBaseStyle = QStyleFactory::create(app.style()->objectName());
+    if (!menuBaseStyle) {
+        menuBaseStyle = QStyleFactory::create(QStringLiteral("Fusion"));
+    }
+    if (menuBaseStyle) {
+        app.setStyle(new Manual::AlignedMenuProxyStyle(menuBaseStyle));
+    } else {
+        app.setStyle(new Manual::AlignedMenuProxyStyle());
+    }
     app.setStyleSheet(Manual::GetWorkbenchStyle());
     Manual::InstallWorkbenchWindowTheme();
     QCommandLineParser parser;
@@ -223,6 +238,10 @@ static int RunWorkbench(int argc, char* argv[])
     parser.addOption({"stage15-4-screenshots-hidpi", "采集 Stage-15.4 的 1280×800@125% 具名截图", "dir"});
     parser.addOption({"stage15-4-real-bottle", "在真实瓶体 RAW 上运行 Stage-15.4 闭环", "dir"});
     parser.addOption({"stage15-4-real-bottle-input", "真实瓶体 RAW 路径", "path"});
+    parser.addOption({"stage15-5-user-fixes", "Stage-15.5 用户修复外置自动化（T1–T11）"});
+    parser.addOption({"stage15-5-output", "Stage-15.5 截图与 JSON 报告输出目录", "path"});
+    parser.addOption({"stage15-5-raw", "Stage-15.5 真瓶 RAW 路径；缺省时真瓶用例记 BLOCKED", "path"});
+    parser.addOption({"stage15-5-hidpi", "按 125% 缩放采集 Stage-15.5 近景截图"});
     parser.addOption({"remediation3h-ui", "执行 Stage 2C 报告/导入/TIFF/裁切/表面显示 UI 回归"});
     parser.addOption({"remediation3h-output", "Stage 2C UI 回归输出目录", "path"});
     parser.addOption({"part-opacity-intent", "验证零件预览与主三维显隐请求的终态顺序"});
@@ -359,6 +378,16 @@ static int RunWorkbench(int argc, char* argv[])
                 return;
             }
             Manual::RunStage15_4VgmaxRealBottle(window, output, input);
+            return;
+        }
+        if (parser.isSet("stage15-5-user-fixes")) {
+            app.setQuitOnLastWindowClosed(false);
+            const auto output = parser.isSet("stage15-5-output")
+                ? parser.value("stage15-5-output")
+                : QDir(QDir::temp()).filePath(QStringLiteral("stage15-5"));
+            QDir().mkpath(output);
+            Manual::RunStage15_5UserFixTests(window, output, parser.value("stage15-5-raw"),
+                parser.isSet("stage15-5-hidpi"));
             return;
         }
         if (parser.isSet("remediation3h-ui")) {

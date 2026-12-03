@@ -1,4 +1,5 @@
 #include "RoiAnalyticDisplay.h"
+#include "RoiAnalyticDomainBoundary.h"
 #include "RoiSparseClipping.h"
 
 #include <vtkAppendPolyData.h>
@@ -12,6 +13,7 @@
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataNormals.h>
+#include <vtkReverseSense.h>
 
 #include <algorithm>
 #include <cmath>
@@ -167,20 +169,37 @@ struct Evaluator final {
 
     double Evaluate(const Point& point, double overrideValue, std::vector<double>& values) const
     {
+        return Evaluate(point, overrideValue, leafOverride, values);
+    }
+
+    // 显式叶覆盖索引重载：多 SourceDomain 叶共享同一物理域面时，逐个叶翻转求值。
+    double Evaluate(const Point& point, double overrideValue, std::size_t overrideIndex,
+        std::vector<double>& values) const
+    {
         const auto& nodes = definition.nodes;
         for (std::size_t index = 0; index < nodes.size(); ++index) {
             const auto& node = nodes[index];
             double value = 0;
             switch (node.kind) {
-            case RoiNodeKind::Empty: value = kLeafOutside; break;
-            case RoiNodeKind::SourceDomain: value = GetDomainValue(domain, point); break;
+            case RoiNodeKind::Empty:
+                value = kLeafOutside;
+                break;
+            case RoiNodeKind::SourceDomain:
+                value = index == overrideIndex ? overrideValue : GetDomainValue(domain, point);
+                break;
             case RoiNodeKind::Primitive:
-                value = index == leafOverride ? overrideValue
+                value = index == overrideIndex ? overrideValue
                     : GetPrimitiveValue(node.primitive, inverses[index], domain, point);
                 break;
-            case RoiNodeKind::Union: value = std::max(values[node.left], values[node.right]); break;
-            case RoiNodeKind::Intersection: value = std::min(values[node.left], values[node.right]); break;
-            case RoiNodeKind::Difference: value = std::min(values[node.left], -values[node.right]); break;
+            case RoiNodeKind::Union:
+                value = std::max(values[node.left], values[node.right]);
+                break;
+            case RoiNodeKind::Intersection:
+                value = std::min(values[node.left], values[node.right]);
+                break;
+            case RoiNodeKind::Difference:
+                value = std::min(values[node.left], -values[node.right]);
+                break;
             }
             for (const auto& constraint : node.domainConstraints)
                 value = std::min(value, GetConstraintValue(constraint, point));
@@ -199,6 +218,19 @@ struct Evaluator final {
         const double ePos = Evaluate(point, kLeafInside, first);
         const double eNeg = Evaluate(point, kLeafOutside, second);
         return std::min(std::max(ePos, eNeg), -std::min(ePos, eNeg));
+    }
+
+    // 多 SourceDomain 叶共享同一物理域面：取各叶翻转边界值的最大值，
+    // 任一域叶翻转改变最终符号即保留；调用方仍只裁剪/追加一次物理域面。
+    double ContextForLeaves(const Point& point, const std::vector<std::size_t>& leaves) const
+    {
+        double value = -INFINITY;
+        for (const std::size_t leaf : leaves) {
+            const double ePos = Evaluate(point, kLeafInside, leaf, first);
+            const double eNeg = Evaluate(point, kLeafOutside, leaf, second);
+            value = std::max(value, std::min(std::max(ePos, eNeg), -std::min(ePos, eNeg)));
+        }
+        return value;
     }
 
     // 全部正式叶子取原值时整个定义的符号（用于判断登记域整体内外）。
@@ -366,10 +398,8 @@ vtkSmartPointer<vtkPolyData> BuildBoxSurface(const Matrix& localToSource,
     return result;
 }
 
-// 域盒的闭壳：局部 [-1,1]^3 立方体经 索引→源 仿射变换。供“图元完全包住数据域”时
-// 使用，使 ROI 边界仍是可见的数据域边界而不是空壳。盒面按网格细分：8 顶点大四边形
-// 在 vtkClipPolyData 中只能得到角点符号，其他叶子穿过面中部时会被整面漏裁。
-vtkSmartPointer<vtkPolyData> GetDomainSurface(const RoiSparse::Domain& domain)
+// 域盒的 索引→源 仿射：局部 [-1,1]^3 映射到数据域六个轴向面。
+Matrix GetDomainBoxMatrix(const RoiSparse::Domain& domain)
 {
     Matrix matrix{};
     for (int row = 0; row < 3; ++row) {
@@ -383,7 +413,16 @@ vtkSmartPointer<vtkPolyData> GetDomainSurface(const RoiSparse::Domain& domain)
         matrix[row * 4 + 3] = center + domain.indexToSource[row * 4 + 3];
     }
     matrix[15] = 1;
-    return BuildBoxSurface(matrix, domain, kBoxFaceSubdivisions, false, {});
+    return matrix;
+}
+
+// 域盒的闭壳：局部 [-1,1]^3 立方体经 索引→源 仿射变换，网格顶点焊接。供“图元
+// 完全包住数据域”等路径使用，使边界棱线只保留真实裁剪环，而不是每个 16×16
+// 网格子四边形的四条边都被当成开放边。盒面细分仍保证其他叶子穿过面中部时可裁。
+vtkSmartPointer<vtkPolyData> GetDomainSurface(const RoiSparse::Domain& domain)
+{
+    return RoiAnalyticDomainBoundary::BuildWeldedBoxSurface(GetDomainBoxMatrix(domain),
+        kBoxFaceSubdivisions);
 }
 
 bool GetEnclosesDomain(const RoiPrimitive& primitive, const Matrix& inverse,
@@ -398,6 +437,197 @@ bool GetEnclosesDomain(const RoiPrimitive& primitive, const Matrix& inverse,
         if (GetPrimitiveValue(primitive, inverse, domain, point) <= 0) return false;
     }
     return true;
+}
+
+// 平面精确域盖面的适用范围：图元零面必须全部是平面（Box 的 6 个面平面或半空间
+// 平面）且没有节点局部域。此时数据域面上的布尔符号在平面排列的每个单元内恒定。
+bool GetPlanarDomainBoundaryEligible(const RoiDefinition& definition)
+{
+    for (const auto& node : definition.nodes) {
+        if (!node.domainConstraints.empty()) {
+            return false;
+        }
+        if (node.kind != RoiNodeKind::Primitive) {
+            continue;
+        }
+        if (node.primitive.shape != RoiShape::Box
+            && node.primitive.shape != RoiShape::HalfSpace) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Box 叶的 6 个零面平面、HalfSpace 叶的 1 个零面平面；平面值 > 0 为图元内侧。
+void AppendPlanarClipPlanes(const RoiPrimitive& primitive, const Matrix& inverse,
+    std::vector<RoiAnalyticDomainBoundary::ClipPlane>& planes)
+{
+    if (primitive.shape == RoiShape::HalfSpace) {
+        // 与 GetPrimitiveValue 的 Unit 退化行为一致：零法线按 +Z 处理。
+        const auto normal = RoiSparse::Unit(primitive.normal);
+        planes.push_back({normal, -RoiSparse::Dot(normal, primitive.origin)});
+        return;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        const Point normal{inverse[axis * 4 + 0], inverse[axis * 4 + 1], inverse[axis * 4 + 2]};
+        const double offset = inverse[axis * 4 + 3];
+        planes.push_back({normal, offset - 1.0});
+        planes.push_back({normal, offset + 1.0});
+    }
+}
+
+// 壳片与域盖面的单元绕向已由 CSG 极性/构造保证朝外；这里只按原绕向计算点法向。
+// Consistency/AutoOrient 会把被数据域裁剪出的开放壳片整体翻向内侧，必须关闭。
+vtkSmartPointer<vtkPolyData> NormalizeOutwardSurface(vtkPolyData* input,
+    const std::function<void()>& checkpoint)
+{
+    if (!input || !input->GetPoints() || input->GetNumberOfPolys() == 0) {
+        return nullptr;
+    }
+    vtkNew<vtkPolyDataNormals> normals;
+    normals->SetInputData(input);
+    normals->SplittingOff();
+    normals->ConsistencyOff();
+    normals->AutoOrientNormalsOff();
+    normals->ComputePointNormalsOn();
+    normals->ComputeCellNormalsOff();
+    normals->SetFeatureAngle(30.0);
+    RoiSparse::UpdateGeometry(normals, checkpoint);
+    auto* output = normals->GetOutput();
+    if (!output || output->GetNumberOfPolys() == 0
+        || !output->GetPointData()->GetNormals()) {
+        return nullptr;
+    }
+    auto result = vtkSmartPointer<vtkPolyData>::New();
+    result->ShallowCopy(output);
+    return result;
+}
+
+// CSG 静态极性位：正极性叶沿用局部外向绕向，Difference 右支叶翻转。
+constexpr unsigned kPosBit = 1u;
+constexpr unsigned kNegBit = 2u;
+
+unsigned FlipPolarity(const unsigned mask)
+{
+    return ((mask & kPosBit) ? kNegBit : 0u) | ((mask & kNegBit) ? kPosBit : 0u);
+}
+
+// 从根节点向下传播极性掩码；DAG 共享叶可同时含正负两种极性。
+std::vector<unsigned> GetPolarityMasks(const RoiDefinition& definition)
+{
+    std::vector<unsigned> masks(definition.nodes.size(), 0u);
+    if (definition.nodes.empty()) return masks;
+    masks.back() = kPosBit;
+    for (std::size_t index = definition.nodes.size(); index-- > 0;) {
+        const unsigned mask = masks[index];
+        if (mask == 0) continue;
+        const auto& node = definition.nodes[index];
+        if (node.kind == RoiNodeKind::Union || node.kind == RoiNodeKind::Intersection) {
+            if (node.left < masks.size()) masks[node.left] |= mask;
+            if (node.right < masks.size()) masks[node.right] |= mask;
+        } else if (node.kind == RoiNodeKind::Difference) {
+            if (node.left < masks.size()) masks[node.left] |= mask;
+            if (node.right < masks.size()) masks[node.right] |= FlipPolarity(mask);
+        }
+    }
+    return masks;
+}
+
+// 单元绕向法向（Newell）：三角形与裁剪多边形同一公式，退化面积返回零向量。
+Point GetCellNormal(vtkPoints* points, const vtkIdType* ids, const vtkIdType count)
+{
+    Point normal{};
+    for (vtkIdType corner = 0; corner < count; ++corner) {
+        Point current{}, next{};
+        points->GetPoint(ids[corner], current.data());
+        points->GetPoint(ids[(corner + 1) % count], next.data());
+        normal[0] += (current[1] - next[1]) * (current[2] + next[2]);
+        normal[1] += (current[2] - next[2]) * (current[0] + next[0]);
+        normal[2] += (current[0] - next[0]) * (current[1] + next[1]);
+    }
+    return normal;
+}
+
+// 相等回退：叶翻转不改变根值时，沿单元法向正负微步读取根值，外侧值小、内侧值大。
+bool IsCellNormalInward(const Evaluator& evaluator, const Point& centroid, const Point& normal)
+{
+    const double length = std::sqrt(RoiSparse::Dot(normal, normal));
+    if (!std::isfinite(length) || length <= 0) return false;
+    const auto unit = RoiSparse::Scale(normal, 1.0 / length);
+    const double step = std::max(1e-3 * std::sqrt(length), 1e-9);
+    const double along = evaluator.Plain(RoiSparse::Add(centroid, RoiSparse::Scale(unit, step)));
+    const double against = evaluator.Plain(RoiSparse::Sub(centroid, RoiSparse::Scale(unit, step)));
+    return along > against;
+}
+
+// DAG 共享叶：同一叶同时出现在正负极性路径时，逐三角按叶翻转后的根值方向定向。
+vtkSmartPointer<vtkPolyData> OrientSharedLeafSurface(vtkPolyData* input,
+    const Evaluator& evaluator, const std::size_t leaf,
+    const std::function<void()>& checkpoint)
+{
+    auto* points = input->GetPoints();
+    vtkNew<vtkCellArray> polygons;
+    auto* polys = input->GetPolys();
+    polys->InitTraversal();
+    vtkIdType count = 0;
+    const vtkIdType* ids = nullptr;
+    std::size_t work = 0;
+    while (polys->GetNextCell(count, ids)) {
+        if (checkpoint && (++work & 255) == 0) checkpoint();
+        if (count < 3) continue;
+        Point centroid{};
+        for (vtkIdType corner = 0; corner < count; ++corner) {
+            Point point{};
+            points->GetPoint(ids[corner], point.data());
+            for (int axis = 0; axis < 3; ++axis) centroid[axis] += point[axis];
+        }
+        for (double& value : centroid) value /= static_cast<double>(count);
+        const auto normal = GetCellNormal(points, ids, count);
+        const double positive = evaluator.Evaluate(centroid, kLeafInside, leaf, evaluator.first);
+        const double negative = evaluator.Evaluate(centroid, kLeafOutside, leaf, evaluator.second);
+        const bool reverse = positive < negative
+            || (positive == negative && IsCellNormalInward(evaluator, centroid, normal));
+        std::vector<vtkIdType> order(ids, ids + count);
+        if (reverse) std::reverse(order.begin(), order.end());
+        polygons->InsertNextCell(count, order.data());
+    }
+    auto result = vtkSmartPointer<vtkPolyData>::New();
+    result->SetPoints(points);
+    result->SetPolys(polygons);
+    return result;
+}
+
+// 负极性整体反转：保留点与单元数组，点法向由后续 NormalizeOutwardSurface 重算。
+vtkSmartPointer<vtkPolyData> ReverseSurfaceCells(vtkPolyData* input,
+    const std::function<void()>& checkpoint)
+{
+    vtkNew<vtkReverseSense> reverse;
+    reverse->SetInputData(input);
+    reverse->ReverseCellsOn();
+    reverse->ReverseNormalsOff();
+    RoiSparse::UpdateGeometry(reverse, checkpoint);
+    auto* output = reverse->GetOutput();
+    if (!output || output->GetNumberOfPolys() == 0) return nullptr;
+    auto result = vtkSmartPointer<vtkPolyData>::New();
+    result->SetPoints(output->GetPoints());
+    result->SetPolys(output->GetPolys());
+    return result;
+}
+
+// 纯解析极性定向：正极性保持构造绕向；负极性整体反转；DAG 共享叶逐三角判定。
+// 域盖面来自域盒朝向，kPosBit 保持；含负极性且不可整体反转时逐三角按场值校验。
+vtkSmartPointer<vtkPolyData> OrientSurfaceOutward(vtkSmartPointer<vtkPolyData> piece,
+    const unsigned mask, const Evaluator& evaluator, const std::size_t leaf,
+    const bool allowFullReverse, const std::function<void()>& checkpoint)
+{
+    if (!piece || piece->GetNumberOfPolys() == 0) return nullptr;
+    const bool positive = (mask & kPosBit) != 0;
+    const bool negative = (mask & kNegBit) != 0;
+    if (negative && (positive || !allowFullReverse)) {
+        return OrientSharedLeafSurface(piece, evaluator, leaf, checkpoint);
+    }
+    if (negative) return ReverseSurfaceCells(piece, checkpoint);
+    return piece;
 }
 
 // 半空间自身没有闭合面：在平面上构造 域盒∩平面 的凸多边形，再按其余约束裁剪。
@@ -647,6 +877,7 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
     evaluator.first.resize(definition.nodes.size());
     evaluator.second.resize(definition.nodes.size());
     evaluator.single.resize(definition.nodes.size());
+    const auto polarity = GetPolarityMasks(definition);
     for (std::size_t index = 0; index < definition.nodes.size(); ++index) {
         const auto& node = definition.nodes[index];
         if (node.kind != RoiNodeKind::Primitive) continue;
@@ -670,6 +901,13 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
     for (const auto& node : definition.nodes)
         if (node.kind == RoiNodeKind::Primitive) ++primitiveCount;
     const bool densifyBoxFaces = primitiveCount > 1;
+    // 收集全部 SourceDomain 叶：它们共享同一物理数据域面，只裁剪/追加一次。
+    std::vector<std::size_t> domainIndices;
+    for (std::size_t index = 0; index < definition.nodes.size(); ++index) {
+        if (definition.nodes[index].kind == RoiNodeKind::SourceDomain) {
+            domainIndices.push_back(index);
+        }
+    }
     vtkSmartPointer<vtkPolyData> domainSurface;
     const auto appendDomain = [&](vtkPolyData* clipped) {
         if (clipped && clipped->GetNumberOfPolys() > 0) {
@@ -719,6 +957,9 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
             // vtkClipPolyData 会把整面剔空；精确多边形裁剪后壳/2D 切片不再丢。
             surface = BuildBoxSurface(primitive.localToSource, domain,
                 densifyBoxFaces ? kBoxFaceSubdivisions : 1, true, checkpoint);
+            // 16×16 网格子四边形原本各有独立顶点；不焊接时每条内部网格边都会被
+            // vtkFeatureEdges 当成开放边界棱线。这里只合并舍入级重合顶点。
+            surface = RoiAnalyticDomainBoundary::WeldSurface(surface, checkpoint);
         } else {
             surface = RoiSparse::Surface(primitive, checkpoint, false, 128);
         }
@@ -732,18 +973,81 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
             evaluator.leafOverride = SIZE_MAX;
         }
         if (clipped && clipped->GetNumberOfPolys() > 0) {
+            clipped = OrientSurfaceOutward(clipped, polarity[index], evaluator, index, true,
+                checkpoint);
+        }
+        if (clipped && clipped->GetNumberOfPolys() > 0) {
             appendDomain(clipped);
-        } else if (GetEnclosesDomain(primitive, inverse, domain)) {
+        } else if (domainIndices.empty()
+            && GetEnclosesDomain(primitive, inverse, domain)) {
             // 图元完全包住数据域：ROI 边界就是数据域边界（再被其余图元裁剪）。
             // 域盒面恰好落在源域 SDF 的零面上，裁剪值加微小正量避免整面被舍入丢弃。
             if (!domainSurface) domainSurface = GetDomainSurface(domain);
             evaluator.leafOverride = index;
             auto clippedDomain = ClipSurface(domainSurface, evaluator, checkpoint, 1e-6);
             evaluator.leafOverride = SIZE_MAX;
+            // 域盖面来自域盒外向绕向：正极性保持，含负极性时逐三角校验，避免整体反转。
+            clippedDomain = OrientSurfaceOutward(clippedDomain, polarity[index], evaluator, index,
+                false, checkpoint);
             appendDomain(clippedDomain);
         }
     }
-    if (shellPieces == 0) {
+    // 数据域边界盖面：盒体部分穿出数据域时，域边界在盒内的部分是 ROI 的真实
+    // 边界；不补盖面会让壳体在穿出处开放（实心三角块与残缺棱线）。
+    vtkSmartPointer<vtkPolyData> domainCap;
+    if (!domainIndices.empty()) {
+        check();
+        std::function<double(const Point&)> domainContext;
+        if (domainIndices.size() == 1) {
+            evaluator.leafOverride = domainIndices.front();
+            domainContext = [&evaluator](const Point& point) {
+                return evaluator.Context(point);
+            };
+        } else {
+            domainContext = [&evaluator, &domainIndices](const Point& point) {
+                return evaluator.ContextForLeaves(point, domainIndices);
+            };
+        }
+        bool planar = GetPlanarDomainBoundaryEligible(definition);
+        if (planar) {
+            std::vector<RoiAnalyticDomainBoundary::ClipPlane> planes;
+            for (std::size_t index = 0; index < definition.nodes.size(); ++index) {
+                const auto& node = definition.nodes[index];
+                if (node.kind != RoiNodeKind::Primitive) {
+                    continue;
+                }
+                AppendPlanarClipPlanes(node.primitive, evaluator.inverses[index], planes);
+            }
+            const auto planarSurface = RoiAnalyticDomainBoundary::BuildPlanarBoxBoundary(
+                GetDomainBoxMatrix(domain), planes, domainContext, 1e-6, checkpoint);
+            // nullptr 只在平面排列单元超限时出现；空 PolyData 表示 ROI 不含域边界。
+            if (planarSurface) {
+                if (planarSurface->GetNumberOfPolys() > 0) {
+                    domainCap = planarSurface;
+                }
+            } else {
+                planar = false;
+            }
+        }
+        if (!planar) {
+            // 曲面图元（球/圆柱等）的零面不是平面：退回焊接域盒面的通用裁剪。
+            if (!domainSurface) {
+                domainSurface = GetDomainSurface(domain);
+            }
+            vtkNew<CallbackFunction> function;
+            function->evaluate = [&domainContext](const Point& point) {
+                return domainContext(point) + 1e-6;
+            };
+            RoiAnalyticDomainBoundary::AppendClippedDomainBoundary(domainSurface, function,
+                checkpoint, [&domainCap](vtkPolyData* clipped) {
+                    domainCap = vtkSmartPointer<vtkPolyData>::New();
+                    domainCap->ShallowCopy(clipped);
+                });
+        }
+        evaluator.leafOverride = SIZE_MAX;
+        check();
+    }
+    if (domainIndices.empty() && shellPieces == 0) {
         // 图元全部落在域外或全部包住域时，数据域边界本身可能是唯一可见边界
         // （例如仅 SourceDomain 的整卷区域，或远大于数据域的裁切盒）。
         Point centerIndex{};
@@ -757,24 +1061,44 @@ Mesh Build(const RoiDefinition& definition, const RoiSparse::Domain& domain,
     }
     check();
     Mesh mesh;
-    if (shellPieces == 0) return mesh;
-    RoiSparse::UpdateGeometry(shell, checkpoint);
-    auto* appended = shell->GetOutput();
-    if (!appended || appended->GetNumberOfPolys() == 0) return mesh;
-    vtkNew<vtkPolyDataNormals> normals;
-    normals->SetInputData(appended);
-    normals->SplittingOff();
-    normals->ConsistencyOn();
-    normals->AutoOrientNormalsOn();
-    normals->ComputePointNormalsOn();
-    normals->ComputeCellNormalsOff();
-    normals->SetFeatureAngle(30.0);
-    RoiSparse::UpdateGeometry(normals, checkpoint);
-    auto* normalized = normals->GetOutput();
-    if (!normalized || normalized->GetNumberOfPolys() == 0
-        || !normalized->GetPointData()->GetNormals()) return mesh;
-    mesh.surface = vtkSmartPointer<vtkPolyData>::New();
-    mesh.surface->ShallowCopy(normalized);
+    if (shellPieces == 0 && !domainCap) {
+        return mesh;
+    }
+    vtkSmartPointer<vtkPolyData> normalized;
+    if (shellPieces > 0) {
+        RoiSparse::UpdateGeometry(shell, checkpoint);
+        auto* appended = shell->GetOutput();
+        if (!appended || appended->GetNumberOfPolys() == 0) {
+            return mesh;
+        }
+        // 壳片绕向已按 CSG 极性定向；只算点法向，不做 Consistency/AutoOrient。
+        normalized = NormalizeOutwardSurface(appended, checkpoint);
+        if (!normalized) {
+            return mesh;
+        }
+    }
+    // 域盖面按构造环绕单独计算点法向（不做自动定向），再与图元壳合并；
+    // 两侧都带点法向，合并后仍可直接供 RoiShellActor 与特征边提取使用。
+    auto capNormalized = NormalizeOutwardSurface(domainCap, checkpoint);
+    if (normalized && capNormalized) {
+        vtkNew<vtkAppendPolyData> combine;
+        combine->AddInputData(normalized);
+        combine->AddInputData(capNormalized);
+        RoiSparse::UpdateGeometry(combine, checkpoint);
+        auto* output = combine->GetOutput();
+        if (!output || output->GetNumberOfPolys() == 0
+            || !output->GetPointData()->GetNormals()) {
+            return mesh;
+        }
+        mesh.surface = vtkSmartPointer<vtkPolyData>::New();
+        mesh.surface->ShallowCopy(output);
+    } else if (normalized) {
+        mesh.surface = normalized;
+    } else if (capNormalized) {
+        mesh.surface = capNormalized;
+    } else {
+        return mesh;
+    }
     mesh.triangles = static_cast<std::size_t>(mesh.surface->GetNumberOfPolys());
 
     // 结构棱线：壳体的边界（裁剪环/域切口）与尖锐折痕（≥60°）。

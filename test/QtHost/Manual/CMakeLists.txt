@@ -1,5 +1,7 @@
 add_library(qt_feature_test_support STATIC
     App/TestWindow.cpp App/TestSession.cpp App/DatasetSessionManager.cpp App/SessionRuntime.cpp App/SessionRuntime.h App/QtHostPump.cpp App/FeatureSetup.cpp App/TestWorkflow.cpp
+    App/TopBarLayout.cpp App/TopBarLayout.h App/CropNodeActionFlow.cpp App/CropNodeActionFlow.h
+    App/VolumeLayerSync.cpp App/VolumeLayerSync.h Support/AlignedMenuStyle.cpp Support/AlignedMenuStyle.h
     App/SyncProbe.cpp
     App/AlgorithmBusyDialog.cpp App/AlgorithmBusyProbe.cpp
     App/PartBatchEvidence.cpp
