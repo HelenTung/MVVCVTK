@@ -1,0 +1,49 @@
+# MVVCVTK C/C++/CUDA 格式基线
+# 现状抽样（MVVCVTK/ 生产源码）：4 空格缩进；函数定义左括号换行（Allman，约 2247 处）；
+# 控制语句左括号同行（约 5971 处）；指针/引用符号靠类型；头文件按业务分组手工维护。
+# 仅对本轮新增/修改行增量格式化，严禁全仓一键重排（见 md/development/ENGINEERING.md 第 10.1 节）。
+BasedOnStyle: LLVM
+Standard: c++17
+
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+AccessModifierOffset: -4
+NamespaceIndentation: None
+
+# 函数体 Allman；类/结构/命名空间/控制语句/else/catch/lambda 保持同行。
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: false
+  AfterStruct: false
+  AfterEnum: false
+  AfterNamespace: false
+  AfterUnion: false
+  AfterExternBlock: false
+  AfterFunction: true
+  AfterControlStatement: Never
+  BeforeElse: false
+  BeforeCatch: false
+  BeforeLambdaBody: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+
+PointerAlignment: Left
+DerivePointerAlignment: false
+
+# 禁止重排 include / using：仓内头文件按业务分组手工维护，重排可能引入编译问题。
+SortIncludes: Never
+SortUsingDeclarations: Never
+
+# 严格禁止多语句单行挤压。
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortBlocksOnASingleLine: Never
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortLambdasOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: false
+
+# 不重排注释正文（仓内以中文注释为主）。
+ReflowComments: false
