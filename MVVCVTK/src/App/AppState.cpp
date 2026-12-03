@@ -1,15 +1,68 @@
 #include "App/AppState.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vtkMatrix4x4.h>
 
 // SharedInteractionState 的线程安全存储体：setter 在锁内比较并提交值，随后在锁外仅发布 UpdateFlags。
 // 因而观察者拿到的是“哪些维度变化”的通知，实际值仍需通过本类 getter 读取一致快照。
 class SharedInteractionState::Impl {
 public:
+    struct TransformCandidate final {
+        std::array<double, 16> matrix;
+        std::array<double, 16> inverse;
+        ModelTransformStatus boundary = ModelTransformStatus::None;
+    };
+
+    static std::optional<std::array<double, 16>> GetTransformInverse(
+        const std::array<double, 16>& matrix)
+    {
+        if (!std::all_of(matrix.begin(), matrix.end(),
+                [](double value) { return std::isfinite(value); })
+            || matrix[12] != 0.0 || matrix[13] != 0.0
+            || matrix[14] != 0.0 || matrix[15] != 1.0) return {};
+        const double determinant = vtkMatrix4x4::Determinant(matrix.data());
+        if (!std::isfinite(determinant) || determinant == 0.0) return {};
+        std::array<double, 16> inverse{};
+        vtkMatrix4x4::Invert(matrix.data(), inverse.data());
+        if (!std::all_of(inverse.begin(), inverse.end(),
+                [](double value) { return std::isfinite(value); })) return {};
+        return inverse;
+    }
+
+    void ClearTransformEdit(ModelTransformStatus status)
+    {
+        if (m_editToken != 0) {
+            m_completedToken = m_editToken;
+            m_completion = status;
+        }
+        m_editToken = 0;
+        m_editOwner.clear();
+        m_editSequence = 0;
+        m_transformPending.reset();
+        m_isEditClosing = false;
+    }
+
+    // Caller holds m_mutex; both file loads and generic primary selection retire old edits.
+    bool ClearTransformForData(const DataReadyState& state)
+    {
+        if (m_dataRevision == state.dataRevision && m_bindingRevision == state.bindingRevision)
+            return false;
+        ClearTransformEdit(ModelTransformStatus::Invalidated);
+        const bool changed = m_modelMatrix != m_committedMatrix;
+        if (changed) {
+            m_modelMatrix = m_committedMatrix;
+            m_modelInverse = m_committedInverse;
+            ++m_transformRevision;
+        }
+        if (m_transformFrozen) m_isTransformFrameValid = false;
+        return changed;
+    }
+
     struct ViewValues final {
         std::array<double, 3> spacing = { 1.0, 1.0, 1.0 };
         VolumeTransferFunction volumeTransferFunction;
@@ -19,11 +72,42 @@ public:
         BackgroundColor background;
         WindowLevelParams windowLevel;
         WindowLevelMode windowLevelMode = WindowLevelMode::Auto;
+        // 与窗宽窗位同处 shadow/commit 事务：失败更新不会留下来源偏差。
+        WindowFieldSource windowWidthSource = WindowFieldSource::Auto;
+        WindowFieldSource windowCenterSource = WindowFieldSource::Auto;
         uint32_t visibilityMask = VisFlags::Planes3D
-            | VisFlags::Crosshair | VisFlags::Ruler;
+            | VisFlags::Crosshair
+            | VisFlags::GrayImage;
         std::array<double, 3> cursorWorld = { 0.0, 0.0, 0.0 };
         std::array<double, 3> cursorRawWorld = { 0.0, 0.0, 0.0 };
         int cursorAxis = -1;
+    };
+
+    class SpacingDataWriteGuard final {
+    public:
+        explicit SpacingDataWriteGuard(std::atomic_flag& active) noexcept
+            : m_active(active)
+            , m_isAcquired(
+                !m_active.test_and_set(std::memory_order_acquire))
+        {
+        }
+
+        ~SpacingDataWriteGuard()
+        {
+            if (m_isAcquired) {
+                m_active.clear(std::memory_order_release);
+            }
+        }
+
+        SpacingDataWriteGuard(const SpacingDataWriteGuard&) = delete;
+        SpacingDataWriteGuard& operator=(
+            const SpacingDataWriteGuard&) = delete;
+
+        explicit operator bool() const noexcept { return m_isAcquired; }
+
+    private:
+        std::atomic_flag& m_active;
+        bool m_isAcquired = false;
     };
 
     explicit Impl(std::shared_ptr<IStateEventSink> eventSink)
@@ -236,7 +320,8 @@ public:
     }
 
     mutable std::mutex m_mutex;
-    std::mutex m_spacingMutex; // 串行 DataManager spacing 副作用与共享状态提交。
+    // Data callback 不在锁内执行；同一时刻只准一个不可回滚的数据写入在途。
+    std::atomic_flag m_spacingDataWriteActive = ATOMIC_FLAG_INIT;
     std::shared_ptr<IStateEventSink> m_eventSink;
     LoadState m_dataTrustedState = LoadState::Idle; // 当前可供渲染的数据是否可信；Reload 期间可继续为 Succeeded。
     LoadState m_fileLoadState = LoadState::Idle;    // 文件加载通道的最近状态。
@@ -253,7 +338,8 @@ public:
     std::uint64_t m_viewBaseRevision = 0; // owner shadow 创建时对应的 committed 版本。
     ViewValues m_viewValues; // worker 与非事务调用只写 committed。
     ViewValues m_viewShadow; // owner View 事务只写 shadow，失败时直接丢弃。
-    DataVersion m_dataVersion = 0; // 与已完成全局共享提交的数据批次一致。
+    DataRevisionRef m_dataRevision; // 当前 primary Binding 指向的确定数据修订。
+    DataBindingRevision m_bindingRevision = 0; // 当前 primary Binding 的 ABA-safe 时钟。
     std::array<double, 2> m_dataRange = { 0.0, 255.0 }; // 当前标量 min/max，供 TF、ISO 与默认窗宽窗位使用。
     std::vector<InteractionSource> m_activeSources; // 非空时使用交互刷新率；来源独立退出互不覆盖。
     std::array<double, 16> m_modelMatrix = { // 行主序 4x4 modelToWorld affine。
@@ -262,6 +348,24 @@ public:
         0, 0, 1, 0,
         0, 0, 0, 1
     };
+    std::array<double, 16> m_modelInverse = m_modelMatrix;
+    std::array<double, 16> m_committedMatrix = m_modelMatrix;
+    std::array<double, 16> m_committedInverse = m_modelMatrix;
+    std::uint64_t m_transformRevision = 0;
+    std::uint64_t m_transformGeneration = 0;
+    std::uint64_t m_nextEditToken = 1;
+    std::uint64_t m_editToken = 0;
+    std::uint64_t m_editSequence = 0;
+    std::uint64_t m_completedToken = 0;
+    ModelTransformStatus m_completion = ModelTransformStatus::None;
+    std::string m_editOwner;
+    bool m_isEditClosing = false;
+    std::optional<TransformCandidate> m_transformPending;
+    std::optional<TransformCandidate> m_transformFrozen;
+    std::thread::id m_transformThread;
+    bool m_isTransformFrameValid = true;
+    // 提交帧产生的 Transform 刷新延后到下一帧 collect 之前广播。
+    bool m_transformRefreshPending = false;
 };
 
 // 展示状态复用同一套值比较与 shadow/revision 事务实现，但持有独立存储和独立事件出口。
@@ -377,6 +481,12 @@ LoadState SharedInteractionState::GetDataTrustedState() const
     return m_impl->m_dataTrustedState;
 }
 
+bool SharedInteractionState::GetIsLoadActive() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->m_activeLoadKind != LoadEventKind::None;
+}
+
 bool SharedInteractionState::StartLoad(LoadEventKind loadEventKind)
 {
     // A. 非 File/Reload 或已有事务时拒绝，确保两个加载通道共享一个串行 admission。
@@ -391,9 +501,10 @@ bool SharedInteractionState::StartLoad(LoadEventKind loadEventKind)
     m_impl->m_isLoadPublished = false;
     m_impl->m_isLoadPublishing = false;
     if (loadEventKind == LoadEventKind::File) {
-        // B. File 会替换数据真源，加载期间 current 不再被标记为可信。
+        // 加载新文件期间，当前 active 修订仍然有效。
         m_impl->m_fileLoadState = LoadState::Loading;
-        m_impl->m_dataTrustedState = LoadState::Loading;
+        if (m_impl->m_dataTrustedState != LoadState::Succeeded)
+            m_impl->m_dataTrustedState = LoadState::Loading;
     }
     else {
         // C. Reload 采用 pending 提交；加载期间仍允许旧 current 保持可信并继续显示。
@@ -514,13 +625,16 @@ void SharedInteractionState::SetDataReady(
     const DataReadyState& state) noexcept
 {
     LoadEventKind loadKind = LoadEventKind::None;
+    bool hasTransformChanged = false;
     {
         std::lock_guard<std::mutex> lock(m_impl->m_mutex);
         loadKind = m_impl->m_activeLoadKind;
         m_impl->m_isLoadPublishing =
             loadKind == LoadEventKind::File
             || loadKind == LoadEventKind::Reload;
-        m_impl->m_dataVersion = state.version;
+        hasTransformChanged = m_impl->ClearTransformForData(state);
+        m_impl->m_dataRevision = state.dataRevision;
+        m_impl->m_bindingRevision = state.bindingRevision;
         m_impl->m_dataRange = state.scalarRange;
         auto& view = m_impl->m_viewValues;
         const bool hasSpacingChanged = Impl::SetArray(
@@ -547,6 +661,7 @@ void SharedInteractionState::SetDataReady(
 
     UpdateFlags flags = UpdateFlags::DataReady
         | UpdateFlags::Cursor | UpdateFlags::Spacing;
+    if (hasTransformChanged) flags |= UpdateFlags::Transform;
     if (loadKind == LoadEventKind::File) {
         flags |= UpdateFlags::FileLoad;
     }
@@ -564,10 +679,52 @@ void SharedInteractionState::SetDataReady(
     }
 }
 
-DataVersion SharedInteractionState::GetDataVersion() const
+void SharedInteractionState::SetImageDataReady(const DataReadyState& state) noexcept {
+    SetRenderDataReady(state);
+}
+
+void SharedInteractionState::SetRenderDataReady(
+    const DataReadyState& state) noexcept
+{
+    bool hasTransformChanged = false;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (state.bindingRevision <= m_impl->m_bindingRevision) return;
+        hasTransformChanged = m_impl->ClearTransformForData(state);
+        m_impl->m_dataRevision = state.dataRevision;
+        m_impl->m_bindingRevision = state.bindingRevision;
+        m_impl->m_dataRange = state.hasImageGeometry?state.scalarRange:std::array<double,2>{0,0};
+        auto& view = m_impl->m_viewValues;
+        const bool hasSpacingChanged = state.hasImageGeometry && Impl::SetArray(view.spacing, state.spacing);
+        const bool hasRawCursorChanged = Impl::SetArray(
+            view.cursorRawWorld, state.cursorWorld, 1e-9);
+        const bool hasCursorChanged = Impl::SetArray(
+            view.cursorWorld, state.cursorWorld, 1e-9);
+        const bool hasAxisChanged = view.cursorAxis != -1;
+        view.cursorAxis = -1;
+        if (m_impl->m_activeLoadKind == LoadEventKind::None) {
+            m_impl->m_dataTrustedState = LoadState::Succeeded;
+        }
+        m_impl->SetRealViewChanged(UpdateFlags::Spacing, hasSpacingChanged);
+        m_impl->SetRealViewChanged(UpdateFlags::Cursor,
+            hasRawCursorChanged || hasCursorChanged || hasAxisChanged);
+    }
+    auto flags = UpdateFlags::DataReady | UpdateFlags::Cursor;
+    if(state.hasImageGeometry)flags|=UpdateFlags::Spacing;
+    if (hasTransformChanged) flags |= UpdateFlags::Transform;
+    m_impl->SendFlags(flags);
+}
+
+DataRevisionRef SharedInteractionState::GetDataRevision() const
 {
     std::lock_guard<std::mutex> lock(m_impl->m_mutex);
-    return m_impl->m_dataVersion;
+    return m_impl->m_dataRevision;
+}
+
+DataBindingRevision SharedInteractionState::GetDataBindingRevision() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->m_bindingRevision;
 }
 
 bool SharedInteractionState::SetFileLoadFailed()
@@ -580,7 +737,8 @@ bool SharedInteractionState::SetFileLoadFailed()
             || m_impl->m_fileLoadState != LoadState::Loading) return false;
         m_impl->m_isLoadPublishing = true;
         m_impl->m_fileLoadState = LoadState::Failed;
-        m_impl->m_dataTrustedState = LoadState::Failed;
+        if (m_impl->m_dataTrustedState != LoadState::Succeeded)
+            m_impl->m_dataTrustedState = LoadState::Failed;
     }
     try { m_impl->SendFlags(UpdateFlags::LoadFailed | UpdateFlags::FileLoad); }
     catch (...) {}
@@ -658,6 +816,8 @@ void SharedInteractionState::SetPreInitConfig(const PreInitConfig& config)
             const bool hasModeChanged =
                 view.windowLevelMode != WindowLevelMode::Manual;
             view.windowLevelMode = WindowLevelMode::Manual;
+            view.windowWidthSource = WindowFieldSource::Manual;
+            view.windowCenterSource = WindowFieldSource::Manual;
             const bool hasValueChanged = Impl::SetWindowLevel(
                 view.windowLevel, config.windowLevel);
             if (hasModeChanged || hasValueChanged) {
@@ -670,21 +830,200 @@ void SharedInteractionState::SetPreInitConfig(const PreInitConfig& config)
     if (flags != UpdateFlags::None) m_impl->SendFlags(flags);
 }
 
-void SharedInteractionState::SetModelMatrix(
+bool SharedInteractionState::SetModelMatrix(
     const std::array<double, 16>& modelToWorldMatrix)
 {
+    const auto inverse = Impl::GetTransformInverse(modelToWorldMatrix);
+    if (!inverse) return false;
     bool hasChanged = false;
     {
         std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (m_impl->m_editToken || m_impl->m_transformFrozen) return false;
         hasChanged = Impl::SetArray(m_impl->m_modelMatrix, modelToWorldMatrix, 1e-9);
+        if (hasChanged) {
+            m_impl->m_modelInverse = *inverse;
+            m_impl->m_committedMatrix = modelToWorldMatrix;
+            m_impl->m_committedInverse = *inverse;
+            ++m_impl->m_transformRevision;
+        }
     }
     if (hasChanged) m_impl->SendFlags(UpdateFlags::Transform);
+    return true;
 }
 
 std::array<double, 16> SharedInteractionState::GetModelMatrix() const
 {
     std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    if (m_impl->m_transformFrozen && m_impl->m_isTransformFrameValid
+        && m_impl->m_transformThread == std::this_thread::get_id())
+        return m_impl->m_transformFrozen->matrix;
     return m_impl->m_modelMatrix;
+}
+
+ModelTransformSnapshot SharedInteractionState::GetTransformState() const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    ModelTransformSnapshot state;
+    state.sessionGeneration = m_impl->m_transformGeneration;
+    state.dataRevision = m_impl->m_dataRevision;
+    state.bindingRevision = m_impl->m_bindingRevision;
+    state.transformRevision = m_impl->m_transformRevision;
+    state.modelToWorld = m_impl->m_modelMatrix;
+    state.worldToModel = m_impl->m_modelInverse;
+    state.editToken = m_impl->m_editToken;
+    state.hasPending = m_impl->m_transformPending.has_value();
+    state.completedToken = m_impl->m_completedToken;
+    state.completion = m_impl->m_completion;
+    return state;
+}
+
+void SharedInteractionState::SetTransformGeneration(std::uint64_t generation)
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    m_impl->ClearTransformEdit(ModelTransformStatus::Invalidated);
+    m_impl->m_transformFrozen.reset();
+    m_impl->m_modelMatrix = m_impl->m_committedMatrix;
+    m_impl->m_modelInverse = m_impl->m_committedInverse;
+    m_impl->m_transformGeneration = generation;
+    m_impl->m_transformThread = std::this_thread::get_id();
+}
+
+std::optional<std::uint64_t> SharedInteractionState::StartTransform(
+    const std::string& owner, const ModelTransformSnapshot& expected)
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    if (owner.empty() || m_impl->m_transformGeneration == 0
+        || m_impl->m_transformThread != std::this_thread::get_id()
+        || m_impl->m_editToken || m_impl->m_transformFrozen
+        || !GetDataRevisionRefValid(m_impl->m_dataRevision)
+        || expected.sessionGeneration != m_impl->m_transformGeneration
+        || expected.dataRevision != m_impl->m_dataRevision
+        || expected.bindingRevision != m_impl->m_bindingRevision
+        || expected.transformRevision != m_impl->m_transformRevision
+        || std::any_of(m_impl->m_activeSources.begin(), m_impl->m_activeSources.end(),
+            [&owner](const InteractionSource& source) { return source.ownerId != owner; })
+        || m_impl->m_nextEditToken == 0) return {};
+    m_impl->m_editOwner = owner;
+    m_impl->m_editToken = m_impl->m_nextEditToken++;
+    m_impl->m_editSequence = 0;
+    return m_impl->m_editToken;
+}
+
+bool SharedInteractionState::SetTransformPreview(
+    const std::string& owner, std::uint64_t token, std::uint64_t sequence,
+    const std::array<double, 16>& matrix, bool isCommit)
+{
+    const auto inverse = Impl::GetTransformInverse(matrix);
+    if (!inverse) return false;
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    if (!token || token != m_impl->m_editToken || owner != m_impl->m_editOwner
+        || m_impl->m_transformThread != std::this_thread::get_id()
+        || m_impl->m_transformFrozen || m_impl->m_isEditClosing
+        || sequence <= m_impl->m_editSequence) return false;
+    m_impl->m_transformPending = Impl::TransformCandidate{
+        matrix, *inverse, isCommit ? ModelTransformStatus::Committed
+                                 : ModelTransformStatus::None };
+    m_impl->m_editSequence = sequence;
+    m_impl->m_isEditClosing = isCommit;
+    return true;
+}
+
+bool SharedInteractionState::StopTransform(
+    const std::string& owner, std::uint64_t token)
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    if (!token || token != m_impl->m_editToken || owner != m_impl->m_editOwner
+        || m_impl->m_transformThread != std::this_thread::get_id()
+        || m_impl->m_transformFrozen) return false;
+    // Cancel 可在未冻结前撤回排队 Commit；普通 Preview 永远不能覆盖控制边界。
+    m_impl->m_transformPending = Impl::TransformCandidate{
+        m_impl->m_committedMatrix, m_impl->m_committedInverse,
+        ModelTransformStatus::Cancelled };
+    m_impl->m_isEditClosing = true;
+    return true;
+}
+
+bool SharedInteractionState::StartTransformFrame()
+{
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (m_impl->m_transformFrozen) return false;
+        if (!m_impl->m_transformPending) return true;
+        if (m_impl->m_transformThread != std::this_thread::get_id()) return false;
+        m_impl->m_transformFrozen = m_impl->m_transformPending;
+        m_impl->m_isTransformFrameValid = true;
+    }
+    m_impl->SendFlags(UpdateFlags::Transform);
+    return true;
+}
+
+bool SharedInteractionState::GetTransformFrameValid() const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return !m_impl->m_transformFrozen || m_impl->m_isTransformFrameValid;
+}
+
+bool SharedInteractionState::SetTransformFrameCommit() noexcept
+{
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (!m_impl->m_transformFrozen) return true;
+        if (!m_impl->m_isTransformFrameValid) return false;
+        const auto candidate = *m_impl->m_transformFrozen;
+        if (m_impl->m_modelMatrix != candidate.matrix) ++m_impl->m_transformRevision;
+        m_impl->m_modelMatrix = candidate.matrix;
+        m_impl->m_modelInverse = candidate.inverse;
+        m_impl->m_transformFrozen.reset();
+        m_impl->m_transformPending.reset();
+        if (candidate.boundary == ModelTransformStatus::Committed) {
+            m_impl->m_committedMatrix = candidate.matrix;
+            m_impl->m_committedInverse = candidate.inverse;
+            m_impl->m_transformRefreshPending = true;
+        }
+        if (candidate.boundary != ModelTransformStatus::None)
+            m_impl->ClearTransformEdit(candidate.boundary);
+    }
+    // 提交帧之后 modelToWorld 才成为 committed；刷新不能在本帧末尾直接广播，
+    // 否则调用方紧随的宿主帧绘制 会先看到未消费的 dirty 而 Deferred。
+    // 改由宿主在下一帧 collect 之前 ConsumeTransformRefresh() 发出：
+    // 策略仍会在下一帧用新快照重建 actor，最终画面不变。
+    return true;
+}
+
+bool SharedInteractionState::ConsumeTransformRefresh()
+{
+    bool isPending = false;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        isPending = std::exchange(m_impl->m_transformRefreshPending, false);
+    }
+    // 观察者可能回读状态，刷新事件必须在状态锁外广播。
+    if (isPending) m_impl->SendFlags(UpdateFlags::Transform);
+    return isPending;
+}
+
+bool SharedInteractionState::HasTransformRefreshPending() const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->m_transformRefreshPending;
+}
+
+bool SharedInteractionState::ClearTransformFrame() noexcept
+{
+    bool hasFrozen = false;
+    {
+        const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        hasFrozen = m_impl->m_transformFrozen.has_value();
+        m_impl->m_transformFrozen.reset();
+    }
+    if (hasFrozen) m_impl->SendFlags(UpdateFlags::Transform);
+    return hasFrozen;
+}
+
+bool SharedInteractionState::GetTransformBusy() const
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->m_editToken != 0 || m_impl->m_transformFrozen.has_value();
 }
 
 void SharedInteractionState::SetScalarRange(double rangeMin, double rangeMax)
@@ -843,16 +1182,20 @@ void SharedInteractionState::SetSpacing(
 
 bool SharedInteractionState::SetSpacingData(
     const std::array<double, 3>& spacing,
-    const std::function<bool(
+    const std::function<std::optional<DataReadyState>(
         const std::array<double, 3>&)>& setData)
 {
-    const std::lock_guard<std::mutex> spacingLock(
-        m_impl->m_spacingMutex);
+    Impl::SpacingDataWriteGuard dataWrite(
+        m_impl->m_spacingDataWriteActive);
+    if (!dataWrite) return false;
+
     bool hasChanged = false;
     bool hasExternalSpacing = false;
+    DataRevisionRef expectedDataRevision;
+    DataBindingRevision expectedBindingRevision = 0;
     {
         std::lock_guard<std::mutex> lock(m_impl->m_mutex);
-        auto& view = m_impl->GetViewValues();
+        const auto& view = m_impl->GetViewValues();
         hasChanged = !std::equal(
             view.spacing.begin(), view.spacing.end(),
             spacing.begin(),
@@ -860,23 +1203,61 @@ bool SharedInteractionState::SetSpacingData(
                 return std::abs(current - next) <= 1e-6;
             });
         if (!hasChanged) return true;
-
         hasExternalSpacing = m_impl->GetIsViewOwner()
             && (m_impl->m_externalValueFlags & UpdateFlags::Spacing)
                 != UpdateFlags::None;
+        expectedDataRevision = m_impl->m_dataRevision;
+        expectedBindingRevision = m_impl->m_bindingRevision;
     }
-    if (!hasExternalSpacing
-        && setData && !setData(spacing)) {
-        return false;
+
+    std::optional<DataReadyState> committedData;
+    bool hasCommittedDataIdentity = false;
+    if (!hasExternalSpacing && setData) {
+        committedData = setData(spacing);
+        const bool hasExpectedSpacing = committedData
+            && std::equal(
+                committedData->spacing.begin(), committedData->spacing.end(),
+                spacing.begin(),
+                [](const double current, const double expected) {
+                    return std::abs(current - expected) <= 1e-6;
+                });
+        hasCommittedDataIdentity = committedData
+            && GetDataRevisionRefValid(committedData->dataRevision)
+            && committedData->bindingRevision != 0;
+        const bool hasNoDataIdentity = committedData
+            && !GetDataRevisionRefValid(committedData->dataRevision)
+            && committedData->bindingRevision == 0;
+        if (!committedData
+            || (!hasCommittedDataIdentity && !hasNoDataIdentity)
+            || !hasExpectedSpacing) {
+            return false;
+        }
     }
+
+    bool hasDataIdentityChanged = false;
     {
         std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+        if (m_impl->m_dataRevision != expectedDataRevision
+            || m_impl->m_bindingRevision != expectedBindingRevision) {
+            return false;
+        }
+        if (hasCommittedDataIdentity) {
+            hasDataIdentityChanged =
+                m_impl->m_dataRevision != committedData->dataRevision
+                || m_impl->m_bindingRevision
+                    != committedData->bindingRevision;
+            m_impl->m_dataRevision = committedData->dataRevision;
+            m_impl->m_bindingRevision = committedData->bindingRevision;
+            m_impl->m_dataRange = committedData->scalarRange;
+        }
         auto& view = m_impl->GetViewValues();
         hasChanged = Impl::SetArray(view.spacing, spacing);
-        if (!hasChanged) return true;
-        m_impl->SetViewChanged(UpdateFlags::Spacing, true);
+        if (!hasChanged && !hasDataIdentityChanged) return true;
+        m_impl->SetViewChanged(UpdateFlags::Spacing, hasChanged);
     }
-    m_impl->SendFlags(UpdateFlags::Spacing);
+    UpdateFlags flags = UpdateFlags::Spacing;
+    if (hasDataIdentityChanged) flags |= UpdateFlags::DataReady;
+    m_impl->SendFlags(flags);
     return true;
 }
 
@@ -895,6 +1276,8 @@ void SharedInteractionState::SetWindowLevel(double windowWidth, double windowCen
         const bool hasModeChanged =
             view.windowLevelMode != WindowLevelMode::Manual;
         view.windowLevelMode = WindowLevelMode::Manual;
+        view.windowWidthSource = WindowFieldSource::Manual;
+        view.windowCenterSource = WindowFieldSource::Manual;
         const bool hasValueChanged = Impl::SetWindowLevel(
             view.windowLevel,
             { windowWidth, windowCenter });
@@ -925,7 +1308,9 @@ bool SharedInteractionState::SetAutoWindowLevel(
 }
 
 bool SharedInteractionState::ResetWindowLevel(
-    const WindowLevelParams& windowLevel)
+    const WindowLevelParams& windowLevel,
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
 {
     bool hasChanged = false;
     {
@@ -934,14 +1319,42 @@ bool SharedInteractionState::ResetWindowLevel(
         const bool hasModeChanged =
             view.windowLevelMode != WindowLevelMode::Auto;
         view.windowLevelMode = WindowLevelMode::Auto;
+        // 来源与值同事务写入；失败事务丢弃整个 shadow，不会留下偏差。
+        const bool hasSourceChanged =
+            view.windowWidthSource != windowWidthSource
+            || view.windowCenterSource != windowCenterSource;
+        view.windowWidthSource = windowWidthSource;
+        view.windowCenterSource = windowCenterSource;
         const bool hasValueChanged = Impl::SetWindowLevel(
             view.windowLevel, windowLevel);
-        hasChanged = hasModeChanged || hasValueChanged;
+        hasChanged = hasModeChanged || hasSourceChanged || hasValueChanged;
         m_impl->SetViewChanged(
             UpdateFlags::WindowLevel, hasChanged);
     }
     if (hasChanged) m_impl->SendFlags(UpdateFlags::WindowLevel);
     return true;
+}
+
+void SharedInteractionState::SetWindowFieldSources(
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    auto& view = m_impl->GetViewValues();
+    view.windowWidthSource = windowWidthSource;
+    view.windowCenterSource = windowCenterSource;
+}
+
+WindowFieldSource SharedInteractionState::GetWindowWidthSource() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->GetViewValues().windowWidthSource;
+}
+
+WindowFieldSource SharedInteractionState::GetWindowCenterSource() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    return m_impl->GetViewValues().windowCenterSource;
 }
 
 WindowLevelParams SharedInteractionState::GetWindowLevel() const
@@ -968,6 +1381,8 @@ bool SharedInteractionState::SetInteracting(
     {
         std::lock_guard<std::mutex> lock(m_impl->m_mutex);
         const bool wasInteracting = !m_impl->m_activeSources.empty();
+        if (isInteracting && m_impl->m_editToken
+            && source.ownerId != m_impl->m_editOwner) return false;
         const auto sourceIt = std::find(
             m_impl->m_activeSources.begin(),
             m_impl->m_activeSources.end(),
@@ -1177,9 +1592,30 @@ bool ViewPresentationState::SetAutoWindowLevel(
 }
 
 bool ViewPresentationState::ResetWindowLevel(
-    const WindowLevelParams& windowLevel)
+    const WindowLevelParams& windowLevel,
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
 {
-    return m_impl->storage.ResetWindowLevel(windowLevel);
+    return m_impl->storage.ResetWindowLevel(
+        windowLevel, windowWidthSource, windowCenterSource);
+}
+
+void ViewPresentationState::SetWindowFieldSources(
+    const WindowFieldSource windowWidthSource,
+    const WindowFieldSource windowCenterSource)
+{
+    m_impl->storage.SetWindowFieldSources(
+        windowWidthSource, windowCenterSource);
+}
+
+WindowFieldSource ViewPresentationState::GetWindowWidthSource() const
+{
+    return m_impl->storage.GetWindowWidthSource();
+}
+
+WindowFieldSource ViewPresentationState::GetWindowCenterSource() const
+{
+    return m_impl->storage.GetWindowCenterSource();
 }
 
 WindowLevelParams ViewPresentationState::GetWindowLevel() const

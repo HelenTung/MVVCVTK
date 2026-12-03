@@ -1,4 +1,7 @@
 #include "SliceStrategy.h"
+#include <vtkTextActor.h>
+#include "Render/Contracts/SlicePlaneState.h"
+#include "Render/Support/RenderTextStyle.h"
 #include <vtkCamera.h>
 #include <vtkImageData.h>
 #include <vtkImageMask.h>
@@ -18,6 +21,9 @@
 #include <vtkOpenGLPolyDataMapper.h>
 #include <cmath>
 #include <limits>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 
 namespace {
 class EffectSlicePolyMapper final : public vtkOpenGLPolyDataMapper {
@@ -339,6 +345,10 @@ public:
         vtkRenderer* renderer,
         vtkImageSlice* prop) override
     {
+        // 背景色随渲染器同步：数据框外的填充色与视口一致，避免出现另一块底色。
+        if (renderer && prop) {
+            prop->GetProperty()->SetBackingColor(renderer->GetBackground());
+        }
         if (!m_validityMask) {
             this->Superclass::Render(renderer, prop);
             return;
@@ -417,11 +427,8 @@ public:
         sliceMapper->SetBorder(
             this->Border
             || this->InternalResampleToScreenPixels);
-        sliceMapper->SetBackground(
-            this->Background
-            && !(this->SliceFacesCamera
-                && this->InternalResampleToScreenPixels
-                && !this->SeparateWindowLevelOperation));
+        // 数据框外填充与视口一致的背景色（AttachRenderer 已同步颜色），避免出现黑框。
+        sliceMapper->SetBackground(true);
         sliceMapper->SetDisplayExtent(
             this->ImageReslice->GetOutputExtent());
         sliceMapper->SetNumberOfThreads(
@@ -436,6 +443,12 @@ protected:
     {
         this->SliceMapper->Delete();
         this->SliceMapper = EffectImageSliceMapper::New();
+        // 显示始终从体数据按屏幕像素全分辨率重采样，不做固定分辨率纹理放大。
+        // 自动降质只在交互帧打开（见 SetVisualState 的 RenderRate 分支）；
+        // 静止帧关闭自动调整，避免宿主持续请求高帧率时把降质永久保留。
+        this->ResampleToScreenPixelsOn();
+        this->SetImageSampleFactor(1);
+        this->SetAutoAdjustImageQuality(0);
         m_maskReslice = vtkSmartPointer<vtkImageReslice>::New();
         m_maskReslice->SetInterpolationModeToNearestNeighbor();
         m_maskReslice->SetOutputScalarType(VTK_UNSIGNED_CHAR);
@@ -616,6 +629,17 @@ SliceStrategy::SliceStrategy(Orientation orient) : m_orientation(orient) {
     AttachProp(m_slice);
     AttachProp(m_vLineActor);
     AttachProp(m_hLineActor);
+    m_coordinateText = vtkSmartPointer<vtkTextActor>::New();
+    m_coordinateText->PickableOff();
+    m_coordinateText->VisibilityOff();
+    m_coordinateText->GetPositionCoordinate()->SetCoordinateSystemToNormalizedViewport();
+    m_coordinateText->SetPosition(0.025, 0.975);
+    auto* text = m_coordinateText->GetTextProperty();
+    RenderTextStyle::SetFont(*text);
+    text->SetFontSize(11); text->SetColor(1, 1, 1);
+    text->SetVerticalJustificationToTop();
+    text->BoldOff(); text->ItalicOff(); text->ShadowOn();
+    AttachProp(m_coordinateText);
 }
 
 SliceStrategy::~SliceStrategy() = default;
@@ -624,19 +648,51 @@ void SliceStrategy::SetInputData(vtkSmartPointer<vtkDataObject> data) {
     auto img = vtkImageData::SafeDownCast(data);
     if (!img) return;
 
-    if (m_lastInput == data && m_mapper->GetInput()) {
+    const vtkMTimeType geometryMTime = img->GetMTime();
+    if (m_lastInput == data && m_mapper->GetInput()
+        && m_inputGeometryMTime == geometryMTime) {
         return;
     }
+    const bool isSameInput = m_lastInput == data
+        && m_mapper->GetInput();
     m_lastInput = data;
-    (void)m_mapper->SetValidityMask(nullptr, 0.0);
-
-    m_mapper->SetInputData(img);
+    m_inputGeometryMTime = geometryMTime;
+    std::copy_n(
+        img->GetBounds(), m_inputBounds.size(),
+        m_inputBounds.begin());
+    std::copy_n(
+        img->GetSpacing(), m_inputSpacing.size(),
+        m_inputSpacing.begin());
+    m_hasTransformCache = false;
+    if (!isSameInput) {
+        (void)m_mapper->SetValidityMask(nullptr, 0.0);
+        m_mapper->SetInputData(img);
+    }
 
     // 初次绑定数据时，把切片平面放到图像中心，后续真正的位置再由 Cursor 状态驱动。
     double center[3];
     img->GetCenter(center);
     m_slicePlane->SetOrigin(center);
     m_slice->SetMapper(m_mapper);
+    // 输入中心仍属于模型空间；收到实际场景切片平面前不发布坐标说明。
+    m_coordinateText->VisibilityOff();
+}
+
+void SliceStrategy::SetCoordinateText(const std::array<double, 3>& worldOrigin)
+{
+    const int axis = m_orientation == Orientation::Top_down ? 2
+        : m_orientation == Orientation::Front_back ? 1 : 0;
+    if (!std::isfinite(worldOrigin[axis])) {
+        m_coordinateText->VisibilityOff();
+        return;
+    }
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    // 三个切片视图各自已有位置；只显示本视图切片平面的动态世界坐标，不重复静态标题。
+    text << "场景坐标系 " << std::fixed << std::setprecision(6)
+         << worldOrigin[axis] << " mm";
+    m_coordinateText->SetInput(text.str().c_str());
+    m_coordinateText->VisibilityOn();
 }
 
 void SliceStrategy::SetInputMask(
@@ -677,10 +733,10 @@ bool SliceStrategy::GetMaskWorkingPixelsValid() const
 void SliceStrategy::AttachRenderer(vtkSmartPointer<vtkRenderer> ren) {
     BaseVisualStrategy::AttachRenderer(ren); //
     m_renderer = ren;
-    // 开启深度剥离，让 alpha<1 的像素正确透明（不影响不透明渲染）
-    ren->SetUseDepthPeeling(1);
-    ren->SetMaximumNumberOfPeels(4);
-    ren->SetOcclusionRatio(0.0);
+    // 数据框外沿用视口背景色，切片范围内的背景峰也映射到同一灰度，消除矩形边界。
+    if (m_slice && ren) {
+        m_slice->GetProperty()->SetBackingColor(ren->GetBackground());
+    }
 }
 
 void SliceStrategy::SetCrosshair(const double focusWorld[3],
@@ -723,74 +779,116 @@ bool SliceStrategy::SetVisualState(
     const RenderParams& params,
     const UpdateFlags flags)
 {
-    // SliceStrategy 的状态同步核心分三段：
-    // 1. WindowLevel/Material 更新图像显示参数
-    // 2. Cursor/Transform 更新切片平面和十字线几何
-    // 3. Visibility 控制十字线显隐
-
-    // 窗宽/窗位或材质改变时，直接更新 vtkImageProperty 的 Window/Level；此处不重建 LUT。
-    if (((flags & UpdateFlags::WindowLevel) != UpdateFlags::None) || ((flags & UpdateFlags::Material) != UpdateFlags::None))
-    {
-        if (m_slice && m_slice->GetProperty())
-        {
-            auto imgProp = m_slice->GetProperty();
-            imgProp->SetOpacity(1.0);
-            // imgProp->SetOpacity(params.material.opacity);
-            imgProp->SetColorWindow(params.windowLevel.windowWidth);
-            imgProp->SetColorLevel(params.windowLevel.windowCenter);
-            // 切片无光照，不设 ambient/diffuse（与 vtkImageProperty 语义一致）
+    if ((flags & UpdateFlags::RenderRate) != UpdateFlags::None
+        && m_mapper) {
+        // 交互帧允许 VTK 自动降质；静止帧关闭自动调整并还原全分辨率采样。
+        // 不能只依赖宿主下发的帧率：宿主可能始终按交互帧率请求渲染。
+        m_mapper->SetAutoAdjustImageQuality(params.isInteracting ? 1 : 0);
+        if (!params.isInteracting) {
+            m_mapper->ResampleToScreenPixelsOn();
+            m_mapper->SetImageSampleFactor(1);
+        }
+    }
+    if ((flags & UpdateFlags::WindowLevel) != UpdateFlags::None
+        || (flags & UpdateFlags::Material) != UpdateFlags::None) {
+        if (m_slice && m_slice->GetProperty()) {
+            auto* property = m_slice->GetProperty();
+            property->SetOpacity(1.0);
+            property->SetColorWindow(params.windowLevel.windowWidth);
+            property->SetColorLevel(params.windowLevel.windowCenter);
         }
     }
 
-	if (((flags & UpdateFlags::Transform) != UpdateFlags::None) || ((flags & UpdateFlags::Cursor) != UpdateFlags::None))
-    {
-        auto resliceMapper = vtkImageResliceMapper::SafeDownCast(m_mapper);
-        if (!resliceMapper || !resliceMapper->GetInput()) return false;
+    const bool hasGeometryUpdate =
+        (flags & UpdateFlags::Transform) != UpdateFlags::None
+        || (flags & UpdateFlags::Cursor) != UpdateFlags::None;
+    if (hasGeometryUpdate) {
+        auto* image = vtkImageData::SafeDownCast(m_lastInput);
+        auto* resliceMapper =
+            vtkImageResliceMapper::SafeDownCast(m_mapper);
+        if (!image || !resliceMapper || !resliceMapper->GetInput()) {
+            return false;
+        }
+        if (image->GetMTime() != m_inputGeometryMTime) {
+            m_inputGeometryMTime = image->GetMTime();
+            std::copy_n(
+                image->GetBounds(), m_inputBounds.size(),
+                m_inputBounds.begin());
+            std::copy_n(
+                image->GetSpacing(), m_inputSpacing.size(),
+                m_inputSpacing.begin());
+            m_hasTransformCache = false;
+        }
 
-        double spacing[3], bounds[6];
-        resliceMapper->GetInput()->GetSpacing(spacing);
-        resliceMapper->GetInput()->GetBounds(bounds);
-        double worldBounds[6] = { 0.0 };
-        SetWorldBounds(bounds, params.modelMatrix, worldBounds);
+        const bool needsTransformCache = !m_hasTransformCache
+            || m_modelMatrix != params.modelMatrix;
+        if (needsTransformCache) {
+            std::array<double, 6> worldBounds{};
+            SetWorldBounds(
+                m_inputBounds.data(), params.modelMatrix,
+                worldBounds.data());
+            if (!std::all_of(
+                    worldBounds.begin(), worldBounds.end(),
+                    [](const double value) {
+                        return std::isfinite(value);
+                    })) {
+                return false;
+            }
+            const double determinant = vtkMatrix4x4::Determinant(params.modelMatrix.data());
+            if (!std::isfinite(determinant) || determinant == 0.0) return false;
 
-        if (((flags & UpdateFlags::Transform) != UpdateFlags::None)) {
-            auto modelToWorldMatrix = vtkSmartPointer<vtkMatrix4x4>::New();
-            modelToWorldMatrix->DeepCopy(params.modelMatrix.data());
-            if (m_slice) m_slice->SetUserMatrix(modelToWorldMatrix);
-            std::array<double, 16> worldToInput = {};
+            std::array<double, 16> worldToInput{};
             vtkMatrix4x4::Invert(
-                params.modelMatrix.data(),
-                worldToInput.data());
-            (void)m_mapper->SetWorldToInput(worldToInput);
+                params.modelMatrix.data(), worldToInput.data());
+            if (!std::all_of(
+                    worldToInput.begin(), worldToInput.end(),
+                    [](const double value) {
+                        return std::isfinite(value);
+                    })) {
+                return false;
+            }
+            auto modelToWorld =
+                vtkSmartPointer<vtkMatrix4x4>::New();
+            modelToWorld->DeepCopy(params.modelMatrix.data());
+            if (m_slice) m_slice->SetUserMatrix(modelToWorld);
+            if (!m_mapper->SetWorldToInput(worldToInput)) return false;
             if (m_vLineActor) m_vLineActor->SetUserMatrix(nullptr);
             if (m_hLineActor) m_hLineActor->SetUserMatrix(nullptr);
+            m_worldBounds = worldBounds;
+            m_modelMatrix = params.modelMatrix;
+            m_hasTransformCache = true;
+            ++m_worldBoundsBuildCount;
+            ++m_inverseBuildCount;
         }
 
-        // 切片法线始终固定在视图朝向轴上；
-        // 交互移动的是切片平面原点，不是法线方向本身。
-        double worldNormal[3] = { 0.0, 0.0, 0.0 };
-        if (m_orientation == Orientation::Top_down) worldNormal[2] = 1.0;
-        else if (m_orientation == Orientation::Front_back) worldNormal[1] = 1.0;
-        else worldNormal[0] = 1.0;
-
-        auto slicePlane = resliceMapper->GetSlicePlane();
+        const auto planeState = SlicePlaneState::Build(m_orientation, params.cursor);
+        auto* slicePlane = resliceMapper->GetSlicePlane();
         if (!slicePlane) {
-            slicePlane = vtkSmartPointer<vtkPlane>::New();
-            resliceMapper->SetSlicePlane(slicePlane);
+            auto nextPlane = vtkSmartPointer<vtkPlane>::New();
+            resliceMapper->SetSlicePlane(nextPlane);
+            slicePlane = nextPlane;
         }
-        slicePlane->SetOrigin(params.cursor[0], params.cursor[1], params.cursor[2]);
-        slicePlane->SetNormal(worldNormal[0], worldNormal[1], worldNormal[2]);
+        slicePlane->SetOrigin(planeState.worldOrigin.data());
+        slicePlane->SetNormal(planeState.worldNormal.data());
+        SetCoordinateText(planeState.worldOrigin);
 
-        const double safeOffset =
-            std::min({ spacing[0], spacing[1], spacing[2] });
-        SetCrosshair(params.cursor.data(), worldBounds, safeOffset);
-
+        const double safeOffset = std::min({
+            m_inputSpacing[0],
+            m_inputSpacing[1],
+            m_inputSpacing[2]
+        });
+        SetCrosshair(
+            params.cursor.data(), m_worldBounds.data(), safeOffset);
     }
 
-    if (((flags & UpdateFlags::Visibility) != UpdateFlags::None)) {
-        const int vis = (params.visibilityMask & VisFlags::Crosshair) ? 1 : 0;
-        if (m_vLineActor) m_vLineActor->SetVisibility(vis);
-        if (m_hLineActor) m_hLineActor->SetVisibility(vis);
+    if ((flags & UpdateFlags::Visibility) != UpdateFlags::None) {
+        const int visibility =
+            (params.visibilityMask & VisFlags::Crosshair) ? 1 : 0;
+        if (m_vLineActor) m_vLineActor->SetVisibility(visibility);
+        if (m_hLineActor) m_hLineActor->SetVisibility(visibility);
+        // 灰度图像可单独隐藏，表面轮廓由 SurfaceOverlay 独立叠加，互不影响。
+        if (m_slice) m_slice->SetVisibility(
+            (params.visibilityMask & VisFlags::GrayImage) ? 1 : 0);
     }
     return true;
 }

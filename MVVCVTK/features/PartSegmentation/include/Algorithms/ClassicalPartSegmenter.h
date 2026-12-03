@@ -1,4 +1,5 @@
 #pragma once
+#include "FeatureSupport/WorkLimit.h"
 
 #include "Host/PartSegmentationHostTypes.h"
 
@@ -58,7 +59,7 @@ struct PartAlgorithmParams final {
     std::uint64_t minPartVoxels = 1;
     std::uint32_t maxPartCount =
         std::numeric_limits<std::uint32_t>::max() - 2U;
-    std::size_t maxWorkingBytes = 512U * 1024U * 1024U;
+    WorkLimit maxWorkingBytes {};
 };
 
 enum class PartAlgorithmError : std::uint8_t {
@@ -74,12 +75,27 @@ struct PartAlgorithmResult final {
     PartAlgorithmError error = PartAlgorithmError::InvalidInput;
     std::size_t requiredBytes = 0;
     PartAlgorithmMetrics metrics;
-    std::vector<std::uint32_t> labels;
-    std::vector<PartRecord> parts;
+    std::vector<PartLabelId> labels;
+    std::vector<PartMetrics> metricsByLabel;
 };
 
 class ClassicalPartSegmenter final {
 public:
+    static std::optional<std::vector<PartMetrics>> BuildRemappedMetrics(
+        const PartVolumeView& volume,
+        std::vector<PartLabelId>& labels,
+        const std::vector<PartLabelId>& mapping,
+        std::uint32_t partCount,
+        const std::function<bool()>& getStopRequested = nullptr);
+    static std::optional<PartMetrics> BuildPartMetrics(
+        const PartVolumeView& volume, const std::vector<PartLabelId>& labels,
+        PartLabelId label, const std::array<int, 6>& extent,
+        const std::function<bool()>& getStopRequested = nullptr);
+    static std::optional<std::vector<PartMetrics>> BuildLabelMetrics(
+        const PartVolumeView& volume,
+        const std::vector<PartLabelId>& labels,
+        std::uint32_t partCount,
+        const std::function<bool()>& getStopRequested = nullptr);
     static PartAlgorithmResult BuildLabels(
         const PartVolumeView& volume,
         const PartAlgorithmParams& params,

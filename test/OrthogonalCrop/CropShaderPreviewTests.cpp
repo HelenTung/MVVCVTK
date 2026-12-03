@@ -1,9 +1,30 @@
+// 测试用途：验证裁剪着色器、纹理能力、预览生命周期、坐标变换及像素事务。
 #include "PlanarTestSuites.h"
+#include "../RenderEffectTestAccess.h"
+
+class TestFrameCompletionPort final
+    : public RenderInternal::FrameCompletionPort {
+public:
+    std::function<bool(std::function<void(RenderInternal::FrameOutcome)>)> queue;
+    bool isRetired = false;
+    bool Queue(std::function<void(RenderInternal::FrameOutcome)> callback) override
+    {
+        return queue ? queue(std::move(callback)) : false;
+    }
+    void BeginRetire() noexcept override { isRetired = true; }
+};
 #include "Algorithms/CropAlgorithm.h"
 #include "Render/CropShaderController.h"
 #include "Render/Strategies/IsoSurfaceStrategy.h"
 #include "Render/Strategies/SliceStrategy.h"
 #include "Render/Strategies/VolumeStrategy.h"
+#include "App/Services/AppPorts.h"
+#include "App/Services/AppServiceFactory.h"
+#include "App/AppState.h"
+#include "Data/DataManager.h"
+#include "Data/VtkDataBridge.h"
+#include "Host/LoadCommitCoordinator.h"
+#include "Render/Support/RenderFrameLifetime.h"
 
 #include <vtkAutoInit.h>
 #include <vtkAppendPolyData.h>
@@ -11,6 +32,10 @@
 #include <vtkCommand.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkOpenGLPolyDataMapper.h>
+#include <vtkOpenGLVertexBufferObject.h>
+#include <vtkOpenGLVertexBufferObjectGroup.h>
+#include <vtkOpenGLGPUVolumeRayCastMapper.h>
+#include <vtkPropCollection.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #include <vtkShaderProperty.h>
@@ -41,8 +66,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <memory>
+#include <thread>
 #include <vector>
 
 VTK_MODULE_INIT(vtkRenderingOpenGL2);
@@ -50,7 +80,15 @@ VTK_MODULE_INIT(vtkRenderingVolumeOpenGL2);
 
 namespace {
 constexpr unsigned int kLargeTableWidth = 2565;
-int inputIdentity = 0;
+
+DataRevisionRef GetRenderRevision(
+    const std::uint64_t generation,
+    const std::uint8_t entityKey = 1)
+{
+    DataEntityId entity;
+    entity.bytes[0] = entityKey;
+    return { entity, generation };
+}
 
 class ProbePass final : public vtkOpenGLRenderPass {
 public:
@@ -140,14 +178,14 @@ CropShaderPayload BuildPayload(
     const std::vector<CropOpItem>& operations,
     const std::size_t nodeCount,
     const std::uint64_t revision,
-    const std::uint64_t inputVersion = 1)
+    const std::uint64_t sourceGeneration = 1)
 {
     const auto tableResult = CropAlgorithm::BuildPredicateTable(
         operations,
         operations.size());
     CropShaderPayload payload;
     payload.revision = revision;
-    payload.sourceStamp = { &inputIdentity, inputVersion };
+    payload.sourceStamp = { GetRenderRevision(sourceGeneration) };
     payload.nodeCount = nodeCount;
     payload.predicateTable = tableResult.predicateTable;
     return payload;
@@ -256,7 +294,7 @@ bool StartCachedProgramZeroCase()
     renderWindow->Render();
     isPassed = controller.StopRender() && isPassed;
     isPassed = SetExpect(
-        controller.GetState().status == RenderEffectStatus::Ready
+        controller.GetState().status == RenderInternal::EffectStatus::Ready
             && controller.SetCropCommit(activePayload.revision)
             && controller.SetCropComplete(activePayload.revision),
         "The cached-program regression should commit its active crop.")
@@ -288,12 +326,13 @@ bool StartCachedProgramZeroCase()
 
     auto zeroPayload = activePayload;
     zeroPayload.revision = 71;
+    zeroPayload.nodeId = 701;
     zeroPayload.nodeCount = 0;
     isPassed = SetExpect(
         controller.SetCropParams(zeroPayload)
             && controller.StartRender(renderer)
             && controller.StopRender()
-            && controller.GetState().status == RenderEffectStatus::Ready
+            && controller.GetState().status == RenderInternal::EffectStatus::Ready
             && controller.SetCropCommit(zeroPayload.revision)
             && controller.SetCropComplete(zeroPayload.revision),
         "The shared crop table should commit nodeCount=0 without recompiling.")
@@ -319,6 +358,73 @@ bool StartCachedProgramZeroCase()
         "nodeCount=0 should refresh a cached shader program without a new shader event.")
         && isPassed;
     isPassed = controller.StopRender() && isPassed;
+
+    std::vector<std::function<void(RenderInternal::FrameOutcome)>> frameCallbacks;
+    int queueFailure=0;
+    auto completion=std::make_shared<TestFrameCompletionPort>();
+    completion->queue=[&](std::function<void(RenderInternal::FrameOutcome)> callback) {
+        if(queueFailure==2)throw std::runtime_error("injected frame queue failure");
+        if(queueFailure==1)return false;
+        frameCallbacks.push_back(std::move(callback));return true;
+    };
+    controller.SetFrameCompletionPort(completion);
+    const auto draw=[&] {return controller.StartRender(renderer)&&(renderWindow->Render(),controller.StopRender());};
+    const auto finish=[&](std::uint64_t frame) {auto callbacks=std::move(frameCallbacks);frameCallbacks.clear();for(auto& callback:callbacks)callback({frame,true,true});};
+    for(int failure=1;failure<=2;++failure) {
+        queueFailure=0;isPassed=draw()&&isPassed;finish(10*failure);
+        isPassed=SetExpect(controller.GetRenderedNode()==701&&controller.GetPointVisible(zeroPayload.sourceStamp,{0,0,0}),
+            "Injected frame queue should establish a known presented Root.")&&isPassed;
+        isPassed=draw()&&isPassed; // retain an older accepted callback
+        queueFailure=failure;isPassed=draw()&&isPassed;
+        finish(10*failure+1);
+        isPassed=SetExpect(controller.GetRenderedNode()==0&&!controller.GetPointVisible(zeroPayload.sourceStamp,{0,0,0})
+            &&!controller.GetState().isRenderPending,"Rejected/throwing frame queue must revoke picks and ignore older completions.")&&isPassed;
+    }
+    queueFailure=0;isPassed=draw()&&isPassed;finish(30);
+    isPassed=SetExpect(controller.GetRenderedNode()==701,"A later certified frame should restore picking after queue failure.")&&isPassed;
+
+    const auto identity=CropAlgorithm::GetIdentityMatrix();
+    auto translated=identity;translated[3]=10;
+    const auto expectBothDomains=[&] {
+        const auto precision=controller.GetPreviewPrecision({{0,0,0},{10,0,0}});
+        return precision.coordinates.isAvailable&&precision.keptCount==2&&precision.precisionNotMetCount==0;
+    };
+    isPassed=controller.StartRender(renderer)&&isPassed;
+    mapper->InvokeEvent(vtkCommand::UpdateShaderEvent,program);
+    controller.SetLocalToInput(translated);
+    mapper->InvokeEvent(vtkCommand::UpdateShaderEvent,program);
+    isPassed=controller.StopRender()&&isPassed;finish(31);
+    isPassed=SetExpect(expectBothDomains(),"All shader events must contribute their coordinate bounds.")&&isPassed;
+    controller.SetLocalToInput(identity);isPassed=draw()&&isPassed;
+    controller.SetLocalToInput(translated);isPassed=draw()&&isPassed;finish(32);
+    isPassed=SetExpect(expectBothDomains(),"Draw completions sharing one presented frame must union their domains.")&&isPassed;
+
+    auto unknown=identity;unknown[3]=std::numeric_limits<double>::quiet_NaN();
+    const auto drawWithUnknownEvent=[&] {
+        controller.SetLocalToInput(identity);
+        if(!controller.StartRender(renderer))return false;
+        controller.SetLocalToInput(unknown);
+        mapper->InvokeEvent(vtkCommand::UpdateShaderEvent,program);
+        controller.SetLocalToInput(identity);
+        mapper->InvokeEvent(vtkCommand::UpdateShaderEvent,program);
+        return controller.StopRender();
+    };
+    isPassed=drawWithUnknownEvent()&&isPassed;finish(33);
+    isPassed=SetExpect(controller.GetRenderedNode()==701&&!controller.GetCoordinatePrecision().isAvailable,
+        "Root draws with any unknown coordinate event must report unavailable precision.")&&isPassed;
+    auto nonzero=activePayload;nonzero.revision=72;nonzero.nodeId=702;
+    isPassed=controller.SetCropParams(nonzero)&&draw()&&controller.SetCropCommit(72)
+        &&controller.SetCropComplete(72)&&isPassed;finish(34);
+    auto staged=nonzero;staged.revision=73;staged.nodeId=703;
+    isPassed=controller.SetCropParams(staged)&&isPassed;
+    isPassed=drawWithUnknownEvent()&&isPassed;finish(35);
+    isPassed=SetExpect(controller.GetRenderedNode()==0&&!controller.GetCoordinatePrecision().isAvailable
+        &&!controller.GetPointVisible(nonzero.sourceStamp,{0,0,0}),
+        "Staging another crop must not hide an unknown active draw or allow later events to restore its proof.")&&isPassed;
+    controller.ClearCropStage(73);
+    isPassed=draw()&&isPassed;finish(36);
+    isPassed=SetExpect(controller.GetRenderedNode()==702&&controller.GetCoordinatePrecision().isAvailable,
+        "A later fully certified frame must recover after incomplete draw coordinates.")&&isPassed;
 
     mapper->RemoveObserver(captureTag);
     // controller 必须先在有效 context 上释放 texture；renderWindow 由声明逆序随后析构。
@@ -366,17 +472,17 @@ bool StartStrategyCase(
         && isPassed;
     renderWindow->Render();
     auto staged = effect->GetState();
-    if (staged.status == RenderEffectStatus::Staged) {
+    if (staged.status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
         staged = effect->GetState();
     }
-    if (staged.status != RenderEffectStatus::Ready) {
+    if (staged.status != RenderInternal::EffectStatus::Ready) {
         std::cerr << strategyName << " state=" << static_cast<int>(staged.status)
                   << " reason=" << static_cast<int>(staged.failureReason)
                   << " message=" << staged.message << '\n';
     }
     isPassed = SetExpect(
-        staged.status == RenderEffectStatus::Ready
+        staged.status == RenderInternal::EffectStatus::Ready
             && staged.stagedRevision == payload.revision,
         strategyName) && isPassed;
     isPassed = SetExpect(
@@ -385,7 +491,7 @@ bool StartStrategyCase(
     renderWindow->Render();
     const auto committed = effect->GetState();
     isPassed = SetExpect(
-        committed.status == RenderEffectStatus::Committed
+        committed.status == RenderInternal::EffectStatus::Committed
             && committed.activeRevision == payload.revision
             && glGetError() == GL_NO_ERROR,
         strategyName) && isPassed;
@@ -403,7 +509,7 @@ bool StartStrategyCase(
         const bool isPreviewCommitted =
             volumeMapper
             && previewState.status
-                == RenderEffectStatus::Committed
+                == RenderInternal::EffectStatus::Committed
             && previewState.activeRevision
                 == payload.revision;
         renderWindow->SetDesiredUpdateRate(
@@ -414,7 +520,7 @@ bool StartStrategyCase(
             isPreviewCommitted
                 && volumeMapper
                 && stillState.status
-                    == RenderEffectStatus::Committed
+                    == RenderInternal::EffectStatus::Committed
                 && stillState.activeRevision
                     == payload.revision,
             "Volume preview must preserve the committed crop effect.")
@@ -488,7 +594,6 @@ bool StartEffectLifeCase()
     auto polyData = vtkSmartPointer<vtkPolyData>::New();
     polyData->DeepCopy(cube->GetOutput());
 
-    int mismatchedIdentity = 0;
     auto rollbackEffect = std::make_shared<CropShaderEffect>();
     auto firstStrategy = std::make_shared<IsoSurfaceStrategy>();
     auto secondStrategy = std::make_shared<IsoSurfaceStrategy>();
@@ -497,9 +602,9 @@ bool StartEffectLifeCase()
     firstStrategy->SetInputData(polyData);
     secondStrategy->SetInputData(polyData);
     bool isPassed = firstStrategy->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && secondStrategy->SetRenderInputStamp(
-            { &mismatchedIdentity, 1 })
+            { GetRenderRevision(1, 2) })
         && firstStrategy->AttachRenderEffect(
             rollbackEffect, RenderBindingUse::Current)
         && secondStrategy->AttachRenderEffect(
@@ -516,20 +621,20 @@ bool StartEffectLifeCase()
     isPassed = SetExpect(
         !rollbackEffect->SetCropParams(rejectedPayload)
             && rollbackEffect->GetState().status
-                == RenderEffectStatus::Idle
-            && firstStrategy->GetRenderEffectState().status
-                == RenderEffectStatus::Idle,
+                == RenderInternal::EffectStatus::Idle
+            && GetInternalEffectState(firstStrategy).status
+                == RenderInternal::EffectStatus::Idle,
         "A mismatched Current target should roll back every accepted stage.")
         && isPassed;
     isPassed = secondStrategy->SetRenderInputStamp(
-        { &inputIdentity, 1 }) && isPassed;
+        { GetRenderRevision(1) }) && isPassed;
     const auto detachedPayload = BuildPayload({ keep }, 1, 2);
     isPassed = rollbackEffect->SetCropParams(detachedPayload)
         && isPassed;
     secondStrategy->DetachRenderer(secondRenderer);
     const auto detachedState = rollbackEffect->GetState();
     isPassed = SetExpect(
-        detachedState.status == RenderEffectStatus::Failed
+        detachedState.status == RenderInternal::EffectStatus::Failed
             && detachedState.failureReason
                 == RenderEffectFailure::ContextLost
             && !rollbackEffect->SetCropCommit(
@@ -551,7 +656,7 @@ bool StartEffectLifeCase()
     currentWindow->AddRenderer(currentRenderer);
     current->SetInputData(polyData);
     isPassed = current->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && current->AttachRenderEffect(
             effect, RenderBindingUse::Current)
         && isPassed;
@@ -571,7 +676,7 @@ bool StartEffectLifeCase()
     candidateWindow->AddRenderer(candidateRenderer);
     candidate->SetInputData(polyData);
     isPassed = candidate->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && candidate->AttachRenderEffect(
             effect, RenderBindingUse::Candidate)
         && isPassed;
@@ -579,25 +684,25 @@ bool StartEffectLifeCase()
     candidateRenderer->ResetCamera();
     for (int renderCount = 0; renderCount < 2; ++renderCount) {
         candidateWindow->Render();
-        if (candidate->GetRenderEffectState().status
-            == RenderEffectStatus::Committed) {
+        if (GetInternalEffectState(candidate).status
+            == RenderInternal::EffectStatus::Committed) {
             break;
         }
     }
     isPassed = SetExpect(
-        candidate->GetRenderEffectState().status
-                == RenderEffectStatus::Committed
-            && candidate->GetRenderEffectState().activeRevision == 10,
+        GetInternalEffectState(candidate).status
+                == RenderInternal::EffectStatus::Committed
+            && GetInternalEffectState(candidate).activeRevision == 10,
         "A Candidate binding should replay only the committed revision.")
         && isPassed;
 
-    const auto candidateState = candidate->GetRenderEffectState();
+    const auto candidateState = GetInternalEffectState(candidate);
     const auto currentPayload = BuildPayload({ keep }, 1, 11);
     isPassed = SetExpect(
         effect->SetCropParams(currentPayload)
-            && candidate->GetRenderEffectState().status
+            && GetInternalEffectState(candidate).status
                 == candidateState.status
-            && candidate->GetRenderEffectState().activeRevision
+            && GetInternalEffectState(candidate).activeRevision
                 == candidateState.activeRevision,
         "A Candidate binding must not receive an in-flight Current stage.")
         && isPassed;
@@ -606,7 +711,7 @@ bool StartEffectLifeCase()
 
     candidate->DetachRenderer(candidateRenderer);
     isPassed = candidate->DetachRenderEffect(effect.get())
-        && candidate->GetRenderEffectState().failureReason
+        && GetInternalEffectState(candidate).failureReason
             == RenderEffectFailure::Unsupported
         && isPassed;
     candidateWindow->Finalize();
@@ -621,15 +726,15 @@ bool StartEffectLifeCase()
     replacementRenderer->ResetCamera();
     for (int renderCount = 0; renderCount < 2; ++renderCount) {
         replacementWindow->Render();
-        if (current->GetRenderEffectState().status
-            == RenderEffectStatus::Committed) {
+        if (GetInternalEffectState(current).status
+            == RenderInternal::EffectStatus::Committed) {
             break;
         }
     }
     isPassed = SetExpect(
-        current->GetRenderEffectState().status
-                == RenderEffectStatus::Committed
-            && current->GetRenderEffectState().activeRevision == 10,
+        GetInternalEffectState(current).status
+                == RenderInternal::EffectStatus::Committed
+            && GetInternalEffectState(current).activeRevision == 10,
         "Renderer replacement should build a fresh binding and replay committed state.")
         && isPassed;
     current->DetachRenderer(replacementRenderer);
@@ -669,9 +774,9 @@ bool StartEffectAtomicCase()
     firstStrategy->SetInputData(polyData);
     secondStrategy->SetInputData(polyData);
     bool isPassed = firstStrategy->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && secondStrategy->SetRenderInputStamp(
-            { &inputIdentity, 1 })
+            { GetRenderRevision(1) })
         && firstStrategy->AttachRenderEffect(
             firstEffect, RenderBindingUse::Current)
         && secondStrategy->AttachRenderEffect(
@@ -710,17 +815,17 @@ bool StartEffectAtomicCase()
         firstWindow->Render();
         secondWindow->Render();
         if (firstEffect->GetState().status
-                == RenderEffectStatus::Ready
+                == RenderInternal::EffectStatus::Ready
             && secondEffect->GetState().status
-                == RenderEffectStatus::Ready) {
+                == RenderInternal::EffectStatus::Ready) {
             break;
         }
     }
     isPassed = SetExpect(
         firstEffect->GetState().status
-                == RenderEffectStatus::Ready
+                == RenderInternal::EffectStatus::Ready
             && secondEffect->GetState().status
-                == RenderEffectStatus::Ready,
+                == RenderInternal::EffectStatus::Ready,
         "Two independent crop effects should stage the same revision before atomic commit.")
         && isPassed;
 
@@ -737,11 +842,11 @@ bool StartEffectAtomicCase()
     const auto firstState = firstEffect->GetState();
     const auto secondState = secondEffect->GetState();
     isPassed = SetExpect(
-        firstState.status == RenderEffectStatus::Committed
+        firstState.status == RenderInternal::EffectStatus::Committed
             && firstState.activeRevision == 40
             && firstState.stagedRevision == 0
             && secondState.status
-                == RenderEffectStatus::Committed
+                == RenderInternal::EffectStatus::Committed
             && secondState.activeRevision == 40
             && secondState.stagedRevision == 0,
         "Cross-effect rollback should preserve the previous complete revision on every target.")
@@ -787,11 +892,11 @@ bool SetCropCommitted(
     }
     for (int renderCount = 0; renderCount < 2; ++renderCount) {
         renderWindow->Render();
-        if (effect->GetState().status != RenderEffectStatus::Staged) {
+        if (effect->GetState().status != RenderInternal::EffectStatus::Staged) {
             break;
         }
     }
-    return effect->GetState().status == RenderEffectStatus::Ready
+    return effect->GetState().status == RenderInternal::EffectStatus::Ready
         && effect->SetCropCommit(payload.revision);
 }
 
@@ -906,14 +1011,14 @@ bool SetViewsCommitted(
         for (int renderCount = 0; renderCount < 2; ++renderCount) {
             view.m_renderWindow->Render();
             if (effect->GetState().status
-                != RenderEffectStatus::Staged) {
+                != RenderInternal::EffectStatus::Staged) {
                 break;
             }
         }
     }
     const auto readyState = effect->GetState();
     const bool isReady =
-        readyState.status == RenderEffectStatus::Ready
+        readyState.status == RenderInternal::EffectStatus::Ready
         && readyState.stagedRevision == payload.revision;
     if (!isReady) {
         (void)effect->ClearCropStage(payload.revision);
@@ -925,8 +1030,8 @@ bool SetViewsCommitted(
     }
     for (const auto& view : views) {
         view.m_renderWindow->Render();
-        const auto state = view.m_strategy->GetRenderEffectState();
-        if (state.status != RenderEffectStatus::Committed
+        const auto state = GetInternalEffectState(view.m_strategy);
+        if (state.status != RenderInternal::EffectStatus::Committed
             || state.activeRevision != payload.revision) {
             return false;
         }
@@ -1049,7 +1154,7 @@ bool StartSliceCoordinateCase()
         view.m_strategy->SetInputData(image);
         view.m_strategy->SetInputMask(samplingMask);
         isPassed = view.m_strategy->SetRenderInputStamp(
-            { &inputIdentity, 1 }) && isPassed;
+            { GetRenderRevision(1) }) && isPassed;
         isPassed = view.m_strategy->AttachRenderEffect(
             effect, RenderBindingUse::Current) && isPassed;
         view.m_strategy->AttachRenderer(view.m_renderer);
@@ -1067,7 +1172,8 @@ bool StartSliceCoordinateCase()
         };
         params.windowLevel.windowWidth = 1.0;
         params.windowLevel.windowCenter = 0.5;
-        params.visibilityMask = 0;
+        // 切片灰度显隐由 VisFlags::GrayImage 单独控制；基线像素检查需要灰度可见。
+        params.visibilityMask = VisFlags::GrayImage;
         view.m_strategy->SetVisualState(
             params,
             UpdateFlags::Transform | UpdateFlags::Cursor
@@ -1206,7 +1312,7 @@ bool StartVolumeCoordinateCase()
     }
     bool isPassed = volume
         && strategy->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && strategy->AttachRenderEffect(
             effect, RenderBindingUse::Current);
     strategy->AttachRenderer(renderer);
@@ -1301,6 +1407,11 @@ bool StartVolumeCoordinateCase()
             && keptPixel != std::array<unsigned char, 3>{ 0, 0, 0 }
             && rejectedPixel == std::array<unsigned char, 3>{ 0, 0, 0 },
         "Volume texture-to-dataset mapping should honor direction/extent/origin and exclude the prop model matrix.") && isPassed;
+    auto* blockMapper=vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper());
+    if(!blockMapper)return false;
+    blockMapper->SetPartitions(2,2,2);renderWindow->Render();
+    isPassed=SetExpect(GetCenterPixel(renderWindow)==std::array<unsigned char,3>{0,0,0},
+        "streamed volume blocks lost the input-model crop predicate")&&isPassed;
     const auto mapperInputCount = strategy->GetMapperInputCount();
     const auto resampleUpdateCount =
         strategy->GetResampleUpdateCount();
@@ -1383,7 +1494,7 @@ bool StartPixelTransactionCase()
     renderWindow->SetSize(64, 64);
     renderWindow->AddRenderer(renderer);
     bool isPassed = strategy->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && strategy->AttachRenderEffect(
             effect, RenderBindingUse::Current);
     strategy->AttachRenderer(renderer);
@@ -1404,7 +1515,7 @@ bool StartPixelTransactionCase()
     isPassed = effect->SetCropParams(
         BuildPayload({ keep }, 1, 1)) && isPassed;
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = effect->SetCropCommit(1) && isPassed;
@@ -1418,7 +1529,7 @@ bool StartPixelTransactionCase()
         BuildPayload({ remove }, 1, 2)) && isPassed;
     renderWindow->Render();
     const auto stagedPixel = GetCenterPixel(renderWindow);
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = SetExpect(
@@ -1433,7 +1544,7 @@ bool StartPixelTransactionCase()
     isPassed = effect->SetCropParams(
         BuildPayload({ remove }, 0, 3)) && isPassed;
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = effect->SetCropCommit(3) && isPassed;
@@ -1458,7 +1569,7 @@ bool StartLargeTableCase()
     renderWindow->SetSize(16, 16);
     renderWindow->AddRenderer(renderer);
     bool isPassed = strategy->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && strategy->AttachRenderEffect(
             effect, RenderBindingUse::Current);
     strategy->AttachRenderer(renderer);
@@ -1474,11 +1585,11 @@ bool StartLargeTableCase()
     isPassed = effect->SetCropParams(
         BuildPayload(operations, operations.size(), 1)) && isPassed;
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     isPassed = SetExpect(
-        effect->GetState().status == RenderEffectStatus::Ready
+        effect->GetState().status == RenderInternal::EffectStatus::Ready
             && effect->SetCropCommit(1),
         "A 513-item crop table should realize and commit without shader unrolling.") && isPassed;
     for (int frame = 0; frame < 100; ++frame) {
@@ -1491,6 +1602,26 @@ bool StartLargeTableCase()
     return isPassed;
 }
 
+bool GetIndependentCurveKept(const std::vector<CropOpItem>& operations,std::size_t count,
+    const CropPointFloat3Array& point)
+{
+    for(std::size_t index=0;index<count;++index) {
+        const auto& op=operations[index];
+        const long double x=static_cast<long double>(point[0])-op.centerInInputModel[0];
+        const long double y=static_cast<long double>(point[1])-op.centerInInputModel[1];
+        const long double z=static_cast<long double>(point[2])-op.centerInInputModel[2];
+        long double squared=x*x+y*y+z*z;bool cap=true;
+        if(op.geometryType==CropShape::Cylinder) {
+            const long double ax=op.axisInInputModel[0],ay=op.axisInInputModel[1],az=op.axisInInputModel[2];
+            const long double t=(x*ax+y*ay+z*az)/std::sqrt(ax*ax+ay*ay+az*az);
+            squared-=t*t;cap=std::abs(t)<=static_cast<long double>(op.height)/2;
+        }
+        const bool inside=cap&&squared<=static_cast<long double>(op.radius)*op.radius;
+        if(op.removalMode==CropRemovalMode::KeepInside?!inside:inside)return false;
+    }
+    return true;
+}
+
 bool GetPointGridMatched(
     const std::vector<CropOpItem>& operations,
     const std::size_t nodeCount,
@@ -1500,14 +1631,15 @@ bool GetPointGridMatched(
     vtkRenderer* renderer,
     vtkRenderWindow* renderWindow,
     const std::vector<CropPointFloat3Array>& modelPoints,
-    const CropMatrixDouble16Array& modelToWorld)
+    const CropMatrixDouble16Array& modelToWorld,
+    const CropVectorDouble3Array& sampleError = {})
 {
     const auto table = CropAlgorithm::BuildPredicateTable(
         operations,
         operations.size());
     CropShaderPayload payload;
     payload.revision = revision;
-    payload.sourceStamp = { &inputIdentity, 1 };
+    payload.sourceStamp = { GetRenderRevision(1) };
     payload.nodeCount = nodeCount;
     payload.predicateTable = table.predicateTable;
     const bool isStaged = table.isSucceeded
@@ -1519,11 +1651,11 @@ bool GetPointGridMatched(
         return false;
     }
     renderWindow->Render();
-    if (effect->GetState().status == RenderEffectStatus::Staged) {
+    if (effect->GetState().status == RenderInternal::EffectStatus::Staged) {
         renderWindow->Render();
     }
     const auto readyState = effect->GetState();
-    if (readyState.status != RenderEffectStatus::Ready
+    if (readyState.status != RenderInternal::EffectStatus::Ready
         || !effect->SetCropCommit(revision)) {
         std::cerr << "Point-grid realization failed revision=" << revision
                   << " status=" << static_cast<int>(readyState.status)
@@ -1561,8 +1693,26 @@ bool GetPointGridMatched(
             pixels->GetScalarPointer(x, y, 0));
         const bool isGpuKept = pixel
             && (pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
-        const bool isCpuKept = CropAlgorithm::GetPointKept(
-            *table.predicateTable, nodeCount, modelPoint);
+        const bool curved=std::all_of(operations.begin(),operations.begin()+nodeCount,[](const auto& op) {
+            return op.geometryType==CropShape::Sphere||op.geometryType==CropShape::Cylinder;
+        });
+        const bool isCpuKept = curved ? GetIndependentCurveKept(operations,nodeCount,modelPoint)
+            : CropAlgorithm::GetPointKept(*table.predicateTable, nodeCount, modelPoint);
+        if(curved) {
+            bool removed=false,band=false;
+            for(std::size_t i=0;i<nodeCount;++i) {
+                const auto bounds=table.predicateTable->geometry[i].GetFloatBounds(
+                    {modelPoint[0],modelPoint[1],modelPoint[2]},sampleError);
+                if(bounds.classification==CropPointClassification::PrecisionNotMet)return false;
+                removed=removed||bounds.classification==CropPointClassification::Removed;
+                band=band||bounds.classification==CropPointClassification::BoundaryBand;
+            }
+            if(band&&!removed) {
+                std::cout<<"GPU sample boundary-band revision="<<revision<<" point="<<modelPoint[0]<<','<<modelPoint[1]<<'\n';
+                continue;
+            }
+            if(isCpuKept==removed)return false;
+        }
         if (isGpuKept != isCpuKept) {
             std::cerr << "Point-grid mismatch revision=" << revision
                       << " point=(" << modelPoint[0] << ',' << modelPoint[1]
@@ -1575,6 +1725,57 @@ bool GetPointGridMatched(
         }
     }
     return true;
+}
+
+bool StartCurvedPointGridCase()
+{
+    std::vector<CropPointFloat3Array> points;
+    vtkNew<vtkAppendPolyData> append;
+    for(float y:{-1.6f,-0.8f,0.0f,0.8f,1.6f})for(float x:{-1.6f,-0.8f,0.0f,0.8f,1.6f}) {
+        points.push_back({x,y,0});vtkNew<vtkCubeSource> marker;
+        marker->SetBounds(x-0.025,x+0.025,y-0.025,y+0.025,-0.02,0.02);marker->Update();
+        append->AddInputData(marker->GetOutput());
+    }
+    append->Update();
+    auto strategy=std::make_shared<IsoSurfaceStrategy>();auto effect=std::make_shared<CropShaderEffect>();
+    strategy->SetInputData(append->GetOutput());
+    auto renderer=vtkSmartPointer<vtkRenderer>::New();renderer->SetBackground(0,0,0);
+    auto window=vtkSmartPointer<vtkRenderWindow>::New();window->SetOffScreenRendering(1);
+    window->SetSize(600,600);window->AddRenderer(renderer);
+    if(!strategy->SetRenderInputStamp({GetRenderRevision(1)})||!strategy->AttachRenderEffect(effect,RenderBindingUse::Current))return false;
+    strategy->AttachRenderer(renderer);
+    // The source cylinder remains circular under a reflected/sheared display pose.
+    const CropMatrixDouble16Array modelToWorld={-1,0.2,0,0, 0.1,1,0,0, 0,0,1,0, 0,0,0,1};
+    RenderParams visual;visual.modelMatrix=modelToWorld;strategy->SetVisualState(visual,UpdateFlags::Transform);
+    auto* actor=vtkActor::SafeDownCast(strategy->GetMainProp());if(!actor)return false;
+    actor->GetProperty()->SetColor(1,1,1);actor->GetProperty()->SetAmbient(1);actor->GetProperty()->LightingOff();
+    auto* camera=renderer->GetActiveCamera();camera->ParallelProjectionOn();camera->SetPosition(0,0,10);
+    camera->SetFocalPoint(0,0,0);camera->SetViewUp(0,1,0);camera->SetParallelScale(2.4);renderer->ResetCameraClippingRange();
+    CropOpItem sphere;sphere.operationIndex=1;sphere.geometryType=CropShape::Sphere;sphere.radius=1.2;
+    CropOpItem cylinder;cylinder.operationIndex=2;cylinder.geometryType=CropShape::Cylinder;
+    cylinder.radius=1.05;cylinder.height=1.5;cylinder.axisInInputModel={1,1,1};
+    std::uint64_t revision=1;bool passed=true;
+    for(auto op:{sphere,cylinder})for(auto mode:{CropRemovalMode::KeepInside,CropRemovalMode::RemoveInside}) {
+        op.removalMode=mode;
+        passed=GetPointGridMatched({op},1,revision++,strategy,effect,renderer,window,points,modelToWorld,{0.04,0.04,0.04})&&passed;
+    }
+    passed=GetPointGridMatched({sphere,cylinder},2,revision++,strategy,effect,renderer,window,points,modelToWorld,{0.04,0.04,0.04})&&passed;
+    // Force a nontrivial VBO coordinate frame; the same input-model predicates
+    // and independent pixel oracle must still hold after mapper preprocessing.
+    auto* mapper=vtkOpenGLPolyDataMapper::SafeDownCast(actor->GetMapper());
+    auto* vertices=mapper?mapper->GetVBOs()->GetVBO("vertexMC"):nullptr;
+    if(!vertices)return false;
+    mapper->SetVBOShiftScaleMethod(vtkOpenGLVertexBufferObject::MANUAL_SHIFT_SCALE);
+    vertices->SetShift(std::vector<double>{100,-30,40});vertices->SetScale(std::vector<double>{2,3,4});
+    append->GetOutput()->GetPoints()->Modified();mapper->Modified();
+    for(auto op:{sphere,cylinder})for(auto mode:{CropRemovalMode::KeepInside,CropRemovalMode::RemoveInside}) {
+        op.removalMode=mode;
+        passed=GetPointGridMatched({op},1,revision++,strategy,effect,renderer,window,points,modelToWorld,{0.04,0.04,0.04})&&passed;
+    }
+    passed=SetExpect(vertices->GetCoordShiftAndScaleEnabled()&&vertices->GetShift()==std::vector<double>{100,-30,40}
+        &&vertices->GetScale()==std::vector<double>{2,3,4},"manual VBO precision test did not activate shift/scale")&&passed;
+    window->Finalize();
+    return SetExpect(passed,"Curved GPU pixels differ from the independent reference for sphere/cylinder side/caps/complements.");
 }
 
 bool StartPointGridTruthCase()
@@ -1608,7 +1809,7 @@ bool StartPointGridTruthCase()
     renderWindow->SetSize(180, 80);
     renderWindow->AddRenderer(renderer);
     bool isPassed = strategy->SetRenderInputStamp(
-        { &inputIdentity, 1 })
+        { GetRenderRevision(1) })
         && strategy->AttachRenderEffect(
             effect, RenderBindingUse::Current);
     strategy->AttachRenderer(renderer);
@@ -1693,6 +1894,342 @@ bool StartPointGridTruthCase()
         "PolyData crop shader pixels should exactly match the CPU oracle for box/plane/mixed/513 cases.");
 }
 
+// Wave 1D：零透明度等值面在真实呈现帧（SwapBuffersOn）必须同步裁切绑定并完成
+// FrameCompletionPort 认证；Phase 1 的 SwapBuffersOff 探针只推进 Staged->Ready，
+// 绝不允许伪造 isPresented 或推进 renderedRevision。
+bool GetFrameHasNoVisiblePixels(vtkRenderWindow* renderWindow)
+{
+    if (!renderWindow) return false;
+    vtkNew<vtkWindowToImageFilter> capture;
+    capture->SetInput(renderWindow);
+    capture->SetInputBufferTypeToRGB();
+    capture->ReadFrontBufferOff();
+    capture->ShouldRerenderOff();
+    capture->Update();
+    auto* pixels = capture->GetOutput();
+    int dimensions[3] = {};
+    pixels->GetDimensions(dimensions);
+    if (dimensions[0] <= 0 || dimensions[1] <= 0) return false;
+    const auto* values = static_cast<const unsigned char*>(
+        pixels->GetScalarPointer());
+    if (!values) return false;
+    const auto count = static_cast<std::size_t>(dimensions[0])
+        * static_cast<std::size_t>(dimensions[1]);
+    for (std::size_t index = 0; index < count; ++index) {
+        for (int channel = 0; channel < 3; ++channel) {
+            if (values[index * 3 + static_cast<std::size_t>(channel)] != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool WaitForFrameCompletion(vtkRenderWindow* renderWindow)
+{
+    if (!renderWindow) return false;
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(3);
+    while (RenderFrameLifetime::GetHasPending(renderWindow)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        (void)RenderFrameLifetime::PollAll();
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+bool CommitCropRevision(
+    const std::shared_ptr<CropShaderEffect>& effect,
+    const std::uint64_t revision)
+{
+    // CropBridge 的原子协议：Start -> Ready -> Complete。effect 级
+    // SetCropCommit 是 Start+Complete 的一体入口，不能与 Start 重复调用。
+    return effect
+        && effect->StartCropCommit(revision)
+        && effect->GetCropCommitReady(revision)
+        && effect->SetCropComplete(revision);
+}
+
+bool StartZeroOpacityIsoPresentedCase(const VizMode mode)
+{
+    const bool isComposite = mode == VizMode::CompositeIsoSurface;
+    const char* modeName = isComposite
+        ? "CompositeIsoSurface" : "IsoSurface";
+    // 体素几何：中心 4^3 高值、外层低值，自动 ISO 在值域中点生成真实等值面。
+    auto data = std::make_shared<RawVolumeDataManager>();
+    auto image = vtkSmartPointer<vtkImageData>::New();
+    image->SetDimensions(8, 8, 8);
+    image->SetSpacing(1.0, 1.0, 1.0);
+    image->SetOrigin(0.0, 0.0, 0.0);
+    image->AllocateScalars(VTK_FLOAT, 1);
+    auto* scalars = static_cast<float*>(image->GetScalarPointer());
+    for (int z = 0; z < 8; ++z) {
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                const bool inside = x >= 2 && x <= 5
+                    && y >= 2 && y <= 5 && z >= 2 && z <= 5;
+                scalars[(z * 8 + y) * 8 + x] = inside ? 255.0f : 0.0f;
+            }
+        }
+    }
+    VtkDataBridge bridge;
+    const auto entity = data->CreateDataEntityId();
+    const DataRevisionRef sourceRevision{entity, 1};
+    DataTransaction transaction;
+    transaction.outputs.push_back({
+        entity, 0, DataTypes::imageGrid3D, {},
+        bridge.CreateImagePayload(image), {}});
+    transaction.bindings.push_back({
+        std::string(primaryVolumeBinding), 0, true, {}, sourceRevision});
+    if (!SetExpect(
+        data->SetDataCommit(std::move(transaction)).status
+            == DataCommitStatus::Succeeded,
+        "zero-opacity presented case publishes its source image")) {
+        return false;
+    }
+    const auto snapshot = data->GetPrimaryImage();
+    if (!SetExpect(snapshot != nullptr,
+        "zero-opacity presented case resolves its source revision")) {
+        return false;
+    }
+
+    auto events = std::make_shared<SharedStateBroadcaster>();
+    auto interaction = std::make_shared<SharedInteractionState>(events);
+    AppServiceArgs args;
+    args.dataManager = data;
+    args.interactionState = interaction;
+    args.eventSource = events;
+    auto window = vtkSmartPointer<vtkRenderWindow>::New();
+    window->SetOffScreenRendering(1);
+    window->SetSize(80, 80);
+    window->SwapBuffersOn();
+    auto renderer = vtkSmartPointer<vtkRenderer>::New();
+    renderer->SetBackground(0.0, 0.0, 0.0);
+    auto ports = CreateAppPorts(std::move(args));
+    window->AddRenderer(renderer);
+    if (!SetExpect(ports.renderBind->SetRenderTarget(window, renderer),
+        "zero-opacity presented case binds its offscreen target")) {
+        return false;
+    }
+    auto effect = std::make_shared<CropShaderEffect>();
+    if (!SetExpect(ports.featureView->AttachRenderEffect(effect),
+        "zero-opacity presented case attaches the real crop effect")) {
+        return false;
+    }
+    MaterialParams zeroOpacity;
+    zeroOpacity.opacity = 0.0;
+    AppViewUpdate update;
+    update.mode = mode;
+    update.material = zeroOpacity;
+    update.background = BackgroundColor{0.0, 0.0, 0.0};
+    if (!SetExpect(ports.app.view->SendViewUpdate(update),
+        "zero-opacity presented case selects ISO mode at zero opacity")) {
+        return false;
+    }
+
+    LoadCommitCoordinator coordinator(data);
+    LoadCommitRequest request;
+    request.ownerId = 7;
+    request.sourceRevision = sourceRevision;
+    request.renderInput = VtkRenderInputView::FromImage(snapshot);
+    request.stages = {ports.dataStage};
+    int publications = 0;
+    request.onPublish = [&] {
+        ++publications;
+        return true;
+    };
+    request.transactionRevision = 180;
+    const auto settle = [&] {
+        auto result = coordinator.SetLoadCommit(request);
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(3);
+        while (result.status == LoadCommitStatus::Preparing
+            && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            result = coordinator.SetLoadCommit(request);
+        }
+        return result.status;
+    };
+    if (!SetExpect(settle() == LoadCommitStatus::Succeeded
+        && publications == 1,
+        "zero-opacity presented case commits its ISO candidate")) {
+        return false;
+    }
+    // 先排空模式变化带来的刷新事务，让当前 strategy/binding 稳定后再暂存裁切。
+    if (!SetExpect(ports.interaction.update->SendUpdates(),
+        "zero-opacity presented case drains the pending refresh stage")) {
+        return false;
+    }
+
+    auto* camera = renderer->GetActiveCamera();
+    camera->SetPosition(3.5, 3.5, 20.0);
+    camera->SetFocalPoint(3.5, 3.5, 3.5);
+    camera->SetViewUp(0.0, 1.0, 0.0);
+    camera->SetClippingRange(0.1, 100.0);
+    renderer->ResetCameraClippingRange();
+    auto* isoActor = vtkActor::SafeDownCast(
+        ports.interaction.model->GetMainProp());
+    if (!SetExpect(isoActor != nullptr,
+        "zero-opacity presented case exposes the ISO actor")) {
+        return false;
+    }
+    const auto hideNonIsoProps = [&] {
+        auto* props = renderer->GetViewProps();
+        props->InitTraversal();
+        while (auto* prop = props->GetNextProp()) {
+            if (prop != isoActor) prop->SetVisibility(0);
+        }
+    };
+    hideNonIsoProps();
+    const auto getOpacity = [&] {
+        return ports.app.view->GetViewState().material.opacity;
+    };
+    if (!SetExpect(isoActor->GetVisibility() == 0 && getOpacity() == 0.0,
+        "zero opacity hides the ISO actor before the crop commit")) {
+        return false;
+    }
+    window->Render();
+    if (!SetExpect(GetFrameHasNoVisiblePixels(window),
+        "zero-opacity ISO must not leak pixels before the crop commit")) {
+        return false;
+    }
+
+    CropOpItem keep;
+    keep.operationIndex = 1;
+    keep.geometryType = CropShape::Box;
+    keep.removalMode = CropRemovalMode::KeepInside;
+    keep.boxToInputModelMatrix = {
+        1.0, 0.0, 0.0, 3.5,
+        0.0, 1.0, 0.0, 3.5,
+        0.0, 0.0, 1.0, 3.5,
+        0.0, 0.0, 0.0, 1.0
+    };
+    auto payload = BuildPayload({ keep }, 1, 1);
+    payload.nodeId = 6;
+    payload.sourceStamp = { sourceRevision };
+    if (!SetExpect(effect->SetCropParams(payload),
+        "zero-opacity presented case stages crop revision 1")) {
+        return false;
+    }
+    if (!SetExpect(ports.interaction.update->SendUpdates(),
+        "zero-opacity presented case runs the phase-1 shader probe")) {
+        return false;
+    }
+    const auto readyState = effect->GetState();
+    if (!SetExpect(readyState.status == RenderInternal::EffectStatus::Ready
+        && readyState.stagedRevision == 1,
+        "phase-1 SwapBuffersOff probe advances the crop shader to Ready")) {
+        return false;
+    }
+    if (!SetExpect(readyState.renderedRevision == 0
+        && effect->GetRenderedNode() == 0,
+        "phase-1 probe must keep isPresented false and renderedRevision 0")) {
+        return false;
+    }
+    if (!SetExpect(isoActor->GetVisibility() == 0 && getOpacity() == 0.0,
+        "phase-1 probe restores zero opacity and the hidden ISO actor")) {
+        return false;
+    }
+
+    if (!SetExpect(CommitCropRevision(effect, 1),
+        "crop revision 1 must start, become ready and complete")) {
+        return false;
+    }
+    const auto committedState = effect->GetState();
+    if (!SetExpect(
+        committedState.status == RenderInternal::EffectStatus::Committed
+        && committedState.activeRevision == 1
+        && committedState.renderedRevision == 0,
+        "committed crop revision 1 must still await a presented frame")) {
+        return false;
+    }
+    hideNonIsoProps();
+    window->SwapBuffersOn();
+    window->Render();
+    if (!SetExpect(WaitForFrameCompletion(window),
+        "presented crop revision 1 frame fence must complete")) {
+        return false;
+    }
+    const auto presentedState = effect->GetState();
+    if (!SetExpect(presentedState.renderedRevision == 1
+        && presentedState.activeRevision == 1,
+        "presented frame must advance renderedRevision to activeRevision")) {
+        return false;
+    }
+    if (!SetExpect(effect->GetRenderedNode() == 6,
+        "presented frame must certify rendered crop node 6")) {
+        return false;
+    }
+    if (!SetExpect(effect->GetCoordinatePrecision().isAvailable,
+        "presented crop frame must expose coordinate precision")) {
+        return false;
+    }
+    if (!SetExpect(GetFrameHasNoVisiblePixels(window),
+        "presented zero-opacity ISO frame must not leak pixels")) {
+        return false;
+    }
+
+    auto clearPayload = payload;
+    clearPayload.revision = 2;
+    clearPayload.nodeId = 0;
+    clearPayload.nodeCount = 0;
+    if (!SetExpect(effect->SetCropParams(clearPayload),
+        "zero-opacity presented case stages revision 2 (node 0)")) {
+        return false;
+    }
+    if (!SetExpect(ports.interaction.update->SendUpdates(),
+        "zero-opacity presented case runs the phase-1 probe for revision 2")) {
+        return false;
+    }
+    const auto readyClear = effect->GetState();
+    if (!SetExpect(readyClear.status == RenderInternal::EffectStatus::Ready
+        && readyClear.stagedRevision == 2
+        && readyClear.renderedRevision == 1,
+        "phase-1 probe for revision 2 must keep the prior rendered revision")) {
+        return false;
+    }
+    if (!SetExpect(CommitCropRevision(effect, 2),
+        "crop revision 2 must start, become ready and complete")) {
+        return false;
+    }
+    const auto committedClear = effect->GetState();
+    if (!SetExpect(
+        committedClear.status == RenderInternal::EffectStatus::Committed
+        && committedClear.activeRevision == 2
+        && committedClear.renderedRevision == 1,
+        "committed revision 2 must still await a presented frame")) {
+        return false;
+    }
+    hideNonIsoProps();
+    window->SwapBuffersOn();
+    window->Render();
+    if (!SetExpect(WaitForFrameCompletion(window),
+        "presented crop revision 2 frame fence must complete")) {
+        return false;
+    }
+    const auto presentedClear = effect->GetState();
+    if (!SetExpect(presentedClear.renderedRevision == 2
+        && presentedClear.activeRevision == 2
+        && effect->GetRenderedNode() == 0,
+        "presented frame must certify the cleared crop (node 0)")) {
+        return false;
+    }
+    if (!SetExpect(isoActor->GetVisibility() == 0 && getOpacity() == 0.0,
+        "presented frames must keep zero opacity and the hidden ISO actor")) {
+        return false;
+    }
+    if (!SetExpect(GetFrameHasNoVisiblePixels(window),
+        "presented zero-opacity ISO frame must not leak pixels after clear")) {
+        return false;
+    }
+    ports.taskControl->StopTasks(
+        std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    window->Finalize();
+    std::cout << "[PASS] R3-W1D-ISO-PRESENT " << modeName
+        << " rendered=1,2 nodes=6,0 pixels=0\n";
+    return true;
+}
+
 }
 
 int CropShaderPreviewSuite::GetFailCount() const
@@ -1707,5 +2244,8 @@ int CropShaderPreviewSuite::GetFailCount() const
     failureCount += StartPixelTransactionCase() ? 0 : 1;
     failureCount += StartLargeTableCase() ? 0 : 1;
     failureCount += StartPointGridTruthCase() ? 0 : 1;
+    failureCount += StartCurvedPointGridCase() ? 0 : 1;
+    failureCount += StartZeroOpacityIsoPresentedCase(VizMode::IsoSurface) ? 0 : 1;
+    failureCount += StartZeroOpacityIsoPresentedCase(VizMode::CompositeIsoSurface) ? 0 : 1;
     return failureCount;
 }

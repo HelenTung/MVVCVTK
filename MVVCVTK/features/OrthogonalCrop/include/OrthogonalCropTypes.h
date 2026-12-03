@@ -1,42 +1,22 @@
 #pragma once
-// =====================================================================
-// Path: MVVCVTK/features/OrthogonalCrop/include/OrthogonalCropTypes.h
-// 分类: Math / Data Types
-// OrthogonalCropTypes.h — 正交裁切独立插件纯数据结构
-// =====================================================================
-// 类型层只保存公式节点、输入快照、shader transaction 与按需物化结果；
-// 不依赖 App runtime、Renderer、Interactor、mapper 或具体窗口对象。
-
-#include "Render/Contracts/RenderEffect.h"
+#include "Data/DataGraphTypes.h"
+#include "Data/GridGeometryTypes.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
-#include <vtkImageData.h>
-#include <vtkPolyData.h>
-#include <vtkSmartPointer.h>
+using CropDocumentId = std::uint64_t;
+using CropNodeId = std::uint64_t;
+using CropRequestId = std::uint64_t;
+using CropResultId = std::uint64_t;
 
-struct CropPredicateTable;
-
-struct CropShaderPayload final {
-    std::uint64_t revision = 0;
-    RenderInputStamp sourceStamp;
-    std::size_t nodeCount = 0;
-    std::shared_ptr<const CropPredicateTable> predicateTable;
-};
-
-// active input model AABB，布局固定为 [minX, maxX, minY, maxY, minZ, maxZ]。
-using CropBoundsDouble6Array = std::array<double, 6>;
 // 三维点或向量，布局固定为 [x, y, z]；具体坐标系由字段名或接口注释限定。
 using CropVectorDouble3Array = std::array<double, 3>;
 using CropMatrixDouble16Array = std::array<double, 16>; // 4x4 仿射变换矩阵，按 VTK DeepCopy 约定展开。
-using CropPointFloat3Array = std::array<float, 3>;
-// 闭区间 voxel index bounds，布局固定为 [minI, maxI, minJ, maxJ, minK, maxK]。
-using CropIndexBoundsInt6Array = std::array<int, 6>;
 
 // 裁切几何的 Inside 由几何轴决定：Box 是标准盒 [-1,1]^3 内部，
 // Plane 是 active input model 中法线指向的正半空间。
@@ -50,50 +30,28 @@ enum class CropRemovalMode {
 };
 
 struct CropHistoryState final {
+    CropDocumentId documentId = 0;
+    std::uint64_t stateRevision = 0;
+    CropNodeId requestedHead = 0;
+    CropNodeId appliedHead = 0;
+    CropNodeId renderedHead = 0;
     std::size_t nodeCount = 0;
     std::size_t operationCount = 0;
     CropRemovalMode editMode = CropRemovalMode::None;
     bool hasEditableOp = false;
     bool isEditing = false;
-    // allHistory 中已经物化进当前 image+mask 基线的绝对节点数。
-    std::size_t baseNodeCount = 0;
-    // 从原始根数据开始的完整参数历史；包含当前 active history。
-    std::size_t allOperationCount = 0;
+    bool isDragging = false;
+    bool hasPendingEdits = false;
 };
 
-// Router 输入侧的数据来源选择。
-enum class OrthogonalCropDataSource {
-    // 强制优先走 vtkImageData 路径。
-    ImageData,
-    // 体渲染主路径；输入仍复用 vtkImageData，只用路由身份区分主目标。
-    VolumeData,
-    // 强制优先走 vtkPolyData 路径。
-    PolyData
-};
-
-// 裁切几何类型；router 用它和数据源、动作一起决定可执行路径。
 enum class CropShape {
-    // 已接入的有向盒裁切。
-    Box,
-    // 已接入的无限半空间平面裁切。
-    Plane,
-    // 预留圆柱裁切入口。
-    Cylinder
+    Box = 0,
+    // 法线指向的正半空间。
+    Plane = 1,
+    Cylinder = 2,
+    Sphere = 3
 };
 
-// widget 生产、bridge 消费的瞬时交互轴；它与 shader revision、异步导出状态相互独立。
-enum class CropInteractionPhase {
-    // 当前没有任何交互发生。
-    Idle,
-    // 已进入可交互区域，但尚未开始真正拖拽。
-    Hover,
-    // 正在拖拽；bridge 记录最新 world 几何，但阻止 shader 提交和导出。
-    Dragging,
-    // 一次拖拽刚结束；bridge 消费当前几何，导出也重新允许。
-    Released
-};
-
-// 统一归档请求/执行失败原因，便于 bridge 日志和上层 UI 提示复用同一套语义。
 enum class CropFailure {
     // 没有失败，当前请求可以视作正常完成。
     None,
@@ -121,14 +79,30 @@ enum class CropFailure {
     BadInput,
     // 有效前缀计算后没有任何点被保留。
     EmptyResult,
-    // 同一 Bridge 已有一个导出任务执行中。
+    // 已有裁切构建请求正在执行。
     Busy,
     // 导出请求与捕获输入的版本或数据源不一致。
     VersionMismatch,
-    // packaged_task 已创建，但 joinable worker 未能启动。
+    // 无法启动后台任务。
     WorkerStartFailed,
-    // worker 已启动，但任务以异常终止。
-    WorkerFailed
+    // 后台任务异常终止。
+    WorkerFailed,
+    NodeNotFound,
+    StateVersionMismatch,
+    PublishedResultDependency,
+    ReturnToSourceRequired,
+    ResultInUse,
+    ResultReleasing,
+    PreviewNotReady,
+    SourceMismatch,
+    ResourceLimit,
+    ResultRetired,
+    PrecisionNotMet,
+    NoCropOperations,
+    Cancelled,
+    InvalidRequest,
+    RequestExpired,
+    ParentFailed
 };
 
 // history 的唯一节点类型；只保存可序列化数学参数，不保存 VTK 对象或 GPU 资源。
@@ -144,36 +118,182 @@ struct CropOpItem final {
     };
     CropVectorDouble3Array planeCenterInInputModel = { 0.0, 0.0, 0.0 };
     CropVectorDouble3Array planeNormalInInputModel = { 0.0, 0.0, 1.0 };
+    CropVectorDouble3Array centerInInputModel = { 0.0, 0.0, 0.0 };
+    CropVectorDouble3Array axisInInputModel = { 0.0, 0.0, 1.0 };
+    double radius = 1.0;
+    double height = 1.0;
+    std::uint32_t recipeVersion = 1;
+    std::uint32_t boundaryPolicyVersion = 1;
 };
 
-// Host 在 owner thread 捕获的不可拆分快照；source/version/pointer/bounds 必须一起换代。
-struct CropInputSnapshot final {
-    OrthogonalCropDataSource dataSource = OrthogonalCropDataSource::ImageData;
-    std::uint64_t inputVersion = 0;
-    CropBoundsDouble6Array inputModelBounds = {};
-    vtkSmartPointer<vtkImageData> imageData;
-    vtkSmartPointer<vtkImageData> validityMask;
-    vtkSmartPointer<vtkPolyData> polyData;
-};
-
-struct CropBuildParams final {
-    OrthogonalCropDataSource dataSource = OrthogonalCropDataSource::ImageData;
-    std::vector<CropOpItem> operations;
-    std::size_t nodeCount = 0;
-    std::uint64_t inputVersion = 0;
+struct CropBuildOptions final {
+    // 0 selects available system RAM when the worker starts; nonzero is an explicit work budget.
     std::size_t availableRamBytes = 0;
+    double meshTolerance = 0.05;
+    // 0 不启用单元数量预算；误差容差与数值终止条件仍有效。
+    std::size_t maxCells = 0;
+    std::uint32_t maxDepth = 64;
+    bool operator==(const CropBuildOptions& other) const noexcept {
+        return availableRamBytes==other.availableRamBytes && meshTolerance==other.meshTolerance
+            && maxCells==other.maxCells && maxDepth==other.maxDepth;
+    }
 };
 
 struct CropBuildResult final {
-    OrthogonalCropDataSource resolvedDataSource = OrthogonalCropDataSource::ImageData;
+    CropRequestId requestId = 0;
+    std::uint64_t stateRevision = 0;
+    CropDocumentId documentId = 0;
+    CropNodeId nodeId = 0;
+    CropResultId resultId = 0;
+    DataEntityId scopeId;
+    std::vector<DataLifetimeBlocker> blockers;
     bool isSucceeded = false;
     CropFailure failureReason = CropFailure::None;
     std::uint64_t failureOperationIndex = 0;
-    std::vector<CropOpItem> operations;
-    std::uint64_t inputVersion = 0;
     std::size_t nodeCount = 0;
+    DataCommitId commitId = 0;
+    DataRevisionRef sourceRevision;
+    DataRevisionRef recipeRevision;
+    DataRevisionRef outputRevision;
     std::string message;
-    vtkSmartPointer<vtkImageData> imageData;
-    vtkSmartPointer<vtkImageData> maskImage;
-    vtkSmartPointer<vtkPolyData> polyData;
+    double meshErrorBound = 0;
+    double meshAreaErrorBound = 0;
+    std::size_t meshTriangleCount = 0;
+};
+
+enum class CropDocumentStatus : std::uint8_t {
+    Ready, Building, Returning, Releasing, Closing, Closed
+};
+
+enum class CropResultStatus : std::uint8_t {
+    Building, Published, Releasing
+};
+
+struct CropResultRecord final {
+    CropResultId resultId = 0;
+    CropNodeId nodeId = 0;
+    CropResultStatus status = CropResultStatus::Building;
+    DataEntityId scopeId;
+    DataRevisionRef sourceRevision;
+    DataRevisionRef recipeRevision;
+    DataRevisionRef outputRevision;
+    std::uint64_t publicationGeneration = 0;
+    CropBuildOptions options;
+    std::optional<DataRevisionRef> inputRoi;
+    double meshErrorBound=0,meshAreaErrorBound=0;
+    std::size_t meshTriangleCount=0;
+};
+
+struct CropNodeSnapshot final {
+    CropNodeId nodeId = 0;
+    CropNodeId parentNodeId = 0;
+    // Root 没有操作；正式节点的几何/父关系从不原位改写。
+    std::optional<CropOpItem> operation;
+};
+
+// Values describe one target view at the owner-thread query instant. A committed
+// node may still await its first presented frame; 0 means no known rendered node.
+enum class CropPointClassification { Kept, Removed, BoundaryBand, PrecisionNotMet };
+struct CropCoordinatePrecision final {
+    bool isAvailable=false;
+    CropVectorDouble3Array inputError{};
+};
+struct CropPreviewPrecision final {
+    CropFailure failureReason=CropFailure::PreviewNotReady;
+    CropDocumentId documentId=0;
+    CropNodeId renderedHead=0;
+    std::uint64_t stateRevision=0;
+    std::string viewId;
+    CropCoordinatePrecision coordinates;
+    std::vector<CropPointClassification> samples;
+    std::size_t keptCount=0,removedCount=0,boundaryBandCount=0,precisionNotMetCount=0;
+};
+
+struct CropHistorySnapshot final {
+    CropDocumentId documentId = 0;
+    CropNodeId rootNodeId = 0;
+    DataRevisionRef sourceRevision;
+    std::uint64_t stateRevision = 0;
+    CropNodeId requestedHead = 0;
+    CropNodeId appliedHead = 0;
+    CropNodeId renderedHead = 0;
+    std::size_t totalNodeCount = 0;
+    std::vector<CropNodeSnapshot> nodes;
+    std::vector<CropResultRecord> results;
+    CropNodeId nextPageAfter = 0;
+};
+
+enum class CropPruneScope : std::uint8_t { Subtrees, Descendants, OutsidePaths };
+enum class CropPruneFallback : std::uint8_t { Reject, NearestSurvivingAncestor, ExplicitNode };
+
+struct CropPruneRequest final {
+    CropPruneScope scope = CropPruneScope::Subtrees;
+    std::vector<CropNodeId> nodeIds;
+    CropPruneFallback fallback = CropPruneFallback::Reject;
+    CropNodeId explicitFallbackNode = 0;
+};
+
+struct CropPruneBlocker final {
+    CropResultId resultId = 0;
+    CropNodeId nodeId = 0;
+};
+
+struct CropPruneImpact final {
+    CropFailure failureReason = CropFailure::None;
+    std::uint64_t stateRevision = 0;
+    std::size_t deletedCount = 0;
+    std::vector<CropNodeId> subtreeRoots;
+    std::vector<CropPruneBlocker> blockers;
+    CropNodeId fallbackNode = 0;
+};
+
+struct CropNodeMapping final {
+    CropNodeId archivedNodeId=0;
+    CropNodeId nodeId=0;
+};
+struct CropDocumentArchive final {
+    std::uint32_t schemaVersion = 1;
+    DataRevisionRef sourceRevision;
+    std::optional<GridGeometry3D> imageGeometry;
+    std::vector<CropNodeSnapshot> nodes;
+    CropNodeId rootNodeId = 0;
+    CropNodeId requestedHead = 0;
+    CropNodeId appliedHead = 0;
+    std::optional<CropResultRecord> result;
+    DataTypeId sourceType;
+    std::string coordinateFrame;
+    // A mask belongs to its immutable formal source revision, never a mutable
+    // VTK allocation address. Empty means the Root has no validity mask.
+    std::optional<DataRevisionRef> maskSourceRevision;
+};
+
+enum class CropEditKind : std::uint8_t { Append, Replace, Select, Prune };
+enum class CropEditStatus : std::uint8_t { Queued, Succeeded, Failed, Cancelled };
+
+struct CropEditRequest final {
+    CropDocumentId documentId = 0;
+    CropRequestId requestId = 0;
+    std::uint64_t expectedRevision = 0;
+    CropEditKind kind = CropEditKind::Select;
+    // Append 是明确父节点；Replace/Select 是明确目标，不把数量作为身份。
+    CropNodeId nodeId = 0;
+    CropOpItem operation;
+    CropPruneRequest prune;
+};
+struct CropEditOutcome final {
+    CropRequestId requestId = 0;
+    CropNodeId nodeId = 0;
+    std::uint64_t stateRevision = 0;
+    CropEditStatus status = CropEditStatus::Queued;
+    CropFailure failureReason = CropFailure::None;
+    CropPruneImpact prune;
+};
+struct CropEditAdmission final {
+    explicit operator bool() const noexcept { return isAccepted; }
+    bool isAccepted = false;
+    bool isReplay = false;
+    CropFailure failureReason = CropFailure::None;
+    CropRequestId requestId = 0;
+    CropNodeId nodeId = 0;
+    std::uint64_t stateRevision = 0;
 };

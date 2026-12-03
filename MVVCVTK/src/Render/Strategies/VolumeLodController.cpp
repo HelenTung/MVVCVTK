@@ -110,6 +110,23 @@ VolumeLodController::Profile VolumeLodController::GetProfile(
     return index ? m_profiles[*index] : Profile{};
 }
 
+VolumeLodController::Profile VolumeLodController::GetPreviewProfile(
+    const double dimensionRatio) const noexcept
+{
+    // 首帧预览沿用 Low 的采样参数，只把输出尺寸换成更低的降采样档。
+    Profile profile = GetProfile(VolumeQuality::Low);
+    if (!std::isfinite(dimensionRatio)
+        || dimensionRatio <= 0.0 || dimensionRatio >= 1.0) {
+        return profile;
+    }
+    const auto dimensions = GetScaledDimensions(
+        m_source.dimensions, dimensionRatio);
+    if (!dimensions) return profile;
+    profile.outputDimensions = *dimensions;
+    profile.dimensionRatio = dimensionRatio;
+    return profile;
+}
+
 double VolumeLodController::GetTargetRatio() const noexcept
 {
     return GetProfile().dimensionRatio;
@@ -218,7 +235,7 @@ VolumeLodController::Profile VolumeLodController::BuildProfile(
     profile.targetFps = GetTargetFps(quality);
     switch (quality) {
     case VolumeQuality::Auto:
-        profile.stillRayStepFactor = 0.75;
+        profile.stillRayStepFactor = 0.25;
         profile.maxImageDistance = 2.5;
         profile.previewImageDistance = 3.0;
         profile.previewRayFactor = 3.0;
@@ -233,21 +250,21 @@ VolumeLodController::Profile VolumeLodController::BuildProfile(
         break;
     case VolumeQuality::High:
         profile.dimensionRatio = highRatio;
-        profile.stillRayStepFactor = 0.75;
+        profile.stillRayStepFactor = 0.25;
         profile.maxImageDistance = 2.5;
         profile.previewImageDistance = 3.0;
         profile.previewRayFactor = 3.0;
         break;
     case VolumeQuality::XHigh:
         profile.dimensionRatio = xHighRatio;
-        profile.stillRayStepFactor = 0.5;
+        profile.stillRayStepFactor = 0.25;
         profile.maxImageDistance = 2.0;
         profile.previewImageDistance = 3.0;
         profile.previewRayFactor = 4.0;
         break;
     case VolumeQuality::Ultra:
         profile.dimensionRatio = ultraRatio;
-        profile.stillRayStepFactor = 0.4;
+        profile.stillRayStepFactor = 0.25;
         profile.maxImageDistance = 1.5;
         profile.previewImageDistance = 4.0;
         profile.previewRayFactor = 4.0;

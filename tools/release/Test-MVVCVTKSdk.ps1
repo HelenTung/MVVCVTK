@@ -119,7 +119,7 @@ function Get-HeaderSurface(
     $allowedCategories = @(
         'HostAPI', 'HostSupport',
         'FeatureSPI', 'FeatureSupport',
-        'OrthogonalCrop', 'GapAnalysis'
+        'OrthogonalCrop', 'GapAnalysis', 'MetrologyAlignment'
     )
     $seenEntries = [Collections.Generic.HashSet[string]]::new(
         [StringComparer]::OrdinalIgnoreCase)
@@ -194,6 +194,19 @@ if (-not $toolsMatch.Success -or
 
 $headerSurface = @(Get-HeaderSurface $BuildRoot $stageRoot)
 $expectedHeaders = @($headerSurface.path | Sort-Object -Unique)
+# 终局公开头面固定为 22 个 API + 12 个 SPI；任何漂移都必须重新评审发布契约。
+$apiHeaderCount = @(
+    $expectedHeaders | Where-Object { $_ -like 'MVVCVTK/API/*' }
+).Count
+$spiHeaderCount = @(
+    $expectedHeaders | Where-Object { $_ -like 'MVVCVTK/SPI/*' }
+).Count
+if ($expectedHeaders.Count -ne 34 -or $apiHeaderCount -ne 22 -or
+    $spiHeaderCount -ne 12) {
+    throw ('SDK public header surface must be 34 headers (22 API + 12 SPI); ' +
+        "actual total=$($expectedHeaders.Count) api=$apiHeaderCount " +
+        "spi=$spiHeaderCount.")
+}
 $includeRoot = Join-Path $stageRoot 'include'
 Set-SdkIncludeLayout $includeRoot
 $actualHeaders = @(
@@ -211,34 +224,27 @@ if ($actualHeaders.Count -ne $expectedHeaders.Count -or
 }
 
 $expectedLibraries = @(
-    'Debug/MVVCVTKGapAnalysis.lib'
+    'Debug/GapAnalysis.lib'
     'Debug/MVVCVTKHost.lib'
-    'Debug/MVVCVTKOrthogonalCrop.lib'
-    'Release/MVVCVTKGapAnalysis.lib'
+    'Debug/MetrologyAlignment.lib'
+    'Debug/OrthogonalCrop.lib'
+    'Release/GapAnalysis.lib'
     'Release/MVVCVTKHost.lib'
-    'Release/MVVCVTKOrthogonalCrop.lib'
+    'Release/MetrologyAlignment.lib'
+    'Release/OrthogonalCrop.lib'
+    'cmake/MVVCVTK/MVVCVTKConfig.cmake'
+    'cmake/MVVCVTK/MVVCVTKInternalDependencies.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets-debug.cmake'
+    'cmake/MVVCVTK/MVVCVTKTargets-release.cmake'
 )
 $libraryRoot = Join-Path $stageRoot 'lib'
 $actualLibraries = @(
-    Get-ChildItem -LiteralPath $libraryRoot -Recurse -File -Filter '*.lib' |
-        ForEach-Object { Get-RelativePath $libraryRoot $_.FullName } |
-        Sort-Object
+    Get-ChildItem -LiteralPath $libraryRoot -Recurse -File -Force |
+        ForEach-Object { Get-RelativePath $libraryRoot $_.FullName }
 )
-if (@(Compare-Object $expectedLibraries $actualLibraries).Count -ne 0) {
+if (@(Compare-Object $expectedLibraries $actualLibraries -CaseSensitive).Count -ne 0) {
     throw 'SDK library closure mismatch.'
-}
-
-$requiredPaths = @(
-    'lib/cmake/MVVCVTK/MVVCVTKConfig.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKInternalDependencies.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKTargets.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKTargets-debug.cmake'
-    'lib/cmake/MVVCVTK/MVVCVTKTargets-release.cmake'
-)
-foreach ($requiredPath in $requiredPaths) {
-    if (-not [IO.File]::Exists((Get-SafePath $stageRoot $requiredPath))) {
-        throw "SDK package metadata is missing: $requiredPath"
-    }
 }
 
 $expectedTopLevel = @(
@@ -255,20 +261,17 @@ if (@(Compare-Object ($expectedTopLevel | Sort-Object) $actualTopLevel).Count -n
     throw 'SDK root contains an undeclared compatibility directory or file.'
 }
 
-$cmakeRoot = Join-Path $stageRoot 'lib\cmake\MVVCVTK'
-$cmakeMetadata = @(Get-ChildItem -LiteralPath $cmakeRoot -File)
-$expectedCMakeFiles = @(
-    'MVVCVTKConfig.cmake'
-    'MVVCVTKInternalDependencies.cmake'
-    'MVVCVTKTargets.cmake'
-    'MVVCVTKTargets-debug.cmake'
-    'MVVCVTKTargets-release.cmake'
-)
-$actualCMakeFiles = @($cmakeMetadata.Name | Sort-Object)
-if (@(Compare-Object `
-        ($expectedCMakeFiles | Sort-Object) $actualCMakeFiles).Count -ne 0) {
-    throw 'SDK CMake metadata closure mismatch.'
+$cmakeMetadataRoot = Join-Path $libraryRoot 'cmake'
+if (-not [IO.Directory]::Exists($cmakeMetadataRoot)) {
+    throw "Installed CMake metadata directory is missing: $cmakeMetadataRoot"
 }
+$cmakeMetadata = @(
+    Get-ChildItem -LiteralPath $cmakeMetadataRoot -Recurse -File -Force
+)
+if ($cmakeMetadata.Count -eq 0) {
+    throw 'Installed CMake metadata is empty.'
+}
+
 $forbiddenRoots = @(
     [IO.Path]::GetFullPath($RepoRoot)
     [IO.Path]::GetFullPath($BuildRoot)
@@ -344,9 +347,9 @@ if (@(Compare-Object `
 $defxRoot = Join-Path $thirdPartyRoot 'defx'
 $expectedDefXFiles = @(
     'bin/Debug/DefXAnalysis.dll'
-    'bin/Debug/MVVCVTKGapKernel.dll'
+    'bin/Debug/GapKernel.dll'
     'bin/Release/DefXAnalysis.dll'
-    'bin/Release/MVVCVTKGapKernel.dll'
+    'bin/Release/GapKernel.dll'
 )
 $actualDefXFiles = @(
     Get-ChildItem -LiteralPath $defxRoot -Recurse -File |
@@ -360,9 +363,9 @@ if (@(Compare-Object `
 
 foreach ($requiredDependencyPath in @(
         'deps/third_party/defx/bin/Debug/DefXAnalysis.dll',
-        'deps/third_party/defx/bin/Debug/MVVCVTKGapKernel.dll',
+        'deps/third_party/defx/bin/Debug/GapKernel.dll',
         'deps/third_party/defx/bin/Release/DefXAnalysis.dll',
-        'deps/third_party/defx/bin/Release/MVVCVTKGapKernel.dll',
+        'deps/third_party/defx/bin/Release/GapKernel.dll',
         'deps/official/vtk/lib/cmake/vtk-9.4/vtk-config.cmake',
         'deps/official/opencv/x64/vc16/lib/OpenCVConfig.cmake')) {
     if (-not [IO.File]::Exists(

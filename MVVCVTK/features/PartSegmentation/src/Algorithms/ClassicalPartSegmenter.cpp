@@ -1,3 +1,4 @@
+#include "FeatureSupport/WorkLimit.h"
 #include "Algorithms/ClassicalPartSegmenter.h"
 
 #include <algorithm>
@@ -77,7 +78,7 @@ bool GetScalarTypeValid(const PartScalarType scalarType)
 
 class WorkingBudget final {
 public:
-    explicit WorkingBudget(const std::size_t limit) noexcept
+    explicit WorkingBudget(const WorkLimit limit) noexcept
         : m_limit(limit)
     {
     }
@@ -117,7 +118,7 @@ public:
     }
 
 private:
-    std::size_t m_limit = 0;
+    WorkLimit m_limit;
     std::size_t m_current = 0;
     std::size_t m_peak = 0;
     std::size_t m_required = 0;
@@ -252,8 +253,8 @@ void SetFailure(
     const PartAlgorithmError error,
     const WorkingBudget& budget)
 {
-    std::vector<std::uint32_t>().swap(result.labels);
-    std::vector<PartRecord>().swap(result.parts);
+    std::vector<PartLabelId>().swap(result.labels);
+    std::vector<PartMetrics>().swap(result.metricsByLabel);
     result.error = error;
     result.requiredBytes = budget.GetRequired();
     result.metrics.peakWorkingBytes = budget.GetPeak();
@@ -391,55 +392,31 @@ Scalar GetScalarValue(
     return value;
 }
 
-template<typename Scalar>
+template<typename Scalar, typename Mask = void>
 bool SetValueLabels(
-    const PartScalarView& values,
-    const double threshold,
-    std::vector<std::uint32_t>& labels,
-    const std::function<bool()>& getStopRequested,
-    const PartProgressCallback& sendProgress,
-    const double endProgress)
-{
-    for (std::size_t index = 0; index < values.valueCount; ++index) {
-        if (index % cancelBatch == 0
-            && GetStopped(getStopRequested)) {
-            return false;
-        }
-        labels[index] = GetForeground(
-            GetScalarValue<Scalar>(values, index), threshold)
-            ? unvisitedLabel : 0U;
-        if (index % progressBatch == 0) {
-            SendProgress(
-                sendProgress,
-                endProgress * static_cast<double>(index)
-                    / static_cast<double>(values.valueCount));
-        }
-    }
-    SendProgress(sendProgress, endProgress);
-    return true;
-}
-
-template<typename Scalar>
-bool SetMaskLabels(
-    const PartScalarView& validity,
-    std::vector<std::uint32_t>& labels,
+    const PartVolumeView& volume,
+    const PartAlgorithmParams& params,
+    std::vector<PartLabelId>& labels,
     const std::function<bool()>& getStopRequested,
     const PartProgressCallback& sendProgress)
 {
-    for (std::size_t index = 0; index < validity.valueCount; ++index) {
-        if (index % cancelBatch == 0
-            && GetStopped(getStopRequested)) {
+    // 标量与有效域一次顺序读取，保留各自的原始类型和未对齐访问语义。
+    for (std::size_t index = 0; index < volume.values.valueCount; ++index) {
+        if (index % cancelBatch == 0 && GetStopped(getStopRequested)) {
             return false;
         }
-        if (!GetMaskValid(
-                GetScalarValue<Scalar>(validity, index))) {
-            labels[index] = 0U;
+        bool isValid = true;
+        if constexpr (!std::is_void_v<Mask>) {
+            isValid = GetMaskValid(
+                GetScalarValue<Mask>(*volume.validity, index));
         }
+        labels[index] = isValid && GetForeground(
+            GetScalarValue<Scalar>(volume.values, index), params.threshold)
+            ? unvisitedLabel : 0U;
         if (index % progressBatch == 0) {
-            SendProgress(
-                sendProgress,
-                0.15 + 0.15 * static_cast<double>(index)
-                    / static_cast<double>(validity.valueCount));
+            SendProgress(sendProgress,
+                0.30 * static_cast<double>(index)
+                    / static_cast<double>(volume.values.valueCount));
         }
     }
     SendProgress(sendProgress, 0.30);
@@ -450,23 +427,53 @@ template<typename Scalar>
 bool SetTypedValues(
     const PartVolumeView& volume,
     const PartAlgorithmParams& params,
-    std::vector<std::uint32_t>& labels,
+    std::vector<PartLabelId>& labels,
     const std::function<bool()>& getStopRequested,
     const PartProgressCallback& sendProgress)
 {
-    return SetValueLabels<Scalar>(
-        volume.values,
-        params.threshold,
-        labels,
-        getStopRequested,
-        sendProgress,
-        volume.validity ? 0.15 : 0.30);
+    if (!volume.validity) {
+        return SetValueLabels<Scalar>(
+            volume, params, labels, getStopRequested, sendProgress);
+    }
+    switch (volume.validity->scalarType) {
+    case PartScalarType::Int8:
+        return SetValueLabels<Scalar, std::int8_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::UInt8:
+        return SetValueLabels<Scalar, std::uint8_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::Int16:
+        return SetValueLabels<Scalar, std::int16_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::UInt16:
+        return SetValueLabels<Scalar, std::uint16_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::Int32:
+        return SetValueLabels<Scalar, std::int32_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::UInt32:
+        return SetValueLabels<Scalar, std::uint32_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::Int64:
+        return SetValueLabels<Scalar, std::int64_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::UInt64:
+        return SetValueLabels<Scalar, std::uint64_t>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::Float32:
+        return SetValueLabels<Scalar, float>(
+            volume, params, labels, getStopRequested, sendProgress);
+    case PartScalarType::Float64:
+        return SetValueLabels<Scalar, double>(
+            volume, params, labels, getStopRequested, sendProgress);
+    }
+    return false;
 }
 
 bool SetTypedValues(
     const PartVolumeView& volume,
     const PartAlgorithmParams& params,
-    std::vector<std::uint32_t>& labels,
+    std::vector<PartLabelId>& labels,
     const std::function<bool()>& getStopRequested,
     const PartProgressCallback& sendProgress)
 {
@@ -505,62 +512,7 @@ bool SetTypedValues(
     return false;
 }
 
-template<typename Scalar>
-bool SetTypedMask(
-    const PartScalarView& validity,
-    std::vector<std::uint32_t>& labels,
-    const std::function<bool()>& getStopRequested,
-    const PartProgressCallback& sendProgress)
-{
-    return SetMaskLabels<Scalar>(
-        validity,
-        labels,
-        getStopRequested,
-        sendProgress);
-}
-
-bool SetTypedMask(
-    const PartScalarView& validity,
-    std::vector<std::uint32_t>& labels,
-    const std::function<bool()>& getStopRequested,
-    const PartProgressCallback& sendProgress)
-{
-    switch (validity.scalarType) {
-    case PartScalarType::Int8:
-        return SetTypedMask<std::int8_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::UInt8:
-        return SetTypedMask<std::uint8_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::Int16:
-        return SetTypedMask<std::int16_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::UInt16:
-        return SetTypedMask<std::uint16_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::Int32:
-        return SetTypedMask<std::int32_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::UInt32:
-        return SetTypedMask<std::uint32_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::Int64:
-        return SetTypedMask<std::int64_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::UInt64:
-        return SetTypedMask<std::uint64_t>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::Float32:
-        return SetTypedMask<float>(
-            validity, labels, getStopRequested, sendProgress);
-    case PartScalarType::Float64:
-        return SetTypedMask<double>(
-            validity, labels, getStopRequested, sendProgress);
-    }
-    return false;
-}
-
-std::array<double, 3> GetWorld(
+std::array<double, 3> GetInputPhysical(
     const PartVolumeView& volume,
     const std::array<double, 3>& image)
 {
@@ -569,14 +521,14 @@ std::array<double, 3> GetWorld(
         image[1] * volume.spacing[1],
         image[2] * volume.spacing[2]
     };
-    std::array<double, 3> world{};
-    for (std::size_t row = 0; row < world.size(); ++row) {
-        world[row] = volume.origin[row]
+    std::array<double, 3> physical{};
+    for (std::size_t row = 0; row < physical.size(); ++row) {
+        physical[row] = volume.origin[row]
             + volume.direction[row * 3] * scaled[0]
             + volume.direction[row * 3 + 1] * scaled[1]
             + volume.direction[row * 3 + 2] * scaled[2];
     }
-    return world;
+    return physical;
 }
 
 struct PartStats final {
@@ -604,21 +556,19 @@ void SetStats(
     }
 }
 
-PartRecord BuildRecord(
+PartMetrics BuildMetrics(
     const PartVolumeView& volume,
-    const PartId partId,
     const std::size_t voxelCount,
     const PartStats& stats)
 {
-    PartRecord record;
-    record.partId = partId;
-    record.voxelCount = static_cast<std::uint64_t>(voxelCount);
-    record.physicalVolumeMM3 = static_cast<double>(voxelCount)
+    PartMetrics metrics;
+    metrics.voxelCount = static_cast<std::uint64_t>(voxelCount);
+    metrics.physicalVolumeMM3 = static_cast<double>(voxelCount)
         * std::abs(
             volume.spacing[0]
             * volume.spacing[1]
             * volume.spacing[2]);
-    record.voxelExtent = {
+    metrics.voxelExtent = {
         stats.minimum[0], stats.maximum[0],
         stats.minimum[1], stats.maximum[1],
         stats.minimum[2], stats.maximum[2]
@@ -629,9 +579,9 @@ PartRecord BuildRecord(
         centroidImage[axis] = static_cast<double>(
             stats.indexSum[axis] / static_cast<long double>(voxelCount));
     }
-    record.centroidWorld = GetWorld(volume, centroidImage);
+    metrics.centroidInputPhysical = GetInputPhysical(volume, centroidImage);
 
-    record.worldBounds = {
+    metrics.inputPhysicalBounds = {
         std::numeric_limits<double>::infinity(),
         -std::numeric_limits<double>::infinity(),
         std::numeric_limits<double>::infinity(),
@@ -650,38 +600,136 @@ PartRecord BuildRecord(
                     static_cast<double>(zSide == 0
                         ? stats.minimum[2] : stats.maximum[2])
                 };
-                const auto world = GetWorld(volume, image);
+                const auto physical = GetInputPhysical(volume, image);
                 for (std::size_t axis = 0; axis < 3; ++axis) {
-                    record.worldBounds[axis * 2] = std::min(
-                        record.worldBounds[axis * 2], world[axis]);
-                    record.worldBounds[axis * 2 + 1] = std::max(
-                        record.worldBounds[axis * 2 + 1], world[axis]);
+                    metrics.inputPhysicalBounds[axis * 2] = std::min(
+                        metrics.inputPhysicalBounds[axis * 2],
+                        physical[axis]);
+                    metrics.inputPhysicalBounds[axis * 2 + 1] = std::max(
+                        metrics.inputPhysicalBounds[axis * 2 + 1],
+                        physical[axis]);
                 }
             }
         }
     }
-    return record;
+    return metrics;
 }
 
-bool GetRecordValid(const PartRecord& record)
+bool GetMetricsValid(const PartMetrics& metrics)
 {
-    if (record.partId == 0
-        || record.voxelCount == 0
-        || !std::isfinite(record.physicalVolumeMM3)
-        || record.physicalVolumeMM3 <= 0.0) {
+    if (metrics.voxelCount == 0
+        || !std::isfinite(metrics.physicalVolumeMM3)
+        || metrics.physicalVolumeMM3 <= 0.0) {
         return false;
     }
     return std::all_of(
-            record.worldBounds.begin(),
-            record.worldBounds.end(),
+            metrics.inputPhysicalBounds.begin(),
+            metrics.inputPhysicalBounds.end(),
             [](const double value) { return std::isfinite(value); })
         && std::all_of(
-            record.centroidWorld.begin(),
-            record.centroidWorld.end(),
+            metrics.centroidInputPhysical.begin(),
+            metrics.centroidInputPhysical.end(),
             [](const double value) { return std::isfinite(value); });
 }
 
+template<class Labels, class ReadLabel>
+std::optional<std::vector<PartMetrics>> BuildLabelStats(
+    const PartVolumeView& volume,
+    Labels& labels,
+    const std::uint32_t partCount,
+    const std::function<bool()>& getStopRequested,
+    const ReadLabel& readLabel)
+{
+    std::size_t count = 1;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (volume.dimensions[axis] <= 0
+            || static_cast<std::int64_t>(volume.extent[axis * 2 + 1])
+                - volume.extent[axis * 2] + 1 != volume.dimensions[axis]
+            || !GetProduct(count, static_cast<std::size_t>(volume.dimensions[axis]), count)) {
+            return {};
+        }
+    }
+    if (labels.size() != count || partCount >= pendingLabel || partCount > count) return {};
+    std::vector<PartStats> stats(static_cast<std::size_t>(partCount) + 1U);
+    std::vector<std::size_t> counts(stats.size(), 0);
+    const auto width = static_cast<std::size_t>(volume.dimensions[0]);
+    const auto height = static_cast<std::size_t>(volume.dimensions[1]);
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index % cancelBatch == 0 && GetStopped(getStopRequested)) return {};
+        const auto label = readLabel(labels[index]);
+        if (label > partCount) return {};
+        if (label == 0) continue;
+        ++counts[label];
+        SetStats(stats[label], {
+            static_cast<int>(index % width) + volume.extent[0],
+            static_cast<int>((index / width) % height) + volume.extent[2],
+            static_cast<int>(index / (width * height)) + volume.extent[4] });
+    }
+    std::vector<PartMetrics> result(stats.size());
+    for (std::size_t label = 1; label < stats.size(); ++label) {
+        if (counts[label] == 0) return {};
+        result[label] = BuildMetrics(volume, counts[label], stats[label]);
+        if (!GetMetricsValid(result[label])) return {};
+    }
+    return result;
+}
+
 } // namespace
+
+std::optional<PartMetrics> ClassicalPartSegmenter::BuildPartMetrics(
+    const PartVolumeView& volume, const std::vector<PartLabelId>& labels,
+    const PartLabelId label, const std::array<int, 6>& extent,
+    const std::function<bool()>& getStopRequested)
+{
+    std::size_t count = 1;
+    for (std::size_t a = 0; a < 3; ++a) {
+        if (volume.dimensions[a] <= 0 || extent[a*2] > extent[a*2+1]
+            || extent[a*2] < volume.extent[a*2] || extent[a*2+1] > volume.extent[a*2+1]
+            || static_cast<std::int64_t>(volume.extent[a*2+1]) - volume.extent[a*2] + 1 != volume.dimensions[a]
+            || !GetProduct(count, static_cast<std::size_t>(volume.dimensions[a]), count)) return {};
+    }
+    if (label == 0 || labels.size() != count) return {};
+    PartStats stats; std::size_t found = 0, visited = 0;
+    const auto width = static_cast<std::size_t>(volume.dimensions[0]);
+    const auto plane = width * static_cast<std::size_t>(volume.dimensions[1]);
+    // 使用源网格的含端点索引，保留非零 extent、方向与各向异性间距。
+    for (std::int64_t z = extent[4]; z <= extent[5]; ++z)
+        for (std::int64_t y = extent[2]; y <= extent[3]; ++y) {
+            auto offset = static_cast<std::size_t>(z-volume.extent[4])*plane
+                + static_cast<std::size_t>(y-volume.extent[2])*width
+                + static_cast<std::size_t>(static_cast<std::int64_t>(extent[0])-volume.extent[0]);
+            for (std::int64_t x = extent[0]; x <= extent[1]; ++x, ++offset) {
+                if (visited++ % cancelBatch == 0 && GetStopped(getStopRequested)) return {};
+                if (labels[offset] != label) continue;
+                ++found; SetStats(stats, {static_cast<int>(x), static_cast<int>(y), static_cast<int>(z)});
+            }
+        }
+    if (!found) return {};
+    auto metrics = BuildMetrics(volume, found, stats);
+    return GetMetricsValid(metrics) ? std::optional<PartMetrics>(metrics) : std::nullopt;
+}
+
+std::optional<std::vector<PartMetrics>> ClassicalPartSegmenter::BuildLabelMetrics(
+    const PartVolumeView& volume, const std::vector<PartLabelId>& labels,
+    const std::uint32_t partCount, const std::function<bool()>& getStopRequested)
+{
+    return BuildLabelStats(volume, labels, partCount, getStopRequested,
+        [](PartLabelId label) { return label; });
+}
+
+std::optional<std::vector<PartMetrics>> ClassicalPartSegmenter::BuildRemappedMetrics(
+    const PartVolumeView& volume, std::vector<PartLabelId>& labels,
+    const std::vector<PartLabelId>& mapping, const std::uint32_t partCount,
+    const std::function<bool()>& getStopRequested)
+{
+    // 原始遍历顺序和 long double 坐标累加不变，重编号与指标只读写一遍标签。
+    return BuildLabelStats(volume, labels, partCount, getStopRequested,
+        [&mapping](PartLabelId& label) {
+            if (label >= mapping.size()) return std::numeric_limits<PartLabelId>::max();
+            label = mapping[label];
+            return label;
+        });
+}
 
 PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
     const PartVolumeView& volume,
@@ -708,8 +756,11 @@ PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
     std::size_t labelBytes = 0;
     std::size_t catalogBytes = 0;
     std::size_t baseBytes = 0;
-    if (!GetProduct(voxelCount, sizeof(std::uint32_t), labelBytes)
-        || !GetProduct(partCapacity, sizeof(PartRecord), catalogBytes)
+    // 只控制初始预留量；目录按真实部件数继续增长，并逐次核算实际容量。
+    const std::size_t metricsCapacity = std::min<std::size_t>(partCapacity + 1U, 4097U);
+    if (!GetProduct(voxelCount, sizeof(PartLabelId), labelBytes)
+        || !GetProduct(
+            metricsCapacity, sizeof(PartMetrics), catalogBytes)
         || !GetSum(labelBytes, catalogBytes, baseBytes)) {
         budget.SetOverflow();
         SetFailure(result, PartAlgorithmError::BudgetExceeded, budget);
@@ -722,17 +773,18 @@ PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
 
     try {
         result.labels.resize(voxelCount);
-        result.parts.reserve(partCapacity);
+        result.metricsByLabel.reserve(metricsCapacity);
+        result.metricsByLabel.emplace_back();
         std::size_t actualLabelBytes = 0;
         std::size_t actualCatalogBytes = 0;
         std::size_t actualBaseBytes = 0;
         if (!GetProduct(
                 result.labels.capacity(),
-                sizeof(std::uint32_t),
+                sizeof(PartLabelId),
                 actualLabelBytes)
             || !GetProduct(
-                result.parts.capacity(),
-                sizeof(PartRecord),
+                result.metricsByLabel.capacity(),
+                sizeof(PartMetrics),
                 actualCatalogBytes)
             || !GetSum(
                 actualLabelBytes,
@@ -755,13 +807,7 @@ PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
                 params,
                 result.labels,
                 getStopRequested,
-                sendProgress)
-            || (volume.validity
-                && !SetTypedMask(
-                    *volume.validity,
-                    result.labels,
-                    getStopRequested,
-                    sendProgress))) {
+                sendProgress)) {
             SetFailure(result, PartAlgorithmError::Cancelled, budget);
             return result;
         }
@@ -769,7 +815,7 @@ PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
         IndexBuffer currentFrontier;
         IndexBuffer nextFrontier;
         IndexBuffer filteredIndices;
-        PartId nextPartId = 0;
+        PartLabelId nextPartId = 0;
         std::size_t foregroundDone = 0;
         const std::size_t width =
             static_cast<std::size_t>(volume.dimensions[0]);
@@ -809,7 +855,7 @@ PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
 
             PartStats stats;
             std::size_t componentCount = 0;
-            PartId partId = 0;
+            PartLabelId partId = 0;
             bool isAccepted = false;
             PartAlgorithmError traversalError = PartAlgorithmError::None;
 
@@ -967,20 +1013,35 @@ PartAlgorithmResult ClassicalPartSegmenter::BuildLabels(
                 }
                 continue;
             }
-            auto record = BuildRecord(
-                volume, partId, componentCount, stats);
-            if (!GetRecordValid(record)) {
+            auto metrics = BuildMetrics(volume, componentCount, stats);
+            if (!GetMetricsValid(metrics)
+                || result.metricsByLabel.size()
+                    != static_cast<std::size_t>(partId)) {
                 SetFailure(
                     result, PartAlgorithmError::InvalidInput, budget);
                 return result;
             }
-            result.parts.push_back(std::move(record));
+            if (result.metricsByLabel.size() == result.metricsByLabel.capacity()) {
+                const auto capacity = result.metricsByLabel.capacity();
+                const auto maximum = result.metricsByLabel.max_size();
+                const auto next = capacity > maximum / 2 ? maximum : capacity * 2;
+                std::size_t newBytes = 0;
+                if (next <= capacity || !GetProduct(next, sizeof(PartMetrics), newBytes)
+                    || !budget.Add(newBytes)) {
+                    SetFailure(result, PartAlgorithmError::BudgetExceeded, budget);
+                    return result;
+                }
+                result.metricsByLabel.reserve(next);
+                // reserve 成功之前旧缓冲仍驻留，峰值必须计入完整新缓冲。
+                budget.Remove(capacity * sizeof(PartMetrics));
+            }
+            result.metricsByLabel.push_back(std::move(metrics));
         }
 
         SendProgress(sendProgress, 0.95);
         const bool hasSentinel = std::any_of(
             result.labels.begin(), result.labels.end(),
-            [](const std::uint32_t label) {
+            [](const PartLabelId label) {
                 return label == unvisitedLabel || label == pendingLabel;
             });
         if (hasSentinel) {

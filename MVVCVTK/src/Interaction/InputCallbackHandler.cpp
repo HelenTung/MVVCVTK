@@ -5,27 +5,54 @@
 
 InputCallbackHandler::InputCallbackHandler(
     Callback callback,
-    std::vector<InteractionEventKind> eventKinds)
-    : m_callback(std::move(callback))
+    std::vector<InteractionEventKind> eventKinds,
+    std::vector<InteractionInternal::RouterEventKind> routerEventKinds)
+    : m_callback(
+        [callback = std::move(callback)](const InteractionEvent& event) {
+            return InteractionDispatch{
+                callback ? callback(event) : InteractionResult{},
+                nullptr };
+        })
     , m_eventKinds(std::move(eventKinds))
+    , m_routerEventKinds(std::move(routerEventKinds))
 {
 }
 
-InteractionResult InputCallbackHandler::Send(const InteractionEvent& eve)
+InputCallbackHandler::InputCallbackHandler(
+    RoutedCallback callback,
+    std::vector<InteractionEventKind> eventKinds,
+    std::vector<InteractionInternal::RouterEventKind> routerEventKinds)
+    : m_callback(std::move(callback))
+    , m_eventKinds(std::move(eventKinds))
+    , m_routerEventKinds(std::move(routerEventKinds))
 {
-    if (!m_callback || !GetEventMatched(eve.eventKind)) {
+}
+
+InteractionInternal::RouterInteractionResult InputCallbackHandler::Send(
+    const InteractionInternal::RouterEvent& eve)
+{
+    return Route(eve).result;
+}
+
+InteractionDispatch InputCallbackHandler::Route(
+    const InteractionInternal::RouterEvent& eve)
+{
+    if (!m_callback || !GetEventMatched(eve)) {
         return {};
     }
 
-    return m_callback(eve);
+    return m_callback(eve.event);
 }
 
-bool InputCallbackHandler::GetEventMatched(InteractionEventKind eventKind) const
+bool InputCallbackHandler::GetEventMatched(
+    const InteractionInternal::RouterEvent& event) const
 {
-    if (m_eventKinds.empty()) {
-        return true;
+    if (event.routerKind) {
+        if (m_routerEventKinds.empty()) return m_eventKinds.empty();
+        return std::find(m_routerEventKinds.begin(), m_routerEventKinds.end(),
+            *event.routerKind) != m_routerEventKinds.end();
     }
-
-    return std::find(m_eventKinds.begin(), m_eventKinds.end(), eventKind)
+    if (m_eventKinds.empty()) return true;
+    return std::find(m_eventKinds.begin(), m_eventKinds.end(), event.event.eventKind)
         != m_eventKinds.end();
 }

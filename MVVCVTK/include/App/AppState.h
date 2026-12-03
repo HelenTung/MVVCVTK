@@ -3,11 +3,13 @@
 #include "AppStateEvents.h"
 #include "AppTypes.h"
 #include "App/Services/DataCommitTypes.h"
+#include "Host/FeatureModelTransformPort.h"
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 // 单个 AppRuntime 独占的展示状态；不同 View 不共享材质、TF、背景、窗宽窗位或显隐。
@@ -45,7 +47,14 @@ public:
     BackgroundColor GetBackground() const;
     void SetWindowLevel(double windowWidth, double windowCenter);
     bool SetAutoWindowLevel(const WindowLevelParams& windowLevel);
-    bool ResetWindowLevel(const WindowLevelParams& windowLevel);
+    bool ResetWindowLevel(const WindowLevelParams& windowLevel,
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    void SetWindowFieldSources(
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    WindowFieldSource GetWindowWidthSource() const;
+    WindowFieldSource GetWindowCenterSource() const;
     WindowLevelParams GetWindowLevel() const;
     WindowLevelMode GetWindowLevelMode() const;
     void SetElementVisible(uint32_t flagBit, bool isVisible);
@@ -81,6 +90,7 @@ public:
     LoadState GetFileLoadState() const;
     LoadState GetReloadLoadState() const;
     LoadState GetDataTrustedState() const;
+    bool GetIsLoadActive() const;
     // 在同一锁区内检查并发布唯一 load 事务，避免 File/Reload 并发穿透状态检查。
     bool StartLoad(LoadEventKind loadEventKind);
     // 终态消费、任务构造失败或服务销毁兜底时释放对应事务；释放前不会开放下一次接纳。
@@ -99,14 +109,35 @@ public:
         double rangeMax,
         const std::array<double, 3>& spacing);
     // DataManager current 已最终发布后的无失败入口；一次锁内同步提交
-    // version/range/spacing/cursor/load state，锁外仅广播一个聚合事件。
+    // data ref/binding revision/range/spacing/cursor/load state，锁外仅广播一个聚合事件。
     void SetDataReady(const DataReadyState& state) noexcept;
-    DataVersion GetDataVersion() const;
+    // 非加载的绑定发布；不结束重入启动的 File/Reload，不覆盖更新的绑定状态。
+    void SetImageDataReady(const DataReadyState& state) noexcept;
+    void SetRenderDataReady(const DataReadyState& state) noexcept;
+    DataRevisionRef GetDataRevision() const;
+    DataBindingRevision GetDataBindingRevision() const;
     bool SetFileLoadFailed();
     bool SetReloadLoadFailed();
     void SetPreInitConfig(const PreInitConfig& config);
-    void SetModelMatrix(const std::array<double, 16>& modelToWorldMatrix);
+    bool SetModelMatrix(const std::array<double, 16>& modelToWorldMatrix);
     std::array<double, 16> GetModelMatrix() const;
+    ModelTransformSnapshot GetTransformState() const;
+    void SetTransformGeneration(std::uint64_t generation);
+    std::optional<std::uint64_t> StartTransform(
+        const std::string& owner, const ModelTransformSnapshot& expected);
+    bool SetTransformPreview(const std::string& owner, std::uint64_t token,
+        std::uint64_t sequence, const std::array<double, 16>& matrix,
+        bool isCommit = false);
+    bool StopTransform(const std::string& owner, std::uint64_t token);
+    bool StartTransformFrame();
+    bool GetTransformFrameValid() const;
+    bool SetTransformFrameCommit() noexcept;
+    // 提交帧只登记一次待刷新；由宿主在下一帧 collect 之前消费并广播 Transform。
+    // 在提交帧末尾直接广播会让调用方紧随的宿主帧绘制 先看到未消费的 dirty。
+    bool ConsumeTransformRefresh();
+    bool HasTransformRefreshPending() const;
+    bool ClearTransformFrame() noexcept;
+    bool GetTransformBusy() const;
     void SetScalarRange(double rangeMin, double rangeMax);
     std::array<double, 2> GetScalarRange() const;
     // 兼容既有调用方；新代码应使用与 SetScalarRange 对称的 GetScalarRange。
@@ -122,10 +153,12 @@ public:
     BackgroundColor GetBackground() const;
     void SetSpacing(double spacingX, double spacingY, double spacingZ);
     // spacing 同时属于 DataManager 物理元信息与 Session 共享状态；
-    // 数据写入在状态锁内完成，避免 View 补偿覆盖并发 Session 写入。
+    // callback 返回已提交的数据身份，随后以原 primary 身份/Binding 做 CAS；
+    // 空 optional 表示失败，无 primary 时以零身份的 ready state 表示纯状态成功；
+    // 重入的数据写入会被拒绝，普通状态写线性化在最终数据提交之前，callback 不持锁。
     bool SetSpacingData(
         const std::array<double, 3>& spacing,
-        const std::function<bool(
+        const std::function<std::optional<DataReadyState>(
             const std::array<double, 3>&)>& setData);
     std::array<double, 3> GetSpacing() const;
     void SetWindowLevel(double windowWidth, double windowCenter);
@@ -151,7 +184,14 @@ private:
         const VolumeTransferFunction& function);
     bool ResetTransfer(
         const VolumeTransferFunction& function);
-    bool ResetWindowLevel(const WindowLevelParams& windowLevel);
+    bool ResetWindowLevel(const WindowLevelParams& windowLevel,
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    void SetWindowFieldSources(
+        WindowFieldSource windowWidthSource,
+        WindowFieldSource windowCenterSource);
+    WindowFieldSource GetWindowWidthSource() const;
+    WindowFieldSource GetWindowCenterSource() const;
     bool GetTransferAuto() const;
     WindowLevelMode GetWindowLevelMode() const;
 

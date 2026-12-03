@@ -1,40 +1,54 @@
 #pragma once
 
+#include "Data/Internal/DataLoadState.h"
 #include "App/AppTypes.h"
 #include "Data/ImageReadTypes.h"
-#include "Data/TrustedImageState.h"
 #include "Data/VolumeTypes.h"
+#include "Host/TrustedDataPort.h"
 #include "Platform/TaskStopToken.h"
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 
-class AbstractDataManager {
-public:
-    virtual ~AbstractDataManager() = default;
+struct DataLoadStage final {
+    DataGraphSnapshot baseGraph;
+    DataBinding expectedPrimary;
+    DataRevisionDraft output;
+    DataRevisionRef outputRef;
+    VtkImageGridSnapshot image;
+};
 
-    virtual TrustedImageSnapshot GetImageSnapshot() const = 0;
+using DataLoadStageSnapshot = std::shared_ptr<const DataLoadStage>;
+
+class AbstractDataManager : public TrustedDataPort {
+public:
+    ~AbstractDataManager() noexcept override = default;
+
+    virtual RoiArchiveRestoreResult LoadRoiArchiveReader(const RoiArchiveReader&,const std::vector<RoiSourceMapping>&,const RoiArchiveRestoreOptions& options)=0;
     virtual vtkSmartPointer<vtkImageData> GetVtkImage() const = 0;
-    virtual TrustedImageState GetImageState() const = 0;
+    virtual std::optional<ImageDescriptor> GetImageDescriptor() const = 0;
     virtual std::optional<ImageReadState> GetImageReadState() const = 0;
     virtual ImageReadResult GetImageReadResult(
-        std::size_t maxReadBytes = imageReadLimit) const = 0;
+        std::size_t maxReadBytes = 0) const = 0;
     virtual ImageReadResult GetImageReadResult(
+        const ImageReadRequest& request,
+        const TaskStopToken& stopToken) const = 0;
+    // 后台任务只能读取 admission 时固定的快照。
+    virtual ImageReadResult GetImageReadResult(
+        const VtkImageGridSnapshot& imageSnapshot,
         const ImageReadRequest& request,
         const TaskStopToken& stopToken) const = 0;
     virtual ImageReadChunkResult GetImageReadChunk(
         const ImageReadRequest& request,
         std::size_t voxelOffset,
         const TaskStopToken& stopToken) const = 0;
-    virtual bool SetCurrentData(
-        TrustedImageState state,
-        const TrustedImageSnapshot& expectedSnapshot,
-        TrustedImageSnapshot& publishedSnapshot) = 0;
     virtual std::array<double, 2> GetScalarRange() const = 0;
     virtual std::array<double, 3> GetSpacing() const = 0;
     virtual bool SetSpacing(const std::array<double, 3>& spacing) = 0;
-    virtual DataVersion GetDataVersion() const = 0;
+    virtual DataBindingRevision GetPrimaryBindingRevision() const = 0;
+
     virtual bool SetDataLoaded(
         const std::string& filePath,
         const VolumeLayout& layout) = 0;
@@ -56,24 +70,25 @@ public:
             && SetFromBuffer(buffer)
             && !stopToken.GetIsStopped();
     }
-    virtual bool SetCurrentFromPending(bool& hasPending) = 0;
-    virtual TrustedImageSnapshot GetPendingSnapshot() const { return {}; }
-    // 成功时必须把 expectedPending 的同一个 owner 发布为 current，并返回该 owner。
-    virtual bool SetCurrentFromPending(
-        const TrustedImageSnapshot& expectedPending,
-        TrustedImageSnapshot& publishedSnapshot)
-    {
-        (void)expectedPending;
-        publishedSnapshot.reset();
-        return false;
-    }
-    virtual bool ClearPending() = 0;
+
+    virtual DataLoadStageSnapshot GetLoadStage() const = 0;
+    // 接纳正式修订；此步骤不切换 primary binding 或视图。
+    virtual DataInternal::LoadState GetLoadState() const = 0;
+    virtual bool SetLoadActivation(const DataRevisionRef&, DataBindingRevision) = 0;
+    virtual void SetLoadStatus(const DataRevisionRef&, DataInternal::LoadStatus) = 0;
+    virtual bool SetLoadAccepted(const DataLoadStageSnapshot& stage) = 0;
+    virtual bool SetLoadCommit(
+        const DataLoadStageSnapshot& expectedStage,
+        VtkImageGridSnapshot& published) = 0;
+    virtual bool ClearLoadStage() = 0;
+    virtual void ClearRetiredLoad(const DataEntityId&) {}
+
     virtual bool ExportData(
-        const TrustedImageSnapshot& imageSnapshot,
+        const VtkImageGridSnapshot& imageSnapshot,
         const std::string& outputDir,
         const DataExportParams& params) = 0;
     virtual bool ExportData(
-        const TrustedImageSnapshot& imageSnapshot,
+        const VtkImageGridSnapshot& imageSnapshot,
         const std::string& outputDir,
         const DataExportParams& params,
         const TaskStopToken& stopToken)
@@ -82,6 +97,13 @@ public:
             && ExportData(imageSnapshot, outputDir, params)
             && !stopToken.GetIsStopped();
     }
+    virtual bool ExportSlices(
+        const VtkImageGridSnapshot& imageSnapshot,
+        const std::string& dirPath,
+        Orientation orientation,
+        const WindowLevelParams& windowLevel,
+        const std::array<double, 16>& modelToWorldMatrix,
+        const TaskStopToken& stopToken) = 0;
     virtual bool ExportSlices(
         const std::string& dirPath,
         Orientation orientation,

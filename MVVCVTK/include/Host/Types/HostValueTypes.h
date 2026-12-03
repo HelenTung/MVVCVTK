@@ -30,10 +30,23 @@ struct HostVolumeTransferFunction final {
     std::vector<OpacityNode> opacityNodes;
 };
 
+// 梯度不透明度节点：横轴为标量梯度幅值（标量单位/体素），纵轴为不透明度 [0,1]。
+// 节点按 gradient 严格非降排列；空数组表示不使用梯度不透明度（VTK 默认）。
+struct HostGradientOpacityNode final {
+    double gradient = 0.0;
+    double opacity = 0.0;
+};
+
 struct HostVolumeGeometry {
     std::array<int, 3> dimensions{ 0, 0, 0 }; // 体素数，顺序固定为 X/Y/Z。
-    std::array<float, 3> spacing{};            // 相邻体素的物理间距，单位 mm。
-    std::array<float, 3> origin{};             // 输入体数据的物理原点。
+    std::array<double, 3> spacing{};            // 相邻体素的物理间距，单位 mm。
+    std::array<double, 3> origin{};             // 输入 ITK/LPS 体数据的物理原点，单位 mm；origin 对应索引 0。
+    // 输入 ITK/LPS direction，行主序 3x3；Host 在加载边界一次转换为内部 RAS。
+    std::array<double, 9> direction = {
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0
+    };
 };
 
 enum class HostRenderMode {
@@ -95,5 +108,6 @@ struct HostVisibilityParams {
     // 每个 optional 只控制一个共享可见性位；缺省字段保留当前位。
     std::optional<bool> isPlanes3DVisible;
     std::optional<bool> isCrosshairVisible;
-    std::optional<bool> isRulerVisible;
+    // 2D 切片灰度显隐；表面轮廓由 Surface 特性单独控制。
+    std::optional<bool> isGrayImageVisible;
 };

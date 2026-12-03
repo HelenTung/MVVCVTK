@@ -1,5 +1,7 @@
+// 测试用途：验证应用任务接纳、快照导出、边界回滚、质量切换和渲染线程归属。
 #include "Tasks/AppDataExportTaskService.h"
 #include "Tasks/AppDataLoadTaskService.h"
+#include "../TestDataPort.h"
 #include "Algorithms/CropAlgorithm.h"
 #include "AppState.h"
 #include "AppStateEvents.h"
@@ -7,8 +9,11 @@
 #include "App/Services/AppPorts.h"
 #include "Data/DataConverters.h"
 #include "Data/DataManager.h"
+#include "Data/DataPayloads.h"
+#include "Data/VtkDataBridge.h"
 #include "Data/VolumeTypes.h"
 #include "Host/HostCommandRouter.h"
+#include "Render/Internal/RenderEffectStateInternal.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
@@ -54,6 +59,7 @@
 #include <vtkPNGReader.h>
 #include <vtkPLYReader.h>
 #include <vtkPointData.h>
+#include <vtkPropCollection.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
@@ -71,6 +77,31 @@ void SetExpect(bool isPassed, const char* message, int& failureCount)
     if (isPassed) return;
     ++failureCount;
     std::cerr << "[AppTaskTests] " << message << '\n';
+}
+
+bool SendUpdatesUntil(
+    const std::shared_ptr<RenderUpdatePort>& update,
+    const std::function<bool()>& predicate = {})
+{
+    if (!update) return false;
+    constexpr int attemptLimit = 2000;
+    for (int attempt = 0; attempt < attemptLimit; ++attempt) {
+        const bool isSent = update->SendUpdates();
+        if (isSent && (!predicate || predicate())) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+ImageMetadata GetTestMetadata(const ImageSourceKind kind)
+{
+    ImageMetadata metadata;
+    metadata.identity.datasetId = "app-task-dataset";
+    metadata.source.kind = kind;
+    metadata.source.uri = kind == ImageSourceKind::Memory
+        ? "memory://app-task-dataset"
+        : "file://app-task-dataset";
+    return metadata;
 }
 
 StrategyCreate GetStrategyFactory()
@@ -150,11 +181,21 @@ private:
     std::shared_ptr<VisualStateCapture> m_capture;
 };
 
+// 质量拒绝夹具的观测槽：失败时打印收到的合并 flags 与目标质量，便于后续
+// 任意一次复现直接锁定失效项。
+struct QualityRejectProbe final {
+    std::atomic<int> rejectCount{0};
+    std::atomic<int> lastFlags{0};
+    std::atomic<int> rejectedFlags{0};
+    std::atomic<int> lastRequestedQuality{static_cast<int>(VolumeQuality::Auto)};
+    std::atomic<int> rejectedRequestedQuality{static_cast<int>(VolumeQuality::Auto)};
+};
+
 class RejectQualityStrategy final : public VolumeStrategy {
 public:
     explicit RejectQualityStrategy(
-        std::shared_ptr<std::atomic<int>> rejectCount)
-        : m_rejectCount(std::move(rejectCount))
+        std::shared_ptr<QualityRejectProbe> probe)
+        : m_probe(std::move(probe))
     {
     }
 
@@ -162,15 +203,33 @@ public:
         const RenderParams& params,
         const UpdateFlags flags) override
     {
-        if (flags == UpdateFlags::Quality) {
-            if (m_rejectCount) ++(*m_rejectCount);
+        const int rawFlags = static_cast<int>(flags);
+        if (m_probe) {
+            m_probe->lastFlags.store(rawFlags);
+            m_probe->lastRequestedQuality.store(
+                static_cast<int>(params.volumeQuality));
+        }
+        // 产品 tick 会把同一帧的 Quality 与迟到增量位（如自动默认值产生的
+        // WindowLevel）合并下发；只按 flags == Quality 精确相等判断会把合法
+        // 合并批误判为接受。本夹具的意图是拒绝“目标 Ultra”，因此任一含
+        // Quality 且目标为 Ultra 的批都拒绝；初始提交批（UpdateFlags::All）
+        // 的目标质量仍是 Auto，不受影响。AppRuntime 失败路径会把非 Quality
+        // 位重新排队（retryFlags = flags & ~Quality），不会丢 WindowLevel。
+        if ((flags & UpdateFlags::Quality) != UpdateFlags::None
+            && params.volumeQuality == VolumeQuality::Ultra) {
+            if (m_probe) {
+                ++m_probe->rejectCount;
+                m_probe->rejectedFlags.store(rawFlags);
+                m_probe->rejectedRequestedQuality.store(
+                    static_cast<int>(params.volumeQuality));
+            }
             return false;
         }
         return VolumeStrategy::SetVisualState(params, flags);
     }
 
 private:
-    std::shared_ptr<std::atomic<int>> m_rejectCount;
+    std::shared_ptr<QualityRejectProbe> m_probe;
 };
 
 struct QualitySwitchGate final {
@@ -218,49 +277,14 @@ private:
     std::shared_ptr<QualitySwitchGate> m_gate;
 };
 
-class DataStub final : public AbstractDataManager {
-protected:
-    TrustedImageSnapshot GetImageSnapshot() const override { return imageSnapshot; }
-
+class DataStub final : public BaseDataManager {
 public:
-    vtkSmartPointer<vtkImageData> GetVtkImage() const override { return nullptr; }
-    TrustedImageState GetImageState() const override { return {}; }
-    std::optional<ImageReadState> GetImageReadState() const override
-    {
-        return std::nullopt;
-    }
-    ImageReadResult GetImageReadResult(std::size_t) const override
-    {
-        return {};
-    }
-    ImageReadResult GetImageReadResult(
-        const ImageReadRequest&,
-        const TaskStopToken&) const override
-    {
-        return {};
-    }
-    ImageReadChunkResult GetImageReadChunk(
-        const ImageReadRequest&,
-        std::size_t,
-        const TaskStopToken&) const override
-    {
-        return {};
-    }
-    bool SetCurrentData(
-        TrustedImageState,
-        const TrustedImageSnapshot&,
-        TrustedImageSnapshot& publishedSnapshot) override
-    {
-        publishedSnapshot.reset();
-        return false;
-    }
-    std::array<double, 2> GetScalarRange() const override { return { 0.0, 0.0 }; }
-    std::array<double, 3> GetSpacing() const override { return { 1.0, 1.0, 1.0 }; }
     bool SetSpacing(const std::array<double, 3>& spacing) override
     {
-        return setSpacingCall ? setSpacingCall(spacing) : true;
+        if (setSpacingCall) return setSpacingCall(spacing);
+        return GetPrimaryImage()
+            ? BaseDataManager::SetSpacing(spacing) : true;
     }
-    DataVersion GetDataVersion() const override { return 0; }
 
     bool SetDataLoaded(const std::string& path, const VolumeLayout& layout) override
     {
@@ -275,17 +299,35 @@ public:
         loadedVoxels = buffer.GetVoxels();
         loadedDims = buffer.GetLayout().GetDimensions();
         if (isThrowNeeded) throw std::runtime_error("reload failure");
-        return isLoadSuccess;
+        if (!isLoadSuccess) return false;
+        const auto& layout = buffer.GetLayout();
+        auto image = vtkSmartPointer<vtkImageData>::New();
+        image->SetDimensions(layout.GetDimensions().data());
+        image->SetSpacing(
+            layout.GetSpacing()[0],
+            layout.GetSpacing()[1],
+            layout.GetSpacing()[2]);
+        image->SetOrigin(
+            layout.GetOrigin()[0],
+            layout.GetOrigin()[1],
+            layout.GetOrigin()[2]);
+        image->AllocateScalars(VTK_FLOAT, 1);
+        auto* values = static_cast<float*>(image->GetScalarPointer());
+        if (!values) return false;
+        std::copy(loadedVoxels.begin(), loadedVoxels.end(), values);
+        return SetLoadImage(std::move(image));
     }
 
-    bool SetCurrentFromPending(bool& hasPending) override
+    bool SetFromBuffer(
+        const VolumeBuffer& buffer,
+        const TaskStopToken& stopToken) override
     {
-        hasPending = false;
-        return true;
+        return !stopToken.GetIsStopped()
+            && SetFromBuffer(buffer)
+            && !stopToken.GetIsStopped();
     }
-    bool ClearPending() override { return true; }
     bool ExportData(
-        const TrustedImageSnapshot& snapshot,
+        const VtkImageGridSnapshot& snapshot,
         const std::string& outputDir,
         const DataExportParams& params) override
     {
@@ -295,7 +337,7 @@ public:
         return true;
     }
     bool ExportData(
-        const TrustedImageSnapshot& snapshot,
+        const VtkImageGridSnapshot& snapshot,
         const std::string& outputDir,
         const DataExportParams& params,
         const TaskStopToken& stopToken) override
@@ -310,8 +352,7 @@ public:
     bool ExportSlices(const std::string&, Orientation, const WindowLevelParams&,
         const std::array<double, 16>&) override { return false; }
 
-    TrustedImageSnapshot imageSnapshot;
-    TrustedImageSnapshot exportedSnapshot;
+    VtkImageGridSnapshot exportedSnapshot;
     std::string exportedDir;
     DataExportParams exportedParams;
     std::string loadedPath;
@@ -322,6 +363,16 @@ public:
     std::function<bool(const TaskStopToken&)> exportCall;
     bool isLoadSuccess = true;
     bool isThrowNeeded = false;
+
+    bool SetPrimaryForTest(
+        vtkSmartPointer<vtkImageData> image,
+        vtkSmartPointer<vtkImageData> mask = {})
+    {
+        if (!SetLoadImage(std::move(image), std::move(mask))) return false;
+        const auto stage = GetLoadStage();
+        VtkImageGridSnapshot published;
+        return stage && SetLoadCommit(stage, published) && published;
+    }
 };
 
 class DataManagerProbe final : public BaseDataManager {
@@ -334,36 +385,71 @@ public:
     }
 
     bool SetInitial(
-        vtkSmartPointer<vtkImageData> image)
+        vtkSmartPointer<vtkImageData> image,
+        vtkSmartPointer<vtkImageData> mask = {})
     {
-        return SetOwnedImage(std::move(image));
+        if (!mask) return SetOwnedImage(std::move(image));
+        if (!SetLoadImage(std::move(image), std::move(mask))) return false;
+        const auto stage = GetLoadStage();
+        VtkImageGridSnapshot published;
+        return stage && SetLoadCommit(stage, published) && published;
     }
 
     bool SetCandidate(
-        TrustedImageState state,
-        const TrustedImageSnapshot& expectedSnapshot,
-        TrustedImageSnapshot& publishedSnapshot)
+        vtkImageData* image,
+        vtkImageData* mask,
+        const VtkImageGridSnapshot& expected,
+        VtkImageGridSnapshot& published)
     {
-        return SetCurrentData(
-            std::move(state),
-            expectedSnapshot,
-            publishedSnapshot);
+        published.reset();
+        auto payload = m_bridge.CreateImagePayload(image, mask);
+        if (!payload || !expected || !expected->binding) return false;
+        const auto entity = CreateDataEntityId();
+        const DataRevisionRef ref{ entity, 1 };
+        DataTransaction transaction;
+        transaction.outputs.push_back(DataRevisionDraft{
+            entity, 0, DataTypes::imageGrid3D, {}, std::move(payload), {} });
+        transaction.bindings.push_back(DataBindingUpdate{
+            std::string(primaryVolumeBinding),
+            expected->binding->revision,
+            true,
+            expected->binding->target,
+            ref });
+        if (SetDataCommit(std::move(transaction)).status
+            != DataCommitStatus::Succeeded) {
+            return false;
+        }
+        published = GetPrimaryImage();
+        return published != nullptr;
     }
 
-    TrustedImageSnapshot GetSnapshot() const
+    VtkImageGridSnapshot GetPrimary() const
     {
-        return GetImageSnapshot();
+        return GetPrimaryImage();
     }
+
+private:
+    VtkDataBridge m_bridge;
 };
 
 void StartVolumeTypes(int& failureCount)
 {
-    SetExpect(!VolumeLayout::Create({ 0, 2, 3 }, { 1, 1, 1 }, { 0, 0, 0 }),
+    const auto direction = std::array<double, 9>{
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0
+    };
+    SetExpect(!VolumeLayout::Create(
+            { 0, 2, 3 }, { 1, 1, 1 }, { 0, 0, 0 },
+            direction, GetTestMetadata(ImageSourceKind::Memory)),
         "zero dimension must fail", failureCount);
-    SetExpect(!VolumeLayout::Create({ 2, 2, 3 }, { 1, 0, 1 }, { 0, 0, 0 }),
+    SetExpect(!VolumeLayout::Create(
+            { 2, 2, 3 }, { 1, 0, 1 }, { 0, 0, 0 },
+            direction, GetTestMetadata(ImageSourceKind::Memory)),
         "non-positive spacing must fail", failureCount);
     const auto layout = VolumeLayout::Create(
-        { 2, 2, 3 }, { 0.5f, 1.0f, 2.0f }, { 3.0f, 4.0f, 5.0f });
+        { 2, 2, 3 }, { 0.5f, 1.0f, 2.0f }, { 3.0f, 4.0f, 5.0f },
+        direction, GetTestMetadata(ImageSourceKind::Memory));
     SetExpect(layout && layout->GetVoxelCount() == 12
         && layout->GetByteCount() == 12 * sizeof(float),
         "valid layout counts must be exact", failureCount);
@@ -378,7 +464,12 @@ void StartOwningTasks(int& failureCount)
     auto dataManager = std::make_shared<DataStub>();
     AppDataLoadTaskService service(dataManager);
     auto layout = VolumeLayout::Create(
-        { 2, 2, 2 }, { 1, 1, 1 }, { 0, 0, 0 });
+        { 2, 2, 2 }, { 1, 1, 1 }, { 0, 0, 0 },
+        std::array<double, 9>{
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0 },
+        GetTestMetadata(ImageSourceKind::Memory));
     if (!layout) {
         ++failureCount;
         return;
@@ -439,11 +530,8 @@ void StartExportSnapshot(int& failureCount)
 {
     auto dataManager =
         std::make_shared<DataStub>();
-    auto firstState =
-        std::make_shared<TrustedImageState>();
-    firstState->image = BuildExportImage();
-    firstState->version = 1;
-    dataManager->imageSnapshot = firstState;
+    (void)dataManager->SetPrimaryForTest(BuildExportImage());
+    const auto firstState = dataManager->GetPrimaryImage();
 
     auto broadcaster =
         std::make_shared<SharedStateBroadcaster>();
@@ -476,11 +564,7 @@ void StartExportSnapshot(int& failureCount)
     auto task = service.BuildDataTask(
         "exports", ".ply");
 
-    auto secondState =
-        std::make_shared<TrustedImageState>();
-    secondState->image = BuildExportImage();
-    secondState->version = 2;
-    dataManager->imageSnapshot = secondState;
+    (void)dataManager->SetPrimaryForTest(BuildExportImage());
     viewState->SetIsoValue(4.5);
     state->SetModelMatrix({
         1.0, 0.0, 0.0, -10.0,
@@ -508,7 +592,9 @@ void StartExportSnapshot(int& failureCount)
     (*task)(TaskStopToken{});
     SetExpect(result.get()
             && dataManager->exportedSnapshot
-                == firstState
+            && firstState
+            && dataManager->exportedSnapshot->data->self
+                == firstState->data->self
             && dataManager->exportedDir
                 == "exports"
             && dataManager->exportedParams.extension
@@ -539,10 +625,7 @@ void StartBoundedTasks(int& failureCount)
         failureCount);
 
     auto dataManager = std::make_shared<DataStub>();
-    auto imageState = std::make_shared<TrustedImageState>();
-    imageState->image = BuildExportImage();
-    imageState->version = 1;
-    dataManager->imageSnapshot = imageState;
+    (void)dataManager->SetPrimaryForTest(BuildExportImage());
 
     std::mutex taskMutex;
     std::condition_variable taskChanged;
@@ -601,22 +684,19 @@ void StartBoundedTasks(int& failureCount)
             + std::chrono::seconds(1));
     const auto afterStop = ports.app.data->ExportDataAsync(
         "bounded-d", ".raw", callback);
-    SetExpect(workerCount.load() == 3
+    SetExpect(workerCount.load() == 4
             && first == TaskAdmissionResult::Accepted
             && second == TaskAdmissionResult::Accepted
             && areWorkersStarted
             && third == TaskAdmissionResult::QueueFull
             && isStopStarted && isStopped
             && afterStop == TaskAdmissionResult::Stopping
-            && callbackCount.load() == 0,
-        "fixed workers must bound admission and cooperatively stop",
+            && callbackCount.load() == 2,
+        "fixed workers bound admission and cancel accepted callbacks on stop",
         failureCount);
 
     auto blockedData = std::make_shared<DataStub>();
-    auto blockedState = std::make_shared<TrustedImageState>();
-    blockedState->image = BuildExportImage();
-    blockedState->version = 1;
-    blockedData->imageSnapshot = blockedState;
+    (void)blockedData->SetPrimaryForTest(BuildExportImage());
     std::mutex blockMutex;
     std::condition_variable blockChanged;
     bool isBlockStarted = false;
@@ -682,7 +762,7 @@ void StartExportFiles(int& failureCount)
         "data export needs an image snapshot",
         failureCount);
     const auto snapshot =
-        dataManager.GetSnapshot();
+        dataManager.GetPrimary();
     const auto uniqueId =
         std::chrono::steady_clock::now()
             .time_since_epoch().count();
@@ -1075,8 +1155,6 @@ void StartExportFiles(int& failureCount)
         "data export should accept small affine scales and reject invalid transforms",
         failureCount);
 
-    auto maskedState =
-        std::make_shared<TrustedImageState>(*snapshot);
     auto emptyMask =
         vtkSmartPointer<vtkImageData>::New();
     emptyMask->CopyStructure(snapshot->image);
@@ -1087,7 +1165,9 @@ void StartExportFiles(int& failureCount)
             emptyMask->GetScalarPointer()),
         emptyMask->GetNumberOfPoints(),
         static_cast<unsigned char>(0));
-    maskedState->validityMask = emptyMask;
+    DataManagerProbe maskedData;
+    (void)maskedData.SetInitial(snapshot->image, emptyMask);
+    const auto maskedState = maskedData.GetPrimary();
     params.extension = ".ply";
     params.modelToWorld = modelToWorld;
     SetExpect(
@@ -1097,8 +1177,6 @@ void StartExportFiles(int& failureCount)
         "mesh export should consume the frozen validity mask",
         failureCount);
 
-    auto partialState =
-        std::make_shared<TrustedImageState>(*snapshot);
     auto partialMask =
         vtkSmartPointer<vtkImageData>::New();
     partialMask->CopyStructure(snapshot->image);
@@ -1119,7 +1197,9 @@ void StartExportFiles(int& failureCount)
             }
         }
     }
-    partialState->validityMask = partialMask;
+    DataManagerProbe partialData;
+    (void)partialData.SetInitial(snapshot->image, partialMask);
+    const auto partialState = partialData.GetPrimary();
     const auto partialPlyDir = outputDir / "partial-ply";
     const auto partialPlyPath =
         partialPlyDir / "4x4x4_transform.ply";
@@ -1214,13 +1294,13 @@ void StartExportFiles(int& failureCount)
         failureCount);
     params.extension = ".ply";
 
-    auto mismatchState =
-        std::make_shared<TrustedImageState>(*snapshot);
     auto mismatchMask =
         vtkSmartPointer<vtkImageData>::New();
     mismatchMask->DeepCopy(partialMask);
     mismatchMask->SetSpacing(2.0, 1.0, 1.0);
-    mismatchState->validityMask = mismatchMask;
+    DataManagerProbe mismatchData;
+    (void)mismatchData.SetInitial(snapshot->image, mismatchMask);
+    const auto mismatchState = mismatchData.GetPrimary();
     SetExpect(
         !dataManager.ExportData(
             mismatchState,
@@ -1285,10 +1365,7 @@ void StartTransformedMaskedRaw(int& failureCount)
 
     DataManagerProbe dataManager;
     const bool isInitialSet = dataManager.SetInitial(image);
-    const auto sourceSnapshot = dataManager.GetSnapshot();
-    auto maskedState = sourceSnapshot
-        ? std::make_shared<TrustedImageState>(*sourceSnapshot)
-        : nullptr;
+    const auto sourceSnapshot = dataManager.GetPrimary();
     auto mask = vtkSmartPointer<vtkImageData>::New();
     mask->CopyStructure(image);
     mask->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
@@ -1306,9 +1383,9 @@ void StartTransformedMaskedRaw(int& failureCount)
             }
         }
     }
-    if (maskedState) {
-        maskedState->validityMask = mask;
-    }
+    DataManagerProbe maskedData;
+    const bool isMaskedSet = maskedData.SetInitial(image, mask);
+    const auto maskedState = maskedData.GetPrimary();
 
     constexpr double radians = 0.37;
     const double cosine = std::cos(radians);
@@ -1487,7 +1564,7 @@ void StartMaskSnapshot(int& failureCount)
         "initial image snapshot should publish",
         failureCount);
 
-    const auto expected = dataManager.GetSnapshot();
+    const auto expected = dataManager.GetPrimary();
     auto mask = vtkSmartPointer<vtkImageData>::New();
     mask->CopyStructure(image);
     mask->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
@@ -1497,31 +1574,34 @@ void StartMaskSnapshot(int& failureCount)
     maskValues[0] = 255;
     maskValues[1] = 0;
 
-    TrustedImageState candidate = *expected;
-    candidate.validityMask = mask;
-    TrustedImageSnapshot publishedSnapshot;
+    VtkImageGridSnapshot publishedSnapshot;
     SetExpect(dataManager.SetCandidate(
-            candidate,
+            image,
+            mask,
             expected,
             publishedSnapshot),
         "image and validity mask should publish as one CAS batch",
         failureCount);
-    const auto current = dataManager.GetSnapshot();
-    SetExpect(current && publishedSnapshot == current
-            && current->version == expected->version + 1
+    const auto current = dataManager.GetPrimary();
+    SetExpect(current && publishedSnapshot
+            && publishedSnapshot->data->self == current->data->self
+            && current->binding->revision
+                == expected->binding->revision + 1
+            && current->validityMask
             && current->validityMask.GetPointer()
-                == mask.GetPointer(),
-        "published mask should share the current TrustedImageState version",
+                != mask.GetPointer(),
+        "published mask should share one immutable image revision",
         failureCount);
-    const auto currentVersion =
-        current ? current->version : 0;
+    const auto currentBindingRevision = current && current->binding
+        ? current->binding->revision : 0;
     SetExpect(!dataManager.SetCandidate(
-            candidate,
+            image,
+            mask,
             expected,
             publishedSnapshot)
             && !publishedSnapshot
-            && dataManager.GetDataVersion()
-                == currentVersion,
+            && dataManager.GetPrimaryBindingRevision()
+                == currentBindingRevision,
         "a stale expected snapshot must not replace current image or mask",
         failureCount);
 
@@ -1701,15 +1781,16 @@ void StartCandidateParams(int& failureCount)
     image->GetPointData()->GetScalars()->Modified();
     image->Modified();
 
-    auto imageState = std::make_shared<TrustedImageState>();
-    imageState->image = image;
-    imageState->dims = { 2, 2, 2 };
-    imageState->spacing = { 2.0, 3.0, 4.0 };
-    imageState->scalarRange = { -3.0, 5.0 };
-    imageState->version = 7;
-    const TrustedImageSnapshot snapshot = imageState;
+    (void)dataManager->SetPrimaryForTest(image);
+    const auto snapshot = dataManager->GetPrimaryImage();
+    constexpr std::uint64_t firstStageRevision = 1;
     const bool isBuilt = ports.dataStage
-        && ports.dataStage->BuildDataStage(snapshot);
+        && ports.dataStage->StartDataStage(
+            snapshot, firstStageRevision)
+            == DataStageStatus::Preparing
+        && ports.dataStage->SetDataStageReady(
+            snapshot, firstStageRevision)
+            == DataStageStatus::Ready;
     auto secondCapture = std::make_shared<VisualStateCapture>();
     AppServiceArgs secondArgs;
     secondArgs.dataManager = dataManager;
@@ -1730,13 +1811,35 @@ void StartCandidateParams(int& failureCount)
         && secondPorts.renderBind->SetRenderTarget(
             secondWindow, secondRenderer);
     const bool isSecondBuilt = secondPorts.dataStage
-        && secondPorts.dataStage->BuildDataStage(snapshot);
+        && secondPorts.dataStage->StartDataStage(snapshot, 2)
+            == DataStageStatus::Preparing
+        && secondPorts.dataStage->SetDataStageReady(snapshot, 2)
+            == DataStageStatus::Ready;
     const bool isHistogramSkipped = sharedHistogram
         && sharedHistogram->GetBuildCount() == 0;
     const bool isSecondCleared = secondPorts.dataStage
-        && secondPorts.dataStage->ClearDataStage();
+        && secondPorts.dataStage->ClearDataStage(2);
+    // 默认传递函数已改为“按分布估计材料区间 + 固定折点”，不再按 min/max 映射；
+    // H051 后默认不透明度为 {0,0.35,0.65,0.8}。这里校验结构不变量：四个折点、
+    // 严格递增、落在数据值域内、不透明度斜坡固定。
+    const auto& defaultTf = capture->params.volumeTransferFunction;
+    bool isRampedDefault = defaultTf.colorNodes.size() == 4
+        && defaultTf.opacityNodes.size() == 4;
+    for (std::size_t index = 0; isRampedDefault && index < 4; ++index) {
+        const double colorScalar = defaultTf.colorNodes[index].scalar;
+        const double opacityScalar = defaultTf.opacityNodes[index].scalar;
+        isRampedDefault = std::abs(colorScalar - opacityScalar) < 1e-12
+            && colorScalar >= -3.0 - 1e-9 && colorScalar <= 5.0 + 1e-9
+            && (index == 0 || colorScalar
+                > defaultTf.colorNodes[index - 1].scalar);
+    }
+    isRampedDefault = isRampedDefault
+        && defaultTf.opacityNodes[0].opacity == 0.0
+        && defaultTf.opacityNodes[1].opacity == 0.35
+        && defaultTf.opacityNodes[2].opacity == 0.65
+        && defaultTf.opacityNodes[3].opacity == 0.8;
     const bool hasNextParams = capture->setCount > 0
-        && capture->flags == UpdateFlags::All
+        && capture->flags != UpdateFlags::None
         && capture->params.scalarRange[0] == -3.0
         && capture->params.scalarRange[1] == 5.0
         && capture->params.cursor
@@ -1746,25 +1849,7 @@ void StartCandidateParams(int& failureCount)
         && capture->params.cursorAxis == -1
         && capture->params.windowLevel.windowWidth == 8.0
         && capture->params.windowLevel.windowCenter == 1.0
-        && capture->params.volumeTransferFunction.colorNodes.size() == 4
-        && capture->params.volumeTransferFunction.opacityNodes.size() == 4
-        && capture->params.volumeTransferFunction.colorNodes[0].scalar
-            == -3.0
-        && capture->params.volumeTransferFunction.colorNodes[1].scalar
-            == 1.0
-        && std::abs(
-            capture->params.volumeTransferFunction.colorNodes[2].scalar
-                - 3.8) < 1e-12
-        && capture->params.volumeTransferFunction.colorNodes[3].scalar
-            == 5.0
-        && capture->params.volumeTransferFunction.opacityNodes[0].opacity
-            == 0.0
-        && capture->params.volumeTransferFunction.opacityNodes[1].opacity
-            == 0.0
-        && capture->params.volumeTransferFunction.opacityNodes[2].opacity
-            == 0.8
-        && capture->params.volumeTransferFunction.opacityNodes[3].opacity
-            == 1.0;
+        && isRampedDefault;
     const bool isSharedUnchanged =
         state->GetScalarRange()
             == std::array<double, 2>{ 100.0, 200.0 }
@@ -1774,23 +1859,21 @@ void StartCandidateParams(int& failureCount)
             == std::array<double, 3>{ 9.0, 8.0, 7.0 }
         && state->GetCursorAxis() == 2;
     const bool isCleared = ports.dataStage
-        && ports.dataStage->ClearDataStage();
+        && ports.dataStage->ClearDataStage(firstStageRevision);
 
     std::fill_n(
         static_cast<float*>(image->GetScalarPointer()),
         values.size(), 12.0f);
     image->GetPointData()->GetScalars()->Modified();
     image->Modified();
-    imageState = std::make_shared<TrustedImageState>();
-    imageState->image = image;
-    imageState->dims = { 2, 2, 2 };
-    imageState->spacing = { 2.0, 3.0, 4.0 };
-    imageState->scalarRange = { 12.0, 12.0 };
-    imageState->version = 8;
-    const TrustedImageSnapshot constantSnapshot = imageState;
+    (void)dataManager->SetPrimaryForTest(image);
+    const auto constantSnapshot = dataManager->GetPrimaryImage();
     const int oldSetCount = capture->setCount;
     const bool isConstantBuilt = ports.dataStage
-        && ports.dataStage->BuildDataStage(constantSnapshot);
+        && ports.dataStage->StartDataStage(constantSnapshot, 3)
+            == DataStageStatus::Preparing
+        && ports.dataStage->SetDataStageReady(constantSnapshot, 3)
+            == DataStageStatus::Ready;
     const bool hasConstantWindow = capture->setCount > oldSetCount
         && std::isfinite(
             capture->params.windowLevel.windowWidth)
@@ -1799,9 +1882,73 @@ void StartCandidateParams(int& failureCount)
     const bool isConstantScanSkipped = sharedHistogram
         && sharedHistogram->GetBuildCount() == 0;
     const bool isConstantCleared = ports.dataStage
-        && ports.dataStage->ClearDataStage();
+        && ports.dataStage->ClearDataStage(3);
 
-    SetExpect(isBound
+    // bottle 类分布：96% 背景 + 材料平台 + 一个离群极大值（最大值只出现在 1 个
+    // 体素上）。默认传递函数必须让材料可见，不能因离群值把材料整体映射到全透明。
+    auto bottle = vtkSmartPointer<vtkImageData>::New();
+    bottle->SetDimensions(16, 16, 16);
+    bottle->SetSpacing(1.0, 1.0, 1.0);
+    bottle->AllocateScalars(VTK_FLOAT, 1);
+    auto* bottleValues = static_cast<float*>(bottle->GetScalarPointer());
+    std::fill_n(bottleValues, 16 * 16 * 16, 0.0f);
+    for (int z = 4; z < 12; ++z)
+        for (int y = 4; y < 12; ++y)
+            for (int x = 4; x < 12; ++x)
+                bottleValues[x + 16 * (y + 16 * z)] = 5000.0f;
+    bottleValues[0] = 44545.0f;
+    bottle->GetPointData()->GetScalars()->Modified();
+    bottle->Modified();
+    (void)dataManager->SetPrimaryForTest(bottle);
+    const auto bottleSnapshot = dataManager->GetPrimaryImage();
+    const int oldBottleCount = capture->setCount;
+    const bool isBottleBuilt = ports.dataStage
+        && ports.dataStage->StartDataStage(bottleSnapshot, 4)
+            == DataStageStatus::Preparing
+        && ports.dataStage->SetDataStageReady(bottleSnapshot, 4)
+            == DataStageStatus::Ready;
+    const auto& bottleOpacity =
+        capture->params.volumeTransferFunction.opacityNodes;
+    const auto opacityAt = [&bottleOpacity](const double scalar) {
+        if (bottleOpacity.empty()) return 0.0;
+        if (scalar <= bottleOpacity.front().scalar)
+            return bottleOpacity.front().opacity;
+        if (scalar >= bottleOpacity.back().scalar)
+            return bottleOpacity.back().opacity;
+        for (std::size_t index = 1; index < bottleOpacity.size(); ++index) {
+            const auto& lower = bottleOpacity[index - 1];
+            const auto& upper = bottleOpacity[index];
+            if (scalar > upper.scalar) continue;
+            const double width = upper.scalar - lower.scalar;
+            if (width <= 0.0) return upper.opacity;
+            const double t = (scalar - lower.scalar) / width;
+            return lower.opacity + (upper.opacity - lower.opacity) * t;
+        }
+        return bottleOpacity.back().opacity;
+    };
+    // 提交阶段按完整值域回退，后台稳健值域完成后迟到替换（见 Host.AutoDisplayDefaults）。
+    // 这里走真实发布/完成事务并驱动 owner tick，验证最终默认传递函数仍让瓶体材料可见。
+    const bool isBottlePublished = ports.dataStage
+        && ports.dataStage->SetViewStage(bottleSnapshot, 4);
+    if (isBottlePublished) ports.dataStage->SetDataStageComplete(4);
+    const auto bottleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (isBottlePublished
+        && (opacityAt(5000.0) <= 0.3 || opacityAt(0.0) >= 1e-9)
+        && std::chrono::steady_clock::now() < bottleDeadline) {
+        (void)ports.interaction.update->SendUpdates();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // H051 默认 ramp 已改为 {0,0.35,0.65,0.8}，材料点约 0.42；阈值仍只证明
+    // “材料非全透明”（背景仍须近零），不因产品默认值下调而放宽到 0。
+    const bool hasBottleMaterial = isBottlePublished
+        && capture->setCount > oldBottleCount
+        && opacityAt(5000.0) > 0.3
+        && opacityAt(0.0) < 1e-9;
+    const bool isBottleCleared = ports.dataStage
+        && ports.dataStage->ClearDataStage(4);
+
+    const bool isCandidateParamsOk = isBound
             && isBuilt
             && isSecondBound
             && isSecondBuilt
@@ -1813,8 +1960,30 @@ void StartCandidateParams(int& failureCount)
             && isConstantBuilt
             && hasConstantWindow
             && isConstantScanSkipped
-            && isConstantCleared,
-        "candidate strategy must use a range-mapped default TF without scanning the volume",
+            && isConstantCleared
+            && isBottleBuilt
+            && hasBottleMaterial
+            && isBottleCleared;
+    if (!isCandidateParamsOk) {
+        // 失败时给出分项，避免共享断言只报一条汇总信息、无法定位产品默认值变化。
+        std::cerr << "CANDIDATE_PARAMS_FAIL"
+                  << " bound=" << isBound << " built=" << isBuilt
+                  << " secondBound=" << isSecondBound << " secondBuilt=" << isSecondBuilt
+                  << " histSkipped=" << isHistogramSkipped << " secondCleared=" << isSecondCleared
+                  << " nextParams=" << hasNextParams << " sharedUnchanged=" << isSharedUnchanged
+                  << " cleared=" << isCleared << " constantBuilt=" << isConstantBuilt
+                  << " constantWindow=" << hasConstantWindow
+                  << " constantScanSkipped=" << isConstantScanSkipped
+                  << " constantCleared=" << isConstantCleared
+                  << " bottleBuilt=" << isBottleBuilt << " bottleMaterial=" << hasBottleMaterial
+                  << " bottleCleared=" << isBottleCleared
+                  << " opacity5000=" << opacityAt(5000.0) << " opacity0=" << opacityAt(0.0)
+                  << " setCount=" << capture->setCount << " oldBottleCount=" << oldBottleCount
+                  << " bottleOpacityNodes=" << bottleOpacity.size()
+                  << '\n';
+    }
+    SetExpect(isCandidateParamsOk,
+        "candidate strategy uses a capped-sample default TF; bottle-like material is not fully transparent",
         failureCount);
 }
 
@@ -1869,8 +2038,10 @@ void StartPipelineRollback(int& failureCount)
             && ports.interaction.update->SendUpdates(),
         "pipeline rollback should build its committed Volume strategy",
         failureCount);
-    vtkProp3D* oldProp =
+    const vtkSmartPointer<vtkProp3D> oldProp =
         ports.interaction.model->GetMainProp();
+    const int oldPropCount =
+        renderer->GetViewProps()->GetNumberOfItems();
     vtkCamera* camera = renderer->GetActiveCamera();
     camera->SetPosition(11.0, -5.0, 17.0);
     camera->SetFocalPoint(2.0, 3.0, 4.0);
@@ -1903,10 +2074,10 @@ void StartPipelineRollback(int& failureCount)
     const double oldAngle = camera->GetViewAngle();
 
     update.mode = VizMode::IsoSurface;
-    const bool isUpdateSent =
-        ports.app.view->SendViewUpdate(update)
-        && ports.interaction.update->SendUpdates();
-    const bool isFailed = isUpdateSent
+    const bool isAccepted = ports.app.view->SendViewUpdate(update);
+    // 请求接纳不等于管线提交成功；Attach 失败必须由更新入口报告。
+    const bool isUpdateFailed = !ports.interaction.update->SendUpdates();
+    const bool isFailed = isUpdateFailed
         && failAttachCount->load() > 0;
     camera = renderer->GetActiveCamera();
     const bool isCameraRestored = camera
@@ -1947,13 +2118,18 @@ void StartPipelineRollback(int& failureCount)
             << " projection=" << camera->GetParallelProjection()
             << '\n';
     }
+    SetExpect(isAccepted,
+        "fault-injection mode request should be accepted before pipeline preparation",
+        failureCount);
     SetExpect(isFailed,
         "fault-injection strategy should make pipeline commit fail",
         failureCount);
     SetExpect(oldProp
             && ports.interaction.model->GetMainProp() == oldProp
-            && renderer->HasViewProp(oldProp),
-        "failed strategy attach must restore the committed prop",
+            && renderer->HasViewProp(oldProp)
+            && renderer->GetViewProps()->GetNumberOfItems() == oldPropCount
+            && ports.app.view->GetViewState().mode == VizMode::Volume,
+        "failed strategy attach must keep the committed mode and props without candidate residue",
         failureCount);
     SetExpect(isCameraRestored,
         "failed strategy attach must restore the full committed camera",
@@ -1963,13 +2139,34 @@ void StartPipelineRollback(int& failureCount)
     auto reboundWindow = vtkSmartPointer<vtkRenderWindow>::New();
     reboundWindow->SetOffScreenRendering(1);
     reboundWindow->AddRenderer(reboundRenderer);
-    ports.renderBind->SetRenderTarget(
+    const bool isRebound = ports.renderBind->SetRenderTarget(
         reboundWindow, reboundRenderer);
-    SetExpect(reboundRenderer->GetActiveCamera()
+    SetExpect(isRebound
+            && reboundRenderer->GetActiveCamera()
             && reboundRenderer->GetActiveCamera()
                 ->GetParallelProjection() == 0
-            && ports.interaction.model->GetMainProp() == oldProp,
+            && ports.interaction.model->GetMainProp() == oldProp
+            && reboundRenderer->HasViewProp(oldProp)
+            && !renderer->HasViewProp(oldProp)
+            && ports.app.view->GetViewState().mode == VizMode::Volume,
         "failed pending mode must not pollute committed-mode renderer rebind",
+        failureCount);
+
+    const int failedAttachCount = failAttachCount->load();
+    update.mode = VizMode::Volume;
+    const bool isRecovered = ports.app.view->SendViewUpdate(update)
+        && SendUpdatesUntil(ports.interaction.update, [&] {
+            return ports.interaction.model->GetMainProp()
+                && ports.interaction.model->GetMainProp() != oldProp;
+        });
+    SetExpect(isRecovered
+            && ports.app.view->GetViewState().mode == VizMode::Volume
+            && reboundRenderer->HasViewProp(
+                ports.interaction.model->GetMainProp())
+            && !reboundRenderer->HasViewProp(oldProp)
+            && reboundRenderer->GetViewProps()->GetNumberOfItems() == oldPropCount
+            && failAttachCount->load() == failedAttachCount,
+        "a new Volume request must recover after failed attach without stale mode or props",
         failureCount);
 }
 
@@ -1979,6 +2176,18 @@ void StartQualityRollback(int& failureCount)
     auto image = vtkSmartPointer<vtkImageData>::New();
     image->SetDimensions(4, 4, 4);
     image->AllocateScalars(VTK_FLOAT, 1);
+    // AllocateScalars 只分配不初始化标量；数据发布链会立即读取范围并要求
+    // 有限值。写入确定模式，避免分配器旧内存的 NaN/Inf 提前终止用例，也
+    // 避免迟到窗宽窗位统计依赖未初始化内容。
+    for (int z = 0; z < 4; ++z) {
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                image->SetScalarComponentFromFloat(
+                    x, y, z, 0,
+                    static_cast<float>(x + y + z));
+            }
+        }
+    }
     if (!dataManager->SetInitial(image)) {
         SetExpect(false,
             "quality rollback needs an initial image",
@@ -1988,15 +2197,15 @@ void StartQualityRollback(int& failureCount)
 
     auto broadcaster = std::make_shared<SharedStateBroadcaster>();
     auto state = std::make_shared<SharedInteractionState>(broadcaster);
-    auto rejectCount = std::make_shared<std::atomic<int>>(0);
+    auto qualityProbe = std::make_shared<QualityRejectProbe>();
     AppServiceArgs args;
     args.dataManager = dataManager;
     args.interactionState = state;
     args.eventSource = broadcaster;
-    args.strategyCreate = [rejectCount](const VizMode mode)
+    args.strategyCreate = [qualityProbe](const VizMode mode)
         -> std::shared_ptr<AbstractVisualStrategy> {
         return mode == VizMode::Volume
-            ? std::make_shared<RejectQualityStrategy>(rejectCount)
+            ? std::make_shared<RejectQualityStrategy>(qualityProbe)
             : nullptr;
     };
     auto ports = CreateAppPorts(std::move(args));
@@ -2032,13 +2241,46 @@ void StartQualityRollback(int& failureCount)
     const auto restored = ports.app.view->GetViewState();
     const bool isNotRetried =
         ports.interaction.update->SendUpdates();
-    SetExpect(isAccepted
-            && isRejected
-            && isNotRetried
-            && rejectCount->load() == 1
-            && baseline.volumeQuality == VolumeQuality::Auto
-            && restored.volumeQuality == baseline.volumeQuality
-            && renderWindow->GetDesiredUpdateRate() == oldRate,
+    const int rejectCount = qualityProbe->rejectCount.load();
+    const bool isAcceptedValue = isAccepted;
+    const bool isRejectedValue = isRejected;
+    const bool isNotRetriedValue = isNotRetried;
+    const bool isRejectCountExpected = rejectCount == 1;
+    const bool isBaselineAuto =
+        baseline.volumeQuality == VolumeQuality::Auto;
+    const bool isQualityRestored =
+        restored.volumeQuality == baseline.volumeQuality;
+    const bool isRateRestored =
+        renderWindow->GetDesiredUpdateRate() == oldRate;
+    const bool isPassed = isAcceptedValue
+        && isRejectedValue
+        && isNotRetriedValue
+        && isRejectCountExpected
+        && isBaselineAuto
+        && isQualityRestored
+        && isRateRestored;
+    if (!isPassed) {
+        // 失败时逐项打印，任何一次复现都能一行锁定失效项与策略收到的合并位掩码。
+        std::cerr << "[AppTaskTests] rejected Ultra diagnostics"
+            << " isAccepted=" << isAcceptedValue
+            << " isRejected=" << isRejectedValue
+            << " isNotRetried=" << isNotRetriedValue
+            << " rejectCount=" << rejectCount
+            << " baselineQuality=" << static_cast<int>(baseline.volumeQuality)
+            << " restoredQuality=" << static_cast<int>(restored.volumeQuality)
+            << " desiredRate=" << renderWindow->GetDesiredUpdateRate()
+            << " oldRate=" << oldRate
+            << " rejectedFlags=0x" << std::hex
+            << qualityProbe->rejectedFlags.load()
+            << " lastFlags=0x" << qualityProbe->lastFlags.load()
+            << std::dec
+            << " rejectedRequestedQuality="
+            << qualityProbe->rejectedRequestedQuality.load()
+            << " lastRequestedQuality="
+            << qualityProbe->lastRequestedQuality.load()
+            << '\n';
+    }
+    SetExpect(isPassed,
         "rejected Ultra must keep the applied quality and render rate without fallback or retry",
         failureCount);
 }
@@ -2154,6 +2396,7 @@ void StartInputSwap(int& failureCount)
         vtkSmartPointer<vtkImageData>::New();
     firstImage->SetDimensions(4, 4, 4);
     firstImage->AllocateScalars(VTK_FLOAT, 1);
+    firstImage->GetPointData()->GetScalars()->FillComponent(0, 1);
     SetExpect(dataManager->SetInitial(firstImage),
         "render input swap needs an initial image",
         failureCount);
@@ -2192,6 +2435,9 @@ void StartInputSwap(int& failureCount)
             && ports.interaction.update->SendUpdates(),
         "initial render pipeline should build",
         failureCount);
+    SetExpect(SendUpdatesUntil(ports.interaction.update, [&] {
+        return ports.interaction.model->GetMainProp() != nullptr;
+    }), "initial asynchronous strategy should finish before observing its prop", failureCount);
     auto* firstProp = ports.interaction.model->GetMainProp();
     bool isWrongThreadAccepted = true;
     std::thread wrongThread([&] {
@@ -2225,7 +2471,9 @@ void StartInputSwap(int& failureCount)
         AppViewUpdate update;
         update.mode = mode;
         return ports.app.view->SendViewUpdate(update)
-            && ports.interaction.update->SendUpdates();
+            && SendUpdatesUntil(ports.interaction.update, [&] {
+                return ports.app.view->GetViewState().mode == mode;
+            });
     };
     vtkWeakPointer<vtkProp3D> retiredVolumeProp = firstProp;
     SetExpect(setMode(VizMode::IsoSurface)
@@ -2288,13 +2536,11 @@ void StartInputSwap(int& failureCount)
         mask->GetNumberOfPoints(),
         static_cast<unsigned char>(255));
     const auto expected =
-        dataManager->GetSnapshot();
-    TrustedImageState candidate = *expected;
-    candidate.image = nextImage;
-    candidate.validityMask = mask;
-    TrustedImageSnapshot published;
+        dataManager->GetPrimary();
+    VtkImageGridSnapshot published;
     SetExpect(dataManager->SetCandidate(
-            std::move(candidate),
+            nextImage,
+            mask,
             expected,
             published),
         "next image and mask should publish",
@@ -2303,7 +2549,7 @@ void StartInputSwap(int& failureCount)
     SetExpect(ports.interaction.update->SendUpdates()
             && ports.interaction.model->GetMainProp() == committedProp
             && cropEffect->GetState().status
-                != RenderEffectStatus::Failed,
+                != RenderInternal::EffectStatus::Failed,
         "input replacement must wait while keeping the current crop binding valid",
         failureCount);
     SetExpect(cropEffect->ClearCropStage(
@@ -2387,7 +2633,12 @@ void StartInputSwap(int& failureCount)
         renderWindow->AddObserver(
             vtkCommand::StartEvent, renderCallback);
     const bool isInputRebuilt =
-        ports.interaction.update->SendUpdates();
+        SendUpdatesUntil(
+            ports.interaction.update,
+            [&]() {
+                return ports.interaction.model->GetMainProp()
+                    != committedProp;
+            });
     renderWindow->RemoveObserver(renderTag);
     renderCallback->SetClientData(nullptr);
     std::cout
@@ -2460,7 +2711,11 @@ void StartRenderOwnerGate(int& failureCount)
     renderWindow->AddRenderer(renderer);
     const bool isSubmitted =
         ports.renderBind->SetRenderTarget(renderWindow, renderer)
-        && ports.interaction.update->SendUpdates();
+        && SendUpdatesUntil(
+            ports.interaction.update,
+            [&]() {
+                return ports.interaction.model->GetMainProp() != nullptr;
+            });
     auto* volume = vtkVolume::SafeDownCast(
         ports.interaction.model->GetMainProp());
     auto* property = volume ? volume->GetProperty() : nullptr;
@@ -2512,7 +2767,12 @@ void StartStrategySwitchSync(int& failureCount)
     SetExpect(ports.renderBind->SetRenderTarget(
             renderWindow, renderer)
             && ports.app.view->SendViewUpdate(update)
-            && ports.interaction.update->SendUpdates(),
+            && SendUpdatesUntil(
+                ports.interaction.update,
+                [&]() {
+                    return ports.interaction.model->GetMainProp()
+                        != nullptr;
+                }),
         "strategy switch sync should build the initial volume pipeline",
         failureCount);
 
@@ -2529,11 +2789,42 @@ void StartStrategySwitchSync(int& failureCount)
         update = {};
         update.mode = mode;
         ports.app.view->SendViewUpdate(update);
-        ports.interaction.update->SendUpdates();
-        vtkCamera* camera = renderer->GetActiveCamera();
         const bool isSlice = mode == VizMode::SliceTop_down
             || mode == VizMode::SliceFront_back
             || mode == VizMode::SliceLeft_right;
+        (void)SendUpdatesUntil(
+            ports.interaction.update,
+            [&]() {
+                auto* prop = ports.interaction.model->GetMainProp();
+                auto* activeCamera = renderer->GetActiveCamera();
+                if (isSlice) {
+                    if (!activeCamera
+                        || activeCamera->GetParallelProjection() == 0) {
+                        return false;
+                    }
+                    const double* position = activeCamera->GetPosition();
+                    const double* focalPoint = activeCamera->GetFocalPoint();
+                    const double* viewUp = activeCamera->GetViewUp();
+                    if (mode == VizMode::SliceTop_down) {
+                        return position[2] > focalPoint[2]
+                            && std::abs(viewUp[1] - 1.0) < 1e-12;
+                    }
+                    if (mode == VizMode::SliceFront_back) {
+                        return position[1] > focalPoint[1]
+                            && std::abs(viewUp[2] - 1.0) < 1e-12;
+                    }
+                    return position[0] > focalPoint[0]
+                        && std::abs(viewUp[2] - 1.0) < 1e-12;
+                }
+                if (mode == VizMode::Volume
+                    || mode == VizMode::CompositeVolume) {
+                    return vtkVolume::SafeDownCast(prop) != nullptr;
+                }
+                return vtkActor::SafeDownCast(prop) != nullptr
+                    && activeCamera
+                    && activeCamera->GetParallelProjection() == 0;
+            });
+        vtkCamera* camera = renderer->GetActiveCamera();
         bool isOrientationValid = camera != nullptr;
         if (camera && isSlice) {
             const double* position = camera->GetPosition();
@@ -2571,8 +2862,17 @@ void StartStrategySwitchSync(int& failureCount)
 
     update = {};
     update.mode = VizMode::IsoSurface;
+    auto* strategyBeforeIso =
+        ports.interaction.model->GetMainProp();
     ports.app.view->SendViewUpdate(update);
-    ports.interaction.update->SendUpdates();
+    (void)SendUpdatesUntil(
+        ports.interaction.update,
+        [&]() {
+            return vtkActor::SafeDownCast(
+                    ports.interaction.model->GetMainProp()) != nullptr
+                && ports.interaction.model->GetMainProp()
+                    != strategyBeforeIso;
+        });
     auto* isoActor = vtkActor::SafeDownCast(
         ports.interaction.model->GetMainProp());
     auto* isoProperty = isoActor
@@ -2596,7 +2896,12 @@ void StartStrategySwitchSync(int& failureCount)
     update = {};
     update.mode = VizMode::Volume;
     ports.app.view->SendViewUpdate(update);
-    ports.interaction.update->SendUpdates();
+    (void)SendUpdatesUntil(
+        ports.interaction.update,
+        [&]() {
+            return vtkVolume::SafeDownCast(
+                ports.interaction.model->GetMainProp()) != nullptr;
+        });
     auto* volume = vtkVolume::SafeDownCast(
         ports.interaction.model->GetMainProp());
     auto* volumeProperty = volume
@@ -2645,7 +2950,11 @@ void StartStrategySwitchSync(int& failureCount)
                 reboundCamera->GetFocalPoint()),
         "renderer rebind must restore the committed camera and ignore pending mode",
         failureCount);
-    ports.interaction.update->SendUpdates();
+    (void)SendUpdatesUntil(
+        ports.interaction.update,
+        [&]() {
+            return reboundCamera->GetParallelProjection() != 0;
+        });
     SetExpect(reboundCamera->GetParallelProjection() != 0,
         "pending Slice mode should affect camera only after pipeline commit",
         failureCount);
@@ -2653,7 +2962,12 @@ void StartStrategySwitchSync(int& failureCount)
     update = {};
     update.mode = VizMode::Volume;
     ports.app.view->SendViewUpdate(update);
-    ports.interaction.update->SendUpdates();
+    (void)SendUpdatesUntil(
+        ports.interaction.update,
+        [&]() {
+            return vtkVolume::SafeDownCast(
+                ports.interaction.model->GetMainProp()) != nullptr;
+        });
     reboundCamera->SetPosition(8.0, 5.0, 12.0);
     reboundCamera->SetFocalPoint(1.5, 1.5, 1.5);
     const std::array<double, 3> cameraOffset = {
@@ -2730,7 +3044,12 @@ void StartRealCamera(int& failureCount)
     const auto layout = VolumeLayout::Create(
         { 250, 250, 250 },
         { 0.085F, 0.085F, 0.085F },
-        { 0.0F, 0.0F, 0.0F });
+        { 0.0F, 0.0F, 0.0F },
+        std::array<double, 9>{
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0 },
+        GetTestMetadata(ImageSourceKind::RawFile));
     if (!layout) {
         std::cerr << "REAL_DATA_MISMATCH: invalid locked layout\n";
         ++failureCount;
@@ -2754,23 +3073,27 @@ void StartRealCamera(int& failureCount)
         return;
     }
 
-    bool hasPending = false;
-    const bool isCommitted = dataManager->SetCurrentFromPending(
-        hasPending);
-    const TrustedImageState imageState = dataManager->GetImageState();
+    const auto loadStage = dataManager->GetLoadStage();
+    VtkImageGridSnapshot imageState;
+    const bool isCommitted = loadStage
+        && dataManager->SetLoadCommit(loadStage, imageState);
+    const auto* imagePayload = imageState && imageState->data
+        ? dynamic_cast<const ImageGrid3DPayload*>(
+            imageState->data->payload.get())
+        : nullptr;
     const bool isGeometryValid = isCommitted
-        && hasPending
-        && imageState.image
-        && imageState.dims == std::array<int, 3>{ 250, 250, 250 }
-        && std::abs(imageState.spacing[0] - 0.085) < 1e-6
-        && std::abs(imageState.spacing[1] - 0.085) < 1e-6
-        && std::abs(imageState.spacing[2] - 0.085) < 1e-6
-        && std::abs(imageState.origin[0] + 21.165) < 1e-5
-        && std::abs(imageState.origin[1] + 21.165) < 1e-5
-        && std::abs(imageState.origin[2]) < 1e-8
-        && std::abs(imageState.scalarRange[0]
+        && imageState && imageState->image && imagePayload
+        && imagePayload->GetGeometry().dimensions
+            == std::array<int, 3>{ 250, 250, 250 }
+        && std::abs(imagePayload->GetGeometry().spacing[0] - 0.085) < 1e-6
+        && std::abs(imagePayload->GetGeometry().spacing[1] - 0.085) < 1e-6
+        && std::abs(imagePayload->GetGeometry().spacing[2] - 0.085) < 1e-6
+        && std::abs(imagePayload->GetGeometry().origin[0] + 21.165) < 1e-5
+        && std::abs(imagePayload->GetGeometry().origin[1] + 21.165) < 1e-5
+        && std::abs(imagePayload->GetGeometry().origin[2]) < 1e-8
+        && std::abs(imagePayload->GetScalarRange()[0]
             - (-0.1316370964050293)) < 1e-7
-        && std::abs(imageState.scalarRange[1]
+        && std::abs(imagePayload->GetScalarRange()[1]
             - 0.065924093127250671) < 1e-7;
     SetExpect(isGeometryValid,
         "locked RAW should commit the expected RAS geometry and scalar range",
@@ -2876,7 +3199,7 @@ void StartRealCamera(int& failureCount)
         failureCount);
     renderWindow->Render();
     double modelCenter[3] = { 0.0, 0.0, 0.0 };
-    imageState.image->GetCenter(modelCenter);
+    imageState->image->GetCenter(modelCenter);
     const double* focalPoint = camera->GetFocalPoint();
     const double* position = camera->GetPosition();
     SetExpect(std::abs(focalPoint[0]
@@ -3042,7 +3365,7 @@ void StartVisualConfigGetters(int& failureCount)
     const InteractionSource source{ "getter-test", "view" };
     AppViewUpdate update;
     AppVisibilityUpdate visibility;
-    visibility.isRulerVisible = false;
+    visibility.isCrosshairVisible = false;
     update.visibility = visibility;
     const bool isStateSet =
         ports.interaction.state->SetInteracting(source, true)
@@ -3050,7 +3373,7 @@ void StartVisualConfigGetters(int& failureCount)
     viewState = ports.app.view->GetViewState();
     SetExpect(isStateSet
             && viewState.isInteracting
-            && (viewState.visibilityMask & VisFlags::Ruler) == 0,
+            && (viewState.visibilityMask & VisFlags::Crosshair) == 0,
         "narrow state and view ports must mirror interaction visibility",
         failureCount);
     update = {};
@@ -3067,6 +3390,8 @@ void StartVisualConfigGetters(int& failureCount)
 void StartViewEventCommit(int& failureCount)
 {
     auto dataManager = std::make_shared<DataStub>();
+    const bool hasPrimary = dataManager->SetPrimaryForTest(BuildExportImage());
+    const auto primaryBeforeSpacing = dataManager->GetPrimaryImage();
     auto broadcaster = std::make_shared<SharedStateBroadcaster>();
     auto state = std::make_shared<SharedInteractionState>(broadcaster);
     AppServiceArgs args;
@@ -3135,13 +3460,25 @@ void StartViewEventCommit(int& failureCount)
     const bool isSessionSet =
         ports.app.session->SendSessionUpdate(initialSession);
     const auto sessionState = ports.app.view->GetViewState();
-    SetExpect(isSessionSet
+    const auto primaryAfterSpacing = dataManager->GetPrimaryImage();
+    SetExpect(hasPrimary && primaryBeforeSpacing && primaryAfterSpacing
+            && isSessionSet
             && observerCount == 1
             && (observedFlags & UpdateFlags::Spacing)
                 != UpdateFlags::None
+            && (observedFlags & UpdateFlags::DataReady)
+                != UpdateFlags::None
+            && primaryAfterSpacing->data->self
+                != primaryBeforeSpacing->data->self
+            && primaryAfterSpacing->binding->revision
+                > primaryBeforeSpacing->binding->revision
+            && state->GetDataRevision()
+                == primaryAfterSpacing->data->self
+            && state->GetDataBindingRevision()
+                == primaryAfterSpacing->binding->revision
             && sessionState.spacing
                 == std::array<double, 3>{ 3.0, 3.0, 3.0 },
-        "Session spacing must publish through the dedicated port.",
+        "Session spacing must publish its DataGraph identity through the dedicated port.",
         failureCount);
 
     observerCount = 0;

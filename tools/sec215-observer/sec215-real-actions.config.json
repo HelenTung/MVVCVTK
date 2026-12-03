@@ -1,0 +1,927 @@
+{
+  "schemaVersion": 1,
+  "sec215Schema": 1,
+  "kind": "sec215-real-actions-catalog",
+  "frozen": true,
+  "description": "SEC-215 27 real business actions on the QtFeatureManual GUI. Gate/worker/query/final stay in the existing V6 package; this catalog only defines the real GUI operation per intent.",
+  "application": {
+    "processName": "QtFeatureManual.exe",
+    "windowTitleContains": "ZF-CT",
+    "rawPath": "F:\\data\\2026.11.3数据\\04 陶瓷\\781x810x1637_0.035.raw",
+    "dimensions": {
+      "X": "781",
+      "Y": "810",
+      "Z": "1637"
+    },
+    "spacing": {
+      "X": "0.035",
+      "Y": "0.035",
+      "Z": "0.035"
+    },
+    "valueType": "Float32",
+    "byteOrder": "LittleEndian"
+  },
+  "defaults": {
+    "event": {
+      "reads": "before-after",
+      "mode": "pre-post-status-read",
+      "newEvent": "hard-stop",
+      "statusMissing": "soft",
+      "syncQuery": false,
+      "continuousPolling": false
+    },
+    "failure": {
+      "action": "global-stop",
+      "retry": false,
+      "finalStillRuns": true
+    },
+    "captureOnSuccess": false,
+    "captureOnFailure": true
+  },
+  "actions": [
+    {
+      "seq": 1,
+      "intentId": "I0001_ACTIVATE",
+      "phase": "activate",
+      "operation": "activate",
+      "target": {
+        "kind": "window",
+        "processName": "QtFeatureManual.exe",
+        "titleContains": "ZF-CT"
+      },
+      "timeoutMs": 5000,
+      "capture": true,
+      "success": {
+        "type": "foreground-window",
+        "processName": "QtFeatureManual.exe"
+      },
+      "fallback": ["uia-setfocus", "setforegroundwindow", "attach-thread-input"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 2,
+      "intentId": "I0002_OPEN_IMPORT",
+      "phase": "import-open",
+      "operation": "invoke",
+      "target": {
+        "kind": "element",
+        "scope": "window",
+        "automationId": "openVolume",
+        "name": "打开",
+        "controlType": "Button"
+      },
+      "timeoutMs": 8000,
+      "capture": true,
+      "success": {
+        "type": "element-visible",
+        "scope": "window",
+        "automationId": "prototypePage_import"
+      },
+      "fallback": ["msaa-default", "click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 3,
+      "intentId": "I0003_CHOOSE_FILE",
+      "phase": "import-file",
+      "operation": "invoke",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-file-choose",
+        "name": "选择…",
+        "controlType": "Button"
+      },
+      "timeoutMs": 8000,
+      "capture": true,
+      "success": {
+        "type": "dialog-visible",
+        "name": "选择数据文件"
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 4,
+      "intentId": "I0004_TYPE_RAW_PATH",
+      "phase": "import-file",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "dialog",
+        "dialogName": "选择数据文件",
+        "automationId": "1148",
+        "name": "文件名(N):",
+        "controlType": "Edit"
+      },
+      "value": "${rawPath}",
+      "timeoutMs": 8000,
+      "capture": true,
+      "success": {
+        "type": "element-value-normalized-path",
+        "scope": "dialog",
+        "dialogName": "选择数据文件",
+        "automationId": "1148",
+        "expected": "${rawPath}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 5,
+      "intentId": "I0005_CONFIRM_RAW_FILE",
+      "phase": "import-file",
+      "operation": "invoke",
+      "target": {
+        "kind": "element",
+        "scope": "dialog",
+        "dialogName": "选择数据文件",
+        "automationId": "1",
+        "name": "打开(O)",
+        "controlType": "Button"
+      },
+      "timeoutMs": 15000,
+      "capture": true,
+      "success": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "type": "dialog-gone",
+            "name": "选择数据文件"
+          },
+          {
+            "type": "element-value-normalized-path",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-file",
+            "expected": "${rawPath}"
+          }
+        ]
+      },
+      "fallback": ["send-return"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 6,
+      "intentId": "I0006_FOCUS_DIM_X",
+      "phase": "import-geometry",
+      "operation": "setFocus",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-0",
+        "controlType": "Edit"
+      },
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "focused-element",
+        "automationId": "import-dimension-0"
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 7,
+      "intentId": "I0007_SELECT_DIM_X",
+      "phase": "import-geometry",
+      "operation": "sendKeys",
+      "keys": "Ctrl+A",
+      "fromAutomationId": "import-dimension-0",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "element-value-unchanged",
+        "automationId": "import-dimension-0",
+        "note": "selection proof: TextPattern selection when available, otherwise value remains unchanged and focus retained"
+      },
+      "fallback": [],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 8,
+      "intentId": "I0008_SET_DIM_X",
+      "phase": "import-geometry",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-0",
+        "controlType": "Edit"
+      },
+      "value": "${dimX}",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "element-value",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-0",
+        "expected": "${dimX}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 9,
+      "intentId": "I0009_TAB_DIM_Y",
+      "phase": "import-geometry",
+      "operation": "sendKeys",
+      "keys": "Tab",
+      "fromAutomationId": "import-dimension-0",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "focused-element",
+        "automationId": "import-dimension-1"
+      },
+      "fallback": ["uia-focus"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 10,
+      "intentId": "I0010_SET_DIM_Y",
+      "phase": "import-geometry",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-1",
+        "controlType": "Edit"
+      },
+      "value": "${dimY}",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "element-value",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-1",
+        "expected": "${dimY}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 11,
+      "intentId": "I0011_TAB_DIM_Z",
+      "phase": "import-geometry",
+      "operation": "sendKeys",
+      "keys": "Tab",
+      "fromAutomationId": "import-dimension-1",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "focused-element",
+        "automationId": "import-dimension-2"
+      },
+      "fallback": ["uia-focus"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 12,
+      "intentId": "I0012_SET_DIM_Z",
+      "phase": "import-geometry",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-2",
+        "controlType": "Edit"
+      },
+      "value": "${dimZ}",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "element-value",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-dimension-2",
+        "expected": "${dimZ}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 13,
+      "intentId": "I0013_SET_SPACING_X",
+      "phase": "import-geometry",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-spacing-0",
+        "controlType": "Edit"
+      },
+      "value": "${spacingX}",
+      "timeoutMs": 5000,
+      "capture": false,
+      "restoreFocusAutomationId": "import-dimension-2",
+      "success": {
+        "type": "element-value",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-spacing-0",
+        "expected": "${spacingX}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 14,
+      "intentId": "I0014_TAB_SPACING_X",
+      "phase": "import-geometry",
+      "operation": "sendKeys",
+      "keys": "Tab",
+      "fromAutomationId": "import-dimension-2",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "focused-element",
+        "automationId": "import-spacing-0"
+      },
+      "fallback": ["uia-focus"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 15,
+      "intentId": "I0015_TAB_SPACING_Y",
+      "phase": "import-geometry",
+      "operation": "sendKeys",
+      "keys": "Tab",
+      "fromAutomationId": "import-spacing-0",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "focused-element",
+        "automationId": "import-spacing-1"
+      },
+      "fallback": ["uia-focus"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 16,
+      "intentId": "I0016_SET_SPACING_Y",
+      "phase": "import-geometry",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-spacing-1",
+        "controlType": "Edit"
+      },
+      "value": "${spacingY}",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "element-value",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-spacing-1",
+        "expected": "${spacingY}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 17,
+      "intentId": "I0017_TAB_SPACING_Z",
+      "phase": "import-geometry",
+      "operation": "sendKeys",
+      "keys": "Tab",
+      "fromAutomationId": "import-spacing-1",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "focused-element",
+        "automationId": "import-spacing-2"
+      },
+      "fallback": ["uia-focus"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 18,
+      "intentId": "I0018_SET_SPACING_Z",
+      "phase": "import-geometry",
+      "operation": "setValue",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-spacing-2",
+        "controlType": "Edit"
+      },
+      "value": "${spacingZ}",
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "element-value",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-spacing-2",
+        "expected": "${spacingZ}"
+      },
+      "fallback": ["real-keys"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 19,
+      "intentId": "I0019_COMMIT_IMPORT_FIELDS",
+      "phase": "import-commit",
+      "operation": "sendKeys",
+      "keys": "Tab",
+      "fromAutomationId": "import-spacing-2",
+      "timeoutMs": 8000,
+      "capture": false,
+      "success": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "type": "element-value",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-dimension-0",
+            "expected": "${dimX}"
+          },
+          {
+            "type": "element-value",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-dimension-1",
+            "expected": "${dimY}"
+          },
+          {
+            "type": "element-value",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-dimension-2",
+            "expected": "${dimZ}"
+          },
+          {
+            "type": "element-value",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-spacing-0",
+            "expected": "${spacingX}"
+          },
+          {
+            "type": "element-value",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-spacing-1",
+            "expected": "${spacingY}"
+          },
+          {
+            "type": "element-value",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-spacing-2",
+            "expected": "${spacingZ}"
+          },
+          {
+            "type": "element-enabled",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-action",
+            "expected": true
+          }
+        ]
+      },
+      "fallback": ["click-title"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 20,
+      "intentId": "I0020_IMPORT_04_RAW",
+      "phase": "import-run",
+      "operation": "invoke",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_import",
+        "automationId": "import-action",
+        "name": "导入并使用",
+        "controlType": "Button"
+      },
+      "timeoutMs": 180000,
+      "capture": true,
+      "observe": ["progress-dialog:读取文件"],
+      "success": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "type": "tree-item-visible",
+            "treeName": "对象与结果目录",
+            "path": ["781x810x1637_0.035"]
+          },
+          {
+            "type": "element-visible",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_import",
+            "automationId": "import-file"
+          }
+        ]
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 21,
+      "intentId": "I0021_OPEN_SURFACE",
+      "phase": "surface",
+      "operation": "toggle",
+      "ensureChecked": true,
+      "target": {
+        "kind": "element",
+        "scope": "window",
+        "automationId": "mode-Surface",
+        "name": "表面测定",
+        "controlType": "Button|CheckBox"
+      },
+      "timeoutMs": 8000,
+      "capture": false,
+      "success": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "type": "element-visible",
+            "scope": "window",
+            "automationId": "prototypePage_surface"
+          },
+          {
+            "type": "element-visible",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_surface",
+            "automationId": "surface-run"
+          }
+        ]
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 22,
+      "intentId": "I0022_GENERATE_FORMAL1",
+      "phase": "formal1",
+      "operation": "invoke",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_surface",
+        "automationId": "surface-run",
+        "name": "生成表面",
+        "controlType": "Button"
+      },
+      "timeoutMs": 240000,
+      "capture": true,
+      "success": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "type": "tree-item-visible",
+            "treeName": "对象与结果目录",
+            "path": ["781x810x1637_0.035", "表面", "1", "表面1"]
+          },
+          {
+            "type": "element-enabled",
+            "scope": "page",
+            "scopeAutomationId": "prototypePage_surface",
+            "automationId": "surface-run",
+            "expected": true
+          }
+        ]
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 23,
+      "intentId": "I0023_EXPAND_FORMAL_TREE",
+      "phase": "tree",
+      "operation": "expand",
+      "target": {
+        "kind": "treeItem",
+        "treeName": "对象与结果目录",
+        "path": ["781x810x1637_0.035", "表面", "1", "表面1"]
+      },
+      "timeoutMs": 5000,
+      "capture": false,
+      "success": {
+        "type": "tree-item-expanded",
+        "treeName": "对象与结果目录",
+        "path": ["781x810x1637_0.035", "表面", "1", "表面1"]
+      },
+      "fallback": ["click-expander"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 24,
+      "intentId": "I0024_FIND_KEEP_FORMAL1_MENU",
+      "phase": "keep-search",
+      "operation": "rightClick",
+      "target": {
+        "kind": "treeItem",
+        "treeName": "对象与结果目录",
+        "path": ["781x810x1637_0.035", "表面", "1", "表面1"]
+      },
+      "timeoutMs": 5000,
+      "capture": true,
+      "success": {
+        "type": "menu-opened",
+        "keepItemAbsent": true,
+        "keepPattern": "保留|Keep",
+        "enumerateItems": true,
+        "unverifiedPolicy": "round-nc"
+      },
+      "fallback": ["msaa-menu", "popup-hwnd-screenshot"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 25,
+      "intentId": "I0025_DISMISS_KEEP_SEARCH_MENU",
+      "phase": "keep-search",
+      "operation": "sendKeys",
+      "keys": "Escape",
+      "timeoutMs": 3000,
+      "capture": false,
+      "success": {
+        "type": "menu-gone"
+      },
+      "fallback": ["click-blank"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 26,
+      "intentId": "I0026_EXPAND_SURFACE_PAGE_ACTIONS",
+      "phase": "surface",
+      "operation": "toggle",
+      "ensureChecked": true,
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_surface",
+        "nameContains": "采样与文件导出",
+        "controlType": "Button|CheckBox"
+      },
+      "timeoutMs": 5000,
+      "capture": true,
+      "success": {
+        "type": "elements-visible",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_surface",
+        "names": ["显示当前表面", "查看连通对象", "导出"]
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    },
+    {
+      "seq": 27,
+      "intentId": "I0027_GENERATE_FORMAL2_SAME_AUTO",
+      "phase": "formal2",
+      "operation": "invoke",
+      "target": {
+        "kind": "element",
+        "scope": "page",
+        "scopeAutomationId": "prototypePage_surface",
+        "automationId": "surface-run",
+        "name": "生成表面",
+        "controlType": "Button"
+      },
+      "timeoutMs": 240000,
+      "capture": true,
+      "success": {
+        "type": "surface-generation",
+        "treeName": "对象与结果目录",
+        "groupPath": ["781x810x1637_0.035", "表面"],
+        "expectedNode": "表面2",
+        "minimumFormalCount": 2,
+        "surfaceRunEnabled": true
+      },
+      "fallback": ["click-center"],
+      "event": {
+        "reads": "before-after",
+        "newEvent": "hard-stop",
+        "syncQuery": false
+      },
+      "failure": {
+        "action": "global-stop",
+        "retry": false
+      }
+    }
+  ]
+}

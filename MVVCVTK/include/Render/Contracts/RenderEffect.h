@@ -1,28 +1,25 @@
 #pragma once
 
-#include "Data/DataVersion.h"
+#include "Data/DataGraphTypes.h"
 
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <string>
 
 class vtkObject;
 class vtkRenderer;
 class vtkShaderProperty;
 
-// 渲染输入身份与版本必须成对比较；identity 只作非拥有身份标记，
-// version 由宿主数据真源提供，二者任一变化都代表旧 effect 不可重放。
+// 渲染输入只引用确定数据修订；Presentation revision 仍使用独立时钟。
 struct RenderInputStamp final {
-    const void* identity = nullptr;
-    DataVersion version = 0;
+    DataRevisionRef dataRevision;
 };
 
 inline bool operator==(
     const RenderInputStamp& left,
     const RenderInputStamp& right) noexcept
 {
-    return left.identity == right.identity && left.version == right.version;
+    return left.dataRevision == right.dataRevision;
 }
 
 inline bool operator!=(
@@ -42,31 +39,6 @@ enum class RenderTargetKind {
 enum class RenderBindingUse {
     Current,
     Candidate
-};
-
-enum class RenderEffectStatus {
-    Idle,
-    Staged,
-    Ready,
-    Failed,
-    Committed
-};
-
-enum class RenderEffectFailure {
-    None,
-    Unsupported,
-    InputMismatch,
-    ContextLost,
-    CompileFailed,
-    TextureFailed
-};
-
-struct RenderEffectState final {
-    RenderEffectStatus status = RenderEffectStatus::Idle;
-    RenderEffectFailure failureReason = RenderEffectFailure::None;
-    std::uint64_t stagedRevision = 0;
-    std::uint64_t activeRevision = 0;
-    std::string message;
 };
 
 struct RenderEffectTarget final {
@@ -90,7 +62,6 @@ public:
 
     virtual RenderInputStamp GetInputStamp() const = 0;
     virtual RenderBindingUse GetBindingUse() const = 0;
-    virtual RenderEffectState GetEffectState() const = 0;
     virtual bool SetBindingUse(RenderBindingUse bindingUse) = 0;
     virtual bool SetEffectCommit(std::uint64_t revision) = 0;
     virtual bool ClearEffectStage(std::uint64_t revision) = 0;

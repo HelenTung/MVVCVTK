@@ -1,8 +1,11 @@
+// 测试用途：通过合成体数据验证孔隙分析的快照、转换、过滤和算法结果，不代表真实 CT 验收。
 // 合成体数据只通过 GapAnalysisService 进入私有 DefX bridge；
 // 测试不得直接包含或调用已退役的本地孔隙算法。
+#include "../VtkTestDiagnostics.h"
 #include "Services/GapAnalysisService.h"
 #include "GapDisplayTests.h"
 #include "GapKernelLabelViewTests.h"
+#include "Render/Contracts/OverlayService.h"
 
 #include <vtkImageData.h>
 #include <vtkPolyData.h>
@@ -27,6 +30,34 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace {
+
+// 只用于让 StartView 有合法叠加目标；导出测试不消费实际渲染结果。
+class GapExportOverlayStub final : public OverlayService {
+public:
+    bool AttachOverlay(std::shared_ptr<FeatureOverlay> overlay) override
+    {
+        if (!overlay) return false;
+        m_overlay = std::move(overlay);
+        return true;
+    }
+
+    void RemoveOverlay(std::shared_ptr<FeatureOverlay>) noexcept override
+    {
+        m_overlay.reset();
+    }
+
+    void ClearOverlays() noexcept override
+    {
+        m_overlay.reset();
+    }
+
+private:
+    std::shared_ptr<FeatureOverlay> m_overlay;
+};
+
+} // namespace
 
 class GapAlgorithmSuite final {
 public:
@@ -83,6 +114,54 @@ public:
         params.isFilterEnabled = false;
         params.minVolumeMM3 = 0.0;
         return params;
+    }
+
+    vtkSmartPointer<vtkImageData> BuildValidityMask(
+        vtkImageData* image,
+        unsigned char value = 255) const
+    {
+        if (!image) return nullptr;
+        auto mask = vtkSmartPointer<vtkImageData>::New();
+        mask->CopyStructure(image);
+        mask->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+        auto* values = static_cast<unsigned char*>(mask->GetScalarPointer());
+        if (values) std::fill_n(values, mask->GetNumberOfPoints(), value);
+        mask->Modified();
+        return mask;
+    }
+
+    bool StartMaskedAnalysis(
+        GapAnalysisService& service,
+        vtkSmartPointer<vtkImageData> image,
+        vtkSmartPointer<vtkImageData> mask,
+        std::shared_ptr<OverlayService> target) const
+    {
+        GapViewRequest request;
+        request.inputImage = std::move(image);
+        request.validityMask = std::move(mask);
+        request.surface.isoMode = GapIsoMode::AbsoluteValue;
+        request.surface.absoluteIsoValue = 0.5;
+        request.surface.dataRangeRatio = 0.5;
+        request.surface.backgroundMean = 0.0f;
+        request.surface.materialMean = 1.0f;
+        request.voidParams = BuildVoidParams();
+        request.meshTargets = { std::move(target) };
+        return service.StartView(std::move(request), nullptr);
+    }
+
+    std::filesystem::path MakeExportDirectory(const char* prefix) const
+    {
+        const auto directory = std::filesystem::temp_directory_path()
+            / (std::string(prefix) + "-" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directory(directory);
+        return directory;
+    }
+
+    std::string GetFileBytes(const std::filesystem::path& filePath) const
+    {
+        std::ifstream stream(filePath, std::ios::binary);
+        return { std::istreambuf_iterator<char>(stream), {} };
     }
 
     std::vector<float> BuildTestVoxels() const
@@ -306,7 +385,7 @@ public:
                 : regions.empty() && voidVoxelCount == 0,
             hasDefectExpected
                 ? "Synthetic input should retain the DefX defect batch."
-                : "DefX minimum-volume filter should return an empty batch.",
+                : "Gap minimum-volume filter should return an empty batch.",
             failureCount);
 
         auto voidMesh = service.BuildVoidMesh();
@@ -498,13 +577,85 @@ public:
             service.StartAsync(nullptr)
                 && GetServiceState(service)
                     == GapAnalysisState::Succeeded,
-            "Disabled DefX filter should accept a retained minimum-volume value.",
+            "Disabled Gap filter should accept a retained minimum-volume value.",
             failureCount);
         // filter 关闭时 Feature 不得按保留的 minVolumeMM3 在返回后二次过滤。
-        SetResultExpect(
-            service,
-            !service.GetVoidRegions().empty(),
-            failureCount);
+        SetResultExpect(service, true, failureCount);
+        const auto unfiltered = service.GetStatistics();
+        const auto originalLabels = GetLabels(service.BuildLabelImage(), failureCount);
+        params.isFilterEnabled = true;
+        params.minVolumeMM3 = 0.0;
+        service.SetVoid(params);
+        SetExpect(service.StartAsync(nullptr) && GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Enabled zero-volume filter should retain the complete batch.", failureCount);
+        SetResultExpect(service, true, failureCount);
+        SetExpect(service.GetLabelStorageTransferred(), "No excluded IDs should preserve borrowed label storage.", failureCount);
+        SetExpect(GetLabels(service.BuildLabelImage(), failureCount) == originalLabels,
+            "Zero-volume selection should retain every native label at its original voxel.", failureCount);
+        params.minVolumeMM3 = 1000000.0;
+        service.SetVoid(params);
+        SetExpect(service.StartAsync(nullptr) && GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Enabled minimum-volume filter should complete through the private detection kernel.", failureCount);
+        SetResultExpect(service, false, failureCount);
+        SetExpectNear(service.GetStatistics().voidVolumeMM3, 0.0, "Filtered void volume should be zero.", failureCount);
+        SetExpectNear(service.GetStatistics().porosityRatio, 0.0, "Filtered porosity should be zero.", failureCount);
+        SetExpect(service.GetStatistics().objectVoxelCount == unfiltered.objectVoxelCount,
+            "Size filtering should preserve the source object voxel count.", failureCount);
+        SetExpectNear(service.GetStatistics().objectVolumeMM3, unfiltered.objectVolumeMM3,
+            "Size filtering should preserve the source material volume.", failureCount);
+        params.isFilterEnabled = false;
+        service.SetVoid(params);
+        SetExpect(service.StartAsync(nullptr) && GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Disabling the filter should recover the original detection batch.", failureCount);
+        SetResultExpect(service, true, failureCount);
+        SetExpect(GetLabels(service.BuildLabelImage(), failureCount) == originalLabels,
+            "Disabling selection should restore the complete original label map.", failureCount);
+        SetExpectNear(service.GetStatistics().voidVolumeMM3, unfiltered.voidVolumeMM3,
+            "Disabling selection should restore the original void volume.", failureCount);
+    }
+
+    void StartPartialFilterCase(int& failureCount) const
+    {
+        auto image = BuildTestImage();
+        SetSolidImage(image);
+        auto* voxels = static_cast<float*>(image->GetScalarPointer());
+        for (int z = 2; z <= 3; ++z) for (int y = 2; y <= 3; ++y) for (int x = 2; x <= 3; ++x)
+            voxels[GetLinearIndex(x, y, z, TestDims)] = 0.0f;
+        voxels[GetLinearIndex(5, 5, 4, TestDims)] = 0.0f;
+        voxels[GetLinearIndex(5, 5, 5, TestDims)] = 0.0f;
+        image->Modified();
+        const std::vector<float> originalInput(voxels, voxels + image->GetNumberOfPoints());
+        GapAnalysisService service;
+        SetExpect(service.SetGapInput(image), "Partial filter should freeze the two-pore input.", failureCount);
+        GapSurfaceParams surface; surface.isoValue = 0.5f; surface.background = 0.0f; surface.material = 1.0f;
+        service.SetSurface(surface);
+        auto params = BuildVoidParams(); service.SetVoid(params);
+        SetExpect(service.StartAsync(nullptr) && GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Two-pore input should complete through DefX.", failureCount);
+        const auto raw = service.GetVoidRegions();
+        SetExpect(raw.size() == 2, "Partial filter fixture should detect two separate regions.", failureCount);
+        if (raw.size() != 2) return;
+        const auto rawLabels = GetLabels(service.BuildLabelImage(), failureCount);
+        const auto kept = *std::max_element(raw.begin(), raw.end(), [](const auto& a, const auto& b) { return a.volumeMM3 < b.volumeMM3; });
+        const auto excluded = *std::min_element(raw.begin(), raw.end(), [](const auto& a, const auto& b) { return a.volumeMM3 < b.volumeMM3; });
+        params.isFilterEnabled = true; params.minVolumeMM3 = (kept.volumeMM3 + excluded.volumeMM3) * 0.5;
+        service.SetVoid(params);
+        SetExpect(service.StartAsync(nullptr) && GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Partial size selection should complete successfully.", failureCount);
+        SetResultExpect(service, true, failureCount);
+        const auto selected = service.GetVoidRegions();
+        SetExpect(selected.size() == 1 && selected.front().id == kept.id && selected.front().voxelCount == kept.voxelCount,
+            "Partial filtering should preserve the selected native ID and voxel count.", failureCount);
+        SetExpectNear(service.GetStatistics().voidVolumeMM3, kept.volumeMM3,
+            "Filtered statistics should contain only the selected region volume.", failureCount);
+        const auto selectedLabels = GetLabels(service.BuildLabelImage(), failureCount);
+        bool hasExpectedLabels = selectedLabels.size() == rawLabels.size();
+        for (std::size_t i = 0; hasExpectedLabels && i < rawLabels.size(); ++i)
+            hasExpectedLabels = selectedLabels[i] == (rawLabels[i] == kept.id ? kept.id : 0);
+        SetExpect(hasExpectedLabels, "Selected IDs should preserve their exact voxel positions and excluded IDs should become background.", failureCount);
+        SetExpect(!service.GetLabelStorageTransferred(), "Excluded IDs should use independent selected labels.", failureCount);
+        SetExpect(std::equal(originalInput.begin(), originalInput.end(), voxels),
+            "Result selection must preserve the original input voxel values.", failureCount);
     }
 
     void StartEmptyExport(int& failureCount) const
@@ -527,19 +678,125 @@ public:
         SetExportExpect(service, failureCount);
     }
 
+    void StartMaskedExportCase(int& failureCount) const
+    {
+        GapAnalysisService service;
+        auto image = BuildTestImage();
+        auto mask = BuildValidityMask(image.GetPointer());
+        auto* maskValues = static_cast<unsigned char*>(mask->GetScalarPointer());
+        // 右上角一列无效；中心 3x3x3 孔隙与背景仍有效，供应商批次非空。
+        for (int z = 0; z < TestDims[2]; ++z)
+            maskValues[GetLinearIndex(6, 6, z, TestDims)] = 0;
+        mask->Modified();
+        auto target = std::make_shared<GapExportOverlayStub>();
+        SetExpect(StartMaskedAnalysis(service, image, mask, target),
+            "Masked Gap view should accept a validity mask with material and background.", failureCount);
+        SetExpect(GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Masked Gap analysis should complete through DefX.", failureCount);
+        const auto directory = MakeExportDirectory("gap-mask-export");
+        const auto filePath = directory / "masked.csv";
+        SetExpect(service.ExportResults(filePath.string()),
+            "Masked result must retain the DefX writer after its label image is released.", failureCount);
+        const auto content = GetFileBytes(filePath);
+        const auto headerEnd = content.find("\r\n");
+        SetExpect(content.rfind("ID,VoxelCount,Volume(mm3),", 0) == 0
+                && headerEnd != std::string::npos
+                && content.size() > headerEnd + 2,
+            "Masked export should keep the vendor schema and at least one region row.", failureCount);
+        SetExpect(service.GetAnalysisState() == GapAnalysisState::Succeeded,
+            "Masked export must preserve the published analysis state.", failureCount);
+        service.ClearView();
+        std::filesystem::remove(filePath);
+        std::filesystem::remove(directory);
+    }
+
+    void StartEmptyMaskExportCase(int& failureCount) const
+    {
+        // 单侧有效域批次：有效体素全为材料值，供应商分析被 emptyMasked 短路。
+        auto image = BuildTestImage();
+        SetSolidImage(image);
+        auto mask = BuildValidityMask(image.GetPointer(), 0);
+        auto* maskValues = static_cast<unsigned char*>(mask->GetScalarPointer());
+        maskValues[GetLinearIndex(0, 0, 0, TestDims)] = 255;
+        maskValues[GetLinearIndex(1, 0, 0, TestDims)] = 255;
+        mask->Modified();
+        GapAnalysisService service;
+        auto target = std::make_shared<GapExportOverlayStub>();
+        SetExpect(StartMaskedAnalysis(service, image, mask, target),
+            "Single-sided validity mask should be accepted for an empty masked batch.", failureCount);
+        SetExpect(GetServiceState(service) == GapAnalysisState::Succeeded,
+            "Empty masked batch should publish a successful empty result.", failureCount);
+
+        const auto directory = MakeExportDirectory("gap-empty-mask-export");
+        const auto filePath = directory / "empty-mask.csv";
+        SetExpect(service.ExportResults(filePath.string()),
+            "Empty masked result must export without calling the uninitialized DefX writer.", failureCount);
+        const auto maskedBytes = GetFileBytes(filePath);
+
+        // 真实 DefX 空批次参考输出：实心输入经常规 StartAsync 完成。
+        GapAnalysisService reference;
+        auto referenceImage = BuildTestImage();
+        SetSolidImage(referenceImage);
+        reference.SetGapInput(referenceImage);
+        GapSurfaceParams surface;
+        surface.isoValue = 0.5f;
+        surface.material = 1.0f;
+        reference.SetSurface(surface);
+        reference.SetVoid(BuildVoidParams());
+        SetExpect(reference.StartAsync(nullptr)
+                && GetServiceState(reference) == GapAnalysisState::Succeeded
+                && reference.GetVoidRegions().empty(),
+            "Solid input should produce the reference DefX empty batch.", failureCount);
+        const auto referencePath = directory / "defx-empty.csv";
+        SetExpect(reference.ExportResults(referencePath.string()),
+            "Reference empty batch should export through DefX.", failureCount);
+        SetExpect(maskedBytes == GetFileBytes(referencePath),
+            "Empty masked export must match the DefX empty batch byte for byte.", failureCount);
+
+        SetExpect(!service.ExportResults((directory / "missing" / "out.csv").string()),
+            "Empty masked export should reject a missing parent directory.", failureCount);
+        SetExpect(!service.ExportResults(directory.string()),
+            "Empty masked export should reject a directory path.", failureCount);
+        SetExpect(service.ExportResults(filePath.string())
+                && GetFileBytes(filePath) == maskedBytes,
+            "Empty masked export should overwrite the same path with identical bytes.", failureCount);
+
+        service.ClearView();
+        std::filesystem::remove(filePath);
+        std::filesystem::remove(referencePath);
+        std::filesystem::remove(directory);
+    }
+
     int GetFailCount() const
     {
         int failureCount = 0;
         StartSnapCase(failureCount);
         StartConvertCase(failureCount);
         StartFilterCase(failureCount);
+        StartPartialFilterCase(failureCount);
         StartEmptyExport(failureCount);
+        StartMaskedExportCase(failureCount);
+        StartEmptyMaskExportCase(failureCount);
         return failureCount;
     }
 };
 
-int main()
+static int Run(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--vtk-warning-probe") {
+        std::cout << "[GapAnalysis][DefX] labels ready | scalar=int | transfer=borrowed\n";
+        vtkGenericWarningMacro(<< "Warning-only gate probe");
+        return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--mask-bridge")return GetGapMaskBridgeFailCount()?1:0;
+    if (argc > 1 && std::string(argv[1]) == "--connectivity") return GetGapConnectivityFailCount(argc > 2 ? argv[2] : "", argc > 3 && std::string(argv[3]) == "write");
+    if (argc == 2 && std::string(argv[1]) == "--mask-geometry") {
+        const auto failures = GetGapMaskGeometryFailCount();
+        return failures ? 1 : 0;
+    }
+    if ((argc == 3 || argc == 5) && std::string(argv[1]) == "--real-small-input") {
+        return GetGapRealSmallFailCount(argv[2],argc == 5 ? argv[3] : nullptr,argc == 5 && std::string(argv[4]) == "write") ? 1 : 0;
+    }
     int failureCount = GetGapLabelFailCount();
     failureCount += GapAlgorithmSuite().GetFailCount();
     failureCount += GapDisplaySuite().GetFailCount();
@@ -551,4 +808,13 @@ int main()
     }
     std::cout << "GapAnalysisAlgorithmTests passed.\n";
     return 0;
+}
+
+int main(int argc, char** argv)
+{
+    const int result = TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
+    // GapAnalysis.All has a CTest PASS_REGULAR_EXPRESSION for DefX output.
+    // Its accompanying failure pattern must also match a diagnostics-only failure.
+    if (result != 0) std::cerr << "GapAnalysisAlgorithmTests failed: exit status " << result << '\n';
+    return result;
 }

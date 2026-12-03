@@ -1,18 +1,42 @@
 set(MVVCVTK_CROP_SOURCES
     include/Algorithms/CropAlgorithm.h
+    include/Algorithms/CropGeometry.h
+    include/Algorithms/CropMeshAlgorithm.h
+    include/Algorithms/CropMeshExact.h
+    include/Internal/CropPipelineTypes.h
+    include/Interaction/CropHistory.h
+    include/Interaction/CropHistoryQueue.h
+    include/Interaction/CropCurveWidget.h
     include/Interaction/CropBoxWidget.h
     include/Interaction/CropBridge.h
+    include/Interaction/CropPreviewInternal.h
     include/Interaction/CropPlaneWidget.h
     include/Render/CropShaderController.h
+    include/Render/CropGeometryOverlay.h
+    include/Render/CropCylinderVisual.h
+    include/Render/CropCurveProjection.h
+    include/Render/CropSphereVisual.h
+    include/Render/CropXrayActor.h
+    include/Render/CropWidgetXray.h
     include/Routing/CropRouter.h
     src/Algorithms/CropAlgorithm.cpp
+    src/Algorithms/CropGeometry.cpp
+    src/Algorithms/CropMeshAlgorithm.cpp
+    src/Interaction/CropHistory.cpp
+    src/Interaction/CropHistoryQueue.cpp
     src/Host/CropHostFeature.cpp
+    src/Interaction/CropCurveWidget.cpp
     src/Interaction/CropBoxWidget.cpp
     src/Interaction/CropBridge.cpp
     src/Interaction/CropPlaneWidget.cpp
     src/Render/CropShaderController.cpp
+    src/Render/CropCylinderVisual.cpp
+    src/Render/CropSphereVisual.cpp
     src/Routing/CropRouter.cpp
 )
+if(MSVC)
+    set_source_files_properties(src/Algorithms/CropMeshAlgorithm.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+endif()
 # CropHostFeature 是模块入口，OrthogonalCropTypes 是其公开签名的类型闭包。
 SetHeaderSurface(
     MVVCVTK_CROP_API_HEADERS
@@ -37,15 +61,15 @@ BuildSourceHeaders(
     ${MVVCVTK_CROP_API_HEADERS}
 )
 
-add_library(mvvcvtk_orthogonal_crop STATIC)
+add_library(orthogonal_crop STATIC)
 target_sources(
-    mvvcvtk_orthogonal_crop
+    orthogonal_crop
     PRIVATE
         ${MVVCVTK_CROP_SOURCES}
         ${MVVCVTK_CROP_API_HEADERS}
 )
 target_include_directories(
-    mvvcvtk_orthogonal_crop
+    orthogonal_crop
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Algorithms"
@@ -54,18 +78,18 @@ target_include_directories(
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Routing"
 )
-SetTargetDefaults(mvvcvtk_orthogonal_crop)
-add_library(MVVCVTK::OrthogonalCrop ALIAS mvvcvtk_orthogonal_crop)
+SetTargetDefaults(orthogonal_crop)
+add_library(MVVCVTK::OrthogonalCrop ALIAS orthogonal_crop)
 set_target_properties(
-    mvvcvtk_orthogonal_crop
+    orthogonal_crop
     PROPERTIES
-        OUTPUT_NAME MVVCVTKOrthogonalCrop
+        OUTPUT_NAME OrthogonalCrop
         EXPORT_NAME OrthogonalCrop
-        PROJECT_LABEL MVVCVTKOrthogonalCrop
-        FOLDER "MVVCVTK/Host/Features"
+        PROJECT_LABEL OrthogonalCrop
+        FOLDER "MVVCVTK/Features"
 )
 target_sources(
-    mvvcvtk_orthogonal_crop
+    orthogonal_crop
     PUBLIC
         FILE_SET api_headers
         TYPE HEADERS
@@ -92,22 +116,24 @@ unset(MVVCVTK_CROP_API_HEADERS)
 unset(MVVCVTK_CROP_SOURCE_API_HEADERS)
 unset(MVVCVTK_CROP_STAGED_API_HEADERS)
 target_include_directories(
-    mvvcvtk_orthogonal_crop
+    orthogonal_crop
     PUBLIC
         "$<BUILD_INTERFACE:${MVVCVTK_CROP_SOURCE_API_INCLUDE_DIR}>"
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
-SetApiDefaults(mvvcvtk_orthogonal_crop)
+SetApiDefaults(orthogonal_crop)
 target_link_libraries(
-    mvvcvtk_orthogonal_crop
+    orthogonal_crop
     PUBLIC
-        MVVCVTK::FeatureSPI
+        MVVCVTK::HostAPI
         ${MVVCVTK_VTK_PUBLIC_TARGETS}
     PRIVATE
+        MVVCVTK::FeatureSPI
+        "$<BUILD_INTERFACE:MVVCVTKInternal::FeatureSupport>"
         ${MVVCVTK_VTK_TARGETS}
 )
 install(
-    TARGETS mvvcvtk_orthogonal_crop
+    TARGETS orthogonal_crop
     EXPORT MVVCVTKTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}/$<CONFIG>"
         COMPONENT Host

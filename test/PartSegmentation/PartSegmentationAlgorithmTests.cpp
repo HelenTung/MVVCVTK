@@ -1,3 +1,4 @@
+// 测试用途：验证零件分割算法结果及参数和输入约束。
 #include "PartSegmentationTestCases.h"
 
 #include "Algorithms/ClassicalPartSegmenter.h"
@@ -49,6 +50,23 @@ int GetPartAlgorithmFailCount()
 {
     int failureCount = 0;
     PartAlgorithmParams params;
+    std::vector<float> many(34 * 34 * 34, 0);
+    for (int z = 0; z < 34; z += 2) for (int y = 0; y < 34; y += 2) for (int x = 0; x < 34; x += 2)
+        many[(z * 34 + y) * 34 + x] = 1;
+    const auto all = ClassicalPartSegmenter::BuildLabels(BuildVolume({34, 34, 34}, many, PartScalarType::Float32), params);
+    failureCount += GetCaseResult(all.error == PartAlgorithmError::None && all.metricsByLabel.size() == 4914
+        && all.labels.size() == many.size(), "Complete business labels exceed the old 4096 display quota") ? 0 : 1;
+    const auto manyVolume = BuildVolume({34, 34, 34}, many, PartScalarType::Float32);
+    const auto scanned = ClassicalPartSegmenter::BuildLabelMetrics(manyVolume, all.labels, 4913);
+    auto remappedLabels = all.labels;
+    std::vector<PartLabelId> mapping(4914);
+    for (std::size_t i = 0; i < mapping.size(); ++i) mapping[i] = static_cast<PartLabelId>(i);
+    const auto remapped = ClassicalPartSegmenter::BuildRemappedMetrics(manyVolume, remappedLabels, mapping, 4913);
+    failureCount += GetCaseResult(scanned && remapped && scanned->size() == 4914
+        && remapped->size() == 4914 && (*scanned)[4913].voxelCount == 1
+        && (*remapped)[4913].voxelCount == 1 && remappedLabels == all.labels,
+        "Independent and remapped metrics preserve more than 4096 business parts") ? 0 : 1;
+
 
     const auto invalid = ClassicalPartSegmenter::BuildLabels(
         PartVolumeView{}, params);
@@ -63,7 +81,7 @@ int GetPartAlgorithmFailCount()
         params);
     failureCount += GetCaseResult(
         background.error == PartAlgorithmError::None
-            && background.parts.empty()
+            && background.metricsByLabel.size() == 1
             && std::all_of(
                 background.labels.begin(), background.labels.end(),
                 [](const std::uint32_t label) { return label == 0; }),
@@ -77,10 +95,12 @@ int GetPartAlgorithmFailCount()
         singleVolume, params);
     failureCount += GetCaseResult(
         single.error == PartAlgorithmError::None
-            && single.labels == std::vector<std::uint32_t>{ 1 }
-            && single.parts.size() == 1
-            && single.parts[0].voxelCount == 1
-            && GetNearlyEqual(single.parts[0].physicalVolumeMM3, 24.0),
+            && single.labels == std::vector<PartLabelId>{ 1 }
+            && single.metricsByLabel.size() == 2
+            && single.metricsByLabel[0].voxelCount == 0
+            && single.metricsByLabel[1].voxelCount == 1
+            && GetNearlyEqual(
+                single.metricsByLabel[1].physicalVolumeMM3, 24.0),
         "Single foreground voxel produces one deterministic label") ? 0 : 1;
 
     const std::vector<double> separatedValues{
@@ -93,8 +113,8 @@ int GetPartAlgorithmFailCount()
     failureCount += GetCaseResult(
         separated.error == PartAlgorithmError::None
             && separated.labels
-                == std::vector<std::uint32_t>{ 1, 1, 0, 2 }
-            && separated.parts.size() == 2,
+                == std::vector<PartLabelId>{ 1, 1, 0, 2 }
+            && separated.metricsByLabel.size() == 3,
         "Separated foreground regions receive stable labels") ? 0 : 1;
 
     const std::vector<double> diagonalValues{ 1.0, 0.0, 0.0, 1.0 };
@@ -104,7 +124,7 @@ int GetPartAlgorithmFailCount()
         params);
     failureCount += GetCaseResult(
         diagonal.error == PartAlgorithmError::None
-            && diagonal.parts.size() == 2,
+            && diagonal.metricsByLabel.size() == 3,
         "Diagonal contact stays disconnected under 6-connectivity") ? 0 : 1;
 
     const std::vector<float> maskedValues{ 1.0F, 1.0F };
@@ -118,7 +138,7 @@ int GetPartAlgorithmFailCount()
         maskedVolume, params);
     failureCount += GetCaseResult(
         masked.error == PartAlgorithmError::None
-            && masked.labels == std::vector<std::uint32_t>{ 1, 0 },
+            && masked.labels == std::vector<PartLabelId>{ 1, 0 },
         "UInt16 mask keeps finite nonzero value 256") ? 0 : 1;
 
     const std::vector<double> nonFiniteValues{
@@ -130,7 +150,7 @@ int GetPartAlgorithmFailCount()
         params);
     failureCount += GetCaseResult(
         nonFinite.error == PartAlgorithmError::None
-            && nonFinite.labels == std::vector<std::uint32_t>{ 0, 1 },
+            && nonFinite.labels == std::vector<PartLabelId>{ 0, 1 },
         "Non-finite scalar is background") ? 0 : 1;
 
     PartAlgorithmParams filteredParams = params;
@@ -139,9 +159,9 @@ int GetPartAlgorithmFailCount()
         separatedVolume, filteredParams);
     failureCount += GetCaseResult(
         filtered.error == PartAlgorithmError::None
-            && filtered.parts.size() == 1
+            && filtered.metricsByLabel.size() == 2
             && filtered.labels
-                == std::vector<std::uint32_t>{ 1, 1, 0, 0 },
+                == std::vector<PartLabelId>{ 1, 1, 0, 0 },
         "Minimum voxel rule removes small parts without label gaps") ? 0 : 1;
 
     auto offsetVolume = BuildVolume(
@@ -158,13 +178,16 @@ int GetPartAlgorithmFailCount()
         offsetVolume, params);
     failureCount += GetCaseResult(
         offset.error == PartAlgorithmError::None
-            && offset.parts.size() == 1
-            && offset.parts[0].voxelExtent
+            && offset.metricsByLabel.size() == 2
+            && offset.metricsByLabel[1].voxelExtent
                 == std::array<int, 6>{ 5, 5, 7, 7, 9, 9 }
-            && GetNearlyEqual(offset.parts[0].centroidWorld[0], -9.0)
-            && GetNearlyEqual(offset.parts[0].centroidWorld[1], 9.0)
-            && GetNearlyEqual(offset.parts[0].centroidWorld[2], 12.0),
-        "Non-zero extent and direction map catalog to world") ? 0 : 1;
+            && GetNearlyEqual(
+                offset.metricsByLabel[1].centroidInputPhysical[0], -9.0)
+            && GetNearlyEqual(
+                offset.metricsByLabel[1].centroidInputPhysical[1], 9.0)
+            && GetNearlyEqual(
+                offset.metricsByLabel[1].centroidInputPhysical[2], 12.0),
+        "Non-zero extent maps metrics to input physical space") ? 0 : 1;
 
     PartAlgorithmParams budgetParams = params;
     budgetParams.maxWorkingBytes = 1;
@@ -203,7 +226,7 @@ int GetPartAlgorithmFailCount()
         separatedVolume, overflowParams);
     failureCount += GetCaseResult(
         overflow.error == PartAlgorithmError::LabelOverflow,
-        "PartId limit rejects label overflow") ? 0 : 1;
+        "Part label limit rejects label overflow") ? 0 : 1;
 
     constexpr std::uint32_t exactPartLimit = 4096;
     std::vector<double> exactLimitValues(
@@ -223,16 +246,16 @@ int GetPartAlgorithmFailCount()
         exactLimitParams);
     failureCount += GetCaseResult(
         exactLimit.error == PartAlgorithmError::None
-            && exactLimit.parts.size() == exactPartLimit
-            && exactLimit.parts.back().partId == exactPartLimit,
-        "PartId limit accepts the exact configured count") ? 0 : 1;
+            && exactLimit.metricsByLabel.size() == exactPartLimit + 1U
+            && exactLimit.metricsByLabel.back().voxelCount == 1,
+        "Part label limit accepts the exact configured count") ? 0 : 1;
 
     const auto cancelled = ClassicalPartSegmenter::BuildLabels(
         separatedVolume, params, [] { return true; });
     failureCount += GetCaseResult(
         cancelled.error == PartAlgorithmError::Cancelled
             && cancelled.labels.empty()
-            && cancelled.parts.empty(),
+            && cancelled.metricsByLabel.empty(),
         "Cancellation publishes no partial labels") ? 0 : 1;
 
     const auto repeated = ClassicalPartSegmenter::BuildLabels(
@@ -240,7 +263,7 @@ int GetPartAlgorithmFailCount()
     failureCount += GetCaseResult(
         repeated.error == PartAlgorithmError::None
             && repeated.labels == separated.labels
-            && repeated.parts.size() == separated.parts.size(),
+            && repeated.metricsByLabel == separated.metricsByLabel,
         "Repeated run preserves deterministic partition") ? 0 : 1;
 
     const std::vector<float> floatValues{
@@ -263,7 +286,7 @@ int GetPartAlgorithmFailCount()
         floatResult.error == PartAlgorithmError::None
             && doubleResult.error == PartAlgorithmError::None
             && floatResult.labels == doubleResult.labels
-            && floatResult.parts.size() == doubleResult.parts.size()
+            && floatResult.metricsByLabel == doubleResult.metricsByLabel
             && floatValues.data() == floatData
             && doubleValues.data() == doubleData,
         "Direct float and double views preserve source and match") ? 0 : 1;
@@ -275,7 +298,7 @@ int GetPartAlgorithmFailCount()
                 params);
             return result.error == PartAlgorithmError::None
                 && result.labels
-                    == std::vector<std::uint32_t>{ 0U, 1U };
+                    == std::vector<PartLabelId>{ 0U, 1U };
         };
     failureCount += GetCaseResult(
         getScalarPass(
@@ -294,7 +317,7 @@ int GetPartAlgorithmFailCount()
                 std::vector<std::int32_t>{ 0, 1 },
                 PartScalarType::Int32)
             && getScalarPass(
-                std::vector<std::uint32_t>{ 0, 1 },
+                std::vector<PartLabelId>{ 0, 1 },
                 PartScalarType::UInt32)
             && getScalarPass(
                 std::vector<std::int64_t>{ 0, 1 },
@@ -328,13 +351,13 @@ int GetPartAlgorithmFailCount()
         intBoundaryParams);
     failureCount += GetCaseResult(
         uintBoundary.error == PartAlgorithmError::None
-            && uintBoundary.parts.empty()
+            && uintBoundary.metricsByLabel.size() == 1
             && uintBoundary.labels
-                == std::vector<std::uint32_t>{ 0U }
+                == std::vector<PartLabelId>{ 0U }
             && intBoundary.error == PartAlgorithmError::None
-            && intBoundary.parts.empty()
+            && intBoundary.metricsByLabel.size() == 1
             && intBoundary.labels
-                == std::vector<std::uint32_t>{ 0U },
+                == std::vector<PartLabelId>{ 0U },
         "Integer comparison rejects exclusive 64-bit upper bounds")
         ? 0 : 1;
 
@@ -358,9 +381,9 @@ int GetPartAlgorithmFailCount()
         int8FractionParams);
     failureCount += GetCaseResult(
         uint8Fraction.error == PartAlgorithmError::None
-            && uint8Fraction.parts.empty()
+            && uint8Fraction.metricsByLabel.size() == 1
             && int8Fraction.error == PartAlgorithmError::None
-            && int8Fraction.parts.empty(),
+            && int8Fraction.metricsByLabel.size() == 1,
         "Fractional thresholds above integer maxima stay background")
         ? 0 : 1;
 
@@ -396,6 +419,39 @@ int GetPartAlgorithmFailCount()
             && overflowWorldResult.labels.empty(),
         "Bad pointer count and geometry are rejected before allocation")
         ? 0 : 1;
+
+    // 融合路径必须逐种 validity 类型保持有限且非零的定义。
+    const auto getMaskedPass = [&](const auto& mask, PartScalarType type) {
+        const std::vector<std::int64_t> values{ -1, 2, 2, 3 };
+        auto volume = BuildVolume({ 4, 1, 1 }, values, PartScalarType::Int64);
+        volume.validity = PartScalarView{mask.data(), mask.size(), type};
+        auto thresholdParams = params;
+        thresholdParams.threshold = 1.5;
+        const auto result = ClassicalPartSegmenter::BuildLabels(volume, thresholdParams);
+        return result.error == PartAlgorithmError::None
+            && result.labels == std::vector<PartLabelId>{0, 1, 0, 2};
+    };
+    failureCount += GetCaseResult(
+        getMaskedPass(std::vector<std::int8_t>{1, -1, 0, 1}, PartScalarType::Int8)
+        && getMaskedPass(std::vector<std::uint8_t>{1, 255, 0, 1}, PartScalarType::UInt8)
+        && getMaskedPass(std::vector<std::int16_t>{1, -1, 0, 1}, PartScalarType::Int16)
+        && getMaskedPass(std::vector<std::uint16_t>{1, 256, 0, 1}, PartScalarType::UInt16)
+        && getMaskedPass(std::vector<std::int32_t>{1, -1, 0, 1}, PartScalarType::Int32)
+        && getMaskedPass(std::vector<std::uint32_t>{1, 256, 0, 1}, PartScalarType::UInt32)
+        && getMaskedPass(std::vector<std::int64_t>{1, -1, 0, 1}, PartScalarType::Int64)
+        && getMaskedPass(std::vector<std::uint64_t>{1, 256, 0, 1}, PartScalarType::UInt64)
+        && getMaskedPass(std::vector<float>{1, -1, 0, 1}, PartScalarType::Float32)
+        && getMaskedPass(std::vector<double>{1, -1, 0, 1}, PartScalarType::Float64),
+        "Fused initialization dispatches every mask type and preserves integer ceil") ? 0 : 1;
+    const std::vector<double> finiteValues(5, 1.0);
+    const std::vector<double> finiteMask{1, std::numeric_limits<double>::quiet_NaN(),
+        1, std::numeric_limits<double>::infinity(), -1};
+    auto finiteVolume = BuildVolume({5, 1, 1}, finiteValues, PartScalarType::Float64);
+    finiteVolume.validity = PartScalarView{finiteMask.data(), finiteMask.size(), PartScalarType::Float64};
+    const auto finiteResult = ClassicalPartSegmenter::BuildLabels(finiteVolume, params);
+    failureCount += GetCaseResult(finiteResult.error == PartAlgorithmError::None
+        && finiteResult.labels == std::vector<PartLabelId>{1, 0, 2, 0, 3},
+        "Nonfinite validity never becomes foreground in the fused path") ? 0 : 1;
 
     return failureCount;
 }

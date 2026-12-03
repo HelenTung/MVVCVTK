@@ -7,6 +7,7 @@
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Contracts/RenderBindPort.h"
 #include "Render/Contracts/RenderStrategyFactory.h"
+#include "Render/Internal/RenderResourceCoordinator.h"
 #include "Platform/TaskStopToken.h"
 
 #include <functional>
@@ -26,13 +27,19 @@ class AppTaskExecutor;
 
 // Host 为整组 View 注入同一个 executor；独立 App 可省略并由工厂创建私有实例。
 std::shared_ptr<AppTaskExecutor> CreateAppTaskExecutor(
-    AppWorkerStart workerStart = {});
+    AppWorkerStart workerStart = {},
+    std::function<void()> onWorkAvailable = {});
 // Image read 复用固定 export lane，但不暴露 executor 实现或任务队列。
 TaskAdmissionResult SendReadTask(
     const std::shared_ptr<AppTaskExecutor>& executor,
     AppTaskWork work);
+// Render 产品复用独立的单 worker lane；bool 只表示 lane 是否接纳。
+bool SendRenderTask(
+    const std::shared_ptr<AppTaskExecutor>& executor,
+    RenderLaneWork work);
 
 struct AppServiceArgs final {
+    std::function<void()> onWorkAvailable;
     std::shared_ptr<AbstractDataManager> dataManager;
     std::shared_ptr<SharedInteractionState> interactionState;
     std::shared_ptr<IStateEventSource> eventSource;
@@ -41,9 +48,16 @@ struct AppServiceArgs final {
     // 只在构造固定 worker 时调用；生产默认创建 std::thread，测试可注入启动失败。
     AppWorkerStart workerStart;
     std::shared_ptr<AppTaskExecutor> taskExecutor;
+    std::shared_ptr<RenderStrategyServices> renderServices;
     StrategyCreate strategyCreate;
     // Host 可选注入跨视图统一提交；未注入时保留单 AppRuntime 的独立使用路径。
-    std::function<bool(LoadEventKind)> setLoadCommit;
+    std::function<LoadCommitResult(
+        LoadEventKind,
+        std::uint64_t,
+        const VtkImageGridSnapshot&)> setLoadCommit;
+    std::function<LoadCommitResult(
+        std::uint64_t,
+        LoadCommitFailure)> setLoadCancelled;
 };
 
 // 该结果只在 Host 组合入口解包；每个字段均为不同 adapter identity。

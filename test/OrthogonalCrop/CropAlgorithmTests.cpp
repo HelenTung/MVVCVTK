@@ -1,24 +1,37 @@
+// 测试用途：验证裁剪布局、参数校验、合成真值、历史快照、结果构建与取消。
 #include "Algorithms/CropAlgorithm.h"
 #include "PlanarTestSuites.h"
 #include "Routing/CropRouter.h"
+#include "../TestDataPort.h"
 
 #include <vtkCubeSource.h>
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
 #include <vtkMatrix3x3.h>
 #include <vtkPointData.h>
+#include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkSmartPointer.h>
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
-int inputIdentity = 0;
+
+DataRevisionRef GetSourceRevision(
+    const std::uint64_t generation = 7,
+    const std::uint8_t entityKey = 1)
+{
+    DataEntityId entity;
+    entity.bytes[0] = entityKey;
+    return { entity, generation };
+}
 
 bool SetExpect(const bool isExpected, const char* message)
 {
@@ -51,14 +64,14 @@ CropShaderPayload BuildPayload(
     const std::vector<CropOpItem>& operations,
     const std::size_t nodeCount,
     const std::uint64_t revision = 1,
-    const std::uint64_t inputVersion = 7)
+    const DataRevisionRef sourceRevision = GetSourceRevision())
 {
     const auto tableResult = CropAlgorithm::BuildPredicateTable(
         operations,
         operations.size());
     CropShaderPayload payload;
     payload.revision = revision;
-    payload.sourceStamp = { &inputIdentity, inputVersion };
+    payload.sourceStamp = { sourceRevision };
     payload.nodeCount = nodeCount;
     payload.predicateTable = tableResult.predicateTable;
     return payload;
@@ -126,7 +139,7 @@ bool StartBadInputCase()
         "Duplicate operation indices should be rejected.") && isPassed;
 
     operation = BuildBox(3);
-    operation.geometryType = CropShape::Cylinder;
+    operation.geometryType = static_cast<CropShape>(255);
     isPassed = SetExpect(
         !CropAlgorithm::BuildPredicateTable({ operation }, 1).isSucceeded,
         "Unsupported crop shapes should be rejected.") && isPassed;
@@ -229,52 +242,59 @@ bool StartSnapshotCase()
     image->SetDimensions(2, 2, 2);
     image->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
 
+    TestDataPort data;
+    const auto imageView = data.SetPrimaryImage(image);
     CropInputSnapshot input;
-    input.dataSource = OrthogonalCropDataSource::ImageData;
-    input.inputVersion = 1;
+    input.graph = imageView->graph;
+    input.binding = imageView->binding;
+    input.data = imageView->data;
     input.inputModelBounds = { 0.0, 1.0, 0.0, 1.0, 0.0, 1.0 };
-    input.imageData = image;
+    input.image = imageView;
 
     bool isPassed = SetExpect(
         CropAlgorithm::GetInputValid(input),
-        "A versioned image snapshot with finite bounds should be valid.");
+        "A graph image snapshot with finite bounds should be valid.");
     const auto same = input;
     isPassed = SetExpect(
         CropAlgorithm::GetInputSame(input, same),
-        "An unchanged source/version/pointer/bounds snapshot should compare equal.") && isPassed;
+        "An unchanged revision and bounds snapshot should compare equal.") && isPassed;
 
+    const auto changedView = data.SetPrimaryImage(image);
     auto changed = input;
-    changed.inputVersion = 2;
+    changed.graph = changedView->graph;
+    changed.binding = changedView->binding;
+    changed.data = changedView->data;
+    changed.image = changedView;
     isPassed = SetExpect(
         !CropAlgorithm::GetInputSame(input, changed),
-        "Input version changes should invalidate snapshot identity.") && isPassed;
+        "A different source revision should invalidate snapshot identity.") && isPassed;
     changed = input;
     changed.inputModelBounds[1] = 2.0;
     isPassed = SetExpect(
         !CropAlgorithm::GetInputSame(input, changed),
         "Input bounds changes should invalidate snapshot identity.") && isPassed;
     changed = input;
-    changed.inputVersion = 0;
+    changed.data.reset();
+    changed.image.reset();
     isPassed = SetExpect(
         !CropAlgorithm::GetInputValid(changed),
-        "Zero input versions should be rejected.") && isPassed;
+        "A missing source revision should be rejected.") && isPassed;
     changed = input;
-    changed.polyData = vtkSmartPointer<vtkPolyData>::New();
+    changed.mesh = std::make_shared<const VtkSurfaceMeshView>(
+        VtkSurfaceMeshView{
+            input.data, vtkSmartPointer<vtkPolyData>::New() });
     isPassed = SetExpect(
         !CropAlgorithm::GetInputValid(changed),
         "Image snapshots should reject a simultaneous PolyData payload.") && isPassed;
     return isPassed;
 }
 
-CropBuildParams BuildParams(
-    const OrthogonalCropDataSource dataSource,
-    const CropOpItem& operation)
+CropBuildParams BuildParams(const CropOpItem& operation)
 {
     CropBuildParams params;
-    params.dataSource = dataSource;
+    params.sourceRevision = GetSourceRevision();
     params.operations = { operation };
     params.nodeCount = 1;
-    params.inputVersion = 7;
     params.availableRamBytes = 64ULL * 1024ULL * 1024ULL;
     return params;
 }
@@ -299,9 +319,7 @@ bool StartImageBuildCase()
 
     auto operation = BuildPlane(1);
     operation.planeNormalInInputModel = { 1.0, 0.0, 0.0 };
-    const auto params = BuildParams(
-        OrthogonalCropDataSource::ImageData,
-        operation);
+    const auto params = BuildParams(operation);
     const auto result = CropAlgorithm::GetResult(
         image,
         nullptr,
@@ -311,7 +329,7 @@ bool StartImageBuildCase()
     bool isPassed = SetExpect(
         result.isSucceeded
             && result.failureReason == CropFailure::None
-            && result.inputVersion == 7
+            && result.sourceRevision == params.sourceRevision
             && result.nodeCount == 1
             && result.operations.size() == 1
             && result.imageData
@@ -513,7 +531,7 @@ bool StartImageBuildCase()
     const auto emptyResult = CropAlgorithm::GetResult(
         image,
         nullptr,
-        BuildParams(OrthogonalCropDataSource::ImageData, removeAll),
+        BuildParams(removeAll),
         BuildPayload({ removeAll }, 1));
     isPassed = SetExpect(
         !emptyResult.isSucceeded
@@ -524,6 +542,96 @@ bool StartImageBuildCase()
     return isPassed;
 }
 
+bool StartCancelledBuildCase()
+{
+    auto image = vtkSmartPointer<vtkImageData>::New();
+    image->SetDimensions(128, 32, 8);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+    image->GetPointData()->GetScalars()->FillComponent(0, 7);
+    auto operation = BuildPlane(1);
+    operation.planeCenterInInputModel = {-1, 0, 0};
+    operation.planeNormalInInputModel = {1, 0, 0};
+    const auto params = BuildParams(operation);
+    const auto payload = BuildPayload(params.operations, params.nodeCount);
+    const auto before = CropAlgorithm::GetResult(
+        image, nullptr, params, payload, 0, [] { return true; });
+    std::atomic<int> checks{0};
+    const auto during = CropAlgorithm::GetResult(image, nullptr, params, payload, 0,
+        [&] { return checks.fetch_add(1) >= 8; });
+    const auto after = CropAlgorithm::GetResult(image, nullptr, params, payload);
+    return SetExpect(before.isCancelled && !before.isSucceeded && !before.maskImage
+        && during.isCancelled && !during.isSucceeded && !during.maskImage
+        && !during.imageData && checks.load() >= 9
+        && after.isSucceeded && after.maskImage
+        && image->GetPointData()->GetScalars()->GetComponent(0, 0) == 7,
+        "Cancellation before/during SMP publishes no partial mask and leaves input reusable.");
+}
+
+bool StartFourShapeImageCase()
+{
+    auto image=vtkSmartPointer<vtkImageData>::New();image->SetExtent(-4,4,-4,4,-4,4);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR,1);image->GetPointData()->GetScalars()->FillComponent(0,7);
+    for(auto shape:{CropShape::Sphere,CropShape::Cylinder})for(auto mode:{CropRemovalMode::KeepInside,CropRemovalMode::RemoveInside}) {
+        CropOpItem operation;operation.operationIndex=1;operation.geometryType=shape;operation.removalMode=mode;
+        operation.centerInInputModel={0.25,0,0};operation.radius=2.3;operation.height=3.2;operation.axisInInputModel={1,1,0};
+        const auto params=BuildParams(operation);const auto payload=BuildPayload(params.operations,params.nodeCount);
+        auto result=CropAlgorithm::GetResult(image,nullptr,params,payload);
+        if(!SetExpect(result.isSucceeded&&result.maskImage,"Four-shape image candidate failed."))return false;
+        const auto* mask=static_cast<const unsigned char*>(result.maskImage->GetScalarPointer());std::size_t index=0;
+        for(int z=-4;z<=4;++z)for(int y=-4;y<=4;++y)for(int x=-4;x<=4;++x,++index) {
+            const long double dx=static_cast<long double>(x)-0.25L,dy=y,dz=z;
+            long double squared=dx*dx+dy*dy+dz*dz;bool cap=true;
+            if(shape==CropShape::Cylinder) {
+                const long double axial=(dx+dy)/std::sqrt(2.0L);
+                squared-=axial*axial;cap=std::abs(axial)<=static_cast<long double>(operation.height)/2;
+            }
+            const bool inside=cap&&squared<=static_cast<long double>(operation.radius)*operation.radius;
+            const bool expected=mode==CropRemovalMode::KeepInside?inside:!inside;
+            if(!SetExpect((mask[index]!=0)==expected,"Full-resolution mask differs from independent long-double curved geometry."))return false;
+        }
+    }
+    // Quantizing both coordinates and plane center to float would remove every voxel.
+    image->SetExtent(0,2,0,0,0,0);image->SetOrigin(100000000.0,0,0);image->SetSpacing(0.25,1,1);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR,1);image->GetPointData()->GetScalars()->FillComponent(0,7);
+    auto plane=BuildPlane(1);plane.planeCenterInInputModel={100000000.125,0,0};plane.planeNormalInInputModel={1,0,0};
+    const auto params=BuildParams(plane);auto result=CropAlgorithm::GetResult(image,nullptr,params,BuildPayload(params.operations,1));
+    const auto* mask=result.maskImage?static_cast<const unsigned char*>(result.maskImage->GetScalarPointer()):nullptr;
+    return SetExpect(result.isSucceeded&&mask&&mask[0]==0&&mask[1]==255&&mask[2]==255,
+        "CPU mask must retain double geometry and model coordinates at large origins.");
+}
+
+bool StartCurvedRecipeCase()
+{
+    auto image=vtkSmartPointer<vtkImageData>::New();image->SetDimensions(3,3,3);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR,1);image->GetPointData()->GetScalars()->FillComponent(0,7);
+    TestDataPort data;auto view=data.SetPrimaryImage(image);
+    CropInputSnapshot input;input.graph=view->graph;input.binding=view->binding;input.data=view->data;
+    input.image=view;input.inputModelBounds={0,2,0,2,0,2};
+    for(auto shape:{CropShape::Sphere,CropShape::Cylinder}) {
+        CropOpItem operation;operation.operationIndex=1;operation.geometryType=shape;
+        operation.centerInInputModel={1,1,1};operation.radius=1.2;operation.height=2;operation.axisInInputModel={2,0,0};
+        auto params=BuildParams(operation);params.sourceRevision=view->data->self;
+        auto payload=BuildPayload(params.operations,1,1,params.sourceRevision);
+        auto task=CropRouter{}.BuildResultTask(input,params,payload);if(!task)return false;
+        auto future=task->get_future();(*task)();const auto candidate=future.get();
+        if(!SetExpect(candidate.isSucceeded&&candidate.recipePayload&&candidate.preparedView,"Curved worker recipe preparation failed."))return false;
+        const auto& primitive=candidate.recipePayload->GetDefinition().nodes.at(1).primitive;
+        if(!SetExpect(primitive.shape==(shape==CropShape::Sphere?RoiShape::Sphere:RoiShape::Cylinder)
+            &&primitive.origin==operation.centerInInputModel&&primitive.radius==operation.radius
+            &&primitive.boundaryPolicy==RoiBoundaryPolicy::CropV1
+            &&(shape==CropShape::Sphere||primitive.normal==std::array<double,3>{1,0,0}),
+            "Published curved recipe must carry normalized source geometry and versions."))return false;
+    }
+    std::vector<CropOpItem> deep(4096);
+    for(std::size_t i=0;i<deep.size();++i){deep[i].operationIndex=i+1;deep[i].removalMode=CropRemovalMode::RemoveInside;}
+    const auto recipe=CropRouter::CreateRecipePayload(deep,view->data->self);
+    if(!SetExpect(recipe&&recipe->GetDefinition().nodes.size()==3*4096+1,"Maximum crop history path must preserve every operation in the unified ROI expression."))return false;
+    DataTransaction transaction;transaction.outputs.push_back({data.CreateDataEntityId(),0,DataTypes::roiGeometry,
+        {{"source-data",view->data->self}},recipe});
+    if(!SetExpect(data.SetDataCommit(std::move(transaction)).status==DataCommitStatus::Succeeded,"Deep balanced recipe must satisfy unified ROI validation."))return false;
+    return true;
+}
+
 bool StartPolyBuildCase()
 {
     vtkNew<vtkCubeSource> cube;
@@ -532,19 +640,19 @@ bool StartPolyBuildCase()
 
     auto operation = BuildPlane(1);
     operation.planeNormalInInputModel = { 1.0, 0.0, 0.0 };
-    const auto params = BuildParams(
-        OrthogonalCropDataSource::PolyData,
-        operation);
+    const auto params = BuildParams(operation);
     const auto result = CropAlgorithm::GetResult(
         cube->GetOutput(),
         params,
         BuildPayload(params.operations, params.nodeCount));
+    const auto cancelled = CropAlgorithm::GetResult(cube->GetOutput(), params,
+        BuildPayload(params.operations, params.nodeCount), [] { return true; });
     double bounds[6] = {};
     if (result.polyData) {
         result.polyData->GetBounds(bounds);
     }
     return SetExpect(
-        result.isSucceeded
+        result.isSucceeded && cancelled.isCancelled && !cancelled.polyData
             && result.polyData
             && result.polyData.GetPointer() != cube->GetOutput()
             && result.polyData->GetNumberOfPoints() > 0
@@ -552,6 +660,47 @@ bool StartPolyBuildCase()
             && bounds[0] >= -1.0e-6
             && bounds[1] <= 1.0 + 1.0e-6,
         "PolyData build should DeepCopy one clipped kept half from the temporary pipeline.");
+}
+
+bool StartCanonicalRootCase()
+{
+    TestDataPort data;
+    auto image=vtkSmartPointer<vtkImageData>::New();image->SetDimensions(3,1,1);image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    image->GetPointData()->GetScalars()->FillComponent(0,7);
+    auto mask=vtkSmartPointer<vtkImageData>::New();mask->CopyStructure(image);mask->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    auto* bytes=static_cast<unsigned char*>(mask->GetScalarPointer());bytes[0]=0;bytes[1]=255;bytes[2]=255;
+    const auto view=data.SetPrimaryImage(image,mask);
+    CropInputSnapshot input;input.graph=view->graph;input.binding=view->binding;input.data=view->data;input.image=view;
+    input.inputModelBounds={0,2,0,0,0,0};
+    auto operation=BuildPlane(1);operation.planeCenterInInputModel={0.5,0,0};operation.planeNormalInInputModel={1,0,0};
+    auto params=BuildParams(operation);params.sourceRevision=view->data->self;
+    auto task=CropRouter{}.BuildResultTask(input,params,BuildPayload(params.operations,1,1,params.sourceRevision));if(!task)return false;
+    // A writable rendering wrapper is not authority for frozen Root geometry or M0.
+    view->image->SetOrigin(1000,0,0);view->validityMask->GetPointData()->GetScalars()->FillComponent(0,0);
+    auto future=task->get_future();(*task)();const auto output=future.get();
+    const auto source=std::dynamic_pointer_cast<const ImageGrid3DPayload>(view->data->payload);
+    const auto payload=std::dynamic_pointer_cast<const ImageGrid3DPayload>(output.outputPayload);
+    if(!SetExpect(output.isSucceeded&&payload&&payload->GetValues()==source->GetValues()
+        &&payload->GetGeometry().origin==std::array<double,3>{0,0,0}
+        &&*payload->GetValidityMask()==std::vector<std::uint8_t>{0,255,255}
+        &&output.preparedView->image->image->GetOrigin()[0]==0,
+        "Materialization read mutable VTK geometry/mask instead of canonical Root."))return false;
+    const auto entity=data.CreateDataEntityId();const DataRevisionRef ref{entity,1};
+    auto meshPayload=std::make_shared<const SurfaceMeshPayload>(
+        std::vector<double>{100000000.125,0,0,100000000.375,0,0,100000000.125,0.25,0},
+        std::vector<std::uint64_t>{0,1,2});
+    DataTransaction create;create.outputs.push_back({entity,0,DataTypes::surfaceMesh,{},meshPayload,{}});
+    if(data.SetDataCommit(std::move(create)).status!=DataCommitStatus::Succeeded)return false;
+    input={};input.graph=data.GetDataGraph();input.data=data.GetData(input.graph,ref);input.mesh=data.GetSurfaceMesh(input.graph,ref);
+    input.mesh->mesh->GetBounds(input.inputModelBounds.data());double point[3]={};input.mesh->mesh->GetPoint(0,point);
+    if(!SetExpect(point[0]==100000000.125,"Canonical double mesh coordinates were rounded by the VTK bridge."))return false;
+    operation.planeCenterInInputModel={100000000,0,0};params=BuildParams(operation);params.sourceRevision=ref;
+    task=CropRouter{}.BuildResultTask(input,params,BuildPayload(params.operations,1,1,ref));if(!task)return false;
+    for(vtkIdType i=0;i<3;++i)input.mesh->mesh->GetPoints()->SetPoint(i,0,0,0);
+    auto meshFuture=task->get_future();(*task)();const auto cropped=meshFuture.get();
+    double bounds[6]={};if(cropped.polyData)cropped.polyData->GetBounds(bounds);
+    return SetExpect(cropped.isSucceeded&&bounds[0]==100000000.125&&bounds[1]==100000000.375,
+        "Materialization read mutable VTK points instead of canonical Root mesh.");
 }
 
 bool StartRouterTaskCase()
@@ -564,18 +713,23 @@ bool StartRouterTaskCase()
     values[0] = 1;
     values[1] = 2;
 
+    TestDataPort data;
+    const auto imageView = data.SetPrimaryImage(image);
     CropInputSnapshot input;
-    input.dataSource = OrthogonalCropDataSource::ImageData;
-    input.inputVersion = 7;
+    input.graph = imageView->graph;
+    input.binding = imageView->binding;
+    input.data = imageView->data;
     input.inputModelBounds = { 0.0, 1.0, -0.5, 0.5, -0.5, 0.5 };
-    input.imageData = image;
+    input.image = imageView;
 
     auto operation = BuildPlane(1);
     operation.planeCenterInInputModel = { -1.0, 0.0, 0.0 };
     operation.planeNormalInInputModel = { 1.0, 0.0, 0.0 };
-    auto params = BuildParams(OrthogonalCropDataSource::ImageData, operation);
+    auto params = BuildParams(operation);
+    params.sourceRevision = imageView->data->self;
     CropRouter router;
-    const auto payload = BuildPayload(params.operations, params.nodeCount);
+    const auto payload = BuildPayload(
+        params.operations, params.nodeCount, 1, params.sourceRevision);
     auto task = router.BuildResultTask(input, params, payload);
     bool isPassed = SetExpect(
         task.has_value(),
@@ -587,15 +741,51 @@ bool StartRouterTaskCase()
     (*task)();
     const auto result = future.get();
     isPassed = SetExpect(
-        result.isSucceeded && result.inputVersion == 7 && result.nodeCount == 1,
-        "Router build task should return the captured input version and prefix.") && isPassed;
+        result.isSucceeded
+            && result.sourceRevision == imageView->data->self
+            && result.nodeCount == 1,
+        "Router build task should return the captured source revision and prefix.") && isPassed;
 
-    params.inputVersion = 8;
+    params.sourceRevision = GetSourceRevision(8, 2);
     isPassed = SetExpect(
         !router.BuildResultTask(input, params, payload).has_value(),
-        "Router should reject params/snapshot version mismatch before worker creation.") && isPassed;
+        "Router should reject params/snapshot revision mismatch before worker creation.") && isPassed;
     return isPassed;
 }
+bool StartPublicRoiExtentCase()
+{
+    auto image=vtkSmartPointer<vtkImageData>::New();
+    image->SetExtent(10,12,-4,-3,7,8); image->SetSpacing(.5,2,3); image->SetOrigin(1,2,3);
+    const double direction[9]={0,-1,0,1,0,0,0,0,1}; image->SetDirectionMatrix(direction);
+    image->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    auto* values=static_cast<unsigned char*>(image->GetScalarPointer());
+    for (int i=0;i<12;++i) values[i]=static_cast<unsigned char>(i+1);
+    auto validity=vtkSmartPointer<vtkImageData>::New(); validity->CopyStructure(image); validity->AllocateScalars(VTK_UNSIGNED_CHAR,1);
+    auto* valid=static_cast<unsigned char*>(validity->GetScalarPointer()); std::fill(valid,valid+12,1); valid[0]=0;
+    TestDataPort data; const auto view=data.SetPrimaryImage(image,validity);
+    if (!view) return SetExpect(false,"nonzero extent fixture failed");
+    RoiRequest request; request.definition.source=view->data->self; request.metadata.name="extent";
+    RoiNode node; node.primitive.shape=RoiShape::HalfSpace; node.primitive.origin={8,0,0}; node.primitive.normal={1,0,0}; request.definition.nodes={node};
+    const auto made=data.SetRoi(request);
+    if (!made.roi) return SetExpect(false,"nonzero extent ROI failed");
+    const auto roi=data.GetRoi(data.GetDataGraph(),made.roi->revision,view->data->self);
+    CropInputSnapshot input; input.graph=view->graph; input.binding=view->binding; input.data=view->data; input.image=view;
+    image->GetBounds(input.inputModelBounds.data());
+    CropBuildParams params;
+    params.availableRamBytes=128*1024*1024;
+    const auto result=CropAlgorithm::GetRoiResult(input,params,roi.roi,{});
+    if (!SetExpect(result.isSucceeded && result.maskImage && result.imageData,"nonzero extent ROI crop failed")) return false;
+    const auto* mask=static_cast<const unsigned char*>(result.maskImage->GetScalarPointer());
+    const auto* copied=static_cast<const unsigned char*>(result.imageData->GetScalarPointer());
+    for (int i=0;i<12;++i) if ((mask[i]!=0)!=(i/3%2==0 && i!=0) || copied[i]!=values[i])
+        return SetExpect(false,"nonzero extent/rotated physical mapping or existing validity changed");
+    const auto cancelled=CropAlgorithm::GetRoiResult(input,params,roi.roi,[]{return true;});
+    if(!SetExpect(!cancelled.isSucceeded && cancelled.isCancelled && !cancelled.imageData,"cancelled public ROI crop leaked output"))return false;
+    int polls=0;const auto midChunk=CropAlgorithm::GetRoiResult(input,params,roi.roi,[&]{return ++polls>2;});
+    return SetExpect(midChunk.isCancelled&&!midChunk.isSucceeded&&midChunk.failureReason==CropFailure::Cancelled&&!midChunk.outputPayload,
+        "ROI chunk cancellation must use the public Cancelled terminal without publishing a partial mask.");
+}
+
 }
 
 int CropAlgorithmSuite::GetFailCount() const
@@ -607,7 +797,12 @@ int CropAlgorithmSuite::GetFailCount() const
     failureCount += StartPrefixCase() ? 0 : 1;
     failureCount += StartSnapshotCase() ? 0 : 1;
     failureCount += StartImageBuildCase() ? 0 : 1;
+    failureCount += StartCancelledBuildCase() ? 0 : 1;
+    failureCount += StartFourShapeImageCase() ? 0 : 1;
+    failureCount += StartCurvedRecipeCase() ? 0 : 1;
     failureCount += StartPolyBuildCase() ? 0 : 1;
+    failureCount += StartPublicRoiExtentCase() ? 0 : 1;
     failureCount += StartRouterTaskCase() ? 0 : 1;
+    failureCount += StartCanonicalRootCase() ? 0 : 1;
     return failureCount;
 }

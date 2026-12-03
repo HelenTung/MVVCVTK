@@ -1,3 +1,7 @@
+// 测试用途：验证 Qt 与 VTK OpenGL 窗口的创建、会话接入和基础渲染。
+#include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "App/Services/FeatureViewService.h"
 #include "Host/HostFeature.h"
 #include "Host/VtkAppHostSession.h"
@@ -7,6 +11,8 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QGuiApplication>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QStringList>
 #include <QSurfaceFormat>
 #include <QTimer>
@@ -19,10 +25,12 @@
 #include <vtkNew.h>
 #include <vtkRendererCollection.h>
 
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -104,7 +112,7 @@ public:
     {
         if (!m_views || !m_read || !m_data || !m_host
             || !m_feature || !m_overlay
-            || !m_data->GetImageSnapshot()) {
+            || !m_data->GetPrimaryImage()) {
             return false;
         }
         ImageReadRequest request;
@@ -127,7 +135,7 @@ public:
 private:
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<ImageReadPort> m_read;
-    std::shared_ptr<TrustedFeatureDataPort> m_data;
+    std::shared_ptr<TrustedDataPort> m_data;
     std::shared_ptr<FeatureHostControl> m_host;
     std::shared_ptr<FeatureViewService> m_feature;
     std::shared_ptr<OverlayService> m_overlay;
@@ -135,7 +143,7 @@ private:
 
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     static_assert(
         QT_VERSION == QT_VERSION_CHECK(5, 14, 2),
@@ -203,12 +211,24 @@ int main(int argc, char* argv[])
         return config;
     };
 
+    // sendOwnerTask 会话走异步关闭契约：按 owner 节奏有界泵送 Stop 直到真正停止。
+    const auto stopSessionUntilDone = [](VtkAppHostSession* target) {
+        if (!target) return true;
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (target->Stop()) return true;
+            // 直接 Stop 不依赖事件循环；sleep 让 render worker 有机会退出。
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return target->GetIsStopped();
+    };
     std::function<void(bool, const char*)> sendExit;
     sendExit = [&](bool isSucceeded, const char* reason) {
         if (isFinished) return;
         isFinished = true;
 
-        const bool isStopped = !session || session->Stop();
+        const bool isStopped = stopSessionUntilDone(session.get());
         session.reset();
         feature.reset();
         const bool isFirstDetached =
@@ -220,7 +240,7 @@ int main(int argc, char* argv[])
             auto second = std::make_unique<VtkAppHostSession>(
                 getConfig("clean-room-second"));
             const bool isSecondBuilt = second->BuildSession();
-            const bool isSecondStopped = second->Stop();
+            const bool isSecondStopped = stopSessionUntilDone(second.get());
             second.reset();
             isWindowReusable = isSecondBuilt
                 && isSecondStopped
@@ -276,11 +296,24 @@ int main(int argc, char* argv[])
             return;
         }
 
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView.viewId = "clean-room-primary";
-        if (!session->AttachTimer(timer)) {
-            sendExit(false, "AttachTimer");
+        if (!HostInternal::SetSessionTimer(*session, timer)) {
+            sendExit(false, "SetSessionTimer");
+            return;
+        }
+        widget.makeCurrent();
+        if (auto* context = QOpenGLContext::currentContext()) {
+            auto* functions = context->functions();
+            while (functions
+                && functions->glGetError() != GL_NO_ERROR) {
+            }
+        }
+        const bool isStarted = HostInternal::ActivateSession(*session);
+        widget.doneCurrent();
+        if (!isStarted) {
+            sendExit(false, "Start");
             return;
         }
 
@@ -291,6 +324,9 @@ int main(int argc, char* argv[])
         };
         reload.geometry.spacing = { 1.0f, 1.0f, 1.0f };
         reload.geometry.origin = { 0.0f, 0.0f, 0.0f };
+        reload.metadata.identity.datasetId = "qt-host-smoke";
+        reload.metadata.source.kind = ImageSourceKind::Memory;
+        reload.metadata.source.uri = "memory://qt-host-smoke";
         reload.voxels.resize(
             sideLength * sideLength * sideLength);
         for (std::size_t index = 0;
@@ -299,7 +335,7 @@ int main(int argc, char* argv[])
             reload.voxels[index] = static_cast<float>(index);
         }
 
-        const bool isAccepted = session->SendRequestResult(
+        const bool isAccepted = (session->SendRequest(
             std::move(reload),
             [&](HostResult result) {
                 const bool isLoaded = result.isSucceeded
@@ -316,46 +352,53 @@ int main(int argc, char* argv[])
                     viewRequest.mode = HostRenderMode::Volume;
                     viewRequest.opacity = 0.7;
                     viewRequest.isAxesVisible = true;
-                    int viewResultCount = 0;
-                    HostResult viewResult;
+                    auto viewResultCount = std::make_shared<int>(0);
                     const bool isViewAccepted =
-                        session->SendRequestResult(
+                        (session->SendRequest(
                             std::move(viewRequest),
-                            [&viewResultCount, &viewResult](
-                                HostResult value) {
-                                ++viewResultCount;
-                                viewResult = std::move(value);
-                            });
-                    if (!isViewAccepted
-                        || viewResultCount != 1
-                        || !viewResult.isSucceeded
-                        || viewResult.errorCode
-                            != HostErrorCode::None) {
-                        sendExit(false, "view command");
-                        return;
-                    }
+                            [&, viewResultCount](HostResult viewResult) {
+                                ++(*viewResultCount);
+                                QTimer::singleShot(
+                                    0,
+                                    &widget,
+                                    [&, viewResultCount,
+                                        viewResult = std::move(viewResult)]() {
+                                        if (*viewResultCount != 1
+                                            || !viewResult.isSucceeded
+                                            || viewResult.errorCode
+                                                != HostErrorCode::None) {
+                                            sendExit(false, "view command");
+                                            return;
+                                        }
 
-                    const auto state = session->GetRenderViewState(
-                        HostViewTarget{
-                            "clean-room-primary",
-                            false,
-                            HostRenderViewRole::Primary3D
-                        });
-                    const auto* endpoint = session->GetPrimaryEndpoint();
-                    const bool hasCommittedData = state
-                        && state->scalarRange[0] == 0.0
-                        && state->scalarRange[1] == 511.0;
-                    if (!endpoint || !endpoint->renderWindow
-                        || !hasCommittedData
-                        || !feature
-                        || !feature->GetPortsValid()) {
-                        sendExit(false, "committed state");
-                        return;
+                                        const auto state =
+                                            session->GetRenderViewState(
+                                                HostViewTarget{
+                                                    "clean-room-primary",
+                                                    false,
+                                                    HostRenderViewRole::Primary3D
+                                                });
+                                        const auto* endpoint =
+                                            session->GetPrimaryEndpoint();
+                                        const bool hasCommittedData = state
+                                            && state->scalarRange[0] == 0.0
+                                            && state->scalarRange[1] == 511.0;
+                                        if (!endpoint
+                                            || !endpoint->renderWindow
+                                            || !hasCommittedData
+                                            || !feature
+                                            || !feature->GetPortsValid()) {
+                                            sendExit(false, "committed state");
+                                            return;
+                                        }
+                                        sendExit(true, "ok");
+                                    });
+                            }).status == HostAdmissionStatus::Accepted);
+                    if (!isViewAccepted) {
+                        sendExit(false, "view command admission");
                     }
-                    endpoint->renderWindow->Render();
-                    sendExit(true, "ok");
                 });
-            });
+            }).status == HostAdmissionStatus::Accepted);
         if (!isAccepted) sendExit(false, "reload admission");
     });
 
@@ -368,4 +411,9 @@ int main(int argc, char* argv[])
     widget.setRenderWindow(
         static_cast<vtkGenericOpenGLRenderWindow*>(nullptr));
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

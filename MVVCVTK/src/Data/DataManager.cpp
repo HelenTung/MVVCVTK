@@ -1,7 +1,21 @@
+#include <future>
+#include "Data/Internal/DataLifetimeAccess.h"
+#include <thread>
 #include "DataManager.h"
+#include "Data/DataGraphStore.h"
+#include "Data/Internal/DataLoadState.h"
+#include "Data/Internal/DataResourceUse.h"
+#include "Data/Internal/ReadBudget.h"
+#include "Data/RoiService.h"
+#include "Geometry/RoiEvaluator.h"
+#include "Data/DataPayloads.h"
+#include "Data/Internal/PayloadFactories.h"
+#include "Data/VtkDataBridge.h"
 #include "Platform/Path.h"
+#include "Data/Internal/AtomicFileOutput.h"
 #include <vtkDataArray.h>
 #include <vtkFloatArray.h>
+#include <vtkImageData.h>
 #include <vtkPointData.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkClipPolyData.h>
@@ -24,43 +38,101 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 #include <vtkTransform.h>
 #include <vtkImageReslice.h>
 #include <vtkImageChangeInformation.h>
 #include <vtkPNGWriter.h>
 #include <vtkImageImport.h>
-#include <vtkImageAppend.h>
 #include <vtkMatrix3x3.h>
 #include <vtkMatrix4x4.h>
 #include <cstring>
 #include "MemMappedFile.h"
 
+namespace {
+template<std::size_t PixelBytes>
+void CopyFlippedRow(unsigned char* target, const unsigned char* source, int width)
+{
+    for (int x=0;x<width;++x)
+        std::memcpy(target + static_cast<std::size_t>(width-1-x)*PixelBytes,
+            source + static_cast<std::size_t>(x)*PixelBytes, PixelBytes);
+}
+void CopyFlippedRow(unsigned char* target, const unsigned char* source, int width, std::size_t pixelBytes)
+{
+    // 常见像素宽度使用编译期 memcpy 长度，避免每个体素调用动态长度 memcpy。
+    switch (pixelBytes) {
+    case 1: return CopyFlippedRow<1>(target,source,width);
+    case 2: return CopyFlippedRow<2>(target,source,width);
+    case 3: return CopyFlippedRow<3>(target,source,width);
+    case 4: return CopyFlippedRow<4>(target,source,width);
+    case 8: return CopyFlippedRow<8>(target,source,width);
+    case 12: return CopyFlippedRow<12>(target,source,width);
+    case 16: return CopyFlippedRow<16>(target,source,width);
+    default:
+        for (int x=0;x<width;++x)
+            std::memcpy(target + static_cast<std::size_t>(width-1-x)*pixelBytes,
+                source + static_cast<std::size_t>(x)*pixelBytes,pixelBytes);
+    }
+}
+// IEEE binary16 -> binary32 的精确映射（含 NaN 载荷、Inf、非规格数与 ±0）；
+// 65536 项查表在首次使用时构建，线程安全。仅用于 float16 源文件加载。
+float HalfBitsToFloat(std::uint16_t h)
+{
+    const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1fu;
+    std::uint32_t mant = h & 0x03ffu;
+    std::uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; --e; }
+            mant &= 0x03ffu;
+            out = sign | (std::uint32_t(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float value = 0;
+    std::memcpy(&value, &out, sizeof value);
+    return value;
+}
+const float* GetHalfToFloatTable()
+{
+    static const std::vector<float> table = [] {
+        std::vector<float> values(65536);
+        for (std::size_t i = 0; i < values.size(); ++i)
+            values[i] = HalfBitsToFloat(static_cast<std::uint16_t>(i));
+        return values;
+    }();
+    return table.data();
+}
+}
+
 class BaseDataManager::Impl final {
 public:
     Impl()
-        : m_current(std::make_shared<TrustedImageState>(TrustedImageState{
-            vtkSmartPointer<vtkImageData>::New(),
-            {},
-            { 0, 0, 0 },
-            { 1.0, 1.0, 1.0 },
-            { 0.0, 0.0, 0.0 },
-            { 0.0, 0.0 },
-            0 }))
+        : m_graph(std::make_shared<DataGraphStore>())
+        , m_vtk(std::make_shared<VtkDataBridge>())
     {
     }
 
     static bool ExportRaw(
-        const TrustedImageSnapshot& imageSnapshot,
+        const VtkImageGridSnapshot& imageSnapshot,
         const std::string& outputDir,
         const std::array<double, 16>& modelToWorldMatrix,
         const TaskStopToken& stopToken);
     static bool ExportMesh(
-        const TrustedImageSnapshot& imageSnapshot,
+        const VtkImageGridSnapshot& imageSnapshot,
         const std::string& outputDir,
         const DataExportParams& params,
         const TaskStopToken& stopToken);
@@ -75,21 +147,89 @@ public:
         const int dimensions[3],
         const std::string& extension);
 
-    static std::array<double, 3> GetRasOrigin(
-        const std::array<double, 3>& lpsOrigin,
-        const int dims[3],
-        const std::array<double, 3>& spacing)
-    {
-        std::array<double, 3> rasOrigin = {
-            -lpsOrigin[0], -lpsOrigin[1], lpsOrigin[2]
+    struct RasGeometry final {
+        std::array<double, 3> spacing = { 1.0, 1.0, 1.0 };
+        std::array<double, 3> origin = { 0.0, 0.0, 0.0 };
+        std::array<double, 9> direction = {
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0
         };
-        if (dims[0] > 0) {
-            rasOrigin[0] -= static_cast<double>(dims[0] - 1) * spacing[0];
+    };
+
+    static RasGeometry GetRasGeometry(const VolumeLayout& layout)
+    {
+        const auto& dimensions = layout.GetDimensions();
+        const auto& inputSpacing = layout.GetSpacing();
+        const auto& inputOrigin = layout.GetOrigin();
+        const auto& inputDirection = layout.GetDirection();
+        constexpr std::array<double, 3> lpsToRas = {
+            -1.0, -1.0, 1.0
+        };
+
+        RasGeometry result;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            result.spacing[axis] = static_cast<double>(
+                inputSpacing[axis]);
         }
-        if (dims[1] > 0) {
-            rasOrigin[1] -= static_cast<double>(dims[1] - 1) * spacing[1];
+        for (std::size_t row = 0; row < 3; ++row) {
+            double lastSourcePoint = static_cast<double>(
+                inputOrigin[row]);
+            for (std::size_t column = 0; column < 2; ++column) {
+                lastSourcePoint += inputDirection[row * 3 + column]
+                    * result.spacing[column]
+                    * static_cast<double>(dimensions[column] - 1);
+            }
+            result.origin[row] = lpsToRas[row] * lastSourcePoint;
+            for (std::size_t column = 0; column < 3; ++column) {
+                result.direction[row * 3 + column] =
+                    lpsToRas[row]
+                    * inputDirection[row * 3 + column]
+                    * lpsToRas[column];
+            }
         }
-        return rasOrigin;
+        return result;
+    }
+
+    static void SetDirection(
+        vtkImageData& image,
+        const std::array<double, 9>& direction)
+    {
+        auto matrix = vtkSmartPointer<vtkMatrix3x3>::New();
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 3; ++column) {
+                matrix->SetElement(
+                    static_cast<int>(row),
+                    static_cast<int>(column),
+                    direction[row * 3 + column]);
+            }
+        }
+        image.SetDirectionMatrix(matrix);
+    }
+
+    static std::optional<ImageMetadata> GetResolvedMetadata(
+        ImageMetadata metadata,
+        const ImageSourceKind expectedKind,
+        const std::uint64_t actualByteSize)
+    {
+        if (!GetImageMetadataValid(metadata)
+            || metadata.source.kind != expectedKind
+            || actualByteSize == 0
+            || (metadata.source.byteSize != 0
+                && metadata.source.byteSize != actualByteSize)) {
+            return std::nullopt;
+        }
+        metadata.source.byteSize = actualByteSize;
+        return metadata;
+    }
+
+    static std::optional<ImageMetadata> GetResolvedMetadata(
+        const VolumeLayout& layout,
+        const ImageSourceKind expectedKind,
+        const std::uint64_t actualByteSize)
+    {
+        return GetResolvedMetadata(
+            layout.GetMetadata(), expectedKind, actualByteSize);
     }
 
     static std::optional<size_t> GetVoxelCount(const int dims[3])
@@ -252,7 +392,7 @@ public:
     }
 
     struct ReadPlan final {
-        TrustedImageSnapshot snapshot;
+        VtkImageGridSnapshot snapshot;
         vtkDataArray* values = nullptr;
         vtkDataArray* mask = nullptr;
         std::array<std::size_t, 3> sourceDims = { 0, 0, 0 };
@@ -286,7 +426,7 @@ public:
     }
 
     static ReadPlanResult GetReadPlan(
-        TrustedImageSnapshot snapshot,
+        VtkImageGridSnapshot snapshot,
         const ImageReadRequest& request)
     {
         ReadPlanResult result;
@@ -310,7 +450,7 @@ public:
             const auto extentSize = maxIndex - minIndex + 1;
             if (dims[axis] <= 0
                 || extentSize != static_cast<std::int64_t>(dims[axis])
-                || plan.snapshot->dims[axis] != dims[axis]) {
+                || !plan.snapshot->data) {
                 result.error = ImageReadError::InvalidData;
                 return result;
             }
@@ -474,7 +614,13 @@ public:
                     * sourceIndex * sourceSpacing[column];
             }
         }
-        state.scalarRange = plan.snapshot->scalarRange;
+        const auto* imagePayload = plan.snapshot->data
+            ? dynamic_cast<const ImageGrid3DPayload*>(
+                plan.snapshot->data->payload.get())
+            : nullptr;
+        state.scalarRange = imagePayload
+            ? imagePayload->GetScalarRange()
+            : std::array<double, 2>{ 0.0, 0.0 };
         state.valueType = plan.valueType;
         state.componentBytes = static_cast<std::size_t>(
             plan.values->GetDataTypeSize());
@@ -483,7 +629,10 @@ public:
         state.region = plan.region;
         state.voxelOffset = voxelOffset;
         state.voxelCount = voxelCount;
-        state.version = plan.snapshot->version;
+        state.dataRevision = plan.snapshot->data
+            ? plan.snapshot->data->self : DataRevisionRef{};
+        state.bindingRevision = plan.snapshot->binding
+            ? plan.snapshot->binding->revision : 0;
         return state;
     }
 
@@ -548,34 +697,14 @@ public:
         }
     }
 
-    bool SetCurrent(TrustedImageState state)
-    {
-        if (!state.image
-            || !GetMaskValid(state.image, state.validityMask)) {
-            return false;
-        }
-        auto nextState = std::make_shared<TrustedImageState>(std::move(state));
-        std::shared_ptr<const TrustedImageState> retiredState;
-        {
-            std::lock_guard<std::mutex> lock(m_dataMutex);
-            if (!m_current
-                || m_current->version == std::numeric_limits<DataVersion>::max()) {
-                return false;
-            }
-            nextState->version = m_current->version + 1;
-            retiredState = std::move(m_current);
-            m_current = std::move(nextState);
-        }
-        return true;
-    }
-
-    // current TrustedImageState 与 scalar range 共用此锁；snapshot 是跨字段一致性的读取入口。
-    mutable std::mutex m_dataMutex;
-    // current 只向受控内部消费链发布 const owner；写入只能通过 DataManager 提交新批次。
-    TrustedImageSnapshot m_current;
-    mutable std::mutex m_pendingMutex;
-    TrustedImageSnapshot m_pending;
-    // 与 current image 同批提交的 RAS 物理轴间距 [x,y,z]，单位沿用输入。
+    std::shared_ptr<DataGraphStore> m_graph;
+    std::shared_ptr<VtkDataBridge> m_vtk;
+    // B4 (D-03b): owner-thread pending prepared resources keyed by output
+    // entity; consumed by the next successful commit of that entity.
+    std::map<DataEntityId, std::vector<DataInternal::PreparedResource>> preparedResources;
+    mutable std::mutex m_loadMutex;
+    DataLoadStageSnapshot m_loadStage;
+    DataInternal::LoadState m_loadState;
 
     bool SetRasScalars(
         const float* src,
@@ -605,19 +734,24 @@ public:
         }
 
         if (availableCount == totalCount) {
-            for (size_t z = 0; z < nz; ++z) {
-                if (stopToken.GetIsStopped()) return false;
-                const size_t srcSliceOffset = z * sliceSize;
-                const size_t dstSliceOffset = z * sliceSize;
-                for (size_t y = 0; y < ny; ++y) {
-                    const float* srcRow = src + srcSliceOffset + y * nx;
-                    float* dstRow = dst + dstSliceOffset + (ny - 1 - y) * nx;
-                    for (size_t x = 0; x < nx; ++x) {
-                        dstRow[nx - 1 - x] = srcRow[x];
-                    }
+            const auto convert = [&](std::size_t first, std::size_t last) {
+                for (auto z = first; z < last; ++z) {
+                    if (stopToken.GetIsStopped()) return false;
+                    std::reverse_copy(src + z * sliceSize, src + (z + 1) * sliceSize,
+                        dst + z * sliceSize);
                 }
-            }
-            return true;
+                return !stopToken.GetIsStopped();
+            };
+            // 有限数量的独立 Z 分块，不等待 Host 单一工作队列中的子任务。
+            const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+                : std::min({nz, std::size_t{4},
+                    static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+            std::vector<std::future<bool>> work;
+            for (std::size_t i = 1; i < workers; ++i)
+                work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+            bool isSucceeded = convert(0, nz / workers);
+            for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+            return isSucceeded;
         }
 
         std::fill(dst, dst + totalCount, 0.0f);
@@ -635,6 +769,106 @@ public:
         }
 
         return !stopToken.GetIsStopped();
+    }
+
+    // uint16 源：与 float32 路径相同的 LPS→RAS（整片反向）与分块，值原样转 float32。
+    bool SetRasScalarsU16(
+        const std::uint16_t* src,
+        float* dst,
+        const int dims[3],
+        size_t availableCount,
+        const TaskStopToken& stopToken) const
+    {
+        const auto voxelCount = GetVoxelCount(dims);
+        if (!voxelCount) {
+            return false;
+        }
+        const size_t nx = static_cast<size_t>(dims[0]);
+        const size_t ny = static_cast<size_t>(dims[1]);
+        const size_t nz = static_cast<size_t>(dims[2]);
+        const size_t sliceSize = nx * ny;
+        const size_t totalCount = *voxelCount;
+
+        if (!dst || totalCount == 0 || availableCount > totalCount
+            || stopToken.GetIsStopped()) {
+            return false;
+        }
+        if (!src || availableCount == 0) {
+            std::fill(dst, dst + totalCount, 0.0f);
+            return !stopToken.GetIsStopped();
+        }
+        if (availableCount != totalCount) {
+            return false;
+        }
+        const auto convert = [&](std::size_t first, std::size_t last) {
+            for (auto z = first; z < last; ++z) {
+                if (stopToken.GetIsStopped()) return false;
+                const auto* begin = src + z * sliceSize;
+                auto* out = dst + z * sliceSize;
+                for (std::size_t i = 0; i < sliceSize; ++i)
+                    out[i] = static_cast<float>(begin[sliceSize - 1 - i]);
+            }
+            return !stopToken.GetIsStopped();
+        };
+        const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+            : std::min({nz, std::size_t{4},
+                static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+        std::vector<std::future<bool>> work;
+        for (std::size_t i = 1; i < workers; ++i)
+            work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+        bool isSucceeded = convert(0, nz / workers);
+        for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+        return isSucceeded;
+    }
+
+    // float16 源：逐体素查表转 float32；翻转与分块同 uint16/float32 路径。
+    bool SetRasScalarsF16(
+        const std::uint16_t* src,
+        float* dst,
+        const int dims[3],
+        size_t availableCount,
+        const TaskStopToken& stopToken) const
+    {
+        const auto voxelCount = GetVoxelCount(dims);
+        if (!voxelCount) {
+            return false;
+        }
+        const size_t nx = static_cast<size_t>(dims[0]);
+        const size_t ny = static_cast<size_t>(dims[1]);
+        const size_t nz = static_cast<size_t>(dims[2]);
+        const size_t sliceSize = nx * ny;
+        const size_t totalCount = *voxelCount;
+        if (!dst || totalCount == 0 || availableCount > totalCount
+            || stopToken.GetIsStopped()) {
+            return false;
+        }
+        if (!src || availableCount == 0) {
+            std::fill(dst, dst + totalCount, 0.0f);
+            return !stopToken.GetIsStopped();
+        }
+        if (availableCount != totalCount) {
+            return false;
+        }
+        const float* const table = GetHalfToFloatTable();
+        const auto convert = [&](std::size_t first, std::size_t last) {
+            for (auto z = first; z < last; ++z) {
+                if (stopToken.GetIsStopped()) return false;
+                const auto* begin = src + z * sliceSize;
+                auto* out = dst + z * sliceSize;
+                for (std::size_t i = 0; i < sliceSize; ++i)
+                    out[i] = table[begin[sliceSize - 1 - i]];
+            }
+            return !stopToken.GetIsStopped();
+        };
+        const auto workers = totalCount < 4U * 1024U * 1024U ? std::size_t{1}
+            : std::min({nz, std::size_t{4},
+                static_cast<std::size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+        std::vector<std::future<bool>> work;
+        for (std::size_t i = 1; i < workers; ++i)
+            work.push_back(std::async(std::launch::async, convert, nz * i / workers, nz * (i + 1) / workers));
+        bool isSucceeded = convert(0, nz / workers);
+        for (auto& task : work) isSucceeded = task.get() && isSucceeded;
+        return isSucceeded;
     }
 
     std::string GetOrientName(Orientation value) const
@@ -682,12 +916,14 @@ public:
     vtkSmartPointer<vtkImageData> LoadImage(
         const std::string& inputPath,
         const VolumeLayout& layout,
-        const TaskStopToken& stopToken);
+        const TaskStopToken& stopToken,
+        std::uint64_t& sourceByteSize);
 
 private:
     bool SetLpsRasImage(
         vtkImageData* source,
         vtkImageData* target,
+        const VolumeLayout& layout,
         const TaskStopToken& stopToken) const;
 };
 
@@ -698,21 +934,325 @@ BaseDataManager::BaseDataManager()
 
 BaseDataManager::~BaseDataManager() = default;
 
+RoiReadResult BaseDataManager::GetRoi(const DataGraphSnapshot& graph,
+    const DataRevisionRef& roiRef, const DataRevisionRef& sourceRef) const
+{
+    return RoiEvaluator::GetRoi(graph, roiRef, sourceRef);
+}
+
+RoiResult BaseDataManager::SetRoi(const RoiRequest& request)
+{
+    return RoiService(*m_impl->m_graph).SetRoi(request);
+}
+
+RoiOperationResult BaseDataManager::GetRoiOperation(const DataGraphSnapshot& graph,const RoiOperationRequest& request) const
+{
+    return RoiService::GetOperation(graph,request);
+}
+RoiReadResult BaseDataManager::GetRoiPreview(const DataGraphSnapshot& graph,const RoiDefinition& definition) const
+{
+    return RoiEvaluator::GetPreview(graph,definition);
+}
+RoiOperationResult BaseDataManager::SetRoiOperation(const RoiOperationRequest& request)
+{
+    return RoiService(*m_impl->m_graph).SetOperation(request);
+}
+
+namespace {
+// Opaque payload of one prepared ROI operation. The type stays private to this
+// translation unit; the candidate factory only transports it as
+// shared_ptr<const void>. Commit copies it so a candidate is not one-shot.
+struct PreparedRoiOperation final : RoiPreparedPayload {
+    RoiOperationResult result;
+    std::string signature;
+};
+} // namespace
+
+FeatureInternal::RoiPrepareResult BaseDataManager::PrepareRoiOperation(
+    const DataGraphSnapshot& graph, const RoiOperationRequest& request) const
+{
+    FeatureInternal::RoiPrepareResult prepared;
+    try {
+        auto result = RoiService::GetOperation(graph, request);
+        prepared.error = result.error;
+        prepared.message = result.message;
+        prepared.prepared = result; // Phase 1 projection for the caller's UI state
+        if (result.error != RoiError::None) return prepared;
+        auto payload = std::make_shared<PreparedRoiOperation>();
+        payload->result = std::move(result);
+        payload->signature = FeatureInternal::ComputeRoiPreparedSignature(
+            request, payload->result);
+        prepared.candidate =
+            RoiPreparedCandidateFactory::Create(std::move(payload));
+        if (!prepared.candidate) {
+            prepared.error = RoiError::Unavailable;
+            prepared.message = "ROI candidate allocation failed.";
+            prepared.prepared = {};
+            prepared.prepared.error = prepared.error;
+        }
+    }
+    catch (const std::bad_alloc&) {
+        prepared.error = RoiError::TooLarge;
+        prepared.message = "ROI preparation allocation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    catch (...) {
+        prepared.error = RoiError::InvalidRequest;
+        prepared.message = "ROI preparation failed.";
+        prepared.prepared = {};
+        prepared.prepared.error = prepared.error;
+    }
+    return prepared;
+}
+
+RoiOperationResult BaseDataManager::CommitRoiOperation(
+    const RoiOperationRequest& request,
+    const std::shared_ptr<const RoiPreparedCandidate>& candidate)
+{
+    RoiOperationResult result;
+    if (!candidate) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI commit requires a prepared candidate.";
+        return result;
+    }
+    const auto payload = std::dynamic_pointer_cast<const PreparedRoiOperation>(
+        RoiPreparedCandidateFactory::GetPayload(*candidate));
+    if (!payload) {
+        result.error = RoiError::Unavailable;
+        result.message = "ROI candidate does not belong to this data layer.";
+        return result;
+    }
+    // The mandatory private signature is verified by the Service inside its
+    // existing controlled error conversion; no duplicate outer hash.
+    auto prepared = payload->result;
+    ApplyPreparedMetadata(prepared, request);
+    return RoiService(*m_impl->m_graph).SetOperationCommit(
+        request, std::move(prepared), payload->signature);
+}
+
+
+DataGraphSnapshot BaseDataManager::GetDataGraph() const
+{
+    return m_impl->m_graph->GetDataGraph();
+}
+
+DataSnapshot BaseDataManager::GetData(
+    const DataGraphSnapshot& graph,
+    const DataRevisionRef& ref) const
+{
+    return m_impl->m_graph->GetData(graph, ref);
+}
+
+DataQueryResult BaseDataManager::GetDataQuery(
+    const DataGraphSnapshot& graph,
+    const DataQuery& query) const
+{
+    return m_impl->m_graph->GetDataQuery(graph, query);
+}
+
+std::optional<DataBinding> BaseDataManager::GetDataBinding(
+    const DataGraphSnapshot& graph,
+    const std::string_view name) const
+{
+    return m_impl->m_graph->GetDataBinding(graph, name);
+}
+
+ProjectDataSnapshot BaseDataManager::GetProjectData() const
+{
+    return m_impl->m_graph->GetProjectData();
+}
+
+DataRelationStatus BaseDataManager::GetDataRelation(
+    const DataGraphSnapshot& graph,
+    const DataRevisionRef& data,
+    const std::string_view inputRole,
+    const std::string_view binding) const
+{
+    return graph.view
+        ? graph.view->GetDataRelation(data, inputRole, binding)
+        : DataRelationStatus::Unknown;
+}
+
+VtkImageGridSnapshot BaseDataManager::GetImageGrid(
+    const DataGraphSnapshot& graph,
+    const DataRevisionRef& ref) const
+{
+    auto data = GetData(graph, ref);
+    auto view = m_impl->m_vtk->GetImageGrid(data);
+    if (!view) return {};
+    // 缓存可能源于发布前的 LoadStage；VTK 对象可复用，数据身份必须来自本次正式图。
+    auto retained=std::make_shared<std::pair<DataSnapshot,VtkImageGridSnapshot>>(std::move(data),view);
+    return std::make_shared<const VtkImageGridView>(VtkImageGridView{
+        graph, {}, DataSnapshot(retained, retained->first.get()), view->image, view->validityMask });
+}
+
+VtkImageGridSnapshot BaseDataManager::GetPrimaryImage() const
+{
+    const auto graph = GetDataGraph();
+    const auto binding = GetDataBinding(graph, primaryVolumeBinding);
+    if (!binding || !binding->target) return {};
+    auto data=GetData(graph,*binding->target);
+    auto view = m_impl->m_vtk->GetImageGrid(data);
+    if (!view) return {};
+    auto retained=std::make_shared<std::pair<DataSnapshot,VtkImageGridSnapshot>>(std::move(data),view);
+    return std::make_shared<const VtkImageGridView>(VtkImageGridView{
+        graph, binding, DataSnapshot(retained, retained->first.get()), view->image, view->validityMask });
+}
+
+VtkLabelMapSnapshot BaseDataManager::GetLabelMap(
+    const DataGraphSnapshot& graph,
+    const DataRevisionRef& ref) const
+{
+    return m_impl->m_vtk->GetLabelMap(GetData(graph, ref));
+}
+
+VtkSurfaceMeshSnapshot BaseDataManager::GetSurfaceMesh(
+    const DataGraphSnapshot& graph,
+    const DataRevisionRef& ref) const
+{
+    return m_impl->m_vtk->GetSurfaceMesh(GetData(graph, ref));
+}
+
+DataInternal::DataLifetimeState BaseDataManager::GetLifetimeState(const DataEntityId& scopeId) const
+{
+    return m_impl->m_graph->GetLifetimeState(scopeId);
+}
+
+DataReleaseResult BaseDataManager::ReleaseData(const DataEntityId& scopeId)
+{
+    return m_impl->m_graph->ReleaseData(scopeId);
+}
+
+std::weak_ptr<DataInternal::DataLifetimeAccess> BaseDataManager::GetLifetimeAccess(
+    const DataEntityId& scopeId) const
+{
+    return m_impl->m_graph->GetLifetimeAccess(scopeId);
+}
+
+std::unique_ptr<DataChangeBatch> BaseDataManager::StartDataChanges()
+{
+    return m_impl->m_graph->StartDataChanges();
+}
+
+DataEntityId BaseDataManager::CreateDataEntityId()
+{
+    return m_impl->m_graph->CreateDataEntityId();
+}
+
+bool BaseDataManager::SetDataType(DataTypeDescriptor descriptor)
+{
+    return m_impl->m_graph->SetDataType(std::move(descriptor));
+}
+
+std::shared_ptr<const DataInternal::VtkPreparedDataView> BaseDataManager::SetPreparedDataView(
+    const DataRevisionRef& ref,
+    std::shared_ptr<const DataInternal::VtkPreparedDataView> prepared)
+{
+    auto view = m_impl->m_vtk->SetPreparedDataView(ref, std::move(prepared));
+    if (view && GetDataEntityIdValid(ref.entityId))
+        m_impl->preparedResources[ref.entityId].push_back(view->resourceUse);
+    return view;
+}
+
+bool BaseDataManager::AttachPreparedResource(const DataEntityId& outputEntity,
+    DataInternal::PreparedResource resource)
+{
+    if (!GetDataEntityIdValid(outputEntity) || !resource.lease || resource.owner.empty()
+        || (resource.kind != DataInternal::DataResourceKind::Reader
+            && resource.kind != DataInternal::DataResourceKind::RenderObject)) return false;
+    m_impl->preparedResources[outputEntity].push_back(std::move(resource));
+    return true;
+}
+
+DataCommitResult BaseDataManager::SetDataCommit(DataTransaction transaction, DataCommitReceipt* receipt)
+{
+    const auto receiveCommitted = receipt
+        ? +[](void* context, const DataCommitResult& committed) noexcept {
+            static_cast<DataCommitReceipt*>(context)->SetDataCommitted(committed);
+        } : nullptr;
+    std::map<DataEntityId, DataInternal::TransactionResources> prepared;
+    std::vector<DataEntityId> outputs;
+    outputs.reserve(transaction.outputs.size());
+    for (const auto& output : transaction.outputs) {
+        outputs.push_back(output.entityId);
+        const auto found = m_impl->preparedResources.find(output.entityId);
+        if (found == m_impl->preparedResources.end()) continue;
+        prepared[output.entityId].preparedResources = found->second;
+    }
+    const auto result = m_impl->m_graph->SetDataCommit(
+        std::move(transaction), receipt, receiveCommitted, &prepared);
+    if (result.status == DataCommitStatus::Succeeded
+        || result.status == DataCommitStatus::SucceededHistorical) {
+        for (const auto& entity : outputs) m_impl->preparedResources.erase(entity);
+    }
+    return result;
+}
+
+DataObserverId BaseDataManager::AttachDataChange(
+    DataChangeCallback callback)
+{
+    return m_impl->m_graph->AttachDataChange(std::move(callback));
+}
+
+bool BaseDataManager::DetachDataChange(const DataObserverId observerId)
+{
+    return m_impl->m_graph->DetachDataChange(observerId);
+}
+
+std::optional<ImageDescriptor> BaseDataManager::GetImageDescriptor() const
+{
+    const auto graph = GetDataGraph();
+    const auto binding = GetDataBinding(graph, primaryVolumeBinding);
+    const auto data = binding && binding->target ? GetData(graph, *binding->target) : nullptr;
+    const auto payload = data ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(data->payload) : nullptr;
+    if (!payload || !payload->GetValid()) return std::nullopt;
+    const auto& geometry = payload->GetGeometry();
+    ImageDescriptor result;
+    result.metadata = payload->GetMetadata();
+    result.extent = geometry.extent;
+    result.dims = geometry.dimensions;
+    result.spacing = geometry.spacing;
+    result.origin = geometry.origin;
+    result.direction = geometry.direction;
+    result.scalarRange = payload->GetScalarRange();
+    result.valueType = payload->GetValueType();
+    result.componentBytes = GetImageValueBytes(result.valueType);
+    result.componentCount = payload->GetComponentCount();
+    result.dataRevision = data->self;
+    result.bindingRevision = binding->revision;
+    return result;
+}
+
 vtkSmartPointer<vtkImageData> BaseDataManager::GetVtkImage() const
 {
-    return GetImageState().image;
+    const auto current = GetPrimaryImage();
+    if (!current || !current->image) return {};
+    auto copy = vtkSmartPointer<vtkImageData>::New();
+    copy->DeepCopy(current->image);
+    return copy;
 }
 
 std::array<double, 2> BaseDataManager::GetScalarRange() const
 {
-    std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-    return m_impl->m_current->scalarRange;
+    const auto current = GetPrimaryImage();
+    const auto* payload = current && current->data
+        ? dynamic_cast<const ImageGrid3DPayload*>(current->data->payload.get())
+        : nullptr;
+    return payload
+        ? payload->GetScalarRange()
+        : std::array<double, 2>{ 0.0, 0.0 };
 }
 
 std::array<double, 3> BaseDataManager::GetSpacing() const
 {
-    std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-    return m_impl->m_current->spacing;
+    const auto current = GetPrimaryImage();
+    const auto* payload = current && current->data
+        ? dynamic_cast<const ImageGrid3DPayload*>(current->data->payload.get())
+        : nullptr;
+    return payload
+        ? payload->GetGeometry().spacing
+        : std::array<double, 3>{ 1.0, 1.0, 1.0 };
 }
 
 bool BaseDataManager::SetSpacing(const std::array<double, 3>& spacing)
@@ -724,84 +1264,58 @@ bool BaseDataManager::SetSpacing(const std::array<double, 3>& spacing)
         return false;
     }
 
-    constexpr int maxAttempts = 3;
-    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-        // 2. 锁内取得 immutable current 身份，锁外构造候选批次，避免复制/VTK 调用阻塞读线程。
-        std::shared_ptr<const TrustedImageState> baseState;
-        {
-            std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-            if (!m_impl->m_current || !m_impl->m_current->image) {
-                return false;
-            }
-            if (m_impl->m_current->spacing == spacing) {
-                return true;
-            }
-            if (m_impl->m_current->version == std::numeric_limits<DataVersion>::max()) {
-                return false;
-            }
-            baseState = m_impl->m_current;
-        }
+    const auto current = GetPrimaryImage();
+    const auto* payload = current && current->data
+        ? dynamic_cast<const ImageGrid3DPayload*>(current->data->payload.get())
+        : nullptr;
+    if (!payload || !current->binding) return false;
+    if (payload->GetGeometry().spacing == spacing) return true;
 
-        // spacing 只修改 VTK 外壳；scalar 在版本间保持只读共享，避免复制整卷 voxel。
-        auto candidate = vtkSmartPointer<vtkImageData>::New();
-        candidate->ShallowCopy(baseState->image);
-        candidate->SetSpacing(spacing.data());
-
-        auto nextState = std::make_shared<TrustedImageState>(*baseState);
-        nextState->image = std::move(candidate);
-        if (baseState->validityMask) {
-            auto maskCandidate =
-                vtkSmartPointer<vtkImageData>::New();
-            maskCandidate->ShallowCopy(
-                baseState->validityMask);
-            maskCandidate->SetSpacing(spacing.data());
-            nextState->validityMask =
-                std::move(maskCandidate);
-        }
-        nextState->spacing = spacing;
-        nextState->version = baseState->version + 1;
-        std::shared_ptr<const TrustedImageState> retiredState;
-        {
-            std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-            // 3. 仅当 current 仍是基准对象才提交；并发发布抢先时重试，三次冲突后返回失败。
-            if (m_impl->m_current != baseState) {
-                continue;
-            }
-            retiredState = std::move(m_impl->m_current);
-            m_impl->m_current = std::move(nextState);
-        }
-        return true;
-    }
-    return false;
+    auto geometry = payload->GetGeometry();
+    geometry.spacing = spacing;
+    auto nextPayload = DataInternal::ImageGridPayloadFactory::CreateGeometrySnapshot(*payload, std::move(geometry));
+    if (!nextPayload || !nextPayload->GetValid()) return false;
+    const DataRevisionRef nextRef{
+        current->data->self.entityId,
+        current->data->self.generation + 1 };
+    DataExpectation inputExpectation;
+    inputExpectation.kind = DataExpectationKind::Binding;
+    inputExpectation.binding = std::string(primaryVolumeBinding);
+    inputExpectation.expectedBindingRevision = current->binding->revision;
+    inputExpectation.isTargetChecked = true;
+    inputExpectation.expectedTarget = current->data->self;
+    DataTransaction transaction;
+    transaction.expectations.push_back(std::move(inputExpectation));
+    transaction.outputs.push_back(DataRevisionDraft{
+        current->data->self.entityId,
+        current->data->self.generation,
+        DataTypes::imageGrid3D,
+        current->data->inputs,
+        std::move(nextPayload),
+        DataProvenance{
+            "org.mvvcvtk.host", "set-spacing", "1", "{}" } });
+    transaction.outputs.back().lifetimeScope = CreateDataEntityId();
+    transaction.outputs.back().lifetimePolicy = current->data->lifetimePolicy;
+    transaction.bindings.push_back(DataBindingUpdate{
+        std::string(primaryVolumeBinding),
+        current->binding->revision,
+        true,
+        current->data->self,
+        nextRef });
+    return SetDataCommit(std::move(transaction)).status
+        == DataCommitStatus::Succeeded;
 }
 
-DataVersion BaseDataManager::GetDataVersion() const
+DataBindingRevision BaseDataManager::GetPrimaryBindingRevision() const
 {
-    std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-    return m_impl->m_current->version;
-}
-
-TrustedImageState BaseDataManager::GetImageState() const
-{
-    const auto currentState = GetImageSnapshot();
-    TrustedImageState publicState = *currentState;
-    if (publicState.image) {
-        auto imageCopy = vtkSmartPointer<vtkImageData>::New();
-        imageCopy->DeepCopy(publicState.image);
-        publicState.image = std::move(imageCopy);
-    }
-    if (publicState.validityMask) {
-        auto maskCopy = vtkSmartPointer<vtkImageData>::New();
-        maskCopy->DeepCopy(publicState.validityMask);
-        publicState.validityMask = std::move(maskCopy);
-    }
-    return publicState;
+    const auto primary = GetPrimaryImage();
+    return primary && primary->binding ? primary->binding->revision : 0;
 }
 
 std::optional<ImageReadState>
 BaseDataManager::GetImageReadState() const
 {
-    auto result = GetImageReadResult(imageReadLimit);
+    auto result = GetImageReadResult(0);
     return std::move(result.state);
 }
 
@@ -817,13 +1331,25 @@ ImageReadResult BaseDataManager::GetImageReadResult(
     const ImageReadRequest& request,
     const TaskStopToken& stopToken) const
 {
+    return GetImageReadResult(GetPrimaryImage(), request, stopToken);
+}
+
+ImageReadResult BaseDataManager::GetImageReadResult(
+    const VtkImageGridSnapshot& imageSnapshot,
+    const ImageReadRequest& request,
+    const TaskStopToken& stopToken) const
+{
     ImageReadResult result;
     if (stopToken.GetIsStopped()) {
         result.error = ImageReadError::Cancelled;
         return result;
     }
-    auto planResult = Impl::GetReadPlan(
-        GetImageSnapshot(), request);
+    const auto readLease = StartDataResourceUse(imageSnapshot ? imageSnapshot->data : nullptr, "image-read");
+    if (imageSnapshot && !readLease) {
+        result.error = ImageReadError::ResultRetired;
+        return result;
+    }
+    auto planResult = Impl::GetReadPlan(imageSnapshot, request);
     result.error = planResult.error;
     result.requiredBytes = planResult.requiredBytes;
     if (!planResult.plan
@@ -831,7 +1357,7 @@ ImageReadResult BaseDataManager::GetImageReadResult(
         return result;
     }
     const auto& plan = *planResult.plan;
-    if (plan.requiredBytes > request.maxBytes) {
+    if (plan.requiredBytes > GetReadBudget(request.maxBytes)) {
         result.error = ImageReadError::TooLarge;
         return result;
     }
@@ -881,8 +1407,13 @@ ImageReadChunkResult BaseDataManager::GetImageReadChunk(
         result.error = ImageReadError::Cancelled;
         return result;
     }
-    auto planResult = Impl::GetReadPlan(
-        GetImageSnapshot(), request);
+    const auto imageSnapshot = GetPrimaryImage();
+    const auto readLease = StartDataResourceUse(imageSnapshot ? imageSnapshot->data : nullptr, "image-read");
+    if (imageSnapshot && !readLease) {
+        result.error = ImageReadError::ResultRetired;
+        return result;
+    }
+    auto planResult = Impl::GetReadPlan(imageSnapshot, request);
     result.error = planResult.error;
     result.requiredBytes = planResult.requiredBytes;
     if (!planResult.plan
@@ -903,8 +1434,8 @@ ImageReadChunkResult BaseDataManager::GetImageReadChunk(
 
     const std::size_t voxelBytes = plan.tupleBytes
         + (plan.mask ? 1U : 0U);
-    const std::size_t chunkBytes = std::min(
-        request.maxBytes, imageChunkLimit);
+    const std::size_t chunkBytes = request.maxBytes
+        ? std::min(request.maxBytes, imageChunkLimit) : imageChunkLimit;
     if (chunkBytes < voxelBytes) {
         result.error = ImageReadError::TooLarge;
         return result;
@@ -949,151 +1480,255 @@ ImageReadChunkResult BaseDataManager::GetImageReadChunk(
     return result;
 }
 
-TrustedImageSnapshot BaseDataManager::GetImageSnapshot() const
-{
-    std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-    return m_impl->m_current;
-}
-
-bool BaseDataManager::SetCurrentData(
-    TrustedImageState state,
-    const TrustedImageSnapshot& expectedSnapshot,
-    TrustedImageSnapshot& publishedSnapshot)
-{
-    publishedSnapshot.reset();
-    if (!expectedSnapshot
-        || !state.image
-        || !Impl::GetMaskValid(
-            state.image, state.validityMask)
-        || expectedSnapshot->version
-            == std::numeric_limits<DataVersion>::max()) {
-        return false;
-    }
-
-    auto nextState =
-        std::make_shared<TrustedImageState>(std::move(state));
-    std::shared_ptr<const TrustedImageState> retiredState;
-    {
-        std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-        // 同时比较 owner 身份与 version，避免 ABA 或并发 load 覆盖更晚 current。
-        if (m_impl->m_current != expectedSnapshot
-            || m_impl->m_current->version
-                != expectedSnapshot->version) {
-            return false;
-        }
-        nextState->version = expectedSnapshot->version + 1;
-        retiredState = std::move(m_impl->m_current);
-        m_impl->m_current = std::move(nextState);
-        publishedSnapshot = m_impl->m_current;
-    }
-    return true;
-}
-
 bool BaseDataManager::SetFromBuffer(
     const VolumeBuffer&)
 {
     return false;
 }
 
-bool BaseDataManager::SetCurrentFromPending(bool& hasPending)
+DataLoadStageSnapshot BaseDataManager::GetLoadStage() const
 {
-    const auto pending = GetPendingSnapshot();
-    hasPending = pending != nullptr;
-    if (!pending) return true;
-    TrustedImageSnapshot published;
-    return SetCurrentFromPending(pending, published);
+    std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    return m_impl->m_loadStage;
 }
 
-TrustedImageSnapshot BaseDataManager::GetPendingSnapshot() const
+DataInternal::LoadState BaseDataManager::GetLoadState() const
 {
-    std::lock_guard<std::mutex> lock(m_impl->m_pendingMutex);
-    return m_impl->m_pending;
-}
-
-bool BaseDataManager::SetCurrentFromPending(
-    const TrustedImageSnapshot& expectedPending,
-    TrustedImageSnapshot& publishedSnapshot)
-{
-    publishedSnapshot.reset();
-    if (!expectedPending || !expectedPending->image) return false;
-
-    TrustedImageSnapshot retiredState;
+    DataInternal::LoadState state;
     {
-        // pending 与 current 在同一临界区完成 CAS 和 owner 转移：失败绝不清除
-        // pending，成功也不复制或修改 VTK payload，保证读者只看到单调版本。
-        std::scoped_lock lock(
-            m_impl->m_dataMutex, m_impl->m_pendingMutex);
-        if (m_impl->m_pending != expectedPending
-            || !m_impl->m_current
-            || m_impl->m_current->version
-                == std::numeric_limits<DataVersion>::max()
-            || expectedPending->version
-                != m_impl->m_current->version + 1) {
-            return false;
+        const std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        state = m_impl->m_loadState;
+    }
+    const auto primary = GetDataBinding(GetDataGraph(), primaryVolumeBinding);
+    if (primary) {
+        state.activeBindingRevision = primary->revision;
+        state.activeRevision = primary->target.value_or(DataRevisionRef{});
+    }
+    return state;
+}
+
+void BaseDataManager::SetLoadStatus(const DataRevisionRef& ref, DataInternal::LoadStatus status)
+{
+    const std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    if (m_impl->m_loadState.requestedRevision == ref) {
+        m_impl->m_loadState.status = status;
+    }
+}
+bool BaseDataManager::SetLoadActivation(const DataRevisionRef& ref, DataBindingRevision expectedRevision)
+{
+    const auto graph = GetDataGraph();
+    const auto primary = GetDataBinding(graph, primaryVolumeBinding).value_or(
+        DataBinding{std::string(primaryVolumeBinding), {}, 0});
+    if (primary.revision != expectedRevision || expectedRevision == std::numeric_limits<DataBindingRevision>::max()) return false;
+    auto view = GetImageGrid(graph, ref);
+    if (!view || !view->data) return false;
+    auto prepared = std::make_shared<VtkImageGridView>(*view);
+    prepared->binding = DataBinding{std::string(primaryVolumeBinding), ref, expectedRevision + 1};
+    auto stage = std::make_shared<DataLoadStage>();
+    stage->baseGraph = graph; stage->expectedPrimary = primary; stage->outputRef = ref;
+    stage->output = DataRevisionDraft{ref.entityId, ref.generation, view->data->type,
+        view->data->inputs, view->data->payload, view->data->provenance};
+    stage->image = std::move(prepared);
+    std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    m_impl->m_loadStage = std::move(stage);
+    m_impl->m_loadState.requestedRevision = ref;
+    m_impl->m_loadState.status = DataInternal::LoadStatus::Preparing;
+    return true;
+}
+
+bool BaseDataManager::SetLoadAccepted(const DataLoadStageSnapshot& stage)
+{
+    if (!stage || !stage->image || !stage->image->data) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        if (m_impl->m_loadStage != stage) return false;
+    }
+    const auto existing = GetData(GetDataGraph(), stage->outputRef);
+    if (existing) {
+        const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(existing->payload);
+        const auto staged = std::dynamic_pointer_cast<const ImageGrid3DPayload>(stage->output.payload);
+        return payload && staged && payload->GetValues() == staged->GetValues()
+            && payload->GetValidityMask() == staged->GetValidityMask()
+            && payload->GetValueType() == staged->GetValueType()
+            && payload->GetComponentCount() == staged->GetComponentCount()
+            && payload->GetGeometry().extent == staged->GetGeometry().extent
+            && payload->GetGeometry().spacing == staged->GetGeometry().spacing
+            && payload->GetGeometry().origin == staged->GetGeometry().origin
+            && payload->GetGeometry().direction == staged->GetGeometry().direction
+            && payload->GetGeometry().coordinateFrame == staged->GetGeometry().coordinateFrame;
+    }
+    auto changes = StartDataChanges();
+    if (!changes) return false;
+    DataTransaction transaction;
+    transaction.outputs.push_back(stage->output);
+    const auto result = SetDataCommit(std::move(transaction));
+    const bool isAccepted = result.status == DataCommitStatus::Succeeded && result.published.size() == 1
+        && result.published.front()->self == stage->outputRef;
+    if (isAccepted) {
+        std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        if (m_impl->m_loadStage == stage) {
+            m_impl->m_loadState = {stage->outputRef, stage->outputRef,
+                DataInternal::LoadStatus::Accepted};
         }
-        retiredState = std::move(m_impl->m_current);
-        m_impl->m_current = std::move(m_impl->m_pending);
-        publishedSnapshot = m_impl->m_current;
     }
-    return true;
+    return isAccepted;
 }
 
-bool BaseDataManager::ClearPending()
+bool BaseDataManager::SetLoadCommit(
+    const DataLoadStageSnapshot& expectedStage,
+    VtkImageGridSnapshot& published)
 {
-    TrustedImageSnapshot retiredPending;
-    {
-        std::lock_guard<std::mutex> lock(m_impl->m_pendingMutex);
-        // 锁内只断开 pending 引用；旧候选在离开锁后析构，避免释放大体数据拉长临界区。
-        retiredPending = std::move(m_impl->m_pending);
-        m_impl->m_pending = {};
-    }
-    return true;
-}
-
-bool BaseDataManager::SetPendingImage(TrustedImageState image)
-{
-    if (!image.image) return false;
-    const auto current = GetImageSnapshot();
-    if (!current
-        || current->version == std::numeric_limits<DataVersion>::max()) {
+    published.reset();
+    if (!expectedStage || !expectedStage->image
+        || !expectedStage->image->data) {
         return false;
     }
-    image.version = current->version + 1;
-    auto pending = std::make_shared<TrustedImageState>(std::move(image));
-    TrustedImageSnapshot retiredPending;
     {
-        std::lock_guard<std::mutex> lock(m_impl->m_pendingMutex);
-        // 单槽只保留最新候选；被覆盖批次在离开锁后随 retiredPending 析构。
-        retiredPending = std::move(m_impl->m_pending);
-        m_impl->m_pending = std::move(pending);
+        std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        if (m_impl->m_loadStage != expectedStage) return false;
+    }
+
+    if (!SetLoadAccepted(expectedStage)) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        if (m_impl->m_loadStage != expectedStage) return false;
+    }
+    const auto accepted = GetData(GetDataGraph(), expectedStage->outputRef);
+    if (!accepted) return false;
+
+    DataExpectation expectation;
+    expectation.kind = DataExpectationKind::Binding;
+    expectation.binding = std::string(primaryVolumeBinding);
+    expectation.expectedBindingRevision =
+        expectedStage->expectedPrimary.revision;
+    expectation.isTargetChecked = true;
+    expectation.expectedTarget = expectedStage->expectedPrimary.target;
+    DataTransaction transaction;
+    transaction.expectations.push_back(std::move(expectation));
+    transaction.bindings.push_back(DataBindingUpdate{
+        std::string(primaryVolumeBinding),
+        expectedStage->expectedPrimary.revision,
+        true,
+        expectedStage->expectedPrimary.target,
+        expectedStage->outputRef });
+    // 在不可逆提交前准备 View owner；通知重入后仍返回本次正式提交的冻结图。
+    auto committedView = std::make_shared<VtkImageGridView>(*expectedStage->image);
+    // 同时保留正式修订和已准备的 VTK view，避免提交后弱缓存失效重建体数据。
+    auto retained = std::make_shared<std::pair<DataSnapshot, VtkImageGridSnapshot>>(
+        DataSnapshot{}, expectedStage->image);
+    const auto result = SetDataCommit(std::move(transaction));
+    if (result.status != DataCommitStatus::Succeeded) {
+        return false;
+    }
+    committedView->graph = result.graph;
+    retained->first = accepted;
+    committedView->data = DataSnapshot(retained, retained->first.get());
+    published = std::move(committedView);
+    {
+        std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        if (m_impl->m_loadStage == expectedStage) {
+            m_impl->m_loadStage.reset();
+        }
     }
     return true;
 }
 
-bool BaseDataManager::SetOwnedImage(vtkSmartPointer<vtkImageData> image)
+bool BaseDataManager::ClearLoadStage()
 {
-    if (!image) {
-        return false;
+    std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    m_impl->m_loadStage.reset();
+    return true;
+}
+
+void BaseDataManager::ClearRetiredLoad(const DataEntityId& entity)
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+    if (m_impl->m_loadStage && m_impl->m_loadStage->outputRef.entityId == entity) m_impl->m_loadStage.reset();
+    if (m_impl->m_loadState.acceptedRevision.entityId == entity) m_impl->m_loadState.acceptedRevision = {};
+    if (m_impl->m_loadState.requestedRevision.entityId == entity) {
+        m_impl->m_loadState.requestedRevision = {};
+        m_impl->m_loadState.status = DataInternal::LoadStatus::None;
     }
+}
 
-    double range[2] = { 0.0, 0.0 };
-    double imageSpacing[3] = { 1.0, 1.0, 1.0 };
-    double imageOrigin[3] = { 0.0, 0.0, 0.0 };
-    image->GetScalarRange(range);
-    image->GetSpacing(imageSpacing);
-    image->GetOrigin(imageOrigin);
+bool BaseDataManager::SetOwnedLoadImage(vtkSmartPointer<vtkImageData> image, ImageMetadata metadata)
+{
+    auto payload = m_impl->m_vtk->BuildImagePayload(std::move(image), std::move(metadata));
+    return payload && SetLoadPayload(std::move(payload), {});
+}
 
-    int dims[3] = { 0, 0, 0 };
-    image->GetDimensions(dims);
-    return m_impl->SetCurrent({
-        std::move(image),
+bool BaseDataManager::SetLoadImage(
+    vtkSmartPointer<vtkImageData> image,
+    vtkSmartPointer<vtkImageData> validityMask,
+    DataProvenance provenance,
+    ImageMetadata metadata)
+{
+    if (!image || !Impl::GetMaskValid(image, validityMask)) return false;
+    auto payload = m_impl->m_vtk->CreateImagePayload(image, validityMask, std::move(metadata));
+    return payload && SetLoadPayload(std::move(payload), std::move(provenance));
+}
+
+bool BaseDataManager::SetLoadPayload(
+    std::shared_ptr<const ImageGrid3DPayload> payload,
+    DataProvenance provenance)
+{
+    if (!payload || !payload->GetValid()) return false;
+    const auto graph = GetDataGraph();
+    const auto current = GetDataBinding(graph, primaryVolumeBinding);
+    const DataBinding expected = current.value_or(DataBinding{
+        std::string(primaryVolumeBinding), {}, 0 });
+    const auto entityId = CreateDataEntityId();
+    if (!GetDataEntityIdValid(entityId)) return false;
+    const DataRevisionRef outputRef{ entityId, 1 };
+    if (provenance.producerId.empty()) {
+        provenance = DataProvenance{
+            "org.mvvcvtk.host", "load-volume", "1", "{}" };
+    }
+    DataRevisionDraft output{
+        entityId,
+        0,
+        DataTypes::imageGrid3D,
         {},
-        { dims[0], dims[1], dims[2] },
-        { imageSpacing[0], imageSpacing[1], imageSpacing[2] },
-        { imageOrigin[0], imageOrigin[1], imageOrigin[2] },
-        { range[0], range[1] },
-        0
-    });
+        std::move(payload),
+        std::move(provenance) };
+    output.lifetimeScope = CreateDataEntityId();
+    output.lifetimePolicy = DataLifetimePolicy::ExplicitRetirement;
+    auto candidate = std::make_shared<const DataRevision>(DataRevision{
+        outputRef,
+        output.type,
+        output.inputs,
+        output.payload,
+        output.provenance });
+    auto view = m_impl->m_vtk->GetImageGrid(candidate);
+    if (!view) return false;
+    const DataBinding nextBinding{
+        std::string(primaryVolumeBinding),
+        outputRef,
+        expected.revision + 1 };
+    auto stage = std::make_shared<const DataLoadStage>(DataLoadStage{
+        graph,
+        expected,
+        std::move(output),
+        outputRef,
+        std::make_shared<const VtkImageGridView>(VtkImageGridView{
+            graph,
+            nextBinding,
+            DataSnapshot(view, view->data.get()),
+            view->image,
+            view->validityMask }) });
+    {
+        std::lock_guard<std::mutex> lock(m_impl->m_loadMutex);
+        m_impl->m_loadStage = std::move(stage);
+    }
+    return true;
+}
+
+bool BaseDataManager::SetOwnedImage(vtkSmartPointer<vtkImageData> image, ImageMetadata metadata)
+{
+    if (!SetLoadImage(std::move(image), {}, {}, std::move(metadata))) return false;
+    const auto stage = GetLoadStage();
+    VtkImageGridSnapshot published;
+    return SetLoadCommit(stage, published) && published;
 }
 
 bool BaseDataManager::ExportSlices(
@@ -1117,6 +1752,19 @@ bool BaseDataManager::ExportSlices(
     const std::array<double, 16>& modelToWorldMatrix,
     const TaskStopToken& stopToken)
 {
+    return ExportSlices(GetPrimaryImage(), dirPath, orientation, windowLevel, modelToWorldMatrix, stopToken);
+}
+
+bool BaseDataManager::ExportSlices(
+    const VtkImageGridSnapshot& imageSnapshot,
+    const std::string& dirPath,
+    Orientation orientation,
+    const WindowLevelParams& windowLevel,
+    const std::array<double, 16>& modelToWorldMatrix,
+    const TaskStopToken& stopToken)
+{
+    const auto readLease = StartDataResourceUse(imageSnapshot ? imageSnapshot->data : nullptr, "slice-export");
+    if (!readLease) return false;
 
     // 导出路径：1. 固定 current 批次并把 modelToWorld 取逆；2. 重采样到轴对齐体数据；
     // 3. 按 Orientation 将二维像素映射回 X/Y/Z；4. 应用窗宽窗位并逐层写 PNG。
@@ -1128,12 +1776,8 @@ bool BaseDataManager::ExportSlices(
 
     auto imageCopy = vtkSmartPointer<vtkImageData>::New();
     vtkSmartPointer<vtkImageData> maskCopy;
-    std::shared_ptr<const TrustedImageState> currentState;
-    {
-        std::lock_guard<std::mutex> lock(m_impl->m_dataMutex);
-        currentState = m_impl->m_current;
-    }
-    if (!currentState->image) return false;
+    const auto& currentState = imageSnapshot;
+    if (!currentState || !currentState->image) return false;
     imageCopy->ShallowCopy(currentState->image);
     if (currentState->validityMask) {
         maskCopy = vtkSmartPointer<vtkImageData>::New();
@@ -1307,7 +1951,7 @@ bool BaseDataManager::ExportSlices(
 }
 
 bool BaseDataManager::ExportData(
-    const TrustedImageSnapshot& imageSnapshot,
+    const VtkImageGridSnapshot& imageSnapshot,
     const std::string& outputDir,
     const DataExportParams& params)
 {
@@ -1319,12 +1963,13 @@ bool BaseDataManager::ExportData(
 }
 
 bool BaseDataManager::ExportData(
-    const TrustedImageSnapshot& imageSnapshot,
+    const VtkImageGridSnapshot& imageSnapshot,
     const std::string& outputDir,
     const DataExportParams& params,
     const TaskStopToken& stopToken)
 {
-    if (!imageSnapshot || !imageSnapshot->image
+    const auto readLease = StartDataResourceUse(imageSnapshot ? imageSnapshot->data : nullptr, "data-export");
+    if (!readLease || !imageSnapshot || !imageSnapshot->image
         || imageSnapshot->image->GetNumberOfPoints() == 0
         || outputDir.empty()
         || stopToken.GetIsStopped()
@@ -1449,7 +2094,7 @@ BaseDataManager::Impl::BuildExportPath(
 }
 
 bool BaseDataManager::Impl::ExportRaw(
-    const TrustedImageSnapshot& imageSnapshot,
+    const VtkImageGridSnapshot& imageSnapshot,
     const std::string& outputDir,
     const std::array<double, 16>& modelToWorldMatrix,
     const TaskStopToken& stopToken)
@@ -1598,8 +2243,8 @@ bool BaseDataManager::Impl::ExportRaw(
         outputDir, newDims, ".raw");
 
     // 按 x-fast、逐行无 padding 的 float32 裸数据写出，不附带维度、spacing、origin 等元数据。
-    std::ofstream rawFile(finalPath, std::ios::binary);
-    if (!rawFile.is_open()) {
+    AtomicFileOutput rawFile(finalPath);
+    if (!rawFile.GetIsOpen()) {
         std::cerr
             << "[Error] Failed to open RAW file for writing: "
             << PlatformPath::GetUtf8Path(finalPath)
@@ -1671,15 +2316,13 @@ bool BaseDataManager::Impl::ExportRaw(
                 }
             }
             // 每次只写入当前行真正有效的数据宽度（摒弃行尾的 Padding）
-            rawFile.write(reinterpret_cast<const char*>(rowPtr), rowBytes);
-            if (!rawFile) {
+            if (!rawFile.Write(rowPtr, rowBytes)) {
                 return false;
             }
         }
     }
 
-    rawFile.close();
-    if (!rawFile || stopToken.GetIsStopped()) {
+    if (!rawFile.Commit(stopToken)) {
         return false;
     }
     std::cout << "[Export] Successfully saved transformed RAW to: "
@@ -1691,7 +2334,7 @@ bool BaseDataManager::Impl::ExportRaw(
 }
 
 bool BaseDataManager::Impl::ExportMesh(
-    const TrustedImageSnapshot& imageSnapshot,
+    const VtkImageGridSnapshot& imageSnapshot,
     const std::string& outputDir,
     const DataExportParams& params,
     const TaskStopToken& stopToken)
@@ -1704,7 +2347,11 @@ bool BaseDataManager::Impl::ExportMesh(
         return false;
     }
 
-    // 1. 全分辨率 image 与 mask 来自同一个 TrustedImageState，不读取显示 mapper。
+    const int* dimensions = imageSnapshot->image->GetDimensions();
+    if (std::any_of(dimensions, dimensions + 3, [](int size) { return size <= 1; })
+        || !imageSnapshot->image->GetPointData()->GetScalars()) return false;
+
+    // 1. 全分辨率 image 与 mask 来自同一个 DataRevision typed view，不读取显示 mapper。
     auto imageCopy =
         vtkSmartPointer<vtkImageData>::New();
     imageCopy->ShallowCopy(imageSnapshot->image);
@@ -1951,6 +2598,23 @@ bool RawVolumeDataManager::SetDataLoaded(
     const TaskStopToken& stopToken)
 {
     if (stopToken.GetIsStopped()) return false;
+    if (layout.GetMetadata().source.kind
+        == ImageSourceKind::TiffSeries) {
+        TiffVolumeDataManager tiffLoader;
+        if (!tiffLoader.SetDataLoaded(
+                filePath, layout, stopToken)) {
+            return false;
+        }
+        const auto candidate = tiffLoader.GetLoadStage();
+        if (!candidate || stopToken.GetIsStopped()) return false;
+        const auto payload = std::dynamic_pointer_cast<const ImageGrid3DPayload>(
+            candidate->output.payload);
+        return payload && SetLoadPayload(payload, candidate->output.provenance.value_or(DataProvenance{}));
+    }
+    if (layout.GetMetadata().source.kind
+        != ImageSourceKind::RawFile) {
+        return false;
+    }
     const auto& dimensions = layout.GetDimensions();
     const int rasDims[3] = {
         dimensions[0], dimensions[1], dimensions[2]
@@ -1958,41 +2622,66 @@ bool RawVolumeDataManager::SetDataLoaded(
     std::error_code fileError;
     const auto fileBytes = std::filesystem::file_size(
         PlatformPath::GetNativePath(filePath), fileError);
-    if (fileError || fileBytes != layout.GetByteCount()
+    const auto sourceType = layout.GetMetadata().sourceValueType;
+    std::size_t bytesPerVoxel = 0;
+    switch (sourceType) {
+    case ImageValueType::Float32:
+        bytesPerVoxel = sizeof(float);
+        break;
+    case ImageValueType::UInt16:
+    case ImageValueType::Float16:
+        bytesPerVoxel = sizeof(std::uint16_t);
+        break;
+    default:
+        return false; // RAW 只接受显式声明的 float32/uint16/float16。
+    }
+    const auto voxelCount = layout.GetVoxelCount();
+    if (voxelCount == 0
+        || voxelCount > (std::numeric_limits<std::uint64_t>::max)() / bytesPerVoxel) {
+        return false;
+    }
+    const auto expectedBytes = static_cast<std::uint64_t>(voxelCount) * bytesPerVoxel;
+    if (fileError || static_cast<std::uint64_t>(fileBytes) != expectedBytes
         || stopToken.GetIsStopped()) {
         return false;
     }
 
+    const auto metadata = BaseDataManager::Impl::GetResolvedMetadata(
+        layout,
+        ImageSourceKind::RawFile,
+        static_cast<std::uint64_t>(fileBytes));
+    if (!metadata) return false;
+
     // 输入 layout 明确描述 LPS 物理空间；加载链只负责转换为内部 RAS 空间。
-    const auto& spacing = layout.GetSpacing();
-    const auto& origin = layout.GetOrigin();
-    const std::array<double, 3> lpsSpacing = {
-        static_cast<double>(spacing[0]),
-        static_cast<double>(spacing[1]),
-        static_cast<double>(spacing[2])
-    };
-    const std::array<double, 3> lpsOrigin = {
-        static_cast<double>(origin[0]),
-        static_cast<double>(origin[1]),
-        static_cast<double>(origin[2])
-    };
-    const std::array<double, 3> rasSpacing = lpsSpacing;
-    const std::array<double, 3> rasOrigin = BaseDataManager::Impl::GetRasOrigin(
-        lpsOrigin, rasDims, rasSpacing);
+    const auto rasGeometry =
+        BaseDataManager::Impl::GetRasGeometry(layout);
 
     auto newImage = vtkSmartPointer<vtkImageData>::New();
     newImage->SetDimensions(rasDims[0], rasDims[1], rasDims[2]);
-    newImage->SetSpacing(rasSpacing[0], rasSpacing[1], rasSpacing[2]);
-    newImage->SetOrigin(rasOrigin[0], rasOrigin[1], rasOrigin[2]);
+    newImage->SetSpacing(rasGeometry.spacing.data());
+    newImage->SetOrigin(rasGeometry.origin.data());
+    BaseDataManager::Impl::SetDirection(
+        *newImage, rasGeometry.direction);
     newImage->AllocateScalars(VTK_FLOAT, 1);
 
     float* dst = static_cast<float*>(newImage->GetScalarPointer());
     MemMappedFile mmf;
     if (!mmf.Load(filePath) || stopToken.GetIsStopped()
-        || mmf.GetSize() != layout.GetByteCount()
-        || !m_impl->SetRasScalars(
+        || static_cast<std::uint64_t>(mmf.GetSize()) != expectedBytes) {
+        return false;
+    }
+    const bool isLoaded = sourceType == ImageValueType::Float16
+        ? m_impl->SetRasScalarsF16(
+            static_cast<const std::uint16_t*>(mmf.GetData()), dst,
+            rasDims, voxelCount, stopToken)
+        : sourceType == ImageValueType::UInt16
+        ? m_impl->SetRasScalarsU16(
+            static_cast<const std::uint16_t*>(mmf.GetData()), dst,
+            rasDims, voxelCount, stopToken)
+        : m_impl->SetRasScalars(
             static_cast<const float*>(mmf.GetData()), dst,
-            rasDims, layout.GetVoxelCount(), stopToken)) {
+            rasDims, voxelCount, stopToken);
+    if (!isLoaded) {
         return false;
     }
 
@@ -2001,15 +2690,7 @@ bool RawVolumeDataManager::SetDataLoaded(
     newImage->GetScalarRange(range);
 
     if (stopToken.GetIsStopped()) return false;
-    return SetPendingImage({
-        std::move(newImage),
-        {},
-        dimensions,
-        rasSpacing,
-        rasOrigin,
-        { range[0], range[1] },
-        0
-    });
+    return SetOwnedLoadImage(std::move(newImage), *metadata);
 }
 
 bool RawVolumeDataManager::SetFromBuffer(
@@ -2025,25 +2706,23 @@ bool RawVolumeDataManager::SetFromBuffer(
     if (stopToken.GetIsStopped()) return false;
     const auto& layout = buffer.GetLayout();
     const auto& dims = layout.GetDimensions();
-    const auto& spacing = layout.GetSpacing();
-    const auto& origin = layout.GetOrigin();
+    if (layout.GetMetadata().source.kind != ImageSourceKind::Memory) {
+        return false;
+    }
     const int rasDims[3] = { dims[0], dims[1], dims[2] };
-    const std::array<double, 3> rasSpacing = {
-        static_cast<double>(spacing[0]),
-        static_cast<double>(spacing[1]),
-        static_cast<double>(spacing[2])
-    };
-    const std::array<double, 3> lpsOrigin = {
-        static_cast<double>(origin[0]),
-        static_cast<double>(origin[1]),
-        static_cast<double>(origin[2])
-    };
-    const std::array<double, 3> rasOrigin = BaseDataManager::Impl::GetRasOrigin(
-        lpsOrigin, rasDims, rasSpacing);
+    const auto metadata = BaseDataManager::Impl::GetResolvedMetadata(
+        layout,
+        ImageSourceKind::Memory,
+        static_cast<std::uint64_t>(layout.GetByteCount()));
+    if (!metadata) return false;
+    const auto rasGeometry =
+        BaseDataManager::Impl::GetRasGeometry(layout);
     auto newImage = vtkSmartPointer<vtkImageData>::New();
     newImage->SetDimensions(dims[0], dims[1], dims[2]);
-    newImage->SetSpacing(rasSpacing[0], rasSpacing[1], rasSpacing[2]);
-    newImage->SetOrigin(rasOrigin[0], rasOrigin[1], rasOrigin[2]);
+    newImage->SetSpacing(rasGeometry.spacing.data());
+    newImage->SetOrigin(rasGeometry.origin.data());
+    BaseDataManager::Impl::SetDirection(
+        *newImage, rasGeometry.direction);
     newImage->AllocateScalars(VTK_FLOAT, 1);
     float* dst = static_cast<float*>(newImage->GetScalarPointer());
     if (!m_impl->SetRasScalars(
@@ -2058,12 +2737,12 @@ bool RawVolumeDataManager::SetFromBuffer(
     newImage->GetScalarRange(range);
 
     if (stopToken.GetIsStopped()) return false;
-    return SetPendingImage({
-        std::move(newImage), {}, dims, rasSpacing, rasOrigin,
-        { range[0], range[1] }, 0 });
+    return SetOwnedLoadImage(std::move(newImage), *metadata);
 }
 
-bool RawVolumeDataManager::SetImageSnapshot(vtkSmartPointer<vtkImageData> image)
+bool RawVolumeDataManager::SetImageSnapshot(
+    vtkSmartPointer<vtkImageData> image,
+    ImageMetadata metadata)
 {
     // 该入口接收已构造的 VTK image，只校验并发布 pending 快照，不直接替换 current 真源。
     if (!image) {
@@ -2081,35 +2760,22 @@ bool RawVolumeDataManager::SetImageSnapshot(vtkSmartPointer<vtkImageData> image)
 
     double range[2] = { 0.0, 0.0 };
     imageCopy->GetScalarRange(range);
-    const std::array<double, 3> imageSpacing = {
-        imageCopy->GetSpacing()[0],
-        imageCopy->GetSpacing()[1],
-        imageCopy->GetSpacing()[2]
-    };
-    const std::array<double, 3> imageOrigin = {
-        imageCopy->GetOrigin()[0],
-        imageCopy->GetOrigin()[1],
-        imageCopy->GetOrigin()[2]
-    };
-
-    return SetPendingImage({
-        std::move(imageCopy),
-        {},
-        { dims[0], dims[1], dims[2] },
-        imageSpacing,
-        imageOrigin,
-        { range[0], range[1] },
-        0 });
-}
-
-bool RawVolumeDataManager::SetCurrentFromPending(bool& hasPending)
-{
-    return BaseDataManager::SetCurrentFromPending(hasPending);
-}
-
-bool RawVolumeDataManager::ClearPending()
-{
-    return BaseDataManager::ClearPending();
+    vtkPointData* const pointData = imageCopy->GetPointData();
+    vtkDataArray* const scalars = pointData
+        ? pointData->GetScalars() : nullptr;
+    const auto byteCount = BaseDataManager::Impl::GetArrayByteCount(
+        scalars);
+    if (!byteCount
+        || *byteCount > std::numeric_limits<std::uint64_t>::max()) {
+        return false;
+    }
+    const auto resolvedMetadata =
+        BaseDataManager::Impl::GetResolvedMetadata(
+            std::move(metadata),
+            ImageSourceKind::Memory,
+            static_cast<std::uint64_t>(*byteCount));
+    if (!resolvedMetadata) return false;
+    return SetLoadImage(std::move(imageCopy), {}, {}, *resolvedMetadata);
 }
 
 TiffVolumeDataManager::TiffVolumeDataManager()
@@ -2136,38 +2802,45 @@ bool TiffVolumeDataManager::SetDataLoaded(
         return false;
     }
 
+    if (layout.GetMetadata().source.kind
+        != ImageSourceKind::TiffSeries) {
+        return false;
+    }
+    std::uint64_t sourceByteSize = 0;
     auto image = m_impl->LoadImage(
-        inputPath, layout, stopToken);
+        inputPath, layout, stopToken, sourceByteSize);
     if (!image) return false;
-    double range[2] = { 0.0, 0.0 };
-    image->GetScalarRange(range);
-    const auto& dimensions = layout.GetDimensions();
-    double spacing[3] = { 1.0, 1.0, 1.0 };
-    double origin[3] = { 0.0, 0.0, 0.0 };
-    image->GetSpacing(spacing);
-    image->GetOrigin(origin);
+    const auto metadata = BaseDataManager::Impl::GetResolvedMetadata(
+        layout, ImageSourceKind::TiffSeries, sourceByteSize);
+    if (!metadata) return false;
     if (stopToken.GetIsStopped()) return false;
-    return SetPendingImage({
-        std::move(image), {}, dimensions,
-        { spacing[0], spacing[1], spacing[2] },
-        { origin[0], origin[1], origin[2] },
-        { range[0], range[1] }, 0 });
+    return SetOwnedLoadImage(std::move(image), *metadata);
 }
 
 vtkSmartPointer<vtkImageData> TiffVolumeDataManager::Impl::LoadImage(
     const std::string& inputPath,
     const VolumeLayout& layout,
-    const TaskStopToken& stopToken) {
+    const TaskStopToken& stopToken,
+    std::uint64_t& sourceByteSize) {
+    sourceByteSize = 0;
     // 路径检查
     const std::filesystem::path pathObj = PlatformPath::GetNativePath(inputPath);
+    std::error_code pathError;
     if (stopToken.GetIsStopped()
-        || !std::filesystem::exists(pathObj)) {
+        || !std::filesystem::exists(pathObj, pathError)
+        || pathError) {
         std::cerr << "[Error] Path does not exist: " << inputPath << std::endl;
         return nullptr;
     }
 
     vtkSmartPointer<vtkImageData> decodedImage;
-    if (std::filesystem::is_directory(pathObj)) {
+    pathError.clear();
+    const bool isDirectory = std::filesystem::is_directory(
+        pathObj, pathError);
+    if (pathError) {
+        return nullptr;
+    }
+    if (isDirectory) {
         //
         std::cout << "[Info] Loading TIFF series from folder: " << inputPath << std::endl;
 
@@ -2183,6 +2856,17 @@ vtkSmartPointer<vtkImageData> TiffVolumeDataManager::Impl::LoadImage(
                         [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
 
                     if (ext == ".tif" || ext == ".tiff") {
+                        std::error_code sizeError;
+                        const auto fileSize = entry.file_size(sizeError);
+                        if (sizeError
+                            || fileSize == 0
+                            || fileSize
+                                > std::numeric_limits<std::uint64_t>::max()
+                                    - sourceByteSize) {
+                            return nullptr;
+                        }
+                        sourceByteSize +=
+                            static_cast<std::uint64_t>(fileSize);
                         fileList.push_back(PlatformPath::GetUtf8Path(entry.path()));
                     }
                 }
@@ -2252,74 +2936,77 @@ vtkSmartPointer<vtkImageData> TiffVolumeDataManager::Impl::LoadImage(
 
         // 每张 TIFF 独立解码后沿 Z 轴组装，避开批量 SetFileNames 在部分 Windows
         // libtiff 构建中的跨文件状态损坏；fileList 的自然排序仍是切片顺序真源。
-        auto append = vtkSmartPointer<vtkImageAppend>::New();
-        append->SetAppendAxis(2);
-        std::vector<vtkSmartPointer<vtkImageData>> slices;
-        slices.reserve(fileList.size());
-        int expectedExtent[6] = { 0, -1, 0, -1, 0, -1 };
+        const auto& dims = layout.GetDimensions();
+        if (fileList.size() != static_cast<std::size_t>(dims[2])) return nullptr;
+        // 最终 RAS 缓冲只分配一次；每轮仅保留当前解码切片。
+        auto volume = vtkSmartPointer<vtkImageData>::New();
+        const auto geometry = BaseDataManager::Impl::GetRasGeometry(layout);
+        volume->SetDimensions(dims.data());
+        volume->SetSpacing(geometry.spacing.data());
+        volume->SetOrigin(geometry.origin.data());
+        BaseDataManager::Impl::SetDirection(*volume, geometry.direction);
         int expectedScalarType = VTK_VOID;
         int expectedComponents = 0;
+        std::size_t pixelBytes = 0;
         try {
-            for (const auto& file : fileList) {
+            for (std::size_t z = 0; z < fileList.size(); ++z) {
                 if (stopToken.GetIsStopped()) return nullptr;
-                auto sliceReader = vtkSmartPointer<vtkTIFFReader>::New();
-                sliceReader->SetFileName(file.c_str());
-                if (!sliceReader->CanReadFile(file.c_str())) {
-                    return nullptr;
-                }
-                sliceReader->Update();
-                if (stopToken.GetIsStopped()
-                    || sliceReader->GetErrorCode() != 0
-                    || !sliceReader->GetOutput()
-                    || sliceReader->GetOutput()->GetNumberOfPoints() == 0) {
-                    return nullptr;
-                }
-                auto slice = vtkSmartPointer<vtkImageData>::New();
-                slice->DeepCopy(sliceReader->GetOutput());
-                if (stopToken.GetIsStopped()) return nullptr;
-                int sliceExtent[6] = { 0, -1, 0, -1, 0, -1 };
-                slice->GetExtent(sliceExtent);
-                if (slice->GetDimensions()[0] <= 0
-                    || slice->GetDimensions()[1] <= 0
-                    || slice->GetDimensions()[2] != 1) {
-                    return nullptr;
-                }
-                if (slices.empty()) {
-                    std::copy(std::begin(sliceExtent), std::end(sliceExtent), expectedExtent);
+                const auto& file = fileList[z];
+                auto reader = vtkSmartPointer<vtkTIFFReader>::New();
+                reader->SetFileName(file.c_str());
+                if (!reader->CanReadFile(file.c_str())) return nullptr;
+                reader->Update();
+                auto* slice = reader->GetOutput();
+                if (stopToken.GetIsStopped() || reader->GetErrorCode() != 0 || !slice
+                    || slice->GetDimensions()[0] != dims[0]
+                    || slice->GetDimensions()[1] != dims[1]
+                    || slice->GetDimensions()[2] != 1) return nullptr;
+                if (z == 0) {
                     expectedScalarType = slice->GetScalarType();
                     expectedComponents = slice->GetNumberOfScalarComponents();
+                    if (expectedComponents <= 0 || slice->GetScalarSize() <= 0
+                        || !BaseDataManager::Impl::GetCheckedProduct(
+                            static_cast<std::size_t>(expectedComponents),
+                            static_cast<std::size_t>(slice->GetScalarSize()), pixelBytes)) return nullptr;
+                    std::size_t totalBytes = 0;
+                    if (!BaseDataManager::Impl::GetCheckedProduct(
+                            layout.GetVoxelCount(), pixelBytes, totalBytes)
+                        || totalBytes > static_cast<std::size_t>(std::numeric_limits<vtkIdType>::max())) return nullptr;
+                    volume->AllocateScalars(expectedScalarType, expectedComponents);
                 }
-                else if (sliceExtent[0] != expectedExtent[0]
-                    || sliceExtent[1] != expectedExtent[1]
-                    || sliceExtent[2] != expectedExtent[2]
-                    || sliceExtent[3] != expectedExtent[3]
-                    || slice->GetScalarType() != expectedScalarType
-                    || slice->GetNumberOfScalarComponents() != expectedComponents) {
-                    return nullptr;
+                else if (slice->GetScalarType() != expectedScalarType
+                    || slice->GetNumberOfScalarComponents() != expectedComponents) return nullptr;
+                const auto* extent = slice->GetExtent();
+                for (int y = 0; y < dims[1]; ++y) {
+                    if (stopToken.GetIsStopped()) return nullptr;
+                    const auto* source = static_cast<const unsigned char*>(
+                        slice->GetScalarPointer(extent[0], extent[2] + y, extent[4]));
+                    auto* target = static_cast<unsigned char*>(
+                        volume->GetScalarPointer(0, dims[1] - 1 - y, static_cast<int>(z)));
+                    if (!source || !target) return nullptr;
+                    CopyFlippedRow(target,source,dims[0],pixelBytes);
                 }
-                slices.push_back(slice);
-                append->AddInputData(slice);
             }
-            if (stopToken.GetIsStopped()) return nullptr;
-            append->Update();
         }
         catch (...) {
             std::cerr << "[Error] Exception during TIFF series reading." << std::endl;
             return nullptr;
         }
-        if (stopToken.GetIsStopped()
-            || append->GetErrorCode() != 0
-            || !append->GetOutput()
-            || append->GetOutput()->GetNumberOfPoints() == 0) {
-            return nullptr;
-        }
-        decodedImage = vtkSmartPointer<vtkImageData>::New();
-        decodedImage->DeepCopy(append->GetOutput());
-        if (stopToken.GetIsStopped()) return nullptr;
+        volume->Modified();
+        return stopToken.GetIsStopped() ? nullptr : volume;
+
     }
     else {
         // 单文件
         std::cout << "[Info] Loading single TIFF file: " << inputPath << std::endl;
+        std::error_code sizeError;
+        const auto fileSize = std::filesystem::file_size(
+            pathObj, sizeError);
+        if (sizeError || fileSize == 0
+            || fileSize > std::numeric_limits<std::uint64_t>::max()) {
+            return nullptr;
+        }
+        sourceByteSize = static_cast<std::uint64_t>(fileSize);
         auto reader = vtkSmartPointer<vtkTIFFReader>::New();
         const std::string vtkInputPath = PlatformPath::GetUtf8Path(pathObj);
         reader->SetFileName(vtkInputPath.c_str());
@@ -2342,7 +3029,7 @@ vtkSmartPointer<vtkImageData> TiffVolumeDataManager::Impl::LoadImage(
             return nullptr;
         }
         decodedImage = vtkSmartPointer<vtkImageData>::New();
-        decodedImage->DeepCopy(reader->GetOutput());
+        decodedImage->ShallowCopy(reader->GetOutput());
         if (stopToken.GetIsStopped()) return nullptr;
     }
 
@@ -2366,10 +3053,12 @@ vtkSmartPointer<vtkImageData> TiffVolumeDataManager::Impl::LoadImage(
     const auto& origin = layout.GetOrigin();
     lpsImage->SetSpacing(spacing[0], spacing[1], spacing[2]);
     lpsImage->SetOrigin(origin[0], origin[1], origin[2]);
+    BaseDataManager::Impl::SetDirection(
+        *lpsImage, layout.GetDirection());
 
     auto newImage = vtkSmartPointer<vtkImageData>::New();
     if (!SetLpsRasImage(
-            lpsImage, newImage, stopToken)) {
+            lpsImage, newImage, layout, stopToken)) {
         return nullptr;
     }
 
@@ -2383,6 +3072,7 @@ vtkSmartPointer<vtkImageData> TiffVolumeDataManager::Impl::LoadImage(
 bool TiffVolumeDataManager::Impl::SetLpsRasImage(
     vtkImageData* source,
     vtkImageData* target,
+    const VolumeLayout& layout,
     const TaskStopToken& stopToken) const
 {
     if (!source || !target || stopToken.GetIsStopped()) {
@@ -2395,31 +3085,34 @@ bool TiffVolumeDataManager::Impl::SetLpsRasImage(
         return false;
     }
 
-    double spacingRaw[3] = { 1.0, 1.0, 1.0 };
-    double originRaw[3] = { 0.0, 0.0, 0.0 };
-    source->GetSpacing(spacingRaw);
-    source->GetOrigin(originRaw);
-
-    const std::array<double, 3> imageSpacing = {
-        spacingRaw[0], spacingRaw[1], spacingRaw[2]
-    };
-    const std::array<double, 3> lpsOrigin = {
-        originRaw[0], originRaw[1], originRaw[2]
-    };
-    const std::array<double, 3> rasOrigin = BaseDataManager::Impl::GetRasOrigin(lpsOrigin, dims, imageSpacing);
+    const auto rasGeometry =
+        BaseDataManager::Impl::GetRasGeometry(layout);
 
     target->SetDimensions(dims[0], dims[1], dims[2]);
-    target->SetSpacing(imageSpacing[0], imageSpacing[1], imageSpacing[2]);
-    target->SetOrigin(rasOrigin[0], rasOrigin[1], rasOrigin[2]);
+    target->SetSpacing(rasGeometry.spacing.data());
+    target->SetOrigin(rasGeometry.origin.data());
+    BaseDataManager::Impl::SetDirection(
+        *target, rasGeometry.direction);
     target->AllocateScalars(source->GetScalarType(), source->GetNumberOfScalarComponents());
 
     const int componentCount = source->GetNumberOfScalarComponents();
     const int scalarSize = source->GetScalarSize();
-    const size_t pixelBytes = static_cast<size_t>(componentCount) * static_cast<size_t>(scalarSize);
+    std::size_t pixelBytes = 0;
     const size_t nx = static_cast<size_t>(dims[0]);
     const size_t ny = static_cast<size_t>(dims[1]);
-    const size_t rowBytes = nx * pixelBytes;
-    const size_t sliceBytes = ny * rowBytes;
+    std::size_t rowBytes = 0;
+    std::size_t sliceBytes = 0;
+    if (componentCount <= 0 || scalarSize <= 0
+        || !BaseDataManager::Impl::GetCheckedProduct(
+            static_cast<std::size_t>(componentCount),
+            static_cast<std::size_t>(scalarSize),
+            pixelBytes)
+        || !BaseDataManager::Impl::GetCheckedProduct(
+            nx, pixelBytes, rowBytes)
+        || !BaseDataManager::Impl::GetCheckedProduct(
+            ny, rowBytes, sliceBytes)) {
+        return false;
+    }
 
     const char* srcBase = static_cast<const char*>(source->GetScalarPointer());
     char* dstBase = static_cast<char*>(target->GetScalarPointer());
@@ -2434,15 +3127,15 @@ bool TiffVolumeDataManager::Impl::SetLpsRasImage(
         for (size_t y = 0; y < ny; ++y) {
             const char* srcRow = srcBase + srcSliceOffset + y * rowBytes;
             char* dstRow = dstBase + dstSliceOffset + (ny - 1 - y) * rowBytes;
-            for (size_t x = 0; x < nx; ++x) {
-                std::memcpy(
-                    dstRow + (nx - 1 - x) * pixelBytes,
-                    srcRow + x * pixelBytes,
-                    pixelBytes);
-            }
+            CopyFlippedRow(reinterpret_cast<unsigned char*>(dstRow),
+                reinterpret_cast<const unsigned char*>(srcRow),dims[0],pixelBytes);
         }
     }
 
     target->Modified();
     return !stopToken.GetIsStopped();
 }
+
+
+RoiArchiveRestoreResult BaseDataManager::LoadRoiArchiveReader(const RoiArchiveReader& reader,const std::vector<RoiSourceMapping>& mappings,const RoiArchiveRestoreOptions& options)
+{return RoiService(*m_impl->m_graph).LoadArchiveReader(reader,mappings,options);}

@@ -1,10 +1,17 @@
+// 测试用途：验证 Qt、VTK 和孔隙分析在图形会话中的基础集成。
+#include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "Host/GapHostFeature.h"
+#include "GapHostDiagnostics.h"
 #include "Host/Types/HostRequestTypes.h"
 #include "Host/VtkAppHostSession.h"
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QGuiApplication>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QStringList>
 #include <QSurfaceFormat>
 #include <QTimer>
@@ -86,7 +93,7 @@ GapHostConfig BuildGapConfig(const GapHostStartParams& start)
 
 }
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     static_assert(
         QT_VERSION == QT_VERSION_CHECK(5, 14, 2),
@@ -129,6 +136,9 @@ int main(int argc, char* argv[])
     const GapHostStartParams gapStart = BuildGapStart();
     std::unique_ptr<VtkAppHostSession> session;
     std::shared_ptr<GapHostFeature> gap;
+    int exitCallbackCount = 0;
+    std::uint64_t exitRequestId = 0;
+    GapHostResult exitResult;
     QTimer exitPoll(&widget);
     exitPoll.setInterval(5);
     QTimer callbackGrace(&widget);
@@ -138,6 +148,8 @@ int main(int argc, char* argv[])
     stopPoll.setInterval(5);
     int callbackCount = 0;
     bool isCallbackOnOwner = false;
+    DataCommitId completedCommit = 0;
+    DataRevisionRef completedResultSet;
     bool isFinishing = false;
     bool finishSucceeded = false;
     std::string finishReason;
@@ -218,8 +230,9 @@ int main(int argc, char* argv[])
         &widget,
         [&]() {
             sendExit(
-                callbackCount == 1,
-                callbackCount == 1 ? "ok" : "Gap callback count");
+                callbackCount == 1 && exitCallbackCount == 1
+                    && exitResult.requestId == exitRequestId && exitResult.status == GapResultStatus::Succeeded,
+                callbackCount == 1 && exitCallbackCount == 1 ? "ok" : "Gap callback count");
         });
 
     QObject::connect(
@@ -232,9 +245,11 @@ int main(int argc, char* argv[])
                 return;
             }
             const GapHostState state = gap->GetState();
-            if (state.analysisState == GapAnalysisState::Idle
+            if (state.analysisState == GapAnalysisState::Succeeded
+                && state.commitId == completedCommit
+                && state.resultSet == completedResultSet
                 && !state.isViewActive
-                && !state.isExitPending) {
+                && !GapInternal::GetHostDiagnostics(*gap).isExitPending && exitCallbackCount == 1) {
                 exitPoll.stop();
                 callbackGrace.start();
             }
@@ -264,11 +279,24 @@ int main(int argc, char* argv[])
             return;
         }
 
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView.viewId = viewId;
-        if (!session->AttachTimer(timer)) {
-            sendExit(false, "AttachTimer");
+        if (!HostInternal::SetSessionTimer(*session, timer)) {
+            sendExit(false, "SetSessionTimer");
+            return;
+        }
+        widget.makeCurrent();
+        if (auto* context = QOpenGLContext::currentContext()) {
+            auto* functions = context->functions();
+            while (functions
+                && functions->glGetError() != GL_NO_ERROR) {
+            }
+        }
+        const bool isStarted = HostInternal::ActivateSession(*session);
+        widget.doneCurrent();
+        if (!isStarted) {
+            sendExit(false, "Start");
             return;
         }
 
@@ -281,10 +309,13 @@ int main(int argc, char* argv[])
         };
         reload.geometry.spacing = { 1.0f, 1.0f, 1.0f };
         reload.geometry.origin = { 0.0f, 0.0f, 0.0f };
+        reload.metadata.identity.datasetId = "qt-host-gap-smoke";
+        reload.metadata.source.kind = ImageSourceKind::Memory;
+        reload.metadata.source.uri = "memory://qt-host-gap-smoke";
         reload.voxels.assign(voxelCount, 100.0f);
         reload.voxels[2 + sideLength * (2 + sideLength * 2)] = 0.0f;
 
-        const bool isReloadAccepted = session->SendRequestResult(
+        const bool isReloadAccepted = (session->SendRequest(
             std::move(reload),
             [&](HostResult result) {
                 const bool isLoaded = result.isSucceeded
@@ -298,9 +329,9 @@ int main(int argc, char* argv[])
                     GapHostRequest request;
                     request.action = GapHostAction::Start;
                     request.start = gapStart;
-                    const bool isGapAccepted = gap->SendRequest(
+                    const bool isGapAccepted = (gap->SendRequest(
                         std::move(request),
-                        [&](const bool isDisplayed) {
+                        [&](GapHostResult result) {
                             ++callbackCount;
                             if (callbackCount != 1) {
                                 sendExit(false, "duplicate Gap callback");
@@ -308,13 +339,26 @@ int main(int argc, char* argv[])
                             }
                             isCallbackOnOwner =
                                 std::this_thread::get_id() == ownerThread;
+                            const bool isCommitted =
+                                result.status == GapResultStatus::Succeeded
+                                || result.status
+                                    == GapResultStatus::SucceededWithDisplayFailure;
                             const GapHostState state = gap
                                 ? gap->GetState() : GapHostState{};
-                            if (!isDisplayed
+                            completedCommit = result.commitId;
+                            completedResultSet = result.resultSet;
+                            if (!isCommitted
                                 || state.analysisState
                                     != GapAnalysisState::Succeeded
                                 || !state.isViewActive
-                                || state.statistics.voidVoxelCount == 0) {
+                                || state.statistics.voidVoxelCount == 0
+                                || state.resultSet != result.resultSet
+                                || !GetDataRevisionRefValid(result.labelMap)
+                                || !GetDataRevisionRefValid(result.voidTable)
+                                || !GetDataRevisionRefValid(result.voidMesh)
+                                || !GetDataRevisionRefValid(
+                                    result.statisticsData)
+                                || !GetDataRevisionRefValid(result.resultSet)) {
                                 sendExit(false, "Gap result");
                                 return;
                             }
@@ -325,19 +369,29 @@ int main(int argc, char* argv[])
                             show.action = GapHostAction::Overlay;
                             GapHostRequest exit;
                             exit.action = GapHostAction::Exit;
-                            if (!gap->SendRequest(std::move(hide))
-                                || !gap->SendRequest(std::move(show))
-                                || !gap->SendRequest(std::move(exit))) {
+                            if (!(gap->SendRequest(std::move(hide)).status == GapAdmissionStatus::Accepted)
+                                || !(gap->SendRequest(std::move(show)).status == GapAdmissionStatus::Accepted)) {
                                 sendExit(false, "Gap Overlay/Exit");
                                 return;
                             }
+                            const auto exitAdmission = gap->SendRequest(std::move(exit), [&](GapHostResult completed) {
+                                if (std::this_thread::get_id() != ownerThread || GapInternal::GetHostDiagnostics(*gap).isExitPending)
+                                    completed.status = GapResultStatus::Failed;
+                                exitResult = std::move(completed);
+                                ++exitCallbackCount;
+                            });
+                            exitRequestId = exitAdmission.requestId;
+                            if (exitAdmission.status != GapAdmissionStatus::Accepted || exitCallbackCount != 0) {
+                                sendExit(false, "Gap Exit completed before cleanup");
+                                return;
+                            }
                             exitPoll.start();
-                        });
+                        }).status == GapAdmissionStatus::Accepted);
                     if (!isGapAccepted) {
                         sendExit(false, "Gap Start admission");
                     }
                 });
-            });
+            }).status == HostAdmissionStatus::Accepted);
         if (!isReloadAccepted) {
             sendExit(false, "Reload admission");
         }
@@ -354,4 +408,9 @@ int main(int argc, char* argv[])
         return 1;
     }
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

@@ -1,3 +1,7 @@
+// 测试用途：验证视图和体数据导出流程、失败处理及中文路径。
+#include "../TestTimer.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSessionAccess.h"
 #include "QtHostMethodCases.h"
 
 #include "Host/VtkAppHostSession.h"
@@ -23,6 +27,9 @@ int GetExportFailCount()
     HostReloadRequest reload;
     reload.voxels.assign(8, 1.0f);
     reload.geometry = { { 2, 2, 2 }, { 1.0f, 1.0f, 1.0f }, {} };
+    reload.metadata.identity.datasetId = "qt-host-export";
+    reload.metadata.source.kind = ImageSourceKind::Memory;
+    reload.metadata.source.uri = "memory://qt-host-export";
     const auto unicodeDir = std::filesystem::temp_directory_path()
         / std::filesystem::u8path(u8"MVVCVTK_导出_é");
     std::error_code createError;
@@ -34,50 +41,43 @@ int GetExportFailCount()
     bool isReloadSucceeded = false;
     bool isExportComplete = false;
     bool isExportSucceeded = false;
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView.viewId = "utf8-export";
     const bool isBuilt = unicodeSession.BuildSession();
     const bool isReloadSent = isBuilt
-        && unicodeSession.SendRequest(
+        && (unicodeSession.SendRequest(
             std::move(reload),
-            [&isReloadComplete, &isReloadSucceeded](const bool value) {
+            [&isReloadComplete, &isReloadSucceeded](HostResult hostResultValue) { const bool value = hostResultValue.isSucceeded;
                 isReloadSucceeded = value;
                 isReloadComplete = true;
-            });
+            }).status == HostAdmissionStatus::Accepted);
     const bool isTimerSet = isReloadSent
-        && unicodeSession.AttachTimer(timer);
+        && HostInternal::SetSessionTimer(unicodeSession, timer);
+    const bool isStarted = isTimerSet && HostInternal::ActivateSession(unicodeSession);
     const auto* endpoint = unicodeSession.GetPrimaryEndpoint();
     const auto sendTimer = [endpoint]() {
         if (!endpoint || !endpoint->interactor) return false;
-        int timerId = endpoint->interactor->GetTimerEventId();
-        if (timerId == 0) {
-            for (int candidate = 1; candidate <= 64; ++candidate) {
-                if (endpoint->interactor->GetTimerDuration(candidate) != 0) {
-                    timerId = candidate;
-                    break;
-                }
-            }
-        }
+        int timerId = GetTestTimerId(endpoint->interactor);
         if (timerId == 0) return false;
         endpoint->interactor->InvokeEvent(
             vtkCommand::TimerEvent, &timerId);
         return true;
     };
     constexpr int pollCount = 1000;
-    for (int poll = 0; isTimerSet && !isReloadComplete
+    for (int poll = 0; isStarted && !isReloadComplete
         && poll < pollCount; ++poll) {
         if (!sendTimer()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const bool isExportSent = isReloadSucceeded
         && !createError
-        && unicodeSession.SendRequest(
+        && (unicodeSession.SendRequest(
             std::move(exportRequest),
-            [&isExportComplete, &isExportSucceeded](const bool value) {
+            [&isExportComplete, &isExportSucceeded](HostResult hostResultValue) { const bool value = hostResultValue.isSucceeded;
                 isExportSucceeded = value;
                 isExportComplete = true;
-            });
+            }).status == HostAdmissionStatus::Accepted);
     for (int poll = 0; isExportSent && !isExportComplete
         && poll < pollCount; ++poll) {
         if (!sendTimer()) break;
@@ -86,6 +86,7 @@ int GetExportFailCount()
     return GetCaseResult(
         isBuilt
             && isReloadSent
+            && isStarted
             && isReloadComplete
             && isReloadSucceeded
             && isExportSent

@@ -1,26 +1,28 @@
 #pragma once
 
 #include "App/ViewTypes.h"
+#include "Interaction/InputBindings.h"
+#include "Interaction/NavigationTypes.h"
 
 #include <string>
 
 // Interaction 层只传播稳定语义；VTK 原始事件编号由 RenderContext 在适配边界统一转换。
 enum class InteractionEventKind
 {
-    None,
-    Timer,
-    WheelForward,
-    WheelBackward,
-    PrimaryPress,
-    PrimaryRelease,
-    SecondaryPress,
-    SecondaryRelease,
-    PointerMove,
-    KeyPress,
-    KeyRelease,
-    TextInput,
-    ViewInteraction,
-    Exit
+    None = 0,
+    WheelForward = 2,
+    WheelBackward = 3,
+    PrimaryPress = 4,
+    PrimaryRelease = 5,
+    SecondaryPress = 6,
+    SecondaryRelease = 7,
+    MiddlePress = 8,
+    MiddleRelease = 9,
+    PointerMove = 10,
+    KeyPress = 11,
+    KeyRelease = 12,
+    TextInput = 13,
+    Cancel = 16
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -35,6 +37,8 @@ enum class InteractionEventKind
 // ─────────────────────────────────────────────────────────────────────
 struct InteractionEvent
 {
+    // Host 跨 View/Feature 分发时填写；Context 内部默认导航可留空。
+    std::string viewId;
     InteractionEventKind eventKind = InteractionEventKind::None;
 
     // ── 鼠标屏幕坐标（像素，左下角为原点，与 VTK 约定一致） ───────────
@@ -53,6 +57,16 @@ struct InteractionEvent
     // ── RenderContext 在分发前写入的模式快照 ───────────────────────────
     VizMode vizMode = VizMode::Volume; // 决定 2D/3D Handler 的视图分支
     ToolMode toolMode = ToolMode::Navigation; // 决定导航或模型变换路径
+    std::uint32_t key=0;
+    bool isAutoRepeat=false;
+    InputArea area=InputArea::View;
+    std::optional<std::array<double,2>> displayPosition;
+    double displayScale=1;
+    std::optional<double> wheelDelta;
+    WheelUnit wheelUnit=WheelUnit::Steps;
+    InputPhase phase=InputPhase::Discrete;
+    std::string actionId; // 匹配后由注册中心填写，捕获期间保持不变
+    bool isUserCancel=false;
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -62,18 +76,9 @@ struct InteractionEvent
 //   isPropagationStopped = true → RenderContext 应阻止底层事件继续传播
 //   isSucceeded          = false → 事件已接管，但底层状态或渲染写入被拒绝
 // ─────────────────────────────────────────────────────────────────────
-enum class InteractionFailureReason {
-    None,
-    StateRejected,
-    RenderRejected,
-    CleanupRejected
-};
-
 struct InteractionResult
 {
     bool isHandled = false; // true 表示已消费；FirstMatch 据此停止，Broadcast 仅做 OR 聚合
     bool isPropagationStopped = false; // true 由 Router 做 OR 聚合，Context 随后停止底层传播
-    bool isSucceeded = true; // 与事件所有权独立；false 时 failureReason 说明失败层级
-    InteractionFailureReason failureReason =
-        InteractionFailureReason::None;
+    bool isSucceeded = true; // 与事件所有权独立
 };

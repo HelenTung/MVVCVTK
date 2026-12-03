@@ -1,7 +1,17 @@
+#include "../GapParentRecord.h"
+#include "../Host/GapHostDiagnostics.h"
 #include "Services/GapAnalysisService.h"
 
+#include "Data/DataPayloads.h"
+#include "LabelMapBuilder.h"
+#include "MappedArrayStorage.h"
+#include "BackedVtkArray.h"
+#include "PagedArray.h"
+#include "FeatureSupport/ReadTaskQueue.h"
+#include <numeric>
 #include "GapInputBuffer.h"
 #include "GapKernelBridge.h"
+#include "GapPerfLog.h"
 #include "Render/Contracts/OverlayService.h"
 #include "Render/Strategies/GapOverlayStrategies.h"
 
@@ -13,6 +23,10 @@
 #endif
 #include <Windows.h>
 
+#include <vtkCellArray.h>
+#include <vtkIdList.h>
+#include <vtkPoints.h>
+#include <vtkTriangleFilter.h>
 #include <vtkDataArray.h>
 #include <vtkFlyingEdges3D.h>
 #include <vtkImageData.h>
@@ -25,8 +39,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -34,12 +52,16 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace {
+const DataTypeId gapVoidTableType{"org.mvvcvtk.gap-analysis.void-table", 1};
+const DataTypeId gapStatisticsType{"org.mvvcvtk.gap-analysis.statistics", 1};
 class KernelOwnedIntArray final : public vtkIntArray {
 public:
     static KernelOwnedIntArray* New();
@@ -69,12 +91,100 @@ private:
 };
 
 vtkStandardNewMacro(KernelOwnedIntArray);
+
+// The wait callback only submits work. Retirement drains that bounded handoff;
+// the independently owned work can still be inside the host notification.
+class WorkerExitWait final {
+public:
+    explicit WorkerExitWait(std::shared_ptr<FeatureInternal::ReadTaskQueue> reads,
+        std::function<void()> onClosingExit = {})
+        : m_state(std::make_shared<Notification>(std::move(reads), std::move(onClosingExit)))
+        , m_context(std::make_unique<NotificationOwner>(m_state)) {}
+
+    bool GetIsClosingWake() const noexcept { return bool(m_state->onClosingExit); }
+
+    bool Arm(HANDLE worker)
+    {
+        using Failure = GapInternal::WorkerExitArmFailure;
+        const auto failure = GapInternal::workerExitArmFailureForTest;
+        if (failure) {
+            GapInternal::workerExitArmFailureForTest = nullptr;
+            if (*failure == Failure::CreateWork) return false;
+        }
+        m_notification = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+            const std::unique_ptr<NotificationOwner> owner(static_cast<NotificationOwner*>(context));
+            const auto& state = **owner;
+            if (!state.onClosingExit) {
+                state.reads->SendPendingIfNeeded();
+                return;
+            }
+            try {
+                if (!state.reads->GetIsStopping() && !state.isRetired.load())
+                    state.onClosingExit();
+            } catch (...) {}
+        }, m_context.get(), nullptr);
+        if (!m_notification) return false;
+
+        const auto process = GetCurrentProcess();
+        if (failure && *failure == Failure::DuplicateHandle) return false;
+        if (!DuplicateHandle(process, worker, process, &m_handle, SYNCHRONIZE, FALSE, 0))
+            return false;
+        if (failure && *failure == Failure::CreateWait) return false;
+        m_wait = CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+            static_cast<WorkerExitWait*>(context)->Dispatch();
+        }, this, nullptr);
+        if (!m_wait) return false;
+        SetThreadpoolWait(m_wait, m_handle, nullptr);
+        return true;
+    }
+
+    ~WorkerExitWait()
+    {
+        m_state->isRetired.store(true);
+        if (m_wait) {
+            SetThreadpoolWait(m_wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
+            CloseThreadpoolWait(m_wait);
+            // Only an installed wait can replay a retired read wake.
+            if (!GetIsClosingWake()) Dispatch();
+        }
+        if (m_handle) CloseHandle(m_handle);
+        if (m_notification) CloseThreadpoolWork(m_notification);
+    }
+
+private:
+    struct Notification {
+        Notification(std::shared_ptr<FeatureInternal::ReadTaskQueue> queue,
+            std::function<void()> notify)
+            : reads(std::move(queue)), onClosingExit(std::move(notify)) {}
+
+        const std::shared_ptr<FeatureInternal::ReadTaskQueue> reads;
+        const std::function<void()> onClosingExit;
+        std::atomic<bool> isRetired{false};
+    };
+    using NotificationOwner = std::shared_ptr<Notification>;
+
+    void Dispatch() noexcept
+    {
+        if (!m_context) return;
+        // Exactly one dispatch, from the wait or after its callbacks drain.
+        (void)m_context.release();
+        SubmitThreadpoolWork(m_notification);
+    }
+
+    const NotificationOwner m_state;
+    std::unique_ptr<NotificationOwner> m_context;
+    HANDLE m_handle = nullptr;
+    PTP_WAIT m_wait = nullptr;
+    PTP_WORK m_notification = nullptr;
+};
 }
 
 // GapAnalysis 的并发与显示编排边界：后台 worker 只消费不可变体素/参数快照并一次性提交结果；
 // 宿主 view 线程通过独立状态机消费终态、创建 overlay。分析状态、显示阶段和 overlay 可见意图互不推导。
 class GapAnalysisService::Impl final {
 public:
+    std::function<void()> onWorkAvailable;
     Impl() = default;
     ~Impl();
 
@@ -91,6 +201,9 @@ public:
     bool GetDoneEvent();
     void SendCallback();
     GapAnalysisState GetAnalysisState() const;
+    HostInternal::FeatureOperationState GetExecutionState() const;
+    void SetExecutionState(HostInternal::FeatureRunStatus status);
+    bool GetDisplayOn() const { return GetViewThread() && !m_displayOverlayBindings.empty(); }
     std::vector<VoidRegion> GetVoidRegions() const;
     GapStatistics GetStatistics() const;
     bool ExportResults(const std::string& filePath) const;
@@ -100,11 +213,31 @@ public:
 
     bool StartView(GapViewRequest request, std::function<void(bool)> onComplete);
     bool SwitchOverlay();
+    bool SetDisplay(const GapDisplayParams& params, std::function<bool()> acceptDisplay);
+    std::optional<std::array<double,2>> GetDisplayRange() const {
+        return GetViewThread() && m_displayData && m_displayData->hasRegions
+            ? std::optional<std::array<double,2>>(m_displayData->mappingRange):std::nullopt;
+    }
+    GapDisplayParams GetDisplayParams() const
+    { return GetViewThread() && m_displayData ? m_displayData->params : GapDisplayParams{}; }
     bool ExitView();
-    void ClearView();
+    bool ClearView();
+    bool GetWorkerExited(bool wakeClosingOwner = false);
     bool GetViewOn() const;
     bool GetDisplayTickNeeded() const;
-    void OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage);
+    void PumpReads();
+    GapDisplayLoadState GetDisplayLoadState() const;
+    GapDisplayCacheStats GetDisplayCacheStats() const;
+    bool SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
+        std::optional<std::int32_t> regionId,bool isolated,const std::function<bool()>& accept);
+    std::optional<std::int32_t> GetPickedRegion(const std::string& viewId,int x,int y,vtkRenderer* renderer);
+    std::shared_ptr<FeatureInternal::ReadTaskQueue> GetReadQueue() const {return m_reads;}
+    bool OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage);
+    bool GetCompletedResult(GapAnalysisResult& result);
+    bool SetCommittedView(
+        VtkLabelMapSnapshot labels,
+        VtkSurfaceMeshSnapshot mesh,const DataRevisionRef& result,const std::optional<GapDisplayParams>& inherited={});
+    void SetViewCommitFailed();
 
 private:
     class KernelModule final {
@@ -139,7 +272,7 @@ private:
         GapInputBuffer volume;
         vtkSmartPointer<vtkImageData> image;
         vtkSmartPointer<vtkImageData> validityMask;
-        TrustedImageSnapshot trustedOwner;
+        VtkImageGridSnapshot graphOwner;
     };
 
     using InputSnapshot = std::shared_ptr<const InputData>;
@@ -173,6 +306,10 @@ private:
         GapSurfaceParams surfParams;
         // 随任务按值冻结；worker 只把灰度边界和最小体积映射给私有算法内核。
         GapVoidParams voidParams;
+        RoiReadSnapshot evaluationRoi,detectionRoi;
+        GapRoiPolicy roiPolicy=GapRoiPolicy::WholeIfIntersects;
+        std::shared_ptr<const GapAnalysisResult> parent;
+        std::shared_ptr<const DataArray<VoidRegion>> parentVoids;
     };
 
     struct GapOverlayBinding {
@@ -180,6 +317,7 @@ private:
         std::shared_ptr<OverlayService> service;
         // 与 service 中同一 overlay 实例的共享 owner，确保 RemoveOverlay 前对象仍有效。
         std::shared_ptr<FeatureOverlay> overlay;
+        std::string viewId;
     };
 
     void SetCompletionCallback(std::function<void(bool)> callback);
@@ -206,26 +344,28 @@ private:
     bool BuildInputSnapshot(
         vtkSmartPointer<vtkImageData> image,
         vtkSmartPointer<vtkImageData> validityMask,
-        InputSnapshot& out) const;
+        InputSnapshot& out,
+        VtkImageGridSnapshot graphOwner = nullptr) const;
     bool BuildInputSnapshot(
-        TrustedImageSnapshot trustedInput,
+        VtkImageGridSnapshot graphInput,
         InputSnapshot& out) const;
-    bool BuildKernelInput(
-        const InputData& input,
-        vtkSmartPointer<vtkImageData>& image,
-        GapInputBuffer& volume) const;
     bool BuildKernelResult(
         const GapInputBuffer& volume,
         const GapParamSnapshot& params,
         vtkImageData* image,
+        vtkImageData* validityMask,
         KernelBatch& result) const;
     static std::int32_t MVVCVTK_GAP_KERNEL_CALL SetKernelResult(
         const GapKernelResultView* result,
         void* context) noexcept;
     bool BuildResultPayload(
-        const KernelBatch& batch,
+        KernelBatch& batch,
         vtkImageData* inputImage,
-        GapAnalysisResult& result) const;
+        const GapVoidParams& voidParams,
+        GapAnalysisResult& result,
+        const std::shared_ptr<DataArrayStorage>& storage) const;
+    bool SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result,
+        const std::shared_ptr<DataArrayStorage>& storage) const;
     bool GetRequestValid(
         const GapSurfaceConfig& surface,
         const GapVoidParams& voidParams) const;
@@ -234,21 +374,25 @@ private:
         std::size_t labelCount,
         vtkImageData* inputImage,
         std::shared_ptr<const void> labelOwner) const;
-    vtkSmartPointer<vtkPolyData> BuildVoidMesh(
-        vtkImageData* labelImage) const;
 
     InputSnapshot GetInputSnapshot() const;
     GapParamSnapshot GetParamSnapshot() const;
     void StartWorker(
         InputSnapshot inputSnapshot,
-        GapParamSnapshot params,
-        bool isMeshNeeded);
+        GapParamSnapshot params);
+    static std::shared_ptr<const LabelMap3DPayload> CreateLabelPayload(
+        vtkImageData*, const GridGeometry3D&, const std::atomic<bool>&,const char* id="GapAnalysis.labels");
+    static std::shared_ptr<const RecordTablePayload> CreateVoidTable(
+        const DataArray<VoidRegion>&, const std::atomic<bool>&,const DataArray<GapSurfaceRange>* ranges=nullptr);
+    static std::shared_ptr<const RecordTablePayload> CreateStatisticsTable(
+        const GapStatistics&);
     void StopWorker();
+    bool JoinExitedWorker(std::unique_ptr<WorkerExitWait>& retiredWake);
     void SetAnalysisState(GapAnalysisState state);
 
-    bool SetDisplayView();
     bool SetOverlayOff() noexcept;
-    bool SetStoredView();
+    bool SetStoredView(std::shared_ptr<const GapDisplayData> display,
+        const std::function<bool()>& acceptDisplay = {});
     bool ExitViewState();
     void ClearDisplayState();
     bool SetViewThread();
@@ -292,18 +436,24 @@ private:
     mutable std::mutex m_workerMutex;
     // Impl 唯一拥有的 worker 线程；复用或析构前由 owner 接管点 join，禁止越过 Impl 生命周期。
     std::thread m_workerThread;
+    const std::shared_ptr<FeatureInternal::ReadTaskQueue> m_reads=std::make_shared<FeatureInternal::ReadTaskQueue>();
+    std::atomic<bool> m_isReading{false};
+    std::unique_ptr<WorkerExitWait> m_workerExitWake;
     // stopMutex 只线性化取消与终态发布；算法内部仍通过原子值协作式观察。
     mutable std::mutex m_stopMutex;
     // 取消请求轴：StopAsync 置位，下一次被接受的 StartAsync 清零。
     std::atomic<bool> m_isStopping{ false };
     // 分析执行轴：入口发布 Idle/Running/前置失败，worker 发布终态；它不表达 view/overlay 是否开启。
     std::atomic<int> m_analysisState{ static_cast<int>(GapAnalysisState::Idle) };
+    mutable std::mutex m_executionMutex;
+    HostInternal::FeatureOperationState m_execution;
 
     // 显示会话只允许绑定的宿主线程访问；线程 id 由独立 mutex 保护，VTK/overlay 调用不持该锁。
     mutable std::mutex m_viewThreadMutex;
     std::thread::id m_viewThreadId;
     // StartView 过滤并保留 3D target 的 shared owner，ClearDisplayState 统一释放。
     std::vector<std::shared_ptr<OverlayService>> m_meshTargets;
+    std::map<OverlayService*,std::string> m_viewIds;
     // 2D target 的 [orientation, service] shared owner；orientation 在创建 slice overlay 时固化。
     std::vector<std::pair<Orientation, std::shared_ptr<OverlayService>>> m_sliceTargets;
     // 当前已实际 Attach 的 service/strategy 对；SetOverlayOff 逐项 Remove 后清空。
@@ -312,6 +462,15 @@ private:
     vtkSmartPointer<vtkPolyData> m_displayVoidMesh;
     // 成功结果中 2D label image 的只读强引用；完整继承输入快照几何，生命周期和 mesh 缓存一致。
     vtkSmartPointer<vtkImageData> m_displayLabelImage;
+    std::shared_ptr<const GapDisplayData> m_displayData;
+    std::string m_displayError;
+    std::shared_ptr<FeatureInternal::SpatialMeshCache> m_displayCache;
+    std::optional<std::pair<std::uint64_t,std::uint64_t>> m_selectionRange;
+    std::optional<std::int32_t> m_selectedRegion;
+    bool m_isSelectionIsolated=false;
+    // 显示缓存必须由正式 revision 的 typed view 持有，不再把 worker candidate 当成权威 owner。
+    VtkSurfaceMeshSnapshot m_displayMeshOwner;
+    VtkLabelMapSnapshot m_displayLabelOwner;
     // StartView 保存的 ISO 来源配方；接纳 worker 前用冻结输入的 min/max 解析，结束会话时清空。
     GapSurfaceConfig m_displaySurfaceConfig;
     // StartView 保存的 void 参数值副本；接纳 worker 时同步写入参数槽，结束会话时清空。
@@ -422,7 +581,7 @@ GapAnalysisService::Impl::GetRuntimePath(
 
     std::error_code error;
     const auto kernelCandidate =
-        directory / L"MVVCVTKGapKernel.dll";
+        directory / L"GapKernel.dll";
     if (!std::filesystem::is_regular_file(kernelCandidate, error)
         || error) {
         return std::nullopt;
@@ -520,6 +679,7 @@ GapAnalysisService::Impl::GetKernelPath()
 
 GapAnalysisService::Impl::~Impl()
 {
+    {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->StopLocked();}
     if (GetViewOn()) {
         if (GetViewThread()) {
             ExitViewState();
@@ -581,6 +741,16 @@ GapAnalysisState GapAnalysisService::GetAnalysisState() const
     return m_impl->GetAnalysisState();
 }
 
+HostInternal::FeatureOperationState GapAnalysisService::GetExecutionState() const
+{
+    return m_impl->GetExecutionState();
+}
+
+bool GapAnalysisService::GetDisplayOn() const
+{
+    return m_impl->GetDisplayOn();
+}
+
 std::vector<VoidRegion> GapAnalysisService::GetVoidRegions() const
 {
     return m_impl->GetVoidRegions();
@@ -623,14 +793,31 @@ bool GapAnalysisService::SwitchOverlay()
     return m_impl->SwitchOverlay();
 }
 
+std::optional<std::array<double,2>> GapAnalysisService::GetDisplayRange() const { return m_impl->GetDisplayRange(); }
+
+bool GapAnalysisService::SetDisplay(const GapDisplayParams& params, std::function<bool()> acceptDisplay)
+{
+    return m_impl->SetDisplay(params, std::move(acceptDisplay));
+}
+
+GapDisplayParams GapAnalysisService::GetDisplayParams() const
+{
+    return m_impl->GetDisplayParams();
+}
+
 bool GapAnalysisService::ExitView()
 {
     return m_impl->ExitView();
 }
 
-void GapAnalysisService::ClearView()
+bool GapAnalysisService::ClearView()
 {
-    m_impl->ClearView();
+    return m_impl->ClearView();
+}
+
+bool GapAnalysisService::GetWorkerExited()
+{
+    return m_impl->GetWorkerExited();
 }
 
 bool GapAnalysisService::GetViewOn() const
@@ -642,10 +829,43 @@ bool GapAnalysisService::GetDisplayTickNeeded() const
 {
     return m_impl->GetDisplayTickNeeded();
 }
-
-void GapAnalysisService::OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage)
+std::shared_ptr<FeatureInternal::ReadTaskQueue> GapAnalysisService::GetReadQueue() const
 {
-    m_impl->OnDisplayTick(std::move(inputImage));
+    return m_impl->GetReadQueue();
+}
+GapDisplayLoadState GapAnalysisService::GetDisplayLoadState() const {return m_impl->GetDisplayLoadState();}
+GapDisplayCacheStats GapAnalysisService::GetDisplayCacheStats() const {return m_impl->GetDisplayCacheStats();}
+bool GapAnalysisService::SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
+    std::optional<std::int32_t> regionId,bool isolated,std::function<bool()> accept)
+{
+    return m_impl->SetObjectSelection(range,regionId,isolated,accept);
+}
+std::optional<std::int32_t> GapAnalysisService::GetPickedRegion(const std::string& viewId,int x,int y,vtkRenderer* renderer)
+{
+    return m_impl->GetPickedRegion(viewId,x,y,renderer);
+}
+
+bool GapAnalysisService::OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage)
+{
+    return m_impl->OnDisplayTick(std::move(inputImage));
+}
+
+bool GapAnalysisService::GetCompletedResult(GapAnalysisResult& result)
+{
+    return m_impl->GetCompletedResult(result);
+}
+
+bool GapAnalysisService::SetCommittedView(
+    VtkLabelMapSnapshot labels,
+    VtkSurfaceMeshSnapshot mesh,const DataRevisionRef& result,const std::optional<GapDisplayParams>& inherited)
+{
+    return m_impl->SetCommittedView(
+        std::move(labels), std::move(mesh),result,inherited);
+}
+
+void GapAnalysisService::SetViewCommitFailed()
+{
+    m_impl->SetViewCommitFailed();
 }
 
 bool GapAnalysisService::Impl::SetGapInput(vtkSmartPointer<vtkImageData> image) {
@@ -704,6 +924,7 @@ void GapAnalysisService::Impl::SetVoid(const GapVoidParams& params) {
 }
 
 bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> onComplete) {
+    std::unique_ptr<WorkerExitWait> retiredWake;
     // 1. workerMutex 串行化线程对象接管；Running 请求不替换当前任务或 callback。
     std::lock_guard<std::mutex> workerLock(m_workerMutex);
     if (GetAnalysisState() == GapAnalysisState::Running) {
@@ -719,9 +940,7 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
     }
 
     // 2. 上一轮已结束线程在复用 std::thread 前必须 join；此处不会与新 worker 并行。
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
-    }
+    if (!JoinExitedWorker(retiredWake)) return false;
 
     // 回调先进入任务槽；输入校验失败时，若存在回调也按同一 pending 通道发布 false。
     SetCompletionCallback(std::move(onComplete));
@@ -752,24 +971,47 @@ bool GapAnalysisService::Impl::StartAsync(std::function<void(bool isSuccess)> on
     // 否则服务会留下一个永远没有 worker 的假运行状态。
     try {
         m_workerThread = std::thread(
-            &GapAnalysisService::Impl::StartWorker,
-            this,
-            std::move(inputSnapshot),
-            GetParamSnapshot(),
-            false);
+            [this, input = std::move(inputSnapshot),
+                params = GetParamSnapshot(), onWork = onWorkAvailable]() mutable {
+                StartWorker(std::move(input), std::move(params));
+                try { if (onWork) onWork(); } catch (...) {}
+            });
     }
     catch (...) {
         SetAnalysisState(GapAnalysisState::Failed);
         SetCallbackReady(false);
         return false;
     }
+    {
+        const std::lock_guard<std::mutex> lock(m_reads->mutex);
+        m_reads->CancelLocked();
+    }
     return true;
 }
 
 void GapAnalysisService::Impl::StopAsync() {
+    {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();}
     // 取消与 worker 的成功发布线性化；返回仍不表示线程已退出。
     std::lock_guard<std::mutex> stopLock(m_stopMutex);
     m_isStopping.store(true);
+    const auto state = GetExecutionState().status;
+    if (state == HostInternal::FeatureRunStatus::Preparing || state == HostInternal::FeatureRunStatus::Running)
+        SetExecutionState(HostInternal::FeatureRunStatus::Stopping);
+}
+
+HostInternal::FeatureOperationState GapAnalysisService::Impl::GetExecutionState() const
+{
+    const std::lock_guard<std::mutex> lock(m_executionMutex);
+    return m_execution;
+}
+
+void GapAnalysisService::Impl::SetExecutionState(const HostInternal::FeatureRunStatus status)
+{
+    const std::lock_guard<std::mutex> lock(m_executionMutex);
+    if (m_execution.status == status) return;
+    m_execution.status = status;
+    m_execution.progress = status == HostInternal::FeatureRunStatus::Ready ? 1.0 : 0.0;
+    ++m_execution.stateRevision;
 }
 
 GapAnalysisState GapAnalysisService::Impl::GetAnalysisState() const {
@@ -778,7 +1020,7 @@ GapAnalysisState GapAnalysisService::Impl::GetAnalysisState() const {
 
 std::vector<VoidRegion> GapAnalysisService::Impl::GetVoidRegions() const {
     std::lock_guard<std::mutex> lk(m_resultMutex);
-    return m_result.voids;
+    return {m_result.voids.begin(),m_result.voids.end()};
 }
 
 GapStatistics GapAnalysisService::Impl::GetStatistics() const
@@ -809,18 +1051,16 @@ bool GapAnalysisService::Impl::ExportResults(const std::string& filePath) const
 
 vtkSmartPointer<vtkPolyData> GapAnalysisService::Impl::BuildVoidMesh() const {
     vtkSmartPointer<vtkPolyData> voidMesh;
-    vtkSmartPointer<vtkImageData> labelImage;
     {
         std::lock_guard<std::mutex> lk(m_resultMutex);
         if (!m_result.isSucceeded || !m_result.labelImage) {
             return nullptr;
         }
         voidMesh = m_result.voidMesh;
-        labelImage = m_result.labelImage;
     }
 
     if (!voidMesh) {
-        return BuildVoidMesh(labelImage);
+        return nullptr;
     }
 
     // 显示缓存保持只读；显式读取 API 返回独立副本，避免调用方修改后污染重新显示。
@@ -893,12 +1133,13 @@ bool GapAnalysisService::Impl::StartView(
     }
 
     InputSnapshot inputSnapshot;
-    const bool hasTrustedInput = request.trustedInput != nullptr;
-    if ((hasTrustedInput
+    const bool hasGraphInput = request.graphInput != nullptr;
+    GapPerf::Timer perfInput;
+    if ((hasGraphInput
             && (request.inputImage || request.validityMask))
-        || !(hasTrustedInput
+        || !(hasGraphInput
             ? BuildInputSnapshot(
-                std::move(request.trustedInput),
+                std::move(request.graphInput),
                 inputSnapshot)
             : BuildInputSnapshot(
                 std::move(request.inputImage),
@@ -906,6 +1147,7 @@ bool GapAnalysisService::Impl::StartView(
                 inputSnapshot))) {
         return false;
     }
+    GapPerf::Log("input.snapshot",perfInput.GetMs());
 
     GapParamSnapshot params = GetParamSnapshot();
     params.surfParams = {};
@@ -914,6 +1156,16 @@ bool GapAnalysisService::Impl::StartView(
     params.surfParams.background = request.surface.backgroundMean;
     params.surfParams.material = request.surface.materialMean;
     params.voidParams = request.voidParams;
+    params.evaluationRoi=request.evaluationRoi;params.detectionRoi=request.detectionRoi;params.roiPolicy=request.roiPolicy;
+    if (params.roiPolicy!=GapRoiPolicy::InsideOnly && params.roiPolicy!=GapRoiPolicy::WholeIfIntersects) return false;
+    if (request.isEvaluationOnly) {
+        if(request.savedParent){params.parent=request.savedParent;params.parentVoids=request.savedParentVoids;}
+        else{std::lock_guard<std::mutex> resultLock(m_resultMutex);if(!m_result.isSucceeded || !m_result.parent)return false;params.parent=m_result.parent;}
+        if(!inputSnapshot->graphOwner || !params.parent || params.parent->sourceRevision!=inputSnapshot->graphOwner->data->self)return false;
+        if (params.parent->detectionParameters.isoValue!=params.surfParams.isoValue
+            || params.parent->detectionParameters.background!=params.surfParams.background
+            || params.parent->detectionParameters.material!=params.surfParams.material) return false;
+    }
     if (!std::isfinite(params.surfParams.isoValue)
         || !std::isfinite(params.surfParams.background)
         || !std::isfinite(params.surfParams.material)) {
@@ -926,6 +1178,7 @@ bool GapAnalysisService::Impl::StartView(
     }
 
     GapAnalysisResult retiredResult;
+    std::unique_ptr<WorkerExitWait> retiredWake;
     {
         std::lock_guard<std::mutex> workerLock(m_workerMutex);
         if (GetAnalysisState() == GapAnalysisState::Running
@@ -937,8 +1190,9 @@ bool GapAnalysisService::Impl::StartView(
             return false;
         }
 
-        if (m_workerThread.joinable()) {
-            m_workerThread.join();
+        if (!JoinExitedWorker(retiredWake)) {
+            if (!wasViewBound) ClearViewThread();
+            return false;
         }
 
         {
@@ -967,11 +1221,10 @@ bool GapAnalysisService::Impl::StartView(
 
         try {
             m_workerThread = std::thread(
-                &GapAnalysisService::Impl::StartWorker,
-                this,
-                inputSnapshot,
-                params,
-                !meshTargets.empty());
+                [this, inputSnapshot, params, onWork = onWorkAvailable]() {
+                    StartWorker(inputSnapshot, params);
+                    try { if (onWork) onWork(); } catch (...) {}
+                });
         }
         catch (...) {
             {
@@ -985,7 +1238,12 @@ bool GapAnalysisService::Impl::StartView(
             }
             return false;
         }
+        {
+            const std::lock_guard<std::mutex> lock(m_reads->mutex);
+            m_reads->CancelLocked();
+        }
     }
+    retiredWake.reset();
 
     // worker 已被接纳；RemoveOverlay 的 noexcept 契约保证旧 overlay 清理不会重新
     // 打开异常出口，因此从这里开始可以连续提交新会话且不再返回 false。
@@ -999,10 +1257,16 @@ bool GapAnalysisService::Impl::StartView(
         m_surfParams = params.surfParams;
         m_voidParams = params.voidParams;
     }
+    m_viewIds=std::move(request.viewIds);
     m_meshTargets = std::move(meshTargets);
     m_sliceTargets = std::move(sliceTargets);
     m_displayVoidMesh = nullptr;
     m_displayLabelImage = nullptr;
+    m_displayMeshOwner.reset();
+    m_displayLabelOwner.reset();
+    m_displayCache.reset();
+    m_selectionRange.reset();m_selectedRegion.reset();m_isSelectionIsolated=false;
+    m_displayError.clear();
     m_displaySurfaceConfig = request.surface;
     m_displayVoidParams = request.voidParams;
     m_viewCallback = std::move(onComplete);
@@ -1037,7 +1301,27 @@ bool GapAnalysisService::Impl::SwitchOverlay() {
         return true;
     }
 
-    return SetStoredView();
+    bool attached=false;
+    try{attached=SetStoredView(m_displayData);}catch(const std::exception& error){m_displayError=error.what();}
+    catch(...){m_displayError="Gap display attachment failed.";}
+    if(!attached&&m_displayError.empty())m_displayError="Gap display attachment failed.";
+    return attached;
+}
+
+bool GapAnalysisService::Impl::SetDisplay(const GapDisplayParams& params,
+    std::function<bool()> acceptDisplay)
+{
+    if (!GetViewThread() || m_isExitPending || !m_displayData
+        || m_viewPhase.load() != GapViewPhase::Consumed
+        || !GapDisplayData::GetParamsValid(params)) return false;
+    try {
+        auto candidate = GapDisplayData::CreateColors(*m_displayData, params);
+        if (!candidate) return false;
+        if (m_isOverlayOn) return SetStoredView(std::move(candidate), acceptDisplay);
+        if (acceptDisplay && !acceptDisplay()) return false;
+        m_displayData = std::move(candidate);
+        return true;
+    } catch (...) { return false; }
 }
 
 bool GapAnalysisService::Impl::ExitView() {
@@ -1070,18 +1354,73 @@ bool GapAnalysisService::Impl::GetViewOn() const {
 bool GapAnalysisService::Impl::GetDisplayTickNeeded() const {
     return m_viewPhase.load() != GapViewPhase::Idle;
 }
+GapDisplayLoadState GapAnalysisService::Impl::GetDisplayLoadState() const
+{
+    GapDisplayLoadState result;if(!GetViewThread())return result;
+    if(!m_displayError.empty()){result.isComplete=false;result.hasFailure=true;result.message=m_displayError;}
+    for(const auto& binding:m_displayOverlayBindings) {
+        FeatureInternal::SpatialMeshView* view=nullptr;
+        if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))view=&mesh->GetDisplay();
+        else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay))view=&slice->GetDisplay();
+        if(!view)continue;const auto& state=view->GetProgress();
+        result.isComplete=result.isComplete&&state.isComplete;result.hasFailure=result.hasFailure||state.hasFailure;
+        result.requested+=state.requested;result.loaded+=state.loaded;if(!state.message.empty())result.message=state.message;
+    }
+    return result;
+}
+GapDisplayCacheStats GapAnalysisService::Impl::GetDisplayCacheStats() const
+{
+    if(!GetViewThread()||!m_displayCache)return {};
+    const auto counters=m_displayCache->GetCounters();
+    return {counters.batchesRead,counters.facesRead,counters.cacheHits,counters.entries};
+}
 
-void GapAnalysisService::Impl::ClearView()
+bool GapAnalysisService::Impl::SetObjectSelection(std::optional<std::pair<std::uint64_t,std::uint64_t>> range,
+    std::optional<std::int32_t> regionId,bool isolated,const std::function<bool()>& accept)
+{
+    if(!GetViewThread()||!GetViewOn()||(range.has_value()!=regionId.has_value())
+        ||(regionId&&*regionId<=0)||(!regionId&&isolated))return false;
+    if(range&&(range->first>range->second||(m_displayCache&&range->second>m_displayCache->GetSource().GetFaceCount())))return false;
+    const auto apply=[&](const auto& selected,const auto& id,bool isIsolated){
+        for(auto& binding:m_displayOverlayBindings) {
+            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))mesh->SetObjectRange(selected,isIsolated);
+            else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay))slice->SetObjectSelection(selected,id,isIsolated);
+        }
+    };
+    try {apply(range,regionId,isolated);if(accept&&!accept())throw std::runtime_error("Gap selection scene change rejected.");}
+    catch(...) {try{apply(m_selectionRange,m_selectedRegion,m_isSelectionIsolated);}catch(...){}return false;}
+    m_selectionRange=range;m_selectedRegion=regionId;m_isSelectionIsolated=isolated;return true;
+}
+
+std::optional<std::int32_t> GapAnalysisService::Impl::GetPickedRegion(const std::string& viewId,int x,int y,vtkRenderer* renderer)
+{
+    if(!GetViewThread()||!m_displayCache||!renderer)return {};
+    std::optional<std::uint64_t> face;
+    for(const auto& binding:m_displayOverlayBindings)if(binding.viewId==viewId) {
+        if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))face=mesh->GetPickedFace(x,y,renderer);
+        else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay)) {
+            if(const auto id=slice->GetPickedRegion(x,y,renderer))return id;
+            face=slice->GetDisplay().GetPickedFace(x,y,renderer);
+        }
+        break;
+    }
+    if(!face)return {};
+    const auto& attributes=m_displayCache->GetSource().GetMesh().GetCellFields();
+    const auto found=std::find_if(attributes.begin(),attributes.end(),[](const auto& a){return a.name=="gap.region.id"&&a.componentCount==1;});
+    if(found==attributes.end()||*face>=found->values.size())return {};
+    const auto id=found->values[static_cast<std::size_t>(*face)];
+    return id>0&&id<=INT_MAX&&std::trunc(id)==id?std::optional<std::int32_t>{static_cast<std::int32_t>(id)}:std::nullopt;
+}
+
+bool GapAnalysisService::Impl::ClearView()
 {
     if (GetViewBound() && !GetViewThread()) {
         std::cerr << "[GapAnalysis] ClearView rejected: view thread mismatch." << std::endl;
-        return;
+        return false;
     }
 
-    // 清理顺序：先请求取消并 join worker，确认不再写结果后卸载 overlay；随后释放 callback、
-    // 输入快照、显示缓存和 view 线程绑定。调用方必须在已绑定的宿主线程协调活动显示会话。
     StopAsync();
-    StopWorker();
+    if (!GetWorkerExited(true)) return false;
     SetOverlayOff();
     m_viewCallback = nullptr;
     {
@@ -1105,32 +1444,46 @@ void GapAnalysisService::Impl::ClearView()
     if (GetViewBound()) {
         ClearViewThread();
     }
+    return true;
 }
 
-void GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage) {
+bool GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> inputImage) {
     (void)inputImage;
     if (!GetViewThread()) {
-        return;
+        return false;
     }
     if (m_viewPhase.load() == GapViewPhase::Idle) {
-        return;
+        return false;
     }
 
     // 1. Consumed 只阻止重复挂载；退出请求仍必须经过下方 join 与状态清理。
     if (m_viewPhase.load() == GapViewPhase::Consumed
         && !m_isExitPending) {
-        return;
+        bool changed=false;
+        for(auto& binding:m_displayOverlayBindings) {
+            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay)) {
+                // 交互 LOD 静止恢复由 tick 推进；stream 仍服务单孔精确高亮缓存。
+                changed=mesh->RefreshLod()||changed;
+                changed=mesh->GetDisplay().Refresh()||changed;
+            }
+            else if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay))changed=slice->GetDisplay().Refresh()||changed;
+        }
+        PumpReads();
+        return changed;
     }
 
     // 2. 显示线程先用原子执行状态判断是否到达终态；Idle/Running 均没有可消费的终态结果。
     const GapAnalysisState state = GetAnalysisState();
     if (state == GapAnalysisState::Running) {
-        return;
+        return false;
     }
-    StopWorker();
+    if (!GetWorkerExited()) {
+        try { if (onWorkAvailable) onWorkAvailable(); } catch (...) {}
+        return false;
+    }
 
-    auto callback = std::move(m_viewCallback);
     if (m_isExitPending || state == GapAnalysisState::Idle) {
+        auto callback = std::move(m_viewCallback);
         m_isExitPending = false;
         {
             std::lock_guard<std::mutex> lock(m_inputMutex);
@@ -1139,21 +1492,115 @@ void GapAnalysisService::Impl::OnDisplayTick(vtkSmartPointer<vtkImageData> input
         ClearDisplayState();
         ClearViewThread();
         if (callback) { try { callback(false); } catch (...) {} }
-        return;
+        return false;
     }
 
     // 3A. 失败只记一次日志并关闭本次消费，不挂载任何 overlay。
     if (state == GapAnalysisState::Failed) {
+        auto callback = std::move(m_viewCallback);
         std::cerr << "[GapAnalysis] Analysis failed; overlay will not be attached." << std::endl;
         m_viewPhase.store(GapViewPhase::Consumed);
         if (callback) { try { callback(false); } catch (...) {} }
-        return;
+        return false;
     }
 
-    // 3B. 成功结果在当前 tick 缓存并按 overlay 可见意图挂载；无论目标是否可显示都不重复消费。
-    const bool isDisplayed = SetDisplayView();
+    // 3B. 成功终态只完成 join；Host 必须先原子提交正式数据，再调用 SetCommittedView。
+    return false;
+}
+
+bool GapAnalysisService::Impl::GetCompletedResult(
+    GapAnalysisResult& result)
+{
+    if (!GetViewThread()
+        || m_viewPhase.load() != GapViewPhase::AwaitingResult
+        || GetAnalysisState() != GapAnalysisState::Succeeded) {
+        return false;
+    }
+    if (!GetWorkerExited()) return false;
+    std::lock_guard<std::mutex> resultLock(m_resultMutex);
+    if (!m_result.isSucceeded || !m_result.labelImage || !m_result.voidMesh) {
+        return false;
+    }
+    if (m_result.payloads) {
+        // Host 发布只领取强 owner 和小量状态，不再复制原始区域数组。
+        result = {};
+        result.labelImage = m_result.labelImage;
+        result.voidMesh = m_result.voidMesh;
+        result.payloads = m_result.payloads;
+        result.display = m_result.display;
+        result.displayError = m_result.displayError;
+        result.statistics = m_result.statistics;
+        result.parent=m_result.parent;result.sourceRevision=m_result.sourceRevision;result.detectionParameters=m_result.detectionParameters;
+        result.isSucceeded = true;
+    }
+    else {
+        result = m_result;
+    }
+    return true;
+}
+
+bool GapAnalysisService::Impl::SetCommittedView(
+    VtkLabelMapSnapshot labels,
+    VtkSurfaceMeshSnapshot mesh,const DataRevisionRef& result,const std::optional<GapDisplayParams>& inherited)
+{
+    if (!GetViewThread()
+        || m_viewPhase.load() != GapViewPhase::AwaitingResult
+        || !labels || !labels->data || !labels->labels
+        || !mesh || !mesh->data || !mesh->mesh) {
+        return false;
+    }
+
+    m_displayLabelOwner = std::move(labels);
+    m_displayMeshOwner = std::move(mesh);
+    m_displayLabelImage = m_displayLabelOwner->labels;
+    {
+        std::lock_guard<std::mutex> lock(m_resultMutex);
+        m_displayError=m_result.displayError;
+        try { if(m_result.display) {
+            auto display=std::make_shared<GapDisplayData>(*m_result.display);
+            display->resultLabel=AnalysisColorStyle::GetResultLabel(result);
+            m_displayData=inherited ? GapDisplayData::CreateColors(*display,*inherited):std::move(display);
+        } else m_displayData.reset(); }
+        catch(const std::exception& error){m_displayData.reset();m_displayError=error.what();}
+        catch(...) {m_displayData.reset();m_displayError="Gap display preparation failed.";}
+    }
+    m_displayVoidMesh = m_displayData ? m_displayData->mesh : nullptr;
+    SetOverlayOff();
+
+    bool isDisplayed = m_displayData != nullptr;
+    if(!isDisplayed&&m_displayError.empty())m_displayError="Gap display preparation is unavailable.";
+    if (m_isOverlayOn && isDisplayed) {
+        try {
+            isDisplayed = SetStoredView(m_displayData);
+        }
+        catch (...) {
+            SetOverlayOff();
+            isDisplayed = false;
+        }
+    }
+    if(!isDisplayed&&m_displayError.empty())m_displayError="Gap display attachment failed.";
     m_viewPhase.store(GapViewPhase::Consumed);
-    if (callback) { try { callback(isDisplayed); } catch (...) {} }
+    auto callback = std::move(m_viewCallback);
+    if (callback) {
+        try { callback(isDisplayed); }
+        catch (...) {}
+    }
+    return isDisplayed;
+}
+
+void GapAnalysisService::Impl::SetViewCommitFailed()
+{
+    if (!GetViewThread() || m_viewPhase.load()==GapViewPhase::Idle) {
+        return;
+    }
+    if(m_displayError.empty())m_displayError="Gap display attachment failed.";
+    SetOverlayOff();
+    m_viewPhase.store(GapViewPhase::Consumed);
+    auto callback = std::move(m_viewCallback);
+    if (callback) {
+        try { callback(false); }
+        catch (...) {}
+    }
 }
 
 GapAnalysisService::Impl::InputSnapshot GapAnalysisService::Impl::GetInputSnapshot() const {
@@ -1168,82 +1615,235 @@ GapAnalysisService::Impl::GapParamSnapshot GapAnalysisService::Impl::GetParamSna
 
 void GapAnalysisService::Impl::StartWorker(
     InputSnapshot inputSnapshot,
-    GapParamSnapshot params,
-    const bool isMeshNeeded) {
+    GapParamSnapshot params) {
+    {
+        const std::lock_guard<std::mutex> lock(m_stopMutex);
+        SetExecutionState(m_isStopping.load()
+            ? HostInternal::FeatureRunStatus::Stopping : HostInternal::FeatureRunStatus::Running);
+    }
     // worker 只使用按值参数和共享只读输入快照；中间产物保持局部，完整结果在 resultMutex 下单次发布。
     // DefX 同步调用前后及 DTO 投影阶段观察取消；取消和算法异常都映射为 Failed。
     bool isSuccess = false;
     GapAnalysisResult result;
+    const char* stage = "input";
+    // 分阶段计时只供性能对比诊断；不参与任何判定或结果构造。
+    auto stageClock = std::chrono::steady_clock::now();
+    const auto logStage = [&](const char* name) {
+        const auto now = std::chrono::steady_clock::now();
+        std::cerr << "[GapAnalysis][stage] " << name << '='
+            << std::chrono::duration<double, std::milli>(now - stageClock).count()
+            << "ms\n" << std::flush;
+        stageClock = now;
+    };
 
     if (!inputSnapshot || !inputSnapshot->volume.GetVoxelReady()
         || !inputSnapshot->image || m_isStopping.load()) {
         SetAnalysisState(GapAnalysisState::Idle);
+        SetExecutionState(m_isStopping.load() ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed);
         SetCallbackReady(false);
         return;
     }
 
     try {
         bool hasPayload = false;
-        {
+        ResultArrayStorage summariesStorage;
+        result.voids=DataArray<VoidRegion>(summariesStorage.GetStorage());
+        if(params.parentVoids) {
+            auto parent=std::make_shared<GapAnalysisResult>(*params.parent);
+            parent->voids=DataArray<VoidRegion>(summariesStorage.GetStorage());
+            parent->voids.assign(params.parentVoids->begin(),params.parentVoids->end());
+            params.parent=std::move(parent);
+        }
+        if (params.parent) {result=*params.parent;result.display.reset();result.displayError.clear();result.payloads.reset();hasPayload=true;}
+        else {
             KernelBatch batch;
-            vtkSmartPointer<vtkImageData> kernelImage;
-            GapInputBuffer kernelVolume;
-
-            // 1. 掩膜输入只在 worker 内物化为私有连续 float 卷；无掩膜输入继续共享既有快照。
-            const bool hasKernelInput = !m_isStopping.load()
-                && BuildKernelInput(
-                    *inputSnapshot,
-                    kernelImage,
-                    kernelVolume)
-                && !m_isStopping.load();
+            const auto kernelImage=inputSnapshot->image;
+            const auto& kernelVolume=inputSnapshot->volume;
+            // 1. 服务只传递原始只读数据与掩膜；材料填值和有效域派生由私有 bridge 负责。
+            const bool hasKernelInput=!m_isStopping.load() && kernelImage && kernelVolume.GetVoxelReady();
 
             // 2. bridge 在自己的 DLL 内完成唯一一次 DefX 调用；同步 callback
-            // 直接形成最终 label image，并复制小得多的 header/region。
+            // 形成原始 label image，并复制小得多的 header/region。
             // DefX 没有取消入口，因此这里只能在调用前后观察停止标志。
+            if (hasKernelInput) stage = "kernel-result";
             const bool hasKernelResult = hasKernelInput
                 && BuildKernelResult(
                     kernelVolume,
                     params,
                     kernelImage,
+                    inputSnapshot->validityMask,
                     batch)
                 && !m_isStopping.load();
+            logStage("kernel-result");
 
-            // 3. Feature 只验证并投影供应商 DTO；不得再执行阈值、腐蚀、连通域、过滤或重编号。
+            // 3. 验证原始 DTO 后，Gap 按自身尺寸条件选择结果；保留供应商检测值和区域编号。
+            if (hasKernelResult) stage = "result-payload";
             hasPayload = hasKernelResult
                 && BuildResultPayload(
                     batch,
                     kernelImage,
-                    result)
+                    GapVoidParams{},
+                    result,
+                    summariesStorage.GetStorage())
                 && !m_isStopping.load();
+            logStage("result-payload");
+            if (hasPayload && GapPerf::GetEnabled()) {
+                // 1-2 体素微孔占比决定网格减重策略；只在显式性能日志下统计。
+                std::array<unsigned long long,6> buckets{};
+                for(const auto& region:result.voids) {
+                    const auto count=region.voxelCount;
+                    if(count<=1)++buckets[0];else if(count==2)++buckets[1];else if(count<=5)++buckets[2];
+                    else if(count<=20)++buckets[3];else if(count<=100)++buckets[4];else ++buckets[5];
+                }
+                GapPerf::LogCount("regions.voxels.1",buckets[0]);
+                GapPerf::LogCount("regions.voxels.2",buckets[1]);
+                GapPerf::LogCount("regions.voxels.3to5",buckets[2]);
+                GapPerf::LogCount("regions.voxels.6to20",buckets[3]);
+                GapPerf::LogCount("regions.voxels.21to100",buckets[4]);
+                GapPerf::LogCount("regions.voxels.over100",buckets[5]);
+                // 最大区域决定网格规模：记录体积、包围盒和编号，便于判断是否为大空腔/薄壳。
+                const VoidRegion* largest=nullptr;
+                for(const auto& region:result.voids)
+                    if(!largest||region.voxelCount>largest->voxelCount)largest=&region;
+                if(largest) {
+                    GapPerf::LogCount("region.largest.id",static_cast<unsigned long long>(largest->id));
+                    GapPerf::LogCount("region.largest.voxels",static_cast<unsigned long long>(largest->voxelCount));
+                    GapPerf::Log("region.largest.volume",static_cast<double>(largest->volumeMM3));
+                    std::fprintf(stderr,"[GapPerf] region.largest.bbox=%d,%d,%d,%d,%d,%d\n",
+                        largest->bbox[0],largest->bbox[1],largest->bbox[2],largest->bbox[3],largest->bbox[4],largest->bbox[5]);
+                    std::fflush(stderr);
+                }
+            }
+            if (hasPayload) {result.sourceRevision=inputSnapshot->graphOwner ? inputSnapshot->graphOwner->data->self:DataRevisionRef{};result.detectionParameters=params.surfParams;}
+        }
+        if (hasPayload) {
+            stage = "roi-evaluation";
+            hasPayload=SetRoiEvaluation(params,inputSnapshot->validityMask,result,summariesStorage.GetStorage()) && !m_isStopping.load();
+            logStage("roi-evaluation");
         }
 
         // KernelBatch 在进入全分辨率 mesh 构建前已释放，避免 region 中间量继续叠加峰值。
         if (hasPayload) {
-            // 3D 显示产物在 worker 内按需构建，owner tick 只接管已发布的只读 VTK owner。
-            // mesh 构建失败不否定供应商分析、标签与统计；对应 3D target 在显示阶段单独失败。
-            if (isMeshNeeded) {
-                try {
-                    result.voidMesh = BuildVoidMesh(result.labelImage);
+            stage = "void-mesh";
+            // SurfaceMesh 是正式输出；无 3D target 也必须在 worker 内构建候选。
+            DataArray<GapSurfaceRange> geometryRanges(summariesStorage.GetStorage());
+            std::shared_ptr<const SurfaceMeshPayload> surfacePayload;
+            try {
+                // 检测 ROI 采用“仅 ROI 内”时标签已被裁到 ROI，网格必须从裁剪后的标签构建，
+                // 不能再走父标签 + 评价 ROI 的整孔几何路径，否则 ROI 外仍会外溢。
+                const bool detectionClipped=params.detectionRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly;
+                const bool clipped=!detectionClipped&&params.evaluationRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly&&result.parent;
+                const auto* grid=inputSnapshot->graphOwner?dynamic_cast<const ImageGrid3DPayload*>(inputSnapshot->graphOwner->data->payload.get()):nullptr;
+                surfacePayload=GapSurfaceBuilder::BuildPayload(clipped?result.parent->labelImage:result.labelImage,
+                    result.voids,m_isStopping,clipped?params.evaluationRoi:RoiReadSnapshot{},clipped?&result.parent->voids:nullptr,
+                    grid?grid->GetGeometry().coordinateFrame:"RAS",&geometryRanges,true,summariesStorage.GetStorage());
+                std::sort(geometryRanges.begin(),geometryRanges.end(),[&](const auto& a,const auto& b){
+                    if(m_isStopping.load())throw std::runtime_error("Gap result preparation cancelled.");return a.id<b.id;});
+                if(GapPerf::GetEnabled()&&!geometryRanges.empty()) {
+                    std::vector<const GapSurfaceRange*> top;
+                    top.reserve(geometryRanges.size());
+                    for(const auto& range:geometryRanges)top.push_back(&range);
+                    const auto count=std::min<std::size_t>(3,top.size());
+                    std::partial_sort(top.begin(),top.begin()+count,top.end(),
+                        [](const auto* a,const auto* b){return a->triangleCount>b->triangleCount;});
+                    for(std::size_t index=0;index<count;++index)
+                        std::fprintf(stderr,"[GapPerf] surface.top%zu id=%d triangles=%llu points=%llu\n",
+                            index+1,top[index]->id,
+                            static_cast<unsigned long long>(top[index]->triangleCount),
+                            static_cast<unsigned long long>(top[index]->pointCount));
+                    std::fflush(stderr);
                 }
-                catch (...) {
-                    result.voidMesh = nullptr;
-                }
+                result.voidMesh=surfacePayload?MeshVtkStorage::Build(*surfacePayload,[&]{return m_isStopping.load();}):nullptr;
             }
-            if (m_isStopping.load()) {
+            catch (const std::exception& error) {
+                std::cerr << "[GapAnalysis] Void mesh failed: " << error.what() << '\n';
                 result.voidMesh = nullptr;
             }
-            else {
+            catch (...) {
+                std::cerr << "[GapAnalysis] Void mesh failed: unknown exception.\n";
+                result.voidMesh = nullptr;
+            }
+            logStage("void-mesh");
+            if (result.voidMesh) {
+                GapPerf::LogCount("mesh.points",static_cast<unsigned long long>(result.voidMesh->GetNumberOfPoints()));
+                GapPerf::LogCount("mesh.triangles",static_cast<unsigned long long>(result.voidMesh->GetNumberOfPolys()));
+            }
+            bool isPrepared = !m_isStopping.load() && result.voidMesh;
+            if (isPrepared && inputSnapshot->graphOwner) {
+                const auto* source = dynamic_cast<const ImageGrid3DPayload*>(
+                    inputSnapshot->graphOwner->data->payload.get());
+                auto payloads = std::make_shared<GapResultPayloads>();
+                if (source && source->GetValid()) {
+                    stage = "labels-payload";
+                    payloads->labels = CreateLabelPayload(result.labelImage,
+                        source->GetGeometry(), m_isStopping);
+                    if (payloads->labels && !m_isStopping.load()) {
+                        stage = "mesh-payload";
+                        payloads->mesh = surfacePayload;
+                    }
+                    if (payloads->mesh && !m_isStopping.load()) {
+                        stage = "report-payloads";
+                        payloads->voids = CreateVoidTable(result.voids, m_isStopping,&geometryRanges);
+                        payloads->statistics = CreateStatisticsTable(result.statistics);
+                        if (result.parent) {
+                            stage = "parent-payloads";
+                            payloads->parentLabels = result.parent->labelImage == result.labelImage
+                                ? LabelMapBuilder::ShareFrozen(payloads->labels,
+                                    "GapAnalysis.parent-labels", "Gap parent detection")
+                                : CreateLabelPayload(result.parent->labelImage,source->GetGeometry(),m_isStopping,"GapAnalysis.parent-labels");
+                            payloads->parentVoids=CreateVoidTable(result.parent->voids,m_isStopping);
+                            auto parent=std::make_shared<GapParentRecord>();parent->source=result.parent->sourceRevision;parent->parameters=result.parent->detectionParameters;parent->statistics=result.parent->statistics;parent->labels=payloads->parentLabels;auto parentVoids=std::make_shared<DataArray<VoidRegion>>(summariesStorage.GetStorage());parentVoids->assign(result.parent->voids.begin(),result.parent->voids.end());parent->voids=std::move(parentVoids);if(parent->GetValid())payloads->parentRecord=std::move(parent);
+                        }
+                    }
+                }
+                isPrepared = payloads->labels && payloads->mesh
+                    && payloads->voids && payloads->statistics && (!result.parent || (payloads->parentLabels && payloads->parentVoids && payloads->parentRecord)) && !m_isStopping.load();
+                if (isPrepared) result.payloads = std::move(payloads);
+                else if (!m_isStopping.load())
+                    std::cerr << "[GapAnalysis] Payload preparation failed: labels=" << bool(payloads->labels)
+                        << " mesh=" << bool(payloads->mesh) << " voids=" << bool(payloads->voids)
+                        << " statistics=" << bool(payloads->statistics) << " parentLabels=" << bool(payloads->parentLabels)
+                        << " parentVoids=" << bool(payloads->parentVoids) << " parentRecord=" << bool(payloads->parentRecord) << '\n';
+                logStage("payloads");
+            }
+            if (isPrepared && !m_isStopping.load()) {
+                // 显示失败不把已经有效的正式数据改报为算法失败。
+                try {
+                    if (!result.display) {
+                        result.display = GapDisplayData::Build(result.labelImage, result.voids,
+                            m_isStopping, {}, nullptr, &result.displayError,result.voidMesh,result.payloads?result.payloads->mesh:nullptr);
+                        if (!result.display && !m_isStopping.load())
+                            std::cerr << "[GapAnalysis] Display preparation failed: " << result.displayError << '\n';
+                    }
+                }
+                catch (const std::exception& error) {
+                    std::cerr << "[GapAnalysis] Display preparation failed: " << error.what() << '\n';
+                    result.display.reset();
+                    result.displayError=error.what();
+                }
+                catch (...) {
+                    std::cerr << "[GapAnalysis] Display preparation failed: unknown exception.\n";
+                    result.display.reset();
+                    result.displayError="Gap display preparation failed: unknown exception.";
+                }
+                logStage("display");
+                summariesStorage.Finish();
                 result.isSucceeded = true;
                 isSuccess = true;
             }
         }
     }
-    catch (const std::exception&) {
+    catch (const std::exception& error) {
+        std::cerr << "[GapAnalysis] Worker exception at " << stage << ": " << error.what() << '\n';
         isSuccess = false;
     }
     catch (...) {
+        std::cerr << "[GapAnalysis] Worker exception at " << stage << ": unknown exception.\n";
         isSuccess = false;
     }
+
+    if (!isSuccess && !m_isStopping.load())
+        std::cerr << "[GapAnalysis] Worker preparation failed at " << stage << '\n';
 
     // 终态发布与 StopAsync 串行：取消若先取得锁，本轮不得再提交成功；
     // worker 若先提交，StopAsync 只会在完整结果、状态和 callback 门铃发布后返回。
@@ -1257,48 +1857,109 @@ void GapAnalysisService::Impl::StartWorker(
             m_result = std::move(result);
         }
         SetAnalysisState(isSuccess ? GapAnalysisState::Succeeded : GapAnalysisState::Failed);
+        SetExecutionState(isSuccess ? HostInternal::FeatureRunStatus::Ready
+            : m_isStopping.load() ? HostInternal::FeatureRunStatus::Cancelled : HostInternal::FeatureRunStatus::Failed);
         SetCallbackReady(isSuccess);
     }
 }
-void GapAnalysisService::Impl::StopWorker() {
-    std::lock_guard<std::mutex> lk(m_workerMutex);
-    if (m_workerThread.joinable()) {
-        // join 只由 owner 接管点调用，确保 Impl 销毁或复用线程槽前 worker 已结束。
-        m_workerThread.join();
+void GapAnalysisService::Impl::StopWorker()
+{
+    std::unique_ptr<WorkerExitWait> retiredWake;
+    std::thread worker;
+    {
+        const std::lock_guard<std::mutex> lock(m_workerMutex);
+        retiredWake = std::move(m_workerExitWake);
+        worker = std::move(m_workerThread);
+    }
+    if (worker.joinable()) worker.join();
+}
+
+bool GapAnalysisService::Impl::JoinExitedWorker(std::unique_ptr<WorkerExitWait>& retiredWake)
+{
+    if (!m_workerThread.joinable()) return true;
+    // Terminal result publication and work notification precede thread exit.
+    if (WaitForSingleObject(m_workerThread.native_handle(), 0) != WAIT_OBJECT_0)
+        return false;
+    retiredWake = std::move(m_workerExitWake);
+    m_workerThread.join();
+    return true;
+}
+
+bool GapAnalysisService::Impl::GetWorkerExited(bool wakeClosingOwner)
+{
+    std::unique_ptr<WorkerExitWait> retiredWake;
+    std::unique_lock<std::mutex> workerLock(m_workerMutex);
+    if (JoinExitedWorker(retiredWake)) return true;
+    if (wakeClosingOwner && onWorkAvailable
+        && (!m_workerExitWake || !m_workerExitWake->GetIsClosingWake())) {
+        // Cancellation empties the read queue, but the closing owner still
+        // needs a notification after the native thread has actually exited.
+        auto closingWake = std::make_unique<WorkerExitWait>(m_reads, onWorkAvailable);
+        if (closingWake->Arm(m_workerThread.native_handle())) {
+            retiredWake = std::move(m_workerExitWake);
+            m_workerExitWake = std::move(closingWake);
+        } else {
+            closingWake.reset();
+            workerLock.unlock();
+            try {
+                if (!m_reads->GetIsStopping()) {
+                    const auto notify = onWorkAvailable;
+                    if (notify) notify();
+                }
+            } catch (...) {}
+        }
+    }
+    return false;
+}
+
+void GapAnalysisService::Impl::PumpReads()
+{
+    // 与检测复用同一个线程槽；检测优先，读取最多保留八个在途批次。
+    if(!GetViewThread()||GetAnalysisState()==GapAnalysisState::Running||m_isExitPending||m_isStopping.load())return;
+    std::unique_ptr<WorkerExitWait> retiredWake;
+    std::unique_lock<std::mutex> workerLock(m_workerMutex);
+    if(m_isReading.load(std::memory_order_acquire))return;
+    {const std::lock_guard<std::mutex> lock(m_reads->mutex);if(!m_reads->GetHasPendingLocked())return;}
+    if (!JoinExitedWorker(retiredWake)) {
+        // The in-thread notification can be consumed before the native handle is signaled.
+        // Arm one notification on actual thread exit, even for hosts without periodic frames.
+        if (m_workerExitWake) return;
+        retiredWake = std::make_unique<WorkerExitWait>(m_reads);
+        if (retiredWake->Arm(m_workerThread.native_handle())) {
+            m_workerExitWake = std::move(retiredWake);
+        } else {
+            retiredWake.reset();
+            workerLock.unlock();
+            const auto reads = m_reads;
+            if (!reads->GetIsStopping()) reads->SendPending();
+        }
+        return;
+    }
+    m_isReading.store(true,std::memory_order_release);
+    try {
+        m_workerThread=std::thread([this,onWork=onWorkAvailable]{
+            try {
+                for(;;) {
+                    std::optional<FeatureInternal::ReadTaskQueue::Job> job;
+                    {const std::lock_guard<std::mutex> lock(m_reads->mutex);job=m_reads->TakeLocked();}
+                    if(!job)break;
+                    try {job->task([token=job->cancelled]{return token->load(std::memory_order_acquire);});}catch(...){}
+                    {const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->FinishLocked();}
+                    try {if(onWork)onWork();}catch(...){}
+                }
+            }catch(...){}
+            m_isReading.store(false,std::memory_order_release);
+            try {if(onWork)onWork();}catch(...){}
+        });
+    }catch(...) {
+        m_isReading.store(false,std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(m_reads->mutex);m_reads->CancelLocked();
     }
 }
 
 void GapAnalysisService::Impl::SetAnalysisState(GapAnalysisState state) {
+    if (state == GapAnalysisState::Running) SetExecutionState(HostInternal::FeatureRunStatus::Preparing);
     m_analysisState.store(static_cast<int>(state));
-}
-
-bool GapAnalysisService::Impl::SetDisplayView() {
-    if (m_viewPhase.load() == GapViewPhase::Idle) {
-        return false;
-    }
-
-    // owner tick 只接管 worker 已完整发布的只读显示产物，不执行整卷 mesh 提取或标签 DeepCopy。
-    {
-        std::lock_guard<std::mutex> resultLock(m_resultMutex);
-        if (!m_result.isSucceeded || !m_result.labelImage) {
-            return false;
-        }
-        m_displayVoidMesh = m_result.voidMesh;
-        m_displayLabelImage = m_result.labelImage;
-    }
-    SetOverlayOff();
-    if (!m_isOverlayOn) {
-        std::cout << "[GapAnalysis] Analysis completed, but overlays are hidden. Use the host overlay switch command to show them." << std::endl;
-        return true;
-    }
-
-    try {
-        return SetStoredView();
-    }
-    catch (...) {
-        SetOverlayOff();
-        return false;
-    }
 }
 
 bool GapAnalysisService::Impl::SetOverlayOff() noexcept {
@@ -1314,72 +1975,86 @@ bool GapAnalysisService::Impl::SetOverlayOff() noexcept {
     return hasRemoved;
 }
 
-bool GapAnalysisService::Impl::SetStoredView() {
-    // 1. 先对称卸载旧 binding，保证重复显示/切换可见性不会累积 prop。
-    // 2. mesh 与 label 两类 artifact 独立判定、独立挂载；缺少其中一类不阻止另一类显示。
-    // 3. 每次成功 Attach 都记录同一 service/strategy 对，供 SetOverlayOff 精确 Remove。
-    SetOverlayOff();
-
-    const bool hasMeshInput = GetMeshVisible(m_displayVoidMesh);
-    const bool hasSliceInput = GetLabelExtent(m_displayLabelImage);
-    bool hasMeshAdded = false;
-    bool hasSliceAdded = false;
-
-    if (hasMeshInput) {
+bool GapAnalysisService::Impl::SetStoredView(std::shared_ptr<const GapDisplayData> display,
+    const std::function<bool()>& acceptDisplay) {
+    if (!display) return false;
+    if(m_displayData && m_displayData->labels==display->labels && !m_displayOverlayBindings.empty()) {
+        if(acceptDisplay && !acceptDisplay())return false;
+        for(auto& binding:m_displayOverlayBindings) {
+            if(auto mesh=std::dynamic_pointer_cast<GapMeshOverlayStrategy>(binding.overlay))mesh->SetPresentation([&]{auto p=display->params;p.legendPosition=AnalysisColorStyle::GetLegendPosition(p,binding.viewId);p.hasLegend=p.hasLegend && std::find(p.hiddenLegendViews.begin(),p.hiddenLegendViews.end(),binding.viewId)==p.hiddenLegendViews.end();return p;}());
+            if(auto slice=std::dynamic_pointer_cast<GapSliceOverlayStrategy>(binding.overlay))slice->SetPresentation([&]{auto p=display->params;p.legendPosition=AnalysisColorStyle::GetLegendPosition(p,binding.viewId);p.hasLegend=p.hasLegend && std::find(p.hiddenLegendViews.begin(),p.hiddenLegendViews.end(),binding.viewId)==p.hiddenLegendViews.end();return p;}());
+        }
+        m_displayData=std::move(display);m_displayError.clear();return true;
+    }
+    std::vector<GapOverlayBinding> candidate;
+    const auto rollback = [&] {
+        for (auto item = candidate.rbegin(); item != candidate.rend(); ++item)
+            item->service->RemoveOverlay(item->overlay);
+    };
+    try {
+        auto cache=display->spatial?m_displayCache:nullptr;
+        if(display->spatial&&(!cache||cache->GetSourceOwner()!=display->spatial)) {
+            cache=std::make_shared<FeatureInternal::SpatialMeshCache>(display->spatial,m_reads,
+                128,
+                [](vtkPolyData& mesh,const auto& source,const auto& cancel){
+                    const auto& attributes=source.GetMesh().GetCellFields();
+                    const auto found=std::find_if(attributes.begin(),attributes.end(),[](const auto& a){return a.name=="gap.region.id"&&a.componentCount==1;});
+                    auto* faces=vtkIdTypeArray::SafeDownCast(mesh.GetCellData()->GetArray(FeatureInternal::SpatialMeshSource::faceIds));
+                    if(found==attributes.end()||!faces)throw std::runtime_error("Formal Gap object identity is unavailable.");
+                    vtkNew<vtkIntArray> ids;ids->SetName("gap.display.id");ids->SetNumberOfValues(faces->GetNumberOfValues());
+                    for(vtkIdType i=0;i<faces->GetNumberOfValues();++i){if(!(i%4096)&&cancel())throw std::runtime_error("Gap batch cancelled.");
+                        const auto value=found->values.at(static_cast<std::size_t>(faces->GetValue(i)));
+                        if(value<=0||value>INT_MAX||std::trunc(value)!=value)throw std::runtime_error("Invalid formal Gap object identity.");ids->SetValue(i,static_cast<int>(value));}
+                    mesh.GetCellData()->SetScalars(ids);
+                });
+        }
+        const bool hasMesh = GetMeshVisible(m_displayVoidMesh);
+        const bool hasLabels = GetLabelExtent(m_displayLabelImage);
         for (const auto& service : m_meshTargets) {
-            if (!service) {
-                continue;
-            }
-            auto overlay = std::make_shared<GapMeshOverlayStrategy>();
-            overlay->SetInputData(m_displayVoidMesh);
-            if (service->AttachOverlay(overlay)) {
-                m_displayOverlayBindings.push_back({ service, overlay });
-                hasMeshAdded = true;
-            }
+            if (!hasMesh) continue;
+            if (!service) { rollback(); return false; }
+            auto overlay = std::make_shared<GapMeshOverlayStrategy>(display);
+            // 3D 主体单一合并静态 VBO；缓存只服务单孔精确高亮。
+            if(cache){overlay->SetDisplayCache(cache,128,onWorkAvailable);overlay->SetObjectRange(m_selectionRange,m_isSelectionIsolated);}
+            overlay->SetStaticInput(m_displayVoidMesh);
+            const auto viewId=m_viewIds.count(service.get()) ? m_viewIds.at(service.get()):std::string{};
+            auto p=display->params;p.legendPosition=AnalysisColorStyle::GetLegendPosition(p,viewId);p.hasLegend=p.hasLegend && std::find(p.hiddenLegendViews.begin(),p.hiddenLegendViews.end(),viewId)==p.hiddenLegendViews.end();overlay->SetPresentation(p);
+            candidate.push_back({service,overlay,viewId});
+            if (!service->AttachOverlay(overlay)) { rollback(); return false; }
         }
-    }
-
-    if (hasSliceInput) {
         for (const auto& target : m_sliceTargets) {
-            if (!target.second) {
-                continue;
-            }
-            auto overlay = std::make_shared<GapSliceOverlayStrategy>(target.first);
+            if (!hasLabels) continue;
+            if (!target.second) { rollback(); return false; }
+            auto overlay = std::make_shared<GapSliceOverlayStrategy>(target.first, display);
+            if(cache){overlay->SetDisplayCache(cache,128,onWorkAvailable);overlay->SetObjectSelection(m_selectionRange,m_selectedRegion,m_isSelectionIsolated);}
             overlay->SetInputData(m_displayLabelImage);
-            if (target.second->AttachOverlay(overlay)) {
-                m_displayOverlayBindings.push_back({ target.second, overlay });
-                hasSliceAdded = true;
-            }
+            const auto viewId=m_viewIds.count(target.second.get()) ? m_viewIds.at(target.second.get()):std::string{};
+            auto p=display->params;p.legendPosition=AnalysisColorStyle::GetLegendPosition(p,viewId);p.hasLegend=p.hasLegend && std::find(p.hiddenLegendViews.begin(),p.hiddenLegendViews.end(),viewId)==p.hiddenLegendViews.end();overlay->SetPresentation(p);
+            candidate.push_back({target.second,overlay,viewId});
+            if (!target.second->AttachOverlay(overlay)) { rollback(); return false; }
         }
-    }
-
-    if (!hasMeshAdded) {
-        std::cerr << "[GapAnalysis] Analysis produced no 3D void mesh overlay target." << std::endl;
-    }
-    if (!hasSliceAdded) {
-        std::cerr << "[GapAnalysis] Analysis produced no 2D label overlay target." << std::endl;
-    }
-
-    if (!m_displayOverlayBindings.empty()) {
-        int labelDims[3] = { 0, 0, 0 };
-        if (m_displayLabelImage) {
-            m_displayLabelImage->GetDimensions(labelDims);
-        }
-        const vtkIdType meshPoints = m_displayVoidMesh ? m_displayVoidMesh->GetNumberOfPoints() : 0;
-        const vtkIdType meshCells = m_displayVoidMesh ? m_displayVoidMesh->GetNumberOfCells() : 0;
-        std::cout << "[GapAnalysis] Overlays shown: mesh points = "
-            << meshPoints << ", mesh cells = " << meshCells
-            << ", label dims = " << labelDims[0] << "x" << labelDims[1] << "x" << labelDims[2]
-            << std::endl;
-    }
-    return !m_displayOverlayBindings.empty();
+        if (acceptDisplay && !acceptDisplay()) { rollback(); return false; }
+        m_displayCache=std::move(cache);
+    } catch (...) { rollback(); return false; }
+    // 新目标全部挂接成功，才清退本 Feature 的旧绑定。
+    SetOverlayOff();
+    m_displayOverlayBindings.swap(candidate);
+    m_displayData = std::move(display);
+    const bool attached=!m_displayOverlayBindings.empty() || !m_displayData->hasRegions;
+    if(attached)m_displayError.clear();return attached;
 }
 
 void GapAnalysisService::Impl::ClearDisplayState() {
-    m_meshTargets.clear();
+    m_displayError.clear();
+    m_displayData.reset();
+    m_displayCache.reset();
+    m_selectionRange.reset();m_selectedRegion.reset();m_isSelectionIsolated=false;
+    m_viewIds.clear();m_meshTargets.clear();
     m_sliceTargets.clear();
     m_displayVoidMesh = nullptr;
     m_displayLabelImage = nullptr;
+    m_displayMeshOwner.reset();
+    m_displayLabelOwner.reset();
     m_displaySurfaceConfig = {};
     m_displayVoidParams = {};
     m_viewCallback = nullptr;
@@ -1444,7 +2119,8 @@ double GapAnalysisService::Impl::GetDisplayIso(
 bool GapAnalysisService::Impl::BuildInputSnapshot(
     vtkSmartPointer<vtkImageData> image,
     vtkSmartPointer<vtkImageData> validityMask,
-    InputSnapshot& out) const
+    InputSnapshot& out,
+    VtkImageGridSnapshot graphOwner) const
 {
     out.reset();
     if (!image
@@ -1475,11 +2151,13 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
                 || sourceScalars->GetNumberOfTuples() < pointCount) {
                 return false;
             }
+            GapPerf::Timer perfConvert;
             for (vtkIdType index = 0; index < pointCount; ++index) {
                 targetScalars[index] = static_cast<float>(
                     sourceScalars->GetTuple1(index));
             }
             imageCopy->Modified();
+            GapPerf::Log("input.convert",perfConvert.GetMs());
         }
 
         vtkSmartPointer<vtkImageData> maskCopy;
@@ -1501,6 +2179,7 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
         snapshot->volume = std::move(volume);
         snapshot->image = std::move(workerImage);
         snapshot->validityMask = std::move(workerMask);
+        snapshot->graphOwner = std::move(graphOwner);
         out = std::move(snapshot);
         return out && out->volume.GetVoxelReady() && out->image;
     }
@@ -1511,49 +2190,50 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
 }
 
 bool GapAnalysisService::Impl::BuildInputSnapshot(
-    TrustedImageSnapshot trustedInput,
+    VtkImageGridSnapshot graphInput,
     InputSnapshot& out) const
 {
     out.reset();
-    if (!trustedInput
-        || trustedInput->version == 0
-        || !trustedInput->image
+    const auto* payload = graphInput && graphInput->data
+        ? dynamic_cast<const ImageGrid3DPayload*>(
+            graphInput->data->payload.get())
+        : nullptr;
+    if (!graphInput
+        || !graphInput->data
+        || !GetDataRevisionRefValid(graphInput->data->self)
+        || !payload
+        || !payload->GetValid()
+        || !graphInput->image
         || !GetValidityMaskValid(
-            trustedInput->image,
-            trustedInput->validityMask)
-        || !std::isfinite(trustedInput->scalarRange[0])
-        || !std::isfinite(trustedInput->scalarRange[1])
-        || trustedInput->scalarRange[0]
-            > trustedInput->scalarRange[1]) {
+            graphInput->image,
+            graphInput->validityMask)) {
         return false;
     }
 
-    auto* sourceScalars = trustedInput->image->GetPointData()
-        ? trustedInput->image->GetPointData()->GetScalars() : nullptr;
+    auto* sourceScalars = graphInput->image->GetPointData()
+        ? graphInput->image->GetPointData()->GetScalars() : nullptr;
     if (!sourceScalars
         || sourceScalars->GetNumberOfComponents() != 1) {
         return false;
     }
     if (sourceScalars->GetDataType() != VTK_FLOAT) {
-        return BuildInputSnapshot(
-            trustedInput->image,
-            trustedInput->validityMask,
-            out);
+        // 转换仅替换计算缓冲；正式结果仍使用原始图快照的几何和生命周期。
+        const auto image = graphInput->image;
+        const auto validityMask = graphInput->validityMask;
+        return BuildInputSnapshot(image, validityMask, out, std::move(graphInput));
     }
 
+    const auto& geometry = payload->GetGeometry();
     int imageDims[3] = {};
     double imageSpacing[3] = {};
     double imageOrigin[3] = {};
-    trustedInput->image->GetDimensions(imageDims);
-    trustedInput->image->GetSpacing(imageSpacing);
-    trustedInput->image->GetOrigin(imageOrigin);
+    graphInput->image->GetDimensions(imageDims);
+    graphInput->image->GetSpacing(imageSpacing);
+    graphInput->image->GetOrigin(imageOrigin);
     for (int axis = 0; axis < 3; ++axis) {
-        if (imageDims[axis] != trustedInput->dims[axis]
-            || !std::isfinite(trustedInput->spacing[axis])
-            || trustedInput->spacing[axis] <= 0.0
-            || !std::isfinite(trustedInput->origin[axis])
-            || imageSpacing[axis] != trustedInput->spacing[axis]
-            || imageOrigin[axis] != trustedInput->origin[axis]) {
+        if (imageDims[axis] != geometry.dimensions[axis]
+            || imageSpacing[axis] != geometry.spacing[axis]
+            || imageOrigin[axis] != geometry.origin[axis]) {
             return false;
         }
     }
@@ -1561,11 +2241,11 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
     try {
         // 独立 VTK 外壳冻结 geometry；PointData/scalar 继续由可信不可变 snapshot 共享。
         auto imageView = vtkSmartPointer<vtkImageData>::New();
-        imageView->ShallowCopy(trustedInput->image);
+        imageView->ShallowCopy(graphInput->image);
         vtkSmartPointer<vtkImageData> maskView;
-        if (trustedInput->validityMask) {
+        if (graphInput->validityMask) {
             maskView = vtkSmartPointer<vtkImageData>::New();
-            maskView->ShallowCopy(trustedInput->validityMask);
+            maskView->ShallowCopy(graphInput->validityMask);
         }
         auto workerImage = imageView;
         auto workerMask = maskView;
@@ -1574,9 +2254,9 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
                 std::move(imageView),
                 workerMask,
                 volume)
-            || volume.dims != trustedInput->dims
-            || volume.spacing != trustedInput->spacing
-            || volume.origin != trustedInput->origin) {
+            || volume.dims != geometry.dimensions
+            || volume.spacing != geometry.spacing
+            || volume.origin != geometry.origin) {
             return false;
         }
 
@@ -1584,7 +2264,7 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
         snapshot->volume = std::move(volume);
         snapshot->image = std::move(workerImage);
         snapshot->validityMask = std::move(workerMask);
-        snapshot->trustedOwner = std::move(trustedInput);
+        snapshot->graphOwner = std::move(graphInput);
         out = std::move(snapshot);
         return out && out->volume.GetVoxelReady() && out->image;
     }
@@ -1592,85 +2272,6 @@ bool GapAnalysisService::Impl::BuildInputSnapshot(
         out.reset();
         return false;
     }
-}
-
-bool GapAnalysisService::Impl::BuildKernelInput(
-    const InputData& input,
-    vtkSmartPointer<vtkImageData>& image,
-    GapInputBuffer& volume) const
-{
-    image = nullptr;
-    volume = {};
-    if (!input.volume.GetVoxelReady()
-        || !input.image
-        || !GetValidityMaskValid(
-            input.image,
-            input.validityMask)) {
-        return false;
-    }
-    if (!input.validityMask) {
-        image = input.image;
-        volume = input.volume;
-        return true;
-    }
-
-    const auto pointCount = input.image->GetNumberOfPoints();
-    if (pointCount <= 0
-        || static_cast<std::uint64_t>(pointCount)
-            > static_cast<std::uint64_t>(
-                (std::numeric_limits<std::size_t>::max)())) {
-        return false;
-    }
-    const auto voxelCount = static_cast<std::size_t>(pointCount);
-    const auto* source = input.volume.GetVoxelData();
-    const auto* mask = static_cast<const unsigned char*>(
-        input.validityMask->GetScalarPointer());
-    if (!source || !mask) {
-        return false;
-    }
-
-    auto materializedImage = vtkSmartPointer<vtkImageData>::New();
-    materializedImage->CopyStructure(input.image);
-    materializedImage->AllocateScalars(VTK_FLOAT, 1);
-    auto* target = static_cast<float*>(
-        materializedImage->GetScalarPointer());
-    if (!target
-        || materializedImage->GetNumberOfPoints() != pointCount) {
-        return false;
-    }
-
-    // 临时兼容调整：DefX 尚无 validity mask/ROI/NoData 入口，只能在 Gap worker 的
-    // 私有副本中把裁切无效域填成“有效体素最小值”。这不会修改当前裁切基线，但填充值
-    // 仍可能被供应商算法解释为空气/孔隙；后续应改由 DefX 原生有效域契约替代本逻辑。
-    const float fillValue = input.volume.minVal;
-    for (std::size_t index = 0; index < voxelCount; ++index) {
-        if ((index & 0x0FFFu) == 0u
-            && m_isStopping.load()) {
-            return false;
-        }
-        target[index] = mask[index] != 0
-            ? source[index] : fillValue;
-    }
-    materializedImage->Modified();
-
-    GapInputBuffer materializedVolume;
-    materializedVolume.dims = input.volume.dims;
-    materializedVolume.spacing = input.volume.spacing;
-    materializedVolume.origin = input.volume.origin;
-    materializedVolume.minVal = input.volume.minVal;
-    materializedVolume.maxVal = input.volume.maxVal;
-    std::shared_ptr<const void> imageOwner =
-        std::make_shared<vtkSmartPointer<vtkImageData>>(
-            materializedImage);
-    if (!materializedVolume.SetVoxels(
-            std::move(imageOwner),
-            target)) {
-        return false;
-    }
-
-    image = std::move(materializedImage);
-    volume = std::move(materializedVolume);
-    return image && volume.GetVoxelReady();
 }
 
 std::int32_t MVVCVTK_GAP_KERNEL_CALL
@@ -1747,7 +2348,12 @@ GapAnalysisService::Impl::SetKernelResult(
         *sinkContext->output = std::move(batch);
         return 1;
     }
+    catch (const std::exception& error) {
+        std::cerr << "[GapAnalysis] Kernel result projection failed: " << error.what() << '\n';
+        return 0;
+    }
     catch (...) {
+        std::cerr << "[GapAnalysis] Kernel result projection failed: unknown exception.\n";
         return 0;
     }
 }
@@ -1756,6 +2362,7 @@ bool GapAnalysisService::Impl::BuildKernelResult(
     const GapInputBuffer& volume,
     const GapParamSnapshot& params,
     vtkImageData* image,
+    vtkImageData* validityMask,
     KernelBatch& result) const
 {
     result = {};
@@ -1814,6 +2421,12 @@ bool GapAnalysisService::Impl::BuildKernelResult(
         sizeof(GapKernelRequest));
     request.voxelData = volume.GetVoxelData();
     request.voxelCount = voxelCount;
+    request.validityMask=validityMask ? static_cast<const std::uint8_t*>(validityMask->GetScalarPointer()):nullptr;
+    request.validityCount=validityMask ? voxelCount:0;
+    request.getCancelled=[](void* context) noexcept -> std::int32_t {
+        return static_cast<const std::atomic<bool>*>(context)->load() ? 1:0;
+    };
+    request.cancelContext=const_cast<std::atomic<bool>*>(&m_isStopping);
     for (int axis = 0; axis < 3; ++axis) {
         if (imageDims[axis] != volume.dims[axis]
             || imageSpacing[axis] != volume.spacing[axis]
@@ -1837,10 +2450,7 @@ bool GapAnalysisService::Impl::BuildKernelResult(
     request.backgroundMean = params.surfParams.background;
     request.materialMean = params.surfParams.material;
     request.isoThreshold = params.surfParams.isoValue;
-    request.minVolumeMM3 = static_cast<float>(
-        params.voidParams.minVolumeMM3);
     request.numberRuns = 1;
-    request.isFilterEnabled = params.voidParams.isFilterEnabled ? 1U : 0U;
 
     const auto kernelPath = GetKernelPath();
     if (!kernelPath) {
@@ -1912,9 +2522,11 @@ bool GapAnalysisService::Impl::BuildKernelResult(
     return isBuilt;
 }
 bool GapAnalysisService::Impl::BuildResultPayload(
-    const KernelBatch& batch,
+    KernelBatch& batch,
     vtkImageData* inputImage,
-    GapAnalysisResult& result) const
+    const GapVoidParams& voidParams,
+    GapAnalysisResult& result,
+    const std::shared_ptr<DataArrayStorage>& storage) const
 {
     result = {};
     if (!inputImage
@@ -1988,14 +2600,16 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     }
 
     GapAnalysisResult candidate;
+    candidate.voids=DataArray<VoidRegion>(storage);
     candidate.voids.reserve(batch.regions.size());
-    std::unordered_set<std::int32_t> regionIds;
+    std::unordered_set<std::int32_t,std::hash<std::int32_t>,std::equal_to<std::int32_t>,DataArrayAllocator<std::int32_t>> regionIds(0,std::hash<std::int32_t>{},std::equal_to<std::int32_t>{},DataArrayAllocator<std::int32_t>(storage));
     std::uint64_t voidVoxelCount = 0;
     for (const auto& source : batch.regions) {
         if (m_isStopping.load()) {
             return false;
         }
         if (source.id <= 0 || source.voxelCount < 0
+            || source.boundaryStatus>1 || source.hasWholeObjectGeometry>1
             || !regionIds.insert(source.id).second) {
             return false;
         }
@@ -2101,10 +2715,17 @@ bool GapAnalysisService::Impl::BuildResultPayload(
             source.projectedSizeZ
         };
         region.defectProbability = source.defectProbability;
+        region.boundaryStatus=static_cast<GapBoundaryStatus>(source.boundaryStatus);
+        region.hasWholeObjectGeometry=source.hasWholeObjectGeometry!=0;
         candidate.voids.push_back(region);
     }
 
     std::unordered_map<std::int32_t, std::uint64_t> labelCounts;
+    GapPerf::Timer perfLabels;
+    // 整卷扫描按连续行程缓存标签判定：大连通腔只做一次集合/计数查询，不逐体素哈希。
+    std::int32_t cachedLabel = INT_MIN;
+    bool cachedIsKnown = false;
+    std::uint64_t* cachedCount = nullptr;
     for (std::size_t index = 0;
         index < static_cast<std::size_t>(voxelCount);
         ++index) {
@@ -2112,20 +2733,26 @@ bool GapAnalysisService::Impl::BuildResultPayload(
             return false;
         }
         const auto label = labels[index];
-        if (label < 0
-            || (label > 0
-                && regionIds.find(label) == regionIds.end())) {
+        if (label < 0) {
             return false;
         }
         if (label > 0) {
-            auto& count = labelCounts[label];
-            if (count
+            if (label != cachedLabel) {
+                cachedLabel = label;
+                cachedIsKnown = regionIds.find(label) != regionIds.end();
+                cachedCount = &labelCounts[label];
+            }
+            if (!cachedIsKnown) {
+                return false;
+            }
+            if (*cachedCount
                 == (std::numeric_limits<std::uint64_t>::max)()) {
                 return false;
             }
-            ++count;
+            ++*cachedCount;
         }
     }
+    GapPerf::Log("result.labelscan",perfLabels.ResetMs());
     for (const auto& region : batch.regions) {
         const auto iterator = labelCounts.find(region.id);
         const std::uint64_t labelCount = iterator == labelCounts.end()
@@ -2149,19 +2776,423 @@ bool GapAnalysisService::Impl::BuildResultPayload(
     }
 
     candidate.exportResults = batch.exportResults;
+    const auto sourceObjectVoxelCount = totalVoxelCount - voidVoxelCount;
     candidate.labelImage = batch.labelImage;
-    candidate.statistics.objectVoxelCount =
-        static_cast<std::size_t>(
-            totalVoxelCount - voidVoxelCount);
-    candidate.statistics.voidVoxelCount =
-        static_cast<std::size_t>(voidVoxelCount);
-    candidate.statistics.objectVolumeMM3 =
-        static_cast<double>(batch.header.materialVolumeMM3);
-    candidate.statistics.voidVolumeMM3 =
-        static_cast<double>(batch.header.defectVolumeMM3);
-    candidate.statistics.porosityRatio =
-        static_cast<double>(batch.header.defectVolumeRatio);
+    GapPerf::Timer perfFilter;
+    if (voidParams.isFilterEnabled) {
+        const auto removed = std::remove_if(candidate.voids.begin(), candidate.voids.end(),
+            [&](const auto& region) { return region.volumeMM3 < voidParams.minVolumeMM3; });
+        if (removed != candidate.voids.end()) {
+            candidate.voids.erase(removed, candidate.voids.end());
+            std::unordered_set<std::int32_t> keptIds;
+            voidVoxelCount = 0;
+            for (const auto& region : candidate.voids) {
+                keptIds.insert(region.id);
+                voidVoxelCount += static_cast<std::uint64_t>(region.voxelCount);
+            }
+            auto selectedLabels = vtkSmartPointer<vtkImageData>::New();
+            selectedLabels->CopyStructure(batch.labelImage);
+            candidate.labelImage = nullptr;
+            // 全部排除时先释放原始标签 owner，再分配零标签，避免叠加两份整卷标签。
+            if (keptIds.empty()) batch.labelImage = nullptr;
+            selectedLabels->AllocateScalars(VTK_INT, 1);
+            auto* selected = static_cast<int*>(selectedLabels->GetScalarPointer());
+            if (!selected) return false;
+            // 同一标签按连续行程缓存保留判定，避免逐体素哈希查询。
+            std::int32_t cachedLabel = INT_MIN;
+            bool cachedKept = false;
+            for (std::size_t index = 0; index < static_cast<std::size_t>(voxelCount); ++index) {
+                if ((index & 4095U) == 0U && m_isStopping.load()) return false;
+                const auto label = labels[index];
+                if (label > 0 && label != cachedLabel) {
+                    cachedLabel = label;
+                    cachedKept = keptIds.count(label) != 0;
+                }
+                selected[index] = label > 0 && cachedKept ? label : 0;
+            }
+            selectedLabels->Modified();
+            candidate.labelImage = std::move(selectedLabels);
+        }
+    }
+    GapPerf::Log("result.filter",perfFilter.GetMs());
+    candidate.statistics.objectVoxelCount = static_cast<std::size_t>(sourceObjectVoxelCount);
+    std::size_t formalVoxels=0;
+    for(const auto& region:candidate.voids) {
+        if(region.boundaryStatus==GapBoundaryStatus::BoundaryUncertain) {
+            ++candidate.statistics.boundaryUncertainCount;
+            candidate.statistics.boundaryUncertainVoxelCount+=static_cast<std::size_t>(region.voxelCount);
+            candidate.statistics.boundaryUncertainVolumeMM3+=region.volumeMM3;
+        }else {++candidate.statistics.voidCount;formalVoxels+=static_cast<std::size_t>(region.voxelCount);}
+    }
+    candidate.statistics.voidVoxelCount = formalVoxels;
+    candidate.statistics.objectVolumeMM3 = static_cast<double>(batch.header.materialVolumeMM3);
+    // 未筛选时保留原始统计；开启时统计与选中区域、标签和后续网格使用同一集合。
+    if (voidParams.isFilterEnabled) {
+        double selectedVolume = 0;
+        for (const auto& region : candidate.voids) if(region.boundaryStatus==GapBoundaryStatus::Interior)selectedVolume += region.volumeMM3;
+        candidate.statistics.voidVolumeMM3 = selectedVolume;
+        candidate.statistics.porosityRatio = candidate.statistics.objectVolumeMM3 > 0
+            ? selectedVolume / candidate.statistics.objectVolumeMM3 : 0;
+    } else {
+        candidate.statistics.voidVolumeMM3 = static_cast<double>(batch.header.defectVolumeMM3);
+        candidate.statistics.porosityRatio = static_cast<double>(batch.header.defectVolumeRatio);
+    }
     result = std::move(candidate);
+    return true;
+}
+
+bool GapAnalysisService::Impl::SetRoiEvaluation(const GapParamSnapshot& params,vtkImageData* validityMask,GapAnalysisResult& result,
+    const std::shared_ptr<DataArrayStorage>& storage) const
+{
+    if (!result.labelImage) return false;
+    const auto* labels=static_cast<const int*>(result.labelImage->GetScalarPointer());
+    const auto count=static_cast<std::size_t>(result.labelImage->GetNumberOfPoints());if (!labels || !count) return false;
+    for (auto& region:result.voids) {
+        region.parentVoxelCount=region.voxelCount;region.parentVolumeMM3=region.volumeMM3;
+        region.intersectionVoxelCount=region.voxelCount;region.intersectionVolumeMM3=region.volumeMM3;
+    }
+    const auto* validity=validityMask ? static_cast<const unsigned char*>(validityMask->GetScalarPointer()):nullptr;
+    result.statistics.actualSupportVoxelCount=validity ? static_cast<std::size_t>(std::count_if(validity,validity+count,[](auto value){return value!=0;})):count;
+    result.parent=params.parent ? params.parent:std::make_shared<const GapAnalysisResult>(result);
+    struct Intersection {std::size_t count=0;std::array<int,6> bounds{INT_MAX,INT_MIN,INT_MAX,INT_MIN,INT_MAX,INT_MIN};};
+    using IntersectionMap=std::unordered_map<int,Intersection,std::hash<int>,std::equal_to<int>,DataArrayAllocator<std::pair<const int,Intersection>>>;
+    IntersectionMap intersections(0,std::hash<int>{},std::equal_to<int>{},
+        DataArrayAllocator<std::pair<const int,Intersection>>(storage));
+    using RegionSet=std::unordered_set<int,std::hash<int>,std::equal_to<int>,DataArrayAllocator<int>>;
+    RegionSet detected(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
+    std::size_t evaluated=0;int extent[6];result.labelImage->GetExtent(extent);
+    auto evaluation=params.evaluationRoi?params.evaluationRoi->GetQuery():RoiQueryResult{};
+    auto detection=params.detectionRoi?params.detectionRoi->GetQuery():RoiQueryResult{};
+    if((params.evaluationRoi && (evaluation.error!=RoiError::None || !evaluation.query)) || (params.detectionRoi && (detection.error!=RoiError::None || !detection.query)))return false;
+    int dims[3]{};result.labelImage->GetDimensions(dims);
+    const auto dimensionX=dims[0]>0?static_cast<std::size_t>(dims[0]):0;
+    const auto dimensionY=dims[1]>0?static_cast<std::size_t>(dims[1]):0;
+    if(!dimensionX || !dimensionY || dims[2]<=0 || dimensionX>count/dimensionY
+        || dimensionX*dimensionY>count/static_cast<std::size_t>(dims[2]))return false;
+    const auto plane=dimensionX*dimensionY;
+    if(plane>std::numeric_limits<std::size_t>::max()/static_cast<std::size_t>(dims[2])
+        || plane*static_cast<std::size_t>(dims[2])!=count)return false;
+    // 体素索引到物理点与 vtkImageData::GetPoint 完全同式：origin + direction*(spacing.*index)；
+    // 步长只算一次，避免逐体素虚调用 GetPoint 的矩阵展开。
+    double spacing[3]{};result.labelImage->GetSpacing(spacing);
+    double originPoint[3]{};result.labelImage->GetOrigin(originPoint);
+    const auto* direction=result.labelImage->GetDirectionMatrix();
+    double axisDirection[3][3]{};
+    for(int axis=0;axis<3;++axis)for(int component=0;component<3;++component)
+        axisDirection[axis][component]=direction?direction->GetElement(component,axis)
+            :(axis==component?1.0:0.0);
+    const auto pointAt=[&](std::size_t x,std::size_t y,std::size_t z,double* point) {
+        // 与 vtkImageData 相同乘法顺序：direction * (spacing .* index)；index 为绝对索引，
+        // 必须加回 extent 低端（非零 extent 网格平移时与 GetPoint/RoiMaskChunk 语义一致）。
+        const double indexX=spacing[0]*(static_cast<double>(extent[0])+static_cast<double>(x));
+        const double indexY=spacing[1]*(static_cast<double>(extent[2])+static_cast<double>(y));
+        const double indexZ=spacing[2]*(static_cast<double>(extent[4])+static_cast<double>(z));
+        for(int component=0;component<3;++component)
+            point[component]=originPoint[component]+axisDirection[0][component]*indexX
+                +axisDirection[1][component]*indexY+axisDirection[2][component]*indexZ;
+    };
+    const auto containsAt=[&](const std::unique_ptr<RoiQuery>& roi,std::size_t x,std::size_t y,std::size_t z) {
+        if(!roi)return true;double point[3];pointAt(x,y,z,point);return roi->GetContains({point[0],point[1],point[2]});
+    };
+    Intersection* cachedIntersection=nullptr;std::int32_t cachedIntersectionLabel=INT_MIN;
+    // 坐标由扫描循环增量维护，避免逐体素除模（43.9M 体素时是主要耗时）。
+    const auto accumulateIntersection=[&](std::size_t x,std::size_t y,std::size_t z,int label) {
+        if(label!=cachedIntersectionLabel){cachedIntersectionLabel=label;cachedIntersection=&intersections[label];}
+        auto& intersection=*cachedIntersection;++intersection.count;
+        const std::array<int,3> voxel{extent[0]+static_cast<int>(x),
+            extent[2]+static_cast<int>(y),extent[4]+static_cast<int>(z)};
+        for (int axis=0;axis<3;++axis) {intersection.bounds[axis*2]=std::min(intersection.bounds[axis*2],voxel[axis]);
+            intersection.bounds[axis*2+1]=std::max(intersection.bounds[axis*2+1],voxel[axis]);}
+    };
+    const bool hasRoi=params.evaluationRoi||params.detectionRoi;
+    // 检测 ROI 的“仅 ROI 内”口径：相交体素才进入对象体积/几何，杜绝整孔外溢到 ROI 外。
+    const bool clipByDetection=params.detectionRoi&&params.roiPolicy==GapRoiPolicy::InsideOnly;
+    // ROI 世界包围盒 → 图像索引包围盒：扫描/重标只走该范围；包围盒外的体素不可能
+    // 落在任一 ROI 内，因此结果与逐体素查询完全等价，却避免整卷询点。
+    std::int64_t indexLow[3]{0,0,0},indexHigh[3]{-1,-1,-1};
+    bool hasRoiBounds=false;
+    const auto applyRoiBounds=[&](const RoiReadSnapshot& roi) {
+        if(!roi)return;
+        const auto bounds=roi->GetBounds();
+        double matrix[3][3]{},inverse[3][3]{};
+        for(int row=0;row<3;++row)for(int col=0;col<3;++col)
+            matrix[row][col]=direction?direction->GetElement(row,col):(row==col?1.0:0.0);
+        const double determinant=matrix[0][0]*(matrix[1][1]*matrix[2][2]-matrix[1][2]*matrix[2][1])
+            -matrix[0][1]*(matrix[1][0]*matrix[2][2]-matrix[1][2]*matrix[2][0])
+            +matrix[0][2]*(matrix[1][0]*matrix[2][1]-matrix[1][1]*matrix[2][0]);
+        if(!std::isfinite(determinant)||determinant==0)return;
+        inverse[0][0]=(matrix[1][1]*matrix[2][2]-matrix[1][2]*matrix[2][1])/determinant;
+        inverse[0][1]=(matrix[0][2]*matrix[2][1]-matrix[0][1]*matrix[2][2])/determinant;
+        inverse[0][2]=(matrix[0][1]*matrix[1][2]-matrix[0][2]*matrix[1][1])/determinant;
+        inverse[1][0]=(matrix[1][2]*matrix[2][0]-matrix[1][0]*matrix[2][2])/determinant;
+        inverse[1][1]=(matrix[0][0]*matrix[2][2]-matrix[0][2]*matrix[2][0])/determinant;
+        inverse[1][2]=(matrix[0][2]*matrix[1][0]-matrix[0][0]*matrix[1][2])/determinant;
+        inverse[2][0]=(matrix[1][0]*matrix[2][1]-matrix[1][1]*matrix[2][0])/determinant;
+        inverse[2][1]=(matrix[0][1]*matrix[2][0]-matrix[0][0]*matrix[2][1])/determinant;
+        inverse[2][2]=(matrix[0][0]*matrix[1][1]-matrix[0][1]*matrix[1][0])/determinant;
+        constexpr double kInfinity=std::numeric_limits<double>::infinity();
+        std::array<double,3> axisLow{kInfinity,kInfinity,kInfinity},axisHigh{-kInfinity,-kInfinity,-kInfinity};
+        for(unsigned corner=0;corner<8;++corner) {
+            const std::array<double,3> point{bounds[(corner&1)?1:0],bounds[(corner&2)?3:2],bounds[(corner&4)?5:4]};
+            for(int component=0;component<3;++component) {
+                double local=0;for(int row=0;row<3;++row)local+=inverse[component][row]*(point[row]-originPoint[row]);
+                const double value=local/spacing[component];
+                axisLow[component]=std::min(axisLow[component],value);
+                axisHigh[component]=std::max(axisHigh[component],value);
+            }
+        }
+        std::int64_t roiLow[3]{},roiHigh[3]{};
+        for(int axis=0;axis<3;++axis) {
+            if(!std::isfinite(axisLow[axis])||!std::isfinite(axisHigh[axis]))return;
+            const auto first=static_cast<double>(extent[axis*2]),last=static_cast<double>(extent[axis*2+1]);
+            roiLow[axis]=static_cast<std::int64_t>(std::max(first,std::floor(axisLow[axis])-1.0));
+            roiHigh[axis]=static_cast<std::int64_t>(std::min(last,std::ceil(axisHigh[axis])+1.0));
+        }
+        // 该 ROI 与网格无重叠：本身不贡献候选体素，但不得抹掉另一个 ROI 的包围盒。
+        for(int axis=0;axis<3;++axis)if(roiLow[axis]>roiHigh[axis])return;
+        if(!hasRoiBounds) {
+            std::copy_n(roiLow,3,indexLow);std::copy_n(roiHigh,3,indexHigh);hasRoiBounds=true;return;
+        }
+        // 双 ROI 时取两者包围盒的并集：各自独有的区间都必须进入扫描范围。
+        for(int axis=0;axis<3;++axis) {
+            indexLow[axis]=std::min(indexLow[axis],roiLow[axis]);
+            indexHigh[axis]=std::max(indexHigh[axis],roiHigh[axis]);
+        }
+    };
+    applyRoiBounds(params.evaluationRoi);
+    applyRoiBounds(params.detectionRoi);
+    if(!hasRoiBounds) {
+        for(int axis=0;axis<3;++axis) {
+            indexLow[axis]=static_cast<std::int64_t>(extent[axis*2]);
+            indexHigh[axis]=static_cast<std::int64_t>(extent[axis*2+1]);
+        }
+    }
+    const bool isScanEmpty=indexLow[0]>indexHigh[0]||indexLow[1]>indexHigh[1]||indexLow[2]>indexHigh[2];
+    const auto regionLowX=static_cast<std::size_t>(indexLow[0]-extent[0]);
+    const auto regionLowY=static_cast<std::size_t>(indexLow[1]-extent[2]);
+    const auto regionLowZ=static_cast<std::size_t>(indexLow[2]-extent[4]);
+    const auto regionSizeX=isScanEmpty?0:static_cast<std::size_t>(indexHigh[0]-indexLow[0])+1;
+    const auto regionSizeY=isScanEmpty?0:static_cast<std::size_t>(indexHigh[1]-indexLow[1])+1;
+    const auto regionSizeZ=isScanEmpty?0:static_cast<std::size_t>(indexHigh[2]-indexLow[2])+1;
+    const auto regionPlane=regionSizeX*regionSizeY;
+    const auto regionChunks=regionPlane*regionSizeZ;
+    bool isMaskPathTrusted=false;
+    if(!hasRoi) {
+        // 全卷评价且未筛选：评价体素就是有效域支撑，无需再扫整卷标签。
+        evaluated=result.statistics.actualSupportVoxelCount;
+    } else {
+        // ROI 分块掩膜：块内直接读 0/1 字节，Box/VoxelSet/SourceDomain 可整块填充；
+        // 首块用三次逐点查询核对索引映射，失败或几何不一致时整体退回逐体素路径。
+        RoiMaskRequest maskRequest;
+        maskRequest.region.offset={regionLowX,regionLowY,regionLowZ};
+        maskRequest.region.size={regionSizeX,regionSizeY,regionSizeZ};
+        maskRequest.getCancelled=[this]{return m_isStopping.load();};
+        bool isMaskUsable=!isScanEmpty,isEvaluationChecked=false,isDetectionChecked=false;
+        std::int32_t lastDetectedLabel=INT_MIN;
+        while(isMaskUsable) {
+            RoiMaskResult evaluationMask,detectionMask;
+            if(params.evaluationRoi){evaluationMask=params.evaluationRoi->GetMaskChunk(maskRequest);
+                if(evaluationMask.error!=RoiError::None){isMaskUsable=false;break;}}
+            if(params.detectionRoi){detectionMask=params.detectionRoi->GetMaskChunk(maskRequest);
+                if(detectionMask.error!=RoiError::None){isMaskUsable=false;break;}}
+            const auto& primary=params.evaluationRoi?evaluationMask:detectionMask;
+            const auto chunkBytes=primary.values.size();
+            if(!chunkBytes){isMaskUsable=false;break;}
+            const auto localOf=[&](std::size_t local,std::size_t& x,std::size_t& y,std::size_t& z) {
+                x=regionLowX+local%regionSizeX;
+                y=regionLowY+(local/regionSizeX)%regionSizeY;
+                z=regionLowZ+local/regionPlane;
+            };
+            const auto probeMatches=[&](const RoiMaskResult& mask,const std::unique_ptr<RoiQuery>& roi,bool& isChecked) {
+                if(isChecked||!roi)return true;isChecked=true;
+                const std::array<std::size_t,3> probes{0,chunkBytes/2,chunkBytes-1};
+                for(const auto probe:probes) {
+                    const auto local=maskRequest.voxelOffset+probe;if(local>=regionChunks)continue;
+                    std::size_t x=0,y=0,z=0;localOf(local,x,y,z);
+                    if((mask.values[probe]!=0)!=containsAt(roi,x,y,z))return false;
+                }
+                return true;
+            };
+            if(!probeMatches(evaluationMask,evaluation.query,isEvaluationChecked)
+                ||!probeMatches(detectionMask,detection.query,isDetectionChecked)){isMaskUsable=false;break;}
+            const auto offset=maskRequest.voxelOffset;
+            std::size_t x=regionLowX+offset%regionSizeX;
+            std::size_t y=regionLowY+(offset/regionSizeX)%regionSizeY;
+            std::size_t z=regionLowZ+offset/regionPlane;
+            auto index=(z*dimensionY+y)*dimensionX+x;
+            const auto xEnd=regionLowX+regionSizeX,yEnd=regionLowY+regionSizeY;
+            for(std::size_t k=0;k<chunkBytes;++k) {
+                if(!(index&4095U)&&m_isStopping.load())return false;
+                if(!validity||validity[index]) {
+                    const bool isSelected=!params.evaluationRoi||evaluationMask.values[k]!=0;
+                    const bool isDetectionInside=!params.detectionRoi||detectionMask.values[k]!=0;
+                    if(isSelected)++evaluated;
+                    const auto label=labels[index];
+                    if(label>0) {
+                        if(isDetectionInside&&label!=lastDetectedLabel) {
+                            detected.insert(label);lastDetectedLabel=label;
+                        }
+                        if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
+                            accumulateIntersection(x,y,z,label);
+                    }
+                }
+                ++x;++index;
+                if(x==xEnd){x=regionLowX;++y;index+=dimensionX-regionSizeX;
+                    if(y==yEnd){y=regionLowY;++z;index+=(dimensionY-regionSizeY)*dimensionX;}}
+            }
+            if(primary.isComplete)break;
+            if(primary.nextOffset<=maskRequest.voxelOffset){isMaskUsable=false;break;}
+            maskRequest.voxelOffset=primary.nextOffset;
+        }
+        if(isMaskUsable)isMaskPathTrusted=true;
+        else {
+            // 分块路径不可用：丢弃中间量，按逐体素 ROI 查询重算，结果与旧实现一致。
+            intersections.clear();detected.clear();evaluated=0;
+            cachedIntersection=nullptr;cachedIntersectionLabel=INT_MIN;
+            lastDetectedLabel=INT_MIN;
+            for(std::int64_t z=indexLow[2];z<=indexHigh[2];++z)
+                for(std::int64_t y=indexLow[1];y<=indexHigh[1];++y)
+                    for(std::int64_t x=indexLow[0];x<=indexHigh[0];++x) {
+                        const auto index=(static_cast<std::size_t>(z-extent[4])*dimensionY
+                            +static_cast<std::size_t>(y-extent[2]))*dimensionX+static_cast<std::size_t>(x-extent[0]);
+                        if(!(index&4095U)&&m_isStopping.load())return false;
+                        if(validity&&!validity[index])continue;
+                        const auto sx=static_cast<std::size_t>(x-extent[0]);
+                        const auto sy=static_cast<std::size_t>(y-extent[2]);
+                        const auto sz=static_cast<std::size_t>(z-extent[4]);
+                        const bool isSelected=containsAt(evaluation.query,sx,sy,sz);
+                        if(isSelected)++evaluated;
+                        const auto label=labels[index];
+                        if(label<=0)continue;
+                        const bool isDetectionInside=containsAt(detection.query,sx,sy,sz);
+                        if(isDetectionInside&&label!=lastDetectedLabel){detected.insert(label);lastDetectedLabel=label;}
+                        if(isSelected&&(params.evaluationRoi||clipByDetection)&&(!clipByDetection||isDetectionInside))
+                            accumulateIntersection(sx,sy,sz,label);
+                    }
+        }
+    }
+    const double voxelVolume=spacing[0]*spacing[1]*spacing[2]*std::abs(result.labelImage->GetDirectionMatrix()->Determinant());
+    RegionSet kept(0,std::hash<int>{},std::equal_to<int>{},DataArrayAllocator<int>(storage));
+    DataArray<VoidRegion> selectedRegions(storage);std::size_t selectedVoxels=0,formalCount=0,boundaryCount=0,boundaryVoxels=0;double selectedVolume=0,boundaryVolume=0;
+    for (auto region:result.voids) {
+        if (params.detectionRoi && !detected.count(region.id)) continue;
+        const auto found=intersections.find(region.id);if (params.evaluationRoi && found==intersections.end()) continue;
+        // 无 ROI 的整卷结果沿用父对象自身交集量；只有评价 ROI 或“仅 ROI 内”检测
+        // 才由扫描结果覆盖（整孔保留模式的交集量仍是完整对象量）。
+        if (params.evaluationRoi || clipByDetection) {
+            region.intersectionVoxelCount=found==intersections.end()?0:static_cast<std::int64_t>(found->second.count);
+            region.intersectionVolumeMM3=region.intersectionVoxelCount*voxelVolume;
+        }
+        if (params.roiPolicy==GapRoiPolicy::InsideOnly && (params.evaluationRoi || clipByDetection)
+            && found!=intersections.end()) {
+            region.voxelCount=region.intersectionVoxelCount;region.volumeMM3=static_cast<float>(region.intersectionVolumeMM3);
+            region.bbox=found->second.bounds;region.isRoiPartial=region.voxelCount!=region.parentVoxelCount;region.hasWholeObjectGeometry=region.hasWholeObjectGeometry && !region.isRoiPartial;
+        }
+        if (params.voidParams.isFilterEnabled && region.volumeMM3<params.voidParams.minVolumeMM3) continue;
+        kept.insert(region.id);
+        if(region.boundaryStatus==GapBoundaryStatus::BoundaryUncertain) {
+            ++boundaryCount;boundaryVoxels+=static_cast<std::size_t>(region.voxelCount);boundaryVolume+=region.volumeMM3;
+        }else {++formalCount;selectedVoxels+=static_cast<std::size_t>(region.voxelCount);selectedVolume+=region.volumeMM3;}
+        selectedRegions.push_back(std::move(region));
+    }
+    const bool partial=std::any_of(selectedRegions.begin(),selectedRegions.end(),[](const auto& r){return r.isRoiPartial;});
+    if (partial || selectedRegions.size()!=result.voids.size()) {
+        auto image=vtkSmartPointer<vtkImageData>::New();image->CopyStructure(result.labelImage);image->AllocateScalars(VTK_INT,1);auto* selected=static_cast<int*>(image->GetScalarPointer());if (!selected) return false;
+        const bool clipInside=params.roiPolicy==GapRoiPolicy::InsideOnly
+            && (params.evaluationRoi || clipByDetection);
+        // 同一标签的保留判定按连续行程缓存，避免逐体素 unordered_set 查询。
+        std::int32_t cachedLabel=INT_MIN;bool cachedKept=false;
+        const auto keepLabel=[&](int label) {
+            if(label<=0)return false;
+            if(label!=cachedLabel){cachedLabel=label;cachedKept=kept.count(label)!=0;}
+            return cachedKept;
+        };
+        const bool needsEvaluationMask=clipInside&&params.evaluationRoi!=nullptr;
+        const bool needsDetectionMask=clipInside&&clipByDetection;
+        bool isComplete=!clipInside;
+        if(clipInside) {
+            // 包围盒外不可能是 ROI 内：整体清零后只写 ROI 包围盒。
+            std::fill_n(selected,count,0);
+            if(isScanEmpty)isComplete=true;
+        }
+        if(clipInside&&!isScanEmpty&&isMaskPathTrusted) {
+            RoiMaskRequest maskRequest;
+            maskRequest.region.offset={regionLowX,regionLowY,regionLowZ};
+            maskRequest.region.size={regionSizeX,regionSizeY,regionSizeZ};
+            maskRequest.getCancelled=[this]{return m_isStopping.load();};
+            for(;;) {
+                RoiMaskResult evaluationMask,detectionMask;
+                if(needsEvaluationMask){evaluationMask=params.evaluationRoi->GetMaskChunk(maskRequest);
+                    if(evaluationMask.error!=RoiError::None)break;}
+                if(needsDetectionMask){detectionMask=params.detectionRoi->GetMaskChunk(maskRequest);
+                    if(detectionMask.error!=RoiError::None)break;}
+                const auto& primary=needsEvaluationMask?evaluationMask:detectionMask;
+                if(!primary.values.size())break;
+                const auto offset=maskRequest.voxelOffset;
+                std::size_t x=regionLowX+offset%regionSizeX;
+                std::size_t y=regionLowY+(offset/regionSizeX)%regionSizeY;
+                std::size_t z=regionLowZ+offset/regionPlane;
+                auto index=(z*dimensionY+y)*dimensionX+x;
+                const auto xEnd=regionLowX+regionSizeX,yEnd=regionLowY+regionSizeY;
+                for(std::size_t k=0;k<primary.values.size();++k) {
+                    const bool isInside=(!needsEvaluationMask||evaluationMask.values[k]!=0)
+                        &&(!needsDetectionMask||detectionMask.values[k]!=0);
+                    if(isInside) {
+                        if(!(index&4095U)&&m_isStopping.load())return false;
+                        const auto label=labels[index];
+                        selected[index]=keepLabel(label)?label:0;
+                    }
+                    ++x;++index;
+                    if(x==xEnd){x=regionLowX;++y;index+=dimensionX-regionSizeX;
+                        if(y==yEnd){y=regionLowY;++z;index+=(dimensionY-regionSizeY)*dimensionX;}}
+                }
+                if(primary.isComplete){isComplete=true;break;}
+                if(primary.nextOffset<=maskRequest.voxelOffset)break;
+                maskRequest.voxelOffset=primary.nextOffset;
+            }
+        }
+        if(clipInside&&!isComplete) {
+            // 掩膜分块不可用：在 ROI 包围盒内逐体素重算，保证“仅 ROI 内”语义不变。
+            for(std::int64_t z=indexLow[2];z<=indexHigh[2];++z)
+                for(std::int64_t y=indexLow[1];y<=indexHigh[1];++y)
+                    for(std::int64_t x=indexLow[0];x<=indexHigh[0];++x) {
+                        const auto index=(static_cast<std::size_t>(z-extent[4])*dimensionY
+                            +static_cast<std::size_t>(y-extent[2]))*dimensionX+static_cast<std::size_t>(x-extent[0]);
+                        if(!(index&4095U)&&m_isStopping.load())return false;
+                        const auto sx=static_cast<std::size_t>(x-extent[0]);
+                        const auto sy=static_cast<std::size_t>(y-extent[2]);
+                        const auto sz=static_cast<std::size_t>(z-extent[4]);
+                        const bool isInside=(!params.evaluationRoi||containsAt(evaluation.query,sx,sy,sz))
+                            &&(!clipByDetection||containsAt(detection.query,sx,sy,sz));
+                        const auto label=labels[index];
+                        selected[index]=(keepLabel(label)&&isInside)?label:0;
+                    }
+        } else if(!clipInside) {
+            // WholeIfIntersects 只清洗被移除对象的标签，不裁切保留对象的 ROI 外几何。
+            for (std::size_t i=0;i<count;++i) {
+                if (!(i%4096) && m_isStopping.load()) return false;
+                const auto label=labels[i];
+                selected[i]=keepLabel(label)?label:0;
+            }
+        }
+        image->Modified();result.labelImage=std::move(image);
+    }
+    result.voids=std::move(selectedRegions);
+    result.statistics.voidCount=formalCount;
+    result.statistics.boundaryUncertainCount=boundaryCount;
+    result.statistics.boundaryUncertainVoxelCount=boundaryVoxels;
+    result.statistics.boundaryUncertainVolumeMM3=boundaryVolume;
+    if (params.voidParams.isFilterEnabled || params.evaluationRoi || params.detectionRoi) {
+        result.statistics.voidVoxelCount=selectedVoxels;result.statistics.voidVolumeMM3=selectedVolume;
+    }
+    result.statistics.evaluationVoxelCount=evaluated;
+    result.statistics.evaluationRoi=params.evaluationRoi ? std::optional<DataRevisionRef>{params.evaluationRoi->GetRevision()}:std::nullopt;
+    result.statistics.detectionRoi=params.detectionRoi ? std::optional<DataRevisionRef>{params.detectionRoi->GetRevision()}:std::nullopt;
+    // 供应商只提供完整对象量，未提供区域内材料支持；不伪造区域孔隙率。
+    result.statistics.isPorosityAvailable=!params.evaluationRoi && !params.detectionRoi
+        && (!validityMask || result.statistics.objectVolumeMM3>0);
+    if (params.voidParams.isFilterEnabled || params.evaluationRoi || params.detectionRoi)
+        result.statistics.porosityRatio=result.statistics.objectVolumeMM3>0 ? selectedVolume/result.statistics.objectVolumeMM3:0;
     return true;
 }
 
@@ -2322,6 +3353,7 @@ bool GapAnalysisService::Impl::BuildInputBuffer(
     float minValue = (std::numeric_limits<float>::max)();
     float maxValue = (std::numeric_limits<float>::lowest)();
     bool hasValidVoxel = false;
+    GapPerf::Timer perfScan;
     for (std::size_t index = 0; index < expectedCount; ++index) {
         if (mask && mask[index] == 0) {
             continue;
@@ -2336,6 +3368,7 @@ bool GapAnalysisService::Impl::BuildInputBuffer(
     if (!hasValidVoxel) {
         return false;
     }
+    GapPerf::Log("input.minmax",perfScan.GetMs());
     out.minVal = minValue;
     out.maxVal = maxValue;
     try {
@@ -2387,19 +3420,247 @@ vtkSmartPointer<vtkImageData> GapAnalysisService::Impl::BuildLabelImage(
     return image;
 }
 
-vtkSmartPointer<vtkPolyData> GapAnalysisService::Impl::BuildVoidMesh(
-    vtkImageData* labelImage) const
+std::shared_ptr<const LabelMap3DPayload> GapAnalysisService::Impl::CreateLabelPayload(
+    vtkImageData* labels,
+    const GridGeometry3D& geometry,
+    const std::atomic<bool>& isStopping,const char* id)
 {
-    if (!labelImage) {
-        return nullptr;
+    const auto voxelCount = GetGridVoxelCount(geometry);
+    auto* scalars = labels && labels->GetPointData()
+        ? labels->GetPointData()->GetScalars() : nullptr;
+    if (!voxelCount || !scalars
+        || scalars->GetDataType() != VTK_INT
+        || !scalars->GetVoidPointer(0)
+        || scalars->GetNumberOfComponents() != 1
+        || scalars->GetNumberOfTuples()
+            != static_cast<vtkIdType>(*voxelCount)) {
+        return {};
     }
+    if (*voxelCount > std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t)) return {};
+    auto values = std::make_unique<std::vector<std::int32_t>>(*voxelCount);
+    const auto* source = static_cast<const std::int32_t*>(scalars->GetVoidPointer(0));
+    constexpr std::size_t copyBatch = 65536;
+    for (std::size_t offset = 0; offset < values->size(); offset += copyBatch) {
+        if (isStopping.load()) return {};
+        std::copy_n(source + offset, std::min(copyBatch, values->size() - offset),
+            values->data() + offset);
+    }
+    if (isStopping.load()) return {};
+    return LabelMapBuilder::Build(geometry, std::move(values),
+        [&isStopping] { return isStopping.load(); }, id,
+        std::string_view(id)=="GapAnalysis.labels" ? "Gap analysis":"Gap parent detection");
+}
 
-    // labelImage 中 0 为背景、正整数为任一区域；等值 0.5 把所有正标签合并成一张空洞外表面。
-    // 结果不保留区域间的标签边界，也不在此计算法线；当前显示路径把它作为 3D overlay 输入。
-    auto filter = vtkSmartPointer<vtkFlyingEdges3D>::New();
-    filter->SetInputData(labelImage);
-    filter->SetValue(0, 0.5); // label > 0 即为空洞区域
-    filter->ComputeNormalsOff();
-    filter->Update();
-    return filter->GetOutput();
+std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateVoidTable(
+    const DataArray<VoidRegion>& regions,
+    const std::atomic<bool>& isStopping,const DataArray<GapSurfaceRange>* ranges)
+{
+    ResultArrayStorage columnsStorage;
+    const auto storage=columnsStorage.GetStorage();
+
+    DataArray<std::int64_t> ids(storage);
+    DataArray<std::int64_t> voxelCounts(storage);
+    DataArray<double> volumes(storage);
+    DataArray<double> equivalentDiameters(storage);
+    DataArray<double> radii(storage);
+    DataArray<double> diameters(storage);
+    DataArray<std::array<double, 3>> centers(storage);
+    DataArray<std::array<std::int64_t, 3>> centroids(storage);
+    DataArray<std::array<std::int64_t, 6>> boxes(storage);
+    DataArray<std::array<std::int64_t, 3>> seeds(storage);
+    DataArray<double> minimumGrayValues(storage);
+    DataArray<double> maximumGrayValues(storage);
+    DataArray<double> meanGrayValues(storage);
+    DataArray<double> grayStandardDeviations(storage);
+    DataArray<double> grayDeviations(storage);
+    DataArray<double> gaps(storage);
+    DataArray<double> compactnessValues(storage);
+    DataArray<double> surfaceAreas(storage);
+    DataArray<double> sphericityValues(storage);
+    DataArray<std::array<double, 3>> pcaDeviations(storage);
+    DataArray<double> pcaMaximumDeviationRatios(storage);
+    DataArray<double> pcaMinimumDeviationRatios(storage);
+    DataArray<double> projectedAreasX(storage);
+    DataArray<double> projectedAreasY(storage);
+    DataArray<double> projectedAreasZ(storage);
+    DataArray<std::array<double, 3>> projectedSizes(storage);
+    DataArray<double> probabilities(storage);
+    ids.reserve(regions.size());
+    voxelCounts.reserve(regions.size());
+    volumes.reserve(regions.size());
+    equivalentDiameters.reserve(regions.size());
+    radii.reserve(regions.size());
+    diameters.reserve(regions.size());
+    centers.reserve(regions.size());
+    centroids.reserve(regions.size());
+    boxes.reserve(regions.size());
+    seeds.reserve(regions.size());
+    minimumGrayValues.reserve(regions.size());
+    maximumGrayValues.reserve(regions.size());
+    meanGrayValues.reserve(regions.size());
+    grayStandardDeviations.reserve(regions.size());
+    grayDeviations.reserve(regions.size());
+    gaps.reserve(regions.size());
+    compactnessValues.reserve(regions.size());
+    surfaceAreas.reserve(regions.size());
+    sphericityValues.reserve(regions.size());
+    pcaDeviations.reserve(regions.size());
+    pcaMaximumDeviationRatios.reserve(regions.size());
+    pcaMinimumDeviationRatios.reserve(regions.size());
+    projectedAreasX.reserve(regions.size());
+    projectedAreasY.reserve(regions.size());
+    projectedAreasZ.reserve(regions.size());
+    projectedSizes.reserve(regions.size());
+    probabilities.reserve(regions.size());
+    for (const auto& region : regions) {
+        if (isStopping.load()) return {};
+        ids.push_back(region.id);
+        voxelCounts.push_back(region.voxelCount);
+        volumes.push_back(region.volumeMM3);
+        equivalentDiameters.push_back(region.equivalentDiameterMM);
+        radii.push_back(region.radiusMM);
+        diameters.push_back(region.diameterMM);
+        centers.push_back(region.centerMM);
+        std::array<std::int64_t, 3> centroid{};
+        std::transform(
+            region.centroidMM.begin(), region.centroidMM.end(),
+            centroid.begin(),
+            [](const std::int32_t value) {
+                return static_cast<std::int64_t>(value);
+            });
+        centroids.push_back(centroid);
+        std::array<std::int64_t, 6> box{};
+        std::transform(
+            region.bbox.begin(), region.bbox.end(), box.begin(),
+            [](const std::int32_t value) {
+                return static_cast<std::int64_t>(value);
+            });
+        boxes.push_back(box);
+        std::array<std::int64_t, 3> seed{};
+        std::transform(
+            region.seedVoxel.begin(), region.seedVoxel.end(), seed.begin(),
+            [](const std::int32_t value) {
+                return static_cast<std::int64_t>(value);
+            });
+        seeds.push_back(seed);
+        minimumGrayValues.push_back(region.minGray);
+        maximumGrayValues.push_back(region.maxGray);
+        meanGrayValues.push_back(region.meanGray);
+        grayStandardDeviations.push_back(region.stdDevGray);
+        grayDeviations.push_back(region.grayDeviation);
+        gaps.push_back(region.gapMM);
+        compactnessValues.push_back(region.compactness);
+        surfaceAreas.push_back(region.surfaceAreaMM2);
+        sphericityValues.push_back(region.sphericity);
+        pcaDeviations.push_back({
+            static_cast<double>(region.pcaDeviation[0]),
+            static_cast<double>(region.pcaDeviation[1]),
+            static_cast<double>(region.pcaDeviation[2]) });
+        pcaMaximumDeviationRatios.push_back(
+            region.pcaMaxDeviationRatio);
+        pcaMinimumDeviationRatios.push_back(
+            region.pcaMinDeviationRatio);
+        projectedAreasX.push_back(region.projectedAreaXMM2);
+        projectedAreasY.push_back(region.projectedAreaYMM2);
+        projectedAreasZ.push_back(region.projectedAreaZMM2);
+        projectedSizes.push_back({
+            static_cast<double>(region.projectedSize[0]),
+            static_cast<double>(region.projectedSize[1]),
+            static_cast<double>(region.projectedSize[2]) });
+        probabilities.push_back(region.defectProbability);
+    }
+    DataArray<std::uint64_t> sortedRows(storage);sortedRows.resize(regions.size());std::iota(sortedRows.begin(),sortedRows.end(),0);
+    std::sort(sortedRows.begin(),sortedRows.end(),[&](auto a,auto b){
+        if(isStopping.load())throw std::runtime_error("Gap object indexing cancelled.");return regions[a].id<regions[b].id;});
+    DataArray<std::uint64_t> pointFirst(storage),pointCounts(storage),triangleFirst(storage),triangleCounts(storage);
+    DataArray<std::uint8_t> hasGeometry(storage);
+    for(const auto& region:regions) {
+        if(isStopping.load())return {};
+        const GapSurfaceRange* range=nullptr;
+        if(ranges){const auto found=std::lower_bound(ranges->begin(),ranges->end(),region.id,
+            [](const auto& row,auto id){return row.id<id;});if(found!=ranges->end()&&found->id==region.id)range=&*found;}
+        pointFirst.push_back(range?range->firstPoint:0);pointCounts.push_back(range?range->pointCount:0);
+        triangleFirst.push_back(range?range->firstTriangle:0);triangleCounts.push_back(range?range->triangleCount:0);
+        hasGeometry.push_back(range?1:0);
+    }
+    auto table = std::make_shared<const RecordTablePayload>(
+        gapVoidTableType,
+        "gap-analysis.void-regions",
+        std::vector<RecordColumn>{
+            { "void-id", std::move(ids) },
+            { "boundary-status",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(static_cast<std::uint64_t>(r.boundaryStatus));return v;}() },
+            { "voxel-count", std::move(voxelCounts) },
+            { "volume-mm3", std::move(volumes) },
+            { "equivalent-diameter-mm", std::move(equivalentDiameters) },
+            { "radius-mm", std::move(radii) },
+            { "diameter-mm", std::move(diameters) },
+            { "center-mm", std::move(centers) },
+            { "centroid-mm", std::move(centroids) },
+            { "voxel-bbox", std::move(boxes) },
+            { "seed-voxel", std::move(seeds) },
+            { "gray-min", std::move(minimumGrayValues) },
+            { "gray-max", std::move(maximumGrayValues) },
+            { "gray-mean", std::move(meanGrayValues) },
+            { "gray-standard-deviation",
+              std::move(grayStandardDeviations) },
+            { "gray-deviation", std::move(grayDeviations) },
+            { "gap-mm", std::move(gaps) },
+            { "compactness", std::move(compactnessValues) },
+            { "surface-area-mm2", std::move(surfaceAreas) },
+            { "sphericity", std::move(sphericityValues) },
+            { "pca-deviation", std::move(pcaDeviations) },
+            { "pca-maximum-deviation-ratio",
+              std::move(pcaMaximumDeviationRatios) },
+            { "pca-minimum-deviation-ratio",
+              std::move(pcaMinimumDeviationRatios) },
+            { "projected-area-x-mm2", std::move(projectedAreasX) },
+            { "projected-area-y-mm2", std::move(projectedAreasY) },
+            { "projected-area-z-mm2", std::move(projectedAreasZ) },
+            { "projected-size-voxel", std::move(projectedSizes) },
+            { "defect-probability", std::move(probabilities) },
+            { "parent-voxel-count",[&]{DataArray<std::int64_t> v(storage);for(const auto& r:regions)v.push_back(r.parentVoxelCount);return v;}() },
+            { "intersection-voxel-count",[&]{DataArray<std::int64_t> v(storage);for(const auto& r:regions)v.push_back(r.intersectionVoxelCount);return v;}() },
+            { "parent-volume-mm3",[&]{DataArray<double> v(storage);for(const auto& r:regions)v.push_back(r.parentVolumeMM3);return v;}() },
+            { "intersection-volume-mm3",[&]{DataArray<double> v(storage);for(const auto& r:regions)v.push_back(r.intersectionVolumeMM3);return v;}() },
+            { "roi-partial",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(r.isRoiPartial?1:0);return v;}() },
+            { "whole-object-geometry",[&]{DataArray<std::uint64_t> v(storage);for(const auto& r:regions)v.push_back(r.hasWholeObjectGeometry?1:0);return v;}() },
+            { "object-row-by-id",std::move(sortedRows) },
+            { "mesh-first-point",std::move(pointFirst) },{ "mesh-point-count",std::move(pointCounts) },
+            { "mesh-first-triangle",std::move(triangleFirst) },{ "mesh-triangle-count",std::move(triangleCounts) },
+            { "mesh-range-valid",std::move(hasGeometry) } });
+    columnsStorage.Finish();return table->GetValid() ? table : nullptr;
+}
+
+std::shared_ptr<const RecordTablePayload> GapAnalysisService::Impl::CreateStatisticsTable(
+    const GapStatistics& statistics)
+{
+    auto table = std::make_shared<const RecordTablePayload>(
+        gapStatisticsType,
+        "gap-analysis.statistics",
+        std::vector<RecordColumn>{
+            { "object-voxel-count",
+              std::vector<std::uint64_t>{ statistics.objectVoxelCount } },
+            { "void-voxel-count",
+              std::vector<std::uint64_t>{ statistics.voidVoxelCount } },
+            { "void-count",std::vector<std::uint64_t>{statistics.voidCount} },
+            { "boundary-uncertain-count",std::vector<std::uint64_t>{statistics.boundaryUncertainCount} },
+            { "boundary-uncertain-voxel-count",std::vector<std::uint64_t>{statistics.boundaryUncertainVoxelCount} },
+            { "boundary-uncertain-volume-mm3",std::vector<double>{statistics.boundaryUncertainVolumeMM3} },
+            { "object-volume-mm3",
+              std::vector<double>{ statistics.objectVolumeMM3 } },
+            { "void-volume-mm3",
+              std::vector<double>{ statistics.voidVolumeMM3 } },
+            { "porosity-ratio",
+              std::vector<double>{ statistics.porosityRatio } },
+            { "porosity-available",std::vector<std::uint64_t>{statistics.isPorosityAvailable?1ULL:0ULL} },
+            { "evaluation-voxel-count",std::vector<std::uint64_t>{statistics.evaluationVoxelCount} },
+            { "actual-support-voxel-count",std::vector<std::uint64_t>{statistics.actualSupportVoxelCount} } });
+    return table->GetValid() ? table : nullptr;
+}
+
+void GapAnalysisService::SetWorkAvailable(std::function<void()> onWorkAvailable)
+{
+    m_impl->onWorkAvailable = std::move(onWorkAvailable);
+    const auto queue=m_impl->GetReadQueue();
+    const std::lock_guard<std::mutex> lock(queue->mutex);queue->onPending=m_impl->onWorkAvailable;
 }

@@ -1,11 +1,16 @@
 #pragma once
 
 #include "Data/ImageReadTypes.h"
-#include "Data/TrustedImageState.h"
+#include "Host/HostFeatureEntry.h"
+#include "Host/TrustedDataPort.h"
 #include "Host/Types/HostViewTypes.h"
+#include "Interaction/InputBindings.h"
 #include "Interaction/InteractionTypes.h"
+#include "Interaction/InteractionController.h"
+#include "Render/Contracts/RenderEffect.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -14,7 +19,6 @@
 #include <vector>
 
 class FeatureViewService;
-class FeatureViewLease;
 class OverlayService;
 class vtkRenderer;
 class vtkRenderWindowInteractor;
@@ -28,22 +32,26 @@ struct HostInputView final {
     HostFeatureView view;
     vtkRenderer* renderer = nullptr;
     vtkRenderWindowInteractor* interactor = nullptr;
-    std::weak_ptr<const FeatureViewLease> lease;
-};
-
-// 所有 Feature 共用一份输入基元；具体 Feature 的按键集合留在各自模块。
-struct HostKeyChord {
-    char keyCode = 0;
-    std::string keySym;
-    bool isCtrlDown = false;
-    bool isAltDown = false;
-    bool isShiftDown = false;
 };
 
 struct HostInputBinding final {
     std::string featureId;
     HostViewTargets targetViews;
     std::function<InteractionResult(const InteractionEvent&)> onInput;
+    // 成对提供；Press 命中一次，捕获期保留同一纯值目标；Cancel 必须能清预览。
+    std::function<std::optional<HostSemanticTarget>(const InteractionEvent&)> getTarget;
+    std::function<InteractionResult(const InteractionEvent&,
+        const HostSemanticTarget&)> onTargetInput;
+    std::vector<InteractionActionInfo> actions;
+    std::function<InteractionResult(std::string_view,const InteractionEvent&,
+        const std::optional<HostSemanticTarget>&)> onAction;
+    // owner thread 同步通知；可查询，配置写入重入返回 Busy。
+    std::function<void(const std::vector<EffectiveBinding>&)> onBindingsChanged;
+    // 纯查询；不能请求/修改 SDK 状态。
+    std::function<bool(std::string_view,const InteractionEvent&)> getIsActionAvailable;
+    std::function<ActionTriggerResult(std::string_view,const ActionContext&)> onTrigger;
+    // false 仅表示手势及清理已结束，不把后台任务当作鼠标捕获。
+    std::function<bool(std::string_view)> getIsCaptureActive;
 };
 
 class HostInputPort {
@@ -52,6 +60,9 @@ public:
 
     virtual bool AttachInput(HostInputBinding binding) = 0;
     virtual bool DetachInput(std::string_view featureId) = 0;
+    // 显式设置当前编辑工具；清除只影响本 owner，不猜测后台任务归属。
+    virtual bool SetInputOwner(std::string_view,bool,const std::vector<std::string>& = {}) { return false; }
+    virtual std::vector<EffectiveBinding> GetInputBindings(const std::string&) const { return {}; }
 };
 
 class FeatureViewDirectory {
@@ -69,21 +80,11 @@ public:
         const HostViewTarget& target) const = 0;
 };
 
-class TrustedFeatureDataPort {
-public:
-    virtual ~TrustedFeatureDataPort() noexcept = default;
-
-    virtual TrustedImageSnapshot GetImageSnapshot() const = 0;
-    virtual bool SetImageState(
-        TrustedImageState imageState,
-        const TrustedImageSnapshot& expected,
-        TrustedImageSnapshot& published) = 0;
-};
-
 // 普通只读端口不暴露 VTK identity；可信 Feature 也通过同一值语义读取边界。
 class ImageReadPort {
 public:
     virtual ~ImageReadPort() noexcept = default;
+    virtual std::optional<ImageDescriptor> GetImageDescriptor() const = 0;
 
     virtual std::optional<ImageReadState> GetImageReadState() const = 0;
     virtual ImageReadResult GetImageReadResult(
@@ -91,6 +92,34 @@ public:
     virtual ImageReadChunkResult GetImageReadChunk(
         const ImageReadRequest& request,
         std::size_t voxelOffset) const = 0;
+};
+
+// Feature 只提交已经准备完成的场景变化意图；Host 在 owner frame 中重新校验
+// 输入戳、统一置脏并决定提交与渲染时机。priority 只决定本轮处理资格，
+// 不改变 Host 固定的 Geometry -> Camera -> Overlay 依赖顺序。
+enum class FeatureScenePriority : std::uint8_t {
+    Scene,
+    Overlay,
+    Refinement
+};
+
+enum class FeatureSceneScope : std::uint8_t {
+    RequiredAllViews,
+    TargetViewOnly,
+    BestEffort
+};
+
+struct FeatureSceneDelta final {
+    std::vector<std::string> viewIds;
+    RenderInputStamp inputStamp;
+    std::uint64_t requestId = 0;
+    FeatureScenePriority priority = FeatureScenePriority::Scene;
+    FeatureSceneScope scope = FeatureSceneScope::RequiredAllViews;
+    std::vector<DataInputRef> inputs;
+    std::vector<DataExpectation> expectations;
+    // true 替换该 Feature 在目标 View 的完整描述，空 displays 表示移除。
+    bool hasDisplayUpdate = false;
+    std::vector<HostDisplayRef> displays;
 };
 
 class FeatureHostControl : public HostInputPort {
@@ -104,21 +133,34 @@ public:
     virtual bool SetViewStatus(
         const std::vector<std::string>& viewIds,
         const std::string& status) = 0;
+    virtual bool SendSceneDelta(FeatureSceneDelta delta) = 0;
     virtual bool SendOwnerComplete(std::function<void()> complete) = 0;
+    // worker 可以通知 owner 有待消费工作；不执行业务 callback、不触碰 VTK。
+    // Session/Feature 失效后拒绝；独立测试端口可明确不支持通知。
+    virtual bool SendWorkAvailable() { return false; }
+    virtual std::uint64_t GetAttachmentId() const noexcept { return 0; }
+    virtual std::optional<HostSemanticTarget> GetDisplayTarget(
+        const std::string&, const std::string&) const { return {}; }
+    // 只检查通用展示身份；objectId/resultRevision 仍由对应 Feature 核验。
+    virtual bool GetSemanticTargetValid(const HostSemanticTarget&) const { return false; }
 };
 
 struct HostFeatureContext final {
     std::shared_ptr<FeatureViewDirectory> views;
     std::shared_ptr<ImageReadPort> read;
-    std::shared_ptr<TrustedFeatureDataPort> data;
+    std::shared_ptr<TrustedDataPort> data;
     std::shared_ptr<FeatureHostControl> host;
 };
 
-class HostFeature {
+// SPI 扩展基类：恒等身份来自公开 HostFeatureEntry，上下文/数据契约/渲染端口
+// 仍是可信 Feature 扩展契约；外部插件可直接继承本类。
+class HostFeature : public HostFeatureEntry {
 public:
-    virtual ~HostFeature() noexcept = default;
+    ~HostFeature() noexcept override = default;
 
-    virtual std::string_view GetFeatureId() const noexcept = 0;
+    // 纯控制/展示 Feature 可以没有数据契约；产生或消费正式数据的 Feature 显式覆盖。
+    virtual FeatureDataContract GetDataContract() const { return {}; }
+    // 只投影实际执行事实；不得 tick、发布数据、执行回调或修改 VTK。
     virtual bool AttachHost(const HostFeatureContext& context) = 0;
     virtual bool DetachHost() = 0;
     virtual bool OnHostTick() = 0;

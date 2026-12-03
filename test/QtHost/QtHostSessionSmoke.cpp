@@ -1,17 +1,30 @@
+// 测试用途：验证完整 Qt 宿主会话的数据、交互、渲染和停止基础流程。
+#include "../VtkTestDiagnostics.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
+#include "Host/Internal/HostSharedUpload.h"
 #include "Host/VtkAppHostSession.h"
 #include "Host/HostCoreServices.h"
 #include "Host/HostCommandRouter.h"
+#include "Host/HostFeature.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
+#include "Host/Internal/SharedUploadContext.h"
 #include "App/AppState.h"
 #include "App/AppStateEvents.h"
+#include "App/AppTypes.h"
+#include "App/Services/AppPorts.h"
+#include "App/Services/FeatureViewService.h"
 #include "Data/DataManager.h"
+#include "Interaction/AbstractViewContext.h"
 #include "Interaction/TimeUpdateHandler.h"
 #include "VolumeStrategy.h"
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QOpenGLWidget>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QStringList>
 #include <QSurfaceFormat>
 #include <QTimer>
@@ -36,6 +49,8 @@
 #include <vtkRenderer.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkInteractorStyle.h>
+#include <vtkInteractorStyleUser.h>
+#include <vtkRendererCollection.h>
 #include <vtkSmartPointer.h>
 #include <vtkVolume.h>
 #include <vtkVolumeProperty.h>
@@ -50,7 +65,11 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <random>
+#include <stdexcept>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -59,6 +78,15 @@ VTK_MODULE_INIT(vtkRenderingOpenGL2);
 VTK_MODULE_INIT(vtkRenderingVolumeOpenGL2);
 
 namespace {
+
+ImageMetadata GetSessionSmokeMetadata()
+{
+    ImageMetadata metadata;
+    metadata.identity.datasetId = "qt-session-smoke-dataset";
+    metadata.source.kind = ImageSourceKind::Memory;
+    metadata.source.uri = "memory://qt-session-smoke-dataset";
+    return metadata;
+}
 
 double GetRenderRate(const bool isInteracting) noexcept
 {
@@ -74,7 +102,12 @@ public:
     void Render() override
     {
         ++m_renderCount;
+        if (m_isRenderRejected) throw std::runtime_error("Injected render failure");
+        this->InvokeEvent(vtkCommand::StartEvent);
+        this->InvokeEvent(vtkCommand::EndEvent);
     }
+
+    void SetRenderRejected(bool isRejected) { m_isRenderRejected = isRejected; }
 
     std::size_t GetRenderCount() const
     {
@@ -90,11 +123,13 @@ protected:
     RenderProbeWindow()
     {
         this->Mapped = 1;
+        this->SetReadyForRendering(true);
     }
     ~RenderProbeWindow() override = default;
 
 private:
     std::size_t m_renderCount{0};
+    bool m_isRenderRejected = false;
 };
 
 vtkStandardNewMacro(RenderProbeWindow);
@@ -148,6 +183,141 @@ private:
 
 vtkStandardNewMacro(RenderProbeInteractor);
 
+class InputCaptureProbe final : public IInteractionCapture {
+public:
+    using Callback =
+        std::function<InteractionResult(const InteractionEvent&)>;
+
+    InputCaptureProbe(
+        InteractionCaptureKey key,
+        InteractionEventKind releaseKind,
+        Callback callback)
+        : m_key(key)
+        , m_releaseKind(releaseKind)
+        , m_callback(std::move(callback))
+    {
+    }
+
+    InteractionCaptureKey GetKey() const noexcept override
+    {
+        return m_key;
+    }
+
+    InteractionEventKind GetReleaseKind() const noexcept override
+    {
+        return m_releaseKind;
+    }
+
+    InteractionInternal::RouterInteractionResult Send(const InteractionEvent& event) override
+    {
+        return m_callback ? m_callback(event) : InteractionResult{};
+    }
+
+private:
+    InteractionCaptureKey m_key;
+    InteractionEventKind m_releaseKind;
+    Callback m_callback;
+};
+
+class SessionInputFeatureProbe final : public HostFeature {
+public:
+    explicit SessionInputFeatureProbe(
+        const bool detachInputInFeature = true) noexcept
+        : m_detachInputInFeature(detachInputInFeature)
+    {
+    }
+
+    std::string_view GetFeatureId() const noexcept override
+    {
+        return "session.input.probe";
+    }
+
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (!context.host || m_host) return false;
+        HostInputBinding binding;
+        binding.featureId = std::string(GetFeatureId());
+        binding.targetViews.viewIds = { "session-injected" };
+        binding.onInput = [this](const InteractionEvent& event) {
+            m_events.push_back(event);
+            if (event.eventKind == InteractionEventKind::PrimaryPress) {
+                return InteractionResult{ true, true };
+            }
+            if (event.eventKind == InteractionEventKind::PrimaryRelease) {
+                return InteractionResult{ true, true };
+            }
+            if (event.eventKind == InteractionEventKind::Cancel) {
+                ++m_cancelCount;
+                return InteractionResult{
+                    true,
+                    true,
+                    !m_isCancelFailing };
+            }
+            return InteractionResult{};
+        };
+        if (!context.host->AttachInput(std::move(binding))
+            || !context.host->SetActiveViews({ "session-injected" })) {
+            (void)context.host->DetachInput(GetFeatureId());
+            return false;
+        }
+        m_host = context.host;
+        return true;
+    }
+
+    bool DetachHost() override
+    {
+        ++m_detachCount;
+        if (!m_host) return true;
+        if (!m_detachInputInFeature) {
+            m_host.reset();
+            return true;
+        }
+        if (!m_host->DetachInput(GetFeatureId())
+            || !m_host->SetActiveViews({})) {
+            return false;
+        }
+        m_host.reset();
+        return true;
+    }
+
+    bool OnHostTick() override
+    {
+        ++m_tickCount;
+        return true;
+    }
+
+    void SetCancelFailing(const bool isFailing) noexcept
+    {
+        m_isCancelFailing = isFailing;
+    }
+
+    const std::vector<InteractionEvent>& GetEvents() const noexcept
+    {
+        return m_events;
+    }
+
+    std::shared_ptr<FeatureHostControl> GetHostControl() const { return m_host; }
+    int GetCancelCount() const noexcept { return m_cancelCount; }
+    int GetDetachCount() const noexcept { return m_detachCount; }
+    int GetTickCount() const noexcept { return m_tickCount; }
+
+private:
+    std::shared_ptr<FeatureHostControl> m_host;
+    std::vector<InteractionEvent> m_events;
+    int m_cancelCount = 0;
+    int m_detachCount = 0;
+    int m_tickCount = 0;
+    bool m_isCancelFailing = false;
+    bool m_detachInputInFeature = true;
+};
+
+void CountInputEvent(
+    vtkObject*, unsigned long, void* clientData, void*)
+{
+    auto* count = static_cast<int*>(clientData);
+    if (count) ++*count;
+}
+
 bool SendTimer(
     vtkRenderWindowInteractor* interactor,
     const int idOffset = 0)
@@ -171,12 +341,684 @@ bool SendTimer(
     return true;
 }
 
+bool SendFrame(
+    HostViewRuntimeRegistry& views,
+    std::uint64_t& committedEpoch)
+{
+    if (views.GetFrameRenderPending()) {
+        if (!views.SendFrameRender(committedEpoch)) return false;
+        views.SendFrameCompletions();
+        return true;
+    }
+    if (!views.CollectFrameUpdates()) return false;
+    const auto status = views.BuildFrameStage(committedEpoch + 1);
+    if (status == HostFrameStageStatus::Failed) return false;
+    if (status == HostFrameStageStatus::Deferred) {
+        views.ClearFrameStage();
+        return true;
+    }
+    if (status == HostFrameStageStatus::Unchanged) {
+        views.SendFrameCompletions();
+        return true;
+    }
+    ++committedEpoch;
+    views.SetFrameCommit(committedEpoch);
+    if (!views.SendFrameRender(committedEpoch)) return false;
+    views.SendFrameCompletions();
+    return true;
+}
+
+class FrameProtocolFeature final : public HostFeature {
+public:
+    FrameProtocolFeature(
+        std::string id,
+        std::string targetViewId,
+        std::vector<std::string>& tickOrder,
+        const bool handlesInput)
+        : m_id(std::move(id))
+        , m_targetViewId(std::move(targetViewId))
+        , m_tickOrder(tickOrder)
+        , m_handlesInput(handlesInput)
+    {
+    }
+
+    std::string_view GetFeatureId() const noexcept override
+    {
+        return m_id;
+    }
+
+    bool AttachHost(const HostFeatureContext& context) override
+    {
+        if (m_host || !context.host || !context.views) return false;
+        m_host = context.host;
+        m_views = context.views;
+        HostInputBinding binding;
+        binding.featureId = m_id;
+        binding.targetViews.viewIds = { m_targetViewId };
+        binding.onInput = [this](const InteractionEvent& event) {
+            if (!m_handlesInput
+                || event.eventKind != InteractionEventKind::KeyPress) {
+                return InteractionResult{};
+            }
+            ++m_inputCount;
+            return InteractionResult{ true, true };
+        };
+        if (!m_host->AttachInput(std::move(binding))) {
+            m_views.reset();
+            m_host.reset();
+            return false;
+        }
+        return true;
+    }
+
+    bool DetachHost() override
+    {
+        if (!m_host) return true;
+        const bool isViewsCleared = m_host->SetActiveViews({});
+        const bool isInputDetached = m_host->DetachInput(m_id);
+        if (!isViewsCleared || !isInputDetached) return false;
+        m_views.reset();
+        m_host.reset();
+        return true;
+    }
+
+    bool OnHostTick() override
+    {
+        m_tickOrder.push_back(m_id);
+        if (m_isActivated) return true;
+        const auto port = m_views
+            ? m_views->GetFeaturePort(m_targetViewId) : nullptr;
+        if (!port || !m_host
+            || !m_host->SetActiveViews({ m_targetViewId })
+            || !port->SetRenderNeeded()) {
+            return false;
+        }
+        FeatureSceneDelta delta;
+        delta.viewIds = { m_targetViewId };
+        delta.requestId = 1;
+        delta.priority = FeatureScenePriority::Scene;
+        delta.scope = FeatureSceneScope::RequiredAllViews;
+        const auto stamp = port->GetRenderInputStamp();
+        if (stamp) delta.inputStamp = *stamp;
+        m_isActivated = m_host->SendSceneDelta(std::move(delta));
+        return m_isActivated;
+    }
+
+    bool QueueComplete(std::function<void()> complete)
+    {
+        return m_host
+            && m_host->SendOwnerComplete(std::move(complete));
+    }
+
+    int GetInputCount() const noexcept { return m_inputCount; }
+
+private:
+    std::string m_id;
+    std::string m_targetViewId;
+    std::vector<std::string>& m_tickOrder;
+    std::shared_ptr<FeatureHostControl> m_host;
+    std::shared_ptr<FeatureViewDirectory> m_views;
+    int m_inputCount = 0;
+    bool m_handlesInput = false;
+    bool m_isActivated = false;
+};
+bool BuildInjectedInputContextTest()
+{
+    HostCoreServices core;
+    core.sharedDataMgr = std::make_shared<RawVolumeDataManager>();
+    core.sharedStateBroadcaster =
+        std::make_shared<SharedStateBroadcaster>();
+    core.sharedState = std::make_shared<SharedInteractionState>(
+        core.sharedStateBroadcaster);
+
+    auto nativeWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    auto nativeInteractor =
+        vtkSmartPointer<RenderProbeInteractor>::New();
+    nativeWindow->SetInteractor(nativeInteractor);
+    nativeInteractor->SetRenderWindow(nativeWindow);
+    HostRenderViewConfig nativeView;
+    nativeView.id = "native-input";
+    nativeView.role = HostRenderViewRole::Primary3D;
+    nativeView.renderWindow = nativeWindow;
+
+    auto injectedWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    auto injectedInteractor =
+        vtkSmartPointer<RenderProbeInteractor>::New();
+    injectedWindow->SetInteractor(injectedInteractor);
+    injectedInteractor->SetRenderWindow(injectedWindow);
+    HostRenderViewConfig injectedView;
+    injectedView.id = "injected-input";
+    injectedView.role = HostRenderViewRole::Composite3D;
+    injectedView.renderWindow = injectedWindow;
+    injectedView.inputMode = HostInputMode::HostInjected;
+
+    HostViewRuntimeRegistry views;
+    if (!views.Build(core, { nativeView, injectedView })
+        || !views.SetInteractorsReady()) {
+        return false;
+    }
+    const auto directory = views.GetViewDirectory().lock();
+    if (!directory) return false;
+    HostViewTargets nativeTarget;
+    nativeTarget.viewIds = { "native-input" };
+    HostViewTargets injectedTarget;
+    injectedTarget.viewIds = { "injected-input" };
+    const auto nativeRoutes = directory->GetInputRoutes(nativeTarget);
+    const auto injectedRoutes = directory->GetInputRoutes(injectedTarget);
+    if (nativeRoutes.size() != 1 || injectedRoutes.size() != 1) {
+        return false;
+    }
+    const auto nativeContext = nativeRoutes.front().context.lock();
+    const auto injectedContext = injectedRoutes.front().context.lock();
+    if (!nativeContext || !injectedContext
+        || nativeRoutes.front().inputMode != HostInputMode::NativeInteractor
+        || injectedRoutes.front().inputMode != HostInputMode::HostInjected) {
+        return false;
+    }
+
+    int nativeCallbackCount = 0;
+    int injectedCallbackCount = 0;
+    InteractionEvent observed;
+    bool isInjectedSuppressed = false;
+    const std::vector<InteractionEventKind> keyKinds{
+        InteractionEventKind::KeyPress,
+        InteractionEventKind::KeyRelease,
+        InteractionEventKind::TextInput,
+        InteractionEventKind::PrimaryPress,
+        InteractionEventKind::PrimaryRelease
+    };
+    if (!nativeContext->SetInputHandler(
+            [&](const InteractionEvent&) {
+                ++nativeCallbackCount;
+                return InteractionDispatch{
+                    InteractionResult{ true, false }, nullptr };
+            },
+            keyKinds)
+        || !injectedContext->SetInputHandler(
+            [&](const InteractionEvent& event) {
+                ++injectedCallbackCount;
+                observed = event;
+                return InteractionDispatch{
+                    InteractionResult{ true, isInjectedSuppressed },
+                    nullptr };
+            },
+            keyKinds)) {
+        return false;
+    }
+
+    int nativeLowPriorityCount = 0;
+    int injectedLowPriorityCount = 0;
+    auto nativeObserver = vtkSmartPointer<vtkCallbackCommand>::New();
+    nativeObserver->SetClientData(&nativeLowPriorityCount);
+    nativeObserver->SetCallback(CountInputEvent);
+    auto injectedObserver = vtkSmartPointer<vtkCallbackCommand>::New();
+    injectedObserver->SetClientData(&injectedLowPriorityCount);
+    injectedObserver->SetCallback(CountInputEvent);
+    const auto nativeTag = nativeInteractor->AddObserver(
+        vtkCommand::KeyPressEvent, nativeObserver, 0.0);
+    const auto injectedTag = injectedInteractor->AddObserver(
+        vtkCommand::KeyPressEvent, injectedObserver, 0.0);
+    if (nativeTag == 0 || injectedTag == 0) return false;
+
+    InteractionEvent event;
+    event.eventKind = InteractionEventKind::KeyPress;
+    event.x = 17;
+    event.y = 29;
+    event.isCtrlDown = true;
+    event.isShiftDown = true;
+    event.isAltDown = true;
+    event.keyCode = 'K';
+    event.keySym = "K";
+    const auto closedInjection = injectedContext->SendInput(event);
+    injectedInteractor->SetEventInformation(3, 4, 0, 0, 'R', 0, "R");
+    injectedInteractor->KeyPressEvent();
+    const bool isClosedInputIsolated = !closedInjection.isSucceeded
+        && injectedCallbackCount == 0 && injectedLowPriorityCount == 0;
+    if (!views.SetInputsEnabled(true)) return false;
+    const auto injected = injectedContext->SendInput(event);
+    const bool isSynchronous = injected.isSucceeded
+        && injected.isHandled && !injected.isPropagationStopped
+        && injectedCallbackCount == 1
+        && injectedLowPriorityCount == 1
+        && observed.x == event.x && observed.y == event.y
+        && observed.isCtrlDown && observed.isShiftDown
+        && observed.isAltDown && observed.keyCode == event.keyCode
+        && observed.keySym == event.keySym;
+
+    injectedInteractor->SetEventInformation(3, 4, 0, 0, 'R', 0, "R");
+    injectedInteractor->KeyPressEvent();
+    const bool isNativeDuplicateBlocked = injectedCallbackCount == 1
+        && injectedLowPriorityCount == 1;
+
+    isInjectedSuppressed = true;
+    const auto suppressed = injectedContext->SendInput(event);
+    const bool isSuppressionPropagated = suppressed.isSucceeded
+        && suppressed.isPropagationStopped
+        && injectedCallbackCount == 2
+        && injectedLowPriorityCount == 1;
+
+    const auto rejectedNativeInjection = nativeContext->SendInput(event);
+    nativeInteractor->SetEventInformation(5, 6, 0, 0, 'N', 0, "N");
+    nativeInteractor->KeyPressEvent();
+    const bool isNativeModePreserved = !rejectedNativeInjection.isSucceeded
+        && nativeCallbackCount == 1 && nativeLowPriorityCount == 1;
+
+    InteractionResult wrongThread;
+    std::thread worker([&]() {
+        wrongThread = injectedContext->SendInput(event);
+    });
+    worker.join();
+    const bool isOwnerGatePreserved = !wrongThread.isSucceeded
+        && injectedCallbackCount == 2;
+
+    bool isCancelFailing = true;
+    int cancelCount = 0;
+    const InteractionCaptureKey captureKey{ 71, 91 };
+    if (!injectedContext->SetInputHandler(
+            [&](const InteractionEvent& current) {
+                InteractionDispatch routed;
+                if (current.eventKind
+                    != InteractionEventKind::PrimaryPress) {
+                    return routed;
+                }
+                routed.result = { true, true };
+                routed.capture = std::make_unique<InputCaptureProbe>(
+                    captureKey,
+                    InteractionEventKind::PrimaryRelease,
+                    [&](const InteractionEvent& captured) {
+                        if (captured.eventKind == InteractionEventKind::Cancel) {
+                            ++cancelCount;
+                        }
+                        return InteractionResult{
+                            true,
+                            true,
+                            !isCancelFailing };
+                    });
+                return routed;
+            },
+            { InteractionEventKind::PrimaryPress,
+              InteractionEventKind::PrimaryRelease,
+              InteractionEventKind::Cancel })) {
+        return false;
+    }
+    InteractionEvent press;
+    press.eventKind = InteractionEventKind::PrimaryPress;
+    const auto capturedPress = injectedContext->SendInput(press);
+    const auto oldTool = injectedContext->GetToolMode();
+    const bool firstToolChange =
+        injectedContext->SetToolMode(ToolMode::ModelTransform);
+    const auto toolAfterFirstChange = injectedContext->GetToolMode();
+    isCancelFailing = false;
+    const bool retryToolChange =
+        injectedContext->SetToolMode(ToolMode::ModelTransform);
+    const bool isLifecycleRetryable = capturedPress.isSucceeded
+        && capturedPress.isHandled && !firstToolChange
+        && toolAfterFirstChange == ToolMode::Navigation
+        && injectedContext->GetToolMode() == ToolMode::ModelTransform
+        && oldTool == ToolMode::Navigation
+        && retryToolChange && cancelCount == 2;
+
+    nativeInteractor->RemoveObserver(nativeTag);
+    injectedInteractor->RemoveObserver(injectedTag);
+    const bool isStopped = views.StopLease();
+    return isClosedInputIsolated && isSynchronous && isNativeDuplicateBlocked
+        && isSuppressionPropagated && isNativeModePreserved
+        && isOwnerGatePreserved && isLifecycleRetryable && isStopped;
+}
+
+class TickStopFeature final : public HostFeature {
+public:
+    std::string_view GetFeatureId() const noexcept override { return "tick.stop"; }
+    bool AttachHost(const HostFeatureContext&) override { return true; }
+    bool DetachHost() override { ++detachCount; return true; }
+    bool OnHostTick() override { return onTick ? onTick() : true; }
+    std::function<bool()> onTick;
+    int detachCount = 0;
+};
+
+bool BuildTickStopTest()
+{
+    auto window = vtkSmartPointer<RenderProbeWindow>::New();
+    auto interactor = vtkSmartPointer<RenderProbeInteractor>::New();
+    window->SetInteractor(interactor);
+    interactor->SetRenderWindow(window);
+    HostRenderViewConfig view;
+    view.id = "tick-stop";
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = window;
+    HostSessionConfig config;
+    config.renderViews = {view};
+    VtkAppHostSession session(std::move(config));
+    auto feature = std::make_shared<TickStopFeature>();
+    bool wasDeferred = false;
+    feature->onTick = [&]() {
+        wasDeferred = !session.Stop() && !session.GetIsStopped();
+        return true;
+    };
+    if (!session.BuildSession() || !session.AttachFeature(feature)) return false;
+    // Start 中的第一个 tick 停止会话，不能继续启用输入或访问已释放的帧协调器。
+    return !HostInternal::ActivateSession(session) && wasDeferred && session.GetIsStopped()
+        && feature->detachCount == 1 && session.Stop();
+}
+
+class SharedUploadStopProbe final : public HostInternal::SharedUploadContext {
+public:
+    bool IsAvailable() const override { return !stopped; }
+    bool Start() override { return !stopped; }
+    std::shared_ptr<Fence> Submit(std::vector<BufferUpload>) override
+    {
+        return nullptr;
+    }
+    void Stop() override
+    {
+        ++stops;
+        stopped = true;
+    }
+
+    bool stopped = false;
+    int stops = 0;
+};
+
+bool BuildSharedUploadProviderLifecycleTest()
+{
+    const char* viewId = "shared-upload-provider";
+    const auto makeWindow = []() {
+        auto window = vtkSmartPointer<RenderProbeWindow>::New();
+        auto interactor = vtkSmartPointer<RenderProbeInteractor>::New();
+        window->SetInteractor(interactor);
+        interactor->SetRenderWindow(window);
+        return window;
+    };
+
+    HostRenderViewConfig view;
+    view.id = viewId;
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = makeWindow();
+    HostSessionConfig config;
+    config.renderViews = { view };
+    VtkAppHostSession session(std::move(config));
+
+    auto first = std::make_shared<SharedUploadStopProbe>();
+    const bool isFirstAttached =
+        HostInternal::AttachUploadContext(session, viewId, first);
+    const bool isBuilt = isFirstAttached && session.BuildSession();
+    const bool isStopped = isBuilt && session.Stop();
+    const bool isProviderStopped = first->stops == 1 && !first->IsAvailable();
+    // Stop 成功后策略、视图注册表与会话都不能再持有 provider 引用。
+    const bool isProviderReleased = first.use_count() == 1;
+
+    // 契约：Stop 可重复；重复 Stop 不得再次触达 provider。
+    const bool isRepeatedStop =
+        isStopped && session.Stop() && first->stops == 1;
+
+    // 成功 Stop 后同一 viewId 可重新注入；新的 provider 必须参与下一轮 Stop，
+    // 证明旧的 stopped 标记已清除。
+    auto second = std::make_shared<SharedUploadStopProbe>();
+    const bool isSecondAttached = isRepeatedStop
+        && HostInternal::AttachUploadContext(session, viewId, second);
+    const bool isRebuilt = isSecondAttached && session.BuildSession();
+    const bool isSecondStopped = isRebuilt && session.Stop()
+        && second->stops == 1 && first->stops == 1
+        && second.use_count() == 1;
+
+    // 失败重建回滚也必须清空 provider 与停止标记：同一 viewId 允许重新注入
+    // 并重试；重试失败同样只停止新 provider，会话仍可干净停止。
+    HostRenderViewConfig duplicateA;
+    duplicateA.id = "shared-upload-duplicate";
+    duplicateA.role = HostRenderViewRole::Primary3D;
+    duplicateA.renderWindow = makeWindow();
+    HostRenderViewConfig duplicateB = duplicateA;
+    duplicateB.renderWindow = makeWindow();
+    HostSessionConfig failingConfig;
+    failingConfig.renderViews = { duplicateA, duplicateB };
+    VtkAppHostSession failing(std::move(failingConfig));
+
+    auto third = std::make_shared<SharedUploadStopProbe>();
+    const bool isThirdAttached =
+        HostInternal::AttachUploadContext(failing, duplicateA.id, third);
+    const bool isBadBuildRejected = !failing.BuildSession();
+    const bool isRollbackStopped = third->stops == 1 && third.use_count() == 1;
+    auto fourth = std::make_shared<SharedUploadStopProbe>();
+    const bool isRetryAttachAccepted =
+        HostInternal::AttachUploadContext(failing, duplicateA.id, fourth);
+    const bool isRetryRejectedAgain = !failing.BuildSession();
+    const bool isRetryStoppedOnce = fourth->stops == 1 && third->stops == 1
+        && fourth.use_count() == 1;
+    const bool isFailingSessionStopped =
+        failing.GetIsStopped() && failing.Stop();
+
+    return isFirstAttached && isBuilt && isStopped && isProviderStopped
+        && isProviderReleased
+        && isRepeatedStop && isSecondAttached && isRebuilt && isSecondStopped
+        && isThirdAttached && isBadBuildRejected && isRollbackStopped
+        && isRetryAttachAccepted && isRetryRejectedAgain && isRetryStoppedOnce
+        && isFailingSessionStopped;
+}
+
+bool BuildSessionInputEndpointTest()
+{
+    auto nativeWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    auto nativeInteractor =
+        vtkSmartPointer<RenderProbeInteractor>::New();
+    nativeWindow->SetInteractor(nativeInteractor);
+    nativeInteractor->SetRenderWindow(nativeWindow);
+    HostRenderViewConfig nativeView;
+    nativeView.id = "session-native";
+    nativeView.role = HostRenderViewRole::Primary3D;
+    nativeView.renderWindow = nativeWindow;
+
+    auto injectedWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    auto injectedInteractor =
+        vtkSmartPointer<RenderProbeInteractor>::New();
+    injectedWindow->SetInteractor(injectedInteractor);
+    injectedInteractor->SetRenderWindow(injectedWindow);
+    HostRenderViewConfig injectedView;
+    injectedView.id = "session-injected";
+    injectedView.role = HostRenderViewRole::Composite3D;
+    injectedView.renderWindow = injectedWindow;
+    injectedView.inputMode = HostInputMode::HostInjected;
+
+    HostSessionConfig config;
+    config.renderViews = { nativeView, injectedView };
+    VtkAppHostSession coldSession(config);
+    auto* coldEndpoint = coldSession.GetInputEndpoint();
+    HostInputEvent coldEvent;
+    coldEvent.viewId = "session-injected";
+    coldEvent.kind = HostInputKind::KeyPress;
+    HostInputResult coldResult;
+    std::thread coldCaller([&]() {
+        if (coldEndpoint) coldResult = coldEndpoint->SendInput(coldEvent);
+    });
+    coldCaller.join();
+    const bool isColdEndpointPassive = coldEndpoint
+        && !coldResult.isSucceeded
+        && coldResult.errorCode == HostErrorCode::SessionNotReady
+        && coldSession.GetIsStopped() && coldSession.Stop();
+
+    VtkAppHostSession session(std::move(config));
+    auto* endpoint = session.GetInputEndpoint();
+    auto feature = std::make_shared<SessionInputFeatureProbe>();
+    if (!endpoint || !session.BuildSession()
+        || !session.AttachFeature(feature)) {
+        return false;
+    }
+
+    const auto retiredHostControl = feature->GetHostControl();
+    HostInputEvent invalid;
+    const auto invalidResult = endpoint->SendInput(invalid);
+    invalid.viewId = "missing";
+    invalid.kind = HostInputKind::KeyPress;
+    const auto missingResult = endpoint->SendInput(invalid);
+    invalid.viewId = "session-native";
+    const auto nativeResult = endpoint->SendInput(invalid);
+    const bool areInvalidInputsRejected =
+        !invalidResult.isSucceeded
+        && invalidResult.errorCode == HostErrorCode::RequestRejected
+        && !missingResult.isSucceeded
+        && missingResult.errorCode == HostErrorCode::RequestRejected
+        && !nativeResult.isSucceeded
+        && nativeResult.errorCode == HostErrorCode::RequestRejected;
+
+    HostInputEvent key;
+    key.viewId = "session-injected";
+    key.kind = HostInputKind::KeyPress;
+    key.x = 23;
+    key.y = 37;
+    key.isShiftDown = true;
+    key.isCtrlDown = true;
+    key.isAltDown = true;
+    key.keyCode = 'I';
+    key.keySym = "I";
+    const auto beforeStart = endpoint->SendInput(key);
+    const bool isStartGateClosed = !beforeStart.isSucceeded
+        && feature->GetEvents().empty();
+    if (!HostInternal::ActivateSession(session)) return false;
+    const auto keyResult = endpoint->SendInput(key);
+    const auto keyEventCount = feature->GetEvents().size();
+    injectedInteractor->SetEventInformation(1, 2, 0, 0, 'R', 0, "R");
+    injectedInteractor->KeyPressEvent();
+    const bool isNativeDuplicateBlocked =
+        feature->GetEvents().size() == keyEventCount;
+
+    HostInputEvent press = key;
+    press.kind = HostInputKind::PrimaryPress;
+    HostInputEvent move = key;
+    move.kind = HostInputKind::PointerMove;
+    move.x = 31;
+    move.y = 47;
+    HostInputEvent release = move;
+    release.kind = HostInputKind::PrimaryRelease;
+    const auto pressResult = endpoint->SendInput(press);
+    const auto moveResult = endpoint->SendInput(move);
+    const auto releaseResult = endpoint->SendInput(release);
+    const auto& events = feature->GetEvents();
+    const bool isFeatureRouteValid = keyResult.isSucceeded
+        && pressResult.isSucceeded && pressResult.isHandled
+        && pressResult.isDefaultSuppressed
+        && moveResult.isSucceeded && releaseResult.isSucceeded
+        && events.size() >= 4
+        && events[0].viewId == "session-injected"
+        && events[0].x == key.x && events[0].y == key.y
+        && events[0].isShiftDown && events[0].isCtrlDown
+        && events[0].isAltDown && events[0].keyCode == key.keyCode
+        && events[0].keySym == key.keySym
+        && events[events.size() - 3].eventKind
+            == InteractionEventKind::PrimaryPress
+        && events[events.size() - 2].eventKind
+            == InteractionEventKind::PointerMove
+        && events.back().eventKind
+            == InteractionEventKind::PrimaryRelease;
+
+    feature->SetCancelFailing(true);
+    endpoint->SendInput(press);
+    HostInputEvent cancel = press;
+    cancel.kind = HostInputKind::Cancel;
+    const auto firstPublicCancel = endpoint->SendInput(cancel);
+    feature->SetCancelFailing(false);
+    const auto retryPublicCancel = endpoint->SendInput(cancel);
+    const bool isPublicCancelRetryable = !firstPublicCancel.isSucceeded
+        && firstPublicCancel.errorCode == HostErrorCode::OperationFailed
+        && retryPublicCancel.isSucceeded
+        && feature->GetCancelCount() == 2;
+
+    HostInputResult wrongThread;
+    std::thread worker([&]() {
+        wrongThread = endpoint->SendInput(key);
+    });
+    worker.join();
+    const bool isWrongThreadRejected = !wrongThread.isSucceeded
+        && wrongThread.errorCode == HostErrorCode::WrongThread;
+
+    feature->SetCancelFailing(true);
+    endpoint->SendInput(press);
+    const bool firstDetach = session.DetachFeature(*feature);
+    feature->SetCancelFailing(false);
+    const bool retryDetach = session.DetachFeature(*feature);
+    const bool isDetachRetryable = !firstDetach && retryDetach
+        && feature->GetCancelCount() == 4
+        && feature->GetDetachCount() == 2;
+
+    auto postconditionFeature =
+        std::make_shared<SessionInputFeatureProbe>(false);
+    const bool isPostconditionFeatureAttached =
+        session.AttachFeature(postconditionFeature);
+    postconditionFeature->SetCancelFailing(true);
+    const auto postconditionPress = isPostconditionFeatureAttached
+        ? endpoint->SendInput(press) : HostInputResult{};
+    const bool firstPostconditionDetach =
+        isPostconditionFeatureAttached && postconditionPress.isSucceeded
+        ? session.DetachFeature(*postconditionFeature) : true;
+    const auto detachedTickCount = postconditionFeature->GetTickCount();
+    const bool isDetachedTickSkipped = SendTimer(nativeInteractor)
+        && postconditionFeature->GetTickCount() == detachedTickCount;
+    postconditionFeature->SetCancelFailing(false);
+    const bool retryPostconditionDetach =
+        session.DetachFeature(*postconditionFeature);
+    const bool isPostconditionRetryable =
+        !firstPostconditionDetach && retryPostconditionDetach
+        && isDetachedTickSkipped
+        && postconditionFeature->GetDetachCount() == 1
+        && postconditionFeature->GetCancelCount() == 2;
+
+    const bool firstStop = session.Stop();
+    const auto stoppedResult = endpoint->SendInput(key);
+    const bool isStoppedEndpointRejected = firstStop
+        && !stoppedResult.isSucceeded
+        && stoppedResult.errorCode == HostErrorCode::SessionNotReady;
+    const bool isRebuilt = session.BuildSession();
+    const bool isRetiredPortClosed = retiredHostControl
+        && !retiredHostControl->SetActiveViews({"session-injected"})
+        && !retiredHostControl->SetViewStatus({"session-injected"}, "retired")
+        && !retiredHostControl->SendOwnerComplete([]() {});
+    auto* rebuiltEndpoint = session.GetInputEndpoint();
+    auto stopFeature = std::make_shared<SessionInputFeatureProbe>();
+    const bool isStopFeatureAttached = isRebuilt && rebuiltEndpoint
+        && session.AttachFeature(stopFeature) && HostInternal::ActivateSession(session);
+    const auto stopPress = isStopFeatureAttached
+        ? rebuiltEndpoint->SendInput(press) : HostInputResult{};
+    const bool secondStop = isStopFeatureAttached
+        && stopPress.isSucceeded && session.Stop();
+    const bool isActiveCaptureStopped = secondStop
+        && stopFeature->GetCancelCount() == 1
+        && stopFeature->GetDetachCount() == 1;
+
+    VtkAppHostSession moved(std::move(session));
+    const bool isMoveContractVisible =
+        session.GetInputEndpoint() == nullptr
+        && moved.GetInputEndpoint() != nullptr;
+    const bool isRepeatedStopIdempotent = moved.Stop()
+        && stopFeature->GetCancelCount() == 1
+        && stopFeature->GetDetachCount() == 1;
+
+    return isColdEndpointPassive
+        && isStartGateClosed
+        && areInvalidInputsRejected && isNativeDuplicateBlocked
+        && isFeatureRouteValid && isWrongThreadRejected
+        && isPublicCancelRetryable && isDetachRetryable
+        && isPostconditionRetryable
+        && isStoppedEndpointRejected
+        && isRetiredPortClosed
+        && isActiveCaptureStopped && isMoveContractVisible
+        && isRepeatedStopIdempotent;
+}
+
 class TimerProbePort final : public RenderUpdatePort {
 public:
     bool SendUpdates() override
     {
         ++m_updateCount;
         return true;
+    }
+
+    bool SendPendingUpdates() override
+    {
+        ++m_updateCount;
+        return true;
+    }
+
+    void SendCompletions() override
+    {
+        ++m_completionCount;
     }
 
     bool SetRenderNeeded() override
@@ -192,19 +1034,47 @@ public:
         return wasDirty;
     }
 
+    void SetRenderComplete(
+        const std::uint64_t durationUs) noexcept override
+    {
+        ++m_renderCompleteCount;
+        m_lastRenderUs = durationUs;
+    }
+
     std::size_t GetUpdateCount() const
     {
         return m_updateCount;
     }
 
+    std::size_t GetCompletionCount() const
+    {
+        return m_completionCount;
+    }
+
+    std::size_t GetRenderCompleteCount() const
+    {
+        return m_renderCompleteCount;
+    }
+
+    std::uint64_t GetLastRenderUs() const
+    {
+        return m_lastRenderUs;
+    }
+
     void ResetCount()
     {
         m_updateCount = 0;
+        m_completionCount = 0;
+        m_renderCompleteCount = 0;
+        m_lastRenderUs = 0;
         m_isDirty = false;
     }
 
 private:
     std::size_t m_updateCount{0};
+    std::size_t m_completionCount{0};
+    std::size_t m_renderCompleteCount{0};
+    std::uint64_t m_lastRenderUs{0};
     bool m_isDirty{false};
 };
 
@@ -245,6 +1115,53 @@ struct PhaseThreadProbe final {
     }
 };
 
+// 逐 render StartEvent 检查：K2_raw_navigation 的每个实际帧都必须仍在
+// preview/interaction，且渲染在 quality thread。
+struct RawRenderProbe final {
+    vtkGPUVolumeRayCastMapper* mapper{nullptr};
+    double stillRay{0.0};
+    int expectedJitter{1};
+    std::thread::id qualityThread;
+    std::atomic<bool> isInteractionHeld{false};
+    std::size_t count{0};
+    bool allPreview{true};
+    bool allThread{true};
+    bool allInteracting{true};
+
+    void Reset() {
+        count = 0;
+        allPreview = true;
+        allThread = true;
+        allInteracting = true;
+    }
+
+    static void OnEvent(
+        vtkObject*, unsigned long eventId,
+        void* clientData, void*)
+    {
+        auto* probe = static_cast<RawRenderProbe*>(clientData);
+        if (!probe || eventId != vtkCommand::StartEvent) return;
+        ++probe->count;
+        if (!probe->mapper
+            || std::abs(
+                probe->mapper->GetImageSampleDistance() - 2.0)
+                >= 1e-12
+            || std::abs(
+                probe->mapper->GetSampleDistance()
+                    - probe->stillRay * 2.0) >= 1e-12
+            || probe->mapper->GetUseJittering()
+                != probe->expectedJitter) {
+            probe->allPreview = false;
+        }
+        if (std::this_thread::get_id() != probe->qualityThread) {
+            probe->allThread = false;
+        }
+        if (!probe->isInteractionHeld.load()) {
+            probe->allInteracting = false;
+        }
+    }
+};
+
 bool BuildTransferReturnTest()
 {
     auto dataManager =
@@ -265,10 +1182,11 @@ bool BuildTransferReturnTest()
                 static_cast<float>(index);
     }
     image->Modified();
-    bool hasPending = false;
-    if (!dataManager->SetImageSnapshot(image)
-        || !dataManager->SetCurrentFromPending(hasPending)
-        || !hasPending) {
+    VtkImageGridSnapshot published;
+    if (!dataManager->SetImageSnapshot(image, GetSessionSmokeMetadata())
+        || !dataManager->GetLoadStage()
+        || !dataManager->SetLoadCommit(
+            dataManager->GetLoadStage(), published)) {
         return false;
     }
 
@@ -356,24 +1274,6 @@ bool BuildRenderSourceTest()
     const bool hasViewSetRender =
         setWindow->GetRenderCount() == 1;
 
-    auto startWindow =
-        vtkSmartPointer<RenderProbeWindow>::New();
-    auto startInteractor =
-        vtkSmartPointer<RenderProbeInteractor>::New();
-    startWindow->SetInteractor(startInteractor);
-    startInteractor->SetRenderWindow(startWindow);
-    HostRenderViewConfig startView;
-    startView.id = "context-start-source";
-    startView.role = HostRenderViewRole::Primary3D;
-    startView.renderWindow = startWindow;
-    HostViewRuntimeRegistry startViews;
-    const bool isStartBuilt = startViews.Build(
-        core, std::vector<HostRenderViewConfig>{ startView });
-    const bool hasStartRender = isStartBuilt
-        && startViews.StartStandaloneView()
-        && startWindow->GetRenderCount() == 1
-        && startInteractor->GetStartCount() == 1;
-
     auto sessionWindow =
         vtkSmartPointer<RenderProbeWindow>::New();
     auto sessionInteractor =
@@ -390,22 +1290,236 @@ bool BuildRenderSourceTest()
     VtkAppHostSession session(
         std::move(sessionConfig));
     const bool hasSessionStart =
-        session.Start()
-        && sessionWindow->GetRenderCount() == 2
-        && sessionInteractor->GetStartCount() == 1;
+        HostInternal::ActivateSession(session)
+        && sessionWindow->GetRenderCount() == 1
+        && sessionInteractor->GetStartCount() == 0;
 
     std::cout
         << "DIAG_RENDER_SOURCE: send_all="
         << setWindow->GetRenderCount()
-        << " std_start=" << startWindow->GetRenderCount()
         << " session_start="
         << sessionWindow->GetRenderCount()
         << " interactor_start="
         << sessionInteractor->GetStartCount()
         << '\n';
-    return hasViewSetRender
-        && hasStartRender
-        && hasSessionStart;
+    return hasViewSetRender && hasSessionStart;
+}
+
+bool BuildCompletionRetryTest()
+{
+    auto window = vtkSmartPointer<RenderProbeWindow>::New();
+    auto interactor = vtkSmartPointer<RenderProbeInteractor>::New();
+    window->SetInteractor(interactor);
+    interactor->SetRenderWindow(window);
+    HostRenderViewConfig view;
+    view.id = "completion-primary";
+    view.role = HostRenderViewRole::Primary3D;
+    view.renderWindow = window;
+    HostSessionConfig config;
+    config.renderViews = { view };
+    VtkAppHostSession session(std::move(config));
+    HostInternal::TimerConfig timer;
+    timer.isTimerEnabled = true;
+    timer.targetView.viewId = view.id;
+    if (!session.BuildSession() || !HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) return false;
+    std::vector<int> completes;
+    const auto send = [&](int id) {
+        HostViewSetRequest request;
+        request.targetView.viewId = view.id;
+        request.background = HostBackgroundColor{ 0.1 * id, 0.2, 0.3 };
+        return (session.SendRequest(std::move(request), [&, id](HostResult hostResultIsSucceeded) { const bool isSucceeded = hostResultIsSucceeded.isSucceeded;
+            completes.push_back(isSucceeded ? id : -id);
+        }).status == HostAdmissionStatus::Accepted);
+    };
+    window->SetRenderRejected(true);
+    if (!send(1) || !SendTimer(interactor) || !completes.empty()) return false;
+    const auto pending = HostInternal::GetFrameScene(session, { view.id });
+    if (!pending || pending->renderedEpoch >= pending->sceneEpoch || !send(2)) return false;
+    window->SetRenderRejected(false);
+    if (!SendTimer(interactor) || completes != std::vector<int>{-1,2}) return false;
+    const auto retried = HostInternal::GetFrameScene(session, { view.id });
+    if (!retried || retried->sceneEpoch <= pending->sceneEpoch
+        || retried->renderedEpoch != retried->sceneEpoch) return false;
+    // 新状态已在重试 tick 提交和绘制，旧状态完成以被替换失败收口。
+    if (!SendTimer(interactor) || completes != std::vector<int>{-1,2}) return false;
+    if (!send(3) || !session.Stop() || completes.size() != 3 || completes.back() != -3) return false;
+    return true;
+}
+
+bool BuildCoordinatedFrameProtocolTest()
+{
+    auto primaryWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    auto primaryInteractor =
+        vtkSmartPointer<RenderProbeInteractor>::New();
+    primaryWindow->SetInteractor(primaryInteractor);
+    primaryInteractor->SetRenderWindow(primaryWindow);
+
+    auto peerWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    auto peerInteractor =
+        vtkSmartPointer<RenderProbeInteractor>::New();
+    peerWindow->SetInteractor(peerInteractor);
+    peerInteractor->SetRenderWindow(peerWindow);
+
+    HostRenderViewConfig primary;
+    primary.id = "frame-primary";
+    primary.role = HostRenderViewRole::Primary3D;
+    primary.renderWindow = primaryWindow;
+    HostRenderViewConfig peer;
+    peer.id = "frame-peer";
+    peer.role = HostRenderViewRole::Composite3D;
+    peer.renderWindow = peerWindow;
+    HostSessionConfig config;
+    config.renderViews = { primary, peer };
+
+    VtkAppHostSession session(std::move(config));
+    std::vector<std::string> tickOrder;
+    auto featureZ = std::make_shared<FrameProtocolFeature>(
+        "frame.z", "frame-primary", tickOrder, false);
+    auto featureA = std::make_shared<FrameProtocolFeature>(
+        "frame.a", "frame-primary", tickOrder, true);
+    if (!session.BuildSession()
+        || !session.AttachFeature(featureZ)
+        || !session.AttachFeature(featureA)
+        || !session.GetInteractionController()) {
+        return false;
+    }
+    const auto* primaryEndpoint =
+        session.GetRenderViewEndpoint("frame-primary");
+    const auto* peerEndpoint =
+        session.GetRenderViewEndpoint("frame-peer");
+    if (!primaryEndpoint || !peerEndpoint
+        || !primaryEndpoint->interactor || !peerEndpoint->interactor) {
+        return false;
+    }
+
+    primaryEndpoint->interactor->SetKeyEventInformation(
+        0, 0, 'x', 0, "x");
+    primaryEndpoint->interactor->InvokeEvent(vtkCommand::KeyPressEvent);
+    const bool wasInputClosed = featureA->GetInputCount() == 0;
+
+    HostInternal::TimerConfig timer;
+    timer.isTimerEnabled = true;
+    timer.targetView.viewId = "frame-peer";
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) return false;
+
+    const auto initialScenes = HostInternal::GetFrameScenes(session);
+    const bool isAttachOrderStable = tickOrder.size() >= 2
+        && tickOrder[0] == "frame.a"
+        && tickOrder[1] == "frame.z";
+    const bool isFeatureVisibleInFirstFrame = initialScenes.size() == 2
+        && initialScenes[0].scene.activeFeatureIds
+            == std::vector<std::string>{ "frame.a", "frame.z" }
+        && initialScenes[0].sceneEpoch != 0
+        && initialScenes[0].renderedEpoch
+            == initialScenes[0].sceneEpoch
+        && initialScenes[1].sceneEpoch == initialScenes[0].sceneEpoch
+        && initialScenes[1].renderedEpoch
+            == initialScenes[1].sceneEpoch
+        && primaryWindow->GetRenderCount() == 1
+        && peerWindow->GetRenderCount() == 1;
+
+    primaryEndpoint->interactor->InvokeEvent(vtkCommand::KeyPressEvent);
+    const bool isInputOpen = featureA->GetInputCount() == 1;
+
+    int callbackCount = 0;
+    bool wasCallbackAfterRender = false;
+    HostSessionSetRequest request;
+    request.cursor = HostCursorParams{
+        { 0.25, 0.5, 0.75 }, -1 };
+    const bool isRequestAccepted = (session.SendRequest(
+        std::move(request),
+        [&](HostResult hostResultIsSucceeded) { const bool isSucceeded = hostResultIsSucceeded.isSucceeded;
+            ++callbackCount;
+            const auto states = HostInternal::GetFrameScenes(session);
+            wasCallbackAfterRender = isSucceeded
+                && states.size() == 2
+                && states[0].sceneEpoch == states[1].sceneEpoch
+                && states[0].renderedEpoch == states[0].sceneEpoch
+                && states[1].renderedEpoch == states[1].sceneEpoch
+                && primaryWindow->GetRenderCount() == 2
+                && peerWindow->GetRenderCount() == 2;
+        }).status == HostAdmissionStatus::Accepted);
+
+    std::vector<vtkRenderWindowInteractor*> timers;
+    for (int index = 0; index < 32; ++index) {
+        timers.push_back(index % 3 == 0
+            ? peerEndpoint->interactor
+            : primaryEndpoint->interactor);
+    }
+    std::mt19937 random(0x5EEDu);
+    std::shuffle(timers.begin(), timers.end(), random);
+    bool isRandomInterleavingValid = true;
+    const std::uint64_t initialEpoch = initialScenes.empty()
+        ? 0 : initialScenes.front().sceneEpoch;
+    std::uint64_t observedEpoch = initialEpoch;
+    for (auto* interactor : timers) {
+        (void)SendTimer(interactor);
+        const auto states = HostInternal::GetFrameScenes(session);
+        if (states.size() != 2
+            || states[0].sceneEpoch != states[1].sceneEpoch
+            || states[0].renderedEpoch != states[0].sceneEpoch
+            || states[1].renderedEpoch != states[1].sceneEpoch
+            || states[0].sceneEpoch < observedEpoch
+            || states[0].sceneEpoch > initialEpoch + 1
+            || primaryWindow->GetRenderCount() > 2
+            || peerWindow->GetRenderCount() > 2) {
+            isRandomInterleavingValid = false;
+        }
+        observedEpoch = states.empty()
+            ? observedEpoch : states.front().sceneEpoch;
+    }
+
+    const auto finalScenes = HostInternal::GetFrameScenes(session);
+    const bool isSnapshotSingleEpoch = initialScenes.size() == 2
+        && finalScenes.size() == 2
+        && finalScenes[0].sceneEpoch == finalScenes[1].sceneEpoch
+        && finalScenes[0].renderedEpoch == finalScenes[0].sceneEpoch
+        && finalScenes[1].renderedEpoch == finalScenes[1].sceneEpoch
+        && finalScenes[0].sceneEpoch == initialScenes[0].sceneEpoch + 1;
+    const bool isExactlyOneRenderPerEpoch =
+        isRandomInterleavingValid
+        && primaryWindow->GetRenderCount() == 2
+        && peerWindow->GetRenderCount() == 2;
+
+    int stopCompletionCount = 0;
+    const bool isStopCompletionQueued = featureA->QueueComplete(
+        [&stopCompletionCount]() { ++stopCompletionCount; });
+    const bool isStopped = session.Stop();
+    const bool isStopIdempotent = session.Stop();
+    const bool isValid = wasInputClosed
+        && isInputOpen
+        && isAttachOrderStable
+        && isFeatureVisibleInFirstFrame
+        && isRequestAccepted
+        && callbackCount == 1
+        && wasCallbackAfterRender
+        && isSnapshotSingleEpoch
+        && isExactlyOneRenderPerEpoch
+        && isStopCompletionQueued
+        && isStopped
+        && isStopIdempotent
+        && stopCompletionCount == 1;
+    if (!isValid) {
+        std::cerr << "DIAG_FRAME_PROTOCOL: input_closed=" << wasInputClosed
+            << " input_open=" << isInputOpen
+            << " order=" << isAttachOrderStable
+            << " first_frame=" << isFeatureVisibleInFirstFrame
+            << " request=" << isRequestAccepted
+            << " callbacks=" << callbackCount
+            << " after_render=" << wasCallbackAfterRender
+            << " single_epoch=" << isSnapshotSingleEpoch
+            << " one_render=" << isExactlyOneRenderPerEpoch
+            << " random=" << isRandomInterleavingValid
+            << " stop_queued=" << isStopCompletionQueued
+            << " stopped=" << isStopped
+            << " idempotent=" << isStopIdempotent
+            << " stop_callbacks=" << stopCompletionCount
+            << " ticks=" << tickOrder.size()
+            << " renders=" << primaryWindow->GetRenderCount()
+            << ',' << peerWindow->GetRenderCount()
+            << '\n';
+    }
+    return isValid;
 }
 
 bool BuildStyleQualityTest()
@@ -428,10 +1542,11 @@ bool BuildStyleQualityTest()
         image->GetNumberOfPoints(),
         static_cast<unsigned char>(128));
     image->Modified();
-    bool hasPending = false;
-    if (!dataManager->SetImageSnapshot(image)
-        || !dataManager->SetCurrentFromPending(hasPending)
-        || !hasPending) {
+    VtkImageGridSnapshot published;
+    if (!dataManager->SetImageSnapshot(image, GetSessionSmokeMetadata())
+        || !dataManager->GetLoadStage()
+        || !dataManager->SetLoadCommit(
+            dataManager->GetLoadStage(), published)) {
         return false;
     }
 
@@ -474,22 +1589,44 @@ bool BuildStyleQualityTest()
         request.toolMode = mode;
         return router.Dispatch(std::move(request));
     };
+    const auto getVolumeReady = [&endpoints]() {
+        auto* props = endpoints.front().renderer->GetViewProps();
+        vtkCollectionSimpleIterator iterator;
+        props->InitTraversal(iterator);
+        while (auto* prop = props->GetNextProp(iterator)) {
+            auto* volume = vtkVolume::SafeDownCast(prop);
+            auto* mapper = volume
+                ? vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper()) : nullptr;
+            if (mapper && mapper->GetInput()) return true;
+        }
+        return false;
+    };
+    const auto waitForVolumeInput = [&]() {
+        // 与相机夹具使用相同的真实产物判据；准备帧不计入后面的交互绘制次数。
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!getVolumeReady() && std::chrono::steady_clock::now() < deadline) {
+            if (!SendTimer(interactor)) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return getVolumeReady();
+    };
     // 数据在 Host 组合根创建前已提交；用共享事件入口发布一次完整快照，
     // 再由窄 update port 构建策略，测试不注入具体 App runtime。
     core.sharedStateBroadcaster->SendFlags(UpdateFlags::All);
     if (!views.SendViewUpdates(target)) {
         return false;
     }
-    // 交互首帧 rate 镜像只允许在已绑定 owner Timer 的 context 中启用；
-    // 这里用同线程 no-op handler 建立与真实 HostTimer 相同的线程门。
-    if (!views.SetTimerHandler(target, [] {})
-        || !views.SetInteractorsReady()
+    // 本用例验证非 Session 的单 View TransientLocal 路径；不安装 Session
+    // frame handler，显式打开 gate 后 Timer 仍由 TimeUpdateHandler 收口。
+    if (!views.SetInteractorsReady()
+        || !views.SetInputsEnabled(true)
         || !setMode(HostRenderMode::Volume)) {
         return false;
     }
     // 首次 Timer 清理初始化阶段已积累的状态，后续只观察 style source
     // 产生的 RenderRate 边界。
     (void)SendTimer(interactor);
+    if (!waitForVolumeInput()) return false;
     auto* oldStyle = vtkInteractorStyle::SafeDownCast(
         interactor->GetInteractorStyle());
     if (!oldStyle) {
@@ -511,7 +1648,10 @@ bool BuildStyleQualityTest()
         renderWindow->GetDesiredUpdateRate() == GetRenderRate(true);
     const bool isStartActive =
         core.sharedState->GetIsInteracting();
-    (void)SendTimer(interactor);
+    const bool isFastTimerDelivered = SendTimer(interactor);
+    const auto timerRate = renderWindow->GetDesiredUpdateRate();
+    const auto timerRenderCountDelta = renderWindow->GetRenderCount() - renderCountBeforeStyle;
+    const bool isTimerMapperReady = getVolumeReady();
     const bool isTimerFast =
         renderWindow->GetDesiredUpdateRate() == volumeTargetFps
         && renderWindow->GetRenderCount()
@@ -585,8 +1725,9 @@ bool BuildStyleQualityTest()
         || std::abs(cameraAfter[2] - cameraBefore[2]) > 1e-9;
     const std::size_t cameraDirectRenderCount =
         renderWindow->GetRenderCount();
-    const bool hasCameraDirectRender =
-        cameraDirectRenderCount > cameraRenderCount;
+    // SDK 导航只登记 dirty，由同一个 Timer/frame 入口绘制。
+    const bool hasCameraDeferredRender =
+        cameraDirectRenderCount == cameraRenderCount;
     (void)SendTimer(interactor);
     const bool hasCameraFinalRender =
         renderWindow->GetRenderCount()
@@ -599,6 +1740,7 @@ bool BuildStyleQualityTest()
         return false;
     }
     (void)SendTimer(interactor);
+    if (!waitForVolumeInput()) return false;
     const bool isReplaceStill =
         renderWindow->GetDesiredUpdateRate() == GetRenderRate(false);
     auto* newStyle = vtkInteractorStyle::SafeDownCast(
@@ -674,7 +1816,8 @@ bool BuildStyleQualityTest()
     if (!setMode(HostRenderMode::Volume)) {
         return false;
     }
-    if (!views.SetInteractorsReady()) {
+    if (!views.SetInteractorsReady()
+        || !views.SetInputsEnabled(true)) {
         return false;
     }
     const bool isInteractorReplaceClear =
@@ -772,7 +1915,7 @@ bool BuildStyleQualityTest()
         && isRepeatedBoundaryStable
         && isRestartBoundaryStable
         && isDefaultCameraActive
-        && hasCameraDirectRender
+        && hasCameraDeferredRender
         && hasCameraFinalRender
         && isReplaceStill
         && isOldDetached
@@ -799,6 +1942,10 @@ bool BuildStyleQualityTest()
             << " direct_render_enabled="
             << isDirectRenderEnabled
             << " timer_fast=" << isTimerFast
+            << " timer_delivered=" << isFastTimerDelivered
+            << " timer_rate=" << timerRate
+            << " timer_render_delta=" << timerRenderCountDelta
+            << " timer_mapper_ready=" << isTimerMapperReady
             << " end_inactive=" << isEndInactive
             << " style_render_kept="
             << isStyleRenderKept
@@ -811,8 +1958,8 @@ bool BuildStyleQualityTest()
             << isRestartBoundaryStable
             << " default_camera_active="
             << isDefaultCameraActive
-            << " camera_direct_render="
-            << hasCameraDirectRender
+            << " camera_deferred_render="
+            << hasCameraDeferredRender
             << " camera_final_render="
             << hasCameraFinalRender
             << " replace_still=" << isReplaceStill
@@ -867,10 +2014,11 @@ bool BuildSceneCameraTest()
         image->GetNumberOfPoints(),
         static_cast<unsigned char>(128));
     image->Modified();
-    bool hasPending = false;
-    if (!dataManager->SetImageSnapshot(image)
-        || !dataManager->SetCurrentFromPending(hasPending)
-        || !hasPending) {
+    VtkImageGridSnapshot published;
+    if (!dataManager->SetImageSnapshot(image, GetSessionSmokeMetadata())
+        || !dataManager->GetLoadStage()
+        || !dataManager->SetLoadCommit(
+            dataManager->GetLoadStage(), published)) {
         return false;
     }
 
@@ -905,10 +2053,10 @@ bool BuildSceneCameraTest()
     const HostViewTarget peerTarget{
         "scene-camera-peer", false, HostRenderViewRole::Composite3D };
     core.sharedStateBroadcaster->SendFlags(UpdateFlags::All);
-    if (!views.SendViewUpdates(target)
-        || !views.SendViewUpdates(peerTarget)
-        || !views.SetFeatureViews(
-            "scene-camera-feature", { "scene-camera" })) {
+    std::uint64_t committedEpoch = 0;
+    if (!views.SetFeatureViews(
+            "scene-camera-feature", { "scene-camera" })
+        || !SendFrame(views, committedEpoch)) {
         return false;
     }
 
@@ -921,6 +2069,33 @@ bool BuildSceneCameraTest()
     if (endpoint == endpoints.end() || !endpoint->renderer) {
         return false;
     }
+
+    // 两个 View 的异步体产物就绪后才固定相机，避免首轮数据提交重置相机。
+    const auto getVolumesReady = [&endpoints]() {
+        return std::all_of(endpoints.begin(), endpoints.end(),
+            [](const HostRenderViewEndpoint& current) {
+                auto* props = current.renderer
+                    ? current.renderer->GetViewProps() : nullptr;
+                if (!props) return false;
+                props->InitTraversal();
+                while (auto* prop = props->GetNextProp()) {
+                    auto* volume = vtkVolume::SafeDownCast(prop);
+                    auto* mapper = volume
+                        ? vtkGPUVolumeRayCastMapper::SafeDownCast(volume->GetMapper())
+                        : nullptr;
+                    if (mapper && mapper->GetInput()) return true;
+                }
+                return false;
+            });
+    };
+    const auto productDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(5);
+    while (!getVolumesReady()
+        && std::chrono::steady_clock::now() < productDeadline) {
+        if (!SendFrame(views, committedEpoch)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!getVolumesReady()) return false;
 
     const auto getArrayNear = [](const auto& left, const auto& right) {
         return std::equal(
@@ -947,6 +2122,106 @@ bool BuildSceneCameraTest()
             && getArrayNear(left.clippingRange, right.clippingRange);
     };
 
+    // 体产物就绪可能落在“只偿还已领帧、不重建 stage”的 SendFrame 分支，场景
+    // 快照会滞后一帧；策略安装时的相机初始化也可能在随后一帧内才完成。先强制
+    // 连续两帧重建 stage，确认两个 View 的场景相机快照与各自 active camera
+    // 逐字段一致，再固定测试相机。后续断言保持原样，避免把异步初始化误判为
+    // 对端相机漂移。
+    const auto getLiveCameraState = [](vtkCamera* value) {
+        HostCameraState state;
+        if (!value) return state;
+        std::copy_n(value->GetPosition(),
+            state.position.size(), state.position.begin());
+        std::copy_n(value->GetFocalPoint(),
+            state.focalPoint.size(), state.focalPoint.begin());
+        std::copy_n(value->GetViewUp(),
+            state.viewUp.size(), state.viewUp.begin());
+        std::copy_n(value->GetClippingRange(),
+            state.clippingRange.size(), state.clippingRange.begin());
+        state.parallelScale = value->GetParallelScale();
+        state.viewAngle = value->GetViewAngle();
+        state.isParallel = value->GetParallelProjection() != 0;
+        return state;
+    };
+    const auto getLiveEndpointCamera = [&endpoints](const std::string& id) {
+        const auto found = std::find_if(
+            endpoints.begin(), endpoints.end(),
+            [&id](const HostRenderViewEndpoint& current) {
+                return current.id == id;
+            });
+        return found != endpoints.end() && found->renderer
+            ? found->renderer->GetActiveCamera() : nullptr;
+    };
+    // 稳定基线还必须等到两个 View 的呈现事务真正结束：预览产品同样会给
+    // mapper 输入，但随后的完整产品会触发 clip 重算；若在预览阶段固定基线，
+    // 首帧/重绑后的自动 clip 更新会把“对端未变”误判成漂移。
+    const auto getAppViewState = [&views](const HostViewTarget& viewTarget) {
+        const auto directory = views.GetViewDirectory().lock();
+        if (!directory) return std::optional<AppViewState>{};
+        const auto route = directory->GetViewRoute(viewTarget);
+        const auto port = route ? route->view.lock() : nullptr;
+        if (!port) return std::optional<AppViewState>{};
+        return std::optional<AppViewState>{ port->GetViewState() };
+    };
+    std::optional<HostCameraState> settledMainCamera;
+    std::optional<HostCameraState> settledPeerCamera;
+    std::uint64_t settledMainRevision = 0;
+    std::uint64_t settledPeerRevision = 0;
+    const auto getCamerasSettled = [&]() {
+        const auto mainState = views.GetSceneViewState(target);
+        const auto peerState = views.GetSceneViewState(peerTarget);
+        if (!mainState || !mainState->camera
+            || !peerState || !peerState->camera) return false;
+        auto* mainCamera = getLiveEndpointCamera("scene-camera");
+        auto* peerCamera = getLiveEndpointCamera("scene-camera-peer");
+        if (!mainCamera || !peerCamera
+            || !getCameraEqual(*mainState->camera, getLiveCameraState(mainCamera))
+            || !getCameraEqual(*peerState->camera, getLiveCameraState(peerCamera))) {
+            return false;
+        }
+        const auto mainApp = getAppViewState(target);
+        const auto peerApp = getAppViewState(peerTarget);
+        if (!mainApp || !peerApp
+            || mainApp->isPresentationPending || mainApp->hasPresentationFailed
+            || peerApp->isPresentationPending || peerApp->hasPresentationFailed) {
+            return false;
+        }
+        // 已提交快照必须对应最近一次接纳的 App 修订，避免上游仍在推进时取基线。
+        if (mainState->presentationRevision != mainApp->revision
+            || peerState->presentationRevision != peerApp->revision) {
+            return false;
+        }
+        const bool isSameAsPrevious = settledMainCamera && settledPeerCamera
+            && settledMainRevision == mainState->presentationRevision
+            && settledPeerRevision == peerState->presentationRevision
+            && getCameraEqual(*settledMainCamera, *mainState->camera)
+            && getCameraEqual(*settledPeerCamera, *peerState->camera);
+        settledMainCamera = *mainState->camera;
+        settledPeerCamera = *peerState->camera;
+        settledMainRevision = mainState->presentationRevision;
+        settledPeerRevision = peerState->presentationRevision;
+        return isSameAsPrevious;
+    };
+    int settledFrames = 0;
+    const auto settleDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(5);
+    while (settledFrames < 2
+        && std::chrono::steady_clock::now() < settleDeadline) {
+        const auto settlePort = views.GetFeaturePort("scene-camera");
+        const auto epochBefore = committedEpoch;
+        if (!settlePort || !settlePort->SetRenderNeeded()
+            || !SendFrame(views, committedEpoch)) return false;
+        // Deferred/Unchanged 没有重建 stage，同一快照不能算作“连续稳定”。
+        if (committedEpoch == epochBefore) {
+            settledFrames = 0;
+            settledMainCamera.reset();
+            settledPeerCamera.reset();
+            continue;
+        }
+        settledFrames = getCamerasSettled() ? settledFrames + 1 : 0;
+    }
+    if (settledFrames < 2) return false;
+
     const auto peerBefore = views.GetSceneViewState(peerTarget);
     auto* camera = endpoint->renderer->GetActiveCamera();
     if (!peerBefore || !peerBefore->camera || !camera) return false;
@@ -967,6 +2242,12 @@ bool BuildSceneCameraTest()
     camera->SetViewAngle(expectedCamera.viewAngle);
     camera->SetParallelProjection(expectedCamera.isParallel ? 1 : 0);
 
+    const auto cameraPort = views.GetFeaturePort("scene-camera");
+    if (!cameraPort || !cameraPort->SetRenderNeeded()
+        || !SendFrame(views, committedEpoch)) {
+        return false;
+    }
+
     const auto sceneBeforeRebind = views.GetSceneViewState(target);
     const auto peerAfterCamera = views.GetSceneViewState(peerTarget);
     const bool isCameraProjectionValid = sceneBeforeRebind
@@ -978,6 +2259,8 @@ bool BuildSceneCameraTest()
         && getCameraEqual(*peerBefore->camera, *peerAfterCamera->camera);
 
     auto replacementWindow = vtkSmartPointer<RenderProbeWindow>::New();
+    // The ready probe represents a laid-out Qt viewport after the rebind.
+    replacementWindow->SetSize(renderWindow->GetSize());
     auto replacementInteractor =
         vtkSmartPointer<RenderProbeInteractor>::New();
     replacementWindow->SetInteractor(replacementInteractor);
@@ -985,8 +2268,27 @@ bool BuildSceneCameraTest()
     const unsigned long replacementErrorTag = replacementWindow->AddObserver(
         vtkCommand::ErrorEvent, errorCallback);
     const std::size_t errorsBeforeRebind = vtkErrorCount;
-    const bool isWindowRebound = replacementErrorTag != 0
+    const bool isActiveRebindRejected = replacementErrorTag != 0
+        && !views.SetViewWindow("scene-camera", replacementWindow);
+    const auto endpointsAfterRejectedRebind = views.BuildEndpoints();
+    const auto endpointAfterRejectedRebind = std::find_if(
+        endpointsAfterRejectedRebind.begin(),
+        endpointsAfterRejectedRebind.end(),
+        [](const HostRenderViewEndpoint& current) {
+            return current.id == "scene-camera";
+        });
+    const bool isRejectedWindowStable =
+        endpointAfterRejectedRebind != endpointsAfterRejectedRebind.end()
+        && endpointAfterRejectedRebind->renderWindow
+            == renderWindow.GetPointer()
+        && endpointAfterRejectedRebind->interactor
+            == interactor.GetPointer();
+    const bool isFeatureCleared = views.SetFeatureViews(
+        "scene-camera-feature", {});
+    const bool isWindowRebound = isFeatureCleared
         && views.SetViewWindow("scene-camera", replacementWindow);
+    const bool isRebindFrameSent = isWindowRebound
+        && SendFrame(views, committedEpoch);
     const auto sceneAfterRebind = views.GetSceneViewState(target);
     const auto peerAfterRebind = views.GetSceneViewState(peerTarget);
     const auto reboundEndpoints = views.BuildEndpoints();
@@ -1006,7 +2308,7 @@ bool BuildSceneCameraTest()
             reboundClipping.size(),
             reboundClipping.begin());
     }
-    const bool isSceneIdentityStable = isWindowRebound
+    const bool isSceneIdentityStable = isRebindFrameSent
         && sceneBeforeRebind && sceneAfterRebind
         && sceneBeforeRebind->id == sceneAfterRebind->id
         && sceneBeforeRebind->role == sceneAfterRebind->role
@@ -1017,8 +2319,7 @@ bool BuildSceneCameraTest()
             == sceneAfterRebind->presentationRevision
         && sceneBeforeRebind->activeFeatureIds
             == std::vector<std::string>{ "scene-camera-feature" }
-        && sceneBeforeRebind->activeFeatureIds
-            == sceneAfterRebind->activeFeatureIds;
+        && sceneAfterRebind->activeFeatureIds.empty();
     const bool isCameraRebindStable = sceneBeforeRebind
         && sceneBeforeRebind->camera
         && sceneAfterRebind
@@ -1048,13 +2349,13 @@ bool BuildSceneCameraTest()
         && reboundEndpoint->interactor == replacementInteractor.GetPointer();
     const bool hasNoRebindError = vtkErrorCount == errorsBeforeRebind;
     const bool isRebindStable = isSceneIdentityStable
+        && isActiveRebindRejected
+        && isRejectedWindowStable
         && isCameraRebindStable
         && isPeerRebindStable
         && isEndpointRebound
         && hasNoRebindError;
 
-    const bool isFeatureCleared = views.SetFeatureViews(
-        "scene-camera-feature", {});
     const auto directory = views.GetViewDirectory().lock();
     const bool isPeerStopped = directory
         && directory->StopView("scene-camera-peer");
@@ -1082,11 +2383,30 @@ bool BuildSceneCameraTest()
         && !stoppedPeerInList->isAvailable
         && !stoppedPeerInList->presentation
         && !stoppedPeerInList->camera;
+    const bool isUnavailableGateClosed = views.SetInputsEnabled(false);
+    // StopLease 是同一 owner thread 可重试的清理后置条件（见
+    // HostViewRuntimeRegistry.cpp:2072-2074）；异步任务/feature 清理可能
+    // 在首次调用时尚未收口。一次 false 不能当永久失败，也不能跳过该门：
+    // 有界重试同一 StopLease，超过期限仍硬失败。
+    bool isLeaseStopped = false;
+    int leaseAttempts = 0;
+    const auto leaseDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        ++leaseAttempts;
+        isLeaseStopped = views.StopLease();
+        if (isLeaseStopped) break;
+        // owner thread 上排空已完成的 frame/feature 清理回调，再重试。
+        views.SendFrameCompletions();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < leaseDeadline);
 
     const bool isValid = isCameraProjectionValid
         && isRebindStable
         && isFeatureCleared
-        && isUnavailableTopologyValid;
+        && isUnavailableTopologyValid
+        && isUnavailableGateClosed
+        && isLeaseStopped;
     if (!isValid) {
         std::cerr
             << "DIAG_SCENE_CAMERA: projection="
@@ -1098,6 +2418,9 @@ bool BuildSceneCameraTest()
             << " endpoint=" << isEndpointRebound
             << " no_error=" << hasNoRebindError
             << " unavailable=" << isUnavailableTopologyValid
+            << " gate_closed=" << isUnavailableGateClosed
+            << " lease_stopped=" << isLeaseStopped
+            << " lease_attempts=" << leaseAttempts
             << " errors=" << vtkErrorCount
             << " clip_before="
             << (sceneBeforeRebind && sceneBeforeRebind->camera
@@ -1142,6 +2465,8 @@ bool BuildStyleDestroyTest()
         view.renderWindow = renderWindow;
         HostViewRuntimeRegistry views;
         if (!views.Build(core, { view })
+            || !views.SetInteractorsReady()
+            || !views.SetInputsEnabled(true)
             || views.BuildEndpoints().empty()) {
             return false;
         }
@@ -1193,7 +2518,8 @@ bool BuildLeaseRetryTest()
     view.renderWindow = renderWindow;
     HostViewRuntimeRegistry views;
     if (!views.Build(core, { view })
-        || !views.SetInteractorsReady()) {
+        || !views.SetInteractorsReady()
+        || !views.SetInputsEnabled(true)) {
         return false;
     }
 
@@ -1212,8 +2538,8 @@ bool BuildLeaseRetryTest()
     if (style) {
         style->InvokeEvent(vtkCommand::StartInteractionEvent);
     }
-    const bool isInteractionRetained = style
-        && core.sharedState->GetIsInteracting();
+    const bool isInputClosed = style
+        && !core.sharedState->GetIsInteracting();
     if (style) {
         style->InvokeEvent(vtkCommand::EndInteractionEvent);
     }
@@ -1222,13 +2548,13 @@ bool BuildLeaseRetryTest()
     std::cout
         << "DIAG_LEASE_RETRY: first=" << isFirstRejected
         << " retained=" << isRuntimeRetained
-        << " interaction=" << isInteractionRetained
+        << " input_closed=" << isInputClosed
         << " retry=" << isRetryAccepted
         << " empty=" << views.BuildEndpoints().empty()
         << '\n';
     return isFirstRejected
         && isRuntimeRetained
-        && isInteractionRetained
+        && isInputClosed
         && isRetryAccepted
         && isIdempotent
         && views.BuildEndpoints().empty();
@@ -1255,14 +2581,16 @@ bool BuildDefaultRenderTest()
         return false;
     }
     interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "render-probe", false, HostRenderViewRole::Primary3D
     };
-    if (!session.AttachTimer(timer)) {
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) {
         return false;
     }
+    const std::size_t startedRenderCount =
+        renderWindow->GetRenderCount();
 
     HostVolumeTransferFunction function;
     function.colorNodes = {
@@ -1277,18 +2605,18 @@ bool BuildDefaultRenderTest()
     firstRequest.targetView.viewId = "render-probe";
     firstRequest.mode = HostRenderMode::Volume;
     firstRequest.volumeTransferFunction = function;
-    if (!session.SendRequest(std::move(firstRequest))) {
+    if (!(session.SendRequest(std::move(firstRequest)).status == HostAdmissionStatus::Accepted)) {
         return false;
     }
     (void)SendTimer(interactor);
-    if (renderWindow->GetRenderCount() != renderCount + 1) {
+    if (renderWindow->GetRenderCount() != startedRenderCount + 1) {
         return false;
     }
 
     HostViewSetRequest sameRequest;
     sameRequest.targetView.viewId = "render-probe";
     sameRequest.volumeTransferFunction = function;
-    if (!session.SendRequest(std::move(sameRequest))) {
+    if (!(session.SendRequest(std::move(sameRequest)).status == HostAdmissionStatus::Accepted)) {
         return false;
     }
     const std::size_t changedRenderCount =
@@ -1318,12 +2646,12 @@ bool BuildZoomRenderTest()
         return false;
     }
     interactor->Initialize();
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "zoom-probe", false, HostRenderViewRole::TopDownSlice
     };
-    if (!session.AttachTimer(timer)) {
+    if (!HostInternal::SetSessionTimer(session, timer) || !HostInternal::ActivateSession(session)) {
         return false;
     }
     const auto* endpoint =
@@ -1333,10 +2661,11 @@ bool BuildZoomRenderTest()
         return false;
     }
 
-    // 清空 BuildSession 留下的历史 dirty，再单独测右键缩放的 render 来源。
-    (void)SendTimer(endpoint->interactor);
+    // Start 已完成并领取首帧 dirty，后续只观察右键缩放的 render 来源。
     const std::size_t renderCount = renderWindow->GetRenderCount();
     auto* camera = endpoint->renderer->GetActiveCamera();
+    // 此夹具尚未加载切片数据，显式设置要验证的平行投影路径。
+    camera->SetParallelProjection(true);
     const double startScale = camera->GetParallelScale();
     endpoint->interactor->SetEventPosition(100, 100);
     endpoint->interactor->InvokeEvent(
@@ -1426,11 +2755,23 @@ public:
         m_session = std::make_unique<VtkAppHostSession>(std::move(config));
         const std::size_t renderStartCount = m_renderStartCount;
         const bool isBuilt = m_session->BuildSession();
-        HostTimerConfig timer;
+        HostInternal::TimerConfig timer;
         timer.isTimerEnabled = true;
         timer.targetView = { "primary-3d", false, HostRenderViewRole::Primary3D };
-        const bool isTimerAttached = m_session->AttachTimer(timer);
-        const bool hasInitialRender = m_renderStartCount != renderStartCount;
+        const bool isTimerAttached = HostInternal::SetSessionTimer(*m_session, timer);
+        const bool hasNoRenderBeforeStart =
+            m_renderStartCount == renderStartCount;
+        m_widget->makeCurrent();
+        if (auto* context = QOpenGLContext::currentContext()) {
+            auto* functions = context->functions();
+            while (functions
+                && functions->glGetError() != GL_NO_ERROR) {
+            }
+        }
+        const bool isStarted = isTimerAttached && HostInternal::ActivateSession(*m_session);
+        m_widget->doneCurrent();
+        const bool hasInitialRender =
+            m_renderStartCount != renderStartCount;
 
         const auto& endpoints = m_session->GetRenderViewEndpoints();
         const auto* endpoint = m_session->GetRenderViewEndpoint("primary-3d");
@@ -1454,7 +2795,8 @@ public:
             << " p95_ms=" << GetRenderTimeMs(0.95)
             << " max_ms=" << GetRenderTimeMs(1.00)
             << '\n';
-        return isBuilt && isTimerAttached && !hasInitialRender
+        return isBuilt && isTimerAttached && isStarted
+            && hasNoRenderBeforeStart && hasInitialRender
             && m_vtkErrorCount == 0
             && hasRenderStats
             && endpoints.size() == 1
@@ -1706,15 +3048,16 @@ public:
         reload.geometry.origin = {
             0.0f, 0.0f, 0.0f
         };
+        reload.metadata = GetSessionSmokeMetadata();
         bool isReloadComplete = false;
         bool isReloadSucceeded = false;
-        if (!m_session->SendRequest(
+        if (!(m_session->SendRequest(
                 std::move(reload),
                 [&isReloadComplete,
-                    &isReloadSucceeded](bool isSucceeded) {
+                    &isReloadSucceeded](HostResult hostResultIsSucceeded) { const bool isSucceeded = hostResultIsSucceeded.isSucceeded;
                     isReloadSucceeded = isSucceeded;
                     isReloadComplete = true;
-                })) {
+                }).status == HostAdmissionStatus::Accepted)) {
             return false;
         }
         constexpr int reloadPollCount = 1000;
@@ -1778,8 +3121,8 @@ public:
         TimerProbePort timerProbe;
         TimeUpdateHandler timerHandler(
             &timerProbe, endpoint->renderWindow);
-        InteractionEvent timerEvent;
-        timerEvent.eventKind = InteractionEventKind::Timer;
+        InteractionInternal::RouterEvent timerEvent;
+        timerEvent.routerKind = InteractionInternal::RouterEventKind::Timer;
 
         const auto startSamples =
             [&](const char* caseName,
@@ -1898,23 +3241,13 @@ public:
             if (maskInput) {
                 maskInput->GetScalarRange(maskRange);
             }
-            const auto inputConnection =
-                mapper ? mapper->GetInputConnection(0, 0) : nullptr;
-            vtkAlgorithm* inputProducer =
-                inputConnection ? inputConnection->GetProducer()
-                    : nullptr;
-            const auto producerInputConnection =
-                inputProducer
-                ? inputProducer->GetInputConnection(0, 0)
+            auto* mapperInput = mapper
+                ? vtkImageData::SafeDownCast(mapper->GetInput())
                 : nullptr;
-            vtkAlgorithm* producerInput =
-                producerInputConnection
-                ? producerInputConnection->GetProducer()
-                : nullptr;
-            const bool isDenoiseApplied =
-                producerInput
-                && producerInput->IsA(
-                    "vtkImageAnisotropicDiffusion3D");
+            // CPU product 已与 producer graph 断开；降噪验证改看独立
+            // image identity，不能再沿 mapper connection 反查旧 filter。
+            const bool isDenoiseApplied = params.isDenoiseOn
+                && mapperInput && mapperInput != image;
             const bool isMaskApplied =
                 maskInput
                 && maskInput->GetScalarType()
@@ -2035,7 +3368,7 @@ public:
                 isMaskApplied == isMaskExpected
                 && isDenoiseApplied == isDenoiseExpected
                 && (!isMaskExpected || mapper->GetMaskInput())
-                && (!isDenoiseExpected || producerInput);
+                && (!isDenoiseExpected || mapperInput != image);
             std::cout
                 << "BENCH: case=" << caseName
                 << " volume_dims=" << sideLength
@@ -2257,17 +3590,45 @@ public:
         areSamplesValid =
             startSamples("denoise", false, true) && areSamplesValid;
 
+        const auto getSessionVolume = [&]() {
+            auto* props = renderer->GetViewProps();
+            if (!props) return static_cast<vtkVolume*>(nullptr);
+            props->InitTraversal();
+            while (auto* prop = props->GetNextProp()) {
+                auto* candidate = vtkVolume::SafeDownCast(prop);
+                if (candidate && candidate != volume) return candidate;
+            }
+            return static_cast<vtkVolume*>(nullptr);
+        };
         const auto setVolumeMode = [&]() {
             HostViewSetRequest request;
             request.targetView.viewId = "primary-3d";
             request.mode = HostRenderMode::Volume;
-            if (!m_session->SendRequest(std::move(request))) {
+            if (!(m_session->SendRequest(std::move(request)).status == HostAdmissionStatus::Accepted)) {
                 return false;
             }
-            (void)SendTimer(endpoint->interactor);
-            return std::abs(
-                endpoint->renderWindow->GetDesiredUpdateRate()
-                    - 0.001) < 1e-12;
+            const auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(10);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                const auto state = m_session->GetRenderViewState(target);
+                auto* sessionVolume = getSessionVolume();
+                if (state
+                    && state->viewMode == HostRenderMode::Volume
+                    && sessionVolume
+                    && sessionVolume->GetMapper()
+                    && std::abs(
+                        endpoint->renderWindow->GetDesiredUpdateRate()
+                            - 0.001) < 1e-12) {
+                    return true;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < deadline);
+            return false;
         };
         const auto samplePhase =
             [&](const char* caseName,
@@ -2279,6 +3640,7 @@ public:
                 double expectedMaxImage,
                 bool isPreview,
                 bool isWarmupNeeded,
+                int stillJitter,
                 double* phaseP95) {
             params.isInteracting = isPreview;
             if (!strategy.SetVisualState(
@@ -2311,6 +3673,9 @@ public:
                     && timerProbe.GetUpdateCount()
                         == static_cast<std::size_t>(
                             warmupCount)
+                    && timerProbe.GetRenderCompleteCount()
+                        == static_cast<std::size_t>(
+                            warmupCount)
                     && m_renderStartCount == m_renderEndCount
                     && m_renderStarts.empty();
                 std::cout
@@ -2326,6 +3691,7 @@ public:
                 }
                 timerProbe.ResetCount();
             }
+            bool isSampleLoopValid = true;
             for (int index = 0; index < sampleCount; ++index) {
                 sendTimerFrame();
                 if (m_renderTimesMs.size()
@@ -2340,19 +3706,24 @@ public:
                             - expectedImage)
                         >= 1e-12
                     || mapper->GetUseJittering()
-                        != static_cast<int>(!isPreview)
+                        != stillJitter
                     || isPreview
                         != (endpoint->renderWindow
                                 ->GetDesiredUpdateRate()
                             >= 15.0)) {
-                    return false;
+                    isSampleLoopValid = false;
+                    break;
                 }
             }
             const bool isPhaseValid =
-                m_renderStartCount == m_renderEndCount
+                isSampleLoopValid
+                && m_renderStartCount == m_renderEndCount
                 && m_renderStarts.empty()
                 && timerProbe.GetUpdateCount()
                     == static_cast<std::size_t>(sampleCount)
+                && timerProbe.GetRenderCompleteCount()
+                    == static_cast<std::size_t>(sampleCount)
+                && timerProbe.GetLastRenderUs() > 0
                 && std::abs(
                     endpoint->renderWindow
                         ->GetDesiredUpdateRate()
@@ -2376,7 +3747,7 @@ public:
                             ? expectedImage : expectedMaxImage))
                     < 1e-12
                 && mapper->GetUseJittering()
-                    == static_cast<int>(!isPreview);
+                    == stillJitter;
             const double p95Ms = GetRenderTimeMs(0.95);
             if (phaseP95) {
                 *phaseP95 = p95Ms;
@@ -2402,6 +3773,9 @@ public:
                 << mapper->GetMinimumImageSampleDistance()
                 << " image_max="
                 << mapper->GetMaximumImageSampleDistance()
+                << " jitter=" << mapper->GetUseJittering()
+                << " expected_jitter=" << stillJitter
+                << " phase_valid=" << isPhaseValid
                 << " state_ok=" << isPhaseValid
                 << '\n';
             return isPhaseValid;
@@ -2421,6 +3795,10 @@ public:
             // 先渲染一帧，再读取该档静止 ray 基线。
             endpoint->renderWindow->Render();
             const double stillRay = mapper->GetSampleDistance();
+            // 产品 preview 保持与静止态相同的 jitter（shader 编译期开关），
+            // 因此三个 phase 都必须以本轮真实静止 jitter 为期望值，不能假设
+            // preview 的 jitter 为 0。
+            const int stillJitter = mapper->GetUseJittering();
             const double previewRay =
                 stillRay * previewRayFactor;
             constexpr std::size_t phaseRounds = 3;
@@ -2428,6 +3806,9 @@ public:
             std::array<double, phaseRounds> previewP95s{};
             std::array<double, phaseRounds> gainRatios{};
             bool arePhasesValid = true;
+            bool areBeforeValid = true;
+            bool areDuringValid = true;
+            bool areAfterValid = true;
             for (std::size_t round = 0;
                 round < phaseRounds;
                 ++round) {
@@ -2437,16 +3818,16 @@ public:
                 const bool isBefore = samplePhase(
                     caseName, "before", 0.001,
                     false, stillRay, 1.0, maximumImage, false,
-                    round == 0, &beforeP95);
+                    round == 0, stillJitter, &beforeP95);
                 const bool isDuring = samplePhase(
                     caseName, "during", 15.0,
                     false, previewRay, previewImage,
                     maximumImage, true,
-                    false, &duringP95);
+                    false, stillJitter, &duringP95);
                 const bool isAfter = samplePhase(
                     caseName, "after", 0.001,
                     false, stillRay, 1.0, maximumImage, false,
-                    false, &afterP95);
+                    false, stillJitter, &afterP95);
                 const double staticP95 =
                     std::max(beforeP95, afterP95);
                 staticP95s[round] = staticP95;
@@ -2454,6 +3835,9 @@ public:
                 gainRatios[round] = staticP95 > 0.0
                     ? (staticP95 - duringP95) / staticP95
                     : 0.0;
+                areBeforeValid = isBefore && areBeforeValid;
+                areDuringValid = isDuring && areDuringValid;
+                areAfterValid = isAfter && areAfterValid;
                 arePhasesValid =
                     isBefore && isDuring && isAfter
                     && arePhasesValid;
@@ -2468,15 +3852,25 @@ public:
             const double duringP95 = previewP95s[1];
             const double medianGain = gainRatios[1];
             const bool isP95Improved = medianGain > 0.0;
+            // 增益判定必须有 three-phase 的有效实际样本：before/during/after
+            // 逐样本通过、static 与 during p95 均为真实正样本、再叠加原
+            // medianGain 阈值。during 无样本时不能用 (static-0)/static
+            // 得到 100% 增益，必须显式 uncovered/accepted=0。
+            const bool isGainCovered =
+                areBeforeValid && areDuringValid && areAfterValid
+                && staticP95 > 0.0 && duringP95 > 0.0;
+            const bool isGainAccepted = isGainCovered && isP95Improved;
             std::cout
                 << "BENCH_GATE: case=" << caseName
                 << " static_p95_ms=" << staticP95
                 << " preview_p95_ms=" << duringP95
                 << " gain_ratio=" << medianGain
-                << " accepted=" << isP95Improved
+                << " accepted=" << isGainAccepted
+                << " uncovered=" << (isGainCovered ? 0 : 1)
+                << " phases_valid=" << arePhasesValid
                 << " required=" << isGainRequired
                 << '\n';
-            return arePhasesValid
+            return isGainCovered
                 && (!isGainRequired || isP95Improved);
         };
         // 640x480 下 128^3 体的 GPU 帧低于 1 ms，Timer/驱动提交噪声会
@@ -2490,7 +3884,7 @@ public:
             strategy.DetachRenderer(renderer);
             return false;
         }
-        std::vector<std::pair<vtkProp*, int>>
+        std::vector<std::pair<vtkSmartPointer<vtkProp>, int>>
             hiddenProps;
         auto* interactionProps = renderer->GetViewProps();
         if (interactionProps) {
@@ -2519,17 +3913,52 @@ public:
 
         const auto runStylePhase = [&]() {
             setBaseState();
-            params.volumeQuality = VolumeQuality::Low;
             const std::thread::id qualityThread =
                 std::this_thread::get_id();
-            strategy.SetVisualState(
-                params, UpdateFlags::Quality);
             if (!setVolumeMode()) {
+                return false;
+            }
+            HostViewSetRequest qualityRequest;
+            qualityRequest.targetView.viewId = "primary-3d";
+            qualityRequest.volumeQuality = HostVolumeQuality::Low;
+            if (!(m_session->SendRequest(std::move(qualityRequest)).status == HostAdmissionStatus::Accepted)) {
+                return false;
+            }
+            vtkVolume* styleVolume = nullptr;
+            vtkGPUVolumeRayCastMapper* styleMapper = nullptr;
+            bool isStyleQualityReady = false;
+            const auto qualityDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(10);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                styleVolume = getSessionVolume();
+                styleMapper = styleVolume
+                    ? vtkGPUVolumeRayCastMapper::SafeDownCast(
+                        styleVolume->GetMapper())
+                    : nullptr;
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                const auto state = m_session->GetRenderViewState(target);
+                if (state && styleMapper
+                    && state->volumeQuality == HostVolumeQuality::Low) {
+                    isStyleQualityReady = true;
+                    break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()
+                < qualityDeadline);
+            if (!isStyleQualityReady || !styleVolume || !styleMapper) {
                 return false;
             }
             endpoint->renderWindow->Render();
             const double styleStillRay =
-                mapper->GetSampleDistance();
+                styleMapper->GetSampleDistance();
+            // 产品 preview 保持静止态 jitter（避免交互时重编 shader），
+            // 边界夹具只要求 preview/restore 都保持这一真实值。
+            const int styleStillJitter =
+                styleMapper->GetUseJittering();
 
             const auto getVisualPixels = [&]() {
                 endpoint->renderWindow->Render();
@@ -2555,9 +3984,12 @@ public:
                     : std::vector<unsigned char>{};
             };
             const int volumeVisibility = volume->GetVisibility();
+            const int styleVolumeVisibility =
+                styleVolume->GetVisibility();
             volume->VisibilityOff();
+            styleVolume->VisibilityOff();
             const auto backgroundPixels = getVisualPixels();
-            volume->SetVisibility(volumeVisibility);
+            styleVolume->VisibilityOn();
             const auto beforePixels = getVisualPixels();
             const auto getVolumeVisible = [&](
                 const std::vector<unsigned char>& pixels) {
@@ -2595,7 +4027,23 @@ public:
             const std::size_t vtkErrorCount = m_vtkErrorCount;
             auto* style = vtkInteractorStyle::SafeDownCast(
                 endpoint->interactor->GetInteractorStyle());
-            if (!style || !ResetRenderStats()) {
+            // 本 case 是独立的 style 边界夹具：Host 在
+            // ViewContextFactory 中观察的正是 interactor 当前的 SDK style
+            // （生产 SdkInputStyle），因此直接驱动同一对象的真实
+            // StartState/InteractionEvent/StopState，而不是 raw 鼠标转发。
+            // 它只证明“style 边界 -> Host phase -> preview/render -> 恢复”，
+            // 不再声称 raw mouse -> style 生命周期完整链；raw 鼠标链由
+            // K2_raw_navigation 单独覆盖，旧 K_style raw 失败证据保留。
+            if (!style || style->GetInteractor() != endpoint->interactor
+                || !ResetRenderStats()) {
+                return false;
+            }
+            auto* styleWindow = style->GetInteractor()
+                ? style->GetInteractor()->GetRenderWindow() : nullptr;
+            if (!styleWindow || styleWindow != endpoint->renderWindow
+                || !styleWindow->GetRenderers()
+                || !styleWindow->GetRenderers()->IsItemPresent(
+                    endpoint->renderer)) {
                 return false;
             }
             PhaseThreadProbe threadProbe;
@@ -2626,88 +4074,119 @@ public:
                 threadCallback->SetClientData(nullptr);
             };
 
-            endpoint->interactor->SetEventPosition(320, 240);
-            endpoint->interactor->InvokeEvent(
-                vtkCommand::RightButtonPressEvent);
-            endpoint->interactor->SetEventPosition(321, 241);
-            endpoint->interactor->InvokeEvent(
-                vtkCommand::MouseMoveEvent);
-            const std::thread::id firstRenderThread =
-                m_lastRenderThread;
-            const bool isFirstFramePreview =
-                std::abs(
-                    mapper->GetImageSampleDistance() - 2.0)
-                    < 1e-12
-                && std::abs(
-                    mapper->GetSampleDistance()
-                        - styleStillRay * 2.0)
-                    < 1e-12
-                && mapper->GetUseJittering() == 0;
+            const auto isStylePreviewState = [&]() {
+                return std::abs(
+                            styleMapper->GetImageSampleDistance() - 2.0)
+                            < 1e-12
+                    && std::abs(
+                        styleMapper->GetSampleDistance()
+                            - styleStillRay * 2.0) < 1e-12
+                    && styleMapper->GetUseJittering()
+                        == styleStillJitter;
+            };
+            // 真实 style 边界：StartState 发出 StartInteractionEvent，Host
+            // 据此进入交互 phase；业务 preview 由真实 owner Timer 显式消费，
+            // 不能由 DesiredUpdateRate 在 mapper 内推断。
+            style->StartState(VTKIS_USERINTERACTION);
+            bool isHostInteracting = false;
+            bool isFirstFramePreview = false;
+            std::thread::id firstRenderThread = m_lastRenderThread;
+            const auto stylePreviewDeadline =
+                std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                firstRenderThread = m_lastRenderThread;
+                HostViewTarget styleTarget;
+                styleTarget.viewId = "primary-3d";
+                const auto styleState =
+                    m_session->GetRenderViewState(styleTarget);
+                isHostInteracting =
+                    styleState && styleState->isInteracting;
+                if (isHostInteracting && isStylePreviewState()) {
+                    isFirstFramePreview = true;
+                    break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()
+                < stylePreviewDeadline);
             const auto duringPixels = getVisualPixels();
             const bool isDuringVisible =
                 getVolumeVisible(duringPixels);
-
-            // Start callback 只镜像 rate；默认 style 的首帧 Render 必须已消费
-            // preview。Timer 随后继续以共享 source 为权威状态。
+            // 第二个真实 owner tick：preview 必须持续到 style 边界结束前，
+            // 不是只在一个 tick 内偶然成立。
             (void)SendTimer(endpoint->interactor);
+            QApplication::processEvents();
             const std::thread::id timerRenderThread =
                 m_lastRenderThread;
-            const bool isTimerPreview =
-                std::abs(
-                    mapper->GetImageSampleDistance() - 2.0)
-                    < 1e-12
-                && std::abs(
-                    mapper->GetSampleDistance()
-                        - styleStillRay * 2.0)
-                    < 1e-12
-                && mapper->GetUseJittering() == 0;
+            const bool isTimerPreview = isStylePreviewState();
             bool areStyleSamplesValid = ResetRenderStats();
+            bool areStyleRenderThreadsValid = true;
 
             for (int index = 0;
                 areStyleSamplesValid && index < sampleCount;
                 ++index) {
-                endpoint->interactor->SetEventPosition(
-                    322 + index % 7,
-                    242 + index % 5);
-                endpoint->interactor->InvokeEvent(
-                    vtkCommand::MouseMoveEvent);
+                // style 边界内的真实 InteractionEvent + 真实 GPU Render；
+                // 每个样本都必须仍在 preview，且渲染发生在 quality thread。
+                style->InvokeEvent(vtkCommand::InteractionEvent);
+                endpoint->renderWindow->Render();
                 if (m_renderTimesMs.size()
-                    != static_cast<std::size_t>(index + 1)) {
+                        != static_cast<std::size_t>(index + 1)
+                    || !isStylePreviewState()) {
                     areStyleSamplesValid = false;
+                }
+                if (m_lastRenderThread != qualityThread) {
+                    areStyleRenderThreadsValid = false;
                 }
             }
             const bool isStyleSampleValid =
                 areStyleSamplesValid
+                && areStyleRenderThreadsValid
                 && m_renderTimesMs.size()
                     == static_cast<std::size_t>(sampleCount)
                 && m_renderStartCount == m_renderEndCount
                 && m_renderStarts.empty()
-                && std::abs(
-                    mapper->GetImageSampleDistance() - 2.0)
-                    < 1e-12
-                && std::abs(
-                    mapper->GetSampleDistance()
-                        - styleStillRay * 2.0)
-                    < 1e-12
-                && mapper->GetUseJittering() == 0;
+                && isStylePreviewState();
             const double p50Ms = GetRenderTimeMs(0.50);
             const double p95Ms = GetRenderTimeMs(0.95);
             const double maxMs = GetRenderTimeMs(1.00);
 
-            endpoint->interactor->InvokeEvent(
-                vtkCommand::RightButtonReleaseEvent);
-            (void)SendTimer(endpoint->interactor);
-            const bool isStyleRestored =
-                std::abs(
-                    mapper->GetImageSampleDistance() - 1.0)
-                    < 1e-12
-                && std::abs(
-                    mapper->GetSampleDistance() - styleStillRay)
-                    < 1e-12
-                && mapper->GetUseJittering() != 0;
+            // 真实 style 边界：StopState 发出 EndInteractionEvent，Host 恢复
+            // 静态；恢复由真实 owner Timer 消费，不能直接改 mapper。
+            style->StopState();
+            bool isStyleRestored = false;
+            const auto styleRestoreDeadline =
+                std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                isStyleRestored =
+                    std::abs(
+                        styleMapper->GetImageSampleDistance() - 1.0)
+                        < 1e-12
+                    && std::abs(
+                        styleMapper->GetSampleDistance() - styleStillRay)
+                        < 1e-12
+                    && styleMapper->GetUseJittering() == styleStillJitter;
+                if (isStyleRestored) break;
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()
+                < styleRestoreDeadline);
+            HostViewTarget styleIdleTarget;
+            styleIdleTarget.viewId = "primary-3d";
+            const auto styleIdleState =
+                m_session->GetRenderViewState(styleIdleTarget);
+            const bool isHostIdle =
+                styleIdleState && !styleIdleState->isInteracting;
             const auto afterPixels = getVisualPixels();
             const bool isAfterVisible =
                 getVolumeVisible(afterPixels);
+            styleVolume->SetVisibility(styleVolumeVisibility);
+            volume->SetVisibility(volumeVisibility);
             const bool isVisualValid = isBeforeVisible
                 && isDuringVisible
                 && isAfterVisible
@@ -2737,11 +4216,16 @@ public:
                     timerRenderThread);
             removeThreadProbe();
             std::cout
-                << "BENCH_PHASE: case=K_style_interaction"
-                << " phase=during source=StylePhase"
+                << "BENCH_PHASE: case=StyleBoundaryFixture"
+                << " phase=during source=StyleBoundary"
+                << " contract=StartState/InteractionEvent/StopState"
+                << " raw_mouse=0"
                 << " samples=" << sampleCount
+                << " host_interacting=" << isHostInteracting
+                << " host_idle=" << isHostIdle
                 << " first_preview=" << isFirstFramePreview
                 << " timer_preview=" << isTimerPreview
+                << " still_jitter=" << styleStillJitter
                 << " p50_ms=" << p50Ms
                 << " p95_ms=" << p95Ms
                 << " max_ms=" << maxMs
@@ -2761,13 +4245,443 @@ public:
                 << " render_thread=" << renderThreadId
                 << " thread_ok=" << isThreadValid
                 << '\n';
-            return isFirstFramePreview
+            return isHostInteracting
+                && isHostIdle
+                && isFirstFramePreview
                 && isTimerPreview
                 && isStyleSampleValid
+                && areStyleRenderThreadsValid
                 && isStyleRestored
                 && isVisualValid
                 && isThreadValid;
         };
+        const auto runRawNavigationPhase = [&]() {
+            const std::thread::id qualityThread =
+                std::this_thread::get_id();
+            if (!setVolumeMode()) return false;
+            HostViewSetRequest volumeRequest;
+            volumeRequest.targetView.viewId = "primary-3d";
+            volumeRequest.volumeQuality = HostVolumeQuality::Low;
+            if (!(m_session->SendRequest(std::move(volumeRequest)).status
+                    == HostAdmissionStatus::Accepted)) {
+                return false;
+            }
+            vtkVolume* styleVolume = nullptr;
+            vtkGPUVolumeRayCastMapper* styleMapper = nullptr;
+            bool isQualityReady = false;
+            const auto qualityDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(10);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                styleVolume = getSessionVolume();
+                styleMapper = styleVolume
+                    ? vtkGPUVolumeRayCastMapper::SafeDownCast(
+                        styleVolume->GetMapper())
+                    : nullptr;
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                const auto state = m_session->GetRenderViewState(target);
+                if (state && styleMapper
+                    && state->volumeQuality == HostVolumeQuality::Low) {
+                    isQualityReady = true;
+                    break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < qualityDeadline);
+            if (!isQualityReady || !styleVolume || !styleMapper) {
+                return false;
+            }
+            endpoint->renderWindow->Render();
+            const double stillRay = styleMapper->GetSampleDistance();
+            const int stillJitter = styleMapper->GetUseJittering();
+            HostViewTarget preRawTarget;
+            preRawTarget.viewId = "primary-3d";
+            const auto preRawState =
+                m_session->GetRenderViewState(preRawTarget);
+            const bool isPreRawIdle = preRawState
+                && !preRawState->isInteracting
+                && std::abs(
+                    styleMapper->GetImageSampleDistance() - 1.0)
+                    < 1e-12
+                && std::abs(
+                    styleMapper->GetSampleDistance() - stillRay)
+                    < 1e-12
+                && styleMapper->GetUseJittering() == stillJitter;
+            auto* style = vtkInteractorStyle::SafeDownCast(
+                endpoint->interactor->GetInteractorStyle());
+            PhaseThreadProbe styleProbe;
+            auto styleCallback =
+                vtkSmartPointer<vtkCallbackCommand>::New();
+            styleCallback->SetClientData(&styleProbe);
+            styleCallback->SetCallback(&PhaseThreadProbe::OnEvent);
+            unsigned long styleStartTag = 0;
+            unsigned long styleMoveTag = 0;
+            unsigned long styleEndTag = 0;
+            if (style) {
+                styleStartTag = style->AddObserver(
+                    vtkCommand::StartInteractionEvent,
+                    styleCallback, -1.0);
+                styleMoveTag = style->AddObserver(
+                    vtkCommand::InteractionEvent,
+                    styleCallback, -1.0);
+                styleEndTag = style->AddObserver(
+                    vtkCommand::EndInteractionEvent,
+                    styleCallback, -1.0);
+            }
+            const auto removeStyleProbe = [&]() {
+                if (!style) return;
+                style->RemoveObserver(styleStartTag);
+                style->RemoveObserver(styleMoveTag);
+                style->RemoveObserver(styleEndTag);
+                styleCallback->SetClientData(nullptr);
+            };
+            // owner update/SendTimer 线程探针；style 事件只作诊断。
+            PhaseThreadProbe ownerProbe;
+            auto ownerCallback =
+                vtkSmartPointer<vtkCallbackCommand>::New();
+            ownerCallback->SetClientData(&ownerProbe);
+            ownerCallback->SetCallback(&PhaseThreadProbe::OnEvent);
+            const unsigned long ownerTimerTag =
+                endpoint->interactor->AddObserver(
+                    vtkCommand::TimerEvent, ownerCallback, -1.0);
+            const auto removeOwnerProbe = [&]() {
+                endpoint->interactor->RemoveObserver(ownerTimerTag);
+                ownerCallback->SetClientData(nullptr);
+            };
+
+            const auto getPixels = [&]() {
+                endpoint->renderWindow->Render();
+                endpoint->renderWindow->WaitForCompletion();
+                vtkNew<vtkWindowToImageFilter> capture;
+                capture->SetInput(endpoint->renderWindow);
+                capture->SetInputBufferTypeToRGB();
+                capture->ReadFrontBufferOff();
+                capture->ShouldRerenderOff();
+                capture->Update();
+                auto* output = capture->GetOutput();
+                auto* pixels = output
+                    ? static_cast<unsigned char*>(
+                        output->GetScalarPointer())
+                    : nullptr;
+                const vtkIdType count = output
+                    ? output->GetNumberOfPoints()
+                        * output->GetNumberOfScalarComponents()
+                    : 0;
+                return pixels && count > 0
+                    ? std::vector<unsigned char>(
+                        pixels, pixels + count)
+                    : std::vector<unsigned char>{};
+            };
+            const auto isVisible = [&](
+                const std::vector<unsigned char>& pixels,
+                const std::vector<unsigned char>& backgroundPixels) {
+                if (pixels.size() != backgroundPixels.size()
+                    || pixels.size() < 3
+                    || pixels.size() % 3 != 0) {
+                    return false;
+                }
+                constexpr int threshold = 8;
+                std::size_t signalCount = 0;
+                for (std::size_t index = 0;
+                    index < pixels.size(); index += 3) {
+                    int difference = 0;
+                    for (int component = 0; component < 3; ++component) {
+                        difference = std::max(
+                            difference,
+                            std::abs(
+                                static_cast<int>(
+                                    pixels[index + component])
+                                - static_cast<int>(
+                                    backgroundPixels[index + component])));
+                    }
+                    if (difference > threshold) ++signalCount;
+                }
+                return signalCount * 200 > pixels.size() / 3;
+            };
+            const int styleVolumeVisibility = styleVolume->GetVisibility();
+            struct VisibilityRestore final {
+                vtkVolume* volume{nullptr};
+                int visibility{1};
+                ~VisibilityRestore() {
+                    if (volume) volume->SetVisibility(visibility);
+                }
+            } visibilityRestore{styleVolume, styleVolumeVisibility};
+            styleVolume->VisibilityOff();
+            const auto backgroundPixels = getPixels();
+            styleVolume->VisibilityOn();
+            const auto beforePixels = getPixels();
+            const bool isBeforeVisible =
+                isVisible(beforePixels, backgroundPixels);
+            const std::size_t vtkErrorCount = m_vtkErrorCount;
+            auto* camera = renderer->GetActiveCamera();
+            if (!camera) {
+                removeOwnerProbe();
+                removeStyleProbe();
+                return false;
+            }
+            double beforePosition[3]{};
+            double beforeFocalPoint[3]{};
+            camera->GetPosition(beforePosition);
+            camera->GetFocalPoint(beforeFocalPoint);
+            const double beforeDistance = camera->GetDistance();
+            const double beforeScale = camera->GetParallelScale();
+
+            // 真实默认导航刺激：raw press + move；不直接触碰 style/状态/mapper。
+            endpoint->interactor->SetEventPosition(320, 240);
+            endpoint->interactor->InvokeEvent(
+                vtkCommand::RightButtonPressEvent);
+            endpoint->interactor->SetEventPosition(330, 250);
+            endpoint->interactor->InvokeEvent(
+                vtkCommand::MouseMoveEvent);
+
+            bool isHostInteracting = false;
+            bool isFirstPreview = false;
+            std::thread::id previewRenderThread;
+            const auto navigationDeadline =
+                std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                const auto state =
+                    m_session->GetRenderViewState(target);
+                isHostInteracting = state && state->isInteracting;
+                if (isHostInteracting) {
+                    endpoint->renderWindow->Render();
+                    previewRenderThread = m_lastRenderThread;
+                    isFirstPreview = std::abs(
+                            styleMapper->GetImageSampleDistance() - 2.0)
+                            < 1e-12
+                        && std::abs(
+                            styleMapper->GetSampleDistance()
+                                - stillRay * 2.0) < 1e-12
+                        && styleMapper->GetUseJittering() == stillJitter;
+                    if (isFirstPreview) break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()
+                < navigationDeadline);
+
+            double afterPosition[3]{};
+            double afterFocalPoint[3]{};
+            camera->GetPosition(afterPosition);
+            camera->GetFocalPoint(afterFocalPoint);
+            const double afterDistance = camera->GetDistance();
+            const double afterScale = camera->GetParallelScale();
+            double cameraDelta = std::max(
+                std::abs(afterDistance - beforeDistance),
+                std::abs(afterScale - beforeScale));
+            for (int axis = 0; axis < 3; ++axis) {
+                cameraDelta = std::max(
+                    cameraDelta,
+                    std::abs(afterPosition[axis]
+                        - beforePosition[axis]));
+                cameraDelta = std::max(
+                    cameraDelta,
+                    std::abs(afterFocalPoint[axis]
+                        - beforeFocalPoint[axis]));
+            }
+            const bool isCameraChanged = cameraDelta > 1e-9;
+
+            const auto duringPixels = getPixels();
+            const bool isDuringVisible =
+                isVisible(duringPixels, backgroundPixels);
+            (void)SendTimer(endpoint->interactor);
+            QApplication::processEvents();
+            endpoint->renderWindow->Render();
+            const std::thread::id timerRenderThread = m_lastRenderThread;
+            const bool isTimerPreview = std::abs(
+                    styleMapper->GetImageSampleDistance() - 2.0)
+                    < 1e-12
+                && std::abs(
+                    styleMapper->GetSampleDistance()
+                        - stillRay * 2.0) < 1e-12
+                && styleMapper->GetUseJittering() == stillJitter;
+
+            RawRenderProbe rawRenderProbe;
+            rawRenderProbe.mapper = styleMapper;
+            rawRenderProbe.stillRay = stillRay;
+            rawRenderProbe.expectedJitter = stillJitter;
+            rawRenderProbe.qualityThread = qualityThread;
+            auto rawRenderCallback =
+                vtkSmartPointer<vtkCallbackCommand>::New();
+            rawRenderCallback->SetClientData(&rawRenderProbe);
+            rawRenderCallback->SetCallback(&RawRenderProbe::OnEvent);
+            const unsigned long rawRenderTag =
+                endpoint->renderWindow->AddObserver(
+                    vtkCommand::StartEvent,
+                    rawRenderCallback, -1.0);
+            rawRenderProbe.Reset();
+            rawRenderProbe.isInteractionHeld.store(true);
+
+            const auto isPreviewState = [&]() {
+                return std::abs(
+                        styleMapper->GetImageSampleDistance() - 2.0)
+                        < 1e-12
+                    && std::abs(
+                        styleMapper->GetSampleDistance()
+                            - stillRay * 2.0) < 1e-12
+                    && styleMapper->GetUseJittering() == stillJitter;
+            };
+            bool areRawSamplesValid = ResetRenderStats();
+            const auto checkRawEvent = [&](const std::size_t lastCount) {
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                const auto state =
+                    m_session->GetRenderViewState(target);
+                if (!state || !state->isInteracting) {
+                    rawRenderProbe.isInteractionHeld.store(false);
+                    return false;
+                }
+                rawRenderProbe.isInteractionHeld.store(true);
+                if (m_renderTimesMs.size() == lastCount) return true;
+                // 每个事件批次产生的实际 render 都须仍在 preview/interaction，
+                // 且 render 线程为 quality thread。
+                return isPreviewState()
+                    && m_lastRenderThread == qualityThread;
+            };
+            for (int index = 0;
+                areRawSamplesValid && index < sampleCount; ++index) {
+                std::size_t lastCount = m_renderTimesMs.size();
+                endpoint->interactor->SetEventPosition(
+                    322 + index % 7, 242 + index % 5);
+                endpoint->interactor->InvokeEvent(
+                    vtkCommand::MouseMoveEvent);
+                if (!checkRawEvent(lastCount)) {
+                    areRawSamplesValid = false;
+                    break;
+                }
+                lastCount = m_renderTimesMs.size();
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                if (!checkRawEvent(lastCount)) {
+                    areRawSamplesValid = false;
+                    break;
+                }
+            }
+            // Host 可能合并帧：允许 0/多 frame 每事件，但有界收集到
+            // sampleCount 个实际 render，不得零/少样本通过。
+            const auto sampleDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(10);
+            while (areRawSamplesValid
+                && m_renderTimesMs.size()
+                    < static_cast<std::size_t>(sampleCount)
+                && std::chrono::steady_clock::now() < sampleDeadline) {
+                const std::size_t lastCount = m_renderTimesMs.size();
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                if (!checkRawEvent(lastCount)) {
+                    areRawSamplesValid = false;
+                    break;
+                }
+            }
+            const std::size_t rawSampleCount = m_renderTimesMs.size();
+            const bool isPerRenderValid =
+                rawRenderProbe.count
+                    >= static_cast<std::size_t>(sampleCount)
+                && rawRenderProbe.allPreview
+                && rawRenderProbe.allThread
+                && rawRenderProbe.allInteracting;
+            endpoint->renderWindow->RemoveObserver(rawRenderTag);
+            rawRenderCallback->SetClientData(nullptr);
+            const double rawP50Ms = GetRenderTimeMs(0.50);
+            const double rawP95Ms = GetRenderTimeMs(0.95);
+            const double rawMaxMs = GetRenderTimeMs(1.00);
+            const bool isRawSampleValid = areRawSamplesValid
+                && isPerRenderValid
+                && rawSampleCount
+                    >= static_cast<std::size_t>(sampleCount)
+                && m_renderStartCount == m_renderEndCount
+                && m_renderStarts.empty()
+                && isPreviewState();
+
+            endpoint->interactor->InvokeEvent(
+                vtkCommand::RightButtonReleaseEvent);
+            bool isNavigationEnded = false;
+            const auto endDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                const auto state =
+                    m_session->GetRenderViewState(target);
+                isNavigationEnded = state && !state->isInteracting;
+                if (isNavigationEnded) break;
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < endDeadline);
+            bool isRestored = false;
+            const auto restoreDeadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(5);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                endpoint->renderWindow->Render();
+                isRestored = std::abs(
+                        styleMapper->GetImageSampleDistance() - 1.0)
+                        < 1e-12
+                    && std::abs(
+                        styleMapper->GetSampleDistance() - stillRay)
+                        < 1e-12
+                    && styleMapper->GetUseJittering() == stillJitter;
+                if (isRestored) break;
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < restoreDeadline);
+            styleVolume->SetVisibility(styleVolumeVisibility);
+            const auto afterPixels = getPixels();
+            const bool isAfterVisible =
+                isVisible(afterPixels, backgroundPixels);
+            const bool isVisualValid = isBeforeVisible
+                && isDuringVisible && isAfterVisible
+                && m_vtkErrorCount == vtkErrorCount;
+            const bool isOwnerThreadValid =
+                ownerProbe.timerThread == qualityThread
+                && ownerProbe.timerCount >= 1;
+            const bool isThreadValid =
+                isOwnerThreadValid
+                && previewRenderThread == qualityThread
+                && timerRenderThread == qualityThread;
+            removeOwnerProbe();
+            removeStyleProbe();
+            std::cout
+                << "BENCH_PHASE: case=K2_raw_navigation"
+                << " source=RawMouse samples=" << rawSampleCount
+                << " sample_target=" << sampleCount
+                << " pre_raw_idle=" << isPreRawIdle
+                << " p50_ms=" << rawP50Ms
+                << " p95_ms=" << rawP95Ms
+                << " max_ms=" << rawMaxMs
+                << " navigation_active=" << isHostInteracting
+                << " navigation_ended=" << isNavigationEnded
+                << " camera_changed=" << isCameraChanged
+                << " first_preview=" << isFirstPreview
+                << " timer_preview=" << isTimerPreview
+                << " restored=" << isRestored
+                << " visible=" << isBeforeVisible << ','
+                << isDuringVisible << ',' << isAfterVisible
+                << " visual_ok=" << isVisualValid
+                << " samples_valid=" << isRawSampleValid
+                << " per_render_ok=" << isPerRenderValid
+                << " owner_thread_ok=" << isOwnerThreadValid
+                << " thread_ok=" << isThreadValid
+                << " style_events=" << styleProbe.startCount << ','
+                << styleProbe.moveCount << ',' << styleProbe.endCount
+                << '\n';
+            return isPreRawIdle && isHostInteracting
+                && isNavigationEnded && isCameraChanged
+                && isFirstPreview && isTimerPreview && isRestored
+                && isVisualValid && isRawSampleValid
+                && isPerRenderValid && isThreadValid;
+        };
+
         areSamplesValid =
             runStylePhase() && areSamplesValid;
         for (const auto& hiddenProp : hiddenProps) {
@@ -2776,6 +4690,10 @@ public:
                     hiddenProp.second);
             }
         }
+        const bool isRawNavigationValid = runRawNavigationPhase();
+        std::cout << "BENCH_RAW_NAVIGATION: valid="
+            << isRawNavigationValid << '\n';
+        areSamplesValid = isRawNavigationValid && areSamplesValid;
         strategy.DetachRenderer(renderer);
 
         HostViewSetRequest sliceRequest;
@@ -2788,8 +4706,8 @@ public:
             { 24.0, 25.0, 26.0 }, -1
         };
         const bool isSliceSent =
-            m_session->SendRequest(std::move(cursorRequest))
-            && m_session->SendRequest(std::move(sliceRequest));
+            (m_session->SendRequest(std::move(cursorRequest)).status == HostAdmissionStatus::Accepted)
+            && (m_session->SendRequest(std::move(sliceRequest)).status == HostAdmissionStatus::Accepted);
             (void)SendTimer(endpoint->interactor);
         bool hasSliceProp = false;
         auto* sliceProps = renderer->GetViewProps();
@@ -2813,41 +4731,82 @@ public:
         isoRequest.targetView.viewId = "primary-3d";
         isoRequest.mode = HostRenderMode::IsoSurface;
         isoRequest.iso = 64.0;
-        isoRequest.volumeQuality = HostVolumeQuality::High;
+        isoRequest.isoQuality = HostVolumeQuality::High;
         const bool isIsoSent =
-            m_session->SendRequest(
-                std::move(isoRequest));
-        (void)SendTimer(endpoint->interactor);
-        HostViewTarget isoTarget;
-        isoTarget.viewId = "primary-3d";
-        const auto isoState =
-            m_session->GetRenderViewState(isoTarget);
+            (m_session->SendRequest(
+                std::move(isoRequest)).status == HostAdmissionStatus::Accepted);
+        std::optional<HostRenderViewState> isoState;
         bool hasIsoActor = false;
-        auto* isoProps = renderer->GetViewProps();
-        if (isoProps) {
-            isoProps->InitTraversal();
-            while (auto* prop = isoProps->GetNextProp()) {
-                hasIsoActor =
-                    vtkActor::SafeDownCast(prop)
-                    || hasIsoActor;
+        const auto isoDeadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        do {
+            (void)SendTimer(endpoint->interactor);
+            QApplication::processEvents();
+            HostViewTarget isoTarget;
+            isoTarget.viewId = "primary-3d";
+            isoState = m_session->GetRenderViewState(isoTarget);
+            hasIsoActor = false;
+            auto* isoProps = renderer->GetViewProps();
+            if (isoProps) {
+                isoProps->InitTraversal();
+                while (auto* prop = isoProps->GetNextProp()) {
+                    hasIsoActor = vtkActor::SafeDownCast(prop)
+                        || hasIsoActor;
+                }
             }
-        }
+            if (isoState
+                && isoState->viewMode == HostRenderMode::IsoSurface
+                && isoState->isoQuality == HostVolumeQuality::High
+                && hasIsoActor) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < isoDeadline);
         const bool isIsoStable =
             isIsoSent
             && isoState
             && isoState->viewMode == HostRenderMode::IsoSurface
-            && isoState->volumeQuality == HostVolumeQuality::High
+            && isoState->isoQuality == HostVolumeQuality::High
             && hasIsoActor
             && std::abs(
                 endpoint->renderWindow
                     ->GetDesiredUpdateRate()
                     - GetRenderRate(false)) < 1e-12;
+        // 迁移/行为差异验证（按 A 完全分离）：Iso 模式下只发 volumeQuality 只写体渲染槽，
+        // 等值面槽保持 High；旧单槽语义下会改写等值面，差异交协调者/用户裁决。
+        HostViewSetRequest legacyVolume;
+        legacyVolume.targetView.viewId = "primary-3d";
+        legacyVolume.volumeQuality = HostVolumeQuality::Low;
+        const bool isLegacySent =
+            (m_session->SendRequest(std::move(legacyVolume)).status
+                == HostAdmissionStatus::Accepted);
+        std::optional<HostRenderViewState> legacyState;
+        const auto legacyDeadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        do {
+            (void)SendTimer(endpoint->interactor);
+            QApplication::processEvents();
+            HostViewTarget legacyTarget;
+            legacyTarget.viewId = "primary-3d";
+            legacyState = m_session->GetRenderViewState(legacyTarget);
+            if (legacyState
+                && legacyState->volumeQuality == HostVolumeQuality::Low
+                && legacyState->isoQuality == HostVolumeQuality::High) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < legacyDeadline);
+        const bool isLegacyDefined =
+            isLegacySent && legacyState
+            && legacyState->volumeQuality == HostVolumeQuality::Low
+            && legacyState->isoQuality == HostVolumeQuality::High;
+
         HostDataExportRequest exportRequest;
         exportRequest.outputPath = "volume-preview-cross";
         exportRequest.format = HostDataExportFormat::Raw;
         const bool isExportStable =
-            m_session->SendRequest(
-                std::move(exportRequest))
+            (m_session->SendRequest(
+                std::move(exportRequest)).status == HostAdmissionStatus::Accepted)
             && std::abs(
                 endpoint->renderWindow
                     ->GetDesiredUpdateRate()
@@ -2855,34 +4814,129 @@ public:
         std::cout
             << "BENCH_CROSS: slice=" << isSliceStable
             << " iso=" << isIsoStable
+            << " legacy_diff=" << isLegacyDefined
             << " export=" << isExportStable
             << " stale_preview=0\n";
         areSamplesValid =
-            isSliceStable && isIsoStable && isExportStable
-            && areSamplesValid;
+            isSliceStable && isIsoStable && isLegacyDefined
+            && isExportStable && areSamplesValid;
 
-        HostViewSetRequest restoreRequest;
-        restoreRequest.targetView.viewId = "primary-3d";
-        restoreRequest.mode =
-            HostRenderMode::CompositeIsoSurface;
-        restoreRequest.volumeQuality = HostVolumeQuality::Ultra;
-        const bool isRestoreSent =
-            m_session->SendRequest(
-                std::move(restoreRequest));
-        (void)SendTimer(endpoint->interactor);
-        const auto restoreState =
-            m_session->GetRenderViewState(isoTarget);
-        areSamplesValid =
-            isRestoreSent
-            && restoreState
-            && restoreState->viewMode
-                == HostRenderMode::CompositeIsoSurface
-            && restoreState->volumeQuality
-                == HostVolumeQuality::Ultra
-            && std::abs(
-                endpoint->renderWindow->GetDesiredUpdateRate()
-                    - 0.001) < 1e-12
-            && areSamplesValid;
+        // A 完全分离后的 restore 契约：volumeQuality 只在 Volume 模式提交
+        // applied 体渲染槽；切回 CompositeIsoSurface 只改 mode，不把
+        // volumeQuality 带进 composite（Iso/composite 的 applied 质量保持
+        // 事务性，见 QtHostViewTests “Iso modes accept requested quality
+        // while applied state stays transactional”）。
+        HostViewTarget restoreTarget;
+        restoreTarget.viewId = "primary-3d";
+        const auto preRestoreState =
+            m_session->GetRenderViewState(restoreTarget);
+        const bool isPreRestoreKnown = preRestoreState.has_value();
+        const HostVolumeQuality restoreIsoExpected = preRestoreState
+            ? preRestoreState->isoQuality : HostVolumeQuality::Auto;
+        const auto waitRestoreState =
+            [&](const HostRenderMode mode,
+                const HostVolumeQuality volumeQuality,
+                const std::optional<HostVolumeQuality> isoQuality,
+                std::optional<HostRenderViewState>& state) {
+            const auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::seconds(10);
+            do {
+                (void)SendTimer(endpoint->interactor);
+                QApplication::processEvents();
+                HostViewTarget target;
+                target.viewId = "primary-3d";
+                state = m_session->GetRenderViewState(target);
+                if (state
+                    && state->viewMode == mode
+                    && state->volumeQuality == volumeQuality
+                    && (!isoQuality
+                        || state->isoQuality == *isoQuality)) {
+                    return true;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < deadline);
+            return false;
+        };
+        const auto getRestoreMode =
+            [](const std::optional<HostRenderViewState>& state) {
+                return state ? static_cast<int>(state->viewMode) : -1;
+            };
+        const auto getRestoreVolume =
+            [](const std::optional<HostRenderViewState>& state) {
+                return state ? static_cast<int>(state->volumeQuality) : -1;
+            };
+        const auto getRestoreIso =
+            [](const std::optional<HostRenderViewState>& state) {
+                return state ? static_cast<int>(state->isoQuality) : -1;
+            };
+
+        // 阶段 1：Volume + Ultra，等 applied 体渲染槽真正到 Ultra。
+        HostViewSetRequest volumeRestore;
+        volumeRestore.targetView.viewId = "primary-3d";
+        volumeRestore.mode = HostRenderMode::Volume;
+        volumeRestore.volumeQuality = HostVolumeQuality::Ultra;
+        const bool isVolumeRestoreSent =
+            (m_session->SendRequest(std::move(volumeRestore)).status
+                == HostAdmissionStatus::Accepted);
+        std::optional<HostRenderViewState> volumeRestoreState;
+        const bool isVolumeRestoreApplied = isVolumeRestoreSent
+            && waitRestoreState(
+                HostRenderMode::Volume,
+                HostVolumeQuality::Ultra,
+                std::nullopt,
+                volumeRestoreState);
+        std::cout
+            << "BENCH_RESTORE: stage=volume"
+            << " accepted=" << isVolumeRestoreSent
+            << " applied=" << isVolumeRestoreApplied
+            << " mode=" << getRestoreMode(volumeRestoreState)
+            << " volume=" << getRestoreVolume(volumeRestoreState)
+            << " iso=" << getRestoreIso(volumeRestoreState)
+            << " rate="
+            << endpoint->renderWindow->GetDesiredUpdateRate()
+            << '\n';
+
+        // 阶段 2：仅切 CompositeIsoSurface，不携带质量字段；
+        // volume 槽应保持 Ultra，iso 槽应保持切换前的 applied 值。
+        HostViewSetRequest compositeRestore;
+        compositeRestore.targetView.viewId = "primary-3d";
+        compositeRestore.mode = HostRenderMode::CompositeIsoSurface;
+        const bool isCompositeRestoreSent =
+            (m_session->SendRequest(std::move(compositeRestore)).status
+                == HostAdmissionStatus::Accepted);
+        std::optional<HostRenderViewState> compositeRestoreState;
+        const bool isCompositeRestoreApplied = isCompositeRestoreSent
+            && waitRestoreState(
+                HostRenderMode::CompositeIsoSurface,
+                HostVolumeQuality::Ultra,
+                restoreIsoExpected,
+                compositeRestoreState);
+        const bool isRestoreRateOk = std::abs(
+            endpoint->renderWindow->GetDesiredUpdateRate()
+                - 0.001) < 1e-12;
+        std::cout
+            << "BENCH_RESTORE: stage=composite"
+            << " accepted=" << isCompositeRestoreSent
+            << " applied=" << isCompositeRestoreApplied
+            << " mode=" << getRestoreMode(compositeRestoreState)
+            << " volume=" << getRestoreVolume(compositeRestoreState)
+            << " iso=" << getRestoreIso(compositeRestoreState)
+            << " rate="
+            << endpoint->renderWindow->GetDesiredUpdateRate()
+            << " rate_ok=" << isRestoreRateOk
+            << '\n';
+        const bool isRestoreValid = isPreRestoreKnown
+            && isVolumeRestoreApplied
+            && isCompositeRestoreApplied
+            && isRestoreRateOk;
+        std::cout
+            << "BENCH_RESTORE: result valid=" << isRestoreValid
+            << " pre_iso_expected="
+            << static_cast<int>(restoreIsoExpected)
+            << " rate_ok=" << isRestoreRateOk
+            << '\n';
+        areSamplesValid = isRestoreValid && areSamplesValid;
         return areSamplesValid;
     }
 
@@ -3031,7 +5085,7 @@ private:
 
 } // namespace
 
-int main(int argc, char* argv[])
+static int Run(int argc, char* argv[])
 {
     // QVTK surface 格式必须早于 QApplication，和接入指南的构建链保持一致。
     QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
@@ -3060,6 +5114,30 @@ int main(int argc, char* argv[])
         std::cerr
             << "FAIL: Render sources were not isolated\n";
         return 4;
+    }
+    if (!BuildCompletionRetryTest() || !BuildCoordinatedFrameProtocolTest()) {
+        std::cerr
+            << "FAIL: Coordinated Session frame protocol changed\n";
+        return 11;
+    }
+    if (!BuildInjectedInputContextTest()) {
+        std::cerr
+            << "FAIL: HostInjected input routing was not exclusive or synchronous\n";
+        return 18;
+    }
+    if (!BuildTickStopTest()) {
+        std::cerr << "FAIL: Reentrant tick Stop invalidated its active runtime\n";
+        return 14;
+    }
+    if (!BuildSessionInputEndpointTest()) {
+        std::cerr
+            << "FAIL: Session input endpoint lifecycle or Feature routing changed\n";
+        return 19;
+    }
+    if (!BuildSharedUploadProviderLifecycleTest()) {
+        std::cerr
+            << "FAIL: Shared upload provider Stop/reattach contract regressed\n";
+        return 20;
     }
     if (!BuildStyleQualityTest()) {
         std::cerr
@@ -3149,4 +5227,9 @@ int main(int argc, char* argv[])
     const int appResult = app.exec();
     smoke.StopHost();
     return appResult;
+}
+
+int main(int argc, char* argv[])
+{
+    return TestSupport::RunWithVtkDiagnostics([&] { return Run(argc, argv); });
 }

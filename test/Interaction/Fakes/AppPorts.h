@@ -1,3 +1,4 @@
+// 测试用途：提供应用和交互端口的测试替身，隔离交互单测的运行依赖。
 #pragma once
 
 #include "App/Services/AppPorts.h"
@@ -19,6 +20,9 @@ class ViewPortStub;
 // 三个窄 fake 共享测试状态，但 concrete identity 始终彼此独立。
 class AppPortState final {
 public:
+    DataRevisionRef selectedData;
+    DataBindingRevision expectedSelection = 0;
+    int selectionCount = 0;
     int GetViewSetCount() const
     {
         return m_viewSetCount + m_vizModeSetCount;
@@ -65,6 +69,10 @@ public:
     {
         return m_volumeQuality;
     }
+    VolumeQuality GetIsoQuality() const
+    {
+        return m_isoQuality;
+    }
     const std::vector<GradientOpacityNode>& GetGradientOpacity() const
     {
         return m_gradientOpacity;
@@ -86,6 +94,10 @@ public:
     std::uint64_t GetRevision() const { return m_revision; }
     bool GetIsAvailable() const { return m_isViewAvailable; }
     bool GetIsDirty() const { return m_isDirty; }
+    void SetPresentationPending(bool value) { m_isPresentationPending = value; }
+    void SetPresentationFailed(bool value) { m_hasPresentationFailed = value; }
+    void SetAppliedQuality(VolumeQuality value) { m_volumeQuality = value; }
+    void SetAppliedIsoQuality(VolumeQuality value) { m_isoQuality = value; }
     bool StopView()
     {
         m_isViewAvailable = false;
@@ -159,6 +171,7 @@ private:
     double m_isoThreshold = 0.0;
     MaterialParams m_material;
     VolumeQuality m_volumeQuality = VolumeQuality::Auto;
+    VolumeQuality m_isoQuality = VolumeQuality::Auto;
     std::vector<GradientOpacityNode> m_gradientOpacity;
     VolumeTransferFunction m_volumeTransferFunction;
     BackgroundColor m_background;
@@ -169,6 +182,8 @@ private:
     std::optional<VolumeLayout> m_loadLayout;
     std::optional<VolumeBuffer> m_reloadBuffer;
     std::uint64_t m_revision = 0;
+    bool m_isPresentationPending = false;
+    bool m_hasPresentationFailed = false;
 };
 
 class DataPortStub final : public AppDataPort {
@@ -259,6 +274,12 @@ public:
             m_state->m_volumeQuality = *update.volumeQuality;
             ++m_state->m_viewSetCount;
         }
+        if (update.isoQuality) {
+            ++m_state->m_qualitySetCount;
+            if (!m_state->m_isQualityAccepted) return reject();
+            m_state->m_isoQuality = *update.isoQuality;
+            ++m_state->m_viewSetCount;
+        }
         if (update.gradientOpacity) {
             ++m_state->m_gradientSetCount;
             if (!m_state->m_isGradientAccepted) return reject();
@@ -329,9 +350,6 @@ public:
             setVisibility(
                 update.visibility->isCrosshairVisible,
                 VisFlags::Crosshair);
-            setVisibility(
-                update.visibility->isRulerVisible,
-                VisFlags::Ruler);
         }
         // AppViewPort 自身的内部 dirty 不属于 Router 显式 RenderUpdatePort
         // 调用次数；测试只统计跨端口补帧（方向轴、相机复位）。
@@ -366,6 +384,7 @@ public:
         state.windowLevel = m_state->m_windowLevel;
         state.windowLevelMode = m_state->m_windowLevelMode;
         state.volumeQuality = m_state->m_volumeQuality;
+        state.isoQuality = m_state->m_isoQuality;
         state.gradientOpacity = m_state->m_gradientOpacity;
         state.isDenoiseOn = m_state->m_isDenoiseOn;
         state.cursorWorld = m_state->m_cursorWorld;
@@ -373,6 +392,8 @@ public:
             m_state->m_cursorAxis);
         state.visibilityMask = m_state->m_visibilityMask;
         state.revision = m_state->m_revision;
+        state.isPresentationPending = m_state->m_isPresentationPending;
+        state.hasPresentationFailed = m_state->m_hasPresentationFailed;
         return state;
     }
 
@@ -388,6 +409,7 @@ private:
         m_state->m_windowLevel = state.windowLevel;
         m_state->m_windowLevelMode = state.windowLevelMode;
         m_state->m_volumeQuality = state.volumeQuality;
+        m_state->m_isoQuality = state.isoQuality;
         m_state->m_gradientOpacity = state.gradientOpacity;
         m_state->m_isDenoiseOn = state.isDenoiseOn;
         m_state->m_cursorWorld = state.cursorWorld;
@@ -403,6 +425,17 @@ public:
     explicit SessionPortStub(std::shared_ptr<AppPortState> state)
         : m_state(std::move(state))
     {
+    }
+
+    bool SetPrimaryData(
+        const DataRevisionRef& dataRevision,
+        const DataBindingRevision expectedBindingRevision) override
+    {
+        if (!m_state) return false;
+        m_state->selectedData = dataRevision;
+        m_state->expectedSelection = expectedBindingRevision;
+        ++m_state->selectionCount;
+        return true;
     }
 
     bool SendSessionUpdate(
@@ -436,6 +469,10 @@ public:
     }
 
     bool SendUpdates() override { return m_state != nullptr; }
+
+    bool SendPendingUpdates() override { return m_state != nullptr; }
+
+    void SendCompletions() override {}
 
     bool SetRenderNeeded() override
     {

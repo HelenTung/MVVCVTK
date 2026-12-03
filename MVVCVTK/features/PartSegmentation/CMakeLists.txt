@@ -3,12 +3,23 @@ set(MVVCVTK_PART_API_HEADERS
     include/Host/PartSegmentationHostTypes.h
 )
 set(MVVCVTK_PART_SOURCES
+    include/Algorithms/PartLabelEditor.h
+    src/Algorithms/PartLabelEditor.cpp
     include/Algorithms/ClassicalPartSegmenter.h
+    include/Model/PartCatalog.h
+    include/Model/PartIdentityFactory.h
+    include/Model/PartLineageMatcher.h
+    include/Render/PartRenderStateTable.h
     include/Render/Strategies/PartOverlayStrategies.h
+    include/Render/Internal/PartSurfaceProductBuilder.h
     include/Services/PartSegmentationService.h
     src/Algorithms/ClassicalPartSegmenter.cpp
     src/Host/PartSegmentationHostFeature.cpp
+    src/Model/PartCatalog.cpp
+    src/Model/PartIdentityFactory.cpp
+    src/Model/PartLineageMatcher.cpp
     src/Render/Strategies/PartOverlayStrategies.cpp
+    src/Render/Internal/PartSurfaceProductBuilder.cpp
     src/Services/PartSegmentationService.cpp
 )
 
@@ -20,44 +31,46 @@ BuildSourceHeaders(
     ${MVVCVTK_PART_API_HEADERS}
 )
 
-add_library(mvvcvtk_part_segmentation STATIC)
+add_library(part_segmentation STATIC)
 add_library(
     MVVCVTK::PartSegmentation
-    ALIAS mvvcvtk_part_segmentation
+    ALIAS part_segmentation
 )
 target_sources(
-    mvvcvtk_part_segmentation
+    part_segmentation
     PRIVATE
         ${MVVCVTK_PART_SOURCES}
         ${MVVCVTK_PART_API_HEADERS}
 )
 target_include_directories(
-    mvvcvtk_part_segmentation
+    part_segmentation
     PUBLIC
         "$<BUILD_INTERFACE:${MVVCVTK_PART_SOURCE_API_INCLUDE_DIR}>"
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Algorithms"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Host"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/Model"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Strategies"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/Services"
 )
 target_link_libraries(
-    mvvcvtk_part_segmentation
-    PUBLIC MVVCVTK::FeatureSPI
+    part_segmentation
+    PUBLIC MVVCVTK::FeatureSPI MVVCVTK::HostAPI
     PRIVATE
         MVVCVTKInternal::FeatureSupport
+        VTK::FiltersHybrid
         ${MVVCVTK_VTK_TARGETS}
 )
-SetTargetDefaults(mvvcvtk_part_segmentation)
-SetApiDefaults(mvvcvtk_part_segmentation)
+SetTargetDefaults(part_segmentation)
+SetApiDefaults(part_segmentation)
 set_target_properties(
-    mvvcvtk_part_segmentation
+    part_segmentation
     PROPERTIES
-        OUTPUT_NAME MVVCVTKPartSegmentation
-        PROJECT_LABEL MVVCVTKPartSegmentation
-        FOLDER "MVVCVTK/Host/Features"
+        OUTPUT_NAME PartSegmentation
+        PROJECT_LABEL PartSegmentation
+        FOLDER "MVVCVTK/Features"
 )
 source_group(
     TREE "${CMAKE_CURRENT_SOURCE_DIR}"

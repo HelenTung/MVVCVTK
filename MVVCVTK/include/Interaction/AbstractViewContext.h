@@ -1,7 +1,8 @@
 #pragma once
 
 #include "App/AppTypes.h"
-#include "Interaction/InteractionTypes.h"
+#include "Interaction/IInteractionHandler.h"
+#include "Interaction/NavigationBindings.h"
 
 #include <vtkSmartPointer.h>
 
@@ -27,6 +28,9 @@ struct ViewCameraState final {
     bool isParallel = false;
 };
 
+using InteractionRouteCallback =
+    std::function<InteractionDispatch(const InteractionEvent&)>;
+
 // 单视图 VTK 生命周期契约；不保存 App service，也不执行跨端口 RTTI。
 class AbstractViewContext {
 public:
@@ -41,9 +45,18 @@ public:
     virtual bool SetCameraState(const ViewCameraState& state);
     vtkRenderer* GetRenderer() const;
     vtkRenderWindow* GetRenderWindow() const;
+    // 3D 视图的 FXAA 抗锯齿；切片视图不接受该设置，由调用方按角色传入。
+    virtual bool SetRenderAntialiasing(bool isEnabled);
 
+    virtual bool SetInteractionController(std::shared_ptr<InteractionController>,const std::string&) { return false; }
+    virtual std::shared_ptr<ViewNavigation> GetNavigation() const { return {}; }
+    virtual NavigationStatus SetNavigation(std::shared_ptr<ViewNavigation>) { return NavigationStatus::Unsupported; }
+    virtual NavigationStatus TriggerNavigation(std::string_view,const NavigationInput&) { return NavigationStatus::Unsupported; }
+    virtual InteractionResult CancelCurrentCapture() { return {}; }
     virtual bool SetCameraStyle(VizMode mode) = 0;
     virtual bool SetInteractorReady() = 0;
+    virtual bool SetInputEnabled(bool isEnabled) = 0;
+    virtual bool GetIsInputIdle() const = 0;
     virtual bool Start() = 0;
     virtual bool StopInput() = 0;
     virtual bool SetWindowSize(int width, int height);
@@ -56,9 +69,13 @@ public:
     virtual bool SetToolMode(ToolMode mode) = 0;
     virtual ToolMode GetToolMode() const = 0;
     virtual bool SetInputHandler(
-        std::function<InteractionResult(const InteractionEvent&)> handler,
+        InteractionRouteCallback handler,
         std::vector<InteractionEventKind> eventKinds) = 0;
     virtual bool ClearInputHandler() = 0;
+    virtual InteractionResult SendInput(
+        const InteractionEvent& event) = 0;
+    virtual InteractionResult CancelInput(
+        const InteractionCaptureKey& key) = 0;
     virtual bool SetTimerHandler(std::function<void()> handler) = 0;
     virtual bool ClearTimerHandler() = 0;
     virtual vtkRenderWindowInteractor* GetInteractor() const = 0;

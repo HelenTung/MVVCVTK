@@ -30,36 +30,3 @@ public:
     // Widget/effect 只投递一次重绘门铃，不接触 App 的完整 dirty 状态。
     virtual bool SetRenderNeeded() = 0;
 };
-
-// Lease 仅证明 owner-thread session 仍有效；它不是互斥锁。
-class FeatureViewLease final {
-public:
-    explicit FeatureViewLease(
-        std::thread::id ownerThread) noexcept
-        : m_ownerThread(ownerThread)
-    {
-    }
-
-    bool GetIsActive() const noexcept
-    {
-        return m_isActive.load();
-    }
-
-    bool GetIsOwnerThread() const noexcept
-    {
-        return m_ownerThread == std::this_thread::get_id();
-    }
-
-    bool StopLease() noexcept
-    {
-        if (!GetIsOwnerThread()) {
-            return false;
-        }
-        m_isActive = false;
-        return true;
-    }
-
-private:
-    std::thread::id m_ownerThread;
-    std::atomic<bool> m_isActive{ true };
-};

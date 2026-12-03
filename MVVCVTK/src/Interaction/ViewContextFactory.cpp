@@ -1,18 +1,19 @@
 #include "Interaction/ViewContextFactory.h"
 
+#include "Interaction/DefaultNavigationPolicy.h"
 #include "Interaction/InputCallbackHandler.h"
 #include "Interaction/InteractionRouter.h"
 #include "Interaction/TimeUpdateHandler.h"
-#include "Interaction/Viewer2DHandler.h"
-#include "Interaction/Viewer3DHandler.h"
+#include "Interaction/ViewNavigationExecutor.h"
+#include "Interaction/InputBindingMatch.h"
+#include <set>
 
 #include <vtkAxesActor.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCommand.h>
+#include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkInteractorStyle.h>
-#include <vtkInteractorStyleImage.h>
-#include <vtkInteractorStyleTrackballActor.h>
-#include <vtkInteractorStyleTrackballCamera.h>
+#include <vtkInteractorStyleUser.h>
 #include <vtkOrientationMarkerWidget.h>
 #include <vtkProp3D.h>
 #include <vtkPropPicker.h>
@@ -21,6 +22,8 @@
 #include <vtkRenderWindowInteractor.h>
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -30,21 +33,88 @@
 
 namespace {
 
-constexpr double kObserverPriority = 0.5;
+class SdkInputStyle final : public vtkInteractorStyleUser {
+public:
+    static SdkInputStyle* New() { return new SdkInputStyle; }
+    vtkTypeMacro(SdkInputStyle,vtkInteractorStyleUser);
+    // User style 无 Char observer 时仍回落到父类；字符动作只由 SDK 分发。
+    void OnChar() override {}
+};
+
+// 统一输入先于 VTK widget/style；被 Feature 接管的事件不会再次修改 Prop。
+constexpr double kObserverPriority = 1.0;
+constexpr double kHostInjectedObserverPriority = 1.0;
 // 这里只提高同一次 TimerEvent 内的 callback 顺序，不保证跨事件顺序。
 constexpr double kTimerPriority = 1.0;
 constexpr int kTimerIntervalMs = 33;
 
+bool GetIsRoutedInputEvent(InteractionEventKind kind) noexcept
+{
+    switch (kind) {
+    case InteractionEventKind::WheelForward:
+    case InteractionEventKind::WheelBackward:
+    case InteractionEventKind::PrimaryPress:
+    case InteractionEventKind::PrimaryRelease:
+    case InteractionEventKind::SecondaryPress:
+    case InteractionEventKind::SecondaryRelease:
+    case InteractionEventKind::MiddlePress:
+    case InteractionEventKind::MiddleRelease:
+    case InteractionEventKind::PointerMove:
+    case InteractionEventKind::KeyPress:
+    case InteractionEventKind::KeyRelease:
+    case InteractionEventKind::TextInput:
+        return true;
+    default:
+        return false;
+    }
+}
+
+class BooleanGuard final
+{
+public:
+    explicit BooleanGuard(bool& value) noexcept
+        : m_value(value)
+    {
+        m_value = true;
+    }
+
+    ~BooleanGuard()
+    {
+        m_value = false;
+    }
+
+private:
+    bool& m_value;
+};
+
 } // namespace
 
-class StdViewContext final : public AbstractViewContext {
+class StdViewContext final : public AbstractViewContext, public InteractionInternal::ViewNavigationFallbackPort {
 public:
-    explicit StdViewContext(InteractionPorts ports);
+    StdViewContext(InteractionPorts ports, bool isHostInjected,
+        bool isHostDriven, const NavigationBindings* bindings);
     ~StdViewContext() override;
     static void RemoveContext(
         AbstractViewContext* context) noexcept;
 
+    bool SetInteractionController(std::shared_ptr<InteractionController>,const std::string&) override;
+    std::shared_ptr<ViewNavigation> GetNavigation() const override { if(!GetIsOwnerThread()||!m_navigation)return {};m_navigation->SetMode(m_currentMode);return m_navigation->GetNavigation(); }
+    NavigationStatus SetNavigation(std::shared_ptr<ViewNavigation>) override;
+    NavigationStatus TriggerNavigation(std::string_view id,const NavigationInput& input) override {
+        if(!GetIsOwnerThread())return NavigationStatus::WrongThread;
+        if(!m_navigation)return NavigationStatus::Unbound;m_navigation->SetMode(m_currentMode);return m_navigation->Trigger(id,input);
+    }
+    InteractionResult CancelCurrentCapture() override {
+        if(!GetIsOwnerThread())return {true,true,false};
+        if(!m_interactionRouter.GetHasCapture())return {};
+        InteractionEvent cancel;cancel.eventKind=InteractionEventKind::Cancel;cancel.isUserCancel=true;
+        cancel.viewId=m_viewId;cancel.vizMode=m_currentMode;cancel.toolMode=m_toolMode;
+        return m_interactionRouter.CancelCurrentCapture(cancel);
+    }
+    bool ResetCamera() override { const bool result=AbstractViewContext::ResetCamera(); if(result&&m_navigation)m_navigation->ResetReference();return result; }
     bool SetInteractorReady() override;
+    bool SetInputEnabled(bool isEnabled) override;
+    bool GetIsInputIdle() const override;
     bool Start() override;
     bool StopInput() override;
     bool SetCameraStyle(VizMode mode) override;
@@ -56,15 +126,20 @@ public:
         return GetIsOwnerThread() && m_isAxesVisible;
     }
     bool SetToolMode(ToolMode mode) override;
+    bool RequestNavigationFallback() override;
     ToolMode GetToolMode() const override
     {
         return GetIsOwnerThread()
             ? m_toolMode : ToolMode::Navigation;
     }
     bool SetInputHandler(
-        std::function<InteractionResult(const InteractionEvent&)> handler,
+        InteractionRouteCallback handler,
         std::vector<InteractionEventKind> eventKinds) override;
     bool ClearInputHandler() override;
+    InteractionResult SendInput(
+        const InteractionEvent& event) override;
+    InteractionResult CancelInput(
+        const InteractionCaptureKey& key) override;
     bool SetTimerHandler(std::function<void()> handler) override;
     bool ClearTimerHandler() override;
     vtkRenderWindowInteractor* GetInteractor() const override
@@ -91,51 +166,93 @@ private:
     bool AttachTimer();
     bool RemoveTimer();
     bool BuildInteractionRouter();
+    bool RebuildInteractionRouter(
+        const InteractionRouteCallback& inputHandler,
+        const std::vector<InteractionEventKind>& eventKinds);
+    InteractionResult SendCancel(const InteractionEvent& event);
     bool SetInputStyle();
     double GetRenderRate(bool isInteracting) const noexcept;
     InteractionEventKind GetEventKind(unsigned long eventId) const;
+    std::optional<InteractionInternal::RouterEventKind> GetRouterEventKind(
+        unsigned long eventId) const;
     void BuildInteractionEvent(
         InteractionEvent& event,
         vtkRenderWindowInteractor* interactor,
         InteractionEventKind eventKind) const;
 
+    std::string m_viewId;
+    std::weak_ptr<InteractionController> m_controller;
+    std::shared_ptr<ViewNavigationExecutor> m_navigation;
+    const InteractionEvent* m_injectedEvent=nullptr;
+    std::set<std::uint32_t> m_pressedKeys;
     InteractionPorts m_ports;
     vtkSmartPointer<vtkRenderWindowInteractor> m_interactor;
     vtkSmartPointer<vtkCallbackCommand> m_eventCallback;
     vtkSmartPointer<vtkPropPicker> m_picker;
     VizMode m_currentMode = VizMode::Volume;
     ToolMode m_toolMode = ToolMode::Navigation;
+    bool m_restoreNavigationPending = false;
+    bool m_canDeferNavigationFallback = false;
+    NavigationBindings m_defaultBindings;
+    const NavigationBindings* m_bindings = nullptr;
     InteractionRouter m_interactionRouter;
     std::vector<unsigned long> m_observerTags;
     unsigned long m_timerObserverTag = 0;
     int m_timerId = 0;
     bool m_isInteractorReady = false;
-    std::function<InteractionResult(const InteractionEvent&)>
-        m_inputHandler;
+    bool m_isInputEnabled = false;
+    bool m_isNavigationStopped = false;
+    InteractionRouteCallback m_inputHandler;
     std::vector<InteractionEventKind> m_inputEventKinds;
     std::function<void()> m_timerHandler;
     vtkSmartPointer<vtkOrientationMarkerWidget> m_axesWidget;
     bool m_isAxesVisible = false;
     bool m_isCreated = false;
     bool m_isStyleInteracting = false;
+    bool m_isStyleStateCleared = false;
+    bool m_isStyleStopped = false;
+    bool m_isStyleRateRestored = false;
+    bool m_isCancellingStyle = false;
+    const bool m_isHostInjected = false;
+    const bool m_isHostDriven = false;
+    bool m_oldEnableRender = true;
+    double m_oldDesiredRate = 15.0;
+    double m_oldStillRate = 0.0001;
+    vtkSmartPointer<vtkRenderWindow> m_observedWindow;
+    unsigned long m_windowObserverTag = 0;
+    std::array<int, 2> m_windowSize{};
+    bool m_isWindowReady = false;
+    bool m_isSendingInput = false;
+    bool m_hasInjectedResult = false;
+    bool m_isRoutingInput=false;
+    InteractionResult m_injectedResult;
 };
 
 std::shared_ptr<AbstractViewContext> CreateViewContext(
-    InteractionPorts ports)
+    InteractionPorts ports,
+    const bool isHostInjected, const bool isHostDriven,
+    const NavigationBindings* bindings)
 {
     if (!ports.update || !ports.state
         || !ports.slice || !ports.model) {
         return nullptr;
     }
     std::shared_ptr<AbstractViewContext> context(
-        new StdViewContext(std::move(ports)),
+        new StdViewContext(std::move(ports), isHostInjected,
+            isHostDriven, bindings),
         &StdViewContext::RemoveContext);
     const auto* value = static_cast<StdViewContext*>(context.get());
     return value->GetIsCreated() ? std::move(context) : nullptr;
 }
 
-StdViewContext::StdViewContext(InteractionPorts ports)
+StdViewContext::StdViewContext(
+    InteractionPorts ports,
+    const bool isHostInjected, const bool isHostDriven,
+    const NavigationBindings* bindings)
     : m_ports(std::move(ports))
+    , m_bindings(bindings ? bindings : &m_defaultBindings)
+    , m_isHostInjected(isHostInjected)
+    , m_isHostDriven(isHostDriven)
 {
     if (m_renderWindow) {
         // 叠加层和透明材质都依赖稳定的 alpha/depth 行为。
@@ -155,6 +272,9 @@ StdViewContext::StdViewContext(InteractionPorts ports)
 
 StdViewContext::~StdViewContext()
 {
+    if (GetIsOwnerThread() && m_axesWidget && m_axesWidget->GetEnabled()) {
+        m_axesWidget->SetEnabled(0);
+    }
     if (m_eventCallback) {
         m_eventCallback->SetClientData(nullptr);
     }
@@ -181,29 +301,43 @@ bool StdViewContext::AttachInteractor(
 
     // 1. 所有 tag、timer 和 handler 都属于旧绑定，先完整卸载。
     const bool wasReady = m_isInteractorReady;
+    if (m_interactor) {
+        InteractionEvent cancel;
+        cancel.vizMode = m_currentMode;
+        cancel.toolMode = m_toolMode;
+        if (!SendCancel(cancel).isSucceeded) return false;
+    }
     if (!RemoveTimer()) return false;
     if (!RemoveObservers()) {
         if (wasReady) (void)AttachTimer();
         return false;
     }
-    m_interactionRouter.ClearHandlers();
+    if (!m_interactionRouter.ClearHandlers()) return false;
     m_isInteractorReady = false;
 
     // 2. 修复 window/interactor 双向关系，再恢复 style、pickable 与 axes。
+    if (m_interactor && m_isHostDriven) {
+        m_interactor->SetEnableRender(m_oldEnableRender);
+        m_interactor->SetDesiredUpdateRate(m_oldDesiredRate);
+        m_interactor->SetStillUpdateRate(m_oldStillRate);
+    }
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     m_interactor = std::move(interactor);
+    m_oldEnableRender = m_interactor->GetEnableRender();
+    m_oldDesiredRate = m_interactor->GetDesiredUpdateRate();
+    m_oldStillRate = m_interactor->GetStillUpdateRate();
+    if (m_isHostDriven) {
+        m_interactor->EnableRenderOff();
+        const double rate = m_renderWindow->GetDesiredUpdateRate();
+        m_interactor->SetDesiredUpdateRate(rate);
+        m_interactor->SetStillUpdateRate(rate);
+    }
     if (m_renderWindow) {
         m_interactor->SetRenderWindow(m_renderWindow);
     }
     if (!SetInputStyle()) return false;
 
-    if (m_axesWidget) {
-        m_axesWidget->SetEnabled(0);
-        m_axesWidget->SetInteractor(m_interactor);
-        if (m_isAxesVisible) {
-            m_axesWidget->SetEnabled(1);
-            m_axesWidget->InteractiveOff();
-        }
-    }
+    if (m_isAxesVisible && !SetOrientationAxesVisible(true)) return false;
 
     // 3. router 和 observer 只引用当前端口与当前 VTK 对象。
     if (wasReady) return SetInteractorReady();
@@ -215,7 +349,7 @@ bool StdViewContext::AttachObservers()
     if (!m_interactor || !m_eventCallback) return false;
 
     if (m_observerTags.empty()) {
-        const std::array<unsigned long, 11> events = {
+        const std::array<unsigned long, 15> events = {
             vtkCommand::MouseWheelForwardEvent,
             vtkCommand::MouseWheelBackwardEvent,
             vtkCommand::LeftButtonPressEvent,
@@ -226,19 +360,36 @@ bool StdViewContext::AttachObservers()
             vtkCommand::CharEvent,
             vtkCommand::ExitEvent,
             vtkCommand::RightButtonPressEvent,
-            vtkCommand::RightButtonReleaseEvent
+            vtkCommand::RightButtonReleaseEvent,
+        vtkCommand::MiddleButtonPressEvent,
+        vtkCommand::MiddleButtonReleaseEvent,
+            vtkCommand::RenderEvent,
+            vtkCommand::WindowResizeEvent
         };
 
         m_observerTags.reserve(events.size());
+        const double inputPriority = m_isHostInjected
+            ? kHostInjectedObserverPriority : kObserverPriority;
         for (const auto eventId : events) {
             const auto tag = m_interactor->AddObserver(
-                eventId, m_eventCallback, kObserverPriority);
+                eventId, m_eventCallback, inputPriority);
             if (tag == 0) {
                 (void)RemoveObservers();
                 return false;
             }
             m_observerTags.push_back(tag);
         }
+    }
+
+    if (m_isHostDriven && m_windowObserverTag == 0) {
+        m_observedWindow = m_renderWindow;
+        const auto* size = m_renderWindow->GetSize();
+        m_windowSize = {size[0], size[1]};
+        auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(m_renderWindow);
+        m_isWindowReady = !generic || generic->GetReadyForRendering();
+        m_windowObserverTag = m_observedWindow->AddObserver(
+            vtkCommand::ModifiedEvent, m_eventCallback);
+        if (m_windowObserverTag == 0) return false;
     }
 
     // Start/End 是当前 style 的事件；换 style 后必须重新挂载。
@@ -265,17 +416,8 @@ bool StdViewContext::AttachObservers()
 
 bool StdViewContext::RemoveObservers()
 {
-    if (m_ports.state) {
-        const InteractionSource source{
-            "ViewContext", "CameraStyle"
-        };
-        // 业务状态通知不决定物理 observer 是否已经移除。
-        try {
-            (void)m_ports.state->SetInteracting(source, false);
-        }
-        catch (...) {
-        }
-    }
+    // 调用方必须先通过 SendCancel 完成可重试的业务清理。
+    if (m_isStyleInteracting) return false;
 
     if (m_interactor) {
         auto* style = m_interactor->GetInteractorStyle();
@@ -290,8 +432,11 @@ bool StdViewContext::RemoveObservers()
         }
     }
     m_observerTags.clear();
-    m_isStyleInteracting = false;
-    if (m_renderWindow) {
+    if (m_observedWindow && m_windowObserverTag != 0)
+        m_observedWindow->RemoveObserver(m_windowObserverTag);
+    m_windowObserverTag = 0;
+    m_observedWindow = nullptr;
+    if (m_renderWindow && !m_isHostDriven) {
         m_renderWindow->SetDesiredUpdateRate(
             GetRenderRate(false));
     }
@@ -300,6 +445,7 @@ bool StdViewContext::RemoveObservers()
 
 bool StdViewContext::AttachTimer()
 {
+    if (m_isHostDriven) return true;
     if (!m_interactor || !m_eventCallback) return false;
 
     const int oldTimerId = m_timerId;
@@ -357,6 +503,7 @@ bool StdViewContext::RemoveTimer()
 bool StdViewContext::SetInteractorReady()
 {
     if (!GetIsOwnerThread() || !m_interactor) return false;
+    if (m_isHostDriven) m_interactor->EnableRenderOff();
     if (m_renderWindow) {
         m_interactor->SetRenderWindow(m_renderWindow);
     }
@@ -368,45 +515,80 @@ bool StdViewContext::SetInteractorReady()
         && AttachObservers()
         && AttachTimer();
     m_isInteractorReady = isReady;
+    if(isReady)m_isNavigationStopped=false;
     return isReady;
+}
+
+bool StdViewContext::GetIsInputIdle() const
+{
+    return GetIsOwnerThread() && m_interactionRouter.GetIsIdle()
+        && !m_isStyleInteracting && !m_isSendingInput
+        && !m_isCancellingStyle;
+}
+
+bool StdViewContext::SetInputEnabled(const bool isEnabled)
+{
+    if (!GetIsOwnerThread()
+        || (isEnabled && !m_isInteractorReady)) {
+        return false;
+    }
+    m_isInputEnabled = isEnabled;
+    return true;
 }
 
 bool StdViewContext::BuildInteractionRouter()
 {
-    m_interactionRouter.ClearHandlers();
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded) return false;
+    return RebuildInteractionRouter(m_inputHandler, m_inputEventKinds);
+}
+
+bool StdViewContext::RebuildInteractionRouter(
+    const InteractionRouteCallback& inputHandler,
+    const std::vector<InteractionEventKind>& eventKinds)
+{
     if (!m_ports.update || !m_ports.state
         || !m_ports.slice || !m_ports.model) {
         return false;
     }
 
-    // 顺序就是 FirstMatch 优先级；Timer 使用 Broadcast 单独处理。
-    m_interactionRouter.AttachHandler(
-        std::make_unique<TimeUpdateHandler>(
-            m_ports.update.get(), m_renderWindow.GetPointer()));
+    try {
+        if(!m_navigation) m_navigation=std::make_shared<ViewNavigationExecutor>(m_ports,m_renderer.GetPointer(),[this]{const auto c=m_controller.lock();return GetIsOwnerThread()&&!m_isNavigationStopped&&(m_viewId.empty()||(c&&InteractionControllerAccess::GetIsValid(*c)));},[this]{return m_interactionRouter.GetHasCapture();});
+        InteractionRouter candidate;
+        // 顺序就是 FirstMatch 优先级；Timer 使用 Broadcast 单独处理。
+        if (!m_isHostDriven && !candidate.AttachHandler(
+                std::make_unique<TimeUpdateHandler>(
+                    m_ports.update.get(), m_renderWindow.GetPointer()))) {
+            return false;
+        }
 
-    if (m_inputHandler) {
-        m_interactionRouter.AttachHandler(
-            std::make_unique<InputCallbackHandler>(
-                m_inputHandler, m_inputEventKinds));
+        if (inputHandler
+            && !candidate.AttachHandler(
+                std::make_unique<InputCallbackHandler>(
+                    inputHandler, eventKinds))) {
+            return false;
+        }
+
+        if (!candidate.AttachHandler(
+                std::make_unique<DefaultNavigationPolicy>(
+                    m_ports.state.get(),
+                    m_ports.slice.get(),
+                    m_ports.model.get(),
+                    m_ports.update.get(),
+                    m_picker.GetPointer(),
+                    m_renderer.GetPointer(),
+                    m_bindings))) {
+            return false;
+        }
+        if(!candidate.AttachHandler(std::make_unique<ViewNavigationHandler>(m_navigation,*m_bindings)))return false;
+        m_interactionRouter = std::move(candidate);
+        return true;
     }
-
-    m_interactionRouter.AttachHandler(
-        std::make_unique<Viewer2DHandler>(
-            m_ports.state.get(),
-            m_ports.slice.get(),
-            m_ports.model.get(),
-            m_ports.update.get(),
-            m_picker.GetPointer(),
-            m_renderer.GetPointer()));
-    m_interactionRouter.AttachHandler(
-        std::make_unique<Viewer3DHandler>(
-            m_ports.state.get(),
-            m_ports.slice.get(),
-            m_ports.model.get(),
-            m_ports.update.get(),
-            m_picker.GetPointer(),
-            m_renderer.GetPointer()));
-    return true;
+    catch (...) {
+        return false;
+    }
 }
 
 bool StdViewContext::SetInputStyle()
@@ -421,23 +603,7 @@ bool StdViewContext::SetInputStyle()
         }
     }
 
-    if (m_toolMode == ToolMode::ModelTransform) {
-        m_interactor->SetInteractorStyle(
-            vtkSmartPointer<vtkInteractorStyleTrackballActor>::New());
-        return true;
-    }
-
-    if (m_currentMode == VizMode::SliceTop_down
-        || m_currentMode == VizMode::SliceFront_back
-        || m_currentMode == VizMode::SliceLeft_right) {
-        auto style = vtkSmartPointer<vtkInteractorStyleImage>::New();
-        style->SetInteractionModeToImage2D();
-        m_interactor->SetInteractorStyle(style);
-        return true;
-    }
-
-    m_interactor->SetInteractorStyle(
-        vtkSmartPointer<vtkInteractorStyleTrackballCamera>::New());
+    m_interactor->SetInteractorStyle(vtkSmartPointer<SdkInputStyle>::New());
     return true;
 }
 
@@ -445,6 +611,13 @@ bool StdViewContext::SetRenderWindow(
     vtkSmartPointer<vtkRenderWindow> renderWindow)
 {
     if (!GetIsOwnerThread() || !renderWindow) return false;
+    if (renderWindow.GetPointer() == m_renderWindow.GetPointer()) {
+        return true;
+    }
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded) return false;
     const auto oldWindow = m_renderWindow;
     const auto oldInteractor = m_interactor;
     const bool wasReady = m_isInteractorReady;
@@ -454,8 +627,13 @@ bool StdViewContext::SetRenderWindow(
         interactor = renderWindow->GetInteractor();
     }
 
+    // VTK removes the widget's overlay renderer through CurrentRenderer's
+    // window. Unbind while that renderer still belongs to the old window.
+    const bool axesWereEnabled = m_axesWidget && m_axesWidget->GetEnabled();
+    if (axesWereEnabled) m_axesWidget->SetEnabled(0);
     if (!AbstractViewContext::SetRenderWindow(
             std::move(renderWindow))) {
+        if (axesWereEnabled) (void)SetOrientationAxesVisible(true);
         return false;
     }
 
@@ -465,6 +643,7 @@ bool StdViewContext::SetRenderWindow(
 
     // Context 自己保证换绑失败不遗留半绑定；Host 仍负责 Render port
     // 失败时的跨端口事务回滚。
+    if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
     (void)AbstractViewContext::SetRenderWindow(oldWindow);
     const bool isRolledBack = AttachInteractor(oldInteractor)
         && (!wasReady || SetInteractorReady());
@@ -479,13 +658,14 @@ bool StdViewContext::SetRenderWindow(
 
 bool StdViewContext::Start()
 {
+    if (m_isHostDriven) return false;
     if (!GetIsOwnerThread()
         || !m_renderWindow || !m_interactor) {
         return false;
     }
     if (!m_isInteractorReady && !SetInteractorReady()) return false;
 
-    m_renderWindow->Render();
+    m_isInputEnabled = true;
     m_interactor->Start();
     return true;
 }
@@ -493,16 +673,33 @@ bool StdViewContext::Start()
 bool StdViewContext::StopInput()
 {
     if (!GetIsOwnerThread()) return false;
+    // P0 先关闭业务 admission；底层 timer/observer 清理失败也不得继续接收输入。
+    m_isInputEnabled = false;
+    m_isNavigationStopped = true;
+    if(m_navigation)m_navigation->SetPointerPosition(std::nullopt);
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded) return false;
     if (!RemoveTimer()) return false;
-    const bool isObserverStopped = RemoveObservers();
-    m_interactionRouter.ClearHandlers();
+    if (!RemoveObservers()) return false;
+    if (!m_interactionRouter.ClearHandlers()) return false;
     m_isInteractorReady = false;
-    return isObserverStopped;
+    if (m_isHostDriven && m_interactor) {
+        m_interactor->SetEnableRender(m_oldEnableRender);
+        m_interactor->SetDesiredUpdateRate(m_oldDesiredRate);
+        m_interactor->SetStillUpdateRate(m_oldStillRate);
+    }
+    return true;
 }
 
 bool StdViewContext::SetCameraStyle(const VizMode mode)
 {
     if (!GetIsOwnerThread() || !m_interactor) return false;
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded) return false;
     const VizMode oldMode = m_currentMode;
     const bool isObserverRemoved = RemoveObservers();
     if (!isObserverRemoved) {
@@ -512,7 +709,11 @@ bool StdViewContext::SetCameraStyle(const VizMode mode)
 
     m_currentMode = mode;
     const bool isStyleSet = SetInputStyle() && AttachObservers();
-    if (isStyleSet) return true;
+    if (isStyleSet) {
+        if(const auto c=m_controller.lock())InteractionControllerAccess::SetViewClass(*c,m_viewId,
+            mode==VizMode::SliceTop_down||mode==VizMode::SliceFront_back||mode==VizMode::SliceLeft_right?InteractionViewClass::Slice:InteractionViewClass::ThreeD);
+        return true;
+    }
 
     // style/observer 是一个提交单元；失败时恢复旧 mode 与旧 style。
     (void)RemoveObservers();
@@ -533,7 +734,7 @@ bool StdViewContext::SetOrientationAxesVisible(
 
     m_isAxesVisible = isVisible;
     if (!isVisible) {
-        if (m_axesWidget) m_axesWidget->SetEnabled(0);
+        if (m_axesWidget && m_axesWidget->GetEnabled()) m_axesWidget->SetEnabled(0);
         return true;
     }
 
@@ -545,9 +746,21 @@ bool StdViewContext::SetOrientationAxesVisible(
         m_axesWidget->SetViewport(0.0, 0.0, 0.2, 0.2);
     }
     m_axesWidget->SetInteractor(m_interactor);
+    m_axesWidget->SetCurrentRenderer(m_renderer);
     m_axesWidget->SetEnabled(1);
     m_axesWidget->InteractiveOff();
     return true;
+}
+
+bool StdViewContext::RequestNavigationFallback()
+{
+    if (!GetIsOwnerThread() || !m_interactor || !m_ports.update) return false;
+    if (m_canDeferNavigationFallback) {
+        m_restoreNavigationPending = true;
+        return true;
+    }
+    if (m_isRoutingInput) return false;
+    return SetToolMode(ToolMode::Navigation);
 }
 
 bool StdViewContext::SetToolMode(const ToolMode mode)
@@ -556,6 +769,10 @@ bool StdViewContext::SetToolMode(const ToolMode mode)
         || !m_interactor || !m_ports.update) {
         return false;
     }
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded) return false;
 
     const ToolMode oldMode = m_toolMode;
     const bool isObserverRemoved = RemoveObservers();
@@ -581,21 +798,205 @@ bool StdViewContext::SetToolMode(const ToolMode mode)
 }
 
 bool StdViewContext::SetInputHandler(
-    std::function<InteractionResult(const InteractionEvent&)> handler,
+    InteractionRouteCallback handler,
     std::vector<InteractionEventKind> eventKinds)
 {
     if (!GetIsOwnerThread() || !handler) return false;
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded
+        || !RebuildInteractionRouter(handler, eventKinds)) {
+        return false;
+    }
     m_inputHandler = std::move(handler);
     m_inputEventKinds = std::move(eventKinds);
-    return BuildInteractionRouter();
+    return true;
+}
+
+InteractionResult StdViewContext::SendCancel(
+    const InteractionEvent& event)
+{
+    InteractionResult result;
+    try {
+        result = m_interactionRouter.SendCancel(event);
+    }
+    catch (...) {
+        return {
+            true,
+            true,
+            false };
+    }
+    if (!result.isSucceeded || !m_isStyleInteracting) {
+        return result;
+    }
+
+    const InteractionSource source{ "ViewContext", "CameraStyle" };
+    try {
+        if (!m_isStyleStateCleared) {
+            if (!m_ports.state
+                || !m_ports.state->SetInteracting(source, false)) {
+                result.isHandled = true;
+                result.isSucceeded = false;
+                return result;
+            }
+            m_isStyleStateCleared = true;
+        }
+        if (!m_isStyleStopped) {
+            auto* style = m_interactor
+                ? vtkInteractorStyle::SafeDownCast(
+                    m_interactor->GetInteractorStyle())
+                : nullptr;
+            if (style) {
+                BooleanGuard guard(m_isCancellingStyle);
+                style->StopState();
+            }
+            m_isStyleStopped = true;
+        }
+        if (!m_isStyleRateRestored) {
+            if (m_ports.update) (void)m_ports.update->SetInteractionPhase();
+            if (m_renderWindow && !m_isHostDriven) {
+                m_renderWindow->SetDesiredUpdateRate(GetRenderRate(false));
+            }
+            m_isStyleRateRestored = true;
+        }
+        if (!m_ports.update || !m_ports.update->SetRenderNeeded()) {
+            result.isHandled = true;
+            result.isSucceeded = false;
+            return result;
+        }
+    }
+    catch (...) {
+        result.isHandled = true;
+        result.isSucceeded = false;
+        return result;
+    }
+    m_isStyleInteracting = false;
+    m_isStyleStateCleared = false;
+    m_isStyleStopped = false;
+    m_isStyleRateRestored = false;
+    result.isHandled = true;
+    return result;
+}
+
+InteractionResult StdViewContext::SendInput(
+    const InteractionEvent& event)
+{
+    const auto getFailure = []() {
+        return InteractionResult{
+            true,
+            true,
+            false };
+    };
+    if (!GetIsOwnerThread()
+        || !m_isInteractorReady || !m_interactor
+        || m_isSendingInput) {
+        return getFailure();
+    }
+    if (event.eventKind == InteractionEventKind::Cancel) {
+        m_pressedKeys.clear();if(const auto c=m_controller.lock())InteractionControllerAccess::ClearKeys(*c,m_viewId);
+        return SendCancel(event);
+    }
+    if (!m_isInputEnabled||!m_isHostInjected) return getFailure();
+    if(event.area!=InputArea::View&&event.area!=InputArea::Application)return {};
+    int displayX=event.x,displayY=event.y;
+    if(event.displayPosition) {
+        const double x=std::round((*event.displayPosition)[0]),y=std::round((*event.displayPosition)[1]);
+        if(!std::isfinite(x)||!std::isfinite(y)||x<std::numeric_limits<int>::min()||x>std::numeric_limits<int>::max()
+            ||y<std::numeric_limits<int>::min()||y>std::numeric_limits<int>::max())return getFailure();
+        displayX=static_cast<int>(x);displayY=static_cast<int>(y);
+    }
+    struct InjectGuard { const InteractionEvent*& slot; InjectGuard(const InteractionEvent*& s,const InteractionEvent& e):slot(s){slot=&e;} ~InjectGuard(){slot=nullptr;} };
+    InjectGuard original(m_injectedEvent,event);
+
+    m_interactor->SetEventInformation(
+        displayX,
+        displayY,
+        event.isCtrlDown ? 1 : 0,
+        event.isShiftDown ? 1 : 0,
+        event.keyCode,
+        0,
+        event.keySym.c_str());
+    m_interactor->SetAltKey(event.isAltDown ? 1 : 0);
+    m_hasInjectedResult = false;
+    m_injectedResult = {};
+
+    try {
+        BooleanGuard guard(m_isSendingInput);
+        switch (event.eventKind) {
+        case InteractionEventKind::WheelForward:
+            m_interactor->MouseWheelForwardEvent();
+            break;
+        case InteractionEventKind::WheelBackward:
+            m_interactor->MouseWheelBackwardEvent();
+            break;
+        case InteractionEventKind::PrimaryPress:
+            m_interactor->LeftButtonPressEvent();
+            break;
+        case InteractionEventKind::PrimaryRelease:
+            m_interactor->LeftButtonReleaseEvent();
+            break;
+        case InteractionEventKind::SecondaryPress:
+            m_interactor->RightButtonPressEvent();
+            break;
+        case InteractionEventKind::SecondaryRelease:
+            m_interactor->RightButtonReleaseEvent();
+            break;
+        case InteractionEventKind::MiddlePress: m_interactor->MiddleButtonPressEvent();break;
+        case InteractionEventKind::MiddleRelease: m_interactor->MiddleButtonReleaseEvent();break;
+        case InteractionEventKind::PointerMove:
+            m_interactor->MouseMoveEvent();
+            break;
+        case InteractionEventKind::KeyPress:
+            m_interactor->KeyPressEvent();
+            break;
+        case InteractionEventKind::KeyRelease:
+            m_interactor->KeyReleaseEvent();
+            break;
+        case InteractionEventKind::TextInput:
+            m_interactor->CharEvent();
+            break;
+        default:
+            return getFailure();
+        }
+    }
+    catch (...) {
+        return getFailure();
+    }
+    return m_hasInjectedResult ? m_injectedResult : getFailure();
+}
+
+InteractionResult StdViewContext::CancelInput(
+    const InteractionCaptureKey& key)
+{
+    if (!GetIsOwnerThread()) {
+        return {
+            true,
+            true,
+            false };
+    }
+    InteractionEvent event;
+    event.eventKind = InteractionEventKind::Cancel;
+    event.vizMode = m_currentMode;
+    event.toolMode = m_toolMode;
+    return m_interactionRouter.CancelCapture(key, event);
 }
 
 bool StdViewContext::ClearInputHandler()
 {
     if (!GetIsOwnerThread()) return false;
+    InteractionEvent cancel;
+    cancel.vizMode = m_currentMode;
+    cancel.toolMode = m_toolMode;
+    if (!SendCancel(cancel).isSucceeded) return false;
+    const InteractionRouteCallback emptyHandler;
+    const std::vector<InteractionEventKind> emptyKinds;
+    if (!RebuildInteractionRouter(emptyHandler, emptyKinds)) {
+        return false;
+    }
     m_inputHandler = nullptr;
     m_inputEventKinds.clear();
-    return BuildInteractionRouter();
+    return true;
 }
 
 bool StdViewContext::SetTimerHandler(std::function<void()> handler)
@@ -616,8 +1017,6 @@ InteractionEventKind StdViewContext::GetEventKind(
     const unsigned long eventId) const
 {
     switch (eventId) {
-    case vtkCommand::TimerEvent:
-        return InteractionEventKind::Timer;
     case vtkCommand::MouseWheelForwardEvent:
         return InteractionEventKind::WheelForward;
     case vtkCommand::MouseWheelBackwardEvent:
@@ -630,6 +1029,8 @@ InteractionEventKind StdViewContext::GetEventKind(
         return InteractionEventKind::SecondaryPress;
     case vtkCommand::RightButtonReleaseEvent:
         return InteractionEventKind::SecondaryRelease;
+    case vtkCommand::MiddleButtonPressEvent:return InteractionEventKind::MiddlePress;
+    case vtkCommand::MiddleButtonReleaseEvent:return InteractionEventKind::MiddleRelease;
     case vtkCommand::MouseMoveEvent:
         return InteractionEventKind::PointerMove;
     case vtkCommand::KeyPressEvent:
@@ -638,12 +1039,23 @@ InteractionEventKind StdViewContext::GetEventKind(
         return InteractionEventKind::KeyRelease;
     case vtkCommand::CharEvent:
         return InteractionEventKind::TextInput;
-    case vtkCommand::InteractionEvent:
-        return InteractionEventKind::ViewInteraction;
-    case vtkCommand::ExitEvent:
-        return InteractionEventKind::Exit;
     default:
         return InteractionEventKind::None;
+    }
+}
+
+std::optional<InteractionInternal::RouterEventKind>
+StdViewContext::GetRouterEventKind(const unsigned long eventId) const
+{
+    switch (eventId) {
+    case vtkCommand::TimerEvent:
+        return InteractionInternal::RouterEventKind::Timer;
+    case vtkCommand::InteractionEvent:
+        return InteractionInternal::RouterEventKind::ViewInteraction;
+    case vtkCommand::ExitEvent:
+        return InteractionInternal::RouterEventKind::Exit;
+    default:
+        return std::nullopt;
     }
 }
 
@@ -652,6 +1064,8 @@ void StdViewContext::BuildInteractionEvent(
     vtkRenderWindowInteractor* interactor,
     const InteractionEventKind eventKind) const
 {
+    if(m_injectedEvent&&m_injectedEvent->eventKind==eventKind)event=*m_injectedEvent;
+    event.viewId=m_viewId;
     event.eventKind = eventKind;
     const int* position = interactor->GetEventPosition();
     if (position) {
@@ -666,6 +1080,11 @@ void StdViewContext::BuildInteractionEvent(
     event.keySym = interactor->GetKeySym()
         ? interactor->GetKeySym()
         : "";
+    // Qt includes the first key press in its key event count. Track pressed
+    // keys below and keep VTK's repeat value for pointer double-clicks.
+    if(!m_injectedEvent && eventKind!=InteractionEventKind::KeyPress
+        && eventKind!=InteractionEventKind::KeyRelease && eventKind!=InteractionEventKind::TextInput)
+        event.isAutoRepeat=interactor->GetRepeatCount()!=0;
     event.vizMode = m_currentMode;
     event.toolMode = m_toolMode;
 }
@@ -678,11 +1097,51 @@ void StdViewContext::OnVTKEvent(
     if (!GetIsOwnerThread()) return;
     if (m_eventCallback) m_eventCallback->AbortFlagOff();
 
+    if (m_isHostDriven && caller == m_observedWindow
+        && eventId == vtkCommand::ModifiedEvent) {
+        const auto* size = m_observedWindow->GetSize();
+        const std::array<int, 2> nextSize{size[0], size[1]};
+        auto* generic = vtkGenericOpenGLRenderWindow::SafeDownCast(m_observedWindow);
+        const bool isReady = !generic || generic->GetReadyForRendering();
+        const bool hasChanged = nextSize != m_windowSize
+            || (isReady && !m_isWindowReady);
+        m_windowSize = nextSize;
+        m_isWindowReady = isReady;
+        if (hasChanged && m_ports.update)
+            (void)m_ports.update->SetRenderNeeded();
+        return;
+    }
+    if (m_isHostDriven && (eventId == vtkCommand::RenderEvent
+        || eventId == vtkCommand::WindowResizeEvent)) {
+        if (m_ports.update) (void)m_ports.update->SetRenderNeeded();
+        return;
+    }
+
     if (eventId == vtkCommand::TimerEvent) {
         if (!callData || m_timerId == 0
             || *static_cast<const int*>(callData) != m_timerId) {
             return;
         }
+    }
+    const auto routerKind = GetRouterEventKind(eventId);
+    const auto eventKind = GetEventKind(eventId);
+    if(GetIsRoutedInputEvent(eventKind)&&!m_isInputEnabled){if(m_eventCallback)m_eventCallback->SetAbortFlag(1);return;}
+    // 注入模式在启动前也保持原生事件隔离；关闭门禁不能让重复事件下落到 VTK。
+    if (m_isHostInjected && !m_isSendingInput
+        && GetIsRoutedInputEvent(eventKind)) {
+        if (m_eventCallback) m_eventCallback->SetAbortFlag(1);
+        return;
+    }
+    if (!m_isInputEnabled) return;
+    // Session 为每个 View 安装唯一 frame handler。存在该 handler 时，
+    // Timer 不再进入单 View TimeUpdateHandler，避免同一心跳重复 apply/render。
+    if (eventId == vtkCommand::TimerEvent && m_timerHandler) {
+        try {
+            const auto handler = m_timerHandler;
+            handler();
+        }
+        catch (...) {}
+        return;
     }
 
     auto* style = vtkInteractorStyle::SafeDownCast(caller);
@@ -690,6 +1149,7 @@ void StdViewContext::OnVTKEvent(
         && (eventId == vtkCommand::StartInteractionEvent
             || eventId == vtkCommand::EndInteractionEvent);
     if (isStyleBoundary) {
+        if (m_isCancellingStyle) return;
         if (!m_ports.state || !m_ports.update || !m_interactor
             || style != m_interactor->GetInteractorStyle()) {
             return;
@@ -704,7 +1164,11 @@ void StdViewContext::OnVTKEvent(
             if (m_isStyleInteracting) return;
             if (!m_ports.state->SetInteracting(source, true)) return;
             m_isStyleInteracting = true;
-            if (m_renderWindow) {
+            m_isStyleStateCleared = false;
+            m_isStyleStopped = false;
+            m_isStyleRateRestored = false;
+            (void)m_ports.update->SetInteractionPhase();
+            if (m_renderWindow && !m_isHostDriven) {
                 m_renderWindow->SetDesiredUpdateRate(
                     GetRenderRate(true));
             }
@@ -713,44 +1177,103 @@ void StdViewContext::OnVTKEvent(
         }
         if (eventId == vtkCommand::EndInteractionEvent) {
             if (!m_isStyleInteracting) return;
-            if (m_ports.state->SetInteracting(source, false)) {
-                m_isStyleInteracting = false;
-                if (m_renderWindow) {
+            if (!m_isStyleStateCleared) {
+                if (!m_ports.state->SetInteracting(source, false)) return;
+                m_isStyleStateCleared = true;
+            }
+            if (!m_isStyleRateRestored) {
+                (void)m_ports.update->SetInteractionPhase();
+                if (m_renderWindow && !m_isHostDriven) {
                     m_renderWindow->SetDesiredUpdateRate(
                         GetRenderRate(false));
                 }
-                // 最终静止质量仍由一次 heartbeat 收口；拖动过程不再按
-                // MouseMove 重复置脏或等待 Timer 才显示。
-                (void)m_ports.update->SetRenderNeeded();
+                m_isStyleRateRestored = true;
+            }
+            // 最终静止质量仍由一次 heartbeat 收口；拖动过程不再按
+            // MouseMove 重复置脏或等待 Timer 才显示。
+            if (m_ports.update->SetRenderNeeded()) {
+                m_isStyleInteracting = false;
+                m_isStyleStateCleared = false;
+                m_isStyleStopped = false;
+                m_isStyleRateRestored = false;
             }
             return;
         }
     }
 
-    const auto eventKind = GetEventKind(eventId);
-    if (eventKind == InteractionEventKind::Exit) {
+    if (routerKind == InteractionInternal::RouterEventKind::Exit) {
         (void)StopInput();
         return;
     }
-    if (eventKind == InteractionEventKind::None) return;
+    if (!routerKind && eventKind == InteractionEventKind::None) return;
 
     auto* interactor =
         vtkRenderWindowInteractor::SafeDownCast(caller);
     if (!interactor) return;
 
+    if(GetIsRoutedInputEvent(eventKind)&&m_isRoutingInput){if(m_eventCallback)m_eventCallback->SetAbortFlag(1);return;}
+    BooleanGuard routing(m_isRoutingInput);
     InteractionEvent event;
-    BuildInteractionEvent(event, interactor, eventKind);
+    if (routerKind) {
+        event.viewId=m_viewId;
+        event.vizMode=m_currentMode;
+        event.toolMode=m_toolMode;
+    } else {
+        BuildInteractionEvent(event, interactor, eventKind);
+    }
+    // 在捕获分发前保存 display 坐标；业务捕获期间也不丢失最新指针位置。
+    if(m_navigation&&event.area==InputArea::View&&GetIsRoutedInputEvent(eventKind)
+        &&eventKind!=InteractionEventKind::KeyPress&&eventKind!=InteractionEventKind::KeyRelease&&eventKind!=InteractionEventKind::TextInput)
+        m_navigation->SetPointerPosition(event.displayPosition.value_or(std::array<double,2>{static_cast<double>(event.x),static_cast<double>(event.y)}),event.displayScale);
+    bool releasedHandled=false;
+    if(const auto c=m_controller.lock())releasedHandled=InteractionControllerAccess::PrepareKeyEvent(*c,event);
+    else if(eventKind==InteractionEventKind::KeyPress) {
+        const auto key=InputBindingMatch::GetKey(event);if(!m_pressedKeys.insert(key).second)event.isAutoRepeat=true;
+    } else if(eventKind==InteractionEventKind::KeyRelease)m_pressedKeys.erase(InputBindingMatch::GetKey(event));
+    if(releasedHandled){if(m_isSendingInput){m_injectedResult={true,true,true};m_hasInjectedResult=true;}if(m_eventCallback)m_eventCallback->SetAbortFlag(1);return;}
+    if(const auto controller=m_controller.lock();controller&&InteractionControllerAccess::GetCancelMatched(*controller,event)&&m_interactionRouter.GetHasCapture()) {
+        event.isUserCancel=true;
+        InteractionControllerAccess::SetKeyHandled(*controller,event,true);
+        const auto result=m_interactionRouter.CancelCurrentCapture(event);
+        if(m_isSendingInput){m_injectedResult=result;m_hasInjectedResult=true;}
+        if(m_eventCallback)m_eventCallback->SetAbortFlag(1);
+        return;
+    }
     const auto dispatchMode =
-        eventKind == InteractionEventKind::Timer
+        routerKind == InteractionInternal::RouterEventKind::Timer
         ? RouterDispatchMode::Broadcast
         : RouterDispatchMode::FirstMatch;
-    const auto result =
-        m_interactionRouter.Dispatch(event, dispatchMode);
-
-    if (eventKind == InteractionEventKind::Timer
-        && m_timerHandler) {
-        m_timerHandler();
+    InteractionResult result;
+    bool restoreNavigation = false;
+    try {
+        // Only this dispatch can enqueue a reset. Drop it on unwind; a
+        // successful dispatch transfers the request to this event's cleanup.
+        struct ClearPending final {
+            bool& pending;
+            ~ClearPending() { pending = false; }
+        } clearPending{m_restoreNavigationPending};
+        {
+            const BooleanGuard canDefer(m_canDeferNavigationFallback);
+            result = m_interactionRouter.Dispatch(
+                InteractionInternal::RouterEvent{event, routerKind}, dispatchMode);
+        }
+        restoreNavigation = std::exchange(m_restoreNavigationPending, false);
     }
+    catch (...) {
+        result = {
+            true,
+            true,
+            false };
+    }
+    if (restoreNavigation) {
+        result.isSucceeded = SetToolMode(ToolMode::Navigation) && result.isSucceeded;
+    }
+    if(const auto c=m_controller.lock())InteractionControllerAccess::SetKeyHandled(*c,event,result.isHandled);
+    if (!routerKind && m_isSendingInput&&m_injectedEvent&&eventKind==m_injectedEvent->eventKind) {
+        m_injectedResult = result;
+        m_hasInjectedResult = true;
+    }
+
     if (result.isPropagationStopped && m_eventCallback) {
         m_eventCallback->SetAbortFlag(1);
     }
@@ -762,4 +1285,21 @@ double StdViewContext::GetRenderRate(
     constexpr double staticRate = 0.001;
     constexpr double fastRate = 15.0;
     return isInteracting ? fastRate : staticRate;
+}
+
+bool StdViewContext::SetInteractionController(std::shared_ptr<InteractionController> c,const std::string& id) {
+    if(!GetIsOwnerThread()||!c||id.empty())return false;
+    m_controller=c;m_viewId=id;m_defaultBindings.SetController(c,id);m_bindings=&m_defaultBindings;
+    InteractionControllerAccess::SetViewClass(*c,id,m_currentMode==VizMode::SliceTop_down||m_currentMode==VizMode::SliceFront_back||m_currentMode==VizMode::SliceLeft_right?InteractionViewClass::Slice:InteractionViewClass::ThreeD);
+    return true;
+}
+NavigationStatus StdViewContext::SetNavigation(std::shared_ptr<ViewNavigation> n) {
+    if(!GetIsOwnerThread())return NavigationStatus::WrongThread;
+    if(!m_navigation)return NavigationStatus::Unbound;
+    if(n&&n==m_navigation->GetNavigation())return NavigationStatus::Applied;
+    if(m_navigation->GetIsActive()) {
+        InteractionEvent event;event.eventKind=InteractionEventKind::Cancel;
+        if(!m_interactionRouter.CancelCapture(m_navigation->GetCaptureKey(),event).isSucceeded)return NavigationStatus::Failed;
+    }
+    return m_navigation->SetNavigation(std::move(n));
 }

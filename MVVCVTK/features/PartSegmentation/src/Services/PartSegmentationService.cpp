@@ -1,10 +1,13 @@
+#include "FeatureSupport/WorkLimit.h"
 #include "Services/PartSegmentationService.h"
+#include "LabelMapBuilder.h"
 
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
 #include <vtkMatrix3x3.h>
 #include <vtkPointData.h>
 #include <vtkType.h>
+#include <vtkUnsignedIntArray.h>
 
 #include <algorithm>
 #include <cmath>
@@ -19,9 +22,6 @@
 #include <utility>
 
 namespace {
-
-// 每标签 LUT 与离散等值面均为 O(partCount)，必须保持显式上限。
-constexpr std::uint32_t maxOverlayPartCount = 4096;
 
 bool GetProduct(
     const std::size_t left,
@@ -169,11 +169,11 @@ ScalarViewStatus BuildScalarView(
 
 std::string BuildBudgetMessage(
     const std::size_t requiredBytes,
-    const std::size_t maxWorkingBytes)
+    const WorkLimit maxWorkingBytes)
 {
     return "Part working-set budget is exceeded: requiredBytes="
         + std::to_string(requiredBytes)
-        + ", maxWorkingBytes=" + std::to_string(maxWorkingBytes) + ".";
+        + ", maxWorkingBytes=" + maxWorkingBytes.GetText() + ".";
 }
 
 std::string BuildSuccessMessage(const PartAlgorithmMetrics& metrics)
@@ -188,10 +188,34 @@ std::string BuildSuccessMessage(const PartAlgorithmMetrics& metrics)
         + ", catalogBytes=" + std::to_string(metrics.catalogBytes) + ".";
 }
 
+bool GetHistoryBytes(
+    const PartHistorySnapshot& previous,
+    std::size_t& historyBytes)
+{
+    historyBytes = 0;
+    if (!previous.labels && !previous.catalog) return true;
+    if (!previous.labels || !previous.catalog) return false;
+
+    std::size_t labelBytes = 0;
+    std::size_t catalogBytes = 0;
+    if (!GetProduct(
+            previous.labels->capacity(), sizeof(PartLabelId), labelBytes)
+        || !GetPartCatalogStorageBytes(
+            *previous.catalog, catalogBytes)
+        || catalogBytes > std::numeric_limits<std::size_t>::max()
+            - labelBytes) {
+        historyBytes = std::numeric_limits<std::size_t>::max();
+        return false;
+    }
+    historyBytes = labelBytes + catalogBytes;
+    return true;
+}
+
 } // namespace
 
-PartSegmentationService::PartSegmentationService()
-    : m_worker([this] { WorkerLoop(); })
+PartSegmentationService::PartSegmentationService(std::function<void()> onWorkAvailable)
+    : m_onWorkAvailable(std::move(onWorkAvailable))
+    , m_worker([this] { WorkerLoop(); })
 {
 }
 
@@ -204,6 +228,8 @@ PartSegmentationService::~PartSegmentationService() noexcept
             const std::lock_guard<std::mutex> lock(m_mutex);
             m_isStopping = true;
             m_cancelRequested.store(true, std::memory_order_release);
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    m_surfaceJob.reset();
         }
         m_workReady.notify_all();
         if (m_worker.joinable()) m_worker.join();
@@ -211,33 +237,145 @@ PartSegmentationService::~PartSegmentationService() noexcept
 }
 
 PartAdmissionStatus PartSegmentationService::Start(
-    TrustedImageSnapshot source,
+    VtkImageGridSnapshot source,
     PartSegmentationStartParams params,
-    const std::size_t maxWorkingBytes,
-    const std::uint64_t requestId)
+    const WorkLimit maxWorkingBytes,
+    const std::uint64_t requestId,
+    PartHistorySnapshot previous,
+    const std::uint64_t expectedResultRevision,
+    const std::uint64_t expectedCatalogRevision,
+    const std::size_t retainedSurfaceBytes)
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
     if (m_isStopping) return PartAdmissionStatus::Stopping;
-    if (m_isBusy || m_job || m_complete) return PartAdmissionStatus::Busy;
+    if ((m_isBusy && !m_isSurfaceBusy) || m_job || m_complete) return PartAdmissionStatus::Busy;
     if (!source || !source->image || requestId == 0
         || !std::isfinite(params.threshold)
         || params.minPartVoxels == 0
-        || maxWorkingBytes == 0) {
+        || maxWorkingBytes == 0
+        || (static_cast<bool>(previous.labels)
+            != static_cast<bool>(previous.catalog))
+        || (previous.catalog
+            && (previous.catalog->resultRevision
+                    != expectedResultRevision
+                || previous.catalog->catalogRevision
+                    != expectedCatalogRevision))
+        || (!previous.catalog
+            && (expectedResultRevision != 0
+                || expectedCatalogRevision != 0))) {
         return PartAdmissionStatus::InvalidRequest;
     }
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    m_surfaceJob.reset();
     m_cancelRequested.store(false, std::memory_order_release);
     m_progressPermille.store(0, std::memory_order_relaxed);
     m_progressRequestId.store(requestId, std::memory_order_release);
+    const bool isIndependentStart = !previous.catalog;
     m_job = Job{
-        std::move(source), std::move(params), maxWorkingBytes, requestId
+        std::move(source),
+        std::move(params),
+        maxWorkingBytes,
+        requestId,
+        std::move(previous),
+        expectedResultRevision,
+        expectedCatalogRevision,
+        isIndependentStart,
+        retainedSurfaceBytes
     };
+    m_workReady.notify_one();
+    ++m_executionRevision;
+    return PartAdmissionStatus::Accepted;
+}
+
+PartAdmissionStatus PartSegmentationService::StartEdit(PartEditJob edit)
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_isStopping) return PartAdmissionStatus::Stopping;
+    if ((m_isBusy && !m_isSurfaceBusy) || m_job || m_complete) return PartAdmissionStatus::Busy;
+    if (!GetPartEditBytes(edit.request)) return PartAdmissionStatus::BudgetExceeded;
+    if (!edit.source || !edit.source->image || !edit.previous.labels
+        || !edit.previous.catalog || edit.requestId == 0 || edit.maxWorkingBytes == 0
+        || edit.timeoutMs == 0 || (edit.timeoutMs.GetValue() && edit.timeoutMs > 86400000)
+        || edit.previous.catalog->catalogRevision != edit.request.expectedCatalogRevision) {
+        return PartAdmissionStatus::InvalidRequest;
+    }
+    Job job;
+    job.source = std::move(edit.source);
+    job.previous = std::move(edit.previous);
+    job.requestId = edit.requestId;
+    job.maxWorkingBytes = edit.maxWorkingBytes;
+    job.expectedResultRevision = job.previous.catalog->resultRevision;
+    job.expectedCatalogRevision = job.previous.catalog->catalogRevision;
+    job.retainedSurfaceBytes = edit.retainedBytes;
+    job.edit = std::move(edit);
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    m_surfaceJob.reset();
+    m_cancelRequested.store(false, std::memory_order_release);
+    m_progressPermille.store(0, std::memory_order_relaxed);
+    m_progressRequestId.store(job.requestId, std::memory_order_release);
+    m_job = std::move(job);
     m_workReady.notify_one();
     return PartAdmissionStatus::Accepted;
 }
 
+bool PartSegmentationService::StartSurface(PartSurfaceBuildRequest request,
+    DataRevisionRef labels, std::uint64_t requestId)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_isStopping || m_job || m_complete || (m_isBusy && !m_isSurfaceBusy)
+        || !GetDataRevisionRefValid(labels) || requestId == 0 || !request.labels) return false;
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_surfaceCancel = cancelled;
+    m_surfaceComplete.reset();
+    m_surfaceJob = SurfaceJob{std::move(request), labels, requestId, std::move(cancelled)};
+    m_workReady.notify_one();
+    return true;
+}
+
+std::optional<PartSurfaceCompletion> PartSegmentationService::RemoveSurfaceComplete()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto result = std::move(m_surfaceComplete);
+    m_surfaceComplete.reset();
+    return result;
+}
+
+void PartSegmentationService::StopSurface() noexcept
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    m_surfaceJob.reset();
+    m_surfaceComplete.reset();
+}
+
 void PartSegmentationService::StopRequest() noexcept
 {
+    const std::lock_guard<std::mutex> lock(m_mutex);
     m_cancelRequested.store(true, std::memory_order_release);
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    m_surfaceJob.reset();
+    ++m_executionRevision;
+}
+
+std::optional<HostInternal::FeatureOperationState> PartSegmentationService::GetExecutionState(
+    const std::uint64_t requestId) const
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    if (requestId == 0 || m_progressRequestId.load() != requestId) return std::nullopt;
+    HostInternal::FeatureOperationState state;
+    state.operation.requestId = requestId;
+    state.stateRevision = m_executionRevision;
+    state.progress = static_cast<double>(m_progressPermille.load()) / 1000.0;
+    if (m_complete) {
+        state.status = m_complete->status == PartResultStatus::Succeeded ? HostInternal::FeatureRunStatus::Ready
+            : m_complete->status == PartResultStatus::Cancelled ? HostInternal::FeatureRunStatus::Cancelled
+            : HostInternal::FeatureRunStatus::Failed;
+    }
+    else if (m_cancelRequested.load() && (m_job || m_isBusy)) state.status = HostInternal::FeatureRunStatus::Stopping;
+    else if (m_isBusy) state.status = HostInternal::FeatureRunStatus::Running;
+    else if (m_job) state.status = HostInternal::FeatureRunStatus::Preparing;
+    return state;
 }
 
 std::optional<PartLabelCandidate>
@@ -246,6 +384,7 @@ PartSegmentationService::GetComplete()
     const std::lock_guard<std::mutex> lock(m_mutex);
     auto complete = std::move(m_complete);
     m_complete.reset();
+    if (complete) ++m_executionRevision;
     return complete;
 }
 
@@ -266,10 +405,16 @@ std::optional<double> PartSegmentationService::GetProgress(
     return static_cast<double>(permille) / 1000.0;
 }
 
+bool PartSegmentationService::GetIsSurfaceBusy() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_isSurfaceBusy || m_surfaceJob.has_value() || m_surfaceComplete.has_value();
+}
+
 bool PartSegmentationService::GetIsBusy() const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
-    return m_isBusy || m_job.has_value() || m_complete.has_value();
+    return (m_isBusy && !m_isSurfaceBusy) || m_job.has_value() || m_complete.has_value();
 }
 
 bool PartSegmentationService::Stop(
@@ -279,6 +424,8 @@ bool PartSegmentationService::Stop(
         const std::lock_guard<std::mutex> lock(m_mutex);
         m_isStopping = true;
         m_cancelRequested.store(true, std::memory_order_release);
+    if (m_surfaceCancel) m_surfaceCancel->store(true);
+    m_surfaceJob.reset();
     }
     m_workReady.notify_all();
 
@@ -296,21 +443,17 @@ void PartSegmentationService::SetProgress(
     const std::uint64_t requestId,
     const double progress) noexcept
 {
-    if (m_progressRequestId.load(std::memory_order_acquire)
-        != requestId) {
-        return;
-    }
-    const double bounded = std::clamp(progress, 0.0, 1.0);
+    if (!std::isfinite(progress)
+        || m_progressRequestId.load(std::memory_order_acquire) != requestId) return;
     const auto target = static_cast<std::uint32_t>(
-        std::lround(bounded * 1000.0));
-    std::uint32_t current =
-        m_progressPermille.load(std::memory_order_relaxed);
-    while (current < target
-        && !m_progressPermille.compare_exchange_weak(
-            current,
-            target,
-            std::memory_order_release,
-            std::memory_order_relaxed)) {
+        std::lround(std::clamp(progress, 0.0, 1.0) * 1000.0));
+    if (m_progressPermille.load(std::memory_order_relaxed) >= target) return;
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    // 原子读只作无变化过滤；请求替换与正式发布仍在同一把锁下复核。
+    if (m_progressRequestId.load(std::memory_order_acquire) != requestId) return;
+    if (m_progressPermille.load(std::memory_order_relaxed) < target) {
+        m_progressPermille.store(target, std::memory_order_release);
+        ++m_executionRevision;
     }
 }
 
@@ -318,23 +461,61 @@ void PartSegmentationService::WorkerLoop() noexcept
 {
     for (;;) {
         Job job;
+        std::optional<SurfaceJob> surface;
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             m_workReady.wait(lock, [this] {
-                return m_isStopping || m_job.has_value();
+                return m_isStopping || m_job.has_value() || m_surfaceJob.has_value();
             });
-            if (m_isStopping && !m_job) break;
+            if (m_isStopping && !m_job && !m_surfaceJob) break;
+            if (!m_job) {
+                surface = std::move(m_surfaceJob);
+                m_surfaceJob.reset();
+                m_isSurfaceBusy = m_isBusy = true;
+            } else {
             job = std::move(*m_job);
             m_job.reset();
             m_isBusy = true;
+            ++m_executionRevision;
+            }
         }
 
+        if (surface) {
+            auto result = PartSurfaceProductBuilder::BuildProduct(surface->request,
+                [cancel = surface->cancelled] { return cancel->load(); }, {});
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_isSurfaceBusy = m_isBusy = false;
+                if (!surface->cancelled->load() && !m_isStopping)
+                    m_surfaceComplete = PartSurfaceCompletion{surface->labels, surface->requestId, std::move(result)};
+                // 收尾期间不得再进入宿主通知：宿主锁可能正被等待 join 的 UI 线程持有。
+                notify = !m_isStopping;
+            }
+            if (notify) { try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {} }
+            continue;
+        }
+
+        const auto started = std::chrono::steady_clock::now();
         PartLabelCandidate candidate = BuildCandidate(job);
+        if (job.edit && candidate.failureReason == PartFailureReason::Cancelled
+            && !m_cancelRequested.load(std::memory_order_acquire)
+            && std::chrono::steady_clock::now() >= job.edit->timeoutMs.GetDeadline(started)) {
+            candidate.status = PartResultStatus::Failed;
+            candidate.failureReason = PartFailureReason::TimedOut;
+            candidate.message = "Part edit deadline was exceeded.";
+        }
+        bool notify = false;
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             m_isBusy = false;
             m_complete = std::move(candidate);
+            ++m_executionRevision;
+            // 收尾期间宿主可能正等待本线程退出；此时只发布结果，不再回调宿主。
+            notify = !m_isStopping;
         }
+        // completion 已发布；通知只排队，业务仍由 owner tick 消费。
+        if (notify) { try { if (m_onWorkAvailable) m_onWorkAvailable(); } catch (...) {} }
     }
 
     {
@@ -349,10 +530,24 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
 {
     PartLabelCandidate candidate;
     candidate.requestId = job.requestId;
-    candidate.sourceVersion = job.source ? job.source->version : 0;
+    candidate.expectedResultRevision = job.expectedResultRevision;
+    candidate.expectedCatalogRevision = job.expectedCatalogRevision;
+    candidate.isIndependentStart = job.isIndependentStart;
+    candidate.sourceRevision = job.source && job.source->data
+        ? job.source->data->self : DataRevisionRef{};
+    candidate.sourceBindingRevision = job.source && job.source->binding
+        ? job.source->binding->revision : 0;
     candidate.failureReason = PartFailureReason::InvalidSource;
     candidate.message = "Part source is unavailable.";
     if (!job.source || !job.source->image) return candidate;
+
+    const auto deadline = job.edit
+        ? job.edit->timeoutMs.GetDeadline()
+        : std::chrono::steady_clock::time_point::max();
+    const auto getStopped = [this, deadline] {
+        return m_cancelRequested.load(std::memory_order_acquire)
+            || std::chrono::steady_clock::now() >= deadline;
+    };
 
     try {
         // snapshot 是 worker 读取期间唯一的 source owner。这里只建立只读
@@ -362,11 +557,6 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
         if (!image || !GetImageGeometry(*image, volume)) {
             candidate.failureReason = PartFailureReason::InvalidGeometry;
             candidate.message = "Part source geometry is invalid.";
-            return candidate;
-        }
-        if (volume.dimensions != job.source->dims) {
-            candidate.failureReason = PartFailureReason::InvalidGeometry;
-            candidate.message = "Part source dimensions are inconsistent.";
             return candidate;
         }
 
@@ -426,21 +616,91 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
             volume.validity = maskView;
         }
 
+        std::size_t historyBytes = 0;
+        // 编辑的 retainedBytes 已包含 Host 统计的全部历史（含 previous）；
+        // 普通分割只传旧 surface，因此仅普通分割需要在此追加 previous。
+        if (!GetHistoryBytes(job.previous, historyBytes)
+            || (!job.edit && job.retainedSurfaceBytes
+                > std::numeric_limits<std::size_t>::max() - historyBytes)) {
+            candidate.failureReason = PartFailureReason::BudgetExceeded;
+            candidate.requiredBytes = std::numeric_limits<std::size_t>::max();
+            candidate.message = BuildBudgetMessage(
+                candidate.requiredBytes, job.maxWorkingBytes);
+            return candidate;
+        }
+        historyBytes = job.edit ? std::max(historyBytes, job.retainedSurfaceBytes)
+            : historyBytes + job.retainedSurfaceBytes;
+        if (historyBytes >= job.maxWorkingBytes) {
+            candidate.failureReason = PartFailureReason::BudgetExceeded;
+            candidate.requiredBytes = historyBytes;
+            candidate.message = BuildBudgetMessage(
+                historyBytes, job.maxWorkingBytes);
+            return candidate;
+        }
+
         PartAlgorithmParams params;
         params.threshold = job.params.threshold;
         params.minPartVoxels = job.params.minPartVoxels;
-        params.maxPartCount = maxOverlayPartCount;
-        params.maxWorkingBytes = job.maxWorkingBytes;
+        params.maxWorkingBytes = job.maxWorkingBytes - historyBytes;
+        const auto started = std::chrono::steady_clock::now();
+        const auto elapsedMs = [](const auto& since) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - since).count();
+        };
+        std::int64_t labelMs = 0;
+        std::int64_t lineageMs = 0;
+        std::int64_t freezeMs = 0;
+        GridGeometry3D geometry{ volume.extent, volume.dimensions, volume.spacing,
+            volume.origin, volume.direction, "RAS" };
+        const auto sourcePayload = job.source->data
+            ? std::dynamic_pointer_cast<const ImageGrid3DPayload>(job.source->data->payload) : nullptr;
+        if (sourcePayload) geometry.coordinateFrame = sourcePayload->GetGeometry().coordinateFrame;
+        if (job.edit) {
+            PartEditBuildResult edited;
+            if (std::holds_alternative<PartHistoryEdit>(job.edit->request.operation)) {
+                edited = PartLabelEditor::BuildRestore(job.previous, job.edit->restored,
+                    job.maxWorkingBytes - historyBytes, getStopped);
+            }
+            else {
+                PartEditInput editInput;
+                editInput.volume = volume;
+                editInput.coordinateFrame = geometry.coordinateFrame;
+                editInput.sourceRevision = job.source->data->self;
+                editInput.previous = job.previous;
+                editInput.request = job.edit->request;
+                editInput.editRoi = job.edit->editRoi;
+                editInput.protectionRoi = job.edit->protectionRoi;
+                editInput.maxWorkingBytes = job.maxWorkingBytes - historyBytes;
+                edited = PartLabelEditor::BuildLabels(editInput, m_identities, getStopped);
+            }
+            candidate.requiredBytes = edited.requiredBytes > std::numeric_limits<std::size_t>::max() - historyBytes
+                ? std::numeric_limits<std::size_t>::max() : edited.requiredBytes + historyBytes;
+            if (edited.failureReason != PartFailureReason::None || !edited.labels || !edited.catalog) {
+                candidate.failureReason = edited.failureReason;
+                candidate.status = edited.failureReason == PartFailureReason::Cancelled
+                    ? PartResultStatus::Cancelled : PartResultStatus::Failed;
+                candidate.message = edited.message;
+                return candidate;
+            }
+            candidate.labelPayload = std::move(edited.labelPayload);
+            candidate.labels = std::move(edited.labels);
+            candidate.catalog = std::move(edited.catalog);
+            labelMs = elapsedMs(started);
+            SetProgress(job.requestId, 0.9);
+        }
+        else {
         auto result = ClassicalPartSegmenter::BuildLabels(
             volume,
             params,
-            [this] {
-                return m_cancelRequested.load(std::memory_order_acquire);
-            },
+            getStopped,
             [this, requestId = job.requestId](const double progress) {
-                SetProgress(requestId, progress);
+                SetProgress(requestId, progress * 0.9);
             });
-        candidate.requiredBytes = result.requiredBytes;
+        labelMs = elapsedMs(started);
+        candidate.requiredBytes = result.requiredBytes
+            > std::numeric_limits<std::size_t>::max() - historyBytes
+            ? std::numeric_limits<std::size_t>::max()
+            : result.requiredBytes + historyBytes;
         candidate.metrics = result.metrics;
         if (result.error != PartAlgorithmError::None) {
             if (result.error == PartAlgorithmError::Cancelled) {
@@ -451,12 +711,12 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
             else if (result.error == PartAlgorithmError::BudgetExceeded) {
                 candidate.failureReason = PartFailureReason::BudgetExceeded;
                 candidate.message = BuildBudgetMessage(
-                    result.requiredBytes, job.maxWorkingBytes);
+                    candidate.requiredBytes, job.maxWorkingBytes);
             }
             else if (result.error == PartAlgorithmError::LabelOverflow) {
                 candidate.failureReason = PartFailureReason::BudgetExceeded;
                 candidate.message =
-                    "Part count exceeds the bounded overlay limit.";
+                    "Part count exceeds the label representation.";
             }
             else if (result.error == PartAlgorithmError::InvalidInput) {
                 candidate.failureReason = PartFailureReason::InvalidGeometry;
@@ -469,18 +729,126 @@ PartLabelCandidate PartSegmentationService::BuildCandidate(
             return candidate;
         }
 
-        candidate.labels =
-            std::make_shared<std::vector<std::uint32_t>>(
-                std::move(result.labels));
-        candidate.status = PartResultStatus::Succeeded;
-        candidate.failureReason = PartFailureReason::None;
-        candidate.message = BuildSuccessMessage(result.metrics);
+        const auto freezeStarted = std::chrono::steady_clock::now();
+        candidate.labelPayload = LabelMapBuilder::Build(geometry,
+            std::make_unique<std::vector<PartLabelId>>(std::move(result.labels)), getStopped,
+            "PartSegmentation.labels", "Part segmentation");
+        freezeMs = elapsedMs(freezeStarted);
+        if (!candidate.labelPayload) {
+            candidate.status = getStopped() ? PartResultStatus::Cancelled : PartResultStatus::Failed;
+            candidate.failureReason = candidate.status == PartResultStatus::Cancelled
+                ? PartFailureReason::Cancelled : PartFailureReason::InvalidGeometry;
+            candidate.message = "Part label freezing did not complete.";
+            return candidate;
+        }
+        candidate.labels = candidate.labelPayload->GetLabels();
+        PartLineageRequest lineageRequest;
+        lineageRequest.previous = job.previous;
+        lineageRequest.currentLabels = candidate.labels;
+        lineageRequest.currentMetricsByLabel =
+            std::move(result.metricsByLabel);
+        lineageRequest.nextResultRevision = job.expectedResultRevision == 0
+            ? 1 : job.expectedResultRevision + 1U;
+        lineageRequest.maxWorkingBytes =
+            job.maxWorkingBytes - job.retainedSurfaceBytes;
+        const auto lineageStarted = std::chrono::steady_clock::now();
+        auto lineage = PartLineageMatcher::BuildCatalog(
+            std::move(lineageRequest),
+            m_identities,
+            getStopped);
+        lineageMs = elapsedMs(lineageStarted);
+        const auto lineageRequiredBytes = lineage.requiredBytes
+            > std::numeric_limits<std::size_t>::max() - job.retainedSurfaceBytes
+            ? std::numeric_limits<std::size_t>::max()
+            : lineage.requiredBytes + job.retainedSurfaceBytes;
+        candidate.requiredBytes = std::max(
+            candidate.requiredBytes, lineageRequiredBytes);
+        if (!lineage.catalog) {
+            candidate.failureReason = lineage.failureReason;
+            candidate.status = lineage.failureReason
+                    == PartFailureReason::Cancelled
+                ? PartResultStatus::Cancelled : PartResultStatus::Failed;
+            candidate.message = lineage.failureReason
+                    == PartFailureReason::BudgetExceeded
+                ? BuildBudgetMessage(
+                    lineageRequiredBytes, job.maxWorkingBytes)
+                : lineage.failureReason == PartFailureReason::Cancelled
+                    ? "Part request was cancelled."
+                    : "Part catalog construction failed.";
+            candidate.labels.reset();
+            return candidate;
+        }
+        candidate.catalog = std::move(lineage.catalog);
+        }
+        if (!candidate.labelPayload) {
+            const auto freezeStarted = std::chrono::steady_clock::now();
+            if (job.edit && job.edit->restoredPayload
+                && candidate.labels == job.edit->restoredPayload->GetLabels()) {
+                candidate.labelPayload = job.edit->restoredPayload;
+            }
+            else {
+                std::size_t catalogBytes = 0, copyBytes = 0;
+                if (!GetPartCatalogStorageBytes(*candidate.catalog, catalogBytes)
+                    || catalogBytes > std::numeric_limits<std::size_t>::max() - historyBytes
+                    || !GetProduct(candidate.labels->size(), 2U * sizeof(PartLabelId), copyBytes)
+                    || copyBytes > std::numeric_limits<std::size_t>::max() - historyBytes - catalogBytes) {
+                    candidate.requiredBytes = std::numeric_limits<std::size_t>::max();
+                }
+                else candidate.requiredBytes = std::max(candidate.requiredBytes, historyBytes + catalogBytes + copyBytes);
+                if (candidate.requiredBytes > job.maxWorkingBytes) {
+                    candidate.failureReason = PartFailureReason::BudgetExceeded;
+                    candidate.message = BuildBudgetMessage(candidate.requiredBytes, job.maxWorkingBytes);
+                    return candidate;
+                }
+                candidate.labelPayload = std::make_shared<const LabelMap3DPayload>(
+                    geometry, LabelMapValues{candidate.labels}, std::vector<LabelDefinition>{},
+                    "PartSegmentation.labels", "Part segmentation");
+            }
+            candidate.labels = candidate.labelPayload->GetLabels();
+            freezeMs += elapsedMs(freezeStarted);
+        }
         candidate.extent = volume.extent;
         candidate.dimensions = volume.dimensions;
         candidate.spacing = volume.spacing;
         candidate.origin = volume.origin;
         candidate.direction = volume.direction;
-        candidate.parts = std::move(result.parts);
+        // 标签和目录构成业务结果；发布后才在既有受控 worker 上请求可选表面。
+        const std::int64_t surfaceMs = 0;
+        if (getStopped()) {
+            candidate.status = PartResultStatus::Cancelled;
+            candidate.failureReason = PartFailureReason::Cancelled;
+            return candidate;
+        }
+        const auto freezeStarted = std::chrono::steady_clock::now();
+        candidate.labelImage = vtkSmartPointer<vtkImageData>::New();
+        candidate.labelImage->SetExtent(candidate.extent.data());
+        candidate.labelImage->SetSpacing(candidate.spacing.data());
+        candidate.labelImage->SetOrigin(candidate.origin.data());
+        auto direction = vtkSmartPointer<vtkMatrix3x3>::New();
+        direction->DeepCopy(candidate.direction.data());
+        candidate.labelImage->SetDirectionMatrix(direction);
+        auto labelScalars = vtkSmartPointer<vtkUnsignedIntArray>::New();
+        // 数组由 DataGraph payload 管理；此 VTK 壳只供 Feature 私有 mapper 只读使用。
+        labelScalars->SetArray(const_cast<unsigned int*>(candidate.labels->data()),
+            static_cast<vtkIdType>(candidate.labels->size()), 1);
+        candidate.labelImage->GetPointData()->SetScalars(labelScalars);
+        if (getStopped()) {
+            candidate.status = PartResultStatus::Cancelled;
+            candidate.failureReason = PartFailureReason::Cancelled;
+            candidate.message = "Part request was cancelled before publication.";
+            return candidate;
+        }
+        candidate.metrics.peakWorkingBytes = std::max(
+            candidate.metrics.peakWorkingBytes, candidate.requiredBytes);
+        candidate.status = PartResultStatus::Succeeded;
+        candidate.failureReason = PartFailureReason::None;
+        candidate.message = BuildSuccessMessage(candidate.metrics)
+            + " surfaceBytes="
+            + std::to_string(candidate.surfaceBytes) + "."
+            + " labelsMs=" + std::to_string(labelMs)
+            + " lineageMs=" + std::to_string(lineageMs)
+            + " surfaceMs=" + std::to_string(surfaceMs)
+            + " freezeMs=" + std::to_string(freezeMs + elapsedMs(freezeStarted)) + ".";
         SetProgress(job.requestId, 1.0);
         return candidate;
     }

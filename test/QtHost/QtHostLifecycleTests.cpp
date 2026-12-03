@@ -1,7 +1,12 @@
+// 测试用途：验证宿主会话、视图与观察者的创建、挂载、停止和资源释放。
+#include "../TestTimer.h"
+#include "Host/Internal/HostSessionAccess.h"
+#include "Host/Internal/HostTimerControl.h"
 #include "QtHostMethodCases.h"
 
 #include "App/AppState.h"
 #include "Data/DataManager.h"
+#include "Data/DataPayloads.h"
 #include "Host/HostFeature.h"
 #include "Host/HostViewRuntimeRegistry.h"
 #include "Host/Types/HostRequestTypes.h"
@@ -11,9 +16,11 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkWeakPointer.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -39,6 +46,7 @@ public:
 
     bool AttachHost(const HostFeatureContext& context) override
     {
+        savedContext = context;
         if (isAttachThrowing) {
             throw 1;
         }
@@ -127,6 +135,7 @@ public:
     }
 
     std::string m_id;
+    HostFeatureContext savedContext;
     std::shared_ptr<FeatureViewDirectory> m_views;
     std::shared_ptr<FeatureHostControl> m_host;
     int attachCount = 0;
@@ -151,6 +160,21 @@ HostSessionConfig GetSessionConfig()
     return config;
 }
 
+// 提供 sendOwnerTask 的会话走异步关闭契约：首次 Stop 只提交取消并返回
+// StopPending，需由 owner 侧按节奏泵送。测试用有界循环模拟宿主节奏，
+// 只把“泵送到真正 Stopped”作为成功，不降低任何既有断言。
+bool PumpPendingStopsUntil(const std::size_t expectedCount)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (HostInternal::HostSessionAccess::GetPendingSessionStopCount() > expectedCount
+        && std::chrono::steady_clock::now() < deadline) {
+        (void)HostInternal::HostSessionAccess::DrainPendingStops();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return HostInternal::HostSessionAccess::GetPendingSessionStopCount() == expectedCount;
+}
+
 HostCoreServices GetCoreServices()
 {
     HostCoreServices core;
@@ -169,15 +193,7 @@ bool SendTimer(
     const int idOffset = 0)
 {
     if (!interactor) return false;
-    int timerId = interactor->GetTimerEventId();
-    if (timerId == 0) {
-        for (int candidate = 1; candidate <= 64; ++candidate) {
-            if (interactor->GetTimerDuration(candidate) != 0) {
-                timerId = candidate;
-                break;
-            }
-        }
-    }
+    int timerId = GetTestTimerId(interactor);
 
     if (timerId == 0) return false;
     timerId += idOffset;
@@ -319,9 +335,31 @@ int StartLifecycleDeathCase(
     return 16;
 }
 
+bool GetDependentFeaturesStopped()
+{
+    struct Feature final:HostFeature {
+        std::string id;bool& consumerGone;bool producer;int attempts=0;
+        Feature(std::string name,bool& gone,bool isProducer):id(std::move(name)),consumerGone(gone),producer(isProducer){}
+        std::string_view GetFeatureId() const noexcept override {return id;}
+        bool AttachHost(const HostFeatureContext&) override {return true;}
+        bool DetachHost() override {
+            ++attempts;
+            if(producer)return consumerGone;
+            consumerGone=true;return true;
+        }
+        bool OnHostTick() override {return true;}
+    };
+    bool consumerGone=false;VtkAppHostSession session(GetSessionConfig());
+    auto producer=std::make_shared<Feature>("z-producer",consumerGone,true);
+    auto consumer=std::make_shared<Feature>("a-consumer",consumerGone,false);
+    return session.BuildSession()&&session.AttachFeature(producer)&&session.AttachFeature(consumer)&&session.Stop()
+        &&consumer->attempts==1&&producer->attempts==2;
+}
+
 int GetLifecycleFailCount()
 {
-    int failureCount = 0;
+    int failureCount = GetCaseResult(GetDependentFeaturesStopped(),
+        "Session Stop closes consumers after a blocked producer and retries only after progress")?0:1;
     std::weak_ptr<IHostViewDirectory> staleDirectory;
     std::optional<HostDataRoute> retainedDataRoute;
     std::optional<HostViewRoute> retainedViewRoute;
@@ -379,11 +417,11 @@ int GetLifecycleFailCount()
     rejectedLoad.filePath = "missing.raw";
     int rejectedCallbackCount = 0;
     failureCount += GetCaseResult(
-        !emptySession.SendRequest(
+        !(emptySession.SendRequest(
             std::move(rejectedLoad),
-            [&rejectedCallbackCount](bool) {
+            [&rejectedCallbackCount](HostResult) {
                 ++rejectedCallbackCount;
-            })
+            }).status == HostAdmissionStatus::Accepted)
             && rejectedCallbackCount == 0,
         "Session Build failure rejects request without callback") ? 0 : 1;
 
@@ -412,7 +450,7 @@ int GetLifecycleFailCount()
         isWorkerStopAccepted = stopSession.Stop();
     });
     stopWorker.join();
-    const auto workerStopState = stopSession.GetStopState();
+    const auto workerStopState = HostInternal::GetSessionStopState(stopSession);
     HostViewTarget stoppedTarget;
     stoppedTarget.viewId = "lifecycle";
     const auto requestedStopScene =
@@ -423,12 +461,12 @@ int GetLifecycleFailCount()
     failureCount += GetCaseResult(
         isStopBuilt
             && !isWorkerStopAccepted
-            && workerStopState == HostStopState::StopRequested
+            && workerStopState == HostInternal::StopState::StopRequested
             && !requestedStopScene
             && requestedStopScenes.empty()
             && isOwnerStopAccepted
             && stopSession.GetIsStopped()
-            && stopSession.GetStopState() == HostStopState::Stopped
+            && HostInternal::GetSessionStopState(stopSession) == HostInternal::StopState::Stopped
             && stopSession.GetRenderViewEndpoints().empty()
             && !stopSession.GetRenderViewEndpoint("lifecycle")
             && !stopSession.GetPrimaryEndpoint()
@@ -440,7 +478,7 @@ int GetLifecycleFailCount()
             && stoppedRead.error == ImageReadError::NoImage
             && stoppedRead.requiredBytes == 0
             && !stoppedRead.state
-            && stopSession.GetStopState() == HostStopState::Stopped
+            && HostInternal::GetSessionStopState(stopSession) == HostInternal::StopState::Stopped
             && stopSession.Stop(),
         "Session Stop is retryable, idempotent, and getters do not rebuild it") ? 0 : 1;
 
@@ -473,15 +511,17 @@ int GetLifecycleFailCount()
         ownerTasks.clear();
         ownerTask();
     }
+    // 异步关闭契约下 owner 任务的首次 Stop 可能仍是 StopPending；按宿主节奏泵送。
+    const bool isDeferredReleased = PumpPendingStopsUntil(0);
     failureCount += GetCaseResult(
         isDeferredBuilt
             && isDeferredQueued
             && !deferredInteractor
-            && VtkAppHostSession::GetPendingStopCount() == 0,
+            && isDeferredReleased,
         "Wrong-thread destruction delegates final Stop to the Qt owner executor") ? 0 : 1;
 
     const auto staleInitialCount =
-        VtkAppHostSession::GetPendingStopCount();
+        HostInternal::HostSessionAccess::GetPendingSessionStopCount();
     std::vector<std::function<void()>> staleTasks;
     auto staleConfig = GetSessionConfig();
     staleConfig.sendOwnerTask = [&staleTasks](
@@ -502,10 +542,10 @@ int GetLifecycleFailCount()
         });
     staleWorker.join();
     const bool isStaleQueued = staleTasks.size() == 1
-        && VtkAppHostSession::GetPendingStopCount()
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
             == staleInitialCount + 1;
     const bool isStalePumped =
-        VtkAppHostSession::SendPendingStops();
+        PumpPendingStopsUntil(staleInitialCount);
     auto liveSession = std::make_unique<VtkAppHostSession>(
         GetSessionConfig());
     const bool isLiveBuilt = liveSession->BuildSession();
@@ -529,19 +569,25 @@ int GetLifecycleFailCount()
             && isLiveRetained
             && isLiveStopped
             && !liveInteractor
-            && VtkAppHostSession::GetPendingStopCount()
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == staleInitialCount,
         "A delayed Stop callback is token-idempotent and cannot stop a newer Session") ? 0 : 1;
 
     const auto getReaperValid = [](
         const std::optional<bool> isDispatcherThrowing) {
         const auto initialCount =
-            VtkAppHostSession::GetPendingStopCount();
-        int diagnosticCount = 0;
+            HostInternal::HostSessionAccess::GetPendingSessionStopCount();
         auto config = GetSessionConfig();
-        config.sendDiagnostic = [&diagnosticCount](const std::string&) {
-            ++diagnosticCount;
-        };
+        // B4 removed the public diagnostic hook; the host still writes the same
+        // message to stderr. RAII keeps the global stream restored on throw.
+        struct StderrCapture final {
+            std::ostringstream stream;
+            std::streambuf* previous = std::cerr.rdbuf(stream.rdbuf());
+            StderrCapture() = default;
+            ~StderrCapture() { std::cerr.rdbuf(previous); }
+            StderrCapture(const StderrCapture&) = delete;
+            StderrCapture& operator=(const StderrCapture&) = delete;
+        } capture;
         if (isDispatcherThrowing) {
             config.sendOwnerTask = [isDispatcherThrowing](
                 std::function<void()>) {
@@ -562,16 +608,18 @@ int GetLifecycleFailCount()
                 session.reset();
             });
         worker.join();
+        const bool hasDiagnostic =
+            capture.stream.str().find("StopPending") != std::string::npos;
         const bool isRetained = interactor
-            && VtkAppHostSession::GetPendingStopCount()
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == initialCount + 1;
         const bool isReleased =
-            VtkAppHostSession::SendPendingStops();
+            PumpPendingStopsUntil(initialCount);
         return isRetained
             && isReleased
             && !interactor
-            && diagnosticCount > 0
-            && VtkAppHostSession::GetPendingStopCount()
+            && hasDiagnostic
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == initialCount;
     };
     failureCount += GetCaseResult(
@@ -585,7 +633,7 @@ int GetLifecycleFailCount()
         "Throwing owner dispatch remains recoverable by the owner reaper") ? 0 : 1;
 
     const auto pendingBaseCount =
-        VtkAppHostSession::GetPendingStopCount();
+        HostInternal::HostSessionAccess::GetPendingSessionStopCount();
     std::vector<std::function<void()>> retryTasks;
     auto retryConfig = GetSessionConfig();
     retryConfig.sendOwnerTask = [&retryTasks](
@@ -611,19 +659,33 @@ int GetLifecycleFailCount()
     retryWorker.join();
     const bool isRetryQueued = retryTasks.size() == 1
         && retryInteractor
-        && VtkAppHostSession::GetPendingStopCount()
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
             == pendingBaseCount + 1;
     if (!retryTasks.empty()) {
         auto ownerTask = std::move(retryTasks.front());
         retryTasks.clear();
         ownerTask();
     }
+    // 异步 Stop 在 owner 派发模式下 0 ms 返回；render lane 未收口时会先停在
+    // render tasks 而不进入 Feature 退休。保持 isDetachFailing，按 owner 节奏
+    // 泵到第一次真实 detach 尝试，再验证 StopPending 被保留。
+    const auto detachDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(10);
+    while (retryInteractor
+        && reaperFeature->detachTryCount == 0
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
+            == pendingBaseCount + 1
+        && std::chrono::steady_clock::now() < detachDeadline) {
+        (void)HostInternal::HostSessionAccess::DrainPendingStops();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const bool isFirstStopRetained = retryInteractor
-        && VtkAppHostSession::GetPendingStopCount()
+        && reaperFeature->detachTryCount >= 1
+        && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
             == pendingBaseCount + 1;
     reaperFeature->isDetachFailing = false;
     const bool isRetryReleased =
-        VtkAppHostSession::SendPendingStops();
+        PumpPendingStopsUntil(pendingBaseCount);
     failureCount += GetCaseResult(
         isRetryBuilt
             && isRetryQueued
@@ -632,7 +694,7 @@ int GetLifecycleFailCount()
             && !retryInteractor
             && reaperFeature->detachTryCount >= 2
             && reaperFeature->detachCount == 1
-            && VtkAppHostSession::GetPendingStopCount()
+            && HostInternal::HostSessionAccess::GetPendingSessionStopCount()
                 == pendingBaseCount,
         "Deferred Stop failure remains owned and succeeds through owner retry") ? 0 : 1;
 
@@ -642,11 +704,11 @@ int GetLifecycleFailCount()
     movedLoad.filePath = "missing.raw";
     int movedCallbackCount = 0;
     failureCount += GetCaseResult(
-        !moveSource.SendRequest(
+        !(moveSource.SendRequest(
             std::move(movedLoad),
-            [&movedCallbackCount](bool) {
+            [&movedCallbackCount](HostResult) {
                 ++movedCallbackCount;
-            })
+            }).status == HostAdmissionStatus::Accepted)
             && movedCallbackCount == 0
             && moveSource.GetRenderViewEndpoints().empty()
             && !moveSource.GetRenderViewEndpoint("lifecycle")
@@ -667,8 +729,11 @@ int GetLifecycleFailCount()
         !session->GetSceneViewState(unbuiltTarget)
             && session->GetSceneViewStates().empty(),
         "Scene getters reject an unbuilt Session") ? 0 : 1;
+    const bool isLifecycleBuilt = session->BuildSession();
+    const bool isLifecycleStarted =
+        isLifecycleBuilt && HostInternal::ActivateSession(*session);
     failureCount += GetCaseResult(
-        session->BuildSession(),
+        isLifecycleBuilt && isLifecycleStarted,
         "Lifecycle fixture builds a Session") ? 0 : 1;
 
     auto rejectedAttach =
@@ -724,30 +789,40 @@ int GetLifecycleFailCount()
         && sceneFeatureZ->SetActiveViews(activeViews);
     const HostViewTarget sceneTarget{
         "lifecycle", false, HostRenderViewRole::Primary3D };
+    const auto* sceneEndpoint = session->GetPrimaryEndpoint();
+    const bool isActiveSceneFlushed = sceneEndpoint
+        && SendTimer(sceneEndpoint->interactor);
     const auto activeScene = session->GetSceneViewState(sceneTarget);
     const std::vector<std::string> expectedSceneFeatureIds{
         "a-scene-feature", "z-scene-feature" };
     sceneFeatureZ->isDetachFailing = true;
     const bool isSceneDetachRejected =
         !session->DetachFeature(*sceneFeatureZ);
+    const bool isRejectedSceneFlushed = sceneEndpoint
+        && SendTimer(sceneEndpoint->interactor);
     const auto rejectedScene = session->GetSceneViewState(sceneTarget);
     sceneFeatureZ->isDetachFailing = false;
     const bool isSceneFeatureZDetached =
         session->DetachFeature(*sceneFeatureZ);
+    const bool isDetachedSceneFlushed = sceneEndpoint
+        && SendTimer(sceneEndpoint->interactor);
     const auto detachedScene = session->GetSceneViewState(sceneTarget);
     const bool isSceneFeatureADetached =
         session->DetachFeature(*sceneFeatureA);
     failureCount += GetCaseResult(
         isSceneFeatureASet
             && isSceneFeatureZSet
+            && isActiveSceneFlushed
             // feature-a 仍只保留 AttachInput；清空 active views 后不得进入场景投影。
             && feature->isAttached
             && activeScene
             && activeScene->activeFeatureIds == expectedSceneFeatureIds
             && isSceneDetachRejected
+            && isRejectedSceneFlushed
             && rejectedScene
             && rejectedScene->activeFeatureIds == expectedSceneFeatureIds
             && isSceneFeatureZDetached
+            && isDetachedSceneFlushed
             && detachedScene
             && detachedScene->activeFeatureIds
                 == std::vector<std::string>{ "a-scene-feature" }
@@ -767,7 +842,7 @@ int GetLifecycleFailCount()
         HostViewResetRequest reset;
         reset.targetView.viewId = "lifecycle";
         isCrossRequestAccepted =
-            session->SendRequest(std::move(reset));
+            (session->SendRequest(std::move(reset)).status == HostAdmissionStatus::Accepted);
         isCrossAttachAccepted =
             session->AttachFeature(crossThreadFeature);
         isCrossDetachAccepted =
@@ -799,7 +874,7 @@ int GetLifecycleFailCount()
             && !session->AttachFeature(emptyId),
         "Feature registry rejects duplicate object, duplicate ID and empty ID") ? 0 : 1;
 
-    HostTimerConfig timer;
+    HostInternal::TimerConfig timer;
     timer.isTimerEnabled = true;
     timer.targetView = {
         "lifecycle", false,
@@ -809,6 +884,7 @@ int GetLifecycleFailCount()
     std::thread::id completeThread;
     bool isComplete = false;
     bool isQueued = false;
+    feature->tickCount = 0;
     std::thread worker([&]() {
         isQueued = feature->SendOwnerComplete([&]() {
             completeThread = std::this_thread::get_id();
@@ -819,7 +895,7 @@ int GetLifecycleFailCount()
     failureCount += GetCaseResult(
         isQueued && !isComplete,
         "Feature completion is queued without running on the worker thread") ? 0 : 1;
-    if (session->AttachTimer(timer)
+    if (HostInternal::SetSessionTimer(*session, timer)
         && endpoint
         && endpoint->interactor) {
         (void)SendTimer(endpoint->interactor, 1);
@@ -835,6 +911,138 @@ int GetLifecycleFailCount()
             && isComplete
             && completeThread == ownerThread,
         "Session tick calls the Feature and drains completion on the owner thread") ? 0 : 1;
+
+    {
+        // 故意保存旧端口：同 ID 重新挂载不能恢复旧实例的写入和回调资格。
+        auto scoped = std::make_shared<FakeHostFeature>("feature-scoped");
+        const bool isScopedAttached = session->AttachFeature(scoped);
+        const auto oldPorts = scoped->savedContext;
+        int oldNotifications = 0;
+        int oldCompletions = 0;
+        bool hasDetached = false;
+        bool isLateComplete = false;
+        const auto oldObserver = oldPorts.data->AttachDataChange(
+            [&](const DataChangeSet&) { ++oldNotifications; });
+        const bool isOldQueued = oldPorts.host->SendOwnerComplete(
+            [&]() { ++oldCompletions; isLateComplete = hasDetached; });
+        scoped->isDetachFailing = true;
+        const bool isScopedRetry = !session->DetachFeature(*scoped)
+            && GetDataEntityIdValid(oldPorts.data->CreateDataEntityId());
+        scoped->isDetachFailing = false;
+        bool isReentryRejected = false;
+        struct ReleaseProbe final {
+            VtkAppHostSession& session;
+            const std::shared_ptr<FakeHostFeature>& feature;
+            bool& isRejected;
+            ReleaseProbe(VtkAppHostSession& host,
+                const std::shared_ptr<FakeHostFeature>& attached, bool& rejected)
+                : session(host), feature(attached), isRejected(rejected) {}
+            ~ReleaseProbe()
+            {
+                isRejected = !session.DetachFeature(*feature)
+                    && !session.AttachFeature(feature) && !session.Stop();
+            }
+        };
+        auto releaseProbe = std::make_shared<ReleaseProbe>(
+            *session, scoped, isReentryRejected);
+        oldPorts.data->AttachDataChange(
+            [releaseProbe](const DataChangeSet&) { (void)releaseProbe; });
+        releaseProbe.reset();
+        const bool isScopedDetached = session->DetachFeature(*scoped);
+        hasDetached = isScopedDetached;
+        const bool isScopedReattached = session->AttachFeature(scoped);
+        const auto newPorts = scoped->savedContext;
+        int newNotifications = 0;
+        int newCompletions = 0;
+        const auto newObserver = newPorts.data->AttachDataChange(
+            [&](const DataChangeSet&) { ++newNotifications; });
+        const bool isNewQueued = newPorts.host->SendOwnerComplete(
+            [&]() { ++newCompletions; });
+        const auto createCommit = [](const std::shared_ptr<TrustedDataPort>& port) {
+            DataRevisionDraft draft;
+            draft.entityId = port->CreateDataEntityId();
+            draft.type = DataTypes::recordTable;
+            draft.payload = std::make_shared<const RecordTablePayload>(
+                DataTypes::recordTable, "lifecycle",
+                std::vector<RecordColumn>{
+                    { "value", std::vector<std::uint64_t>{ 1 } } });
+            DataTransaction transaction;
+            transaction.outputs.push_back(std::move(draft));
+            return transaction;
+        };
+        // 用新端口生成合法事务，使拒绝确实来自旧挂载门禁。
+        const auto staleCommit = oldPorts.data->SetDataCommit(createCommit(newPorts.data));
+        const auto freshCommit = newPorts.data->SetDataCommit(createCommit(newPorts.data));
+        const auto staleObserver = oldPorts.data->AttachDataChange(
+            [&](const DataChangeSet&) { ++oldNotifications; });
+        const bool isStaleQueued = oldPorts.host->SendOwnerComplete(
+            [&]() { ++oldCompletions; });
+        (void)SendTimer(endpoint->interactor);
+        failureCount += GetCaseResult(
+            isScopedAttached && oldObserver != 0 && isOldQueued
+                && isScopedRetry && isScopedDetached && isScopedReattached
+                && isReentryRejected
+                && newObserver != 0 && isNewQueued
+                && staleCommit.status == DataCommitStatus::Rejected
+                && freshCommit.status == DataCommitStatus::Succeeded
+                && staleObserver == 0 && !isStaleQueued
+                && !GetDataEntityIdValid(oldPorts.data->CreateDataEntityId())
+                && !oldPorts.data->GetDataGraph().view
+                && oldPorts.views->GetViews({}).empty()
+                && !oldPorts.host->SetViewStatus({ "lifecycle" }, "stale")
+                && oldNotifications == 0 && oldCompletions == 1 && !isLateComplete
+                && newNotifications == 1 && newCompletions == 1,
+            "Detach drains accepted completions before return and reattach revokes old ports") ? 0 : 1;
+
+        // A 的数据回调中 Detach B；B 已进入本批通知快照也不能再回调。
+        auto notifyA = std::make_shared<FakeHostFeature>("notify-a");
+        auto notifyB = std::make_shared<FakeHostFeature>("notify-b");
+        session->AttachFeature(notifyA);
+        session->AttachFeature(notifyB);
+        bool isNotifyDetached = false;
+        bool isNotifyCalled = false;
+        bool isCompleteCalled = false;
+        bool isCompleteLate = false;
+        const auto notifyFirst = notifyA->savedContext.data->AttachDataChange([&](const DataChangeSet&) {
+            isNotifyDetached = session->DetachFeature(*notifyB);
+        });
+        const auto notifyObserver = notifyB->savedContext.data->AttachDataChange(
+            [&](const DataChangeSet&) { isNotifyCalled = true; });
+        const bool isForeignDetached = notifyA->savedContext.data->DetachDataChange(notifyObserver);
+        newPorts.data->SetDataCommit(createCommit(newPorts.data));
+        // 完成队列也先复制一批；B 在 Detach 返回前完成，旧槽位不能再次调用。
+        session->AttachFeature(notifyB);
+        bool isCompleteDetached = false;
+        notifyA->SendOwnerComplete([&]() {
+            isCompleteDetached = session->DetachFeature(*notifyB);
+        });
+        notifyB->SendOwnerComplete([&]() {
+            isCompleteLate = isCompleteCalled || isCompleteDetached;
+            isCompleteCalled = true;
+        });
+        (void)SendTimer(endpoint->interactor);
+        failureCount += GetCaseResult(
+            !isForeignDetached && isNotifyDetached && !isNotifyCalled
+                && isCompleteDetached && isCompleteCalled && !isCompleteLate,
+            "Detach skips unsubscribed observers and drains batch completions exactly once") ? 0 : 1;
+        // 基线失败时也清理测试闭包，避免后续用例接触已离开作用域的引用。
+        oldPorts.data->DetachDataChange(oldObserver);
+        if (staleObserver != 0) oldPorts.data->DetachDataChange(staleObserver);
+        newPorts.data->DetachDataChange(newObserver);
+        notifyA->savedContext.data->DetachDataChange(notifyFirst);
+        notifyB->savedContext.data->DetachDataChange(notifyObserver);
+        session->DetachFeature(*notifyA);
+        session->DetachFeature(*scoped);
+
+        auto rejected = std::make_shared<FakeHostFeature>("rejected-ports");
+        rejected->isAttachFailing = true;
+        const bool isAttachRejected = !session->AttachFeature(rejected);
+        failureCount += GetCaseResult(
+            isAttachRejected
+                && !GetDataEntityIdValid(rejected->savedContext.data->CreateDataEntityId())
+                && !rejected->savedContext.host->SendOwnerComplete([]() {}),
+            "Failed attach revokes retained ports") ? 0 : 1;
+    }
 
     std::weak_ptr<FakeHostFeature> weakFeature = feature;
     const bool isDetached =

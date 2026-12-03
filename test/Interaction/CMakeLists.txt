@@ -2,7 +2,6 @@ add_executable(
     mvvcvtk_interaction_tests
     AppStateTests.cpp
     AppStateTests.h
-    Fakes/AppInterfaces.h
     Fakes/AppPorts.h
     Fakes/Host/HostCoreServices.h
     Fakes/Host/HostRoutes.h
@@ -11,8 +10,10 @@ add_executable(
     Fakes/vtkPolyData.h
     HostCommandRouterTests.cpp
     HostCommandRouterTests.h
-    HostHotkeyRouterTests.cpp
-    HostHotkeyRouterTests.h
+    InteractionControllerTests.cpp
+    InteractionControllerTests.h
+    HostInputRegistryTests.cpp
+    HostInputRegistryTests.h
     InteractionRouterTests.cpp
 )
 
@@ -20,8 +21,8 @@ set_target_properties(
     mvvcvtk_interaction_tests
     PROPERTIES
         OUTPUT_NAME InteractionRouterTests
-        PROJECT_LABEL InteractionTests
-        FOLDER "MVVCVTK/Tests"
+        PROJECT_LABEL InteractionRouterTests
+        FOLDER "MVVCVTK/test/Automation"
 )
 
 target_include_directories(
@@ -36,6 +37,7 @@ target_link_libraries(
     PRIVATE
         mvvcvtk_host_test_internal
         MVVCVTK::Host
+        MVVCVTKInternal::FeatureSupport
         ${MVVCVTK_VTK_TARGETS}
 )
 
